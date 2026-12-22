@@ -620,7 +620,7 @@ pub enum Stmt {
     InsertInto(String, Vec<String>, String),             // INSERT INTO t (b, a) …: the columns it names (`whole_rows`)
     Update(String, Vec<(String, String)>, Option<String>), // table, column = expression, WHERE
     Delete(String, Option<String>),                      // table, WHERE
-    Truncate(Vec<String>, bool),                         // TRUNCATE a, b, … [RESTART IDENTITY]: each one's every row, as its DELETE (`truncate_each`)
+    Truncate(Vec<String>, Emptied),                      // TRUNCATE a, b, … [RESTART IDENTITY] [CASCADE]: each one's every row, as its DELETE (`truncate_each`)
     AddColumn(String, String, String, bool, Option<crate::ddl::Place>), // table, column, SQL type, IF NOT EXISTS, FIRST | AFTER b
     SetOptions(String, Vec<(String, String)>, bool),     // table, ALTER TABLE … SET (publish = 'delta', cluster_by = 'user', ttl = 'ts:3600'); the bool: TBLPROPERTIES (a key that isn't Pondra's is another engine's, kept)
     AddKey(String, Vec<String>),                          // table, ALTER TABLE … ADD PRIMARY KEY (its columns): made again as a keyed table (`replace::add_key`)
@@ -1097,8 +1097,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             }
         }
         Statement::Truncate(t) => match &t.table_names[..] {
-            [one] if t.identity != Some(ast::TruncateIdentityOption::Restart) => Stmt::Delete(object(&one.name), None), // (every row, as a DELETE: views and the change feed follow)
-            many => Stmt::Truncate(many.iter().map(|n| object(&n.name)).collect(), t.identity == Some(ast::TruncateIdentityOption::Restart)), // (pgbench -i's: `truncate_each`)
+            [one] if Emptied::of(&t) == Emptied::default() => Stmt::Delete(object(&one.name), None), // (every row, as a DELETE: views and the change feed follow)
+            many => Stmt::Truncate(many.iter().map(|n| object(&n.name)).collect(), Emptied::of(&t)), // (pgbench -i's: `truncate_each`)
         },
         Statement::CreateSchema { schema_name: ast::SchemaName::Simple(n) | ast::SchemaName::NamedAuthorization(n, _), if_not_exists, with, .. } => {
             // (`WITH (default_table_format = …, default_file_format = …)`: the schema's defaults for a new table (`set::format_default`))
@@ -3266,8 +3266,8 @@ impl Drop for Undo {
 #[inline(never)]
 fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
-        if let Stmt::Truncate(tables, restart) = stmt {
-            return Box::pin(truncate_each(app, tables, restart, job, files, by)).await; // (its transaction's future on the heap: every statement's stays as it was)
+        if let Stmt::Truncate(tables, how) = stmt {
+            return Box::pin(truncate_each(app, tables, how, job, files, by)).await; // (its transaction's future on the heap: every statement's stays as it was)
         }
         if let Stmt::Ddl(several) = &stmt {
             // (`DROP TABLE a, b`, `ALTER TABLE t DROP COLUMN a, b`: all of it or none)
@@ -3349,13 +3349,34 @@ pub(crate) async fn defining(app: &crate::app::App, tables: Vec<&str>) -> Result
     })
 }
 
+/// What a TRUNCATE says beside its tables: its identity columns number from their start again (`restart`), the tables that
+/// reference one of its are emptied with it (`cascade`), and a table that isn't there is passed over (`quiet`, IF EXISTS).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Emptied {
+    pub restart: bool,
+    pub cascade: bool,
+    pub quiet: bool,
+}
+
+impl Emptied {
+    fn of(t: &ast::Truncate) -> Emptied {
+        Emptied { restart: t.identity == Some(ast::TruncateIdentityOption::Restart), cascade: t.cascade == Some(ast::CascadeOption::Cascade), quiet: t.if_exists }
+    }
+}
+
 /// `TRUNCATE a, b, …` (pgbench -i's): all of them or none, as Postgres's one statement. In a transaction each table's rows are
 /// its DELETE of every row, kept, so its COMMIT writes them with the rest; outside one, the same in a transaction of its own
 /// (`txn::as_one`, the job naming its commit), so `TRUNCATE a, nope` empties no table. Each DELETE goes through every door's
 /// checks (`on_node_listed`: a temporary table's, a protected one's), after the caller's rights on every table were asked
-/// (`rights::may_write`). `restart` (RESTART IDENTITY): their identity columns number from their start again, once the rows are gone.
-async fn truncate_each(app: &crate::app::App, tables: Vec<String>, restart: bool, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
-    let counters = if restart { counters(&app.lake, &tables).await? } else { vec![] };
+/// (`rights::may_write`; those CASCADE adds, here). RESTART IDENTITY: their identity columns number from their start again, once
+/// the rows are gone; a TRUNCATE sent again, whose rows went the first time, leaves them (rows written since have ids by now).
+async fn truncate_each(app: &crate::app::App, tables: Vec<String>, how: Emptied, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let tables = if how.quiet { those_there(app, tables).await? } else { tables };
+    let tables = if how.cascade { with_referencing(&app.lake, tables, by).await? } else { tables };
+    if tables.is_empty() {
+        return Ok(j!({"rows": 0}));
+    }
+    let counters = if how.restart { counters(&app.lake, &tables).await? } else { vec![] };
     let all = || async {
         let mut rows = 0;
         for table in &tables {
@@ -3370,7 +3391,7 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, restart: bool
     }
     if let [table] = &tables[..] {
         let out = on_node_listed(app, Stmt::Delete(table.clone(), None), job, files, by).await?; // (one table: its DELETE's own way, as without RESTART IDENTITY)
-        return started_again(app, counters, files, by).await.map(|()| out);
+        return started_again(app, &out, counters, files, by).await.map(|()| out);
     }
     // (an own table's TRUNCATE is a snapshot of its own, which `txn::as_one` can't hold beside other tables' rows)
     for table in &tables {
@@ -3379,7 +3400,49 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, restart: bool
         }
     }
     let out = crate::txn::as_one(app, job, all).await?.unwrap_or_else(|| j!({"duplicate": true}));
-    started_again(app, counters, files, by).await.map(|()| out)
+    started_again(app, &out, counters, files, by).await.map(|()| out)
+}
+
+/// `TRUNCATE TABLE IF EXISTS`'s tables that are there, a notice for each that isn't.
+async fn those_there(app: &crate::app::App, tables: Vec<String>) -> Result<Vec<String>> {
+    let mut out = vec![];
+    for t in tables {
+        let gone = Stmt::Delete(t.clone(), None);
+        let (other, name) = crate::ddl::resolve(&app.lake, &t).await?;
+        let lake = other.as_deref().unwrap_or(&app.lake);
+        // (a view is there too: its DELETE says that it is no table)
+        let there = crate::temp::own(&gone) || lake.cat.get_raw(&table_key(&name)).await?.is_some() || lake.cat.get_raw(&crate::ddl::query_key(&name)).await?.is_some();
+        match there {
+            true => out.push(t),
+            false => crate::routines::heard(crate::answer::Notice::notice(format!("table \"{t}\" does not exist, skipping"))),
+        }
+    }
+    Ok(out)
+}
+
+/// `TRUNCATE … CASCADE`'s tables: those named, then each of this lake's that references one of them by a FOREIGN KEY, checked or
+/// not, and each that references that one, on. The caller's rights on them are asked, and a notice says each, as Postgres does.
+async fn with_referencing(lake: &Lake, mut tables: Vec<String>, by: &crate::auth::Principal) -> Result<Vec<String>> {
+    let mut parents: Vec<String> = tables.iter().filter(|t| !crate::temp::own(&Stmt::Delete(t.to_string(), None))).filter_map(|t| crate::ddl::local(lake, t)).collect();
+    let mut links = vec![];
+    for (child, m) in crate::store::TABLES.all(&lake.cat).await? {
+        let named = m.constraints.iter().filter(|c| c.kind == crate::table_record::Kind::ForeignKey).filter_map(|c| c.references.as_ref());
+        links.extend(named.filter_map(|(parent, _)| crate::ddl::local(lake, parent)).map(|parent| (parent, child.clone())));
+    }
+    let mut at = 0;
+    while let Some(parent) = parents.get(at).cloned() {
+        for (_, child) in links.iter().filter(|(p, _)| *p == parent) {
+            if !parents.contains(child) {
+                crate::rights::may_write(by, &Stmt::Delete(child.clone(), None))?;
+                crate::routines::heard(crate::answer::Notice::notice(format!("truncate cascades to table \"{child}\"")));
+                parents.push(child.clone());
+                let (schema, table) = crate::text::split(child);
+                tables.push(format!("{schema}.{table}")); // (its whole name: a temporary table of its short one isn't it)
+            }
+        }
+        at += 1;
+    }
+    Ok(tables)
 }
 
 /// The sequences that number `tables`' identity columns, for `TRUNCATE … RESTART IDENTITY`: each its table's own (a clone
@@ -3405,9 +3468,10 @@ async fn counters(lake: &Lake, tables: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The counters start again, once the rows are gone (one that didn't, its node stopped between: the ids go on, as without the words).
-async fn started_again(app: &crate::app::App, counters: Vec<String>, files: bool, by: &crate::auth::Principal) -> Result<()> {
-    for name in counters {
+/// The counters start again, once the rows are gone (one that didn't, its node stopped between: the ids go on, as without the
+/// words). Not where `out` says the rows went before, by this statement's first sending.
+async fn started_again(app: &crate::app::App, out: &Value, counters: Vec<String>, files: bool, by: &crate::auth::Principal) -> Result<()> {
+    for name in counters.into_iter().filter(|_| out["duplicate"] != true) {
         let restart = crate::seq::Change::Alter { name, declared: vec![], restart: Some(None), rename: None, if_exists: true };
         on_node_listed(app, Stmt::Ddl(vec![crate::ddl::Ddl::Sequence(restart)]), None, files, by).await?;
     }
@@ -4207,7 +4271,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         }
         out = done?;
         if let Err(e) = app.settle(&d).await {
-            return Err(Box::pin(crate::ddl::unmade(lake, &d, &out, job, e, move |s| sent_one(app, s, job, named, files, by))).await); // (a view its rows refuse: nothing is made)
+            return Err(Box::pin(crate::ddl::unmade(lake, &d, &out, job, &format!("{job}#ddl{i}"), e, move |s| sent_one(app, s, job, named, files, by))).await); // (a view its rows refuse: nothing is made)
         }
         breaking(lake, &mut out, &by.scope).await?;
         told(&out);
@@ -4756,7 +4820,10 @@ mod section {
             Some(Stmt::InsertInto(t, c, q)) => format!("insert into {t} {c:?} {q}"),
             Some(Stmt::Update(t, set, w)) => format!("update {t} {set:?} {w:?}"),
             Some(Stmt::Delete(t, w)) => format!("delete {t} {w:?}"),
-            Some(Stmt::Truncate(ts, restart)) => format!("truncate {ts:?} {restart}"),
+            Some(Stmt::Truncate(ts, how)) => {
+                let words = [(how.restart, "restart"), (how.cascade, "cascade"), (how.quiet, "quiet")];
+                [format!("truncate {ts:?}")].into_iter().chain(words.iter().filter(|w| w.0).map(|w| w.1.to_string())).collect::<Vec<_>>().join(" ")
+            }
             Some(Stmt::AddColumn(t, c, ty, quiet, at)) => format!("add column {t} {c} {ty} {quiet} {}", serde_json::to_string(at).unwrap_or_default()),
             Some(Stmt::SetOptions(t, o, _)) => format!("set options {t} {o:?}"),
             Some(Stmt::AddKey(t, key)) => format!("add key {t} {key:?}"),
@@ -4821,10 +4888,12 @@ mod section {
     /// `TRUNCATE a, b` (pgbench -i's) names each table, in its order (`truncate_each`); one table's is its DELETE of every row.
     #[test]
     fn truncate_names_each_table() {
-        assert_eq!(shown(&super::parse("TRUNCATE a, b, c")), r#"truncate ["a", "b", "c"] false"#);
+        assert_eq!(shown(&super::parse("TRUNCATE a, b, c")), r#"truncate ["a", "b", "c"]"#);
         assert_eq!(shown(&super::parse("TRUNCATE TABLE a")), "delete a None");
         assert_eq!(shown(&super::parse("TRUNCATE a CONTINUE IDENTITY")), "delete a None");
-        assert_eq!(shown(&super::parse("TRUNCATE a RESTART IDENTITY")), r#"truncate ["a"] true"#); // (and its identity column starts again)
+        assert_eq!(shown(&super::parse("TRUNCATE a RESTART IDENTITY")), r#"truncate ["a"] restart"#); // (and its identity column starts again)
+        assert_eq!(shown(&super::parse("TRUNCATE a RESTRICT")), "delete a None");
+        assert_eq!(shown(&super::parse("TRUNCATE TABLE IF EXISTS a, b CASCADE")), r#"truncate ["a", "b"] cascade quiet"#);
     }
 
     /// The forms the parser refused before PR 8, each now its family's reader's, in the family's form.

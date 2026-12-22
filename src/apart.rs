@@ -75,13 +75,27 @@ impl OptimizerRule for CrossJoins {
     fn name(&self) -> &str { self.0.name() }
     fn supports_rewrite(&self) -> bool { true }
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
-        around(plan, nulls_match, &|p| self.0.rewrite(p, config))
+        // (one with no key: its word is of nothing, and the rule would give it to the keys of the joins under it)
+        let plan = match crate::optimize::any_step(&plan, &mut |p| nulls_match(p) == Some(false)) {
+            true => plan.transform_down_with_subqueries(|p| Ok(match p {
+                LogicalPlan::Join(mut j) if j.on.is_empty() && j.null_equality == NullEquality::NullEqualsNull => {
+                    j.null_equality = NullEquality::NullEqualsNothing;
+                    Transformed::yes(LogicalPlan::Join(j))
+                }
+                p => Transformed::no(p),
+            }))?.data,
+            false => plan,
+        };
+        around(plan, |p| nulls_match(p) == Some(true), &|p| self.0.rewrite(p, config))
     }
 }
 
-/// Whether `p` is an inner join whose NULL keys match each other.
-fn nulls_match(p: &LogicalPlan) -> bool {
-    matches!(p, LogicalPlan::Join(j) if j.join_type == JoinType::Inner && j.null_equality == NullEquality::NullEqualsNull && !j.on.is_empty())
+/// Of an inner join whose NULL keys match each other, whether it has keys.
+fn nulls_match(p: &LogicalPlan) -> Option<bool> {
+    match p {
+        LogicalPlan::Join(j) if j.join_type == JoinType::Inner && j.null_equality == NullEquality::NullEqualsNull => Some(!j.on.is_empty()),
+        _ => None,
+    }
 }
 
 /// `extract_equijoin_predicate`, an `=` it makes a key of beside keys whose NULLs match still true of no NULL (the module's doc).
@@ -126,14 +140,16 @@ impl OptimizerRule for Leaves {
     fn supports_rewrite(&self) -> bool { true }
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         around(plan, named_apart, &|p| {
+            let before = crate::optimize::any_step(&p, &mut |p| matches!(p, LogicalPlan::Union(_))).then(|| p.clone());
             let out = p.transform_down_with_subqueries(|p| match &p {
                 // (it only saves work: where it fails, over two columns of one name in the step below, the step stays as it was)
                 LogicalPlan::Projection(x) if moves(x) => Ok(self.0.rewrite(p.clone(), config).unwrap_or_else(|_| Transformed::no(p))),
                 _ => Ok(Transformed::no(p)),
             })?;
-            match out.transformed {
-                true => Ok(Transformed::yes(out.data.transform_up_with_subqueries(in_one_order)?.data)),
-                false => Ok(out),
+            match before {
+                // (a union whose sides can't be put in one order: the plan as it was, as above)
+                Some(before) if out.transformed => Ok(out.data.transform_up_with_subqueries(in_one_order).map_or_else(|_| Transformed::no(before), |p| Transformed::yes(p.data))),
+                _ => Ok(out),
             }
         })
     }
@@ -175,4 +191,65 @@ fn in_one_order(p: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         moved = true;
     }
     Ok(Transformed::new_transformed(LogicalPlan::Union(u), moved))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::JoinConstraint;
+    use datafusion::logical_expr::logical_plan::builder::table_scan;
+    use datafusion::logical_expr::{Join, LogicalPlanBuilder};
+    use datafusion::optimizer::OptimizerContext;
+    use datafusion::prelude::{col, lit};
+
+    fn scan(name: &str, columns: &[&str]) -> Arc<LogicalPlan> {
+        let schema = Schema::new(columns.iter().map(|c| Field::new(*c, DataType::Int64, true)).collect::<Vec<_>>());
+        Arc::new(table_scan(Some(name), &schema, None).unwrap().build().unwrap())
+    }
+
+    /// A join with no key says nothing of NULLs, whatever word it carries: the keys that a filter's `=`s become match none.
+    #[test]
+    fn a_join_without_keys_gives_its_word_to_none() {
+        let join = |l, r| Arc::new(LogicalPlan::Join(Join::try_new(l, r, vec![], None, JoinType::Inner, JoinConstraint::On, NullEquality::NullEqualsNull, false).unwrap()));
+        let three = join(join(scan("x", &["a"]), scan("y", &["a"])), scan("z", &["a"]));
+        let wanted = col("x.a").eq(col("y.a")).and(col("y.a").eq(col("z.a")));
+        let plan = LogicalPlanBuilder::from(three.as_ref().clone()).filter(wanted).unwrap().build().unwrap();
+        let rule = CrossJoins(Arc::new(datafusion::optimizer::eliminate_cross_join::EliminateCrossJoin::new()));
+        let out = rule.rewrite(plan, &OptimizerContext::new()).unwrap().data;
+        let mut keyed = 0;
+        out.apply(|p| {
+            if let LogicalPlan::Join(j) = p {
+                assert_eq!((j.on.len(), j.null_equality), (1, NullEquality::NullEqualsNothing), "{out}");
+                keyed += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        }).unwrap();
+        assert_eq!(keyed, 2, "{out}");
+    }
+
+    /// A union's side left without a column the first one has: the plan goes on as it was, and answers.
+    #[test]
+    fn a_union_that_cant_be_put_in_order_stays_as_it_was() {
+        /// Gives a union whose second side lacks a column, as a rule of a later DataFusion might.
+        #[derive(Debug)]
+        struct Lopsided;
+        impl OptimizerRule for Lopsided {
+            fn name(&self) -> &str { "lopsided" }
+            fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+                Ok(plan.transform_down(|p| Ok(match p {
+                    LogicalPlan::Union(mut u) => {
+                        u.inputs[1] = scan("t", &["b", "c"]);
+                        Transformed::yes(LogicalPlan::Union(u))
+                    }
+                    p => Transformed::no(p),
+                }))?)
+            }
+        }
+        let two = LogicalPlanBuilder::from(scan("t", &["a", "b"]).as_ref().clone()).union(scan("t", &["a", "b"]).as_ref().clone()).unwrap();
+        let plan = two.project([lit(1).alias("__datafusion_extracted_1"), col("a")]).unwrap().build().unwrap();
+        let out = Leaves(Arc::new(Lopsided)).rewrite(plan.clone(), &OptimizerContext::new()).unwrap();
+        assert!(!out.transformed);
+        assert_eq!(out.data, plan);
+    }
 }
