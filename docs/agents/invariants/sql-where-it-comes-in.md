@@ -89,7 +89,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and `current_schema()` their values outside a view's body (invariant 286), so the result cache, a spread query, the leader's writes, a
    task's body, a view's stored SQL and history see full names and need no session. Stored SQL is
    read with `routines::expand_stored`, without the reader's path: a view made under `USE crm`
-   reads crm whoever reads it, one made in public reads public under `USE crm`. CTEs, temporary
+   reads crm whoever reads it, one made in public reads public under `USE crm`. CTEs (past their own
+   query, which reads the table of the name, as in Postgres; a recursive one throughout), temporary
    tables, tables sent along, files (`'x.csv'`), Postgres's catalog, and routines and types nothing
    on the path has stay as written; with no path the text is untouched. `harness.py use`: "the
    result cache isn't fooled…", "a view keeps its names…".

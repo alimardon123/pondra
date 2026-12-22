@@ -726,7 +726,7 @@ fn collect(path: &Path, skip: &HashSet<String>, stmts: &mut [Statement], scope: 
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit_mut(s, &mut walk);
     }
-    let mut wanted: Vec<(Fam, String)> = walk.wanted.iter().flat_map(|(fam, parts)| one_name(*fam, parts)).collect();
+    let mut wanted: Vec<(Fam, String)> = walk.wanted.into_iter().filter(|(_, parts)| parts.len() == 1).flat_map(|(fam, parts)| parts.into_iter().map(move |n| (fam, n))).collect();
     wanted.sort();
     wanted.dedup();
     wanted
@@ -902,6 +902,16 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// A column a table is made with, or is given: its type, and the table it REFERENCES.
+    fn column(&mut self, col: &mut ast::ColumnDef) {
+        self.ty(&mut col.data_type);
+        for o in col.options.iter_mut() {
+            if let ast::ColumnOption::ForeignKey(f) = &mut o.option {
+                self.name(&mut f.foreign_table, Fam::Relation, false); // (the parent is placed as a table's name is)
+            }
+        }
+    }
+
     /// `GRANT … ON TABLE t` and the sequences, which are relations too.
     fn grants(&mut self, objects: Option<&mut GrantObjects>) {
         if let Some(GrantObjects::Tables(names) | GrantObjects::Sequences(names)) = objects {
@@ -911,13 +921,14 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// `pondra_at(t, version => …)` (`past_names::at`'s reading of `t AT (…)`): `t` is the first argument.
+    /// `pondra_at(t, version => …)` (`past_names::at`'s reading of `t AT (…)`) and `changes(t)`: `t`, a name or a string, is the
+    /// first argument.
     fn at(&mut self, a: &mut ast::TableFunctionArgs) {
         let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) = a.args.first_mut() else { return };
         let mut name = match e {
             Expr::Identifier(i) => ObjectName::from(i.clone()),
             Expr::CompoundIdentifier(p) => ObjectName::from(p.clone()),
-            _ => return,
+            _ => return self.relation_text(e),
         };
         if self.name(&mut name, Fam::Relation, false) {
             *e = Expr::CompoundIdentifier(name.0.iter().filter_map(|p| p.as_ident().cloned()).collect());
@@ -938,7 +949,12 @@ impl<'a> Walk<'a> {
     fn sequence_arg(&mut self, f: &mut ast::Function) {
         let FunctionArguments::List(l) = &mut f.args else { return };
         let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) = l.args.first_mut() else { return };
-        let Some(s) = sequence_text(e) else { return };
+        self.relation_text(e);
+    }
+
+    /// A relation named by a string, as `nextval` and `changes` take one. An expression that is none stays.
+    fn relation_text(&mut self, e: &mut Expr) {
+        let Some(s) = name_text(e) else { return };
         let parts = crate::text::parts(s); // (as the call reads it: `"Order_id_seq"` is its own name, `Order_id_seq` lower case)
         if self.free(&parts, Fam::Relation) {
             return;
@@ -987,8 +1003,11 @@ impl VisitorMut for Walk<'_> {
                     self.name(name, Fam::Relation, false);
                 }
                 Some(a) if name.0.len() == 1 && crate::text::object(name) == "pondra_at" => self.at(a),
-                Some(_) => {
-                    self.name(name, Fam::Routine, false); // (`FROM f(3)`: a function of the lake's, where the path has one)
+                Some(a) => {
+                    // (`FROM f(3)`: a function of the lake's, where the path has one; else `changes(t)` is the engine's, of the path's `t`)
+                    if !self.name(name, Fam::Routine, false) && name.0.len() == 1 && crate::text::object(name) == "changes" {
+                        self.at(a);
+                    }
                 }
             }
         }
@@ -1022,14 +1041,7 @@ impl VisitorMut for Walk<'_> {
                 if !c.temporary {
                     self.name(&mut c.name, Fam::Relation, true);
                 }
-                for col in c.columns.iter_mut() {
-                    self.ty(&mut col.data_type);
-                    for o in col.options.iter_mut() {
-                        if let ast::ColumnOption::ForeignKey(f) = &mut o.option {
-                            self.name(&mut f.foreign_table, Fam::Relation, false); // (REFERENCES p: the parent is placed as a table's name is)
-                        }
-                    }
-                }
+                c.columns.iter_mut().for_each(|col| self.column(col));
                 for k in c.constraints.iter_mut() {
                     if let ast::TableConstraint::ForeignKey(f) = k {
                         self.name(&mut f.foreign_table, Fam::Relation, false);
@@ -1082,8 +1094,13 @@ impl VisitorMut for Walk<'_> {
             Statement::AlterTable(a) => {
                 self.name(&mut a.name, Fam::Relation, false);
                 for op in a.operations.iter_mut() {
-                    if let ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::ForeignKey(f), .. } = op {
-                        self.name(&mut f.foreign_table, Fam::Relation, false); // (ADD FOREIGN KEY … REFERENCES p: the parent is placed too)
+                    match op {
+                        ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::ForeignKey(f), .. } => {
+                            self.name(&mut f.foreign_table, Fam::Relation, false); // (ADD FOREIGN KEY … REFERENCES p: the parent is placed too)
+                        }
+                        ast::AlterTableOperation::AddColumn { column_def, .. } => self.column(column_def),
+                        ast::AlterTableOperation::AlterColumn { op: ast::AlterColumnOperation::SetDataType { data_type, .. }, .. } => self.ty(data_type),
+                        _ => {}
                     }
                 }
             }
@@ -1175,10 +1192,10 @@ fn one_part(name: &ObjectName) -> Option<String> {
     }
 }
 
-/// The text a call of `nextval` and its kin names its sequence by: `'s'`, or `'s'::regclass`, as Postgres writes one.
-fn sequence_text(e: &mut Expr) -> Option<&mut String> {
+/// The text a call names a relation by: `'s'`, or `'s'::regclass`, as Postgres writes a sequence.
+fn name_text(e: &mut Expr) -> Option<&mut String> {
     match e {
-        Expr::Cast { expr, data_type: DataType::Regclass, .. } => sequence_text(expr),
+        Expr::Cast { expr, data_type: DataType::Regclass, .. } => name_text(expr),
         Expr::Value(v) => match &mut v.value {
             Value::SingleQuotedString(s) => Some(s),
             _ => None,
@@ -1385,8 +1402,8 @@ mod tests {
         }
     }
 
-    /// A function of the path's is placed in a FROM as it is in an expression, one nothing on the path has is left as written, and a
-    /// sequence is placed however its name is written.
+    /// A function of the path's is placed in a FROM as it is in an expression, one nothing on the path has is left as written, a
+    /// sequence is placed however its name is written, and so is the table whose changes are read.
     #[test]
     fn a_function_in_a_from_and_a_sequence_by_regclass_are_placed() {
         let crm = parse("lake", "crm");
@@ -1395,6 +1412,7 @@ mod tests {
             ("SELECT * FROM bigs(3) AS b, others(1, 2)", "SELECT * FROM crm.bigs(3) AS b, others(1, 2)"),
             ("SELECT * FROM t WHERE a IN (SELECT id FROM bigs(3))", "SELECT * FROM crm.t WHERE a IN (SELECT id FROM crm.bigs(3))"),
             ("SELECT nextval('s'::regclass), currval('s')", "SELECT nextval('crm.s'::REGCLASS), currval('crm.s')"),
+            ("SELECT id FROM changes(t), changes('u'), changes(public.t)", "SELECT id FROM changes(crm.t), changes('crm.u'), changes(public.t)"),
         ] {
             assert_eq!(rewrite(&crm, &has, sql), said);
         }
@@ -1459,6 +1477,7 @@ mod tests {
             ("WITH t AS (SELECT * FROM t) SELECT id FROM t", "Relation t"),
             ("WITH big AS (SELECT id FROM t) SELECT id FROM big", "Relation t"),
             ("SELECT nextval('s'::regclass) + currval('crm.s')", "Relation crm.s, Relation s"),
+            ("SELECT id FROM changes(t)", "Relation t, Routine changes"),
             ("INSERT INTO t SELECT * FROM u; UPDATE v SET a = 1", "Relation t, Relation u, Relation v"),
             ("return x + 1", ""),
         ] {
@@ -1481,6 +1500,12 @@ mod tests {
         assert!(rewrite(&crm, &has, "CREATE TABLE orders (c INT REFERENCES customers NOT ENFORCED)").contains("REFERENCES crm.customers"), "a column's parent");
         assert!(rewrite(&crm, &has, "CREATE TABLE orders (c INT, FOREIGN KEY (c) REFERENCES customers (id) NOT ENFORCED)").contains("REFERENCES crm.customers"), "a table's parent");
         assert!(rewrite(&crm, &has, "ALTER TABLE orders ADD FOREIGN KEY (c) REFERENCES customers (id) NOT ENFORCED").contains("REFERENCES crm.customers"), "ALTER's parent");
+        assert!(rewrite(&crm, &has, "ALTER TABLE orders ADD COLUMN d INT REFERENCES customers NOT ENFORCED").contains("REFERENCES crm.customers"), "an added column's parent");
+        // (and a column's type, made with its table, added to it or changed)
+        let has = world(&[(Fam::Type, "lake", "crm.mood")], &[]);
+        for sql in ["CREATE TABLE t (m mood)", "ALTER TABLE t ADD COLUMN m mood", "ALTER TABLE t ALTER COLUMN m TYPE mood"] {
+            assert_eq!(rewrite(&crm, &has, sql), sql.replace("TABLE t", "TABLE crm.t").replace(" mood", " crm.mood"), "{sql}");
+        }
     }
 
     #[test]
