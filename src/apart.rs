@@ -1,4 +1,4 @@
-//! Three of DataFusion's logical rules mix up what they shouldn't, and answered wrongly without a sign. Each is wrapped
+//! Four of DataFusion's logical rules mix up what they shouldn't, and answered wrongly without a sign. Each is wrapped
 //! here (`optimize::rules`), so that it meets the plan without what it mixes up, and every other plan as it was.
 //!
 //! `CrossJoins`: `eliminate_cross_join` gathers the inner joins under a filter, their keys and the filter's own `=`s into
@@ -19,7 +19,13 @@
 //! wrote. After the rule, each side gives its columns in the first one's order again. A union whose sides name their
 //! columns otherwise, where a name can't say which column is which, is set aside. And where the step below gives two
 //! columns of one name, the rule fails; it only saves work, so the plan goes on without it there.
-use crate::optimize::{any_in, any_step, plans_down, plans_told};
+//!
+//! `Compared`: `rewrite_set_comparison` makes `EXISTS` of `pay >= ALL (SELECT pay FROM p)`, the outer row's column beside the
+//! subquery's in one filter. In a query of `p` itself the two have one name, so the join made of the EXISTS read both
+//! from the subquery: each row was compared with itself, and every one was the highest (12-22). The subquery's column is
+//! given a name of its own first, which nothing else in a plan has. The rule also let an expression's name go with the
+//! comparison in it, and the step over a select list, a GROUP BY or a FILTER then found no such column: it keeps it.
+use crate::optimize::{any_expr, any_in, any_step, expr_up, exprs_mapped, plans_down, plans_told, plans_up};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, JoinType, NullEquality, Result};
 use datafusion::logical_expr::{EmptyRelation, Expr, ExpressionPlacement, ExprSchemable, LogicalPlan, Projection};
@@ -192,6 +198,47 @@ fn in_one_order(p: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         moved = true;
     }
     Ok(Transformed::new_transformed(LogicalPlan::Union(u), moved))
+}
+
+/// `rewrite_set_comparison`, the subquery's column under a name of its own and each expression's name kept (the module's doc).
+#[derive(Debug)]
+pub(crate) struct Compared(pub(crate) Arc<dyn OptimizerRule + Send + Sync>);
+
+impl OptimizerRule for Compared {
+    fn name(&self) -> &str { self.0.name() }
+    fn supports_rewrite(&self) -> bool { true }
+    fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        if !any_step(&plan, &mut |p| any_expr(p, &mut compares)) {
+            return Ok(Transformed::no(plan)); // (the rule would walk and build the whole plan to change nothing)
+        }
+        let plan = plans_up(plan, &mut |p| {
+            // (the steps whose columns are named by their expressions)
+            let names = matches!(p, LogicalPlan::Projection(_) | LogicalPlan::Aggregate(_) | LogicalPlan::Window(_));
+            exprs_mapped(p, &mut |e| {
+                if !any_in(&e, &mut compares) {
+                    return Ok(Transformed::no(e));
+                }
+                let name = e.schema_name().to_string();
+                let e = expr_up(e, &mut set_apart)?.data;
+                Ok(Transformed::yes(if names && !matches!(e, Expr::Alias(_) | Expr::GroupingSet(_)) { e.alias(name) } else { e }))
+            })
+        })?;
+        self.0.rewrite(plan, config)
+    }
+}
+
+/// `x >= ALL (SELECT …)`, `x = ANY (SELECT …)`.
+fn compares(e: &Expr) -> bool { matches!(e, Expr::SetComparison(_)) }
+
+/// The column a comparison's subquery gives, as `__pondra_compared`.
+fn set_apart(e: Expr) -> Result<Transformed<Expr>> {
+    let Expr::SetComparison(mut c) = e else { return Ok(Transformed::no(e)) };
+    if c.subquery.subquery.schema().fields().is_empty() {
+        return Ok(Transformed::no(Expr::SetComparison(c))); // (the rule says what it wants)
+    }
+    let column = Expr::Column(Column::from(c.subquery.subquery.schema().qualified_field(0))).alias("__pondra_compared");
+    c.subquery.subquery = Arc::new(LogicalPlan::Projection(Projection::try_new(vec![column], c.subquery.subquery.clone())?));
+    Ok(Transformed::yes(Expr::SetComparison(c)))
 }
 
 #[cfg(test)]
