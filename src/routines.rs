@@ -1283,6 +1283,13 @@ impl Who {
         let by = self.by.clone().unwrap_or_else(|| crate::auth::Principal { name: String::new(), ..crate::auth::Principal::token(self.role) });
         crate::auth::Principal { role: self.role, scope: self.scope.clone(), ..by }
     }
+
+    /// The token the Python code it runs calls back with (`auth::lend`): its sign-in's, with this call's role and scope, as
+    /// `asker` says it. So what a migration's procedure writes is by whoever applies, who holds APPLY and not Admin, as the
+    /// apply's own statements are (`apply::raised`), never by the node. The node's own work's (no sign-in): its role's.
+    pub fn lend(&self, home: &Lake) -> crate::auth::Lease {
+        crate::auth::lend(home, self.by.as_ref().map(|_| self.asker()), self.role, self.files)
+    }
 }
 
 
@@ -2102,7 +2109,7 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
         "do" => "DO LANGUAGE python (a console's Python cell)".to_string(),
         _ => format!("the Python procedure {name}"),
     })?;
-    let lease = crate::auth::lend(&app.lake, who.by.as_ref(), who.role, who.files); // (ends when this does)
+    let lease = who.lend(&app.lake); // (ends when this does)
     let url = format!("http://{}", app.members.me().replace("0.0.0.0", "127.0.0.1"));
     let json: Vec<bool> = r.params.iter().map(|p| crate::text::is_json_type(p.ty.as_deref())).collect();
     let head = j!({"op": "call", "name": name, "body": r.body, "entry": r.with.entry, "params": names(r), "json": json, "url": url, "token": lease.0, "depth": who.depth, "job": job});
