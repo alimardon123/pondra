@@ -1947,14 +1947,16 @@ pub type Sent = Vec<(String, String)>;
 /// leader: the target as that lake names it, and each other relation it reads that the leader
 /// can't — another lake's table or view, a file or table function here, this session's temporary
 /// tables — read here and sent with it, as `__sent_1`, … (under the name the statement gave it); and
-/// this session's `currval` and `lastval()` as the numbers they are (`seq::known`).
+/// this session's `currval` and `lastval()` as the numbers they are (`seq::known`). Another database's leader is told of its own
+/// sequences by their names there, and of none of this lake's (`seq::for_its_leader`).
 pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str, sql: &str, files: bool, scope: &crate::rights::Scope) -> Result<(String, Sent)> {
     use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
     use std::collections::{HashMap, HashSet};
     use std::ops::ControlFlow;
     let same = std::ptr::eq(query, target);
     let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
-    let mut stmts = crate::seq::known(query, same, local, sql, stmts, scope).await?;
+    let db = (!same).then(|| written.split('.').next().unwrap_or_default()); // (the name that database is attached under here)
+    let mut stmts = crate::seq::known(query, target, db, local, sql, stmts, scope).await?;
     struct Seen {
         ctes: HashSet<String>,
         tables: Vec<(String, ObjectName, bool)>, // (key, name, a file or a function's rows)
@@ -2042,6 +2044,9 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
                 *name = ObjectName::from(local.split('.').map(|p| Ident::with_quote('"', p)).collect::<Vec<_>>());
             }
         }
+    }
+    if let Some(db) = db {
+        crate::seq::for_its_leader(db, sql, &mut stmts)?; // (after the relations above: one read here moved this session's own)
     }
     Ok((stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join("; "), sent))
 }

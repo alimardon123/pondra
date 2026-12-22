@@ -338,6 +338,17 @@ pub enum Outcome {
     Refused(String), // (a sequence's op that can't be: `seq::Held`)
 }
 
+impl Outcome {
+    /// What a flush that moves a sequence's counter alone was answered: its ack, or why not.
+    pub fn sequence(self) -> Result<Ack> {
+        match self {
+            Outcome::Acks(a) if !a.is_empty() => Ok(a[0]),
+            Outcome::Refused(e) => Err(anyhow!("{e}")),
+            _ => Err(anyhow!("no answer from the sequencer")),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- the batcher (every node)
 
 /// Do a table's rows go through its leader's checked append, under the lake's lock (`constraints::queue`), not the log's
@@ -491,11 +502,7 @@ impl To {
 
     /// Move a sequence's counter (`seq.rs`): the sequencer's ack, or why not.
     pub async fn sequence(&self, op: crate::sequencer::Op) -> Result<Ack> {
-        match self.outcome(Flush { sequence: Some(op), ..Default::default() }).await? {
-            Outcome::Acks(a) if !a.is_empty() => Ok(a[0]),
-            Outcome::Refused(e) => Err(anyhow!("{e}")),
-            _ => Err(anyhow!("no answer from the sequencer")),
-        }
+        self.outcome(Flush { sequence: Some(op), ..Default::default() }).await?.sequence()
     }
 
     async fn ask(&self, f: Flush) -> Result<Reserved> { reserved(self.outcome(f).await?) }

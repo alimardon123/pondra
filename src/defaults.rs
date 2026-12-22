@@ -66,6 +66,7 @@ fn alone(expr: &str) -> Option<datafusion::logical_expr::Expr> {
 /// lake's own, where `nextval` is the lake's sequence.
 pub struct Node<'a> {
     lake: &'a crate::store::Lake,
+    asked: Option<(&'a crate::store::Lake, &'a str)>, // (the lake a write into another database's table came to, and the name it has that one attached under)
     scope: crate::rights::Scope, // (whom a DEFAULT's `nextval` moves a sequence for: the writer's, `seq::may_move`)
     at: Option<chrono::DateTime<chrono::Utc>>,
     spans: bool,
@@ -78,14 +79,18 @@ fn node_scope() -> crate::rights::Scope { crate::auth::Principal::node().scope }
 impl<'a> Node<'a> {
     /// The host of a write on `lake` for whom `scope` is: `now()` in a DEFAULT is the time its values are worked out, and a
     /// DEFAULT's `nextval` moves a sequence for `scope` (`Scope::onto`, `seq::may_move`).
-    pub fn new(lake: &'a crate::store::Lake, scope: &crate::rights::Scope) -> Self { Node { lake, scope: scope.clone(), at: None, spans: false } }
+    pub fn new(lake: &'a crate::store::Lake, scope: &crate::rights::Scope) -> Self { Node { lake, asked: None, scope: scope.clone(), at: None, spans: false } }
 
     /// `new`, for the node's own work (what no request asked for): its DEFAULTs move sequences as the node.
-    pub fn of_node(lake: &'a crate::store::Lake) -> Self { Node { lake, scope: node_scope(), at: None, spans: false } }
+    pub fn of_node(lake: &'a crate::store::Lake) -> Self { Node { lake, asked: None, scope: node_scope(), at: None, spans: false } }
 
     /// `new`, with `now()` in a DEFAULT `at` (when given): an INSERT … SELECT's query's start, so a left-out column's
     /// `DEFAULT now()` is the `now()` its SELECT gives, as in Postgres, where both are the statement's.
     pub fn at(lake: &'a crate::store::Lake, scope: &crate::rights::Scope, at: Option<chrono::DateTime<chrono::Utc>>) -> Self { Node { at, ..Node::new(lake, scope) } }
+
+    /// `new`'s, for a table of a database attached to `here` as `db`, by a write that came to `here`: its DEFAULTs' numbers are that
+    /// database's, asked for by their sequences' names on `here`, whose grants and session the writer has (`seq::in_database`).
+    pub fn of_database(self, here: &'a crate::store::Lake, db: &'a str) -> Self { Node { asked: Some((here, db)), ..self } }
 
     /// `at`'s, for a bulk write's batches: `rules::Host::spans`.
     pub fn spanning(self) -> Self { Node { spans: true, ..self } }
@@ -105,9 +110,17 @@ impl crate::rules::Host for Node<'_> {
             }
         }
         let ctx = copy();
+        let mut expr = std::borrow::Cow::Borrowed(expr);
         if calls {
             self.scope.onto(&ctx); // (whom its `nextval` moves for: `seq::register` hands the session's scope to its functions, `Asking`)
-            crate::seq::register(&ctx, self.lake.arc()); // (an identity's `nextval('t_id_seq')`)
+            let lake = match self.asked {
+                Some((here, db)) => {
+                    expr = std::borrow::Cow::Owned(crate::seq::in_database(db, &expr)?);
+                    here
+                }
+                None => self.lake,
+            };
+            crate::seq::register(&ctx, lake.arc()); // (an identity's `nextval('t_id_seq')`)
         }
         let batches = ctx.sql(&format!("SELECT {expr} AS v FROM range({n})")).await?.collect().await?;
         let rows: Vec<ArrayRef> = batches.iter().map(|b| b.column(0).clone()).collect();
