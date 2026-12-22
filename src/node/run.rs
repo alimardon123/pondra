@@ -1456,6 +1456,27 @@ mod tests {
         wire.close();
     }
 
+    /// A portal or a statement that isn't there is said as Postgres says it, and so is a Describe or a Close of neither.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_name_that_isnt_there_is_refused_as_postgres_refuses_it() {
+        let mut wire = Wire::open().await;
+        for (sent, code, words) in [
+            (execute("p", 0), "34000", "portal \"p\" does not exist"),
+            (execute("", 0), "34000", "portal \"\" does not exist"),
+            (('D', b"Pp\0".to_vec()), "34000", "portal \"p\" does not exist"),
+            (bind("", "s"), "26000", "prepared statement \"s\" does not exist"),
+            (bind("", ""), "26000", "unnamed prepared statement does not exist"),
+            (('D', b"Ss\0".to_vec()), "26000", "prepared statement \"s\" does not exist"),
+            (('D', b"Xs\0".to_vec()), "08P01", "invalid message subtype 88"),
+        ] {
+            let said = wire.ask(&[sent, SYNC]).await;
+            let [('E', error)] = &said[..] else { panic!("{words}: {said:?}") };
+            assert_eq!((field(error, "C").as_str(), field(error, "M").as_str()), (code, words));
+        }
+        wire.close();
+    }
+
     /// A portal goes with its transaction (34000 from then on): at its COMMIT, and at the Sync that ends the one a client out
     /// of a transaction has. The unnamed one goes at a simple Query too.
     #[cfg(unix)]

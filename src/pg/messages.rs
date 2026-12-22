@@ -125,6 +125,19 @@ fn cut(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
     Some((kind, message))
 }
 
+/// An error pgwire gives by its kind alone, with the code and the words Postgres gives it.
+fn named(e: PgWireError) -> PgWireError {
+    match e {
+        PgWireError::PortalNotFound(portal) => error("34000", format!("portal \"{}\" does not exist", as_sent(&portal))),
+        PgWireError::StatementNotFound(name) => error("26000", match as_sent(&name) {
+            "" => "unnamed prepared statement does not exist".to_string(),
+            name => format!("prepared statement \"{name}\" does not exist"),
+        }),
+        PgWireError::InvalidTargetType(kind) => error("08P01", format!("invalid message subtype {kind}")), // (a Describe's or a Close's)
+        e => e,
+    }
+}
+
 /// `turn`, what one message does, to its end: a panic in it is the error XX000 its statement gets, in `panics::door`'s words,
 /// so none ends the connection's task and leaves its session's transaction and row locks behind.
 async fn caught<T>(turn: impl Future<Output = PgWireResult<T>>) -> PgWireResult<T> {
@@ -318,7 +331,7 @@ impl Pg {
     /// Whether the connection goes on: a FATAL error ends it, and so does any error of a sign-in.
     async fn refused(&self, client: &mut Client, e: PgWireError, extended: bool) -> PgWireResult<bool> {
         let backend = &self.0;
-        let e = backend.copy_ended(e);
+        let e = backend.copy_ended(named(e));
         backend.rest.lock().unwrap().take();
         crate::temp::SESSION.sync_scope(backend.named(), || crate::txn::failed(&said(&e)));
         let mut info = ErrorInfo::from(e);
