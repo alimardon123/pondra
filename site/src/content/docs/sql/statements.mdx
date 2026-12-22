@@ -381,7 +381,7 @@ RESTORE TABLE prices TO TIMESTAMP AS OF $before;
 |---|---|
 | Create | `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (column type [NOT NULL] [DEFAULT expression] [CHECK (condition)] [PRIMARY KEY] [UNIQUE] [REFERENCES u (column) NOT ENFORCED [ON VIOLATION DROP ROW \| FAIL]] [MERGE sum\|count\|min\|max], … [, PRIMARY KEY (column, …)] [, [CONSTRAINT name] CHECK (condition) \| UNIQUE (column, …) \| FOREIGN KEY (column, …) REFERENCES u (column, …) [MATCH FULL] NOT ENFORCED [ON VIOLATION DROP ROW \| FAIL]]) [PARTITION BY expression] [CLUSTER BY (column, …)] [SEQUENCE BY column] [TTL column + INTERVAL '…'] [WITH (option = value, …)]`: the layout clauses in any order ([table options](/pondra/sql/table-options/)) |
 | Create like another | `CREATE TABLE t LIKE s`: an empty table with `s`'s columns and their types, as Postgres's does |
-| Create a transient table | `CREATE TRANSIENT TABLE t (…)`: the same as `CREATE TABLE`, for SQL written for Snowflake |
+| Create a transient table | `CREATE TRANSIENT TABLE t (…)`: the same as `CREATE TABLE`, for SQL written for Snowflake; and so is Postgres's `CREATE UNLOGGED TABLE t (…)`, whose rows are as safe as any table's |
 | Create from a query | `CREATE TABLE t AS SELECT …`, `CREATE TABLE t (a INT, b VARCHAR) AS VALUES …`, or `SELECT … INTO t FROM …` |
 | Add a column | `ALTER TABLE t ADD COLUMN [IF NOT EXISTS] c type [FIRST \| AFTER b]`. It comes last unless `FIRST` or `AFTER` says where. The rows there read NULL, so the column takes its type alone: add a constraint after (`ADD CONSTRAINT`), and fill it with `UPDATE` before `SET NOT NULL`. A materialized view that reads the table with a `*` keeps its own columns and rows, and `SHOW CREATE` then gives its `*` with `EXCLUDE (c)`; a task that reads the table with a `*`, or writes into it by position, does just what it did |
 | Move a column | `ALTER TABLE t ALTER [COLUMN] c FIRST` or `ALTER TABLE t ALTER [COLUMN] c AFTER b`. Only the order SQL lists the columns in changes: `SELECT *`, `DESCRIBE`, `SHOW CREATE`, an `INSERT` with no column list, `COPY` and Delta and Iceberg readers all follow it, and no file is rewritten. A view or materialized view that reads the table with a `*` lists the new order too, in the same step, and a materialized view keeps its rows (one that keeps windows once, sessions or a history keeps its own order). A task that reads the table with a `*`, or writes into it by position, does just what it did: the columns it uses are written out in their old order. Nothing that reads the table stops a move, and the answer's `readers` says what each reader did |
@@ -1389,7 +1389,7 @@ SELECT kind, name, comment FROM pondra.objects WHERE schema = 'public' ORDER BY 
 | Statement | Meaning |
 |---|---|
 | `CHECKPOINT` | tier every table's log into Parquet now, and write the catalog down, so other engines read what is current |
-| `ANALYZE [t]` | taken, and nothing to do: a table's statistics are kept with every write (BI tools send it) |
+| `ANALYZE [t, …]` | taken, and nothing to do: a table's statistics are kept with every write (BI tools send it). A table that isn't there is refused, as in Postgres |
 | `VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE] [t, …]`, `VACUUM (option, …) [t, …]` | taken, with a notice: each table's upkeep (compaction, tiering) runs on its own, and `CHECKPOINT` does it now (`pgbench -i` sends it). Refused in a transaction, as in Postgres |
 
 ```sql

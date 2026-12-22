@@ -216,7 +216,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             Ok(j!({"sequence": name, "altered": true}))
         }
         Change::Drop { names, if_exists } => {
-            let mut dropped = vec![];
+            let (mut dropped, mut missing) = (vec![], vec![]);
             for n in names {
                 match there(lake, &n).await? {
                     Some((name, s)) => {
@@ -227,10 +227,15 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                         submit(lake, Op::Drop { name: name.clone() }).await?;
                         dropped.push(name);
                     }
-                    None => ensure!(if_exists, "relation \"{n}\" does not exist"),
+                    None if if_exists => missing.push(n),
+                    None => bail!("relation \"{n}\" does not exist"),
                 }
             }
-            Ok(j!({"sequence": dropped.join(", "), "dropped": !dropped.is_empty()}))
+            let mut out = j!({"sequence": dropped.join(", "), "dropped": !dropped.is_empty()});
+            if !missing.is_empty() {
+                out["notice"] = crate::ddl::skipping("sequence", &missing).into();
+            }
+            Ok(out)
         }
         Change::Own { name, by, if_exists } => {
             let Some((name, s)) = there(lake, &name).await? else {

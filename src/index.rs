@@ -185,7 +185,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         }
         Change::Rename { name, to, if_exists } => {
             let Some((name, index)) = find(lake, &name).await? else {
-                ensure!(if_exists, "index \"{name}\" does not exist");
+                if !if_exists {
+                    return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist")));
+                }
                 return Ok(j!({"index": name, "exists": false}));
             };
             let to = match to.split('.').collect::<Vec<_>>()[..] {
@@ -199,7 +201,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             Ok(j!({"index": name, "renamed": to}))
         }
         Change::Drop { names, if_exists } => {
-            let mut gone = vec![];
+            let (mut gone, mut missing) = (vec![], vec![]);
             for n in names {
                 match find(lake, &n).await? {
                     Some((n, _)) => gone.push(n),
@@ -208,13 +210,18 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                         let (schema, short) = crate::text::split(&n);
                         match crate::constraints::index_of(lake, schema, short).await? {
                             Some(t) => drop(crate::constraints::apply(lake, &t, crate::constraints::Change::Drop { name: short.into(), if_exists: false }).await?),
-                            None => ensure!(if_exists, "index \"{n}\" does not exist"),
+                            None if if_exists => missing.push(n.clone()),
+                            None => return Err(crate::codes::coded("42704", format!("index \"{n}\" does not exist"))),
                         }
                     }
                 }
             }
             lake.cat.commit(vec![], &gone.iter().map(|n| key(n)).collect::<Vec<_>>()).await?;
-            Ok(j!({"index": gone.first(), "dropped": gone}))
+            let mut out = j!({"index": gone.first(), "dropped": gone});
+            if !missing.is_empty() {
+                out["notice"] = crate::ddl::skipping("index", &missing).into();
+            }
+            Ok(out)
         }
     }
 }

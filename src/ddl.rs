@@ -462,6 +462,11 @@ pub async fn new_name(lake: &Lake, name: &str) -> Result<String> {
     Ok(join(s, t))
 }
 
+/// What a `DROP … IF EXISTS` says of each of `names` that isn't there, in the words of Postgres's notice.
+pub(crate) fn skipping(what: &str, names: &[String]) -> String {
+    names.iter().map(|n| format!("{what} \"{n}\" does not exist, skipping")).collect::<Vec<_>>().join("; ")
+}
+
 /// Sequences and indexes share names with tables and views (as in Postgres's `pg_class`): a table
 /// or view can't take a name one of them has.
 pub async fn unclaimed(lake: &Lake, name: &str) -> Result<()> {

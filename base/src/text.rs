@@ -181,7 +181,7 @@ pub fn control(sql: &str) -> Option<&'static str> {
     if words.iter().skip(1).any(|w| w.starts_with("--") || w.starts_with("/*")) {
         words = bare_words(sql, 3);
     }
-    let rest_ok = |from: usize| words.get(from..).unwrap_or(&[]).iter().all(|w| BEGIN_WORDS.contains(&w.as_str()) || w.starts_with("ISOLATION"));
+    let rest_ok = |from: usize| words.get(from..).unwrap_or(&[]).iter().all(|w| BEGIN_WORDS.contains(&w.trim_end_matches(',')) || w.starts_with("ISOLATION")); // (its modes with commas or without)
     match words.first().map(String::as_str) {
         Some("COMMIT" | "END") if words.iter().any(|w| w == "AND") => chains(sql).map(|chain| if chain { "COMMIT AND CHAIN" } else { "COMMIT" }),
         Some("ROLLBACK" | "ABORT") if words.iter().any(|w| w == "AND") => chains(sql).map(|chain| if chain { "ROLLBACK AND CHAIN" } else { "ROLLBACK" }),

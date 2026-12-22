@@ -2409,6 +2409,47 @@ mod tests {
         wire.close();
     }
 
+    /// The small statements Postgres's tools send answer as Postgres's: the code of an index, a table or a kind of type that isn't
+    /// there, a unique index's tag, an unlogged table (made, and its query read, where the session's path says), a DEFERRABLE
+    /// transaction, and the notice of a DROP … IF EXISTS that found nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn small_statements_answer_as_postgress() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![query("CREATE UNLOGGED TABLE t (a INT)")], "C CREATE TABLE, Z I"),
+            (vec![query("CREATE UNIQUE INDEX t_a ON t (a)")], "C CREATE INDEX, Z I"),
+            (vec![query("DROP INDEX nosuch")], "E 42704, Z I"),
+            (vec![query("ALTER INDEX nosuch RENAME TO other")], "E 42P01, Z I"),
+            (vec![query("ANALYZE t")], "C ANALYZE, Z I"),
+            (vec![query("ANALYZE nosuch")], "E 42P01, Z I"),
+            (vec![query("CREATE TYPE pair AS (a INT, b INT)")], "E 0A000, Z I"),
+            (vec![query("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY, DEFERRABLE")], "C BEGIN, Z T"),
+            (vec![query("PREPARE TRANSACTION 'x'")], "E 0A000, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![query("SAVEPOINT")], "E 42601, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        for (sql, said) in [
+            ("DROP TABLE IF EXISTS nosuch", "table \"nosuch\" does not exist, skipping"),
+            ("DROP VIEW IF EXISTS nosuch", "view \"nosuch\" does not exist, skipping"),
+            ("DROP SCHEMA IF EXISTS nosuch", "schema \"nosuch\" does not exist, skipping"),
+            ("DROP SEQUENCE IF EXISTS nosuch", "sequence \"nosuch\" does not exist, skipping"),
+            ("DROP INDEX IF EXISTS nosuch, t_a", "index \"nosuch\" does not exist, skipping"),
+        ] {
+            let answer = wire.ask(&[query(sql)]).await;
+            let notices: Vec<String> = answer.iter().filter(|(kind, _)| *kind == 'N').map(|(_, notice)| field(notice, "M")).collect();
+            assert_eq!((refused(&answer), notices), (None, vec![said.to_string()]), "{sql}");
+        }
+        assert!(!wire.ask(&[query("DROP TABLE IF EXISTS t")]).await.iter().any(|(kind, _)| *kind == 'N'));
+        for sql in ["CREATE SCHEMA s", "SET search_path = s", "CREATE TABLE u (a INT)", "INSERT INTO u VALUES (7)", "CREATE UNLOGGED TABLE w AS SELECT a FROM u"] {
+            wire.sql(sql).await;
+        }
+        assert_eq!(wire.sql("SELECT a FROM s.w").await, ["7"]);
+        wire.close();
+    }
+
     /// What pg_dump writes of a serial column and of an identity (its sequence made alone and given to the column, the DEFAULT set
     /// from `nextval('…'::regclass)`, ADD GENERATED with its SEQUENCE NAME) makes columns that number on from its `setval`.
     #[cfg(unix)]

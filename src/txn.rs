@@ -5391,6 +5391,7 @@ mod tests {
     fn begin_takes_its_modes_and_refuses_what_is_not_built() {
         assert_eq!(crate::text::control("BEGIN ISOLATION LEVEL REPEATABLE READ"), Some("BEGIN"));
         assert_eq!(crate::text::control("START TRANSACTION READ ONLY"), Some("BEGIN"));
+        assert_eq!(crate::text::control("BEGIN READ ONLY, NOT DEFERRABLE"), Some("BEGIN"));
         assert_eq!(crate::text::control("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"), None, "SET TRANSACTION is set.rs's");
         let modes = begin_modes("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").expect("parses");
         assert_eq!(plan(&modes).expect("plans"), (Some(Level::Repeatable), Some(true)));
