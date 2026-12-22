@@ -493,10 +493,10 @@ statement ok
 BEGIN
 
 statement ok
-UPDATE cr SET c = c * 10
+ALTER TABLE cr RENAME TO cr2
 
 statement ok
-ALTER TABLE cr RENAME TO cr2
+UPDATE cr2 SET c = c * 10
 
 statement ok
 COMMIT

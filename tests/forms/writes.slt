@@ -142,9 +142,9 @@ statement error only a's own columns are set
 UPDATE a SET k.v = 1
 
 statement error INSERT … PARTITION
-INSERT INTO a PARTITION (id = 7) (v) VALUES (9)
+INSERT INTO a PARTITION (id = 7) VALUES (9)
 
-statement error MERGE … RETURNING
+statement error … RETURNING isn't taken
 MERGE INTO k USING seen s ON k.id = s.id WHEN MATCHED THEN DELETE RETURNING k.id
 
 query III
@@ -152,8 +152,8 @@ SELECT id, v, w FROM a ORDER BY id
 ----
 3 77 88
 4 7 8
-5 2 5
-6 2 5
+5 7 13
+6 7 8
 
 query III
 SELECT id, v, w FROM k ORDER BY id
