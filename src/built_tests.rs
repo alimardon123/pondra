@@ -64,6 +64,9 @@ mod dialect {
                 let (read, used) = parse(sql);
                 assert!(read.is_ok(), "{name}: the fallback reads {sql}: {read:?}");
                 assert!(used.contains(&name), "{name}: it read part of {sql} (used: {used:?})");
+                for s in read.unwrap().iter().filter(|s| matches!(s, Statement::Query(_))) {
+                    assert!(crate::parsed::reads_back(s), "{name}: a view, a write or another node reads {sql} by its print, which generic must read as it means: {s}");
+                }
             }
         }
     }
