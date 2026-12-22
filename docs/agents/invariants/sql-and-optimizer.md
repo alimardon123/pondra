@@ -281,10 +281,16 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    table with NULLs in a UNIQUE column. `kept` puts their keys right, from the lowest node up: in
    each relation of a FROM as it is planned (`Relations`: the columns allowed beside a GROUP BY, a window's frame), and
    before each optimizer rule that reads keys (`ByKeys`), since the rules between make nodes anew. A new DataFusion rule
-   that reads `functional_dependencies()` goes in `BY_KEYS`. A physical plan has a word of its own (keys, constants, equal
-   columns, orders), by which sorts are left out: a GROUP BY of several GROUPING SETS passed its input's on, though it
-   repeats rows and leaves columns NULL, and says nothing now (`SetsRepeat`, before `EnsureRequirements`).
-   `cargo test --lib true_keys::`, tests/forms/true_keys.slt
+   that reads `functional_dependencies()` goes in `BY_KEYS`. `cargo test --lib true_keys::`, tests/forms/true_keys.slt
+522. **Rows are in the order their plan says** (`true_orders.rs`). A physical step says which of its columns hold one value,
+   are equal or in order, and `EnsureRequirements` leaves out the sorts that makes needless. Three steps say too much: a
+   GROUP BY of several GROUPING SETS (its input's word, though it leaves columns NULL), an outer join (of the side it
+   fills with NULLs: `LEFT JOIN b ON b.k = a.id AND b.kind = 'x' ORDER BY b.kind, a.v` came back by `a.v`), and a join of
+   two sides in order (tied rows of the one repeat the other's order). `holds` is what each may say: `Placed` has them say
+   that before the sorts are placed and after, `TrueOrders` once more before the check, since a rule that makes such a
+   step anew takes it back. A plan that misses a sort gets it at the check (`Met`), where it was refused. An operator of
+   ours that puts out NULLs or repeats rows says so in its own properties. `cargo test --lib true_orders::`,
+   tests/forms/true_orders.slt
 486. **A query wrapped whole answers in its own order** (`wrap_order.rs`, L2's doors' `AT` wrap). `SELECT * FROM (q) AS s`
    or `SELECT * FROM (q) AT (…) AS s`, with nothing else around it, says q's ORDER BY again outside (a selected key by its
    column, a position as it is, another key selected under `__pondra_order_N` and left out by `* EXCLUDE`), because

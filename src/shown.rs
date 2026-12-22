@@ -2,8 +2,8 @@
 //! its downcasts (`downcast_delegate`), its name, its text in EXPLAIN, its properties, its children, its estimates. So a
 //! rule that finds a better way to run a filter (`in_turn`), an aggregate (`few_groups`) or a join (`one_report`) says
 //! only how it runs (`Runs`), and what other rules, the spread steps and EXPLAIN read stays DataFusion's own operator. One
-//! that says too much of its own rows says less this way too (`Runs::properties`: `true_keys`).
-//! These rules run last, where the operators are where they will run (that of `true_keys` before the sorts are placed). What changes one afterwards (new children, a
+//! that says too much of its own rows says less this way too (`Runs::properties`: `true_orders`).
+//! These rules run last, where the operators are where they will run (that of `true_orders` before the sorts are placed). What changes one afterwards (new children, a
 //! limit, a filter offered from above within a spread step) changes the operator shown, and how it runs is asked again.
 
 use datafusion::common::config::ConfigOptions;
@@ -14,6 +14,7 @@ use datafusion::physical_expr::OrderingRequirements;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::filter_pushdown::{ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation};
 use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{
     ChildStats, ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, InputDistributionRequirements, PhysicalExpr, PlanProperties,
     ReplaceChildrenOptions, SendableRecordBatchStream, Statistics, StatisticsArgs,
@@ -95,10 +96,11 @@ impl ShownExec {
     }
 }
 
-/// `plan` with each operator `how` finds another way for run that way; one that already runs another way stays.
+/// `plan` with each operator `how` finds another way for run that way; one that already runs another way stays (one that
+/// only says less of its rows runs as it is).
 pub fn each(plan: Arc<dyn ExecutionPlan>, how: &dyn Fn(&Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>>) -> Result<Arc<dyn ExecutionPlan>> {
     plan.transform_up(|p| {
-        let runs = if ShownExec::is(&p).is_some() { None } else { how(&p)? };
+        let runs = if ShownExec::is(&p).is_some_and(|s| s.runs.properties().is_none()) { None } else { how(&p)? };
         Ok(match runs {
             Some(_) => Transformed::yes(ShownExec::over(p, runs)),
             None => Transformed::no(p),
@@ -199,6 +201,14 @@ impl ExecutionPlan for ShownExec {
 
     fn cardinality_effect(&self) -> CardinalityEffect {
         self.shown.cardinality_effect()
+    }
+
+    fn repartitioned(&self, target_partitions: usize, config: &ConfigOptions) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        self.shown.repartitioned(target_partitions, config)?.map(|p| self.again(p)).transpose()
+    }
+
+    fn try_swapping_with_projection(&self, projection: &ProjectionExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        self.shown.try_swapping_with_projection(projection)?.map(|p| self.again(p)).transpose()
     }
 
     /// A filter offered from above goes on to the scans below as through the operator shown (a join's filter within a

@@ -1852,6 +1852,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
             "FilterPushdown" | "FilterPushdown(Post)" => *r = Arc::new(crate::same_names::Unmixed(r.clone())),
             "HashJoinBuffering" => *r = Arc::new(EarlyProbes),
             "WindowTopN" => *r = Arc::new(LoneRanking(r.clone())),
+            "EnsureRequirements" => *r = Arc::new(crate::true_orders::Placed(r.clone())),
+            "SanityCheckPlan" => *r = Arc::new(crate::true_orders::Met(r.clone())),
             _ => {}
         }
     }
@@ -1880,10 +1882,10 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(rules.iter().position(|r| r.name() == "PushdownSort").unwrap_or(rules.len()), Arc::new(crate::late_rows::LateRows)); // (before DataFusion's sort and dynamic filter pushdown: they then find its narrow top-N's scan)
     let requirements = rules.iter().position(|r| r.name() == "EnsureRequirements").unwrap_or(0);
     rules.insert(requirements, Arc::new(crate::held::HeldOnce)); // (before the exchanges: they then send each group's rows to one partition)
-    rules.insert(requirements + 1, looked(Arc::new(crate::true_keys::SetsRepeat))); // (before the sorts are placed: they are left out by what a plan says of its rows)
     rules.push(Arc::new(crate::held::LeanSorts)); // (a sort of strings hands up its own rows' strings: `held::LeanExec`)
     let sanity = rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len());
     rules.insert(sanity, looked(Arc::new(crate::morsels::Morsels))); // (after the exchanges and the scans' ranges are in place)
+    rules.insert(sanity + 1, looked(Arc::new(crate::true_orders::TrueOrders))); // (after the rules that make steps anew: a GROUP BY takes its rows by this)
     rules.push(Arc::new(crate::held::HeldValues)); // (after the exchanges: its pair goes around the aggregate, above them)
     rules.push(Arc::new(crate::held::Windows)); // (last: nothing after it moves a window)
     rules.push(looked(Arc::new(crate::few_groups::FewGroups::default()))); // (after it: a partial aggregate's groups found with a table of its own while they're few, once nothing moves it)

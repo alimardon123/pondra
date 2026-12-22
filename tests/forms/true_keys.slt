@@ -1,7 +1,6 @@
 # A PRIMARY KEY, a UNIQUE column and a GROUP BY's columns tell rows apart only while no row is repeated and none is NULL. An
-# unnest, a join, GROUPING SETS and NULLs of a UNIQUE column each took that away, and a sort key, a grouping column, a
-# DISTINCT or a join was dropped as if they hadn't (`true_keys.rs`). The answers are Postgres 16's; of a ROLLUP of two
-# equal columns DuckDB's, since Postgres 16 itself sorts by one of the two only.
+# unnest, a join and NULLs of a UNIQUE column each took that away, and a sort key, a grouping column, a
+# DISTINCT or a join was dropped as if they hadn't (`true_keys.rs`). The answers are Postgres 16's.
 
 statement ok
 CREATE TABLE tk_c (id INT PRIMARY KEY, name TEXT)
@@ -343,68 +342,4 @@ SELECT q.id, q.status FROM (SELECT c.id, o.status FROM tk_c c JOIN tk_o o ON c.i
 
 statement error 42803 must appear in the GROUP BY
 SELECT email, name FROM tk_u GROUP BY email
-
-query ITI
-SELECT id, n, c FROM (SELECT id, max(name) AS n, count(*) AS c FROM (VALUES (1, 'x'), (2, 'y'), (3, 'x')) AS t(id, name) GROUP BY id) q GROUP BY GROUPING SETS ((id, n, c), (id, c)) ORDER BY id, n, c
-----
-1 x 1
-1 NULL 1
-2 y 1
-2 NULL 1
-3 x 1
-3 NULL 1
-
-query III
-SELECT id, c, grouping(n) AS g FROM (SELECT id, max(name) AS n, count(*) AS c FROM (VALUES (1, 'x'), (2, 'y'), (3, 'x')) AS t(id, name) GROUP BY id) q GROUP BY GROUPING SETS ((id, c), (id, n, c)) ORDER BY id, c, g DESC
-----
-1 1 1
-1 1 0
-2 1 1
-2 1 0
-3 1 1
-3 1 0
-
-query ITR
-SELECT id, n, sum(c) AS s FROM (SELECT id, max(name) AS n, count(*) AS c FROM (VALUES (1, 'x'), (2, 'y'), (3, 'x')) AS t(id, name) GROUP BY id) q GROUP BY GROUPING SETS ((id, n, c), (id, c), (id)) ORDER BY id, s, n
-----
-1 x 1
-1 NULL 1
-1 NULL 1
-2 y 1
-2 NULL 1
-2 NULL 1
-3 x 1
-3 NULL 1
-3 NULL 1
-
-query TII
-SELECT status, one, cid FROM (SELECT status, 1 AS one, cid FROM tk_o WHERE cid = 2) q GROUP BY ROLLUP (status, one), cid ORDER BY one, status, cid
-----
-b 1 2
-k 1 2
-b NULL 2
-k NULL 2
-NULL NULL 2
-
-query III
-SELECT x, y, count(*) AS n FROM (VALUES (3, 3), (1, 1), (2, 2), (4, 5)) AS t(x, y) WHERE x = y GROUP BY ROLLUP (x, y) ORDER BY y, x
-----
-1 1 1
-2 2 1
-3 3 1
-1 NULL 1
-2 NULL 1
-3 NULL 1
-NULL NULL 3
-
-query I
-SELECT c FROM (SELECT 1 AS c, g FROM (VALUES (1), (2), (3)) AS t(g) GROUP BY ROLLUP (g, 1)) q ORDER BY c
-----
-1
-1
-1
-NULL
-NULL
-NULL
-NULL
 
