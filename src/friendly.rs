@@ -140,7 +140,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.spelled",
             order: 7,
-            words: vec!["percent", "tablesample", "struct", "materialized", "filter", "tblproperties", "top", "like", "ilike", "similar", "value", "using"],
+            words: vec!["percent", "tablesample", "struct", "materialized", "filter", "tblproperties", "top", "like", "ilike", "similar", "value", "using", "nothing"],
             // (an INSERT with an alias, not each INSERT: a hook's trigger has its text parsed once more, a bulk INSERT's too)
             marks: vec![&["%"], &["insert", "into", crate::passes::NAME, "as"], &["insert", "into", "table", crate::passes::NAME, "as"]],
             literals: true,
@@ -158,6 +158,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                     "SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END) AS n FROM range(0, 5)",
                     "INSERT INTO t AS x (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n",
                     "ALTER TABLE t ALTER COLUMN c TYPE BIGINT USING (c::BIGINT)",
+                    "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.v IS NULL THEN DO NOTHING WHEN MATCHED THEN DELETE",
                 ],
                 hook: Hook::Statement(respelled),
             }),
@@ -1231,6 +1232,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 ///   it is.
 /// - Postgres's `INSERT INTO t AS x …` (`insert_alias`), and its `ALTER COLUMN c TYPE type USING (c::type)`, which says what
 ///   TYPE does by itself (`own_cast`): USING left out.
+/// - A `MERGE`'s `WHEN … THEN DO NOTHING`, Postgres's and DuckDB's: `nothing_done`.
 ///
 /// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text. A statement
 /// generic reads as its tokens stand is left as generic reads it (`Rest::generic_reads`), whatever the forms in it: that
@@ -1239,7 +1241,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     use Keyword as K;
     let r = Rest::of(p);
-    let mut edits = Vec::new();
+    let mut edits = nothing_done(&r);
     let word = |i: usize| matches!(r.token(i), Token::Word(w) if w.quote_style.is_none());
     // (where a `%` ends a share, not a remainder: the statement's end, a bracket's, or a clause after it)
     let ends = |k: usize, clauses: &[Keyword]| matches!(r.token(k), Token::EOF | Token::SemiColon | Token::RParen) || clauses.iter().any(|&c| r.is(k, c));
@@ -1397,6 +1399,72 @@ fn insert_alias(r: &Rest, from: usize) -> Vec<Splice> {
         if word == x && qualifies {
             edits.push(r.splice(k, k + 1, vec![Piece::Same(table, table + 1)]));
         }
+    }
+    edits
+}
+
+/// A `MERGE`'s clauses that do nothing, written with the clauses that do something: the parser takes UPDATE, DELETE and INSERT
+/// alone. `WHEN MATCHED AND p THEN DO NOTHING` keeps the rows of `p` from each clause of its kind after it, so it goes, and
+/// each of those is asked `AND p IS NOT TRUE` first. A MERGE left with no clause changes no row: one that never holds stands
+/// in for it. After a clause that does nothing on every row of its kind, another of that kind could never run: both databases
+/// refuse it (42601), and so does the parser, for the statement stays as it is.
+fn nothing_done(r: &Rest) -> Vec<Splice> {
+    use Keyword as K;
+    struct When {
+        from: usize,
+        kind: usize, // (where its kind's words end: `[NOT] MATCHED [BY SOURCE | TARGET]`)
+        of: &'static str,
+        when: Option<(usize, usize)>,
+        then: usize,
+    }
+    let Some(merge) = r.level(0).find(|&i| r.is(i, K::MERGE)) else { return vec![] };
+    let mut whens: Vec<When> = Vec::new();
+    let mut cases = 0usize; // (a CASE's own WHEN and THEN aren't the statement's)
+    for i in r.level(merge) {
+        if r.is(i, K::CASE) {
+            cases += 1;
+        } else if r.is(i, K::END) {
+            cases = cases.saturating_sub(1);
+        } else if cases == 0 && r.is(i, K::WHEN) {
+            let not = r.is(i + 1, K::NOT);
+            let matched = i + 1 + not as usize;
+            let by = r.is(matched + 1, K::BY);
+            let of = if !not { "matched" } else if by && r.is(matched + 2, K::SOURCE) { "by source" } else { "not matched" };
+            whens.push(When { from: i, kind: if by { matched + 3 } else { matched + 1 }, of, when: None, then: 0 });
+        } else if let (0, true, Some(w)) = (cases, r.is(i, K::THEN), whens.last_mut().filter(|w| w.then == 0)) {
+            w.then = i;
+            w.when = r.is(w.kind, K::AND).then_some((w.kind + 1, i));
+        }
+    }
+    let idle = |w: &When| r.is(w.then + 1, K::DO) && r.is(w.then + 2, K::NOTHING);
+    if !whens.iter().any(idle) {
+        return vec![];
+    }
+    let mut edits = Vec::new();
+    for (n, w) in whens.iter().enumerate() {
+        let before: Vec<&When> = whens[..n].iter().filter(|b| b.of == w.of && idle(b)).collect();
+        if before.iter().any(|b| b.when.is_none()) {
+            return vec![];
+        }
+        if idle(w) {
+            edits.push(r.splice(w.from, w.then + 3, vec![]));
+            continue;
+        }
+        let mut asked = Vec::new();
+        for (from, to) in before.iter().filter_map(|b| b.when) {
+            asked.extend([Piece::Text("AND (".into()), Piece::Same(from, to), Piece::Text(") IS NOT TRUE".into())]);
+        }
+        if let (false, Some((from, to))) = (asked.is_empty(), w.when) {
+            // (its own condition in parentheses: it may hold an OR)
+            asked.extend([Piece::Text("AND (".into()), Piece::Same(from, to), Piece::Text(")".into())]);
+            edits.push(r.splice(w.kind, w.then, asked));
+        } else if !asked.is_empty() {
+            edits.push(r.splice(w.kind, w.kind, asked));
+        }
+    }
+    if whens.iter().all(idle) {
+        let last = whens.len() - 1;
+        edits[last] = r.splice(whens[last].from, whens[last].then + 3, vec![Piece::Text("WHEN MATCHED AND false THEN DELETE".into())]);
     }
     edits
 }
