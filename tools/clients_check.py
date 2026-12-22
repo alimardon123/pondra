@@ -457,46 +457,74 @@ def words(text):
 
 
 def inspector_answers(url):
-    """What SQLAlchemy's inspector says of refl.items, its view and its sequences, each cut to what both must agree on."""
+    """What SQLAlchemy's inspector says of refl.items, its view and its sequences (`inspected`), through the driver `url` names."""
     import sqlalchemy as sa
-    eng = sa.create_engine(url)
-    try:
-        insp = sa.inspect(eng)
-        return {
-            "tables": insp.get_table_names(schema="refl"),
-            "views": insp.get_view_names(schema="refl"),
-            "sequences": sorted(insp.get_sequence_names(schema="refl")),
-            "view definition": words(insp.get_view_definition("items_v", schema="refl")),
-            # (Pondra's port has no json type, so it sends an identity's options as JSON text: read as the dict Postgres sends)
-            "columns": [(c["name"], str(c["type"]), c["nullable"], c["default"], json.loads(c["identity"]) if isinstance(c.get("identity"), str) else c.get("identity"))
-                        for c in insp.get_columns("items", schema="refl")],
-            "primary key": insp.get_pk_constraint("items", schema="refl")["constrained_columns"],
-            "unique constraints": [(u["name"], u["column_names"]) for u in insp.get_unique_constraints("items", schema="refl")],
-            "check constraints": [(c["name"], c["sqltext"]) for c in insp.get_check_constraints("items", schema="refl")],
-            # (Postgres also lists the index a UNIQUE makes, marked as that constraint's; Pondra has the constraint alone)
-            "indexes": sorted((i["name"], i["column_names"], i["unique"]) for i in insp.get_indexes("items", schema="refl") if not i.get("duplicates_constraint")),
-            "enums": insp.get_enums(schema="refl"),
-        }
-    finally:
-        eng.dispose()
+    if "+asyncpg" not in url:
+        eng = sa.create_engine(url)
+        try:
+            return inspected(eng)
+        finally:
+            eng.dispose()
+    import asyncio
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    async def over():
+        eng = create_async_engine(url)
+        try:
+            async with eng.connect() as c:
+                return await c.run_sync(inspected)
+        finally:
+            await eng.dispose()
+    return asyncio.run(over())
+
+
+def inspected(on):
+    """The inspector's answers over `on`, an engine or a connection, each cut to what Pondra and Postgres 16 must agree on."""
+    import sqlalchemy as sa
+    insp = sa.inspect(on)
+    table = sa.Table("items", sa.MetaData(), schema="refl", autoload_with=on)  # (what Alembic's autogenerate reads: it needs an identity's options as a mapping)
+    return {
+        "tables": insp.get_table_names(schema="refl"),
+        "views": insp.get_view_names(schema="refl"),
+        "sequences": sorted(insp.get_sequence_names(schema="refl")),
+        "view definition": words(insp.get_view_definition("items_v", schema="refl")),
+        "columns": [(c["name"], str(c["type"]), c["nullable"], c["default"], c.get("identity")) for c in insp.get_columns("items", schema="refl")],
+        "a Table of it": ([c.name for c in table.columns], table.c.id.identity.start, [c.name for c in table.primary_key]),
+        "primary key": insp.get_pk_constraint("items", schema="refl")["constrained_columns"],
+        "unique constraints": [(u["name"], u["column_names"]) for u in insp.get_unique_constraints("items", schema="refl")],
+        "check constraints": [(c["name"], c["sqltext"]) for c in insp.get_check_constraints("items", schema="refl")],
+        # (Postgres also lists the index a UNIQUE makes, marked as that constraint's; Pondra has the constraint alone)
+        "indexes": sorted((i["name"], i["column_names"], i["unique"]) for i in insp.get_indexes("items", schema="refl") if not i.get("duplicates_constraint")),
+        "enums": insp.get_enums(schema="refl"),
+    }
 
 
 def reflection_check(pg, port, work, pg16=None):
-    """The inspector reads the same table on Pondra (its DDL over HTTP on `port`) as on Postgres 16 (the reference:
-    the one --pg16 names, else one started here)."""
-    name = "sqlalchemy: the inspector reads a table as Postgres 16 does (named UNIQUE and CHECK, defaults, identity, a sequence, indexes, a view)"
+    """The inspector reads the same table on Pondra (its DDL over HTTP on `port`), through each driver, as on Postgres 16 (the
+    reference: the one --pg16 names, else one started here)."""
+    name = "sqlalchemy: the inspector reads a table as Postgres 16 does (named UNIQUE and CHECK, defaults, identity, a sequence, indexes, a view), through "
+    drivers = ("psycopg2", "psycopg", "asyncpg")  # (asyncpg's sends the same queries with a cast parameter for each value)
     ref_port = pg16 or pg + 1
     try:
         with contextlib.nullcontext() if pg16 else postgres16(work, ref_port):
-            ours, theirs = reflected(pg, port, ref_port)
+            theirs = reflected(port, ref_port)
     except Exception as e:  # noqa: BLE001 (reported)
-        return {name: False}, {"reflection": str(e)[:800]}
-    differ = {k: {"pondra": ours.get(k), "postgres 16": theirs[k]} for k in theirs if ours.get(k) != theirs[k]}
-    return {name: not differ}, ({"reflection differs": differ} if differ else {})
+        return {name + d: False for d in drivers}, {"reflection": str(e)[:800]}
+    checks, said = {}, {}
+    for d in drivers:
+        try:
+            ours = inspector_answers(f"postgresql+{d}://u:{PASSWORD}@127.0.0.1:{pg}/lake")
+            differ = {k: {"pondra": ours.get(k), "postgres 16": theirs[k]} for k in theirs if ours.get(k) != theirs[k]}
+        except Exception as e:  # noqa: BLE001 (reported)
+            differ = str(e)[:800]
+        checks[name + d] = not differ
+        if differ:
+            said[f"reflection through {d}"] = differ
+    return checks, said
 
 
-def reflected(pg, port, ref_port):
-    """REFLECT run on both, then what the inspector says of each."""
+def reflected(port, ref_port):
+    """REFLECT run on both, then what the inspector says of Postgres's."""
     import sqlalchemy as sa
     for s in REFLECT:
         sql(port, s)
@@ -506,8 +534,7 @@ def reflected(pg, port, ref_port):
         for s in REFLECT:
             c.exec_driver_sql(s)
     ref.dispose()
-    return (inspector_answers(f"postgresql+psycopg2://u:{PASSWORD}@127.0.0.1:{pg}/lake"),
-            inspector_answers(f"postgresql+psycopg2://postgres@127.0.0.1:{ref_port}/postgres"))
+    return inspector_answers(f"postgresql+psycopg2://postgres@127.0.0.1:{ref_port}/postgres")
 
 
 JAVA = r"""

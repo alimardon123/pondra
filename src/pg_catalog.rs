@@ -1207,6 +1207,12 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             ScalarValue::Int64(Some(q.shape.min)), ScalarValue::Int64(Some(q.shape.cache)), b(q.shape.cycle)]
     }).collect();
     add!("pg_sequence", &[("seqrelid", OID), ("seqtypid", OID), ("seqstart", INT8), ("seqincrement", INT8), ("seqmax", INT8), ("seqmin", INT8), ("seqcache", INT8), ("seqcycle", BOOL)], sequence_rows);
+    // What goes with what: an identity column's sequence with its column (Django's `get_sequences`, DBeaver's columns).
+    add!("pg_depend", &[("classid", OID), ("objid", OID), ("objsubid", INT4), ("refclassid", OID), ("refobjid", OID), ("refobjsubid", INT4), ("deptype", TEXT)],
+        l.rels.iter().flat_map(|r| r.identity.iter().filter_map(move |(column, id)| {
+            let (sequence, at) = (l.sequences.iter().find(|q| q.lake_name == id.sequence)?, r.columns.iter().position(|(c, ..)| c == column)?);
+            Some(vec![o(1259), o(sequence.oid), i4(0), o(1259), o(r.oid), i4(at as i32 + 1), s("i")])
+        })).collect());
     // Statistics of each table and materialized view. Pondra keeps no counts but its rows, and BI tools
     // size a table by `n_live_tup`; both views list the same rows. (A temporary table is no one's.)
     let mut stats: Vec<Vec<ScalarValue>> = vec![];
@@ -1292,7 +1298,6 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     // Present, and empty: nothing in Pondra is one of these.
     for (name, cols) in [
         ("pg_shdescription", vec![("objoid", OID), ("classoid", OID), ("description", TEXT)]),
-        ("pg_depend", vec![("classid", OID), ("objid", OID), ("objsubid", INT4), ("refclassid", OID), ("refobjid", OID), ("refobjsubid", INT4), ("deptype", TEXT)]),
         ("pg_rewrite", vec![("oid", OID), ("rulename", TEXT), ("ev_class", OID), ("ev_type", TEXT), ("ev_enabled", TEXT), ("is_instead", BOOL), ("ev_qual", TEXT), ("ev_action", TEXT)]),
         ("pg_inherits", vec![("inhrelid", OID), ("inhparent", OID), ("inhseqno", INT4), ("inhdetachpending", BOOL)]),
         ("pg_collation", vec![("oid", OID), ("collname", TEXT), ("collnamespace", OID), ("collowner", OID), ("collprovider", TEXT), ("collisdeterministic", BOOL), ("collencoding", INT4), ("collcollate", TEXT), ("collctype", TEXT),
@@ -2691,34 +2696,47 @@ fn column_name(e: &ast::Expr) -> Option<String> {
 fn vector_text(e: &ast::Expr) -> Option<ast::Expr> { expr(&format!("array_to_string({}, ' ')", crate::text::print(e))) }
 
 /// Catalog tables that are always empty here: a subquery that joins one gives no row.
-const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_depend", "pg_rewrite", "pg_inherits", "pg_collation", "pg_extension", "pg_range", "pg_trigger",
+const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_rewrite", "pg_inherits", "pg_collation", "pg_extension", "pg_range", "pg_trigger",
     "pg_foreign_table", "pg_partitioned_table", "pg_policy", "pg_statistic_ext", "pg_publication", "pg_event_trigger", "pg_cast", "pg_opclass", "pg_stat_activity", "pg_policies",
     "pg_default_acl", "pg_db_role_setting", "pg_aggregate", "pg_conversion", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_available_extensions"];
 
-/// A scalar subquery DataFusion can't decorrelate as Postgres writes it, said another way: NULL if
-/// it joins an always-empty catalog table; its conditions on the outer row alone taken out of it
-/// (`(SELECT … WHERE d.x = a.x AND a.flag)` → `CASE WHEN a.flag THEN (SELECT … WHERE d.x = a.x) END`).
+/// Does a FROM item give no row, whatever the query: an always-empty catalog table, or the elements of a column of options,
+/// privileges or settings, which no object here has (psql's `FROM unnest(c.reloptions) x`)?
+fn gives_nothing(f: &ast::TableFactor) -> bool {
+    let unset = |e: &ast::Expr| column_name(e).is_some_and(|c| ["options", "acl", "config"].iter().any(|end| c.ends_with(end)));
+    match f {
+        ast::TableFactor::Table { name, args: None, .. } => EMPTY.contains(&last_name(name).as_str()),
+        ast::TableFactor::Table { name, args: Some(args), .. } => {
+            ["unnest", "pg_options_to_table"].contains(&last_name(name).as_str()) && args.args.iter().all(|a| matches!(a, ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) if unset(e)))
+        }
+        ast::TableFactor::UNNEST { array_exprs, .. } => array_exprs.iter().all(unset),
+        _ => false,
+    }
+}
+
+/// Does a query read, or join on every row, what gives none (`gives_nothing`)?
+fn reads_nothing(select: &ast::Select) -> bool {
+    select.from.iter().any(|t| {
+        let every = t.joins.iter().filter(|j| matches!(j.join_operator, ast::JoinOperator::Inner(_) | ast::JoinOperator::Join(_)));
+        std::iter::once(&t.relation).chain(every.map(|j| &j.relation)).any(gives_nothing)
+    })
+}
+
+/// A scalar subquery DataFusion can't decorrelate as Postgres writes it, said another way: NULL if it reads what gives no row
+/// (0 where it counts them); its conditions on the outer row alone taken out of it
+/// (`(SELECT … WHERE d.x = a.x AND a.flag)` → `CASE WHEN a.flag THEN (SELECT … WHERE d.x = a.x) ELSE NULL END`).
 fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
     let ast::SetExpr::Select(sel) = q.body.as_mut() else { return None };
-    let mut inner: Vec<String> = vec![];
-    let mut empty = false;
-    for t in &sel.from {
-        for f in std::iter::once(&t.relation).chain(t.joins.iter().filter(|j| matches!(j.join_operator, ast::JoinOperator::Inner(_) | ast::JoinOperator::Join(_))).map(|j| &j.relation)) {
-            if let ast::TableFactor::Table { name, alias, .. } = f {
-                let last = name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.to_lowercase()).unwrap_or_default();
-                empty |= EMPTY.contains(&last.as_str());
-                inner.push(alias.as_ref().map_or(last, |a| a.name.value.to_lowercase()));
-            }
-        }
-        for j in &t.joins {
-            if let ast::TableFactor::Table { name, alias, .. } = &j.relation {
-                let last = name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.to_lowercase()).unwrap_or_default();
-                inner.push(alias.as_ref().map_or(last, |a| a.name.value.to_lowercase()));
-            }
-        }
+    let counts = matches!(sel.projection.as_slice(), [ast::SelectItem::UnnamedExpr(ast::Expr::Function(f)) | ast::SelectItem::ExprWithAlias { expr: ast::Expr::Function(f), .. }] if last_name(&f.name) == "count");
+    let none = if counts { "0" } else { "NULL" };
+    if reads_nothing(sel) {
+        return expr(none);
     }
-    if empty {
-        return expr("NULL");
+    let mut inner: Vec<String> = vec![]; // (the names its own FROM gives)
+    for f in sel.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))) {
+        if let ast::TableFactor::Table { name, alias, .. } = f {
+            inner.push(alias.as_ref().map_or_else(|| last_name(name), |a| a.name.value.to_lowercase()));
+        }
     }
     let selection = sel.selection.take()?;
     let mut conds = vec![];
@@ -2746,7 +2764,7 @@ fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
             }
         }
     }
-    expr(&format!("CASE WHEN {when} THEN ({}) END", crate::text::print(&*q)))
+    expr(&format!("CASE WHEN {when} THEN ({}) ELSE {none} END", crate::text::print(&*q)))
 }
 
 /// SQLAlchemy's identity query for a column: a scalar subquery of `pg_sequence` correlated through
@@ -2796,11 +2814,10 @@ pub fn empty_answer(sql: &str) -> Option<Vec<String>> {
     let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
     let [ast::Statement::Query(q)] = &stmts[..] else { return None };
     fn over_empty(body: &ast::SetExpr) -> Option<&ast::Select> {
-        let empty = |f: &ast::TableFactor| matches!(f, ast::TableFactor::Table { name, .. } if name.0.last().and_then(|p| p.as_ident()).is_some_and(|i| EMPTY.contains(&i.value.to_lowercase().as_str())));
         match body {
             ast::SetExpr::Select(sel) => {
                 let first = sel.from.first()?;
-                (empty(&first.relation) && first.joins.iter().all(|j| matches!(j.join_operator, ast::JoinOperator::Inner(_) | ast::JoinOperator::Join(_)) || empty(&j.relation))).then_some(sel.as_ref())
+                (gives_nothing(&first.relation) && first.joins.iter().all(|j| matches!(j.join_operator, ast::JoinOperator::Inner(_) | ast::JoinOperator::Join(_)) || gives_nothing(&j.relation))).then_some(sel.as_ref())
             }
             ast::SetExpr::SetOperation { left, right, .. } => over_empty(right).and(over_empty(left)),
             ast::SetExpr::Query(q) => over_empty(&q.body),
@@ -3143,14 +3160,12 @@ impl VisitorMut for Rewriter<'_> {
                     _ => None,
                 }
             }
-            // `ARRAY(SELECT …)`: its rows as a list. Over `unnest` of a column (psql reads options
-            // that way), none: Pondra's objects have no options. Otherwise the aggregate form.
+            // `ARRAY(SELECT …)`: its rows as a list (`array_of_rows`), an empty one over what gives none (`gives_nothing`).
             ast::Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("array") && matches!(f.args, ast::FunctionArguments::Subquery(_)) => {
                 let ast::FunctionArguments::Subquery(q) = &f.args else { unreachable!() };
-                let text = q.to_string();
-                match (text.to_lowercase().contains("unnest("), q.body.as_ref()) {
-                    (true, _) => expr("CAST(NULL AS VARCHAR[])"),
-                    (false, ast::SetExpr::Select(_)) => array_of_rows(q),
+                match q.body.as_ref() {
+                    ast::SetExpr::Select(select) if reads_nothing(select) => expr("CAST(make_array() AS VARCHAR[])"),
+                    ast::SetExpr::Select(_) => array_of_rows(q),
                     _ => None,
                 }
             }

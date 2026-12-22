@@ -73,7 +73,7 @@ mod tests {
     /// The statement of `SAID` by this name, `{relation}` in it that relation's oid.
     async fn said(app: &App, name: &str) -> String {
         let text = SAID.split("-- @ ").skip(1).find_map(|part| part.split_once('\n').filter(|(n, _)| *n == name)).unwrap_or_else(|| panic!("no statement {name:?}")).1;
-        let mut sql = text.trim().to_string();
+        let mut sql = text.trim().trim_end_matches(';').to_string();
         for relation in ["customers", "orders_by_customer", "orders", "big_orders"] {
             let place = format!("{{{relation}}}");
             if sql.contains(&place) {
@@ -113,6 +113,53 @@ mod tests {
             assert!(functions.len() == 1 && functions[0].starts_with("public|plus1|1|plus1_"), "{functions:?}");
             assert_eq!(answers(app, "pgjdbc getFunctionColumns", &["proname", "prorettype", "proargtypes"]).await, ["plus1|20|20"]);
             assert!(answers(app, "pgjdbc getTypeInfo", &["is_array", "typname"]).await.contains(&"true|_int4".to_string()));
+        })
+        .await
+    }
+
+    /// SQLAlchemy's reflection, as its asyncpg dialect says it (a cast on every parameter): a table with an identity column, whose
+    /// options are described as the json they are made as, its key and its indexes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqlalchemys_reflection_answers() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            let columns = said(app, "SQLAlchemy get_columns").await;
+            assert_eq!(rows(app, &columns, &["name", "format_type", "default", "not_null"]).await,
+                ["id|bigint||true", "name|character varying(40)||true", "email|text||false", "region|text|'north'::text|false", "credit|numeric(10,2)||false"]);
+            let options = rows(app, &columns, &["identity_options"]).await;
+            let identity: serde_json::Value = serde_json::from_str(&options[0]).unwrap();
+            assert_eq!(["always", "start", "increment", "cycle"].map(|k| identity[k].to_string()), ["false", "1", "1", "false"]);
+            assert!(options[1..].iter().all(String::is_empty), "{options:?}");
+            let answer = asked(app, &columns).await.unwrap()[0].schema();
+            assert_eq!(["identity_options", "format_type"].map(|c| crate::pg_types::marked_type(answer.field_with_name(c).unwrap())), [Some(crate::pg_types::Ty::Json), None]);
+            assert_eq!(answers(app, "SQLAlchemy get_pk_constraint", &["cols", "conname"]).await, ["[id]|customers_pkey"]);
+            let index = ["relname", "indisunique", "has_constraint", "indoption", "elements", "elements_is_expr"];
+            assert_eq!(answers(app, "SQLAlchemy get_indexes", &index).await, ["orders_by_customer|false|false|0 3|[customer_id, item]|[false, false]"]);
+        })
+        .await
+    }
+
+    /// Django's introspection, which `inspectdb` and a migration's AlterField read: each constraint's columns, each index's order,
+    /// the sequence an identity column counts by, a foreign key's ends, and a column's type with a numeric's precision.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn djangos_introspection_answers() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            let calls: [(&str, &[&str]); 6] = [
+                ("Django get_table_description", &["credit|true|||false|", "email|true|||false|", "id|false|||true|", "name|false|||false|", "region|true|'north'::text||false|"]),
+                ("Django get_constraints, the constraints", &["customers_credit_check|[credit]|c||", "customers_email_key|[email]|u||", "customers_pkey|[id]|p||"]),
+                ("Django get_constraints, a foreign key's", &["orders_customer_id_fkey|[customer_id]|f|customers.id|", "orders_pkey|[id]|p||"]),
+                ("Django get_constraints, the indexes", &["orders_by_customer|[customer_id, item]|false|false|[ASC, DESC]|btree||", "orders_pkey|[id]|true|true|[ASC]|btree||"]),
+                ("Django get_sequences", &["customers_id_seq|id"]),
+                ("Django get_relations", &["customer_id|customers|id|a"]),
+            ];
+            for (call, answer) in calls {
+                let mut found = answers(app, call, &[]).await;
+                found.sort();
+                assert_eq!(found, answer, "{call}");
+            }
+            let typmod = "SELECT atttypmod, ((atttypmod - 4) >> 16) & 65535, (atttypmod - 4) & 65535 FROM pg_attribute WHERE attrelid = 'customers'::regclass AND attname = 'credit'";
+            assert_eq!(rows(app, typmod, &[]).await, ["655366|10|2"]);
         })
         .await
     }
