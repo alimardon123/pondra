@@ -521,3 +521,46 @@ DROP TABLE ca
 
 statement ok
 DROP TABLE cr2
+
+# a COMMIT that is refused leaves nothing of its ALTER: the column it dropped and its values stay
+statement ok
+CREATE TABLE ra (id INT, v INT)
+
+statement ok
+INSERT INTO ra VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE TABLE rb (id INT, v INT)
+
+statement ok
+CREATE UNIQUE INDEX rb_id ON rb (id)
+
+statement ok
+INSERT INTO rb VALUES (1, 1)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ra DROP COLUMN v
+
+statement ok
+DELETE FROM ra WHERE id = 1
+
+statement ok
+INSERT INTO rb VALUES (1, 2)
+
+statement error 23505
+COMMIT
+
+query II
+SELECT * FROM ra ORDER BY id
+----
+1 10
+2 20
+
+statement ok
+DROP TABLE ra
+
+statement ok
+DROP TABLE rb
