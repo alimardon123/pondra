@@ -1,0 +1,399 @@
+# A join by its columns' names (`USING (k)`, NATURAL): the one column it makes of two is the left side's for an INNER and a
+# LEFT join, the right's for a RIGHT one, and the first that isn't NULL for a FULL one, wherever a query reads its bare name;
+# `*` shows it once, first (`using.rs`). `l.k` and `r.k` stay each side's own. Each answers as Postgres 16.
+
+statement ok
+CREATE TABLE ul (a INT, k INT, x TEXT)
+
+statement ok
+INSERT INTO ul VALUES (10, 1, 'l1'), (20, 2, 'l2'), (30, NULL, 'ln')
+
+statement ok
+CREATE TABLE ur (b INT, k INT, y TEXT)
+
+statement ok
+INSERT INTO ur VALUES (200, 2, 'r2'), (300, 3, 'r3'), (301, 3, 'r3b'), (400, NULL, 'rn')
+
+statement ok
+CREATE TABLE uc (k INT, z TEXT, m INT)
+
+statement ok
+INSERT INTO uc VALUES (1, 'c1', 1), (3, 'c3', 3), (4, 'c4', 4)
+
+# The four joins, and each side's own beside the one column
+query IIII rowsort
+SELECT k, a, b, l.k FROM ul l JOIN ur r USING (k)
+----
+2 20 200 2
+
+query III rowsort
+SELECT k, a, b FROM ul LEFT JOIN ur USING (k)
+----
+1 10 NULL
+2 20 200
+NULL 30 NULL
+
+query IIII rowsort
+SELECT k, a, b, l.k FROM ul l RIGHT JOIN ur r USING (k)
+----
+2 20 200 2
+3 NULL 300 NULL
+3 NULL 301 NULL
+NULL NULL 400 NULL
+
+query IIIII rowsort
+SELECT k, l.k, r.k, a, b FROM ul l FULL JOIN ur r USING (k)
+----
+1 1 NULL 10 NULL
+2 2 2 20 200
+3 NULL 3 NULL 300
+3 NULL 3 NULL 301
+NULL NULL NULL 30 NULL
+NULL NULL NULL NULL 400
+
+query II rowsort
+SELECT ur.k, b FROM ul NATURAL RIGHT JOIN ur
+----
+2 200
+3 300
+3 301
+NULL 400
+
+query II rowsort
+SELECT k, b FROM ul NATURAL FULL JOIN ur
+----
+1 NULL
+2 200
+3 300
+3 301
+NULL 400
+NULL NULL
+
+# `*` has it once and first, then each side's others, in USING's order for two
+query IITIT rowsort
+SELECT * FROM ul JOIN ur USING (k)
+----
+2 20 l2 200 r2
+
+query IITIT rowsort
+SELECT * FROM ul RIGHT JOIN ur USING (k)
+----
+2 20 l2 200 r2
+3 NULL NULL 300 r3
+3 NULL NULL 301 r3b
+NULL NULL NULL 400 rn
+
+query IITIT rowsort
+SELECT * FROM ul NATURAL FULL JOIN ur
+----
+1 10 l1 NULL NULL
+2 20 l2 200 r2
+3 NULL NULL 300 r3
+3 NULL NULL 301 r3b
+NULL 30 ln NULL NULL
+NULL NULL NULL 400 rn
+
+query IIIT rowsort
+SELECT l.*, y FROM ul l JOIN ur USING (k)
+----
+20 2 l2 r2
+
+query IIIII rowsort
+SELECT * FROM (SELECT a, k, a / 10 AS m FROM ul) l JOIN (SELECT m, k, m * 7 AS n, 0 AS a0 FROM uc) c USING (m, k)
+----
+1 1 10 7 0
+
+query IITITTI rowsort
+SELECT * FROM ul FULL JOIN ur USING (k) FULL JOIN uc USING (k)
+----
+1 10 l1 NULL NULL c1 1
+2 20 l2 200 r2 NULL NULL
+3 NULL NULL 300 r3 c3 3
+3 NULL NULL 301 r3b c3 3
+4 NULL NULL NULL NULL c4 4
+NULL 30 ln NULL NULL NULL NULL
+NULL NULL NULL 400 rn NULL NULL
+
+# In a WHERE it was refused as ambiguous; GROUP BY, HAVING, ORDER BY, DISTINCT, a window and a CASE read it too
+query II rowsort
+SELECT k, b FROM ul JOIN ur USING (k) WHERE k = 2
+----
+2 200
+
+query II rowsort
+SELECT k, b FROM ul RIGHT JOIN ur USING (k) WHERE k = 3
+----
+3 300
+3 301
+
+query II rowsort
+SELECT k, b FROM ul FULL JOIN ur USING (k) WHERE k IS NOT NULL AND k BETWEEN 1 AND 3
+----
+1 NULL
+2 200
+3 300
+3 301
+
+query II
+SELECT k, count(*) FROM ul FULL JOIN ur USING (k) GROUP BY k HAVING k > 1 ORDER BY k
+----
+2 1
+3 2
+
+query II
+SELECT k, sum(b) FROM ul RIGHT JOIN ur USING (k) GROUP BY k ORDER BY k NULLS FIRST
+----
+NULL 400
+2 200
+3 601
+
+query II
+SELECT k, b FROM ul FULL JOIN ur USING (k) ORDER BY k NULLS LAST, b, a
+----
+1 NULL
+2 200
+3 300
+3 301
+NULL 400
+NULL NULL
+
+query II
+SELECT k, b FROM ul RIGHT JOIN ur USING (k) WHERE k > 0 ORDER BY -k, b
+----
+3 300
+3 301
+2 200
+
+query I
+SELECT b FROM ul RIGHT JOIN ur USING (k) WHERE k > 0 ORDER BY k DESC, b
+----
+300
+301
+200
+
+query I
+SELECT DISTINCT k FROM ul FULL JOIN ur USING (k) ORDER BY k
+----
+1
+2
+3
+NULL
+
+query II
+SELECT DISTINCT ON (k) k, b FROM ul RIGHT JOIN ur USING (k) ORDER BY k, b DESC
+----
+2 200
+3 301
+NULL 400
+
+query III
+SELECT k, b, row_number() OVER (PARTITION BY k ORDER BY b) FROM ul FULL JOIN ur USING (k) WHERE k > 1 ORDER BY k, b
+----
+2 200 1
+3 300 1
+3 301 2
+
+query IT
+SELECT k, CASE WHEN k = 3 THEN 'three' ELSE 'other' END FROM ul FULL JOIN ur USING (k) WHERE k IN (1, 3) ORDER BY k, b
+----
+1 other
+3 three
+3 three
+
+# (an AS of the same name is what ORDER BY reads)
+query I
+SELECT b AS k FROM ul RIGHT JOIN ur USING (k) ORDER BY k DESC
+----
+400
+301
+300
+200
+
+# (written again, or cast, its columns still have names apart)
+query IIIT
+SELECT k + 1, k + 1, k, k::TEXT FROM ul FULL JOIN ur USING (k) WHERE k < 3 ORDER BY 1
+----
+2 2 1 1
+3 3 2 2
+
+# A chain: the next join is by the one column, whichever side it is of
+query ITT rowsort
+SELECT k, x, z FROM ul LEFT JOIN ur USING (k) LEFT JOIN uc USING (k)
+----
+1 l1 c1
+2 l2 NULL
+NULL ln NULL
+
+query IIT rowsort
+SELECT k, b, z FROM ul RIGHT JOIN ur USING (k) JOIN uc USING (k)
+----
+3 300 c3
+3 301 c3
+
+query IIIT rowsort
+SELECT k, a, b, z FROM ul FULL JOIN ur USING (k) JOIN uc USING (k)
+----
+1 10 NULL c1
+3 NULL 300 c3
+3 NULL 301 c3
+
+query IIIT rowsort
+SELECT k, a, b, z FROM ul FULL JOIN ur USING (k) RIGHT JOIN uc USING (k)
+----
+1 10 NULL c1
+3 NULL 300 c3
+3 NULL 301 c3
+4 NULL NULL c4
+
+query IIIT rowsort
+SELECT k, a, b, z FROM ul FULL JOIN (ur FULL JOIN uc USING (k)) USING (k)
+----
+1 10 NULL c1
+2 20 200 NULL
+3 NULL 300 c3
+3 NULL 301 c3
+4 NULL NULL c4
+NULL 30 NULL NULL
+NULL NULL 400 NULL
+
+query IIII rowsort
+SELECT k, a, b, m FROM ul FULL JOIN ur USING (k) JOIN (SELECT m FROM uc) c ON c.m = k
+----
+1 10 NULL 1
+3 NULL 300 3
+3 NULL 301 3
+
+# In a subquery around it, a correlated one, a CTE, a LATERAL, a join with a name of its own and a UNION
+query II rowsort
+SELECT k, b FROM ul RIGHT JOIN ur USING (k) WHERE EXISTS (SELECT 1 FROM (SELECT m FROM uc) c WHERE m = k)
+----
+3 300
+3 301
+
+query II rowsort
+SELECT b, (SELECT max(m) FROM (SELECT m FROM uc) c WHERE m = k) FROM ul RIGHT JOIN ur USING (k) WHERE k = (SELECT max(k) FROM ul FULL JOIN ur USING (k))
+----
+300 3
+301 3
+
+query IT rowsort
+WITH q AS (SELECT * FROM ul FULL JOIN ur USING (k)) SELECT k, z FROM q JOIN uc USING (k)
+----
+1 c1
+3 c3
+3 c3
+
+query II rowsort
+SELECT k, v FROM ul RIGHT JOIN ur USING (k), LATERAL (SELECT k * 2 AS v) q WHERE k > 2
+----
+3 6
+3 6
+
+query II rowsort
+SELECT j.k, j.b FROM (ul FULL JOIN ur USING (k)) AS j WHERE j.k > 0
+----
+1 NULL
+2 200
+3 300
+3 301
+
+query IT rowsort
+SELECT k, z FROM (SELECT k FROM ul) l RIGHT JOIN uc USING (k)
+----
+1 c1
+3 c3
+4 c4
+
+query I
+SELECT k FROM ul RIGHT JOIN ur USING (k) UNION SELECT k FROM ul FULL JOIN uc USING (k) ORDER BY k NULLS FIRST
+----
+NULL
+1
+2
+3
+4
+
+# Refused as in Postgres: another relation has the name too
+statement error 42702
+SELECT k FROM ul JOIN ur USING (k), uc
+
+statement error 42702
+SELECT k FROM ul JOIN ur ON ul.k = ur.k
+
+# A table made of the `*`, rows inserted from it, and a view, by the columns' places
+statement ok
+CREATE TABLE ut AS SELECT * FROM ul FULL JOIN ur USING (k)
+
+query IIIT rowsort
+SELECT k, a, b, y FROM ut
+----
+1 10 NULL NULL
+2 20 200 r2
+3 NULL 300 r3
+3 NULL 301 r3b
+NULL 30 NULL NULL
+NULL NULL 400 rn
+
+statement ok
+INSERT INTO ut SELECT * FROM ul RIGHT JOIN ur USING (k) WHERE k = 3
+
+query I
+SELECT count(*) FROM ut WHERE k = 3 AND a IS NULL
+----
+4
+
+statement ok
+CREATE VIEW uv AS SELECT * FROM ul RIGHT JOIN ur USING (k) WHERE k > 1
+
+query IITIT rowsort
+SELECT * FROM uv
+----
+2 20 l2 200 r2
+3 NULL NULL 300 r3
+3 NULL NULL 301 r3b
+
+query II rowsort
+SELECT p, s FROM uv AS v(p, q, r, s, t)
+----
+2 200
+3 300
+3 301
+
+# A materialized view reads the same, of the rows there and of those written after
+statement ok
+CREATE MATERIALIZED VIEW ui AS SELECT k, a, b FROM ul JOIN ur USING (k) WHERE k > 0
+
+statement ok
+CREATE MATERIALIZED VIEW ug AS SELECT k, count(*) AS n FROM ul RIGHT JOIN ur USING (k) GROUP BY k
+
+statement ok
+CREATE MATERIALIZED VIEW uf AS SELECT * FROM ul FULL JOIN ur USING (k)
+
+statement ok
+INSERT INTO ur VALUES (100, 1, 'r1'), (500, 5, 'r5')
+
+query III rowsort
+SELECT k, a, b FROM ui
+----
+1 10 100
+2 20 200
+
+query II rowsort
+SELECT k, n FROM ug
+----
+1 1
+2 1
+3 2
+5 1
+NULL 1
+
+query IITIT rowsort
+SELECT * FROM uf
+----
+1 10 l1 100 r1
+2 20 l2 200 r2
+3 NULL NULL 300 r3
+3 NULL NULL 301 r3b
+5 NULL NULL 500 r5
+NULL 30 ln NULL NULL
+NULL NULL NULL 400 rn

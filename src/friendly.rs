@@ -1943,7 +1943,7 @@ fn or_break(r: Result<()>) -> ControlFlow<anyhow::Error> { r.map_or_else(Control
 /// Postgres and Spark answer both columns, where DataFusion refuses the list. The later one gets a name of its own, the
 /// next free `a_1`, `a_2`…, as DataFusion names a second bare `x` itself. The Postgres port still sends Postgres's names,
 /// read from the statement as written (`pg_names`); a reference to the name is refused (`names_twice`), as Postgres's is.
-fn distinct_aliases(s: &mut Select) {
+pub(crate) fn distinct_aliases(s: &mut Select) {
     let names: Vec<Option<(String, bool)>> = s
         .projection
         .iter()
@@ -4215,9 +4215,6 @@ fn positional(s: &Select) -> bool {
         || crate::walk::visit_expressions(&s.group_by, |e| if position(e).is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
-/// Does a select name columns by the place its FROM has them in: `COLUMNS(…)`, `#n`?
-pub(crate) fn by_place(s: &Select) -> bool { has_columns(s) || positional(s) }
-
 /// Each `#n` of a select's list, WHERE and GROUP BY (not of its subqueries, whose FROMs are their own) as its FROM's n-th
 /// column, named as it is (DuckDB 2.0: `SELECT #2, count(*) FROM t GROUP BY #2` groups by the second column, 12-06 audit L12).
 fn positions(s: &mut Select, cols: &[Column]) -> Result<()> {
@@ -4436,7 +4433,7 @@ fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
 
 /// The items `*` stands for, with what is written after it (EXCLUDE, EXCEPT, REPLACE, RENAME): `cols`, each its name and
 /// what it is, in their order, under their names.
-pub(crate) fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, Expr)>) -> Result<Vec<SelectItem>> {
+fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, Expr)>) -> Result<Vec<SelectItem>> {
     if o.opt_ilike.is_some() || o.opt_alias.is_some() {
         bail!(crate::codes::coded("0A000", format!("*{o} isn't supported here; name the columns")));
     }
@@ -4591,7 +4588,7 @@ fn put(named: &HashMap<String, Expr>, e: &mut Expr) {
 
 /// Each name read alone in `node` that `is` knows, as what it is: not in a subquery, nor where a higher-order function's
 /// lambda names it (`list_reduce(l, (a, b) -> a + b) AS a, … AS b`: its `a` and `b` are the lambda's). Whether any was.
-pub(crate) fn read_as(node: &mut impl VisitMut, is: &dyn Fn(&Ident) -> Option<Expr>) -> bool {
+fn read_as(node: &mut impl VisitMut, is: &dyn Fn(&Ident) -> Option<Expr>) -> bool {
     let mut names = ReadAs { is, depth: 0, held: 0, any: false };
     let _ = crate::walk::visit_mut(node, &mut names);
     names.any

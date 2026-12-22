@@ -194,7 +194,6 @@ array_query engine
 asks engine
 columnar base
 interval_math base
-join_using engine
 meant engine
 pg_arrays engine
 pg_matches engine
@@ -213,6 +212,7 @@ same_names engine
 kept engine
 refusals engine
 lateral engine
+using engine
 lateral_join engine
 tried engine
 list_reduce engine
