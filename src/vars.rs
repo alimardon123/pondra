@@ -325,7 +325,7 @@ async fn folded(lake: &crate::store::Lake, sql: &str) -> Option<Vec<RecordBatch>
         return None; // (a table or a subquery's)
     }
     let state = lake.session_with(1).state();
-    let plan = state.create_logical_plan(sql).await.ok()?;
+    let plan = state.statement_to_plan(crate::engine::statement_of(&state, sql).ok()?).await.ok()?;
     // (the analyzer runs as a query's does: `WholeLiterals` and type coercion, so `1e15` is the number a query gives; `query::run_schema` says the same)
     let plan = state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {}).ok()?;
     let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_current_time().build());

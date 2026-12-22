@@ -136,18 +136,16 @@ fn plain(t: &DataType) -> Option<DataType> {
     }
 }
 
-/// The names of the columns the windows of `plan` read as partition keys. A key stays a view: a projection that casts it
+/// The names of the columns the windows of `plan`, streaming or not, read as partition keys. A key stays a view: a projection that casts it
 /// hides the ordering the window finds its partitions by (`get_partition_by_sort_exprs`), and the window fails. The other
 /// columns of an ordering pass through a projection as they are, so an expression of them keeps its order.
 fn key_columns(plan: &Arc<dyn ExecutionPlan>) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
     plan.apply(|node| {
-        if let Some(w) = node.downcast_ref::<BoundedWindowAggExec>() {
-            for window in w.window_expr() {
-                for key in window.partition_by() {
-                    names.extend(collect_columns(key).into_iter().map(|c| c.name().to_string()));
-                }
-            }
+        let streams = node.downcast_ref::<BoundedWindowAggExec>().map(|w| w.window_expr());
+        let windows = streams.or_else(|| node.downcast_ref::<WindowAggExec>().map(|w| w.window_expr()));
+        for key in windows.unwrap_or_default().iter().flat_map(|w| w.partition_by()) {
+            names.extend(collect_columns(key).into_iter().map(|c| c.name().to_string()));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -788,12 +786,12 @@ mod tests {
         Ok(())
     }
 
-    /// Nothing after it moves a window: only `few_groups::FewGroups`, which wraps a partial aggregate where it is.
+    /// Nothing after it moves a window: `few_groups::FewGroups` and `one_report::OneReport` each wrap a step where it is.
     #[test]
     fn the_window_rule_is_the_last_physical_rule() {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
-        assert_eq!(names[at + 1..], ["few_groups"], "{names:?}");
+        assert_eq!(names[at + 1..], ["few_groups", "one_report"], "{names:?}");
     }
 
     /// DataFusion's own physical rules, plus `LeanSorts` when `lean`, and `Windows` last as `physical_rules` ends
@@ -999,13 +997,19 @@ mod tests {
 
     #[tokio::test]
     async fn stacked_windows_keep_the_keys_the_lower_one_orders() -> AnyResult<()> {
-        // (the upper window partitions by `s`, which the lower one orders: `s` must stay a view, or the upper one fails)
-        let sql = "SELECT id, count(*) OVER (PARTITION BY k, s) AS c FROM (SELECT id, k, s, rank() OVER (PARTITION BY k ORDER BY s) AS r FROM t) ORDER BY id";
-        let (on, off) = (session(1, false), session_plain(1));
-        for ctx in [&on, &off] {
-            ctx.register_table("t", Arc::new(wide(1, 4000)?))?;
+        // (the upper window partitions by `s`, which the lower one orders: `s` must stay a view, or the upper one fails.
+        // The second's upper window reads whole partitions, so it is a `WindowAggExec`)
+        let two = "SELECT id, CAST(r AS BIGINT) + count(*) OVER (PARTITION BY k, s) AS c FROM (SELECT id, k, s, rank() OVER (PARTITION BY k ORDER BY s) AS r FROM t) ORDER BY id";
+        let whole = "SELECT id, CAST(r AS BIGINT) + count(*) OVER (PARTITION BY s) AS c FROM (SELECT id, s, rank() OVER (ORDER BY s) AS r FROM t) ORDER BY id";
+        for sql in [two, whole] {
+            let (on, off) = (session(1, false), session_plain(1));
+            for ctx in [&on, &off] {
+                ctx.register_table("t", Arc::new(wide(1, 4000)?))?;
+            }
+            let plan = planned(&on, sql).await?;
+            assert!(plan.contains(" BoundedWindowAggExec") && plan.contains(" WindowAggExec"), "{plan}");
+            assert_eq!(pairs(&answer(&on, sql).await?)?, pairs(&answer(&off, sql).await?)?, "{sql}");
         }
-        assert_eq!(pairs(&answer(&on, sql).await?)?, pairs(&answer(&off, sql).await?)?);
         Ok(())
     }
 

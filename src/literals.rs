@@ -28,7 +28,6 @@ use datafusion::logical_expr::{AggregateUDF, Expr, HigherOrderUDF, ScalarUDF, Ta
 use datafusion::prelude::SessionConfig;
 use datafusion::sql::planner::{ParserOptions, PlannerContext, SqlToRel};
 use datafusion::sql::sqlparser::ast::{self, Statement};
-use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::sync::Arc;
 
 /// The rows of an INSERT's query, when it is a `VALUES` of literals only, as DataFusion would plan them
@@ -96,7 +95,7 @@ fn statement_functions(options: &ConfigOptions) -> Vec<Arc<ScalarUDF>> {
 /// The expressions of a query that is only `VALUES`: no WITH, ORDER BY, LIMIT, FETCH or the like, one
 /// statement. None for anything else (rows of other widths: `literal_rows_of`).
 fn value_rows(sql: &str) -> Option<Vec<Vec<ast::Expr>>> {
-    let mut parsed = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let mut parsed = crate::parsed::once(sql).ok()?;
     if parsed.len() != 1 {
         return None;
     }
@@ -141,14 +140,8 @@ fn fold(e: &Expr, ctx: &SimplifyContext) -> Option<ScalarValue> {
         },
         Expr::Cast(c) => {
             let v = fold(&c.expr, ctx)?;
-            // (what the optimizer's `Seconds` rule does before a text is cast to a time: `'… 10:30'` has seconds first)
-            let v = match (c.field.data_type(), text(&v).and_then(crate::optimize::seconds)) {
-                (DataType::Timestamp(..), Some(s)) => ScalarValue::Utf8(Some(s)),
-                _ => v,
-            };
-            // (`casts::into` rounds a fraction going into an integer, as the planned path's `casts::Rounds` does; a cast
-            // that fails is the planned path's error to report)
-            let cast = crate::casts::into(&v.to_array().ok()?, c.field.data_type()).ok()?;
+            // (as the planned path's `casts::Rounds` reads it; a cast that fails is the planned path's error to report)
+            let cast = crate::leaves::cast_as(&v.to_array().ok()?, c.field.data_type(), false).ok()?;
             ScalarValue::try_from_array(&cast, 0).ok()
         }
         _ => None,
@@ -172,7 +165,7 @@ fn typed(mut rows: Vec<Vec<ScalarValue>>, target: &Schema) -> Option<Vec<Vec<Sca
         for (v, f) in row.iter_mut().zip(crate::write::by_position(target)) {
             let t = f.data_type();
             if t.is_floating() || t.is_decimal() {
-                *v = v.cast_to(t).ok()?;
+                *v = ScalarValue::try_from_array(&crate::leaves::cast_as(&v.to_array().ok()?, t, false).ok()?, 0).ok()?; // (the float nearest to it)
             }
         }
     }

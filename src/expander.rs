@@ -138,7 +138,7 @@ pub(crate) fn params(p: &mut Parser) -> Result<Vec<Param>> {
             }
         };
         let default = match p.parse_keyword(Keyword::DEFAULT) || p.consume_token(&Token::Eq) {
-            true => Some(crate::text::print(&p.parse_expr()?)),
+            true => Some(crate::text::print(&crate::parsed::next_expression(p)?)),
             false => None,
         };
         Ok(Param { name, ty, default })
@@ -192,12 +192,12 @@ pub fn names(r: &Routine) -> Vec<&str> { r.params.iter().map(|p| p.name.as_str()
 /// `sql` read as one expression, and nothing after it: `1) OR (1` is refused, never read as `1` with the rest left over.
 pub(crate) fn parse_expr(sql: &str) -> Result<Expr> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
-    let e = p.parse_expr()?;
+    let e = crate::parsed::next_expression(&mut p)?;
     ensure!(p.peek_token().token == Token::EOF, "{sql}: more than one expression");
     Ok(e)
 }
 
-pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_query()?) }
+pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*crate::parsed::query(sql)?) }
 
 /// A query that may start with FROM (DuckDB's `FROM t`, alone or as a subquery, a CTE or a view's, an INSERT's rows
 /// (`INSERT INTO t [(a, b)] FROM u`) or a side of a UNION, INTERSECT or EXCEPT). One it misses is planned with no
@@ -300,7 +300,8 @@ fn own_values(s: &Statement) -> usize {
 ///   has another column that may have that name (a `*`, or another of its items), as written
 ///   (`ts::DATE`), as Snowflake and DuckDB name every cast;
 /// - a column the SELECT has again (`SELECT id, *`, `SELECT id, id`) is named `id_1`, as DuckDB
-///   names the second in a frame (only the item named can be: a `*`'s columns are the table's);
+///   names the second in a frame (only the item named can be: a `*`'s columns are the table's; one its
+///   EXCLUDE takes out, `SELECT id, * EXCLUDE (id)`, isn't again);
 /// - a scalar subquery DataFusion would name as another item (it names one by its column: two of
 ///   `count(*)`, `max(q)` beside `(SELECT max(q) FROM t)`), and an expression written again
 ///   (`q + 1, q + 1`, or but for a cast: `q * 2, q::DOUBLE * 2`), are named as written, as DuckDB
@@ -320,9 +321,13 @@ fn output_names(q: &mut ast::Query) -> bool {
 }
 
 /// A call's text as DataFusion names it, near enough to compare: without its casts (`CAST(c AS
-/// DOUBLE) * 2` is named as `c * 2` is), lower-cased, unquoted.
+/// DOUBLE) * 2` is named as `c * 2` is) and the brackets around it, lower-cased, unquoted.
 fn said(e: &Expr) -> String {
-    let mut e = e.clone();
+    let mut at = e;
+    while let Expr::Nested(inner) | Expr::Cast { expr: inner, .. } = at {
+        at = inner;
+    }
+    let mut e = at.clone();
     let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
         if let Expr::Cast { expr, .. } = x {
             *x = (**expr).clone();
@@ -481,11 +486,13 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
     match body {
         ast::SetExpr::Select(s) => {
             use ast::SelectItem::{ExprWithAlias, QualifiedWildcard, UnnamedExpr, Wildcard};
-            let star = s.projection.iter().any(|i| matches!(i, Wildcard(_)));
-            let stars: Vec<String> = s.projection.iter().filter_map(|i| match i {
-                QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), _) => n.0.last().and_then(|p| p.as_ident()).map(plain),
+            // (each `*`, and each `t.*` by its `t`, with the columns its EXCLUDE takes out of it: it hasn't those)
+            let stars: Vec<(Option<String>, Vec<String>)> = s.projection.iter().filter_map(|i| match i {
+                Wildcard(o) => Some((None, crate::pg_trace::excluded(o))),
+                QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), o) => Some((Some(n.0.last()?.as_ident().map(plain)?), crate::pg_trace::excluded(o))),
                 _ => None,
             }).collect();
+            let starred = |q: &Option<String>, n: &String| stars.iter().any(|(of, without)| (of.is_none() || of == q) && !without.contains(n));
             let named = |i: &ast::SelectItem| match i {
                 UnnamedExpr(e) => column(e).map(|c| c.1).or_else(|| cast(e)),
                 ExprWithAlias { alias, .. } => Some(plain(alias)),
@@ -498,10 +505,10 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
                 let Some(n) = names[k].clone() else { continue };
                 let again = |j: usize| j != k && names[j].as_deref() == Some(n.as_str());
                 let name = match (cast(e).is_some(), column(e)) {
-                    (true, _) if star || !stars.is_empty() || (0..names.len()).any(again) || sorted.contains(&n) => e.to_string(),
+                    (true, _) if !stars.is_empty() || (0..names.len()).any(again) || sorted.contains(&n) => e.to_string(),
                     (true, _) => n.clone(),
                     // (a `*` leaves out the system columns, an Iceberg v3 table's lineage, and a keyed table's `_deleted`: `sys::hide`)
-                    (false, Some((q, _))) if ((star || q.as_ref().is_some_and(|q| stars.contains(q))) && !crate::text::NAMES.contains(&n.as_str()) && !crate::text::LINEAGE.contains(&n.as_str()) && n != "_deleted") || (0..k).any(again) => {
+                    (false, Some((q, _))) if (starred(&q, &n) && !crate::text::NAMES.contains(&n.as_str()) && !crate::text::LINEAGE.contains(&n.as_str()) && n != "_deleted") || (0..k).any(again) => {
                         (1..).map(|i| format!("{n}_{i}")).find(|m| !names.iter().any(|x| x.as_deref() == Some(m.as_str()))).expect("a free name")
                     }
                     _ => continue,
@@ -517,9 +524,13 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
                 (UnnamedExpr(e), None) => Some((false, said(e))),
                 _ => n.clone().map(|n| (false, n)),
             }).collect();
-            let same = |a: &(bool, String), b: &(bool, String)| match a.0 || b.0 {
-                true => QUALIFIER.replace_all(&a.1, "") == QUALIFIER.replace_all(&b.1, ""),
-                false => a.1 == b.1,
+            // (and `upper(q)` beside `upper(t.q)`, where one of the two leaves a qualifier out; `upper(t.q)` and `upper(u.q)` are two names)
+            let same = |a: &(bool, String), b: &(bool, String)| {
+                let qualifiers = |s: &str| QUALIFIER.find_iter(s).count();
+                match a.0 || b.0 || qualifiers(&a.1) != qualifiers(&b.1) {
+                    true => QUALIFIER.replace_all(&a.1, "") == QUALIFIER.replace_all(&b.1, ""),
+                    false => a.1 == b.1,
+                }
             };
             let first = keys.clone();
             for k in 0..s.projection.len() {
@@ -605,6 +616,29 @@ type Scope<'a> = (Vec<Relation<'a>>, Vec<String>);
 type Relation<'a> = (Option<ast::ObjectName>, Option<&'a [String]>);
 
 impl<'a> Expander<'a> {
+    /// Names each file a FROM reads and doesn't name (`ext_names::called`), so `FROM 'orders.csv' JOIN 'lines.csv' ON orders.id =
+    /// lines.id` finds its columns. A name that two of them, or one and a table (`target`: the one written), would share is given to
+    /// neither: no column is read by a name that could mean another's.
+    fn name_files(&self, target: Option<&TableFactor>, from: &mut [ast::TableWithJoins]) { self.name_each(target, from.iter_mut().flat_map(|t| std::iter::once(&mut t.relation).chain(t.joins.iter_mut().map(|j| &mut j.relation))).collect()) }
+
+    fn name_each(&self, target: Option<&TableFactor>, from: Vec<&mut TableFactor>) {
+        let own: Vec<Option<String>> = from.iter().map(|t| crate::ext_names::called(t, self.outside, self.formats)).collect();
+        if own.iter().all(Option::is_none) {
+            return;
+        }
+        let known = |t: &TableFactor| match t {
+            TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } | TableFactor::Function { alias: Some(a), .. } | TableFactor::UNNEST { alias: Some(a), .. } => Some(ident(&a.name)),
+            TableFactor::Table { name, .. } => name.0.last().and_then(|p| p.as_ident()).map(ident),
+            _ => None,
+        };
+        let names: Vec<Option<String>> = from.iter().zip(&own).map(|(t, own)| own.clone().or_else(|| known(t))).chain(target.map(known)).collect();
+        for (t, own) in from.into_iter().zip(own) {
+            if let (TableFactor::Table { alias, .. }, true) = (t, own.is_some() && names.iter().filter(|n| **n == own).count() == 1) {
+                *alias = own.map(|n| ast::TableAlias { explicit: true, name: ast::Ident::with_quote('"', n), columns: vec![], at: None });
+            }
+        }
+    }
+
     /// The relations `from` reads, as an argument's columns are found in them.
     fn relations(&self, from: &[ast::TableWithJoins], ctes: &[String]) -> Scope<'a> {
         let columns = self.columns;
@@ -817,11 +851,14 @@ fn typed(r: &Routine, values: HashMap<String, Expr>) -> Result<HashMap<String, E
 
 /// `CAST(e AS t)`, with `e` never read again as text: a function's expansion holds its
 /// arguments' and those of the functions it calls, and reading each again cost its whole size at
-/// every level.
+/// every level. A text's length says nothing in a function's types, as in Postgres: `RETURNS VARCHAR(3)` cuts no answer.
 fn cast(e: Expr, t: &str) -> Result<Expr> {
     let mut c = parse_expr(&format!("CAST(NULL AS {t})"))?;
-    if let Expr::Cast { expr, .. } = &mut c {
+    if let Expr::Cast { expr, data_type, .. } = &mut c {
         **expr = e;
+        if crate::text::length_of(data_type, true)?.is_some() {
+            *data_type = ast::DataType::Varchar(None);
+        }
     }
     Ok(c)
 }
@@ -878,6 +915,21 @@ impl VisitorMut for Expander<'_> {
 
     fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<Self::Break> {
         self.own = own_values(s);
+        match s {
+            Statement::Update(u) => {
+                if let Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)) = &mut u.from {
+                    self.name_files(Some(&u.table.relation), f);
+                }
+            }
+            Statement::Delete(d) => {
+                let (ast::FromTable::WithFromKeyword(f) | ast::FromTable::WithoutKeyword(f)) = &d.from;
+                if let (Some(using), [t]) = (&mut d.using, &f[..]) {
+                    self.name_files(Some(&t.relation), using);
+                }
+            }
+            Statement::Merge(m) => self.name_each(Some(&m.table), vec![&mut m.source]),
+            _ => {}
+        }
         let from = match s {
             Statement::Update(u) => std::iter::once(u.table.clone()).chain(match &u.from {
                 Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)) => f.clone(),
@@ -892,7 +944,15 @@ impl VisitorMut for Expander<'_> {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<Self::Break> {
+        self.name_files(None, &mut s.from); // (a UNION's branches too)
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<Self::Break> {
+        if let ast::SetExpr::Select(s) = &mut *q.body {
+            self.name_files(None, &mut s.from); // (before its scope is read)
+        }
         let ctes: Vec<String> = q.with.iter().flat_map(|w| &w.cte_tables).map(|c| ident(&c.alias.name)).collect();
         let scope = match &*q.body {
             ast::SetExpr::Select(s) => Some(self.relations(&s.from, &ctes)),
@@ -1018,7 +1078,7 @@ impl VisitorMut for Expander<'_> {
             Some(ret) => {
                 let cols = columns_of(ret)?;
                 let quoted = crate::text::quoted;
-                let select = cols.iter().map(|(c, t)| format!("CAST({} AS {t}) AS {}", quoted(c), quoted(c))).collect::<Vec<_>>().join(", ");
+                let select = cols.iter().map(|(c, t)| Ok(format!("{} AS {}", cast(parse_expr(&quoted(c))?, t)?, quoted(c)))).collect::<Result<Vec<_>>>()?.join(", ");
                 parse_query(&format!("SELECT {select} FROM ({}) AS \"_f\"({})", crate::text::print(&q), cols.iter().map(|(c, _)| quoted(c)).collect::<Vec<_>>().join(", ")))
             }
             None => Ok(q),

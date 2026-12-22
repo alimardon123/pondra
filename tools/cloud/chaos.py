@@ -51,9 +51,11 @@ def counted(ms, name):
 
 
 def deltas(before, after):
-    """How much each counter grew, summed over the nodes that answered both times."""
+    """How much each counter grew, summed over the nodes that answered both times. One that is less than it was began again
+    at 0 (a node that follows a new term starts beside the old one, in its process: ADR-077), so what it is now is what it grew."""
     both = [n for n in before if n in after]
-    return {c: round(sum(counted(after[n], c) - counted(before[n], c) for n in both), 3) for c in COUNTERS}
+    grew = lambda b, a: a - b if a >= b else a
+    return {c: round(sum(grew(counted(before[n], c), counted(after[n], c)) for n in both), 3) for c in COUNTERS}
 
 
 def leader_of(nodes):

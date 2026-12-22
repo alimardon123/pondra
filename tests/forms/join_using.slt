@@ -124,3 +124,17 @@ SELECT id FROM jl FULL JOIN jr USING (nope)
 
 statement error common column name "id" appears more than once in left table
 SELECT 1 FROM jl JOIN jr ON true FULL JOIN j3 USING (id)
+
+# A RIGHT or a FULL JOIN with an ON is no join USING
+query II
+SELECT a.x, b.x FROM (VALUES (1), (3)) a(x) FULL JOIN (VALUES (1), (2)) b(x) ON a.x = b.x ORDER BY 1, 2
+----
+1 1
+3 NULL
+NULL 2
+
+query II
+SELECT a.x, b.x FROM (VALUES (1), (3)) a(x) RIGHT JOIN (VALUES (1), (2)) b(x) ON a.x = b.x ORDER BY 2
+----
+1 1
+NULL 2

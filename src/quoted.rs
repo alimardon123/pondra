@@ -54,6 +54,9 @@ fn meant(op: &BinaryOperator, text: &str, t: &DataType, text_first: bool) -> Opt
             DataType::Interval(_) | DataType::Duration(_) => span(),
             _ => None,
         },
+        // (`tags @> '{a,b}'`, `ids || '{3,4}'`; beside a list of texts `||` adds the text itself, where Postgres reads a list)
+        B::AtArrow | B::ArrowAt | B::PGOverlap if t.is_list() => as_type(t),
+        B::StringConcat if crate::united::items(t).is_some_and(|f| !crate::leaves::is_text(f.data_type())) => as_type(t),
         B::Plus | B::Minus => match t {
             DataType::Interval(_) | DataType::Duration(_) => span(),
             // (a point in time minus another; plus only an interval)

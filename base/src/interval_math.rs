@@ -5,14 +5,14 @@
 //! Postgres rounds), and `avg(interval)`, the sum of each field over the count. Pondra keeps nanoseconds where Postgres
 //! keeps microseconds: an interval whose nanoseconds are whole microseconds is rounded to them, as Postgres does; one that
 //! isn't keeps its nanoseconds. The engine (`src/intervals.rs`) plans `*` and `/` with them, and `span` for comparisons.
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, IntervalMonthDayNanoArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, IntervalMonthDayNanoArray, StringArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType};
 use datafusion::arrow::datatypes::{DurationSecondType, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
 use datafusion::common::{plan_err, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator, ScalarUDF, Signature, Volatility};
-use crate::{codes, columnar};
+use crate::{codes, columnar, nested};
 use std::sync::Arc;
 
 const DAY_NS: i128 = 86_400_000_000_000;
@@ -23,7 +23,7 @@ const DAY: i64 = 86_400_000_000_000;
 fn interval_type() -> DataType { DataType::Interval(IntervalUnit::MonthDayNano) }
 
 /// 22008, the words Postgres says when a field of an interval doesn't hold the value.
-fn out_of_range() -> datafusion::common::DataFusionError { codes::for_datafusion(codes::coded("22008", "interval out of range")) }
+fn out_of_range() -> datafusion::common::DataFusionError { codes::refused("22008", "interval out of range") }
 
 /// An i64 as a field of an interval (`22008` past the field).
 fn int32(x: i64) -> Result<i32> { i32::try_from(x).map_err(|_| out_of_range()) }
@@ -131,9 +131,9 @@ fn unit(name: &str) -> Result<Unit> {
         "epoch" => Epoch,
         // (the units of a date or a time: Postgres names them as no part of an interval)
         "week" | "dow" | "doy" | "isodow" | "isoyear" | "julian" | "timezone" | "timezone_hour" | "timezone_minute" => {
-            return Err(codes::for_datafusion(codes::coded("0A000", format!("unit \"{lower}\" not supported for type interval"))));
+            return Err(codes::refused("0A000", format!("unit \"{lower}\" not supported for type interval")));
         }
-        _ => return Err(codes::for_datafusion(codes::coded("22023", format!("unit \"{lower}\" not recognized for type interval")))),
+        _ => return Err(codes::refused("22023", format!("unit \"{lower}\" not recognized for type interval"))),
     })
 }
 
@@ -179,12 +179,28 @@ pub fn part_of(name: &str, a: &ArrayRef) -> Result<ArrayRef> {
 }
 
 /// A column of intervals, or of Durations as their differences (`of_duration`), or of any other interval type as one.
-fn as_intervals(a: &ArrayRef) -> Result<ArrayRef> {
+pub fn as_intervals(a: &ArrayRef) -> Result<ArrayRef> {
     match a.data_type() {
         DataType::Interval(_) => Ok(cast(a, &interval_type())?),
         DataType::Duration(_) => of_duration(a),
         DataType::Utf8 | DataType::LargeUtf8 => Ok(cast(a, &interval_type())?),
         t => plan_err!("an interval or a duration is needed, not {t}"),
+    }
+}
+
+/// Whether a value of type `t` is an interval or a Duration (a difference of timestamps), or holds one at any depth.
+pub fn holds_spans(t: &DataType) -> bool { nested::holds(t, &|t| matches!(t, DataType::Interval(_) | DataType::Duration(_))) }
+
+/// `a` with each interval and Duration in it, at any depth, as its text (`interval_text::write`: `1 day 02:00:00`), as a cast to
+/// text writes one: what an answer that has no interval type sends. Arrow writes `1 days 2 hours`, and a Duration as `PT93600S`.
+pub fn spans_as_text(a: &ArrayRef) -> Result<ArrayRef> {
+    let t = a.data_type();
+    match t {
+        DataType::Interval(_) | DataType::Duration(_) => {
+            Ok(Arc::new(as_intervals(a)?.as_primitive::<IntervalMonthDayNanoType>().iter().map(|i| i.map(crate::interval_text::write)).collect::<StringArray>()))
+        }
+        t if holds_spans(t) => nested::rebuilt(a, &nested::retyped(t, &|t| matches!(t, DataType::Interval(_) | DataType::Duration(_)).then_some(DataType::Utf8)), &|c, _| spans_as_text(c)),
+        _ => Ok(a.clone()),
     }
 }
 
@@ -233,7 +249,7 @@ pub fn scale(i: IntervalMonthDayNano, f: f64) -> Result<IntervalMonthDayNano> { 
 /// `22012` for a divisor of 0.
 pub fn divided(i: IntervalMonthDayNano, n: f64) -> Result<IntervalMonthDayNano> {
     if n == 0.0 {
-        return Err(codes::for_datafusion(codes::coded("22012", "division by zero")));
+        return Err(codes::refused("22012", "division by zero"));
     }
     fields(i, Op::Over(n))
 }
@@ -314,17 +330,27 @@ impl datafusion::logical_expr::ScalarUDFImpl for Factor {
 
 /// `avg(interval)`, as Postgres answers it: the sum of each field (checked, as `interval_pl` checks them), divided by the
 /// count (`divided`). NULLs are left out; no values is NULL. Name `pondra_avg_interval`.
-pub fn avg() -> AggregateUDF { AggregateUDF::from(IntervalAvg(Signature::exact(vec![interval_type()], Volatility::Immutable))) }
+pub fn avg() -> AggregateUDF { summed(true) }
 
+/// `sum(interval)`, as Postgres answers it: the sum `avg` divides, refused (22008) where a field doesn't hold it. Name
+/// `pondra_sum_interval`.
+pub fn sum() -> AggregateUDF { summed(false) }
+
+fn summed(mean: bool) -> AggregateUDF { AggregateUDF::from(IntervalSum { mean, signature: Signature::exact(vec![interval_type()], Volatility::Immutable) }) }
+
+/// `avg` (`mean`) or `sum` of intervals.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct IntervalAvg(Signature);
+struct IntervalSum {
+    mean: bool,
+    signature: Signature,
+}
 
-impl AggregateUDFImpl for IntervalAvg {
-    fn name(&self) -> &str { "pondra_avg_interval" }
-    fn signature(&self) -> &Signature { &self.0 }
+impl AggregateUDFImpl for IntervalSum {
+    fn name(&self) -> &str { if self.mean { "pondra_avg_interval" } else { "pondra_sum_interval" } }
+    fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(interval_type()) }
 
-    fn accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn Accumulator>> { Ok(Box::new(Total::default())) }
+    fn accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn Accumulator>> { Ok(Box::new(Total { sum: Sum::default(), mean: self.mean })) }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let field = |part: &str| Arc::new(Field::new(format!("{}_{part}", args.name), DataType::Int64, true));
@@ -333,7 +359,7 @@ impl AggregateUDFImpl for IntervalAvg {
 
     fn groups_accumulator_supported(&self, _: AccumulatorArgs) -> bool { true }
 
-    fn create_groups_accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> { Ok(Box::new(Totals::default())) }
+    fn create_groups_accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> { Ok(Box::new(Totals { sums: vec![], mean: self.mean })) }
 }
 
 /// The sums of one group (or of all rows): each field as an i64, the count of values; checked at every step.
@@ -364,16 +390,14 @@ impl Sum {
 
     fn of(i: IntervalMonthDayNano) -> (i64, i64, i64, i64) { (i.months as i64, i.days as i64, i.nanoseconds, 1) }
 
-    /// The sum, or None where there are no values.
-    fn total(&self) -> Result<Option<IntervalMonthDayNano>> {
+    /// The sum, or the average (`mean`); None where there are no values.
+    fn answer(&self, mean: bool) -> Result<Option<IntervalMonthDayNano>> {
         if self.count == 0 {
             return Ok(None);
         }
-        Ok(Some(IntervalMonthDayNano::new(int32(self.months)?, int32(self.days)?, self.nanos)))
+        let total = IntervalMonthDayNano::new(int32(self.months)?, int32(self.days)?, self.nanos);
+        if mean { divided(total, self.count as f64).map(Some) } else { Ok(Some(total)) }
     }
-
-    /// The average, or None where there are no values.
-    fn mean(&self) -> Result<Option<IntervalMonthDayNano>> { self.total()?.map(|t| divided(t, self.count as f64)).transpose() }
 }
 
 /// `sum(DISTINCT interval)` and `avg(DISTINCT interval)` as functions of their own, `pondra_sum_once` and `pondra_avg_once`: of
@@ -421,12 +445,12 @@ impl Accumulator for Spans {
         Ok(vec![ScalarValue::List(ScalarValue::new_list_nullable(&values, &interval_type()))])
     }
 
-    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::IntervalMonthDayNano(if self.mean { self.sum.mean()? } else { self.sum.total()? })) }
+    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::IntervalMonthDayNano(self.sum.answer(self.mean)?)) }
 
     fn size(&self) -> usize { size_of::<Self>() + self.seen.capacity() * size_of::<(i128, u64)>() + self.values.capacity() * size_of::<IntervalMonthDayNano>() }
 }
 
-/// The partial sums of `avg(interval)`'s state, the four Int64 columns of `state_fields`.
+/// The partial sums of an `IntervalSum`'s state, the four Int64 columns of `state_fields`.
 fn state(sums: &[Sum]) -> Vec<ArrayRef> {
     let column = |f: fn(&Sum) -> i64| Arc::new(sums.iter().map(f).collect::<Int64Array>()) as ArrayRef;
     vec![column(|s| s.months), column(|s| s.days), column(|s| s.nanos), column(|s| s.count)]
@@ -441,21 +465,24 @@ fn row(states: &[ArrayRef], r: usize) -> (i64, i64, i64, i64) {
     (v(0), v(1), v(2), v(3))
 }
 
-/// `avg(interval)` of one group, or of all rows (no GROUP BY).
-#[derive(Debug, Default)]
-struct Total(Sum);
+/// An `IntervalSum` of one group, or of all rows (no GROUP BY).
+#[derive(Debug)]
+struct Total {
+    sum: Sum,
+    mean: bool,
+}
 
 impl Accumulator for Total {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         for i in values[0].as_primitive::<IntervalMonthDayNanoType>().iter().flatten() {
-            self.0.add(Sum::of(i), 1)?;
+            self.sum.add(Sum::of(i), 1)?;
         }
         Ok(())
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         for i in values[0].as_primitive::<IntervalMonthDayNanoType>().iter().flatten() {
-            self.0.add(Sum::of(i), -1)?;
+            self.sum.add(Sum::of(i), -1)?;
         }
         Ok(())
     }
@@ -464,23 +491,26 @@ impl Accumulator for Total {
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         for r in 0..states[0].len() {
-            self.0.add(row(states, r), 1)?;
+            self.sum.add(row(states, r), 1)?;
         }
         Ok(())
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        Ok(state(&[self.0]).iter().map(|c| ScalarValue::try_from_array(c, 0)).collect::<Result<_>>()?)
+        Ok(state(&[self.sum]).iter().map(|c| ScalarValue::try_from_array(c, 0)).collect::<Result<_>>()?)
     }
 
-    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::IntervalMonthDayNano(self.0.mean()?)) }
+    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::IntervalMonthDayNano(self.sum.answer(self.mean)?)) }
 
     fn size(&self) -> usize { size_of::<Self>() }
 }
 
-/// `avg(interval)` per group: the sums in one Vec, a group at its index.
-#[derive(Debug, Default)]
-struct Totals(Vec<Sum>);
+/// An `IntervalSum` per group: the sums in one Vec, a group at its index.
+#[derive(Debug)]
+struct Totals {
+    sums: Vec<Sum>,
+    mean: bool,
+}
 
 /// The first `emit`'s groups out of `v`, which keeps the rest (`EmitTo::First` counts from 0).
 fn emit<T>(v: &mut Vec<T>, to: EmitTo) -> Vec<T> {
@@ -495,30 +525,30 @@ fn emit<T>(v: &mut Vec<T>, to: EmitTo) -> Vec<T> {
 
 impl GroupsAccumulator for Totals {
     fn update_batch(&mut self, values: &[ArrayRef], groups: &[usize], filter: Option<&BooleanArray>, total: usize) -> Result<()> {
-        self.0.resize(total, Sum::default());
+        self.sums.resize(total, Sum::default());
         let a = values[0].as_primitive::<IntervalMonthDayNanoType>();
         for (r, &g) in groups.iter().enumerate() {
             if a.is_valid(r) && filter.is_none_or(|f| f.is_valid(r) && f.value(r)) {
-                self.0[g].add(Sum::of(a.value(r)), 1)?;
+                self.sums[g].add(Sum::of(a.value(r)), 1)?;
             }
         }
         Ok(())
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef], groups: &[usize], total: usize) -> Result<()> {
-        self.0.resize(total, Sum::default());
+        self.sums.resize(total, Sum::default());
         for (r, &g) in groups.iter().enumerate() {
-            self.0[g].add(row(states, r), 1)?;
+            self.sums[g].add(row(states, r), 1)?;
         }
         Ok(())
     }
 
     fn evaluate(&mut self, to: EmitTo) -> Result<ArrayRef> {
-        let means = emit(&mut self.0, to).iter().map(Sum::mean).collect::<Result<Vec<_>>>()?;
-        Ok(Arc::new(IntervalMonthDayNanoArray::from(means)))
+        let answers = emit(&mut self.sums, to).iter().map(|s| s.answer(self.mean)).collect::<Result<Vec<_>>>()?;
+        Ok(Arc::new(IntervalMonthDayNanoArray::from(answers)))
     }
 
-    fn state(&mut self, to: EmitTo) -> Result<Vec<ArrayRef>> { Ok(state(&emit(&mut self.0, to))) }
+    fn state(&mut self, to: EmitTo) -> Result<Vec<ArrayRef>> { Ok(state(&emit(&mut self.sums, to))) }
 
     fn convert_to_state(&self, values: &[ArrayRef], filter: Option<&BooleanArray>) -> Result<Vec<ArrayRef>> {
         let a = values[0].as_primitive::<IntervalMonthDayNanoType>();
@@ -534,7 +564,7 @@ impl GroupsAccumulator for Totals {
         Ok(state(&sums))
     }
 
-    fn size(&self) -> usize { self.0.capacity() * size_of::<Sum>() }
+    fn size(&self) -> usize { self.sums.capacity() * size_of::<Sum>() }
 }
 
 /// The functions of this module, for the engine: `justify_hours`, `justify_days` and `justify_interval` of an interval, a
@@ -561,6 +591,22 @@ mod tests {
     const H: i64 = 3_600_000_000; // (microseconds, as Postgres keeps time)
     const M: i64 = 60_000_000;
     const S: i64 = 1_000_000;
+
+    /// An interval or a Duration is written as Postgres writes it, inside a list too; anything else stays as it is.
+    #[test]
+    fn spans_are_written_as_postgres_writes_them() {
+        use datafusion::arrow::array::ListArray;
+        use datafusion::arrow::buffer::OffsetBuffer;
+        let spans = Arc::new(IntervalMonthDayNanoArray::from(vec![Some(iv(14, 0, 2 * H)), None, Some(iv(0, -1, 0))])) as ArrayRef;
+        let gaps = Arc::new(DurationMicrosecondArray::from(vec![Some(26 * H), Some(-90 * S), None])) as ArrayRef;
+        let text = |a: &ArrayRef| spans_as_text(a).unwrap().as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect::<Vec<_>>();
+        assert_eq!(text(&spans), [Some("1 year 2 mons 02:00:00".into()), None, Some("-1 days".into())]);
+        assert_eq!(text(&gaps), [Some("1 day 02:00:00".into()), Some("-00:01:30".into()), None]);
+        let list = Arc::new(ListArray::new(Arc::new(Field::new_list_field(gaps.data_type().clone(), true)), OffsetBuffer::from_lengths([2, 1]), gaps.clone(), None)) as ArrayRef;
+        assert_eq!(text(spans_as_text(&list).unwrap().as_list::<i32>().values()), text(&gaps));
+        let whole = Arc::new(Int64Array::from(vec![1])) as ArrayRef;
+        assert_eq!(spans_as_text(&whole).unwrap().data_type(), &DataType::Int64);
+    }
 
     /// An interval of months, days and microseconds, as Postgres's fields are.
     fn iv(m: i32, d: i32, us: i64) -> IntervalMonthDayNano { IntervalMonthDayNano::new(m, d, us * 1000) }
@@ -701,7 +747,7 @@ mod tests {
     #[test]
     fn avg_as_postgres() {
         let avg_of = |items: &[Option<IntervalMonthDayNano>]| -> Option<IntervalMonthDayNano> {
-            let mut t = Total::default();
+            let mut t = Total { sum: Sum::default(), mean: true };
             t.update_batch(&[Arc::new(IntervalMonthDayNanoArray::from(items.to_vec()))]).unwrap();
             match t.evaluate().unwrap() {
                 ScalarValue::IntervalMonthDayNano(v) => v,
@@ -713,6 +759,14 @@ mod tests {
         assert_eq!(avg_of(&[Some(iv(1, 0, -H)), Some(iv(0, 0, 0))]), Some(iv(0, 15, -30 * M))); // '15 days -00:30:00'
         assert_eq!(avg_of(&[None]), None, "no values is NULL");
         assert_eq!(avg_of(&[]), None);
+        // the sum it divides: '1 mon 2 days 03:00:00', and past a field's 32 bits it is refused
+        let sum_of = |items: Vec<Option<IntervalMonthDayNano>>| {
+            let mut t = Total { sum: Sum::default(), mean: false };
+            t.update_batch(&[Arc::new(IntervalMonthDayNanoArray::from(items))]).and_then(|_| t.evaluate())
+        };
+        assert_eq!(sum_of(vec![Some(iv(1, 0, 0)), None, Some(iv(0, 2, 3 * H))]).unwrap(), ScalarValue::IntervalMonthDayNano(Some(iv(1, 2, 3 * H))));
+        assert_eq!(sum_of(vec![None]).unwrap(), ScalarValue::IntervalMonthDayNano(None));
+        assert_eq!(msg(sum_of(vec![Some(iv(0, i32::MAX, 0)), Some(iv(0, 1, 0))]).unwrap_err()), "interval out of range");
     }
 
     /// The functions as DataFusion runs them over columns: the justifications, `*` and `/` by a column (a NULL row, and a

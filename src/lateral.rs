@@ -17,7 +17,6 @@ use datafusion::logical_expr::{Expr, Filter, Join, JoinType, LogicalPlan, Projec
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
 use datafusion::sql::sqlparser::ast::{self, FunctionArg, FunctionArgExpr, Statement, Visitor, VisitorMut};
-use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -462,7 +461,7 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
         Some(a) => ast::TableAlias { explicit: a.explicit, name: a.name, columns: vec![], at: None },
         None => ast::TableAlias { explicit: false, name: call.name.clone(), columns: vec![], at: None },
     };
-    let mut stmts = Parser::parse_sql(&GenericDialect {}, &body)?;
+    let mut stmts = crate::parsed::once(&body)?;
     let Some(Statement::Query(subquery)) = stmts.pop() else { return Ok(None) };
     Ok(Some(ast::TableFactor::Derived { lateral: reads, subquery, alias: Some(alias), sample: None }))
 }
@@ -512,6 +511,7 @@ fn reads_column(e: &ast::Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     use datafusion::execution::SessionStateBuilder;
     use datafusion::prelude::{SessionConfig, SessionContext};
     use datafusion::sql::parser::DFParser;

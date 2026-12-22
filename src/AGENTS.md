@@ -113,5 +113,5 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
 - `docs/agents/invariants/databases-branches-and-apply.md` (29): clones and branches, apply and projects, protected databases, Git folders, sharing, backups (`branch.rs`, `apply.rs`, `project.rs`, `protect.rs`, `git.rs`, `shares.rs`, `sharing.rs`, `backup.rs`)
 - `docs/agents/invariants/history-and-audit.md` (6): `pondra.history`, `pondra.audit`, the requests a statement made (`history.rs`, `audit.rs`, `requests.rs`)
 - `docs/agents/invariants/nodes-and-the-library.md` (26): starting and stopping a node, settings, runtimes and threads, the command line, services, draining, the library in a host's process (`node.rs`, `node/`, `lifecycle.rs`, `spawns.rs`, `env.rs`, `cli.rs`, `library.rs`, `drain.rs`, `capi/`)
-- `docs/agents/invariants/memory-and-spill.md` (11): the memory line, what a window, sort or median holds, spilling, giving memory back (`oom.rs`, `held.rs`, `frugal.rs`, `spill.rs`)
+- `docs/agents/invariants/memory-and-spill.md` (12): the memory line, what a window, sort or median holds, spilling, giving memory back (`oom.rs`, `held.rs`, `frugal.rs`, `spill.rs`)
 - `docs/agents/invariants/console-and-page.md` (9): the console's files, budget, registry and settings, what loads later (`console.rs`, `src/console/`)

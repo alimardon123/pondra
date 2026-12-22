@@ -1211,7 +1211,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn what_a_scope_costs() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             let dir = std::env::temp_dir().join(format!("pondra-scope-costs-{}", uuid::Uuid::new_v4()));
             let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             const N: u32 = 4000;
@@ -1225,7 +1225,7 @@ mod tests {
             println!("onto, a lake.session()'s sequences told: {ns:.0} ns each");
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 }

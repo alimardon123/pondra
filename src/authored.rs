@@ -175,7 +175,7 @@ fn ended(q: &str) -> Option<String> {
 }
 
 /// `q` read back as one query, printed as Pondra keeps a view's query.
-pub(crate) fn reprint(q: &str) -> Option<String> { Parser::new(&GenericDialect {}).try_with_sql(q).and_then(|mut p| p.parse_query()).map(|q| crate::text::print(&q)).ok() }
+pub(crate) fn reprint(q: &str) -> Option<String> { crate::parsed::query(q).map(|q| crate::text::print(&q)).ok() }
 
 /// Does `text` read as exactly `query`? As it is (its comments and layout left out), or, for a statement the front reads
 /// in Pondra's words (another database's forms: `friendly.rs`), once read so. A text that calls a routine isn't taken
@@ -193,7 +193,7 @@ pub async fn proved(lake: &crate::store::Lake, text: &str, query: &str, material
     }
     let kind = if materialized { "MATERIALIZED VIEW" } else { "VIEW" };
     let Ok(read) = crate::front::expand(&host, &format!("CREATE {kind} pondra_authored AS {text}"), &std::collections::HashMap::new()).await else { return false };
-    matches!(Parser::parse_sql(&GenericDialect {}, &read).as_deref(), Ok([ast::Statement::CreateView(v)]) if v.query.to_string() == query)
+    matches!(crate::parsed::once(&read).as_deref(), Ok([ast::Statement::CreateView(v)]) if v.query.to_string() == query)
 }
 
 /// `text` with its outputs in `order` (the place each now comes from), as `rules::alter::moved` puts them: each item
@@ -201,7 +201,7 @@ pub async fn proved(lake: &crate::store::Lake, text: &str, query: &str, material
 /// its comments (those on the lines above it, in it, and after it on its line), and an `ORDER BY 2` or `GROUP BY 1`
 /// renumbered. None when it can't be followed so; the caller proves what it gives (`proved`).
 pub fn moved(text: &str, order: &[usize]) -> Option<String> {
-    let q = Parser::new(&GenericDialect {}).try_with_sql(text).and_then(|mut p| p.parse_query()).ok()?;
+    let q = crate::parsed::query(text).ok()?;
     let toks = located(text)?;
     let mut m = Mover { at: crate::text::Offsets::of(text), toks, order, edits: vec![] };
     m.query(&q)?;

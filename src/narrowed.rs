@@ -1,5 +1,5 @@
-//! A cast of a decimal that rounds, as a function of its own (`pondra_narrowed`): one to fewer decimals (`CAST(d AS DECIMAL(9,
-//! 0))`), and one of 16 digits or more to a float.
+//! A cast that gives a value less than it had, as a function of its own (`pondra_narrowed`): a decimal's to fewer decimals
+//! (`CAST(d AS DECIMAL(9, 0))`), one's of 16 digits or more to a float, and a timestamp's to a TIME.
 //!
 //! - A filter on it has to ask for the values that round there. DataFusion moves a cast over to the literal it is compared with
 //!   (`CAST(d AS DECIMAL(9, 0)) = 0` as `d = 0.0`), which is right only for a cast that loses nothing: 0.1 and 0.4 were not
@@ -8,6 +8,9 @@
 //! - A decimal is the float nearest to it (`nearest`), as Postgres, DuckDB and the float's own text have it. Arrow divides the
 //!   digits by their scale, which rounds twice past 15 digits: `0.12345678901234567`, a DOUBLE's shortest text, was stored as
 //!   the DOUBLE beside it, and a row was not found by its own digits, one time in ten.
+//! - A timestamp's time of day starts again each day. DataFusion reads any cast of one time to another as keeping the order,
+//!   so a file whose timestamps went from 22:00 to 01:00 of the next day was skipped for `ts::time > '23:00'`, and rows in
+//!   the order of a timestamp were taken for sorted by its time.
 use pondra_base::columnar::answered;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::compute::cast;
@@ -22,7 +25,7 @@ use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, ScalarFunctio
 use datafusion::prelude::SessionContext;
 use std::sync::{Arc, LazyLock};
 
-/// `pondra_narrowed(x, NULL::t)`: x cast to t, a decimal or a float, refused where it doesn't fit; `pondra_try_narrowed`
+/// `pondra_narrowed(x, NULL::t)`: x cast to t, a decimal, a float or a TIME, refused where it doesn't fit; `pondra_try_narrowed`
 /// (`lenient`, under a TRY_CAST) gives NULL for it instead.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Narrowed {
@@ -149,26 +152,29 @@ fn rounding_to(answer: &ScalarValue, from: &DataType) -> Option<(ScalarValue, Sc
     Some((value(first)?, value(after)?))
 }
 
-/// Whether `e` casts something to a decimal (a constant is as Arrow rounds it) or to a float: what `rounded` may change.
+/// Whether a cast of a `from` to a `to` starts again each day: a timestamp's time.
+fn daily(from: &DataType, to: &DataType) -> bool { matches!((from, to), (DataType::Timestamp(..), DataType::Time32(_) | DataType::Time64(_))) }
+
+/// Whether `e` casts something to a decimal (a constant is as Arrow rounds it), to a float or to a TIME: what `rounded` may change.
 pub(crate) fn may_round(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, expr, .. }) | Expr::TryCast(TryCast { field, expr, .. })
-        if matches!(field.data_type(), DataType::Float32 | DataType::Float64) || scale(field.data_type()).is_some() && !matches!(expr.as_ref(), Expr::Literal(..)))
+        if matches!(field.data_type(), DataType::Float32 | DataType::Float64 | DataType::Time32(_) | DataType::Time64(_)) || scale(field.data_type()).is_some() && !matches!(expr.as_ref(), Expr::Literal(..)))
 }
 
-/// A cast of a decimal to one of fewer decimals, or to a float Arrow may miss, as its `pondra_narrowed` (in `casts::Rounds`); a
-/// constant's as the float it is, for what reads a literal.
+/// A cast of a decimal to one of fewer decimals, or to a float Arrow may miss, or of a timestamp to a TIME, as its
+/// `pondra_narrowed` (in `casts::Rounds`); a constant's as the float or the TIME it is, for what reads a literal.
 pub(crate) fn rounded(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let (value, to, lenient) = match &e {
         Expr::Cast(c) if may_round(&e) => (&c.expr, c.field.data_type(), false),
         Expr::TryCast(c) if may_round(&e) => (&c.expr, c.field.data_type(), true),
         _ => return Ok(Transformed::no(e)),
     };
-    let loses = |from: DataType| misses(&from, to) || scale(&from).zip(scale(to)).is_some_and(|(from, to)| from > to);
+    let loses = |from: DataType| misses(&from, to) || daily(&from, to) || scale(&from).zip(scale(to)).is_some_and(|(from, to)| from > to);
     if !value.get_type(schema).is_ok_and(loses) {
         return Ok(Transformed::no(e));
     }
     if let Expr::Literal(v, m) = value.as_ref() {
-        return Ok(Transformed::yes(Expr::Literal(ScalarValue::try_from_array(&nearest(&v.to_array()?, to)?, 0)?, m.clone())));
+        return Ok(Transformed::yes(Expr::Literal(ScalarValue::try_from_array(&crate::leaves::cast_as(&v.to_array()?, to, lenient)?, 0)?, m.clone())));
     }
     let to = Expr::Literal(ScalarValue::try_from(to)?, None);
     Ok(Transformed::yes(match e {

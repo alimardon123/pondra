@@ -54,6 +54,10 @@ pub(crate) static OURS: &[RefusedName] = &[
 /// stood stays, and any other error is as it was.
 pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterator<Item = &'a str>) -> datafusion::error::DataFusionError {
     use datafusion::{common::{Column, Diagnostic, SchemaError}, error::DataFusionError};
+    let placed = |plain: DataFusionError| match e.diagnostic().cloned() {
+        Some(d) => plain.with_diagnostic(d),
+        None => plain,
+    };
     // (an Arrow type's name in a cast, `CAST(x AS Utf8)`: its one name, which CAST takes, `text`; another type name is as it was)
     let arrow = match e.find_root() {
         DataFusionError::NotImplemented(said) => said.strip_prefix("Unsupported SQL type "),
@@ -65,10 +69,7 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
             return e;
         }
         let plain = DataFusionError::Plan(format!("type \"{t}\" does not exist: write {named} ({t} is Arrow's name for it)"));
-        return match e.diagnostic().cloned() {
-            Some(d) => plain.with_diagnostic(d),
-            None => plain,
-        };
+        return placed(plain);
     }
     // (a column named alone that isn't there: the ones that are, and the one it may have meant, named as a query writes
     // them, `category` and not `s.category`, where no other has that name)
@@ -82,12 +83,14 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
         }
         let valid_fields = valid_fields.iter().map(|c| if alone(c) { Column::new_unqualified(&c.name) } else { c.clone() }).collect();
         let plain = DataFusionError::SchemaError(Box::new(SchemaError::FieldNotFound { field: field.clone(), valid_fields }), Box::new(None));
-        return match e.diagnostic().cloned() {
-            Some(d) => plain.with_diagnostic(d),
-            None => plain,
-        };
+        return placed(plain);
     }
     let DataFusionError::Plan(said) = e.find_root() else { return e };
+    // (a column beside a GROUP BY that doesn't have it: Postgres's words, where DataFusion's speak of a wildcard)
+    if let Some((column, _)) = said.split_once(": While expanding wildcard, column \"").and_then(|(_, r)| r.split_once("\" must appear in the GROUP BY clause")) {
+        let plain = DataFusionError::Plan(format!("column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function (any_value({column}) takes one row's value)"));
+        return placed(plain);
+    }
     let Some((name, _)) = said.strip_prefix("Invalid function '").and_then(|r| r.split_once('\'')) else { return e };
     let name = name.to_string();
     // (a function the spark set adds, in a build without it: refused by name, not hinted; `kept::spark_function`)
@@ -128,15 +131,30 @@ pub const NAMES: &[&str] = &[
     "countif", "count_if", "isodow", "regexp_full_match", "make_timestamp", "time_bucket", "list_aggregate",
     "list_aggr", "array_aggregate", "array_aggr", "aggregate", "list_count", "json_group_structure", "list_unique",
     "array_unique", "list_reverse_sort", "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape",
-    "not_ilike_escape", "constant_or_null", "array_slice", "list_slice", "list_last", "list_string_agg",
+    "not_ilike_escape", "constant_or_null", "array_slice", "list_slice", "list_first", "list_last", "array_push_front", "list_string_agg",
     "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "age",
     "date", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date",
     "format_timestamp", "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "grouping_id",
-    "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek", "julian",
+    "strlen", "even", "prefix", "suffix", "unicode", "ord", "dayofmonth", "weekofyear", "yearweek",
     "to_years", "to_months", "to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds",
     "to_microseconds", "to_decades", "to_centuries", "to_millennia", "geomean", "geometric_mean", "list_sort",
-    "array_sort", "to_base64", "base64", "from_base64", "monthname", "timezone",
+    "array_sort", "to_base64", "base64", "from_base64", "monthname", "timezone", "num_nulls",
+    "num_nonnulls",
 ];
+
+/// The items of an array written in the call, each as its text: of an `ARRAY[2, 3]`, or of a `'{2,3}'` whose items are whole
+/// numbers, cast or not. None for anything else.
+fn items_written(e: &Expr) -> Option<Vec<String>> {
+    match e {
+        Expr::Array(d) => Some(d.elem.iter().map(|e| e.to_string()).collect()),
+        Expr::Nested(e) | Expr::Cast { expr: e, .. } => items_written(e),
+        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => {
+            let items = s.trim().strip_prefix('{')?.strip_suffix('}')?;
+            items.split(',').map(|i| i.trim().parse::<i64>().ok().map(|i| i.to_string())).collect()
+        }
+        _ => None,
+    }
+}
 
 /// The text `name(args)` is, or None: not one of these, or not with these arguments.
 pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
@@ -240,7 +258,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (a NULL map is NULL; a key's value is compared as IS NOT DISTINCT FROM, so a NULL value matches a NULL one)
         ("map_contains_value", 2) => format!("array_has(map_values({}), {})", t[0], t[1]),
         ("map_contains_entry", 3) => format!(
-            "CASE WHEN {0} IS NULL THEN NULL ELSE cardinality(map_extract({0}, {1})) > 0 AND array_element(map_extract({0}, {1}), 1) IS NOT DISTINCT FROM {2} END",
+            "CASE WHEN {0} IS NULL THEN NULL ELSE map_contains({0}, {1}) AND array_element(map_extract({0}, {1}), 1) IS NOT DISTINCT FROM {2} END",
             t[0], t[1], t[2]
         ),
         // (NULL matches NULL in DECODE, as Snowflake and Oracle have it)
@@ -251,10 +269,16 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         }
         ("array_construct", _) => format!("make_array({})", list(a)),
         // (Postgres's array of an array's dimensions, each an argument: how deep the answer nests is in the call)
-        ("array_fill", 2) => match a[1] {
-            Expr::Array(d) if !d.elem.is_empty() => format!("pondra_array_fill({}, {})", t[0], list(&d.elem.iter().collect::<Vec<_>>())),
-            _ => format!("pondra_array_fill({}, {})", t[0], t[1]),
-        },
+        ("array_fill", 2 | 3) => {
+            // (where its places begin, the third argument: every array here begins at 1)
+            if a.get(2).is_some_and(|from| !items_written(from).is_some_and(|b| b.iter().all(|b| b == "1"))) {
+                return Err(crate::codes::coded("0A000", "array_fill's lower bounds are all 1 here, written in the call: leave them out"));
+            }
+            match items_written(a[1]).filter(|d| !d.is_empty()) {
+                Some(d) => format!("pondra_array_fill({}, {})", t[0], d.join(", ")),
+                None => format!("pondra_array_fill({}, {})", t[0], t[1]),
+            }
+        }
         ("array_size", 1) => format!("array_length({})", t[0]),
         // (a pair whose value is NULL is left out, as Snowflake leaves it)
         ("object_construct", n) if n % 2 == 0 => format!("json_strip_nulls(json_build_object({}))", list(a)),
@@ -265,6 +289,13 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("try_convert", 2) => format!("TRY_CAST({} AS {})", t[1], t[0]), // (a literal's: `TRY_CONVERT(INT, x)` is `friendly`'s refusal)
         ("getdate" | "sysdatetime", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
         ("eomonth", 1) => format!("CAST(date_trunc('month', {}) + INTERVAL '1 month' - INTERVAL '1 day' AS DATE)", t[0]),
+        // (Postgres's: how many of the values are NULL, or aren't)
+        ("num_nulls" | "num_nonnulls", 1..) => {
+            let is = if name == "num_nulls" { "IS NULL" } else { "IS NOT NULL" };
+            format!("({})", t.iter().map(|x| format!("CAST(({x}) {is} AS INT)")).collect::<Vec<_>>().join(" + "))
+        }
+        // (a unit in the plural, as Postgres and DuckDB read it)
+        ("date_trunc" | "datetrunc", 2) if string(a[0]).is_some_and(|p| plural(p).is_some()) => format!("date_trunc({}, {})", quote(string(a[0]).and_then(plural).unwrap_or_default()), t[1]),
         // (a literal NULL part is a NULL answer, typed as DuckDB types it: date_part's a DOUBLE, date_trunc's a TIMESTAMP, the
         // differences' a BIGINT; a NULL part that is a column is DuckDB's, not taken here)
         ("date_part" | "datepart", 2) if is_null(a[0]) => "CAST(NULL AS DOUBLE)".into(),
@@ -444,6 +475,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("array_slice" | "list_slice", 4) => format!("({})[{}:{}:{}]", t[0], t[1], t[2], t[3]),
         // (DuckDB's list_last, which takes the last item as it is, NULL or not, and list_string_agg, which takes no separator)
         ("list_last", 1) => format!("array_element({}, -1)", t[0]),
+        // (DuckDB's list_first of one argument is its first item, as list_last's is its last; DuckDB's array_push_front takes the list
+        // first, where array_prepend takes the element first)
+        ("list_first", 1) => format!("array_element({}, 1)", t[0]),
+        ("array_push_front", 2) => format!("array_prepend({}, {})", t[1], t[0]),
         ("list_string_agg", 1) => joined(t[0].as_str(), "','"),
         // (DuckDB's list_select(list, indices): the list's items at the indices, a NULL where an index is outside the list
         // (0, or a negative one, which `[i]` would count from the end) and NULL where the list is NULL; a NULL index is NULL)
@@ -516,8 +551,6 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("weekofyear", 1) => format!("CAST(date_part('week', {}) AS BIGINT)", t[0]),
         // (the ISO year and week as one number: 2027-01-01 is week 53 of 2026, 202653)
         ("yearweek", 1) => format!("CAST(date_part('isoyear', {0}) * 100 + date_part('week', {0}) AS BIGINT)", t[0]),
-        // (the Julian day with the day's fraction, as DuckDB keeps it for a moment with a time: 2440588.25 at 06:00 on 1970-01-01)
-        ("julian", 1) => format!("(CAST({} AS DOUBLE) / 86400000000 + 2440588)", micros(&format!("CAST({} AS TIMESTAMP(6))", t[0]))),
         // (a number of units as an interval; a fraction is taken where Pondra's intervals take one, which DuckDB's years, months, weeks and days refuse;
         // the number read as a DOUBLE, as interval_mul reads it, so a NULL is a NULL interval; past what an interval holds is refused, 22008)
         ("to_years" | "to_months" | "to_weeks" | "to_days" | "to_hours" | "to_minutes" | "to_seconds" | "to_milliseconds" | "to_microseconds" | "to_decades" | "to_centuries" | "to_millennia", 1) => {
@@ -608,6 +641,11 @@ fn dated(e: &Expr) -> bool {
     }
 }
 
+
+/// A part `date_trunc` takes, of its name in the plural.
+fn plural(part: &str) -> Option<&'static str> {
+    ["year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond"].into_iter().find(|one| part.trim().to_lowercase().strip_suffix('s') == Some(one))
+}
 
 /// A bare word's text, in lower case (`weekday`, `MONTH`).
 fn word(e: &Expr) -> Option<String> {
@@ -1147,6 +1185,15 @@ mod duck {
     }
 
     impl Counted {
+        /// Each value of `values`, `times` of its place more; -0.0 and 0.0 are one, as `=` has them.
+        fn add(&mut self, values: &ArrayRef, times: impl Fn(usize) -> u64) -> Result<()> {
+            let values = crate::order_keys::zeroed(values);
+            for i in (0..values.len()).filter(|&i| values.is_valid(i)) {
+                *self.counts.entry(ScalarValue::try_from_array(&values, i)?).or_default() += times(i);
+            }
+            Ok(())
+        }
+
         /// The values in order, and their counts.
         fn sorted(&self) -> (Vec<ScalarValue>, Vec<u64>) {
             let mut all: Vec<(&ScalarValue, &u64)> = self.counts.iter().collect();
@@ -1156,20 +1203,13 @@ mod duck {
     }
 
     impl Accumulator for Counted {
-        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-            for i in (0..values[0].len()).filter(|&i| values[0].is_valid(i)) {
-                *self.counts.entry(ScalarValue::try_from_array(&values[0], i)?).or_default() += 1;
-            }
-            Ok(())
-        }
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.add(&values[0], |_| 1) }
         fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
             let (keys, counts) = (states[0].as_list::<i32>(), states[1].as_list::<i32>());
             for row in (0..keys.len()).filter(|&r| keys.is_valid(r)) {
-                let (k, n) = (keys.value(row), counts.value(row));
+                let n = counts.value(row);
                 let n = n.as_primitive::<UInt64Type>();
-                for j in 0..k.len() {
-                    *self.counts.entry(ScalarValue::try_from_array(&k, j)?).or_default() += n.value(j);
-                }
+                self.add(&keys.value(row), |i| n.value(i))?;
             }
             Ok(())
         }
@@ -1943,7 +1983,6 @@ mod tests {
     /// DuckDB's functions that are other functions' text: one call of each, written as Pondra's own names write it.
     #[test]
     fn duckdbs_names_written_as_pondras() {
-        let us = |x: &str| format!("(CAST(date_part('epoch', date_trunc('minute', {x})) AS BIGINT) * 1000000 + CAST(date_part('microsecond', {x}) AS BIGINT))");
         assert_eq!(said("sign(x)"), None, "sign is its own function, Postgres's (duck_math)");
         assert_eq!(said("strlen(s)").unwrap(), "CAST(octet_length(s) AS BIGINT)");
         assert_eq!(said("even(x)").unwrap(), "CASE WHEN CAST(x AS DOUBLE) >= 0 THEN ceil(CAST(x AS DOUBLE) / 2) * 2 ELSE floor(CAST(x AS DOUBLE) / 2) * 2 END");
@@ -1954,7 +1993,7 @@ mod tests {
         assert_eq!(said("dayofmonth(d)").unwrap(), "CAST(date_part('day', d) AS BIGINT)");
         assert_eq!(said("weekofyear(d)").unwrap(), "CAST(date_part('week', d) AS BIGINT)");
         assert_eq!(said("yearweek(d)").unwrap(), "CAST(date_part('isoyear', d) * 100 + date_part('week', d) AS BIGINT)");
-        assert_eq!(said("julian(d)").unwrap(), format!("(CAST({} AS DOUBLE) / 86400000000 + 2440588)", us("CAST(d AS TIMESTAMP(6))")));
+        assert_eq!(said("num_nulls(a, 1)").unwrap(), "(CAST((a) IS NULL AS INT) + CAST((1) IS NULL AS INT))");
         // (the moments are microseconds, TIMESTAMP(6), as DuckDB's; a literal NULL part is a NULL of the type DuckDB gives it)
         assert_eq!(said("current_localtimestamp()").unwrap(), "CAST(now() AS TIMESTAMP(6))");
         assert_eq!(said("getdate()").unwrap(), "CAST(now() AS TIMESTAMP(6))");

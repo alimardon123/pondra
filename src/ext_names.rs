@@ -112,6 +112,30 @@ pub fn table(t: &TableFactor, formats: &[FormatAdded]) -> Result<Option<String>>
     Ok(Some(name(&Spec { urls, format: format.into(), options })))
 }
 
+/// The name a FROM's files go by where it gives them none, as DuckDB has it: a file's own up to its first dot
+/// (`'sales/Orders.v2.csv'` is `orders`), a reader's (`read_csv(…)` is `read_csv`), a table's of an attached catalog. None for a
+/// pattern of files, which DuckDB gives no name either, and for what isn't files.
+pub(crate) fn called(t: &TableFactor, outside: &[(String, Attached)], formats: &[FormatAdded]) -> Option<String> {
+    let TableFactor::Table { name, args, alias: None, .. } = t else { return None };
+    match &name.0[..] {
+        [f] if args.is_some() => {
+            let f = f.to_string().to_lowercase();
+            (reader(&f).is_some() || f.strip_prefix("read_").is_some_and(|n| formats.iter().any(|a| a.name == n))).then_some(f)
+        }
+        [file] => {
+            let file = &file.as_ident().filter(|i| i.quote_style == Some('\''))?.value;
+            let path = path_of(file);
+            let own = path.trim_end_matches('/').rsplit('/').next()?.split('.').next()?;
+            (glob_at(file).is_none() && !own.is_empty()).then(|| own.to_string())
+        }
+        [catalog, .., t] if args.is_none() => {
+            let catalog = crate::text::ident(catalog.as_ident()?);
+            outside.iter().any(|(n, _)| *n == catalog).then(|| t.as_ident().map(crate::text::ident)).flatten()
+        }
+        _ => None,
+    }
+}
+
 /// The format a built-in read function reads (`read_csv` and DuckDB's `read_csv_auto`: csv), None for any other name.
 pub(crate) fn reader(f: &str) -> Option<&'static str> {
     Some(match f {

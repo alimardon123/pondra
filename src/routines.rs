@@ -186,7 +186,7 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 r.returns = Some(p.parse_data_type()?.to_string());
             }
         } else if !procedure && p.parse_keyword(Keyword::RETURN) {
-            (body, expression) = (Some(crate::text::print(&p.parse_expr()?)), true);
+            (body, expression) = (Some(crate::text::print(&crate::parsed::next_expression(p)?)), true);
         } else if p.parse_keyword(Keyword::AS) {
             body = match text_of(p)? {
                 Some(t) => Some(t),
@@ -197,11 +197,11 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 }
                 None if p.parse_keyword(Keyword::TABLE) => {
                     r.kind = Kind::Table; // (DuckDB's: CREATE FUNCTION f(x) AS TABLE SELECT …)
-                    Some(crate::text::print(&p.parse_query()?))
+                    Some(crate::text::print(&crate::parsed::next_query(p)?))
                 }
                 None => {
                     expression = true; // (DuckDB's: CREATE FUNCTION f(x) AS x + 1)
-                    Some(crate::text::print(&p.parse_expr()?))
+                    Some(crate::text::print(&crate::parsed::next_expression(p)?))
                 }
             };
         } else if let Some(k) = p.parse_one_of_keywords(&[Keyword::IMMUTABLE, Keyword::STABLE, Keyword::VOLATILE]) {
@@ -919,8 +919,8 @@ pub fn unbound(names: &[String], why: Option<String>) -> anyhow::Error {
     if n.starts_with(|c: char| c.is_ascii_digit()) {
         return crate::codes::coded("42P02", format!("no value for {} (give it one)", names.join(", "))); // (`$1`: the request's own, never declared)
     }
-    let literal = |v: String| if v.parse::<f64>().is_ok() { v } else { quote(&v) };
-    let setting = crate::set::shown(n).map(|v| format!("; SET {n} = … made a setting, not a variable: ${n} = {} makes one", literal(v))).unwrap_or_default();
+    let written = |v: String| if v.parse::<f64>().is_ok() { v } else { quote(&v) };
+    let setting = crate::set::shown(n).map(|v| format!("; SET {n} = … made a setting, not a variable: ${n} = {} makes one", written(v))).unwrap_or_default();
     crate::codes::coded("42P02", format!("no value for {} (give it one, or declare it: DECLARE {first} = …{setting})", names.join(", "))) // (undefined_parameter)
 }
 
@@ -1278,6 +1278,13 @@ impl Who {
         let by = self.by.clone().unwrap_or_else(|| crate::auth::Principal { name: String::new(), ..crate::auth::Principal::token(self.role) });
         crate::auth::Principal { role: self.role, scope: self.scope.clone(), ..by }
     }
+
+    /// The token the Python code it runs calls back with (`auth::lend`): its sign-in's, with this call's role and scope, as
+    /// `asker` says it. So what a migration's procedure writes is by whoever applies, who holds APPLY and not Admin, as the
+    /// apply's own statements are (`apply::raised`), never by the node. The node's own work's (no sign-in): its role's.
+    pub fn lend(&self, home: &Lake) -> crate::auth::Lease {
+        crate::auth::lend(home, self.by.as_ref().map(|_| self.asker()), self.role, self.files)
+    }
 }
 
 
@@ -1411,7 +1418,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
         });
     }
     if crate::script::is(sql) {
-        return Ok(called(Box::pin(crate::script::run(app, sql, &HashMap::new(), who, job)).await?)); // (a block, a branch, a loop, PRINT…: ADR-045)
+        return Ok(called(Box::pin(crate::script::run(app, sql, &HashMap::new(), who, job, false)).await?)); // (a block, a branch, a loop, PRINT…: ADR-045)
     }
     if let Some(c) = crate::vars::change(sql) {
         let kind = c.kind();
@@ -1568,7 +1575,7 @@ pub fn several(sql: &str) -> bool {
     if !takes_apart(sql) {
         return false;
     }
-    match Parser::parse_sql(&GenericDialect {}, sql).as_deref() {
+    match crate::parsed::once(sql).as_deref() {
         Ok([Statement::AlterTable(a)]) => a.operations.len() > 1,
         Ok([Statement::Drop { cascade, .. }]) => *cascade,
         Ok([Statement::DropFunction(f)]) => f.drop_behavior == Some(ast::DropBehavior::Cascade),
@@ -1579,7 +1586,7 @@ pub fn several(sql: &str) -> bool {
 
 /// `ALTER TABLE t a1, a2, …` as one statement per action, when there is more than one.
 fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
-    let Ok(mut stmts) = Parser::parse_sql(&GenericDialect {}, sql) else { return None };
+    let Ok(mut stmts) = crate::parsed::once(sql) else { return None };
     let [Statement::AlterTable(a)] = &mut stmts[..] else { return None };
     if a.operations.len() < 2 {
         return None;
@@ -1596,7 +1603,7 @@ fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
 /// PROCEDURE): the views that read or call the dropped object, each after the views that read them (Postgres's order), then the
 /// object itself. A task that reads or calls it can't be dropped by this statement, and says so before anything runs.
 async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Option<String>)>>> {
-    let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, sql) else { return Ok(None) };
+    let Ok(stmts) = crate::parsed::once(sql) else { return Ok(None) };
     if let [Statement::Drop { object_type: ast::ObjectType::Schema, if_exists, names, cascade: true, .. }] = &stmts[..] {
         let [name] = &names[..] else { return Ok(None) };
         return schema_steps(lake, name, *if_exists).await;
@@ -1653,7 +1660,7 @@ async fn schema_steps(lake: &Lake, name: &ast::ObjectName, if_exists: bool) -> R
 
 /// Whether `sql` is a DROP SCHEMA … CASCADE, the statement `schema_steps` ends its plan with (`steps`).
 fn schema_cascade(sql: &str) -> bool {
-    matches!(Parser::parse_sql(&GenericDialect {}, sql).as_deref(), Ok([Statement::Drop { object_type: ast::ObjectType::Schema, cascade: true, .. }]))
+    matches!(crate::parsed::once(sql).as_deref(), Ok([Statement::Drop { object_type: ast::ObjectType::Schema, cascade: true, .. }]))
 }
 
 /// `EXPLAIN DROP … CASCADE` (M13b): the drops it would make, in their order (`cascade_steps`: the readers, deepest first,
@@ -1755,17 +1762,17 @@ async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, jo
 /// (`{job}:{i}`): the script run again with the same job applies each write once.
 /// `params` are the values it was given (`vars.rs`): `$name` is one until something sets it, and a
 /// `DECLARE` takes one in place of its default.
-pub async fn script(app: &App, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Answer> {
+pub async fn script(app: &App, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, who: Who, job: Option<String>, sent: bool) -> Result<Answer> {
     crate::dialect_stmts::refused(sql)?; // (another database's statement anywhere in it: refused by name before any of it runs, at every door that runs a script, `dialect_stmts.rs`)
-    let go = script_of(app, sql, views, who, job);
+    let go = script_of(app, sql, views, who, job, sent);
     match crate::vars::in_run() && params.is_empty() {
         true => go.await, // (a file run's cell, a lent connection's request: the run's values)
         false => crate::vars::run(params.clone(), go).await, // (with no session, a DECLARE says it needs one)
     }
 }
 
-async fn script_of(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Answer> {
-    crate::script::run(app, sql, views, who, job).await // (each statement prepared and run by `one`, blocks as they say)
+async fn script_of(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>, sent: bool) -> Result<Answer> {
+    crate::script::run(app, sql, views, who, job, sent).await // (each statement prepared and run by `one`, blocks as they say)
 }
 
 /// `CALL name(…)`: the procedure's name and arguments, if `sql` is one.
@@ -1773,7 +1780,7 @@ pub fn call_of(sql: &str) -> Option<(String, Vec<FunctionArg>)> {
     if !crate::text::first_word(sql).get(..4)?.eq_ignore_ascii_case("call") {
         return None;
     }
-    match Parser::parse_sql(&GenericDialect {}, sql).ok()?.pop()? {
+    match crate::parsed::once(sql).ok()?.pop()? {
         Statement::Call(f) => Some((object(&f.name), match f.args {
             FunctionArguments::List(l) => l.args,
             _ => vec![],
@@ -1794,7 +1801,7 @@ pub fn start_of(sql: &str) -> Option<(String, Vec<FunctionArg>, String)> {
     if !sql.to_lowercase().contains("pondra.start") {
         return None;
     }
-    let Statement::Query(q) = Parser::parse_sql(&GenericDialect {}, sql).ok()?.pop()? else { return None };
+    let Statement::Query(q) = crate::parsed::once(sql).ok()?.pop()? else { return None };
     let ast::SetExpr::Select(s) = &*q.body else { return None };
     let (f, column) = match &s.projection[..] {
         [ast::SelectItem::UnnamedExpr(Expr::Function(f))] => (f, "run".to_string()),
@@ -1877,7 +1884,7 @@ async fn run(app: &App, name: String, r: Routine, row: RecordBatch, who: Who, jo
                 values.insert((i + 1).to_string(), values[&p.name].clone()); // ($1: the first)
             }
             let (given, views) = (HashMap::new(), HashMap::new());
-            let go = crate::vars::own(values, script(app, &r.body, &given, &views, inner, job)); // (a procedure's variables are its own)
+            let go = crate::vars::own(values, script(app, &r.body, &given, &views, inner, job, false)); // (a procedure's variables are its own)
             match name == "do" || shows {
                 true => Box::pin(go).await,
                 false => Box::pin(crate::script::unshown(go)).await, // (its errors don't quote its code to this caller: S27)
@@ -2112,7 +2119,7 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
         "do" => "DO LANGUAGE python (a console's Python cell)".to_string(),
         _ => format!("the Python procedure {name}"),
     })?;
-    let lease = crate::auth::lend(&app.lake, who.by.as_ref(), who.role, who.files); // (ends when this does)
+    let lease = who.lend(&app.lake); // (ends when this does)
     let url = format!("http://{}", app.members.me().replace("0.0.0.0", "127.0.0.1"));
     let json: Vec<bool> = r.params.iter().map(|p| crate::text::is_json_type(p.ty.as_deref())).collect();
     let head = j!({"op": "call", "name": name, "body": r.body, "entry": r.with.entry, "params": names(r), "json": json, "url": url, "token": lease.0, "depth": who.depth, "job": job});
@@ -2645,6 +2652,17 @@ mod tests {
         assert_eq!(named_apart("SELECT id + 1, id + 1, id + 1 FROM t").unwrap(), "SELECT id + 1, id + 1 AS \"id + 1\", id + 1 AS \"id + 1_1\" FROM t");
         assert_eq!(named_apart("INSERT INTO t SELECT value, NULL, NULL FROM r").unwrap(), "INSERT INTO t SELECT value, NULL, NULL AS \"NULL_1\" FROM r");
         assert_eq!(named_apart("SELECT count(*), count(*) FROM t").unwrap(), "SELECT count(*), count(*) AS \"count(*)_1\" FROM t");
+    }
+
+    /// A column beside a `*` that has it is named apart (`id_1`); one the `*`'s EXCLUDE takes out isn't there twice, and keeps
+    /// its name: a table made of a join's `*` (`using.rs`) has the column `k`.
+    #[test]
+    fn a_column_a_star_excludes_keeps_its_name() {
+        assert_eq!(named_apart("SELECT id, * FROM t").unwrap(), "SELECT id AS \"id_1\", * FROM t");
+        assert_eq!(named_apart("SELECT t.id, t.* EXCLUDE (v), * EXCLUDE (id) FROM t").unwrap(), "SELECT t.id AS \"id_1\", t.* EXCLUDE (v), * EXCLUDE (id) FROM t");
+        for apart in ["SELECT id, * EXCLUDE (id) FROM t", "SELECT id, * EXCLUDE id FROM t", "SELECT l.k, l.* EXCLUDE (k), r.* EXCLUDE (k) FROM l JOIN r USING (k)"] {
+            assert_eq!(named_apart(apart), None, "{apart}");
+        }
     }
 
     /// SHOW TABLES is the current schema's tables and views by name, as DuckDB answers it; SHOW ALL TABLES every schema's.

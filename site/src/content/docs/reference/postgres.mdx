@@ -393,6 +393,7 @@ Python and `err.sqlstate` in JavaScript.
 | `23502` | a `NOT NULL` column left empty |
 | `40001` | a row the transaction changed was changed by another commit since it read it (`REPEATABLE READ`, or a table with a `UNIQUE`): run the transaction again |
 | `40P01` | a wait that would close a loop of row waits: refused at once, and the other transaction goes on |
+| `40003` | the answer to a write, or to a `COMMIT`, was lost with the node that leads: it may be in, so look before you send it again. Sent with a job of its own (`?job=`, the clients' `job=`) it fails with `08006` instead, and sent again it lands once |
 | `55P03` | `lock_timeout` ran out while waiting for a row, or `NOWAIT` found the row held |
 | `25P02` | a statement in a transaction that already failed: until `ROLLBACK` |
 | `25P03` | a transaction ended while idle (`PONDRA_TXN_IDLE_SECS`). Its `COMMIT` says nothing was committed |

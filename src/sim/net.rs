@@ -128,6 +128,8 @@ impl Net {
     /// kill ends, and its answer carried back (`carried`), its body ending by `deadline`.
     async fn reach(&self, me: &str, node: &crate::node_state::NodeState, to: &str, c: Call, deadline: Option<crate::clock::Instant>) -> Result<Reply> {
         let none = |why: &str| crate::calls::no_answer(format!("{to}: {why} (the sim)"));
+        // (it got there, and no answer came back: not `unreached`, as reqwest says of a connection that broke off, in its words)
+        let broke = |why: &str| anyhow!("error sending request for url ({to}): {why} (the sim)");
         let (mine, theirs) = {
             let doors = lock(&self.doors);
             (doors.get(me).cloned(), doors.get(to).cloned())
@@ -151,9 +153,9 @@ impl Net {
         let Some(router) = door.serving().await else { return Err(none("it is stopped")) };
         let from = mine.map_or(std::net::SocketAddr::from(([127, 0, 0, 1], 7000)), |d| d.peer);
         let req = request(node, from, c.verb, &c.path, c.json, c.bearer, c.user, c.headers, c.body)?;
-        let res = door.answered(router, req).await.map_err(|_| none("it went down while answering"))?;
+        let res = door.answered(router, req).await.map_err(|_| broke("it went down while answering"))?;
         if lost {
-            return Err(none("its answer was lost"));
+            return Err(broke("its answer was lost"));
         }
         let status = res.status().as_u16();
         let sqlstate = res.headers().get("x-pondra-sqlstate").and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -255,6 +257,8 @@ impl Dial for Dialer {
     fn call<'a>(&'a self, node: &'a crate::node_state::NodeState, to: &'a str, c: Call) -> BoxFuture<'a, Result<Reply>> { Box::pin(self.net.call(&self.me, node, to, c)) }
 
     fn unreached(&self, e: &anyhow::Error) -> bool { crate::calls::is_no_answer(e) }
+
+    fn unsent(&self, e: &anyhow::Error) -> bool { self.unreached(e) }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(PoisonError::into_inner) }

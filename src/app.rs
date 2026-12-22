@@ -561,11 +561,7 @@ impl App {
 
     /// Record an INSERT's files: here on the leader, or forwarded to it.
     pub async fn record_files(&self, f: crate::write::Files) -> anyhow::Result<Value> {
-        let Some(seq) = &self.seq else {
-            let r = crate::calls::call(&self.lake.node, &self.members.leader().addr, crate::calls::Call::json("/cluster/files", &f)?).await?;
-            anyhow::ensure!(r.ok(), "leader: {}", r.text().await?);
-            return Ok(r.json().await?);
-        };
+        let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Files(f)).await };
         let _guard = self.lock.lock().await;
         crate::write::record(&self.lake, f, seq).await
     }

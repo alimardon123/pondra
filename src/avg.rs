@@ -19,8 +19,8 @@ use datafusion::functions_aggregate::average::Avg;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Documentation, EmitTo, GroupsAccumulator, ReversedUDAF,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, SetMonotonicity, Signature, TypeSignature, Volatility,
+    Accumulator, AggregateUDF, AggregateUDFImpl, Coercion, ColumnarValue, Documentation, EmitTo, GroupsAccumulator, ReversedUDAF,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, SetMonotonicity, Signature, TypeSignature, TypeSignatureClass, Volatility,
 };
 use crate::divide::Scaling;
 use datafusion::prelude::SessionContext;
@@ -70,9 +70,10 @@ fn averaged(input: &DataType) -> Option<DataType> {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct RoundedAvg(Avg, Signature);
 
-/// `signature`, and an interval as it is (`of_intervals`): DataFusion's `avg` takes a Duration only.
+/// `signature`, and an interval as it is (`of_intervals`): DataFusion's `avg` takes a Duration only. (An interval and nothing
+/// that could be cast to one: the average of a text is refused, as Postgres and DuckDB refuse it.)
 fn with_intervals(signature: Signature) -> Signature {
-    let interval = TypeSignature::Exact(vec![DataType::Interval(IntervalUnit::MonthDayNano)]);
+    let interval = TypeSignature::Coercible(vec![Coercion::new_exact(TypeSignatureClass::Interval)]);
     match signature.type_signature {
         TypeSignature::OneOf(mut all) => {
             all.push(interval);
@@ -85,7 +86,7 @@ fn with_intervals(signature: Signature) -> Signature {
 /// The average of values of this type when it is Postgres's of intervals (`interval_math::avg`); None for any other type.
 fn of_intervals(input: Option<&DataType>) -> Option<&'static AggregateUDF> {
     static OF_INTERVALS: std::sync::LazyLock<AggregateUDF> = std::sync::LazyLock::new(pondra_base::interval_math::avg);
-    matches!(input, Some(DataType::Interval(_))).then(|| &*OF_INTERVALS)
+    matches!(input, Some(DataType::Interval(IntervalUnit::MonthDayNano))).then(|| &*OF_INTERVALS)
 }
 
 /// `of_intervals` of what an accumulator is given.

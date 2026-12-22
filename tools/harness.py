@@ -1851,10 +1851,16 @@ def tiering():
         if r == 3:
             sql(A.port, "UPDATE spans SET i = i + INTERVAL '1 day' WHERE k = 2")
         call(A.port, "POST", "/tier", timeout=600)
-    untiered = call(A.port, "GET", "/stats")["untiered_rows"]
+    # (the node's own rows, its audit and history, may land beside the last round: they go with the next ones)
+    for _ in range(20):
+        untiered = call(A.port, "GET", "/stats")["untiered_rows"]
+        if not untiered:
+            break
+        time.sleep(0.5)
+        call(A.port, "POST", "/tier", timeout=600)
     # (an interval's text as Postgres writes it: 12 months are `1 year`, the time `+hh:mm:ss.f`)
     year_mons = lambda r: " ".join(p for p in [f"{r // 12} year{'s' * (r // 12 != 1)}" * (r >= 12), f"{r % 12} mon{'s' * (r % 12 != 1)}" * (r % 12 != 0)] if p)
-    want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r} hours", None]} for r in range(1, rounds + 1)]
+    want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r:02d}:00:00", None]} for r in range(1, rounds + 1)]
     spans = sql(A.port, "SELECT k, CAST(i AS VARCHAR) AS i, l FROM spans ORDER BY k") == want
     out = subprocess.run([BIN, "catalog", "--dir", lake, "t/"], capture_output=True, text=True).stdout
     files = {l.split(" ", 1)[0][2:]: len(json.loads(l.split(" ", 1)[1])["files"]) for l in out.splitlines()}
@@ -3710,9 +3716,10 @@ def outbox():
     # (2) the leader killed while transactions commit: both tables' rows of each, or neither
     import itertools
     rounds, ids, acked, inflight, decided = [], itertools.count(1001), set(), set(), set()  # (`next` of a count is one step under the GIL)
-    for kind in ("kill -9", "kill -9", "after_commit", "after_commit", "after_commit"):
+    for kind in ("kill -9", "kill -9", *["after_commit"] * 10):
         if kind == "after_commit" and any(r["kind"] == kind and r["acked"] for r in rounds):
-            continue  # (one round with answered commits is enough; another only when the node aborted before any)
+            continue  # (one round with answered commits is enough; another only when the node aborted before any, which three
+            #            rounds in a row have done: CI's run 51055668426)
         stop, phase, before = threading.Event(), {}, len(acked)
         if kind == "after_commit":
             node.kill()
@@ -10179,11 +10186,11 @@ console.log(JSON.stringify(seen));"""
     checks["several on one connection: each line names its query, a change answers only its own, a refused one says why alone, closed ends them all"] = \
         first == [("a", [{"n": 6}]), ("b", [{"n": 1}]), ("bad", "a live qu")] and after == [("b", [{"n": 2}])] and while_open == 2 and shared_after == 0
     # A live query over a file in the lake's own files/ folder (any reader may read those: no owner's key). Its
-    # error names the file as SQL does, never by its internal ext: name (said, `ext::said`).
+    # error names the file's columns as SQL does, never by the file's internal ext: name (said, `ext::said`).
     call(A.port, "PUT", "/files/x.csv", b"id,v\n1,a\n", headers={"content-type": "text/csv"})
     file_err = _raises_text(lambda: next(db.live(f"SELECT nosuch FROM '{os.path.realpath(lake)}/files/x.csv'")))
-    checks["a live query over a file: its error names the file as SQL does ('…x.csv'), no ext: name"] = \
-        "No field named nosuch" in file_err and "files/x.csv'" in file_err and "ext:" not in file_err
+    checks["a live query over a file: its error names the file's columns as SQL does, no ext: name"] = \
+        "No field named nosuch" in file_err and "Valid fields are id, v" in file_err and "ext:" not in file_err
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"live": checks, "ok": ok}, indent=1))
@@ -23866,7 +23873,7 @@ def objects():
                                      "MERGE INTO orders USING t ON orders.id = t.a WHEN MATCHED THEN UPDATE SET amount = 1, amount = 2",
                                      "MERGE INTO orders o USING t AS o ON o.id = o.a WHEN MATCHED THEN DELETE")]
     interval = q("SELECT 3 * INTERVAL '37 seconds' AS a, INTERVAL '1 month' * 2.5 AS b")
-    checks["MERGE's mistakes refused; n * INTERVAL as Postgres"] = refused == [500, 500, 500] and interval == [{"a": "1 mins 51.000000000 secs", "b": "2 mons 15 days"}]
+    checks["MERGE's mistakes refused; n * INTERVAL as Postgres"] = refused == [500, 500, 500] and interval == [{"a": "00:01:51", "b": "2 mons 15 days"}]
     # Other engines' spellings of what Pondra does, and what a write may say that it doesn't, refused
     # (each was read and then dropped: the table had no partitions, OR IGNORE replaced the row)
     q("CREATE TABLE laid (ts TIMESTAMP, user_id BIGINT, url VARCHAR) PARTITION BY days(ts) CLUSTER BY (user_id, url)")

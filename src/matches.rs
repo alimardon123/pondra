@@ -721,9 +721,9 @@ fn keys_of(b: &RecordBatch, part: &[(String, DataType)]) -> Result<Vec<Key>> {
 }
 
 /// The PARTITION BY columns of `b`, cast to their types as keys compare them, -0.0 as 0.0: one partition, as the query
-/// makes them (`order_keys::zeroed`).
+/// makes them (`order_keys::one_spelling`).
 fn part_cols(b: &RecordBatch, part: &[(String, DataType)]) -> Result<Vec<ArrayRef>> {
-    part.iter().map(|(c, t)| Ok(crate::order_keys::zeroed(&cast(b.column_by_name(c).with_context(|| format!("no column {c}"))?, t)?))).collect()
+    part.iter().map(|(c, t)| Ok(crate::order_keys::one_spelling(&cast(b.column_by_name(c).with_context(|| format!("no column {c}"))?, t)?)?)).collect()
 }
 
 fn key_at(cols: &[ArrayRef], row: usize) -> Result<Key> {
@@ -997,7 +997,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_repeated_create_with_other_lateness_is_refused() -> Result<()> {
-        crate::auth::as_node(async move { // (the node's own work, as a leader's view is made)
+        async move { // (the node's own work, as a leader's view is made)
             let dir = std::env::temp_dir().join(format!("pondra-matches-{}", uuid::Uuid::new_v4()));
             let lake = lake_with_ticks(&dir).await?;
             create(&lake, "dips", TICKER, options(), &crate::auth::Principal::node().scope).await?;
@@ -1007,13 +1007,13 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn forget_drops_the_state_of_a_view_that_is_gone() -> Result<()> {
-        crate::auth::as_node(async move { // (the node's own work, as a leader's view is made)
+        async move { // (the node's own work, as a leader's view is made)
             let dir = std::env::temp_dir().join(format!("pondra-matches-{}", uuid::Uuid::new_v4()));
             let lake = lake_with_ticks(&dir).await?;
             create(&lake, "dips", TICKER, options(), &crate::auth::Principal::node().scope).await?;
@@ -1038,13 +1038,13 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_three_tables_have_their_columns_and_keys() -> Result<()> {
-        crate::auth::as_node(async move { // (the node's own work, as a leader's view is made)
+        async move { // (the node's own work, as a leader's view is made)
             let dir = std::env::temp_dir().join(format!("pondra-matches-{}", uuid::Uuid::new_v4()));
             let lake = lake_with_ticks(&dir).await?;
             create(&lake, "dips", TICKER, options(), &crate::auth::Principal::node().scope).await?;
@@ -1073,13 +1073,13 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn update_and_delete_on_the_source_are_refused_while_it_follows_it() -> Result<()> {
-        crate::auth::as_node(async move { // (the node's own work, as a leader's view is made)
+        async move { // (the node's own work, as a leader's view is made)
             let dir = std::env::temp_dir().join(format!("pondra-matches-{}", uuid::Uuid::new_v4()));
             let lake = lake_with_ticks(&dir).await?;
             create(&lake, "dips", TICKER, options(), &crate::auth::Principal::node().scope).await?;
@@ -1088,7 +1088,7 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 

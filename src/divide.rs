@@ -24,7 +24,6 @@ use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{exec_err, plan_err, DFSchema, Result, ScalarValue};
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
@@ -356,11 +355,7 @@ impl AnalyzerRule for Quotients {
             if let LogicalPlan::TableScan(ts) = &plan {
                 schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?); // (its filters name its own columns)
             }
-            let names = NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-            let t = plan.map_expressions(|e| {
-                let name = names.save(&e);
-                Ok(e.transform_up(|e| division(e, &schema))?.update_data(|e| name.restore(e)))
-            })?;
+            let t = crate::optimize::named_exprs(plan, &mut |e| e.transform_up(|e| division(e, &schema)))?;
             if t.transformed { t.map_data(crate::optimize::settled) } else { Ok(t) } // (a node above reads the types its columns have now)
         })
         .data()

@@ -53,7 +53,7 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
 pub fn typed(config: SessionConfig) -> SessionStateBuilder {
     let config = crate::optimize::config(config);
     let types = Arc::new(crate::column_sql::Named(config.options().clone()));
-    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types)
+    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types).with_relation_planners(vec![Arc::new(crate::true_keys::Relations)])
 }
 
 /// The session every query starts from: DataFusion's, with Pondra's rules and planners, and every function set of the
@@ -66,6 +66,7 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, substrings()); // (SUBSTRING of bytes too)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::duck_lists::operators())); // (tags @> ARRAY['a'], tags && ARRAY['a'])
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::quoted::Quoted)); // (ok = 'yes', at + '1 day')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::duck_dates::extracts()); // (extract(second FROM x) with its fraction)
     let mut ctx = SessionContext::new_with_state(state.build());
@@ -463,6 +464,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::avg::register(&ctx); // avg(DECIMAL): as sum / count answers it
     crate::hll::register(&ctx); // approx_distinct, hll_accumulate, hll_combine, hll_estimate: Pondra's own, over the stable hash (before dialect_fns: duck_list_aggs copies the session's approx_distinct)
     crate::quantile_sketch::register(&ctx); // approx_percentile_cont and approx_median (over DataFusion's), approx_percentile_accumulate, approx_percentile_combine, approx_percentile_estimate: Pondra's own sketch (before dialect_fns, as hll's)
+    crate::ordered_aggs::register(&ctx); // array_agg: a DISTINCT one in the order it asks for
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
     crate::sql_order::register(&ctx); // max and min whose order is SQL's (a NaN in a group), pondra_order_key(x): what a query compares and sorts by
     pondra_base::any_of::functions().into_iter().for_each(|f| ctx.register_udf(f)); // pondra_any(x, list, op), pondra_all: x op ANY(list) and x op ALL(list)
@@ -590,11 +592,18 @@ impl ExprPlanner for Substrings {
     }
 
     /// DuckDB's `'hello'[1]` and `'hello'[2:3]`: a string's characters by place, as a list's are, from 1 (from the end
-    /// where negative), both ends in; a JSON column's subscripts are `pg_json`'s, a list's DataFusion's.
+    /// where negative), both ends in; a JSON column's subscripts are `pg_json`'s, a list's and a map's DataFusion's, but for
+    /// those `duck_lists::subscript` and `duck_structs::subscript` take.
     fn plan_field_access(&self, e: RawFieldAccessExpr, schema: &DFSchema) -> Result<PlannerResult<RawFieldAccessExpr>> {
         use datafusion::functions::unicode::expr_fn::character_length;
         use datafusion::logical_expr::{lit, when, GetFieldAccess};
-        let text = e.expr.to_field(schema).is_ok_and(|(_, f)| {
+        let field = e.expr.to_field(schema).map(|(_, f)| f);
+        match field.as_ref().map(|f| f.data_type()) {
+            Ok(DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) => return Ok(crate::duck_lists::subscript(e)),
+            Ok(DataType::Map(entries, _)) => return Ok(crate::duck_structs::subscript(e, entries, schema)),
+            _ => {}
+        }
+        let text = field.is_ok_and(|f| {
             matches!(f.data_type(), DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
                 && !f.metadata().get(crate::column_types::MARK).is_some_and(|m| matches!(m.as_str(), "json" | "jsonb"))
         });
@@ -827,9 +836,15 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     if let (Some(stmt), true) = (&stmt, kept && crate::parsed::checked()) {
         datafusions_parse(state, sql, stmt)?;
     }
-    let plan = match stmt {
-        Some(stmt) => state.statement_to_plan(stmt).await,
-        None => state.create_logical_plan(sql).await,
+    let mut stmt = stmt.map_or_else(|| statement_of(state, sql), Ok);
+    if let (Ok(stmt), true) = (&mut stmt, crate::whole_windows::wanted(sql)) {
+        crate::whole_windows::made(stmt)?;
+    }
+    let whole = stmt.as_ref().ok().filter(|_| crate::whole_groups::wanted(sql)).and_then(crate::whole_groups::whole);
+    let plan = match (stmt, whole) {
+        (Ok(stmt), Some(whole)) => Box::pin(whole.planned(state, stmt)).await,
+        (Ok(stmt), None) => state.statement_to_plan(stmt).await,
+        (Err(e), _) => Err(e),
     }
     .map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
@@ -889,6 +904,14 @@ pub fn spot(e: &anyhow::Error) -> Option<(u64, u64)> {
     said.span.map(|s| (s.start.line, s.start.column)).filter(|&(line, column)| line > 0 && column > 0)
 }
 
+/// `sql` as `state`'s parser reads it, held as each parse of the front's is (`balanced`), for a text whose parse nothing
+/// handed on: another dialect's, an EXPLAIN, one the front keeps no parse of. A tree too deep to plan is refused here.
+pub(crate) fn statement_of(state: &datafusion::execution::SessionState, sql: &str) -> Result<datafusion::sql::parser::Statement> {
+    let mut stmt = state.sql_to_statement(sql, &state.config().options().sql_parser.dialect)?;
+    crate::balanced::settle_theirs(&mut stmt)?;
+    Ok(stmt)
+}
+
 /// `kept`, the front's parse of `sql`, is the statement DataFusion parses `sql` to with the session's settings: an error
 /// that names the text and both statements when it isn't (`parsed_query` would then be taking a text it must not). The
 /// statements are compared, not their plans: DataFusion's planner gives one statement plans that differ run to run where
@@ -896,7 +919,7 @@ pub fn spot(e: &anyhow::Error) -> Option<(u64, u64)> {
 fn datafusions_parse(state: &datafusion::execution::SessionState, sql: &str, kept: &datafusion::sql::parser::Statement) -> anyhow::Result<()> {
     let mut theirs = state.sql_to_statement(sql, &state.config().options().sql_parser.dialect);
     if let Ok(datafusion::sql::parser::Statement::Statement(s)) = &mut theirs {
-        crate::parsed::signed(s.as_mut()); // (as the front's parse has it: `parsed::signed`)
+        crate::parsed::settle(std::slice::from_mut(s.as_mut()))?; // (as the front's parse has it)
     }
     anyhow::ensure!(theirs.as_ref().is_ok_and(|t| t == kept), "one parse: the front's parse of the text is not DataFusion's, for {sql}\nthe front's: {kept}\nDataFusion's: {theirs:?}");
     Ok(())

@@ -18,6 +18,7 @@ column base
 dialect base
 env base
 grouping base
+balanced base
 lifecycle base
 machine base
 clock base
@@ -192,9 +193,25 @@ host engine
 hot engine
 in_task engine
 in_turn engine
+array_query engine
+asks engine
+columnar base
+interval_math base
+interval_text base
+join_using engine
+meant engine
+pg_arrays engine
+pg_matches engine
+pg_patterns engine
+date_trunc engine
+pg_numbers engine
+row_values engine
+shown engine
+one_report engine
 index engine
 intervals engine
-interval_text engine
+time_text engine
+stamp_text engine
 json_rows engine
 keys_below engine
 same_names engine
@@ -229,6 +246,10 @@ morsels engine
 multiply engine
 once engine
 one_row engine
+true_keys engine
+true_orders engine
+whole_groups engine
+whole_windows engine
 oom engine
 checked engine
 optimize engine
@@ -276,6 +297,7 @@ statements engine
 core_statements engine
 connections catalog
 string_agg engine
+ordered_aggs engine
 sys engine
 signin engine
 similar_to engine
@@ -302,6 +324,7 @@ writer engine
 struct_nulls engine
 zeros_in engine
 sql_order engine
+jsonb_order engine
 zones engine
 
 # engine: Postgres's SQL, which every session speaks, a page's too (lib.rs builds it without the doors): its functions, JSON,

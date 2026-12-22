@@ -85,7 +85,8 @@ fn led(store: &Store, term: Term, tasks: &crate::spawns::Tasks) -> (Arc<Alone>, 
 }
 
 /// What `follow`'s `open` answers when it has no stream: `Retry` waits and tries again (a node's every failure, a page's
-/// network error), `Stop` ends the loop (a page's 401 or 403: its sign-in ended, so it may not follow any more).
+/// network error), `Stop` ends the loop (a page's 401 or 403: its sign-in ended, so it may not follow any more). A frame
+/// refused says the same (a node's stream that another term's leader answers: `cluster::mirror`).
 pub enum Open {
     Retry,
     Stop,
@@ -93,8 +94,8 @@ pub enum Open {
 
 /// Follow a lake's commit stream: a node's member and a page's both read it this way, one connection at a time. Each
 /// change is held and each commit applied, and a connection that ends or fails is tried again 500 ms later. `frame` sees
-/// every frame before the lake takes it (a node keeps its replica there), and `down` runs when a connection ends or
-/// fails, before that wait. A change no newer than the last one is skipped: a reconnect replays some. A new term's
+/// every frame before the lake takes it (a node keeps its replica there), and may refuse it, which ends the connection;
+/// `down` runs when a connection ends or fails, before that wait. A change no newer than the last one is skipped: a reconnect replays some. A new term's
 /// `Start` drops the changes the old leader left uncommitted, and starts the ids again; so does any `Start` after a
 /// connection's first frame (a follower relays a new term's mid-stream, after the old term's frames its `recent` keeps,
 /// while its own first `Start` may already name either term). With `resend`, each frame the lake took is relayed on to
@@ -104,7 +105,7 @@ pub enum Open {
 pub async fn follow(
     lake: Weak<Lake>,
     open: impl Fn() -> BoxFuture<'static, Result<crate::calls::Reply, Open>> + Send,
-    mut frame: impl FnMut(&Frame, &Lake) + Send,
+    mut frame: impl FnMut(&Frame, &Lake) -> Result<(), Open> + Send,
     mut down: impl FnMut() + Send,
     resend: bool,
 ) {
@@ -119,7 +120,6 @@ pub async fn follow(
                 let mut frames = Box::pin(frames(r.stream()));
                 let mut first = true; // (this connection's first frame: its node's own `Start`)
                 while let Some(Ok(f)) = frames.next().await {
-                    refused = 0;
                     let Some(live) = lake.upgrade() else { return };
                     if let Frame::Start { term: t, .. } = &f {
                         let new = term.replace(*t) != Some(*t);
@@ -135,7 +135,11 @@ pub async fn follow(
                         }
                         last = d.id;
                     }
-                    frame(&f, &live);
+                    match frame(&f, &live) {
+                        Ok(()) => refused = 0,
+                        Err(Open::Retry) => break,
+                        Err(Open::Stop) => return down(),
+                    }
                     match &f {
                         Frame::Change(d) => live.hold(d.clone()),
                         Frame::Committed(upto) => live.commit_upto(*upto),

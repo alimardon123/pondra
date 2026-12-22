@@ -30,6 +30,7 @@ mod hll;
 mod held_states;
 mod quantile_sketch;
 mod string_agg;
+mod ordered_aggs;
 pub mod casts;
 pub mod intervals;
 pub mod xlsx;
@@ -49,7 +50,7 @@ pub use pondra_base::column;
 pub use pondra_base::memo;
 use pondra_base::walk;
 use pondra_base::grouping;
-use pondra_base::{array_query, extremes, interval_math, named_windows, order_keys, row_values, united};
+use pondra_base::{array_query, balanced, extremes, interval_math, interval_text, order_keys, row_values, united};
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
@@ -74,7 +75,8 @@ mod explain;
 mod multiply;
 mod divide;
 mod div;
-mod interval_text;
+mod stamp_text;
+mod time_text;
 mod letter_case;
 mod radix;
 #[cfg(feature = "spark")]
@@ -166,15 +168,22 @@ pub mod pg_bytea;
 mod lifted;
 use pondra_base::type_names; // (one name for each type, `base/src/type_names.rs`: its SqlNames lays them over DataFusion's tables of columns)
 mod one_row;
+mod true_keys;
+mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
+mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
 mod set_all;
 mod checked;
 mod optimize;
 mod or_ranges;
+mod shown;
 mod in_turn;
 mod few_groups;
+mod one_report;
+mod true_orders;
 mod struct_nulls;
 mod zeros_in;
 mod sql_order;
+mod jsonb_order;
 mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)

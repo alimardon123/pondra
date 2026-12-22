@@ -107,13 +107,12 @@ impl Reply {
     }
 
     /// The whole body.
-    pub async fn bytes(self) -> Result<Bytes> {
-        let mut body = self.body;
-        let mut all = BytesMut::new();
-        while let Some(part) = body.next().await {
-            all.extend_from_slice(&part?);
-        }
-        Ok(all.freeze())
+    pub async fn bytes(self) -> Result<Bytes> { gathered(self.body).await }
+
+    /// The answer with its body here whole: an error when it broke off on its way.
+    pub async fn whole(self) -> Result<Reply> {
+        let body = gathered(self.body).await?;
+        Ok(Reply { status: self.status, sqlstate: self.sqlstate, headers: self.headers, failed: self.failed, body: futures::stream::iter([Ok(body)]).boxed() })
     }
 
     /// The whole body as text (a word a refusal says, read as UTF-8).
@@ -129,6 +128,15 @@ impl Reply {
     pub fn stream(self) -> BoxStream<'static, Result<Bytes>> { self.body }
 }
 
+/// A body's parts as one.
+async fn gathered(mut body: BoxStream<'static, Result<Bytes>>) -> Result<Bytes> {
+    let mut all = BytesMut::new();
+    while let Some(part) = body.next().await {
+        all.extend_from_slice(&part?);
+    }
+    Ok(all.freeze())
+}
+
 /// How a member reaches another member, or another lake's leader.
 pub trait Dial: Send + Sync {
     /// The URL `to` is reached at: a "host:port" as members name themselves, or a URL with its scheme, as given.
@@ -140,6 +148,10 @@ pub trait Dial: Send + Sync {
 
     /// Is `e` a call that got no answer (no connection, or none in time)?
     fn unreached(&self, e: &anyhow::Error) -> bool;
+
+    /// Is `e` a call that surely reached nobody, so nothing it asked for was done? One whose answer was lost, or didn't come
+    /// in time, isn't: a write may be in (`log::ask_leader`).
+    fn unsent(&self, e: &anyhow::Error) -> bool;
 }
 
 /// The platform's dial, as the hosts register it (`hosted`, in every form): the one a node has unless its host gives it
@@ -186,6 +198,9 @@ pub async fn call(node: &crate::node_state::NodeState, to: &str, c: Call) -> Res
 
 /// Is `e` a call of node `node`'s that got no answer?
 pub fn unreached(node: &crate::node_state::NodeState, e: &anyhow::Error) -> bool { node.dial.unreached(e) }
+
+/// Is `e` a call of node `node`'s that surely reached nobody (`Dial::unsent`)?
+pub fn unsent(node: &crate::node_state::NodeState, e: &anyhow::Error) -> bool { node.dial.unsent(e) }
 
 /// The error of a call that got no answer (`Dial::unreached` says so of it): the sim's (`sim::net`).
 #[cfg(all(feature = "doors", any(test, feature = "testing", feature = "sim")))]

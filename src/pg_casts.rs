@@ -9,7 +9,6 @@ use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::sql::sqlparser::ast::{self, Statement, VisitorMut};
 use datafusion::sql::sqlparser::tokenizer::Token;
-use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
@@ -112,7 +111,7 @@ impl VisitorMut for Casts {
                     "enum_first" => quoted(&labels[..1]),
                     _ => quoted(&labels[labels.len() - 1..]),
                 };
-                *e = Parser::new(&GenericDialect {}).try_with_sql(&text).and_then(|mut p| p.parse_expr()).expect("labels as SQL");
+                *e = crate::parsed::expression(&text).expect("labels as SQL");
                 return ControlFlow::Continue(());
             }
         }

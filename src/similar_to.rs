@@ -9,11 +9,10 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{exec_err, Result};
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{lit, ColumnarValue, Expr, Like, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
-use pondra_base::columnar;
+use pondra_base::{columnar, pg_patterns};
 use std::sync::Arc;
 
 /// `similar_to_escape(pattern[, escape])`: the regular expression a SIMILAR TO pattern means, as Postgres makes it (its
@@ -70,19 +69,16 @@ impl AnalyzerRule for SimilarTo {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        use crate::optimize::{expr_up, exprs_mapped, plans_up, wants};
+        use crate::optimize::{expr_up, named_exprs, plans_up, wants};
         plans_up(plan, &mut |plan| {
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no SIMILAR TO in it)
             }
-            let names = NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-            let t = exprs_mapped(plan, &mut |e| {
-                let name = names.save(&e);
-                let e = expr_up(e, &mut |e| match e {
+            let t = named_exprs(plan, &mut |e| {
+                expr_up(e, &mut |e| match e {
                     Expr::SimilarTo(like) => Ok(Transformed::yes(rewritten(like))),
                     e => Ok(Transformed::no(e)),
-                })?;
-                Ok(e.update_data(|e| name.restore(e)))
+                })
             })?;
             if t.transformed { t.map_data(crate::optimize::settled) } else { Ok(t) } // (a node above reads the types its columns have now)
         })
@@ -117,9 +113,10 @@ fn escape_char(e: &str) -> Result<Option<char>, String> {
 /// crate's syntax and anchored, so the whole text must match: `%` is any text and `_` one character, `.` is literal, `[…]`
 /// is kept, and the rest is a regular expression; the escape makes the next character literal (a trailing one is dropped,
 /// as Postgres drops it). `\b` is a backspace, as Postgres's regex reads it (the `regex` crate reads a word boundary).
-/// A `"` pair groups what is between, as substring's does; here the group is not captured.
+/// A `"` pair groups what is between, as substring's does; here the group is not captured. `(?s)` in front, so `%` and `_`
+/// match a newline too, as they do in Postgres.
 pub(crate) fn similar_regex(pattern: &str, escape: Option<char>) -> Result<String, String> {
-    let mut out = String::from("^(?:");
+    let mut out = String::from("(?s)^(?:");
     let (mut after, mut class, mut quotes) = (false, false, 0);
     for c in pattern.chars() {
         if std::mem::take(&mut after) {
@@ -163,7 +160,7 @@ pub(crate) fn similar_regex(pattern: &str, escape: Option<char>) -> Result<Strin
         out.push(')');
     }
     out.push_str(")$");
-    Ok(crate::pg_regex::escapes(&out).unwrap_or(out))
+    Ok(pg_patterns::translated(&out).unwrap_or(out))
 }
 
 #[cfg(test)]
@@ -174,32 +171,32 @@ mod tests {
     fn similar_to_escape_is_postgres_regex() {
         // (psql, Postgres 16: `SELECT similar_to_escape(p)`, with the escape given where it is; `\b` is Pondra's `\x08`)
         let cases: &[(&str, Option<char>, &str)] = &[
-            ("a%", BS, "^(?:a.*)$"),
-            ("a_", BS, "^(?:a.)$"),
-            ("a.c", BS, "^(?:a\\.c)$"),
-            ("a|b", BS, "^(?:a|b)$"),
-            ("a*", BS, "^(?:a*)$"),
-            ("ab+", BS, "^(?:ab+)$"),
-            ("a?", BS, "^(?:a?)$"),
-            ("a{2}", BS, "^(?:a{2})$"),
-            ("(a|b)", BS, "^(?:(?:a|b))$"),
-            ("[a-c]", BS, "^(?:[a-c])$"),
-            ("a\\%", BS, "^(?:a\\%)$"),
-            ("a#%", Some('#'), "^(?:a\\%)$"),
-            ("a##%", Some('#'), "^(?:a\\#.*)$"),
-            ("^a", BS, "^(?:\\^a)$"),
-            ("a$", BS, "^(?:a\\$)$"),
-            ("%a%", BS, "^(?:.*a.*)$"),
-            ("a(b)?", BS, "^(?:a(?:b)?)$"),
-            ("[^a]b_", BS, "^(?:[^a]b.)$"),
-            ("[a%]x", BS, "^(?:[a%]x)$"),
-            ("a\\", BS, "^(?:a)$"),
-            ("a\\b", BS, "^(?:a\\x08)$"),
+            ("a%", BS, "(?s)^(?:a.*)$"),
+            ("a_", BS, "(?s)^(?:a.)$"),
+            ("a.c", BS, "(?s)^(?:a\\.c)$"),
+            ("a|b", BS, "(?s)^(?:a|b)$"),
+            ("a*", BS, "(?s)^(?:a*)$"),
+            ("ab+", BS, "(?s)^(?:ab+)$"),
+            ("a?", BS, "(?s)^(?:a?)$"),
+            ("a{2}", BS, "(?s)^(?:a{2})$"),
+            ("(a|b)", BS, "(?s)^(?:(?:a|b))$"),
+            ("[a-c]", BS, "(?s)^(?:[a-c])$"),
+            ("a\\%", BS, "(?s)^(?:a\\%)$"),
+            ("a#%", Some('#'), "(?s)^(?:a\\%)$"),
+            ("a##%", Some('#'), "(?s)^(?:a\\#.*)$"),
+            ("^a", BS, "(?s)^(?:\\^a)$"),
+            ("a$", BS, "(?s)^(?:a\\$)$"),
+            ("%a%", BS, "(?s)^(?:.*a.*)$"),
+            ("a(b)?", BS, "(?s)^(?:a(?:b)?)$"),
+            ("[^a]b_", BS, "(?s)^(?:[^a]b.)$"),
+            ("[a%]x", BS, "(?s)^(?:[a%]x)$"),
+            ("a\\", BS, "(?s)^(?:a)$"),
+            ("a\\b", BS, "(?s)^(?:a\\x08)$"),
         ];
         for (p, e, want) in cases {
             assert_eq!(similar_regex(p, *e).unwrap(), *want, "pattern {p:?}");
         }
-        assert_eq!(similar_regex("a%", None).unwrap(), "^(?:a.*)$");
+        assert_eq!(similar_regex("a%", None).unwrap(), "(?s)^(?:a.*)$");
         assert!(escape_char("##").is_err());
         assert_eq!(escape_char("").unwrap(), None);
     }
@@ -231,6 +228,7 @@ mod tests {
             ("a", "a\\", BS, true),
             ("a\u{8}", "a\\b", BS, true),
             ("a.b", "a.b", None, true),
+            ("a\nb", "a%", BS, true),
             ("a", "a|", BS, true),
             ("hello world", "%\\mworld", BS, true),
         ];

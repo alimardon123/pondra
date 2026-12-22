@@ -10,7 +10,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    value" fails when the argument's text is put in each statement instead.
 84. **What a procedure runs, runs with its caller's rights and no more**: each statement is
    checked as the caller's (`routines::one`), and a Python procedure's connection back uses a token
-   lent the caller's role and file access (`auth::lend`) that ends with the call. `harness.py
+   lent the call's role, scope and file access under its caller's name (`Who::lend`, `auth::lend`)
+   that ends with the call: in an apply, the apply's admin rights, by whoever applies
+   (`apply::tests::an_applys_python_code_calls_back_as_whoever_applies`). `harness.py
    procedures`: "…it may not write for a reader" fails with a lease of more rights; "its lent
    token dies with it". Procedures and macros call each other 16 deep at most.
 85. **Code runs on a node only if its owner allowed it and an admin stored it** (`--python`; a node

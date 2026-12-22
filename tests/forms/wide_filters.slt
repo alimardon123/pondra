@@ -1,0 +1,73 @@
+# A top-N of sixteen columns or more filters as it reads its files, on every form, and DataFusion's Parquet reader leaves
+# out a condition it can't read there, without a word: the answer then had rows its filter refuses. First a map's key inside a
+# struct, `s['m']['k']`, which the reader took for a field of the struct (a read of a file failed).
+put wide from tests/fixtures/iceberg-rules/wide
+
+query IRI
+SELECT id, loc['lat'], loc['tags']['k'] FROM read_parquet('wide/data/00000-0-cf714c04-fe4f-4a5e-b998-da528ad92226.parquet') WHERE loc['tags']['k'] = 2 ORDER BY id
+----
+3 -33.9 2
+4 48.9 2
+
+query I
+SELECT count(*) FROM read_parquet('wide/data/00000-0-cf714c04-fe4f-4a5e-b998-da528ad92226.parquet') WHERE loc.tags['k'] = 2
+----
+2
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM read_parquet('wide/data/00000-0-cf714c04-fe4f-4a5e-b998-da528ad92226.parquet') WHERE loc['tags']['k'] = 2 ORDER BY id LIMIT 10
+----
+3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4
+
+statement ok
+CREATE TABLE maps_in AS SELECT * FROM read_parquet('wide/data/00000-0-cf714c04-fe4f-4a5e-b998-da528ad92226.parquet')
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM maps_in WHERE loc['tags']['k'] = 2 ORDER BY id LIMIT 10
+----
+3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4
+
+query II
+SELECT loc['tags']['k'] AS k, count(*) FROM maps_in GROUP BY k ORDER BY k
+----
+1 1
+2 2
+NULL 1
+
+# A list's element beside a question about a column that a file is older than: there the question is answered first, and what
+# is left is a condition the reader doesn't take.
+statement ok
+CREATE TABLE lists_in AS SELECT id, [id % 5, 2] AS tags, {'l': [id % 5, 2]} AS s, id AS c1, id AS c2, id AS c3, id AS c4, id AS c5, id AS c6, id AS c7, id AS c8, id AS c9, id AS c10, id AS c11, id AS c12, id AS c13 FROM range(10) r(id)
+
+statement ok
+ALTER TABLE lists_in ADD COLUMN extra BIGINT
+
+query IIIIIIIIIIIIIII
+SELECT * EXCLUDE (tags, s) FROM lists_in WHERE tags[1] > 3 OR extra IS NOT NULL ORDER BY id LIMIT 5
+----
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 NULL
+9 9 9 9 9 9 9 9 9 9 9 9 9 9 NULL
+
+query ITTIIIIIIIIIIIIII
+SELECT * FROM lists_in WHERE tags[1] > 3 OR extra IS NOT NULL ORDER BY id LIMIT 5
+----
+4 [4, 2] {l: [4, 2]} 4 4 4 4 4 4 4 4 4 4 4 4 4 NULL
+9 [4, 2] {l: [4, 2]} 9 9 9 9 9 9 9 9 9 9 9 9 9 NULL
+
+query ITTIIIIIIIIIIIIII
+SELECT * FROM lists_in WHERE s['l'][1] > 3 OR extra IS NOT NULL ORDER BY id LIMIT 5
+----
+4 [4, 2] {l: [4, 2]} 4 4 4 4 4 4 4 4 4 4 4 4 4 NULL
+9 [4, 2] {l: [4, 2]} 9 9 9 9 9 9 9 9 9 9 9 9 9 NULL
+
+query ITTIIIIIIIIIIIIII
+SELECT * FROM lists_in WHERE cardinality(tags) > 2 OR extra IS NULL AND id = 7 ORDER BY id LIMIT 5
+----
+7 [2, 2] {l: [2, 2]} 7 7 7 7 7 7 7 7 7 7 7 7 7 NULL
+
+query ITTIIIIIIIIIIIIII
+SELECT * FROM lists_in WHERE array_has(tags, 4) OR extra IS NOT NULL ORDER BY id LIMIT 1
+----
+4 [4, 2] {l: [4, 2]} 4 4 4 4 4 4 4 4 4 4 4 4 4 NULL

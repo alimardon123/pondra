@@ -327,7 +327,7 @@ mod tests {
             let out = planned_front(&Expanded::of_text(sql.into()), true).unwrap();
             assert!(crate::parsed::already(&out.text).is_none(), "its print is no text's parse: {}", out.text);
             let Some(Ok(stmts)) = out.tree.as_deref() else { panic!("a tree handed on: {sql}") };
-            assert_eq!(Parser::parse_sql(&GenericDialect {}, &out.text).map(crate::parsed::signed_all).as_ref(), Ok(stmts), "its print's parse");
+            assert_eq!(Parser::parse_sql(&GenericDialect {}, &out.text).and_then(crate::parsed::settled).as_ref(), Ok(stmts), "its print's parse");
             let theirs = planned_front(&fronts, true).unwrap();
             assert_eq!((&theirs.text, theirs.tree.as_deref()), (&out.text, out.tree.as_deref()), "the front's tree, rewritten alike");
             assert_eq!(out.text, planned(sql).unwrap(), "as `planned` writes the text");

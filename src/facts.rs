@@ -13,7 +13,7 @@ use crate::text::{first_word, object};
 use crate::measure_views::{Definition, Semantics, MARK};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use datafusion::common::DFSchema;
-use datafusion::sql::sqlparser::{ast::{self, AlterTableOperation, ObjectName, SetExpr, Statement, TableConstraint, TableFactor}, dialect::GenericDialect, parser::Parser};
+use datafusion::sql::sqlparser::ast::{self, AlterTableOperation, ObjectName, SetExpr, Statement, TableConstraint, TableFactor};
 use regex::Regex;
 use serde_json::{json as j, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -67,7 +67,7 @@ pub(crate) fn item(name: &str, text: &str) -> Result<Constraint> {
 /// `text` read as `ALTER TABLE text` (the parser takes a table's ADD and DROP CONSTRAINT): the
 /// name it gives and its operations.
 fn alter_table(text: &str) -> Option<(String, Vec<AlterTableOperation>)> {
-    match Parser::parse_sql(&GenericDialect {}, &format!("ALTER TABLE {text}")).ok()?.pop()? {
+    match crate::parsed::once(&format!("ALTER TABLE {text}")).ok()?.pop()? {
         Statement::AlterTable(a) => Some((object(&a.name), a.operations)),
         _ => None,
     }
@@ -348,7 +348,7 @@ pub async fn measures_checked(lake: &Lake, sql: &str) -> Result<()> {
     // (no semantic part: its measures are plain columns, `measure_views::Semantic`, so there is nothing to check, nor to refuse:
     // silent by design, E0-12)
     let Some(s) = Semantics::get().filter(|_| sql.contains(MARK)) else { return Ok(()) };
-    let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let stmts = crate::parsed::once(sql)?;
     let [Statement::Query(query)] = stmts.as_slice() else { bail!("a view with measures is one SELECT") };
     let Some(d) = Definition::of(query)? else { return Ok(()) };
     (s.shape)(&d, query)?;

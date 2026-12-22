@@ -869,7 +869,10 @@ fn upkeep(store: Store, lake: &str, compactor: CompactorOptions, gc: GarbageColl
 /// second start finds the file and claims the next epoch, which fences the other, as any start does.
 async fn run_compactor(c: &slatedb::compactor::Compactor) -> Result<(), slatedb::Error> {
     match c.run().await {
-        Err(e) if e.to_string().contains(CREATED_FIRST) => c.run().await,
+        Err(e) if e.to_string().contains(CREATED_FIRST) => {
+            eprintln!("the catalog's compactor starts once more: another node's made the lake's compactions file first ({e})");
+            c.run().await
+        }
         ran => ran,
     }
 }

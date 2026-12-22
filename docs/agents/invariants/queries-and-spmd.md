@@ -43,6 +43,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    partition `i % parts`, which is DataFusion's own `hash % parts`), and a partition reads every
    node's bucket for it in node order; the coordinator reads the nodes' results the same way.
    Reading them as they arrive made float sums differ run to run (TPC-H q15's `= max(...)`).
+   A lost member's bucket may come in shares, in share order, which only jobs that take their rows in any order (invariant 501) are dealt.
 34. **Tables not sliced are read at the coordinator's snapshot** (`Slice::whole`, `upto`,
    `query::table_view(.., Some(upto))`): every node reads the very same rows of a small or keyed
    table, waiting (10 s) for its log to reach `upto`. Reading each node's own catalog let two
@@ -277,3 +278,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    entries) as two, and a keyed table's upserts rebuilt its whole log tail every other statement (12-19). The log
    tail's forms (`query::Form`) and the flush plans' keys (`fresh::Key`) hold the `Fields` themselves.
    `cargo test --lib query::tests::a_json_columns_tail_is_one_form_however_its_metadata_prints`.
+501. **A lost member's step is dealt again only where no step of the job depends on the order of its rows** (`Job::shareable`,
+   `spmd::by_rows`): its part's shares (`Coordinator::stand_in`) hold the same rows as its whole part only where every operator
+   of the step takes its rows in any order, so a window, a top K, a limit, `first_value` or `array_agg` below or above keeps one
+   stand-in, and a volatile expression gives the run up whole (`gone_whole`). A tie broken by the order of rows that the live
+   members split between them would count a row twice or not at all.
+   `cargo test --release --lib spmd::tests::which_steps_are_dealt_again`; the sim's `a_ranking_below_a_shuffle_keeps_one_stand_in`
+   and `a_lost_members_scans_are_shared_and_every_row_counts_once` (ADR-085).

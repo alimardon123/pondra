@@ -921,10 +921,11 @@ impl datafusion::optimizer::OptimizerRule for KeepGuarded {
         // pass on such a plan, its look a fraction of that, step 8)
         if self.0.name() == "eliminate_join" && !crate::optimize::any_step(&plan, &mut |p| matches!(p, datafusion::logical_expr::LogicalPlan::Join(_))) {
             // (where the checks are on, the rule runs anyway and must change nothing: every plan a test makes proves the look.
-            // Compared as printed, each step with its columns, their types and which may be NULL: the walk also takes an
-            // alias's schema from its input again, so one over a DISTINCT in a subquery, a GROUP BY by then, gains its key as
-            // a functional dependency, which says nothing the rows don't)
-            let printed = |p: &datafusion::logical_expr::LogicalPlan| p.display_indent_schema().to_string();
+            // Compared as printed, each step with its columns and their types: the walk also takes an alias's schema from its
+            // input again, so one over a DISTINCT in a subquery, a GROUP BY by then, gains its key as a functional
+            // dependency, and one over a DISTINCT ON, a `first_value` by then, columns that may be NULL (`;N`), which say
+            // nothing the rows don't)
+            let printed = |p: &datafusion::logical_expr::LogicalPlan| p.display_indent_schema().to_string().replace(";N", "");
             if crate::env::front_checked() && self.0.rewrite(plan.clone(), config).is_ok_and(|t| t.transformed || printed(&t.data) != printed(&plan)) {
                 return datafusion::common::plan_err!("eliminate_join changed a plan with no join: {}", plan.display_indent());
             }
@@ -2214,12 +2215,12 @@ pub fn table_ref(name: &str) -> datafusion::common::TableReference {
 /// `parse`: a door's query's parse, handed down as a value (`session_parsed`): the first text, the statement's own, is
 /// read from it (`engine::handed_query`), every other text from its own parse (`engine::kept_query`).
 pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, scope: &crate::rights::Scope) -> Result<Option<Named>> {
-    // (a read guard on the session's state, not a clone of it: a clone costs a statement about 0.3M instructions, and these read three settings)
-    let (dialect, catalog, normalize) = {
+    // (a read guard on the session's state, not a clone of it: a clone costs a statement about 0.3M instructions, and these read two settings)
+    let (catalog, normalize) = {
         let shared = ctx.state_ref();
         let state = shared.read();
         let options = state.config().options();
-        (options.sql_parser.dialect.clone(), options.catalog.clone(), options.sql_parser.enable_ident_normalization)
+        (options.catalog.clone(), options.sql_parser.enable_ident_normalization)
     };
     // (what a text names, `mentioned.rs`: each table as the planner asks for it, and as written, not lower-cased, so a caller
     // that names a table unquoted and then looks it up by its own name, as `views::join` does, finds it, as it did when every
@@ -2231,7 +2232,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
             Some(parse) => crate::engine::handed_query(&state, sql, parse), // (a door's query: its parse, handed down)
             None => crate::engine::kept_query(&state, sql), // (the statement's own parse, or a view's: `engine::kept_query`)
         };
-        let stmt = stmt.map_or_else(|| state.sql_to_statement(sql, &dialect), Ok).ok()?;
+        let stmt = stmt.map_or_else(|| crate::engine::statement_of(&state, sql), Ok).ok()?;
         crate::mentioned::Mentioned::of(sql, &stmt, normalize)
     };
     // (the tables this session's transaction made: its own entries, `txn::made_in`; and the ones it dropped: none to it)
@@ -2295,6 +2296,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
             }
             keys.extend(round);
         }
+        named.asked = keys;
         return Ok(Some(named));
     }
     Err(crate::codes::coded("40001", "could not serialize access: the catalog changed while the statement read its tables three times: run it again"))
@@ -2312,6 +2314,8 @@ pub struct Named {
     pub(crate) direct: std::collections::BTreeSet<String>,
     /// What it is told of the views it names: each one tagged deprecated.
     pub(crate) told: Vec<String>,
+    /// Every record looked up for them, there or not: a table's and a view's for each name.
+    pub(crate) asked: Vec<String>,
 }
 
 /// The names in a lake attached as `ns` of what `tables` names there (`ns.t`, a public table, and `ns.s.t`), as that lake
@@ -3276,7 +3280,7 @@ pub async fn over_ctx(lake: &Lake, source: &str, s: SchemaRef, rows: Vec<RecordB
 /// The first table in the FROM clause (looking inside a FROM subquery): the stream a view follows,
 /// or the table a distributed query slices.
 pub fn first_table(sql: &str) -> Result<String> {
-    use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
+    use datafusion::sql::sqlparser::ast::*;
     fn first(q: &Query) -> Option<String> {
         let SetExpr::Select(s) = q.body.as_ref() else { return None };
         match &s.from.first()?.relation {
@@ -3285,7 +3289,7 @@ pub fn first_table(sql: &str) -> Result<String> {
             _ => None,
         }
     }
-    match &Parser::parse_sql(&GenericDialect {}, sql)?[..] {
+    match &crate::parsed::once(sql)?[..] {
         [Statement::Query(q)] => first(q).ok_or_else(|| anyhow::anyhow!("a view is one SELECT … FROM <table> …")),
         _ => bail!("a view is one SELECT … FROM <table> …"),
     }
@@ -3899,7 +3903,7 @@ mod tests {
     /// staged table named quoted. Only what it reads is registered, where the scan registered every word's table.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_statement_reads_the_tables_it_names_and_plans_as_the_scan_did() -> anyhow::Result<()> {
-        crate::auth::as_node(async move { // (planned as the node's own work)
+        async move { // (planned as the node's own work)
             use super::*;
             use crate::ddl::{apply, Ddl};
             use crate::store::Lake;
@@ -3975,14 +3979,14 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
     /// A lake attached as `ext` is read for what a statement names there (`mentioned.rs`): `ext.t`, `ext.s.u`, a view of it
     /// and the tables that view reads. A statement that names it only in a string reads nothing of it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_attached_lake_is_read_for_what_a_statement_names_there() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use super::*;
             use crate::ddl::{apply, Ddl};
             use std::collections::BTreeSet;
@@ -4018,7 +4022,7 @@ mod tests {
             other.cat.close().await?;
             let _ = (std::fs::remove_dir_all(&here), std::fs::remove_dir_all(&there));
             Ok(())
-        })
+        }
         .await
     }
     /// What a statement pays for its session, part by part (step 8's session tiers): a measure run by hand, never a check.
@@ -4026,7 +4030,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn what_a_session_costs() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use super::*;
             let dir = std::env::temp_dir().join(format!("pondra-costs-{}", uuid::Uuid::new_v4()));
             let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
@@ -4082,7 +4086,7 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 
@@ -4092,7 +4096,7 @@ mod tests {
     /// One with a built-in's name is in every statement's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_statement_has_the_lakes_own_functions_it_names() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use super::*;
             use datafusion::execution::FunctionRegistry;
             let url = format!("memory://named-functions-{}", uuid::Uuid::new_v4().simple());
@@ -4125,7 +4129,7 @@ mod tests {
             assert_eq!(ctx.udf("abs")?.signature().volatility, datafusion::logical_expr::Volatility::Volatile, "the Flight function, in a statement that names no abs");
             lake.cat.close().await?;
             Ok(())
-        })
+        }
         .await
     }
 
@@ -4134,7 +4138,7 @@ mod tests {
     /// back to whole (M8 piece 3; `pg_catalog`'s test: its catalog in such a session).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_sees_what_its_scope_may_and_one_without_a_scope_nothing() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use super::*;
             use crate::rights::Scope;
             let dir = std::env::temp_dir().join(format!("pondra-scoped-{}", uuid::Uuid::new_v4()));
@@ -4158,7 +4162,7 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
     /// A probe that reads no rows (`LIMIT 0`, `WHERE 1=0`, a join on FALSE) of a table its reader reads in part keeps its
@@ -4167,7 +4171,7 @@ mod tests {
     /// and for a reader of the whole table the probe is still planned with no scan.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_probe_of_no_rows_is_refused_the_columns_its_reader_may_not_read() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use super::*;
             use crate::rights::Scope;
             use crate::users::{Access, Grant, On};
@@ -4213,7 +4217,7 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
     /// A table read under its reader's grant's filter on its rows (step 6 piece 5b, `row_scan`): the rows it keeps only, cut
@@ -4226,7 +4230,7 @@ mod tests {
     /// given to the scan under the filter.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_filter_on_rows_shows_its_rows_only_and_nothing_fails_on_one_it_hides() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use super::*;
             use crate::rights::Scope;
             use crate::users::{Access, Grant, On};
@@ -4330,7 +4334,7 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 

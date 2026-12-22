@@ -58,3 +58,53 @@ SELECT id, struct_values(location)['1'], struct_concat(location, {'k': id})['lat
 2 NULL NULL 2
 3 51.5074 51.5074 3
 4 NULL NULL 4
+
+# A key or a value is found where the cast to the container's type gives back the value it was: 2.5 is no integer key or field.
+query BBT
+SELECT map_contains(MAP([1,2],['a','b']), 2.5), map_contains(MAP([1,2],['a','b']), 2.0), map_extract_value(MAP([1,2],['a','b']), 2.5)
+----
+false true NULL
+
+query BB
+SELECT struct_contains(row(2,3), 2.5), struct_contains(row(2,3), 3.0)
+----
+false true
+
+query IB
+SELECT id, struct_contains(row(id,3), 2.9) FROM (VALUES (2),(3)) t(id) ORDER BY id
+----
+2 false
+3 false
+
+# map_contains_entry of a missing key is false, as DuckDB has it, and of a present key with its value.
+query BB
+SELECT map_contains_entry(MAP([1],['a']), 7, NULL), map_contains_entry(MAP([1],['a']), 1, 'a')
+----
+false true
+
+# array_cross_product refuses a NULL in a list, on the side that has it.
+statement error 22004 array_cross_product: left argument can not contain NULL values
+SELECT array_cross_product([1,NULL,3],[4,5,6])
+
+statement error 22004 array_cross_product: right argument can not contain NULL values
+SELECT array_cross_product([4,5,6],[1,NULL,3])
+
+# A struct's field names are not case-sensitive: the exact name first, else the one equal without its case.
+query TI
+SELECT struct_keys(struct_update({'a':1,'b':2}, A := 5))::text, struct_extract({'A':1}, 'a')
+----
+[A, b] 1
+
+# Unnamed structs concatenate into a tuple numbered anew; struct_keys of a NULL is NULL.
+query II
+SELECT struct_extract_at(struct_concat(row(1), row(2)), 2), struct_extract_at(struct_concat(row(1), row(2)), 1)
+----
+2 1
+
+query T
+SELECT struct_keys(NULL)::text
+----
+NULL
+
+statement error 42883 struct_keys takes a STRUCT
+SELECT struct_keys(1)

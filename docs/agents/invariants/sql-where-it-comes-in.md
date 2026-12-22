@@ -120,7 +120,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    as sqlparser's generic dialect does; they share one parse. The last 4 texts of up to 64 KB are kept with what they
    parsed to (a longer one, a bulk INSERT's rows, is parsed each time), and each look takes its own copy to change. A
    look at a statement's strings makes no error to drop: `pg_casts::uuid_spelled` and `pg_json_make::jsonb_text_if`
-   answer `Option` (each refusal took a backtrace under `RUST_BACKTRACE`). `cargo test --lib parsed::`
+   answer `Option` (each refusal took a backtrace under `RUST_BACKTRACE`). Every parse is settled (`balanced.rs`): a long
+   chain of ORs or UNIONs is held as a balanced tree, and a tree too deep to walk is refused (54001), since a walk of
+   it overflows the stack and ends the process. So a text goes to a parser through `parsed.rs`, or `engine::statement_of`
+   where DataFusion's own statement is wanted, never `sql_to_statement` or a `Parser` alone. `cargo test --lib parsed::`,
+   `cargo test -p pondra-base balanced::`, tests/forms/long_statements.slt
 470. **Another database's call written as Pondra's keeps its place inside an operator** (`friendly::expression`,
    `expander::grouped`). A call written as an expression (DATEADD as `(d) + n * INTERVAL '1 day'`,
    TIMESTAMP_TRUNC(ts, WEEK)) is put in parentheses where it isn't one term: sqlparser
@@ -144,8 +148,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    is planned in the generic dialect whatever the session's for a write's queries, an INSERT's rows and VACUUM's probe
    (`query::for_printed`), and a row write the session's dialect (its own, or the node's) reads as another statement than Pondra's reader is
    refused (0A000, `set::written_as_read`: MySQL's `"a"`, its `'a\\b'`), so a write's condition picks the rows a query's
-   does; rollups print nothing for such a session, and `row_filter` and `once.rs` plan in their own dialect. Other
+   does; a placeholder is one in every dialect (`set::read_in`: MySQL and Hive read `$1` as a name). Rollups print nothing for such a session, and `row_filter` and `once.rs` plan in their own dialect. Other
    planners of a text Pondra writes plan it in the session's dialect still (`Host::ask`, `measure_query`, `connect`,
    `objects`, `learned`, `diff`'s column names: 12-21 audit L2). Quoted names go the same way (`own_ident`): in expressions, select and table aliases, CTE
    names, and a CTE or a name printed alone (`print_cte`, `print_name`); `print`'s doc lists the names it doesn't
-   reach. `cargo test --lib text::`, `change::tests::a_relation_key_reads_back_as_the_relation`, `node::tests::a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect`, `node::tests::a_write_its_sessions_dialect_reads_otherwise_is_refused`, `pg::tests::a_binds_value_the_sessions_dialect_reads_otherwise_is_refused`
+   reach. `cargo test --lib text::`, `change::tests::a_relation_key_reads_back_as_the_relation`, `node::tests::a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect`, `node::tests::a_write_its_sessions_dialect_reads_otherwise_is_refused`, `set::tests::a_write_s_placeholders_are_placeholders_in_every_dialect`, `pg::tests::a_binds_value_the_sessions_dialect_reads_otherwise_is_refused`. `tools/prints_check.py` counts the direct prints left (`--baseline` in CI; a new one fails there).

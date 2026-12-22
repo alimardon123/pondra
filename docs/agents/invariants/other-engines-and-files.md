@@ -33,11 +33,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 98. **A bucket is read with one secret** (`ext::create`): a second scope in a bucket, or the same
    scope twice, is refused, since a bucket's store is registered once (`ext::register`).
    `harness.py outside`: "one secret a bucket".
-101. **Iceberg deletes follow sequence numbers and written paths** (`read_iceberg`): an equality
+101. **Iceberg deletes follow sequence numbers, partitions, field ids and written paths** (`read_iceberg`): an equality
    delete removes rows only from files with an older data sequence number (with equality deletes
-   about, every data file carries its own: `Outside::seq`); a position delete names the path a file
-   was written at, matched before `allow_moved_paths` moves it. `formats_check.py`'s
-   `iceberg:equality` (a row inserted after the delete) fails without the first.
+   about, every data file carries its own: `Outside::seq`), and only in its own partition (its spec
+   partitions by nothing: everywhere; `Delete::Equality::part`); it finds its columns by field id, not
+   by name; a position delete names the path a file was written at, matched before `allow_moved_paths`
+   moves it. `formats_check.py`'s `iceberg:equality` (a row inserted after the delete) fails without the
+   first; `tests/forms/iceberg_rules.slt` (its fixtures in `tests/fixtures/iceberg-rules`) runs the rest.
 102. **A commit to another engine's table is put-if-absent and names its job** (`write_outside`:
    Delta's `{v:020}.json` with a `txn` action `pondra:{job}`; Iceberg's `v{N+1}.metadata.json` or
    a REST commit asserting the snapshot it read, summary `pondra.job`). A lost race reads again; a

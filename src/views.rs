@@ -758,7 +758,7 @@ async fn writing_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Res
     if crate::text::contains_ci(sql, "match_recognize") {
         return Ok((sql.to_string(), vec![])); // (written in, its CTE would be a subquery before the pattern: `pattern::refused`'s case)
     }
-    let Ok(mut parsed) = datafusion::sql::sqlparser::parser::Parser::parse_sql(&datafusion::sql::sqlparser::dialect::GenericDialect {}, sql) else { return Ok((sql.to_string(), vec![])) };
+    let Ok(mut parsed) = crate::parsed::once(sql) else { return Ok((sql.to_string(), vec![])) };
     let [Statement::Query(q)] = &mut parsed[..] else { return Ok((sql.to_string(), vec![])) };
     let views: HashMap<String, String> = crate::query::stored_views(lake, sql, false, scope).await?.into_iter().collect();
     if q.with.is_none() && views.is_empty() {
@@ -1645,8 +1645,8 @@ fn extended(src: &TableMeta, time: &str) -> Result<datafusion::arrow::datatypes:
 /// A session view's SQL grouped by session too: `session_start` and `session_end` join its
 /// SELECT and its GROUP BY (where it doesn't name them itself).
 fn sessionized(sql: &str) -> Result<String> {
-    use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
-    let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+    use datafusion::sql::sqlparser::ast;
+    let mut stmts = crate::parsed::once(sql)?;
     let plain = "a session view is one SELECT … GROUP BY <its key columns>";
     let [ast::Statement::Query(q)] = &mut stmts[..] else { bail!(plain) };
     let ast::SetExpr::Select(s) = q.body.as_mut() else { bail!(plain) };
@@ -2762,7 +2762,7 @@ async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[Re
     // (each group once: a group the old and the new rows both touch is one marker)
     let marks = {
         let converter = datafusion::arrow::row::RowConverter::new(keys.columns().iter().map(|c| datafusion::arrow::row::SortField::new(c.data_type().clone())).collect())?;
-        let rows = converter.convert_columns(keys.columns())?;
+        let rows = converter.convert_columns(&keys.columns().iter().map(crate::order_keys::one_spelling).collect::<datafusion::common::Result<Vec<_>>>()?)?; // (-0.0 and 0.0 are one group, and 24 hours and a day)
         let mut seen = std::collections::HashSet::new();
         let once = datafusion::arrow::array::BooleanArray::from((0..keys.num_rows()).map(|i| Some(seen.insert(rows.row(i).as_ref().to_vec()))).collect::<Vec<_>>());
         filter_record_batch(&keys, &once)?

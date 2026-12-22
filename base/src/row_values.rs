@@ -4,13 +4,14 @@
 //! and the three-valued logic of those ANDs and ORs gives Postgres's NULLs.
 //!
 //! - **Rows inside rows** compare as values, NULLs equal, under `=` and `<>`: their items are compared by `IS [NOT] DISTINCT
-//!   FROM`, as both databases have it. Under an ordering they are refused, as the ordering of a row inside a row is not one
-//!   either database gives.
+//!   FROM`, as both databases have it. Under an ordering they are refused, because their NULLs order as values, which isn't
+//!   written here (`((1, 2), 3) < ((1, 2), 4)` is true in both databases).
 //! - **An `IN` list of more than 16 rows** is also tested by a set of its first items: the engine answers that `IN` with a
-//!   hash set, and the NULLs come out as the ORs' do. ORs cost the planner their number squared, so over 200 rows of literals,
-//!   in a query's WHERE, are a subquery's VALUES instead.
+//!   hash set, and the NULLs come out as the ORs' do. ORs cost the planner their number squared, so over 200 rows of literals
+//!   of one kind per column, in a query's WHERE, are a subquery's VALUES instead.
 //! - **`(a, b) IN (SELECT …)`** is an EXISTS in a WHERE, where NULL and false drop a row alike: a join by hash. NOT IN there
 //!   keeps the rows no row of the subquery may equal. Anywhere else (a select list, under an OR), the answer has its NULLs.
+//!   `= ANY` and `<> ALL` of a subquery are the same; a row against a subquery's row is refused.
 
 use crate::codes::coded;
 use anyhow::Result;
@@ -97,6 +98,14 @@ impl Rows {
                 let new = items_of(expr).map(|x| exists(subquery, &x, *negated, *negated));
                 self.put(e, Ok(new))
             }
+            Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => {
+                let new = in_where(left, right, false);
+                self.put(e, Ok(new))
+            }
+            Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right } => {
+                let new = in_where(left, right, true);
+                self.put(e, Ok(new))
+            }
             Expr::InList { expr, list, negated: false } if self.reads && list.len() > JOIN_OVER => {
                 let new = joined_list(expr, list);
                 self.put(e, new)
@@ -139,8 +148,14 @@ fn in_subquery(expr: &Expr, q: &ast::Query, negated: bool) -> Option<Expr> {
     Some(if negated { negate(value) } else { value })
 }
 
+/// `r = ANY (SELECT …)` or `r <> ALL (SELECT …)` as a WHERE's condition, which is what `IN` or NOT IN is there: see `condition`.
+fn in_where(left: &Expr, right: &Expr, negated: bool) -> Option<Expr> {
+    let (x, q) = (items_of(left)?, subquery(right)?);
+    Some(exists(q, &x, negated, negated))
+}
+
 /// A long `r IN (r1, r2, …)` of a query's WHERE, every item a literal: the first items' own set, then the rows as VALUES a
-/// join reads. None for a list the ORs answer.
+/// join reads. None for a list the ORs answer: one whose literals of a column are not of one kind.
 fn joined_list(expr: &Expr, list: &[Expr]) -> Result<Option<Expr>> {
     let (Some(x), Some(items)) = (items_of(expr), list.iter().map(items_of).collect::<Option<Vec<_>>>()) else { return Ok(None) };
     if !items.iter().flatten().all(|i| literal(i)) {
@@ -148,6 +163,9 @@ fn joined_list(expr: &Expr, list: &[Expr]) -> Result<Option<Expr>> {
     }
     for it in &items {
         check_len(&x, it)?;
+    }
+    if !one_kind(&items, x.len()) {
+        return Ok(None);
     }
     let Some(set) = in_set(&x, &items) else { return Ok(None) };
     let rows = items.iter().map(|it| ast::Parens::with_empty_span(it.iter().map(|&i| i.clone()).collect())).collect();
@@ -165,10 +183,50 @@ fn literal(e: &Expr) -> bool {
     }
 }
 
+/// The kind of a literal's value, which a VALUES column takes its type from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lit {
+    Num,
+    Text,
+    Bool,
+    Null,
+}
+
+/// A literal's kind: a number (a sign before it or not), a string, a boolean or NULL. None for anything else, a sign before a
+/// string among it.
+fn kind(e: &Expr) -> Option<Lit> {
+    match e {
+        Expr::Value(v) => match &v.value {
+            ast::Value::Number(..) => Some(Lit::Num),
+            ast::Value::SingleQuotedString(_) => Some(Lit::Text),
+            ast::Value::Boolean(_) => Some(Lit::Bool),
+            ast::Value::Null => Some(Lit::Null),
+            _ => None,
+        },
+        Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus, expr } => (kind(expr)? == Lit::Num).then_some(Lit::Num),
+        Expr::Nested(inner) => kind(inner),
+        _ => None,
+    }
+}
+
+/// Whether the literals of each of the `width` columns of `items` are of one kind, NULLs aside. A VALUES takes a column's type
+/// from its literals, so a column of numbers and `'NaN'` would not be one that a join can read.
+fn one_kind(items: &[Vec<&Expr>], width: usize) -> bool {
+    (0..width).all(|k| {
+        let mut first = None;
+        items.iter().all(|it| match kind(it[k]) {
+            Some(Lit::Null) => true,
+            Some(c) => *first.get_or_insert(c) == c,
+            None => false,
+        })
+    })
+}
+
 /// The rewrite of one expression, or None when it is no row comparison (or a row against something that isn't one).
 fn rewritten(e: &Expr) -> Result<Option<Expr>> {
     match e {
         Expr::BinaryOp { left, op, right } => match comparison(op) {
+            Some(_) if row_and_subquery(left, right) => Err(coded("0A000", "a row can't be compared with a subquery's row: write (a, b) IN (SELECT …)")),
             Some(cmp) => rows2(left, right).map(|(l, r)| compare(cmp, &l, &r)).transpose(),
             None => Ok(None),
         },
@@ -176,6 +234,8 @@ fn rewritten(e: &Expr) -> Result<Option<Expr>> {
         Expr::IsNotDistinctFrom(l, r) => rows2(l, r).map(|(l, r)| joined(Cmp::NotDistinct, &l, &r)).transpose(),
         Expr::InList { expr, list, negated } => in_list(expr, list, *negated),
         Expr::InSubquery { expr, subquery, negated } => Ok(in_subquery(expr, subquery, *negated)),
+        Expr::AnyOp { left, compare_op, right, .. } => any_all(left, compare_op, right, false),
+        Expr::AllOp { left, compare_op, right } => any_all(left, compare_op, right, true),
         Expr::Between { expr, negated, low, high } => between(expr, low, high, *negated),
         Expr::IsNull(x) => Ok(null_test(x, true)),
         Expr::IsNotNull(x) => Ok(null_test(x, false)),
@@ -199,6 +259,29 @@ fn comparison(op: &BinaryOperator) -> Option<Cmp> {
 fn rows2<'a>(l: &'a Expr, r: &'a Expr) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> {
     let (a, b) = (row(l)?, row(r)?);
     (!stray(&a, &b)).then_some((a, b))
+}
+
+/// A subquery's query, its parens (a Nested) aside.
+fn subquery(e: &Expr) -> Option<&ast::Query> {
+    match e {
+        Expr::Subquery(q) => Some(&**q),
+        Expr::Nested(inner) => subquery(inner),
+        _ => None,
+    }
+}
+
+/// A row on one side of a comparison and a subquery on the other: Postgres compares those as rows, which this does not.
+fn row_and_subquery(l: &Expr, r: &Expr) -> bool { (row(l).is_some() && subquery(r).is_some()) || (subquery(l).is_some() && row(r).is_some()) }
+
+/// `r = ANY (SELECT …)` is `r IN (SELECT …)`, and `r <> ALL (SELECT …)` is its NOT IN. Any other operator of a row against a
+/// subquery is refused; a plain value against one is left alone.
+fn any_all(left: &Expr, op: &BinaryOperator, right: &Expr, all: bool) -> Result<Option<Expr>> {
+    let (Some(_), Some(q)) = (row(left), subquery(right)) else { return Ok(None) };
+    match (op, all) {
+        (BinaryOperator::Eq, false) => Ok(in_subquery(left, q, false)),
+        (BinaryOperator::NotEq, true) => Ok(in_subquery(left, q, true)),
+        _ => Err(coded("0A000", "a row and ANY or ALL (SELECT …) compare with = ANY and <> ALL only")),
+    }
 }
 
 /// A row value's items: `(a, b)` (two or more, maybe Nested), or an unquoted `ROW(…)` with plain arguments.
@@ -429,6 +512,13 @@ mod tests {
         assert_eq!(crate::codes::of(&e), code, "{sql}");
     }
 
+    /// `sql` rewritten, as its text.
+    fn text_of(sql: &str) -> String {
+        let mut stmt = one(sql);
+        rewrite(&mut stmt).expect(sql);
+        crate::text::sql(&stmt)
+    }
+
     fn untouched(sql: &str) {
         let mut stmt = one(sql);
         let before = stmt.clone();
@@ -523,9 +613,36 @@ mod tests {
         refused("SELECT (a, b) BETWEEN (1, 2, 3) AND (1, 2)", "42601");
     }
 
+    /// `r = ANY (SELECT …)` and `r <> ALL (SELECT …)` are IN and NOT IN, in a WHERE and in a select list alike; other operators
+    /// of a row against a subquery are refused, and so is a row against a subquery's row under any comparison.
+    #[test]
+    fn rows_against_any_and_all() {
+        let table = [
+            ("SELECT * FROM t WHERE c = 1 AND (a, b) = ANY (SELECT x, y FROM u)", "SELECT * FROM t WHERE c = 1 AND (a, b) IN (SELECT x, y FROM u)"),
+            ("SELECT * FROM t WHERE (a, b) <> ALL (SELECT x, y FROM u)", "SELECT * FROM t WHERE (a, b) NOT IN (SELECT x, y FROM u)"),
+            ("SELECT (a, b) = ANY (SELECT x, y FROM u) AS v FROM t", "SELECT (a, b) IN (SELECT x, y FROM u) AS v FROM t"),
+            ("SELECT (a, b) <> ALL (SELECT x, y FROM u) AS v FROM t", "SELECT (a, b) NOT IN (SELECT x, y FROM u) AS v FROM t"),
+        ];
+        for (any, is_in) in table {
+            let mut stmt = one(any);
+            assert!(rewrite(&mut stmt).expect(any), "{any} is changed");
+            assert_eq!(crate::text::sql(&stmt), text_of(is_in), "{any}");
+        }
+        untouched("SELECT * FROM t WHERE a = ANY (SELECT x FROM u)");
+        untouched("SELECT * FROM t WHERE a <> ALL (SELECT x FROM u)");
+        refused("SELECT * FROM t WHERE (a, b) < ANY (SELECT x, y FROM u)", "0A000");
+        refused("SELECT (a, b) <> ANY (SELECT x, y FROM u) FROM t", "0A000");
+        refused("SELECT * FROM t WHERE (a, b) = ALL (SELECT x, y FROM u)", "0A000");
+        refused("SELECT (a, b) >= ALL (SELECT x, y FROM u) FROM t", "0A000");
+        refused("SELECT (a, b) = (SELECT 1, 2) FROM t", "0A000");
+        refused("SELECT (a, b) <> (SELECT 1, 2) FROM t", "0A000");
+        refused("SELECT * FROM t WHERE (SELECT 1, 2) <> (a, b)", "0A000");
+        refused("SELECT (a, b) < (SELECT 1, 2) FROM t", "0A000");
+        refused("SELECT ROW(a, b) >= (SELECT 1, 2) FROM t", "0A000");
+    }
+
     #[test]
     fn what_is_left_alone() {
-        untouched("SELECT (a, b) = (SELECT 1, 2) FROM t");
         untouched("SELECT * FROM t WHERE a IN (SELECT x FROM u) AND (a) NOT IN (SELECT x FROM u)");
         untouched("SELECT (a, b) FROM t");
         untouched("SELECT * FROM t GROUP BY (a, b)");
@@ -567,7 +684,7 @@ mod tests {
     }
 
     /// A list of over 200 rows of literals is VALUES in a query's WHERE, and stays ORs elsewhere: under NOT, beside an OR, in a
-    /// view, with an item that isn't a literal.
+    /// view, with an item that isn't a literal, or with a column whose literals are of two kinds (a number and `'NaN'`).
     #[test]
     fn a_long_list_of_literals_is_joined() {
         let list = |n: usize| (0..n).map(|i| format!("({i}, -{i})")).collect::<Vec<_>>().join(", ");
@@ -581,6 +698,7 @@ mod tests {
             format!("SELECT * FROM t WHERE c = 1 OR (a, b) IN ({long})"),
             format!("CREATE VIEW v AS SELECT * FROM t WHERE (a, b) IN ({long})"),
             format!("SELECT * FROM t WHERE (a, b) IN ({long}, (c, 1))"),
+            format!("SELECT * FROM t WHERE (a, b) IN ({long}, ('NaN', 3))"),
         ] {
             let mut stmt = one(&sql);
             assert!(rewrite(&mut stmt).expect("rewritten"));

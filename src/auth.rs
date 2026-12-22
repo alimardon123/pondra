@@ -201,10 +201,6 @@ impl crate::spawns::Carry for Door {
     }
 }
 
-/// `f`: what the unit tests wrapped as the node's own work, when who asks was read from the task (being taken out of them).
-#[cfg(test)]
-pub fn as_node<F: std::future::Future>(f: F) -> F { f }
-
 /// Does node `node` take tokens? (Then nothing it serves is open, attached lakes included.)
 pub fn tokens_on(node: &crate::node_state::NodeState) -> bool { node.tokens.load(std::sync::atomic::Ordering::Relaxed) }
 
@@ -460,8 +456,7 @@ pub(crate) fn py_name(name: &str) -> bool { name.trim_end_matches(['/', '.', ' '
 pub struct Lease(pub String, Option<std::sync::Weak<crate::temp::Sessions>>);
 
 pub(crate) struct Lent {
-    role: Role,
-    who: Principal, // (its caller: whose rights it has)
+    who: Principal, // (its caller, in the call's role and scope: whose rights it has, and whom what it writes is by)
     files: bool,
     secrets: Vec<String>,
     session: Option<String>, // (its caller's temporary tables are its own too: `temp.rs`)
@@ -478,15 +473,16 @@ pub fn catalog_name(t: &str) -> String {
 }
 
 /// Lends a token to a procedure's code, at `home`'s node (its sessions' leases: `temp::Sessions::leases`). Nothing is lent
-/// where there are no sessions: the Lease's token is then good nowhere.
-pub fn lend(home: &crate::store::Lake, by: Option<&Principal>, role: Role, files: bool) -> Lease {
+/// where there are no sessions: the Lease's token is then good nowhere. `by`: whom the call is by, in the call's own role and
+/// scope, as its caller hands it (`routines::Who::lend`), never the task's (12-21 audit M4). None, a call signed in by no
+/// one (a task's tick): `role`'s own.
+pub fn lend(home: &crate::store::Lake, by: Option<Principal>, role: Role, files: bool) -> Lease {
     let token = format!("lease-{}", uuid::Uuid::new_v4().simple());
-    // (`by`: the call's sign-in, as its caller hands it, never the task's: 12-21 audit M4)
-    let who = by.filter(|p| p.role >= role).cloned().unwrap_or_else(|| Principal::of(role));
+    let who = by.unwrap_or_else(|| Principal::of(role));
     let applying = crate::protect::applying(); // (an apply's migration calling it: its calls back may change a project's objects, until the call ends)
     let at = crate::temp::sessions(home);
     if let Some(at) = &at {
-        at.leases.lock().unwrap().insert(token.clone(), Lent { role, who, files, secrets: vec![], session: crate::temp::current(), vars: crate::vars::lend(), applying });
+        at.leases.lock().unwrap().insert(token.clone(), Lent { who, files, secrets: vec![], session: crate::temp::current(), vars: crate::vars::lend(), applying });
     }
     Lease(token, at.as_ref().map(std::sync::Arc::downgrade))
 }
@@ -500,7 +496,7 @@ fn lent_entry<R>(home: &crate::store::Lake, token: Option<&str>, f: impl FnOnce(
 }
 
 /// What a lent token allows, while its procedure runs (at `home`).
-pub fn lent(home: &crate::store::Lake, token: Option<&str>) -> Option<(Role, bool)> { lent_entry(home, token, |l| (l.role, l.files)) }
+pub fn lent(home: &crate::store::Lake, token: Option<&str>) -> Option<(Role, bool)> { lent_entry(home, token, |l| (l.who.role, l.files)) }
 
 /// Whether a lent token's procedure runs inside an apply (`protect::applying`): its requests are the apply's.
 pub fn lent_applying(home: &crate::store::Lake, token: Option<&str>) -> bool { lent_entry(home, token, |l| l.applying).unwrap_or(false) }

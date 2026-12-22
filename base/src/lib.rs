@@ -55,13 +55,12 @@ pub mod walk;
 // Postgres's grouping where the generic dialect groups otherwise: JSON operators, IS DISTINCT FROM's right side.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its text's readers are the lake's doors; the front's regroup is every form's)
 pub mod grouping;
-// A window call that names a WINDOW clause's window, read as that window's whole spec: DataFusion drops its partition.
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites; a node's statements take them too)
-pub mod named_windows;
 // Row values compared as Postgres compares them: `(a, b) = (c, d)`, `(a, b) < (c, d)`, IN and BETWEEN over rows, as AND and OR of their items.
 pub mod row_values;
 // Postgres's interval arithmetic over (months, days, nanoseconds): justify, extract, `*` and `/` by a fraction, avg.
 pub mod interval_math;
+// An interval's text, read and written as Postgres reads and writes it.
+pub mod interval_text;
 // How a function over whole columns meets DataFusion, and answers one value where every argument is one.
 pub mod columnar;
 // The keys whose order is SQL's where DataFusion's differs (a NULL in a nested value, an interval's span, a float's zeros and NaNs).
@@ -72,10 +71,15 @@ pub mod extremes;
 pub mod pg_numbers;
 // Postgres's regular expression functions over whole columns: regexp_like, regexp_match, regexp_replace and the rest, as Postgres answers.
 pub mod pg_matches;
+// Postgres's regular expression patterns in the `regex` crate's syntax: `pg_patterns::translated`, wherever a pattern is compiled.
+pub mod pg_patterns;
+// `date_trunc` over every moment and interval Postgres has, decades to millennia too.
+pub mod date_trunc;
 // `ARRAY(SELECT …)` as a list of its query's values in its order, `{}` when it has none (DataFusion answers `[]`): `array_query::rewrite`.
 pub mod array_query;
 // Postgres's array functions that answered wrongly or were missing: remove, replace, append, prepend, length, dims, fill.
 pub mod pg_arrays;
+pub mod balanced;
 pub mod ext_spec;
 pub mod parsed;
 pub mod context;

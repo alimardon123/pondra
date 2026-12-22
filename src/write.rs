@@ -939,7 +939,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Ok(sql) => sql,
         Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
     };
-    let parsed = crate::parsed::read(sql).or_else(|e| crate::set::dialect().map_or(Err(e), |d| Parser::parse_sql(d.as_ref(), sql).map(crate::parsed::signed_all))); // (as the front reads it, parsed once for its looks, `parsed.rs`; DuckDB's STRUCT(a INT), …: the session's dialect)
+    let parsed = crate::parsed::read(sql).or_else(|e| crate::set::dialect().map_or(Err(e), |d| Parser::parse_sql(d.as_ref(), sql).and_then(crate::parsed::settled))); // (as the front reads it, parsed once for its looks, `parsed.rs`; DuckDB's STRUCT(a INT), …: the session's dialect)
     let parsed = match parsed {
         Ok(mut s) => s.pop()?,
         Err(_) => return crate::view_clauses::refused(sql).map(|e| Stmt::of_error(&e, format!("{e:#}"))),
@@ -2136,7 +2136,7 @@ fn values_typed<'a>(sql: &'a str, target: &datafusion::arrow::datatypes::Schema)
     if !values || !target.fields().iter().any(|f| typed(f.data_type())) {
         return sql.into();
     }
-    let parse = |s: &str| Parser::new(&GenericDialect {}).try_with_sql(s).and_then(|mut p| p.parse_query());
+    let parse = |s: &str| crate::parsed::query(s);
     let Ok(mut q) = parse(sql) else { return sql.into() };
     let Some((v, names)) = values_of(&mut q) else { return sql.into() };
     let fields: Vec<Option<&datafusion::arrow::datatypes::Field>> = match names {
@@ -3049,7 +3049,10 @@ pub async fn seen_here(app: &crate::app::App) {
         }
         _ => {
             if let Ok(c) = async { r.checked()?.json::<u64>().await }.await {
-                holds(&app.lake, c, cap).await;
+                let behind = !holds(&app.lake, c, cap).await;
+                if !app.lake.node.behind.swap(behind, std::sync::atomic::Ordering::Relaxed) && behind {
+                    eprintln!("a write is in, and this node's reads don't have it after {} s: they wait for the leader's next flush past commits its stream missed", cap.as_secs());
+                }
             }
         }
     }
@@ -4134,6 +4137,21 @@ impl Request {
 }
 
 impl Request {
+    /// The producer its leader records it under, by which an answer lost is told (`log::ask_leader`): sent again under a job
+    /// its client named it lands once. Another engine's commit, a table made, or a DDL whose resend its leader wouldn't know
+    /// (`once_mark`) is one of its own.
+    fn producer(&self) -> String {
+        let job = match self {
+            Request::Files(f) => Some(f.job.clone()),
+            Request::Change(_, job, ..) => Some(job.clone()),
+            Request::Ddl(d, job) => job.clone().filter(|_| once_mark(job.as_deref(), d).is_some()),
+            Request::Txn(c) => return c.producer(),
+            Request::Flush(b) => return decode_flush(b.clone()).ok().and_then(|f| f.producer()).unwrap_or_default(),
+            Request::Table(..) | Request::Iceberg(_) | Request::Pointer(_) => None,
+        };
+        job.map_or_else(|| "txn:".into(), |job| format!("sql:{job}"))
+    }
+
     /// The request an older leader takes, when this one can't be carried out whole there: a DDL sent with its job goes
     /// without it (the older leader doesn't know the job, so it runs the DDL as it always did, with no mark). None: nothing older.
     pub(crate) fn older(&self) -> Option<Request> {
@@ -4452,6 +4470,7 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
         return across(dir, &r, req, node).await; // (a lake on another server: ADR-058)
     }
     let store = crate::store::counted(open_store(dir, Some(&node.reaches))?.1, &node.metrics); // (its requests the node's: `Counted`)
+    let mut unled = false; // (the process woken to lead the lake failed once: `inbox::NotLed`)
     loop {
         match holder(&store, Some(node.at(dir))).await? {
             // (another `pondra sql` is recording: wait)
@@ -4477,8 +4496,13 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
             }
             Holder::Free(_) if !one_off => {
                 let Some(r) = &req else { return Ok(j!({"duplicate": true})) };
-                if let Some(v) = crate::inbox::send(&store, r, Some((dir, node)), None, Some(node.at(dir))).await? {
-                    return summary(matches!(r, Request::Flush(_)), v);
+                match crate::inbox::send(&store, r, Some((dir, node)), None, Some(node.at(dir))).await {
+                    Ok(Some(v)) => return summary(matches!(r, Request::Flush(_)), v),
+                    Ok(None) => {}
+                    Err(e) => match e.downcast::<crate::inbox::NotLed>()? {
+                        e if !std::mem::replace(&mut unled, true) => eprintln!("leading {dir} for a write: {e} (once more)"),
+                        e => return Err(crate::log::Refusal { why: e.0, lost: true }.told(&r.producer())),
+                    },
                 }
             }
             Holder::Free(t) => {
@@ -4698,7 +4722,7 @@ async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>
     if let Some(user) = user {
         call = call.as_user(user);
     }
-    let res = crate::calls::call(node, addr, call).await?;
+    let res = crate::log::ask_leader(node, addr, call, || r.producer()).await?;
     if res.status == 401 {
         bail!("the leader at {addr} asks for a sign-in: set PONDRA_TOKEN to one of the lake's tokens ({})", res.text().await?);
     }
@@ -5093,7 +5117,7 @@ mod tests {
     #[tokio::test]
     async fn an_option_taken_off_is_the_tables_default_again() {
         let lake = Lake::open(&format!("memory://options-off-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        crate::auth::as_node(async {
+        async {
             create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["ts", "Timestamp(Microsecond, None)"]], "key": ["id"], "ttl": "ts:3600", "order_by": "ts", "retention": "30 days"}"#).await.unwrap();
             let set = |o: &[(&str, &str)]| Stmt::SetOptions("t".into(), o.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), false);
             let spec = alter_spec(&lake, "t", &set(&[("ttl", ""), ("order_by", ""), ("retention", "")])).await.unwrap().expect("a change");
@@ -5103,7 +5127,7 @@ mod tests {
             assert_eq!((m.ttl, m.order, m.retention_secs), (None, None, None));
             let again = alter_spec(&lake, "t", &set(&[("ttl", "")])).await.unwrap().expect("a change");
             assert_eq!(create_table(&lake, "t", &again).await.unwrap(), j!({"table": "t", "publish": m.publish}), "nothing to take off");
-        })
+        }
         .await;
     }
 
@@ -5113,7 +5137,7 @@ mod tests {
     #[tokio::test]
     async fn tblproperties_keeps_another_engines_key() {
         let lake = Lake::open(&format!("memory://tblprops-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        crate::auth::as_node(async {
+        async {
             create_table(&lake, "t", r#"{"columns": [["a", "Int64"]]}"#).await.unwrap();
             let set = |tblprops: bool, o: &[(&str, &str)]| Stmt::SetOptions("t".into(), o.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), tblprops);
             let spec = alter_spec(&lake, "t", &set(true, &[("owner_team", "fin")])).await.unwrap().expect("a change");
@@ -5128,7 +5152,7 @@ mod tests {
             let comment = alter_spec(&lake, "t", &set(true, &[("comment", "x")])).await.err().expect("refused");
             assert_eq!(crate::codes::of(&comment), "42601", "{comment:#}");
             assert!(format!("{comment:#}").contains("COMMENT ON TABLE"), "{comment:#}");
-        })
+        }
         .await;
     }
 
@@ -5143,7 +5167,7 @@ mod tests {
         use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         use datafusion::common::ScalarValue;
-        crate::auth::as_node(async {
+        async {
             let dir = std::env::temp_dir().join(format!("pondra-vortex-table-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             create_table(&lake, "t", r#"{"columns": [["i", "Int64"], ["s", "Utf8"]], "file_format": "VORTEX"}"#).await?;
@@ -5195,7 +5219,7 @@ mod tests {
             lake.cat.close().await?;
             std::fs::remove_dir_all(&dir)?;
             Ok(())
-        }).await
+        }.await
     }
 
     /// Rows whose columns aren't the table's: 40001 where the table can have moved under them, and XX000, never run again,

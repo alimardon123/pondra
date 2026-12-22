@@ -42,10 +42,25 @@ def task(text):
     return sum(len(WHO.findall(block)) for block in LOCALS.findall(text))
 
 
-def code(path):
-    text = open(path, encoding="utf-8").read()
+def code_of(text, strings=False):
+    """A file's text as code: its `#[cfg(test)] mod`s cut off, comments out, strings emptied (or kept, `strings=True`)."""
     m = re.search(r"#\[cfg\((?:all\()?test\b[^\]]*\]\s*mod\s", text)  # (`#[cfg(test)] mod`, `#[cfg(all(test, …))] mod`)
-    return strip_comments(text[: m.start()] if m else text)
+    return strip_comments(text[: m.start()] if m else text, strings)
+
+
+def code(path):
+    return code_of(open(path, encoding="utf-8").read())
+
+
+def rust_files():
+    """Each .rs file of the crates' folders (SOURCES) as (its path from the repository root, its full path). A crate's
+    lib.rs is not counted (it only declares modules), except in src/."""
+    for top in SOURCES:
+        for dirpath, _, names in os.walk(top):
+            for name in names:
+                if name.endswith(".rs") and (top == SRC or name != "lib.rs"):
+                    path = os.path.join(dirpath, name)
+                    yield os.path.relpath(path, ROOT).replace(os.sep, "/"), path
 
 
 def counts():
@@ -77,6 +92,25 @@ def load(path=BASELINE):
             kind, rel, n = line.split()
             base[(kind, rel)] = int(n)
     return base
+
+
+def rose(now, path, kind):
+    """The files whose count rose above the baseline at `path` (or that it doesn't name), as (rel, n, was), and how many
+    fell below it. Each count may only fall."""
+    base = {rel: n for (k, rel), n in load(path).items() if k == kind}
+    up = [(rel, n, base.get(rel)) for rel, n in sorted(now.items()) if rel not in base or n > base[rel]]
+    fell = sum(1 for rel, n in base.items() if now.get(rel, 0) < n)
+    return up, fell
+
+
+def write_baseline(path, kind, now, title):
+    """Writes `now` as the baseline at `path`: its first line `title`, then the comment lines and notes it had."""
+    head, of = notes(path)
+    with open(path, "w") as f:
+        f.write(f"{title}\n")
+        f.writelines(f"{line}\n" for line in head)
+        for rel, n in sorted(now.items()):
+            f.write(f"{kind} {rel} {n}" + (f"  # {of[(kind, rel)]}" if (kind, rel) in of else "") + "\n")
 
 
 def notes(path=BASELINE):

@@ -631,6 +631,8 @@ mod passes {
                 (Phase::Wants, "friendly.forms"),
                 (Phase::Wants, "friendly.marked"),
                 (Phase::Wants, "friendly.aliases"),
+                (Phase::Wants, "meant.forms"),
+                (Phase::Wants, "join_using.forms"),
                 (Phase::Wants, "friendly.methods"), // (DuckDB's dot call, `y.upper()`)
                 (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
                 (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
@@ -1005,7 +1007,7 @@ mod log {
         let (n, at) = (lake.cat.get::<u64>("n").await?, lake.cat.committed());
         drop(seq.hold(&["t".to_string()]).await?);
         assert_eq!((lake.cat.get::<u64>("n").await?, lake.cat.committed()), (n, at), "no commit");
-        let before = seq.enqueue(Flush { reserve: 1, ..Default::default() }).await?;
+        let before = seq.enqueue(Flush { reserve: 1, ..Default::default() }).await?.outcome();
         let mut before = std::pin::pin!(before);
         drop(seq.hold(&["t".to_string()]).await?);
         assert!(futures::poll!(before.as_mut()).is_ready(), "the flush before the hold is answered first");
