@@ -3035,6 +3035,10 @@ impl ExtendedQueryHandler for Backend {
     }
 }
 
+/// The portal whose Execute panics, in the tests alone: what a message's turn leaves behind when it does (`messages::caught`).
+#[cfg(test)]
+pub(crate) const PANICS: &str = "panics";
+
 impl Backend {
     /// An Execute of the portal `name`, for `most` rows at most (0: all of them). Its rows are written as its plan makes them: none
     /// is gathered first, and what a cancel or an error stops goes at once, its query's turn with it. A portal is run once, as
@@ -3068,6 +3072,8 @@ impl Backend {
             PortalExecutionState::Suspended(rows) => (rows, None),
             PortalExecutionState::Finished => return Err(error("55000", format!("portal \"{}\" cannot be run", as_sent(name)))),
         };
+        #[cfg(test)]
+        assert!(name != PANICS, "a panic of a test's own, as a statement's rows are sent");
         let last = match rows_out(client, &mut rows, ended.clone(), most).await? {
             Some(n) => {
                 let tag = Tag::new(rows.command_tag()).with_rows(n);

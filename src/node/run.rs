@@ -2164,6 +2164,27 @@ mod tests {
         wire.close();
     }
 
+    /// A panic in an Execute fails its transaction as any error does, and the connection goes on: at its ROLLBACK, the row the
+    /// transaction had locked is another's to write.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_panic_in_an_execute_lets_its_transactions_locks_go() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE r (id INT PRIMARY KEY, a INT)").await;
+        wire.sql("INSERT INTO r VALUES (1, 1)").await;
+        let (mut holder, panics) = (wire.beside("u").await, crate::pg::PANICS);
+        holder.send(&[query("BEGIN; UPDATE r SET a = 2 WHERE id = 1")]).await;
+        assert_eq!(holder.heard('Z').await, "C BEGIN, C UPDATE 1, Z T");
+        wire.holds([(vec![query("SET lock_timeout = '100ms'; UPDATE r SET a = 3 WHERE id = 1")], "C SET, E 55P03, Z I")]).await;
+        holder.holds([
+            (vec![parse("", "SELECT 1", &[]), bind(panics, ""), execute(panics, 0), SYNC], "1, 2, E XX000, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        wire.holds([(vec![query("SET lock_timeout = '5s'; UPDATE r SET a = 3 WHERE id = 1")], "C SET, C UPDATE 1, Z I")]).await;
+        assert_eq!(wire.sql("SELECT a FROM r").await, ["3"]);
+        wire.close();
+    }
+
     /// A session quiet for its `idle_session_timeout` is ended, but not one in a transaction, which has a limit of its own.
     #[cfg(unix)]
     #[tokio::test]
