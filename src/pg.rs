@@ -2488,11 +2488,11 @@ impl Found {
     }
 
     /// Are `now`'s columns those `told`, by the types `of` says, but for what a run's values alone make of them: a NULL bound
-    /// for one, a whole number worked out of a parameter, as a bigint where an int4 was told (`exact`), and a date moved by an
-    /// interval of whole days, which is a date here and a timestamp in Postgres?
+    /// for one, a whole number worked out of a parameter or out of a list, as a bigint where an int4 was told (`exact`), and a
+    /// date moved by an interval of whole days, which is a date here and a timestamp in Postgres?
     fn varies(&self, told: &Schema, now: &Schema, of: impl Fn(&Field) -> Type) -> bool {
         let params = self.params.get().or(self.unplanned.get());
-        let (widens, moves) = params.map_or((false, false), |p| (p.stands.iter().any(|s| s.computed), p.moves));
+        let (widens, moves) = params.map_or((false, false), |p| (p.lists || p.stands.iter().any(|s| s.computed), p.moves));
         paired(told, now, |t, n| {
             let same = n.data_type().is_null() || of(t) == of(n);
             same || widens && whole(t) > 0 && whole(t) == whole(n) || moves && of(t) == Type::TIMESTAMP && of(n) == Type::DATE
@@ -2516,6 +2516,8 @@ struct Params {
     stands: Vec<crate::pg_params::Stands>,
     /// Is one an interval, by its client or by the statement?
     moves: bool,
+    /// Is one a list of int4s or int2s that an answer is made of (`unnest($1)`, `$1[1]`)? A run's items are bigints.
+    lists: bool,
 }
 
 /// What a statement's Describe found, for the next one.
@@ -3210,7 +3212,9 @@ impl Backend {
                 _ => {}
             }
         }
-        params.moves = params.types.iter().enumerate().any(|(i, t)| given(stmt, i).as_ref().unwrap_or(t) == &Type::INTERVAL);
+        let types: Vec<Type> = params.types.iter().enumerate().map(|(i, t)| given(stmt, i).unwrap_or_else(|| t.clone())).collect();
+        params.moves = types.contains(&Type::INTERVAL);
+        params.lists = types.iter().zip(&params.stands).any(|(t, s)| s.shown && matches!(*t, Type::INT2_ARRAY | Type::INT4_ARRAY));
         params
     }
 
@@ -3258,7 +3262,7 @@ impl Backend {
             }
         }
         cast_types(sql, &mut types, |i| found.contains_key(&i)); // ($1::vector, CAST($2 AS date): the cast's type)
-        Params { types, stands, moves: false }
+        Params { types, stands, ..Default::default() }
     }
 
     /// The fields of a probe's parameters, by number less one, from its plan (`pg_params::implied`). None where it doesn't plan.
@@ -3947,6 +3951,8 @@ mod tests {
         let (plain, sum, time) = ("SELECT i FROM t WHERE i = $1", "SELECT i + $1 FROM t", DataType::Timestamp(TimeUnit::Microsecond, None));
         assert!(varies(sum, false, &[Int32, ints(Int32)], &[Int64, ints(Int64)]) && !varies(sum, false, &[Int32], &[Float64]) && !varies(sum, false, &[Int32], &[ints(Int32)]));
         assert!(!varies(plain, false, &[Int32], &[Int64]), "no parameter widens it");
+        let of_list = Found { params: tokio::sync::OnceCell::new_with(Some(Params { lists: true, ..Default::default() })), ..Default::default() };
+        assert!(of_list.varies(&of(&[Int32]), &of(&[Int64]), typed_as) && !of_list.varies(&of(&[Int32]), &of(&[Float64]), typed_as), "an item of a list");
         assert!(varies(plain, false, &[Int32, Utf8], &[Null, Utf8]) && varies(plain, false, &[Int32, Utf8], &[Int32, Null]), "a NULL for either");
         assert!(varies(plain, true, &[time.clone()], &[Date32]) && !varies(plain, false, &[time.clone()], &[Date32]) && !varies(plain, true, &[Date32], &[time.clone()]));
         for (told, sent) in [(Int32, Int64), (Utf8, Date32), (Decimal128(5, 2), Int64), (Float64, Int32), (Float64, Decimal128(5, 2)), (Date32, Null), (Null, Int64)] {

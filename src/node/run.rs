@@ -1393,6 +1393,26 @@ mod tests {
         wire.close();
     }
 
+    /// The rows made of a list have its items' type, in a select's items and in a FROM, of a list of numerics too: a WITH that
+    /// writes, told so, runs, though its run reads whole numbers as bigints. A NULL list makes none.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_list_unnested_answers_its_items_type() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE w (a NUMERIC(10, 0))").await;
+        for ids in ["SELECT unnest($1) AS id", "SELECT id FROM unnest($1) AS u (id)"] {
+            let sql = format!("WITH ids AS ({ids}), a AS (INSERT INTO w SELECT id FROM ids) SELECT id FROM ids ORDER BY id");
+            for (list, item) in [(1007, "int4"), (1231, "numeric")] {
+                assert_eq!(wire.described("", &sql, &[list]).await.1, [item], "{sql}");
+                let rows = ["1", "2"].map(|n| vec![Some(n.as_bytes().to_vec())]).to_vec();
+                assert_eq!(wire.run("", 0, &[Some(b"{1,2}")], 0).await, Ok(rows), "{sql}, of {item}s");
+                assert_eq!(wire.run("", 0, &[None], 0).await, Ok(vec![]), "{sql}, of {item}s, a NULL");
+            }
+        }
+        assert_eq!(wire.sql("SELECT count(*) FROM w").await, ["8"]);
+        wire.close();
+    }
+
     /// A WITH that writes and answers other columns than its client was told is refused before it writes, and the parts whose
     /// rows only its next part reads are asked nothing.
     #[cfg(unix)]

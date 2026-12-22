@@ -257,7 +257,10 @@ pub(crate) fn exact(t: &Type, v: serde_json::Value) -> serde_json::Value {
         v => v,
     };
     let sql = match (t, &v) {
-        (_, Value::Null) => sample(t).and_then(|_| named(t)).map(|name| format!("CAST(NULL AS {name})")),
+        (_, Value::Null) => match t.kind() {
+            Kind::Array(e) => named(e).map(|name| format!("CAST(NULL AS {name}[])")), // (`unnest` reads no bare NULL)
+            _ => sample(t).and_then(|_| named(t)).map(|name| format!("CAST(NULL AS {name})")),
+        },
         (&Type::INT2, Value::Number(n)) => Some(format!("CAST({n} AS SMALLINT)")),
         (&Type::INT4, Value::Number(n)) => Some(format!("CAST({n} AS INT)")),
         (&Type::NUMERIC, Value::Object(o)) => o.get("sql").and_then(Value::as_str).and_then(|n| {
@@ -993,6 +996,7 @@ mod tests {
         assert_eq!((exactly(Type::TEXT), exactly(Type::UNKNOWN), exactly(Type::INT4_ARRAY)), ("NULL".into(), "NULL".into(), "CAST([] AS INT[])".into()));
         let null = |t: Type| shown(&exact(&t, serde_json::Value::Null));
         assert_eq!((null(Type::INT4), null(Type::DATE), null(Type::TEXT)), ("CAST(NULL AS INT)".into(), "CAST(NULL AS DATE)".into(), "NULL".into()));
+        assert_eq!((null(Type::INT4_ARRAY), null(Type::UUID_ARRAY)), ("CAST(NULL AS INT[])".into(), "CAST(NULL AS TEXT[])".into()));
         assert_eq!(shown(&exact(&Type::NUMERIC, serde_json::json!({"sql": "1.5"}))), "1.5", "a point says its scale");
         assert_eq!((exactly(Type::INTERVAL), null(Type::INTERVAL)), ("INTERVAL '0 months 1 days 0 microseconds'".into(), "CAST(NULL AS INTERVAL)".into()));
         assert_eq!((exactly(Type::INET), null(Type::INET)), ("CAST('0.0.0.0' AS INET)".into(), "CAST(NULL AS INET)".into()));
