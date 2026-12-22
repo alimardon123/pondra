@@ -67,7 +67,7 @@ fn wanted(sql: &str) -> bool {
 /// trigger of `wants_forms`: one list for both, so neither misses one (12-07 audit M8).
 const CALLS: &[&str] = &[
     "columns", "filter", "list", "split", "lateral", "strftime", "strptime", "try_strptime", "epoch",
-    "regexp_extract", "dateadd", "date_add", "timestampadd", "timeadd", "group_concat", "array_agg", "convert",
+    "regexp_extract", "dateadd", "date_add", "date_subtract", "timestampadd", "timeadd", "group_concat", "array_agg", "convert",
     "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "mode", "list_min",
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
@@ -3113,7 +3113,8 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             };
             format!("({}) + {n} * INTERVAL '1 {one}'", t[2])
         }
-        ("date_add" | "date_sub", 2) if matches!(a[1], Expr::Interval(_)) => format!("({}) {} {}", t[0], if name == "date_add" { "+" } else { "-" }, t[1]),
+        ("date_subtract", 2) => format!("({}) - ({})", t[0], t[1]), // (Postgres's: of an interval alone)
+        ("date_add" | "date_sub", 2) if matches!(a[1], Expr::Interval(_) | Expr::Cast { data_type: DataType::Interval { .. }, .. }) => format!("({}) {} {}", t[0], if name == "date_add" { "+" } else { "-" }, t[1]),
         ("date_add" | "date_sub", 2) if !matches!(a[1], Expr::Cast { .. }) => format!("{name}({}, CAST({} AS INT))", t[0], t[1]),
         _ => return Ok(None),
     }))
@@ -5251,6 +5252,8 @@ mod tests {
         assert_eq!(call("DATEADD(week, 2, ts)").unwrap(), "((ts) + CAST(2 AS BIGINT) * 7 * INTERVAL '1 day')");
         assert_eq!(call("date_add(d, INTERVAL 7 DAY)").unwrap(), "((d) + INTERVAL 7 DAY)");
         assert_eq!(call("date_sub(d, INTERVAL '1 month')").unwrap(), "((d) - INTERVAL '1 month')");
+        assert_eq!(call("date_add(d, '1 day'::interval)").unwrap(), "((d) + '1 day'::INTERVAL)");
+        assert_eq!(call("date_subtract(d, i)").unwrap(), "((d) - (i))");
         // (Spark's own: its days as an INT, once; a column holding the part is left as written)
         assert_eq!(call("date_add(d, 7)").unwrap(), "date_add(d, CAST(7 AS INT))");
         assert_eq!(call("date_add(d, CAST(7 AS INT))").unwrap(), "date_add(d, CAST(7 AS INT))");
