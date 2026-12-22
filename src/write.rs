@@ -939,7 +939,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Ok(sql) => sql,
         Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
     };
-    let parsed = crate::parsed::read(sql).or_else(|e| crate::set::dialect().map_or(Err(e), |d| Parser::parse_sql(d.as_ref(), sql).map(crate::parsed::signed_all))); // (as the front reads it, parsed once for its looks, `parsed.rs`; DuckDB's STRUCT(a INT), …: the session's dialect)
+    let parsed = crate::parsed::read(sql).or_else(|e| crate::set::dialect().map_or(Err(e), |d| Parser::parse_sql(d.as_ref(), sql).and_then(crate::parsed::settled))); // (as the front reads it, parsed once for its looks, `parsed.rs`; DuckDB's STRUCT(a INT), …: the session's dialect)
     let parsed = match parsed {
         Ok(mut s) => s.pop()?,
         Err(_) => return crate::view_clauses::refused(sql).map(|e| Stmt::of_error(&e, format!("{e:#}"))),
@@ -2132,7 +2132,7 @@ fn values_typed<'a>(sql: &'a str, target: &datafusion::arrow::datatypes::Schema)
     if !values || !target.fields().iter().any(|f| typed(f.data_type())) {
         return sql.into();
     }
-    let parse = |s: &str| Parser::new(&GenericDialect {}).try_with_sql(s).and_then(|mut p| p.parse_query());
+    let parse = |s: &str| crate::parsed::query(s);
     let Ok(mut q) = parse(sql) else { return sql.into() };
     let Some((v, names)) = values_of(&mut q) else { return sql.into() };
     let fields: Vec<Option<&datafusion::arrow::datatypes::Field>> = match names {

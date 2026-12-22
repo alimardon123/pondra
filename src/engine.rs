@@ -892,7 +892,7 @@ pub fn spot(e: &anyhow::Error) -> Option<(u64, u64)> {
 fn datafusions_parse(state: &datafusion::execution::SessionState, sql: &str, kept: &datafusion::sql::parser::Statement) -> anyhow::Result<()> {
     let mut theirs = state.sql_to_statement(sql, &state.config().options().sql_parser.dialect);
     if let Ok(datafusion::sql::parser::Statement::Statement(s)) = &mut theirs {
-        crate::parsed::signed(s.as_mut()); // (as the front's parse has it: `parsed::signed`)
+        crate::parsed::settle(std::slice::from_mut(s.as_mut()))?; // (as the front's parse has it)
     }
     anyhow::ensure!(theirs.as_ref().is_ok_and(|t| t == kept), "one parse: the front's parse of the text is not DataFusion's, for {sql}\nthe front's: {kept}\nDataFusion's: {theirs:?}");
     Ok(())

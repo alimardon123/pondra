@@ -842,7 +842,7 @@ pub fn task(p: &mut Parser, sql: &str) -> Result<(String, Task)> {
         bail!("SCHEDULE '…' or AFTER task is missing");
     }
     if p.parse_keyword(Keyword::WHEN) {
-        task.when = Some(crate::text::print(&p.parse_expr()?));
+        task.when = Some(crate::text::print(&crate::parsed::next_expression(p)?));
     }
     if p.parse_keyword(Keyword::WITH) {
         task.with = task_options(p)?;
@@ -936,7 +936,7 @@ pub fn execute_of(sql: &str) -> Option<(String, Vec<(String, String)>)> {
         loop {
             let k = p.parse_identifier().ok()?.value.to_lowercase();
             let _ = p.consume_token(&Token::RArrow) || p.consume_token(&Token::Assignment) || p.consume_token(&Token::Eq);
-            args.push((k, crate::text::print(&p.parse_expr().ok()?)));
+            args.push((k, crate::text::print(&crate::parsed::next_expression(&mut p).ok()?)));
             if p.consume_token(&Token::RParen) {
                 break;
             }

@@ -40,7 +40,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
-fn expr(sql: &str) -> Result<Expr> { Ok(Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_expr()?) }
+fn expr(sql: &str) -> Result<Expr> { Ok(crate::parsed::expression(sql)?) }
 /// The literal `n`, made without a parse: `ORDER BY ALL` writes one for each column of its answer.
 pub(crate) fn number(n: impl std::fmt::Display) -> Expr { Expr::value(Value::Number(n.to_string(), false)) }
 /// An expression as the front reads it back (`text::print`), for the text a rewrite writes and parses again (`expr`):
@@ -51,7 +51,7 @@ struct Printed<'a>(&'a Expr);
 impl std::fmt::Display for Printed<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&crate::text::print(self.0)) }
 }
-pub(crate) fn query(sql: &str) -> Result<Query> { Ok(*Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_query()?) }
+pub(crate) fn query(sql: &str) -> Result<Query> { Ok(*crate::parsed::query(sql)?) }
 pub(crate) fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 fn name(s: &str) -> String { format!("\"{}\"", s.replace('"', "\"\"")) }
 
@@ -2846,7 +2846,7 @@ async fn default_values<H: crate::front::Host + ?Sized>(host: &H, s: &mut Statem
     let table = crate::text::object(name);
     let Some(names) = host.columns(BTreeSet::from([table.clone()])).await?.remove(&table) else { return Ok(false) };
     let columns = names.iter().filter(|c| !crate::text::NAMES.contains(&c.as_str()) && c.as_str() != "_deleted").count();
-    let Statement::Query(query) = Parser::parse_sql(&GenericDialect {}, &format!("VALUES ({})", vec!["DEFAULT"; columns].join(", ")))?.remove(0) else { return Ok(false) };
+    let Statement::Query(query) = crate::parsed::once(&format!("VALUES ({})", vec!["DEFAULT"; columns].join(", ")))?.remove(0) else { return Ok(false) };
     ins.source = Some(query);
     Ok(true)
 }
@@ -2956,7 +2956,7 @@ fn limit_percent_of(q: &mut Query) -> Result<()> {
         Ok(o)
     }).collect::<Result<Vec<_>>>()?;
     let template = format!("SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER () AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT 1) AS __pondra_q) AS __pondra_r WHERE __pondra_n > {k} AND __pondra_n <= {k} + floor(__pondra_c * {share} / 100.0) ORDER BY __pondra_n");
-    let Statement::Query(mut w) = Parser::parse_sql(&GenericDialect {}, &template)?.remove(0) else { unreachable!("a query") };
+    let Statement::Query(mut w) = crate::parsed::once(&template)?.remove(0) else { unreachable!("a query") };
     let SetExpr::Select(outer) = &mut *w.body else { unreachable!("a select") };
     let TableFactor::Derived { subquery: numbered, .. } = &mut outer.from[0].relation else { unreachable!("a derived table") };
     let SetExpr::Select(inner) = &mut *numbered.body else { unreachable!("a select") };

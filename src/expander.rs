@@ -138,7 +138,7 @@ pub(crate) fn params(p: &mut Parser) -> Result<Vec<Param>> {
             }
         };
         let default = match p.parse_keyword(Keyword::DEFAULT) || p.consume_token(&Token::Eq) {
-            true => Some(crate::text::print(&p.parse_expr()?)),
+            true => Some(crate::text::print(&crate::parsed::next_expression(p)?)),
             false => None,
         };
         Ok(Param { name, ty, default })
@@ -192,12 +192,12 @@ pub fn names(r: &Routine) -> Vec<&str> { r.params.iter().map(|p| p.name.as_str()
 /// `sql` read as one expression, and nothing after it: `1) OR (1` is refused, never read as `1` with the rest left over.
 pub(crate) fn parse_expr(sql: &str) -> Result<Expr> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
-    let e = p.parse_expr()?;
+    let e = crate::parsed::next_expression(&mut p)?;
     ensure!(p.peek_token().token == Token::EOF, "{sql}: more than one expression");
     Ok(e)
 }
 
-pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_query()?) }
+pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*crate::parsed::query(sql)?) }
 
 /// A query that may start with FROM (DuckDB's `FROM t`, alone or as a subquery, a CTE or a view's, an INSERT's rows
 /// (`INSERT INTO t [(a, b)] FROM u`) or a side of a UNION, INTERSECT or EXCEPT). One it misses is planned with no

@@ -126,6 +126,9 @@ fn uncontexted(c: &str) -> &str {
 /// The SQL parser's error, which DataFusion says twice (`SQL error: ParserError("…")`, then its source's `sql parser
 /// error: …`), said once in Postgres's words: `syntax error: …` (42601, a tokenizer's error too). None: not the parser's.
 fn parser_said(c: &str) -> Option<String> {
+    if c.contains(crate::balanced::REFUSED) {
+        return Some(c[c.find(crate::balanced::REFUSED)?..].trim_end_matches("\")").to_string()); // (its syntax is right: 54001)
+    }
     if let Some(rest) = c.strip_prefix("sql parser error: ") {
         return Some(inside_quotes(format!("syntax error: {rest}")));
     }
