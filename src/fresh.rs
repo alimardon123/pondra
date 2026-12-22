@@ -193,13 +193,12 @@ impl TableProvider for Fresh {
         let all: Vec<usize> = (0..self.schema.fields().len()).collect();
         let projected = Arc::new(self.schema.project(projection.unwrap_or(&all))?);
         let props = PlanProperties::new(datafusion::physical_expr::EquivalenceProperties::new(projected), Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded);
-        Ok(Arc::new(FreshExec { schema: self.schema.clone(), projection: projection.cloned(), rows: self.rows.clone(), props: Arc::new(props) }))
+        Ok(Arc::new(FreshExec { projection: projection.cloned(), rows: self.rows.clone(), props: Arc::new(props) }))
     }
 }
 
 #[derive(Debug, Clone)]
 struct FreshExec {
-    schema: SchemaRef,
     projection: Option<Vec<usize>>,
     rows: Vec<RecordBatch>,
     props: Arc<PlanProperties>,

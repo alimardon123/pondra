@@ -650,7 +650,7 @@ pub(crate) async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Resul
         true => "kind, started_by, attempt, parent",
         false => "NULL AS kind, NULL AS started_by, CAST(NULL AS BIGINT) AS attempt, NULL AS parent",
     };
-    let batches = app.query(&format!("SELECT id, routine, caller, node, job, args, started, {new} FROM pondra.runs WHERE status = 'running'{only}"), None, &crate::auth::Principal::node().scope).await?;
+    let batches = running(app, &format!("id, routine, caller, node, job, args, started, {new}"), &only).await?;
     let mut gone_runs = vec![];
     for b in &batches {
         let text = |i: usize| datafusion::arrow::compute::cast(b.column(i), &DataType::Utf8);
@@ -687,8 +687,8 @@ pub(crate) async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Resul
     // left before each line is written. A task's run whose tick is that run's is the leader's to end, done or not: `due`
     // runs the tick again, and says how it ended)
     let ids: Vec<String> = gone_runs.iter().map(|l| l.id.clone()).collect();
-    let running = still_running(app, &ids).await?;
-    for line in gone_runs.into_iter().filter(|l| running.contains(&l.id)) {
+    let left = still_running(app, &ids).await?;
+    for line in gone_runs.into_iter().filter(|l| left.contains(&l.id)) {
         if let Some((name, at)) = task_run(&line.id) {
             if app.lake.cat.get::<Tick>(&tick_key(&name)).await?.is_some_and(|t| t.at == at) {
                 continue;
@@ -697,6 +697,11 @@ pub(crate) async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Resul
         log(app, line, None);
     }
     Ok(newer)
+}
+
+/// `columns` of the run log's lines still `running`, those `only` keeps (` AND …`, or nothing): the node's own look at it.
+async fn running(app: &App, columns: &str, only: &str) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
+    app.query(&format!("SELECT {columns} FROM pondra.runs WHERE status = 'running'{only}"), None, &crate::auth::Principal::node().scope).await
 }
 
 /// The ids of `ids` that the run log still has `running`, from one look at it.
@@ -708,7 +713,7 @@ async fn still_running(app: &App, ids: &[String]) -> Result<HashSet<String>> {
         return Ok(out);
     }
     let list = ids.iter().map(|i| format!("'{}'", i.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
-    let batches = app.query(&format!("SELECT id FROM pondra.runs WHERE status = 'running' AND id IN ({list})"), None, &crate::auth::Principal::node().scope).await?;
+    let batches = running(app, "id", &format!(" AND id IN ({list})")).await?;
     for b in &batches {
         let col = datafusion::arrow::compute::cast(b.column(0), &DataType::Utf8)?;
         let col = col.as_string::<i32>();

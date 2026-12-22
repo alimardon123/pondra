@@ -1184,6 +1184,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         joins: crate::rerun::joins(lake, &plan, written, &source, scope).await.map(|_| ()).map_err(|e| format!("{e:#}")),
         ticks: moves.words(lag_secs).is_some(),
         apart,
+        unfollowed: None, // (below, once its way is known)
         kept: kept.as_ref().map(|(_, _, p, _, _, m)| (plain_read.as_ref().unwrap_or(p).clone(), m.clone())).map_err(|e| e.to_string()),
     };
     // (a GROUP BY over joins kept by key at its ticks needs every node to know format::JOINED_KEYS (`rerun::create`): until

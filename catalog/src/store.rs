@@ -1877,11 +1877,15 @@ fn job_kept(job: &str, now: u64) -> u64 {
         let left = until_s.saturating_mul(1000).saturating_sub(now);
         return left.max(retry_ms()).saturating_add(retry_ms()).min(UNTIL_CAP_MS);
     }
-    if job.starts_with("auto-") {
+    if !client_named(job) {
         return retry_ms();
     }
     retention_ms()
 }
+
+/// Is `job` a name its client chose, to send the statement or the script again under whenever it likes? Not an `auto-…` id,
+/// which only the client's own retries send again, at once (`job_kept`).
+pub fn client_named(job: &str) -> bool { !job.is_empty() && !job.starts_with("auto-") }
 
 /// How long a named job's mark is kept (`job_kept`), and so a file's load record (`copy::Load`, whose job is named):
 /// Snowflake's 64 days of load metadata. `PONDRA_LOAD_RETENTION_SECS` shortens it, for tests; it is read once.

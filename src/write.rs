@@ -2772,11 +2772,11 @@ pub fn on_node_as<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
 
 /// SQL's CREATE TABLE of a table that's there, as Postgres has it: refused (42P07), left as it is with IF NOT EXISTS. With
 /// OR REPLACE it is replaced by `create_as`: the old table stays until the new one takes its place.
-async fn existing(app: &crate::app::App, c: &ast::CreateTable) -> Result<Option<Value>> {
-    let mut found = there(&app.lake, c).await;
+async fn existing(app: &crate::app::App, c: &ast::CreateTable, job: &str) -> Result<Option<Value>> {
+    let mut found = there(&app.lake, c, job).await;
     if !matches!(found, Ok(None)) {
         seen_here(app).await; // (a table just made or dropped through another node: this one holds it once it holds what its leader had)
-        found = there(&app.lake, c).await;
+        found = there(&app.lake, c, job).await;
     }
     Ok(match found? {
         Some(true) => Some(j!({"table": object(&c.name), "exists": true})),
@@ -3007,15 +3007,18 @@ async fn add_key_on_node(app: &crate::app::App, table: &str, key: &[String], job
     out
 }
 
-/// Is the table a CREATE TABLE names there? None: no; Some(true): leave it (IF NOT EXISTS);
-/// Some(false): replace it (OR REPLACE); otherwise refused.
-async fn there(lake: &Lake, c: &ast::CreateTable) -> Result<Option<bool>> {
+/// Is the table a CREATE TABLE names there? None: no, or `job`'s own, its statement's sent again, which goes on from where it
+/// stopped (its rows may not be in); Some(true): leave it (IF NOT EXISTS); Some(false): replace it (OR REPLACE); otherwise
+/// refused.
+async fn there(lake: &Lake, c: &ast::CreateTable, job: &str) -> Result<Option<bool>> {
     let name = object(&c.name);
     ensure!(!(c.or_replace && c.if_not_exists), "CREATE OR REPLACE TABLE … IF NOT EXISTS: one or the other");
     let (other, table) = crate::ddl::resolve(lake, &name).await?;
     let lake = other.unwrap_or_else(|| lake.arc());
-    if lake.cat.get::<TableMeta>(&table_key(&table)).await?.is_none() {
-        return Ok(None);
+    match lake.cat.get::<TableMeta>(&table_key(&table)).await? {
+        None => return Ok(None),
+        Some(m) if !c.or_replace && m.made_by.as_deref() == Some(job) => return Ok(None),
+        Some(_) => {}
     }
     if !(c.if_not_exists || c.or_replace) {
         return Err(already(&name));
@@ -3528,6 +3531,70 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
 /// INSERT's holds what it awaits and no more: unboxed, an INSERT … SELECT's spread across the nodes (`everywhere`, 259 KB)
 /// made every statement's 264 KB (rust-futures rule 1).
 async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    // (only a job its client named pays for being sent again: no other statement makes this future)
+    match job.as_deref().and_then(|j| marks_of(&stmt, j)) {
+        Some(marks) => Box::pin(run_once(app, stmt, &marks, job, files, by)).await,
+        None => run_here(app, stmt, job, files, by).await,
+    }
+}
+
+/// The marks any of which says that `stmt` ran before under `job`, a name its client gave it: a script or a task's run is sent
+/// again whole, and a statement that ran then must do nothing now, whatever the ones after it did since (a DELETE that found
+/// nothing would delete the rows the script's next INSERT wrote; a CREATE TABLE would be refused for the table it made). The
+/// first is the one left for it when its own writes leave none (`leave_mark`). None: no such job, or a statement with a record
+/// of its own: a DDL (`once_mark`), a replace's steps (`replace.rs`), a file's load (`copy::Load`).
+fn marks_of(stmt: &Stmt, job: &str) -> Option<Vec<String>> {
+    if !client_named(job) || crate::copy::load_of(job).is_some() {
+        return None;
+    }
+    let made = || format!("ddl:{job}:table");
+    let rows = || [format!("sql:{job}"), format!("job:{job}")];
+    Some(match stmt {
+        Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) if crate::sys::staged_for(&stmt.table()).is_none() => rows().into(),
+        Stmt::Create(c) if !c.or_replace => std::iter::once(made()).chain(rows().into_iter().filter(|_| c.query.is_some())).collect(),
+        Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) => vec![made()],
+        _ => return None,
+    })
+}
+
+/// `run_here`, unless one of `marks` (`marks_of`) says the statement ran before: then its answer is a duplicate's.
+async fn run_once(app: &crate::app::App, stmt: Stmt, marks: &[String], job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let Ok((other, table)) = crate::ddl::resolve(&app.lake, &stmt.table()).await else { return run_here(app, stmt, job, files, by).await }; // (no name of a table's: refused, or written, in its own way)
+    let lake = other.clone().unwrap_or_else(|| app.lake.arc());
+    if lake.cat.meta(&table_key(&table)).await?.is_some_and(|m| m.kept_by().is_some()) {
+        return run_here(app, stmt, job, files, by).await; // (another format's: its snapshot holds the job, rows or none, and a duplicate's answer names it)
+    }
+    for m in marks {
+        if lake.cat.get::<u64>(&producer_key(m)).await?.unwrap_or(0) > 0 {
+            return Ok(j!({"duplicate": true}));
+        }
+    }
+    let out = run_here(app, stmt, job, files, by).await?;
+    if out["duplicate"] != true && out["rows"].as_u64().unwrap_or(0) == 0 {
+        leave_mark(app, &lake, other.is_some(), &table, &marks[0]).await?;
+    }
+    Ok(out)
+}
+
+/// Leaves `mark` in `lake`, the one `table` is in (`there`: another than this node's): a write of no rows to it, whose progress
+/// alone is kept, as a Kafka group's offset is. A name that holds no table (a view's, with IF NOT EXISTS) has none left.
+async fn leave_mark(app: &crate::app::App, lake: &Arc<Lake>, there: bool, table: &str, mark: &str) -> Result<()> {
+    let Some(meta) = lake.cat.meta(&table_key(table)).await? else { return Ok(()) };
+    let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
+    let src = Src { producer: mark.into(), seq: 1, prev: None, door: false, for_table: None, by: None };
+    let inbox = app.members.by_inbox();
+    if !(there || inbox) {
+        return app.log()?.append(table.into(), src, none).await.map(drop);
+    }
+    let append = Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+    let req = Request::Flush(encode_flush(&pack(lake, &[append]).await?)?.into());
+    deliver(&lake.url, Some(req), if inbox { job() } else { "" }, inbox, &app.lake.node).await?; // (as the statement's own went)
+    seen_there(lake, Some(producer_key(mark))).await;
+    Ok(())
+}
+
+/// `run_listed`'s statement itself, whether it was sent before or not.
+async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     if let Stmt::Invalid(why) = stmt {
         bail!(why);
     }
@@ -3611,7 +3678,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let open = |ctx: SessionContext| if files { crate::engine::with_files(ctx) } else { ctx };
     // CREATE TABLE … AS SELECT, and OR REPLACE: the steps `create_as` takes, on this node.
     if let Stmt::Create(c) = &stmt {
-        if let Some(out) = Box::pin(existing(app, c)).await? {
+        if let Some(out) = Box::pin(existing(app, c, &job)).await? {
             return Ok(out);
         }
         if c.query.is_some() || c.or_replace {
@@ -4223,7 +4290,7 @@ pub async fn lead_only(dir: &str, node: &Arc<NodeState>) -> Result<()> {
 async fn by_inbox(app: &crate::app::App, stmt: Stmt, job: &str, files: bool, scope: &crate::rights::Scope, author: Option<crate::log::By>) -> Result<Value> {
     let lake = &app.lake;
     if let Stmt::Create(c) = &stmt {
-        if matches!(there(lake, c).await?, Some(true)) {
+        if matches!(there(lake, c, job).await?, Some(true)) {
             return Ok(j!({"table": object(&c.name), "exists": true})); // (CREATE TABLE IF NOT EXISTS of one that's there)
         }
     }

@@ -1358,7 +1358,7 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<A
     let by = who.by.clone(); // (its log lines' and history's: `audit::statement`)
     if let Some(word) = crate::text::control(sql) {
         // BEGIN, COMMIT, ROLLBACK: the session's transaction (ADR-036 §5)
-        let answer = crate::audit::statement(app, by.as_ref(), sql, Box::pin(crate::txn::command(app, word, sql))).await; // (on the heap: procedures call procedures deep)
+        let answer = crate::audit::statement(app, by.as_ref(), sql, Box::pin(crate::txn::command(app, word, sql, job.as_deref()))).await; // (on the heap: procedures call procedures deep)
         crate::cursors::sweep(); // (a COMMIT or ROLLBACK ends the cursors without HOLD: their answers go now, refused or not)
         let (tag, warning) = answer?;
         warning.iter().for_each(|w| heard(crate::answer::Notice::warning(w.clone())));
@@ -1600,45 +1600,54 @@ fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
 }
 
 /// `DROP TABLE t CASCADE` / `DROP VIEW v CASCADE` / `DROP MATERIALIZED VIEW m CASCADE` / `DROP FUNCTION f CASCADE` (and
-/// PROCEDURE): the views that read or call the dropped object, each after the views that read them (Postgres's order), then the
-/// object itself. A task that reads or calls it can't be dropped by this statement, and says so before anything runs.
+/// PROCEDURE), of one or several: the views that read or call what it drops, each after the views that read them (Postgres's
+/// order), then what it names. A task that reads or calls it can't be dropped by this statement, and says so before anything runs.
 async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Option<String>)>>> {
     let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, sql) else { return Ok(None) };
     if let [Statement::Drop { object_type: ast::ObjectType::Schema, if_exists, names, cascade: true, .. }] = &stmts[..] {
         let [name] = &names[..] else { return Ok(None) };
         return schema_steps(lake, name, *if_exists).await;
     }
-    // (the object as the statement names it, `IF EXISTS`, the DROP it ends with, and whether it is a function: its callers, not its readers)
-    let (name, if_exists, drop, function) = match &stmts[..] {
+    // (the objects as the statement names them, `IF EXISTS`, the DROP it ends with, and whether it is of functions: their callers, not
+    // their readers)
+    let (names, if_exists, drop, function): (Vec<&ast::ObjectName>, _, _, _) = match &stmts[..] {
         [Statement::Drop { object_type, if_exists, names, cascade: true, .. }] => {
-            let [name] = &names[..] else { return Ok(None) };
             let kind = match object_type {
                 ast::ObjectType::Table => "TABLE",
                 ast::ObjectType::View => "VIEW",
                 ast::ObjectType::MaterializedView => "MATERIALIZED VIEW",
                 _ => return Ok(None),
             };
-            (name, *if_exists, format!("DROP {kind}"), false)
+            (names.iter().collect(), *if_exists, format!("DROP {kind}"), false)
         }
         [Statement::DropFunction(ast::DropFunction { if_exists, func_desc, drop_behavior: Some(ast::DropBehavior::Cascade) })] => {
-            let [desc] = &func_desc[..] else { return Ok(None) };
-            (&desc.name, *if_exists, "DROP FUNCTION".to_string(), true)
+            (func_desc.iter().map(|d| &d.name).collect(), *if_exists, "DROP FUNCTION".to_string(), true)
         }
         [Statement::DropProcedure { if_exists, proc_desc, drop_behavior: Some(ast::DropBehavior::Cascade) }] => {
-            let [desc] = &proc_desc[..] else { return Ok(None) };
-            (&desc.name, *if_exists, "DROP FUNCTION".to_string(), true) // (DROP FUNCTION drops a procedure too)
+            (proc_desc.iter().map(|d| &d.name).collect(), *if_exists, "DROP FUNCTION".to_string(), true) // (DROP FUNCTION drops a procedure too)
         }
         _ => return Ok(None),
     };
-    let Some(local) = crate::ddl::local(lake, &crate::text::object(name)) else { return Ok(None) }; // (another lake's: its own path)
-    let readers = match function {
-        true => crate::ddl::callers(lake, &local).await?,
-        false => crate::ddl::refusing_readers(lake, &local).await?,
-    };
-    let mut out = vec![];
-    views_reading(lake, &local, readers, if function { "calls" } else { "reads" }, 0, &mut out).await?;
-    let ifx = if if_exists { "IF EXISTS " } else { "" };
-    out.push((format!("{drop} {ifx}{name}"), None));
+    let mut out: Vec<(String, Option<String>)> = vec![];
+    let mut named = vec![]; // (each as `views_reading` would drop it, and as the statement names it)
+    for name in names {
+        let Some(local) = crate::ddl::local(lake, &crate::text::object(name)) else { return Ok(None) }; // (another lake's: its own path)
+        let readers = match function {
+            true => crate::ddl::callers(lake, &local).await?,
+            false => crate::ddl::refusing_readers(lake, &local).await?,
+        };
+        views_reading(lake, &local, readers, if function { "calls" } else { "reads" }, 0, &mut out).await?;
+        named.push((format!("{drop} {}", crate::write::sql_name(&local)), name.to_string()));
+    }
+    // (a view the statement names that reads another it names goes before it, with the readers, and isn't told of as one of them)
+    for (_, notice) in out.iter_mut().filter(|(s, _)| named.iter().any(|(n, _)| n == s)) {
+        *notice = None;
+    }
+    let last: Vec<String> = named.into_iter().filter(|(n, _)| !out.iter().any(|(s, _)| s == n)).map(|(_, name)| name).collect();
+    if !last.is_empty() {
+        let ifx = if if_exists { "IF EXISTS " } else { "" };
+        out.push((format!("{drop} {ifx}{}", last.join(", ")), None));
+    }
     Ok(Some(out))
 }
 
@@ -1675,7 +1684,7 @@ pub async fn explained_drop(lake: &Lake, sql: &str, scope: &Scope) -> Result<Opt
         return Ok(None);
     }
     let Some(parts) = cascade_steps(lake, rest).await? else {
-        return Err(crate::codes::coded("0A000", "EXPLAIN DROP … CASCADE takes one table, view, materialized view, function or schema of this lake"));
+        return Err(crate::codes::coded("0A000", "EXPLAIN DROP … CASCADE takes tables, views, materialized views, functions or one schema of this lake"));
     };
     let (mut rows, mut object, mut hidden) = (vec![], String::new(), false);
     for (part, _) in &parts {
@@ -1690,7 +1699,7 @@ pub async fn explained_drop(lake: &Lake, sql: &str, scope: &Scope) -> Result<Opt
                     _ => continue,
                 };
                 hidden |= !seen;
-                object = name.clone(); // (the object is the last part)
+                object = name.clone(); // (what the statement names is the last part)
             }
         }
         rows.push(("drop".to_string(), part.clone()));

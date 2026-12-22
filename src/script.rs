@@ -464,6 +464,9 @@ pub struct Runner<'a> {
     /// The script's text, which each step's place counts in (`at`; a statement's spot, `codes::lifted`).
     text: &'a str,
     last: crate::answer::Whole, // (whole: a runner is shared across its steps' awaits, and a stream isn't `Sync`)
+    /// Why `last` has no rows to give, when its statement gave them to an earlier send of the script (`returning::EARLIER`):
+    /// the script's error if it ends there.
+    lost: Option<anyhow::Error>,
     /// `ASYNC` statements going on beside the script, and how those ended went (`AWAIT` says): shared
     /// with what waits beside a step (`beside`), so an `AWAIT` in a block sees them too.
     started: Arc<std::sync::Mutex<Started<'a>>>,
@@ -510,7 +513,7 @@ pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who
     let steps = parse(sql)?;
     let one = steps.len() == 1;
     let go = async {
-        let mut r = Runner { app, who, job, views, sent, blocks: vec![], nested: 0, sole: one, whole: false, rows: vec![], caught: vec![], at: 0, text: sql, last: crate::answer::Whole::done(serde_json::json!({})), started: Default::default() };
+        let mut r = Runner { app, who, job, views, sent, blocks: vec![], nested: 0, sole: one, whole: false, rows: vec![], caught: vec![], at: 0, text: sql, last: crate::answer::Whole::done(serde_json::json!({})), lost: None, started: Default::default() };
         for (i, (at, s)) in steps.iter().enumerate() {
             r.at = *at;
             let path = if one { String::new() } else { i.to_string() };
@@ -528,7 +531,10 @@ pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who
             }
         }
         r.settle().await.map_err(|e| e.context(format!("line {}", line(sql, r.at))))?; // (what it started with ASYNC ends before it does)
-        Ok(r.last.answer())
+        match r.lost {
+            Some(e) => Err(e),
+            None => Ok(r.last.answer()),
+        }
     };
     match crate::vars::scoped() || one && steps[0].1.plain().is_some() {
         true => go.await, // (a lone DECLARE with no session is refused: nothing would read it)
@@ -570,6 +576,9 @@ fn short(s: &str) -> String {
 }
 
 impl<'a> Runner<'a> {
+    /// The script's answer so far: `last`, or why it has none to give (`lost`).
+    fn answered(&mut self, last: crate::answer::Whole, lost: Option<anyhow::Error>) { (self.last, self.lost) = (last, lost); }
+
     /// Steps in turn, until one says otherwise.
     fn list<'b>(&'b mut self, steps: &'b Steps, path: &'b str) -> BoxFuture<'b, Result<Flow>> {
         Box::pin(async move {
@@ -654,7 +663,7 @@ impl<'a> Runner<'a> {
     /// and job, the loops' rows in force, nothing else.
     fn child(&self) -> Runner<'a> {
         let (blocks, caught, last) = (vec![], self.caught.clone(), crate::answer::Whole::done(serde_json::json!({})));
-        Runner { app: self.app, who: self.who.clone(), job: self.job.clone(), views: self.views, sent: self.sent, blocks, nested: self.nested + 1, sole: false, whole: false, rows: self.rows.clone(), caught, at: self.at, text: self.text, last, started: Default::default() }
+        Runner { app: self.app, who: self.who.clone(), job: self.job.clone(), views: self.views, sent: self.sent, blocks, nested: self.nested + 1, sole: false, whole: false, rows: self.rows.clone(), caught, at: self.at, text: self.text, last, lost: None, started: Default::default() }
     }
 
     /// `FOR … PARALLEL n`: up to `n` passes at once, each with a copy of the variables (what it sets
@@ -815,12 +824,20 @@ impl<'a> Runner<'a> {
         };
         // (a place in its plan is one in the script's text where nothing changed it from the text as written there, or
         // only its tree did and the text there names what the error does: E1)
-        let ran = Box::pin(crate::routines::one(self.app, &s, self.who.clone(), job)).await.map_err(|e| match ready.and(sent) {
+        let ran = Box::pin(crate::routines::one(self.app, &s, self.who.clone(), job)).await;
+        if let Err(e) = &ran {
+            if format!("{e:#}").contains(crate::returning::EARLIER) {
+                // (the script sent again: this write's rows went with its first answer, and only the last statement's are the script's)
+                self.answered(crate::answer::Whole::done(serde_json::json!({"duplicate": true})), ran.err());
+                return Ok(());
+            }
+        }
+        let ran = ran.map_err(|e| match ready.and(sent) {
             crate::codes::Places::Sent => crate::codes::lifted(e, written, self.text, at),
             crate::codes::Places::Tree => crate::codes::lifted_checked(e, written, self.text, at),
             crate::codes::Places::Lost => e,
         });
-        self.last = ran?.whole().await?;
+        self.answered(ran?.whole().await?, None);
         Ok(())
     }
 
@@ -1243,10 +1260,11 @@ impl Step for Jump {
                 Jump::Leave(l) => Flow::Leave(l.clone()),
                 Jump::Iterate(l) => Flow::Iterate(l.clone()),
                 Jump::Return(v) => {
-                    r.last = match v {
+                    let said = match v {
                         Some(v) => crate::answer::Whole::rows(vec![r.row(&format!("({v}) AS result")).await?]),
                         None => crate::answer::Whole::done(serde_json::json!({})),
                     };
+                    r.answered(said, None);
                     Flow::Return
                 }
             })
@@ -1458,7 +1476,7 @@ impl Step for Execute {
                     }
                 }
             }
-            r.last = out;
+            r.answered(out, None);
             Ok(Flow::Next)
         })
     }

@@ -1516,6 +1516,83 @@ mod tests {
         .await
     }
 
+    /// A script its client sends again whole, under its job: what ran does nothing more, whatever the statements after it did
+    /// since, and the rest goes on. (12-22: a DELETE that found nothing left no mark, and took the rows the script's next INSERT
+    /// had written; a script's own BEGIN … COMMIT ran again; a CREATE TABLE was refused for the table it made.) What it left
+    /// stands as the first send left it, and the script ends once what stopped it is there.
+    #[tokio::test]
+    async fn a_script_sent_again_under_its_job_repeats_nothing() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let send = async |sql: &str, job: &str| {
+                let how = crate::statement::How { job: Some(job), ..crate::statement::How::NONE };
+                let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
+                crate::statement::run(&app, req, how, crate::routines::Who::signed(node.clone(), node.role, false), crate::answer::Takes::Rows).await.map(drop)
+            };
+            for (i, (script, rows)) in [
+                ("DELETE FROM t WHERE id = 5; INSERT INTO t VALUES (5, 1)", "SELECT id, v FROM t"),
+                ("UPDATE t SET v = v + 1 WHERE id = 5; INSERT INTO t VALUES (5, 1)", "SELECT id, v FROM t"),
+                ("DELETE FROM k WHERE id = 5; INSERT INTO k VALUES (5, 1)", "SELECT id, v FROM k"),
+                ("UPDATE k SET v = v + 1 WHERE id = 5; INSERT INTO k VALUES (5, 1)", "SELECT id, v FROM k"),
+                ("MERGE INTO t USING (SELECT 5 AS id) AS s ON t.id = s.id WHEN MATCHED THEN DELETE; INSERT INTO t VALUES (5, 1)", "SELECT id, v FROM t"),
+                ("INSERT INTO t SELECT id, v FROM k WHERE id > 4; INSERT INTO k VALUES (5, 1)", "SELECT id, v FROM t"),
+                ("DELETE FROM t WHERE id = 5 RETURNING id; INSERT INTO t VALUES (5, 1)", "SELECT id, v FROM t"),
+                ("DELETE FROM t WHERE id = 1 RETURNING id; INSERT INTO t VALUES (1, 5)", "SELECT id, v FROM t"),
+                ("CREATE TABLE n (a BIGINT); INSERT INTO n VALUES (1)", "SELECT a FROM n"),
+                ("CREATE TABLE n (a BIGINT PRIMARY KEY); INSERT INTO n VALUES (1)", "SELECT a FROM n"),
+                ("CREATE TABLE IF NOT EXISTS n (a BIGINT); DROP TABLE n; CREATE TABLE m (a BIGINT)", "SELECT table_name FROM information_schema.tables WHERE table_name IN ('n', 'm')"),
+                ("CREATE TABLE n AS SELECT id FROM t; INSERT INTO n VALUES (9)", "SELECT id FROM n"),
+                ("CREATE TABLE n AS SELECT id FROM t WHERE id > 4; INSERT INTO n VALUES (9)", "SELECT id FROM n"),
+                ("CREATE OR REPLACE TABLE t AS SELECT id, v + 10 AS v FROM t; INSERT INTO t VALUES (9, 9)", "SELECT id, v FROM t"),
+                ("CREATE OR REPLACE TABLE t (a BIGINT); INSERT INTO t VALUES (9)", "SELECT a FROM t"),
+                ("ALTER TABLE t ADD COLUMN w BIGINT; UPDATE t SET w = coalesce(w, 0) + 1", "SELECT id, v, w FROM t"),
+                ("ALTER TABLE t ADD PRIMARY KEY (id); INSERT INTO t VALUES (9, 9)", "SELECT id, v FROM t"),
+                ("BEGIN; INSERT INTO t VALUES (5, 1); COMMIT", "SELECT id, v FROM t"),
+                ("BEGIN; INSERT INTO k VALUES (5, 1); UPDATE k SET v = v + 1; COMMIT", "SELECT id, v FROM k"),
+                ("BEGIN; DELETE FROM t WHERE id = 5; COMMIT; INSERT INTO t VALUES (5, 1)", "SELECT id, v FROM t"),
+                ("BEGIN; DELETE FROM t WHERE id = 5; UPDATE k SET v = v + 1; COMMIT; INSERT INTO t VALUES (5, 1)", "SELECT t.id, t.v, k.v AS kv FROM t LEFT JOIN k ON t.id = k.id"),
+                ("BEGIN; CREATE TABLE n (a BIGINT); INSERT INTO n VALUES (1); COMMIT; INSERT INTO n VALUES (2)", "SELECT a FROM n"),
+                ("BEGIN; INSERT INTO t VALUES (5, 1); ROLLBACK; INSERT INTO t VALUES (6, 1)", "SELECT id, v FROM t"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for made in ["CREATE TABLE t (id BIGINT, v BIGINT)", "INSERT INTO t VALUES (1, 1), (2, 2)", "CREATE TABLE k (id BIGINT PRIMARY KEY, v BIGINT)", "INSERT INTO k VALUES (1, 1), (2, 2)"] {
+                    run_sql(&app, &node, made).await.unwrap();
+                }
+                let (stopped, job) = (format!("{script}; SELECT * FROM not_there"), format!("j{i}"));
+                let holds = async || {
+                    let rows = run_sql(&app, &node, rows).await.unwrap_or_else(|e| panic!("{script}: {e:#}"));
+                    let mut lines: Vec<String> = rows.lines().map(str::to_string).collect();
+                    lines.sort();
+                    lines
+                };
+                let e = send(&stopped, &job).await.expect_err(script);
+                assert!(format!("{e:#}").contains("not_there"), "{script}: {e:#}");
+                let first = holds().await;
+                for _ in 0..2 {
+                    let e = send(&stopped, &job).await.expect_err(script);
+                    assert!(format!("{e:#}").contains("not_there"), "{script}: {e:#}");
+                    assert_eq!(holds().await, first, "{script}");
+                }
+                run_sql(&app, &node, "CREATE TABLE not_there (a BIGINT)").await.unwrap();
+                send(&stopped, &job).await.unwrap_or_else(|e| panic!("{script}: {e:#}"));
+                assert_eq!(holds().await, first, "{script}");
+                for t in ["t", "k", "n", "m", "not_there"] {
+                    run_sql(&app, &node, &format!("DROP TABLE IF EXISTS {t}")).await.unwrap();
+                }
+            }
+            // (a job this node or a client's own retry made leaves no mark for a write of nothing: nothing sends it again later)
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
+            for job in ["auto-1f-7", &crate::log::auto_job()] {
+                crate::write::on_node(&app, crate::write::parse("DELETE FROM t WHERE id = 5").unwrap(), Some(job.into()), &node).await.unwrap();
+                assert!(!crate::write::sent(&app.lake, job).await.unwrap(), "{job}");
+            }
+        }
+        .await
+    }
+
     /// A statement its client sends again with its job, when the first sending didn't end as done: a plain CREATE MATERIALIZED
     /// VIEW that a row refused left nothing, no mark either, so it is refused again and, the row mended, made; and a TRUNCATE …
     /// RESTART IDENTITY that did its work leaves the ids given since.
@@ -6209,6 +6286,39 @@ mod tests {
                 assert!(crate::ddl::callers(&lake, "m").await.unwrap().is_empty());
                 marks.abort();
                 crate::memory_lake::forget_memory(&lake.url);
+            }
+        }
+        .await
+    }
+
+    /// CASCADE of several objects in one DROP takes the readers of each with them, once, and a view the statement names that reads
+    /// another goes before it. EXPLAIN says the same drops. (12-22: `DROP TABLE a, b CASCADE` was refused as if CASCADE weren't
+    /// written.)
+    #[tokio::test]
+    async fn a_drop_of_several_with_cascade_takes_their_readers() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            for (drop, steps) in [
+                ("DROP TABLE a, b CASCADE", vec!["DROP MATERIALIZED VIEW \"m\"", "DROP VIEW \"w\"", "DROP VIEW \"v\"", "DROP TABLE a, b"]),
+                ("DROP TABLE IF EXISTS nope, b, a CASCADE", vec!["DROP VIEW \"w\"", "DROP VIEW \"v\"", "DROP MATERIALIZED VIEW \"m\"", "DROP TABLE IF EXISTS nope, b, a"]),
+                ("DROP VIEW v, w CASCADE", vec!["DROP VIEW \"w\"", "DROP VIEW v"]),
+                ("DROP VIEW w, v CASCADE", vec!["DROP VIEW \"w\"", "DROP VIEW v"]),
+            ] {
+                for made in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "CREATE VIEW v AS SELECT a.id FROM a JOIN b ON a.id = b.id", "CREATE VIEW w AS SELECT id FROM v", "CREATE MATERIALIZED VIEW m AS SELECT id, count(*) AS n FROM a GROUP BY id"] {
+                    run(made).await;
+                }
+                let steps: Vec<String> = steps.iter().map(|s| format!("drop {s}")).collect();
+                assert_eq!(run(&format!("EXPLAIN {drop}")).await.lines().collect::<Vec<_>>(), steps, "{drop}");
+                run(drop).await;
+                for gone in ["v", "w"] {
+                    assert!(run_sql(&app, &node, &format!("SELECT id FROM {gone}")).await.is_err(), "{drop}: {gone}");
+                }
+                for t in ["a", "b"] {
+                    assert_eq!(run_sql(&app, &node, &format!("SELECT id FROM {t}")).await.is_err(), drop.starts_with("DROP TABLE"), "{drop}: {t}");
+                }
+                run("DROP TABLE IF EXISTS a, b CASCADE").await;
             }
         }
         .await
@@ -16381,6 +16491,17 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "5");
             let (_, m) = own_metadata(&app, "ice").await;
             assert_eq!(m["snapshots"].as_array().unwrap().len(), 5);
+            // (a statement that wrote no row then writes none sent again, whatever the table holds since: invariant 518)
+            run_sql(&app, &node, "CREATE TABLE ice2 (a INT) USING iceberg").await.unwrap();
+            for (sql, job) in [("INSERT INTO ice2 SELECT a FROM ice WHERE a = 7", "ice-job-2"), ("TRUNCATE ice2", "ice-job-3")] {
+                let sent = || crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node);
+                sent().await.unwrap();
+                run_sql(&app, &node, "INSERT INTO ice VALUES (7)").await.unwrap();
+                run_sql(&app, &node, "INSERT INTO ice2 VALUES (1)").await.unwrap();
+                let before = run_sql(&app, &node, "SELECT count(*) FROM ice2").await.unwrap();
+                assert_eq!(sent().await.unwrap()["duplicate"], true, "{sql}");
+                assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice2").await.unwrap(), before, "{sql}");
+            }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
