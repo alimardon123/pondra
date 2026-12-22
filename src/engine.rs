@@ -60,6 +60,7 @@ pub fn typed(config: SessionConfig) -> SessionStateBuilder {
 /// process tier in the registry (`Functions`, `Tier::Process`): the engine's own, Spark's, Postgres's, MATCH_RECOGNIZE's,
 /// the AI functions. A lake keeps it with its own tier added (`Lake::session_on`), and a node's statements add theirs.
 pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
+    let elsewhere = crate::zones::elsewhere(config.options()).is_some(); // (a node given a zone of its own: `PONDRA_SQL_OPTIONS`)
     let state = typed(config.with_information_schema(true)).with_runtime_env(rt);
     let mut state = state.with_analyzer_rules(crate::optimize::analyzer_rules()).with_optimizer_rules(crate::optimize::rules()).with_physical_optimizer_rules(crate::optimize::physical_rules());
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::column_sql::Compared)); // (ip = '10.0.0.1')
@@ -67,6 +68,9 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::duck_dates::extracts()); // (extract(second FROM x) with its fraction)
+    if elsewhere {
+        state.relation_planners().get_or_insert_with(Vec::new).push(Arc::new(crate::zones::Arguments));
+    }
     let mut ctx = SessionContext::new_with_state(state.build());
     for set in &crate::registry::get().section::<Functions>().0 {
         if let Tier::Process(add) = set.tier {

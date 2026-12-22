@@ -569,3 +569,22 @@ query I
 SELECT k FROM zkt
 ----
 1
+
+# a FROM's function reads its arguments on the session's clock
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+query T
+SELECT CAST(s AS VARCHAR) FROM generate_series(date_trunc('day', TIMESTAMPTZ '2024-03-01 10:00')::timestamp, (TIMESTAMPTZ '2024-03-02 10:00')::timestamp, INTERVAL '1 day') AS g(s) ORDER BY 1
+----
+2024-03-01 00:00:00
+2024-03-02 00:00:00
+
+query T
+SELECT CAST(s AS VARCHAR) FROM generate_series((TIMESTAMPTZ '2024-03-01 20:00Z')::date::timestamp, TIMESTAMP '2024-03-03', INTERVAL '1 day') AS g(s) ORDER BY 1
+----
+2024-03-02 00:00:00
+2024-03-03 00:00:00
+
+statement ok
+SET TIME ZONE 'UTC'

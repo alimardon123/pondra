@@ -20,7 +20,9 @@ missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`
    those coercion adds. A text, a `TIMESTAMP` or a `DATE` cast to a `TIMESTAMPTZ` is the instant the session's clock reads
    it at; a `TIMESTAMPTZ` cast to one of them is the session's wall clock; a function is given it labelled with the
    session's zone; a day or a month is added on the wall clock. Each expression keeps its type. `zones::Paired` goes before
-   coercion for the two pairs coercion would match in UTC: a `DATE` beside a `TIMESTAMPTZ`, and a difference.
+   coercion for the two pairs coercion would match in UTC: a `DATE` beside a `TIMESTAMPTZ`, and a difference. The arguments of
+   a `FROM`'s function are worked out before any rule runs, so a zoned session reads them by the same two as it plans the
+   `FROM` (`zones::Arguments`).
 2. **A statement's rows carry the zone.** They are cast to the columns' types outside any plan, so their fields are marked
    (`zones::given`) and `fit::strict_from` reads them by the same functions. A batch with no mark is in UTC: an append's, a
    log's.
