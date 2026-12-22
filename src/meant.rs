@@ -29,12 +29,13 @@ fn wants(sql: &str) -> bool {
     static FORMS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)\brow\s*\(|\barray\s*\(\s*(?:select|with|values|table|from|\()",
-            r"|\)\s*(?:<>|!=|[<>]=?|=|is\s+(?:not\s+)?distinct\s+from\b|(?:not\s+)?between\b)\s*\(",
+            r"|\)\s*(?:<>|!=|[<>]=?|=|is\s+(?:not\s+)?distinct\s+from\b|(?:not\s+)?between\b)\s*(?:(?:any|all|some)\s*)?\(",
             r"|\)\s*(?:not\s+)?in\s*\(\s*(?:\(|(?:select|with|values|table|from)\b)",
             r"|\bevery\s*\(",
             r"|(?:\bas|::)\s*(?:n?varchar|char(?:acter)?(?:\s+varying)?)\s*\(",
             r"|\border\s+by\b(?:[^()]*,)?\s*\d+(?:\s+(?:asc|desc)\b)?(?:\s+nulls\s+\w+)?\s*(?:,(?:[^()]|\([^()]*\))*)?\)",
             r"|(?:\bgroup\s+by\b|\()[\s\S]*\border\s+by\b(?:[\s\S]*,)?\s*\d+\s*(?:$|[,);]|(?:asc|desc|nulls|limit|offset|fetch|for)\b)",
+            r"|\border\s+by\b(?:[\s\S]*,)?\s*-\s*\d+\s*(?:$|[,);]|(?:asc|desc|nulls|limit|offset|fetch|for)\b)", // (a place no select list has)
         ))
         .expect("a regex")
     });

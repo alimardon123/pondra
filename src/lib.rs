@@ -30,6 +30,7 @@ mod hll;
 mod held_states;
 mod quantile_sketch;
 mod string_agg;
+mod ordered_aggs;
 pub mod casts;
 pub mod intervals;
 pub mod xlsx;

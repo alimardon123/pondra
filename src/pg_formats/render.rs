@@ -112,11 +112,13 @@ fn span_value(s: Span, p: &Pat) -> Result<Out, String> {
     }
     let (year, month, day) = (i64::from(s.months / 12), i64::from(s.months % 12), i64::from(s.days));
     let of_year = i64::from(s.months) * 30 + day; // (Postgres's day of the year here: thirty days a month)
+    // (a year before zero has a place for its sign, and one that ends in zeros a zero in it: -2000 is `0000`)
+    let ending = |of: i64, width: usize| Out::Num(year % of, width + usize::from(year < 0 && year % of == 0));
     Ok(match p.kw.to_uppercase().as_str() {
         "Y,YYY" => Out::Grouped(year),
         "YYYY" => Out::Num(year, 4),
-        "YYY" => Out::Num(year % 1000, 3),
-        "YY" => Out::Num(year % 100, 2),
+        "YYY" => ending(1000, 3),
+        "YY" => ending(100, 2),
         "Y" => Out::Num(year % 10, 1),
         "CC" => Out::Num(year / 100, 2),
         "Q" if month == 0 => Out::Text(String::new()),
