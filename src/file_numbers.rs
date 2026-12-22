@@ -237,8 +237,8 @@ fn late_key(e: ArrowError) -> DataFusionError {
     }
     let Some(key) = rest.strip_prefix("column '").and_then(|r| r.strip_suffix("' missing from schema")) else { return e.into() };
     let words = match objects.first() {
-        None => format!("{key}: a key the first rows don't have: name it, read_json(…, types => {{'{key}': 'VARCHAR'}}), or every column you want, columns => {{…}}"),
-        Some(top) => format!("{}.{key}: a key the first rows don't have: name {top}'s type, read_json(…, types => {{'{top}': 'STRUCT(…)'}}), or every column you want, columns => {{…}}", objects.join(".")),
+        None => format!("{key}: a key the first rows don't have: name it, read_json(…, types => {{'{key}': 'VARCHAR'}}), or every column you want, columns => {{…}}, or leave such keys out, union_by_name => true"),
+        Some(top) => format!("{}.{key}: a key the first rows don't have: name {top}'s type, read_json(…, types => {{'{top}': 'STRUCT(…)'}}) (STRUCT(…)[] for a list of them), or every column you want, columns => {{…}}, or leave such keys out, union_by_name => true", objects.join(".")),
     };
     DataFusionError::External(Box::new(crate::codes::Violation(words, "22P02")))
 }
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(e.to_string(), "Json error: column 'late' missing from schema");
         let DataFusionError::External(v) = late_key(e) else { panic!("refused as a value, not as a read") };
         let v = v.downcast_ref::<crate::codes::Violation>().expect("a violation");
-        assert_eq!((v.0.as_str(), v.1), ("late: a key the first rows don't have: name it, read_json(…, types => {'late': 'VARCHAR'}), or every column you want, columns => {…}", "22P02"));
+        assert_eq!((v.0.as_str(), v.1), ("late: a key the first rows don't have: name it, read_json(…, types => {'late': 'VARCHAR'}), or every column you want, columns => {…}, or leave such keys out, union_by_name => true", "22P02"));
         // (a key the schema has is read, so a whole file's keys that all have a column are fine)
         assert_eq!(decode(Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("late", DataType::Int64, true)])), true, late).ok(), Some(2));
     }
@@ -325,7 +325,7 @@ mod tests {
         let DataFusionError::External(v) = late_key(e) else { panic!("refused as a value, not as a read") };
         let v = v.downcast_ref::<crate::codes::Violation>().expect("a violation");
         assert_eq!(v.1, "22P02");
-        assert!(v.0.starts_with("o.b: a key the first rows don't have: name o's type, read_json(…, types => {'o': 'STRUCT(…)'}), or every column you want"), "{}", v.0);
+        assert!(v.0.starts_with("o.b: a key the first rows don't have: name o's type, read_json(…, types => {'o': 'STRUCT(…)'}) (STRUCT(…)[] for a list of them), or every column you want"), "{}", v.0);
         // (every key of the object has a field: read)
         let all = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), o(vec![Field::new("a", DataType::Int64, true), Field::new("b", DataType::Int64, true)])]));
         assert_eq!(decode(all, true, text).ok(), Some(1));

@@ -115,6 +115,36 @@ SELECT id FROM read_csv('x#y/z.csv')
 ----
 5
 
+# A folder of such a name is read whole or by a glob, and a glob's own text may hold a mark: every file by the name it was put under.
+query I
+SELECT id FROM read_csv('x#y/') UNION ALL SELECT id FROM 'x#y/*.csv' UNION ALL SELECT id FROM 'x#*/z.csv'
+----
+5
+5
+5
+
+statement ok
+CREATE EXTERNAL TABLE marked (id BIGINT) STORED AS CSV LOCATION 'x#y/'
+
+query I
+SELECT id FROM marked
+----
+5
+
+query I
+SELECT id FROM 'mark/a#*.csv'
+----
+1
+
+put x#y/k=1#2/z.csv
+id
+10
+
+query IT
+SELECT id, k FROM read_csv('x#y/k=*/*.csv', hive_partitioning => true)
+----
+10 1#2
+
 put mark/a*d.csv
 id
 6

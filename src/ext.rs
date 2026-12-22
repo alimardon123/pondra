@@ -820,7 +820,7 @@ pub async fn store_following(lake: &Lake, url: &str, scope: &crate::rights::Scop
         return Ok((reader(made), ListingTableUrl::parse(url)?.prefix().clone()));
     }
     register(lake, url, scope).await?;
-    let u = ListingTableUrl::parse(url)?;
+    let u = ListingTableUrl::parse(crate::ext_names::address(url))?;
     Ok((lake.rt.object_store(&u)?, u.prefix().clone()))
 }
 

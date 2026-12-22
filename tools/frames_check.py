@@ -23,7 +23,7 @@
 
   frames_check.py [--only name,…] [--port 8830]      (pondra.spark vs PySpark: spark_check.py)
 """
-import argparse, datetime as dt, json, math, os, random, shutil, subprocess, sys, tempfile
+import argparse, datetime as dt, io, json, math, os, random, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
@@ -381,6 +381,28 @@ def files(con, tmp):
     checks["sink_csv(separator='|'), sink_ndjson: Polars reads them back"] = (
         compare(want, sort(pl.read_csv(os.path.join(out, "big.csv"), separator="|", schema=pl.from_arrow(want).schema)), True)[0]
         and compare(want, sort(pl.read_ndjson(os.path.join(out, "big.ndjson"), schema=pl.from_arrow(want).schema)), True)[0])
+    few, marks = want.slice(0, 3).select(["id"]), {}  # (a name with a mark, as a path and as an address: the file of that very name, and no other touched)
+    ids = con.table("orders").filter(col("qty") > 4).sort("id").select("id").limit(3)
+    for at in (out, "file://" + out):
+        for name in ("m#1.csv", "m?2.csv", "m[3].csv", "m*4.csv"):
+            for near in ("m", "m1.csv", "m3.csv"):
+                with open(os.path.join(out, near), "w") as f:
+                    f.write("kept")
+            ids.sink_csv(f"{at}/{name}")
+            made = pl.read_csv(io.BytesIO(open(os.path.join(out, name), "rb").read())).to_arrow().equals(few)
+            read = con.sql(f"SELECT * FROM read_csv('{at}/{name}')").rows() if made else None
+            near = [open(os.path.join(out, n)).read() for n in ("m", "m1.csv", "m3.csv")]
+            marks[f"{at[:5]} {name}"] = made and (read == few.to_pylist() or "?" in name or "*" in name) and near == ["kept"] * 3
+            os.remove(os.path.join(out, name))
+    checks["a file named with #, ?, [ or *: written under that very name, by its path and by its address"] = all(marks.values())
+    if not all(marks.values()):
+        print("marks:", marks, file=sys.stderr)
+    con.sql(f"COPY (SELECT 1 AS id) TO 'file://{out}/kept#1/' (FORMAT csv)")
+    os.makedirs(os.path.join(out, "kept"), exist_ok=True)
+    open(os.path.join(out, "kept", "mine.csv"), "w").close()
+    con.sql(f"COPY (SELECT 2 AS id) TO 'file://{out}/kept#1/' (FORMAT csv, OVERWRITE)")
+    checks["COPY … OVERWRITE of the folder kept#1 leaves the folder kept as it was"] = (
+        os.listdir(os.path.join(out, "kept")) == ["mine.csv"] and con.sql(f"SELECT id FROM 'file://{out}/kept#1/*.csv'").rows() == [{"id": 2}])
     back = pl.scan_parquet(os.path.join(out, "by_region", "**", "*.parquet"), hive_partitioning=True).select(want.column_names).collect()
     checks["sink_parquet(partition_by=…): a folder a value, read back by Polars"] = (
         sorted(os.listdir(os.path.join(out, "by_region"))) == sorted({f"region={v}" for v in want.column("region").to_pylist() if v is not None} | {"region=__HIVE_DEFAULT_PARTITION__"} & set(os.listdir(os.path.join(out, "by_region"))))

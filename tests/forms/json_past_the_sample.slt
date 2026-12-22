@@ -28,20 +28,31 @@ SELECT count(*) FROM read_json(['plain.json', 'late.json'])
 ----
 2002
 
-query I
-SELECT count(*) FROM read_json('late.json', columns => {'id': 'BIGINT', 'v': 'VARCHAR'})
+# (every column read, so each of these would be refused were it a guess: columns declared, a STRUCT that names some of its fields, a
+# read that says to leave such keys out)
+query II
+SELECT max(id), count(v) FROM read_json('late.json', columns => {'id': 'BIGINT', 'v': 'VARCHAR'})
 ----
-1001
+1001 1001
+
+query II
+SELECT max(id), count(v) FROM read_json('late.json', union_by_name => true)
+----
+1001 1001
 
 query IT
 SELECT id, late FROM read_json('late.json', types => {'late': 'VARCHAR'}) WHERE late IS NOT NULL
 ----
 1001 zz
 
-query I
-SELECT count(*) FROM read_json('nested.json', types => {'o': 'STRUCT(a INT)'})
+query II
+SELECT max(id), max(o.a) FROM read_json('nested.json', types => {'o': 'STRUCT(a INT)'})
 ----
-1001
+1001 1
+
+# (a column whose name has the word is no STRUCT)
+statement error 22P02 late: a key the first rows don't have
+SELECT * FROM read_json('late.json', types => {'v': 'VARCHAR', 'structure': 'VARCHAR'})
 
 statement ok
 CREATE VIEW late_view AS SELECT * FROM 'late.json'
@@ -57,10 +68,10 @@ SELECT id FROM late_view WHERE id = 1001
 statement ok
 CREATE EXTERNAL TABLE late_ext (id BIGINT, v VARCHAR) STORED AS JSON LOCATION 'late.json'
 
-query I
-SELECT count(*) FROM late_ext
+query II
+SELECT max(id), count(v) FROM late_ext
 ----
-1001
+1001 1001
 
 # A load leaves out a key with no column, and a column with a DEFAULT keeps its default: neither is refused.
 statement ok

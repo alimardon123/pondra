@@ -141,14 +141,14 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         }
     }
     let partition: Vec<String> = options.get("partition_by").map(|p| crate::text::names(p)).unwrap_or_default();
-    let target = Target { to: to.into(), format, partition, options };
+    let target = Target { to: crate::ext_names::target(to)?, format, partition, options };
     let mut kept = HashSet::new(); // (what the folder held before, and holds on)
     if target.folder() {
         // What is there: kept and added to, replaced, or a mistake (Spark's and DuckDB's default).
-        let there = listed(lake, to).await?;
+        let there = listed(lake, &target.to).await?;
         if !there.is_empty() && !on("append") && !on("overwrite_or_ignore") {
             ensure!(on("overwrite"), "COPY … TO {to}: the folder holds files already: OVERWRITE replaces them, APPEND adds to them");
-            delete(lake, to, there).await?;
+            delete(lake, &target.to, there).await?;
         } else {
             kept = there.into_iter().collect();
         }
@@ -162,7 +162,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
                 Err(e) => {
                     // What the nodes wrote goes, and this node writes it all.
                     eprintln!("COPY … TO {to} across the nodes failed, writing it from here: {e:#}");
-                    undo(lake, to, &kept).await?;
+                    undo(lake, &target.to, &kept).await?;
                 }
             }
         }
@@ -185,8 +185,8 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
     // A file of a stopped try that landed after its undo goes too (audit 11-02 L2: its rows were there twice).
     let stopped = stopped.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     if !stopped.is_empty() {
-        let late = listed(lake, to).await?.into_iter().filter(|p| !kept.contains(p) && write_of(p).is_some_and(|w| stopped.contains(&w))).collect();
-        delete(lake, to, late).await?;
+        let late = listed(lake, &target.to).await?.into_iter().filter(|p| !kept.contains(p) && write_of(p).is_some_and(|w| stopped.contains(&w))).collect();
+        delete(lake, &target.to, late).await?;
     }
     Ok(serde_json::json!({"copied": rows, "to": to}))
 }

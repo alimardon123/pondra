@@ -314,20 +314,40 @@ pub(crate) fn glob_at(u: &str) -> Option<usize> {
     u.char_indices().find(|(_, c)| *c == '*' || *c == '[' || (*c == '?' && query)).map(|(i, _)| i)
 }
 
+/// An address as a URL's parser reads it whole. A URL ends its path at `?` and `#`, which in any address but a web one are the
+/// name's own (`s3://b/a#b.csv`), so they are escaped: cut there, a read would take another file and COPY would write over it.
+pub(crate) fn address(u: &str) -> std::borrow::Cow<'_, str> {
+    if web(u) || is_blob(u) || !u.contains("://") {
+        return u.into();
+    }
+    u.replace('#', "%23").replace('?', "%3F").into()
+}
+
+/// COPY's target as DataFusion's writers parse it: an address whole (`address`), and a path with a glob's marks by its URL, as
+/// DataFusion would split them off as a glob.
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the node's COPY calls it)
+pub(crate) fn target(to: &str) -> Result<String> {
+    if to.contains("://") || glob_at(to).is_none() {
+        return Ok(address(to).into_owned());
+    }
+    let end = if to.ends_with('/') { "/" } else { "" }; // (a folder)
+    Ok(format!("{}{end}", plain(to)?.get_url()))
+}
+
 /// A URL as DataFusion lists it, its glob split off (DataFusion splits only paths' globs). A blob URL is listed by its stand-in.
 pub(crate) fn listing_url(u: &str) -> Result<ListingTableUrl> {
     if is_blob(u) {
         return Ok(ListingTableUrl::parse(stand_in(u))?);
     }
-    let Some(at) = glob_at(u) else { return Ok(ListingTableUrl::parse(u)?) };
+    let Some(at) = glob_at(u) else { return Ok(ListingTableUrl::parse(address(u))?) };
     let cut = u[..at].rfind('/').map_or(0, |j| j + 1);
     let (prefix, glob) = u.split_at(cut);
     // (the folder is read as a URL's path, escapes decoded; the glob is too, so `a%20b*` matches the names `a b…`)
     let glob = percent_encoding::percent_decode_str(glob).decode_utf8_lossy();
     // (an unclosed `[` is no glob: `a[b.csv` is the name it is, read as a plain file)
     let Ok(pattern) = glob::Pattern::new(&glob) else { return plain(u) };
-    if u.split_once("://").is_some_and(|(s, _)| s != "file") {
-        return Ok(ListingTableUrl::try_new(url::Url::parse(prefix)?, Some(pattern))?);
+    if u.contains("://") {
+        return Ok(ListingTableUrl::try_new(url::Url::parse(&address(prefix))?, Some(pattern))?);
     }
     Ok(ListingTableUrl::parse(u)?) // (a path: DataFusion splits its glob, the same pattern)
 }
@@ -335,7 +355,7 @@ pub(crate) fn listing_url(u: &str) -> Result<ListingTableUrl> {
 /// A name as a plain URL, with no glob split off: a file's path (as given, or from this folder) or an address as it is.
 fn plain(u: &str) -> Result<ListingTableUrl> {
     let url = match u.split_once("://") {
-        Some(_) => url::Url::parse(u)?,
+        Some(_) => url::Url::parse(&address(u))?,
         None => url::Url::from_file_path(std::path::absolute(u)?).map_err(|()| anyhow::anyhow!("{u}: not a file path"))?,
     };
     Ok(ListingTableUrl::try_new(url, None)?)
@@ -443,9 +463,9 @@ pub(crate) fn file_format(spec: &Spec, state: &dyn datafusion::catalog::Session)
     Ok(match spec.format.as_str() {
         "parquet" => Arc::new(ParquetFormat::default().with_options(state.default_table_options().parquet)),
         // (a guessed JSON: no `columns` declared, no `union_by_name` (COPY INTO's, which leaves a late key out), and no STRUCT in
-        // `types`, which may leave fields out on purpose)
+        // `types`, which may leave fields out on purpose: the reader is strict at every depth or at none)
         "json" => {
-            let guessed = !spec.options.contains_key("columns") && o("union_by_name").is_none_or(|v| v == "false") && o("types").is_none_or(|t| !t.to_uppercase().contains("STRUCT"));
+            let guessed = !spec.options.contains_key("columns") && o("union_by_name").is_none_or(|v| v == "false") && o("types").is_none_or(|t| !["STRUCT(", "STRUCT<"].iter().any(|s| t.to_uppercase().contains(s)));
             Arc::new(crate::file_numbers::Json { format: JsonFormat::default().with_file_compression_type(compression(spec)?), guessed })
         }
         "arrow" => Arc::new(datafusion::datasource::file_format::arrow::ArrowFormat),
@@ -615,26 +635,32 @@ pub async fn listed(state: &SessionState, spec: &Spec, places: &(dyn Fn(&str) ->
         // (DataFusion matches a glob without the path's `key=value` parts, so `g/*/*.csv` left out `g/k=1/a.csv` and `g/*.csv` took
         // it in: the folder is listed whole, and the glob matched over the whole path below it. `*` stays within a name, `**` doesn't)
         let glob = url.get_glob().clone();
-        let folder = match glob { Some(_) => ListingTableUrl::try_new(url.get_url().clone(), None)?, None => url.clone() };
         state.config_mut().options_mut().execution.listing_table_ignore_subdirectory = glob.is_none(); // (a folder named alone: its own files)
-        let below = |o: &ObjectMeta| o.location.as_ref().strip_prefix(url.prefix().as_ref()).unwrap_or_default().trim_start_matches('/').to_string();
         let within = glob::MatchOptions { case_sensitive: true, require_literal_separator: true, require_literal_leading_dot: false };
         let store = state.runtime_env().object_store(&url)?;
         let ending = state.config().get_extension::<Formats>().and_then(|f| f.0.get(&spec.format).map(|a| a.suffix.clone())).unwrap_or_else(|| spec.format.clone()); // (an extension's format: its files' ending)
         let wanted = if u.ends_with('/') { format!(".{ending}{}", compression(spec)?.get_ext()) } else { String::new() }; // (a folder: its files of that format, compressed as it is)
-        let mut objects: Vec<ObjectMeta> = folder.list_all_files(&state, store.as_ref(), &wanted).await?.try_collect().await?;
-        let kept = places(&raw_of(&url)); // (the file of that very name: a lake keeps one with `?` or `#` in it escaped, which a glob doesn't match)
-        match &glob {
-            Some(g) => objects.retain(|o| g.matches_with(&below(o), within) || kept.contains(&o.location)),
-            None if objects.is_empty() => objects.extend(first_of(store.as_ref(), kept.iter().filter(|at| *at != url.prefix())).await?),
-            None => {}
+        let named = glob.as_ref().map(|_| places(&raw_of(&url))).unwrap_or_default(); // (the file of that very name: `q[1].csv`, which its glob doesn't match)
+        let mut objects: Vec<(ListingTableUrl, ObjectMeta)> = vec![];
+        for at in kept_at(&url, places)? {
+            let mut there: Vec<ObjectMeta> = at.list_all_files(&state, store.as_ref(), &wanted).await?.try_collect().await?;
+            if let Some(g) = &glob {
+                // (a file's name below its folder, and for one a lake keeps with a mark escaped, the name it was put under)
+                let below = |name: &str, folder: &Path| g.matches_with(name.strip_prefix(folder.as_ref()).unwrap_or_default().trim_start_matches('/'), within);
+                let put_as = |o: &ObjectMeta| Some(percent_encoding::percent_decode_str(o.location.as_ref()).decode_utf8().ok()?.into_owned()).filter(|n| *n != o.location.as_ref() && places(n).contains(&o.location));
+                there.retain(|o| below(o.location.as_ref(), at.prefix()) || named.contains(&o.location) || put_as(o).is_some_and(|n| below(&n, url.prefix())));
+            }
+            objects.extend(there.into_iter().map(|o| (at.clone(), o)));
+            if glob.is_none() && !u.ends_with('/') && !objects.is_empty() {
+                break; // (one file, found)
+            }
         }
         if objects.is_empty() {
             if let Some(e) = none(u) {
                 return Err(e);
             }
         }
-        found.extend(objects.into_iter().map(|object| Found { store: store.clone(), url: url.clone(), object }));
+        found.extend(objects.into_iter().map(|(url, object)| Found { store: store.clone(), url, object }));
     }
     found.sort_by(|a, b| a.object.location.cmp(&b.object.location)); // (every node lists them in one order)
     Ok(found)
@@ -650,16 +676,17 @@ fn raw_of(url: &ListingTableUrl) -> String {
     }
 }
 
-/// The first of `places` that holds a file; one the store says is not there goes on, and any other error is the listing's.
-async fn first_of(store: &dyn ObjectStore, places: impl Iterator<Item = &Path>) -> Result<Option<ObjectMeta>> {
-    for at in places {
-        match store.head(at).await {
-            Ok(object) => return Ok(Some(object)),
-            Err(datafusion::object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(e.into()),
-        }
+/// Where what `url` names (a file, or the folder of a glob or a folder's files) is kept: at its address, and elsewhere when `places`
+/// says its name has another spelling there (a lake keeps `x#y/` escaped).
+fn kept_at(url: &ListingTableUrl, places: &(dyn Fn(&str) -> Vec<Path> + Sync)) -> Result<Vec<ListingTableUrl>> {
+    let own = ListingTableUrl::try_new(url.get_url().clone(), None)?;
+    let end = if own.is_collection() { "/" } else { "" };
+    let mut out = vec![];
+    for at in places(own.prefix().as_ref()).iter().filter(|at| *at != own.prefix()) {
+        out.push(ListingTableUrl::parse(as_url(&format!("{}{at}{end}", url.object_store().as_str())))?);
     }
-    Ok(None)
+    out.insert(0, own);
+    Ok(out)
 }
 
 /// The schema of a listing's files: every Parquet file's (else the first 16), with the files whose notes differ
@@ -1213,6 +1240,25 @@ mod tests {
         assert_eq!(glob_at("https://h/x?sig=1"), None, "a query is no glob");
         assert_eq!(glob_at("day?.csv"), Some(3), "a file's `?` is a glob, as it was");
         assert!(listing_url("a[b.csv").is_ok(), "an unclosed `[` is a plain name");
+        Ok(())
+    }
+
+    /// An address is read whole: `#` and `?` are a file's own marks in any but a web address, where a URL's parser would cut the
+    /// name (`file:///d/one#3.csv` was read as, and written over, `/d/one`). A `file://` glob is one, as a path's is.
+    #[test]
+    fn an_address_keeps_its_files_marks() -> Result<()> {
+        let at = |u: &str| -> Result<(String, Option<String>)> { let u = listing_url(u)?; Ok((u.prefix().to_string(), u.get_glob().as_ref().map(|g| g.to_string()))) };
+        assert_eq!(at("file:///d/one#3.csv")?, ("d/one#3.csv".to_string(), None));
+        assert_eq!(at("s3://b/x#y/a.csv")?, ("x#y/a.csv".to_string(), None));
+        assert_eq!(at("s3://b/x#y/p*.csv")?, ("x#y".to_string(), Some("p*.csv".to_string())));
+        assert_eq!(at("file:///d/p#*.csv")?, ("d".to_string(), Some("p#*.csv".to_string())));
+        assert_eq!(at("https://h/x.csv?sig=1#a")?.0, "x.csv", "a web address has a query and a fragment");
+        for (to, place) in [("file:///d/one#3.csv", "d/one#3.csv"), ("s3://b/q?4.csv", "q?4.csv"), ("/d/q[1].csv", "d/q[1].csv"), ("/d/a*b/", "d/a*b"), ("/d/plain.csv", "d/plain.csv")] {
+            let url = ListingTableUrl::parse(target(to)?)?;
+            assert_eq!((url.prefix().as_ref(), url.get_glob(), url.is_collection()), (place, &None, to.ends_with('/')), "{to}");
+        }
+        assert_eq!(target("https://h/x.csv?sig=1")?, "https://h/x.csv?sig=1");
+        assert_eq!(target("/d/50%25#.csv")?, "/d/50%25#.csv", "a path DataFusion reads as it is");
         Ok(())
     }
 
