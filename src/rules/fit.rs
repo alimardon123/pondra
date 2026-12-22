@@ -1,6 +1,5 @@
 //! How a write's rows are fitted to a table's columns, by position or by name, and cast to its types, refusing what won't go.
 //! How a CHECK condition is evaluated over rows, in the session it is planned in.
-use crate::optimize::seconds;
 use anyhow::{bail, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
@@ -25,20 +24,9 @@ pub fn conform_with(b: &RecordBatch, s: &SchemaRef, mut made: impl FnMut(&str) -
     Ok(RecordBatch::try_new(s.clone(), columns.collect::<Result<Vec<_>>>()?)?)
 }
 
-/// A column as type `t`, or an error saying which value wouldn't go (never a quiet NULL): `casts::into`, which
-/// rounds a fraction going into an integer column as a cast does. Text meant as a timestamp gets its seconds first, and is
-/// read as a query's cast reads it (12-08 audit H1): a TIMESTAMP's as the wall-clock time it writes, an INTERVAL's as
-/// Postgres reads it.
-pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
-    Ok(match (c.data_type(), t) {
-        (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Timestamp(_, None)) => crate::casts::into(&with_seconds(&local(c)?)?, t)?,
-        (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Timestamp(..)) => crate::casts::into(&with_seconds(c)?, t)?, // ('… 10:00')
-        (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Interval(_)) => crate::casts::into(&intervals(c)?, t)?,
-        (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Binary | DataType::LargeBinary | DataType::BinaryView) => crate::casts::into(&bytea(c)?, t)?,
-        (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) => crate::casts::into(&lists(c)?, t)?,
-        _ => crate::casts::into(c, t)?,
-    })
-}
+/// A column as type `t`, or an error saying which value wouldn't go (never a quiet NULL), each value and each part of a
+/// list, a struct or a map read as a query's cast reads it (`leaves::cast_as`, 12-08 audit H1).
+pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> { Ok(crate::leaves::cast_as(c, t, false)?) }
 
 /// `strict`, into a column of `f`: text given for a column type whose storage isn't text (INET, its field marked) is read as
 /// that type, or refused in its words (`column_types::parsed`).
@@ -56,66 +44,6 @@ pub fn strict_from(c: &ArrayRef, from: &datafusion::arrow::datatypes::Field, f: 
         Some(read) => read,
         None => strict_to(c, f),
     }
-}
-
-/// Text meant as lists, each read as a list's text (`casts::list_literal`): Postgres's `{1,2}`, or pgvector's and
-/// DuckDB's `[1,2,3]`, a VECTOR's text form. A list of text, which `casts::into` casts to the column's (refusing a list of
-/// another length for a VECTOR's, in pgvector's words). Arrow's cast made a list of one value of the whole text.
-fn lists(c: &ArrayRef) -> Result<ArrayRef> {
-    use datafusion::arrow::array::{ListBuilder, StringBuilder};
-    let text = datafusion::arrow::compute::cast(c, &DataType::Utf8)?;
-    let mut out = ListBuilder::new(StringBuilder::new());
-    for s in text.as_string::<i32>() {
-        match s {
-            Some(s) => {
-                out.values().extend(crate::casts::list_literal(s)?);
-                out.append(true);
-            }
-            None => out.append_null(),
-        }
-    }
-    Ok(Arc::new(out.finish()) as ArrayRef)
-}
-
-/// Text meant as a bytea's, read as Postgres reads it (`pg_bytea::parse`: the hex form `\x00ff` is the two bytes 00 ff, as
-/// `'\x00ff'::bytea` is, and the escape form's `\\` and `\ooo` one byte each), refused as Postgres refuses it (22P02, an odd
-/// hex digit 22023).
-/// Arrow's cast took the text's own bytes: the six of `\x00ff`.
-fn bytea(c: &ArrayRef) -> Result<ArrayRef> {
-    use datafusion::arrow::array::BinaryArray;
-    let text = datafusion::arrow::compute::cast(c, &DataType::Utf8)?;
-    let bytes = text.as_string::<i32>().iter().map(|s| s.map(crate::pg_bytea::parse).transpose()).collect::<Result<Vec<_>, _>>();
-    let bytes = bytes.map_err(|e| crate::codes::coded(e.code, e.message))?;
-    Ok(Arc::new(BinaryArray::from_iter(bytes)) as ArrayRef)
-}
-
-/// Text meant as TIMESTAMPs with no zone, each the wall-clock time it writes, a zone after it dropped (`casts::local_text`),
-/// as a query's cast reads it (`casts::localized`): Arrow's cast read `… 03:04:05+02` as an instant, and wrote 01:04:05.
-fn local(c: &ArrayRef) -> Result<ArrayRef> {
-    use datafusion::arrow::array::StringArray;
-    let text = datafusion::arrow::compute::cast(c, &DataType::Utf8)?;
-    Ok(Arc::new(text.as_string::<i32>().iter().map(|s| s.map(crate::casts::local_text)).collect::<StringArray>()) as ArrayRef)
-}
-
-/// Text meant as INTERVALs, each read as Postgres reads it and written as the text Arrow's cast reads as the same interval
-/// (`interval_text::canonical`, as a query's cast reads it: `casts::intervaled`), else refused in Postgres's words (22007,
-/// 22015 past a field's range): Arrow's cast read `'5'` as 5 months, and refused `'1 day 02:00:00'`, the text Pondra writes.
-fn intervals(c: &ArrayRef) -> Result<ArrayRef> {
-    use datafusion::arrow::array::StringArray;
-    let text = datafusion::arrow::compute::cast(c, &DataType::Utf8)?;
-    let read = text.as_string::<i32>().iter().map(|s| s.map(crate::interval_text::canonical).transpose()).collect::<std::result::Result<StringArray, String>>();
-    read.map(|a| Arc::new(a) as ArrayRef).map_err(|why| crate::codes::coded(crate::interval_text::code(&why), why))
-}
-
-/// Text meant as timestamps, the ones without seconds given them (`seconds`).
-fn with_seconds(c: &ArrayRef) -> Result<ArrayRef> {
-    use datafusion::arrow::array::{AsArray, StringArray};
-    let text = datafusion::arrow::compute::cast(c, &DataType::Utf8)?;
-    let text = text.as_string::<i32>();
-    if !text.iter().flatten().any(|s| seconds(s).is_some()) {
-        return Ok(c.clone());
-    }
-    Ok(Arc::new(text.iter().map(|s| s.map(|s| seconds(s).unwrap_or_else(|| s.to_string()))).collect::<StringArray>()) as ArrayRef)
 }
 
 /// The columns an INSERT without a column list fills, as Postgres takes them: the first `width` of the table's (all of

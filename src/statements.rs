@@ -65,8 +65,9 @@ pub struct Parsed {
 
 /// What carries a statement out.
 pub enum Run {
-    /// The leader, under the lake's lock, as it carries out the core's DDL: a change to what the lake holds.
-    Leader(for<'a> fn(&'a Lake, Value) -> BoxFuture<'a, Result<Value>>),
+    /// The leader, under the lake's lock, as it carries out the core's DDL: a change to what the lake holds. The hook takes
+    /// what the parser read and who asks (`Principal::user`), which a DROP's kept copy says.
+    Leader(for<'a> fn(&'a Lake, Value, &'a str) -> BoxFuture<'a, Result<Value>>),
     /// A stand-in, for a core family's entry until it has a run of its own: the `write::Stmt` its reader gives carries
     /// itself out, as every core statement does today. Counted (`stand_ins`).
     Stmt,
@@ -388,12 +389,12 @@ pub(crate) async fn installed(app: &crate::app::App, sql: &str, who: &crate::rou
     }
 }
 
-/// Leader: carry out an extension's statement, as `write::parse` read it.
-pub(crate) async fn carry_out(lake: &Lake, words: &str, tree: Value) -> Result<Value> {
-    carry_out_in(crate::registry::get(), lake, words, tree).await
+/// Leader: carry out an extension's statement, as `write::parse` read it, for `by` (`Run::Leader`).
+pub(crate) async fn carry_out(lake: &Lake, words: &str, tree: Value, by: &str) -> Result<Value> {
+    carry_out_in(crate::registry::get(), lake, words, tree, by).await
 }
 
-async fn carry_out_in(r: &Registry, lake: &Lake, words: &str, tree: Value) -> Result<Value> {
+async fn carry_out_in(r: &Registry, lake: &Lake, words: &str, tree: Value, by: &str) -> Result<Value> {
     if words == INSTALLED {
         let (_, keep, _) = r.find::<Installs>().and_then(|i| i.0).context("this node's build has no host of installed extensions")?;
         return keep(lake, tree).await;
@@ -405,7 +406,7 @@ async fn carry_out_in(r: &Registry, lake: &Lake, words: &str, tree: Value) -> Re
         return Err(crate::needs::lacking(&words, *need));
     }
     match s.run {
-        Run::Leader(f) => f(lake, tree).await,
+        Run::Leader(f) => f(lake, tree, by).await,
         Run::Stmt => anyhow::bail!("{words} is the core's: it is carried out as the statement its reader gives"),
     }
 }
@@ -435,8 +436,8 @@ mod tests {
         let name = words.last().filter(|w| !matches!(w.as_str(), "THING" | "BIG")).context("MAKE THING name")?;
         Ok(Parsed { object: name.to_lowercase(), tree: json!({"name": name.to_lowercase(), "big": words.get(1).is_some_and(|w| w == "BIG")}) })
     }
-    fn made<'a>(_: &'a Lake, tree: Value) -> BoxFuture<'a, Result<Value>> {
-        Box::pin(async move { Ok(json!({"made": tree["name"], "big": tree["big"]})) })
+    fn made<'a>(_: &'a Lake, tree: Value, by: &'a str) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async move { Ok(json!({"made": tree["name"], "big": tree["big"], "by": by})) })
     }
     static THING: Statement = Statement { words: &["MAKE", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "makes a thing", example: &[], extension: "things" };
     static BIG: Statement = Statement { words: &["MAKE", "BIG", "THING"], read: Read::Text(parse_thing), run: Run::Leader(made), right: Right::Admin, needs: &[], about: "makes a big thing", example: &[], extension: "things" };
@@ -498,8 +499,8 @@ mod tests {
         assert!(matches!(matched_in(&r, "MAKE THING"), Some(Stmt::Invalid(e)) if e == "MAKE THING name"), "its parser's refusal is the answer");
         let url = format!("memory://statements-{}", uuid::Uuid::new_v4().simple());
         let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
-        assert_eq!(carry_out_in(&r, &lake, &words, tree).await?, json!({"made": "box", "big": false}));
-        let e = carry_out_in(&r, &lake, "MAKE NOTHING", json!({})).await.unwrap_err();
+        assert_eq!(carry_out_in(&r, &lake, &words, tree, "ann").await?, json!({"made": "box", "big": false, "by": "ann"}), "its hook is told who asks");
+        let e = carry_out_in(&r, &lake, "MAKE NOTHING", json!({}), "ann").await.unwrap_err();
         assert_eq!(e.to_string(), "MAKE NOTHING: this node's build has no extension that adds it");
         Ok(())
     }
@@ -510,10 +511,10 @@ mod tests {
         let (words, _, tree) = entry(matched_in(&r, "SERVE THING x")).context("found")?;
         let url = format!("memory://statements-{}", uuid::Uuid::new_v4().simple());
         let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
-        let e = carry_out_in(&r, &lake, &words, tree.clone()).await.unwrap_err();
+        let e = carry_out_in(&r, &lake, &words, tree.clone(), "ann").await.unwrap_err();
         assert!(e.to_string().starts_with("SERVE THING needs a port to listen on, which this node doesn't have"), "{e}");
         lake.node.serving.send_replace(true);
-        assert_eq!(carry_out_in(&r, &lake, &words, tree).await?, json!({"made": "x", "big": false}));
+        assert_eq!(carry_out_in(&r, &lake, &words, tree, "ann").await?, json!({"made": "x", "big": false, "by": "ann"}));
         Ok(())
     }
 

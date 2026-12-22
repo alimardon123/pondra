@@ -20,7 +20,7 @@ use datafusion::arrow::compute::{cast, filter, is_not_null};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
+use crate::united::united;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
     ColumnarValue, Documentation, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress,
@@ -192,13 +192,21 @@ impl Lists {
             Kind::NoNulls | Kind::Same | Kind::Sized | Kind::Has => false,
         }
     }
-    /// `inner`'s argument types for these types.
-    fn inner_types(&self, types: &[DataType]) -> Result<Vec<DataType>> { coerced(self.inner.as_ref(), types) }
+    /// `inner`'s argument types for these types: where it looks for an item or for another list's (`Has`, `Int`, `HasAll`,
+    /// `HasAny`), both of the type they unite as (`united::listed`), as in Postgres and DuckDB: `0.5` in a DOUBLE[].
+    fn inner_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        let met = match (self.kind, types) {
+            (Kind::Has | Kind::Int, [list, item]) if !item.is_null() => crate::united::listed(list, item).map(|t| t.to_vec()),
+            (Kind::HasAll | Kind::HasAny, [a, b]) => united(types).filter(|_| listed(a) && listed(b)).map(|t| vec![t; 2]),
+            _ => None,
+        };
+        coerced(self.inner.as_ref(), met.as_deref().unwrap_or(types))
+    }
     /// The items' field of the one list type that the given (not NULL) lists all have, or the refusal.
     fn one_list(&self, types: &[DataType]) -> Result<FieldRef> {
         let given: Vec<DataType> = types.iter().filter(|t| !t.is_null()).cloned().collect();
         let one = match given.iter().all(listed) {
-            true => type_union_resolution(&given).and_then(|t| item(&t)),
+            true => united(&given).and_then(|t| item(&t)),
             false => None,
         };
         one.ok_or_else(|| {

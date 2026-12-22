@@ -48,7 +48,7 @@ pub use pondra_base::column;
 pub use pondra_base::memo;
 use pondra_base::walk;
 use pondra_base::grouping;
-use pondra_base::{array_query, extremes, interval_math, named_windows, order_keys, row_values};
+use pondra_base::{array_query, extremes, interval_math, named_windows, order_keys, row_values, united};
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
@@ -116,6 +116,8 @@ mod lateral;
 mod unnest_deep;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
 mod lateral_join;
+mod leaves;
+mod narrowed;
 mod tried;
 mod list_reduce;
 mod sort_by;
@@ -207,7 +209,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod branch;
 #[cfg(feature = "lake")] use pondra_catalog::bridge;
 #[cfg(feature = "lake")] mod rerun;
-#[cfg(feature = "lake")] mod view_when;
+#[cfg(feature = "lake")] mod view_clauses;
 #[cfg(feature = "lake")] mod top;
 #[cfg(feature = "lake")] mod rules_of_change; // (how each kind of plan node takes a change, and a view's way from its plan: step 11, G1)
 #[cfg(feature = "lake")] mod versions; // (each key's versions from commits, or its first row: SCD types 2 and 0, M10b)

@@ -276,7 +276,7 @@ pub(crate) async fn run_of(k: &Kind, a: crate::app::App) -> anyhow::Result<()> {
     let run = (k.run)(a.clone());
     match k.vital {
         true => crate::spawns::stops_the_node(a.lake.node.tasks.life(), run).await,
-        false => crate::spawns::caught(run).await.unwrap_or_else(|p| Err(anyhow::anyhow!(p))),
+        false => crate::spawns::erring(run).await,
     }
 }
 
@@ -821,6 +821,11 @@ mod tests {
         let e = crate::spawns::caught(async { panic!("boom") }).await.expect_err("a panic");
         assert!(e.contains("internal error: boom"), "{e}");
         assert_eq!(crate::spawns::caught(async { 7 }).await, Ok(7));
+        // (a job's run, a task's shard, a view's run and its filling: a panic is an error, and an error stays its own)
+        use crate::spawns::erring;
+        assert!(erring::<u8>(async { panic!("boom") }).await.expect_err("a panic").to_string().contains("boom"));
+        assert_eq!(erring::<u8>(async { anyhow::bail!("no rows") }).await.expect_err("an error").to_string(), "no rows");
+        assert_eq!(erring(async { Ok(7) }).await.unwrap(), 7);
     }
 
     #[test]

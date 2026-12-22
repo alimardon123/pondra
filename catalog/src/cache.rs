@@ -227,11 +227,22 @@ impl Disk {
 type Entry = (Bytes, ObjectMeta, Range<u64>);
 
 /// What a kept range is charged: its bytes, and beside them its key, its object's names and version, and its place in the
-/// cache. (A HEAD's entry holds those alone; a small file's footer about as many of them as bytes.)
+/// cache, each as the allocator gives it (`given`). (A HEAD's entry holds those alone; a small file's footer about as many
+/// of them as bytes.)
 fn charge(key: &str, (bytes, meta, _): &Entry) -> usize {
     const PLACE: usize = std::mem::size_of::<(String, (Entry, usize))>() + 48; // (the LRU's node, its links and its slot in the table)
-    let said = |s: &Option<String>| s.as_ref().map_or(0, String::len);
-    bytes.len() + key.len() + meta.location.as_ref().len() + said(&meta.e_tag) + said(&meta.version) + PLACE
+    let said = |s: &Option<String>| s.as_ref().map_or(0, |s| given(s.len()));
+    given(bytes.len()) + given(key.len()) + given(meta.location.as_ref().len()) + said(&meta.e_tag) + said(&meta.version) + PLACE
+}
+
+/// The bytes an allocation of `n` takes: jemalloc gives one of four sizes a doubling, so a cache of ranges, each of its own
+/// odd length, held about 8% more than their lengths (12-21, a soak's nodes by jemalloc's heap profile).
+fn given(n: usize) -> usize {
+    match n {
+        0 => 0,
+        1..=128 => n.next_multiple_of(16),
+        _ => n.next_multiple_of(n.next_power_of_two() / 8),
+    }
 }
 
 /// A body of `range`'s bytes, in an allocation of its own: what a cache keeps holds what it is charged. A client's `bytes()`
@@ -835,6 +846,16 @@ mod tests {
         assert_eq!(store.get_range(&path, footer.clone()).await?, want(&footer), "kept as it was read");
         assert!(store.get_range(&path, size - 9..size).await.is_err(), "no block of b was fetched");
         Ok(())
+    }
+
+    /// The sizes jemalloc gives (its `size_classes`, 16-byte quantum): a length on a class is charged as it is, one byte past
+    /// it the next class, and none less than it asked for.
+    #[test]
+    fn a_charge_is_what_the_allocator_gives() {
+        for (asked, takes) in [(0, 0), (1, 16), (16, 16), (17, 32), (128, 128), (129, 160), (256, 256), (257, 320), (512, 512), (513, 640), (4097, 5120), (65_536, 65_536), (65_537, 81_920), (1 << 20, 1 << 20), ((1 << 20) + 1, 1_310_720)] {
+            assert_eq!(given(asked), takes, "{asked} asked for");
+        }
+        assert!((1..100_000).all(|n| given(n) >= n && given(given(n)) == given(n) && given(n) - n < n / 4 + 16));
     }
 
     /// A kept range holds its own bytes alone, not the buffer the client gave it out of, and is charged them, its key and

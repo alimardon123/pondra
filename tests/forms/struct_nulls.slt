@@ -49,3 +49,12 @@ SELECT id, lat IS NULL FROM (SELECT id, unnest(CASE WHEN id > 0 THEN location EN
 2 true
 3 false
 4 true
+
+# DuckDB's struct_values and struct_concat of a NULL struct: every value is NULL, never what the file keeps under it.
+query IRRR
+SELECT id, struct_values(location)['1'], struct_concat(location, {'k': id})['lat'], struct_concat(location, {'k': id})['k'] FROM read_parquet('n/data/a.parquet') ORDER BY id
+----
+1 40.7128 40.7128 1
+2 NULL NULL 2
+3 51.5074 51.5074 3
+4 NULL NULL 4

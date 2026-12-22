@@ -20,6 +20,7 @@ use datafusion::physical_plan::work_table::WorkTableExec;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::{aggregates::AggregateExec, filter::FilterExec, joins::HashJoinExec, ExecutionPlan, PhysicalExpr};
 use datafusion::prelude::SessionConfig;
+use crate::united::floated;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -929,21 +930,24 @@ impl AnalyzerRule for FloatsWin {
 /// makes one, so a step with none is left as it is without working out its types: working them
 /// out for every step cost join-heavy queries 3–7% more planning (TPC-H q8 2.9 ms).
 fn may_float_step(plan: &LogicalPlan) -> bool {
-    let floats = |s: &DFSchema| s.fields().iter().any(|f| f.data_type().is_floating());
+    let floats = |s: &DFSchema| s.fields().iter().any(|f| floating(f.data_type()));
     let scanned = match plan {
-        LogicalPlan::TableScan(ts) => !ts.filters.is_empty() && ts.source.schema().fields().iter().any(|f| f.data_type().is_floating()),
+        LogicalPlan::TableScan(ts) => !ts.filters.is_empty() && ts.source.schema().fields().iter().any(|f| floating(f.data_type())),
         _ => false,
     };
     scanned || plan.inputs().into_iter().any(|p| floats(p.schema()))
 }
 
+/// Whether a value of type `t` is a float or has one inside it.
+fn floating(t: &DataType) -> bool { t.is_floating() || t.is_nested() && pondra_base::nested::holds(t, &DataType::is_floating) }
+
 /// Whether an expression may be a float, or hold one's answer: the expression part of `FloatsWin`'s look.
 fn may_float_at(e: &Expr) -> bool {
     match e {
-        Expr::Literal(v, _) => v.data_type().is_floating(),
-        Expr::Cast(c) => c.field.data_type().is_floating(),
-        Expr::TryCast(c) => c.field.data_type().is_floating(),
-        Expr::ScalarVariable(f, _) => f.data_type().is_floating(),
+        Expr::Literal(v, _) => floating(&v.data_type()),
+        Expr::Cast(c) => floating(c.field.data_type()),
+        Expr::TryCast(c) => floating(c.field.data_type()),
+        Expr::ScalarVariable(f, _) => floating(f.data_type()),
         Expr::ScalarFunction(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::ScalarSubquery(_) | Expr::Placeholder(_) | Expr::OuterReferenceColumn(..) | Expr::Unnest(_) => true,
         _ => false,
     }
@@ -974,9 +978,12 @@ fn expr_floats(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 }
 
 /// The decimals among `es` cast to DOUBLE when a float is among them too (whether any changed): a comparison's sides,
-/// arithmetic's, greatest's and least's.
+/// arithmetic's, greatest's and least's. Lists, structs and maps meet as one type (`as_floats`): `[x] = [0.5]`.
 fn as_doubles(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
     let types: Vec<Option<DataType>> = es.iter().map(|e| (**e).get_type(schema).ok()).collect();
+    if types.iter().flatten().any(DataType::is_nested) {
+        return as_floats(es, schema);
+    }
     if !types.iter().flatten().any(DataType::is_floating) || !types.iter().flatten().any(DataType::is_decimal) {
         return false;
     }
@@ -989,13 +996,13 @@ fn as_doubles(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
 }
 
 /// Values that become one column or one list: each cast to the type they unite as, with the widest float among them in
-/// place of a DECIMAL that a float meets there, at any depth of a list (`floated`): `[CAST(0.1 AS DOUBLE), 1.5]` is a
+/// place of a DECIMAL that a float meets there, at any depth of a list, a struct or a map (`floated`): `[CAST(0.1 AS DOUBLE), 1.5]` is a
 /// list of DOUBLEs and `coalesce(CAST(0.1 AS REAL), 1.5)` a REAL, as in Postgres and DuckDB. Whether any changed.
 fn as_floats(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
     let Some(types) = es.iter().map(|e| (**e).get_type(schema).ok()).collect::<Option<Vec<DataType>>>() else { return false };
-    let Some(united) = datafusion::logical_expr::type_coercion::binary::type_union_resolution(&types) else { return false };
-    let wanted = floated(&united, &types.iter().collect::<Vec<_>>());
-    if wanted == united {
+    let Some(theirs) = datafusion::logical_expr::type_coercion::binary::type_union_resolution(&types) else { return false };
+    let wanted = floated(&theirs, &types.iter().collect::<Vec<_>>());
+    if wanted == theirs {
         return false;
     }
     let casts = es.iter().zip(&types).map(|(e, t)| match *t != wanted && !t.is_null() {
@@ -1009,23 +1016,6 @@ fn as_floats(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
         }
     }
     true
-}
-
-/// `united`, the type `types` unite as, with each DECIMAL where a float is among `types` (or among their lists' items, at
-/// the same depth) the widest of those floats.
-fn floated(united: &DataType, types: &[&DataType]) -> DataType {
-    let items = || types.iter().filter_map(|t| match t {
-        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Some(f.data_type()),
-        _ => None,
-    }).collect::<Vec<_>>();
-    let list = |f: &Arc<Field>| Arc::new(f.as_ref().clone().with_data_type(floated(f.data_type(), &items())));
-    match united {
-        t if t.is_decimal() => types.iter().filter(|t| t.is_floating()).max_by_key(|t| t.primitive_width()).map_or_else(|| t.clone(), |f| (*f).clone()),
-        DataType::List(f) => DataType::List(list(f)),
-        DataType::LargeList(f) => DataType::LargeList(list(f)),
-        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(list(f), *n),
-        t => t.clone(),
-    }
 }
 
 /// A VALUES list whose column has a float in one row and a DECIMAL in another: the column is the widest float (`floated`),
