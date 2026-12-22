@@ -256,6 +256,7 @@ async function client(url, tlsUrl, dir) {
       const mixIds = (await db.sql(`SELECT CAST(id AS VARCHAR) AS id FROM ${t} ORDER BY id`)).map((r) => r.id);
       mixed[t] = { type, ids: mixIds };
     }
+    mixed.fraction = await db.writeTable("js_mix_no", [{ id: 1 }, { id: 1.5 }, { id: "9007199254740993" }]).then(() => "written", (e) => e.message);
     return { ids, inner, byText, byBigInt, lookup, liveFirst, watched, sent, appended, nan, mixed };
   });
 

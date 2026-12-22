@@ -617,7 +617,7 @@ pub async fn listed(state: &SessionState, spec: &Spec, places: &(dyn Fn(&str) ->
     Ok(found)
 }
 
-/// A URL's path as a name, a glob's text after its folder: the name a file of that name is kept under (`kept_as`).
+/// A URL's path as the name it says, its escapes decoded, a glob's text after its folder: what `kept_as` looks for.
 fn raw_of(url: &ListingTableUrl) -> String {
     let prefix = url.prefix().as_ref().to_string();
     match url.get_glob() {
@@ -631,8 +631,7 @@ fn raw_of(url: &ListingTableUrl) -> String {
 /// `places` (`outside`, or the lake's own names) that the store has. A name with none of those marks is no file's, as before.
 /// A place the store says is not there goes on; any other error is the listing's.
 async fn kept_as(store: &dyn ObjectStore, raw: &str, places: &(dyn Fn(&str) -> Vec<Path> + Sync)) -> Result<Option<ObjectMeta>> {
-    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
-    if !decoded.contains(['#', '?', '*', '[', ']', '<', '>', '|', '"', '\\']) {
+    if !raw.contains(['#', '?', '*', '[', ']', '<', '>', '|', '"', '\\']) {
         return Ok(None);
     }
     let mut tried: Vec<Path> = vec![];

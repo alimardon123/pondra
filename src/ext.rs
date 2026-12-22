@@ -392,11 +392,10 @@ fn lake_places(lake: &Lake) -> impl Fn(&str) -> Vec<object_store_df::path::Path>
     move |raw| {
         let prefix = if root.is_empty() { String::new() } else { format!("{root}/") };
         let Some(rest) = raw.strip_prefix(&prefix).filter(|r| r.starts_with("files/")) else { return crate::ext_names::outside(raw) };
-        let name = percent_encoding::percent_decode_str(rest).decode_utf8_lossy();
-        if crate::lake_files::leaves(&name) {
+        if crate::lake_files::leaves(rest) {
             return vec![];
         }
-        let (now, before) = crate::store::spellings(&name);
+        let (now, before) = crate::store::spellings(rest);
         [now, before].iter().filter_map(|p| object_store_df::path::Path::parse(format!("{prefix}{}", p.as_ref())).ok()).collect()
     }
 }

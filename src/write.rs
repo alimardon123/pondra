@@ -4986,9 +4986,6 @@ mod section {
 mod tests {
     use super::*;
 
-    /// A request names who made its rows only once it has one (W1): a change's body is the three parts a leader from before
-    /// reads, with a fourth when it names its author, which that leader refuses whole (so `to_leader` gates it). A file's
-    /// record names its author when it has one, and no key at all when it doesn't.
     /// A TIMESTAMP declared through `declared` is what `ext_names::declared` gives it (CREATE TABLE's spelling is no change to it);
     /// NOT NULL stays not null, and UBIGINT is read as CREATE TABLE reads it.
     #[tokio::test]
@@ -5002,6 +4999,9 @@ mod tests {
         Ok(())
     }
 
+    /// A request names who made its rows only once it has one (W1): a change's body is the three parts a leader from before
+    /// reads, with a fourth when it names its author, which that leader refuses whole (so `to_leader` gates it). A file's
+    /// record names its author when it has one, and no key at all when it doesn't.
     #[test]
     fn a_request_names_who_made_its_rows_only_when_it_has_one() -> Result<()> {
         let by = crate::log::By { user: "ann".into(), door: "pg".into(), statement: None };

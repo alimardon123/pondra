@@ -177,35 +177,33 @@ const ndjson = (rows) => rows.map((r) => JSON.stringify(r, function (k, v) {
   return this[k] instanceof Date ? this[k].toISOString().replace("T", " ").replace("Z", "") : v;
 })).join("\n") + "\n";
 
-/** The SQL type of a column from its values: whole numbers BIGINT, fractions and mixed numbers DOUBLE,
+/** The SQL type of a column from its values: whole numbers BIGINT (DECIMAL past 64 bits), fractions and mixed numbers DOUBLE,
  * text VARCHAR, true and false BOOLEAN, dates TIMESTAMP. Nulls say nothing; a column of nothing is text. */
 function typeOfColumn(name, values) {
   const types = new Set();
-  const whole = []; // every whole number as a BigInt, to check its size
-  const wide = []; // whole numbers past 2^53 that arrive as text (#1988): whole beside whole numbers, but text alone (a text of digits may be a code) stays VARCHAR
+  const big = []; // the whole numbers a Number can't hold: BigInts, and those that came as text, as an answer gives them
+  let texts = false;
   for (const v of values) {
     if (v === null || v === undefined) continue;
     if (typeof v === "number" && !Number.isFinite(v)) throw new Error(`${name}: ${v} has no JSON form (NaN and the infinities are not sent)`);
-    if (typeof v === "string" && /^-?[1-9]\d*$/.test(v) && !Number.isSafeInteger(Number(v))) {
-      wide.push(BigInt(v));
+    if (typeof v === "string" && /^-?[1-9]\d{15,}$/.test(v) && !Number.isSafeInteger(Number(v))) {
+      texts = true;
+      big.push(BigInt(v));
       continue;
     }
     const t = typeof v === "boolean" ? "BOOLEAN" : typeof v === "string" ? "VARCHAR" : v instanceof Date ? "TIMESTAMP"
       : typeof v === "bigint" ? "BIGINT" : typeof v === "number" ? (Number.isSafeInteger(v) ? "BIGINT" : "DOUBLE") : null;
     if (!t) throw new Error(`${name}: ${typeof v} values have no column type here (write text, numbers, booleans or dates)`);
-    if (t === "BIGINT") whole.push(BigInt(v));
+    if (typeof v === "bigint") big.push(v);
     types.add(t);
   }
-  if (wide.length) {
-    if (types.has("BIGINT")) whole.push(...wide);
-    else types.add("VARCHAR");
-  }
+  if (texts) types.add(types.has("BIGINT") && !types.has("DOUBLE") ? "BIGINT" : "VARCHAR"); // (whole beside whole numbers only: alone, digits may be a code)
   if (types.size === 2 && types.has("BIGINT") && types.has("DOUBLE")) return "DOUBLE";
   if (types.size > 1) throw new Error(`${name}: ${[...types].join(" and ")} values in one column`);
   if (!types.size) return "VARCHAR";
   if (!types.has("BIGINT")) return [...types][0];
-  if (whole.every((b) => BigInt.asIntN(64, b) === b)) return "BIGINT";
-  if (whole.every((b) => b.toString().replace("-", "").length <= 38)) return "DECIMAL(38, 0)";
+  if (big.every((b) => BigInt.asIntN(64, b) === b)) return "BIGINT";
+  if (big.every((b) => b.toString().replace("-", "").length <= 38)) return "DECIMAL(38, 0)";
   throw new Error(`${name}: whole numbers of more than 38 digits have no column type here`);
 }
 

@@ -356,8 +356,9 @@ def check_client(report, got, py_row, py_sql):
          "watched": ["3", "9007199254740992", "9007199254740993"], "sent": {"n": "NaN", "i": "-Infinity", "b": True},
          "appended": [{"id": "9007199254740995"}], "nan": "v: NaN has no JSON form (NaN and the infinities are not sent)",
          "mixed": {"js_mix_big": {"type": "Int64", "ids": ["3", "9007199254740992", "9007199254740993"]},
-                   "js_mix_dec": {"type": "Decimal128(38, 0)", "ids": ["7", "9007199254740993", "1180591620717411303424"]}}},
-         "integers past 2^53 as text (a Number can't hold them), in a list and a string's own text too; bytes, NaN and BigInt as parameters; an append of BigInt and NaN; writeTable of mixed ids: BIGINT, and DECIMAL past 64 bits")
+                   "js_mix_dec": {"type": "Decimal128(38, 0)", "ids": ["7", "9007199254740993", "1180591620717411303424"]},
+                   "fraction": "id: BIGINT and DOUBLE and VARCHAR values in one column"}},
+         "integers past 2^53 as text (a Number can't hold them), in a list and a string's own text too; bytes, NaN and BigInt as parameters; an append of BigInt and NaN; writeTable of mixed ids: BIGINT, DECIMAL past 64 bits, and refused beside fractions, which would round them")
     vt = obj("viewTemporary")
     temp_ok = vt.get("answer") == {"view": "js_tv", "temporary": True} and vt.get("mine") == [{"x": 7}] and bool(vt.get("otherError"))
     report.check(temp_ok, "temporary view: the node answers the CREATE; this connection reads it as a table, a second connection doesn't" if temp_ok

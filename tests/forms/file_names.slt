@@ -97,6 +97,16 @@ SELECT id FROM read_csv('mark/a[b.csv')
 ----
 4
 
+# (a `%` in such a name is a letter of it, never an escape)
+put mark/50%25#.csv
+id
+9
+
+query I
+SELECT id FROM read_csv('mark/50%25#.csv')
+----
+9
+
 put x#y/z.csv
 id
 5
