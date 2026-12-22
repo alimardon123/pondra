@@ -1904,7 +1904,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(end, Arc::new(MinMaxBounds)); // (after the filters are pushed down)
     let filters = rules.iter().position(|r| r.name() == "FilterPushdown").unwrap_or(0);
     rules.insert(filters + 1, Arc::new(FilterShares { apart: false })); // (again: a filter pushed into a union's parts is a new one, at DataFusion's fifth)
-    rules.insert(filters, Arc::new(WideTopN)); // (before the filters are pushed down: then they go into the scan)
+    rules.insert(filters + 1, Arc::new(WideTopN { kept: true })); // (after: a filter that stays above its scan filters in both places)
+    rules.insert(filters, Arc::new(WideTopN { kept: false })); // (before the filters are pushed down: then they go into the scan)
     rules.insert(rules.iter().position(|r| r.name() == "PushdownSort").unwrap_or(rules.len()), Arc::new(crate::late_rows::LateRows)); // (before DataFusion's sort and dynamic filter pushdown: they then find its narrow top-N's scan)
     let requirements = rules.iter().position(|r| r.name() == "EnsureRequirements").unwrap_or(0);
     rules.insert(requirements, Arc::new(crate::held::HeldOnce)); // (before the exchanges: they then send each group's rows to one partition)
@@ -2191,8 +2192,13 @@ impl PhysicalOptimizerRule for MinMaxBounds {
 /// so its moving bound skipped nothing (ClickBench q24 over 100 files 1.28 s, DuckDB 0.50 s). With
 /// none, the bound skips files and rows as soon as the top-N has its first rows, and DataFusion
 /// reads first the files whose statistics hold the smallest keys.
+///
+/// A filter a file may leave out a part of (`TableFileFormat::applies`) must stay above its scan, so that scan is left as
+/// it is until the filters are pushed down, and reads with the filter too from then on (`kept`).
 #[derive(Debug)]
-struct WideTopN;
+struct WideTopN {
+    kept: bool,
+}
 
 /// The fewest columns a scan has for its top-N to read them late (`late_rows`).
 pub(crate) const WIDE: usize = 16;
@@ -2203,7 +2209,7 @@ impl PhysicalOptimizerRule for WideTopN {
             if !p.downcast_ref::<SortExec>().is_some_and(|s| s.fetch().is_some()) {
                 return Ok(Transformed::no(p));
             }
-            let child = late(p.children()[0].clone())?;
+            let child = late(p.children()[0].clone(), self.kept)?;
             if Arc::ptr_eq(&child, p.children()[0]) {
                 return Ok(Transformed::no(p));
             }
@@ -2213,7 +2219,7 @@ impl PhysicalOptimizerRule for WideTopN {
     }
 
     fn name(&self) -> &str {
-        "wide_top_n"
+        if self.kept { "wide_top_n_kept" } else { "wide_top_n" }
     }
 
     fn schema_check(&self) -> bool {
@@ -2222,7 +2228,7 @@ impl PhysicalOptimizerRule for WideTopN {
 }
 
 /// `p` with its wide scans filtering as they decode, through nodes that keep rows as they are.
-fn late(p: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+fn late(p: Arc<dyn ExecutionPlan>, kept: bool) -> Result<Arc<dyn ExecutionPlan>> {
     if let Some(scan) = p.downcast_ref::<DataSourceExec>() {
         // (its format's way of filtering as it decodes: Parquet's filter pushdown, `file_formats::TableFileFormat::filtering`)
         return Ok(match p.schema().fields().len() >= WIDE {
@@ -2230,14 +2236,13 @@ fn late(p: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
             false => p,
         });
     }
-    // (a filter a file may leave out, `TableFileFormat::applies`, stays above its scan)
-    if p.downcast_ref::<FilterExec>().is_some_and(|f| !crate::file_formats::all().all(|x| x.applies(f.predicate(), &f.input().schema()))) {
+    if !kept && p.downcast_ref::<FilterExec>().is_some_and(|f| !crate::file_formats::all().all(|x| x.applies(f.predicate(), &f.input().schema()))) {
         return Ok(p);
     }
     if !(p.is::<ProjectionExec>() || p.is::<FilterExec>() || p.is::<RepartitionExec>() || p.is::<CoalescePartitionsExec>() || p.is::<UnionExec>()) {
         return Ok(p);
     }
-    let children = p.children().into_iter().map(|c| late(c.clone())).collect::<Result<Vec<_>>>()?;
+    let children = p.children().into_iter().map(|c| late(c.clone(), kept)).collect::<Result<Vec<_>>>()?;
     replace_children_if_necessary(p, children)
 }
 
