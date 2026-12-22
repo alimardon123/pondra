@@ -1394,7 +1394,7 @@ struct Pace {
     /// Those waiting in `REFRESH MATERIALIZED VIEW` (`refresh_here`): its next run starts at once, past its pace,
     /// and tells each how it went.
     asked: Vec<Asked>,
-    /// A look came while its run was going: another follows as it ends (`Turn`'s Drop).
+    /// A look saw more for it to do while its run was going: another follows as it ends (`Turn`'s Drop).
     again: bool,
     /// The tick (ms), or run of the graph it follows, it last moved for (`Moves`; 0: none here yet).
     tick: u64,
@@ -1612,7 +1612,14 @@ impl Turn {
 fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: Option<u64>, first: bool) -> Option<Turn> {
     let kept = lake.state::<Kept>().ok()?;
     let runner = lake.state::<crate::jobs::Runner>().ok()?;
-    kept.pace.with(view, |runs| runs.own.again |= runs.running); // (its run is going: another look as it ends)
+    // (its run is going: another look as it ends, where this one saw what that run didn't start for. Not at any look: idle views,
+    // whose spacing alone starts them, would each ask as they end the look that starts the others, with no commit, for good)
+    kept.pace.with(view, |runs| {
+        let p = &runs.own;
+        let moved = || tick.is_some_and(|t| t > p.tick) || r.moves.is_empty() && changed.is_some_and(|(n, _)| n > p.upto);
+        let left = runs.of() != r.id || !p.asked.is_empty() || !r.suspended && moved();
+        runs.own.again |= runs.running && left;
+    });
     let (mut due, mut took, mut asks, mut next) = (false, Duration::ZERO, Vec::new(), None);
     let job = kept.pace.take(view, &r.id, |p| Pace { asked: std::mem::take(&mut p.asked), ..Default::default() }, |runs| {
         let p = &mut runs.own;
@@ -1629,9 +1636,12 @@ fn turn(lake: &Lake, view: &str, r: &Rerun, changed: Option<(u64, u64)>, tick: O
         let moves = match r.moves.is_empty() {
             _ if r.suspended => asked, // (held still: only a REFRESH runs it)
             true => asked || paced || behind == Some(Duration::ZERO) && since.is_none_or(|s| s >= soonest),
-            false => asked || ticked.is_some() || first, // (then only: never as its tables change)
+            false => asked || ticked.is_some() || first && since.is_none_or(|s| s >= least), // (then only: never as its tables change)
         };
         if !moves {
+            if first && !r.suspended {
+                next = since.map(|s| Instant::now() + least.saturating_sub(s)); // (its first run failed: again once its backoff is over)
+            }
             // (a change its last run didn't read waits for its spacing, not for the runner's next look)
             if let (true, false, Some(s), Some((n, _))) = (r.moves.is_empty(), r.suspended, since, changed) {
                 let paced = spaced.max(least).saturating_sub(s);
@@ -1683,8 +1693,8 @@ pub fn why(lake: &Lake, view: &str, of: &str) -> Option<String> {
 }
 
 /// The job kind that looks which views are due a run (`run_all`): woken by commits, and asked for by what makes a view due
-/// without one: a view made (`views::forget`), a REFRESH, a RESUME, the end of a task that views follow, the end of a run a
-/// look came during (`Pace::again`), and the end of a view's spacing (`turn`). (Unasked, each waited for the next commit, or
+/// without one: a view made (`views::forget`), a REFRESH, a RESUME, the end of a task that views follow, the end of a run
+/// during which a look saw more for it to do (`Pace::again`), and the end of a view's spacing (`turn`). (Unasked, each waited for the next commit, or
 /// up to the node's `task_ms`: a REFRESH took 0.9 s over a run of 18 ms, 12-22.)
 pub(crate) const LOOK: &str = "views kept by key";
 
@@ -1718,14 +1728,14 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
                     continue;
                 }
             },
-            (None, [_, ..]) => match after_tick(lake, &name, &job, &v, &r.moves.after).await {
+            (None, [_, ..]) if !r.suspended => match after_tick(lake, &name, &job, &v, &r.moves.after).await {
                 Ok(t) => t,
                 Err(e) => {
                     failed(&kept, &name, e);
                     continue;
                 }
             },
-            (None, []) => None,
+            _ => None, // (as its tables change; or held still, which no task moves)
         };
         let first = !r.moves.is_empty() && lake.cat.get::<u64>(&producer_key(&producer(&job))).await?.is_none();
         let Some(turn) = turn(lake, &name, r, last_change(lake, &follows(&v)), tick, first) else { continue };
@@ -5118,6 +5128,47 @@ mod tests {
         assert_eq!(failing(&lake, "v", "a"), None, "a is gone: its failures went with it");
         drop(t);
         assert_eq!(lake.state::<Kept>()?.pace.with("v", |runs| (runs.running, runs.failed.failures)), Some((false, 0)), "dropped unfinished: freed, and no failure noted");
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A look while a view's run goes asks another at its end only for what that run didn't start for: a later change, a
+    /// REFRESH, a later tick. With nothing new, none: idle views kept waking each other so (#1980's review). A view held still
+    /// asks for a REFRESH alone, and a first run that failed waits its backoff out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_views_run_asks_no_other_look() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-rerun-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let made = |id: &str, moves: Moves, suspended: bool| Rerun { id: id.into(), keys: vec![], full: None, reason: String::new(), asked: false, lag_secs: None, moves, suspended, joins: vec![], newest: None, versions: None, top: None, renamed: None };
+        let nightly = || Moves { cron: Some("0 2 * * *".into()), ..Default::default() };
+        // (whether a run as of commit 7, for tick 7, over which a look sees `changed` and `tick`, asks another as it ends)
+        let asks = |r: &Rerun, changed: u64, tick: Option<u64>, refresh: bool| -> Result<bool> {
+            let kept = lake.state::<Kept>()?;
+            let ((one, _heard), (two, _too)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel());
+            kept.pace.with_new(&r.id, |runs| runs.own.asked = vec![one]); // (a REFRESH starts it, whatever moves it)
+            let t = turn(&lake, &r.id, r, None, None, false).expect("asked: its turn");
+            kept.pace.with(&r.id, |runs| (runs.own.upto, runs.own.tick, runs.own.asked) = (7, 7, refresh.then_some(two).into_iter().collect()));
+            assert!(turn(&lake, &r.id, r, Some((changed, 0)), tick, false).is_none(), "its run is going");
+            crate::jobs::asked_for(&lake, LOOK);
+            drop(t);
+            Ok(crate::jobs::asked_for(&lake, LOOK))
+        };
+        let live = made("live", Moves::default(), false);
+        assert!(!asks(&live, 7, None, false)?, "nothing new");
+        assert!(asks(&live, 8, None, false)? && asks(&live, 7, None, true)?, "a later change, a REFRESH");
+        let daily = made("daily", nightly(), false);
+        assert!(!asks(&daily, 8, Some(7), false)? && asks(&daily, 8, Some(8), false)?, "its ticks alone move it");
+        let held = made("held", Moves::default(), true);
+        assert!(!asks(&held, 8, None, false)? && asks(&held, 8, None, true)?, "held still: a REFRESH alone");
+
+        let new = made("new", nightly(), false);
+        let t = turn(&lake, "new", &new, None, None, true).expect("its first run");
+        t.ended(&Err(anyhow::anyhow!("boom")));
+        drop(t);
+        assert!(turn(&lake, "new", &new, None, None, true).is_none(), "it failed: not again at once");
+        lake.state::<Kept>()?.pace.with("new", |runs| runs.own.started = runs.own.started.and_then(|s| s.checked_sub(runs.failed.backoff())));
+        assert!(turn(&lake, "new", &new, None, None, true).is_some(), "its backoff over");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
