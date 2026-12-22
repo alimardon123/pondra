@@ -16111,7 +16111,8 @@ mod tests {
     }
 
     /// A script's statements are read in the language its session has as each runs: a SET LOCAL's until its transaction or the
-    /// script ends, and past a COMMIT or a ROLLBACK the one it puts back, though another request began the transaction.
+    /// script ends, and past a COMMIT, a ROLLBACK or a ROLLBACK TO the one it puts back, though another request began the
+    /// transaction or took the savepoint.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_script_is_read_in_the_language_its_session_has() {
         crate::auth::as_node(async {
@@ -16125,6 +16126,12 @@ mod tests {
                 ("BEGIN; SET language = 'spark'; ROLLBACK; SELECT 7 / 2 AS h", "3", "pondra"),
                 ("BEGIN; SET LOCAL language = 'spark'; SELECT 7 / 2 AS h", "3.5", "spark"),
                 ("COMMIT; SELECT 7 / 2 AS h", "3", "pondra"),
+                // (and to a savepoint an earlier request took, before the transaction's first SET or after one)
+                ("BEGIN; SAVEPOINT a; SET language = 'spark'; SELECT 7 / 2 AS h", "3.5", "spark"),
+                ("ROLLBACK TO a; SELECT 7 / 2 AS h", "3", "pondra"),
+                ("SET language = 'spark'; SAVEPOINT b; SET language = 'pondra'; SELECT 7 / 2 AS h", "3", "pondra"),
+                ("ROLLBACK TO b; SELECT 7 / 2 AS h", "3.5", "spark"),
+                ("ROLLBACK; SELECT 7 / 2 AS h", "3", "pondra"),
             ] {
                 assert_eq!(ask(sql).await.unwrap(), said, "{sql}");
                 assert_eq!(ask("SHOW language").await.unwrap(), then, "after {sql}");

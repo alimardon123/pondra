@@ -481,10 +481,15 @@ impl Reading {
     /// Request `sql`'s, its session's language `name` as it arrives.
     fn of(name: &str, sql: &str) -> Reading {
         let now = other(name);
-        // (in a transaction an earlier request began, its end puts back what was before it)
-        let ends = sql.contains(';').then(crate::set::language_ends).flatten();
-        let (began, kept) = ends.map_or((now, now), |(began, kept)| (other(began), other(kept)));
-        Reading { now, kept, began, points: vec![] }
+        // (in a transaction an earlier request began, its end puts back what was before it, and a savepoint what was then)
+        let several = sql.contains(';');
+        let (began, kept) = several.then(crate::set::language_ends).flatten().map_or((now, now), |(began, kept)| (other(began), other(kept)));
+        let points = if several { crate::set::language_points() } else { vec![] };
+        let points = points.into_iter().map(|(name, then)| {
+            let (now, kept) = then.map_or((began, began), |(now, kept)| (other(now), other(kept)));
+            (name, now, kept)
+        });
+        Reading { now, kept, began, points: points.collect() }
     }
 
     /// `one`, one of Pondra's own statements, is run.

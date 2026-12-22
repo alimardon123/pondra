@@ -1169,10 +1169,15 @@ pub(crate) fn language_change(one: &str) -> Option<(Option<String>, bool)> {
     }
 }
 
+/// The language of a session whose settings are `x`: its own, or its node's.
+fn language_in(x: &Settings) -> &'static str { x.get("language").and_then(|l| crate::languages::get().named(l)).map_or_else(node_language, |l| l.name) }
+
 /// The language a ROLLBACK and a COMMIT of the session's open transaction would leave it, where it SET anything (`txn::leaves`).
-pub(crate) fn language_ends() -> Option<(&'static str, &'static str)> {
-    crate::txn::leaves(|x| x.get("language").and_then(|l| crate::languages::get().named(l)).map_or_else(node_language, |l| l.name))
-}
+pub(crate) fn language_ends() -> Option<(&'static str, &'static str)> { crate::txn::leaves(language_in) }
+
+/// The savepoints of the session's open transaction, each with the language a ROLLBACK TO it, and a COMMIT after that, would
+/// leave the session, where the transaction had SET anything (`txn::points`).
+pub(crate) fn language_points() -> Vec<(String, Option<(&'static str, &'static str)>)> { crate::txn::points(language_in) }
 
 /// The language the session itself set (`SET language`, or the dialect's setting that names one), not the node's.
 pub fn own_language() -> Option<&'static str> {

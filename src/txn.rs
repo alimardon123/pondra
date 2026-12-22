@@ -2151,6 +2151,13 @@ pub fn leaves<T>(f: impl Fn(&Settings) -> T) -> Option<(T, T)> {
     owing(&crate::temp::here()?, |o| o.sets.as_ref().map(|s| (f(&s.began), f(&s.kept)))).flatten()
 }
 
+/// The savepoints of the current session's open transaction, oldest first: each one's name, and what `f` finds in the settings a
+/// ROLLBACK TO it goes back to and in those a COMMIT after that leaves. None for one no SET of the transaction came before: it
+/// goes back to what a ROLLBACK does (`leaves`).
+pub fn points<T>(f: impl Fn(&Settings) -> T) -> Vec<(String, Option<(T, T)>)> {
+    with_txn(|t| t.marks.iter().map(|m| (m.name.clone(), m.sets.as_ref().map(|s| (f(&s.now), f(&s.kept))))).collect()).unwrap_or_default()
+}
+
 /// Keeps a change `f` of the settings of request `n`'s session with its open transaction, or the request's implicit block
 /// (`Sets`), if it is in one (false: in neither): `local`, one its end undoes whatever it is (SET LOCAL's); else one its COMMIT
 /// keeps.
