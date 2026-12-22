@@ -2612,6 +2612,31 @@ mod tests {
         holder.close();
     }
 
+    /// What no row lock is taken for (a join, a view) is a plain read outside a transaction, whose locks Postgres lets go as it ends,
+    /// and refused by name inside one, which would go on as if it held them. A lock clause in a subquery is refused in both.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_locking_read_that_locks_nothing_is_a_plain_one_outside_a_transaction() {
+        let mut wire = Wire::open().await;
+        for sql in ["CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)", "CREATE TABLE o (id BIGINT PRIMARY KEY, w BIGINT)", "INSERT INTO t VALUES (1, 10), (2, 20)", "INSERT INTO o VALUES (1, 5)", "CREATE VIEW seen AS SELECT id, v FROM t WHERE v > 10"] {
+            wire.sql(sql).await;
+        }
+        for (sql, answer) in [
+            ("SELECT t.v + o.w FROM t JOIN o ON t.id = o.id FOR UPDATE", "15"),
+            ("SELECT t.v + o.w FROM t JOIN o ON t.id = o.id FOR UPDATE OF t NOWAIT", "15"),
+            ("SELECT v FROM seen FOR UPDATE", "20"),
+        ] {
+            wire.holds([
+                (vec![query(sql)], format!("T, D {answer}, C SELECT 1, Z I").as_str()),
+                (vec![query("BEGIN")], "C BEGIN, Z T"),
+                (vec![query(sql)], "E 0A000, Z E"),
+                (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            ]).await;
+        }
+        wire.holds([(vec![query("SELECT v FROM (SELECT v FROM t WHERE id = 1 FOR UPDATE) AS one")], "E 0A000, Z I")]).await;
+        wire.close();
+    }
+
     /// A RowDescription says of each column that is a table's own what `pg_attribute` does: the table's oid, the column's number,
     /// its type, that type's length and its typmod, in a Describe and in a Query alike; of an expression, none of its table.
     #[cfg(unix)]
