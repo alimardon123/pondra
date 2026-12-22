@@ -2152,10 +2152,12 @@ async fn link_dropped(lake: &Lake, table: &str, constraint: &str) -> Result<Opti
     Ok(dropped.map(|()| j!({"table": name, "constraint": constraint, "dropped": true})))
 }
 
-/// The FOREIGN KEYs to table `parent` on the tables this session's transaction made or renamed, each its table and its name:
-/// they stand in the way of a DROP of `parent` in it, and its CASCADE drops them (`routines::cascade_steps`), but the catalog's
-/// records of what reads a table (`ddl::refusing_readers`) haven't them before COMMIT.
-pub fn links_to(parent: &str) -> Vec<(String, String)> { with_txn(|t| t.kept.links_to(parent).map(|(r, c)| (r.to.clone(), c.name.clone())).collect()).unwrap_or_default() }
+/// The FOREIGN KEYs to table `parent` on the other tables this session's transaction made or renamed, each its table and its
+/// name: they stand in the way of a DROP of `parent` in it, and its CASCADE drops them (`routines::cascade_steps`), but the
+/// catalog's records of what reads a table (`ddl::refusing_readers`) haven't them before COMMIT. One to its own table goes with it.
+pub fn links_to(parent: &str) -> Vec<(String, String)> {
+    with_txn(|t| t.kept.links_to(parent).filter(|(r, _)| r.to != parent).map(|(r, c)| (r.to.clone(), c.name.clone())).collect()).unwrap_or_default()
+}
 
 /// What marks a table a transaction made, in its entry (`made_by`) and its definition: its job, or its id.
 fn made_by(id: &str) -> String { format!("txn:{id}") }

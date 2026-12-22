@@ -14491,6 +14491,13 @@ mod tests {
                 run(sql).await.unwrap_or_else(|e| panic!("CASCADE: {e:#}"));
             }
             assert_eq!((kept_constraints(&app, "p").await, kept_constraints(&app, "c").await), (None, Some(j!([]))), "the parent and the key are gone");
+            // (a key to its own table is no reason for a step of its own, which would name the table at once, or be 0A000 for its rows)
+            const TREE: &str = "CREATE TABLE tree (a BIGINT PRIMARY KEY, up BIGINT REFERENCES tree NOT ENFORCED ON VIOLATION FAIL)";
+            for sql in ["BEGIN", TREE, "INSERT INTO tree VALUES (1, NULL)", "INSERT INTO tree VALUES (2, 1)", "DROP TABLE tree CASCADE", TREE, "DROP TABLE tree CASCADE", "COMMIT"] {
+                run(sql).await.unwrap_or_else(|e| panic!("its own CASCADE: {e:#}"));
+            }
+            no_staged_table(&app).await;
+            assert!(kept_constraints(&app, "tree").await.is_none(), "dropped with its key");
             // (a parent that was there, renamed before the key is made and after; one dropped here is no parent)
             for sql in ["DROP TABLE c", P, "INSERT INTO p VALUES (1)", "BEGIN", "ALTER TABLE p RENAME TO p1", "CREATE TABLE c (a BIGINT, p BIGINT REFERENCES p1 NOT ENFORCED ON VIOLATION FAIL)", "INSERT INTO c VALUES (1, 1)", "COMMIT"] {
                 run(sql).await.unwrap_or_else(|e| panic!("renamed before: {e:#}"));
