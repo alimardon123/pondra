@@ -4346,7 +4346,7 @@ mod tests {
     /// refused it hasn't.
     #[tokio::test(start_paused = true)]
     async fn a_member_that_stops_answering_is_unheard() {
-        let here = crate::node::native(true);
+        let here = NodeState::unhosted();
         let e = while_answers(&here, "http://127.0.0.1:1", std::future::pending::<Result<()>>()).await.unwrap_err();
         assert!(unheard(&here, &e.context("its share")));
         assert!(!unheard(&here, &anyhow::anyhow!("refused")));
