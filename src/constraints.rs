@@ -516,8 +516,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if c.on == Some(OnViolation::Fail) {
                 // (the rows already there are counted as the node reads them. A node that checked a write's rows against the old
                 // entry has its flush refused by the leader (`log`'s step 2, `Ack::stale`), its checked append (`append`), or its
-                // transaction's COMMIT (`txn::Commit::met`), and the rows are sent again, checked. This covers the rules that keep,
-                // leave out or count a row (EXPECT, links: `rule_ids`), not CHECK or NOT NULL.)
+                // transaction's COMMIT (`txn::Commit::met`), and the rows are sent again, checked.)
                 puts.push((key.clone(), crate::store::json(&m)));
                 let found = async { kept_then_settled(lake, std::mem::take(&mut puts)).await?; violations(lake, table, &c, lake.visible()).await }.await;
                 if let Ok(None | Some(0)) = found {
@@ -563,13 +562,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if taken(&m, &name) {
                 return Err(crate::codes::coded("42710", format!("constraint \"{name}\" for relation \"{table}\" already exists")));
             }
-            let sql = format!("SELECT count(*) AS n FROM {} WHERE NOT ({cond})", crate::write::sql_name(table));
-            let n = counted(lake, &sql, lake.visible()).await?;
-            if n > 0 {
-                return Err(anyhow::Error::new(crate::codes::Violation(format!("check constraint \"{name}\" of relation \"{table}\" is violated by {n} row{}", if n == 1 { "" } else { "s" }), "23514")));
-            }
-            m.checks.push((name.clone(), cond));
-            serde_json::json!({"table": table, "constraint": name})
+            return added_check(lake, table, m, name, cond).await;
         }
         Change::Drop { name, if_exists } => {
             let before = m.constraints.len() + m.checks.len() + m.expect.len();
@@ -590,6 +583,33 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     puts.push((key, crate::store::json(&m)));
     lake.cat.commit(puts, &gone).await?;
     Ok(out)
+}
+
+/// A CHECK (`name`, its condition `cond`) added to `table` (its entry `m`): every row there holds it, and each written from
+/// here on.
+async fn added_check(lake: &Lake, table: &str, mut m: TableMeta, name: String, cond: String) -> Result<serde_json::Value> {
+    let (before, breaks) = (m.clone(), format!("SELECT count(*) AS n FROM {} WHERE NOT ({cond})", crate::write::sql_name(table)));
+    m.checks.push((name.clone(), cond));
+    match held_from_now(lake, table, &before, &m, &breaks).await? {
+        0 => Ok(serde_json::json!({"table": table, "constraint": name})),
+        n => Err(anyhow::Error::new(crate::codes::Violation(format!("check constraint \"{name}\" of relation \"{table}\" is violated by {n} row{}", if n == 1 { "" } else { "s" }), "23514"))),
+    }
+}
+
+/// Leader, under the lake's lock: what every row of `table` must be from here on (a CHECK, a NOT NULL), added to its entry
+/// (`before`, then `after`). How many of the rows already there break it (`breaks`, a SELECT of their count): with any, the
+/// entry is put back. It is kept first and the rows counted after, as a UNIQUE's are, so none slips in between: a node that
+/// checked a write's rows against the old entry has them refused by the leader (`log::Part::held`, invariant 553), and those
+/// sequenced before it are in when the count is made.
+pub(crate) async fn held_from_now(lake: &Lake, table: &str, before: &TableMeta, after: &TableMeta, breaks: &str) -> Result<u64> {
+    let entry = |m: &TableMeta| vec![(crate::store::table_key(table), crate::store::json(m))];
+    crate::engine::sql(&every_row(lake, breaks, lake.visible()).await?, breaks).await?; // (one that isn't a condition here is refused with nothing kept)
+    kept_then_settled(lake, entry(after)).await?;
+    let found = counted(lake, breaks, lake.visible()).await;
+    if !matches!(found, Ok(0)) {
+        lake.cat.commit(entry(before), &[]).await?; // (under the lock: nothing else rewrote the entry)
+    }
+    found
 }
 
 /// Is `n` the name of one of a table's constraints or checks.
@@ -772,7 +792,11 @@ async fn leader_with(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: S
 /// table append carries the producer's seq, so the sequencer's progress moves with the rows.
 #[allow(clippy::too_many_arguments)]
 async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<&[String]>, found: Option<crate::txn::Found>) -> Result<Ack> {
-    let meta = lake.cat.meta(&crate::store::table_key(table)).await?.ok_or_else(|| anyhow::anyhow!("no table {table}"))?;
+    let meta = match lake.cat.meta(&crate::store::table_key(table)).await? {
+        Some(m) if src.takes(&m) => m,
+        None if src.for_table.is_none() => bail!("no table {table}"),
+        _ => return Err(crate::codes::coded("40001", crate::log::gone(table))), // (made for another table that had the name, or for one dropped since)
+    };
     if !src.producer.is_empty() {
         let last = lake.cat.get::<u64>(&crate::store::producer_key(&crate::log::mark_name(&src, &meta))).await?.unwrap_or(0);
         match src.stands(last) {

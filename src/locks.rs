@@ -36,6 +36,18 @@ const MARGIN: Duration = Duration::from_secs(2);
 /// Most row locks one write takes (more than this, its rows go through the leader's change path, ADR-067 §3).
 pub const LOCK_MAX: usize = 10_000;
 
+/// An autocommitted UPDATE or DELETE changes more rows than row locks are taken for (`LOCK_MAX`). Worked out from a read point
+/// with no lock on them, its rows overwrote what others committed to them meanwhile, so nothing of it is written here: its
+/// table's leader carries it out (`write::by_leader`, `change::run`), under the lake's lock (ADR-067 §3, invariant 551).
+#[derive(Debug)]
+pub struct Wide;
+
+impl std::fmt::Display for Wide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "it changes more than {LOCK_MAX} rows, more than row locks are taken for") }
+}
+
+impl std::error::Error for Wide {}
+
 /// One lock: who holds it (its lease is its owner's: `Table::leases`), and who waits for it, in order.
 #[derive(Default)]
 struct Lock {
@@ -653,7 +665,8 @@ impl Locks<'_> {
 /// The passes of a write or a locking read (ADR-067 §3, §6), the same at every door: `pass(at)` works its rows out as of
 /// commit `at` and names their keys, which are locked; if one of them changed after `at`, the pass runs again as of the
 /// commit the locks were granted at (READ COMMITTED), or the write is refused (REPEATABLE READ, 40001). With no locks
-/// (`locking` false, or more than `LOCK_MAX` keys) the first pass stands. A pass that adds no key the statement doesn't
+/// (`locking` false, or a transaction's more than `LOCK_MAX` keys, which its COMMIT checks) the first pass stands; an autocommitted
+/// write of more than `LOCK_MAX` is its leader's (`Wide`). A pass that adds no key the statement doesn't
 /// hold already works its rows out under locks it has, as of the newest commit: that pass stands, and the passes end. The
 /// only cap is `LOCK_MAX`: each pass that goes on locks a key it hadn't held, and a write that needs more than that locks none. Returns the value, the commit
 /// it is good as of, and the keys locked (None: none).
@@ -674,6 +687,9 @@ where
             }
             Err(e) => return Err(e),
         };
+        if l.locking && !l.txn && keys.len() > LOCK_MAX {
+            return Err(Wide.into());
+        }
         if !l.locking || keys.is_empty() || keys.len() > LOCK_MAX {
             return Ok((value, at, None));
         }
@@ -688,6 +704,9 @@ where
         let granted = take_on(l.app, &l.owner, &resources(l.name, &keys), l.wait, l.flight()).await?;
         let read = Reads { floor: Some(at), keys: HashMap::new(), of: None };
         match crate::txn::conflicts(lake, l.name, l.meta, &read, &keys.iter().cloned().collect()).await {
+            // (the log forgot commits after `at` while the locks waited, invariant 554: read again. A REPEATABLE READ's rows are
+            // its COMMIT's to check, `txn::forgotten`)
+            Ok(()) if l.committed && !crate::txn::log_since(lake, l.name, at).await? => at = granted,
             Ok(()) => return Ok((value, granted, Some(keys))),
             Err(e) if l.committed && crate::codes::of(&e) == "40001" => at = granted,
             Err(e) => return Err(e),

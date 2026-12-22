@@ -171,6 +171,9 @@ pub enum Stands {
 }
 
 impl Src {
+    /// Does the table with the name now (`meta`) take these rows: the one they were made for (`for_table`), or whichever it is?
+    pub fn takes(&self, meta: &TableMeta) -> bool { self.for_table.is_none() || self.for_table == meta.marks }
+
     /// How this batch stands to its producer's mark, `last`.
     ///
     /// A mark only goes up, and a Kafka producer's numbers go round: 31 bits, 0 again after 2,147,483,647 records. So
@@ -224,6 +227,27 @@ pub struct Part {
     /// Wire only: a segment keeps no such list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<String>>,
+    /// The CHECKs and NOT NULLs its rows were checked against (`TableMeta::held_to`), refused as stale the same way when the
+    /// table has other ones now (invariant 553). Wire only, and beside `rules`: a leader from before reads those alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<u64>,
+}
+
+impl Part {
+    /// Were its rows checked against other rules than the ones `m`, the table now, has: they are checked again where they
+    /// were made. Never so for rows that say nothing of it (`rules`).
+    fn outdated(&self, m: &TableMeta) -> bool {
+        self.rules.as_ref().is_some_and(|ids| !ids.iter().map(String::as_str).eq(m.rule_ids())) || self.held.is_some_and(|held| held != m.held_to())
+    }
+}
+
+/// The rules a write's rows were checked against, as the node that wrote them had the table (`TableMeta::against`): the ids of
+/// those that keep, leave out or count a row (`TableMeta::rule_ids`), and what every row is held to (`TableMeta::held_to`). By
+/// default, those of a table with none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Against {
+    pub ids: Vec<String>,
+    pub held: u64,
 }
 
 /// One node's flush: its parts, whose bytes are at `path` (written by the node) or in `data`. Or,
@@ -251,8 +275,9 @@ pub struct Flush {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<crate::sequencer::Op>,
     /// Made by the leader's change path (`change::submit`), which checked its rows against the
-    /// tables' UNIQUE constraints under the lake's lock. Never sent: a flush from another node is
-    /// never checked.
+    /// tables' UNIQUE constraints under the lake's lock: one change, written whole or not at all (the rows it
+    /// takes out of an append table went without the ones it put in their place, invariant 550). Never sent: a flush from
+    /// another node is never checked.
     #[serde(skip)]
     pub checked: bool,
     /// Tables' entries to write in this commit (a transaction's CREATE TABLEs and ALTER TABLEs, made by the leader under the
@@ -384,9 +409,9 @@ pub struct Append {
     pub batch: RecordBatch, // may be empty: then only the producer's seq advances
     pub ack: oneshot::Sender<Result<Ack, Refusal>>,
     pub placed: Option<u64>, // (`Part::placed`: an INSERT without a column list's, `placed_for`)
-    /// The ids of the rules the rows were checked against (`Part::rules`): None for a leader's own append, which is checked
+    /// The rules the rows were checked against (`Part::rules`, `Part::held`): None for a leader's own append, which is checked
     /// under the lake's lock, so it never looks stale.
-    pub rules: Option<Vec<String>>,
+    pub rules: Option<Against>,
     /// Rows its own rows' checks derived (their counts and the rows they left out: `views::table_checked`), committed in its
     /// flush as parts no producer names, packed after every append's part (`pack_seeded`): a duplicate takes them out of the
     /// flush with it (`commit`'s `Retry`), so they commit once, with its rows.
@@ -649,7 +674,7 @@ impl Log {
             return Err(crate::frozen::refused(Some(&self.lake.url))); // (every door's rows: HTTP, Kafka, Flight, COPY)
         }
         // (the rules the rows are checked against: this node's entry, as they are shaped or checked here, `Part::rules`)
-        let (batch, rules): (RecordBatch, Vec<String>) = match self.lake.cat.meta(&table_key(&table)).await? {
+        let (batch, against) = match self.lake.cat.meta(&table_key(&table)).await? {
             Some(m) => {
                 let rules = m.rules()?;
                 let batch = match &made_for {
@@ -660,22 +685,22 @@ impl Log {
                     None if rules.decides() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach this way of writing yet"))),
                     _ => checks(|c| c.rows)?(&rules, &table, batch)?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
                 };
-                let ids: Vec<String> = m.rule_ids().map(str::to_string).collect();
+                let against = m.against();
                 if routed(&m) {
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2; a keyed table views kept from each
                     // change follow: the rows its batch replaces handed back to them there, B3)
-                    return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), m, table, src, batch, also, Some(ids))?));
+                    return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), m, table, src, batch, also, Some(against.ids))?));
                 }
-                (batch, ids)
+                (batch, against)
             }
-            None => (batch, vec![]),
+            None => (batch, Against::default()),
         };
         let (ack, rx) = oneshot::channel();
         crate::metrics::add(&self.lake.node.metrics.rows_in, batch.num_rows() as u64);
         let placed = placed_for(&table);
         let producer = src.producer.clone(); // (what its producer hears of an answer lost: `Refusal::told`)
-        self.tx.send(Append { table, src, batch, ack, placed, rules: Some(rules), also, followed: None }).await.map_err(|_| anyhow!("log closed"))?;
+        self.tx.send(Append { table, src, batch, ack, placed, rules: Some(against), also, followed: None }).await.map_err(|_| anyhow!("log closed"))?;
         Ok(Either::Left(async move {
             match rx.await {
                 Ok(answer) => answer.map_err(|r| r.told(&producer)),
@@ -791,6 +816,7 @@ pub fn answer(a: &Append, ack: Ack) -> Result<Ack, Refusal> {
         return Err(kept(&a.table).into());
     }
     match (ack.refused, ack.gone, ack.moved, ack.stale) {
+        (_, true, _, _) if a.src.for_table.is_some() => Err(gone(&a.table).into()),
         (true, _, _, _) => Err(format!("{} has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader", a.table).into()),
         (_, true, _, _) => Err(format!("no table {}", a.table).into()),
         (_, _, true, _) => Err(moved(&a.table).into()),
@@ -836,6 +862,12 @@ pub fn stale(table: &str) -> String {
     format!("could not serialize the write into {table}: its checks or the views that join it changed while its rows were written. Run it again")
 }
 
+/// What the leader says of rows made for one table (`Src::for_table`) whose name is no table's now, or another's (a DROP, a
+/// RENAME or a SWAP came between, `Ack::gone`): 40001, so the statement is run again, on the table that has the name.
+pub fn gone(table: &str) -> String {
+    format!("could not serialize the write into {table}: it was dropped, or its name went to another table, while the write's rows were worked out. Run it again")
+}
+
 /// Encode the producers' batches and their views' output into one flush.
 pub async fn pack(lake: &Lake, pending: &[Append]) -> Result<Flush> { pack_as(lake, pending, &[]).await }
 
@@ -852,12 +884,13 @@ pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<Strin
 async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String, Vec<RecordBatch>>, followed_by: BTreeMap<String, String>, entries: &[(String, Arc<TableMeta>)]) -> Result<Flush> {
     let packed = lake.visible(); // (its views read the tables they join as of this commit, or a later one: M18b2)
     let (mut data, mut parts) = (vec![], vec![]);
-    let mut add = |table: &str, batch: &RecordBatch, src: Option<Src>, placed: Option<u64>, rules: Option<Vec<String>>| -> Result<()> {
+    let mut add = |table: &str, batch: &RecordBatch, src: Option<Src>, placed: Option<u64>, against: Option<Against>| -> Result<()> {
         let off = data.len() as u64;
         if batch.num_rows() > 0 {
             data.extend(encode_ipc(&[crate::row_stamps::compact(batch)?])?);
         }
-        parts.push(Part { table: table.into(), off, len: data.len() as u64 - off, rows: batch.num_rows() as u64, src, placed, rules });
+        let (rules, held) = against.map(|a| (a.ids, a.held)).unzip();
+        parts.push(Part { table: table.into(), off, len: data.len() as u64 - off, rows: batch.num_rows() as u64, src, placed, rules, held });
         Ok(())
     };
     // (each batch's producer, in its place: a view names the run its dropped rows came with, its hook's `derive`)
@@ -1593,8 +1626,8 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         // dropped yet), and into one with a UNIQUE constraint only from the leader's check (a node
         // may not know of an ALTER TABLE … ADD CONSTRAINT a moment ago), and an INSERT without a column list's
         // only by the columns' order the table has (a node may not have seen a move: `Part::placed`). Rows that
-        // a node checked against the rules that keep or leave out a row (EXPECT, FOREIGN KEY) are refused, as stale,
-        // when the table's rules are other ones now (`Part::rules`): the node that wrote them checks them again. Rows a node
+        // a node checked against other rules than the table has now, one of them added, dropped or changed meanwhile, are
+        // refused, as stale (`Part::outdated`): the node that wrote them checks them again. Rows a node
         // packed before views joined the table (it was not `looked_up` then) are stale too: sent again, they go through the
         // leader's lock (`routed`), where the views see their groups. So are rows a node packed before views kept from each
         // change followed a keyed table (`taken_back`): sent again, they go through the leader's lock, which hands the views
@@ -1610,7 +1643,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             };
             match meta {
                 None => acks[i].gone = true,
-                Some(m) if p.src.as_ref().and_then(|s| s.for_table.as_deref()).is_some_and(|id| m.marks.as_deref() != Some(id)) => acks[i].gone = true, // (made for another table that had the name: `Src::for_table`)
+                Some(m) if p.src.as_ref().is_some_and(|s| !s.takes(&m)) => acks[i].gone = true, // (made for another table that had the name: `Src::for_table`)
                 Some(m) if m.kept_by().is_some() => {
                     // (I9d's safety net: a node refuses them first, `TableMeta::rules`; a pointer move's file commit carries no rows)
                     acks[i].refused = true;
@@ -1618,7 +1651,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
                 }
                 Some(m) if !f.checked && m.enforced() => acks[i].refused = true,
                 Some(m) if !f.checked && (m.looked_up || m.taken_back) => acks[i].stale = true,
-                Some(m) if !f.checked && p.rules.as_ref().is_some_and(|r| !r.iter().map(String::as_str).eq(m.rule_ids())) => acks[i].stale = true,
+                Some(m) if !f.checked && p.outdated(&m) => acks[i].stale = true,
                 Some(m) if p.placed.is_some_and(|placed| !m.places(placed)) => acks[i].moved = true,
                 Some(m) => {
                     metas.insert(i, m);
@@ -1649,8 +1682,8 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             }
             bad.push(i);
         }
-        if !bad.is_empty() && (!f.filed.is_empty() || !f.defined.is_empty() || !f.puts.is_empty() || !f.deletes.is_empty()) {
-            replies.push((reply, Outcome::Acks(acks))); // (a file commit already in: its job's seq; new tables and their rows, or drops: neither)
+        if !bad.is_empty() && (f.checked || !f.filed.is_empty() || !f.defined.is_empty() || !f.puts.is_empty() || !f.deletes.is_empty()) {
+            replies.push((reply, Outcome::Acks(acks))); // (a change; a file commit already in: its job's seq; new tables and their rows, or drops: neither)
             continue;
         }
         if !bad.is_empty() && f.parts.iter().any(|p| p.src.is_none()) {

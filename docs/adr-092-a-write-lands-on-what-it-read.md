@@ -1,0 +1,62 @@
+# ADR-092: A write lands on what it was worked out from
+
+**Date:** 2026-12-22 · **Status:** accepted and built · **Builds on:** ADR-005 (every node writes), ADR-067 (transactions
+that wait: row locks, the gate, COMMIT's check), invariants 322 to 324. **Replaces:** ADR-067 rule 7's
+"A change over 10,000 rows locks none, as in a transaction", for a write outside a transaction.
+
+## Context
+
+Any node works a write's rows out: from a read point, for a table's entry as it has it, against that entry's checks. The leader's
+sequencer then puts them in the log. Between the two, another writer may change a row, the table, its name or its checks. The
+fourth hunt (12-22) followed every such pair and found six ways an answered write was lost, seen on a running program:
+
+| What met | What was seen |
+|---|---|
+| an UPDATE of 12,000 rows, and one-row UPDATEs of the same table | 208 of the one-row updates gone in 5 s |
+| two UPDATEs of one row of another database's table | 15 answered, the row counted 10 |
+| an UPDATE, and `ALTER TABLE a SWAP WITH b` | 12 of `a`'s rows in `b` |
+| `ADD CHECK`, and an INSERT … SELECT that breaks it | 10 of 12 tries: the check said to hold, and a row that breaks it |
+| a transaction open for longer than the log is kept | its COMMIT took the other write's change away |
+| a change its sequencer refused, on the leader | answered as written (traced, not seen) |
+
+## Decision
+
+What a write was worked out from is said with its rows, and what can't be said is worked out where it is written.
+
+1. **A change is written whole, or not at all, and its answer says which** (`log::Flush::checked`, `change::landed`, invariant
+   550). The sequencer took a flush's good parts and refused the others. For one change that left the rows it takes out without
+   the ones it puts in their place. An append's flush, of rows that have nothing to do with each other, keeps doing so.
+2. **A change that can't be locked is its leader's** (`write::by_leader`, `change::run`, invariant 551): an UPDATE, DELETE or
+   MERGE outside a transaction of more than 10,000 rows (`locks::Wide`), and every one of another database's table. The leader
+   works its rows out under the lake's lock, as it does an append table's. The node stops reading at the 10,001st row, so what it
+   had read is all that is done twice.
+3. **Rows name the table they were made for** (`Src::for_table`, as a task's do since 12-09, invariant 552): the sequencer puts
+   them into no other that took its name. An autocommitted write runs again, three times at most, then says 40001.
+4. **Rows name every check they passed** (`log::Against`, `Part::held`, `write::Checked`, invariant 553). They named EXPECT's and
+   links' by id. A CHECK and a NOT NULL have none, so they are one number over their conditions and columns. The rows are refused as
+   stale when the table has other ones now, and made again. ADD CHECK is kept first and the rows counted after, as SET NOT
+   NULL and UNIQUE were (`constraints::held_from_now`).
+5. **Where the log has forgotten, the rows are asked** (`txn::log_since`, `txn::forgotten`, invariant 554). COMMIT finds what
+   changed since its read point in the log, which is kept a minute past the rows' move into files. When it no longer reaches back,
+   the rows themselves say: each carries the commit that wrote it (`_version`), and one that was read and is gone was deleted. The
+   log isn't held for an open transaction: one left open would keep the whole lake's.
+
+## What it costs
+
+A write that meets no other pays a comparison of two numbers a part, and COMMIT one look at whether the log's first commit is older
+than its read point, both in memory. An UPDATE of over 10,000 rows of a keyed table takes the lake's lock for as long as it takes,
+where it took none: it is slower beside other writers of the lake, and right. Inside a transaction it takes none, as before, and
+COMMIT checks its rows.
+
+## What an older node does
+
+Every new field is one an older leader reads past (`Part::held`, `Checked::held`): it checks what it did. Rows from an older node
+say nothing of them and are taken as they were.
+
+## What is left
+
+- COMMIT's check reads up to the newest commit this node sees. A loading door's rows (Kafka, Flight, HTTP) sequenced after it and
+  before the COMMIT's own flush aren't looked at.
+- `TRUNCATE … RESTART IDENTITY` is two commits: an INSERT between them keeps an id that is given again.
+- An INSERT of over 10,000 rows takes no locks, and two INSERTs of one new key into another database's keyed table can both pass its
+  check: the later row stands, as a door's does.

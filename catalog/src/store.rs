@@ -1496,6 +1496,18 @@ impl TableMeta {
     /// The ids of the rules that keep, leave out or count a row: EXPECT's, then each link's (`Table::rule_ids`).
     pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())) }
 
+    /// What a row must be to be written at all, as one number: the CHECKs' conditions and the columns that are NOT NULL, which
+    /// have no ids of their own (`rule_ids`). 0 with none.
+    pub fn held_to(&self) -> u64 {
+        let checks = self.checks.iter().map(|(_, cond)| cond.as_str());
+        let given = self.list().columns.iter().filter(|c| c.not_null && !c.dropped).map(|c| c.stored_name());
+        let said = checks.chain(given).flat_map(|s| [s, "\0"]).collect::<String>();
+        if said.is_empty() { 0 } else { crate::text::fnv(said.as_bytes()) }
+    }
+
+    /// The rules a write's rows were checked against, when this entry is the one they were shaped for.
+    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to() } }
+
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
     /// stored name, as the entry keeps them.

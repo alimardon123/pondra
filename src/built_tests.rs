@@ -915,7 +915,7 @@ mod log {
         /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
         async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
             at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None }), placed: None, rules: None }).collect();
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None }), placed: None, rules: None, held: None }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
@@ -965,8 +965,9 @@ mod log {
         m
     }
 
-    /// An append of one row of column `a` into `table`, from `producer`, checked against `rules` (`Part::rules`).
-    fn one_row(table: &str, producer: &str, rules: Option<Vec<String>>) -> Append {
+    /// An append of one row of column `a` into `table`, from `producer`, checked against the rules of these ids (`Part::rules`).
+    fn one_row(table: &str, producer: &str, ids: Option<Vec<String>>) -> Append {
+        let rules = ids.map(|ids| crate::log::Against { ids, held: 0 });
         let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
         Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
     }
@@ -1177,6 +1178,34 @@ mod log {
         done(lake, dir).await
     }
 
+    /// Rows checked before a CHECK or a NOT NULL came, went or changed are refused as stale too, though neither has an id
+    /// (`Part::held`, invariant 553): a node that hadn't seen the ALTER put a row that breaks it beside one that says it holds.
+    /// Rows that say nothing of it (a node from before) are taken, as they were.
+    #[tokio::test]
+    async fn a_part_checked_before_a_check_or_a_not_null_came_is_stale() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let plain = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        let with = |f: fn(&mut TableMeta)| {
+            let mut m = plain.clone();
+            f(&mut m);
+            m
+        };
+        let kinds = [plain.clone(), with(|m| m.checks.push(("c".into(), "a > 0".into()))), with(|m| m.checks.push(("c".into(), "a > 1".into()))), with(|m| m.set_not_null("a", true))];
+        let mut s = Seq::start(&lake, 0).await?;
+        for (i, now) in kinds.iter().enumerate() {
+            lake.cat.commit(vec![(table_key("t"), json(now))], &[]).await?;
+            for (j, then) in kinds.iter().enumerate() {
+                let mut a = one_row("t", &format!("p{i}-{j}"), None);
+                a.rules = Some(then.against());
+                assert!(matches!(s.commit(pack(&lake, &[a]).await?).await, Outcome::Acks(a) if a[0].stale == (i != j)), "checked by {j}, into {i}");
+            }
+            let mut f = pack(&lake, &[one_row("t", &format!("old{i}"), Some(vec![]))]).await?;
+            f.parts[0].held = None;
+            assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "a node from before says nothing of them");
+        }
+        done(lake, dir).await
+    }
+
     /// Audit 12-09 M3: rows made for one table (`Src::for_table`, its `TableMeta::marks`) go into no other that took its name
     /// since (`Ack::gone`, not committed, its producer's mark stays); the table they were made for takes them, and so does
     /// whichever table has the name when they name none (a node from before).
@@ -1265,7 +1294,7 @@ mod log {
         const ROUND: u64 = 1 << 31;
         let batch = |producer: &str, prev: Option<u64>, seq: u64| {
             let src = Src { producer: producer.into(), seq, prev, door: false, for_table: None, by: None };
-            Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None }], ..Default::default() }
+            Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None, held: None }], ..Default::default() }
         };
         let conflict = |o: &Outcome| matches!(o, Outcome::Acks(a) if a.iter().any(|a| a.conflict));
         for rounds in 0..2 {
