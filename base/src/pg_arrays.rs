@@ -1,7 +1,7 @@
 //! Postgres's array functions that answered wrongly or were missing: `array_remove`, `array_replace`, `array_append`,
 //! `array_prepend`, `array_length`, `array_ndims`, `array_dims`, `trim_array` and `pondra_array_fill` (the engine's `array_fill`).
 //! Each argument is coerced first, as Postgres coerces it: a list's items and the scalar meet at the one type that holds
-//! both (`type_union_resolution`), and a NULL array is a list of that type. A body works on whole columns: one comparison
+//! both (`united`), and a NULL array is a list of that type. A body works on whole columns: one comparison
 //! (`make_comparator`) over every item, a `take` to expand the scalar to the items, then one `zip` or `filter` and new
 //! offsets. Floats and intervals are compared as normalised copies (-0.0 is 0.0, every NaN is one NaN, an interval is its
 //! total time with 30 days a month), so the items come out as they went in. A sliced list is compacted first (its values
@@ -23,7 +23,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::utils::list_ndims;
 use datafusion::common::Result as DfResult;
 use datafusion::functions_nested::concat::{ArrayAppend, ArrayPrepend};
-use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
+use crate::united::united;
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -140,7 +140,7 @@ fn with_leaf(t: &DataType, u: &DataType) -> DataType {
 
 /// The one type that holds all of `ts` (a NULL holds none): the arguments meet there, as Postgres's rules have them.
 fn union(ts: &[DataType]) -> anyhow::Result<DataType> {
-    type_union_resolution(ts).ok_or_else(|| {
+    united(ts).ok_or_else(|| {
         let names: Vec<String> = ts.iter().map(|t| t.to_string()).collect();
         coded("42804", format!("types {} cannot be matched", names.join(" and ")))
     })

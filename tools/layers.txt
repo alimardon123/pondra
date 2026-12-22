@@ -8,6 +8,7 @@
 # base: the shared words
 answer base
 nested base
+united base
 codes base
 needs base
 column base
@@ -195,6 +196,8 @@ lateral engine
 lateral_join engine
 tried engine
 list_reduce engine
+leaves engine
+narrowed engine
 sort_by engine
 late_rows engine
 layout engine

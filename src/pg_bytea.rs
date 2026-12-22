@@ -16,8 +16,8 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::DFSchema;
-use datafusion::logical_expr::{Cast, ColumnarValue, Documentation, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TryCast, Volatility};
+use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::logical_expr::{Cast, ColumnarValue, Documentation, Expr, ExprSchemable, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TryCast, Volatility};
 use datafusion::prelude::SessionContext;
 use std::sync::{Arc, LazyLock};
 
@@ -351,6 +351,60 @@ fn bytea_texts(a: &ArrayRef, lenient: bool) -> DfResult<ArrayRef> {
 /// Whether `e` is a cast (or TRY_CAST) to a bytea.
 pub(crate) fn to_bytes(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if matches!(field.data_type(), DataType::Binary | DataType::LargeBinary | DataType::BinaryView))
+}
+
+/// Whether a quoted text with a `\` stands in `e` where a bytea may meet it (`beside`): any other text is the same bytes
+/// read either way.
+pub(crate) fn may_meet(e: &Expr) -> bool {
+    let escaped = |e: &Expr| matches!(e, Expr::Literal(v, _) if v.try_as_str().flatten().is_some_and(|s| s.contains('\\')));
+    match e {
+        Expr::BinaryExpr(b) => meets(b.op) && (escaped(&b.left) || escaped(&b.right)),
+        Expr::InList(l) => escaped(&l.expr) || l.list.iter().any(escaped),
+        Expr::Between(b) => escaped(&b.low) || escaped(&b.high),
+        Expr::Case(c) => c.when_then_expr.iter().any(|(w, t)| escaped(w) || escaped(t)) || c.else_expr.as_deref().is_some_and(escaped),
+        _ => false,
+    }
+}
+
+/// An operator whose two sides are of one type: a comparison, or `||`.
+fn meets(op: Operator) -> bool {
+    use Operator::*;
+    matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom | StringConcat)
+}
+
+/// A quoted text that meets a bytea as the bytes it writes (`parse`), as Postgres reads it: `b = '\x00ff'`, `b IN ('\x00')`,
+/// `b || '\x00'`, `CASE WHEN … THEN b ELSE '\x00' END`. Type coercion took the text's own bytes, the six of `\x00ff`, so
+/// `WHERE b = '\x00ff'` found no row, and a DELETE by it deleted none.
+pub(crate) fn beside(mut e: Expr, schema: &DFSchema) -> DfResult<Transformed<Expr>> {
+    if !may_meet(&e) {
+        return Ok(Transformed::no(e));
+    }
+    let groups: Vec<Vec<&mut Expr>> = match &mut e {
+        Expr::BinaryExpr(b) => vec![vec![&mut b.left, &mut b.right]],
+        Expr::InList(l) => vec![std::iter::once(l.expr.as_mut()).chain(&mut l.list).collect()],
+        Expr::Between(b) => vec![vec![&mut b.expr, &mut b.low, &mut b.high]],
+        Expr::Case(c) => {
+            let (whens, mut answers): (Vec<&mut Expr>, Vec<&mut Expr>) = c.when_then_expr.iter_mut().map(|(w, t)| (w.as_mut(), t.as_mut())).unzip();
+            answers.extend(c.else_expr.as_deref_mut());
+            vec![c.expr.as_deref_mut().into_iter().chain(whens).collect(), answers]
+        }
+        _ => vec![],
+    };
+    let mut changed = false;
+    for group in groups {
+        if !group.iter().any(|e| e.get_type(schema).is_ok_and(|t| is_binary(&t))) {
+            continue;
+        }
+        for e in group {
+            if let Expr::Literal(v, _) = e {
+                if let Some(text) = v.try_as_str().flatten() {
+                    *e = Expr::Literal(ScalarValue::Binary(Some(parse(text).map_err(as_refusal)?)), None);
+                    changed = true;
+                }
+            }
+        }
+    }
+    Ok(if changed { Transformed::yes(e) } else { Transformed::no(e) })
 }
 
 /// A cast (or TRY_CAST) of a text to a bytea as a cast of its `pondra_bytea_text`, so a column's text is read as a

@@ -71,6 +71,18 @@ fn holds_struct(t: &DataType) -> bool {
     }
 }
 
+/// Whether `leaf` holds of `t`, or of a value inside it at any depth (a map's entries are none of its own).
+pub fn holds(t: &DataType, leaf: &dyn Fn(&DataType) -> bool) -> bool {
+    leaf(t)
+        || match t {
+            DataType::Struct(fields) => fields.iter().any(|f| holds(f.data_type(), leaf)),
+            DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => holds(f.data_type(), leaf),
+            DataType::Map(entries, _) => matches!(entries.data_type(), DataType::Struct(kv) if kv.iter().any(|f| holds(f.data_type(), leaf))),
+            DataType::Dictionary(_, v) => holds(v, leaf),
+            _ => false,
+        }
+}
+
 /// `c` NULL wherever `n` (its struct's NULLs) is; as it is when it already is, or has no NULLs of its own to hold them.
 fn under(c: &ArrayRef, n: &NullBuffer) -> Result<ArrayRef> {
     if matches!(c.data_type(), DataType::Null | DataType::RunEndEncoded(..) | DataType::Union(..)) || c.nulls().is_some_and(|m| m.contains(n)) {

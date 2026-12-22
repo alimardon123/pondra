@@ -123,7 +123,7 @@ fn refusal_of(text: &str, place: Option<&str>) -> Option<DataFusionError> {
 }
 
 /// A refusal with Postgres's words and SQLSTATE, as a DataFusion error (`codes::of` finds the code through the chain).
-fn external(words: impl Into<String>, code: &'static str) -> DataFusionError {
+pub(crate) fn external(words: impl Into<String>, code: &'static str) -> DataFusionError {
     DataFusionError::External(Box::new(Violation(words.into(), code)))
 }
 
@@ -766,12 +766,14 @@ fn quoted(t: &str, s: &mut String) {
 }
 
 /// A list's text: Postgres's array literal (`{a,"b,c",NULL}`), or pgvector's and DuckDB's list in brackets (`[1,2,3]`): a bare NULL
-/// is a NULL element, a quoted one is text, a bare element is trimmed of its spaces, and `{}` has no elements. Nested
-/// ones are refused by name (0A000) for now.
+/// is a NULL element, a quoted one is text, a bare element is trimmed of its spaces, and `{}` has no elements. In brackets a
+/// single quote quotes too (`['a,b', c]`), as a list is written as text (`quoted`). Nested ones are refused by name (0A000)
+/// for now.
 pub fn list_literal(s: &str) -> anyhow::Result<Vec<Option<String>>> {
     let malformed = || crate::codes::coded("22P02", format!("malformed array literal: \"{s}\""));
     let t = s.trim();
-    let body = t.strip_prefix('{').and_then(|b| b.strip_suffix('}')).or_else(|| t.strip_prefix('[').and_then(|b| b.strip_suffix(']'))).ok_or_else(malformed)?;
+    let bracketed = t.strip_prefix('[').and_then(|b| b.strip_suffix(']'));
+    let body = t.strip_prefix('{').and_then(|b| b.strip_suffix('}')).or(bracketed).ok_or_else(malformed)?;
     let mut rest = body.trim_start();
     let mut items = Vec::new();
     if rest.is_empty() {
@@ -781,7 +783,11 @@ pub fn list_literal(s: &str) -> anyhow::Result<Vec<Option<String>>> {
         if rest.starts_with('{') || rest.starts_with('[') {
             return Err(crate::codes::coded("0A000", format!("nested array literals are not supported yet: \"{s}\"; write it as ARRAY[ARRAY[…], ARRAY[…]]")));
         }
-        let (item, after) = if rest.starts_with('"') { quoted_item(rest) } else { bare_item(rest) }.ok_or_else(malformed)?;
+        let (item, after) = match rest.chars().next() {
+            Some(q @ '"') => quoted_item(rest, q),
+            Some(q @ '\'') if bracketed.is_some() => quoted_item(rest, q),
+            _ => bare_item(rest),
+        }.ok_or_else(malformed)?;
         items.push(item);
         let after = after.trim_start();
         if after.is_empty() {
@@ -791,13 +797,13 @@ pub fn list_literal(s: &str) -> anyhow::Result<Vec<Option<String>>> {
     }
 }
 
-/// A quoted element at the start of `s`, its escapes undone, and the text after its closing quote.
-fn quoted_item(s: &str) -> Option<(Option<String>, &str)> {
+/// An element in the quotes `q` at the start of `s`, its escapes undone, and the text after its closing quote.
+fn quoted_item(s: &str, q: char) -> Option<(Option<String>, &str)> {
     let mut out = String::new();
     let mut chars = s[1..].char_indices();
     while let Some((i, c)) = chars.next() {
         match c {
-            '"' => return Some((Some(out), &s[2 + i..])),
+            c if c == q => return Some((Some(out), &s[2 + i..])),
             '\\' => out.push(chars.next()?.1),
             c => out.push(c),
         }
@@ -850,6 +856,8 @@ pub fn register(ctx: &SessionContext) {
     for f in WHOLE.iter() {
         ctx.register_udf(f.as_ref().clone());
     }
+    crate::leaves::register(ctx); // pondra_leaves(x, t): what `Rounds` puts in a cast to a list, a struct or a map
+    crate::narrowed::register(ctx); // pondra_narrowed(x, t): what a cast to a decimal of fewer places is
 }
 
 /// Puts `pondra_whole` in every cast (and `TRY_CAST`) of a decimal with places or a float to an
@@ -857,14 +865,16 @@ pub fn register(ctx: &SessionContext) {
 /// adds round too. `arrow_cast(x, 'Int64')` becomes the cast it stands for here (the optimizer's
 /// simplifier would make it one later, past this rule). A list, a struct or a map cast to text is a cast of its
 /// `pondra_nested_text` (`listed`), and a text cast to a TIMESTAMP with no zone a cast of its `pondra_local_text`
-/// (`localized`), and a text cast to an INTERVAL a cast of its `pondra_interval_text` (`intervaled`).
+/// (`localized`), and a text cast to an INTERVAL a cast of its `pondra_interval_text` (`intervaled`). A cast to a list, a struct
+/// or a map is one of its `pondra_leaves` where a leaf needs it (`leaves::read`), a decimal's to fewer places its
+/// `pondra_narrowed` (`narrowed::read`), and a number's to a BOOLEAN is `number <> 0` (`truth`).
 #[derive(Debug)]
 pub struct Rounds;
 
-/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, or to an INTERVAL, or compares a map's
-/// literal key: what `Rounds` changes (its look, and the rule's skip).
+/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, to an INTERVAL, to a decimal, to a
+/// BOOLEAN or to a nested type, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e)
+    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e) || to_boolean(e) || crate::narrowed::to_decimal(e) || crate::leaves::to_nested(e)
 }
 
 impl Looks for Rounds {
@@ -888,7 +898,7 @@ impl AnalyzerRule for Rounds {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
+                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::read(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
@@ -905,8 +915,9 @@ fn plan_schema(plan: &LogicalPlan) -> Result<DFSchema> {
     Ok(schema)
 }
 
-/// A cast an extension reads its own way in `TextCasts`' walk: whether a cast is one it reads, and the cast as it reads it
-/// (`pg_bytea`: a text cast to a bytea, Postgres's form or DuckDB's).
+/// A cast, or another place where a text becomes a value, that an extension reads its own way in `TextCasts`' walk: whether an
+/// expression is one it reads, and the expression as it reads it (`pg_bytea`: a text cast to a bytea, Postgres's form or
+/// DuckDB's, and a quoted text beside one).
 #[derive(Clone, Copy)]
 pub struct CastReader {
     pub takes: fn(&Expr) -> bool,
@@ -1095,6 +1106,27 @@ fn intervaled(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     Ok(Transformed::yes(match e {
         Expr::Cast(c) => Expr::Cast(Cast::new_from_field(read(*c.expr), c.field)),
         Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(read(*c.expr), c.field)),
+        e => e,
+    }))
+}
+
+/// Is `e` a cast to a BOOLEAN?
+fn to_boolean(e: &Expr) -> bool {
+    matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if *field.data_type() == DataType::Boolean)
+}
+
+/// A number cast to a BOOLEAN as `number <> 0`, what the cast says. DataFusion prunes by any cast as if it kept the order of
+/// its values: a file whose numbers go from -19 to 20 went from true to true, and `CAST(i AS BOOLEAN) IS FALSE` skipped
+/// the file with its 0.
+fn truth(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let number = match &e {
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) if to_boolean(&e) => expr.get_type(schema).ok().filter(DataType::is_numeric),
+        _ => None,
+    };
+    let Some(number) = number else { return Ok(Transformed::no(e)) };
+    let zero = Expr::Literal(ScalarValue::new_zero(&number)?, None);
+    Ok(Transformed::yes(match e {
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) => expr.not_eq(zero),
         e => e,
     }))
 }

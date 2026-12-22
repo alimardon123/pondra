@@ -48,6 +48,7 @@ pub use pondra_base::column;
 pub use pondra_base::memo;
 use pondra_base::walk;
 use pondra_base::grouping;
+use pondra_base::united;
 use pondra_base::{array_query, interval_math, named_windows, row_values};
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
@@ -116,6 +117,8 @@ mod lateral;
 mod unnest_deep;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
 mod lateral_join;
+mod leaves;
+mod narrowed;
 mod tried;
 mod list_reduce;
 mod sort_by;
