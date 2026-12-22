@@ -2121,6 +2121,101 @@ mod tests {
         wire.close();
     }
 
+    /// A Parse of two statements is refused, and neither runs: what is put behind a `;` in a text runs nothing. A lone one's own
+    /// `;`, one in a string, and a block's are no second statement.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_parse_takes_one_statement() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        let run = |sql: &str| vec![parse("", sql, &[]), bind("", ""), execute("", 0), SYNC];
+        wire.holds([
+            (run("INSERT INTO t VALUES (1); DROP TABLE t"), "E 42601, Z I"),
+            (run("SELECT 1; ; SELECT 2;"), "E 42601, Z I"),
+            (run("INSERT INTO t VALUES (2);"), "1, 2, C INSERT 0 1, Z I"),
+            (run("SELECT a FROM t; ; -- all of it"), "1, 2, D 2, C SELECT 1, Z I"),
+            (run("SELECT 'a;b' ;"), "1, 2, D a;b, C SELECT 1, Z I"),
+            (run("BEGIN PRINT 'one'; PRINT 'two'; END"), "1, 2, C CALL, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// Text that isn't UTF-8 is refused (22021) and never read as U+FFFD: a Query's, a Parse's and its name's, a CopyFail's, and
+    /// the names a client starts with. The numbers of a Parse's types aren't text.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_that_isnt_utf8_is_refused() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (s TEXT)").await;
+        let said = wire.ask(&[('Q', b"INSERT INTO t VALUES ('caf\xe9')\0".to_vec())]).await;
+        let [('E', error)] = &said[..] else { panic!("{said:?}") };
+        assert_eq!((field(error, "C").as_str(), field(error, "M").as_str()), ("22021", "invalid byte sequence for encoding \"UTF8\": 0xe9 0x27 0x29"));
+        wire.holds([
+            (vec![('P', b"\0SELECT '\xff'\0\0\0".to_vec()), bind("", ""), SYNC], "E 22021, Z I"),
+            (vec![('P', b"\xff\0SELECT 1\0\0\0".to_vec()), SYNC], "E 22021, Z I"),
+            (vec![parse("", "SELECT $1", &[1700]), SYNC], "1, Z I"),
+            (vec![query("COPY t FROM STDIN"), ('f', b"\xff\0".to_vec())], "G, E 22021, Z I"),
+            (vec![query("SELECT count(*) FROM t WHERE s <> 'caf\u{e9}'")], "T, D 0, C SELECT 1, Z I"),
+        ]).await;
+        for (first, answered) in [
+            (&b"\0\x03\0\0user\0\xe9\0\0"[..], "FATAL 22021, end"),
+            (b"\0\x03\0\0user\0u\0search_path\0\xe9\0\0", "FATAL 22021, end"),
+            (b"\0\x03\0\0user\0u\0application_name\0\xe9\0\0", "R, K, Z I"),
+        ] {
+            assert_eq!(Wire::knock(wire.door.clone(), wire.marks.clone(), first).await.heard('Z').await, answered);
+        }
+        wire.close();
+    }
+
+    /// A Bind brings as many values as its statement takes, or is refused (08P01) with both counts; `$2` in a string is none of
+    /// them, nor is one a PREPARE keeps for its EXECUTE, and a Describe counts them alike.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bind_brings_as_many_values_as_its_statement_takes() {
+        let mut wire = Wire::open().await;
+        let one = Some(&b"1"[..]);
+        wire.ask(&[parse("s", "SELECT $1::int + $2::int", &[]), SYNC]).await;
+        for (values, words) in [(vec![one], "supplies 1"), (vec![one; 3], "supplies 3")] {
+            let said = wire.ask(&[bound("s", 0, &values, 0), execute("", 0), SYNC]).await;
+            let [('E', error)] = &said[..] else { panic!("{said:?}") };
+            let words = format!("bind message {words} parameters, but prepared statement \"s\" requires 2");
+            assert_eq!((field(error, "C"), field(error, "M")), ("08P01".to_string(), words));
+        }
+        wire.holds([
+            (vec![bound("s", 0, &[one, one], 0), execute("", 0), SYNC], "2, D 2, C SELECT 1, Z I"),
+            (vec![parse("", "SELECT 1", &[]), bound("", 0, &[one], 0), SYNC], "1, E 08P01, Z I"),
+            (vec![parse("", "SELECT 1", &[23]), bind("", ""), SYNC], "1, E 08P01, Z I"),
+            (vec![parse("", "", &[]), bound("", 0, &[one], 0), SYNC], "1, E 08P01, Z I"),
+            (vec![parse("", "SELECT $1 || ' $2'", &[]), bound("", 0, &[one], 0), execute("", 0), SYNC], "1, 2, D 1 $2, C SELECT 1, Z I"),
+            (vec![parse("", "PREPARE p AS SELECT $1::int + 1", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, C PREPARE, Z I"),
+        ]).await;
+        assert_eq!(wire.sql("EXECUTE p(4)").await, ["5"]);
+        assert_eq!(wire.described("", "SELECT ' $1'", &[]).await.0, Vec::<String>::new());
+        wire.close();
+    }
+
+    /// A named statement and a named portal are made once (42P05, 42P03) until they are let go, the unnamed ones again each
+    /// time. A failed transaction takes a Parse and a Bind of its end alone (25P02).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_name_in_use_and_a_failed_transaction_are_refused_as_postgres_refuses_them() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![parse("s", "SELECT 1", &[]), parse("s", "SELECT 2", &[]), SYNC], "1, E 42P05, Z I"),
+            (vec![parse("", "SELECT 1", &[]), parse("", "SELECT 2", &[]), SYNC], "1, 1, Z I"),
+            (vec![bind("p", "s"), bind("p", "s"), SYNC], "2, E 42P03, Z I"),
+            (vec![bind("p", "s"), ('C', b"Pp\0".to_vec()), bind("p", "s"), bind("", "s"), bind("", "s"), SYNC], "2, 3, 2, 2, 2, Z I"),
+            (vec![('C', b"Ss\0".to_vec()), parse("s", "SELECT 3", &[]), parse("end", "ROLLBACK", &[]), SYNC], "3, 1, 1, Z I"),
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![query("SELECT 1/0")], "E 22012, Z E"),
+            (vec![bind("", "s"), SYNC], "E 25P02, Z E"),
+            (vec![parse("", "SELECT 1", &[]), SYNC], "E 25P02, Z E"),
+            (vec![parse("", "COMMIT", &[]), parse("", "", &[]), SYNC], "1, 1, Z E"),
+            (vec![bind("", "end"), execute("", 0), bind("", "s"), execute("", 0), SYNC], "2, C ROLLBACK, 2, D 3, C SELECT 1, Z I"),
+        ]).await;
+        wire.close();
+    }
+
     /// COMMIT AND CHAIN commits and ROLLBACK AND CHAIN rolls back, each beginning the next transaction at once, with the
     /// access mode of the one it ends. An end that isn't built is refused, and a comment is none of its words: neither is
     /// answered as done with nothing done.

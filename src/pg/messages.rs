@@ -10,7 +10,7 @@ use super::*;
 use bytes::BytesMut;
 use futures::channel::oneshot::Receiver;
 use pgwire::api::{ConnectionHandle, DefaultClient, PgWireConnectionState as State};
-use pgwire::messages::response::{ReadyForQuery, TransactionStatus};
+use pgwire::messages::response::ReadyForQuery;
 use pgwire::tokio::server::{negotiate_tls, MaybeTls, PgWireMessageServerCodec};
 use std::future::Future;
 use std::io;
@@ -114,9 +114,11 @@ fn cut(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
         _ => 0,
     };
     let short = message.len() < at + 4 + least;
+    let mut unfit = misread(kind, &message[at + 4..]);
     let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| client.codec_mut().decode(&mut message))); // (it panics past its end)
     let message = match read {
         Ok(Ok(Some(_))) if short => Err(error("08P01", "insufficient data left in message")),
+        Ok(Ok(Some(_))) if unfit.is_some() => Err(unfit.take().expect("there")),
         Ok(Ok(Some(m))) if message.is_empty() || first || b"cX".contains(&kind) => Ok(m),
         Ok(Ok(Some(_))) => Err(error("08P01", "invalid message format")),
         Ok(Ok(None)) => Err(broken("invalid length of startup packet".into())),
@@ -124,6 +126,28 @@ fn cut(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
         Ok(Err(e)) => Err(broken(e.to_string())),
     };
     Some((kind, message))
+}
+
+/// Refuses text that isn't UTF-8 (22021), in Postgres's words, in the messages whose text runs or is kept: a Query's, a Parse's, a
+/// CopyFail's and the names and settings of a startup. pgwire reads on with U+FFFD in place of each byte it can't read, so an
+/// INSERT would store what its client never sent. (An `application_name` is only a label, which Postgres takes too.)
+fn misread(kind: u8, body: &[u8]) -> Option<PgWireError> {
+    let strings = match kind {
+        b'Q' | b'f' => 1,
+        b'P' => 2, // (its name and its text: the numbers of its types come after)
+        0 if body.starts_with(&[0, 3]) => usize::MAX, // (a startup's, not a request for TLS's or a cancel's)
+        _ => return None,
+    };
+    std::str::from_utf8(body).err()?; // (all that is looked at where the text is as it should be)
+    let mut before: &[u8] = b"";
+    for string in body.split(|b| *b == 0).take(strings) {
+        let label = std::mem::replace(&mut before, string) == b"application_name";
+        match crate::pg_bytea::checked_utf8(string) {
+            Err(bad) if !label => return Some(error(bad.code, bad.message)),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// An error pgwire gives by its kind alone, with the code and the words Postgres gives it.
@@ -379,6 +403,7 @@ impl Backend {
             b.end(true); // (before the client is told: a SET LOCAL that goes back here is no change to it)
         }
         self.report(client).await?;
+        client.set_transaction_status(status); // (what a Parse and a Bind ask before they look in the book: `takes_more`)
         client.set_state(State::ReadyForQuery);
         client.send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(status))).await?;
         Ok(())

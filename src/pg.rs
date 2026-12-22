@@ -31,7 +31,7 @@ use pgwire::api::{ClientInfo, ClientPortalStore, ConnectionManager, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 use pgwire::messages::extendedquery::{Bind, BindComplete, Close, CloseComplete, Describe, Execute, Parse, ParseComplete, PortalSuspended, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT};
-use pgwire::messages::response::EmptyQueryResponse;
+use pgwire::messages::response::{EmptyQueryResponse, TransactionStatus};
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::messages::data::{NoData, ParameterDescription, RowDescription};
 use std::fmt::Debug;
@@ -668,6 +668,16 @@ fn begins_a_statement(sql: &str) -> PgWireResult<()> {
     }
     let near = text.split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or(text);
     Err(error("42601", format!("syntax error at or near \"{near}\"")))
+}
+
+/// Refuses a Parse of two statements or more (42601), as Postgres does: what stands behind a `;` in it, put there by whoever gave
+/// the text a value, never runs. A lone statement, its last `;` behind it or not, is looked through for another and not split.
+fn one_statement(sql: &str) -> PgWireResult<()> {
+    let lone = !sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).contains(';');
+    match lone || crate::routines::split(sql).len() < 2 {
+        true => Ok(()),
+        false => Err(error("42601", "cannot insert multiple commands into a prepared statement")),
+    }
 }
 
 /// `e` with where it stood in the text the client sent, as `position` says from the spot it has (Postgres's `P`: from 1,
@@ -1535,6 +1545,26 @@ fn says_nothing(sql: &str) -> bool {
 /// The tag rows go out under, before the count pgwire adds, where their kind counts and isn't SELECT: FETCH, a
 /// RETURNING's `INSERT 0`, `UPDATE`, `DELETE`, `MERGE`. None: pgwire's SELECT.
 fn rows_tag(kind: Option<&Kind>) -> Option<String> { kind.filter(|k| k.counts() && k.words() != "SELECT").map(Kind::prefix) }
+
+/// How many values `sql` takes: its highest `$n`, one in a string or a comment not counted. None for a PREPARE's and a routine's,
+/// whose `$n` are their body's own: a Bind may bring any number, and brings none.
+fn takes(sql: &str) -> Option<usize> {
+    if !sql.contains('$') {
+        return Some(0);
+    }
+    let words = crate::text::first_words(sql, 5);
+    let is = |w: &str| words.first().is_some_and(|first| first == w);
+    let routine = |w: &String| ["FUNCTION", "PROCEDURE", "MACRO"].contains(&w.as_str());
+    match is("PREPARE") || is("CREATE") && words.iter().any(routine) {
+        true => None,
+        false => Some(crate::text::numbered(sql).iter().map(|(_, n)| *n).max().unwrap_or_default()),
+    }
+}
+
+/// A Bind of `values` values to the statement `name`, which takes another number of them.
+fn misfit(values: usize, name: &str, takes: usize) -> PgWireError {
+    error("08P01", format!("bind message supplies {values} parameters, but prepared statement \"{}\" requires {takes}", as_sent(name)))
+}
 
 /// `sql` with each `$i` as NULL, as Describe plans a statement it hasn't the values of (each `$i` once: `$1` is not the
 /// start of `$10`): Describe's probes and `planned_columns`.
@@ -2406,6 +2436,7 @@ struct Found {
     /// one (`Prepared::context`), so its bound text a Describe of it planned is not parsed again to run.
     context: Arc<crate::context::Context>,
     params: tokio::sync::OnceCell<Params>, // ($1, $2…: `param_types`, the first time they are asked for)
+    takes: std::sync::OnceLock<Option<usize>>, // (how many: `takes`, read at its first Bind)
     /// A row write's as a Bind of texts takes them before any Describe, unplanned (`Backend::types`).
     unplanned: tokio::sync::OnceCell<Params>,
     columns: std::sync::Mutex<Columns>,
@@ -2489,6 +2520,9 @@ impl Prepared {
 
     /// It, as a portal Bind made of it runs it: in a context of its own, inside its statement's (`context`).
     fn portal(&self) -> Self { Prepared { context: crate::context::Context::inside(&self.found.context), ..self.clone() } }
+
+    /// How many values a Bind of it brings: its own (`takes`), or as many as its client gave types for (`given`), where that is more.
+    fn takes(&self, given: usize) -> Option<usize> { self.found.takes.get_or_init(|| takes(&self.sql)).map(|n| n.max(given)) }
 
     /// The columns a Describe of the portal answers without planning, if kept.
     fn kept(&self, format: &Format) -> Option<Vec<FieldInfo>> {
@@ -2817,7 +2851,7 @@ impl ExtendedQueryHandler for Backend {
         let mut message = message;
         let read = self.in_language(self.language(), &message.query)?; // (its `$1`s are placeholders in the language's grammar too)
         let translated = read != message.query;
-        self.noted(&message.query, begins_a_statement(&read)).await?;
+        self.noted(&message.query, self.takes_statement(client, message.name.as_deref(), &read)).await?;
         message.query = read;
         match StoredStatement::parse(client, &message, self.query_parser()).await? {
             Some(mut stmt) => {
@@ -2864,14 +2898,19 @@ impl ExtendedQueryHandler for Backend {
         let portal_name = message.portal_name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
         match client.portal_store().get_statement(statement_name) {
             Some(Entry::Value(statement)) => {
+                let values = message.parameters.len();
+                if let Some(takes) = statement.statement.takes(statement.parameter_types.len()).filter(|n| *n != values) {
+                    return Err(misfit(values, statement_name, takes));
+                }
+                self.takes_more(client.transaction_status(), &statement.statement.sql)?;
+                if message.portal_name.is_some() && client.portal_store().get_portal(portal_name).is_some() {
+                    return Err(error("42P03", format!("cursor \"{portal_name}\" already exists")));
+                }
                 self.formats_fit(&statement, &message).await?;
                 let bound = StoredStatement::new(statement.id.clone(), statement.statement.portal(), statement.parameter_types.clone());
                 client.portal_store().put_portal(Arc::new(Portal::try_new(&message, Arc::new(bound))?))
             }
-            Some(Entry::Empty) if !message.parameters.is_empty() => {
-                let why = format!("bind message supplies {} parameters, but prepared statement {statement_name:?} requires 0", message.parameters.len());
-                return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".to_owned(), "08P01".to_owned(), why))));
-            }
+            Some(Entry::Empty) if !message.parameters.is_empty() => return Err(misfit(message.parameters.len(), statement_name, 0)),
             Some(Entry::Empty) => client.portal_store().put_empty_portal(portal_name),
             None => return Err(PgWireError::StatementNotFound(statement_name.to_owned())),
         }
@@ -3025,6 +3064,35 @@ impl Backend {
         Ok(())
     }
 
+    /// Refuses a Parse of `sql` as `name` (None: the unnamed one) as Postgres's does: text that is no one statement
+    /// (`begins_a_statement`, `one_statement`), one its failed transaction doesn't take, and a name in use.
+    fn takes_statement<C>(&self, client: &C, name: Option<&str>, sql: &str) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore,
+        C::PortalStore: PortalStore<Statement = Prepared>,
+    {
+        begins_a_statement(sql)?;
+        one_statement(sql)?;
+        self.takes_more(client.transaction_status(), sql)?;
+        match name.filter(|name| client.portal_store().get_statement(name).is_some()) {
+            Some(name) => Err(error("42P05", format!("prepared statement \"{name}\" already exists"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses a Parse or a Bind of `sql` in a transaction that takes nothing more but its end (25P02), as Postgres does, so an
+    /// error is told where the client looks for it; its Execute would be refused in any case. `told`: the status its client was
+    /// last told, which is all that is looked at out of a failed one.
+    fn takes_more(&self, told: TransactionStatus, sql: &str) -> PgWireResult<()> {
+        if told != TransactionStatus::Error || says_nothing(sql) || crate::text::control(sql).is_some_and(|w| w.starts_with("COMMIT") || w.starts_with("ROLLBACK")) {
+            return Ok(());
+        }
+        match self.sessions.as_ref().and_then(|at| crate::txn::stops_a_portal(at, &self.session)) {
+            Some(e) => Err(self.err()(e)),
+            None => Ok(()),
+        }
+    }
+
     /// Refuses a Bind of `stmt` that says two or more formats of its values, or of its columns, and not each one's (08P01), as
     /// Postgres does: none, and one for them all, fit any number. Its columns are those its client was told; a Bind that says
     /// several with no Describe before it is rare, and they are worked out for it. A statement that answers no rows takes any.
@@ -3159,7 +3227,7 @@ impl Backend {
         if let Ok(Some(p)) = crate::serve::point(&self.app.lake, sql, &self.scope()).await {
             return Params { types: p.parameters(sql).iter().map(|t| pg_type(t, FieldFormat::Text).0).collect(), ..Default::default() }; // (a key lookup's: its key's types, unplanned)
         }
-        let n = (1..).take_while(|i| sql.contains(&format!("${i}"))).count();
+        let n = stmt.statement.takes(0).unwrap_or_default();
         if n == 0 {
             return Params::default();
         }
