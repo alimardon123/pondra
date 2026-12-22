@@ -128,10 +128,12 @@ impl Fold {
 
     fn push(&mut self, b: RecordBatch) -> Result<usize> {
         let b = crate::query::cast_as(&b, &self.schema)?;
-        // (a float's -0.0 as 0.0, as `=` has them: one key, and no new version for a zero's sign, `order_keys::zeroed`)
-        let rows = [0, 1, 2].map(|j| self.converters[j].convert_columns(&self.picks[j].iter().map(|&i| crate::order_keys::zeroed(b.column(i))).collect::<Vec<_>>()));
-        let [k, t, a] = rows;
-        self.rows.push([k?, t?, a?]);
+        // (a value as `=` has it, -0.0 as 0.0 and 24 hours as a day: one key, and no new version for another spelling,
+        // `order_keys::one_spelling`; an interval written another way is still put in place, as an untracked column's change is)
+        let spelled = |j: usize, i: usize| if j == 2 { Ok(crate::order_keys::zeroed(b.column(i))) } else { crate::order_keys::one_spelling(b.column(i)) };
+        let rows = |j: usize| -> Result<Rows> { Ok(self.converters[j].convert_columns(&self.picks[j].iter().map(|&i| spelled(j, i)).collect::<datafusion::common::Result<Vec<_>>>()?)?) };
+        let rows = [rows(0)?, rows(1)?, rows(2)?];
+        self.rows.push(rows);
         self.batches.push(b);
         Ok(self.batches.len() - 1)
     }
@@ -140,7 +142,7 @@ impl Fold {
     pub(crate) fn keys_of(&self, keys: &[RecordBatch]) -> Result<Vec<OwnedRow>> {
         let mut out = vec![];
         for b in keys {
-            let cols = b.columns().iter().zip(&self.key).map(|(c, &i)| datafusion::arrow::compute::cast(c, self.schema.field(i).data_type()).map(|c| crate::order_keys::zeroed(&c))).collect::<Result<Vec<_>, _>>()?;
+            let cols = b.columns().iter().zip(&self.key).map(|(c, &i)| Ok(crate::order_keys::one_spelling(&datafusion::arrow::compute::cast(c, self.schema.field(i).data_type())?)?)).collect::<Result<Vec<_>>>()?;
             let rows = self.converters[0].convert_columns(&cols)?;
             out.extend(rows.iter().map(|r| r.owned()));
         }

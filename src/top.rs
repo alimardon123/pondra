@@ -112,8 +112,8 @@ impl Top {
             true => (None, added),
             false => {
                 let keys = RowConverter::new(self.by.iter().map(|c| Ok(SortField::new(schema.field_with_name(c)?.data_type().clone()))).collect::<Result<Vec<_>>>()?)?;
-                // (-0.0 as 0.0, the one key the view's query makes them: `order_keys::zeroed`)
-                let at = |b: &RecordBatch| -> Result<Rows> { Ok(keys.convert_columns(&self.by.iter().map(|c| Ok(crate::order_keys::zeroed(b.column(schema.index_of(c)?)))).collect::<Result<Vec<ArrayRef>>>()?)?) };
+                // (one key as the view's query makes them, -0.0 as 0.0: `order_keys::one_spelling`)
+                let at = |b: &RecordBatch| -> Result<Rows> { Ok(keys.convert_columns(&self.by.iter().map(|c| Ok(crate::order_keys::one_spelling(b.column(schema.index_of(c)?))?)).collect::<Result<Vec<ArrayRef>>>()?)?) };
                 let (k, a) = (at(&kept)?, at(&added)?);
                 let held: HashSet<&[u8]> = (0..kept.num_rows()).map(|i| k.row(i).data()).collect();
                 let old: BooleanArray = (0..added.num_rows()).map(|i| Some(held.contains(a.row(i).data()))).collect();

@@ -27,15 +27,17 @@ pub fn violated(name: &str, columns: &[String], key: String) -> anyhow::Error {
 /// time, as a hash join hashes its keys, and only rows of one hash are compared (`hashed`); a type
 /// that can't be hashed or compared so, or two values sharing a 64-bit hash, goes the exact way.
 pub fn twice(new: &RecordBatch, columns: &[String], key: &[String]) -> Result<Option<String>> {
-    // (-0.0 as 0.0, the one value `=` makes them: `order_keys::zeroed`)
-    let pick = |names: &[String]| names.iter().map(|c| new.column_by_name(c).map(crate::order_keys::zeroed).ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>();
+    let given = |names: &[String]| names.iter().map(|c| new.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>();
+    // (each value as `=` has it, -0.0 as 0.0 and 24 hours as a day: `order_keys::one_spelling`; the message shows it as given)
+    let pick = |names: &[String]| given(names)?.iter().map(|c| Ok(crate::order_keys::one_spelling(c)?)).collect::<Result<Vec<_>>>();
     let (values, keys) = (pick(columns)?, pick(key)?);
-    hashed(&values, &keys).or_else(|_| exactly(&values, &keys))
+    let found = hashed(&values, &keys).or_else(|_| exactly(&values, &keys))?;
+    found.map(|i| Ok(shown(&given(columns)?, i))).transpose()
 }
 
-/// `twice` by each row's hash: a million new keys take tens of milliseconds, where hashing each
+/// `twice`'s row by each row's hash: a million new keys take tens of milliseconds, where hashing each
 /// row's bytes in turn (`exactly`) took a fifth of a second. Errs when it can't decide.
-fn hashed(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::arrow::array::ArrayRef]) -> Result<Option<String>> {
+fn hashed(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::arrow::array::ArrayRef]) -> Result<Option<usize>> {
     use datafusion::arrow::array::{make_comparator, DynComparator};
     use datafusion::common::hash_utils::{create_hashes, RandomState};
     let n = values.first().map_or(0, |v| v.len());
@@ -57,14 +59,14 @@ fn hashed(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::arr
         }
         ensure!(equal(&value, i, j), "two values share a hash"); // (rare enough to go over every row again)
         if keys.is_empty() || !equal(&key, i, j) {
-            return Ok(Some(shown(values, i)));
+            return Ok(Some(i));
         }
     }
     Ok(None)
 }
 
-/// `twice` by each row's bytes (`RowConverter`), for what `hashed` can't decide.
-fn exactly(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::arrow::array::ArrayRef]) -> Result<Option<String>> {
+/// `twice`'s row by each row's bytes (`RowConverter`), for what `hashed` can't decide.
+fn exactly(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::arrow::array::ArrayRef]) -> Result<Option<usize>> {
     use datafusion::arrow::row::{RowConverter, SortField};
     let converter = |a: &[datafusion::arrow::array::ArrayRef]| RowConverter::new(a.iter().map(|a| SortField::new(a.data_type().clone())).collect());
     let rows = converter(values)?.convert_columns(values)?;
@@ -81,7 +83,7 @@ fn exactly(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::ar
         let k = key_rows.as_ref().map(|k| k.row(i));
         if let Some(before) = seen.insert(rows.row(i), k) {
             if key_rows.is_none() || before != k {
-                return Ok(Some(shown(values, i)));
+                return Ok(Some(i));
             }
         }
     }
@@ -94,8 +96,8 @@ fn exactly(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::ar
 /// key in one change keep the key's new row.
 pub fn absent(of: &RecordBatch, among: &RecordBatch, key: &[String]) -> Result<datafusion::arrow::array::BooleanArray> {
     use datafusion::arrow::row::{RowConverter, SortField};
-    let columns = |b: &RecordBatch| key.iter().map(|c| b.column_by_name(c).map(crate::order_keys::zeroed).ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>();
-    let mine = columns(of)?; // (-0.0 as 0.0, as in `twice`)
+    let columns = |b: &RecordBatch| key.iter().map(|c| Ok(crate::order_keys::one_spelling(b.column_by_name(c).ok_or_else(|| anyhow::anyhow!("no column {c}"))?)?)).collect::<Result<Vec<_>>>();
+    let mine = columns(of)?; // (each value as `=` has it, as in `twice`)
     let converter = RowConverter::new(mine.iter().map(|a| SortField::new(a.data_type().clone())).collect())?;
     let theirs = columns(among)?.iter().zip(&mine).map(|(a, m)| datafusion::arrow::compute::cast(a, m.data_type())).collect::<std::result::Result<Vec<_>, _>>()?;
     let held: std::collections::HashSet<Vec<u8>> = converter.convert_columns(&theirs)?.iter().map(|r| r.as_ref().to_vec()).collect();

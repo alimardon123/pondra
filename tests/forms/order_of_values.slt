@@ -422,3 +422,61 @@ SELECT count(x ORDER BY y), min(x ORDER BY y), bool_or(x > 1 ORDER BY y) FROM (V
 ----
 2 1 true
 
+# An interval as a key is its span, as `=` has it: 24 hours are the day a row has already
+statement ok
+CREATE TABLE spans(k interval PRIMARY KEY, v int)
+
+statement ok
+INSERT INTO spans VALUES ('1 day', 1), ('1 month', 5)
+
+statement error 23505 duplicate key value violates unique constraint
+INSERT INTO spans VALUES ('24 hours', 2)
+
+statement ok
+INSERT INTO spans VALUES ('24 hours', 2) ON CONFLICT DO NOTHING
+
+query TI
+SELECT k::text, v FROM spans ORDER BY k
+----
+1 day 1
+1 mon 5
+
+statement ok
+INSERT INTO spans VALUES ('24 hours', 2) ON CONFLICT (k) DO UPDATE SET v = spans.v * 10 + excluded.v
+
+query TI
+SELECT k::text, v FROM spans ORDER BY k
+----
+1 day 12
+1 mon 5
+
+statement error 23505 duplicate key value violates unique constraint
+INSERT INTO spans VALUES ('2 days', 1), ('48 hours', 2)
+
+statement ok
+UPDATE spans SET k = '30 days' WHERE k = '1 month'
+
+query TI
+SELECT k::text, v FROM spans ORDER BY k
+----
+1 day 12
+30 days 5
+
+statement ok
+DELETE FROM spans WHERE k = '24 hours'
+
+query I
+SELECT count(*) FROM spans
+----
+1
+
+# A list of them is ordered and counted as each is
+query T
+SELECT array_agg(DISTINCT i ORDER BY i)::text FROM (VALUES (interval '2 days'), ('1 day'), ('2 days')) v(i)
+----
+[1 day, 2 days]
+
+query T
+SELECT string_agg(DISTINCT i::text, ',' ORDER BY i::text) FROM (VALUES (interval '2 days'), ('1 day'), ('2 days')) v(i)
+----
+1 day,2 days

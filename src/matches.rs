@@ -721,9 +721,9 @@ fn keys_of(b: &RecordBatch, part: &[(String, DataType)]) -> Result<Vec<Key>> {
 }
 
 /// The PARTITION BY columns of `b`, cast to their types as keys compare them, -0.0 as 0.0: one partition, as the query
-/// makes them (`order_keys::zeroed`).
+/// makes them (`order_keys::one_spelling`).
 fn part_cols(b: &RecordBatch, part: &[(String, DataType)]) -> Result<Vec<ArrayRef>> {
-    part.iter().map(|(c, t)| Ok(crate::order_keys::zeroed(&cast(b.column_by_name(c).with_context(|| format!("no column {c}"))?, t)?))).collect()
+    part.iter().map(|(c, t)| Ok(crate::order_keys::one_spelling(&cast(b.column_by_name(c).with_context(|| format!("no column {c}"))?, t)?)?)).collect()
 }
 
 fn key_at(cols: &[ArrayRef], row: usize) -> Result<Key> {

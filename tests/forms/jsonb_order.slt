@@ -222,3 +222,6 @@ SELECT id FROM docs WHERE doc->'n' > 'ten'
 statement ok
 DROP TABLE docs
 
+# (through a window's functions a jsonb stays one, and a NULL among an IN list's values too)
+statement ok
+CREATE TABLE jw(id int, d jsonb)

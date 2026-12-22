@@ -8,7 +8,7 @@ use crate::interval_math::span;
 use crate::nested;
 use datafusion::arrow::array::{make_comparator, Array, ArrayRef, AsArray, BinaryArray};
 use datafusion::arrow::compute::{interleave, SortOptions};
-use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Float16Type, Float32Type, Float64Type, IntervalMonthDayNanoType, IntervalUnit};
+use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Float16Type, Float32Type, Float64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::Result;
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
@@ -85,13 +85,32 @@ pub fn best(name: &'static str, greatest: bool) -> ScalarUDF {
     })
 }
 
+/// A column with one spelling of each value, of the column's own type: where `=` calls two of its values one, their bytes are the
+/// same. A float is `zeroed`, an interval whole months of 30 days, then days of 24 hours, then the time left (`24:00:00` is
+/// `1 day`), and a nested value's children the same. What keys rows by their bytes keys them by this, and keeps the rows as they
+/// are: the rows `set_all` counts, the duplicates a key or UNIQUE refuses (`rules::keys::twice`, `absent`), the rows ON CONFLICT DO
+/// NOTHING keeps (`change::first_of_each`), a kept view's top-N keys (`top`), MATCH_RECOGNIZE's partitions (`matches::Keys`), an
+/// as-of join's keys (`asof::keys_of`), a view's versions by key (`versions::Fold`), a run's rows against its view's
+/// (`rerun::diff`), the groups a merge marks (`views::rework`) and the keys a transaction locks (`txn::key_columns`).
+pub fn one_spelling(a: &ArrayRef) -> Result<ArrayRef> {
+    match a.data_type() {
+        DataType::Interval(IntervalUnit::MonthDayNano) => Ok(Arc::new(a.as_primitive::<IntervalMonthDayNanoType>().unary::<_, IntervalMonthDayNanoType>(one_interval))),
+        t if t.is_nested() && nested::holds(t, &plain_leaf) => nested::rebuilt(a, t, &|c, _| one_spelling(c)),
+        _ => Ok(zeroed(a)),
+    }
+}
+
+/// The interval of `i`'s span as whole months, whole days and the time left; `i` itself past the months one holds.
+fn one_interval(i: IntervalMonthDayNano) -> IntervalMonthDayNano {
+    const DAY: i128 = 86_400_000_000_000;
+    let (days, time) = (span(i) / DAY, (span(i) % DAY) as i64);
+    i32::try_from(days / 30).map_or(i, |months| IntervalMonthDayNano::new(months, (days % 30) as i32, time))
+}
+
 /// A REAL or DOUBLE column with -0.0 made 0.0, any other as it is: the two zeros `=` calls one value get one key wherever rows
-/// are keyed by their bytes or a float's total order. `keys` uses it, and so do the rows `set_all` counts, the duplicates a key or
-/// UNIQUE refuses (`rules::keys::twice`, `absent`), the rows ON CONFLICT DO NOTHING keeps (`change::first_of_each`), a kept view's
-/// top-N keys and order (`top`), MATCH_RECOGNIZE's partitions (`matches::Keys`), an as-of join's keys (`asof::keys_of`), a view's
-/// versions by key (`versions::Fold`), a run's rows against its view's (`rerun::diff`), the groups a merge marks
-/// (`views::rework`) and the values the aggregates that count by value keep (`quantiles::Counts`, `histogram`, `duck_aggs`). A NaN
-/// keeps its bits, as DataFusion's hashes and groups keep them (`one_nan`).
+/// are keyed by their bytes or a float's total order (`one_spelling`, `keys`), and so do the values the aggregates that count by
+/// value keep and show (`quantiles::Counts`, `histogram`, `duck_aggs`). A NaN keeps its bits, as DataFusion's hashes and groups
+/// keep them (`one_nan`).
 pub fn zeroed(a: &ArrayRef) -> ArrayRef {
     match a.data_type() {
         DataType::Float16 => zeroed_of::<Float16Type>(a),
@@ -234,6 +253,22 @@ mod tests {
         check(&a, &[(0, 1, Ordering::Equal), (2, 3, Ordering::Equal), (0, 2, Ordering::Less)]);
         let plain = col("(INTERVAL '1 day'), (INTERVAL '24 hours')");
         check(&plain, &[(0, 1, Ordering::Equal)]);
+    }
+
+    /// Two values share a spelling where their keys are one, and the spelling is of the column's own type.
+    #[test]
+    fn values_equal_as_sql_has_them_share_a_spelling() {
+        let spans = "(INTERVAL '1 day'), (INTERVAL '24 hours'), (INTERVAL '1 month'), (INTERVAL '30 days'), (INTERVAL '-1 day 24 hours'), (INTERVAL '0 days'), (INTERVAL '-36 hours'), (INTERVAL '-1 day -12 hours'), (CAST(NULL AS INTERVAL))";
+        let lists = "(make_array(INTERVAL '1 day')), (make_array(INTERVAL '24 hours')), (make_array(CAST(NULL AS INTERVAL))), (make_array(INTERVAL '25 hours'))";
+        for a in [col(spans), col(lists), col("(0.0::double), (-0.0::double), (1.5::double)"), col("('a'), ('b'), ('a')")] {
+            let (spelled, keys) = (one_spelling(&a).unwrap(), keys(&a).unwrap());
+            assert_eq!(spelled.data_type(), a.data_type());
+            for (i, j) in (0..a.len()).flat_map(|i| (0..a.len()).map(move |j| (i, j))) {
+                assert_eq!(key_at(&spelled, i) == key_at(&spelled, j), key_at(&keys, i) == key_at(&keys, j), "rows {i} and {j}");
+            }
+        }
+        let far = IntervalMonthDayNano::new(i32::MAX, i32::MAX, 0);
+        assert_eq!(one_interval(far), far, "past the months an interval holds, as it is");
     }
 
     #[test]

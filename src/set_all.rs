@@ -295,11 +295,11 @@ struct Counts {
 }
 
 impl Counts {
-    /// The rows' keys as bytes, -0.0 as 0.0 (`order_keys::zeroed`): `=` calls them one value, and the sides' hash
+    /// The rows' keys as bytes, -0.0 as 0.0 (`order_keys::one_spelling`): `=` calls them one value, and the sides' hash
     /// partitioning puts them in one partition, while their bytes differ (12-20 closing run, case 0). The rows kept are
     /// the batch's own, each zero with its sign.
     fn encoded(&self, b: &RecordBatch, keys: &Exprs) -> Result<Rows> {
-        let columns = keys.iter().map(|k| Ok(crate::order_keys::zeroed(&k.evaluate(b)?.into_array(b.num_rows())?))).collect::<Result<Vec<_>>>()?;
+        let columns = keys.iter().map(|k| crate::order_keys::one_spelling(&k.evaluate(b)?.into_array(b.num_rows())?)).collect::<Result<Vec<_>>>()?;
         Ok(self.rows.convert_columns(&columns)?)
     }
 

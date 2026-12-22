@@ -10,6 +10,7 @@
 use crate::pg_functions::MARK;
 use crate::pg_json_make::{as_text, jsonb_text, parse, text_at, write, Node};
 use datafusion::arrow::array::{Array, ArrayRef, BinaryBuilder, StringBuilder};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -19,9 +20,10 @@ use std::sync::Arc;
 /// Whether a column or a value is a jsonb.
 pub fn is(f: &Field) -> bool { f.metadata().get(MARK).is_some_and(|m| m == "jsonb") }
 
-/// A quoted text beside a jsonb, read as one (22P02 where it isn't); None for anything else.
+/// A quoted text beside a jsonb, read as one (22P02 where it isn't), or a NULL; None for anything else.
 pub fn quoted(e: &Expr) -> Option<Result<Expr>> {
     match e {
+        Expr::Literal(v, _) if v.is_null() => Some(Ok(Expr::Literal(ScalarValue::Utf8(None), None))),
         Expr::Literal(v, _) => v.try_as_str().flatten().map(|s| Ok(Expr::Literal(ScalarValue::Utf8(Some(jsonb_text(s)?)), None))),
         Expr::Cast(c) if c.field.data_type().is_string() => quoted(&c.expr),
         _ => None,
@@ -138,7 +140,7 @@ fn number_into(out: &mut Vec<u8>, n: &str) {
 
 fn sames(texts: &ArrayRef) -> Result<ArrayRef> {
     if (0..texts.len()).all(|i| texts.is_null(i) || !text_at(texts, i).contains('.')) {
-        return Ok(texts.clone());
+        return Ok(cast(texts, &DataType::Utf8)?); // (the type it says: its texts may be views)
     }
     let mut out = StringBuilder::new();
     for i in 0..texts.len() {
@@ -229,5 +231,15 @@ mod tests {
                 assert_eq!(sames.value(i) == sames.value(j), a == b, "{x} beside {y}");
             }
         }
+    }
+
+    #[test]
+    fn a_key_is_of_the_type_it_says_whatever_its_texts_are() {
+        for (texts, orders) in [([Some("1"), None], true), ([Some("1"), None], false), ([Some("1.0"), None], false)] {
+            let texts: ArrayRef = Arc::new(datafusion::arrow::array::StringViewArray::from(texts.to_vec()));
+            let made = if orders { super::keys(&texts) } else { super::sames(&texts) }.unwrap();
+            assert_eq!((made.data_type(), made.is_null(0), made.is_null(1)), (if orders { &DataType::Binary } else { &DataType::Utf8 }, false, true));
+        }
+        assert!(matches!(quoted(&Expr::Literal(ScalarValue::Null, None)), Some(Ok(Expr::Literal(ScalarValue::Utf8(None), None)))));
     }
 }

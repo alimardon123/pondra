@@ -3943,10 +3943,12 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
         false => keys.iter().map(|k| s.index_of(k)).collect::<Result<_, _>>()?,
     };
     // (one converter per pair, so the rows of old and new compare)
+    // (a key as `=` has it, -0.0 as 0.0 and 24 hours as a day; the rest of a row is another where an interval is written another way)
+    let spelled = |i: usize, c: &ArrayRef| if at.contains(&i) && !keys.is_empty() { crate::order_keys::one_spelling(c) } else { Ok(crate::order_keys::zeroed(c)) };
     let pair = |cols: &[usize], new: &RecordBatch| -> Result<(datafusion::arrow::row::Rows, datafusion::arrow::row::Rows)> {
         let c = RowConverter::new(cols.iter().map(|&i| SortField::new(s.field(i).data_type().clone())).collect())?;
-        let get = |b: &RecordBatch| cols.iter().map(|&i| crate::order_keys::zeroed(b.column(i))).collect::<Vec<ArrayRef>>(); // (-0.0 is 0.0, as `=` has it)
-        Ok((c.convert_columns(&get(&old))?, c.convert_columns(&get(new))?))
+        let get = |b: &RecordBatch| cols.iter().map(|&i| spelled(i, b.column(i))).collect::<datafusion::common::Result<Vec<ArrayRef>>>();
+        Ok((c.convert_columns(&get(&old)?)?, c.convert_columns(&get(new)?)?))
     };
     let (old_key, new_key) = pair(&at, &new)?;
     let mut by_key: HashMap<&[u8], Vec<usize>> = HashMap::new();

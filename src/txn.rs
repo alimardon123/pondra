@@ -3413,9 +3413,9 @@ fn keys_of(b: &RecordBatch, key: &[String]) -> Result<Keys> {
     Ok((0..b.num_rows()).map(|i| cols.iter().map(|c| c.as_string::<i32>().value(i).to_string()).collect()).collect())
 }
 
-/// A batch's key columns as text, -0.0 as 0.0, one key as `=` has it (`zeroed`).
+/// A batch's key columns as text, one key as `=` has it, -0.0 as 0.0 (`one_spelling`).
 fn key_columns(b: &RecordBatch, key: &[String]) -> Result<Vec<ArrayRef>> {
-    key.iter().map(|k| Ok(datafusion::arrow::compute::cast(&crate::order_keys::zeroed(b.column_by_name(k).with_context(|| format!("no key column {k}"))?), &DataType::Utf8)?)).collect()
+    key.iter().map(|k| Ok(datafusion::arrow::compute::cast(&crate::order_keys::one_spelling(b.column_by_name(k).with_context(|| format!("no key column {k}"))?)?, &DataType::Utf8)?)).collect()
 }
 
 // ---------------------------------------------------------------- locking reads (SELECT … FOR UPDATE)

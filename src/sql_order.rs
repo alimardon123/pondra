@@ -210,7 +210,7 @@ fn wanted(e: &Expr, schema: &DFSchema) -> bool {
             ("greatest" | "least", [x, rest @ ..]) => !rest.is_empty() && rest.iter().all(|y| matches!(both(x, y, schema, ORDER), Some(By::Type))),
             _ => false,
         },
-        Expr::AggregateFunction(f) => needless(f) || sorts(&f.params.order_by) || counted_once(f, schema) || once(f, schema).is_some() || extreme(f.func.name(), f.params.args.first(), schema).is_some(),
+        Expr::AggregateFunction(f) => needless(f) || f.params.order_by.iter().any(|k| !stays(f, k, schema) && sort_key(&k.expr, schema).is_some()) || counted_once(f, schema) || once(f, schema).is_some() || extreme(f.func.name(), f.params.args.first(), schema).is_some(),
         Expr::WindowFunction(f) => {
             let keys = !(offset(&f.params.window_frame) && f.params.order_by.iter().any(|k| field(&k.expr, schema).is_some_and(|f| keyed(&f))));
             keys && (sorts(&f.params.order_by) || f.params.partition_by.iter().any(|p| sort_key(p, schema).is_some())) || extreme(f.fun.name(), f.params.args.first(), schema).is_some()
@@ -218,6 +218,10 @@ fn wanted(e: &Expr, schema: &DFSchema) -> bool {
         _ => false,
     }
 }
+
+/// Whether the key `k` a DISTINCT aggregate `f` is ordered by is a value it is given and keeps as it is (`array_agg(DISTINCT i ORDER
+/// BY i)` of an interval): the two have to stay one expression, so `k` stays the value.
+fn stays(f: &AggregateFunction, k: &SortKey, schema: &DFSchema) -> bool { f.params.distinct && f.params.args.contains(&k.expr) && !counted_once(f, schema) }
 
 /// Whether a DISTINCT aggregate takes two spellings of one value for two: any aggregate over a float (its key is the value,
 /// -0.0 as 0.0), a count over the rest (whose keys are of another type).
@@ -302,7 +306,11 @@ fn keyed_in(e: Expr, schema: &DFSchema) -> Result<Expr> {
         Expr::AggregateFunction(mut f) => {
             match needless(&f) {
                 true => f.params.order_by.clear(),
-                false => sort_keys(&mut f.params.order_by, schema),
+                false => {
+                    let mut keys = std::mem::take(&mut f.params.order_by);
+                    keys.iter_mut().filter(|k| !stays(&f, k, schema)).for_each(|k| sort_keys(std::slice::from_mut(k), schema));
+                    f.params.order_by = keys;
+                }
             }
             if counted_once(&f, schema) {
                 f.params.args = f.params.args.into_iter().map(|x| same_key(x, schema)).collect::<Result<_>>()?;
