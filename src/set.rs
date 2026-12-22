@@ -258,15 +258,19 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
     }
     let session = crate::temp::current();
     let session = || session.clone().context(NO_SESSION);
-    // `USE` and `SET SCHEMA` set the session's search path (`path.rs`). sqlparser reads neither, so
+    // `USE` sets the session's database and search path, and `SET SCHEMA` its path (`path.rs`). sqlparser reads neither, so
     // they are taken here. The session is looked for first: a USE with none says so, by name.
     if crate::path::is_use(sql) {
         let session = session()?;
-        set(&session, "search_path", crate::path::use_of(lake, sql, scope).await?, false)?;
+        let (database, path) = crate::path::use_of(lake, sql, scope).await?;
+        change(&session, false, |x| {
+            x.insert(DATABASE.into(), database.clone());
+            x.insert(PATH.into(), path.clone());
+        })?;
         return Ok(Done::Said(Kind::new("USE")));
     }
     if let Some(schema) = crate::path::set_schema(sql) {
-        set(&session()?, "search_path", schema, false)?;
+        set(&session()?, PATH, schema, false)?;
         return Ok(Done::Said(Kind::new("SET")));
     }
     // `UNLISTEN *`, which a pool sends as it resets a connection (asyncpg): nobody listens here (LISTEN is refused:
@@ -499,7 +503,11 @@ fn reset(session: &str, variable: Option<&str>, local: bool) -> Result<bool> {
     if n.starts_with("datafusion.") {
         datafusion::config::ConfigField::reset(&mut datafusion::config::ConfigOptions::new(), &n)?; // (a name DataFusion has)
     }
-    let names = if n == DIALECT { vec![DIALECT, "language"] } else { vec![n.as_str()] }; // (the dialect's setting names the language too)
+    let names = match n.as_str() {
+        DIALECT => vec![DIALECT, "language"], // (the dialect's setting names the language too)
+        PATH => vec![PATH, DATABASE], // (back in the database it began in, past any USE)
+        n => vec![n],
+    };
     change(session, local, |x| {
         for n in &names {
             match start.get(*n) {
@@ -552,6 +560,21 @@ fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
         ast::DiscardObject::PLANS => {} // (a session keeps no plan: each statement is planned as it runs)
     }
     Ok(())
+}
+
+/// The setting a session's path of schemas is kept as.
+const PATH: &str = "search_path";
+
+/// What the database a session is in is kept as, beside its settings, so that what undoes a SET (a ROLLBACK, RESET ALL,
+/// DISCARD ALL) undoes a USE alike: the one its Postgres client connected to, or its last USE's. No setting's name has a
+/// bracket: no client sets it, and SHOW lists none.
+const DATABASE: &str = "(database)";
+
+/// The database the current session was put in and its `search_path`, where it has either: in one look, as every statement asks
+/// (`path::current`).
+pub(crate) fn place() -> (Option<String>, Option<String>) {
+    let kept = |x: &Session| Some((x.settings.get(DATABASE).cloned(), x.settings.get(PATH).cloned()));
+    crate::temp::here().and_then(|n| n.at.peek(&n.name, kept)).unwrap_or_default()
 }
 
 /// A setting's name as kept: lower case, a session setting's by its own name (`worker_threads` is `threads`), or the

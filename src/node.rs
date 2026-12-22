@@ -17780,6 +17780,123 @@ mod tests {
         crate::memory_lake::forget_memory(&app.lake.url);
     }
 
+    /// A session is in the database it connected to whatever schemas it sets, as Postgres's is: with an attached one's name in
+    /// `dbname`, a `SET search_path` moved it to this lake, silently, so a restored dump's tables were made here (every dump
+    /// sets it to nothing first).
+    #[cfg(all(unix, feature = "doors"))]
+    #[test]
+    fn a_session_stays_in_the_database_it_connected_to() { on_a_deep_stack(stays_in_its_database_steps) }
+
+    #[cfg(all(unix, feature = "doors"))]
+    async fn stays_in_its_database_steps() {
+        let net = crate::sim::net::Net::new();
+        let dials = crate::node_state::Given { dial: Some(net.dial("here")), ..Default::default() };
+        let (here, marks) = lake_app_on(super::native_with(true, crate::settings::Values::now(), None, &dials)).await;
+        let (shop, shop_marks) = lake_app().await;
+        answers_at(&shop, &net, "shop").await;
+        // (this lake has all that a name of the dump's could be taken for, and a schema that shop hasn't)
+        let made = [(&shop, "CREATE SCHEMA app"), (&shop, "CREATE SEQUENCE t_id_seq"), (&here, "CREATE SCHEMA app"), (&here, "CREATE SCHEMA crm"), (&here, "CREATE SEQUENCE t_id_seq")];
+        for (app, sql) in made {
+            Box::pin(in_session(app, "made", sql)).await.unwrap_or_else(|e| panic!("{e:#}"));
+        }
+        // (attached as a node opens it, by its bucket: what is written there goes to its leader over `net`)
+        let theirs = crate::store::Lake::open(&shop.lake.url, false, false, here.lake.node.clone()).await.unwrap();
+        here.lake.attach("shop", theirs).unwrap();
+        let door = door(&here);
+
+        // What a dump's file does, through the simple protocol as psql sends it.
+        let (mut dump, _) = Client::open(&door, &[("user", "ann"), ("database", "shop")]).await;
+        assert_eq!(dump.value("SELECT current_database()").await, "shop");
+        for sql in [
+            "SELECT pg_catalog.set_config('search_path', '', false)",
+            "CREATE TABLE public.t (id INTEGER NOT NULL, v TEXT)",
+            "CREATE TABLE app.u (id INTEGER)",
+            "INSERT INTO app.u VALUES (3)",
+        ] {
+            let told = dump.ask(sql).await;
+            assert!(!told.iter().any(|m| m.starts_with("E ")), "{sql}: {told:?}");
+        }
+        dump.write(Some(b'Q'), b"COPY public.t (id, v) FROM stdin;\0").await;
+        dump.write(Some(b'd'), b"1\tone\n2\ttwo\n").await;
+        dump.write(Some(b'c'), &[]).await;
+        assert_eq!(dump.answered().await, ["C COPY 2", "Z I"]);
+        assert_eq!(dump.value("SELECT pg_catalog.setval('public.t_id_seq', 7, true)").await, "7");
+        // (what shop's own node alone can do, and a schema that only this lake has: refused, never done here)
+        for (sql, code, words) in [
+            ("ALTER SEQUENCE public.t_id_seq OWNED BY public.t.id", "0A000", "shop.public.t_id_seq is an attached lake's sequence"),
+            ("ALTER SEQUENCE public.t_id_seq RESTART WITH 70", "0A000", "shop.public.t_id_seq is an attached lake's sequence"),
+            ("CREATE TABLE crm.t (id INTEGER)", "3F000", "no schema crm"),
+        ] {
+            let told = dump.ask(sql).await;
+            assert!(told[0].starts_with(&format!("E {code} ")) && told[0].contains(words), "{sql}: {told:?}");
+        }
+        assert_eq!(dump.value("SELECT current_database()").await, "shop");
+        assert_eq!(in_session_rows(&shop, "after", "SELECT count(*), max(v), max(u.id) FROM public.t, app.u").await.unwrap(), "2 two 3");
+        for sql in ["SELECT * FROM public.t", "SELECT * FROM app.u", "SELECT * FROM crm.t"] {
+            assert_eq!(in_session_rows(&here, "after", sql).await.map_err(|e| crate::codes::of(&e)), Err("42P01"), "{sql}: none here");
+        }
+        for (app, next) in [(&shop, "8"), (&here, "1")] {
+            assert_eq!(in_session_rows(app, "after", "SELECT nextval('t_id_seq')").await.unwrap(), next, "this lake's own never moved");
+        }
+
+        // Every way to set the path, and to undo it, as Postgres 16 answers a session that began with this one.
+        let (mut client, _) = Client::open(&door, &[("user", "ann"), ("database", "shop"), ("options", "-c search_path=app")]).await;
+        for (statements, at) in [
+            ("SELECT 1", "shop app"),
+            ("SET search_path = public", "shop public"),
+            ("SET search_path TO DEFAULT", "shop app"),
+            ("SET SCHEMA 'public'", "shop public"),
+            ("RESET search_path", "shop app"),
+            ("SELECT set_config('search_path', 'public', false)", "shop public"),
+            ("BEGIN; SET search_path = app; ROLLBACK", "shop public"),
+            ("BEGIN; SET LOCAL search_path = app; COMMIT", "shop public"),
+            ("BEGIN; SELECT set_config('search_path', 'app', true); COMMIT", "shop public"),
+            ("RESET ALL", "shop app"),
+            ("SET search_path = public; DISCARD ALL", "shop app"),
+            // (Pondra's own, which leaves the database: by its name, until what undoes a SET undoes it. This lake's is `memory`)
+            ("USE DATABASE memory", "memory public"),
+            ("SET search_path = app", "memory app"),
+            ("BEGIN; USE DATABASE shop; ROLLBACK", "memory app"),
+            ("RESET search_path", "shop app"),
+            ("USE DATABASE memory; RESET ALL", "shop app"),
+            ("USE DATABASE memory; DISCARD ALL", "shop app"),
+            ("USE SCHEMA public", "shop public"),
+        ] {
+            for sql in statements.split("; ") {
+                let told = client.ask(sql).await;
+                assert!(!told.iter().any(|m| m.starts_with("E ")), "{sql}: {told:?}");
+            }
+            assert_eq!(client.value("SELECT current_database() || ' ' || current_schema()").await, at, "{statements}");
+        }
+        // (the catalog shows the path's own tables by their names, and a prepared statement reads them)
+        let visible = "SELECT string_agg(relname, ' ' ORDER BY relname) FROM pg_class WHERE pg_table_is_visible(oid) AND relname IN ('t', 'u')";
+        for (path, seen, count) in [("app", "u", "SELECT count(*) FROM u"), ("public", "t", "SELECT count(*) - 1 FROM t")] {
+            assert_eq!(client.prepared(&format!("SET search_path = {path}")).await, ["C SET", "Z I"]);
+            assert_eq!(client.value("SHOW search_path").await, path);
+            assert_eq!(client.value(visible).await, seen);
+            assert_eq!(client.prepared(count).await, ["D 1", "C SELECT 1", "Z I"]);
+        }
+
+        // Over HTTP, a session that a USE put there.
+        for (sql, at) in [("USE shop", "shop public"), ("SET search_path = app", "shop app"), ("SET search_path = ''", "shop public"), ("RESET search_path", "memory public")] {
+            Box::pin(in_session(&here, "http", sql)).await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(in_session_rows(&here, "http", "SELECT current_database(), current_schema()").await.unwrap(), at, "{sql}");
+        }
+        // (and one under WRITES TO BRANCH begins in its branch, and stays there)
+        let mut held = crate::users::Access::granted(vec![]);
+        held.branch = Some(crate::users::Home { name: "shop".into(), base: here.lake.url.clone() });
+        let bot = crate::auth::Principal { name: "bot".into(), scope: crate::rights::Scope::granted(std::sync::Arc::new(held)), ..crate::auth::Principal::of(crate::auth::Role::Write) }.asking();
+        for (sql, at) in [("SELECT 1", "shop public"), ("SET search_path = app", "shop app"), ("SET search_path = ''", "shop public"), ("RESET search_path", "shop public")] {
+            Box::pin(in_session(&here, "bot", sql)).await.unwrap_or_else(|e| panic!("{e:#}"));
+            let path = in_named(&here, "bot", async { crate::path::current(&here.lake, &bot.scope) }).await.unwrap_or_else(|| panic!("{sql}: this lake"));
+            assert_eq!(format!("{} {}", path.database(), path.schema()), at, "{sql}");
+        }
+        for (app, marks) in [(here, marks), (shop, shop_marks)] {
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+    }
+
     /// An ALTER … IF EXISTS of a relation that isn't there is a notice, whatever its actions, and a transaction goes on, as
     /// Postgres 16 answers each of these: a missing schema too, one this transaction dropped, and a statement it hasn't is refused all
     /// the same. One that is there is changed. Who may change nothing is refused alike, there or not.

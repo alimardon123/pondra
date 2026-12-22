@@ -154,3 +154,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `objects`, `learned`, `diff`'s column names: 12-21 audit L2). Quoted names go the same way (`own_ident`): in expressions, select and table aliases, CTE
    names, and a CTE or a name printed alone (`print_cte`, `print_name`); `print`'s doc lists the names it doesn't
    reach. `cargo test --lib text::`, `change::tests::a_relation_key_reads_back_as_the_relation`, `node::tests::a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect`, `node::tests::a_write_its_sessions_dialect_reads_otherwise_is_refused`, `set::tests::a_write_s_placeholders_are_placeholders_in_every_dialect`, `pg::tests::a_binds_value_the_sessions_dialect_reads_otherwise_is_refused`. `tools/prints_check.py` counts the direct prints left (`--baseline` in CI; a new one fails there).
+536. **A session is in one database, and only a `USE` leaves it**, as Postgres's is in the one it connected to: a schema alone in
+   `search_path`, or a path of nothing, is that database's, however it is set (`SET`, `SET LOCAL`, `SET SCHEMA`, `set_config`, a
+   startup's `options`). The database is kept beside the settings (`set::DATABASE`), so what undoes a `SET` (a ROLLBACK, RESET,
+   DISCARD ALL) undoes a `USE`, back to the database the session began in: this lake, the attached one its client named, or its
+   branch (`path::home`). A name of two parts that the database hasn't the schema of is refused there, never this lake's.
+   Kept as `dev.public` in the path, the database was lost at the first `SET search_path`, which every pg_dump file begins with, and the
+   file's tables were made here. `path::tests::a_paths_schemas_are_the_sessions_databases`,
+   `node::tests::a_session_stays_in_the_database_it_connected_to`; `harness.py use`: "a dump restored with dbname=other…".

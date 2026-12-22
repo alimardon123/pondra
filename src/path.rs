@@ -1,4 +1,5 @@
-//! A session's search path (round 34): `USE` and Postgres's `SET search_path`. A session says which
+//! A session's search path (round 34): `USE` and Postgres's `SET search_path`. A session is in one database, the one its
+//! client connected to or its last `USE`'s, and its path names schemas of it: no `SET` leaves it, as in Postgres. It says which
 //! database and schemas its one-part names mean, and that is worked out where SQL comes in: the
 //! session's path is written into the statement's text (`door`), so everything after it (the result
 //! cache, spread queries, the leader's writes, a task's stored body, history) sees full names and
@@ -51,8 +52,8 @@ pub(crate) enum Fam {
     Task,
 }
 
-/// What exists, in each place the path has it: (family, database, name in the lake), and each
-/// database's schemas (for `s.t` in another database). Built for the names one statement uses.
+/// What exists, in each place the path has it: (family, database, name in the lake), and the schemas of the path's database
+/// and of this lake (for `s.t` in another database). Built for the names one statement uses.
 #[derive(Default)]
 struct World {
     names: HashSet<(Fam, String, String)>,
@@ -63,40 +64,42 @@ impl World {
     fn holds(&self, fam: Fam, db: &str, name: &str) -> bool { self.names.contains(&(fam, db.to_string(), name.to_string())) }
 }
 
-/// The path a `search_path` text says: entries split at commas outside quotes, each a schema or a
-/// `database.schema`, quotes taken off and unquoted parts lower-cased. `$user` is left out, and no
-/// entry means this lake's public.
-pub fn parse(here: &str, text: &str) -> Path {
+/// The path a `search_path` text says in a session of database `db`: entries split at commas outside quotes, each a schema of
+/// `db` or a `database.schema`, quotes taken off and unquoted parts lower-cased. `$user` is left out, and no entry means `db`'s
+/// public.
+fn parse(here: &str, db: &str, text: &str) -> Path {
     static ENTRY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:"[^"]*"|[^,"])+"#).expect("a regex"));
     let mut entries: Vec<(String, String)> = ENTRY.find_iter(text).filter_map(|e| match crate::text::parts(e.as_str()).as_slice() {
-        [s] if s.as_str() != "$user" => Some((here.to_string(), s.clone())),
+        [s] if s.as_str() != "$user" => Some((db.to_string(), s.clone())),
         [d, s] => Some((d.clone(), s.clone())),
         _ => None,
     }).collect();
     if entries.is_empty() {
-        entries.push((here.to_string(), PUBLIC.to_string()));
+        entries.push((db.to_string(), PUBLIC.to_string()));
     }
     Path { here: here.to_string(), entries }
 }
 
-/// The path the current session set, if it set one other than this lake's public (else None). A session that set none,
-/// of a principal under WRITES TO BRANCH, starts in its branch once it is attached here (`home`).
+/// The path the current session set, if it is other than this lake's public (else None): its `search_path`'s schemas, in the
+/// database it is in (`set::place`), which is where it began (`home`) until a `USE` names another.
 pub fn current(lake: &Lake, scope: &Scope) -> Option<Path> {
-    // (the lake's name is worked out only where there is a path or a branch: a statement asks this about four times, and
+    // (the lake's name is worked out only where there is a path or a database: a statement asks this about four times, and
     // most sessions have neither)
-    let path = match crate::set::shown("search_path") {
-        Some(text) => parse(&lake_name(lake), &text),
-        None => home(lake, scope)?,
-    };
-    (path != Path::plain(&path.here)).then_some(path)
+    let (database, text) = crate::set::place();
+    let database = database.or_else(|| home(scope));
+    if database.is_none() && text.is_none() {
+        return None;
+    }
+    let here = lake_name(lake);
+    let path = parse(&here, database.as_deref().unwrap_or(&here), text.as_deref().unwrap_or_default());
+    (path != Path::plain(&here)).then_some(path)
 }
 
-/// Where a principal under WRITES TO BRANCH starts (step 6 piece 6d): its branch's public, as `USE DATABASE` puts a
-/// session there (`agent::ready` makes it as it signs in). Its branch, attached or not: one that isn't (it couldn't be
-/// made, or it expired unused) is refused by name (`world`), never read as this lake's (12-05 audit M2). None: this lake's.
-fn home(lake: &Lake, scope: &Scope) -> Option<Path> {
-    let branch = scope.asker().and(scope.branch())?.to_string(); // (a scope with no asker has no home: as before, when no principal asked)
-    Some(Path { here: lake_name(lake), entries: vec![(branch, PUBLIC.to_string())] })
+/// The database a principal under WRITES TO BRANCH starts in (step 6 piece 6d): its branch, as `USE DATABASE` puts a session
+/// there (`agent::ready` makes it as it signs in). Attached or not: one that isn't (it couldn't be made, or it expired unused)
+/// is refused by name (`world`), never read as this lake (12-05 audit M2). None: this lake.
+fn home(scope: &Scope) -> Option<String> {
+    scope.asker().and(scope.branch()).map(str::to_string) // (a scope with no asker has no home: as before, when no principal asked)
 }
 
 /// The refusal of a path's database that isn't attached (detached or dropped since the path was set, or a WRITES TO
@@ -108,15 +111,16 @@ fn unattached(db: &str, scope: &Scope) -> anyhow::Error {
     }
 }
 
-/// This lake's schemas on the current session's path (`public` when none is set): what Postgres's
-/// catalog calls visible (`pg_catalog.rs`). None on one set to nothing, as pg_dump sets it, so that the catalog says every name
+/// `lake`'s schemas on the current session's path (`public` when none is set): what Postgres's
+/// catalog calls visible (`pg_catalog.rs`). `attached`: the name it is attached by here, which the path knows it by. None on one
+/// set to nothing, as pg_dump sets it, so that the catalog says every name
 /// with its schema (a statement still reads public's tables by a bare name: `parse`).
-pub fn schemas_here(lake: &Lake, scope: &Scope) -> Vec<String> {
+pub fn schemas_here(lake: &Lake, attached: Option<&str>, scope: &Scope) -> Vec<String> {
     if crate::set::shown("search_path").is_some_and(|text| text.trim().is_empty()) {
         return vec![];
     }
     match current(lake, scope) {
-        Some(p) => p.entries.iter().filter(|(d, _)| *d == p.here).map(|(_, s)| s.clone()).collect(),
+        Some(p) => p.entries.iter().filter(|(d, _)| d == attached.unwrap_or(&p.here)).map(|(_, s)| s.clone()).collect(),
         None => vec![PUBLIC.into()],
     }
 }
@@ -128,9 +132,9 @@ pub fn is_use(sql: &str) -> bool {
 }
 
 /// `USE crm`, `USE dev`, `USE dev.sales`, `USE DATABASE dev`, `USE CATALOG dev`, `USE SCHEMA sales`
-/// and `USE SCHEMA dev.sales`: the `search_path` text it sets. A name that is neither a database nor
-/// a schema here is refused by name, and so is one that is both.
-pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
+/// and `USE SCHEMA dev.sales`: the database it puts the session in, and the `search_path` text, a schema of it. A name that is
+/// neither a database nor a schema here is refused by name, and so is one that is both.
+pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<(String, String)> {
     static USE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?is)^\s*use\s+(?:(database|catalog|schema)\s+)?({NAME})(?:\s*\.\s*({NAME}))?\s*;?\s*$")).expect("a regex"));
     static WAREHOUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*use\s+warehouse\s+\S").expect("a regex"));
     if WAREHOUSE.is_match(sql) {
@@ -140,9 +144,8 @@ pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
     let kw = m.get(1).map(|k| k.as_str().to_lowercase());
     let first = crate::text::parts(&m[2]).into_iter().next().unwrap_or_default();
     let second = m.get(3).map(|s| crate::text::parts(s.as_str()).into_iter().next().unwrap_or_default());
-    let here = lake_name(lake);
-    let now = current(lake, scope).unwrap_or_else(|| Path::plain(&here));
-    let entry = match (kw.as_deref(), second) {
+    let now = current(lake, scope).unwrap_or_else(|| Path::plain(&lake_name(lake)));
+    let (database, schema) = match (kw.as_deref(), second) {
         (_, Some(schema)) => {
             schema_in(lake, &first, &schema).await?;
             (first, schema)
@@ -167,7 +170,7 @@ pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
             }
         }
     };
-    Ok(text_of(&here, &[entry]))
+    Ok((database, quoted(&schema)))
 }
 
 /// `SET SCHEMA 'x'` (Postgres's alias of `SET search_path TO x`, which sqlparser doesn't read): x.
@@ -486,18 +489,13 @@ async fn stored_current(lake: &Lake, sql: &str) -> Result<bool> {
 /// A name in SQL: its part as it is when it is a plain lower-case word, quoted otherwise.
 fn plain(p: &str) -> bool { !p.is_empty() && p.chars().enumerate().all(|(i, c)| c == '_' || c.is_ascii_lowercase() || (i > 0 && c.is_ascii_digit())) }
 
-fn quoted(p: &str) -> String { if plain(p) { p.into() } else { crate::text::quoted(p) } }
+fn quoted(p: &str) -> String { if plain(p) && p != "default" { p.into() } else { crate::text::quoted(p) } } // (a setting's bare `default` is none: `set::shown`)
 
 fn qualified(parts: &[String]) -> String { parts.iter().map(|p| quoted(p)).collect::<Vec<_>>().join(".") }
 
 /// A part of a name the path adds, as a SQL identifier.
 fn part(p: &str) -> ObjectNamePart {
     ObjectNamePart::Identifier(if plain(p) { ast::Ident::new(p) } else { ast::Ident::with_quote('"', p) })
-}
-
-/// The `search_path` text of entries: this lake's schemas bare, another database's as `db.schema`.
-fn text_of(here: &str, entries: &[(String, String)]) -> String {
-    entries.iter().map(|(d, s)| if d.as_str() == here { quoted(s) } else { format!("{}.{}", quoted(d), quoted(s)) }).collect::<Vec<_>>().join(", ")
 }
 
 /// A statement in `sql` that changes something whose name the path doesn't place, by its head, and what that is. A
@@ -590,11 +588,16 @@ fn placed(path: &Path, w: &World, fam: Fam, name: &str, creating: bool) -> Optio
 
 /// The parts to put in front of a name of `fam` that is written `parts`. Empty: it stays. None: it
 /// is not a name the path places (a routine or a type nothing on the path has stays as written, so
-/// `run` and the others are never taken for a function of the session's).
+/// `run` and the others are never taken for a function of the session's). In another database `s.t` is its own, where it has the
+/// schema and, of a relation, where only this lake does too: it isn't there then, as Postgres says, and never this lake's of the
+/// name, which a dump's `CREATE TABLE crm.t` would else make. Any other `s.t` stays: `s` may be a database.
 fn resolve(path: &Path, w: &World, fam: Fam, parts: &[String], creating: bool) -> Option<Vec<String>> {
     match parts {
         [n] => pick(path, w, fam, n, creating).map(|e| path.prefix(e)),
-        [s, _] if path.database() != path.here && w.schemas.contains(&(path.database().to_string(), s.clone())) => Some(vec![path.database().to_string()]),
+        [s, _] if path.database() != path.here => {
+            let has = |db: &str| w.schemas.contains(&(db.to_string(), s.clone()));
+            (has(path.database()) || fam == Fam::Relation && has(&path.here)).then(|| vec![path.database().to_string()])
+        }
         _ => None,
     }
 }
@@ -757,6 +760,7 @@ async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, String)], scope: &
             None if !wanted.is_empty() => return Err(unattached(path.database(), scope)), // (its names would be placed in a database that isn't here)
             None => {}
         }
+        w.schemas.extend(ddl::schemas(lake).await?.into_iter().map(|s| (path.here.clone(), s)));
     }
     let single = path.entries.len() == 1;
     for (db, schema) in &path.entries {
@@ -1250,6 +1254,9 @@ mod tests {
         }
     }
 
+    /// The path a session of this lake has: `super::parse`, in the database a session begins in.
+    fn parse(here: &str, text: &str) -> Path { super::parse(here, here, text) }
+
     fn rewrite(path: &Path, w: &World, sql: &str) -> String { rewrite_as(path, w, sql, &Scope::nothing()) }
 
     /// `rewrite`, as a session whose asker is `scope` (`current_word` asks it which door, `unattached` its branch).
@@ -1328,6 +1335,37 @@ mod tests {
         assert_eq!(parse("lake", "CRM").entries, vec![("lake".to_string(), "crm".to_string())]);
     }
 
+    /// In a session of another database, a schema alone is that database's and a path of none its public, as it is Postgres's own
+    /// there; a database is left by its name alone.
+    #[test]
+    fn a_paths_schemas_are_the_sessions_databases() {
+        for (text, entries) in [
+            ("", "dev.public"),
+            (r#""$user""#, "dev.public"),
+            ("public", "dev.public"),
+            (r#""$user", public"#, "dev.public"),
+            ("app", "dev.app"),
+            ("app, public", "dev.app dev.public"),
+            ("lake.crm, app", "lake.crm dev.app"),
+            ("other.sales", "other.sales"),
+        ] {
+            let path = super::parse("lake", "dev", text);
+            assert_eq!(path.entries.iter().map(|(d, s)| format!("{d}.{s}")).collect::<Vec<_>>().join(" "), entries, "{text}");
+            assert_eq!(path.here, "lake", "{text}");
+        }
+        // (a dump sets it to nothing, and names each table with its schema)
+        let (none, w) = (super::parse("lake", "dev", ""), world(&[], &[("dev", "public"), ("dev", "app"), ("lake", "public"), ("lake", "crm")]));
+        for (sql, said) in [
+            ("CREATE TABLE public.t (id INT)", "CREATE TABLE dev.public.t (id INT)"),
+            ("CREATE TABLE t (id INT)", "CREATE TABLE dev.public.t (id INT)"),
+            ("INSERT INTO app.t SELECT * FROM public.u", "INSERT INTO dev.app.t SELECT * FROM dev.public.u"),
+            ("CREATE TABLE crm.t (id INT)", "CREATE TABLE dev.crm.t (id INT)"), // (dev has no schema crm, and says so; this lake's isn't meant)
+            ("SELECT current_database(), current_schema()", "SELECT 'dev' AS current_database, 'public' AS current_schema"),
+        ] {
+            assert_eq!(rewrite(&none, &w, sql), said);
+        }
+    }
+
     #[test]
     fn prefixes() {
         let p = parse("lake", "crm, public");
@@ -1357,6 +1395,9 @@ mod tests {
         let dev = world(&[], &[("dev", "sales")]);
         assert_eq!(resolve(&other, &dev, Fam::Relation, &["sales".to_string(), "u".to_string()], false), Some(vec!["dev".to_string()]));
         assert_eq!(resolve(&other, &dev, Fam::Relation, &["s".to_string(), "u".to_string()], false), None, "not a schema of dev: it may be lake.table");
+        let ours = world(&[], &[("dev", "sales"), ("lake", "crm")]);
+        assert_eq!(resolve(&other, &ours, Fam::Relation, &["crm".to_string(), "u".to_string()], true), Some(vec!["dev".to_string()]), "dev has no crm: never this lake's");
+        assert_eq!(resolve(&other, &ours, Fam::Routine, &["crm".to_string(), "f".to_string()], false), None, "a function is this lake's alone");
         assert_eq!(resolve(&single, &dev, Fam::Relation, &["sales".to_string(), "u".to_string()], false), None, "this lake's own: left as written");
     }
 
@@ -1589,13 +1630,10 @@ mod tests {
         assert_eq!(set_schema("SET search_path TO crm"), None);
         assert!(is_use("  use crm"));
         assert!(!is_use("SELECT 1"));
-        assert_eq!(text_of("lake", &[("lake".to_string(), "crm".to_string())]), "crm");
-        assert_eq!(text_of("lake", &[("dev".to_string(), "public".to_string())]), "dev.public");
-        // (a quote inside a name is doubled, and the text reads back as the same entries)
-        let entries = [("lake".to_string(), "a\"b".to_string()), ("d\"e".to_string(), "Sales".to_string())];
-        let text = text_of("lake", &entries);
-        assert_eq!(text, r#""a""b", "d""e"."Sales""#);
-        assert_eq!(parse("lake", &text).entries, entries.to_vec(), "{text}");
+        assert_eq!((quoted("crm"), quoted("My Crm"), quoted("default")), ("crm".to_string(), r#""My Crm""#.to_string(), r#""default""#.to_string()));
+        // (a quote inside a name is doubled, and the text reads back as the same schema)
+        assert_eq!(quoted("a\"b"), r#""a""b""#);
+        assert_eq!(parse("lake", &quoted("a\"b")).entries, vec![("lake".to_string(), "a\"b".to_string())]);
         assert_eq!(qualified(&["a\"b".to_string(), "t".to_string()]), r#""a""b".t"#);
     }
 }
