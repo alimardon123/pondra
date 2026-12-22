@@ -506,7 +506,7 @@ async fn write(app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Sent>) {
 async fn flush(app: &App, producer: &str, seq: &mut u64, made: &mut bool, lines: &[Line], dones: Vec<Option<tokio::sync::oneshot::Sender<()>>>) {
     *seq += 1;
     for attempt in 0.. {
-        match append(app, producer, *seq, lines, made).await {
+        match append(&crate::history::through(app), producer, *seq, lines, made).await {
             Ok(()) => {
                 dones.into_iter().flatten().for_each(|d| { let _ = d.send(()); });
                 WRITTEN.notify_waiters();

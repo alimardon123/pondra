@@ -518,6 +518,9 @@ impl Node {
             let _ = held.replica.set(r.clone()); // (what a handover hands: `Node::handing_over`)
         }
         let app = node::start_app(lake.clone(), cluster.clone(), replica.clone(), &start).await?;
+        if let Some(from) = handover.as_ref().and_then(|h| h.from.upgrade()) {
+            history::hand(&from, &app);
+        }
         tr("the app");
         if leader && !lives {
             // (a guest that leads its lake runs no leader's loop to raise it, `format::raise`: it moves on as it opens)
@@ -643,8 +646,13 @@ impl Node {
     }
 
     /// The node that claimed, once the node beside it leads (`kept::retire`): until its requests and spread parts answered
-    /// (`cluster::retire`).
-    pub(crate) async fn retire(&self) { crate::cluster::retire(self.here()).await }
+    /// (`cluster::retire`), and what they left for the history and the audit log is written (`history::hand`).
+    pub(crate) async fn retire(&self) {
+        crate::cluster::retire(self.here()).await;
+        if let Some(lake) = self.held.lake.get() {
+            history::end_writers(lake).await;
+        }
+    }
 
     /// Drains the node before its stop (`drain::drain`): it stops being ready, turns new requests away, and waits for the
     /// ones in flight and the transactions at work, rolling back the others (ADR-079).
