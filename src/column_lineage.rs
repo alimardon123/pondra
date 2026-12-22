@@ -96,8 +96,9 @@ impl<'a> Around<'a> {
         let table = |name: &str, columns: &DFSchema| columns.fields().iter().map(|f| Sources::from([(name.to_string(), f.name().clone())])).collect();
         let mut out = match plan {
             // (a table read as the plan that works its rows out: its own columns, not those of the files under it; a query read
-            // as it was, `(SELECT …) AT (…)`, is that query's)
-            LogicalPlan::SubqueryAlias(a) if past(&a.alias).is_none_or(|p| p.query.is_none()) && self.worked_out.get(&a.alias).is_some_and(|p| *p == *a.input) => local(&a.alias, self.catalog).map_or_else(Vec::new, |name| table(&name, &a.schema)),
+            // as it was, `(SELECT …) AT (…)`, is that query's. A past read's name is one no query writes, and one inside such a
+            // query is in its session alone, not in `worked_out`)
+            LogicalPlan::SubqueryAlias(a) if past(&a.alias).map_or_else(|| self.worked_out.get(&a.alias).is_some_and(|p| *p == *a.input), |p| p.query.is_none()) => local(&a.alias, self.catalog).map_or_else(Vec::new, |name| table(&name, &a.schema)),
             LogicalPlan::TableScan(s) => match (self.step(&s.table_name), local(&s.table_name, self.catalog)) {
                 (Some(rows), _) => (0..width).filter_map(|i| rows.get(s.projection.as_ref().map_or(i, |p| p[i])).cloned()).collect(),
                 (None, Some(name)) => table(&name, &s.projected_schema),
