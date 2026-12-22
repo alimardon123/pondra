@@ -19,9 +19,10 @@
 //! dropped already are never looked up (`unread::Sifts`).
 //!
 //! No row a join would keep is dropped, since the filter is the join's own; an error in working it out (a key that is an
-//! expression, for a value no row has) lets it go. Only a join that builds one table is asked (`CollectLeft`): its probe
-//! side is read once that is built. The plan's text is as it was. A plan run again has joins that make no filter
-//! (`keys_below`), so its scans are told nothing: DataFusion resets a recursive query's before its first run too.
+//! expression, for a value no row has) lets it go, and one that would come out another way for the same value (`random()`)
+//! is never asked for. Only a join that builds one table is asked (`CollectLeft`): its probe side is read once that is
+//! built. The plan's text is as it was. A recursive query's step is reset before its first run too, and a join that is
+//! makes no filter (`keys_below`), so its scans are told nothing; any other plan run again joins the rows it did.
 use crate::in_turn::{trues, Kept, Term};
 use crate::narrow::{wide, Base};
 use crate::unread::{Cell, Unread};
@@ -31,9 +32,10 @@ use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Field, Schema, Sch
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{JoinType, Result};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::DynamicFilterTracking;
-use datafusion::physical_expr_common::physical_expr::snapshot_physical_expr;
+use datafusion::physical_expr_common::physical_expr::{is_volatile, snapshot_physical_expr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::buffer::BufferExec;
@@ -60,7 +62,8 @@ const LONG: usize = 1 << 17;
 /// The values a filter is worked out for in one go (whole words of bits).
 const PART: usize = 8192;
 
-/// The parts of them a partition works out before each batch it reads, while some are left: about a millisecond.
+/// The parts of them a partition works out before each batch it reads, while some are left, at most: about a millisecond. One
+/// at first, then as many as are done already, so a query that ends after a few batches (a LIMIT's) has made few of them.
 const PARTS_A_BATCH: usize = 32;
 
 /// The rows looked up before a filter is judged by them.
@@ -117,8 +120,6 @@ impl KeptKeys {
         KeptKeys { values, filter, made: OnceLock::new(), looked: AtomicU64::new(0), kept: AtomicU64::new(0), off: AtomicBool::new(false) }
     }
 
-    pub fn filter(&self) -> &Arc<dyn PhysicalExpr> { &self.filter }
-
     /// The bits once all are made: None until then, or once the filter is let go.
     fn bits(&self) -> Option<&[AtomicU64]> {
         if self.off.load(Relaxed) {
@@ -130,7 +131,7 @@ impl KeptKeys {
         let Some(bits) = self.made.get_or_init(|| Bits::new(&self.filter, &self.values).unwrap_or(None)) else { return self.let_go() };
         let parts = self.values.span.div_ceil(PART);
         if bits.done.load(Acquire) < parts {
-            for _ in 0..PARTS_A_BATCH {
+            for _ in 0..(bits.begun.load(Relaxed) + 1).min(PARTS_A_BATCH) {
                 let part = bits.begun.fetch_add(1, Relaxed);
                 if part >= parts {
                     break;
@@ -268,9 +269,11 @@ impl PhysicalOptimizerRule for KeysInScan {
             return Ok(plan);
         }
         plan.transform_up(|p| {
-            let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| *j.partition_mode() == PartitionMode::CollectLeft) else { return Ok(Transformed::no(p)) };
+            // (one that keeps each row of its probe side makes no filter for it: a filter that comes down is another step's)
+            let asks = |j: &&HashJoinExec| *j.partition_mode() == PartitionMode::CollectLeft && j.join_type().on_lr_is_preserved().1;
+            let Some(j) = p.downcast_ref::<HashJoinExec>().filter(asks) else { return Ok(Transformed::no(p)) };
             let [(_, key)] = j.on() else { return Ok(Transformed::no(p)) };
-            let Some(column) = only(key) else { return Ok(Transformed::no(p)) };
+            let Some(column) = only(key).map(|c| c.index()) else { return Ok(Transformed::no(p)) };
             let build = j.left().clone();
             let mut rows = None;
             let probe = asked(j.right(), column, &mut || *rows.get_or_insert_with(|| crate::optimize::rows(&build)))?;
@@ -287,25 +290,28 @@ impl PhysicalOptimizerRule for KeysInScan {
     fn schema_check(&self) -> bool { true }
 }
 
-/// The one column `e` reads.
-fn only(e: &Arc<dyn PhysicalExpr>) -> Option<usize> {
+/// The one column whose value alone says what `e` is. (`k + random()` is another each time it is worked out.)
+pub(crate) fn only(e: &Arc<dyn PhysicalExpr>) -> Option<Column> {
     let columns = collect_columns(e);
-    (columns.len() == 1).then(|| columns.iter().next().map(|c| c.index())).flatten()
+    (columns.len() == 1 && !is_volatile(e)).then(|| columns.into_iter().next()).flatten()
 }
 
 /// `plan` with the scans its `column` comes from asked to look up the keys of a join whose build side has `rows` rows;
-/// None where none is. (Which rows go is the filter's say, that DataFusion pushes down as it will: this only tells where
-/// one is wanted.)
+/// None where none is, or where a step between counts its rows (a LIMIT's). (Which rows go is the filter's say, that
+/// DataFusion pushes down as it will: this only tells where one is wanted.)
 fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, rows: &mut dyn FnMut() -> Option<usize>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(scan) = crate::unread::asked(plan, column, rows) {
         return Ok(Some(scan));
     }
+    if plan.fetch().is_some() {
+        return Ok(None);
+    }
     let below = if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
-        p.expr().get(column).and_then(|e| only(&e.expr))
+        p.expr().get(column).and_then(|e| only(&e.expr)).map(|c| c.index())
     } else if let Some(f) = plan.downcast_ref::<FilterExec>() {
         f.projection().as_ref().map_or(Some(column), |p| p.get(column).copied())
-    } else if let Some(a) = plan.downcast_ref::<AggregateExec>().filter(|a| a.group_expr().is_single()) {
-        a.group_expr().expr().get(column).and_then(|(e, _)| only(e))
+    } else if let Some(a) = plan.downcast_ref::<AggregateExec>().filter(|a| a.group_expr().is_single() && a.limit_options().is_none()) {
+        a.group_expr().expr().get(column).and_then(|(e, _)| only(e)).map(|c| c.index())
     } else if let Some(j) = plan.downcast_ref::<HashJoinExec>() {
         // (from its probe side alone: the build side is read before the join above has its keys, or without need)
         let at = j.projection.as_ref().map_or(Some(column), |p| p.get(column).copied());
@@ -337,7 +343,7 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, rows: &mut dyn FnMut() ->
 #[cfg(all(test, feature = "lake"))]
 mod tests {
     use super::*;
-    use crate::unread::tests::{held, ran, session_of};
+    use crate::unread::tests::{held, ran, rows_of, session_of};
     use datafusion::arrow::array::{Date32Array, Decimal128Array, Int16Array, Int32Array, Int64Array, UInt32Array};
     use datafusion::arrow::compute::cast;
     use datafusion::logical_expr::Operator;
@@ -423,13 +429,41 @@ mod tests {
         assert_eq!(left(&null, 1), 8192, "a NULL key is kept");
     }
 
-    /// 160,000 rows: `k` one of 4,000 keys (every third number from 10 on) or NULL, `s` one of 100, `i` counts them, `p` a price;
-    /// and a `dim` of 60 keys of `k`, a NULL among them, `far` of 9 of `s`, `all_k` of every key.
+    /// Of keys of many values, a few parts are worked out before each batch, more each time, and every row goes up till all are.
+    /// One that fails lets the filter go, however far it is.
+    #[test]
+    fn many_values_are_worked_out_a_few_at_a_time() {
+        let wide = Int64Array::from_iter_values((0..5000).map(|i| 50 + i * 7919 % 4999 * 120));
+        let key = held(Arc::new(wide.clone()));
+        let of = |rule: &dyn Fn(Arc<dyn PhysicalExpr>, &Schema) -> Arc<dyn PhysicalExpr>| {
+            let (join, rule) = filter(&DataType::Int64, rule);
+            join.update(rule).unwrap();
+            join.mark_complete();
+            KeptKeys::new(Values { column: 0, of: DataType::Int64, least: 100, span: 600_000 }, join) // (50 is below them)
+        };
+        let keys = of(&|k, s| math(math(k, Operator::Modulo, 1000, s), Operator::Eq, 50, s));
+        let mut calls = 1;
+        while keys.cut(&key, 5000, Kept::All).count(5000) == 5000 {
+            assert_eq!(keys.made.get().unwrap().as_ref().unwrap().begun.load(Relaxed), (1 << calls) - 1, "as many again each time");
+            calls += 1;
+        }
+        assert_eq!(calls, 7, "74 parts");
+        let up: Vec<u32> = (0..5000).filter(|&i| wide.value(i as usize) % 1000 == 50).collect();
+        assert_eq!(picked(keys.cut(&key, 5000, Kept::All), 5000), up);
+        let fails = of(&|k, s| math(binary(lit(1000i64), Operator::Divide, math(k, Operator::Minus, 500_001, s), s).unwrap(), Operator::Gt, 100, s));
+        assert!((0..9).all(|_| fails.cut(&key, 5000, Kept::All).count(5000) == 5000));
+        assert!(fails.off.load(Relaxed));
+    }
+
+    /// 160,000 rows: `k` one of 4,000 keys (every third number from 10 on) or NULL, `s` one of 100, `i` counts them, `o` every
+    /// sixteenth of them, `p` a price; and a `dim` of 60 keys of `k`, a NULL among them, `far` of 9 of `s`, `all_k` of every key,
+    /// `few_o` of 60 of `o`.
     fn session(asked: bool) -> SessionContext {
         let schema = Arc::new(Schema::new(vec![
             Field::new("k", DataType::Int64, true),
             Field::new("s", DataType::Int32, false),
             Field::new("i", DataType::Int64, false),
+            Field::new("o", DataType::Int64, false),
             Field::new("p", DataType::Decimal128(15, 2), false),
         ]));
         let key = |n: i64| 10 + n * 3;
@@ -439,6 +473,7 @@ mod tests {
                 Arc::new(Int64Array::from_iter(of().map(|i| (i % 97 != 0).then_some(key(i * 7919 % 4000))))),
                 Arc::new(Int32Array::from_iter_values(of().map(|i| (i * 31 % 100) as i32))),
                 Arc::new(Int64Array::from_iter_values(of())),
+                Arc::new(Int64Array::from_iter_values(of().map(|i| i / 16))),
                 Arc::new(Decimal128Array::from_iter_values(of().map(|i| (i % 9000) as i128)).with_precision_and_scale(15, 2).unwrap()),
             ];
             RecordBatch::try_new(schema.clone(), columns).unwrap()
@@ -451,6 +486,7 @@ mod tests {
         ]);
         table("far", vec![("s", Arc::new(Int32Array::from_iter_values(0..9))), ("d", Arc::new(Date32Array::from_iter_values(0..9)))]);
         table("all_k", vec![("k", Arc::new(Int64Array::from_iter_values((0..4000).map(key))))]);
+        table("few_o", vec![("o", Arc::new(Int64Array::from_iter_values((0..60).map(|n| n * 100))))]);
         ctx
     }
 
@@ -469,8 +505,13 @@ mod tests {
             ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k)", true),
             ("SELECT dim.name, count(*), sum(p) FROM t JOIN dim ON t.k = dim.k GROUP BY dim.name", true),
             ("SELECT i, p FROM t WHERE k IN (SELECT k FROM dim WHERE name < 20)", true),
-            ("SELECT i, p FROM t WHERE k IN (SELECT k FROM dim WHERE name > 99)", true), // (no key at all)
-            ("SELECT i, p FROM (SELECT k - 1 AS j, i, p FROM t) x JOIN dim ON dim.k = x.j + 1", false), // (a key worked out)
+            ("SELECT i, p FROM t WHERE k IN (SELECT k + 1000000 FROM dim)", true), // (no key of its)
+            ("SELECT i, p FROM (SELECT k - 1 AS j, i, p FROM t) x JOIN dim ON dim.k = x.j + 1", true), // (a key worked out)
+            ("SELECT i, p FROM (SELECT k + CAST(random() * 0 AS BIGINT) AS j, i, p FROM t) x JOIN dim ON dim.k = x.j", false), // (each time anew)
+            ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t LIMIT 1000000) x JOIN dim USING (k)", false), // (it counts its rows)
+            ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) JOIN all_k ON all_k.k = t.k", true),
+            ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) JOIN (SELECT k + 183 AS k FROM dim) d ON d.k = t.k", true),
+            ("SELECT t.k, t.i, dim.name FROM t JOIN dim USING (k) ORDER BY t.k, t.i LIMIT 10", true),
             ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t UNION ALL SELECT * FROM t WHERE i % 2 = 0) x JOIN dim USING (k)", true),
             ("SELECT t.i, t.p FROM t JOIN dim USING (k) JOIN far ON far.s = t.s", true),
             ("SELECT dim.name, x.n FROM dim JOIN (SELECT k, count(p) AS n, max(i) AS i FROM t GROUP BY k) x USING (k)", true),
@@ -487,6 +528,24 @@ mod tests {
             assert_eq!(rows, expected, "{sql}");
             assert!(read(&was) >= 160_000 || sql.contains("RECURSIVE"), "{sql}: {}", read(&was));
             assert_eq!(read(&plan) * 4 < read(&was), few, "{sql}: {} of {}\n{}", read(&plan), read(&was), text(&plan));
+            if !sql.contains("RECURSIVE") {
+                let again = datafusion::physical_plan::execution_plan::reset_plan_states(plan).unwrap();
+                assert_eq!(rows_of(&with, again).await, expected, "{sql}, run again");
+            }
+        }
+    }
+
+    /// A top-N over the column a join asks for skips the batches its bound rules out, as it did: its filter is not the join's.
+    #[tokio::test]
+    async fn a_top_n_over_a_column_looked_up_skips_its_batches_still() {
+        let (with, without) = (session(true), session(false));
+        for sql in [
+            "SELECT t.o, t.i, few_o.o AS f FROM t LEFT JOIN few_o USING (o) ORDER BY t.o, t.i LIMIT 10",
+            "SELECT t.o, t.i FROM t JOIN few_o USING (o) ORDER BY t.o, t.i LIMIT 10",
+        ] {
+            let ((plan, rows), (was, expected)) = (ran(&with, sql).await, ran(&without, sql).await);
+            assert_eq!(rows, expected, "{sql}");
+            assert!(read(&was) < 100_000 && read(&plan) <= read(&was), "{sql}: {} of {}", read(&plan), read(&was));
         }
     }
 

@@ -1540,19 +1540,16 @@ impl DataSource for HotSource {
         if useful.is_empty() {
             return Ok(FilterPushdownPropagation::with_parent_pushdown_result(below));
         }
-        // (a filter over a column a join asked it to look keys up by is shown for that, and skips batches where the column is held in
-        // about its order)
-        let looked_up: Vec<Arc<KeptKeys>> = useful.iter().filter_map(|f| {
-            let columns = datafusion::physical_expr::utils::collect_columns(f);
-            let of = |v: &&Values| columns.len() == 1 && columns.iter().all(|c| c.name() == schema.field(v.column).name());
-            let values = self.asked.iter().find(of).filter(|_| DynamicFilterTracking::classify(f).contains_dynamic_filter())?;
-            Some(Arc::new(KeptKeys::new(values.clone(), f.clone())))
-        }).collect();
-        let by_keys = |f: &Arc<dyn PhysicalExpr>| looked_up.iter().any(|k| Arc::ptr_eq(k.filter(), f));
-        let shown: Vec<_> = self.shown.iter().cloned().chain(useful.iter().filter(|f| by_keys(f) || self.shows(f)).cloned()).collect();
-        let skipping = useful.iter().filter(|f| !by_keys(f) || self.shows(f)).cloned();
-        let predicate = datafusion::physical_expr::conjunction_opt(self.predicate.iter().cloned().chain(skipping));
-        let keys = self.keys.iter().cloned().chain(looked_up.iter().cloned()).collect();
+        // (a filter over a column a join asked it to look keys up by is shown for that: which one is the join's isn't told, so each
+        // is taken for it, and each skips batches too, as a top-N's over that column does)
+        let by_keys = |f: &Arc<dyn PhysicalExpr>| {
+            let key = crate::kept_keys::only(f).filter(|_| DynamicFilterTracking::classify(f).contains_dynamic_filter())?;
+            self.asked.iter().find(|v| schema.field(v.column).name() == key.name())
+        };
+        let looked_up = useful.iter().filter_map(|f| Some(Arc::new(KeptKeys::new(by_keys(f)?.clone(), f.clone()))));
+        let keys = self.keys.iter().cloned().chain(looked_up).collect();
+        let shown: Vec<_> = self.shown.iter().cloned().chain(useful.iter().filter(|f| by_keys(f).is_some() || self.shows(f)).cloned()).collect();
+        let predicate = datafusion::physical_expr::conjunction_opt(self.predicate.iter().cloned().chain(useful));
         let source = HotSource { predicate, pruning: Default::default(), shown: Arc::new(shown), keys: Arc::new(keys), ..self.clone() };
         Ok(FilterPushdownPropagation::with_parent_pushdown_result(below).with_updated_node(Arc::new(source) as Arc<dyn DataSource>))
     }

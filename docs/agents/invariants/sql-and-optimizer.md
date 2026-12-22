@@ -318,4 +318,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 540. **A scan that looks a join's keys up drops only rows the join would drop.** Its bits are the join's own filter worked out for
    every value the key may hold (`kept_keys::KeptKeys`), and nothing is dropped before the join has said its filter is whole. A key
    outside the values the column is known to hold goes up; a filter that keeps a NULL, or errs for a value no row has, is let go, never
-   the query. A plan that runs again (a recursive query's term) is told nothing. `cargo test --lib kept_keys::`
+   the query, and one that isn't the same for the same value (`random()`) is never asked for. A step that counts its rows (a LIMIT's)
+   between the two stops the asking. The scan of a recursive query's term is told nothing: another round has other keys.
+   `cargo test --lib kept_keys::`

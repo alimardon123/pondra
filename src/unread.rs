@@ -25,6 +25,7 @@ use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSe
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use futures::{stream::poll_fn, Stream, StreamExt, TryStreamExt};
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -222,19 +223,22 @@ pub(crate) struct Sift {
     batches: Option<Batches>, // (None: read to the end, or as many rows as were asked for)
     took: usize, // (of them, so far)
     schema: SchemaRef,
+    most: usize,
+    fetch: Option<usize>,
     made: LimitedBatchCoalescer,
+    ready: VecDeque<RecordBatch>, // (those that go up before what `made` holds)
 }
 
 impl Sift {
     /// Of `schema`'s columns, in batches of about `most` rows; `fetch` rows in all.
     pub fn new(batches: Batches, schema: SchemaRef, most: usize, fetch: Option<usize>) -> Sift {
-        Sift { batches: Some(batches), took: 0, made: LimitedBatchCoalescer::new(schema.clone(), most, fetch), schema }
+        Sift { batches: Some(batches), took: 0, made: LimitedBatchCoalescer::new(schema.clone(), most, fetch), ready: VecDeque::new(), most, fetch, schema }
     }
 
     /// Its next batch, of what `cut` leaves of the scan's.
     pub fn poll(&mut self, cx: &mut Context<'_>, cut: &mut dyn FnMut(Unread) -> Result<Unread>) -> Poll<Option<Result<RecordBatch>>> {
         loop {
-            if let Some(b) = self.made.next_completed_batch() {
+            if let Some(b) = self.ready.pop_front().or_else(|| self.made.next_completed_batch()) {
                 return Poll::Ready(Some(Ok(b)));
             }
             let Some(batches) = &mut self.batches else { return Poll::Ready(None) };
@@ -244,7 +248,10 @@ impl Sift {
                 return Poll::Pending;
             }
             let more = match batches.next() {
-                Some(b) => cut(b).and_then(|b| self.push(b)),
+                Some(b) => {
+                    let read = b.rows;
+                    cut(b).and_then(|b| self.push(b, read))
+                }
                 None => Ok(false),
             };
             match more {
@@ -260,12 +267,23 @@ impl Sift {
         }
     }
 
-    /// Takes `b`'s rows, made wide; whether it takes more.
-    fn push(&mut self, b: Unread) -> Result<bool> {
+    /// Takes the rows `b` has left of the `read` it came with, made wide; whether it takes more. A big batch that lost none
+    /// goes up as it is, after what came before it: the rows of a scan nothing is dropped from are never copied.
+    fn push(&mut self, b: Unread, read: usize) -> Result<bool> {
         if b.rows == 0 {
             return Ok(true);
         }
-        Ok(matches!(self.made.push_batch(b.whole(&self.schema)?)?, PushBatchStatus::Continue))
+        let b = b.whole(&self.schema)?;
+        if b.num_rows() < read || read * 2 < self.most || self.fetch.is_some() {
+            return Ok(matches!(self.made.push_batch(b)?, PushBatchStatus::Continue));
+        }
+        if !self.made.is_empty() {
+            let mut before = std::mem::replace(&mut self.made, LimitedBatchCoalescer::new(self.schema.clone(), self.most, None));
+            before.finish()?;
+            self.ready.extend(std::iter::from_fn(|| before.next_completed_batch()));
+        }
+        self.ready.push_back(b);
+        Ok(true)
     }
 }
 
@@ -360,7 +378,12 @@ pub(crate) mod tests {
     /// The query's plan, once run, and its rows (sorted) or its error.
     pub(crate) async fn ran(ctx: &SessionContext, sql: &str) -> (Arc<dyn ExecutionPlan>, String) {
         let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
-        let rows = match datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await {
+        (plan.clone(), rows_of(ctx, plan).await)
+    }
+
+    /// The rows of `plan`, sorted, or its error.
+    pub(crate) async fn rows_of(ctx: &SessionContext, plan: Arc<dyn ExecutionPlan>) -> String {
+        match datafusion::physical_plan::collect(plan, ctx.task_ctx()).await {
             Ok(rows) => {
                 let text = pretty_format_batches(&rows).unwrap().to_string();
                 let mut lines: Vec<&str> = text.lines().collect();
@@ -368,8 +391,29 @@ pub(crate) mod tests {
                 lines.join("\n")
             }
             Err(e) => e.to_string(),
+        }
+    }
+
+    /// The rows of a batch none were dropped from go up as they are, in their order, though a part of a batch came before it.
+    #[test]
+    fn a_batch_nothing_is_dropped_from_is_not_copied() {
+        let batch = |from: i64| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(from..from + 1000)) as ArrayRef)]).unwrap();
+        let all: Vec<RecordBatch> = (0..5).map(|b| batch(b * 1000)).collect();
+        let mut sift = Sift::new(Box::new(all.clone().into_iter().map(Unread::from)), all[0].schema(), 1000, None);
+        let mut n = 0;
+        let mut cut = |b: Unread| {
+            n += 1;
+            let some = UInt32Array::from_iter_values(0..100);
+            b.kept(if n == 1 || n == 4 { Kept::At(some) } else { Kept::All }, None)
         };
-        (plan, rows)
+        let mut got = vec![];
+        while let Poll::Ready(Some(b)) = sift.poll(&mut Context::from_waker(std::task::Waker::noop()), &mut cut) {
+            got.push(b.unwrap());
+        }
+        assert_eq!(got.iter().map(|b| b.num_rows()).collect::<Vec<_>>(), [100, 1000, 1000, 100, 1000]);
+        for (b, of) in [(1, 1), (2, 2), (4, 4)] {
+            assert_eq!(got[b].column(0).to_data().buffers()[0].as_ptr(), all[of].column(0).to_data().buffers()[0].as_ptr(), "not a copy");
+        }
     }
 
     #[tokio::test]
