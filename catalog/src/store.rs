@@ -974,7 +974,7 @@ pub struct TableMeta {
     pub constraints: Vec<crate::table_record::Constraint>,
     /// The id of the last ADD COLUMN that gave the rows there a value (NOT NULL, a DEFAULT, an identity: `ddl::Filled`,
     /// ADR-090). One of the ids a write's rows are held to (`rule_ids`): rows shaped before the column came have no value for
-    /// it, and would read as NULL in it for good, so their write is sent again (invariant 529). (A node from before that writes
+    /// it, and would read as NULL in it for good, so their write is sent again (invariant 535). (A node from before that writes
     /// the entry again drops it: in a rolling upgrade's mix, rows on their way through the ALTER may land without the value.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filled: Option<String>,

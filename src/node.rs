@@ -6184,7 +6184,7 @@ mod tests {
         .await
     }
 
-    /// Rows shaped before an ADD COLUMN that gives each row a value came don't land without it (invariant 529): a transaction's
+    /// Rows shaped before an ADD COLUMN that gives each row a value came don't land without it (invariant 535): a transaction's
     /// INSERT into a table another session gave such a column meanwhile is 40001 at COMMIT. And an ALTER kept until COMMIT, as the
     /// table had no rows, is 40001 where one came meanwhile; with none, it lands with the transaction's own rows, and ROLLBACK
     /// forgets it.

@@ -1207,7 +1207,7 @@ mod log {
         f.checked = true;
         assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "a leader's checked flush is not checked again here");
         assert_eq!(mark(&lake, "leader").await, Some(1));
-        // (a column that gives each row a value came while the rows were on their way: they would read NULL in it for good, 529)
+        // (a column that gives each row a value came while the rows were on their way: they would read NULL in it for good, 535)
         let mut filled = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
         filled.filled = Some("c1".into());
         lake.cat.commit(vec![(table_key("f"), json(&filled))], &[]).await?;

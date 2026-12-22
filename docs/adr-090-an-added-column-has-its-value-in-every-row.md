@@ -26,7 +26,7 @@ engines that read the table's Delta and Iceberg copies.
    `now()` is one instant for all of them. `random()`, `gen_random_uuid()` and `nextval('s')` are each row's own. A
    `SERIAL` or an identity numbers them in the order they were written, and goes on from there.
 4. **`NOT NULL` with no `DEFAULT` is refused while a row is there** (23502, in Postgres's words).
-5. **No row shaped before the column lands after it** (invariant 529). The entry keeps the id of its last such `ADD COLUMN`
+5. **No row shaped before the column lands after it** (invariant 535). The entry keeps the id of its last such `ADD COLUMN`
    (`TableMeta::filled`), one of the ids a write's rows are held to, beside its EXPECTs' and links'. A write on its way
    through the ALTER is shaped again, or refused with 40001.
 6. **`ADD COLUMN c type` alone changes the entry and nothing else**, as before.
