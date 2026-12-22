@@ -4733,20 +4733,14 @@ mod tests {
         Ok(())
     }
 
-    /// A function's rows over an outer column are refused by name (`stray_outer`, SQLSTATE 0A000) through the checked rules
-    /// as they are without them: the refusal is Lateral's, not a look's.
+    /// A function's rows over an outer column answer through the checked rules as they do without them.
     #[tokio::test]
-    async fn a_lateral_refusal_still_refuses() -> anyhow::Result<()> {
+    async fn a_functions_rows_over_an_outer_column_answer_checked() -> anyhow::Result<()> {
         let ctx = checked(crate::optimize::config(SessionConfig::new())).await?;
-        ctx.register_table("t", ctx.sql("SELECT * FROM (VALUES (1, make_array(1, 2, 3))) AS t(id, xs)").await?.into_view())?;
-        let sql = "SELECT t.id, (SELECT count(*) FROM unnest(t.xs)) FROM t";
-        let err = match crate::engine::sql(&ctx, sql).await {
-            Ok(df) => anyhow::Error::from(df.collect().await.expect_err(sql)),
-            Err(e) => e,
-        };
-        assert_eq!(crate::codes::of(&err), "0A000", "{sql}");
-        let words = crate::codes::words(&err);
-        assert!(words.contains("aren't taken yet") && !words.contains("look missed"), "{sql}: {words}");
+        ctx.register_table("t", ctx.sql("SELECT * FROM (VALUES (1, make_array(1, 2, 3)), (2, make_array(7))) AS t(id, xs)").await?.into_view())?;
+        let rows = crate::engine::sql(&ctx, "SELECT t.id, (SELECT count(*) FROM unnest(t.xs)) AS n FROM t ORDER BY id").await?.collect().await?;
+        let text = datafusion::arrow::util::pretty::pretty_format_batches(&rows)?.to_string();
+        assert!(text.contains("| 1  | 3 |") && text.contains("| 2  | 1 |"), "{text}");
         Ok(())
     }
 }
