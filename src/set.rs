@@ -79,6 +79,7 @@ enum Upkeep {
 async fn there(lake: &Lake, tables: &[ast::ObjectName], scope: &crate::rights::Scope) -> Result<()> {
     for name in tables {
         let probe = format!("SELECT 1 FROM {} WHERE false", crate::text::print(name));
+        let probe = crate::path::door(lake, &probe, &Default::default(), scope).await?; // (an ANALYZE's names come here as they were sent)
         // (the probe is Pondra's print of the name, read as Pondra's SQL whatever the session's dialect: `query::for_printed`)
         let planned = async { crate::query::for_printed(crate::query::session_for(lake, &probe, "", None, scope).await?).state().create_logical_plan(&probe).await.map_err(anyhow::Error::from) };
         if let Err(e) = planned.await {
