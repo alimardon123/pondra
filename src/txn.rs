@@ -2164,6 +2164,10 @@ pub fn failing(at: &crate::temp::Sessions, s: &str) -> Option<bool> {
     at.book.lock().unwrap().txns.get(s).map(|t| t.failed.is_some() || t.state != State::Open)
 }
 
+/// How many savepoints session `s`'s transaction has: none out of one.
+#[cfg(feature = "doors")]
+pub fn marks(at: &crate::temp::Sessions, s: &str) -> usize { at.book.lock().unwrap().txns.get(s).map_or(0, |t| t.marks.len()) }
+
 /// The error session `s`'s suspended portal gets where its transaction takes nothing more but its end (`failing`): it failed
 /// (25P02), or it ended while idle (25P03, `Idle::ended`). The Postgres door asks before a portal goes on, since that Execute
 /// never reaches a statement's gate. None when the session's transaction is open, or it has none.

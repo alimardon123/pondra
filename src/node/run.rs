@@ -1478,8 +1478,9 @@ mod tests {
         wire.close();
     }
 
-    /// A portal goes with its transaction (34000 from then on): at its COMMIT, and at the Sync that ends the one a client out
-    /// of a transaction has. The unnamed one goes at a simple Query too.
+    /// A portal goes with its transaction (34000 from then on): at its COMMIT, whether another begins before the next
+    /// ReadyForQuery or not, and at the Sync that ends the one a client out of a transaction has. The unnamed one goes at a
+    /// simple Query too.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_portal_ends_with_its_transaction() {
@@ -1499,6 +1500,47 @@ mod tests {
             (vec![parse("", THREE, &[]), bind("", ""), execute("", 1), SYNC], "1, 2, D 1, s, Z T"),
             (vec![query("SELECT 9")], "T, D 9, C SELECT 1, Z T"),
             (vec![execute("", 1), SYNC], "E 34000, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        for (ends, answered) in [
+            (vec![query("COMMIT; BEGIN")], "C COMMIT, C BEGIN, Z T"),
+            (vec![query("ROLLBACK; BEGIN")], "C ROLLBACK, C BEGIN, Z T"),
+            (vec![query("COMMIT AND CHAIN")], "C COMMIT, Z T"),
+            (vec![query("ROLLBACK AND CHAIN")], "C ROLLBACK, Z T"),
+            (vec![parse("", "COMMIT", &[]), bind("", ""), execute("", 0), parse("", "BEGIN", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, C COMMIT, 1, 2, C BEGIN, Z T"),
+        ] {
+            wire.holds([
+                (vec![query("BEGIN")], "C BEGIN, Z T"),
+                (vec![parse("", THREE, &[]), bind("p", ""), execute("p", 1), SYNC], "1, 2, D 1, s, Z T"),
+                (ends, answered),
+                (vec![execute("p", 1), SYNC], "E 34000, Z E"),
+                (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            ]).await;
+        }
+        wire.close();
+    }
+
+    /// A ROLLBACK TO a savepoint ends the portals made since it, and leaves those made before. One made since a savepoint that
+    /// was released is of the savepoint before that.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rollback_to_a_savepoint_ends_the_portals_made_since() {
+        let mut wire = Wire::open().await;
+        let begun = |portal: &str| vec![parse("", THREE, &[]), bind(portal, ""), execute(portal, 1), SYNC];
+        wire.holds([
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (begun("before"), "1, 2, D 1, s, Z T"),
+            (vec![query("SAVEPOINT a")], "C SAVEPOINT, Z T"),
+            (begun("since"), "1, 2, D 1, s, Z T"),
+            (vec![query("ROLLBACK TO a")], "C ROLLBACK, Z T"),
+            (vec![execute("before", 1), SYNC], "D 2, s, Z T"),
+            (vec![execute("since", 1), SYNC], "E 34000, Z E"),
+            (vec![query("ROLLBACK TO a; SAVEPOINT b")], "C ROLLBACK, C SAVEPOINT, Z T"),
+            (begun("since"), "1, 2, D 1, s, Z T"),
+            (vec![query("RELEASE b; SAVEPOINT b; ROLLBACK TO b")], "C RELEASE, C SAVEPOINT, C ROLLBACK, Z T"),
+            (vec![execute("since", 1), SYNC], "D 2, s, Z T"),
+            (vec![query("ROLLBACK TO a")], "C ROLLBACK, Z T"),
+            (vec![execute("since", 1), SYNC], "E 34000, Z E"),
             (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
         ]).await;
         wire.close();

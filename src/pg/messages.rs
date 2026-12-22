@@ -333,6 +333,7 @@ impl Pg {
         let backend = &self.0;
         let e = backend.copy_ended(named(e));
         backend.rest.lock().unwrap().take();
+        backend.forgotten(client.portal_store()); // (what was done before it was stopped holds: a COMMIT's portals are gone)
         crate::temp::SESSION.sync_scope(backend.named(), || crate::txn::failed(&said(&e)));
         let mut info = ErrorInfo::from(e);
         if client.get_ref().left.is_some() {
@@ -363,8 +364,8 @@ impl Backend {
             Some(false) => TransactionStatus::Transaction,
             Some(true) => TransactionStatus::Error,
         };
-        if status == TransactionStatus::Idle && self.stored.load(std::sync::atomic::Ordering::Relaxed) {
-            client.portal_store().clear_portals();
+        if status == TransactionStatus::Idle {
+            self.end_portals(client.portal_store());
         }
         self.report(client).await?;
         client.set_state(State::ReadyForQuery);

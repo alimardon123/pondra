@@ -92,7 +92,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), sets: Default::default(), told: Default::default(), stored: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Pg(backend, startup, self.cancel.clone()), session))
     }
@@ -160,6 +160,8 @@ struct Backend {
     sessions: Option<Arc<crate::temp::Sessions>>, // (its node's, whose count of settings changed says when to look: `report`)
     sets: std::sync::atomic::AtomicU64,           // (that count, when its client was last told)
     told: std::sync::Mutex<[Option<String>; REPORTED.len()]>, // (what it was told each of `REPORTED` is)
+    marks: std::sync::atomic::AtomicUsize, // (the savepoints its transaction has, as its last word left them: `after_word`)
+    under: std::sync::Mutex<std::collections::HashMap<String, usize>>, // (the portals made since a savepoint, each with how many there were: a ROLLBACK TO ends them. Empty where `marks` is 0)
     stored: std::sync::atomic::AtomicBool, // (pgwire's store ever held a statement or a portal of its: a client that sends only Queries takes none of the store's locks)
 }
 
@@ -182,11 +184,12 @@ impl Drop for Told<'_> {
     fn drop(&mut self) { self.0.lock().unwrap().take(); }
 }
 
-/// What a statement drops of the statements the protocol prepared (a Parse's), as Postgres's does.
+/// What a statement drops of what the protocol keeps, as Postgres's does: the statements a Parse prepared, and the portals.
 enum Forget {
     One(String), // DEALLOCATE name (psycopg sends it as it lets one go)
     All,         // DEALLOCATE ALL
     Everything,  // DISCARD ALL: the portals too
+    Portals(usize), // a transaction's end: every portal (0); a ROLLBACK TO: those made with this many savepoints or more
 }
 
 /// The statements and portals `sql` drops from pgwire's store once it has run (`Backend::forgotten`), as Postgres's
@@ -734,9 +737,47 @@ impl Backend {
         match &f {
             Forget::One(name) => self.forget_statement(store, name),
             Forget::All | Forget::Everything => self.parsed.lock().unwrap().drain().for_each(|n| store.rm_statement(&n)),
+            Forget::Portals(0) => {}
+            Forget::Portals(marks) => self.under.lock().unwrap().retain(|portal, at| {
+                let stays = *at < *marks;
+                if !stays {
+                    store.rm_portal(portal);
+                }
+                stays
+            }),
         }
-        if let Forget::Everything = f {
+        if matches!(f, Forget::Everything | Forget::Portals(0)) {
+            self.end_portals(store);
+        }
+    }
+
+    /// Lets every portal go, as its transaction's end does: one read in part lets go of its query's turn.
+    fn end_portals<S: PortalStore>(&self, store: &S) {
+        if self.stored.load(std::sync::atomic::Ordering::Relaxed) {
             store.clear_portals();
+        }
+        if self.marks.swap(0, std::sync::atomic::Ordering::Relaxed) > 0 {
+            self.under.lock().unwrap().clear();
+        }
+    }
+
+    /// What a transaction's word, done as `status` says, makes of the portals: its end (COMMIT, ROLLBACK, either AND CHAIN) lets
+    /// all of them go, whatever begins next, and a ROLLBACK TO those made since its savepoint, once the word is answered
+    /// (`forgotten`); a RELEASE leaves those made since it to the savepoint before it.
+    fn after_word(&self, status: &crate::answer::Status) {
+        let word = status.kind.as_ref().map_or("", Kind::words);
+        if !["SAVEPOINT", "RELEASE", "COMMIT", "ROLLBACK"].contains(&word) {
+            return;
+        }
+        let marks = self.sessions.as_ref().map_or(0, |at| crate::txn::marks(at, &self.session));
+        self.marks.store(marks, std::sync::atomic::Ordering::Relaxed);
+        match word {
+            "SAVEPOINT" => {}
+            "RELEASE" => self.under.lock().unwrap().retain(|_, at| {
+                *at = marks.min(*at);
+                *at > 0
+            }),
+            _ => *self.forget.lock().unwrap() = Some(Forget::Portals(marks)),
         }
     }
 
@@ -866,6 +907,7 @@ impl Backend {
     /// answer with no columns (a plan that made no batch, a remembered empty answer) is planned for them (`planned_columns`).
     async fn response(&self, whole: crate::answer::Whole, sql: &str, values: &Values, user: &str, format: &Format) -> PgWireResult<Response> {
         if !whole.is_rows() {
+            self.after_word(&whole.status);
             return Ok(done(&whole.status, sql));
         }
         let crate::answer::Whole { schema, rows: batches, status } = whole;
@@ -2624,7 +2666,10 @@ impl ExtendedQueryHandler for Backend {
         let name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
         match message.target_type {
             TARGET_TYPE_BYTE_STATEMENT => self.forget_statement(client.portal_store(), name),
-            TARGET_TYPE_BYTE_PORTAL => client.portal_store().rm_portal(name),
+            TARGET_TYPE_BYTE_PORTAL => {
+                client.portal_store().rm_portal(name);
+                self.under.lock().unwrap().remove(name);
+            }
             kind => return Err(PgWireError::InvalidTargetType(kind)),
         }
         client.feed(PgWireBackendMessage::CloseComplete(CloseComplete::new())).await?;
@@ -2651,6 +2696,10 @@ impl ExtendedQueryHandler for Backend {
             }
             Some(Entry::Empty) => client.portal_store().put_empty_portal(portal_name),
             None => return Err(PgWireError::StatementNotFound(statement_name.to_owned())),
+        }
+        let marks = self.marks.load(std::sync::atomic::Ordering::Relaxed);
+        if marks > 0 {
+            self.under.lock().unwrap().insert(portal_name.to_owned(), marks);
         }
         client.feed(PgWireBackendMessage::BindComplete(BindComplete::new())).await?;
         Ok(())
