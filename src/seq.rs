@@ -18,13 +18,15 @@ use crate::store::{json, table_key, Lake, ObjectId, TableMeta};
 use crate::write::Stmt;
 use anyhow::{bail, ensure, Context};
 use datafusion::arrow::array::{Array, AsArray, Int64Array};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::{exec_err, Result as DfResult};
 use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
+use datafusion::sql::sqlparser::ast;
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use crate::clock::Instant;
 use std::time::Duration;
@@ -254,11 +256,15 @@ async fn read_as(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> {
 
 /// The name `name` freed where only a dropped table's sequence has it (leader): in Postgres that one went with its table, so a
 /// table made again under the name counts in `{table}_{column}_seq` again, from its start. Kept for UNDROP, it takes the first
-/// free `…_seq1`, `…_seq2`, and the dropped tables that count in it say so, in one commit. One read where nothing has the name.
+/// free `…_seq1`, `…_seq2`, and the dropped tables that count in it say so, in one commit. Where the table was made again and
+/// counts in another, the name is that one's (`meant`), so it is taken: nothing moves. One read where nothing has the name.
 pub(crate) async fn make_way(lake: &Lake, name: &str) -> Result<()> {
     let Some(s) = lake.cat.get::<Sequence>(&key(name)).await? else { return Ok(()) };
-    if gone_with(lake, name, &s).await?.is_none() {
-        return Ok(());
+    let Some((_, its)) = gone_with(lake, name, &s).await? else { return Ok(()) };
+    if let Some(its) = its {
+        if lake.cat.get::<Sequence>(&key(&its)).await?.is_some() {
+            return Ok(());
+        }
     }
     let to = free(lake, name, 1).await?;
     let mut puts = vec![];
@@ -576,13 +582,12 @@ impl Moved {
 const MOVED: &str = "moved";
 
 /// `change`, another node's run here at its leader: its answer with the sequences it moved, for the session that asked it there.
-/// It runs in a session of its own, which keeps them till it ends.
-pub async fn telling(lake: &Lake, change: impl std::future::Future<Output = Result<Value>>) -> Result<Value> {
-    let Some(session) = crate::temp::named(lake, Some(crate::temp::of_script(""))) else { return change.await };
-    let out = crate::temp::SESSION.scope(Some(session.clone()), change).await;
+/// It runs in a session of its own (`temp::Named::sent`), which has the settings `set` of that one (`write::ChangeBody`) and
+/// keeps them till it ends.
+pub async fn telling(set: crate::temp::Settings, change: impl std::future::Future<Output = Result<Value>>) -> Result<Value> {
+    let session = crate::temp::Named::sent(set);
+    let mut out = crate::temp::SESSION.scope(Some(session.clone()), change).await?;
     let moved = session.at.peek(&session.name, |x| Some(x.moved.clone())).unwrap_or_default();
-    session.at.end(&session.name);
-    let mut out = out?;
     if let (false, Some(o)) = (moved.is_empty(), out.as_object_mut()) {
         o.insert(MOVED.into(), j!(moved));
     }
@@ -599,9 +604,75 @@ pub fn told(answer: &mut Value, ours: bool) {
     }
 }
 
+/// `currval('s')` and `lastval()` in `stmts`, the change `sql` of `table` for the leader (`change::for_leader`), written in as the
+/// numbers this session has: there it runs in a session of its own (`telling`), which has the numbers the change takes alone.
+/// Refused (0A000) where the change itself moves the sequence asked of (`own`: the table is this lake's, whose sequences are the
+/// session's): what each row would answer goes by the order they are taken in, which only the leader knows.
+pub async fn known(lake: &Lake, own: bool, table: &str, sql: &str, mut stmts: Vec<ast::Statement>, scope: &crate::rights::Scope) -> Result<Vec<ast::Statement>> {
+    if !crate::text::contains_any_ci(sql, &["currval", "lastval"]) {
+        return Ok(stmts);
+    }
+    fn asked(e: &ast::Expr) -> Option<&ast::Function> {
+        let ast::Expr::Function(f) = e else { return None };
+        let name = &f.name.0.last()?.as_ident()?.value;
+        ["currval", "lastval"].iter().any(|n| name.eq_ignore_ascii_case(n)).then_some(f)
+    }
+    let mut said: Vec<(String, String)> = vec![]; // (each call, and the name it gives)
+    let _ = crate::walk::visit_expressions(&stmts, |e| {
+        if let Some(f) = asked(e) {
+            let (call, name) = (crate::text::print(e), crate::text::print(&f.args));
+            if !said.iter().any(|(c, _)| *c == call) {
+                said.push((call, if name == "()" { "NULL".into() } else { name }));
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    if said.is_empty() {
+        return Ok(stmts); // (a name or a string alone)
+    }
+    let words = crate::text::words_of(sql);
+    let (any, moves) = match own {
+        true if calls(sql) => (true, vec![]),
+        true if words.contains("insert") || words.contains("default") => (false, lake.cat.meta(&table_key(table)).await?.map(|m| takes_from(&m)).unwrap_or_default()),
+        _ => (false, vec![]),
+    };
+    let read = said.iter().enumerate().map(|(i, (call, name))| format!("{call} AS v{i}, CAST({name} AS TEXT) AS n{i}")).collect::<Vec<_>>().join(", ");
+    let read = format!("SELECT {read}");
+    let ctx = crate::query::session_for(lake, &read, "", None, scope).await?;
+    let rows = ctx.sql(&crate::sys::planned(&read)?).await?.collect().await?;
+    let row = rows.iter().find(|b| b.num_rows() > 0).context("a row of the session's numbers")?;
+    let mut numbers: HashMap<String, i64> = HashMap::new();
+    for (i, (call, _)) in said.into_iter().enumerate() {
+        let names = datafusion::arrow::compute::cast(row.column(2 * i + 1), &DataType::Utf8)?;
+        let moved = match names.is_valid(0) {
+            true => moves.contains(&meant(lake, &object_of(names.as_string::<i32>().value(0))).await?.0),
+            false => !moves.is_empty(),
+        };
+        if any || moved {
+            return Err(crate::codes::coded("0A000", format!("{call} in a change that takes a number of its own from a sequence, sent to the lake's leader: which of the two it means goes by the order they are taken in. SELECT {call} before it and write that number, or run it on the leader")));
+        }
+        numbers.insert(call, row.column(2 * i).as_primitive::<Int64Type>().value(0));
+    }
+    let _ = crate::walk::visit_expressions_mut(&mut stmts, |e| {
+        if let Some(v) = asked(e).and_then(|_| numbers.get(&crate::text::print(&*e))) {
+            let digits = ast::Expr::value(ast::Value::Number(v.unsigned_abs().to_string(), false));
+            *e = match *v < 0 {
+                true => ast::Expr::Nested(Box::new(ast::Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr: Box::new(digits) })),
+                false => digits,
+            };
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    Ok(stmts)
+}
+
 /// `currval(name)`, the session's last `nextval` of the sequence, by whatever name; or `lastval()` (no name), its last of any.
 /// A sequence whose table is gone is refused as `nextval` refuses it (`meant`).
 async fn current(lake: &Lake, session: &crate::temp::Named, name: Option<&str>) -> Result<i64> {
+    if session.name == crate::temp::SENT {
+        // (a change's from a node that doesn't write them in (`known`), or a DEFAULT's: its own number would be a wrong answer)
+        return Err(crate::codes::coded("0A000", "currval and lastval() are the asking session's, which this change came to the lake's leader without: SELECT them before it and write the number, or run it on the leader"));
+    }
     let undefined = |what: &str| crate::codes::coded("55000", format!("{what} is not yet defined in this session"));
     let moved = session.at.peek(&session.name, |x| Some(x.moved.clone())).unwrap_or_default();
     match name {
@@ -894,6 +965,32 @@ mod tests {
         assert!(mover(&inserts.scope, true, &owned_by_t).await.contains("UPDATE"), "setval needs UPDATE, not INSERT");
         assert!(mover(&user(Access::granted(vec![grant("select")])).scope, false, &owned_by_t).await.contains("INSERT or UPDATE"), "a SELECT grant moves nothing");
         assert!(mover(&inserts.scope, false, &s).await.contains("INSERT or UPDATE"), "a sequence no grant reaches");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A change another node sent moves its sequences in a session of its own, in a map of its own (`telling`): its answer says what
+    /// it moved, and the node's sessions have none of it, nor are they woken by its end, as a live query's wait on them is. It
+    /// never answers `currval` or `lastval()` with one of these, which the asker's session would not (`known`).
+    #[tokio::test]
+    async fn a_sent_change_is_none_of_the_nodes_sessions() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-telling-{}", uuid::Uuid::new_v4()));
+        let lake = lake_with_s(&dir).await?;
+        let nodes = crate::temp::sessions(&lake).expect("a lake keeps sessions");
+        let woken = nodes.changes();
+        let change = async {
+            let here = crate::temp::here().expect("a session");
+            assert!(!Arc::ptr_eq(&here.at, &nodes), "a map of its own");
+            super::Moved { sequence: "s".into(), id: Default::default(), value: 3 }.kept(&here);
+            for name in [None, Some("s")] {
+                let e = super::current(&lake, &here, name).await.expect_err("the change's own number is not the asker's");
+                assert_eq!(crate::codes::of(&e), "0A000", "{name:?}: {e:#}");
+            }
+            Ok(serde_json::json!({"rows": 1}))
+        };
+        let said = super::telling(Default::default(), change).await?;
+        assert_eq!(said, serde_json::json!({"rows": 1, "moved": [{"sequence": "s", "value": 3}]}));
+        assert!(!woken.has_changed()?, "the node's sessions changed");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
