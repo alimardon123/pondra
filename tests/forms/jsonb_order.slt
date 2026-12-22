@@ -266,3 +266,84 @@ SELECT d::text, count(*) FROM jw GROUP BY d ORDER BY d
 18 1
 2.0 2
 9 1
+
+# (its text sorts and compares as text, `d::text` in the list being d's name in Postgres; a cast to a number as one)
+query T
+SELECT d::text AS x FROM jw ORDER BY x
+----
+18
+2
+2.0
+9
+
+query IBB
+SELECT id, d::text > '10' AS t, d > '10' AS j FROM jw ORDER BY id
+----
+1 true false
+2 true true
+3 true false
+4 true false
+
+query II
+SELECT count(DISTINCT d::text), count(DISTINCT d) FROM jw
+----
+4 3
+
+query I
+SELECT d::int AS i FROM jw WHERE id < 4 ORDER BY d::int DESC
+----
+18
+9
+2
+
+# (two reads of one column in a comparison, in a WHERE, a call, a FILTER, a CASE and a subquery)
+statement ok
+CREATE TABLE two(id int, d jsonb)
+
+statement ok
+INSERT INTO two VALUES (1, '{"n": 1, "m": 1}'), (2, '{"n": 2, "m": 5}'), (3, '{"n": 9, "m": 10}'), (4, '{"m": 3}')
+
+query I
+SELECT id FROM two WHERE d->'n' = d->'m'
+----
+1
+
+query IBBB
+SELECT id, d->'n' < d->'m' AS a, coalesce(d->'n' = d->'m', false) AS b, d->>'n' < d->>'m' AS c FROM two ORDER BY id
+----
+1 false true false
+2 true false true
+3 true false false
+4 NULL false NULL
+
+query III
+SELECT count(*) FILTER (WHERE d->'n' < d->'m'), sum(CASE WHEN d->'n' = d->'m' THEN 1 ELSE 0 END), count(nullif(d->'n', d->'m')) FROM two
+----
+2 1 2
+
+query I
+SELECT id FROM two WHERE d->'n' IN (d->'m', '9') ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM two WHERE d->'n' = (SELECT max(id)::text::jsonb FROM two WHERE d->'n' = d->'m')
+----
+1
+
+# (and in a lambda, whose body is all that follows its arrow: DuckDB's)
+query III
+SELECT len(list_filter(l, d -> d->>'n' = '1')) AS a, len(list_filter(l, LAMBDA d: d->>'n' = d->>'m')) AS b, len(list_filter(l, d -> d->>'n' = '1' OR d->>'m' = '5')) AS c FROM (SELECT ['{"n":1,"m":1}'::JSON, '{"n":2,"m":5}'::JSON] AS l) q
+----
+1 1 2
+
+query T
+SELECT list_transform(['{"n":{"k":1}}'::JSON, '{"n":{"k":2}}'::JSON], d -> d->'n'->>'k')
+----
+[1, 2]
+
+query T
+SELECT list_transform([1, 2], x -> 1 || 'a')
+----
+[1a, 1a]

@@ -995,7 +995,8 @@ fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     Ok(Transformed::new(e, any, datafusion::common::tree_node::TreeNodeRecursion::Continue))
 }
 
-/// A cast to text of a timestamp, a time, a float, an interval or a difference of timestamps as a cast of its `pondra_leaf_text`.
+/// A cast to text of a timestamp, a time, a float, an interval or a difference of timestamps as a cast of its `pondra_leaf_text`;
+/// a jsonb's is `plain_text`.
 fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if joins(&e) {
         return joined(e, schema);
@@ -1005,8 +1006,9 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::TryCast(c) if to_text(&e) => c.expr.as_ref(),
         _ => return Ok(Transformed::no(e)),
     };
-    if !value.get_type(schema).is_ok_and(|t| leaf_written(&t)) {
-        return Ok(Transformed::no(e));
+    let of = value.to_field(schema).map(|(_, f)| f);
+    if !of.as_ref().is_ok_and(|f| leaf_written(f.data_type())) {
+        return Ok(if of.is_ok_and(|f| crate::jsonb_order::is(&f)) { plain_text(e) } else { Transformed::no(e) });
     }
     let text = |v: Expr| Box::new(WHOLE[3].call(vec![v]));
     Ok(Transformed::yes(match e {
@@ -1014,6 +1016,17 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(text(*c.expr), c.field)),
         e => e,
     }))
+}
+
+/// A cast to text of a jsonb, as text and no more: `doc::text` sorts and compares as text. DataFusion hands a cast's column
+/// the marks of what it casts, unless the cast's own field says otherwise, as a field with a name does.
+fn plain_text(e: Expr) -> Transformed<Expr> {
+    let named = |f: FieldRef| Arc::new(f.as_ref().clone().with_name("text"));
+    match e {
+        Expr::Cast(c) if c.field.name().is_empty() => Transformed::yes(Expr::Cast(Cast::new_from_field(c.expr, named(c.field)))),
+        Expr::TryCast(c) if c.field.name().is_empty() => Transformed::yes(Expr::TryCast(TryCast::new_from_field(c.expr, named(c.field)))),
+        e => Transformed::no(e),
+    }
 }
 
 /// Is `e` a cast to a TIMESTAMP with no zone?
