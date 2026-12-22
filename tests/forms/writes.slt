@@ -289,3 +289,55 @@ SELECT id, v FROM idle ORDER BY id
 2 99
 3 30
 5 NULL
+
+# UPDATE … FROM and DELETE … USING read several relations, joined as a FROM joins them.
+statement ok
+CREATE TABLE many (id INT, v INT)
+
+statement ok
+CREATE TABLE ma (id INT, x INT)
+
+statement ok
+CREATE TABLE mb (aid INT, y INT)
+
+statement ok
+INSERT INTO many VALUES (1, 0), (2, 0), (3, 0)
+
+statement ok
+INSERT INTO ma VALUES (1, 10), (2, 20)
+
+statement ok
+INSERT INTO mb VALUES (1, 5), (1, 6), (2, 7)
+
+statement count 2
+UPDATE many SET v = a.x + b.y FROM ma a JOIN mb b ON a.id = b.aid WHERE many.id = a.id AND b.y <> 6
+
+query II
+SELECT id, v FROM many ORDER BY id
+----
+1 15
+2 27
+3 0
+
+statement count 2
+UPDATE many AS t SET v = t.v + s.y FROM many c, ma a LEFT JOIN mb b ON a.id = b.aid AND b.y > 6, LATERAL (SELECT max(y) AS y FROM mb WHERE aid = a.id) s WHERE t.id = a.id AND c.id = t.id
+
+query II
+SELECT id, v FROM many ORDER BY id
+----
+1 21
+2 34
+3 0
+
+statement count 1
+DELETE FROM many USING ma, mb WHERE many.id = ma.id AND ma.id = aid AND x + y < 17
+
+query II
+SELECT id, v FROM many ORDER BY id
+----
+2 34
+3 0
+
+# (SQL Server's form names the table that changes in its FROM too)
+statement error SQL Server's: write UPDATE many AS o
+UPDATE o SET v = a.x FROM many AS o JOIN ma AS a ON a.id = o.id
