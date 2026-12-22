@@ -19,7 +19,7 @@ statement ok
 INSERT INTO j3 VALUES (3, 't3'), (4, 't4')
 
 query IIIT
-SELECT id, jl.id, jr.id, y FROM jl RIGHT JOIN jr USING (id) ORDER BY id
+SELECT id, jl.id, jr.id, y FROM jl RIGHT JOIN jr USING (id) ORDER BY y
 ----
 2 2 2 r2
 3 NULL 3 r3

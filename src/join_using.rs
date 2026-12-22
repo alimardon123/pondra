@@ -313,53 +313,10 @@ fn answers(i: &SelectItem) -> Option<String> {
     }
 }
 
-/// Each of `names` read alone in `node`, outside its subqueries (whose FROMs come first) and where no lambda's parameter
-/// has the name, as what it is; whether any was.
+/// Each of `names` read alone in `node` as what it is, and whether any was. (Its subqueries are done already: their FROMs
+/// come first.)
 fn alone(node: &mut impl VisitMut, names: &HashMap<String, Expr>) -> bool {
-    struct Alone<'a> {
-        names: &'a HashMap<String, Expr>,
-        depth: usize,
-        params: Vec<String>,
-        any: bool,
-    }
-    impl VisitorMut for Alone<'_> {
-        type Break = ();
-
-        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-            self.depth += 1;
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-            self.depth -= 1;
-            ControlFlow::Continue(())
-        }
-
-        fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-            if let Expr::Lambda(l) = e {
-                self.params.extend(crate::friendly::lambda_params(l));
-            }
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-            match e {
-                Expr::Lambda(l) => self.params.truncate(self.params.len() - crate::friendly::lambda_params(l).len()),
-                Expr::Identifier(i) if self.depth == 0 && !self.params.contains(&i.value.to_lowercase()) => {
-                    if let Some(is) = self.names.get(&ident(i)) {
-                        (*e, self.any) = (is.clone(), true);
-                    }
-                }
-                _ => {}
-            }
-            ControlFlow::Continue(())
-        }
-    }
-    let mut a = Alone { names, depth: 0, params: vec![], any: false };
-    if !names.is_empty() {
-        let _ = crate::walk::visit_mut(node, &mut a);
-    }
-    a.any
+    !names.is_empty() && crate::friendly::read_as(node, &|i| names.get(&ident(i)).cloned())
 }
 
 #[cfg(test)]
