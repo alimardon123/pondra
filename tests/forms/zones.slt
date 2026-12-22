@@ -485,3 +485,45 @@ SELECT k FROM zd WHERE tz::time >= '09:00' ORDER BY k
 
 statement ok
 SET TIME ZONE 'UTC'
+
+# A file's times that name their zone are a TIMESTAMPTZ, the same instants in every session; those that name none are a
+# TIMESTAMP, the session's clock where it becomes a TIMESTAMPTZ; a column of both is text, each read on its own
+put moments.csv
+k,at,plain,both
+1,2024-03-01T00:00:00Z,2024-03-01 00:00:00,2024-03-01T00:00:00Z
+2,2024-03-01 00:00:00+02,2024-03-01 00:00:00,2024-03-01 00:00:00
+
+query TTT
+SELECT DISTINCT typeof(at), typeof(plain), typeof(both) FROM 'moments.csv'
+----
+TIMESTAMP WITH TIME ZONE TIMESTAMP_S VARCHAR
+
+query II
+SELECT k, CAST(extract(epoch FROM at) AS BIGINT) FROM 'moments.csv' ORDER BY k
+----
+1 1709251200
+2 1709244000
+
+statement ok
+CREATE TABLE zf (k INT, at TIMESTAMPTZ, plain TIMESTAMPTZ, both TIMESTAMPTZ)
+
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+query II
+SELECT k, CAST(extract(epoch FROM at) AS BIGINT) FROM 'moments.csv' ORDER BY k
+----
+1 1709251200
+2 1709244000
+
+statement ok
+INSERT INTO zf SELECT * FROM read_csv('moments.csv')
+
+query IIII
+SELECT k, CAST(extract(epoch FROM at) AS BIGINT), CAST(extract(epoch FROM plain) AS BIGINT), CAST(extract(epoch FROM both) AS BIGINT) FROM zf ORDER BY k
+----
+1 1709251200 1709233200 1709251200
+2 1709244000 1709233200 1709233200
+
+statement ok
+SET TIME ZONE 'UTC'

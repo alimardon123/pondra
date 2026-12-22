@@ -1751,6 +1751,42 @@ mod tests {
         .await;
     }
 
+    /// A file's times that name their zone are the same instants whichever way a session elsewhere loads them, and one that names
+    /// none is that session's (ADR-086). COPY INTO writes a time into a TIMESTAMP as the file has it, as Postgres's COPY does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_files_times_are_the_instants_they_name_in_any_session() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let outside = std::env::temp_dir().join(format!("pondra-zoned-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&outside).unwrap();
+            let file = |name: &str, lines: &str| {
+                std::fs::write(outside.join(name), lines).unwrap();
+                outside.join(name).display().to_string()
+            };
+            let named = file("named.csv", "id,tz,ts\n1,2024-03-01T00:00:00Z,2024-03-01T10:00:00Z\n2,2024-03-01 00:00:00+02,2024-03-01 10:00:00+02\n");
+            let bare = file("bare.csv", "id,tz,ts\n3,2024-03-01 00:00:00,2024-03-01 10:00:00\n");
+            for table in ["copied", "queried"] {
+                run_sql(&app, &node, &format!("CREATE TABLE {table} (id INT, tz TIMESTAMPTZ, ts TIMESTAMP)")).await.unwrap();
+            }
+            in_session(&app, "in-karachi", "SET TIME ZONE 'Asia/Karachi'").await.unwrap();
+            for from in [&named, &bare] {
+                for load in [format!("COPY INTO copied FROM '{from}'"), format!("INSERT INTO queried SELECT * FROM read_csv('{from}')")] {
+                    crate::ext::scope(true, in_session(&app, "in-karachi", &load)).await.unwrap_or_else(|e| panic!("{e:#}"));
+                }
+            }
+            for table in ["copied", "queried"] {
+                let rows = run_sql(&app, &node, &format!("SELECT id, CAST(tz AS VARCHAR) AS tz FROM {table} ORDER BY id")).await.unwrap();
+                assert_eq!(rows, "1 2024-03-01 00:00:00+00\n2 2024-02-29 22:00:00+00\n3 2024-02-29 19:00:00+00", "{table}");
+            }
+            let written = run_sql(&app, &node, "SELECT DISTINCT CAST(ts AS VARCHAR) AS ts FROM copied").await.unwrap();
+            assert_eq!(written, "2024-03-01 10:00:00", "the time each text writes");
+            std::fs::remove_dir_all(&outside).ok();
+            marks.abort();
+        }
+        .await;
+    }
+
     /// An answer whose plan calls a function that moves (`engine::moves`) is never remembered, however its text spells it:
     /// `statement_timestamp()` and `transaction_timestamp()` (planned as `now()`), `pg_sleep` (it waits each time), `random()`;
     /// one whose plan calls only immutable functions is (12-20 audit M2).

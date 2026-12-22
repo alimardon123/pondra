@@ -33,6 +33,12 @@ missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`
    clock would be another instant as soon as it met a `TIMESTAMPTZ` there. In a session in UTC they answer a `TIMESTAMP`,
    as they did.
 6. **A session in UTC pays nothing:** neither rule looks at its plans, and its rows carry no mark.
+7. **A file's type is the file's, whoever reads it.** Arrow's CSV reader typed `2024-03-01T00:00:00Z` a `TIMESTAMP` and moved
+   it to UTC's clock, which a session elsewhere then read as its own. A column whose sampled texts name their zone is a
+   `TIMESTAMPTZ` (`ext_names::csv_schema`), in a UTC session too, as DuckDB has it. Where some do and some don't it is text,
+   and what takes it reads each value on its own; DuckDB makes that a `TIMESTAMPTZ`, but a file's type can't be one session's
+   clock. COPY INTO reads such columns as text for the same reason (`copy::read_as`). A Parquet `INT96` says nothing of a
+   zone, and stays the `TIMESTAMP` in UTC it was: only Spark's custom makes it an instant.
 
 ## Turned down
 
