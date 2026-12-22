@@ -16,7 +16,7 @@ use datafusion::common::{exec_err, Result, ScalarValue, UnnestOptions};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::{MemTable, ViewTable};
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, Expr, LogicalPlanBuilder, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, DocSection, Documentation, Expr, LogicalPlanBuilder, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast;
 use std::ops::ControlFlow;
@@ -39,6 +39,7 @@ struct PgFn {
     body: Arc<Body>,
     marks: Option<&'static str>, // the Postgres type its answers' column is marked with (`MARK`): "json"
     follows: bool, // (no fixed mark: the answers are JSON when the first argument is, as `->` is)
+    docs: Option<Documentation>,
 }
 
 impl std::fmt::Debug for PgFn {
@@ -77,6 +78,7 @@ impl ScalarUDFImpl for PgFn {
         let arrays = args.args.iter().map(|a| a.to_array(n)).collect::<datafusion::error::Result<Vec<_>>>()?;
         Ok(ColumnarValue::Array((self.body)(&arrays, n)?))
     }
+    fn documentation(&self) -> Option<&Documentation> { self.docs.as_ref() }
 }
 
 /// A function of Postgres's over whole columns: `body` gets every argument as an array of the rows' values.
@@ -84,15 +86,21 @@ pub(crate) fn function(name: &'static str, signature: Signature, returns: fn(&[D
     marked(name, signature, returns, None, body)
 }
 
+/// `function`, with its line in the list of functions (`pondra.functions`): what it answers, and how it is called.
+pub(crate) fn listed(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, [about, example]: [&str; 2], body: impl Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
+    let docs = Documentation::builder(DocSection { include: true, label: "Postgres", description: None }, about, example).build();
+    ScalarUDF::new_from_impl(PgFn { name, signature, returns, body: Arc::new(body), marks: None, follows: false, docs: Some(docs) })
+}
+
 /// `function`, whose answers are JSON text marked `mark` ("json" or "jsonb"): the column they make is sent as that type.
 pub(crate) fn marked(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, mark: Option<&'static str>, body: impl Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    ScalarUDF::new_from_impl(PgFn { name, signature, returns, body: Arc::new(body), marks: mark, follows: false })
+    ScalarUDF::new_from_impl(PgFn { name, signature, returns, body: Arc::new(body), marks: mark, follows: false, docs: None })
 }
 
 /// `function`, whose answers are JSON exactly when its first argument is (`doc -> 'a'` of a JSON column is JSON, of a
 /// text one text, as Postgres has the operator for JSON only): the mark is the first argument's, if it is JSON's.
 pub(crate) fn follows_json(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, body: impl Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    ScalarUDF::new_from_impl(PgFn { name, signature, returns, body: Arc::new(body), marks: None, follows: true })
+    ScalarUDF::new_from_impl(PgFn { name, signature, returns, body: Arc::new(body), marks: None, follows: true, docs: None })
 }
 
 /// The JSON mark of a function's first argument, if it has one (`json` or `jsonb`).
@@ -156,6 +164,9 @@ pub fn register(ctx: &SessionContext) {
     }));
     let one_or_two = Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable);
     ctx.register_udf(function("parse_ident", one_or_two, |_| DataType::new_list(DataType::Utf8, true), parse_ident));
+    ctx.register_udf(listed("num_nulls", Signature::variadic_any(Volatility::Immutable), |_| DataType::Int32, ["How many of the arguments are NULL.", "num_nulls(a, b, …)"], |a, n| Ok(nulls(a, n, true))));
+    ctx.register_udf(listed("num_nonnulls", Signature::variadic_any(Volatility::Immutable), |_| DataType::Int32, ["How many of the arguments are not NULL.", "num_nonnulls(a, b, …)"], |a, n| Ok(nulls(a, n, false))));
+    crate::intervals::justifies().into_iter().for_each(|f| ctx.register_udf(f)); // justify_hours(i), justify_days(i), justify_interval(i)
     ctx.register_udf(crate::pg_regex::matches()); // (the list `regexp_matches(…)` is the rows of: `dialect_fns::call`, `from_calls`)
     ctx.register_udf(function("pondra_options", pure(2), |_| DataType::new_list(DataType::Utf8, true), options));
     ctx.register_udtf("pg_partition_tree", Arc::new(PartitionTree)); // (nothing here is partitioned: see `PartitionTree`)
@@ -271,6 +282,12 @@ fn list_at(a: &ArrayRef, i: usize) -> Option<ArrayRef> {
         DataType::FixedSizeList(..) => Some(a.as_fixed_size_list().value(i)),
         _ => None,
     }
+}
+
+/// `num_nulls(…)` (`counted`) and `num_nonnulls(…)`: how many of each row's arguments are NULL, or aren't.
+fn nulls(a: &[ArrayRef], n: usize, counted: bool) -> ArrayRef {
+    let of: Vec<_> = a.iter().map(|c| c.logical_nulls()).collect(); // (a bare NULL's column has no nulls of its own to ask)
+    Arc::new(Int32Array::from_iter_values((0..n).map(|i| of.iter().filter(|c| c.as_ref().is_some_and(|c| c.is_null(i)) == counted).count() as i32)))
 }
 
 /// `format('%s.%I', a, b)`: each argument as Postgres writes it as text.
@@ -763,6 +780,17 @@ mod tests {
         assert!(changed && s.contains("FROM UNNEST(string_to_array('a,b', ',')) AS string_to_table (string_to_table)"), "{s}");
         let (s, changed) = from_sql("SELECT * FROM t, LATERAL regexp_matches(t.s, 'a', 'g') WITH ORDINALITY AS m(x, n)");
         assert!(changed && s.contains("UNNEST(pondra_regexp_matches(t.s, 'a', 'g')) WITH ORDINALITY AS m (x, n)"), "{s}");
+    }
+
+    #[tokio::test]
+    async fn num_nulls_counts_a_rows_nulls() {
+        let counted = one("SELECT num_nulls(a, b, NULL) AS n, num_nonnulls(a, b, NULL) AS m, num_nulls(a) AS o FROM (VALUES (1, 'x'), (NULL, 'y'), (NULL, NULL)) AS v(a, b) ORDER BY n").await;
+        assert!(counted.contains("| 1 | 2 | 0 |") && counted.contains("| 2 | 1 | 1 |") && counted.contains("| 3 | 0 | 1 |"), "{counted}");
+        let ctx = SessionContext::new();
+        register(&ctx);
+        for name in ["num_nulls", "num_nonnulls", "justify_hours", "justify_days", "justify_interval"] {
+            assert!(ctx.udf(name).unwrap().documentation().is_some_and(|d| d.syntax_example.starts_with(name)), "{name}'s line in pondra.functions");
+        }
     }
 
     #[tokio::test]

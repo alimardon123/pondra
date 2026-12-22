@@ -1,0 +1,85 @@
+# make_interval's named parts, justify_hours, justify_days and justify_interval (`intervals::justified`), num_nulls and
+# num_nonnulls, and mode() WITHIN GROUP, each answer Postgres 16's.
+
+query TT
+SELECT CAST(make_interval(days => 5, hours => 2) AS VARCHAR), CAST(make_interval(1, 2, mins => 3, secs => 4.5) AS VARCHAR)
+----
+5 days 02:00:00 1 year 2 mons 00:03:04.5
+
+query TT
+SELECT CAST(make_interval(weeks := 2) AS VARCHAR), CAST(TIMESTAMP '2024-01-31 00:00:00' + make_interval(months => 1) AS VARCHAR)
+----
+14 days 2024-02-29 00:00:00
+
+statement error 42883
+SELECT make_interval(dayz => 5)
+
+statement error
+SELECT make_interval(days => 5, days => 6)
+
+query TTT
+SELECT CAST(justify_hours(INTERVAL '27 hours') AS VARCHAR), CAST(justify_hours(INTERVAL '1 day -1 hour') AS VARCHAR), CAST(justify_hours(INTERVAL '-27 hours') AS VARCHAR)
+----
+1 day 03:00:00 23:00:00 -1 days -03:00:00
+
+query TTT
+SELECT CAST(justify_days(INTERVAL '35 days') AS VARCHAR), CAST(justify_days(INTERVAL '1 mon -1 day') AS VARCHAR), CAST(justify_days(INTERVAL '-35 days') AS VARCHAR)
+----
+1 mon 5 days 29 days -1 mons -5 days
+
+query TTT
+SELECT CAST(justify_interval(INTERVAL '1 mon -1 hour') AS VARCHAR), CAST(justify_interval(INTERVAL '35 days 27 hours') AS VARCHAR), CAST(justify_interval(CAST(NULL AS INTERVAL)) AS VARCHAR)
+----
+29 days 23:00:00 1 mon 6 days 03:00:00 NULL
+
+statement error 22008
+SELECT justify_days(INTERVAL '2147483647 months 40 days')
+
+statement ok
+CREATE TABLE holes (id INT, a INT, b VARCHAR, c DOUBLE PRECISION)
+
+statement ok
+INSERT INTO holes VALUES (1, 1, 'x', NULL), (2, NULL, NULL, NULL), (3, 5, 'x', 2.5), (4, 5, 'y', NULL)
+
+query III
+SELECT id, num_nulls(a, b, c), num_nonnulls(a, b, c) FROM holes ORDER BY id
+----
+1 1 2
+2 3 0
+3 0 3
+4 1 2
+
+query II
+SELECT num_nulls(NULL, 1, 'x'), num_nonnulls(NULL, 1, 'x')
+----
+1 2
+
+# (of a tie the first in the order written)
+query ITT
+SELECT mode() WITHIN GROUP (ORDER BY a), mode() WITHIN GROUP (ORDER BY b), mode() WITHIN GROUP (ORDER BY b DESC) FROM holes
+----
+5 x x
+
+query II
+SELECT mode() WITHIN GROUP (ORDER BY id), mode() WITHIN GROUP (ORDER BY id DESC) FROM holes
+----
+1 4
+
+query TI
+SELECT b, mode() WITHIN GROUP (ORDER BY a) FROM holes WHERE b IS NOT NULL GROUP BY b ORDER BY b
+----
+x 1
+y 5
+
+query I
+SELECT mode() WITHIN GROUP (ORDER BY a) FILTER (WHERE id > 100) FROM holes
+----
+NULL
+
+# Deep inside a query as alone: under CTEs, on either side of a join and in a grouping's HAVING
+query ITI
+WITH a AS (SELECT id, justify_interval(make_interval(days => id * 20, hours => id * 12)) AS i, num_nulls(a, b, c) AS n FROM holes), b AS (SELECT n, mode() WITHIN GROUP (ORDER BY i DESC) AS i, count(*) AS k FROM a GROUP BY n HAVING mode() WITHIN GROUP (ORDER BY id) > 0) SELECT a.id, CAST(b.i AS VARCHAR), b.n FROM a JOIN b ON a.n = b.n AND a.i = justify_interval(b.i) ORDER BY a.id
+----
+2 1 mon 11 days 3
+3 2 mons 1 day 12:00:00 0
+4 2 mons 22 days 1

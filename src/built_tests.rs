@@ -701,6 +701,7 @@ mod passes {
                 (Phase::Parse, "friendly.glob"),
                 (Phase::Parse, "friendly.xor"),
                 (Phase::Parse, "friendly.exclude"),
+                (Phase::Parse, "friendly.symmetric"), // (`BETWEEN SYMMETRIC`)
             ]
         );
     }

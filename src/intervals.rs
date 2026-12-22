@@ -3,9 +3,11 @@
 //! (`interval_mul`): what a fraction of a month leaves goes to days (30 a month), what a fraction of
 //! a day leaves goes to time (24 hours a day). One that no interval holds is refused (22008), as
 //! Postgres and DuckDB refuse it: it was the largest interval, silently. And `DATE '…' + INTERVAL '1 hour'`, `d + i`: a
-//! TIMESTAMP, as Postgres and DuckDB answer it, where DataFusion kept a DATE and dropped the hour (`on_a_date`).
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Float64Array, IntervalMonthDayNanoArray};
-use datafusion::arrow::datatypes::{DataType, IntervalMonthDayNano, IntervalUnit};
+//! TIMESTAMP, as Postgres and DuckDB answer it, where DataFusion kept a DATE and dropped the hour (`on_a_date`). And the standard's
+//! `(a, b) OVERLAPS (c, d)` (`overlaps`), and `justify_hours`, `justify_days` and `justify_interval` (`justified`).
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, IntervalMonthDayNanoArray};
+use datafusion::arrow::compute::cast as cast_array;
+use datafusion::arrow::datatypes::{DataType, Int64Type, IntervalMonthDayNano, IntervalUnit};
 use datafusion::arrow::datatypes::TimeUnit;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
@@ -29,6 +31,9 @@ impl ExprPlanner for Arithmetic {
     fn plan_binary_op(&self, e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
         let interval = |x: &Expr| x.get_type(schema).is_ok_and(|t| matches!(t, DataType::Interval(_)));
         let number = |x: &Expr| x.get_type(schema).is_ok_and(|t| t.is_numeric());
+        if e.op == BinaryOperator::Overlaps {
+            return overlaps(e, schema).map(PlannerResult::Planned);
+        }
         let e = on_a_date(e, schema, &interval);
         let (i, n, divide) = match e.op {
             BinaryOperator::Multiply if interval(&e.left) && number(&e.right) => (&e.left, &e.right, false),
@@ -112,6 +117,106 @@ fn scale(i: IntervalMonthDayNano, f: f64) -> Result<IntervalMonthDayNano> {
     let held = |x: f64, past: f64| (x.is_finite() && x.abs() < past).then_some(x);
     match (held(months.trunc(), 2f64.powi(31)), held(days.trunc() + month_days.trunc(), 2f64.powi(31)), held((i.nanoseconds as f64 * f + rest).round(), 2f64.powi(63))) {
         (Some(m), Some(d), Some(ns)) => Ok(IntervalMonthDayNano::new(m as i32, d as i32, ns as i64)),
+        _ => Err(crate::codes::for_datafusion(crate::codes::coded("22008", "interval out of range"))),
+    }
+}
+
+/// `(a, b) OVERLAPS (c, d)`, each side the ROW of a span's two ends, or of its start and how long it is (`friendly` writes a
+/// pair as one): `pondra_overlaps(a, b, c, d)`, an INTERVAL added to its start as Postgres adds it. Of times only.
+fn overlaps(e: RawBinaryExpr, schema: &DFSchema) -> Result<Expr> {
+    let refused = |code: &'static str, words: String| crate::codes::for_datafusion(crate::codes::coded(code, words));
+    let interval = |x: &Expr| x.get_type(schema).is_ok_and(|t| matches!(t, DataType::Interval(_)));
+    let mut args = Vec::with_capacity(4);
+    for (row, side) in [(e.left, "left"), (e.right, "right")] {
+        let ends: Option<[Expr; 2]> = match row {
+            Expr::ScalarFunction(f) if f.func.name() == "struct" => f.args.try_into().ok(),
+            _ => None,
+        };
+        let Some([start, end]) = ends else { return Err(refused("42601", format!("wrong number of parameters on {side} side of OVERLAPS expression"))) };
+        let end = match interval(&end) {
+            true => {
+                let moved = on_a_date(RawBinaryExpr { op: BinaryOperator::Plus, left: start.clone(), right: end }, schema, &interval);
+                moved.left + moved.right
+            }
+            false => end,
+        };
+        args.extend([start, end]);
+    }
+    if !args.iter().any(|x| x.get_type(schema).is_ok_and(|t| t.is_temporal())) {
+        return Err(refused("42883", "OVERLAPS takes dates, times or timestamps: (start, end) OVERLAPS (start, end)".to_string()));
+    }
+    Ok(Expr::ScalarFunction(ScalarFunction::new_udf(OVERLAPS.clone(), args)))
+}
+
+static OVERLAPS: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(Overlaps(Signature::comparable(4, Volatility::Immutable)))));
+
+/// `pondra_overlaps(a, b, c, d)`: whether the span from a to b and the one from c to d have a moment in common.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Overlaps(Signature);
+
+impl ScalarUDFImpl for Overlaps {
+    fn name(&self) -> &str { "pondra_overlaps" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Boolean) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // (all of one type, so its numbers' order is the moments')
+        let ends = ColumnarValue::values_to_arrays(&args.args)?.iter().map(|a| Ok(cast_array(a, &DataType::Int64)?)).collect::<Result<Vec<_>>>()?;
+        let at = |side: usize, r: usize| (!ends[side].is_null(r)).then(|| ends[side].as_primitive::<Int64Type>().value(r));
+        let out: BooleanArray = (0..ends[0].len()).map(|r| overlap([at(0, r), at(1, r)], [at(2, r), at(3, r)])).collect();
+        Ok(ColumnarValue::Array(Arc::new(out) as ArrayRef))
+    }
+}
+
+/// Do two spans have a moment in common, each from its lesser end up to the other, as Postgres's `overlaps` says? Of a span
+/// with a NULL end only the other is known, its start; two spans of one start do overlap, however short.
+fn overlap(a: [Option<i64>; 2], b: [Option<i64>; 2]) -> Option<bool> {
+    let span = |[x, y]: [Option<i64>; 2]| Some((x.or(y)?.min(y.or(x)?), x.zip(y).map(|(x, y)| x.max(y))));
+    let (a, b) = (span(a)?, span(b)?);
+    let (first, then) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+    match first.0 == then.0 {
+        true => first.1.and(then.1).map(|_| true),
+        false if first.1? > then.0 => Some(true),
+        false => then.1.map(|_| false),
+    }
+}
+
+/// Postgres's `justify_hours`, `justify_days` and `justify_interval`, in every session (`pg_functions::register`).
+pub(crate) fn justifies() -> [ScalarUDF; 3] {
+    const INTERVAL: DataType = DataType::Interval(IntervalUnit::MonthDayNano);
+    let made = |name: &'static str, docs: [&str; 2], hours: bool, days: bool| {
+        crate::pg_functions::listed(name, Signature::exact(vec![INTERVAL], Volatility::Immutable), |_| INTERVAL, docs, move |a, _| {
+            let i: &IntervalMonthDayNanoArray = a[0].as_primitive();
+            let out: IntervalMonthDayNanoArray = i.iter().map(|v| v.map(|v| justified(v, hours, days)).transpose()).collect::<Result<_>>()?;
+            Ok(Arc::new(out) as ArrayRef)
+        })
+    };
+    [
+        made("justify_hours", ["The interval with each 24 hours of it a day.", "justify_hours(interval)"], true, false),
+        made("justify_days", ["The interval with each 30 days of it a month.", "justify_days(interval)"], false, true),
+        made("justify_interval", ["The interval with each 24 hours of it a day, each 30 days a month, and its parts of one sign.", "justify_interval(interval)"], true, true),
+    ]
+}
+
+/// `i` with each 24 hours of its time a day (`hours`) and each 30 of its days a month (`days`), then a smaller part of the
+/// other sign made one of the larger part's: `1 mon -1 hour` is `29 days 23:00:00`.
+fn justified(i: IntervalMonthDayNano, hours: bool, days: bool) -> Result<IntervalMonthDayNano> {
+    const DAY_NS: i64 = 86_400_000_000_000;
+    let (mut months, mut day, mut ns) = (i64::from(i.months), i64::from(i.days), i.nanoseconds);
+    if hours {
+        (day, ns) = (day + ns / DAY_NS, ns % DAY_NS);
+    }
+    if days {
+        (months, day) = (months + day / 30, day % 30);
+        let rest = if hours && day == 0 { ns } else { day };
+        if months.signum() * rest.signum() < 0 {
+            (months, day) = (months - months.signum(), day + 30 * months.signum());
+        }
+    }
+    if hours && day.signum() * ns.signum() < 0 {
+        (day, ns) = (day - day.signum(), ns + DAY_NS * day.signum());
+    }
+    match (i32::try_from(months), i32::try_from(day)) {
+        (Ok(months), Ok(days)) => Ok(IntervalMonthDayNano::new(months, days, ns)),
         _ => Err(crate::codes::for_datafusion(crate::codes::coded("22008", "interval out of range"))),
     }
 }
@@ -339,6 +444,80 @@ mod tests {
             ("d + '1 day'::interval", "2024-02-01"),
         ] {
             assert_eq!(row(&format!("SELECT {sql} {from}")).await, [want], "{sql}");
+        }
+    }
+
+    /// `justify_hours`, `justify_days` and `justify_interval`: Postgres 16's answers, months, days and hours.
+    #[test]
+    fn intervals_are_justified_as_postgres() {
+        let i = |(m, d, h): (i32, i32, i64)| IntervalMonthDayNano::new(m, d, h * 3_600_000_000_000);
+        const HOURS: (bool, bool) = (true, false);
+        const DAYS: (bool, bool) = (false, true);
+        const BOTH: (bool, bool) = (true, true);
+        for ((hours, days), from, want) in [
+            (HOURS, (0, 0, 27), (0, 1, 3)),
+            (HOURS, (1, 0, 27), (1, 1, 3)),
+            (HOURS, (0, 1, -1), (0, 0, 23)),
+            (HOURS, (0, -1, 25), (0, 0, 1)),
+            (HOURS, (0, 0, -27), (0, -1, -3)),
+            (DAYS, (0, 35, 0), (1, 5, 0)),
+            (DAYS, (1, -1, 0), (0, 29, 0)),
+            (DAYS, (0, -35, 0), (-1, -5, 0)),
+            (DAYS, (-1, 1, 2), (0, -29, 2)),
+            (BOTH, (1, 0, -1), (0, 29, 23)),
+            (BOTH, (0, 35, 27), (1, 6, 3)),
+            (BOTH, (-1, 1, 25), (0, -27, -23)),
+            (BOTH, (-1, 0, 1), (0, -29, -23)),
+            (BOTH, (0, 29, 24), (1, 0, 0)),
+            (BOTH, (0, -1, -1), (0, -1, -1)),
+            (BOTH, (1, -1, 25), (1, 0, 1)),
+            (BOTH, (0, -1, 1), (0, 0, -23)),
+            (BOTH, (0, 1, -25), (0, 0, -1)),
+        ] {
+            assert_eq!(justified(i(from), hours, days).unwrap(), i(want), "{from:?}, hours {hours}, days {days}");
+        }
+        assert!(justified(i((i32::MAX, 40, 0)), false, true).unwrap_err().to_string().contains("interval out of range"));
+    }
+
+    /// Two spans overlap as Postgres 16 says it: a NULL end leaves its start alone known, and one of no length is its start.
+    #[test]
+    fn spans_overlap_as_postgres() {
+        for (a, b, want) in [
+            ([Some(1), Some(5)], [Some(4), Some(9)], Some(true)),
+            ([Some(1), Some(4)], [Some(4), Some(9)], Some(false)),
+            ([Some(5), Some(1)], [Some(9), Some(4)], Some(true)),
+            ([Some(4), Some(4)], [Some(4), Some(9)], Some(true)),
+            ([Some(4), Some(4)], [Some(4), Some(4)], Some(true)),
+            ([Some(4), Some(4)], [Some(1), Some(4)], Some(false)),
+            ([Some(1), None], [Some(4), Some(9)], None),
+            ([Some(4), None], [Some(1), Some(5)], Some(true)),
+            ([None, Some(4)], [Some(1), Some(5)], Some(true)),
+            ([Some(1), Some(3)], [Some(4), None], None),
+            ([Some(1), Some(1)], [Some(1), None], None),
+            ([None, None], [Some(1), Some(5)], None),
+        ] {
+            assert_eq!(overlap(a, b), want, "{a:?} {b:?}");
+            assert_eq!(overlap(b, a), want, "{b:?} {a:?}");
+        }
+    }
+
+    /// `(a, b) OVERLAPS (c, d)`, planned over a pair of any expressions (tests/forms/spans.slt).
+    #[tokio::test]
+    async fn overlaps_is_planned_over_dates_times_and_intervals() {
+        let from = "FROM (VALUES (DATE '2024-01-01', INTERVAL '30 hours', TIMESTAMP '2024-01-02 05:00:00')) v(d, i, t)";
+        for (sql, want) in [
+            ("(d, i) OVERLAPS (t, t + INTERVAL '1 hour')", "true"),
+            ("(d, d + 1) OVERLAPS (t, INTERVAL '1 hour')", "false"),
+            ("NOT (d, d + 1) OVERLAPS (t, INTERVAL '1 hour') AND true", "true"),
+            ("(TIME '10:00', INTERVAL '2 hours') OVERLAPS (TIME '11:00', TIME '13:00')", "true"),
+            ("(d, CAST(NULL AS DATE)) OVERLAPS (t, t)", "NULL"),
+        ] {
+            assert_eq!(row(&format!("SELECT {sql} {from}")).await, [want], "{sql}");
+        }
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (sql, why) in [("SELECT (DATE '2024-01-01', DATE '2024-01-02', DATE '2024-01-03') OVERLAPS (DATE '2024-01-01', DATE '2024-01-02')", "on left side of OVERLAPS"), ("SELECT (1, 2) OVERLAPS (1, 3)", "OVERLAPS takes dates")] {
+            let refused = crate::engine::sql(&ctx, sql).await.unwrap_err().to_string();
+            assert!(refused.contains(why), "{sql}: {refused}");
         }
     }
 

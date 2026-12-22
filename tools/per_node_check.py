@@ -118,6 +118,7 @@ PROCESS = {
     "history.rs:ON": SETTING + " (PONDRA_HISTORY)",
     "history.rs:R": SETTING + " (PONDRA_HISTORY_RATE)",
     "history.rs:S": SETTING + " (PONDRA_SLOW_MS)",
+    "intervals.rs:OVERLAPS": "a function's definition",
     "intervals.rs:SCALE": "a function's definition",
     "intervals.rs:SPAN": "a function's definition (pondra_interval_span, an interval's span for comparisons), the same for every lake",
     "zeros_in.rs:ZERO_KEY": "a function's definition (pondra_zero_key, a float sort key's -0.0 as 0.0), the same for every lake",

@@ -70,7 +70,7 @@ const CALLS: &[&str] = &[
     "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "mode", "list_min",
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
-    "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow",
+    "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "make_interval",
 ];
 
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
@@ -87,7 +87,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "tablesample", "sample", "pondra_sample", "pondra_limit_percent", "pivot", "unpivot", "rename", "apply",
         "list_apply", "array_apply", "top", "int64", "float64", "number", "byteint", "within", "safe",
         "materialized", "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "interval", "max", "min",
-        "semi", "anti", "generate_series", "range", "positional", "ilike",
+        "semi", "anti", "generate_series", "range", "positional", "ilike", "overlaps",
     ];
     forms.extend(CALLS);
     forms.extend(crate::dialect_fns::NAMES);
@@ -98,7 +98,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             name: "friendly.text",
             order: 40,
             words: vec![],
-            marks: vec![&["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
+            marks: vec![&["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"], &["between", "symmetric"], &["between", "asymmetric"]],
             literals: false,
             run: Run::Text(text),
         },
@@ -162,7 +162,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             }),
         },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
-        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"], &[".", "*"], &["@@"]], literals: false, run: Run::Wants(wants_forms) },
+        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"], &[".", "*"], &["@@"], &["current_time", "("], &["current_timestamp", "("]], literals: false, run: Run::Wants(wants_forms) },
         Pass {
             name: "friendly.marked",
             order: 20,
@@ -248,6 +248,19 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Infix { next: glob_next, read: glob_read, settle: |_| {} },
             }),
         },
+        // (the standard's `x BETWEEN SYMMETRIC a AND b`, its two words made one before the parse: `symmetric`)
+        Pass {
+            name: "friendly.symmetric",
+            order: 57,
+            words: vec!["between_symmetric", "between_asymmetric"],
+            marks: vec![],
+            literals: true,
+            run: Run::Parse(Parse {
+                claims: "between symmetric",
+                reads: &["SELECT x BETWEEN_SYMMETRIC (3) AND 1 FROM t", "SELECT * FROM t WHERE x NOT BETWEEN_SYMMETRIC -1 AND 1 AND y", "SELECT 2 BETWEEN_ASYMMETRIC 3 AND 1"],
+                hook: Hook::Infix { next: symmetric_next, read: symmetric_read, settle: |_| {} },
+            }),
+        },
         // (Postgres's `a # b`, bitwise XOR: sqlparser reads `#` so in Postgres's dialect only)
         Pass {
             name: "friendly.xor",
@@ -298,7 +311,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|@@\w|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
+        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\boverlaps\b|\blocaltime(?:stamp)?\b|\bcurrent_time(?:stamp)?\s*\(|\*\s*ilike\b|@@\w|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -461,7 +474,7 @@ fn alias_after_table(sql: &str) -> bool {
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\^|\d_\d|\bbetween\s+a?symmetric\b|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#).expect("a regex"));
     // (a radix number whole, its digits to a word's end: a uuid's `'0b4e…'` is none, and was tokenized for it, 12-15)
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
@@ -469,7 +482,7 @@ pub fn text(sql: &str) -> Result<Cow<'_, str>> {
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, carets, digit_groups, radix_numbers];
+    let passes = [prefix_aliases, carets, digit_groups, radix_numbers, symmetric];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -631,6 +644,27 @@ fn in_list_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>
     let not = p.parse_keyword(Keyword::NOT);
     p.next_token(); // (the IN that `in_list_next` saw)
     Some(p.parse_subexpr(IN_LIST).map(|list| negated(not, templated("array_has($_1, $_2)", &[list, left.clone()]))))
+}
+
+/// Whether the tokens ahead are `symmetric`'s word, or NOT and it; it binds where BETWEEN does (`IN_LIST`).
+fn symmetric_next(p: &Parser) -> Option<u8> {
+    let [a, b] = p.peek_tokens_ref::<2>();
+    let is = |t: &TokenWithSpan| word_is(t, "between_symmetric") || word_is(t, "between_asymmetric");
+    (is(a) || (word_is(a, "not") && is(b))).then_some(IN_LIST)
+}
+
+/// `x [NOT] BETWEEN SYMMETRIC a AND b`: x between the two whichever is the less, written as Postgres reads it, so a NULL
+/// bound answers as Postgres's does. `BETWEEN ASYMMETRIC` is BETWEEN.
+fn symmetric_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
+    symmetric_next(p)?;
+    let not = p.parse_keyword(Keyword::NOT);
+    let either = word_is(&p.next_token(), "between_symmetric");
+    Some(p.parse_subexpr(IN_LIST).and_then(|low| {
+        p.expect_keyword_is(Keyword::AND)?;
+        let ends = [left.clone(), low, p.parse_subexpr(IN_LIST)?];
+        let within = if either { "($_1 BETWEEN $_2 AND $_3 OR $_1 BETWEEN $_3 AND $_2)" } else { "($_1 BETWEEN $_2 AND $_3)" };
+        Ok(negated(not, templated(within, &ends)))
+    }))
 }
 
 /// `found`, under NOT when `not` (`Expr::Nested`, as NOT's own is read): `[NOT] IN [list]`'s and `[NOT] GLOB`'s.
@@ -1135,6 +1169,20 @@ fn carets(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
             Token::Word(_) if pattern.is_none() && t.word(i, Keyword::PATTERN) && matches!(t.toks.get(t.next(i)), Some(Token::LParen)) => pattern = Some(depth + 1),
             Token::Caret if pattern.is_none() => edits.push((t.start[i], t.end(i), "**".to_string())),
             _ => {}
+        }
+    }
+    Ok(edits)
+}
+
+/// The standard's `BETWEEN SYMMETRIC` and `BETWEEN ASYMMETRIC`, the two words written as one, which no dialect reads, so
+/// the fallback dialect does (`symmetric_read`): GenericDialect takes the second for a name, `SYMMETRIC (a)` a call of it
+/// and `SYMMETRIC -1` a subtraction from it. Before an AND it is a name (`BETWEEN symmetric AND 5`).
+fn symmetric(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let mut edits = Vec::new();
+    for w in t.solid().windows(3) {
+        let is = |i: usize, name: &str| matches!(w[i].token, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(name));
+        if is(0, "between") && (is(1, "symmetric") || is(1, "asymmetric")) && !is(2, "and") {
+            edits.push((w[0].end, w[1].start, "_".to_string()));
         }
     }
     Ok(edits)
@@ -3375,6 +3423,17 @@ fn expression(e: &mut Expr) -> Result<()> {
         *e = templated("pondra_at_time_zone($_1, $_2)", &[(**timestamp).clone(), (**time_zone).clone()]);
         return Ok(());
     }
+    // (the standard's `(a, b) OVERLAPS (c, d)`: each pair the ROW `intervals::overlaps` plans, as DataFusion plans a pair of
+    // names or literals only)
+    if let Expr::BinaryOp { op: BinaryOperator::Overlaps, left, right } = e {
+        for side in [left, right] {
+            if let Expr::Tuple(ends) = &mut **side {
+                let ends = std::mem::take(ends);
+                **side = crate::text::function("row", ends);
+            }
+        }
+        return Ok(());
+    }
     // (DuckDB's `a // b`: a whole number of two whole numbers, toward zero, and a plain division of any other two, which is
     // Postgres's `/`: -7 // 2 is -3, 7.5 // 2 is 3.75, as DuckDB answers)
     if let Expr::BinaryOp { op: op @ BinaryOperator::DuckIntegerDivide, .. } = e {
@@ -3540,6 +3599,40 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("last", 1) => f.name = ObjectName::from(vec![Ident::new("last_value")]),
                 ("approx_count_distinct", 1) => f.name = ObjectName::from(vec![Ident::new("approx_distinct")]),
                 ("mode", 1) => f.name = ObjectName::from(vec![Ident::new("spark_mode")]), // (the most frequent value, the least of a tie)
+                ("mode", 0) if !f.within_group.is_empty() => f.name = ObjectName::from(vec![Ident::new("spark_mode")]), // (Postgres's `mode() WITHIN GROUP (ORDER BY x)`: of a tie the first in that order)
+                // (the statement's moment rounded to so many places of a second, as Postgres's precision, 6 at the most, rounds it)
+                ("localtimestamp" | "localtime" | "current_timestamp" | "current_time", 1) => {
+                    let places = match a[0] {
+                        Expr::Value(ValueWithSpan { value: Value::Number(p, _), .. }) => p.parse::<u8>().ok(),
+                        _ => None,
+                    };
+                    let Some(places) = places else { return Err(crate::codes::coded("42601", format!("{n}(p): the precision is a whole number, 0 to 6"))) };
+                    let at = format!("CAST(now() AS TIMESTAMP({}))", places.min(6));
+                    *e = grouped(expr(&match n.as_str() {
+                        "localtimestamp" => at,
+                        "current_timestamp" => at.replace("))", ") WITH TIME ZONE)"),
+                        _ => format!("CAST({at} AS TIME)"),
+                    })?);
+                }
+                // (Postgres's `make_interval(days => 5, hours => 2)`: each part in its place, 0 where it is left out)
+                ("make_interval", _) if matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|x| matches!(x, FunctionArg::Named { .. }))) => {
+                    const PARTS: [&str; 7] = ["years", "months", "weeks", "days", "hours", "mins", "secs"];
+                    let FunctionArguments::List(l) = &mut f.args else { unreachable!() };
+                    let mut parts: [Option<FunctionArg>; 7] = Default::default();
+                    for (i, x) in std::mem::take(&mut l.args).into_iter().enumerate() {
+                        let (place, value) = match x {
+                            FunctionArg::Named { name, arg, .. } => (PARTS.iter().position(|p| name.value.eq_ignore_ascii_case(p)), arg),
+                            FunctionArg::Unnamed(arg) => (Some(i), arg),
+                            _ => (None, FunctionArgExpr::Wildcard),
+                        };
+                        match place.and_then(|i| parts.get_mut(i)).filter(|part| part.is_none()) {
+                            Some(part) => *part = Some(FunctionArg::Unnamed(value)),
+                            None => return Err(crate::codes::coded("42883", format!("make_interval takes {}, each once, a whole number but secs", PARTS.join(", ")))),
+                        }
+                    }
+                    let zero = expr("0")?;
+                    l.args = parts.into_iter().map(|p| p.unwrap_or_else(|| FunctionArg::Unnamed(FunctionArgExpr::Expr(zero.clone())))).collect();
+                }
                 ("list_value" | "list_pack", _) => f.name = ObjectName::from(vec![Ident::new("make_array")]),
                 ("list_min" | "list_avg" | "list_product", 1) => f.name = ObjectName::from(vec![Ident::new(n.replacen("list_", "array_", 1))]),
                 // (DuckDB's sum and mean in floating point, a DOUBLE answer: its FILTER, OVER and DISTINCT kept)
@@ -5281,6 +5374,51 @@ mod tests {
         assert_eq!(all("8 / SAFE_DIVIDE(a, b)"), "8 / SAFE_DIVIDE(a, b)");
         assert_eq!(all("2 * ZEROIFNULL(n)"), "2 * coalesce(n, 0)");
         assert_eq!(all("1 + DATE(ts)"), "1 + CAST(ts AS DATE)");
+    }
+
+    /// The standard's and Postgres's forms as what each is made of (their answers: tests/forms/spans.slt, interval_functions.slt).
+    #[test]
+    fn the_standards_forms_are_written_as_what_they_mean() {
+        let read = |sql: &str| crate::parsed::read(&text(sql).unwrap()).map(|s| crate::text::print(&s[0]));
+        for (sql, means) in [
+            ("SELECT x BETWEEN SYMMETRIC 3 AND 1 FROM t", "SELECT (x BETWEEN 3 AND 1 OR x BETWEEN 1 AND 3) FROM t"),
+            ("SELECT x + 1 between symmetric (a) AND -1 OR y FROM t", "SELECT (x + 1 BETWEEN (a) AND -1 OR x + 1 BETWEEN -1 AND (a)) OR y FROM t"),
+            ("SELECT * FROM t WHERE x BETWEEN ASYMMETRIC 3 AND 1 AND y", "SELECT * FROM t WHERE (x BETWEEN 3 AND 1) AND y"),
+            ("SELECT 3 BETWEEN symmetric AND 5 FROM t", "SELECT 3 BETWEEN symmetric AND 5 FROM t"), // (a column so named)
+            ("SELECT ' between symmetric 1 ' AS s", "SELECT ' between symmetric 1 ' AS s"),
+        ] {
+            assert_eq!(read(sql).unwrap(), means, "{sql}");
+        }
+        assert!(read("SELECT x BETWEEN SYMMETRIC 3 FROM t").is_err());
+        let call = |sql: &str| {
+            let mut e = expr(sql)?;
+            let done = crate::walk::visit_expressions_mut(&mut e, |x| match expression(x) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(e) => ControlFlow::Break(e),
+            });
+            match done {
+                ControlFlow::Break(e) => Err(e),
+                ControlFlow::Continue(()) => Ok(crate::text::print(&e)),
+            }
+        };
+        for (sql, means) in [
+            ("(a, b) OVERLAPS (c, i + 1)", "row(a, b) OVERLAPS row(c, i + 1)"),
+            ("make_interval(days => 5, hours => x)", "make_interval(0, 0, 0, 5, x, 0, 0)"),
+            ("make_interval(1, secs => 1.5)", "make_interval(1, 0, 0, 0, 0, 0, 1.5)"),
+            ("make_interval(1, 2)", "make_interval(1, 2)"),
+            ("mode() WITHIN GROUP (ORDER BY x DESC)", "spark_mode() WITHIN GROUP (ORDER BY x DESC)"),
+            ("localtime", "current_time()"),
+            ("localtimestamp", "CAST(now() AS TIMESTAMP(6))"),
+            ("localtimestamp(3)", "CAST(now() AS TIMESTAMP(3))"),
+            ("current_timestamp(0)", "CAST(now() AS TIMESTAMP(0) WITH TIME ZONE)"),
+            ("current_time(9)", "CAST(CAST(now() AS TIMESTAMP(6)) AS TIME)"),
+            ("string_to_table(s, ',')", "unnest(string_to_array(s, ','))"),
+        ] {
+            assert_eq!(call(sql).unwrap(), means, "{sql}");
+        }
+        for sql in ["make_interval(dayz => 5)", "make_interval(1, years => 5)", "localtimestamp(x)"] {
+            assert!(call(sql).is_err(), "{sql}");
+        }
     }
 
     #[test]

@@ -43,15 +43,16 @@ KNOWN = [
 
 TYPES = {"i": "INT", "b": "BIGINT", "d": "DECIMAL(10,2)", "f": "DOUBLE", "s": "VARCHAR", "t": "BOOLEAN", "dt": "DATE"}
 WORDS = ["a", "b", "ab", "ba", "", "abc", "Z", "zz"]
-DIV, NULLS = "⁄DIV⁄", "⁄NULLS⁄"  # (markers the generator writes: a whole-number `/`, and a sort key's NULLS placement)
+DIV, NULLS, EITHER = "⁄DIV⁄", "⁄NULLS⁄", "⁄EITHER⁄"  # (markers the generator writes: a whole-number `/`, a sort key's NULLS placement, `BETWEEN SYMMETRIC`)
 
 
 def render(sql, engine):
-    """A query's text for an engine: Pondra's (`/` between whole numbers, its NULLS defaults) or DuckDB's (`//`, NULLS written out)."""
+    """A query's text for an engine: Pondra's (`/` between whole numbers, its NULLS defaults, `BETWEEN SYMMETRIC`) or DuckDB's
+    (`//`, NULLS written out, the lesser bound and the greater)."""
     if engine == "duckdb":
-        sql = sql.replace(f" {DIV} ", " // ")
+        sql = re.sub(rf"{EITHER} (-?\d+) AND (-?\d+)", r"BETWEEN least(\1, \2) AND greatest(\1, \2)", sql.replace(f" {DIV} ", " // "))
         return re.sub(rf"(ASC|DESC) {NULLS}", lambda m: f"{m[1]} NULLS {'LAST' if m[1] == 'ASC' else 'FIRST'}", sql)
-    return sql.replace(f" {DIV} ", " / ").replace(f" {NULLS}", "")
+    return sql.replace(f" {DIV} ", " / ").replace(f" {NULLS}", "").replace(EITHER, "BETWEEN SYMMETRIC")
 
 
 class Gen:
@@ -174,7 +175,8 @@ class Sets(Gen):
 class Nested(Gen):
     """One query in ten over a table `n` of its own, in the shapes that answered wrong until 12-22 and that the others never
     make: a join whose key's order isn't its equality (a DOUBLE's zeros, a list's or a struct's NULLs), or whose keys are
-    `=` beside IS NOT DISTINCT FROM; a `min` beside a `max` where a part has NULLs alone; a struct's field over a UNION ALL."""
+    `=` beside IS NOT DISTINCT FROM; a `min` beside a `max` where a part has NULLs alone; a struct's field over a UNION ALL; and
+    Postgres's `BETWEEN SYMMETRIC` and `mode() WITHIN GROUP` inside CTEs, a join and a grouping."""
 
     KEYS = {"x": "i", "f": "f", "l": None, "s": None}
 
@@ -196,7 +198,7 @@ class Nested(Gen):
         r = self.r
         if r.random() >= 0.1:
             return None
-        return r.choice([self.joined, self.bounds, self.field])()
+        return r.choice([self.joined, self.bounds, self.field, self.standard])()
 
     def joined(self):
         r = self.r
@@ -213,6 +215,13 @@ class Nested(Gen):
         r = self.r
         outside = r.choice(["", f" WHERE q.s['a'] >= {r.randint(0, 3)}", f" WHERE q.x >= {r.randint(0, 3)}"])
         return f"SELECT q.s['a'] AS a, q.x, q.s['b'] AS b FROM (SELECT * FROM n WHERE {self.where()} UNION ALL SELECT * FROM n) q{outside}"
+
+    def standard(self):
+        r = self.r
+        near = lambda c: f"{c} {r.choice(['', 'NOT '])}{EITHER} {r.randint(-1, 6)} AND {r.randint(-1, 6)}"
+        return (f"WITH a AS (SELECT * FROM n WHERE {near('x')}), b AS (SELECT a.x, y.s['a'] AS v FROM a {r.choice(['JOIN', 'LEFT JOIN'])} n y ON a.x = y.x AND {near('y.x')} "
+                f"WHERE {self.where().replace('x ', 'a.x ').replace('f ', 'a.f ').replace('s[', 'a.s[')}) "
+                f"SELECT x, mode() WITHIN GROUP (ORDER BY v{r.choice(['', ' DESC'])}) AS m, count(*) AS n FROM b GROUP BY x HAVING {near('count(*)')}")
 
 
 def value(v):
@@ -244,7 +253,7 @@ def main():
             for _ in range(min(A.every, A.texts - made)):
                 head, tail, cols = g.query(tables)
                 sql = render(head + (f" WHERE {g.pred(cols)}" if rnd.random() < 0.5 else "") + tail, "pondra")
-                print(json.dumps(nested.one() or sql))
+                print(json.dumps(render(nested.one() or "", "duckdb") or sql))  # (sqlparser alone reads them there: no `BETWEEN SYMMETRIC`)
                 made += 1
         return 0
     import duckdb

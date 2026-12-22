@@ -119,7 +119,7 @@ pub const NAMES: &[&str] = &[
     "iff", "iif", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid",
     "uuid_string", "startswith", "endswith", "rlike", "editdistance", "editdist3", "to_varchar", "div0", "dayname",
     "n_unique", "weighted_avg", "wavg", "xor", "zeroifnull", "dayofweek", "weekday", "array_intersect", "dayofyear",
-    "days_in_month", "make_timestamptz", "current_localtime", "get_current_time", "current_localtimestamp",
+    "days_in_month", "make_timestamptz", "current_localtime", "get_current_time", "current_localtimestamp", "localtime", "localtimestamp",
     "get_current_timestamp", "transaction_timestamp", "statement_timestamp", "ago", "add", "subtract", "multiply", "fdiv",
     "fmod", "hive_partition_component", "from_hex", "bin", "encode", "decode", "generate_subscripts",
     "regexp_split_to_table", "string_to_table", "regexp_matches", "map_contains_value", "map_contains_entry", "array_construct", "array_size",
@@ -210,8 +210,9 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("make_timestamptz", 7) => format!("pondra_at_time_zone({}, {})", call("make_timestamp", &a[..6])?.unwrap_or_default(), t[6]),
         // (DuckDB's timezone(zone, x) is Postgres's `x AT TIME ZONE zone`; its one-argument form is duck_dates')
         ("timezone", 2) => format!("pondra_at_time_zone({}, {})", t[1], t[0]),
-        ("current_localtime" | "get_current_time", 0) => "current_time()".into(),
-        ("current_localtimestamp", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
+        // (`localtime` and `localtimestamp` are Postgres's, written with no parentheses)
+        ("current_localtime" | "get_current_time" | "localtime", 0) => "current_time()".into(),
+        ("current_localtimestamp" | "localtimestamp", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
         // (`now()` is the statement's start here, so it is Postgres's statement_timestamp() exactly)
         ("get_current_timestamp" | "transaction_timestamp" | "statement_timestamp", 0) => "now()".into(),
         ("ago", 1) => format!("(now() - CAST({} AS INTERVAL))", t[0]),
