@@ -23,11 +23,11 @@ use datafusion::arrow::datatypes::{DataType, IntervalUnit};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{internal_err, DFSchema, Result, ScalarValue};
-use datafusion::logical_expr::expr::{AggregateFunction, Case, ScalarFunction, Sort as SortKey};
+use datafusion::logical_expr::expr::{AggregateFunction, Case, GroupingSet, ScalarFunction, Sort as SortKey};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::type_coercion::is_datetime;
 use datafusion::logical_expr::utils::merge_schema;
-use datafusion::logical_expr::{Aggregate, AggregateUDF, Distinct, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, Projection, ScalarUDF, Subquery, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition};
+use datafusion::logical_expr::{when, Aggregate, AggregateUDF, Distinct, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, Projection, ScalarUDF, Subquery, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::prelude::SessionContext;
 use std::sync::{Arc, LazyLock};
@@ -269,31 +269,51 @@ fn extreme(name: &str, x: Option<&Expr>, schema: &DFSchema) -> Option<Arc<Aggreg
     x?.get_type(schema).is_ok_and(|t| keyed(&t)).then(|| (*own).clone())
 }
 
-/// Whether a GROUP BY's key `g` needs a key of ours to group by.
-fn groups_by_key(g: &Expr, input: &DFSchema) -> bool { !is_key(g) && g.get_type(input).is_ok_and(|t| split(&t)) }
+/// Whether a GROUP BY's key `g`, or one of a ROLLUP's, a CUBE's or a GROUPING SETS's, needs a key of ours to group by.
+fn groups_by_key(g: &Expr, input: &DFSchema) -> bool {
+    match g {
+        Expr::GroupingSet(set) => set.distinct_expr().into_iter().any(|g| groups_by_key(g, input)),
+        g => !is_key(g) && g.get_type(input).is_ok_and(|t| split(&t)),
+    }
+}
 
 /// A GROUP BY some of whose keys' types are `split`: grouped by their keys, each group shown by one of its values (Postgres
-/// shows the first it meets), every column under the name it had.
+/// shows the first it meets), NULL in a row that rolls the key up, every column under the name it had.
 fn regrouped(a: Aggregate) -> Result<LogicalPlan> {
-    let ours: Vec<bool> = a.group_expr.iter().map(|g| groups_by_key(g, a.input.schema())).collect();
-    let (mut groups, mut shown) = (vec![], vec![]);
-    for (i, (g, ours)) in a.group_expr.into_iter().zip(&ours).enumerate() {
-        if *ours {
-            let g = g.unalias();
-            groups.push(key(g.clone()).alias(format!("__key_{i}")));
-            shown.push(Expr::AggregateFunction(AggregateFunction::new_udf(MIN.clone(), vec![g], false, None, vec![], None)).alias(format!("__shown_{i}")));
-        } else {
-            groups.push(g);
-        }
+    let (sets, keys) = match &a.group_expr[..] {
+        [Expr::GroupingSet(set)] => (true, set.distinct_expr().into_iter().cloned().collect()),
+        keys => (false, keys.to_vec()),
+    };
+    let ours: Vec<bool> = keys.iter().map(|g| groups_by_key(g, a.input.schema())).collect();
+    let mut groups: Vec<Expr> = keys.iter().zip(&ours).enumerate().map(|(i, (g, ours))| match ours {
+        true if sets => key(g.clone()),
+        true => key(g.clone().unalias()).alias(format!("__key_{i}")),
+        false => g.clone(),
+    }).collect();
+    if let [Expr::GroupingSet(set)] = &a.group_expr[..] {
+        let of = |g: &Expr| keys.iter().position(|k| k == g).map_or_else(|| g.clone(), |i| groups[i].clone());
+        let all = |set: &[Expr]| set.iter().map(of).collect();
+        groups = vec![Expr::GroupingSet(match set {
+            GroupingSet::Rollup(set) => GroupingSet::Rollup(all(set)),
+            GroupingSet::Cube(set) => GroupingSet::Cube(all(set)),
+            GroupingSet::GroupingSets(sets) => GroupingSet::GroupingSets(sets.iter().map(|set| all(set)).collect()),
+        })];
     }
+    let shown = keys.iter().zip(&ours).enumerate().filter(|(_, (_, ours))| **ours).map(|(i, (g, _))| {
+        Expr::AggregateFunction(AggregateFunction::new_udf(MIN.clone(), vec![g.clone().unalias()], false, None, vec![], None)).alias(format!("__shown_{i}"))
+    });
     let grouped = LogicalPlan::Aggregate(Aggregate::try_new(a.input, groups, a.aggr_expr.into_iter().chain(shown).collect())?);
-    let columns = grouped.schema().columns();
+    let columns: Vec<Expr> = grouped.schema().columns().into_iter().map(Expr::Column).collect();
     let mut shown = a.schema.fields().len()..; // (where the shown values stand, one after another)
     let out = a.schema.iter().enumerate().map(|(i, (q, f))| {
         let from = if ours.get(i) == Some(&true) { shown.next().unwrap_or(i) } else { i };
-        Expr::Column(columns[from].clone()).alias_qualified(q.cloned(), f.name())
+        let value = match from != i && sets {
+            true => when(columns[i].clone().is_not_null(), columns[from].clone()).end()?,
+            false => columns[from].clone(),
+        };
+        Ok(value.alias_qualified(q.cloned(), f.name()))
     });
-    let out = out.collect();
+    let out = out.collect::<Result<Vec<_>>>()?;
     Ok(LogicalPlan::Projection(Projection::try_new(out, Arc::new(grouped))?))
 }
 

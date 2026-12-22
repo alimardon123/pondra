@@ -3,7 +3,7 @@
 //! Postgres and DuckDB (`won`). DataFusion took a DECIMAL(30, 15) for the first, which rounds a small float to 15 places and
 //! refuses NaN and a large one, and a TIMESTAMP in nanoseconds with no zone for the second (`moment`). `beside`: what each
 //! of them is cast to where they are compared.
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
 use std::sync::Arc;
 
@@ -90,6 +90,7 @@ fn placed<'a>(fields: &'a Fields, f: &Field, i: usize) -> Option<&'a DataType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::TimeUnit;
 
     #[test]
     fn a_date_beside_a_timestamp_takes_its_unit_and_its_zone() {

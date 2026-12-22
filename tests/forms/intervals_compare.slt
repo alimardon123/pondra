@@ -45,3 +45,40 @@ query T
 SELECT max(x) - min(x) FROM (VALUES ('2024-01-01'::timestamp), ('2024-01-02 03:00:00.5')) v(x)
 ----
 1 day 03:00:00.5
+
+# ROLLUP, CUBE and GROUPING SETS over an interval: one group for '1 day' and '24 hours', and a NULL key apart from a rolled up one
+query RIIII
+SELECT extract(epoch FROM x) AS s, y, count(*) AS n, grouping(x) AS gx, grouping(y) AS gy FROM (VALUES (INTERVAL '1 day', 1), (INTERVAL '24 hours', 1), (INTERVAL '2 days', 2), (NULL, 2)) v(x, y) GROUP BY ROLLUP (x, y) ORDER BY 1, 2, 3, 4, 5
+----
+86400 1 2 0 0
+86400 NULL 2 0 1
+172800 2 1 0 0
+172800 NULL 1 0 1
+NULL 2 1 0 0
+NULL NULL 1 0 1
+NULL NULL 4 1 1
+
+query RIII
+SELECT extract(epoch FROM x) AS s, y, sum(y) AS n, grouping(x, y) AS g FROM (VALUES (INTERVAL '1 day', 1), (INTERVAL '24 hours', 1), (INTERVAL '2 days', 2), (NULL, 2)) v(x, y) GROUP BY GROUPING SETS ((x), (y), (x, y), ()) ORDER BY 1, 2, 3, 4
+----
+86400 1 2 0
+86400 NULL 2 1
+172800 2 2 0
+172800 NULL 2 1
+NULL 1 2 2
+NULL 2 2 0
+NULL 2 4 2
+NULL NULL 2 1
+NULL NULL 6 3
+
+query RRI
+SELECT extract(epoch FROM x) AS s, extract(epoch FROM z) AS t, count(*) AS n FROM (VALUES (INTERVAL '1 day', INTERVAL '1 hour'), (INTERVAL '24 hours', INTERVAL '60 minutes'), (INTERVAL '2 days', NULL)) v(x, z) GROUP BY CUBE (x, z) ORDER BY 1, 2, 3
+----
+86400 3600 2
+86400 NULL 2
+172800 NULL 1
+172800 NULL 1
+NULL 3600 2
+NULL NULL 1
+NULL NULL 3
+
