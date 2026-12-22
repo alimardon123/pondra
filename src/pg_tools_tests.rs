@@ -324,6 +324,9 @@ mod tests {
                 ("ann", "has_table_privilege('bob', 'orders', 'delete')", "false"),
                 ("ann", "has_table_privilege('carol', 'orders', 'select')", "false"),
                 ("ann", "has_schema_privilege('public', 'create')", "true"),
+                ("bob", "has_table_privilege ('orders', 'select')", "true"), // (white space before the bracket, as Postgres takes it)
+                ("bob", "has_table_privilege\n  ('orders', 'update')", "false"),
+                ("ann", "has_table_privilege(lower('BOB'), 'orders', 'select')", "true"), // (a role the text doesn't name)
             ] {
                 let sql = format!("SELECT {call}");
                 let said = match user {
@@ -353,6 +356,13 @@ mod tests {
                 WHERE c.relkind IN ('r', 'v') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND has_schema_privilege(n.nspname, 'usage')";
             assert_eq!(ask("bob", listed.to_string()).await.unwrap(), "notes:false:false orders:true:false");
             assert_eq!(rows(app, "SELECT rolname, has_table_privilege(rolname, 'orders', 'select') FROM pg_roles WHERE rolname IN ('bob', 'carol') ORDER BY 1", &[]).await, ["bob|true", "carol|false"]);
+            // (roles a table of the user's own holds, by name and by oid; one that is no role is refused as Postgres refuses it)
+            run(app, "CREATE TABLE people AS SELECT * FROM (VALUES (1, 'carol'), (2, 'bob')) AS v (id, name)").await.unwrap();
+            assert_eq!(rows(app, "SELECT name, has_table_privilege(name, 'orders', 'select') FROM people ORDER BY id", &[]).await, ["carol|false", "bob|true"]);
+            let oid = rows(app, "SELECT oid FROM pg_roles WHERE rolname = 'bob'", &[]).await.concat();
+            assert_eq!(rows(app, &format!("SELECT has_table_privilege({oid}::oid, 'orders', 'select')"), &[]).await, ["true"]);
+            let e = asked(app, "SELECT has_table_privilege(name || 'x', 'orders', 'select') FROM people").await.expect_err("no role of that name");
+            assert_eq!(crate::codes::of(&e), "42704", "{e:#}");
         })
         .await
     }

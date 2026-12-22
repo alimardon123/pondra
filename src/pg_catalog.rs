@@ -191,15 +191,17 @@ pub async fn kept_under(lake: &Lake, sql: &str, scope: &crate::rights::Scope, h:
 /// Does this query read Postgres's catalog, or say something only Postgres says? (One case-blind pass, nothing allocated:
 /// the Postgres door asks it of every statement.)
 pub fn wanted(sql: &str) -> bool {
+    // (a call's or an operator's words only before a bracket, after any white space as in Postgres: a column may have the name)
+    const BEFORE_A_BRACKET: [&str; 3] = ["operator", "format_type", "_privilege"];
     static WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync::LazyLock::new(|| {
         aho_corasick::AhoCorasick::builder()
             .ascii_case_insensitive(true)
-            .build(["pg_", "information_schema", "::reg", "operator(", "format_type(", "current_user", "session_user", "current_role", "current_schemas", "collate", "obj_description", "col_description", "current_setting", "set_config", "_privilege(",
+            .build(BEFORE_A_BRACKET.into_iter().chain(["pg_", "information_schema", "::reg", "current_user", "session_user", "current_role", "current_schemas", "collate", "obj_description", "col_description", "current_setting", "set_config",
                 // (`REGS`: as a cast writes one, by name, and as `rewrite` leaves it, which the run asks again)
-                "as regclass", "as regtype", "as regnamespace", "as regrole", "as regproc", "to_regclass", "to_regtype", "to_regnamespace", "to_regrole", "to_regproc", "pondra_reg", "pondra_oid"])
+                "as regclass", "as regtype", "as regnamespace", "as regrole", "as regproc", "to_regclass", "to_regtype", "to_regnamespace", "to_regrole", "to_regproc", "pondra_reg", "pondra_oid"]))
             .expect("the catalog's words")
     });
-    WORDS.is_match(sql)
+    WORDS.find_iter(sql).any(|m| m.pattern().as_usize() >= BEFORE_A_BRACKET.len() || sql[m.end()..].trim_start().starts_with('('))
 }
 
 // ---------------------------------------------------------------- types
@@ -2041,6 +2043,36 @@ fn register_regs(ctx: &SessionContext, l: &Arc<Lakes>) -> (NamedLater, NamedLate
 
 // ---------------------------------------------------------------- the rights a user holds (`has_table_privilege` and its kin)
 
+/// `has_table_privilege` and its kin: each one's name, the kind of object it asks of, and how many arguments it takes but for the
+/// role, which may come first.
+const PRIVILEGE_CALLS: [(&str, &str, usize); 10] = [("has_table_privilege", "table", 2), ("has_any_column_privilege", "column", 2), ("has_column_privilege", "column", 3),
+    ("has_sequence_privilege", "sequence", 2), ("has_schema_privilege", "schema", 2), ("has_database_privilege", "database", 2), ("has_function_privilege", "function", 2),
+    ("has_type_privilege", "type", 2), ("has_language_privilege", "language", 2), ("has_tablespace_privilege", "tablespace", 2)];
+
+/// The roles `sql` asks of by them, where it writes each as a string; None where one is anything else (a column, an oid, a
+/// parameter), which may be any role.
+fn roles_asked(sql: &str) -> Option<BTreeSet<String>> {
+    use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let mut roles = BTreeSet::new();
+    let all_written = crate::walk::visit_expressions(&stmts, |e| {
+        let ast::Expr::Function(ast::Function { name, args: ast::FunctionArguments::List(given), .. }) = e else { return ControlFlow::Continue(()) };
+        let called = last_name(name);
+        if !PRIVILEGE_CALLS.iter().any(|(call, _, own)| called == *call && given.args.len() > *own) {
+            return ControlFlow::Continue(()); // (another function, or of the session's own user)
+        }
+        let role = match &given.args[0] {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(ast::Expr::Value(v))) => v.value.clone().into_string(),
+            _ => None,
+        };
+        role.map_or(ControlFlow::Break(()), |role| {
+            roles.insert(role);
+            ControlFlow::Continue(())
+        })
+    });
+    all_written.is_continue().then_some(roles)
+}
+
 /// What a privilege of Postgres's takes here.
 enum Takes {
     Anyone,           // (Pondra asks no right for it)
@@ -2096,12 +2128,10 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
         let unread = made.rights.unread.iter().map(|(oid, schema, name)| (*oid, (named(schema, name), None)));
         read.chain(unread).collect::<HashMap<u32, (Option<String>, Option<Vec<String>>)>>()
     }));
-    for (name, kind) in [("has_table_privilege", "table"), ("has_any_column_privilege", "column"), ("has_column_privilege", "column"), ("has_sequence_privilege", "sequence"), ("has_schema_privilege", "schema"),
-        ("has_database_privilege", "database"), ("has_function_privilege", "function"), ("has_type_privilege", "type"), ("has_language_privilege", "language"), ("has_tablespace_privilege", "tablespace")] {
+    for (name, kind, own) in PRIVILEGE_CALLS {
         let (l, relations, schemas, tables) = (l.clone(), relations.clone(), schemas.clone(), tables.clone());
         let one_column = name == "has_column_privilege";
         ctx.register_udf(udf(name, |_| DataType::Boolean, move |a, n| {
-            let own = if one_column { 3 } else { 2 }; // (its arguments, but for the user)
             if a.len() != own && a.len() != own + 1 {
                 return Err(for_datafusion(coded("42883", format!("function {name} of {} arguments does not exist", a.len()))));
             }
@@ -2538,10 +2568,11 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
     if words.contains("pg_stat_activity") {
         l.activity = activity(lake, &l, &scope);
     }
-    if code.contains("_privilege(") {
-        // (the rights of another role than the session's, of those it may see: each one the statement names, or all where it lists them)
-        let every = ["pg_roles", "pg_user", "pg_authid", "pg_auth_members"].iter().any(|t| words.contains(t));
-        for m in l.members.iter().filter(|m| every || sql.contains(&m.name)) {
+    if PRIVILEGE_CALLS.iter().any(|(call, ..)| words.contains(call)) {
+        // (the rights of another role than the session's, of those it may see: each one the statement writes, or all where it asks
+        // of one by a column, an oid or a parameter)
+        let written = roles_asked(sql);
+        for m in l.members.iter().filter(|m| written.as_ref().is_none_or(|roles| roles.contains(&m.name))) {
             if let Ok(p) = crate::users::principal(lake, &m.name).await {
                 l.rights.others.insert(m.name.clone(), p.scope);
             }
@@ -4160,6 +4191,24 @@ mod tests {
             assert!(wanted(sql), "{sql}");
         }
         assert!(!wanted("SELECT abalance FROM pgbench_accounts WHERE aid = 7"));
+        // (white space may stand before a call's bracket, and a column of such a name is no call)
+        for sql in ["SELECT has_table_privilege ('t', 'select')", "SELECT HAS_SCHEMA_PRIVILEGE\n  ('public', 'usage')", "SELECT format_type (23, NULL)", "SELECT 1 OPERATOR (public.+) 2", "SELECT format_type, format_type(23, NULL) FROM t"] {
+            assert!(wanted(sql), "{sql}");
+        }
+        assert!(!wanted("SELECT format_type, read_privilege, operator FROM devices WHERE operator IN ('a')"));
+    }
+
+    /// Another role's rights are read where a call writes its name, every role's where it asks of one any other way, and none
+    /// where each call asks of the session's own.
+    #[test]
+    fn the_roles_a_statement_asks_the_rights_of() {
+        let asked = |sql: &str| roles_asked(sql).map(|roles| roles.into_iter().collect::<Vec<_>>().join(" "));
+        assert_eq!(asked("SELECT has_table_privilege('orders', 'select'), has_column_privilege('orders', 'id', 'select'), upper('ann')").as_deref(), Some(""));
+        assert_eq!(asked("SELECT pg_catalog.has_table_privilege('bob', 'orders', 'select') WHERE HAS_COLUMN_PRIVILEGE ('ann', 'orders', 'id', 'select')").as_deref(), Some("ann bob"));
+        for sql in ["SELECT has_table_privilege(u.name, 'orders', 'select') FROM app_users u", "SELECT has_schema_privilege(16384, 'public', 'usage')", "SELECT has_table_privilege($1, 'orders', 'select')",
+            "SELECT has_table_privilege('bob', 'orders', 'select'), has_table_privilege(lower('ANN'), 'orders', 'select')"] {
+            assert_eq!(asked(sql), None, "{sql}");
+        }
     }
 
     /// Who `current_user` is, and whether the text is rewritten again (`over_http`'s `spoken`): HTTP's `?catalog=postgres` its
