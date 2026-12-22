@@ -34,6 +34,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    instead, since nothing retries it. `shuffle_spill.py`: "a step that fails once on a follower
    answers on its second try with the same rows as one node" (a quarter of the keys missing
    without it), and `PONDRA_DEBUG_FAIL_STEP` with `spread_tpch.py` (22 of 22).
+   Its size (`Spill::bytes`) is what its rows take, the strings their views point to with them (`answer::size`), and the
+   same once they are on disk: `skew::adapt` weighs one bucket's against another's. Counted at 16 bytes a string, or as
+   its LZ4 file, a big side went whole to every node, a hot partition wasn't shared out, and long strings were held past
+   the memory line (`a_buckets_long_strings_count_as_what_they_hold`).
 32. **Every node splits the same rows the same way.** `spmd::scatter` runs a stage's partitions at
    once, each into buckets of its own, and joins them in partition order at the end; the hash is
    DataFusion's `BatchPartitioner` over the exchange's own expressions. Anything that made the

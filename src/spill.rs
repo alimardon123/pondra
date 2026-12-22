@@ -61,7 +61,8 @@ pub struct Spill {
     schema: Option<SchemaRef>,
     rows: Vec<RecordBatch>, // the piece being filled
     bytes: usize,
-    files: Vec<PathBuf>, // the pieces already written
+    files: Vec<PathBuf>, // the pieces already written…
+    wrote: u64, // …and what their rows took before
     metrics: Arc<crate::metrics::Metrics>, // its job's node's, which count what it writes and takes in
 }
 
@@ -93,6 +94,7 @@ impl Spill {
         let path = self.dir.join(format!("{}-{}.arrow", self.name, self.files.len()));
         std::fs::write(&path, bytes)?;
         crate::metrics::add(&self.metrics.spilled, self.bytes as u64);
+        self.wrote += self.bytes as u64;
         (self.rows, self.bytes) = (vec![], 0);
         self.files.push(path);
         Ok(())
@@ -116,10 +118,10 @@ impl Spill {
         })
     }
 
-    /// How many bytes it holds (what it wrote, plus what is still in memory).
-    pub fn bytes(&self) -> u64 {
-        self.files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum::<u64>() + self.bytes as u64
-    }
+    /// How many bytes its rows take: those in memory, and those it wrote as they were before (a file is LZ4, and a partition
+    /// that went to disk would look a third of one that didn't: `skew::adapt` weighs them against each other). A piece that
+    /// came from another node counts as it came.
+    pub fn bytes(&self) -> u64 { self.wrote + self.bytes as u64 }
 
     /// The bytes of rows it holds in memory (what giving back a kept bucket can write: `spmd::Kept`, step 11.6).
     pub fn in_memory(&self) -> usize { if self.rows.is_empty() { 0 } else { self.bytes } }
@@ -145,7 +147,7 @@ impl Spill {
         self.write()?;
         let piece = self.files.last().cloned().expect("the piece just written");
         for c in copies {
-            (c.rows, c.bytes) = (vec![], 0);
+            (c.rows, c.bytes, c.wrote) = (vec![], 0, self.wrote);
             c.files.push(piece.clone());
         }
         Ok(bytes)
@@ -166,6 +168,7 @@ impl Spill {
         self.write()?; // (ours first: a bucket's pieces keep the order they were made in)
         other.write()?;
         self.files.extend(other.files);
+        self.wrote += other.wrote;
         self.schema = self.schema.take().or(other.schema);
         Ok(())
     }
@@ -196,6 +199,7 @@ impl Spill {
         let path = self.dir.join(format!("{}-{}.arrow", self.name, self.files.len()));
         std::fs::write(&path, piece)?;
         self.files.push(path);
+        self.wrote += piece.len() as u64;
         Ok(())
     }
 }
@@ -642,6 +646,11 @@ mod tests {
         }
         let bucket = buckets.into_inner().pop().unwrap();
         assert!(bucket.files.len() >= 2 && bucket.in_memory() <= 1 << 20, "{} pieces on disk, {} bytes in memory", bucket.files.len(), bucket.in_memory());
+        // (a partition's size is its rows', on disk or not: these zeros take a hundredth of it as files)
+        assert!((3_200_000..3_300_000).contains(&bucket.bytes()), "{}", bucket.bytes());
+        let mut both = Spill::new(dir(&job, &node).unwrap(), "both".into(), &node.metrics);
+        both.absorb(bucket.clone()).unwrap();
+        assert_eq!(both.bytes(), bucket.bytes());
         clear(&job, &node);
     }
 
