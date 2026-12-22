@@ -24,7 +24,10 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::Token;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// The columns a column's values come from: each `(object, column)`, the object as the lake names it (`schema.name`, or
 /// `name` in public).
@@ -259,13 +262,16 @@ pub(crate) struct Write {
     pub target: String,
     pub query: String,
     pub into: Vec<String>,
+    /// An upsert's rows, which `query` reads as `excluded` beside what it names, and the columns they go to (none: the
+    /// table's in order, and `excluded` has those names).
+    pub excluded: Option<(String, Vec<String>)>,
 }
 
 impl Write {
     /// The columns `into` set each to its value over the rows `from` names; None where no value reads a column but the one
     /// it sets, as few writes of one row by its key do (`SET n = n + 1`, `SET total = excluded.total`, `SET at = now()`).
     /// `mine`: the names a value may read that column by, its table's and `excluded`; none where it reads no row of its
-    /// table (a MERGE's INSERT: `s.email` for `email` is the source's).
+    /// table (a MERGE's INSERT: `s.email` for `email` is the source's). DEFAULT holds its value's place.
     pub fn of_values(target: &str, into: &[String], values: &[String], from: &str, mine: &[&str]) -> Option<Write> {
         let reads = |i: usize, value: &str| {
             let Some(tokens) = crate::text::tokens(value) else { return false };
@@ -275,7 +281,7 @@ impl Write {
                 let bare = w.quote_style.is_none();
                 // (a function's name, a column's table, a cast's type and the words that are values: none is a column)
                 let named = matches!(words.get(at + 1), Some(Token::LParen | Token::Period)) || (at > 0 && matches!(words[at - 1], Token::DoubleColon));
-                let value = bare && matches!(w.keyword, Keyword::NULL | Keyword::TRUE | Keyword::FALSE | Keyword::INTERVAL | Keyword::CURRENT_DATE | Keyword::CURRENT_TIMESTAMP);
+                let value = bare && matches!(w.keyword, Keyword::NULL | Keyword::DEFAULT | Keyword::TRUE | Keyword::FALSE | Keyword::INTERVAL | Keyword::CURRENT_DATE | Keyword::CURRENT_TIMESTAMP);
                 let of_mine = match &words[..at] {
                     [.., Token::Word(of), Token::Period] => mine.iter().any(|m| m.eq_ignore_ascii_case(&of.value)),
                     _ => !mine.is_empty(),
@@ -287,32 +293,73 @@ impl Write {
         if !values.iter().enumerate().any(|(i, v)| reads(i, v)) {
             return None;
         }
-        let columns: Vec<String> = values.iter().enumerate().map(|(i, v)| format!("{v} AS \"__{i}\"")).collect(); // (named apart: two may be one value)
-        Some(Write { target: target.to_string(), query: format!("SELECT {} FROM {from}", columns.join(", ")), into: into.to_vec() })
+        let planned = |v| if str::eq_ignore_ascii_case(str::trim(v), "default") { "NULL" } else { v };
+        let columns: Vec<String> = values.iter().enumerate().map(|(i, v)| format!("{} AS \"__{i}\"", planned(v))).collect(); // (named apart: two may be one value)
+        Some(Write { target: target.to_string(), query: format!("SELECT {} FROM {from}", columns.join(", ")), into: into.to_vec(), excluded: None })
     }
 
-    /// What `Noted` knows it by: its words, whatever its numbers and strings, which fill no column from another.
-    fn key(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (&self.target, &self.into).hash(&mut h);
-        match crate::text::tokens(&self.query) {
-            Some(tokens) => tokens.solid_refs().into_iter().for_each(|t| match t {
-                Token::Number(..) => 0.hash(&mut h),
-                Token::SingleQuotedString(_) => 1.hash(&mut h),
-                t => t.hash(&mut h),
-            }),
-            None => self.query.hash(&mut h),
+    /// Each of its query's columns with the columns its values come from (`of_query`).
+    async fn origins(&self, lake: &Lake, meta: &TableMeta, scope: &crate::rights::Scope) -> Result<Vec<(String, Sources)>> {
+        let Some((rows, columns)) = &self.excluded else { return of_query(lake, &self.query, scope).await };
+        let columns = match columns.is_empty() {
+            true => crate::rules::fit::implicit(&meta.sql_order(), Some(of_query(lake, rows, scope).await?.len())).to_vec(),
+            false => columns.clone(),
+        };
+        let named = columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", ");
+        of_query(lake, &format!("{} CROSS JOIN ({rows}) AS excluded({named})", self.query), scope).await
+    }
+
+    /// The queries it reads.
+    fn texts(&self) -> impl Iterator<Item = &str> { std::iter::once(self.query.as_str()).chain(self.excluded.as_ref().map(|(rows, _)| rows.as_str())) }
+
+    /// What `Noted` knows it by: its words, whatever its numbers and strings, which fill no column from another, and what
+    /// its writer may read.
+    fn key(&self, scope: &crate::rights::Scope) -> u64 {
+        let mut h = DefaultHasher::new();
+        (&self.target, &self.into, self.excluded.as_ref().map(|(_, columns)| columns), scope.key()).hash(&mut h);
+        for sql in self.texts() {
+            match crate::text::tokens(sql) {
+                Some(tokens) => tokens.solid_refs().into_iter().for_each(|t| match t {
+                    Token::Number(..) => 0.hash(&mut h),
+                    Token::SingleQuotedString(_) => 1.hash(&mut h),
+                    t => t.hash(&mut h),
+                }),
+                None => sql.hash(&mut h),
+            }
         }
         h.finish()
     }
+
+    /// The records its target's name and those its queries name are read from, each with what it says now (`says`); None
+    /// where they aren't known by name (a listing, a text of another parser's).
+    async fn reads(&self, lake: &Lake, scope: &crate::rights::Scope) -> Result<Option<Vec<(String, u64)>>> {
+        let texts: Vec<&str> = self.texts().collect();
+        let Some(named) = crate::query::named_records(lake, &lake.session(), &texts, None, scope).await?.filter(|n| !n.mentioned.every) else { return Ok(None) };
+        let mut reads = vec![];
+        for key in std::iter::once(table_key(&self.target)).chain(named.asked) {
+            let now = says(lake, &key).await?;
+            reads.push((key, now));
+        }
+        Ok(Some(reads))
+    }
+}
+
+/// What the record `key` says of its columns, as a number: a table's, each by its id and name in their order, whatever its
+/// rows; a view's whole; and none, where it isn't there.
+async fn says(lake: &Lake, key: &str) -> Result<u64> {
+    let mut h = DefaultHasher::new();
+    match key.starts_with("t/") {
+        true => lake.cat.meta(key).await?.map(|m| (m.placed(), m.list().columns.iter().filter(|c| !c.dropped).map(|c| (c.id, c.name.clone())).collect::<Vec<_>>())).hash(&mut h),
+        false => lake.cat.get_raw(key).await?.hash(&mut h),
+    }
+    Ok(h.finish())
 }
 
 /// What `stmt` fills its target's columns from: an `INSERT`'s query that may read a table (`FROM`), and each value that an
 /// `UPDATE` or a `MERGE` sets or inserts. Asked of every write, so it only looks.
 pub(crate) fn writes_of(stmt: &crate::write::Stmt) -> Vec<Write> {
     use crate::write::Stmt;
-    let filled = |target: &str, query: &str, into: &[String]| crate::text::mentions(query, "from").then(|| Write { target: target.to_string(), query: query.to_string(), into: into.to_vec() });
+    let filled = |target: &str, query: &str, into: &[String]| crate::text::mentions(query, "from").then(|| Write { target: target.to_string(), query: query.to_string(), into: into.to_vec(), excluded: None });
     match stmt {
         Stmt::Insert(t, q) => filled(t, q, &[]).into_iter().collect(),
         Stmt::InsertInto(t, cols, q) => filled(t, q, cols).into_iter().collect(),
@@ -326,11 +373,29 @@ pub(crate) fn writes_of(stmt: &crate::write::Stmt) -> Vec<Write> {
     }
 }
 
+/// What a write fills its target's columns from, while each record it was worked out from says what it said (`says`).
+#[derive(Clone)]
+struct Fed {
+    reads: Arc<[(String, u64)]>,
+    columns: BTreeMap<String, Sources>,
+}
+
+impl Fed {
+    async fn stands(&self, lake: &Lake) -> bool {
+        for (key, said) in self.reads.iter() {
+            if says(lake, key).await.ok() != Some(*said) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// What the writes seen so far fill their targets' columns from, by the write (a pipeline's statements come again), so
-/// a query is planned for it once.
+/// a query is planned for it once, and again where a table or view it names has changed its columns.
 #[derive(Default)]
 pub(crate) struct Noted {
-    fed: std::sync::Mutex<HashMap<u64, BTreeMap<String, Sources>>>,
+    fed: std::sync::Mutex<HashMap<u64, Fed>>,
     /// The targets the log named already, a write to each not planned here: once a target, whatever the statement.
     told: std::sync::Mutex<HashSet<String>>,
 }
@@ -346,16 +411,24 @@ impl crate::lake_state::LakeState for Noted {
 /// `scope`, so a write that was refused, or rolled back, notes nothing; a session's temporary table it reads is none of the
 /// lake's (`of_query`). Best kept: a query that doesn't plan here notes nothing, and never stops the write.
 pub(crate) async fn note(app: &crate::app::App, w: Write, scope: &crate::rights::Scope) {
-    let key = w.key();
     let Ok(noted) = app.lake.state::<Noted>() else { return };
     let Ok(Some(meta)) = app.lake.cat.meta(&table_key(&w.target)).await else { return };
-    let known = noted.fed.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    // (one that names a session's temporary table or view reads the session's, not the lake's of that name)
+    let own = w.texts().any(crate::temp::mentioned);
+    let key = (!own).then(|| w.key(scope));
+    let known = key.and_then(|k| noted.fed.lock().unwrap_or_else(|e| e.into_inner()).get(&k).cloned());
+    let known = match known {
+        Some(k) if k.stands(&app.lake).await => Some(k.columns),
+        _ => None,
+    };
     let fed = match known {
         Some(fed) => fed,
         None => {
+            // (read before the plan: a change in between is seen the next time)
+            let reads = if own { None } else { w.reads(&app.lake, scope).await.ok().flatten() };
             // (one that doesn't plan here is kept as filling nothing: a door's same statement, many times a second, isn't
             // planned each time)
-            let fed = match of_query(&app.lake, &w.query, scope).await {
+            let fed = match w.origins(&app.lake, &meta, scope).await {
                 Ok(columns) => filled(&meta, &w, columns),
                 Err(e) => {
                     if noted.told.lock().unwrap_or_else(|e| e.into_inner()).insert(w.target.clone()) {
@@ -364,11 +437,13 @@ pub(crate) async fn note(app: &crate::app::App, w: Write, scope: &crate::rights:
                     BTreeMap::new()
                 }
             };
-            let mut seen = noted.fed.lock().unwrap_or_else(|e| e.into_inner());
-            if seen.len() >= 10_000 {
-                seen.clear(); // (a bound: what goes is planned once more)
+            if let (Some(key), Some(reads)) = (key, reads) {
+                let mut seen = noted.fed.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.len() >= 10_000 {
+                    seen.clear(); // (a bound: what goes is planned once more)
+                }
+                seen.insert(key, Fed { reads: reads.into(), columns: fed.clone() });
             }
-            seen.insert(key, fed.clone());
             fed
         }
     };
@@ -385,7 +460,7 @@ fn made_by(stmt: &crate::write::Stmt) -> Option<Write> {
     let crate::write::Stmt::Create(c) = stmt else { return None };
     let query = c.query.as_ref()?.to_string();
     let into = c.columns.iter().map(|c| c.name.value.clone()).collect();
-    crate::text::mentions(&query, "from").then(|| Write { target: crate::text::object(&c.name), query, into })
+    crate::text::mentions(&query, "from").then(|| Write { target: crate::text::object(&c.name), query, into, excluded: None })
 }
 
 /// `columns` (a query's) as the target's columns each fills, a column's own values left out (`UPDATE t SET n = n + 1`).
@@ -554,15 +629,16 @@ mod tests {
             let (into, values): (Vec<String>, Vec<String>) = (into.iter().map(|s| s.to_string()).collect(), values.iter().map(|s| s.to_string()).collect());
             Write::of_values("t", &into, &values, "\"t\"", &["t", "excluded"]).map(|w| w.query)
         };
-        for own in ["n + 1", "t.n - 1", "excluded.n", "now()", "'x'::text", "NULL", "upper(N)", "INTERVAL '1 day'"] {
+        for own in ["n + 1", "t.n - 1", "excluded.n", "now()", "'x'::text", "NULL", "upper(N)", "INTERVAL '1 day'", "DEFAULT"] {
             assert_eq!(of(&["n"], &[own]), None, "{own}");
         }
         assert_eq!(of(&["n", "b"], &["1", "email"]).unwrap(), "SELECT 1 AS \"__0\", email AS \"__1\" FROM \"t\"");
+        assert_eq!(of(&["b", "n"], &["s.email", "default"]).unwrap(), "SELECT s.email AS \"__0\", NULL AS \"__1\" FROM \"t\"");
         assert!(of(&["n"], &["(SELECT max(email) FROM people)"]).is_some() && of(&["n"], &["\"N\""]).is_some());
         assert_eq!(of(&["n"], &["s.n"]).unwrap(), "SELECT s.n AS \"__0\" FROM \"t\"", "another table's column of its name");
         let inserted = |value: &str| Write::of_values("t", &["n".into()], &[value.into()], "s", &[]).is_some();
         assert!(inserted("n") && inserted("s.n") && !inserted("7"), "a MERGE's INSERT reads its source alone");
-        let key = |q: &str| Write { target: "t".into(), query: q.into(), into: vec![] }.key();
+        let key = |q: &str| Write { target: "t".into(), query: q.into(), into: vec![], excluded: None }.key(&crate::auth::Principal::node().scope);
         assert_eq!(key("SELECT price * 7, 'a' FROM t"), key("SELECT  price * 19, 'b' FROM t"), "its numbers and strings aside");
         assert_ne!(key("SELECT price FROM t"), key("SELECT cost FROM t"));
     }

@@ -171,17 +171,57 @@ INSERT INTO w_upsert (id, contact) SELECT id, email FROM people
 statement ok
 INSERT INTO w_upsert (id, contact) SELECT id, name FROM people ON CONFLICT (id) DO UPDATE SET kept = w_upsert.contact
 
+# (its rows' columns are the table's where the statement lists none, and a DEFAULT comes from no column)
+statement ok
+CREATE TABLE w_unlisted (id INT PRIMARY KEY, contact TEXT, kept TEXT)
+
+statement ok
+INSERT INTO w_unlisted SELECT id, name, name FROM people ON CONFLICT (id) DO UPDATE SET kept = excluded.contact
+
+statement ok
+INSERT INTO w_unlisted SELECT id, email FROM people ON CONFLICT (id) DO UPDATE SET kept = excluded.contact
+
+statement ok
+CREATE TABLE w_default (id INT PRIMARY KEY, contact TEXT, n INT DEFAULT 5)
+
+statement ok
+INSERT INTO w_default VALUES (1, 'none', 0)
+
+statement ok
+UPDATE w_default SET contact = s.email, n = DEFAULT FROM people s WHERE s.id = w_default.id
+
+statement ok
+CREATE TABLE w_default_merge (id INT PRIMARY KEY, n INT DEFAULT 5, contact TEXT)
+
+statement ok
+MERGE INTO w_default_merge t USING people s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, DEFAULT, s.email)
+
+# (`excluded` is an upsert's word: a MERGE's source may have the name)
+statement ok
+CREATE TABLE w_excluded (id INT PRIMARY KEY, email TEXT)
+
+statement ok
+INSERT INTO w_excluded VALUES (1, 'none')
+
+statement ok
+MERGE INTO w_excluded t USING people AS excluded ON t.id = excluded.id WHEN MATCHED THEN UPDATE SET email = excluded.email
+
 statement ok
 CREATE TABLE w_rollup AS SELECT branch, email, sum(id) AS s FROM people GROUP BY ROLLUP (branch, email)
 
 query TTTT
 SELECT object, column_name, tag, source FROM pondra.tags WHERE inherited AND object LIKE 'w\_%' ORDER BY object, column_name, tag
 ----
+w_default contact pii people.email
+w_default_merge contact pii people.email
+w_excluded email pii people.email
 w_from contact pii people.email
 w_merge contact pii people.email
 w_rollup email pii people.email
 w_same email pii people.email
 w_same_from email pii people.email
+w_unlisted contact pii people.email
+w_unlisted kept pii people.email
 w_update contact pii people.email
 w_update other pii people.email
 w_upsert contact pii people.email
@@ -216,3 +256,37 @@ then_query e pii people.email
 then_table email pii people.email
 then_v contact pii people.email
 then_view contact pii people.email
+
+# A write that comes again word for word is looked at again where a table or a view it names has other columns now
+statement ok
+CREATE TABLE again_from (id INT, name TEXT)
+
+statement ok
+CREATE VIEW again_view AS SELECT id, name FROM again_from
+
+statement ok
+CREATE TABLE again_to AS SELECT * FROM again_from
+
+statement ok
+CREATE TABLE again_seen AS SELECT * FROM again_view
+
+statement ok
+ALTER TABLE again_from ADD COLUMN phone TEXT
+
+statement ok
+ALTER TABLE again_from ALTER COLUMN phone SET TAG pii
+
+statement ok
+CREATE OR REPLACE VIEW again_view AS SELECT id, phone AS name FROM again_from
+
+statement ok
+CREATE OR REPLACE TABLE again_to AS SELECT * FROM again_from
+
+statement ok
+CREATE OR REPLACE TABLE again_seen AS SELECT * FROM again_view
+
+query TTTT rowsort
+SELECT object, column_name, tag, source FROM pondra.tags WHERE inherited AND object IN ('again_to', 'again_seen')
+----
+again_seen name pii again_from.phone
+again_to phone pii again_from.phone

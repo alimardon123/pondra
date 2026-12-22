@@ -503,10 +503,8 @@ def restart(a):
     the lake while its followers' lease ran out, one of them took the next term, and both opened the
     lake as leader in turn, the first fenced by the second: writes waited for both (12–15 s on
     simulated R2, 21 s on R2). That one is caught by name (no node opened the lake only to be fenced).
-    The wait's own bar is 15 s: back at its own address, the leader's followers restart in place (they
-    don't follow beside, `cluster::led_elsewhere`), and its recovery waits for their replicas, so a
-    follower's restart slowed by the bucket's faults lands in the wait (12.0 and 12.7 s on CI 12-20,
-    6.2–7.1 s otherwise; following beside there too is step 11's follow-up)."""
+    The wait's own bar is 15 s: its recovery waits for its followers' replicas, and each follows it on a
+    node beside its old one (`cluster::before_following`), whose start the slow bucket is in."""
     c, fresh = Bucketed(a), tempfile.mkdtemp(prefix="pondra-tmp-")
     try:
         nodes, load = c.nodes, c.load

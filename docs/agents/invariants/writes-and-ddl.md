@@ -284,3 +284,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 498. **A change in the feed names the user whose statement made it (`_changed_by`), or NULL where its writer said none; never
    another user's** (`query::tail_by`, `change::feed`, ADR-080). The test that fails without it is
    `the_change_feed_names_who_made_each_change` (`cargo test --lib the_change_feed_names`).
+
+503. **What one statement changes is one commit, or nothing** (`txn::kept_whole`): `DROP TABLE a, b`, an ALTER's actions, a
+   `RETURNING` its rows refuse. Where one of the changes can't be kept until a COMMIT (SET NOT NULL, a constraint, a view's DROP),
+   they run one by one, each under its own mark (`{job}#ddl{i}`, `{job}:{i}`). A job's commit that changes more than rows leaves
+   `txn:job-{job}:`, so the statement sent again is known, whether what it dropped is still gone or was made again since; one that
+   ran one by one is run so again (`write::ran_apart`). `cargo test --lib each_ddl_of_a_statement_has_its_own_mark`
+504. **Every word of a write statement is carried out or refused by name (0A000)** (`rules/said.rs`): it takes each of
+   sqlparser's statements apart with no `..`, so a field sqlparser learns later doesn't build until it is read. `DELETE … LIMIT 1`
+   was read as `DELETE …`, and deleted every row. `cargo test --lib rules::said::`, `tests/forms/writes.slt`

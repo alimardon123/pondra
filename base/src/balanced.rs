@@ -4,29 +4,43 @@
 //! grouping changes nothing, is held as a balanced tree (5,000 terms are 13 deep), and a tree that stays too deep
 //! (`x + x + …`, casts of casts) is refused, as Postgres refuses one past its own depth (54001). A balanced tree prints as
 //! the chain it was written as, whose parse is balanced again the same way.
+use datafusion::sql::parser::{CopyToSource, CopyToStatement, Statement as Theirs};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, Expr, Query, SetExpr, SetOperator, SetQuantifier, UnaryOperator, Value, Values, VisitorMut};
 use datafusion::sql::sqlparser::parser::ParserError;
 use std::ops::ControlFlow;
 
 /// The longest chain left as it is parsed.
 pub const LONG: usize = 64;
-/// How deep a tree may go, an operator one level. A release build's 8 MB stack held 2,500, and 1,000 of a cast or an `IS`
-/// test, which count twice (12-22). A chain of ANDs counts whole: DataFusion takes a filter's apart and chains them again.
-const DEEPEST: usize = 2000;
-/// And how many set operations of different kinds one after the other (1,500 held).
-const DEEPEST_SETS: usize = 1000;
+/// How deep a tree may go, an operator one level, and how many set operations of different kinds may follow each other. A
+/// release build's 8 MB stack held 2,500 operators, 1,000 of a cast or an `IS` test, which count twice, and 1,500 sets
+/// (12-22). A chain of ANDs counts whole: DataFusion takes a filter's apart and chains them again.
+const DEEPEST: (usize, usize) = (2000, 1000);
+/// The same on a machine of one loop, a page: its stack is an eighth of that, and held 620, 220 and 140.
+const DEEPEST_ON_A_LOOP: (usize, usize) = (400, 100);
 
 /// What a refusal's words start with, Postgres's (`codes.rs` reads it).
 pub(crate) const REFUSED: &str = "stack depth limit exceeded";
 
 /// The chains of a tree that was put together otherwise than its text parses (`grouping`), as `settle` holds them.
-pub(crate) fn rechain<V: ast::VisitMut>(tree: &mut V) { let _ = crate::walk::visit_mut(tree, &mut Settle { any_depth: true, ..Default::default() }); }
+pub(crate) fn rechain<V: ast::VisitMut>(tree: &mut V) { let _ = crate::walk::visit_mut(tree, &mut Settle::to((usize::MAX, usize::MAX))); }
 
 /// A tree as the front holds it (above); an error for one too deep to run.
 pub(crate) fn settle<V: ast::VisitMut>(tree: &mut V) -> Result<(), ParserError> {
-    match crate::walk::visit_mut(tree, &mut Settle::default()) {
-        ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break((what, most)) => Err(ParserError::ParserError(format!("{REFUSED}: a statement nests more than {most} {what} deep; write a long list as IN (…) or VALUES"))),
+    let mut settle = Settle::to(if crate::machine::process().one_loop() { DEEPEST_ON_A_LOOP } else { DEEPEST });
+    let _ = crate::walk::visit_mut(tree, &mut settle);
+    match settle.too_deep {
+        None => Ok(()),
+        Some((what, most)) => Err(ParserError::ParserError(format!("{REFUSED}: a statement nests more than {most} {what} deep; write a long list as IN (…) or VALUES"))),
+    }
+}
+
+/// `settle` on a statement DataFusion's own parser made.
+pub fn settle_theirs(stmt: &mut Theirs) -> Result<(), ParserError> {
+    match stmt {
+        Theirs::Statement(s) => settle(s.as_mut()),
+        Theirs::Explain(e) => settle_theirs(&mut e.statement),
+        Theirs::CopyTo(CopyToStatement { source: CopyToSource::Query(q), .. }) => settle(q.as_mut()),
+        _ => Ok(()),
     }
 }
 
@@ -35,18 +49,33 @@ pub(crate) fn may_be_long(sql: &str) -> bool { sql.len() > 3 * LONG }
 
 #[derive(Default)]
 struct Settle {
-    any_depth: bool,
+    deepest: usize,
+    most_sets: usize,
     /// How deep the expression being visited is, and for each around it its weight and whether it is an OR.
     depth: usize,
     around: Vec<(usize, bool)>,
     /// How many expressions down the left side the last count has covered: the walk goes there first.
     counted: usize,
+    /// What is too deep, and how deep it may be. The walk goes on, and takes each such chain apart: a tree too deep to walk
+    /// is too deep to drop.
+    too_deep: Option<(&'static str, usize)>,
+}
+
+impl Settle {
+    fn to((deepest, most_sets): (usize, usize)) -> Self { Settle { deepest, most_sets, ..Default::default() } }
+
+    fn refuse(&mut self, e: &mut Expr) {
+        self.too_deep = Some(("operators", self.deepest));
+        while let Some(x) = left(e) {
+            *e = std::mem::replace(x, Expr::value(Value::Null));
+        }
+    }
 }
 
 impl VisitorMut for Settle {
-    type Break = (&'static str, usize);
+    type Break = ();
 
-    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
         if ors(e).is_some() && !self.around.last().is_some_and(|(_, or)| *or) {
             chain_ors(e);
         }
@@ -56,31 +85,36 @@ impl VisitorMut for Settle {
             while let Expr::Nested(x) = ors {
                 ors = x;
             }
-            if !self.any_depth && terms(ors).0 > DEEPEST {
-                return too_deep(e);
+            if terms(ors).0 > self.deepest {
+                self.refuse(e);
             }
         }
         match self.counted.checked_sub(1) {
             Some(left) => self.counted = left,
             None => {
-                let (n, deep) = chained(e, left).fold((0, 0), |(n, deep), e| (n + 1, deep + weight(e)));
-                if !self.any_depth && self.depth + deep > DEEPEST {
-                    return too_deep(e);
+                let (mut n, mut deep, mut at) = (0, weight(e), &mut *e);
+                while let Some(x) = left(at) {
+                    (n, deep, at) = (n + 1, deep + weight(x), x);
                 }
-                self.counted = n - 1;
+                self.counted = n;
+                if self.depth + deep > self.deepest {
+                    self.refuse(e);
+                    self.counted = 0;
+                }
             }
         }
-        self.depth += weight(e);
-        self.around.push((weight(e), ors(e).is_some()));
+        let weight = weight(e);
+        self.depth += weight;
+        self.around.push((weight, ors(e).is_some()));
         ControlFlow::Continue(())
     }
 
-    fn post_visit_expr(&mut self, _: &mut Expr) -> ControlFlow<Self::Break> {
+    fn post_visit_expr(&mut self, _: &mut Expr) -> ControlFlow<()> {
         self.depth -= self.around.pop().map_or(0, |(weight, _)| weight);
         ControlFlow::Continue(())
     }
 
-    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<Self::Break> {
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
         let mut sets = vec![&mut *q.body];
         while let Some(s) = sets.pop() {
             if let SetExpr::SetOperation { op: op @ SetOperator::Union, set_quantifier: every @ (SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None), .. } = &*s {
@@ -94,11 +128,11 @@ impl VisitorMut for Settle {
                     *s = balanced(&mut arms, &|l, r| SetExpr::SetOperation { op, set_quantifier: every, left: Box::new(l), right: Box::new(r) });
                 }
             }
-            if !self.any_depth && chained(&*s, left_set).nth(DEEPEST_SETS).is_some() {
+            if chained(&*s, left_set).nth(self.most_sets).is_some() {
                 while let SetExpr::SetOperation { left, .. } = std::mem::replace(s, nothing()) {
                     *s = *left;
                 }
-                return ControlFlow::Break(("set operations", DEEPEST_SETS));
+                self.too_deep = Some(("set operations", self.most_sets));
             }
             if let SetExpr::SetOperation { left, right, .. } = s {
                 sets.extend([&mut **left, &mut **right]);
@@ -106,19 +140,6 @@ impl VisitorMut for Settle {
         }
         ControlFlow::Continue(())
     }
-}
-
-/// The refusal of `e`, which is taken apart here: a tree too deep to walk is too deep to drop.
-fn too_deep(e: &mut Expr) -> ControlFlow<(&'static str, usize)> {
-    while left(e).is_some() {
-        let mut under = Expr::value(Value::Null);
-        match std::mem::replace(e, Expr::value(Value::Null)) {
-            Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::AtTimeZone { timestamp: expr, .. } => under = *expr,
-            e => drop(crate::grouping::map_first(e, |x| std::mem::replace(&mut under, x))),
-        }
-        *e = under;
-    }
-    ControlFlow::Break(("operators", DEEPEST))
 }
 
 /// `e`, then what is at the left of it, and so on down, with no recursion.
@@ -169,19 +190,20 @@ fn left_set(s: &SetExpr) -> Option<&SetExpr> {
 }
 
 /// What a tree's walk goes into first below an operator, a predicate or a cast.
-fn left(e: &Expr) -> Option<&Expr> {
+fn left(e: &mut Expr) -> Option<&mut Expr> {
+    use Expr as X;
     match e {
-        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::AtTimeZone { timestamp: expr, .. } => Some(expr),
-        e => crate::grouping::first(e),
+        X::BinaryOp { left: x, .. } | X::AnyOp { left: x, .. } | X::AllOp { left: x, .. } | X::IsDistinctFrom(x, _) | X::IsNotDistinctFrom(x, _) => Some(x),
+        X::IsNull(x) | X::IsNotNull(x) | X::IsTrue(x) | X::IsFalse(x) | X::IsNotTrue(x) | X::IsNotFalse(x) | X::IsUnknown(x) | X::IsNotUnknown(x) => Some(x),
+        X::Between { expr: x, .. } | X::Like { expr: x, .. } | X::ILike { expr: x, .. } | X::SimilarTo { expr: x, .. } | X::RLike { expr: x, .. } => Some(x),
+        X::InList { expr: x, .. } | X::InSubquery { expr: x, .. } | X::InUnnest { expr: x, .. } | X::IsNormalized { expr: x, .. } => Some(x),
+        X::Cast { expr: x, .. } | X::Collate { expr: x, .. } | X::AtTimeZone { timestamp: x, .. } => Some(x),
+        X::MemberOf(m) => Some(&mut m.value),
+        _ => None,
     }
 }
 
-fn weight(e: &Expr) -> usize {
-    match e {
-        Expr::BinaryOp { .. } => 1,
-        e => 2 * usize::from(left(e).is_some()),
-    }
-}
+fn weight(e: &mut Expr) -> usize { if let Expr::BinaryOp { .. } = e { 1 } else { 2 * usize::from(left(e).is_some()) } }
 
 /// The terms of a chain, in order: `pair` takes one of its nodes apart, or gives a term back.
 fn split<T>(e: T, pair: impl Fn(T) -> Result<(T, T), T>) -> std::vec::IntoIter<T> {
@@ -274,8 +296,8 @@ mod tests {
         on_a_big_stack(|| {
             let refused = |sql: &str| generic(sql).err().map(|e| crate::codes::of(&anyhow::Error::from(e)));
             let sum = |n: usize| format!("SELECT {} FROM t", many(n, |_| "x".into(), " + "));
-            assert_eq!(refused(&sum(DEEPEST)), None);
-            assert_eq!(refused(&sum(DEEPEST + 2)).as_deref(), Some("54001"));
+            assert_eq!(refused(&sum(DEEPEST.0)), None);
+            assert_eq!(refused(&sum(DEEPEST.0 + 2)).as_deref(), Some("54001"));
             assert_eq!(refused(&sum(1_000_000)).as_deref(), Some("54001"));
             assert_eq!(refused(&format!("SELECT x{}", "::int".repeat(1500))).as_deref(), Some("54001"));
             assert_eq!(refused(&format!("SELECT * FROM t WHERE {}", many(3000, |i| format!("a <> {i}"), " AND "))).as_deref(), Some("54001"));
@@ -283,6 +305,18 @@ mod tests {
             // (one chain at the end of another: the two add up)
             assert_eq!(refused(&format!("SELECT f({}) FROM t", many(1500, |_| "x".into(), " + ")).replace("f(x", &format!("f(({})", many(1500, |_| "y".into(), " + ")))).as_deref(), Some("54001"));
             assert_eq!(refused(&many(3000, |i| format!("SELECT {i}"), " EXCEPT ")).as_deref(), Some("54001"));
+            // (each kind of chain; two at once, each taken apart; and what DataFusion's own parser made)
+            for after in [" IS NULL", " AT TIME ZONE 'UTC'", " LIKE 'x'", " IN (1)", " RLIKE 'x'", " IS NORMALIZED", " = ANY (a)", " COLLATE c", " BETWEEN 1 AND 2"] {
+                assert_eq!(refused(&format!("SELECT x{}", after.repeat(1500))).as_deref(), Some("54001"), "{after}");
+            }
+            let (deep, many_ors) = (many(200_000, |_| "x".into(), " + "), many(20_000, |i| format!("a = {i}"), " OR "));
+            assert_eq!(refused(&format!("SELECT {deep}, {deep}")).as_deref(), Some("54001"));
+            let theirs = |sql: &str| settle_theirs(datafusion::sql::parser::DFParser::parse_sql(sql).unwrap().front_mut().unwrap()).is_err();
+            for (sql, too_deep) in [(&deep, true), (&many_ors, false)] {
+                for around in [format!("SELECT {sql} FROM t"), format!("EXPLAIN SELECT {sql} FROM t"), format!("COPY (SELECT {sql} FROM t) TO 'x.csv'")] {
+                    assert_eq!(theirs(&around), too_deep, "{}", &around[..30]);
+                }
+            }
         });
     }
 }

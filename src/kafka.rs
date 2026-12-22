@@ -673,7 +673,8 @@ fn ready(o: Outcome) -> BoxFuture<'static, Outcome> { async move { o }.boxed() }
 /// Its answer is one the producer can act on: a batch is acknowledged, or refused, only once it is known to be in the
 /// table or known not to be. A batch whose answer was lost on its way back from the leader (`log::unanswered`: the
 /// leader may have committed it) goes again from here, as the same producer and seq, so it is in once at most, until
-/// it is answered or half the request's `timeout` passes (its answer then still reaches the producer in time). Answered REQUEST_TIMED_OUT at once, the producer sent it again
+/// it is answered or half the request's `timeout` passes (its answer then still reaches the producer in time). A leader it
+/// can't reach meanwhile, or one still catching up, answers nothing (`in_doubt`). Answered REQUEST_TIMED_OUT at once, the producer sent it again
 /// too, as the same seq and so once at most, unless it gave up on older records meanwhile: then it begins a new epoch
 /// and numbers what it still holds from 0 again (librdkafka's drain and bump), and a batch already in went in twice
 /// (#783's resilience run: records 13720 to 13724).
@@ -740,8 +741,8 @@ async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<
             // Answered out of order, an idempotent producer stops for good: librdkafka's "sequence desynchronization")
             let mut ack = log.sent_again(ack.await, &table, &src, &rows).await;
             // (an idempotent producer's batch whose answer was lost: again, until it is answered or its time is up)
-            let mut pause = Duration::from_millis(10);
-            while src.prev.is_some() && matches!(&ack, Err(e) if crate::log::unanswered(e)) && Instant::now() + pause < until {
+            let (mut lost, mut pause) = (false, Duration::from_millis(10));
+            while src.prev.is_some() && in_doubt(&mut lost, &ack) && Instant::now() + pause < until {
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(Duration::from_secs(1));
                 ack = log.sent_again(log.append_shaped(table.clone(), src.clone(), rows.clone()).await, &table, &src, &rows).await;
@@ -756,6 +757,15 @@ async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<
         (0, first.unwrap_or(-1), None)
     }
     .boxed()
+}
+
+/// Is it still unknown whether a batch is in the table: its answer was `lost` at some try, and what came since only says
+/// that a leader can't take it now? (One lost answer followed by a leader that was gone ended the tries, and its producer
+/// was told to send again what might be in.)
+fn in_doubt(lost: &mut bool, ack: &Result<Ack>) -> bool {
+    let Err(e) = ack else { return false };
+    *lost |= crate::log::unanswered(e);
+    *lost && failed(e).0 == REQUEST_TIMED_OUT
 }
 
 /// A write's failure, as Kafka says it, by its kind (`codes::kind`, the one table every door reads): a record that can
@@ -2039,6 +2049,19 @@ async fn offset_fetch(app: &App, ver: i16, r: &mut Rd) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch whose answer was lost is in doubt until a leader takes it or refuses it: one that can't be reached says nothing.
+    #[test]
+    fn a_batch_is_in_doubt_until_a_leader_answers() {
+        let err = |lost| Err(anyhow::Error::from(crate::log::Refusal { why: "no answer".into(), lost }));
+        let (unreached, answer_lost, refused) = (err(false), err(true), Err(crate::codes::coded("23514", "violates check constraint \"c\"")));
+        let mut lost = false;
+        assert!(!in_doubt(&mut lost, &unreached), "never sent, it isn't in");
+        assert!(in_doubt(&mut lost, &answer_lost));
+        assert!(in_doubt(&mut lost, &unreached), "it may be in from the try before");
+        assert!(!in_doubt(&mut lost, &refused), "a leader that refuses it says it isn't in");
+        assert!(!in_doubt(&mut lost, &Ok(Ack::default())));
+    }
 
     /// A record's value lists a table's columns in SQL's order, under SQL's names, as `SELECT *` does: a renamed key
     /// column named as SQL names it, a dropped column and the delete markers left out, a moved column where it was put.

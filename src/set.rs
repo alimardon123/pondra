@@ -234,7 +234,8 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
                         }
                     };
                     let ctx = crate::query::session_for(lake, &body, "", None, scope).await?;
-                    ctx.execute_logical_plan(ctx.state().create_logical_plan(&checked).await?).await?; // (its parameters and their types agree; its tables are there)
+                    let state = ctx.state();
+                    ctx.execute_logical_plan(state.statement_to_plan(crate::engine::statement_of(&state, &checked)?).await?).await?; // (its parameters and their types agree; its tables are there)
                     anyhow::Ok(())
                 })
                 .await?;

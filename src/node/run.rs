@@ -409,8 +409,9 @@ impl Node {
         // (a guest that reads begins its lake's open here, beside the term look: the look and the open are each requests to
         // the bucket, and the start waits for the later of them, not for both in turn)
         let mut beside = Beside::start(&dir, guest, &here);
+        let found = handover.as_ref().is_some_and(|h| h.beside == crate::lifecycle::Beside::Follow);
         let cluster = match guest {
-            None => cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, here.clone()).await?,
+            None => cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, found, here.clone()).await?,
             Some(g) => cluster::Cluster::guest(&store, &dir, g, !store::served(&dir), here.clone()).await.map_err(|e| e.context(dir.clone()))?,
         };
         // (a guest that reads is a reader from here on: no log, whose history and audit lines would go to a leader it doesn't have)
@@ -565,7 +566,7 @@ impl Node {
                 }
             }
             if streamed {
-                cluster.mirroring(cluster::mirror(lake.clone(), cluster.leader.addr.clone(), addr.clone(), replica, down.clone()));
+                cluster.mirroring(cluster::mirror(lake.clone(), cluster.leader.addr.clone(), Some(cluster.leader.n), addr.clone(), replica, down.clone()));
                 if !lives {
                     // (a guest synced the lakes attached in SQL once, in `start_app`, from a view that skips the WAL, and
                     // syncs no more: an ATTACH its leader made in the last few seconds wasn't there yet, and `pondra sql`
@@ -800,7 +801,7 @@ pub(crate) async fn attach(home: &store::Lake, spec: &str, me: &str, follow: boo
     };
     let other = ddl::attach(home, name, dir, follow, live).await?;
     if let (true, Some(a)) = (live, leader) {
-        cluster::mirror(other, a, me.to_string(), None, Default::default()); // (its own flag: an attached lake's stream says nothing of the home lake's leader)
+        cluster::mirror(other, a, None, me.to_string(), None, Default::default()); // (its own flag: an attached lake's stream says nothing of the home lake's leader)
     }
     Ok(())
 }

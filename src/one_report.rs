@@ -96,7 +96,7 @@ pub struct OneReport;
 /// It changes a join whose parts wait and nothing else (`told_once`).
 impl crate::optimize::PhysicalLooks for OneReport {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
-        crate::optimize::any_exec(plan, &mut |p| crate::shown::ShownExec::is(p).is_none() && p.downcast_ref::<HashJoinExec>().is_some_and(waits))
+        crate::optimize::any_exec(plan, &mut |p| crate::shown::ShownExec::as_is(p) && p.downcast_ref::<HashJoinExec>().is_some_and(waits))
     }
 }
 
@@ -196,6 +196,28 @@ mod tests {
         assert!(crate::shown::ShownExec::is(&changed).is_some() && same(changed.clone()));
         assert_eq!(changed.properties().output_partitioning().partition_count(), 2);
         assert_eq!(rows(&changed, Duration::from_secs(30)).await, Some(1));
+        // (a join that already says less of its rows runs as it is, so it is changed too, and the look sees it)
+        #[derive(Debug)]
+        struct Less(Arc<PlanProperties>);
+        impl crate::shown::Runs for Less {
+            fn again(&self, _: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn crate::shown::Runs>>> {
+                Ok(Some(Arc::new(Less(self.0.clone()))))
+            }
+            fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+                shown.execute(partition, context)
+            }
+            fn metrics(&self) -> Option<datafusion::physical_plan::metrics::MetricsSet> {
+                None
+            }
+            fn properties(&self) -> Option<&Arc<PlanProperties>> {
+                Some(&self.0)
+            }
+        }
+        let bare = told(&[&[1], &[2]], JoinType::Inner);
+        let less = crate::shown::ShownExec::over(bare.clone(), Some(Arc::new(Less(bare.properties().clone()))));
+        let rule = crate::optimize::PhysicalLooked(Arc::new(OneReport));
+        let changed_too = rule.optimize(less.clone(), &config).unwrap();
+        assert!(!Arc::ptr_eq(&changed_too, &less) && Arc::ptr_eq(&rule.optimize(changed_too.clone(), &config).unwrap(), &changed_too));
         let again = changed.reset_state().unwrap();
         assert_eq!(rows(&again, Duration::from_secs(30)).await, Some(1));
     }
