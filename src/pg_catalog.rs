@@ -19,7 +19,7 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{ScalarUDF, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, VisitorMut};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -353,8 +353,8 @@ fn depends(l: &Lakes) -> Vec<Vec<ScalarValue>> {
         }
         for (column, default) in r.columns.iter().filter(|c| !r.identity.contains_key(&c.0)).filter_map(|(c, _, _, d)| Some((c, d.as_ref()?))) {
             for name in crate::seq::named(default) {
-                let (schema, short) = crate::text::split(&name);
-                rows.extend(l.sequences.iter().find(|q| q.schema == schema && q.name == short).map(|q| row(2604, default_oid(r, column), CLASS, q.oid, 0, "n")));
+                // (a default names it as this session's path does: `seq::shown`)
+                rows.extend(l.sequences.iter().find(|q| name.ends_with(&q.name) && l.shown_name(&q.schema, &q.name) == name).map(|q| row(2604, default_oid(r, column), CLASS, q.oid, 0, "n")));
             }
         }
         if r.kind == 'r' {
@@ -398,6 +398,7 @@ struct Lakes {
     types: Vec<EnumType>,
     routines: Vec<(u32, String, String, crate::expander::Routine)>, // oid, schema, name
     visible: Vec<String>, // (this lake's schemas on the session's search path: `path.rs`; public when none is set)
+    behind: HashSet<(String, String)>, // (the relations whose name alone reads as another's on that path: `behind`)
     members: Vec<Member>, // the users and roles the caller may see (`pg_roles`, `pg_auth_members`, the grants)
     code: bool, // (the caller may see code: a routine's body, `Scope::shows_code`)
     others: Vec<Other>, // (the other databases the session reads by name, for information_schema: `others`)
@@ -554,9 +555,14 @@ impl Lakes {
     /// temporary schema and `pg_catalog` are always on it.
     fn off_path(&self, schema: &str) -> bool { !self.visible.iter().any(|v| v == schema) && schema != TEMP && schema != "pg_catalog" }
 
-    /// A name as `format_type` says it: qualified when its schema is off the search path.
+    /// Does the name alone not read as `schema`'s: that is off the search path, or a schema before it has a relation of the name?
+    fn hidden(&self, schema: &str, name: &str) -> bool {
+        self.off_path(schema) || !self.behind.is_empty() && self.behind.contains(&(schema.to_string(), name.to_string()))
+    }
+
+    /// A name as `format_type` says it: with its schema where the name alone doesn't read as it.
     fn shown_name(&self, schema: &str, name: &str) -> String {
-        match self.off_path(schema) {
+        match self.hidden(schema, name) {
             true => format!("{schema}.{name}"),
             false => name.to_string(),
         }
@@ -885,13 +891,15 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
     }
     // (as the session's path reads them: a DEFAULT's sequence, and what a view reads)
     let visible = crate::path::schemas_here(lake, scope);
+    let behind = behind(&visible, rels.iter().map(|r| (r.schema.as_str(), r.name.as_str())).chain(sequences.iter().map(|q| (q.schema.as_str(), q.name.as_str()))));
     for default in rels.iter_mut().flat_map(|r| r.columns.iter_mut()).filter_map(|c| c.3.as_mut()) {
-        if let Some(said) = crate::seq::shown(default, &visible) {
+        let bare = |schema: &str, name: &str| visible.iter().any(|v| v == schema) && !behind.contains(&(schema.to_string(), name.to_string()));
+        if let Some(said) = crate::seq::shown(default, bare) {
             *default = said;
         }
     }
-    if !visible.iter().any(|v| v == crate::text::PUBLIC) {
-        let public = |s: &str| s == crate::text::PUBLIC;
+    let public = |s: &str| s == crate::text::PUBLIC;
+    if !visible.iter().any(|v| public(v)) || behind.iter().any(|(schema, _)| public(schema)) {
         let whole = crate::path::Whole::new(lake, routines.iter().filter(|r| public(&r.1)).map(|r| r.2.clone()), types.iter().filter(|t| public(&t.schema)).map(|t| t.name.clone()), scope);
         for sql in rels.iter_mut().filter_map(|r| r.sql.as_mut()) {
             *sql = whole.said(sql);
@@ -903,7 +911,18 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
     let mut all_schemas: Vec<(u32, String)> = vec![(11, "pg_catalog".into()), (13_000, "information_schema".into())];
     all_schemas.extend(schemas.iter().map(|s| (schema_oid(s), s.clone())));
     all_schemas.push((schema_oid(TEMP), TEMP.into()));
-    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible, members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![], rights })
+    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible, behind, members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![], rights })
+}
+
+/// The relations of `all`, by schema and name, whose name alone reads as another's on the path `visible`: a schema before theirs
+/// has one of the name.
+fn behind<'a>(visible: &[String], all: impl Iterator<Item = (&'a str, &'a str)>) -> HashSet<(String, String)> {
+    if visible.len() < 2 {
+        return HashSet::new(); // (most sessions': nothing comes before)
+    }
+    let all: HashSet<(&str, &str)> = all.collect();
+    let hides = |schema: &str, name: &str| visible.iter().take_while(|v| *v != schema).any(|v| all.contains(&(v.as_str(), name)));
+    all.iter().filter(|(schema, name)| hides(schema, name)).map(|(schema, name)| (schema.to_string(), name.to_string())).collect()
 }
 
 /// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
@@ -1990,7 +2009,7 @@ impl Named {
         let (mut shown, mut oids) = (HashMap::new(), HashMap::new());
         for (oid, schema, name, args) in reg_objects(&l, kind) {
             let part = crate::objects::ident(&name);
-            shown.insert(oid, match schema.is_empty() || !l.off_path(&schema) {
+            shown.insert(oid, match schema.is_empty() || !l.hidden(&schema, &name) {
                 true => format!("{part}{args}"),
                 false => format!("{}.{part}{args}", crate::objects::ident(&schema)),
             });
@@ -2378,11 +2397,11 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
     }));
     ctx.register_udf(udf("pg_get_expr", to_text, |a, _| Ok(Arc::new(datafusion::arrow::compute::cast(&a[0], &DataType::Utf8)?))));
     // Visible: on the search path, which is `public` unless the session set one (and a session's
-    // temporary schema, and the catalog's own), as in Postgres: `\dt` and SQLAlchemy's default
-    // schema list only those.
+    // temporary schema, and the catalog's own), and behind no other of the name there, as in Postgres: `\dt` and SQLAlchemy's
+    // default schema list only those.
     let off_path = |schema: &str| l.off_path(schema);
-    let hidden: Arc<std::collections::HashSet<u32>> = Arc::new(l.rels.iter().filter(|r| off_path(&r.schema)).flat_map(|r| [r.oid, oid("i", &format!("{}.{}", r.schema, r.name))])
-        .chain(l.indexes.iter().filter(|i| off_path(&i.schema)).map(|i| i.oid)).chain(l.sequences.iter().filter(|q| off_path(&q.schema)).map(|q| q.oid))
+    let hidden: Arc<std::collections::HashSet<u32>> = Arc::new(l.rels.iter().filter(|r| l.hidden(&r.schema, &r.name)).flat_map(|r| [r.oid, oid("i", &format!("{}.{}", r.schema, r.name))])
+        .chain(l.indexes.iter().filter(|i| off_path(&i.schema)).map(|i| i.oid)).chain(l.sequences.iter().filter(|q| l.hidden(&q.schema, &q.name)).map(|q| q.oid))
         .chain(l.routines.iter().filter(|(_, schema, ..)| off_path(schema)).map(|(o, ..)| *o)).collect());
     for name in ["pg_table_is_visible", "pg_function_is_visible"] {
         let hidden = hidden.clone();
@@ -3157,7 +3176,7 @@ fn marked(e: &ast::Expr, kind: &str) -> Option<ast::Expr> { expr(&format!("pondr
 #[allow(clippy::type_complexity)]
 fn shapes() -> &'static (HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>) {
     static SHAPES: std::sync::LazyLock<(HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>)> = std::sync::LazyLock::new(|| {
-        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], members: vec![], code: false, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()) };
+        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], behind: HashSet::new(), members: vec![], code: false, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()) };
         let schemas = |made: Result<Vec<(&'static str, Arc<MemTable>)>>| made.unwrap_or_default().into_iter().map(|(n, t)| (n, datafusion::datasource::TableProvider::schema(t.as_ref()))).collect::<Vec<_>>();
         let names = |s: &[(&'static str, datafusion::arrow::datatypes::SchemaRef)]| s.iter().map(|(n, t)| (*n, t.fields().iter().map(|f| f.name().clone()).collect())).collect();
         let (pg, info) = (schemas(tables(&empty, &|_| true)), schemas(information_schema(&empty, &|_| true)));
@@ -4027,7 +4046,7 @@ mod tests {
 
     /// A lake of three relations and a sequence. `analyst` is a role with SELECT on `sales` and on schema
     /// `crm`; `u` is a user in `analyst` with INSERT on `sales` and SELECT on its `region`; `pondra` is
-    /// the lake's first user, listed once (as the bootstrap role).
+    /// the lake's first user, listed once.
     fn sample() -> Lakes {
         let grant = |privilege: &str, on: On, columns: &[&str]| Grant { privilege: privilege.into(), on, columns: columns.iter().map(|c| c.to_string()).collect(), rows: None };
         let users = vec![
@@ -4044,7 +4063,7 @@ mod tests {
             indexes: vec![], database: "lake".into(), databases: vec!["lake".into()], user: "u".into(),
             schemas: vec![(2200, "public".into()), (oid("n", "crm"), "crm".into())],
             rels: vec![rel("sales", 'r', 20000), rel("crm.customers", 'r', 2), rel("sales_by_region", 'v', 0), rel("mv", 'm', 4)],
-            sequences: vec![sequence], types: vec![], routines: vec![], visible: vec!["public".into()], members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()),
+            sequences: vec![sequence], types: vec![], routines: vec![], visible: vec!["public".into()], behind: HashSet::new(), members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()),
         }
     }
 

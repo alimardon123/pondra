@@ -367,6 +367,36 @@ mod tests {
         .await
     }
 
+    /// With a schema before public on the path, a name that reads as that schema's is said with its own, as Postgres 16 says it: in a
+    /// foreign key, a DEFAULT, a view's query and a `regclass`. The table behind isn't visible, and `pg_depend` knows each sequence.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_behind_another_schema_s_is_said_with_its_own() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TABLE crm.orders (id BIGINT PRIMARY KEY)", "CREATE TABLE crm.customers (id BIGINT PRIMARY KEY)", "CREATE SEQUENCE crm.tickets",
+                "CREATE TABLE queue (n BIGINT DEFAULT nextval('tickets'), what TEXT)", "CREATE TABLE crm.queued (n BIGINT DEFAULT nextval('crm.tickets'), what TEXT)"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("crm first".into())), async {
+                asked(app, "SELECT pg_catalog.set_config('search_path', 'crm, public', false)").await.unwrap();
+                let asks: [(&str, &[&str]); 7] = [
+                    ("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f'", &["FOREIGN KEY (customer_id) REFERENCES public.customers(id) NOT VALID"]),
+                    ("SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_class c ON c.oid = d.adrelid WHERE c.relname LIKE 'queue%' ORDER BY c.relname", &["nextval('public.tickets'::regclass)", "nextval('tickets'::regclass)"]),
+                    ("SELECT pg_get_viewdef('public.big_orders'::regclass::oid)", &["SELECT id, amount FROM public.orders WHERE amount > 10;"]),
+                    ("SELECT oid::regclass FROM pg_class WHERE relname IN ('orders', 'big_orders') ORDER BY relname, relnamespace = 2200", &["big_orders", "orders", "public.orders"]),
+                    ("SELECT 'orders'::regclass = 'crm.orders'::regclass", &["true"]),
+                    ("SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 'orders' AND pg_table_is_visible(c.oid)", &["crm"]),
+                    ("SELECT c.relname, d.refobjid::regclass FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid JOIN pg_class c ON c.oid = a.adrelid WHERE d.classid = 'pg_attrdef'::regclass ORDER BY 1", &["queue|public.tickets", "queued|tickets"]),
+                ];
+                for (sql, answer) in asks {
+                    assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+                }
+            })
+            .await;
+        })
+        .await
+    }
+
     /// A sequence is read as Postgres's one row, which pg_dump writes a `setval` from: before its first value, after one, in its
     /// schema, and an identity column's; `pg_sequences` says its last value once it gave one. One that isn't there is refused, one that
     /// went with its table too, and a table is never taken for one.

@@ -506,14 +506,14 @@ static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| re
 /// `nextval('s')` in a default, or Postgres's `nextval('s'::regclass)`: the names it takes values from.
 pub(crate) fn named(expr: &str) -> Vec<String> { NAMED.captures_iter(expr).map(|c| object_of(&c[1].replace("''", "'"))).collect() }
 
-/// A default that takes a sequence's value as Postgres shows one, `nextval('s'::regclass)`, the sequence with its schema where that
-/// is none of `visible`, the schemas on the path. None: it takes none.
-pub(crate) fn shown(expr: &str, visible: &[String]) -> Option<String> {
+/// A default that takes a sequence's value as Postgres shows one, `nextval('s'::regclass)`, the sequence with its schema unless its
+/// name alone (`bare`, of a schema and a name) reads as it. None: it takes none.
+pub(crate) fn shown(expr: &str, bare: impl Fn(&str, &str) -> bool) -> Option<String> {
     let said = NAMED.replace_all(expr, |c: &regex::Captures| {
         let name = object_of(&c[1].replace("''", "'"));
         let (schema, short) = crate::text::split(&name);
         let own = crate::objects::ident(short);
-        let own = if visible.iter().any(|v| v == schema) { own } else { format!("{}.{own}", crate::objects::ident(schema)) };
+        let own = if bare(schema, short) { own } else { format!("{}.{own}", crate::objects::ident(schema)) };
         format!("nextval('{}'::regclass)", own.replace('\'', "''"))
     });
     matches!(said, std::borrow::Cow::Owned(_)).then(|| said.into_owned())
