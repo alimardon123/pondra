@@ -38,9 +38,18 @@ pub fn queries() -> &'static tokio::runtime::Runtime {
 
 /// The queries' runtime where there is one, to run a request on apart from its door's (`panics::apart`): None on one loop (a
 /// page's), whose requests run in place.
-pub fn queries_runtime() -> Option<tokio::runtime::Handle> {
+pub fn queries_runtime() -> Option<tokio::runtime::Handle> { queries_here().map(|(q, _)| q) }
+
+/// The queries' runtime, where there is one (a page has one loop, and no such runtime), and whether the caller runs on it:
+/// None on a runtime of one thread, or on none.
+fn queries_here() -> Option<(tokio::runtime::Handle, Option<bool>)> {
     #[cfg(not(target_arch = "wasm32"))]
-    return Some(queries().handle().clone());
+    {
+        let queries = queries().handle().clone();
+        let here = tokio::runtime::Handle::try_current().ok().filter(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread);
+        let on = here.map(|h| h.id() == queries.id());
+        Some((queries, on))
+    }
     #[cfg(target_arch = "wasm32")]
     None
 }
@@ -51,9 +60,8 @@ fn partitions_run() -> Option<(tokio::runtime::Handle, bool)> {
     if is_light() {
         return None;
     }
-    let (queries, here) = (queries_runtime()?, tokio::runtime::Handle::try_current().ok()?);
-    let on = here.id() == queries.id();
-    (here.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread).then_some((queries, on))
+    let (queries, on) = queries_here()?;
+    Some((queries, on?))
 }
 
 /// A query's partition task (DataFusion's, spawned where its query runs: `oom`'s tracer) run on the queries' runtime when
