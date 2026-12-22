@@ -4807,8 +4807,10 @@ mod section {
     /// `TRUNCATE a, b` (pgbench -i's) names each table, in its order (`truncate_each`); one table's is its DELETE of every row.
     #[test]
     fn truncate_names_each_table() {
-        assert_eq!(shown(&super::parse("TRUNCATE a, b, c")), r#"truncate ["a", "b", "c"]"#);
+        assert_eq!(shown(&super::parse("TRUNCATE a, b, c")), r#"truncate ["a", "b", "c"] false"#);
         assert_eq!(shown(&super::parse("TRUNCATE TABLE a")), "delete a None");
+        assert_eq!(shown(&super::parse("TRUNCATE a CONTINUE IDENTITY")), "delete a None");
+        assert_eq!(shown(&super::parse("TRUNCATE a RESTART IDENTITY")), r#"truncate ["a"] true"#); // (and its identity column starts again)
     }
 
     /// The forms the parser refused before PR 8, each now its family's reader's, in the family's form.
