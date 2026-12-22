@@ -137,7 +137,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    sequence's `version`: a node's block from before a change (`ALTER`, `setval`, a rename) is told
    apart by it and dropped. A commit that only takes blocks is quiet (invariant 224). `VALUES`
    rows take theirs in order (`write::whole_rows` → `seq::taken`: DataFusion plans a `VALUES` with a
-   call in it as one-row projections run at once). An identity column owns its sequence; `ALWAYS`
+   call in it as one-row projections run at once), and a `currval` or `lastval()` in them answers by its
+   place among those (`seq::places`). An identity column owns its sequence, which goes with it; `ALWAYS`
    refuses a value given or set at every SQL door (428C9); loading doors (JSON, Arrow, Kafka,
    Flight, `COPY`) keep a given value, as Postgres's `COPY` does. `harness.py sequences`: with the
    numbers shared, "…RESTART…" hands out the old block; "after the leader is killed…" checks no
