@@ -5,7 +5,7 @@
 //! Each is DataFusion's own function under its own name, its answers read as signed: a partition's column of them is the
 //! same bytes under the other type, copied nowhere. A cast around the call would say the same type, but the rules that look
 //! for a ranking (a view's first rows, `top.rs`; a filter on a rank, `optimize.rs`) read the window's own column.
-use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array};
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, UInt64Type};

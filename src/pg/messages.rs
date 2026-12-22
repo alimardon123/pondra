@@ -594,7 +594,7 @@ impl Backend {
 
     /// The syntax error the run of statement `q` would end in. None: it is read, or may be: a text is refused here only where
     /// it says that it is a query or a write, or begins no statement at all, and its run would refuse it so (`unreadable`).
-    async fn unread(&self, user: &str, q: &str) -> Option<anyhow::Error> {
+    pub(super) async fn unread(&self, user: &str, q: &str) -> Option<anyhow::Error> {
         if crate::text::control(q).is_some() || crate::set::is(q) || !crate::parsed::refuses(q) {
             return None;
         }

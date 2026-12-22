@@ -3862,10 +3862,10 @@ pub async fn refuse_change(lake: &Lake, name: &str, meta: &TableMeta, stmt: &Stm
 
 /// Does the statement set a column of the table's key (`meta`, as SQL names it): an UPDATE's SET, a MERGE's WHEN MATCHED …
 /// UPDATE or an upsert's DO UPDATE? Then it moves rows to other keys (`moved_keys`).
-pub fn sets_key(meta: &TableMeta, stmt: &Stmt) -> bool { sets(stmt, &meta.key) }
+pub fn sets_key(meta: &TableMeta, stmt: &Stmt) -> bool { sets_one(stmt, &meta.key) }
 
 /// Does the statement set one of `columns` (by SQL's names) in a row there is?
-fn sets(stmt: &Stmt, columns: &[String]) -> bool {
+fn sets_one(stmt: &Stmt, columns: &[String]) -> bool {
     match stmt {
         Stmt::Update(_, set, _) => set.iter().any(|(c, _)| columns.contains(c)),
         Stmt::Merge(m) => m.sets(columns),
@@ -3877,8 +3877,8 @@ fn sets(stmt: &Stmt, columns: &[String]) -> bool {
 fn gives(stmt: &Stmt, columns: &[String]) -> bool {
     match stmt {
         Stmt::Insert(..) | Stmt::InsertInto(..) => true,
-        Stmt::Merge(m) => m.may_meet(columns) || sets(stmt, columns),
-        _ => sets(stmt, columns),
+        Stmt::Merge(m) => m.may_meet(columns) || sets_one(stmt, columns),
+        _ => sets_one(stmt, columns),
     }
 }
 
