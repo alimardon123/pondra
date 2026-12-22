@@ -11,11 +11,13 @@
 //! only speed: a dynamic filter saves work, and a static one stays in its FilterExec. Every guard is taken out again.
 //!
 //! A hash join offers its probe side a filter of its build side's keys. Where a key's type doesn't compare as the join
-//! matches it (`join_filters::exact`: a DOUBLE's two zeros, a list with a NULL inside), that filter drops rows the join
-//! matches. A guard goes above such a join's probe side too, and passes on every filter but the join's own (`own`).
+//! matches it (`join_filters::fit`: a DOUBLE's two zeros, a list with a NULL inside), that filter drops rows the join
+//! matches. A guard goes above such a join's probe side too, and passes on every filter but the join's own (`Own`): that
+//! one widened where its keys are floats, and not at all where it can't be made to fit.
 //!
 //! Left alone, because they match columns by name too and aren't this rule's to fix: EnsureRequirements'
 //! `reorder_aggregation_keys` and TopKAggregation.
+use crate::join_filters::{fit, Fit, Widened};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
@@ -57,16 +59,16 @@ impl PhysicalOptimizerRule for Unmixed {
             .transform_up(|p| {
                 let (above, below) = (misled(&p), own(&p));
                 let p = match below {
-                    Some(keys) => {
+                    Some(own) => {
                         let [build, probe] = p.children()[..] else { return Err(DataFusionError::Internal("a hash join has two sides".into())) };
-                        let probe = Arc::new(Guard { of: probe.clone(), own: keys }) as Arc<dyn ExecutionPlan>;
+                        let probe = Arc::new(Guard { of: probe.clone(), own: Some(own) }) as Arc<dyn ExecutionPlan>;
                         let sides = vec![build.clone(), probe];
                         replace_children_if_necessary(p, sides)?
                     }
                     None if !above => return Ok(Transformed::no(p)),
                     None => p,
                 };
-                Ok(Transformed::yes(if above { Arc::new(Guard { of: p, own: vec![] }) } else { p }))
+                Ok(Transformed::yes(if above { Arc::new(Guard { of: p, own: None }) } else { p }))
             })
             .data()?;
         let pushed = self.0.optimize(guarded, config)?;
@@ -92,10 +94,30 @@ fn misled(p: &Arc<dyn ExecutionPlan>) -> bool {
     sound(p).len() < p.schema().fields().len()
 }
 
-/// The probe keys of a hash join whose own filter could drop rows it matches (`join_filters::exact`).
-fn own(p: &Arc<dyn ExecutionPlan>) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
-    let j = p.downcast_ref::<HashJoinExec>().filter(|j| !crate::join_filters::exact(j))?;
-    Some(j.on().iter().map(|(_, probe)| probe.clone()).collect())
+/// The filter a hash join makes of its keys, where as it is it could drop rows the join matches (`join_filters::fit`).
+#[derive(Debug, Clone)]
+struct Own {
+    /// The join's probe keys, by which its filter is known.
+    keys: Vec<Arc<dyn PhysicalExpr>>,
+    /// What it is widened by (`Fit::Widened`); None: it goes no further.
+    zero: Option<Arc<dyn PhysicalExpr>>,
+}
+
+fn own(p: &Arc<dyn ExecutionPlan>) -> Option<Own> {
+    let j = p.downcast_ref::<HashJoinExec>()?;
+    let zero = match fit(j) {
+        Fit::Whole => return None,
+        Fit::Widened(zero) => Some(zero),
+        Fit::None => None,
+    };
+    Some(Own { keys: j.on().iter().map(|(_, probe)| probe.clone()).collect(), zero })
+}
+
+impl Own {
+    /// Whether `f` is that filter.
+    fn is(&self, f: &Arc<dyn PhysicalExpr>) -> bool {
+        f.downcast_ref::<DynamicFilterPhysicalExpr>().is_some_and(|d| d.children().into_iter().eq(self.keys.iter()))
+    }
 }
 
 /// How many fields of `s` hold each name, so a plan's every column is judged in one pass over each schema.
@@ -174,19 +196,12 @@ fn semi_key(j: &HashJoinExec, i: usize) -> Option<(bool, HashSet<usize>)> {
 }
 
 /// A node above a misled one, for DataFusion's pushdown only: it passes on to its child only the child's sound columns
-/// (`sound`), by name, which is then the column meant. Above a join's probe side it keeps back the join's own filter,
-/// the one made of the keys `own`, too (none: `own` is empty). It is taken out after the pushdown, and never runs.
+/// (`sound`), by name, which is then the column meant. Above a join's probe side it widens the join's own filter or keeps
+/// it back too (`Own`; None: any filter goes as it is). It is taken out after the pushdown, and never runs.
 #[derive(Debug)]
 struct Guard {
     of: Arc<dyn ExecutionPlan>,
-    own: Vec<Arc<dyn PhysicalExpr>>,
-}
-
-impl Guard {
-    /// Whether `f` is the filter a join makes of the keys `own`.
-    fn owns(&self, f: &Arc<dyn PhysicalExpr>) -> bool {
-        !self.own.is_empty() && f.downcast_ref::<DynamicFilterPhysicalExpr>().is_some_and(|d| d.children().into_iter().eq(self.own.iter()))
-    }
+    own: Option<Own>,
 }
 
 impl DisplayAs for Guard {
@@ -242,9 +257,13 @@ impl ExecutionPlan for Guard {
     }
 
     fn gather_filters_for_pushdown(&self, _: FilterPushdownPhase, parent_filters: Vec<Arc<dyn PhysicalExpr>>, _: &ConfigOptions) -> Result<FilterDescription> {
-        // (a column no schema holds: DataFusion finds it in no child, so the join's own filter stops here)
-        let nowhere: Arc<dyn PhysicalExpr> = Arc::new(Column::new("", usize::MAX));
-        let filters: Vec<_> = parent_filters.into_iter().map(|f| if self.owns(&f) { nowhere.clone() } else { f }).collect();
+        let passed = |f| match self.own.as_ref().filter(|o| o.is(&f)) {
+            None => f,
+            Some(Own { zero: Some(zero), .. }) => Arc::new(Widened { filter: f, zero: zero.clone() }),
+            // (a column no schema holds: DataFusion finds it in no child, so the join's own filter stops here)
+            Some(_) => Arc::new(Column::new("", usize::MAX)) as Arc<dyn PhysicalExpr>,
+        };
+        let filters: Vec<_> = parent_filters.into_iter().map(passed).collect();
         Ok(FilterDescription::new().with_child(ChildFilterDescription::from_child_with_allowed_indices(&filters, sound(&self.of), &self.of)?))
     }
 
@@ -331,10 +350,11 @@ mod tests {
         assert_eq!(n, plain_n);
     }
 
-    /// A join on a key that doesn't compare as it matches (`join_filters::exact`) makes no filter of its keys, in a plan
-    /// with a misled node and without one; the same join on an INT makes it as before. Both 0.0s are one key.
+    /// A join on a key that doesn't compare as it matches (`join_filters::fit`) widens the filter of its keys where they are
+    /// floats and makes none of a list, in a plan with a misled node and without one; the same join on an INT makes it as
+    /// before. Both 0.0s are one key.
     #[tokio::test]
-    async fn a_join_on_zeros_or_lists_filters_nothing() {
+    async fn a_join_on_floats_widens_its_filter_and_on_lists_makes_none() {
         let ctx = session(false);
         tables(&ctx).await;
         // (files of `a` and `s`: a table in memory takes no filter, so a plan without a misled node would show none on any key)
@@ -349,10 +369,12 @@ mod tests {
         for from in ["SELECT count(*) n FROM (SELECT k AS e FROM a_file WHERE c > 5001) x JOIN s_file AS s ON ", misled.as_str()] {
             let (text, n) = run(&ctx, &format!("{from} x.e = s.k")).await;
             assert!(text.contains("DynamicFilter"), "{text}");
-            for on in ["x.e::DOUBLE = s.k::DOUBLE", "[x.e] = [s.k]", "x.e::DOUBLE = s.k::DOUBLE AND x.e = s.k"] {
+            for (on, widened) in [("x.e::DOUBLE = s.k::DOUBLE", true), ("x.e::DOUBLE = s.k::DOUBLE AND x.e = s.k", true), ("[x.e] = [s.k]", false), ("[x.e] = [s.k] AND x.e::DOUBLE = s.k::DOUBLE", false)] {
                 let (text, same) = run(&ctx, &format!("{from} {on}")).await;
                 assert!(!text.contains("Guard"), "no guard left in the plan: {text}");
-                assert!(!text.lines().any(|l| l.contains("DynamicFilter") && (l.contains("AS Float64") || l.contains("make_array"))), "{on}: {text}");
+                let own: Vec<&str> = text.lines().filter(|l| l.contains("DynamicFilter") && (l.contains("AS Float64") || l.contains("make_array"))).collect();
+                assert_eq!(!own.is_empty(), widened, "{on}: {text}");
+                assert!(own.iter().all(|l| l.contains("] OR ") && l.contains(">= -0")), "{on}: {text}");
                 assert_eq!(same, n, "{on}");
             }
         }

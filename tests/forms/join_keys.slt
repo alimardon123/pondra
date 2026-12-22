@@ -1,5 +1,5 @@
 # Joins whose keys don't compare as they match, and three more places where a plan mixed up its steps (12-22, a hunt
-# with DuckDB 2.0 beside; every answer below is its). `join_filters::exact`, `apart.rs`, `optimize::MinMaxBounds`.
+# with DuckDB 2.0 beside; every answer below is its). `join_filters::fit`, `apart.rs`, `optimize::MinMaxBounds`.
 
 # A hash join filters its other side by its keys. 0.0 and -0.0 are one key to the join and two values to such a filter,
 # so the row with the other zero was dropped or not by which side was read first: each question is asked several times.
@@ -50,6 +50,23 @@ query I
 SELECT q.n FROM (SELECT d, count(*) AS n FROM many GROUP BY d) q JOIN k ON q.d = k.d WHERE k.id = 1 AND q.n > -3
 ----
 40000
+
+# a NaN is a key like any other, and a file's footer says nothing of it: no row of it may be skipped by one
+statement ok
+CREATE TABLE nans AS SELECT i AS id, CASE WHEN i % 1000 = 7 THEN 'NaN'::DOUBLE ELSE i * 0.5 END AS d FROM generate_series(1, 60000) g(i)
+
+statement ok
+CREATE TABLE few AS SELECT unnest(['NaN'::DOUBLE, 5, 70000]) AS d
+
+query IR
+SELECT count(*), min(nans.d) FROM nans JOIN few ON nans.d = few.d
+----
+61 5.0
+
+query I
+SELECT count(*) FROM nans JOIN few ON nans.d = few.d WHERE few.d < 100
+----
+1
 
 # a list and a struct with a NULL inside, and a view grouped by such a key
 statement ok
