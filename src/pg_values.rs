@@ -95,7 +95,8 @@ fn boolean(raw: &[u8], binary: bool) -> anyhow::Result<bool> {
 
 /// An array parameter whose elements are of type `e` (`{1,2}`, or Postgres's binary form), as the list of its values, each
 /// read as a parameter of its own type is (`param`). One with no value to say its type is cast to it (`CAST([] AS TEXT[])`).
-/// Floats go as one text of numbers (an embedding's hundreds, for vector search: not a tree each).
+/// Floats go as one text of numbers (an embedding's hundreds, for vector search: not a tree each), each quoted and the list
+/// cast to their type, as a float alone is (`float_literal`): bare, they are decimals, and whole ones bigints.
 fn list(e: &Type, raw: &[u8], binary: bool) -> anyhow::Result<serde_json::Value> {
     use std::borrow::Cow;
     let (e, items): (Type, Vec<Option<Cow<[u8]>>>) = match binary {
@@ -112,10 +113,10 @@ fn list(e: &Type, raw: &[u8], binary: bool) -> anyhow::Result<serde_json::Value>
     if matches!(e, Type::FLOAT4 | Type::FLOAT8) {
         let number = |x: &Option<Cow<[u8]>>| -> anyhow::Result<String> {
             let Some(x) = x else { return Ok("NULL".into()) };
-            let (shown, sql) = float(&text_of(&e, x, binary)?, &e)?;
-            Ok(if shown.ends_with(|c: char| c.is_ascii_digit()) { shown } else { format!("CAST('{shown}' AS {sql})") }) // (NaN, an infinity)
+            Ok(format!("'{}'", float(&text_of(&e, x, binary)?, &e)?.0))
         };
-        return Ok(serde_json::json!({"sql": format!("[{}]", items.iter().map(number).collect::<anyhow::Result<Vec<_>>>()?.join(", "))}));
+        let numbers = items.iter().map(number).collect::<anyhow::Result<Vec<_>>>()?.join(", ");
+        return Ok(serde_json::json!({"sql": format!("CAST([{numbers}] AS {}[])", named(&e).unwrap_or("DOUBLE"))}));
     }
     items.iter().map(|x| param(&e, x.as_deref(), binary)).collect::<anyhow::Result<Vec<_>>>().map(Into::into)
 }
@@ -890,9 +891,9 @@ mod tests {
         // no value says the type: the cast does
         assert_eq!((lit(Type::TEXT_ARRAY, "{}"), bin(Type::INT4_ARRAY, &array(23, &[]))), ("CAST([] AS TEXT[])".into(), "CAST([] AS INT[])".into()));
         assert_eq!(lit(Type::DATE_ARRAY, "{NULL,NULL}"), "CAST([NULL, NULL] AS DATE[])");
-        // floats: numbers in one text
-        assert_eq!(lit(Type::FLOAT8_ARRAY, "{1.5,-2,NULL,NaN,-Infinity}"), "[1.5, -2, NULL, CAST('NaN' AS DOUBLE), CAST('-Infinity' AS DOUBLE)]");
-        assert_eq!(bin(Type::FLOAT4_ARRAY, &array(700, &[Some(&0.5f32.to_be_bytes()), Some(&f32::INFINITY.to_be_bytes())])), "[0.5, CAST('Infinity' AS REAL)]");
+        // floats: numbers in one text, floats whatever their digits
+        assert_eq!(lit(Type::FLOAT8_ARRAY, "{1.5,-2,NULL,NaN,-Infinity}"), "CAST(['1.5', '-2', NULL, 'NaN', '-Infinity'] AS DOUBLE[])");
+        assert_eq!(bin(Type::FLOAT4_ARRAY, &array(700, &[Some(&0.5f32.to_be_bytes()), Some(&f32::INFINITY.to_be_bytes())])), "CAST(['0.5', 'Infinity'] AS REAL[])");
         // what is no array of one dimension is refused
         assert!(lit(Type::INT4_ARRAY, "{{1},{2}}").starts_with("ERR 0A000"));
         assert!(bin(Type::INT4_ARRAY, &[2, 0, 23].map(i32::to_be_bytes).concat()).starts_with("ERR 0A000"));
