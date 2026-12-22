@@ -1302,6 +1302,7 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
         (None, None) if registered.is_some() => vec![],
         (None, None) => declared().await?,
     };
+    let fields = crate::zones::kept(fields, crate::set::clock().as_deref()); // (its TIMESTAMPTZs in UTC, whatever zone its maker's session is in)
     let fixed = crate::format::fixed(from).await?; // (FLOAT[3] keeps its size where the lake records it: format 8)
     let mut columns: Vec<(String, String)> = match &registered {
         Some(r) => r.columns.clone(),
@@ -2050,8 +2051,12 @@ pub(crate) async fn planned(ctx: &SessionContext, target: &SchemaRef, sql: &str)
     let df = crate::engine::sql_from(ctx, &crate::sys::planned(&crate::routines::rows_apart(sql))?, None, &[]).await?; // (its source query: its columns noted)
     let batches = df.collect().await?;
     let Some(first) = batches.first() else { return Ok(None) };
-    Ok(Some(concat_batches(&first.schema(), &batches)?))
+    let all = concat_batches(&first.schema(), &batches)?;
+    Ok(Some(crate::zones::given(all, zone_of(ctx).as_deref())?)) // (a text for a TIMESTAMPTZ column is read in the zone it was planned in)
 }
+
+/// The zone `ctx` plans in, where it isn't UTC: the one its rows' texts are read in as they are fitted (`zones::given`).
+pub(crate) fn zone_of(ctx: &SessionContext) -> Option<String> { crate::zones::elsewhere(ctx.copied_config().options()) }
 
 /// A query's rows (`all`; None: it gave none) shaped once for `t`, the table `name` (`rules::shape`): by position, the
 /// columns left out at the end given their DEFAULT, held forms, the checks, and for `How::Insert` no key twice. `home` is the
@@ -2552,7 +2557,8 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
         }
         None => {
             // (a new table takes the types the query gives as it runs, as `create_spec` does, its text as plain Utf8)
-            let target: Vec<(String, DataType)> = crate::query::run_schema(ctx, df.logical_plan())?.fields().iter().map(|f| (f.name().clone(), if *f.data_type() == DataType::Utf8View { DataType::Utf8 } else { f.data_type().clone() })).collect();
+            let fields = crate::zones::kept(crate::query::run_schema(ctx, df.logical_plan())?.fields().to_vec(), zone_of(ctx).as_deref());
+            let target: Vec<(String, DataType)> = fields.iter().map(|f| (f.name().clone(), if *f.data_type() == DataType::Utf8View { DataType::Utf8 } else { f.data_type().clone() })).collect();
             let picks = given.iter().zip(&target).map(|(c, (n, t))| cast_to(Expr::Column(c.clone()), t.clone()).alias(n)).collect::<Vec<_>>();
             (target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect(), df.select(picks)?, None)
         }
@@ -2560,8 +2566,9 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
     let (partition, spec, key) = meta.as_ref().map(|m| (m.partition.clone(), m.spec, m.key.clone())).unwrap_or_default(); // (a keyed table's: a view's filling written by every node, `views::spread`)
     let next = Arc::new(std::sync::atomic::AtomicU64::new(0)); // (the streams share one block of ids)
     let sink = Arc::new(Sink::default()); // (this try's: a second makes its own)
+    let zone = zone_of(ctx);
     let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| match &rules {
-        Some((t, names)) => shaped_stream(lake.arc(), t.clone(), table, names.clone(), at, scope.clone(), rows, sink.clone()),
+        Some((t, names)) => shaped_stream(lake.arc(), t.clone(), table, names.clone(), at, zone.clone(), scope.clone(), rows, sink.clone()),
         None => refusals(rows),
     }).map(|rows| match stamp {
         Some(reserved) => crate::sys::stamp_stream(rows, next.clone(), reserved),
@@ -2576,10 +2583,11 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
 
 /// A bulk write's rows, each batch shaped for `t` (`rules::shape`) as rows whose columns are `names`, the table's first ones
 /// (the others left out, so those with a DEFAULT take it, worked out with `now()` at `at`), then put under the stored names
-/// the files hold (ADR-022). A value the query's reader refuses as its column's type (`read_csv`'s `types`) gets the words a
+/// the files hold (ADR-022). A text for a TIMESTAMPTZ is read in `zone`, its session's where it isn't UTC (`zones::given`). A value the query's reader refuses as its column's type (`read_csv`'s `types`) gets the words a
 /// cast's refusal gets (`refusals`).
 /// What the table's checks that keep or leave out a row find goes into `sink`, for the write's commit.
-fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, names: Arc<[String]>, at: Option<chrono::DateTime<chrono::Utc>>, scope: crate::rights::Scope, rows: datafusion::execution::SendableRecordBatchStream, sink: Arc<Sink>) -> datafusion::execution::SendableRecordBatchStream {
+#[allow(clippy::too_many_arguments)]
+fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, names: Arc<[String]>, at: Option<chrono::DateTime<chrono::Utc>>, zone: Option<String>, scope: crate::rights::Scope, rows: datafusion::execution::SendableRecordBatchStream, sink: Arc<Sink>) -> datafusion::execution::SendableRecordBatchStream {
     use futures::StreamExt;
     let stored: Vec<_> = t.schema.fields().iter().map(|f| match t.column(f.name()) {
         Some(c) => Arc::new(f.as_ref().clone().with_name(&c.stored)), // (by lookup, each at once: `b` stored as `a` while `a` is `a~2`)
@@ -2588,9 +2596,9 @@ fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, name
     let out = Arc::new(datafusion::arrow::datatypes::Schema::new(stored));
     let (schema, table) = (out.clone(), table.to_string());
     let shaped = refusals(rows).then(move |b| {
-        let (lake, t, table, names, out, sink, scope) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone(), sink.clone(), scope.clone());
+        let (lake, t, table, names, out, sink, scope, zone) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone(), sink.clone(), scope.clone(), zone.clone());
         async move {
-            let rows = crate::rules::Rows::Named(b?, crate::rules::left_out(&t, &names));
+            let rows = crate::rules::Rows::Named(crate::zones::given(b?, zone.as_deref())?, crate::rules::left_out(&t, &names));
             let shaped = crate::rules::shape(&t, &table, rows, crate::rules::How::Load, &crate::defaults::Node::at(&lake, &scope, at).spanning()).await.map_err(refused)?;
             let (rows, found) = shaped.into_parts();
             sink.add(found).map_err(refused)?;

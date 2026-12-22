@@ -39,6 +39,7 @@ pub fn literal_rows(sql: &str, target: &Schema) -> Option<RecordBatch> { literal
 
 /// `literal_rows` for a `VALUES`' rows already parsed (`value_rows`'s, or a statement's own trees: an upsert's proposed rows,
 /// `change::proposed_rows`). Each row must have the same width, and that width one or more; None otherwise, as for a text.
+/// In a session whose zone isn't UTC its fields say so (`zones::given`): a text for a TIMESTAMPTZ column is read there.
 pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<RecordBatch> {
     let width = rows.first()?.len();
     if width == 0 || rows.iter().any(|r| r.len() != width) {
@@ -54,7 +55,8 @@ pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<Rec
         return None;
     }
     // (every connection of pgjdbc's has a zone: its rows of numbers and texts read alike in any)
-    let zoned = crate::set::zone().is_some();
+    let zone = crate::set::zone();
+    let zoned = zone.is_some();
     let provider = Literals { options, functions: if zoned { vec![] } else { statement_functions(options) } };
     let asked = crate::column_sql::Asked(&provider); // (the planner built once for every session of ours: `Asked`)
     let planner = SqlToRel::new_with_options(&asked, ParserOptions::from(&options.sql_parser));
@@ -64,7 +66,9 @@ pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<Rec
         .with_query_execution_start_time(Some(chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64).unwrap_or_default()))
         .build();
     let values = rows.into_iter().map(|row| row.into_iter().map(|v| plan(&planner, v, &ctx, zoned)).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?;
-    columns(typed(values, target)?)
+    let rows = columns(typed(values, target)?)?;
+    let zone = zone.or_else(|| options.execution.time_zone.clone()).filter(|z| !crate::zones::is_utc(Some(z)));
+    crate::zones::given(rows, zone.as_deref()).ok()
 }
 
 /// One value as DataFusion's planner reads it alone (`sql_to_expr`, knowing no table or function), when that is a literal:
@@ -488,7 +492,12 @@ mod tests {
             crate::set::in_zone(Some("Asia/Karachi".into()), async move { literal_rows(sql, &target) })
         };
         let plain = "VALUES (1, 'x', DATE '2026-10-13', TIMESTAMP '2026-10-13 10:30', '2026-10-13 10:30:00+02')";
-        assert_eq!(read(plain).await.expect("literals"), literal_rows(plain, &target).expect("literals"));
+        let (there, here) = (read(plain).await.expect("literals"), literal_rows(plain, &target).expect("literals"));
+        assert_eq!(there.columns(), here.columns());
+        // (its texts and times say whose clock reads them where they go into a TIMESTAMPTZ; in UTC nothing is said)
+        let told = |b: &RecordBatch| b.schema().fields().iter().map(|f| f.metadata().get(crate::zones::GIVEN_IN).cloned().unwrap_or_default()).collect::<Vec<_>>();
+        assert_eq!(told(&there), ["", "Asia/Karachi", "Asia/Karachi", "Asia/Karachi", "Asia/Karachi"]);
+        assert_eq!(told(&here), ["", "", "", "", ""]);
         for sql in ["VALUES (TIMESTAMPTZ '2026-10-13 10:30')", "VALUES (CAST(TIMESTAMPTZ '2026-10-13 22:30:00Z' AS DATE))", "VALUES (now())", "VALUES (current_date)"] {
             assert!(literal_rows(sql, &target).is_some() && read(sql).await.is_none(), "{sql}");
         }

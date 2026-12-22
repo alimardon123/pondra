@@ -52,12 +52,19 @@ pub fn strict_to(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Resul
 }
 
 /// `strict_to`, from a column of field `from`: text or a date marked with a zone (`casts::ZONE_MARK`, what a Spark session's
-/// write gives) going into a TIMESTAMP column is its instant there (`casts::zoned`); anything else as `strict_to` casts it.
+/// write gives) going into a TIMESTAMP column is its instant there (`casts::zoned`), and a value marked with the zone of the
+/// session whose statement gave it (`zones::given`) is read there (`zones::given_in`: a text or a date for a TIMESTAMPTZ
+/// column, as Postgres reads one); anything else as `strict_to` casts it.
 pub fn strict_from(c: &ArrayRef, from: &datafusion::arrow::datatypes::Field, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> {
-    match crate::casts::zoned(c, from, f.data_type()) {
-        Some(read) => read,
-        None => strict_to(c, f),
+    if let Some(read) = crate::casts::zoned(c, from, f.data_type()) {
+        return read;
     }
+    let Some(zone) = from.metadata().get(crate::zones::GIVEN_IN) else { return strict_to(c, f) };
+    // (a list's text, `{2024-03-01 00:00}`, first as the list of texts it writes)
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8);
+    let listed = text(c.data_type()) && !matches!(f.data_type(), DataType::Timestamp(..)) && crate::zones::holds_instants(f.data_type());
+    let c = if listed { &lists(c)? } else { c };
+    strict_to(&crate::zones::given_in(c, zone, f.data_type())?, f)
 }
 
 /// Text meant as lists, each read as a list's text (`casts::list_literal`): Postgres's `{1,2}`, or pgvector's and

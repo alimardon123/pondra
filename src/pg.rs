@@ -1394,7 +1394,8 @@ impl Backend {
         if columns.first().is_none_or(|c| c.is_empty()) {
             return Ok(()); // (a header alone is nothing to load)
         }
-        let read = |columns: &[ArrayRef], schema: &Arc<Schema>| crate::rules::typed::spelled(&rules, crate::pg_copy::typed(columns, schema)?, true); // (`'A0EE…'` in a uuid column as Postgres reads it)
+        // (`'A0EE…'` in a uuid column as Postgres reads it; in the session, whose time zone a TIMESTAMPTZ's text is read in)
+        let read = |columns: &[ArrayRef], schema: &Arc<Schema>| crate::temp::SESSION.sync_scope(self.named(), || crate::rules::typed::spelled(&rules, crate::pg_copy::typed(columns, schema)?, true));
         let b = read(&columns, &schema).map_err(|e| {
             // (which value it was is asked only now: the columns are read whole)
             let one = |c: usize, values: ArrayRef| read(&[values], &Arc::new(schema.project(&[c])?)).map(|_| ());
@@ -2941,7 +2942,8 @@ impl ExtendedQueryHandler for Backend {
         });
         let _told = self.telling(statement); // (its rows go as its Describe told them: `as_told`)
         let run = Box::pin(async {
-            let values = values_of(portal, inferred.await, false)?;
+            let params = inferred.await;
+            let values = crate::temp::SESSION.sync_scope(self.named(), || values_of(portal, params, false))?; // (a timestamp's text with no zone is in the session's)
             match written {
                 false => self.told(client, &user, &statement.sql, values, &portal.result_column_format, true).await,
                 true => self.told(client, &user, &bound(&statement.sql, &values).map_err(self.err())?, Values::new(), &portal.result_column_format, true).await,

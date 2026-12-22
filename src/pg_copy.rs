@@ -765,20 +765,26 @@ pub(crate) fn data_end(data: &[u8], how: &Lines, cr: Option<bool>) -> anyhow::Re
 }
 
 /// `columns`, text as a COPY's reader gave them, as `schema`'s columns: a column already of its type as it is, and
-/// anything else cast as INSERT casts a value (`as_type`; a bytea's text is read as Postgres reads one there).
+/// anything else cast as INSERT casts a value (`as_type`; a bytea's text is read as Postgres reads one there, and a
+/// TIMESTAMPTZ's in the time zone of the session this runs in).
 pub(crate) fn typed(columns: &[ArrayRef], schema: &SchemaRef) -> anyhow::Result<RecordBatch> {
-    let cols = columns.iter().zip(schema.fields()).map(|(column, field)| as_type(column, field.as_ref())).collect::<anyhow::Result<Vec<_>>>()?;
+    let zone = schema.fields().iter().any(|f| crate::zones::holds_instants(f.data_type())).then(crate::set::clock).flatten();
+    let cols = columns.iter().zip(schema.fields()).map(|(column, field)| as_type(column, field.as_ref(), zone.as_deref())).collect::<anyhow::Result<Vec<_>>>()?;
     Ok(RecordBatch::try_new(schema.clone(), cols)?)
 }
 
 /// `column` as `field`'s type, by `rules::fit::strict_to` (the write cast, which refuses a value as Postgres does: its
-/// SQLSTATE kept; an INET's text read as one).
-fn as_type(column: &ArrayRef, field: &Field) -> anyhow::Result<ArrayRef> {
+/// SQLSTATE kept; an INET's text read as one), or `strict_from` in a session whose zone isn't UTC (`zone`).
+fn as_type(column: &ArrayRef, field: &Field, zone: Option<&str>) -> anyhow::Result<ArrayRef> {
     let target = field.data_type();
     if column.data_type() == target {
         return Ok(column.clone());
     }
-    crate::rules::fit::strict_to(column, field).map_err(|e| {
+    let read = match zone {
+        Some(zone) => crate::rules::fit::strict_from(column, &crate::zones::given_field(column.data_type(), zone), field),
+        None => crate::rules::fit::strict_to(column, field),
+    };
+    read.map_err(|e| {
         let e = anyhow::Error::from(e);
         coded(crate::codes::of(&e), crate::codes::words(&e))
     })
@@ -1229,6 +1235,19 @@ b
         let data = b"1\ta\n\\.\n2\tb\n";
         let end = data_end(data, false).expect("marker").expect("found");
         assert_eq!(columns(std::str::from_utf8(&data[..end]).unwrap(), b'\t')[0], sv(&[Some("1")]));
+    }
+
+    /// A TIMESTAMPTZ's text with no zone is read in the time zone of the session that sends it, as Postgres 16 reads it.
+    #[tokio::test]
+    async fn a_time_with_no_zone_is_read_in_the_sessions() {
+        use datafusion::arrow::datatypes::{TimeUnit, TimestampMicrosecondType};
+        let instants = || {
+            let sent: ArrayRef = Arc::new(StringArray::from(vec!["2024-03-01 00:00:00", "2024-03-01 00:00:00Z"]));
+            let b = typed(&[sent], &one("tz", DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())))).expect("instants");
+            b.column(0).as_primitive::<TimestampMicrosecondType>().values().iter().map(|us| us / 1_000_000).collect::<Vec<_>>()
+        };
+        assert_eq!(crate::set::in_zone(Some("Asia/Karachi".into()), async { instants() }).await, [1709233200, 1709251200]);
+        assert_eq!(instants(), [1709251200, 1709251200], "a session in UTC's");
     }
 
     #[test]
