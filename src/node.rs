@@ -14557,6 +14557,47 @@ mod tests {
         .await
     }
 
+    /// A CREATE TABLE … AS is written by the leader with its FOREIGN KEY, so one to a table only its transaction has by the name is
+    /// refused, saying what to run (`txn::parents_there`): the entry held the transaction's name for it, so the COMMIT was 40001
+    /// each time, or, where the name is another table's until then, the key went to that one. One to a table that was there is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_create_table_as_names_a_parent_that_is_there() {
+        use serde_json::json as j;
+        let node = crate::auth::Principal::node();
+        async {
+            let (app, marks) = lake_app().await;
+            let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
+            const P: &str = "CREATE TABLE p (id BIGINT PRIMARY KEY)";
+            const TO_P: &str = "CREATE TABLE c (a BIGINT, p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION FAIL) AS SELECT 1, 1";
+            const TO_Q: &str = "CREATE TABLE c (a BIGINT, p BIGINT REFERENCES q NOT ENFORCED ON VIOLATION FAIL) AS SELECT 1, 1";
+            for sql in [P, "INSERT INTO p VALUES (1)"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            for (parent, before, ctas, code) in [
+                ("made here", &["CREATE TABLE q (id BIGINT PRIMARY KEY)", "INSERT INTO q VALUES (1)"][..], TO_Q, "0A000"),
+                ("renamed here", &["ALTER TABLE p RENAME TO q"], TO_Q, "0A000"),
+                ("made here by the name of one renamed away", &["ALTER TABLE p RENAME TO old", P, "INSERT INTO p VALUES (1)"], TO_P, "0A000"),
+                ("dropped here", &["DROP TABLE p"], TO_P, "42P01"),
+            ] {
+                for sql in ["BEGIN"].iter().chain(before).copied() {
+                    run(sql).await.unwrap_or_else(|e| panic!("{parent}: {e:#}"));
+                }
+                let e = run(ctas).await.expect_err(parent);
+                assert_eq!(crate::codes::of(&e), code, "{parent}: {e:#}");
+                assert_eq!(format!("{e:#}").contains("add it next with ALTER TABLE c ADD CONSTRAINT"), code == "0A000", "{parent}: {e:#}");
+                assert!(!format!("{e:#}").contains('$'), "{parent}: {e:#}");
+                run("ROLLBACK").await.unwrap();
+            }
+            for sql in ["BEGIN", TO_P, "COMMIT"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            assert_eq!(kept_constraints(&app, "c").await, Some(j!([{"name": "c_p_fkey", "kind": "foreign_key", "columns": ["p"], "references": ["p", ["id"]], "on": "fail"}])));
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM c").await.unwrap(), "1");
+            marks.abort();
+        }
+        .await
+    }
+
     /// The rows a transaction's FOREIGN KEY is added over are all counted, a CREATE TABLE … AS's too, which are in the table's files
     /// and not among those the transaction kept; and those it kept have met the key, so its COMMIT takes them though DDL that runs
     /// at once put the key in the lake before it (40001 each time otherwise: `txn::MadeFor::meets`).

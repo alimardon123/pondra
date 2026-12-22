@@ -1989,6 +1989,9 @@ async fn made_as(app: &crate::app::App, c: &datafusion::sql::sqlparser::ast::Cre
     if linked.is_some() {
         links_sent(lake).await?;
     }
+    if c.query.is_some() {
+        parents_there(lake, &name, c).await?;
+    }
     let (staged, job) = stage(app, &name, by)?;
     let made = match &linked {
         Some((spec, _)) => Box::pin(at_once(crate::write::define(app, &staged, &crate::write::made_by_job(spec.clone(), &job)?))).await,
@@ -2049,6 +2052,27 @@ async fn own_links(lake: &Lake, name: &str, spec: &str) -> Result<Option<(String
     let (links, rest): (Vec<_>, Vec<_>) = all.into_iter().enumerate().partition(|(_, c)| c.on.is_some());
     spec["constraints"] = serde_json::to_value(rest.into_iter().map(|(_, c)| c).collect::<Vec<_>>())?;
     Ok(Some((spec.to_string(), links.into_iter().map(|(at, link)| KeptLink { at, link }).collect())))
+}
+
+/// A CREATE TABLE … AS (`c`, table `name`'s) is written whole by the leader, its FOREIGN KEYs and its rows, so none may name a
+/// table by a name only this transaction has for it, one it made or renamed (0A000): the entry would hold that name, which is no
+/// table of the lake's, or another's, and the key would go to that one at COMMIT. Nor one it dropped (42P01).
+async fn parents_there(lake: &Lake, name: &str, c: &datafusion::sql::sqlparser::ast::CreateTable) -> Result<()> {
+    let Ok(all) = crate::rules::create::carried(c).and_then(|(_, links)| crate::rules::create::constraints_of(c, name, &links)) else { return Ok(()) }; // (refused when the table is defined)
+    for link in all.iter().filter(|k| k.on.is_some()) {
+        let Some((written, _)) = &link.references else { continue };
+        let (other, parent) = crate::ddl::resolve(lake, written).await?;
+        if other.is_some() || parent == name {
+            continue;
+        }
+        if with_txn(|t| t.kept.made.iter().any(|m| m.name == parent) || t.kept.renamed.iter().any(|r| r.to == parent)).unwrap_or(false) {
+            return Err(crate::codes::coded("0A000", format!("CREATE TABLE {name} AS: its FOREIGN KEY {} names {parent}, which this transaction made or renamed: leave the key out, and add it next with ALTER TABLE {name} ADD CONSTRAINT", link.name)));
+        }
+        if matches!(own_in(lake, &parent), Some(None)) {
+            return Err(crate::codes::coded("42P01", format!("relation \"{written}\" does not exist")));
+        }
+    }
+    Ok(())
 }
 
 /// Asked before a transaction keeps a FOREIGN KEY (`Renamed::links`): a leader from before `format::OWN_TXNS` drops what it can't
