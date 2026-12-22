@@ -119,6 +119,25 @@ pub async fn over_http(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
     answer(lake, &sql, &user, scope).await
 }
 
+/// A session for a query a write runs itself (an INSERT's or a CREATE TABLE AS's source, the rows an UPDATE, a DELETE or a
+/// MERGE reads), `query::session_for`'s, with Postgres's catalog and its functions where the query reads them
+/// (`of_write`), as a SELECT's has them: `INSERT INTO t SELECT 's'::regclass::oid`, `UPDATE t SET o = 's'::regclass`.
+pub(crate) async fn session_for_write(lake: &Lake, sql: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<SessionContext> {
+    let ctx = crate::query::session_for(lake, sql, "", upto, scope).await?;
+    if of_write(sql) {
+        let user = POSTGRES.try_with(|s| s.user.clone()).ok().flatten().map_or_else(|| scope.user(), |u| u.to_string());
+        register(&ctx, lake, &user, sql).await?;
+    }
+    Ok(ctx)
+}
+
+/// Does a query a write runs itself read Postgres's catalog: the request speaks Postgres and its text does (`wanted`), or
+/// the text holds a call only `rewrite` writes (`REGS`), as a change a leader works out for another node's door does? Such
+/// a query runs where it is, never spread (`write::everywhere`): another node's part has no catalog.
+pub(crate) fn of_write(sql: &str) -> bool {
+    (POSTGRES.try_with(|_| ()).is_ok() && wanted(sql)) || ["pondra_reg", "pondra_oid("].iter().any(|w| crate::text::contains_ci(sql, w))
+}
+
 /// The session's current schema as Postgres's catalog says it, by its search path (`path::current`): `public` with none.
 /// One definition for `over_http` and the Postgres door (`pg::pg_said`), which reads the path once.
 pub(crate) fn schema_of(path: Option<&crate::path::Path>) -> String { path.map_or_else(|| "public".to_string(), |p| p.schema().to_string()) }

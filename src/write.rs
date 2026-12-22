@@ -1304,7 +1304,7 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
         }
         (None, Some(q)) => {
             let sql = crate::text::print(&**q);
-            let ctx = session_for(from, &sql, "", None, scope).await?;
+            let ctx = crate::pg_catalog::session_for_write(from, &sql, None, scope).await?;
             let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
             let df = crate::engine::sql_from(&ctx, &sql, None, &[]).await?; // (its source query: its columns noted)
             planned = Some(ctx.clone());
@@ -1986,7 +1986,7 @@ pub(crate) async fn filled(lake: &Lake, meta: &TableMeta, table: &str, query: &s
     let width = match crate::rules::rows::rows_width(query) {
         Some(w) => w,
         None => {
-            let df = crate::engine::sql_from(&session_for(lake, query, "", None, scope).await?, &crate::sys::planned(query)?, None, &[]).await?; // (its source query: its columns noted)
+            let df = crate::engine::sql_from(&crate::pg_catalog::session_for_write(lake, query, None, scope).await?, &crate::sys::planned(query)?, None, &[]).await?; // (its source query: its columns noted)
             df.schema().fields().len()
         }
     };
@@ -2264,7 +2264,7 @@ pub async fn rows_raw(lake: &Lake, t: &crate::rules::Table, sql: &str, upto: Opt
 /// `rows_raw`'s planned way: `sql` planned in a session of `lake` as of `upto` (`files`: this machine's files too), for rows
 /// the literal reader has already said no to (`change::proposed_rows`, whose trees it read), so it isn't asked again.
 pub(crate) async fn rows_planned(lake: &Lake, t: &crate::rules::Table, sql: &str, upto: Option<u64>, files: bool, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
-    let ctx = crate::query::for_printed(crate::query::session_for(lake, sql, "", upto, scope).await?);
+    let ctx = crate::query::for_printed(crate::pg_catalog::session_for_write(lake, sql, upto, scope).await?);
     let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
     planned(&ctx, &t.schema, sql).await
 }
@@ -3922,7 +3922,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
                     match Box::pin(everywhere(app, &table, query, &job, stamped, &to, files || meta.is_none(), &by.scope)).await? {
                         Some(f) => f,
                         None => {
-                            let ctx = open(session_for(lake, query, "", None, &by.scope).await?);
+                            let ctx = open(crate::pg_catalog::session_for_write(lake, query, None, &by.scope).await?);
                             match &stored {
                                 // (its writer's other end: the statement's rights, asked as its writer opens, `Ask::Sql`)
                                 Some(m) => {
@@ -4146,6 +4146,9 @@ async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, 
     let query = crate::sys::planned(query)?;
     if here || app.here_only_for(&query, scope).await {
         return Ok(crate::spmd::refused("it reads what only this node has"));
+    }
+    if crate::pg_catalog::of_write(&query) {
+        return Ok(crate::spmd::refused("it reads Postgres's catalog, which a part of it on another node has no tables or functions of"));
     }
     if recorded(&app.lake, job).await? {
         return Ok(Some(None));
@@ -4800,7 +4803,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
             if let Some(f) = crate::keep_load::kept(&crate::ext::Asking { lake: query, scope }, target, table, sql, job, stored.as_ref(), stamped).await {
                 return Ok(Some(Request::Files(Files { by: author.cloned(), ..f }))); // (a Parquet file's row groups kept: `keep_load`)
             }
-            let ctx = open(session_for(query, sql, "", None, scope).await?);
+            let ctx = open(crate::pg_catalog::session_for_write(query, sql, None, scope).await?);
             Ok(write_files(target, &ctx, table, sql, job, stamped).await?.map(|f| Request::Files(Files { by: author.cloned(), ..f })))
         }
         (None, _) => bail!("no table {table}"),

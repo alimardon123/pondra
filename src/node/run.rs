@@ -2729,6 +2729,41 @@ mod tests {
         wire.close();
     }
 
+    /// A write's own queries read Postgres's catalog as a SELECT does: an INSERT's and a CREATE TABLE AS's source, an UPDATE's
+    /// values and its rows, a DELETE's, a MERGE's and a WITH's, on a table with a key and on one without, in a transaction
+    /// and out of one, by either protocol (`'t'::regclass` was 42883, no such function).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_reads_postgress_catalog_as_a_select_does() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (id BIGINT)").await;
+        let oid = wire.sql("SELECT 't'::regclass::oid").await.concat();
+        for (table, key) in [("k", " PRIMARY KEY"), ("a", "")] {
+            wire.sql(&format!("CREATE TABLE {table} (id BIGINT{key}, o BIGINT, s VARCHAR)")).await;
+            let read = format!("SELECT id::text || ' ' || coalesce(o::text, '-') || ' ' || coalesce(s, '-') FROM {table} ORDER BY id");
+            wire.sql(&format!("INSERT INTO {table} SELECT 1, 't'::regclass::oid, 't'::regclass::text")).await;
+            wire.sql(&format!("INSERT INTO {table} VALUES (2, 't'::regclass::oid, 'x')")).await;
+            wire.sql(&format!("INSERT INTO {table} (s, id) SELECT relname, 3 FROM pg_class WHERE oid = 't'::regclass")).await;
+            assert_eq!(wire.sql(&read).await, [format!("1 {oid} t"), format!("2 {oid} x"), "3 - t".to_string()], "{table}");
+            let insert = format!("INSERT INTO {table} (id, o) SELECT 4, 't'::regclass::oid");
+            wire.holds([(vec![parse("", &insert, &[]), bind("", ""), execute("", 0), SYNC], "1, 2, C INSERT 0 1, Z I")]).await;
+            wire.sql("BEGIN").await;
+            wire.sql(&format!("UPDATE {table} SET o = 't'::regclass::oid WHERE id = 3")).await;
+            wire.sql(&format!("UPDATE {table} SET s = 'u' WHERE id = 4 AND o = 't'::regclass")).await;
+            wire.sql(&format!("DELETE FROM {table} WHERE id = 2 AND o = 't'::regclass")).await;
+            wire.sql("COMMIT").await;
+            assert_eq!(wire.sql(&read).await, [format!("1 {oid} t"), format!("3 {oid} t"), format!("4 {oid} u")], "{table}");
+            wire.sql(&format!("UPDATE {table} SET s = 'w' WHERE id = 4 AND o = 't'::regclass")).await;
+            wire.sql(&format!("DELETE FROM {table} WHERE id = 1 AND o = 't'::regclass")).await;
+            wire.sql(&format!("MERGE INTO {table} USING (SELECT 3 AS id, 't'::regclass::text AS s) n ON {table}.id = n.id WHEN MATCHED THEN UPDATE SET s = 'm' || n.s")).await;
+            wire.sql(&format!("WITH w AS (SELECT 5 AS id, 't'::regclass::oid AS o) INSERT INTO {table} (id, o) SELECT id, o FROM w")).await;
+            assert_eq!(wire.sql(&read).await, [format!("3 {oid} mt"), format!("4 {oid} w"), format!("5 {oid} -")], "{table}");
+        }
+        wire.sql("CREATE TABLE c AS SELECT 't'::regclass::oid AS o, 't'::regclass::text AS s").await;
+        assert_eq!(wire.sql("SELECT o::text || ' ' || s FROM c").await, [format!("{oid} t")]);
+        wire.close();
+    }
+
     /// VACUUM and DISCARD ALL, which Postgres runs in no transaction block, are refused among several statements sent as one
     /// Query, wherever they stand; alone they run, a comment around them or not.
     #[cfg(unix)]

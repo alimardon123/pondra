@@ -385,7 +385,7 @@ async fn write_columns(app: &App, sql: &str, scope: &crate::rights::Scope) -> Re
 
 /// The schema a query answers with, planned and not run (here, and for Flight's empty answers and its plans: `flight.rs`).
 pub(crate) async fn planned(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<SchemaRef> {
-    let ctx = crate::query::session_for(&app.lake, sql, "", None, scope).await?;
+    let ctx = crate::pg_catalog::session_for_write(&app.lake, sql, None, scope).await?;
     let df = crate::engine::sql(&ctx, &crate::sys::planned(sql)?).await?;
     Ok(Arc::new(crate::answer::arrow_schema(crate::query::described(&ctx, df.logical_plan())?.as_arrow()))) // (refused as its run would be)
 }
