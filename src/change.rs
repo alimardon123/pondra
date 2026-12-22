@@ -2048,7 +2048,7 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
         }
     }
     if let Some(db) = db {
-        crate::seq::for_its_leader(db, sql, &mut stmts)?; // (after the relations above: one read here moved this session's own)
+        Box::pin(crate::seq::for_its_leader(query, target, db, sql, &mut stmts, scope)).await?; // (after the relations above: one read here moved this session's own)
     }
     Ok((stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join("; "), sent))
 }
