@@ -1713,7 +1713,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
                 bail!("nodes planned the query differently");
             }
             if step < job.exchanges.len() {
-                sizes.insert(step, outs.iter().map(|(_, sent, ..)| serde_json::from_str(sent).unwrap_or_default()).collect());
+                sizes.insert(step, outs.iter().map(|(_, sent, ..)| cells_sent(sent)).collect::<Result<_>>()?);
             }
             // (a join's build side: every member's keys merged, for its probe side's step: `join_filters`)
             for f in job.filters.iter().filter(|f| f.build == step) {
@@ -1762,6 +1762,10 @@ fn answered(reply: &str) -> (&str, &str, &str) {
     let mut lines = reply.splitn(4, '\n'); // (a fourth, what its part ran: `with_shown`)
     (lines.next().unwrap_or(""), lines.next().unwrap_or(""), lines.next().unwrap_or(""))
 }
+
+/// The bytes a reply says its step sent each member's partitions (`answered`). One that can't be read is an error, not a
+/// step that sent nothing: the joins above are chosen by these sizes.
+fn cells_sent(sent: &str) -> Result<Vec<Vec<u64>>> { serde_json::from_str(sent).with_context(|| format!("a member's answer doesn't say what it sent: {sent:?}")) }
 
 /// Join `f`'s build keys, every member's (`keys`, as their replies carry them) merged into one: None where a member's
 /// say nothing (none hashed is still a summary: an empty side's), so its probe side runs unfiltered.
@@ -1957,8 +1961,7 @@ fn joined(job: &Job, step: usize, answers: &[(String, Vec<Spill>)]) -> Result<(S
     let shape = answers.iter().map(|(reply, _)| answered(reply).0).find(|shape| *shape != job.shape).unwrap_or_else(|| answers.first().map_or("", |(reply, _)| answered(reply).0));
     let mut sent: Vec<Vec<u64>> = vec![];
     for (reply, _) in answers {
-        let more: Vec<Vec<u64>> = serde_json::from_str(answered(reply).1).unwrap_or_default();
-        for (to, cells) in more.into_iter().enumerate() {
+        for (to, cells) in cells_sent(answered(reply).1)?.into_iter().enumerate() {
             if sent.len() <= to {
                 sent.resize(to + 1, vec![]);
             }
@@ -2114,7 +2117,7 @@ async fn at_once(co: &Coordinator<'_>, ends: &Ends<'_>) -> Result<Last> {
             }
             match step == n {
                 true => last.push((reply.clone(), parts)),
-                false => sizes.entry(step).or_default().push(serde_json::from_str(sent).unwrap_or_default()),
+                false => sizes.entry(step).or_default().push(cells_sent(sent)?),
             }
         }
     }
@@ -5454,6 +5457,7 @@ mod tests {
         let apart = [answer(&shape, "[[1]]"), answer("another shape", "[[2]]")];
         let (reply, _) = joined(&job, 0, &apart)?;
         assert!(reply.starts_with("another shape\n"), "the shape another share planned is the answer's: {reply}");
+        assert!(joined(&job, 0, &[answer(&shape, "[[1]]"), answer(&shape, "[[2")]).is_err(), "an answer cut short isn't a share that sent nothing");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
