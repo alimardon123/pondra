@@ -101,3 +101,11 @@ CREATE TABLE ivc AS SELECT id, iv FROM read_parquet('interval.parquet')
 
 statement error 0A000 months
 CREATE TABLE ivk AS SELECT * FROM read_parquet('interval_flat.parquet')
+
+# A footer that doesn't count a column's NULLs gives no count for it: `count(s)` reads the column, not the statistic.
+put no_null_count.parquet from tests/fixtures/scan/no_null_count.parquet
+
+query II
+SELECT count(s), count(*) FROM read_parquet('no_null_count.parquet')
+----
+5 6

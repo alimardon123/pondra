@@ -779,7 +779,16 @@ pub async fn data_files(state: &SessionState, format: &Arc<dyn FileFormat>, sche
         async move {
             let full = hit.full(); // (`file:///x`, `s3://b/x`)
             let (store, o) = (hit.store, hit.object);
-            let s = if parquet { Some(format.infer_stats(&state, &store, schema.clone(), &o).await?) } else { None };
+            let s = if parquet {
+                let mut s = format.infer_stats(&state, &store, schema.clone(), &o).await?;
+                let unknown = uncounted(&state, &store, &o).await?;
+                for (_, c) in schema.fields().iter().zip(s.column_statistics.iter_mut()).filter(|(f, _)| unknown.contains(f.name())) {
+                    c.null_count = datafusion::common::stats::Precision::Absent;
+                }
+                Some(s)
+            } else {
+                None
+            };
             let mut f = data_file(full, o.size, s.as_ref(), &schema);
             f.modified = o.last_modified.timestamp_nanos_opt(); // (its reads open it as listed: `scan::Files`)
             f.stats.retain(|c, _| as_stored.contains(c));
@@ -809,6 +818,14 @@ pub async fn data_files(state: &SessionState, format: &Arc<dyn FileFormat>, sche
 pub async fn declared(ctx: SessionContext, cols: &str) -> Result<Vec<FieldRef>> {
     ctx.sql(&format!("CREATE TABLE t ({cols})")).await.with_context(|| format!("the columns ({cols})"))?;
     Ok(ctx.table("t").await?.schema().fields().iter().cloned().collect::<Vec<_>>())
+}
+
+/// The columns of a Parquet file whose footer has statistics of them without a count of their NULLs, which its reader takes for none.
+async fn uncounted(state: &SessionState, store: &Arc<dyn ObjectStore>, o: &ObjectMeta) -> Result<std::collections::HashSet<String>> {
+    use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
+    let cache = state.runtime_env().cache_manager.get_file_metadata_cache(); // (`infer_stats` just put the footer there: no second request)
+    let md = DFParquetMetadata::new(store.as_ref(), o).with_file_metadata_cache(Some(cache)).with_page_index_policy(Some(datafusion::parquet::file::metadata::PageIndexPolicy::Skip)).fetch_metadata().await?;
+    Ok(md.row_groups().iter().flat_map(|g| g.columns()).filter(|c| c.statistics().is_some_and(|s| s.null_count_opt().is_none())).filter_map(|c| c.column_path().parts().first().cloned()).collect())
 }
 
 /// A table's columns as `(name, type)`, the types as `answer::type_name` writes them.
