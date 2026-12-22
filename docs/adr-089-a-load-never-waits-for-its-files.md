@@ -27,6 +27,11 @@ appends take no lock.
    in one hold with that purge and the publish. Otherwise an engine could read an UPDATE's new row beside the old one.
 4. **A loader can still not run away from tiering.** Past `--backlog` rows in the log the round takes the lock for its folds, as it did.
    The sequencer's pause can't hold back a write that has the lock, and before this the round's own hold did it by accident.
+5. **A fold's file is in memory as soon as it is written, whatever its size** (`hot::Keeping`), when the table's columns are. A written
+   file kept its hot columns only up to 64 MB, and counted each slice of a batch as the whole batch, so the file of a big load's batch
+   never kept any. The next reads of the table decoded it again: a view's small changes, a thousand suppliers joined to every line
+   item, took 1 to 2 s where 0.1 s is enough. What the files being written keep counts as the cache's now, on the memory line too,
+   up to a quarter of its budget for all of them together.
 
 ## Consequences
 

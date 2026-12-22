@@ -99,9 +99,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    no query plans it again, and one that already has holds its own batches. Kept until the budget
    needed room, a busy table's merges filled it with files nobody could read (Durability's soak:
    537 MB after 25 minutes, of a table of a few tens). `harness.py hot`: "a merge's replaced files
-   leave memory". A table whose columns are held keeps each file it writes as written (`tier::Encoding` → `Hot::put`, in the
-   reader's 8,192-row batches, at most 64 MB a file outside the budget until it is put), so a merge's file
-   takes the replaced files' place at once. A lake held in memory (`memory://`) has a budget of the query memory instead of a
+   leave memory". A table whose columns are held keeps each file it writes as written (`tier::Encoding` → `hot::Keeping`, in
+   the reader's 8,192-row batches), so a merge's file takes the replaced files' place at once. What the files being written keep
+   counts as the cache's from their first batch, on the memory line too, by each batch's own rows and not the buffers it is a slice
+   of, up to a quarter of the budget for all of them together (at 64 MB a file, a big load's files were read cold twice each:
+   `cargo test --lib a_file_written_of_a_big_batchs_slices the_files_being_written_keep`). A lake held in memory (`memory://`) has a budget of the query memory instead of a
    quarter of it, within the memory line (`room_for`), and loads a file on its first read, not its second, so once the first
    query's background loads settle every file it holds is hot (a quarter held the first files loaded and left the rest in
    Parquet); the first query itself reads Parquet, as before. A scan's loads wait for its query (`gated`: each file of the
