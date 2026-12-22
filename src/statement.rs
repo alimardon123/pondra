@@ -207,7 +207,7 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     let block = crate::script::is(&req.sql) && routines::split(&req.sql).len() == 1;
     // A script sent without a session is one of its own while it runs: its SET, PREPARE, BEGIN
     // and temporary tables last to its end.
-    let own = (temp::current().is_none() && routines::split(&req.sql).len() > 1).then(|| temp::Script::new(&app.lake, who.name())).flatten();
+    let own = (temp::current().is_none() && routines::split(&req.sql).len() > 1).then(|| temp::Owned::script(&app.lake, who.name())).flatten();
     let tables = Arc::new(req.tables);
     let script = crate::query::SENT.scope(tables, routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string)));
     let out = match &own {

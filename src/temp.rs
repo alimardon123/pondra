@@ -56,7 +56,8 @@ pub fn of(home: &crate::store::Lake, headers: &http::HeaderMap, user: &str) -> a
     };
     let session = crate::auth::lent_session(home, crate::auth::Credential::of_headers(headers).token()).or(named.map(|n| id(user, &n))); // (a procedure's own client names one: its caller's wins)
     // (a client told `held` keeps to this node: one that no longer keeps its session refuses the request, never runs it without)
-    let kept = session.as_deref().is_some_and(|s| sessions(home).is_some_and(|at| at.kept(s)));
+    // (asked and marked used under one lock, so its idle time doesn't end it between this look and the statement: `end_idle`)
+    let kept = session.as_deref().is_some_and(|s| sessions(home).is_some_and(|at| at.touch(s)));
     if headers.contains_key(crate::statement::WAS_HELD) && !kept {
         return Err(crate::codes::coded("08006", crate::statement::SESSION_GONE));
     }
@@ -82,7 +83,7 @@ fn name(v: &http::HeaderValue) -> anyhow::Result<String> {
 pub fn id(user: &str, id: &str) -> String { format!("{user}~{id}") }
 
 /// Does a session of this name go idle? One a client names by an id (`id`) does: nobody tells the node that its client is
-/// gone. A Postgres connection's (`pg-…`) ends with its connection, and a script's own as it is dropped (`Script`).
+/// gone. A Postgres connection's (`pg-…`) and a script's own end with what owns them (`Owned`).
 /// (By the last mark: a user's name may hold either, what follows it neither.)
 pub(crate) fn idles(session: &str) -> bool { session.rfind(['~', '#']).is_some_and(|at| session[at..].starts_with('~')) }
 
@@ -91,17 +92,20 @@ pub fn current() -> Option<String> { SESSION.try_with(|s| s.as_ref().map(|n| n.n
 /// A session for one script `user` sent without one (`#`: no client names it so).
 fn of_script(user: &str) -> String { format!("{user}#script-{}", uuid::Uuid::new_v4()) }
 
-/// The session of one script `user` sent without one (`#`: no client names it so). It ends as this is dropped, however
-/// the script did, its caller gone included.
-pub struct Script(Named);
+/// A session one thing on this node owns: a script `user` sent without one, or a Postgres connection. It ends as this is
+/// dropped, however its owner did: its caller gone, a panic in the connection's handlers. (No session of these goes idle,
+/// `idles`, so nothing else would end it.)
+pub struct Owned(Named);
 
-impl Script {
-    /// None only in a build that keeps no sessions (`sessions`).
-    pub fn new(home: &crate::store::Lake, user: &str) -> Option<Script> { named(home, Some(of_script(user))).map(Script) }
+impl Owned {
+    /// A script's. None only in a build that keeps no sessions (`sessions`), as a connection's.
+    pub fn script(home: &crate::store::Lake, user: &str) -> Option<Owned> { named(home, Some(of_script(user))).map(Owned) }
+    /// A connection's, by its name.
+    pub fn connection(home: &crate::store::Lake, session: String) -> Option<Owned> { named(home, Some(session)).map(Owned) }
     pub fn named(&self) -> Named { self.0.clone() }
 }
 
-impl Drop for Script {
+impl Drop for Owned {
     fn drop(&mut self) { self.0.at.end(&self.0.name); }
 }
 
@@ -271,11 +275,9 @@ impl Sessions {
         idles(session) && !x.used.is_some_and(|u| u.elapsed() < idle()) && !crate::txn::answering(self, session)
     }
 
-    /// The session was used just now: its idle time starts again.
-    pub fn touch(&self, session: &str) {
-        if let Some(x) = self.all.lock().unwrap().get_mut(session) {
-            x.used = Some(Instant::now());
-        }
+    /// The session was used just now: its idle time starts again. False: it isn't kept here (never made, or ended).
+    pub fn touch(&self, session: &str) -> bool {
+        self.all.lock().unwrap().get_mut(session).map(|x| x.used = Some(Instant::now())).is_some()
     }
 
     /// Does this node hold anything of the session's (temporary tables or views, settings,
@@ -298,7 +300,8 @@ impl Sessions {
         holds
     }
 
-    /// Is the session kept here: opened, and not ended since? (A client told `held` asks: `statement::WAS_HELD`.)
+    /// Is the session kept here: opened, and not ended since? (`of` asks as it marks it used: `touch`.)
+    #[cfg(test)]
     pub fn kept(&self, session: &str) -> bool { self.all.lock().unwrap().contains_key(session) }
 
     /// End a session: its temporary tables and views are gone, and all else kept under its name (`let_go`).
@@ -949,12 +952,38 @@ mod tests {
     #[tokio::test]
     async fn a_scripts_session_ends_with_it() {
         let at = Arc::new(Sessions::default());
-        let script = Script(Named { name: of_script("ann"), at: at.clone() });
+        let script = Owned(Named { name: of_script("ann"), at: at.clone() });
         let s = script.named().name;
         at.with(&s, true, |x| Ok(x.settings.insert("search_path".into(), "s".into()))).unwrap();
         assert!(at.kept(&s), "made, with its setting");
         drop(script);
         assert!(!at.kept(&s), "ended with the script");
+    }
+
+    /// A Postgres connection's session ends with it, a panic in what serves it included: it never goes idle (`idles`), so
+    /// nothing else would end it. As its door serves one: `pg::Door::serve_one`.
+    #[tokio::test]
+    async fn a_connections_session_ends_with_it_through_a_panic() {
+        let at = Arc::new(Sessions::default());
+        for panics in [false, true] {
+            at.with("pg-1", true, |x| Ok(x.settings.insert("search_path".into(), "s".into()))).unwrap();
+            let owned = Owned(Named { name: "pg-1".into(), at: at.clone() });
+            let served = async move { assert!(!panics, "a message its decoder panics on") };
+            let ended = tokio::spawn(futures::FutureExt::map(served, move |()| drop(owned))).await;
+            assert_eq!((ended.is_err(), at.kept("pg-1")), (panics, false), "ended with its connection");
+        }
+    }
+
+    /// A request marks its session used as it asks whether it is kept (`of`), so its idle time doesn't end it before its
+    /// statement runs; one that isn't kept isn't made.
+    #[tokio::test(start_paused = true)]
+    async fn a_look_at_a_session_keeps_it() {
+        let at = Arc::new(Sessions::default());
+        assert!(!at.touch("ann~s") && !at.kept("ann~s"), "not made by a look");
+        at.with("ann~s", false, |_| Ok(())).unwrap();
+        tokio::time::advance(idle() + Duration::from_secs(1)).await;
+        assert!(at.touch("ann~s"));
+        assert!(!at.end_idle() && at.kept("ann~s"), "used now: kept");
     }
 }
 
