@@ -6502,6 +6502,22 @@ $$""")
     top = rpc("tools/call", {"name": "py_top", "arguments": {"k": 1}})
     checks["MCP: each procedure is a tool, its parameters the tool's"] = listed.get("py_top", {}).get("inputSchema", {}).get("properties", {}).get("k", {}).get("type") == "integer" and \
         "k" not in listed["py_top"]["inputSchema"]["required"] and not top["isError"] and json.loads(top["content"][0]["text"])["rows"] == want[:1]
+    # A value holding a quote after a backslash is itself at every door, and what follows it stays text: printed as `'\'`
+    # it closed its string there, and the rest was read as SQL (12-22).
+    q("CREATE PROCEDURE echo(v VARCHAR) LANGUAGE sql AS $$ SELECT $v AS v, 'end' AS e $$")
+    quoted = lambda v: "'" + v.replace("'", "''") + "'"
+    with psycopg.connect(f"host=127.0.0.1 port={A.port + 11} user=admin password=a-tok dbname=lake", autocommit=True) as c:
+        pg = lambda cur, sql, *given: [dict(zip(("v", "e"), cur.execute(sql, *given).fetchone()))]
+        doors = {"HTTP's params": lambda v: q(json.dumps({"sql": "SELECT $v AS v, 'end' AS e", "params": {"v": v}}).encode(), headers={"content-type": "application/json"}),
+                 "a tool's argument": lambda v: json.loads(rpc("tools/call", {"name": "echo", "arguments": {"v": v}})["content"][0]["text"])["rows"],
+                 "Postgres's Bind": lambda v: pg(c, "SELECT %s::text AS v, 'end' AS e", (v,)),
+                 "a client's own quotes": lambda v: pg(psycopg.ClientCursor(c), "SELECT " + quoted(v) + " AS v, 'end' AS e"),
+                 "a CALL's argument": lambda v: q(f"CALL echo({quoted(v)})")}
+        wrong = {(door, v): got for door, ask in doors.items() for v in ["\\' AS v, 'x' AS e --", "\\\\'); DROP TABLE log; --", "a\\", "it''s"]
+                 if (got := ask(v)) != [{"v": v, "e": "end"}]}
+    checks["a value holding a quote after a backslash is itself at every door, what follows it text"] = not wrong
+    if wrong:
+        print("   ", wrong)
     q("CREATE SCHEMA ops"); q("CREATE MACRO ops.twice_it(x) AS x * 2")
     checks["a schema's macros"] = q("SELECT ops.twice_it(21) AS v") == [{"v": 42}]
     q("DROP SCHEMA ops CASCADE")
