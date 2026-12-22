@@ -107,13 +107,12 @@ impl Reply {
     }
 
     /// The whole body.
-    pub async fn bytes(self) -> Result<Bytes> {
-        let mut body = self.body;
-        let mut all = BytesMut::new();
-        while let Some(part) = body.next().await {
-            all.extend_from_slice(&part?);
-        }
-        Ok(all.freeze())
+    pub async fn bytes(self) -> Result<Bytes> { gathered(self.body).await }
+
+    /// The answer with its body here whole: an error when it broke off on its way.
+    pub async fn whole(self) -> Result<Reply> {
+        let body = gathered(self.body).await?;
+        Ok(Reply { status: self.status, sqlstate: self.sqlstate, headers: self.headers, failed: self.failed, body: futures::stream::iter([Ok(body)]).boxed() })
     }
 
     /// The whole body as text (a word a refusal says, read as UTF-8).
@@ -127,6 +126,15 @@ impl Reply {
 
     /// The body a part at a time, as it arrives (a streamed reply).
     pub fn stream(self) -> BoxStream<'static, Result<Bytes>> { self.body }
+}
+
+/// A body's parts as one.
+async fn gathered(mut body: BoxStream<'static, Result<Bytes>>) -> Result<Bytes> {
+    let mut all = BytesMut::new();
+    while let Some(part) = body.next().await {
+        all.extend_from_slice(&part?);
+    }
+    Ok(all.freeze())
 }
 
 /// How a member reaches another member, or another lake's leader.
