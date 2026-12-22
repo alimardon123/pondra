@@ -5470,7 +5470,7 @@ mod tests {
         let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
         let id = uuid::Uuid::new_v4().to_string();
         let sh = Shuffle { id: id.clone(), nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: Hosts::default(), share: None, write: None, placed: None };
-        let s = Slice { sql: sql.into(), parts: vec![Part { table: "t".into(), files: vec![file], ..Default::default() }], shuffle: Some(sh), id, whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, tree: None };
+        let s = Slice { parts: vec![Part { table: "t".into(), files: vec![file], ..Default::default() }], shuffle: Some(sh), id, partitions: 2, ..Slice::of(&lake, sql, &["t".to_string()], &[], lake.visible()) };
         let job = Job::open(&lake, &s, &crate::rights::Scope::everything()).await?.context("a job")?;
         Ok((lake, dir, job))
     }
