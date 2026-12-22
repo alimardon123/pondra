@@ -135,3 +135,30 @@ DROP MATERIALIZED VIEW zhv
 
 statement ok
 DROP TABLE zh
+
+# The aggregates that count by value count the two zeros as one, as DuckDB's do (12-22: by their bytes, four zeros of two
+# signs lost to three -1s, and had an entropy of 1), and a window's EXCLUDE GROUP takes them as the peers ORDER BY makes them
+statement ok
+CREATE TABLE zq (d DOUBLE)
+
+statement ok
+INSERT INTO zq SELECT v * 0.0 FROM (VALUES (CAST(1 AS DOUBLE)), (1), (-1), (-1)) s(v) UNION ALL SELECT CAST(-1 AS DOUBLE) FROM (VALUES (1), (2), (3)) s(v)
+
+query T
+SELECT mode(d) = 0 AND approx_top_k(d, 1)[1] = 0 AND cardinality(histogram(d)) = 2 AND histogram_exact(d, [0.0])[0.0] = 4 AS one FROM zq
+----
+true
+
+query R
+SELECT entropy(d) FROM zq WHERE d = 0
+----
+0
+
+query I
+SELECT DISTINCT count(*) OVER (ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) AS n FROM zq ORDER BY n
+----
+3
+4
+
+statement ok
+DROP TABLE zq
