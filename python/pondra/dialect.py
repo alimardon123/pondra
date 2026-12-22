@@ -27,6 +27,8 @@ from sqlalchemy.dialects.postgresql.psycopg import PGDialect_psycopg
 from sqlalchemy.dialects.postgresql.types import PGUuid
 from sqlalchemy.engine import reflection
 
+from .client import _GONE
+
 # Pondra answers as PostgreSQL 16 (the Postgres port says "16.0" to SHOW server_version and to version()).
 SERVER_VERSION = (16, 0)
 # The isolation levels Pondra runs (invariant 323). AUTOCOMMIT is the driver's own (each statement alone).
@@ -184,6 +186,13 @@ class PondraDialect(_Parts, PGDialect):
         # Not asked: SHOW standard_conforming_strings is refused over HTTP. Pondra's strings are standard
         # (quotes doubled, backslashes plain), as the port says ("on").
         self._backslash_escapes = False
+
+    def is_disconnect(self, e, connection, cursor):
+        # A node that lost the session (08006) is a disconnect: the pool must not hand the connection out again, since
+        # its SET search_path and temporary tables are gone with it.
+        if getattr(e, "sqlstate", None) == _GONE:
+            return True
+        return super().is_disconnect(e, connection, cursor)
 
     def get_isolation_level_values(self, dbapi_conn):
         return (*LEVELS, "AUTOCOMMIT")

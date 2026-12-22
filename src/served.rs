@@ -97,14 +97,14 @@ pub static PAGE_STORE: crate::registry::BuiltIn = crate::registry::BuiltIn {
 /// refuses when it is there). A create takes one of the `turns`, and waits `STAGE_WAIT` for it at most (503 past that: a
 /// page's client sends a create once and waits for its answer). The object's path is parsed as `get_at` parses it, so the
 /// door reads and writes what this lets through.
-async fn lake_files_only(State(turns): State<Arc<Semaphore>>, object: Option<extract::Path<String>>, Query(listing): Query<Listing>, req: extract::Request, next: middleware::Next) -> Response {
+async fn lake_files_only(State(turns): State<Arc<Semaphore>>, who: Option<extract::Extension<crate::auth::Principal>>, object: Option<extract::Path<String>>, Query(listing): Query<Listing>, req: extract::Request, next: middleware::Next) -> Response {
     let at = object.map(|extract::Path(raw)| path_of(&raw).map(|at| at.to_string()).unwrap_or_default());
     let lake = match &at {
         Some(at) => crate::store::lake_file(at),
         None => listing.prefix.as_deref().is_some_and(folder_of_lake),
     };
     let reads = matches!(*req.method(), Method::GET | Method::HEAD);
-    let creates = at.as_deref().is_some_and(crate::auth::page_creates) && *req.method() == Method::PUT && text_of(req.headers(), "if-none-match").as_deref() == Some("*");
+    let creates = at.as_deref().is_some_and(|at| crate::auth::page_creates(who.as_deref(), at)) && *req.method() == Method::PUT && text_of(req.headers(), "if-none-match").as_deref() == Some("*");
     if creates {
         let Ok(Ok(_turn)) = tokio::time::timeout(STAGE_WAIT, turns.acquire_owned()).await else { return busy() };
         return next.run(req).await;
@@ -289,13 +289,13 @@ fn object_headers(res: &mut Response, meta: &ObjectMeta, partial: Option<String>
 
 /// A PUT: the body's bytes, written as the headers ask (`If-None-Match: *` creates, `If-Match` updates
 /// the version it names, neither overwrites).
-async fn put_object(State(store): State<Store>, extract::Path(raw): extract::Path<String>, headers: HeaderMap, body: Body) -> Response {
-    put_at(&store, &raw, &headers, body).await.unwrap_or_else(|r| r)
+async fn put_object(State(store): State<Store>, who: Option<extract::Extension<crate::auth::Principal>>, extract::Path(raw): extract::Path<String>, headers: HeaderMap, body: Body) -> Response {
+    put_at(&store, who.as_deref(), &raw, &headers, body).await.unwrap_or_else(|r| r)
 }
 
-async fn put_at(store: &Store, raw: &str, headers: &HeaderMap, body: Body) -> Result<Response, Response> {
+async fn put_at(store: &Store, who: Option<&crate::auth::Principal>, raw: &str, headers: &HeaderMap, body: Body) -> Result<Response, Response> {
     let at = path_of(raw)?;
-    let cap = if crate::auth::page_creates(at.as_ref()) { STAGE_MAX } else { MAX_BODY };
+    let cap = if crate::auth::page_creates(who, at.as_ref()) { STAGE_MAX } else { MAX_BODY };
     let payload = body_of(headers, body, cap).await?;
     let put = store.put_opts(&at, payload, PutOptions { mode: write_mode(headers), ..Default::default() }).await.map_err(answer_error)?;
     let mut res = StatusCode::OK.into_response();
@@ -447,7 +447,10 @@ mod tests {
     }
 
     /// A request as a user's: the guard sets the principal, which `files_door` reads.
-    async fn as_ali(req: extract::Request, next: middleware::Next) -> Response { crate::auth::WHO.scope(ali(), next.run(req)).await }
+    async fn as_ali(mut req: extract::Request, next: middleware::Next) -> Response {
+        req.extensions_mut().insert(ali());
+        next.run(req).await
+    }
 
     /// A page's door takes a create of its own staged file once (a PUT with `If-None-Match: *`: the second is 412 and the bytes
     /// stay), refuses another user's slug, a PUT without the header, a PUT of the catalog, of the lake's files and of its log,

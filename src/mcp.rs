@@ -37,12 +37,17 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
     // A request that names a session must name one this node holds (made by initialize, used within
     // the idle time, not ended): otherwise 404, and the client initializes again (the Streamable HTTP
     // spec). A request with no session header is stateless, as before.
-    if let (Some(s), false) = (&session, method == "initialize") {
-        if !s.live() {
-            return gone(&id);
+    // (the session answers its client until the result is made: not idle meanwhile, `txn::Talking`)
+    let _talking = match (&session, method == "initialize") {
+        (Some(s), false) => {
+            if !s.live() {
+                return gone(&id);
+            }
+            s.touch();
+            Some(s.talking())
         }
-        s.touch();
-    }
+        _ => None,
+    };
     let mut minted = None; // (`initialize` gives the client its session)
     let result = match method {
         "initialize" => {
@@ -443,11 +448,11 @@ async fn query_shown(app: &App, who: &crate::auth::Principal, sql: &str, params:
     let req = crate::statement::Request { sql: sql.to_string(), params: params.as_object().map(|o| o.clone().into_iter().collect()).unwrap_or_default(), ..Default::default() };
     let how = crate::statement::How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: true, trace };
     let scope = &who.scope; // (whose its kept answer is: `pages::keep`)
-    let who = crate::statement::Who::signed(who.clone().reading(), who.role, false);
+    let who = crate::statement::Who::signed(who.clone().reading(), who.role, false); // (nothing it runs moves a sequence: a view's nextval neither)
     // (its rows, kept nowhere: no results cache for a tool's answer, and none streamed; written as an agent reads them once
     // what it printed is known)
     let ran = async { crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await };
-    let (out, heard) = crate::statement::with_notices(crate::auth::reading(ran)).await; // (nothing it runs moves a sequence: a view's nextval neither)
+    let (out, heard) = crate::statement::with_notices(ran).await;
     let mut with = said(&heard); // (a cut answer's WARNING among them, `answer::cut_said`)
     if shown {
         with.insert(0, ("sql", json!(sql)));
