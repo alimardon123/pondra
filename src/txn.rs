@@ -1908,6 +1908,7 @@ async fn word_in(app: &crate::app::App, s: &str, word: &str, sql: &str) -> Resul
             Ok(("ROLLBACK", None))
         }
         "ROLLBACK" => {
+            crate::statement::durably(app).await?; // (what came before it is written, and may have asked it in the block that ends here)
             settled(false);
             Ok(("ROLLBACK", Some(crate::rules::txn::NONE_OPEN.into())))
         }
@@ -4062,6 +4063,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     let none = || Ok(("COMMIT", Some(crate::rules::txn::NONE_OPEN.into()), j!({})));
     let Some(at) = crate::temp::sessions(&app.lake) else { return none() };
     let Some(mut t) = take(&at, s) else {
+        crate::statement::durably(app).await?; // (as below: what came before it in its script is written)
         settled(true);
         return none();
     };
