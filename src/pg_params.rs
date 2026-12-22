@@ -187,26 +187,109 @@ pub(crate) fn probes(sql: &str, statement: Option<&Statement>) -> Probes {
     let mut probes = Probes { texts: vec![], lists: vec![], worked: vec![] };
     let Some(mut statement) = statement.cloned() else { return Probes { texts: vec![sql.to_string()], ..probes } };
     let changed = beside(&mut statement, &mut probes);
-    let writes = |q: &Query| match q.body.as_ref() {
-        SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) => Some(s.clone()),
-        _ => None,
-    };
     probes.texts = match &statement {
-        // (`WITH a AS (INSERT …) …`: each write in it on its own; `WITH a AS (…) UPDATE …`: with what it reads)
-        Statement::Query(q) => {
-            let within = q.with.iter().flat_map(|w| &w.cte_tables).filter_map(|c| writes(&c.query)).flat_map(|s| of_write(&s, None)).collect::<Vec<_>>();
-            match writes(q) {
-                Some(s) => [within, of_write(&s, q.with.as_ref())].concat(),
-                None if !within.is_empty() => within,
-                None if changed => vec![crate::text::sql(&statement)],
-                None => vec![sql.to_string()],
-            }
-        }
+        Statement::Query(q) => match in_parts(q) {
+            Some(texts) => texts,
+            None if changed => vec![crate::text::sql(&statement)],
+            None => vec![sql.to_string()],
+        },
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => of_write(&statement, None),
         _ => vec![sql.to_string()],
     };
     probes.texts.retain(|t| t.contains('$'));
     probes
+}
+
+/// The probes of a WITH that writes (`WITH a AS (INSERT … RETURNING id) SELECT … FROM a`), or that a write reads (`WITH a AS (…)
+/// UPDATE …`), in the order Postgres reads its parts: each CTE under those before it, then the statement itself. A CTE that
+/// writes stands there as the query of what it returns, as DataFusion plans no write in a WITH. None: `q` writes nowhere.
+fn in_parts(q: &Query) -> Option<Vec<String>> {
+    let writes = |q: &Query| match q.body.as_ref() {
+        SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) => Some(s.clone()),
+        _ => None,
+    };
+    let with = q.with.as_ref()?;
+    if writes(q).is_none() && with.cte_tables.iter().all(|c| writes(&c.query).is_none()) {
+        return None;
+    }
+    let mut before = ast::With { cte_tables: vec![], ..with.clone() };
+    let mut texts = vec![];
+    for cte in &with.cte_tables {
+        let mut cte = cte.clone();
+        match writes(&cte.query) {
+            Some(write) => {
+                let own = cte.query.with.take();
+                texts.extend(of_write(&write, under(Some(&before), own.clone()).as_ref()));
+                let Some(answers) = returned(&write) else { continue }; // (nothing reads one that returns nothing)
+                cte.query = Box::new(Query { with: own, ..answers });
+                before.cte_tables.push(cte);
+            }
+            None => {
+                let (reads, name) = (print(&cte).contains('$'), crate::text::print_name(&cte.alias.name));
+                before.cte_tables.push(cte);
+                if reads {
+                    texts.push(format!("{} SELECT * FROM {name}", print(&before)));
+                }
+            }
+        }
+    }
+    let before = under(Some(&before), None);
+    match writes(q) {
+        Some(write) => texts.extend(of_write(&write, before.as_ref())),
+        None => {
+            let rest = Query { with: None, ..q.clone() };
+            if print(&rest).contains('$') {
+                texts.push(print(&Query { with: before, ..rest }));
+            }
+        }
+    }
+    Some(texts)
+}
+
+/// `own`'s names after `outer`'s, as a statement with a WITH of its own inside another's reads them. None: neither has any.
+fn under(outer: Option<&ast::With>, own: Option<ast::With>) -> Option<ast::With> {
+    let Some(outer) = outer.filter(|w| !w.cte_tables.is_empty()) else { return own };
+    let mut all = outer.clone();
+    if let Some(own) = own {
+        all.recursive |= own.recursive;
+        all.cte_tables.extend(own.cte_tables);
+    }
+    Some(all)
+}
+
+/// What a write returns, as a query of its table. None: it returns nothing, or stands where no query can be made of it.
+fn returned(write: &Statement) -> Option<Query> {
+    let items = match write {
+        Statement::Insert(i) => i.returning.as_ref(),
+        Statement::Update(u) => u.returning.as_ref(),
+        Statement::Delete(d) => d.returning.as_ref(),
+        _ => None,
+    }?;
+    let items = items.iter().map(print).collect::<Vec<_>>().join(", ");
+    match crate::pg_types::one(&format!("SELECT {items} FROM {}", from_of(write)?))? {
+        Statement::Query(q) => Some(*q),
+        _ => None,
+    }
+}
+
+/// The FROM a write's items and its WHERE are read in: its table, by the name it gives it, and those it reads beside it.
+fn from_of(write: &Statement) -> Option<String> {
+    let tables = |t: &[ast::TableWithJoins]| t.iter().map(print).collect::<Vec<_>>().join(", ");
+    Some(match write {
+        Statement::Insert(i) => {
+            let ast::TableObject::TableName(name) = &i.table else { return None };
+            i.table_alias.as_ref().map_or_else(|| name.to_string(), |a| format!("{name} AS {}", a.alias))
+        }
+        Statement::Update(u) => match &u.from {
+            Some(ast::UpdateTableFromKind::BeforeSet(t) | ast::UpdateTableFromKind::AfterSet(t)) => format!("{}, {}", print(&u.table), tables(t)),
+            None => print(&u.table),
+        },
+        Statement::Delete(d) => {
+            let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = &d.from;
+            d.using.as_ref().map_or_else(|| tables(from), |t| format!("{}, {}", tables(from), tables(t)))
+        }
+        _ => return None,
+    })
 }
 
 /// Rewrites `statement` where its plan would type no parameter, or not be made: `x = ANY($1)` as `x = $1` (`Probes::lists`),
@@ -248,7 +331,7 @@ fn beside(statement: &mut Statement, probes: &mut Probes) -> bool {
 /// The probes of a write of rows, under `with`'s names.
 fn of_write(write: &Statement, with: Option<&ast::With>) -> Vec<String> {
     let named = with.map_or(String::new(), |w| format!("{} ", print(w)));
-    let tables = |t: &[ast::TableWithJoins]| t.iter().map(print).collect::<Vec<_>>().join(", ");
+    let Some(from) = from_of(write) else { return vec![] };
     // (what a statement calls its table: its alias, else the name's last part)
     let called = |t: &ast::TableFactor| match t {
         ast::TableFactor::Table { alias: Some(a), .. } => a.name.to_string(),
@@ -261,34 +344,21 @@ fn of_write(write: &Statement, with: Option<&ast::With>) -> Vec<String> {
             let mut plain = i.clone();
             (plain.on, plain.returning, plain.table_alias) = (None, None, None);
             if let Some(source) = plain.source.as_mut() {
-                source.with = source.with.take().or_else(|| with.cloned());
+                source.with = under(with, source.with.take());
                 if let SetExpr::Values(v) = source.body.as_mut() {
                     v.rows.iter_mut().flat_map(|row| row.iter_mut()).filter(|e| is_default(e)).for_each(|e| *e = Expr::Value(ast::Value::Null.into()));
                 }
             }
             let mut texts = vec![crate::text::sql(&Statement::Insert(plain))];
-            let (into, called) = match &i.table_alias {
-                Some(a) => (format!("{name} AS {}", a.alias), a.alias.to_string()),
-                None => (name.to_string(), last(name)),
-            };
+            let called = i.table_alias.as_ref().map_or_else(|| last(name), |a| a.alias.to_string());
             if let Some(ast::OnInsert::OnConflict(ast::OnConflict { action: ast::OnConflictAction::DoUpdate(to), .. })) = &i.on {
-                texts.extend(taken(&named, &called, &to.assignments, &[], &format!("{into}, {name} AS excluded"), to.selection.as_ref()));
+                texts.extend(taken(&named, &called, &to.assignments, &[], &format!("{from}, {name} AS excluded"), to.selection.as_ref()));
             }
-            texts.extend(taken(&named, &called, &[], i.returning.as_deref().unwrap_or_default(), &into, None));
+            texts.extend(taken(&named, &called, &[], i.returning.as_deref().unwrap_or_default(), &from, None));
             texts
         }
-        Statement::Update(u) => {
-            let from = match &u.from {
-                Some(ast::UpdateTableFromKind::BeforeSet(t) | ast::UpdateTableFromKind::AfterSet(t)) => format!(", {}", tables(t)),
-                None => String::new(),
-            };
-            taken(&named, &called(&u.table.relation), &u.assignments, u.returning.as_deref().unwrap_or_default(), &format!("{}{from}", print(&u.table)), u.selection.as_ref()).into_iter().collect()
-        }
-        Statement::Delete(d) => {
-            let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = &d.from;
-            let using = d.using.as_ref().map_or(String::new(), |t| format!(", {}", tables(t)));
-            taken(&named, "", &[], d.returning.as_deref().unwrap_or_default(), &format!("{}{using}", tables(from)), d.selection.as_ref()).into_iter().collect()
-        }
+        Statement::Update(u) => taken(&named, &called(&u.table.relation), &u.assignments, u.returning.as_deref().unwrap_or_default(), &from, u.selection.as_ref()).into_iter().collect(),
+        Statement::Delete(d) => taken(&named, "", &[], d.returning.as_deref().unwrap_or_default(), &from, d.selection.as_ref()).into_iter().collect(),
         _ => vec![],
     }
 }
@@ -585,6 +655,12 @@ mod tests {
         assert_eq!(texts("DELETE FROM t AS x USING u WHERE x.id = u.id AND u.n = $1"), ["SELECT 1 FROM t AS x, u WHERE x.id = u.id AND u.n = $1"]);
         assert_eq!(texts("WITH a AS (SELECT 1 AS id) UPDATE t SET b = $1 FROM a WHERE t.id = a.id"), ["WITH a AS (SELECT 1 AS id) SELECT t.b = ($1) FROM t, a"]);
         assert_eq!(texts("WITH a AS (INSERT INTO t (b) VALUES ($1) RETURNING id) SELECT id FROM a"), ["INSERT INTO t (b) VALUES ($1)"]);
+        // (a WITH's parts, each under those before it, one that writes as the query of what it returns)
+        assert_eq!(texts("WITH a AS (INSERT INTO t AS x (b) VALUES ($1) RETURNING x.id) SELECT id + $2 FROM a"),
+            ["INSERT INTO t (b) VALUES ($1)", "WITH a AS (SELECT x.id FROM t AS x) SELECT coalesce(id, $2, NULL) FROM a"]);
+        assert_eq!(texts("WITH a AS (DELETE FROM t USING u WHERE t.id = u.id RETURNING t.id), n AS (SELECT id FROM a WHERE id > $1), w AS (UPDATE v SET k = 1) INSERT INTO log SELECT id, $2 FROM n"),
+            ["WITH a AS (SELECT t.id FROM t, u), n AS (SELECT id FROM a WHERE id > $1) SELECT * FROM n",
+             "INSERT INTO log WITH a AS (SELECT t.id FROM t, u), n AS (SELECT id FROM a WHERE id > $1) SELECT id, $2 FROM n"]);
         assert!(texts("UPDATE t SET a = 1").is_empty(), "nothing to type");
     }
 

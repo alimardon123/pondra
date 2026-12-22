@@ -1227,6 +1227,12 @@ mod tests {
             ("SELECT i FROM p WHERE b = $1 OR $1::int IS NULL", "int8", "int4"),
             ("SELECT i FROM p WHERE $1::int IS NULL OR b = $1", "int4", "int4"),
             ("SELECT d + $1::interval FROM p", "interval", "timestamp"),
+            // (a WITH that writes, each part's by the parts before it)
+            ("WITH a AS (INSERT INTO q (i) VALUES ($1) RETURNING i) SELECT i + $2 FROM a", "int4 int4", "int4"),
+            ("WITH a AS (UPDATE p SET b = $1 RETURNING i, b) SELECT b FROM a WHERE i = $2", "int8 int4", "int8"),
+            ("WITH n AS (SELECT i FROM p WHERE b = $1), a AS (DELETE FROM q USING n WHERE q.i = n.i RETURNING q.s) SELECT s FROM a WHERE s = $2", "int8 text", "text"),
+            ("WITH a AS (INSERT INTO q (i) VALUES ($1) RETURNING i) INSERT INTO p (i, b) SELECT i, $2 FROM a", "int4 int8", "no data"),
+            ("WITH a AS (DELETE FROM q RETURNING i) UPDATE p SET n = $1 FROM a WHERE p.i = a.i", "numeric", "no data"),
         ] {
             let split = |s: &str| if s == "no data" { vec![s.to_string()] } else { s.split(' ').map(String::from).collect() };
             assert_eq!(wire.described("", sql, &[]).await, (split(params), split(columns)), "{sql}");
