@@ -56,6 +56,13 @@ CREATE TABLE fl (a FLOAT(53), b FLOAT(24), c FLOAT)
 statement ok
 INSERT INTO fl VALUES (0.1234567890123, 0.5, 0.5), (1e300, 1, 1)
 
+# (a column cast is named as the column whatever else the front rewrites, so ORDER BY finds it)
+query TI
+SELECT CAST(a AS VARCHAR), 7 // 2 FROM fl ORDER BY a
+----
+0.1234567890123 3
+1e+300 3
+
 query TTTTT
 SELECT CAST(a AS VARCHAR), arrow_typeof(a), arrow_typeof(b), arrow_typeof(c), arrow_typeof(CAST(1 AS FLOAT(25))) FROM fl ORDER BY a
 ----

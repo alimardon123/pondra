@@ -21,6 +21,7 @@ use datafusion::common::{DFSchema, TableReference};
 use datafusion::config::CatalogOptions;
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::Token;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -34,13 +35,37 @@ const COUNTS: [&str; 2] = ["count", "approx_distinct"];
 
 /// Each output column of `plan`, as SQL made it (before the optimizer: a view read is still its name, one step), with
 /// the columns its values come from. An operator it doesn't know gives each of its columns every input column's.
-pub(crate) fn origins(plan: &LogicalPlan, catalog: &CatalogOptions) -> Vec<Sources> { Around { catalog, outer: None, itself: None }.origins(plan) }
+pub(crate) async fn origins(ctx: &SessionContext, plan: &LogicalPlan) -> Vec<Sources> {
+    let worked_out = worked_out(ctx, plan).await;
+    let state = ctx.state();
+    Around { catalog: &state.config().options().catalog, worked_out: &worked_out, outer: None, itself: None }.origins(plan)
+}
+
+/// The tables `plan` reads that answer a plan of their own, by name: a table with a key, whose rows are worked out from its
+/// files and its tail. DataFusion writes that plan in the query's under the table's name, as it writes a subquery's.
+async fn worked_out(ctx: &SessionContext, plan: &LogicalPlan) -> HashMap<TableReference, LogicalPlan> {
+    let mut named = HashSet::new();
+    let _ = plan.apply_with_subqueries(|p| {
+        if let LogicalPlan::SubqueryAlias(a) = p {
+            named.insert(a.alias.clone());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    let mut out = HashMap::new();
+    for name in named {
+        if let Some(plan) = ctx.table_provider(name.clone()).await.ok().and_then(|t| Some(t.get_logical_plan()?.into_owned())) {
+            out.insert(name, plan);
+        }
+    }
+    out
+}
 
 /// Where a plan is read: the session's names, the columns of the query around it (a subquery's, or those a LATERAL side
 /// takes from its left), and the recursive query it is a step of.
 #[derive(Clone, Copy)]
 struct Around<'a> {
     catalog: &'a CatalogOptions,
+    worked_out: &'a HashMap<TableReference, LogicalPlan>,
     outer: Option<&'a Outer<'a>>,
     itself: Option<&'a Itself<'a>>,
 }
@@ -67,10 +92,13 @@ impl<'a> Around<'a> {
             let from = self.origins(input);
             exprs.map(|e| self.of_expr(e, input.schema(), &from)).collect()
         };
+        let table = |name: &str, columns: &DFSchema| columns.fields().iter().map(|f| Sources::from([(name.to_string(), f.name().clone())])).collect();
         let mut out = match plan {
+            // (a table read as the plan that works its rows out: its own columns, not those of the files under it)
+            LogicalPlan::SubqueryAlias(a) if self.worked_out.get(&a.alias).is_some_and(|p| *p == *a.input) => local(&a.alias, self.catalog).map_or_else(Vec::new, |name| table(&name, &a.schema)),
             LogicalPlan::TableScan(s) => match (self.step(&s.table_name), local(&s.table_name, self.catalog)) {
                 (Some(rows), _) => (0..width).filter_map(|i| rows.get(s.projection.as_ref().map_or(i, |p| p[i])).cloned()).collect(),
-                (None, Some(name)) => s.projected_schema.fields().iter().map(|f| Sources::from([(name.clone(), f.name().clone())])).collect(),
+                (None, Some(name)) => table(&name, &s.projected_schema),
                 (None, None) => vec![], // (another lake's, or a function's rows)
             },
             LogicalPlan::Projection(p) => of(&p.input, &mut p.expr.iter()),
@@ -208,7 +236,7 @@ pub(crate) async fn of_query(lake: &Lake, sql: &str, scope: &crate::rights::Scop
     // one names a lake table it never read: left out, as a temporary table is none of the lake's. 12-11 audit L8)
     let temps: Vec<String> = crate::temp::listed().0.into_iter().filter_map(|(n, _)| local(&TableReference::bare(n), &catalog)).collect();
     let lakes = |s: Sources| s.into_iter().filter(|(o, _)| !temps.contains(o)).collect::<Sources>();
-    Ok(names.zip(origins(df.logical_plan(), &catalog).into_iter().map(lakes)).collect())
+    Ok(names.zip(origins(&ctx, df.logical_plan()).await.into_iter().map(lakes)).collect())
 }
 
 /// What a write fills its target's columns from: a query, and the target's columns its own go to, by place (none: the
@@ -467,10 +495,10 @@ mod tests {
             let ctx = datafusion::prelude::SessionContext::new();
             ctx.sql("CREATE TABLE people (id BIGINT, email TEXT, name TEXT)").await.unwrap();
             ctx.sql("CREATE TABLE orders (id BIGINT, person BIGINT, amount DOUBLE)").await.unwrap();
+            ctx.sql("CREATE VIEW keyed AS SELECT id, name AS email, email AS name FROM people").await.unwrap(); // (a table that answers a plan)
             let df = ctx.sql(sql).await.unwrap();
-            let catalog = ctx.state().config().options().catalog.clone();
             let names = df.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
-            names.into_iter().zip(origins(df.logical_plan(), &catalog)).map(|(n, s)| (n, s.into_iter().map(|(o, c)| format!("{o}.{c}")).collect())).collect()
+            names.into_iter().zip(origins(&ctx, df.logical_plan()).await).map(|(n, s)| (n, s.into_iter().map(|(o, c)| format!("{o}.{c}")).collect())).collect()
         })
     }
 
@@ -485,6 +513,8 @@ mod tests {
             ("an unnested struct beside a column", "SELECT id, unnest(named_struct('a', email, 'b', name)) FROM people", "id<people.id a<people.email,people.name b<people.email,people.name"),
             ("a recursive query that moves a column's values", "WITH RECURSIVE r(a, b, n) AS (SELECT email, name, 1 FROM people UNION ALL SELECT b, a, n + 1 FROM r WHERE n < 3) SELECT a, n FROM r", "a<people.email,people.name n<"),
             ("a window's value, not its keys", "SELECT lag(email) OVER (PARTITION BY name ORDER BY id) AS before FROM people", "before<people.email"),
+            ("a table that answers a plan is itself, by any alias", "SELECT k.email, (SELECT max(name) FROM keyed) AS top FROM keyed k", "email<keyed.email top<keyed.name"),
+            ("a subquery called as such a table is not it", "SELECT email FROM (SELECT name AS email FROM people) AS keyed", "email<people.name"),
             ("DISTINCT ON", "SELECT DISTINCT ON (name) email FROM people ORDER BY name, id", "email<people.email"),
         ] {
             let got: Vec<String> = origins_of(sql).into_iter().map(|(n, s)| format!("{}<{}", n.rsplit('.').next().unwrap_or(&n), s.join(","))).collect();
