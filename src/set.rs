@@ -138,7 +138,7 @@ async fn lock(lake: &Lake, l: &ast::Lock, scope: &crate::rights::Scope) -> Resul
         let holds = |p: &Privilege| scope.holds(p, &granted, other.is_some()) == Some(None);
         ensure!(enough.iter().any(holds), coded("42501", format!("permission denied for table {local}: LOCK TABLE … IN {mode} MODE needs {or}UPDATE or DELETE on it")));
         if keeps_out {
-            ensure!(other.is_none(), coded("0A000", format!("LOCK TABLE {granted}: an attached lake's table is locked on the lake that holds it")));
+            ensure!(other.is_none(), coded("0A000", format!("LOCK TABLE {granted}: an attached lake's table is locked on the lake that holds it: run it there")));
             names.push(crate::txn::stored_as(lake, &local).unwrap_or(local));
         }
     }

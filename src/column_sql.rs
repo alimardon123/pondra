@@ -278,12 +278,12 @@ impl AnalyzerRule for Casts {
         if !touches(&plan)? {
             return Ok(plan);
         }
-        plan.transform_up_with_subqueries(|plan| {
+        crate::optimize::plans_told(plan, &mut |plan| {
             let schema = input_schema(&plan);
             let names = NamePreserver::new(&plan);
-            plan.map_expressions(|e| {
+            crate::optimize::exprs_mapped(plan, &mut |e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| rewrite(e, &schema))?;
+                let e = crate::optimize::expr_up(e, &mut |e| rewrite(e, &schema))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })

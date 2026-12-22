@@ -36,7 +36,7 @@ use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, FieldRef, Float32Type, Float64Type};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -971,16 +971,16 @@ impl AnalyzerRule for Rounds {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up_with_subqueries(|plan| {
+        crate::optimize::plans_told(plan, &mut |plan| {
             // (most plans cast nothing to an integer: their inputs' schemas aren't merged for nothing)
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
-            plan.map_expressions(|e| {
+            crate::optimize::exprs_mapped(plan, &mut |e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| texts_listed(e, &schema))?.transform_data(|e| unordered(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
+                let e = crate::optimize::expr_up(e, &mut |e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| texts_listed(e, &schema))?.transform_data(|e| unordered(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
@@ -1039,16 +1039,16 @@ impl AnalyzerRule for TextCasts {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up_with_subqueries(|plan| {
+        crate::optimize::plans_told(plan, &mut |plan| {
             // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
-            plan.map_expressions(|e| {
+            crate::optimize::exprs_mapped(plan, &mut |e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| self.0.iter().try_fold(leafed(e, &schema)?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))?;
+                let e = crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(leafed(e, &schema)?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })

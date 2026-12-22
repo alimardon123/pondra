@@ -2259,17 +2259,36 @@ pub fn described(ctx: &SessionContext, plan: &datafusion::logical_expr::LogicalP
 /// May `plan`, planned in `state` and not run, be told to its asker: its columns (`described`), its steps (an EXPLAIN of any
 /// form at any door, `engine::run_planned`)? Refused as its run would be. Nothing is asked where the scope is whole.
 pub fn may_be_told(state: &SessionState, plan: &datafusion::logical_expr::LogicalPlan) -> Result<()> {
-    use datafusion::common::tree_node::TreeNodeRecursion;
     if crate::rights::Scope::of_session(state.config()).whole() {
         return Ok(());
     }
+    Ok(checked_scans(state, plan)?)
+}
+
+/// Each scan of `plan`, checked as its run would check it (`Guarded::checked`), and those of a view's own plan, which only
+/// its scan reads (`Guarded::get_logical_plan`): what a view reads asks its reader too (invariant 482).
+fn checked_scans(state: &SessionState, plan: &datafusion::logical_expr::LogicalPlan) -> datafusion::error::Result<()> {
+    use datafusion::common::{tree_node::TreeNodeRecursion, Column};
+    use datafusion::logical_expr::{expr_rewriter::unnormalize_cols, utils::conjunction, LogicalPlan, LogicalPlanBuilder};
     state.optimize(plan).map_err(|e| said(state, e))?.apply_with_subqueries(|node| {
-        if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
-            if let Ok(p) = datafusion::datasource::source_as_provider(&scan.source) {
-                if let Some(g) = p.downcast_ref::<Guarded>() {
-                    g.checked(scan.projection.as_ref(), &scan.filters)?;
-                }
+        let LogicalPlan::TableScan(scan) = node else { return Ok(TreeNodeRecursion::Continue) };
+        let Ok(p) = datafusion::datasource::source_as_provider(&scan.source) else { return Ok(TreeNodeRecursion::Continue) };
+        let Some(g) = p.downcast_ref::<Guarded>() else { return Ok(TreeNodeRecursion::Continue) };
+        let projection = g.checked(scan.projection.as_ref(), &scan.filters)?;
+        if g.inner.is::<Table>() {
+            return Ok(TreeNodeRecursion::Continue); // (a table: its plan reads its files and log)
+        }
+        // (as `ViewTable`'s scan plans it: the columns and filters asked of it alone)
+        if let Some(view) = g.inner.get_logical_plan() {
+            let mut read = LogicalPlanBuilder::from(view.into_owned());
+            if let Some(filter) = conjunction(unnormalize_cols(scan.filters.iter().cloned())) {
+                read = read.filter(filter)?;
             }
+            if let Some(columns) = projection {
+                let fields: Vec<Expr> = columns.iter().map(|&i| Expr::Column(Column::from(read.schema().qualified_field(i)))).collect();
+                read = read.project(fields)?;
+            }
+            checked_scans(state, &read.build()?)?;
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -2562,7 +2581,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         Some((_, views)) => views.clone(),
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
     };
-    views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n));
+    views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n) && !crate::temp::tabled(n)); // (the session's own of a name stand over the lake's)
     let own: Vec<String> = temps.iter().map(|(n, _)| n.clone()).collect(); // (by these names, no lake's view is among `views` now)
     let temp_views = !own.is_empty();
     views.extend(temps);

@@ -518,6 +518,9 @@ fn has(session: &str, name: &str, table: bool) -> bool {
     all.get(session).is_some_and(|x| if table { x.tables.contains_key(name) } else { x.views.contains_key(name) })
 }
 
+/// Has the current session a temporary table `name`, which stands over the lake's table or view of the name (`register`)?
+pub fn tabled(name: &str) -> bool { !put_aside() && current().is_some_and(|s| has(&s, name, true)) }
+
 /// Is this statement about the session's own tables and views? (Any role may keep those.)
 pub fn own(stmt: &Stmt) -> bool {
     let Some(n) = here() else { return false };

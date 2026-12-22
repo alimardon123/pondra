@@ -632,15 +632,15 @@ fn as_it_was(e: Expr, was: Option<DataType>, schema: &DFSchema) -> Expr {
 
 /// `plan` with the expressions of each step `rule` looks at rewritten by `f`, under the names they had.
 fn rewritten(rule: &dyn Looks, plan: LogicalPlan, config: &ConfigOptions, f: &dyn Fn(Expr, &DFSchema) -> Result<Transformed<Expr>>) -> Result<LogicalPlan> {
-    plan.transform_up_with_subqueries(|plan| {
+    crate::optimize::plans_told(plan, &mut |plan| {
         if !wants(rule, &plan, config) {
             return Ok(Transformed::no(plan));
         }
         let schema = crate::casts::plan_schema(&plan)?;
         let names = NamePreserver::new(&plan);
-        plan.map_expressions(|e| {
+        crate::optimize::exprs_mapped(plan, &mut |e| {
             let name = names.save(&e);
-            let e = e.transform_up(|e| f(e, &schema))?;
+            let e = crate::optimize::expr_up(e, &mut |e| f(e, &schema))?;
             Ok(e.update_data(|e| name.restore(e)))
         })
     })

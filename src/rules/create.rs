@@ -57,7 +57,10 @@ fn constraints_beside(c: &ast::CreateTable, table: &str, links: &[(String, crate
     }
     let keys = c.columns.iter().flat_map(|c| &c.options).filter(|o| matches!(o.option, ast::ColumnOption::PrimaryKey(_))).count() + c.constraints.iter().filter(|k| matches!(k, ast::TableConstraint::PrimaryKey(_))).count();
     ensure!(keys <= 1, "multiple primary keys for table \"{table}\" are not allowed"); // (two columns' PRIMARY KEYs made one key of both)
-    // (one named here goes past the FOREIGN KEYs' given names too: `listed` writes a name for each said ON VIOLATION)
+    // (a name `listed` wrote for a FOREIGN KEY said ON VIOLATION that has none is Postgres's for it, and gives way as one named here does)
+    let default = |k: &Constraint| k.kind == Kind::ForeignKey && k.name == fk_name(table, &k.columns) && links.iter().any(|(n, _)| *n == k.name);
+    out.iter_mut().filter(|(_, k)| default(k)).for_each(|(named, _)| *named = false);
+    // (one named here goes past the FOREIGN KEYs' given names too)
     let written: HashSet<String> = out.iter().filter(|(named, k)| *named && k.kind == Kind::ForeignKey).map(|(_, k)| k.name.clone()).collect();
     for (named, k) in out.iter_mut() {
         let index = an_index(k);
