@@ -1501,7 +1501,7 @@ mod tests {
     /// asked to; one that keeps it still prunes. A plan analyzed twice holds one mark a cast.
     #[tokio::test]
     async fn a_cast_that_keeps_no_order_leaves_no_rows_out() {
-        use datafusion::common::{pruning::PrunableStatistics, stats::Precision, tree_node::TreeNodeRecursion, ColumnStatistics, Statistics};
+        use datafusion::common::{pruning::PrunableStatistics, stats::Precision, tree_node::{TreeNode, TreeNodeRecursion}, ColumnStatistics, Statistics};
         let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
         let rows = "SELECT * FROM (VALUES (TIMESTAMP '2024-03-01 09:00:00', -5), (TIMESTAMP '2024-03-01 10:00:00', 0), (TIMESTAMP '2024-03-02 08:00:00', 5)) v(ts, n)";
         let rows = ctx.sql(rows).await.unwrap().collect().await.unwrap().remove(0);
