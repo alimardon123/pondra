@@ -288,7 +288,7 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
         c.read.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let nested = table.map(|t| t.nested_ids.clone()).unwrap_or_default();
-    let adapter = (!ids.is_empty()).then(|| Arc::new(ById { ids: ids.clone(), mapping: table.and_then(|t| t.name_mapping.as_deref()).map(name_mapping).unwrap_or_default(), nested }) as _);
+    let adapter = Some(Arc::new(ById { ids: ids.clone(), mapping: table.and_then(|t| t.name_mapping.as_deref()).map(name_mapping).unwrap_or_default(), nested }) as _); // (without ids too: a NULL struct's required field reads NULL, `loosened`)
     let row = lineaged.then(|| crate::file_formats::place(ROW));
     let df = ctx.read_table(Arc::new(Files { store, file_schema, partition: partition_fields, files: out, adapter, row }))?;
     let df = if equality { without_equal(ctx, df, files).await? } else { df };
@@ -449,7 +449,7 @@ impl datafusion::physical_expr_adapter::PhysicalExprAdapterFactory for ById {
 
 /// The columns of `fields` (the table's, under the file's names) whose `physical` field `loosened` makes optional.
 fn loosened_in<'a>(fields: impl Iterator<Item = &'a Field>, physical: &Schema) -> std::collections::HashSet<String> {
-    fields.filter(|f| physical.field_with_name(f.name()).is_ok_and(|p| loosened(p.data_type(), p.is_nullable(), f.data_type()))).map(|f| f.name().clone()).collect()
+    fields.filter(|f| f.data_type().is_nested()).filter(|f| physical.field_with_name(f.name()).is_ok_and(|p| loosened(p.data_type(), p.is_nullable(), f.data_type()))).map(|f| f.name().clone()).collect() // (a flat column has no struct to be NULL: no look-up by name)
 }
 
 /// Whether a file's value of type `file` (NULL-able when `nullable`) has a struct that can be NULL with a field the file
