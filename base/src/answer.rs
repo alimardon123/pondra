@@ -111,25 +111,25 @@ pub fn piece_rows(b: &RecordBatch) -> Vec<RecordBatch> {
 /// one shares with it, and a builder leaves half empty.
 pub fn size(b: &RecordBatch) -> usize { b.columns().iter().map(values_size).sum() }
 
-/// `size`, a column's: its slice, and the strings its views point to.
+/// `size`, a column's. Arrow's own count of a slice (`get_slice_memory_size`) leaves out the strings past 12 bytes that a
+/// view points to, and takes in every item of a list's buffer for a few of its rows.
 pub fn values_size(c: &ArrayRef) -> usize {
-    use datafusion::arrow::array::Array;
-    let d = c.to_data();
-    d.get_slice_memory_size().map_or_else(|_| c.get_array_memory_size(), |b| b + pointed(&d))
-}
-
-/// The strings and binaries past 12 bytes that a column's views (or those in its lists and structs) point to: Arrow's
-/// slice size counts a view's own 16 bytes alone. Never more than the buffers hold, so a value many rows share isn't
-/// counted for each.
-fn pointed(d: &datafusion::arrow::array::ArrayData) -> usize {
-    let own = match d.data_type() {
-        DataType::Utf8View | DataType::BinaryView => {
-            let used: usize = d.buffer::<u128>(0)[..d.len()].iter().map(|v| *v as u32 as usize).filter(|n| *n > 12).sum();
-            used.min(d.buffers()[1..].iter().map(|b| b.len()).sum())
-        }
-        _ => 0,
-    };
-    own + d.child_data().iter().map(pointed).sum::<usize>()
+    use datafusion::arrow::array::{Array, AsArray};
+    let own = || c.to_data().get_slice_memory_size().unwrap_or_else(|_| c.get_array_memory_size());
+    // (never more than the buffers hold: a value many rows share isn't counted for each)
+    let pointed = |used: usize, buffers: &[datafusion::arrow::buffer::Buffer]| used.min(buffers.iter().map(|b| b.len()).sum());
+    let items = |values: ArrayRef, from: usize, to: usize| values_size(&values.slice(from, to - from));
+    let nulls = c.nulls().map_or(0, |_| c.len().div_ceil(8));
+    match c.data_type() {
+        DataType::Utf8View => { let v = c.as_string_view(); own() + pointed(v.total_buffer_bytes_used(), v.data_buffers()) }
+        DataType::BinaryView => { let v = c.as_binary_view(); own() + pointed(v.total_buffer_bytes_used(), v.data_buffers()) }
+        DataType::List(_) => { let (l, o) = (c.as_list::<i32>(), c.as_list::<i32>().value_offsets()); nulls + size_of_val(o) + items(l.values().clone(), o[0] as usize, o[c.len()] as usize) }
+        DataType::LargeList(_) => { let (l, o) = (c.as_list::<i64>(), c.as_list::<i64>().value_offsets()); nulls + size_of_val(o) + items(l.values().clone(), o[0] as usize, o[c.len()] as usize) }
+        DataType::Map(..) => { let (m, o) = (c.as_map(), c.as_map().value_offsets()); nulls + size_of_val(o) + items(Arc::new(m.entries().clone()), o[0] as usize, o[c.len()] as usize) }
+        DataType::FixedSizeList(..) => nulls + values_size(c.as_fixed_size_list().values()),
+        DataType::Struct(_) => nulls + c.as_struct().columns().iter().map(values_size).sum::<usize>(),
+        _ => own(),
+    }
 }
 
 /// Batches as the pieces a door sends them in: small ones next to each other as one, up to about `PIECE` (a plan's batches
@@ -1815,8 +1815,9 @@ mod tests {
         let field = Arc::new(Field::new("s", DataType::Utf8View, true));
         let inside: ArrayRef = Arc::new(StructArray::from(vec![(field.clone(), views.clone())]));
         assert_eq!(values_size(&inside), own);
-        let list: ArrayRef = Arc::new(ListArray::new(field, datafusion::arrow::buffer::OffsetBuffer::from_lengths([100]), views, None));
-        assert!(values_size(&list) >= own);
+        let list: ArrayRef = Arc::new(ListArray::new(field, datafusion::arrow::buffer::OffsetBuffer::from_lengths([1; 100]), views, None));
+        assert_eq!(values_size(&list), own + 101 * 4);
+        assert_eq!(values_size(&list.slice(10, 1)), 2_016 + 2 * 4, "and a list's its rows' own items");
     }
 
     #[test]
