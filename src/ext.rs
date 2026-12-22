@@ -384,6 +384,32 @@ fn own_file(lake: &Lake, u: &str) -> bool {
     u.starts_with(&area) && !crate::lake_files::leaves(&u[area.len()..])
 }
 
+/// The places a name of the lake's own files is kept under (`ext_names::listed`, when no glob matches it): `files/<name>` under the
+/// lake's root, as `store::spellings` gives them (the name as it was put, and as it was escaped before 12-22). Any other name is
+/// `ext_names::outside`'s, and a name that leaves the lake's files is none, as `own_file` refuses it.
+fn lake_places(lake: &Lake) -> impl Fn(&str) -> Vec<object_store_df::path::Path> + Sync + '_ {
+    let root = root_of(&lake.url);
+    move |raw| {
+        let prefix = if root.is_empty() { String::new() } else { format!("{root}/") };
+        let Some(rest) = raw.strip_prefix(&prefix).filter(|r| r.starts_with("files/")) else { return crate::ext_names::outside(raw) };
+        let name = percent_encoding::percent_decode_str(rest).decode_utf8_lossy();
+        if crate::lake_files::leaves(&name) {
+            return vec![];
+        }
+        let (now, before) = crate::store::spellings(&name);
+        [now, before].iter().filter_map(|p| object_store_df::path::Path::parse(format!("{prefix}{}", p.as_ref())).ok()).collect()
+    }
+}
+
+/// A lake's root in its store, as a path: the folder after a bucket's name (`s3://b/x` is `x`), or a disk's path without its `/`.
+fn root_of(url: &str) -> String {
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, p)| p),
+        None => url,
+    };
+    path.trim_matches('/').to_string()
+}
+
 /// Is `u` in the caller's own staged rows (`stage/<its slug>/`, `auth::page_creates`): the folder a joined page stages its
 /// INSERT's files in, which only its own user's staged INSERT reads (`writer::insert_staged`)? Nobody else's slug is read, and
 /// no `..` either. A caller with no slug reads none (`Scope::slug`).
@@ -602,7 +628,7 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
         register(lake, u, scope).await?;
     }
     let undeclared = declared.is_none();
-    let (columns, files) = crate::ext_names::files_table(&state, spec, declared, &hive_types, types_of(spec).await?.as_deref(), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?; // (declared: none yet is an empty table)
+    let (columns, files) = crate::ext_names::files_table(&state, spec, declared, &hive_types, types_of(spec).await?.as_deref(), &lake_places(lake), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?; // (declared: none yet is an empty table)
     Ok({ let mut entry = TableMeta::with_columns(columns); entry.files = files; entry.ext = Some(spec.clone()); entry })
 }
 
@@ -616,7 +642,7 @@ pub(crate) async fn objects(lake: &Lake, spec: &Spec, scope: &crate::rights::Sco
     register(lake, u, scope).await?;
     let state = lake.session().state();
     let first = Spec { urls: vec![u.clone()], ..spec.clone() };
-    let found = listed(&state, &first, |_| None).await?;
+    let found = listed(&state, &first, &lake_places(lake), |_| None).await?;
     Ok(found.into_iter().map(|f| (f.full(), f.object)).collect())
 }
 
