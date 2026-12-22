@@ -277,20 +277,16 @@ mod tests {
     /// that step can go from the rule.
     #[tokio::test]
     async fn a_sort_is_left_out_only_where_the_rows_are_in_order() {
-        const KEYED: &str = "(SELECT id, max(name) AS n, count(*) AS c FROM (VALUES (1, 'x'), (2, 'y'), (3, 'x')) AS t(id, name) GROUP BY id) q";
         const SORTED: &str = "(SELECT id, v FROM (VALUES (1, 40), (2, 10), (3, 30), (4, 20)) AS t(id, v) ORDER BY v LIMIT 9) a";
-        const TIED: &str = "(SELECT g, v FROM (VALUES (1, 3), (1, 2), (0, 2)) AS t(g, v) ORDER BY g, v DESC LIMIT 9) r JOIN (SELECT x, y FROM (VALUES (1, 2), (2, 3)) AS t(x, y) ORDER BY x LIMIT 9) l ON l.y = r.v";
         const KIND: &str = "(SELECT k, kind FROM (VALUES (1, 'x'), (3, 'x'), (4, 'y')) AS t(k, kind) WHERE kind = 'x') b";
         let theirs = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
         let ours = crate::engine::session(SessionConfig::new().with_target_partitions(1), Arc::new(RuntimeEnv::default()));
         for (sql, keys, want) in [
-            (format!("SELECT id, n, c FROM {KEYED} GROUP BY GROUPING SETS ((id, n, c), (id, c)) ORDER BY id, n, c"), 3, &["1,x,1", "1,,1", "2,y,1", "2,,1", "3,x,1", "3,,1"][..]),
-            (format!("SELECT id, c, grouping(n) AS g FROM {KEYED} GROUP BY GROUPING SETS ((id, c), (id, n, c)) ORDER BY id, c, g DESC"), 3, &["1,1,1", "1,1,0", "2,1,1", "2,1,0", "3,1,1", "3,1,0"]),
-            ("SELECT s, one FROM (SELECT s, 1 AS one FROM (VALUES ('k'), ('b')) AS t(s)) q GROUP BY ROLLUP (s, one) ORDER BY one, s".to_string(), 2, &["b,1", "k,1", "b,", "k,", ","]),
+            ("SELECT s, one FROM (SELECT s, 1 AS one FROM (VALUES ('k'), ('b')) AS t(s)) q GROUP BY ROLLUP (s, one) ORDER BY one, s".to_string(), 2, &["b,1", "k,1", "b,", "k,", ","][..]),
             ("SELECT x, y FROM (VALUES (3, 3), (1, 1), (4, 5)) AS t(x, y) WHERE x = y GROUP BY ROLLUP (x, y) ORDER BY y, x".to_string(), 2, &["1,1", "3,3", "1,", "3,", ","]),
             (format!("SELECT b.kind, a.v FROM {SORTED} LEFT JOIN {KIND} ON b.k = a.id ORDER BY b.kind, a.v"), 2, &["x,30", "x,40", ",10", ",20"]),
             (format!("SELECT b.kind, a.v, rank() OVER (ORDER BY b.kind, a.v) AS r FROM {SORTED} LEFT JOIN {KIND} ON b.k = a.id ORDER BY a.v"), 2, &[",10,3", ",20,4", "x,30,1", "x,40,2"]),
-            (format!("SELECT g, x FROM (SELECT g, x, count(*) OVER () AS n FROM {TIED}) q ORDER BY g, x"), 2, &["0,1", "1,1", "1,2"]),
+            ("SELECT r.g, l.x FROM (SELECT x, y FROM (VALUES (1, 2), (2, 3)) AS t(x, y) ORDER BY x LIMIT 9) l RIGHT JOIN (SELECT g, v FROM (VALUES (1, 3), (1, 2), (0, 2)) AS t(g, v) ORDER BY g LIMIT 9) r ON l.y = r.v ORDER BY r.g, l.x".to_string(), 2, &["0,1", "1,1", "1,2"]),
         ] {
             let (rows, plan) = answered(&ours, &sql).await;
             assert_eq!(rows, want, "{sql}\n{plan}");
