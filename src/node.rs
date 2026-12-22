@@ -14523,6 +14523,8 @@ mod tests {
             assert_eq!(counts, j!([{"expectation": "big", "n": 1}, {"expectation": "t_a_check1", "n": 1}, {"expectation": "t_a_expect", "n": 1}]));
             let e = in_session(&app, "s", "CREATE TEMP TABLE tt (a INT, EXPECT (a > 0))").await.expect_err("a temporary table's");
             assert!(format!("{e:#}").contains("temporary table"), "{e:#}");
+            let e = in_session(&app, "s", "CREATE TEMP TABLE tt (a INT, CONSTRAINT x CHECK (a > 0), CONSTRAINT x CHECK (a > 1))").await.expect_err("one name for two");
+            assert_eq!(crate::codes::of(&e), "42710", "{e:#}");
             marks.abort();
         }
         .await

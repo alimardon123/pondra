@@ -1,0 +1,54 @@
+# Two constraints of one table have two names, in a CREATE TABLE and in an ALTER, as Postgres 16 says each: a second CHECK's, a
+# second index's (a key, a UNIQUE) and any other. The second was renamed (`x1`), or both kept one name, and nothing said.
+statement error 42710 check constraint "x" already exists
+CREATE TABLE cn (a INT, b INT, CONSTRAINT x CHECK (a > 1), CONSTRAINT x CHECK (b > 1))
+
+statement error 42710 check constraint "x" already exists
+CREATE TABLE cn (a INT CONSTRAINT x CHECK (a > 1), b INT CONSTRAINT x CHECK (b > 1))
+
+statement error 42710 constraint "x" for relation "cn" already exists
+CREATE TABLE cn (a INT, b INT, CONSTRAINT x CHECK (a > 1), CONSTRAINT x UNIQUE (b))
+
+statement error 42P07 relation "x" already exists
+CREATE TABLE cn (a INT CONSTRAINT x PRIMARY KEY, b INT CONSTRAINT x UNIQUE)
+
+statement error 42P07 relation "x" already exists
+CREATE TABLE cn (a INT, b INT, CONSTRAINT x UNIQUE (a), CONSTRAINT x UNIQUE (b))
+
+# a quoted name keeps its case, so it is another
+statement ok
+CREATE TABLE cn (a INT, b INT, c INT, CONSTRAINT x CHECK (a > 1), CONSTRAINT "X" CHECK (b > 1), CONSTRAINT u UNIQUE (b))
+
+statement error 42710 constraint "x" for relation "cn" already exists
+ALTER TABLE cn ADD CONSTRAINT x CHECK (b > 5)
+
+statement error 42710 constraint "x" for relation "cn" already exists
+ALTER TABLE cn ADD CONSTRAINT x UNIQUE (c)
+
+statement error 42710 constraint "x" for relation "cn" already exists
+ALTER TABLE cn ADD CONSTRAINT x PRIMARY KEY (c)
+
+statement error 42P07 relation "u" already exists
+ALTER TABLE cn ADD CONSTRAINT u UNIQUE (c)
+
+statement error 42P07 relation "u" already exists
+ALTER TABLE cn ADD CONSTRAINT u PRIMARY KEY (c)
+
+statement error 42710 constraint "u" for relation "cn" already exists
+ALTER TABLE cn ADD CONSTRAINT u CHECK (c > 0)
+
+# those given no name are named past the ones that have it
+statement ok
+CREATE TABLE cn_auto (a INT PRIMARY KEY, b INT UNIQUE, CONSTRAINT cn_auto_pkey CHECK (b > 0), CONSTRAINT cn_auto_b_key CHECK (b > 1), CHECK (b > 2), CHECK (b > 3))
+
+statement ok
+INSERT INTO cn_auto VALUES (1, 4)
+
+statement error 23505 cn_auto_pkey1
+INSERT INTO cn_auto VALUES (1, 5)
+
+statement error 23505 cn_auto_b_key1
+INSERT INTO cn_auto VALUES (2, 4)
+
+statement error 23514 cn_auto_b_check1
+INSERT INTO cn_auto VALUES (3, 3)

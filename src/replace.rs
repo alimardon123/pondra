@@ -138,7 +138,7 @@ where
         }
     }
     if !named.is_empty() && crate::constraints::taken(name, &m, named) {
-        return Err(crate::codes::coded("42P07", format!("relation \"{named}\" already exists")));
+        return Err(crate::rules::create::name_taken(short, named, crate::constraints::index_named(name, &m, named)));
     }
     if m.live().any(|(_, n, _)| n == "_deleted") {
         return Err(crate::codes::coded("42701", format!("{name} has a column _deleted, which a keyed table keeps its deletes in: rename it (ALTER TABLE {name} RENAME COLUMN _deleted TO …), then add the key")));

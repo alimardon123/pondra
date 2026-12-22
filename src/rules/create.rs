@@ -29,33 +29,58 @@ pub fn informational(c: &Option<ast::ConstraintCharacteristics>) -> bool { match
 /// (columns by SQL's names), named as Postgres names them when they aren't: `{table}_{columns}_key`,
 /// `{table}_pkey`, `{table}_{columns}_fkey`. `links`: each FOREIGN KEY's ON VIOLATION by its name, as `listed` read it
 /// (`carried`); one not among them is Keep (counted).
-pub fn constraints_of(c: &ast::CreateTable, table: &str, links: &[(String, crate::rules::OnViolation)]) -> Result<Vec<Constraint>> {
-    let mut out: Vec<Constraint> = vec![];
+pub fn constraints_of(c: &ast::CreateTable, table: &str, links: &[(String, crate::rules::OnViolation)]) -> Result<Vec<Constraint>> { constraints_beside(c, table, links, vec![]) }
+
+/// `constraints_of`, beside the table's checks and its key, whose `names` they can't take, each with whether it is an index's.
+fn constraints_beside(c: &ast::CreateTable, table: &str, links: &[(String, crate::rules::OnViolation)], mut names: Vec<(String, bool)>) -> Result<Vec<Constraint>> {
+    let mut out: Vec<(bool, Constraint)> = vec![]; // (whether the statement names it, and it)
     for col in &c.columns {
         let one = vec![crate::text::ident(&col.name)];
         for o in &col.options {
             let named = |n: &Option<ast::Ident>| n.as_ref().or(o.name.as_ref()).map(crate::text::ident);
             match &o.option {
-                ast::ColumnOption::Unique(u) => out.push(unique(named(&u.name), one.clone(), u, table)?),
-                ast::ColumnOption::PrimaryKey(p) if informational(&p.characteristics) => out.push(fact(named(&p.name), Kind::PrimaryKey, one.clone(), None, table)),
-                ast::ColumnOption::ForeignKey(f) => out.push(foreign(named(&f.name), one.clone(), f, table, Some(links))?),
+                ast::ColumnOption::Unique(u) => out.push((named(&u.name).is_some(), unique(named(&u.name), one.clone(), u, table)?)),
+                ast::ColumnOption::PrimaryKey(p) if informational(&p.characteristics) => out.push((named(&p.name).is_some(), fact(named(&p.name), Kind::PrimaryKey, one.clone(), None, table))),
+                ast::ColumnOption::ForeignKey(f) => out.push((named(&f.name).is_some(), foreign(named(&f.name), one.clone(), f, table, Some(links))?)),
                 _ => {}
             }
         }
     }
     for k in &c.constraints {
-        if let Some(k) = of(k, table, Some(links))? {
-            out.push(k);
-        }
+        let named = match k {
+            ast::TableConstraint::Unique(u) => u.name.is_some(),
+            ast::TableConstraint::PrimaryKey(p) => p.name.is_some(),
+            ast::TableConstraint::ForeignKey(f) => f.name.is_some(),
+            _ => false,
+        };
+        out.extend(of(k, table, Some(links))?.map(|k| (named, k)));
     }
     let keys = c.columns.iter().flat_map(|c| &c.options).filter(|o| matches!(o.option, ast::ColumnOption::PrimaryKey(_))).count() + c.constraints.iter().filter(|k| matches!(k, ast::TableConstraint::PrimaryKey(_))).count();
     ensure!(keys <= 1, "multiple primary keys for table \"{table}\" are not allowed"); // (two columns' PRIMARY KEYs made one key of both)
-    let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for k in out.iter_mut() {
-        k.name = crate::rules::free_name(&k.name, &|n| names.contains(n));
-        names.insert(k.name.clone());
+    // (one named here goes past the FOREIGN KEYs' given names too: `listed` writes a name for each said ON VIOLATION)
+    let written: Vec<String> = out.iter().filter(|(named, k)| *named && k.kind == Kind::ForeignKey).map(|(_, k)| k.name.clone()).collect();
+    for (named, k) in out.iter_mut() {
+        let index = an_index(k);
+        match (*named, names.iter().find(|(n, _)| *n == k.name)) {
+            (true, Some((_, other))) => return Err(name_taken(table, &k.name, index && *other)),
+            (true, None) => {}
+            (false, _) => k.name = crate::rules::free_name(&k.name, &|n| written.iter().any(|w| w == n) || names.iter().any(|(m, _)| m == n)),
+        }
+        names.push((k.name.clone(), index));
     }
-    Ok(out)
+    Ok(out.into_iter().map(|(_, k)| k).collect())
+}
+
+/// Is `k` an index in Postgres, as a table's key is, whose name is a relation's: an enforced UNIQUE.
+pub fn an_index(k: &Constraint) -> bool { k.enforced && k.kind == Kind::Unique }
+
+/// Why a constraint of `table` can't be named `name`, which another of its constraints has, in Postgres's words. `indexes`: both
+/// are an index there (`an_index`, a key).
+pub fn name_taken(table: &str, name: &str, indexes: bool) -> anyhow::Error {
+    match indexes {
+        true => crate::codes::coded("42P07", format!("relation \"{name}\" already exists")),
+        false => crate::codes::coded("42710", format!("constraint \"{name}\" for relation \"{}\" already exists", table.rsplit('.').next().unwrap_or(table))),
+    }
 }
 
 /// A table constraint (`CONSTRAINT … UNIQUE (a, b)`, `… FOREIGN KEY …`, a NOT ENFORCED PRIMARY
@@ -654,22 +679,26 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     let table = object(&c.name).rsplit('.').next().unwrap_or_default().to_string();
     let (expect, links) = carried(c)?;
     let mut checks: Vec<(String, String)> = vec![];
-    let mut check = |name: Option<&ast::Ident>, expr: &ast::Expr| {
+    let mut check = |name: Option<&ast::Ident>, expr: &ast::Expr| -> Result<()> {
         let cond = crate::text::print(expr);
         let taken = |n: &str| checks.iter().any(|(c, _)| c == n) || expect.iter().any(|e| e.name == n);
         let name = name.map(ident).unwrap_or_else(|| crate::rules::check_name(&table, &cond, crate::rules::OnViolation::Fail, &taken));
+        if checks.iter().any(|(c, _)| *c == name) {
+            return Err(crate::codes::coded("42710", format!("check constraint \"{name}\" already exists")));
+        }
         checks.push((name, cond));
+        Ok(())
     };
     for col in &c.columns {
         for o in &col.options {
             if let ast::ColumnOption::Check(k) = &o.option {
-                check(k.name.as_ref().or(o.name.as_ref()), &k.expr);
+                check(k.name.as_ref().or(o.name.as_ref()), &k.expr)?;
             }
         }
     }
     for k in &c.constraints {
         if let ast::TableConstraint::Check(k) = k {
-            check(k.name.as_ref(), &k.expr);
+            check(k.name.as_ref(), &k.expr)?;
         }
     }
     let mut opts: BTreeMap<String, String> = BTreeMap::new();
@@ -701,10 +730,19 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     }
     let mut d = Declared { key, key_name, identity, not_null, defaults, checks, expect, options: opts, merge: BTreeMap::new(), constraints: vec![] };
     d.merge = d.list("merge").unwrap_or_default().iter().filter_map(|m| m.rsplit_once(':')).map(|(c, f)| (crate::text::unquoted(c), f.into())).collect(); // (the last `:`: a column's name may hold one, a function's never)
-    d.constraints = constraints_of(c, &table, &links).map_err(definition)?;
-    if !d.key_name.is_empty() && (d.constraints.iter().any(|k| k.name == d.key_name) || d.checks.iter().any(|(n, _)| *n == d.key_name)) {
-        return Err(crate::codes::coded("42P07", format!("relation \"{}\" already exists", d.key_name))); // (a key is an index in Postgres, whose name is a relation's)
+    // (the key is named after the checks, and the rest after both, as Postgres does: one it names itself goes past the names taken)
+    let mut names: Vec<(String, bool)> = d.checks.iter().map(|(n, _)| (n.clone(), false)).collect();
+    if !d.key.is_empty() {
+        let called = crate::table_record::pkey(&d.key_name, &table);
+        if names.iter().any(|(n, _)| *n == called) {
+            if !d.key_name.is_empty() {
+                return Err(name_taken(&table, &called, false));
+            }
+            d.key_name = crate::rules::free_name(&called, &|n| names.iter().any(|(m, _)| m == n));
+        }
+        names.push((crate::table_record::pkey(&d.key_name, &table), true));
     }
+    d.constraints = constraints_beside(c, &table, &links, names).map_err(definition)?;
     Ok(d)
 }
 
@@ -1132,7 +1170,7 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
     for (n, l) in links {
         let name = match l.name {
             Some(name) if given.iter().filter(|g| **g == name).count() > 1 => {
-                return Err(crate::codes::coded("42710", format!("constraint \"{name}\" for relation \"{table}\" already exists")));
+                return Err(name_taken(&table, &name, false));
             }
             Some(name) => name,
             None => {
@@ -1193,7 +1231,7 @@ pub fn rules_of(table: &str, columns: &[(String, String)], checks: &[(String, St
         ensure!(e.on != OnViolation::Fail, "CONSTRAINT {}: a check that fails its write is one of the table's checks", e.name);
         ensure!(!e.name.is_empty(), "a check that keeps or leaves out a row is named");
         if names.contains(&e.name.as_str()) {
-            return Err(crate::codes::coded("42710", format!("constraint \"{}\" for relation \"{table}\" already exists", e.name)));
+            return Err(name_taken(table, &e.name, false));
         }
         names.push(&e.name);
     }
@@ -1271,7 +1309,7 @@ mod tests {
     }
 
     /// Statements the node refuses, each with the SQLSTATE and the words its refusal has.
-    const REFUSED: [(&str, &str, &str); 21] = [
+    const REFUSED: [(&str, &str, &str); 29] = [
         ("CREATE TABLE t (a INT) ON COMMIT DELETE ROWS", "42P16", "ON COMMIT can only be used on temporary tables"),
         ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x))", "0A000", "a FOREIGN KEY is taken NOT ENFORCED"),
         ("CREATE TABLE t (a INT GENERATED ALWAYS AS (a * 2) STORED)", "0A000", "generated columns come after 1.0"),
@@ -1293,6 +1331,15 @@ mod tests {
         ("CREATE TABLE t (a INT, CONSTRAINT k PRIMARY KEY (a) DEFERRABLE)", "0A000", "DEFERRABLE: a constraint is checked at each statement"),
         ("CREATE TABLE t (a INT PRIMARY KEY INITIALLY DEFERRED)", "0A000", "INITIALLY DEFERRED: a constraint is checked at each statement"),
         ("CREATE TABLE t (a INT, b INT, CONSTRAINT x PRIMARY KEY (a), CONSTRAINT x UNIQUE (b))", "42P07", "relation \"x\" already exists"),
+        // (two constraints of one name, given to both or to one after it named another: as Postgres 16 says each)
+        ("CREATE TABLE t (a INT, b INT, CONSTRAINT x UNIQUE (a), CONSTRAINT x UNIQUE (b))", "42P07", "relation \"x\" already exists"),
+        ("CREATE TABLE t (a INT PRIMARY KEY, b INT, CONSTRAINT t_pkey UNIQUE (b))", "42P07", "relation \"t_pkey\" already exists"),
+        ("CREATE TABLE t (a INT UNIQUE, b INT CONSTRAINT t_a_key UNIQUE)", "42P07", "relation \"t_a_key\" already exists"),
+        ("CREATE TABLE t (a INT, b INT, CONSTRAINT x CHECK (a > 1), CONSTRAINT x CHECK (b > 1))", "42710", "check constraint \"x\" already exists"),
+        ("CREATE TABLE t (a INT, b INT CHECK (b > 0), CONSTRAINT t_b_check CHECK (a > 0))", "42710", "check constraint \"t_b_check\" already exists"),
+        ("CREATE TABLE t (a INT, b INT, CONSTRAINT x UNIQUE (b), CONSTRAINT x CHECK (a > 1))", "42710", "constraint \"x\" for relation \"t\" already exists"),
+        ("CREATE TABLE t (a INT, b INT, CONSTRAINT x PRIMARY KEY (b), CONSTRAINT x CHECK (a > 1))", "42710", "constraint \"x\" for relation \"t\" already exists"),
+        ("CREATE TABLE t (a INT, b INT, CONSTRAINT x UNIQUE (a), CONSTRAINT x FOREIGN KEY (b) REFERENCES s (x) NOT ENFORCED)", "42710", "constraint \"x\" for relation \"t\" already exists"),
     ];
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1414,6 +1461,9 @@ mod tests {
         let names: Vec<&str> = d.checks.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["t_a_check", "t_check", "t_b_check", "t_a_check1", "mine"]);
         assert!(d.expect.is_empty());
+        // (the key and a UNIQUE too, past the names the checks have: both had a name one of those was given)
+        let d = declared(&create("CREATE TABLE t (a INT PRIMARY KEY, b INT UNIQUE, CONSTRAINT t_pkey CHECK (b > 0), CONSTRAINT t_b_key CHECK (b > 1))")).unwrap();
+        assert_eq!((d.key_name.as_str(), d.constraints[0].name.as_str()), ("t_pkey1", "t_b_key1"));
     }
 
     /// A table's checks as its leader takes them: each holds of one row, those that keep or leave out a row are named apart
