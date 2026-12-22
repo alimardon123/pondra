@@ -1070,7 +1070,7 @@ mod tests {
     /// keeps the session answers 08006 before anything runs. A COMMIT that ends its transaction keeps the session.
     #[tokio::test]
     async fn a_session_its_node_lost_is_refused_not_run() {
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let by = crate::auth::Principal::node();
@@ -1105,7 +1105,7 @@ mod tests {
             after.reply.as_ref().map_err(|e| format!("{e:#}")).unwrap();
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
@@ -1114,7 +1114,7 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_writes_own_transaction_ends() {
         use futures::FutureExt;
-        crate::auth::as_node(async {
+        async {
             let (app, marks) = lake_app().await;
             let lake = app.lake.clone();
             let at = crate::temp::sessions(&lake).unwrap();
@@ -1130,7 +1130,7 @@ mod tests {
             assert!(at.kept(s), "the session itself is kept");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
-        })
+        }
         .await
     }
 
