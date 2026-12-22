@@ -55,6 +55,8 @@ pub mod walk;
 // Postgres's grouping where the generic dialect groups otherwise: JSON operators, IS DISTINCT FROM's right side.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its text's readers are the lake's doors; the front's regroup is every form's)
 pub mod grouping;
+// `ARRAY(SELECT …)` as a list of its query's values in its order, `{}` when it has none (DataFusion answers `[]`): `array_query::rewrite`.
+pub mod array_query;
 pub mod ext_spec;
 pub mod parsed;
 pub mod context;
