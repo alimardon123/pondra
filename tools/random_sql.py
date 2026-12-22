@@ -43,21 +43,22 @@ KNOWN = [
 
 TYPES = {"i": "INT", "b": "BIGINT", "d": "DECIMAL(10,2)", "f": "DOUBLE", "s": "VARCHAR", "t": "BOOLEAN", "dt": "DATE"}
 WORDS = ["a", "b", "ab", "ba", "", "abc", "Z", "zz"]
-DIV, NULLS = "⁄DIV⁄", "⁄NULLS⁄"  # (markers the generator writes: a whole-number `/`, and a sort key's NULLS placement)
+DIV, NULLS, ONLY = "⁄DIV⁄", "⁄NULLS⁄", "⁄ONLY⁄"  # (markers the generator writes: a whole-number `/`, a sort key's NULLS placement, an `ONLY` before a table)
 
 
 def render(sql, engine):
-    """A query's text for an engine: Pondra's (`/` between whole numbers, its NULLS defaults) or DuckDB's (`//`, NULLS written out)."""
+    """A query's text for an engine: Pondra's (`/` between whole numbers, its NULLS defaults) or DuckDB's (`//`, NULLS written out, no ONLY)."""
     if engine == "duckdb":
-        sql = sql.replace(f" {DIV} ", " // ")
+        sql = sql.replace(f" {DIV} ", " // ").replace(f"{ONLY} ", "")
         return re.sub(rf"(ASC|DESC) {NULLS}", lambda m: f"{m[1]} NULLS {'LAST' if m[1] == 'ASC' else 'FIRST'}", sql)
-    return sql.replace(f" {DIV} ", " / ").replace(f" {NULLS}", "")
+    return sql.replace(f" {DIV} ", " / ").replace(f" {NULLS}", "").replace(ONLY, "ONLY")
 
 
 class Gen:
     def __init__(self, rnd, extra):
         self.r = rnd
         self.x = extra  # (its own draws, for the division and ORDER BY choices: the main stream's draws stay as they were)
+        self.o = random.Random(repr(extra.getstate()))  # (likewise, for ONLY)
 
     def literal(self, kind, r=None):
         r = r or self.r
@@ -140,16 +141,17 @@ class Gen:
         r = self.r
         names = r.sample(list(tables), r.randint(1, min(2, len(tables))))
         cols = [(f"{n}.{c}", k) for n in names for c, k in tables[n]]
-        src = names[0]
+        only = lambda name: f"{ONLY} {name}" if self.o.random() < 0.1 else name  # (Postgres's: the table itself)
+        src = only(names[0])
         if len(names) == 2:
             a, b = names
             ka = {k for _, k in tables[a]} & {k for _, k in tables[b]}
             if ka:
                 k = r.choice(sorted(ka))
                 ca, cb = r.choice([c for c, x in tables[a] if x == k]), r.choice([c for c, x in tables[b] if x == k])
-                src = f"{a} {r.choice(['JOIN', 'LEFT JOIN'])} {b} ON {a}.{ca} = {b}.{cb}"
+                src = f"{src} {r.choice(['JOIN', 'LEFT JOIN'])} {only(b)} ON {a}.{ca} = {b}.{cb}"
             else:
-                src = f"{a} CROSS JOIN {b}"
+                src = f"{src} CROSS JOIN {only(b)}"
         if r.random() < 0.4:
             # grouped
             keys = r.sample(cols, r.randint(1, min(2, len(cols))))
