@@ -2630,16 +2630,18 @@ fn samples(statement: &StoredStatement<Prepared>, params: &Params) -> PgWireResu
 }
 
 /// Parameter `i`'s value `v` of type `t`, cast to `t` where that decides an answer's type (`pg_params::Stands`): a numeric
-/// each time (`$1 / 2` of a 5, `round($1, 2)` of a 100), a whole number for a Describe (`described`), which then says an int4
-/// of `i + $1` as Postgres does. The run works those out as bigints, which overflow later, and sends them as told
-/// (`Backend::as_told`), or refuses one past that type (22003). A Describe's interval is one of hours, for the timestamp a
-/// date moved by it is (`Found::varies`).
+/// each time (`$1 / 2` of a 5, `round($1, 2)` of a 100), and a NULL, which says none (`$1 * 2` of a float8's would be a bigint);
+/// a whole number for a Describe (`described`), which then says an int4 of `i + $1` as Postgres does. The run works those out as
+/// bigints, which overflow later, and sends them as told (`Backend::as_told`), or refuses one past that type (22003). A
+/// Describe's interval is one of an hour whatever it is, for the timestamp a date moved by it is: moved by whole days it would
+/// be a date (`Found::varies`).
 fn exact(params: &Params, i: usize, t: &Type, v: serde_json::Value, described: bool) -> serde_json::Value {
-    let own = match (t, params.stands.get(i)) {
-        (_, Some(s)) if s.count => false,
-        (&(Type::NUMERIC | Type::NUMERIC_ARRAY), s) => s.is_some_and(|s| s.shown),
-        (&Type::INTERVAL, _) => described,
-        (_, s) => described && s.is_some_and(|s| s.computed),
+    let stands = params.stands.get(i).copied().unwrap_or_default();
+    let own = match *t {
+        _ if stands.count => false,
+        Type::INTERVAL if described => return serde_json::json!({"sql": "INTERVAL '1 hour'"}),
+        Type::INT2 | Type::INT4 | Type::INT8 => stands.computed && (described || v.is_null()),
+        _ => stands.shown, // (another type's value says it already: only a numeric's and a NULL are changed)
     };
     if own { crate::pg_values::exact(t, v) } else { v }
 }

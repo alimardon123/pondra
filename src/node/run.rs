@@ -1337,6 +1337,40 @@ mod tests {
         wire.close();
     }
 
+    /// Nor does a NULL: what is worked out of a parameter has the parameter's type, in a write's RETURNING, in a WITH that writes
+    /// and in a query, so a NULL's run is refused in none of them, and a portal's Describe with a NULL says the same columns.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_null_changes_no_column() {
+        let mut wire = Wire::open().await;
+        for table in TABLES {
+            wire.sql(table).await;
+        }
+        for (i, (sql, column)) in [
+            ("INSERT INTO p (i, f) VALUES ($1, $2) RETURNING i, $2 * 2", "float8"),
+            ("INSERT INTO p (i, t) VALUES ($1, $2) RETURNING i, $2 + interval '1 day'", "timestamp"),
+            ("WITH a AS (INSERT INTO p (i, f) VALUES ($1, $2) RETURNING i) SELECT i, $2 * 2 FROM a", "float8"),
+        ].into_iter().enumerate() {
+            let key = i.to_string();
+            assert_eq!(wire.described("", sql, &[]).await.1, ["int4", column], "{sql}");
+            assert_eq!(wire.run("", 0, &[Some(key.as_bytes()), None], 0).await, Ok(vec![vec![Some(key.clone().into_bytes()), None]]), "{sql}");
+        }
+        assert_eq!(wire.sql("SELECT i FROM p ORDER BY i").await, ["0", "1", "2"]);
+        let (float8, timestamp, timestamptz, interval) = (701, 1114, 1184, 1186);
+        for (sql, given, column) in [
+            ("SELECT $1 * 2", float8, "float8"),
+            ("SELECT $1 + interval '1 day'", timestamptz, "timestamptz"),
+            ("SELECT date_trunc('day', $1)", timestamp, "timestamp"),
+            ("SELECT DATE '2024-01-01' + $1", interval, "timestamp"),
+        ] {
+            assert_eq!(wire.described("", sql, &[given]).await.1, [column], "{sql}");
+            assert_eq!(wire.run("", 0, &[None], 0).await, Ok(vec![vec![None]]), "{sql}");
+            wire.ask(&[parse("", sql, &[given]), SYNC]).await;
+            assert_eq!(wire.portal("", &[None]).await, (vec![column.to_string()], Ok(vec![String::new()])), "{sql}, the portal's");
+        }
+        wire.close();
+    }
+
     /// A WITH that writes and answers other columns than its client was told is refused before it writes, and the parts whose
     /// rows only its next part reads are asked nothing.
     #[cfg(unix)]
