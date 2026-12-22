@@ -131,7 +131,7 @@ pub const NAMES: &[&str] = &[
     "countif", "count_if", "isodow", "regexp_full_match", "make_timestamp", "time_bucket", "list_aggregate",
     "list_aggr", "array_aggregate", "array_aggr", "aggregate", "list_count", "json_group_structure", "list_unique",
     "array_unique", "list_reverse_sort", "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape",
-    "not_ilike_escape", "constant_or_null", "array_slice", "list_slice", "list_last", "list_string_agg",
+    "not_ilike_escape", "constant_or_null", "array_slice", "list_slice", "list_first", "list_last", "array_push_front", "list_string_agg",
     "list_select", "array_select", "list_where", "array_where", "list_grade_up", "array_grade_up", "grade_up", "age",
     "date", "timestamp_trunc", "datetime_trunc", "timestamp_diff", "datetime_diff", "format_date",
     "format_timestamp", "format_datetime", "parse_date", "parse_timestamp", "parse_datetime", "grouping_id",
@@ -244,7 +244,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (a NULL map is NULL; a key's value is compared as IS NOT DISTINCT FROM, so a NULL value matches a NULL one)
         ("map_contains_value", 2) => format!("array_has(map_values({}), {})", t[0], t[1]),
         ("map_contains_entry", 3) => format!(
-            "CASE WHEN {0} IS NULL THEN NULL ELSE cardinality(map_extract({0}, {1})) > 0 AND array_element(map_extract({0}, {1}), 1) IS NOT DISTINCT FROM {2} END",
+            "CASE WHEN {0} IS NULL THEN NULL ELSE map_contains({0}, {1}) AND array_element(map_extract({0}, {1}), 1) IS NOT DISTINCT FROM {2} END",
             t[0], t[1], t[2]
         ),
         // (NULL matches NULL in DECODE, as Snowflake and Oracle have it)
@@ -461,6 +461,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("array_slice" | "list_slice", 4) => format!("({})[{}:{}:{}]", t[0], t[1], t[2], t[3]),
         // (DuckDB's list_last, which takes the last item as it is, NULL or not, and list_string_agg, which takes no separator)
         ("list_last", 1) => format!("array_element({}, -1)", t[0]),
+        // (DuckDB's list_first of one argument is its first item, as list_last's is its last; DuckDB's array_push_front takes the list
+        // first, where array_prepend takes the element first)
+        ("list_first", 1) => format!("array_element({}, 1)", t[0]),
+        ("array_push_front", 2) => format!("array_prepend({}, {})", t[1], t[0]),
         ("list_string_agg", 1) => joined(t[0].as_str(), "','"),
         // (DuckDB's list_select(list, indices): the list's items at the indices, a NULL where an index is outside the list
         // (0, or a negative one, which `[i]` would count from the end) and NULL where the list is NULL; a NULL index is NULL)
