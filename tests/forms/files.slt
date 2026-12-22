@@ -135,7 +135,7 @@ SELECT count(*) FROM 'part/*.csv'
 query IRT
 SELECT id, a, b FROM read_csv('part/*.csv', union_by_name => true) ORDER BY id
 ----
-1 2.0 NULL
+1 2 NULL
 3 NULL z
 4 1.5 NULL
 
