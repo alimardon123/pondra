@@ -1495,7 +1495,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
                 // as the Postgres door's chain gated it; and a prepared locking read locks, `one_or_locked`: DataFusion's plan
                 // ignores FOR UPDATE)
                 crate::txn::gate(&app.lake, &sql)?;
-                Box::pin(one_or_locked(app, &sql, who, job)).await
+                crate::pg_catalog::speaking_prepared(Box::pin(one_or_locked(app, &sql, who, job))).await
             }
         };
     }

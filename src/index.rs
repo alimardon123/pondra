@@ -357,11 +357,18 @@ fn plain(text: &str) -> Option<String> {
     }
 }
 
+/// Text over an index's stored names in SQL's (`meta`: its table's).
+fn in_sql(text: &str, meta: Option<&TableMeta>) -> String {
+    rewrite(text, false, &|c| Ok(crate::objects::ident(meta.map_or(c, |m| m.name_of(c))))).unwrap_or_else(|_| text.to_string())
+}
+
+/// Each of its keys in SQL's names, without the operator class and order said after it.
+pub fn keys_sql(i: &Index, meta: Option<&TableMeta>) -> Vec<String> { i.keys.iter().map(|k| shown(&in_sql(&k.expr, meta))).collect() }
+
 /// The statement that makes it, in SQL's names (`index` and `table` as they are to be written).
 pub fn create_sql(index: &str, table: &str, i: &Index, meta: Option<&TableMeta>) -> String {
     let sql = |c: &str| crate::objects::ident(meta.map_or(c, |m| m.name_of(c)));
-    let back = |t: &str| rewrite(t, false, &|c| Ok(sql(c))).unwrap_or_else(|_| t.to_string());
-    let keys: Vec<String> = i.keys.iter().map(|k| format!("{}{}", shown(&back(&k.expr)), k.rest)).collect();
+    let keys: Vec<String> = keys_sql(i, meta).iter().zip(&i.keys).map(|(key, k)| format!("{key}{}", k.rest)).collect();
     let mut out = format!("CREATE INDEX {index} ON {table}");
     if let Some(u) = &i.using {
         out += &format!(" USING {u}");
@@ -374,7 +381,7 @@ pub fn create_sql(index: &str, table: &str, i: &Index, meta: Option<&TableMeta>)
         out += &format!(" WITH ({})", i.with.join(", "));
     }
     if let Some(p) = &i.predicate {
-        out += &format!(" WHERE ({})", back(p));
+        out += &format!(" WHERE ({})", in_sql(p, meta));
     }
     out
 }

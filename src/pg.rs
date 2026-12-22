@@ -3482,9 +3482,9 @@ impl Backend {
         if n == 0 {
             return Params::default();
         }
+        let mut types = unplanned(&stmt.statement.sql, sql, n);
         let statement = crate::pg_types::one(sql);
         let stands = statement.as_ref().map(crate::pg_params::stands).unwrap_or_default();
-        let mut types = vec![Type::TEXT; n]; // (text when the query doesn't say, as the doc above has it)
         arithmetic_types(sql, &mut types); // (an operand of + - * / %: a number's own type, as Postgres gives it)
         // (a row write is planned and never run where its types are asked for, `unsaid`: DataFusion gives INSERT's VALUES and
         // UPDATE's SET their columns' types, and a WHERE's what it compares with, so asyncpg sends an int as one. Any other
@@ -3713,6 +3713,17 @@ fn number_type(n: &str) -> Type {
     }
 }
 
+/// A statement's `n` parameters before `sql`, its text as Pondra reads it, says more of them: those its client's own, `said`,
+/// names, each text, but one that `sql` leaves out (`generate_subscripts(indkey, $1::int)`, whose dimension no list here has)
+/// of the type it is cast to there: a client sends a value for each it wrote.
+fn unplanned(said: &str, sql: &str, n: usize) -> Vec<Type> {
+    let mut types = vec![Type::TEXT; n];
+    if (1..=n).any(|i| !sql.contains(&format!("${i}"))) {
+        cast_types(said, &mut types, |_| false);
+    }
+    types
+}
+
 /// Where a parameter is cast (`$1::vector`, `CAST($2 AS date)`), the cast's type, as Postgres describes such a parameter:
 /// a client then sends its value as that type (asyncpg sends a registered `vector`, pgvector's codec, or a `date` as one).
 /// Written into `types` over what the plan gave (`said`: did it say of this one?), but where that is an earlier place's
@@ -3742,7 +3753,7 @@ fn cast_types(sql: &str, types: &mut [Type], said: impl Fn(usize) -> bool) {
 
 /// The Postgres type a cast names, of those a parameter is read as (`bind`, `pg_values`): a number's (`cast_type`), text,
 /// varchar, bool, date, time, timestamp with or without its zone, interval, uuid, json, jsonb, bytea, inet, pgvector's
-/// `vector`, `oid[]`, and a list of any of them. None for any other type.
+/// `vector`, oid, and a list of any of them. None for any other type.
 fn named_type(t: &ast::DataType) -> Option<Type> {
     use ast::{DataType as D, TimezoneInfo as Z};
     if let Some(t) = cast_type(t) {
@@ -3761,11 +3772,12 @@ fn named_type(t: &ast::DataType) -> Option<Type> {
         D::JSON => Type::JSON,
         D::JSONB => Type::JSONB,
         D::Bytea => Type::BYTEA,
-        D::Array(ast::ArrayElemTypeDef::SquareBracket(e, _)) if matches!(**e, D::IntUnsigned(_) | D::IntegerUnsigned(_)) => Type::OID_ARRAY, // (`oid[]`, as `pg_catalog::rewrite` casts it)
+        D::IntUnsigned(_) | D::IntegerUnsigned(_) => Type::OID, // (`oid`, as `pg_catalog::rewrite` casts it)
         D::Array(ast::ArrayElemTypeDef::SquareBracket(e, _)) => return crate::pg_values::list_of(&named_type(e)?),
         D::Custom(name, _) => match name.to_string().to_lowercase().as_str() {
             "vector" => crate::pg_values::vector_type(),
             "inet" => Type::INET,
+            "oid" => Type::OID,
             "timestamptz" => Type::TIMESTAMPTZ,
             _ => return None,
         },
@@ -4110,6 +4122,18 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// A catalog query is described with every parameter its client wrote, those its rewrite leaves out too, by their casts:
+    /// SQLAlchemy's asyncpg dialect sends a value for each (it was told 2 of the 21 of its columns' query).
+    #[test]
+    fn a_catalog_querys_parameters_are_all_described() {
+        let over = |said: &str| unplanned(said, &crate::pg_catalog::rewrite(said, "ann", "public"), takes(said).unwrap_or_default()).iter().map(|t| t.name().to_string()).collect::<Vec<_>>();
+        let keys = "SELECT unnest(pg_catalog.pg_index.indkey) AS attnum, generate_subscripts(pg_catalog.pg_index.indkey, $1::INTEGER) AS ord FROM pg_catalog.pg_index \
+            WHERE pg_catalog.pg_index.indrelid IN ($2::OID)";
+        assert_eq!(over(keys), ["int4", "oid"]);
+        assert_eq!(over("SELECT relname FROM pg_class WHERE oid = $1::regclass AND relkind = $2"), ["text", "text"], "none left out: as the plan says");
+        assert_eq!(over("SELECT $1::int + 1"), ["text"], "no catalog's: `cast_types` reads it");
     }
 
     /// A parameter cast to a type is described as that type, as Postgres describes it: pgvector's `vector`, a date, a bool, a

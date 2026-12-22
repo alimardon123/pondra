@@ -391,5 +391,6 @@ service hosts
 shell hosts
 sync hosts
 served_tests hosts
+pg_tools_tests hosts
 built_tests hosts
 entry_templates hosts
