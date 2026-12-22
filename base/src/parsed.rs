@@ -132,12 +132,15 @@ pub fn signed_in<V: datafusion::sql::sqlparser::ast::VisitMut>(s: &mut V) -> boo
 
 /// What a text parsed to, as the front holds it: a long chain balanced and a tree too deep refused (`balanced::settle`),
 /// then `signed`. Each parse of a text has it done.
-pub fn settled(mut stmts: Vec<Statement>) -> Result<Vec<Statement>, ParserError> {
-    crate::balanced::settle(&mut stmts)?;
-    stmts.iter_mut().for_each(|s| {
+pub fn settled(mut stmts: Vec<Statement>) -> Result<Vec<Statement>, ParserError> { settle(&mut stmts).map(|()| stmts) }
+
+/// `settled` on statements where they stand.
+pub fn settle(stmts: &mut [Statement]) -> Result<(), ParserError> {
+    stmts.iter_mut().try_for_each(|s| {
+        crate::balanced::settle(s)?;
         signed(s);
-    });
-    Ok(stmts)
+        Ok(())
+    })
 }
 
 /// `settled` on what `sql` parsed to, when there may be something to settle: a short text has no long chain, and one
