@@ -413,7 +413,10 @@ impl Pg {
                         *cancel = cancel_of(client).await;
                         Box::pin(backend.query(client, q.query, cancel)).await?
                     }
-                    M::Parse(p) => backend.on_parse(client, p).await?,
+                    M::Parse(p) => {
+                        backend.bound.store(unread.first() == Some(&b'B'), std::sync::atomic::Ordering::Relaxed);
+                        backend.on_parse(client, p).await?
+                    }
                     M::Bind(b) => backend.on_bind(client, b).await?,
                     M::Describe(d) => backend.on_describe(client, d).await?,
                     M::Execute(e) => {

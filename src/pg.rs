@@ -92,6 +92,10 @@ pub struct Door {
 }
 
 impl Door {
+    /// How many texts its Parses looked at (`Backend::analysed`).
+    #[cfg(test)]
+    pub(crate) fn looked(&self) -> usize { self.parser.took.lock().unwrap().len() }
+
     /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by. Its
     /// connections are kept in `cancels`, which the node's other doors may share (`Cancels`), and its SQL lists them there.
     pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, cancels: Cancels) -> Door {
@@ -108,7 +112,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::watching(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default(), text: Default::default(), fetched: Default::default(), connection: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::watching(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default(), text: Default::default(), fetched: Default::default(), bound: Default::default(), connection: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Pg(backend, startup, self.cancels.clone()), session))
     }
@@ -183,6 +187,7 @@ struct Backend {
     landing: std::sync::Mutex<Arc<crate::landing::Landing>>, // (its running statement's commits on their way, which a cancel request waits for: `messages::unless`)
     text: std::sync::Mutex<Arc<str>>, // (the statement it runs, asked whether it only reads once its client went, `gone`; none once it is answered, `ready`)
     fetched: std::sync::atomic::AtomicBool, // (the statement about to run is one whose client asks for its rows a few at a time: `audit::fetched`)
+    bound: std::sync::atomic::AtomicBool, // (a Bind came right behind the Parse about to be taken: `analysed`)
     connection: std::sync::OnceLock<Arc<crate::backends::Connection>>, // (it in the node's registry, once signed in: `Startup::finish`)
     stored: std::sync::atomic::AtomicBool, // (pgwire's store ever held a statement or a portal of its: a client that sends only Queries takes none of the store's locks)
 }
@@ -3401,10 +3406,11 @@ impl Backend {
     /// a table or a column there is none of (`settled`). Its transaction then fails, as any statement's error fails it, and a
     /// driver that only prepares it is told. What this finds is kept for what comes behind (its tree, in its context; its columns,
     /// for its Describe: `Found::said`), and a text the door took once isn't looked at again: what is wrong with it since is its
-    /// Describe's or its run's to say, as is all of a text past the length whose tree is always kept.
+    /// Describe's or its run's to say, as is all of a text past the length whose tree is always kept. So is all of one whose Bind
+    /// came right behind it (`bound`: libpq's PQexecParams, pgjdbc, psycopg3): they answer it in the same turn, and plan it anyway.
     async fn analysed(&self, user: &str, stmt: &StoredStatement<Prepared>) -> PgWireResult<()> {
         let (statement, sql) = (&stmt.statement, &stmt.statement.sql);
-        if sql.len() > crate::parsed::SHORT {
+        if sql.len() > crate::parsed::SHORT || self.bound.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
         let text = std::hash::BuildHasher::hash_one(&datafusion::common::hash_utils::RandomState::with_seed(0), (user, sql));

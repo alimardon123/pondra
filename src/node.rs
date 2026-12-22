@@ -17134,6 +17134,15 @@ mod tests {
             out.iter().find_map(|m| m.strip_prefix("D ").map(str::to_string)).unwrap_or_else(|| panic!("{sql}: {out:?}"))
         }
 
+        /// The answer of `messages`, each its kind and its body, written at once as a driver writes a statement's, and a Sync.
+        async fn together(&mut self, messages: &[(u8, Vec<u8>)]) -> Vec<String> {
+            use tokio::io::AsyncWriteExt;
+            let sent = |(kind, body): &(u8, Vec<u8>)| [&[*kind][..], &(body.len() as i32 + 4).to_be_bytes(), body].concat();
+            let whole: Vec<u8> = messages.iter().chain(&[(b'S', vec![])]).flat_map(sent).collect();
+            self.0.write_all(&whole).await.unwrap();
+            self.answered().await
+        }
+
         /// The answer of a statement the extended protocol prepares, binds and runs in one Sync.
         async fn prepared(&mut self, sql: &str) -> Vec<String> {
             self.write(Some(b'P'), &[&[0u8][..], sql.as_bytes(), &[0, 0, 0]].concat()).await;
@@ -17195,6 +17204,38 @@ mod tests {
         c.ask("ROLLBACK").await;
         let told = c.prepared("INSERT INTO v VALUES (1)").await;
         assert!(told[0].starts_with("E ") && told[0].contains("v is a view"), "{told:?}"); // (its run's words)
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// A statement whose Bind came right behind its Parse (libpq's PQexecParams, pgjdbc) isn't looked at at its Parse, which would
+    /// plan it once more: its Describe or its Execute says what is wrong with it, once. One of a pipeline finds the table an
+    /// earlier one made, looked at at its Parse or not.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_sent_whole_is_not_looked_at_at_its_parse() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        c.ask("CREATE TABLE t(a INT PRIMARY KEY, b INT)").await;
+        let parse = |sql: &str| (b'P', [&[0u8][..], sql.as_bytes(), &[0, 0, 0]].concat());
+        let (bind, execute) = ((b'B', vec![0; 8]), (b'E', vec![0; 5]));
+        let (statement, portal) = ((b'D', b"S\0".to_vec()), (b'D', b"P\0".to_vec()));
+        let looked = door.looked();
+        for (sql, code) in [("SELEC 1", "42601"), ("SELECT nope FROM t", "42703"), ("SELECT * FROM nope", "42P01"), ("INSERT INTO nope VALUES (1)", "42P01")] {
+            let told = c.together(&[parse(sql), bind.clone(), portal.clone(), execute.clone()]).await;
+            assert!(told.len() == 2 && told[0].starts_with(&format!("E {code} ")) && told[1] == "Z I", "{sql}: {told:?}");
+        }
+        for whole in [[&bind, &portal, &execute], [&statement, &bind, &execute]] {
+            let pipeline: Vec<(u8, Vec<u8>)> =
+                ["CREATE TABLE m(a INT)", "INSERT INTO m VALUES (1)", "SELECT a FROM m"].into_iter().flat_map(|sql| [parse(sql)].into_iter().chain(whole.iter().map(|m| (*m).clone()))).collect();
+            assert_eq!(c.together(&pipeline).await, ["C CREATE TABLE", "C INSERT 0 1", "D 1", "C SELECT 1", "Z I"]);
+            if whole[0].0 == b'B' {
+                assert_eq!(door.looked(), looked, "none of them was planned at its Parse");
+            }
+            c.ask("DROP TABLE m").await;
+        }
+        assert!(door.looked() > looked, "a Describe of the statement takes what its Parse found");
         marks.abort();
         crate::memory_lake::forget_memory(&app.lake.url);
     }
