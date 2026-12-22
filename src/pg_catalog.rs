@@ -4167,7 +4167,7 @@ impl VisitorMut for Rewriter<'_> {
                         let vector = matches!(a, ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(a)) if self.aliases.vector(a));
                         expr(&match vector {
                             true => format!("unnest(generate_series(0, CAST(cardinality({list}) AS BIGINT) - 1))"),
-                            false => format!("unnest(generate_series(1, cardinality({list})))"),
+                            false => format!("unnest(generate_series(1, array_length({list}, 1)))"),
                         })
                     }),
                     Some("current_schema") => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.schema.to_string()).into())),

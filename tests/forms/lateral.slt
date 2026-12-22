@@ -89,6 +89,19 @@ SELECT generate_subscripts FROM pg_catalog.generate_subscripts(ARRAY[7], 1)
 ----
 1
 
+# (a list of lists has the places of its lists, not one for each value in them)
+query I
+SELECT k FROM generate_subscripts(ARRAY[ARRAY[1, 2], ARRAY[3, 4], ARRAY[5, 6]], 1) AS k ORDER BY k
+----
+1
+2
+3
+
+query I
+SELECT count(*) FROM (SELECT generate_subscripts(ARRAY[ARRAY[1, 2], ARRAY[3, 4], ARRAY[5, 6]], 1)) x
+----
+3
+
 query IT rowsort
 SELECT lsub.id, (SELECT string_agg(CAST(lsub.xs[k] AS VARCHAR), ',' ORDER BY k DESC) FROM generate_subscripts(lsub.xs, 1) AS k) FROM lsub
 ----

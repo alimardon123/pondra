@@ -583,7 +583,8 @@ pub(crate) fn subscripts(f: &ast::TableFactor, vector: impl Fn(&ast::Expr) -> bo
         return None;
     }
     let number = |n: &str| ast::Expr::value(ast::Value::Number(n.into(), false));
-    let count = Box::new(crate::text::function("cardinality", vec![list.clone()]));
+    // (the length of its first dimension: `cardinality` counts a nested list's innermost elements)
+    let count = Box::new(crate::text::function("array_length", vec![list.clone(), number("1")]));
     let count = ast::Expr::Cast { kind: ast::CastKind::Cast, expr: count, data_type: ast::DataType::BigInt(None), array: false, format: None };
     let places = match vector(list) {
         true => vec![number("0"), ast::Expr::BinaryOp { left: Box::new(count), op: ast::BinaryOperator::Minus, right: Box::new(number("1")) }],
@@ -774,7 +775,7 @@ mod tests {
         assert!(changed && s.contains("FROM UNNEST(pondra_options(ARRAY['a=1'], 'name'), pondra_options(ARRAY['a=1'], 'value')) AS o (option_name, option_value)"), "{s}");
         // (the places of a list's elements; another dimension's, or in another order, isn't one of these)
         let (s, changed) = from_sql("SELECT k FROM t, LATERAL pg_catalog.generate_subscripts(t.xs, 1) AS k");
-        assert!(changed && s.contains("UNNEST(generate_series(1, CAST(cardinality(t.xs) AS BIGINT))) AS k (k)"), "{s}");
+        assert!(changed && s.contains("UNNEST(generate_series(1, CAST(array_length(t.xs, 1) AS BIGINT))) AS k (k)"), "{s}");
         assert!(from_sql("SELECT * FROM generate_subscripts(ARRAY[4, 5], 1)").0.ends_with("AS BIGINT))) AS generate_subscripts (generate_subscripts)"));
         assert!(!from_sql("SELECT * FROM generate_subscripts(t.xs, 2)").1 && !from_sql("SELECT * FROM generate_subscripts(t.xs, 1, true)").1);
         assert_eq!(from_sql("SELECT * FROM pg_catalog.pg_partition_tree(c.oid) AS t"), ("SELECT * FROM pg_partition_tree() AS t".to_string(), true));

@@ -239,7 +239,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("encode", 1) => format!("convert_to(CAST({} AS VARCHAR), 'UTF8')", t[0]),
         ("decode", 1) => format!("convert_from({}, 'UTF8')", t[0]),
         // (a set of rows, as unnest: the positions of a list from 1, dimension 1; the pieces of a split, an empty text one row)
-        ("generate_subscripts", 2) if a[1].to_string() == "1" => format!("unnest(generate_series(1, cardinality({})))", t[0]),
+        ("generate_subscripts", 2) if a[1].to_string() == "1" => format!("unnest(generate_series(1, array_length({}, 1)))", t[0]),
         ("regexp_split_to_table", 2) => format!("unnest(regexp_split_to_array({}, {}))", t[0], t[1]),
         // (a NULL map is NULL; a key's value is compared as IS NOT DISTINCT FROM, so a NULL value matches a NULL one)
         ("map_contains_value", 2) => format!("array_has(map_values({}), {})", t[0], t[1]),

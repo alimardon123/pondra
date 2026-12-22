@@ -1316,7 +1316,7 @@ mod tests {
             ("SELECT t.id, (SELECT count(*) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t AS u RIGHT JOIN t ON u.id = t.id WHERE t.n <> 1", &["1,6", "3,3"]),
             ("SELECT u.id, (SELECT count(*) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t AS u LEFT JOIN t ON t.id = u.id + 10 WHERE t.n <> 1 OR t.n IS NULL", &["1,0", "2,0", "3,0"]),
             // (a list's length is NULL over a NULL list, whose rows are none: `generate_subscripts(t.xs, 1)`, as `pg_functions::subscripts` writes it)
-            ("SELECT t.id, (SELECT sum(t.xs[k]) FROM unnest(generate_series(1, CAST(cardinality(t.xs) AS BIGINT))) AS k(k)) FROM t", &["1,6", "2,", "3,"]),
+            ("SELECT t.id, (SELECT sum(t.xs[k]) FROM unnest(generate_series(1, CAST(array_length(t.xs, 1) AS BIGINT))) AS k(k)) FROM t", &["1,6", "2,", "3,"]),
             // (a subquery of the FROM that only lists the function's rows is written as the function is: Rails reads a key's columns so)
             ("SELECT t.id, (SELECT max(x.e) FROM (SELECT k, t.xs[k] AS e FROM generate_series(1, t.n) AS k) x) FROM t", &["1,2", "2,", "3,"]),
             ("SELECT t.id, (SELECT max(x.n + x.k) FROM (SELECT k, t.n FROM generate_series(1, t.n) AS k) x) FROM t", &["1,4", "2,2", "3,6"]),
