@@ -1528,18 +1528,30 @@ pub fn numbered(sql: &str) -> Vec<(std::ops::Range<usize>, usize)> {
     out
 }
 
-/// `sql` with each edit `(start, end, with)` (byte ranges) made, applied from the end; None when two overlap.
+/// `sql` with each edit `(start, end, with)` (byte ranges) made, two at one place in the order given; None when two overlap.
+/// Written once from its start: an INSERT's 60,000 parameters are as many edits, and one after another moved the rest of
+/// the text for each.
 pub fn spliced(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<String> {
     edits.sort_by_key(|e| e.0);
     if edits.windows(2).any(|w| w[0].1 > w[1].0) {
         return None;
     }
-    let mut out = sql.to_string();
-    for (a, b, with) in edits.into_iter().rev() {
-        out.replace_range(a..b, &with);
+    let (mut out, mut at) = (String::with_capacity(sql.len() + edits.iter().map(|e| e.2.len()).sum::<usize>()), 0);
+    for (a, b, with) in edits {
+        out.push_str(&sql[at..a]);
+        out.push_str(&with);
+        at = b;
     }
+    out.push_str(&sql[at..]);
     Some(out)
 }
+
+/// The regex of a look over a whole statement (`might it hold a FROM first?`), each `\b` in `pattern` between ASCII letters
+/// alone. In a text with one letter outside ASCII, a Unicode `\b` sends the regex crate to its slowest engine: a value of
+/// 1 MB with an emoji in it took 1.5 s, two thirds of it in four such looks. A look may then say yes where the word goes on
+/// in such a letter (`éfrom`), and what it stands before reads the text itself: no pattern whose match is the answer
+/// belongs here.
+pub fn look(pattern: &str) -> regex::Regex { regex::Regex::new(&pattern.replace(r"\b", r"(?-u:\b)")).expect("a regex") }
 
 /// Bytes for the places sqlparser gives tokens and nodes: lines from 1, columns from 1 counted in characters.
 pub struct Offsets<'a> {
@@ -1968,6 +1980,30 @@ mod tests {
         let sql = "SELECT $1, '$2', 'it''s $3', \"$4\", a$5, $6a, $$ $7 $$, $q$ $8 $q$ -- $9\n/* $10 */ $12+$13";
         let found: Vec<(&str, usize)> = numbered(sql).into_iter().map(|(r, n)| (&sql[r], n)).collect();
         assert_eq!(found, [("$1", 1), ("$12", 12), ("$13", 13)], "{sql}");
+    }
+
+    /// A text's edits are made in one pass, whatever order they come in, two at one place in the order given; 60,000 of them
+    /// in a text of 0.6 MB (an INSERT's parameters) take no time to speak of, where each moved all that stood behind it.
+    #[test]
+    fn a_texts_edits_are_made_in_one_pass() {
+        let edit = |a: usize, b: usize, with: &str| (a, b, with.to_string());
+        assert_eq!(spliced("SELECT $1, é$2", vec![edit(13, 15, "2"), edit(7, 9, "'one'"), edit(0, 0, "a"), edit(0, 0, "b")]).as_deref(), Some("abSELECT 'one', é2"));
+        assert_eq!(spliced("SELECT 1", vec![]).as_deref(), Some("SELECT 1"));
+        assert_eq!(spliced("SELECT 1", vec![edit(0, 4, ""), edit(3, 5, "")]), None, "two overlap");
+        let sql: String = (1..=60_000).map(|i| format!("(${i}),")).collect();
+        let edits = numbered(&sql).into_iter().map(|(r, n)| (r.start, r.end, format!("'{n} and more'"))).collect();
+        let t = std::time::Instant::now();
+        assert!(spliced(&sql, edits).is_some_and(|s| s.starts_with("('1 and more'),('2 and more')") && s.ends_with("('60000 and more'),")));
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+    }
+
+    /// A look finds its words in a text with letters outside ASCII, where they begin or end beside one too.
+    #[test]
+    fn a_look_reads_letters_outside_ascii_as_no_part_of_a_word() {
+        let from = look(r"(?i)\bfrom\b");
+        for (sql, seen) in [("SELECT 'é' FROM t", true), ("éfrom t", true), ("xfrom t", false), ("from_é", false), ("SELECT 'é🎉'", false)] {
+            assert_eq!(from.is_match(sql), seen, "{sql}");
+        }
     }
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 

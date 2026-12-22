@@ -73,7 +73,9 @@ impl Read {
     /// An item of an answer: a select's, a RETURNING's, or a value of a VALUES.
     fn item(&mut self, item: &impl ast::Visit) {
         let mut first = true; // (the item itself is met first)
-        let mut compared: Vec<usize> = vec![]; // (those met beside what they are compared with, their own place still to come)
+        // (those met beside what they are compared with, by how many of their own places are still to come)
+        let mut compared: HashMap<usize, usize> = HashMap::new();
+        let beside = |compared: &mut HashMap<usize, usize>, i: Option<usize>| i.into_iter().for_each(|i| *compared.entry(i).or_default() += 1);
         let _ = crate::walk::visit_expressions(item, |e| {
             if std::mem::take(&mut first) {
                 self.mark(param(e), Stands::worked_out);
@@ -81,19 +83,17 @@ impl Read {
             match e {
                 Expr::Value(_) => {
                     let Some(i) = param(e) else { return ControlFlow::Continue(()) };
-                    match compared.iter().position(|c| *c == i) {
-                        Some(at) => {
-                            compared.swap_remove(at);
-                        }
+                    match compared.get_mut(&i).filter(|n| **n > 0) {
+                        Some(n) => *n -= 1,
                         None => self.mark([i], |s| s.shown = true),
                     }
                 }
                 Expr::BinaryOp { left, op, right } if crate::pg::is_arithmetic(op) => self.mark([left, right].into_iter().filter_map(|e| param(e)), Stands::worked_out),
                 Expr::BinaryOp { left, op: Op::Eq | Op::NotEq | Op::Lt | Op::LtEq | Op::Gt | Op::GtEq, right } | Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
-                    compared.extend([left, right].into_iter().filter_map(|e| param(e)));
+                    [left, right].into_iter().for_each(|e| beside(&mut compared, param(e)));
                 }
-                Expr::Between { expr, low, high, .. } => compared.extend([expr, low, high].into_iter().filter_map(|e| param(e))),
-                Expr::InList { expr, list, .. } => compared.extend(param(expr).into_iter().chain(list.iter().filter_map(param))),
+                Expr::Between { expr, low, high, .. } => [expr, low, high].into_iter().for_each(|e| beside(&mut compared, param(e))),
+                Expr::InList { expr, list, .. } => std::iter::once(expr.as_ref()).chain(list).for_each(|e| beside(&mut compared, param(e))),
                 Expr::UnaryOp { expr, .. } => self.mark(param(expr), Stands::worked_out),
                 Expr::Array(a) => self.mark(a.elem.iter().filter_map(param), Stands::worked_out),
                 Expr::Case { conditions, else_result, .. } => self.mark(conditions.iter().map(|w| &w.result).chain(else_result.as_deref()).filter_map(param), Stands::worked_out),

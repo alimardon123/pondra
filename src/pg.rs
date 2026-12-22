@@ -1722,8 +1722,8 @@ fn misfit(values: usize, name: &str, takes: usize) -> PgWireError {
 /// `sql` with each `$i` as NULL, as Describe plans a statement it hasn't the values of (each `$i` once: `$1` is not the
 /// start of `$10`): Describe's probes and `planned_columns`.
 fn nulled(sql: &str) -> String {
-    let n = (1..).take_while(|i| sql.contains(&format!("${i}"))).count();
-    crate::pg_values::substitute(sql, &vec!["NULL".to_string(); n])
+    let edits = crate::text::numbered(sql).into_iter().filter(|(_, i)| *i > 0).map(|(r, _)| (r.start, r.end, "NULL".to_string())).collect();
+    crate::text::spliced(sql, edits).unwrap_or_else(|| sql.to_string())
 }
 
 /// Postgres's command tag for a statement of `kind` that changed or sent `rows` (`INSERT 0 3`, `UPDATE 2`, `CREATE TABLE`).
@@ -2871,7 +2871,7 @@ fn values_of(portal: &Portal<Prepared>, params: &Params, described: bool) -> PgW
 /// text that reads its literals, and in a write that answers no rows.
 fn samples(statement: &StoredStatement<Prepared>, params: &Params) -> PgWireResult<Values> {
     let sql = &statement.statement.sql;
-    if reads_literals(sql) || crate::statement::writes_rows(sql) && !crate::text::contains_ci(sql, "returning") {
+    if reads_literals(sql) || writes_alone(sql) {
         return Ok(Values::new());
     }
     let mut values = Values::with_capacity(params.types.len());
@@ -2928,6 +2928,10 @@ fn read_as(given: Option<Type>, inferred: Option<&Type>, binary: bool) -> (Type,
 /// Does `sql` read its literals in its text before any run binds a value: a COPY's query (`Copy::of`), a read of Postgres's
 /// catalog, whose rewrite reads them (`pg_said`)? A Bind's values go into such a text by their places (`bound`).
 fn reads_literals(sql: &str) -> bool { Copy::of(sql).is_some() || crate::pg_catalog::wanted(sql) }
+
+/// Is `sql` a write of rows with no RETURNING, which answers no columns whatever its values are? Its Describe says so from
+/// this alone: an INSERT of 30,000 rows had its 60,000 values written into its text and was parsed again for it.
+fn writes_alone(sql: &str) -> bool { crate::statement::writes_rows(sql) && !crate::text::contains_ci(sql, "returning") }
 
 /// `sql` with `$1`, `$2`… replaced by `values` (`values_of`), for what plans or reads a text with no values beside it (a
 /// Describe's plan, an empty answer's columns, a COPY's query, a read of Postgres's catalog): by its tree, as its Execute's
@@ -3597,6 +3601,9 @@ impl Backend {
     /// `run` reads it (`statement::described_here`), and a query is planned here, with Postgres's catalog where it reads it.
     async fn describe(&self, sql: &str, written: &str, values: &Values, format: &Format, spots: bool) -> PgWireResult<(Vec<FieldInfo>, Columns)> {
         use crate::statement::Described;
+        if writes_alone(written) {
+            return Ok((vec![], Columns::None));
+        }
         let client = written;
         let explained = self.explained(sql, values)?;
         let sql = explained.as_ref().map_or(sql, |e| e.text.as_str());
@@ -3767,7 +3774,8 @@ fn number_type(n: &str) -> Type {
 /// of the type it is cast to there: a client sends a value for each it wrote.
 fn unplanned(said: &str, sql: &str, n: usize) -> Vec<Type> {
     let mut types = vec![Type::TEXT; n];
-    if (1..=n).any(|i| !sql.contains(&format!("${i}"))) {
+    let kept: std::collections::HashSet<usize> = crate::text::numbered(sql).into_iter().map(|(_, i)| i).collect(); // (read once: an INSERT's rows bring 60,000)
+    if (1..=n).any(|i| !kept.contains(&i)) {
         cast_types(said, &mut types, |_| false);
     }
     types
@@ -4416,7 +4424,26 @@ mod tests {
     fn each_parameter_is_null_where_describe_plans_it() {
         assert_eq!(nulled("SELECT * FROM t WHERE a = $1 AND b = $2"), "SELECT * FROM t WHERE a = NULL AND b = NULL");
         assert_eq!(nulled("SELECT 1"), "SELECT 1");
-        assert_eq!(nulled("SELECT $1 || $10"), "SELECT NULL || $10");
+        assert_eq!(nulled("SELECT $1 || $10, '$2', $0"), "SELECT NULL || NULL, '$2', $0");
+    }
+
+    /// What a statement's Describe and Bind read of its parameters is read once for them all: with 60,000 (an INSERT's of two
+    /// columns, an `IN`'s) each was looked for from the text's start, seconds in all. A write with no RETURNING is described
+    /// from its text alone.
+    #[test]
+    fn many_parameters_are_read_once() {
+        let list = (1..=60_000).map(|i| format!("${i}")).collect::<Vec<_>>().join(", ");
+        let query = format!("SELECT a IN ({list}) FROM t WHERE a IN ({list})");
+        let read = crate::pg_types::one(&query).expect("a query");
+        let t = std::time::Instant::now();
+        assert!(!nulled(&query).contains('$'));
+        assert_eq!(unplanned(&query, &query, 60_000).len(), 60_000);
+        assert_eq!(takes(&query), Some(60_000));
+        assert!(crate::pg_params::stands(&read).iter().all(|s| !s.shown), "each beside what it is compared with");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+        for (sql, alone) in [("INSERT INTO t VALUES ($1)", true), ("/* a */ delete from t", true), ("UPDATE t SET a = 1 RETURNING a", false), ("SELECT 1", false), ("EXPLAIN INSERT INTO t VALUES (1)", false)] {
+            assert_eq!(writes_alone(sql), alone, "{sql}");
+        }
     }
 
     #[test]

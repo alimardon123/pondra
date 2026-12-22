@@ -561,13 +561,13 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
     if odd_uuid {
         return true;
     }
-    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?i)(?:::|\bas)\s*"?([a-z_][a-z0-9_]*)"?\s*(?:[.]\s*"?([a-z_][a-z0-9_]*))?|\b(?:enum_(?:range|first|last)|pg_typeof)\s*\("#).expect("a regex"));
+    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r#"(?i)(?:::|\bas)\s*"?([a-z_][a-z0-9_]*)"?\s*(?:[.]\s*"?([a-z_][a-z0-9_]*))?|\b(?:enum_(?:range|first|last)|pg_typeof)\s*\("#));
     const BUILT_IN: &[&str] = &["int", "integer", "bigint", "smallint", "tinyint", "int2", "int4", "int8", "hugeint", "ubigint", "uinteger", "usmallint", "utinyint", "float", "float4",
         "float8", "real", "double", "decimal", "numeric", "dec", "text", "varchar", "char", "character", "string", "bpchar", "bool", "boolean", "date", "time", "timestamp", "timestamptz",
         "datetime", "interval", "json", "jsonb", "uuid", "bytea", "blob", "binary", "varbinary", "bytes", "regclass", "regtype", "regproc", "regnamespace", "oid", "name", "variant", "bit"];
     // (a name after AS is a type only in a cast's parentheses: `SELECT x AS mood` names a column, `CAST(x AS mood)` a type)
     // (and only a text with a cast's call is tokenized to tell, once for all its AS: most have none)
-    static CAST_CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:try_|safe_)?cast\s*\(").expect("a regex"));
+    static CAST_CALL: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r"(?i)\b(?:try_|safe_)?cast\s*\("));
     let calls = std::cell::OnceCell::new();
     let mut casts: Option<CastAses> = None;
     let mut a_type = |c: &regex::Captures| c.get(0).is_some_and(|m| m.as_str().starts_with("::") || (*calls.get_or_init(|| CAST_CALL.is_match(sql)) && casts.get_or_insert_with(|| CastAses::of(sql)).as_at(m.start())));

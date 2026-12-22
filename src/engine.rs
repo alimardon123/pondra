@@ -765,7 +765,8 @@ fn bound(plan: LogicalPlan, params: &Params) -> anyhow::Result<LogicalPlan> {
     }
     #[cfg(feature = "lake")] // (a page's doors send none)
     {
-        let mut missing: Vec<String> = plan.get_parameter_names()?.into_iter().filter(|n| !params.iter().any(|(k, _)| n.strip_prefix('$') == Some(k.as_str()))).collect();
+        let given: std::collections::HashSet<&str> = params.iter().map(|(k, _)| k.as_str()).collect(); // (an `IN` of 30,000 names each)
+        let mut missing: Vec<String> = plan.get_parameter_names()?.into_iter().filter(|n| !n.strip_prefix('$').is_some_and(|n| given.contains(n))).collect();
         if !missing.is_empty() {
             missing.sort(); // (a set's: said in one order)
             return Err(crate::routines::unbound(&missing, None));
@@ -1169,6 +1170,12 @@ mod tests {
         assert_eq!(ids, [3]);
         let Err(e) = sql_from(&ctx, sql, None, &params[1..]).await else { panic!("planned with no value for $1") };
         assert_eq!(crate::codes::of(&e), "42P02");
+        // (each value is found by its name, not looked for among them all: an `IN` of 30,000 took seconds here)
+        let plan = ctx.state().create_logical_plan(&format!("SELECT 1 WHERE 7 IN ({})", (1..=30_000).map(|i| format!("${i}")).collect::<Vec<_>>().join(", "))).await.unwrap();
+        let params: Vec<_> = (1..=30_000).map(|i: i64| (i.to_string(), ScalarValue::Int64(Some(i)))).collect();
+        let t = std::time::Instant::now();
+        assert!(bound(plan, &params).unwrap().get_parameter_names().unwrap().is_empty());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
     /// A query through `sql_from` answers as before, on the copy it was planned with. `SET`, `PREPARE` + `EXECUTE` and

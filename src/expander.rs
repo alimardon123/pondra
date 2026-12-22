@@ -211,12 +211,11 @@ pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*Parser::new(&Ge
 /// (`INSERT INTO t [(a, b)] FROM u`) or a side of a UNION, INTERSECT or EXCEPT). One it misses is planned with no
 /// columns, so an INSERT's rows were all NULL (12-01: `INSERT INTO t FROM (SELECT 2 AS id)` wrote a row of NULLs).
 pub(crate) static FROM_FIRST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(concat!(
+    crate::text::look(concat!(
         r#"(?is)(?:^|[(;]|\bas|\b(?:union|intersect|except)(?:\s+(?:all|distinct))?"#,
         r#"|\binsert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*(?:\s*\([^()]*\))?)"#,
         r"\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*from\b"
     ))
-    .expect("a regex")
 });
 
 /// DuckDB's `FROM t` with no SELECT is `SELECT * FROM t` (DataFusion took it as no columns at all).
