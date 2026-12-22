@@ -14,7 +14,9 @@
 //! job's producer.
 //!
 //! Statements sent as one with no `BEGIN` (a Query of several, a script) are in their session's implicit block (`Block`), which
-//! keeps their settings and a temporary table's ON COMMIT to their end, and no rows: each still commits as it ends.
+//! keeps their settings and a temporary table's ON COMMIT to their end. At the Postgres door (a Query of several, a pipeline)
+//! their writes are one transaction too, begun by the first of them (`together`) and landed at their end (`land`); one it can't
+//! hold lands what came before it and commits by itself (`apart`): ADR-084. A script's elsewhere each commit as they end.
 //!
 //! A failed statement fails the transaction: until `ROLLBACK` (or `COMMIT`), every statement is refused with 25P02. A plain
 //! CREATE TABLE is the transaction's until COMMIT (`kept_ddl`, `Made`), the rest of DDL runs at once (`ddl_at_once`);
@@ -327,6 +329,7 @@ struct Txn {
     by: Option<crate::log::By>, // who made its rows: its first write's that went through (`first_author`), sent with its COMMIT (`Commit::by`, W1)
     owed: Owed,             // what its end leaves to do in its session
     alone: bool,            // one write's own (`as_one`): its session's implicit block, where it has one, keeps what it owes (`owing`)
+    implicit: Option<Implicit>, // the statements' of an implicit block (`together`): none to a transaction's words, and a BEGIN makes it its client's
 }
 
 /// What an end leaves to do in its session (`After`): an open transaction's, or an implicit block's (`Block`).
@@ -389,17 +392,41 @@ impl Drop for After<'_> {
 /// A session's implicit block: what statements that run as one leave to do in their session at their end, where no BEGIN is
 /// open, as Postgres's implicit transaction block has it. They are a simple Query's, a pipeline's up to its Sync, a script's,
 /// a DO's or a procedure's. At its end what SET LOCAL set goes back, an error's undoes the plain SETs too, and a temporary
-/// table's ON COMMIT is done (`After`); a BEGIN in it takes what it owes (`begin`), as the transaction it then is. It holds
-/// no rows: each statement in it still commits as it ends. It is the request's, which carries it as it runs
-/// (`temp::Named::block`), not the session's: another request of the session at the same time has its own.
+/// table's ON COMMIT is done (`After`); a BEGIN in it takes what it owes (`begin`), as the transaction it then is. The Postgres
+/// door's holds its statements' writes too, in a transaction the first of them begins (`together`, ADR-084); any other's each
+/// commit as they end. It is the request's, which carries it as it runs (`temp::Named::block`), not the session's: another
+/// request of the session at the same time has its own.
 #[derive(Default)]
 pub struct Block {
     owed: std::sync::Mutex<Owed>,
     owes: AtomicBool,    // `owed` has something: an end that leaves nothing to do reads this alone
     several: AtomicBool, // several statements run in it: a SET LOCAL among them is no mistake (`lone`)
+    begins: AtomicBool,  // more is sent behind the statement that runs: the first write begins their transaction (`together`)
+    open: AtomicBool,    // that transaction is in the book, or being sent (`Implicit`)
+    nth: AtomicU64,      // how many of its statements have begun, the one that runs among them
+    apart: AtomicBool,   // the one that runs commits by itself (`apart`)
+    stays: AtomicU64,    // how many of them, from the first, are past undoing: what they wrote is written (`Opened::written`)
+}
+
+/// The mark of a transaction that block `.0`'s statements began (`together`): the block says `open` while this lives, whatever
+/// ends the transaction. Its door looks at that alone, so a statement sent by itself pays a load for it.
+struct Implicit(Arc<Block>);
+
+impl Drop for Implicit {
+    fn drop(&mut self) { self.0.open.store(false, Ordering::SeqCst); }
 }
 
 impl Block {
+    /// The transaction its statements began (`together`), taken out of the book of session `s`. None: none is open.
+    fn taken(self: &Arc<Self>, at: &crate::temp::Sessions, s: &str) -> Option<Txn> {
+        if !self.open.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut book = at.book.lock().unwrap();
+        let ours = book.txns.get(s).and_then(|t| t.implicit.as_ref()).is_some_and(|i| Arc::ptr_eq(&i.0, self));
+        if ours { book.txns.remove(s) } else { None }
+    }
+
     fn owe<R>(&self, f: impl FnOnce(&mut Owed) -> R) -> R {
         let mut owed = self.owed.lock().unwrap();
         let out = f(&mut owed);
@@ -446,15 +473,55 @@ impl Opened {
     /// Whether what runs next was sent as several statements, or as one, whose SET LOCAL is warned of (`lone`).
     pub fn several(&self, yes: bool) { self.block.several.store(yes, Ordering::Relaxed); }
 
+    /// The next statement runs in it now. `more`: others were sent behind it, so if it writes it begins their transaction
+    /// (`together`); a statement sent alone, or the last with none begun before it, runs as it does outside a block.
+    #[cfg(feature = "doors")]
+    pub fn begins(&self, more: bool) {
+        self.block.nth.fetch_add(1, Ordering::Relaxed);
+        self.block.apart.store(false, Ordering::Relaxed);
+        self.block.begins.store(more, Ordering::SeqCst);
+    }
+
+    /// The statement `begins` said went through: one that committed by itself (`apart`) is written, whatever comes after it.
+    #[cfg(feature = "doors")]
+    pub fn ran(&self) {
+        if self.block.apart.swap(false, Ordering::Relaxed) {
+            self.block.stays.store(self.block.nth.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
+    /// Does it hold writes to land (`land`)?
+    #[cfg(feature = "doors")]
+    pub fn open(&self) -> bool { self.block.open.load(Ordering::SeqCst) }
+
+    /// What an error that ends its statements leaves written, said for its client: those up to the last that committed by
+    /// itself (`apart`). None: nothing, as Postgres leaves it.
+    #[cfg(feature = "doors")]
+    pub fn written(&self) -> Option<String> {
+        let first = match self.block.stays.load(Ordering::Relaxed) {
+            0 => return None,
+            1 => "statement".to_string(),
+            n => format!("{n} statements"),
+        };
+        Some(format!("what the first {first} sent with it wrote stays written: one that a transaction can't hold commits by itself, and what came before it too"))
+    }
+
     /// How many times the session's settings have changed since it was opened (`watching`): a door that tells its client what
     /// changed looks no further while it stands (`pg::Backend::report`), whatever other sessions set.
     #[cfg(feature = "doors")]
     pub fn changes(&self) -> u64 { self.changes.as_ref().map_or(0, |c| c.load(Ordering::Acquire)) }
 
     /// Its statements are over, `done` or ended by an error: what they left is done (`Block::end`). One that left nothing pays
-    /// a load and a compare.
+    /// a load and a compare. What they wrote and has not landed (`land`) is dropped, its row locks let go: an error's, a
+    /// cancelled one's, or a client's that went.
     pub fn end(&self, done: bool) {
         self.several(false);
+        self.block.begins.store(false, Ordering::SeqCst); // (first: one stopped and still on its way out begins none after this, `start`)
+        if let Some(t) = self.block.taken(&self.at, &self.s) {
+            release_txn(&t);
+        }
+        self.block.nth.store(0, Ordering::Relaxed);
+        self.block.stays.store(0, Ordering::Relaxed);
         self.block.end(&self.at, &self.s, done);
     }
 }
@@ -613,6 +680,17 @@ impl Alter {
         };
         // (`false`: a kept RENAME refuses while a view names the column; `ddl_now` at once carries such views: `alter_column`)
         Ok(crate::ddl::column_changed(lake, name, m, self.column(), change, false).await?.map(|_| Default::default()))
+    }
+
+    /// Does it go through by itself on `name`'s entry `base`, where what names the column follows it (`ddl::column_changed`'s
+    /// `carry`)?
+    async fn carries(&self, lake: &Lake, name: &str, base: &TableMeta) -> bool {
+        let change = match self {
+            Alter::Rename { to, .. } => crate::ddl::Change::Rename(to.clone()),
+            Alter::Drop { if_exists, .. } => crate::ddl::Change::Drop { if_exists: *if_exists },
+            _ => return false,
+        };
+        Box::pin(crate::ddl::column_changed(lake, name, &mut base.clone(), self.column(), change, true)).await.is_ok()
     }
 
     /// A column's ALTER as a transaction keeps it, for the kinds it keeps (not SET NOT NULL: T3c).
@@ -831,6 +909,10 @@ fn at<R>(s: &str, f: impl FnOnce(&mut Txn) -> R) -> Option<R> {
     crate::temp::here().and_then(|n| at_in(&n.at, s, f))
 }
 
+/// `at`, for a transaction its client began: one an implicit block's statements began (`together`) is none to a transaction's
+/// words, nor to what its client is told of it, as Postgres has it.
+fn at_begun<R>(s: &str, f: impl FnOnce(&mut Txn) -> R) -> Option<R> { at(s, |t| t.implicit.is_none().then(|| f(t))).flatten() }
+
 /// `at` for the current session.
 fn with_txn<R>(f: impl FnOnce(&mut Txn) -> R) -> Option<R> { at(&crate::temp::current()?, f) }
 
@@ -852,6 +934,9 @@ pub fn repeatable() -> Option<u64> { with_txn(|t| (t.level == Level::Repeatable)
 
 /// Is a transaction open in this session, ended by the idle timeout or not? Its statements go through `gate`.
 pub fn open() -> bool { crate::temp::SESSION.try_with(|s| s.as_ref().is_some_and(|n| held(&n.at, &n.name))).unwrap_or(false) }
+
+/// Is a transaction open that its client began (`at_begun`)?
+pub fn begun() -> bool { crate::temp::current().and_then(|s| at_begun(&s, |_| ())).is_some() }
 
 /// A write's column lineage, kept by the session's open transaction until its COMMIT notes it (`commit`), so a ROLLBACK
 /// (or one to a savepoint before it) notes nothing. Given back when no transaction keeps the write's rows (none open, or
@@ -1303,10 +1388,23 @@ pub fn stored_as(lake: &Lake, name: &str) -> Option<String> {
 /// other name, and for a table its CREATE TABLE made under a hidden name (T9: nobody else writes or reads that one, so its
 /// rows are kept under the name and written to it at COMMIT before it is named, `made_rows`).
 pub async fn renamed_first(app: &crate::app::App, name: &str) -> Result<Option<String>> {
-    if !with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name && !r.made)).unwrap_or(false) {
+    if !renamed_there(name) {
         return Ok(None);
     }
     Ok(Box::pin(made_at_once(app, &[])).await?.map(|ran| crate::rules::txn::ran_before_write(name, &ran)))
+}
+
+/// Did this session's transaction rename a table that was there before it to `name`?
+pub fn renamed_there(name: &str) -> bool { with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name && !r.made)).unwrap_or(false) }
+
+/// Is `table`, as a statement names it, one this session's transaction renamed, or its CREATE TABLE made under a hidden name
+/// (`Renamed`)?
+pub async fn renamed_here(lake: &Lake, table: &str) -> Result<bool> {
+    if with_txn(|t| t.kept.renamed.is_empty()).unwrap_or(true) {
+        return Ok(false);
+    }
+    let (other, name) = crate::ddl::resolve(lake, table).await?;
+    Ok(other.is_none() && with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name)).unwrap_or(false))
 }
 
 /// A write kept for `name`, a table transaction `t` renamed and not yet at once (`keep`, `keep_load`): never, as each write
@@ -1511,7 +1609,11 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
         ensure!(if_not_exists, crate::rules::alter::has_column(&name, &column));
         return unchanged();
     }
-    let Some((_, readers)) = alter.made(lake, &name, &mut m).await? else { return unchanged() };
+    let made = alter.made(lake, &name, &mut m).await;
+    if made.is_err() && sent_together() && alter.carries(lake, &name, &base).await {
+        return Ok(None); // (the views and the grants that name the column follow it by itself, not in a transaction: `apart`)
+    }
+    let Some((_, readers)) = made? else { return unchanged() };
     if !readers.is_empty() {
         return Ok(None); // (they'd read its columns anew at COMMIT, and the transaction's statements read them as they are: at once)
     }
@@ -1712,7 +1814,9 @@ async fn rename_kept(lake: &Lake, name: &str, to: &str, binding: Option<crate::d
     crate::ddl::unclaimed(lake, &to).await?;
     if meta.is_some() {
         crate::ddl::renamable(lake, &name).await?; // (met again at COMMIT, `write_changes`)
-        crate::ddl::renamed_alone(lake, &name).await?;
+        if let Err(e) = crate::ddl::renamed_alone(lake, &name).await {
+            return if sent_together() { Ok(None) } else { Err(e) }; // (by itself, the links that name it follow it: `apart`)
+        }
     }
     with_txn(|t| match (t.kept.renamed.iter().position(|r| r.to == name), meta) {
         (Some(i), _) if t.kept.renamed[i].from == to => drop(t.kept.renamed.remove(i)),
@@ -1853,11 +1957,11 @@ pub async fn command(app: &crate::app::App, word: &str, sql: &str) -> Result<(&'
 /// begins none. Outside a transaction it is refused (25P01).
 async fn chained(app: &crate::app::App, s: &str, word: &str, end: &str) -> Result<(&'static str, Option<String>)> {
     let at = crate::temp::here().context(NO_SESSION)?.at;
-    let modes = at.book.lock().unwrap().txns.get(s).map(|t| (t.level, t.read_only));
+    let modes = at.book.lock().unwrap().txns.get(s).filter(|t| t.implicit.is_none()).map(|t| (t.level, t.read_only));
     let Some((level, read_only)) = modes else { return Err(crate::rules::txn::outside(word)) };
     leader_needed(app)?; // (asked before the end: what can't begin the next leaves this one as it is)
     let ended = word_in(app, s, end, "").await?;
-    start(app, s, level, read_only, None, false);
+    start(app, s, level, read_only, None, false, None);
     Ok(ended)
 }
 
@@ -1885,8 +1989,9 @@ pub async fn protocol(app: &crate::app::App, word: &str) -> Result<(&'static str
 async fn word_in(app: &crate::app::App, s: &str, word: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let at = crate::temp::here().context(NO_SESSION)?.at; // (the request's node's sessions: its transactions)
     // (an idle end: a COMMIT must not say its writes landed; a transaction word ends the refusal)
+    let implicit = block().is_some_and(|b| b.open.load(Ordering::SeqCst)); // (a transaction the statements sent with it began, which is none to it)
     if let Some(idle) = ended(s) {
-        if word == "COMMIT" {
+        if word == "COMMIT" || implicit && word != "ROLLBACK" {
             end(&at, s);
             return Err(idle.commit());
         }
@@ -1903,22 +2008,26 @@ async fn word_in(app: &crate::app::App, s: &str, word: &str, sql: &str) -> Resul
         "SAVEPOINT" => savepoint(s, sql),
         "RELEASE" => release_savepoint(s, sql),
         "ROLLBACK TO" => rollback_to(s, sql),
-        "ROLLBACK" if held(&at, s) => {
+        "ROLLBACK" if held(&at, s) && !implicit => {
             end(&at, s);
             Ok(("ROLLBACK", None))
         }
         "ROLLBACK" => {
+            end(&at, s); // (what the statements sent before it wrote is undone, as Postgres undoes it)
             crate::statement::durably(app).await?; // (what came before it is written, and may have asked it in the block that ends here)
             settled(false);
             Ok(("ROLLBACK", Some(crate::rules::txn::NONE_OPEN.into())))
         }
-        _ => commit(app, s).await.map(|(tag, warning, _)| (tag, warning)),
+        _ => {
+            land(app).await?; // (what the statements sent before it wrote: then none is open, and it warns so, as Postgres does)
+            commit(app, s).await.map(|(tag, warning, _)| (tag, warning))
+        }
     }
 }
 
-/// Runs `f` on the session's open transaction (25P01 outside one), answering `tag`.
+/// Runs `f` on the transaction the session's client began (25P01 outside one), answering `tag`.
 fn on_open(s: &str, what: &str, tag: &'static str, f: impl FnOnce(&mut Txn) -> Result<()>) -> Result<(&'static str, Option<String>)> {
-    at(s, f).unwrap_or_else(|| Err(crate::rules::txn::outside(what))).map(|()| (tag, None))
+    at_begun(s, f).unwrap_or_else(|| Err(crate::rules::txn::outside(what))).map(|()| (tag, None))
 }
 
 /// `SAVEPOINT name` (ADR-067 §9): a mark in the transaction's kept writes, which `ROLLBACK TO` returns to.
@@ -2014,12 +2123,16 @@ struct Idle {
 impl Idle {
     /// Session `s`'s limit, in `at`: read before the book is locked, so the sessions' lock and the book's are never held together.
     fn of(at: &crate::temp::Sessions, s: &str) -> Idle {
-        let node = Idle { after: idle_limit(), by: "PONDRA_TXN_IDLE_SECS" };
+        let node = Idle::node();
         match crate::set::shown_by(at, s, IDLE_SETTING).as_deref().and_then(crate::settings::limit) {
             Some(after) if after < node.after => Idle { after, by: IDLE_SETTING },
             _ => node,
         }
     }
+
+    /// The node's own limit: all that bounds a transaction its client didn't begin (`together`), as Postgres counts a session
+    /// idle in a transaction from a ReadyForQuery, which ends that one.
+    fn node() -> Idle { Idle { after: idle_limit(), by: "PONDRA_TXN_IDLE_SECS" } }
 
     /// This limit, as its node's stop names it: the stop ended the transaction, not its idle time (`stop`).
     #[cfg(feature = "doors")]
@@ -2062,10 +2175,22 @@ fn leader_needed(app: &crate::app::App) -> Result<()> {
 fn begin(app: &crate::app::App, s: &str, sql: &str, protocol: bool) -> Result<(&'static str, Option<String>)> {
     leader_needed(app)?;
     let (level, read_only) = plan(&begin_modes(sql)?)?;
-    let level = level.map_or_else(default_level, Ok)?;
-    let read_only = read_only.unwrap_or_else(default_read_only);
-    if !start(app, s, level, read_only, None, protocol) {
-        return Ok(("BEGIN", Some(crate::rules::txn::ALREADY.into())));
+    // (what the statements sent before it wrote is the client's transaction's from here, at the level it was written at)
+    let joined = at(s, |t| {
+        if t.implicit.is_none() {
+            return Ok(false);
+        }
+        if level.is_some_and(|l| l != t.level) {
+            return Err(crate::codes::coded("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query"));
+        }
+        (t.read_only, t.implicit) = (read_only.unwrap_or(t.read_only), None);
+        Ok(true)
+    });
+    if !joined.unwrap_or(Ok(false))? {
+        let level = level.map_or_else(default_level, Ok)?;
+        if !start(app, s, level, read_only.unwrap_or_else(default_read_only), None, protocol, None) {
+            return Ok(("BEGIN", Some(crate::rules::txn::ALREADY.into())));
+        }
     }
     // (what the statements sent before it in the same Query or script SET is the transaction's from here, as Postgres's BEGIN
     // makes its implicit block the client's: a ROLLBACK undoes it, and a SET LOCAL holds until the COMMIT)
@@ -2078,19 +2203,28 @@ fn begin(app: &crate::app::App, s: &str, sql: &str, protocol: bool) -> Result<(&
 /// Opens a transaction for session `s` (false: it has one). Its snapshot is taken at its first statement (as Postgres
 /// takes it: `gate`), so this is a placeholder until then. Starts the upkeep loop if none runs. Its id is new each time; a
 /// `job` names its commit instead (`alone`). `protocol`: Flight SQL began it (`protocol`). The transaction is in the app's
-/// node's sessions (none: it doesn't start, as there is no book to keep it in).
-fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Option<String>, protocol: bool) -> bool {
+/// node's sessions (none: it doesn't start, as there is no book to keep it in). `implicit`: the block whose statements it is
+/// (`together`); it doesn't start either once they are over.
+fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Option<String>, protocol: bool, implicit: Option<&Arc<Block>>) -> bool {
     let Some(at) = crate::temp::sessions(&app.lake) else { return false };
-    let idle = Idle::of(&at, s);
+    let idle = if implicit.is_some() { Idle::node() } else { Idle::of(&at, s) };
     let mut book = at.book.lock().unwrap();
     if book.txns.contains_key(s) {
         return false;
     }
+    // (said `open` before `begins` is read, as `Opened::end` ends `begins` before it reads `open`: one of the two sees the other)
+    let implicit = implicit.map(|b| {
+        b.open.store(true, Ordering::SeqCst);
+        Implicit(b.clone())
+    });
+    if implicit.as_ref().is_some_and(|i| !i.0.begins.load(Ordering::SeqCst)) {
+        return false;
+    }
     let id = uuid::Uuid::new_v4().simple().to_string(); // (fresh each time: a leader refuses locks to an id that ended)
     let txn = Txn {
-        id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: false, leader: leader_of(app), protocol,
+        id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: implicit.is_some(), leader: leader_of(app), protocol,
         locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
-        used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false,
+        used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit,
     };
     book.txns.insert(s.to_string(), txn);
     if idle.after < idle_limit() {
@@ -2117,7 +2251,7 @@ pub fn modes(modes: &[TransactionMode], for_session: bool) -> Result<Option<Stri
         }
         return Ok(None);
     }
-    match at(&s, |t| {
+    match at_begun(&s, |t| {
         if t.ran {
             return Err(crate::codes::coded("25001", "SET TRANSACTION must be called before any query"));
         }
@@ -2136,10 +2270,10 @@ pub fn modes(modes: &[TransactionMode], for_session: bool) -> Result<Option<Stri
 
 /// What request `n` owes at the end of what it is in, for `f` to add to: its session's open transaction's, or its own implicit
 /// block's. None: it is in neither. (A write run as a transaction of its own, `as_one`, is one statement of the block it stands
-/// in, so what it SET is the block's.)
+/// in, and a transaction the block's statements began ends with it, so what is SET in either is the block's.)
 fn owing<R>(n: &crate::temp::Named, f: impl FnOnce(&mut Owed) -> R) -> Option<R> {
     let mut book = n.at.book.lock().unwrap();
-    match book.txns.get_mut(&n.name).filter(|t| t.state == State::Open && !(t.alone && n.block.is_some())) {
+    match book.txns.get_mut(&n.name).filter(|t| t.state == State::Open && !((t.alone || t.implicit.is_some()) && n.block.is_some())) {
         Some(t) => Some(f(&mut t.owed)),
         None => n.block.as_ref().map(|b| b.owe(f)),
     }
@@ -2210,6 +2344,72 @@ pub fn forgotten() {
     }
 }
 
+/// Is the statement one of several sent to the Postgres door as one, whose writes land together: a transaction of theirs is open,
+/// or its write begins one (`together`)? Not in a transaction of its client's, nor in one that runs by itself (`apart`). Asked of
+/// every write: two loads for one sent alone.
+pub fn sent_together() -> bool {
+    let asks = |b: &Block| (b.open.load(Ordering::SeqCst), b.begins.load(Ordering::SeqCst));
+    let block = crate::temp::SESSION.try_with(|s| s.as_ref()?.block.as_deref().map(asks)).ok().flatten();
+    block.is_some_and(|(its, begins)| (its || begins && !open()) && !once())
+}
+
+/// Puts the write that comes next in the transaction of the statements sent with it (`sent_together`), begun here if it is the
+/// first, at the session's level and access mode, as Postgres begins an implicit one. Its rows are kept there as any
+/// transaction's are, and land with the rest (`land`).
+pub fn together(app: &crate::app::App) -> Result<()> {
+    let n = crate::temp::here().context(NO_SESSION)?;
+    let Some(b) = n.block.as_ref().filter(|b| !b.open.load(Ordering::SeqCst)) else {
+        return ended(&n.name).map_or(Ok(()), |idle| Err(idle.ended())); // (its node's stop ended it since: never written by itself after)
+    };
+    if !start(app, &n.name, default_level().unwrap_or(Level::Committed), default_read_only(), None, false, Some(b)) {
+        return Err(crate::codes::coded("57014", "canceling statement due to user request")); // (the statements ended while this one ran: nobody waits for it)
+    }
+    Ok(())
+}
+
+/// Lands what the statements sent as one have written so far, in one commit, as their COMMIT: at their end, at a COMMIT among
+/// them, and before one of them that commits by itself (`apart`). Whether there was anything. An error is the commit's, and
+/// nothing of it is written: refused, or ended while it sat idle.
+pub async fn land(app: &crate::app::App) -> Result<bool> {
+    let taken = crate::temp::here().and_then(|n| n.block.as_ref()?.taken(&n.at, &n.name));
+    let Some(mut t) = taken else { return Ok(false) };
+    if t.state != State::Open {
+        return Err(t.idle.commit());
+    }
+    if let Some(why) = t.failed.take() {
+        release_txn(&t);
+        return Err(aborted(&why));
+    }
+    let wrote = !only_read(&t);
+    send(app, t).await?;
+    if wrote {
+        crate::statement::durably(app).await?; // (as each would have asked it, sent alone)
+    }
+    crate::cursors::sweep(); // (as after a COMMIT)
+    Ok(wrote)
+}
+
+/// The statement about to run can't be held in the transaction of those sent with it: what they wrote so far lands, and it runs
+/// as it does sent alone, each of its commits its own; what is sent after it begins another. So nothing that runs alone is refused
+/// for what it was sent with, and an error after it says what stays written (`Opened::written`). Nothing where it is in none.
+/// (Boxed where it is made: the statements that ask it hold none of a commit's.)
+pub fn apart(app: &crate::app::App) -> futures::future::BoxFuture<'_, Result<()>> {
+    Box::pin(async move {
+        if !sent_together() {
+            return Ok(());
+        }
+        let landed = land(app).await?;
+        if let Some(b) = block() {
+            b.begins.store(false, Ordering::SeqCst); // (till the next one: `Opened::begins`)
+            b.apart.store(true, Ordering::Relaxed);
+            if landed || b.stays.load(Ordering::Relaxed) > 0 {
+                b.stays.store(b.nth.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Runs `work`, several statements or a routine's body, as one implicit block of its session (`Block`): its own, ended as
 /// `work` ends, or part of the one the request is in already (its Postgres connection's, a script's around it), whose end is
 /// that one's. Outside a session `work` just runs, since nothing it sets is kept.
@@ -2275,16 +2475,20 @@ fn default_read_only() -> bool {
 /// A statement in progress in a session's transaction (`next`): while it lives, the transaction isn't idle, and when it
 /// ends the idle time starts again. It names the transaction it began in, so a statement that outlived its transaction
 /// doesn't count against the next one.
-pub struct Busy(Option<(Arc<crate::temp::Sessions>, String, String)>);
+pub struct Busy {
+    of: Option<(Arc<crate::temp::Sessions>, String, String)>,
+    begun: bool, // (its client began that transaction: `id`)
+}
 
 impl Busy {
-    /// The transaction this statement began in, if one was open (`began`).
-    pub fn id(&self) -> Option<String> { self.0.as_ref().map(|(_, _, id)| id.clone()) }
+    /// The transaction this statement began in, if its client had one open (`began`). None in one the statements sent with it
+    /// began (`together`): that may land before this one runs (`apart`), which then runs by itself.
+    pub fn id(&self) -> Option<String> { self.of.as_ref().filter(|_| self.begun).map(|(_, _, id)| id.clone()) }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        let Some((at, s, id)) = self.0.take() else { return };
+        let Some((at, s, id)) = self.of.take() else { return };
         let idle = Idle::of(&at, &s); // (as the statement left it: a SET of the session's idle limit holds from now)
         let mut book = at.book.lock().unwrap();
         let Some(t) = book.txns.get_mut(&s).filter(|t| t.id == id) else { return };
@@ -2341,6 +2545,7 @@ impl Drop for Talking {
 /// `Talking`). Nothing unless that transaction is open; the upkeep loop looks again now when the limit got shorter.
 fn idle_from_now(book: &mut Book, s: &str, idle: Idle) {
     let Some(t) = book.txns.get_mut(s).filter(|t| t.state == State::Open) else { return };
+    let idle = if t.implicit.is_some() { Idle::node() } else { idle };
     t.used = Instant::now();
     let shorter = idle.after < t.idle.after;
     t.idle = idle;
@@ -2349,11 +2554,11 @@ fn idle_from_now(book: &mut Book, s: &str, idle: Idle) {
     }
 }
 
-/// What the Postgres protocol says of a session's transaction in each ReadyForQuery: None out of one, else whether it takes
-/// nothing more but its end (a statement failed in it, or it ended while idle).
+/// What the Postgres protocol says of a session's transaction in each ReadyForQuery: None out of one, and in one its client
+/// didn't begin (`together`), else whether it takes nothing more but its end (a statement failed in it, or it ended while idle).
 #[cfg(feature = "doors")]
 pub fn failing(at: &crate::temp::Sessions, s: &str) -> Option<bool> {
-    at.book.lock().unwrap().txns.get(s).map(|t| t.failed.is_some() || t.state != State::Open)
+    at.book.lock().unwrap().txns.get(s).filter(|t| t.implicit.is_none()).map(|t| t.failed.is_some() || t.state != State::Open)
 }
 
 /// How many savepoints session `s`'s transaction has: none out of one.
@@ -2440,15 +2645,18 @@ fn at_work(t: &Txn, talking: bool) -> bool { t.state == State::Open && quiet_for
 /// Before each statement, at each door (ADR-067 §1, §2): the gate (`gate`). The statement runs while the guard it returns
 /// lives: a transaction with a statement in progress isn't idle, even while that statement waits for a lock.
 pub async fn next(app: &crate::app::App, sql: &str) -> Result<Busy> {
-    let busy = Busy(crate::temp::here().and_then(|n| {
+    let mut begun = false;
+    let of = crate::temp::here().and_then(|n| {
         let leader = leader_of(app);
         let id = at_in(&n.at, &n.name, |t| {
             t.busy += 1;
             t.leader = leader;
+            begun = t.implicit.is_none();
             t.id.clone()
         })?;
         Some((n.at, n.name, id))
-    }));
+    });
+    let busy = Busy { of, begun };
     gate(&app.lake, sql)?;
     Ok(busy)
 }
@@ -2591,7 +2799,8 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
                 undone.push((s.clone(), std::mem::take(&mut t.owed)));
                 gone.extend(ended_now(t));
             }
-            book.txns.retain(|_, t| !matches!(t.state, State::Ended(at) if at.elapsed() >= ENDED_FOR));
+            // (one its client didn't begin stays till its statements' end, which must hear that their rows went: `land`)
+            book.txns.retain(|_, t| t.implicit.is_some() || !matches!(t.state, State::Ended(at) if at.elapsed() >= ENDED_FOR));
             let holding: Vec<Place> = book.txns.values().filter(|t| t.locked && t.state == State::Open).map(place).collect();
             let done = book.txns.is_empty();
             if done {
@@ -2630,9 +2839,10 @@ fn is_ddl(stmt: &Stmt) -> bool {
 
 /// What a statement that runs at once in this session's open transaction gets before it runs (ADR-067 §8): None when no
 /// transaction is open, or the statement runs at once already (`at_once`). Otherwise the refusals (`writable`, and 0A000
-/// under REPEATABLE READ: its snapshot can't see what the DDL makes), and the notice to send once it has run.
+/// under REPEATABLE READ: its snapshot can't see what the DDL makes), and the notice to send once it has run. None too in a
+/// transaction its client didn't begin (`together`): it asked for none, and a temporary table's CREATE runs as it does alone.
 fn at_once_notice(word: &str) -> Result<Option<String>> {
-    if once() || snapshot().is_none() {
+    if once() || !begun() {
         return Ok(None);
     }
     writable(word)?;
@@ -3177,7 +3387,8 @@ async fn own_kept(app: &crate::app::App, stmt: &Stmt, id: &str, by: &crate::auth
 }
 
 /// One statement in a transaction: `Some` when it ran there. Its first write that goes through names the transaction's author
-/// (`first_author`); a failed one names none.
+/// (`first_author`); a failed one names none. None: no transaction is open, or none is any more (one of more rows than are
+/// locked, sent with others and no BEGIN: `apart`), and the caller runs it as outside one.
 pub fn statement<'a>(app: &'a crate::app::App, stmt: &'a Stmt, files: bool, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Option<Value>>> {
     Box::pin(async move {
         let out = statement_body(app, stmt, files, by).await?;
@@ -3213,6 +3424,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
         Stmt::InsertInto(t, _, q) => (t.clone(), Some(q.clone())), // (its column list placed below, on the entry stored_table reads)
         Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) => (stmt.table(), None),
         Stmt::Refused(code, why) => return Err(crate::codes::coded(*code, why.clone())), // (in its own words, in a transaction or out of one: 11-30 audit L11)
+        Stmt::Invalid(why) => bail!(why.clone()), // (as `run_listed` says it)
         _ => return Err(crate::codes::coded("0A000", format!("{}: not in a transaction (yet): run it outside one", stmt.table()))),
     };
     let (other, name) = crate::ddl::resolve(lake, &table).await?;
@@ -3241,9 +3453,16 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     let taken = AtomicBool::new(false);
     let l = Locks { app, name: &name, meta: &meta, owner: id.clone(), txn: true, locking, committed: rc, wait: lock_wait(), taken: &taken, scope };
     let writer = statement_writer(app, by, &name, &stored, stmt, insert.is_some())?;
-    let (old, new, at, keys) = match insert {
+    // (more rows of a keyed table than are locked, sent with other statements and no BEGIN: held till their end, another writer's
+    // change of one of them would refuse them all, where by itself it is appended at once. So it runs by itself: `apart`)
+    let unheld = |rows: usize, keys: &Option<Keys>| rows > LOCK_MAX && keys.is_none() && !meta.key.is_empty() && sent_together();
+    let ((old, new, at, keys), found) = match insert {
         Some(query) => {
             let (rows, at, keys) = insert_rows(&l, &writer, &query, snapshot, files).await?;
+            if unheld(rows.rows().num_rows(), &keys) {
+                apart(app).await?;
+                return Ok(None);
+            }
             if stored.key_checked() {
                 // A plain INSERT's keys are checked at the statement, where Postgres checks them, so a SAVEPOINT can roll the
                 // refusal back: a key this transaction's own rows hold is refused, one it took away is free (`ByKey`), and the
@@ -3253,18 +3472,21 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
                 crate::constraints::key_check_over(lake, &name, &stored, rows.rows(), &kept, false).await?;
             }
             let (rows, found) = rows.into_parts();
-            kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
-            (vec![], vec![rows], at, keys)
+            ((vec![], vec![rows], at, keys), found)
         }
         None => {
             let (changed, found) = change(&l, &writer, &stored, stmt, snapshot, scope).await?;
+            if unheld(changed.0.iter().chain(&changed.1).map(|b| b.num_rows()).sum(), &changed.3) {
+                apart(app).await?;
+                return Ok(None);
+            }
             if stored.key_checked() && sets_key(&meta, stmt) {
                 moved_keys(lake, &name, &stored, &changed.0, &changed.1, true).await?; // (at its statement, as Postgres checks it: a SAVEPOINT can roll it back)
             }
-            kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
-            changed
+            (changed, found)
         }
     };
+    kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
     crate::returning::wrote(&old, &new);
     let out = tally(&old, &new);
     keep(&name, &meta.key, old, new, writer.rules(), at, keys, &id)?;
@@ -4083,6 +4305,12 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     Ok(out)
 }
 
+/// Has transaction `t` nothing for its COMMIT to write?
+fn only_read(t: &Txn) -> bool {
+    let k = &t.kept;
+    k.made.is_empty() && k.dropped.is_empty() && k.altered.is_empty() && k.renamed.is_empty() && k.indexes.is_empty() && k.own.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty() && c.found.is_empty())
+}
+
 /// Sends the writes of transaction `t`, taken from the book, to the leader, here or over HTTP, and ends it: its locks go
 /// (`release_txn`) whatever the answer. A failed send lets go too, and the lease covers a send that never arrived.
 async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option<String>, Value)> {
@@ -4090,8 +4318,8 @@ async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option
         release_txn(&t);
         return Ok(("ROLLBACK", None, j!({})));
     }
-    if t.kept.made.is_empty() && t.kept.dropped.is_empty() && t.kept.altered.is_empty() && t.kept.renamed.is_empty() && t.kept.indexes.is_empty() && t.kept.own.is_empty() && t.tables.values().all(|c| c.new.is_empty() && c.old.is_empty() && c.loads.is_empty() && c.found.is_empty()) {
-        release_txn(&t); // (it only read)
+    if only_read(&t) {
+        release_txn(&t);
         noted(app, std::mem::take(&mut t.kept.fed)).await; // (a write of no rows: noted as one outside a transaction is)
         return Ok(("COMMIT", None, j!({})));
     }
@@ -4196,17 +4424,18 @@ where
         let mut tries = 0;
         loop {
             tries += 1;
-            start(app, &s, Level::Committed, false, job.clone(), false);
+            start(app, &s, Level::Committed, false, job.clone(), false, None);
             let out = {
                 // (a busy mark while the body runs: the idle upkeep must not end the transaction mid-statement)
-                let _busy = Busy(crate::temp::sessions(&app.lake).and_then(|at| {
+                let of = crate::temp::sessions(&app.lake).and_then(|at| {
                     let id = at_in(&at, &s, |t| {
                         t.busy += 1;
                         t.alone = true;
                         t.id.clone()
                     })?;
                     Some((at, s.clone(), id))
-                }));
+                });
+                let _busy = Busy { of, begun: false };
                 body().await?
             };
             let sent = match commit(app, &s).await {
@@ -5271,7 +5500,7 @@ mod tests {
         let txn = || Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None,
         };
         assert_eq!((any_at_work(&a), works(&a, "ann~t")), (false, false), "no transaction");
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
@@ -5298,7 +5527,7 @@ mod tests {
         let txn = |state: State, used: Instant, busy: usize| Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None,
         };
         a.book.lock().unwrap().txns.insert("ann~b".into(), txn(State::Open, Instant::now(), 0));
         // (d and e are old too: a statement of d runs, and e's client is answered, so neither is quiet)
@@ -5324,7 +5553,7 @@ mod tests {
         let txn = || Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None,
         };
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
         assert!(held(&a, "ann~t") && !held(&b, "ann~t"), "in a's book alone");
@@ -5372,7 +5601,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named::new("ann~t".into(), at.clone()));

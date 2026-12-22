@@ -454,10 +454,10 @@ pub fn rules_of(name: &str) -> Result<Arc<crate::rules::Table>> {
     peek(&current().context(NO_SESSION)?, |x| x.tables.get(name).map(|t| t.rules.clone())).with_context(|| format!("no temporary table {name}"))
 }
 
-/// Do rows put into the current session's temporary table `name` outlive the open transaction, a ROLLBACK too? Not in one whose
+/// Do rows put into the current session's temporary table `name` outlive the transaction its client began, a ROLLBACK too? Not in one whose
 /// ON COMMIT empties or drops it at either end (`Sessions::at_end`).
 #[cfg(feature = "doors")]
-pub fn outlives_rollback(name: &str) -> bool { crate::txn::open() && current().and_then(|s| peek(&s, |x| x.tables.get(name).map(|t| t.on_commit.is_none()))).unwrap_or(false) }
+pub fn outlives_rollback(name: &str) -> bool { crate::txn::begun() && current().and_then(|s| peek(&s, |x| x.tables.get(name).map(|t| t.on_commit.is_none()))).unwrap_or(false) }
 
 /// The session's temporary tables `text` names, as tables of `ctx` (over the lake's of the same
 /// name), with their system columns if `sys` (the statement names one: `query::session_reading`). A keyed table's

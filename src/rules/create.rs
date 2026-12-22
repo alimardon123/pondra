@@ -16,6 +16,12 @@ use super::{Column, Table};
 pub use crate::table_record::{Constraint, Kind};
 
 
+/// Does `c` declare a FOREIGN KEY, a column's or the table's?
+pub fn references(c: &ast::CreateTable) -> bool {
+    let column = |c: &ast::ColumnDef| c.options.iter().any(|o| matches!(o.option, ast::ColumnOption::ForeignKey(_)));
+    c.constraints.iter().any(|k| matches!(k, ast::TableConstraint::ForeignKey(_))) || c.columns.iter().any(column)
+}
+
 /// Is a PRIMARY KEY (a column's or the table's) said NOT ENFORCED: a fact, not the table's key?
 pub fn informational(c: &Option<ast::ConstraintCharacteristics>) -> bool { matches!(c, Some(c) if c.enforced == Some(false)) }
 
