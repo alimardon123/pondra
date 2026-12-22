@@ -593,7 +593,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_SESSION_HOURS", Hours, Is("12"))
         .on(Topic::Access, r#"how long a user's session lasts (`POST /login`, a Flight handshake)"#),
     node("PONDRA_SESSION_IDLE_SECS", Secs, Is("3600"))
-        .on(Topic::Memory, r#"a session idle this long ends. Its temporary tables go, and so does its [Python](/pondra/guides/functions-and-procedures/#cells-that-share-variables), with the variables its `DO LANGUAGE python` blocks made"#),
+        .on(Topic::Memory, r#"a session a client named by an id (over HTTP, MCP or Flight SQL) ends once it has been idle this long; a Postgres connection's lasts as long as its connection. Its temporary tables go, and so does its [Python](/pondra/guides/functions-and-procedures/#cells-that-share-variables), with the variables its `DO LANGUAGE python` blocks made"#),
     node("PONDRA_SHARED_KEY_FILE", Path, No)
         .on(Topic::Access, r#"where neither `PONDRA_SECRET_KEY` nor an admin token is set, the master key is the one in this file (made there if it doesn't exist) instead of the machine's"#),
     node("PONDRA_SHARE_FILES_PER_MINUTE", Int, Is("10000"))
