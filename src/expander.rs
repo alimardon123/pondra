@@ -199,7 +199,7 @@ pub fn names(r: &Routine) -> Vec<&str> { r.params.iter().map(|p| p.name.as_str()
 
 /// `sql` read as one expression, and nothing after it: `1) OR (1` is refused, never read as `1` with the rest left over.
 pub(crate) fn parse_expr(sql: &str) -> Result<Expr> {
-    let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
+    let mut p = crate::parsed::part(sql)?;
     let e = crate::parsed::next_expression(&mut p)?;
     ensure!(p.peek_token().token == Token::EOF, "{sql}: more than one expression");
     Ok(e)
