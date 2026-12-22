@@ -5119,7 +5119,7 @@ mod tests {
             };
             let outcome = |f: crate::log::Flush| {
                 let seq = seq.clone();
-                async move { seq.enqueue(f).await.unwrap().await.unwrap() }
+                async move { seq.submit(f).await.unwrap() }
             };
             let retried = |o: &Outcome| matches!(o, Outcome::Retry(r) if r.is_empty());
 
