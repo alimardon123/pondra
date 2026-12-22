@@ -793,7 +793,7 @@ impl<'a> Walk<'a> {
         let FunctionArguments::List(l) = &mut f.args else { return };
         let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))) = l.args.first_mut() else { return };
         let Value::SingleQuotedString(s) = &mut v.value else { return };
-        let parts: Vec<String> = s.split('.').map(str::to_string).collect();
+        let parts = crate::text::parts(s); // (as the call reads it: `"Order_id_seq"` is its own name, `Order_id_seq` lower case)
         if self.free(&parts, Fam::Relation) {
             return;
         }

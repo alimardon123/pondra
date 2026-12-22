@@ -38,6 +38,10 @@ pub fn sql_name(name: &str) -> String {
     name.split('.').map(quoted).collect::<Vec<_>>().join(".")
 }
 
+/// A name as a text names it (`nextval('sales."Order_id_seq"')`, read back by `object_of`): a part quoted only where SQL would read
+/// it otherwise.
+pub fn name_text(name: &str) -> String { name.split('.').map(|p| if plain(p) { p.to_string() } else { quoted(p) }).collect::<Vec<_>>().join(".") }
+
 /// The table a staged name (`sys::staged`: a replace's `t$new-…`, a transaction's CREATE TABLE … AS) is for, if the name is one.
 pub fn staged_for(name: &str) -> Option<&str> {
     let (table, h) = name.rsplit_once("$new-")?;
@@ -1516,6 +1520,15 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name written into a text reads back as itself (`object_of`): quoted only where a capital or another sign needs it.
+    #[test]
+    fn a_name_in_a_text_reads_back_as_itself() {
+        for (name, text) in [("t_id_seq", "t_id_seq"), ("sales.Order_id_seq", "sales.\"Order_id_seq\""), ("a b.x\"y", "\"a b\".\"x\"\"y\"")] {
+            assert_eq!(name_text(name), text);
+            assert_eq!(object_of(text), name);
+        }
+    }
 
     /// `head` is a statement's first word, lowercased, past comments; a word of more than 31 letters is "".
     #[test]

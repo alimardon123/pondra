@@ -1627,14 +1627,14 @@ fn schema_and_name(text: &str) -> Option<(Option<String>, String)> {
     }
 }
 
-/// The sequence a table's identity column counts by, named as Postgres names it (`schema.name`);
+/// The sequence a table's identity column counts by, named as Postgres names it (`schema.name`, a part quoted where SQL needs it);
 /// None for a column that has none, or a name that isn't a table.
 fn serial_sequence(l: &Lakes, table: &str, column: &str) -> Option<String> {
     let (schema, name) = schema_and_name(table)?;
     let rel = l.rels.iter().find(|r| r.kind != 'v' && r.name == name && schema.as_ref().is_none_or(|s| *s == r.schema))?;
     let id = rel.identity.get(column)?;
     let seq = l.sequences.iter().find(|q| q.lake_name == id.sequence)?;
-    Some(format!("{}.{}", seq.schema, seq.name))
+    Some(crate::objects::name_sql(&format!("{}.{}", seq.schema, seq.name)))
 }
 
 /// A column's identity options as the JSON Postgres's query gives (`identity_of`): its sequence's
