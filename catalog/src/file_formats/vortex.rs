@@ -190,7 +190,7 @@ impl Ranges {
             hi.update_batch(&[b.column(*i).clone()])?;
         }
         for (i, name) in &self.sized {
-            *self.sizes.entry(name.clone()).or_default() += b.column(*i).to_data().get_slice_memory_size().unwrap_or(0) as u64;
+            *self.sizes.entry(name.clone()).or_default() += crate::answer::values_size(b.column(*i)) as u64;
         }
         Ok(())
     }

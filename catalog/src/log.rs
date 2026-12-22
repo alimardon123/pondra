@@ -1827,7 +1827,7 @@ fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: Co
     write_message(&mut buf, generator.schema_to_bytes_with_dictionary_tracker(&schema, &mut tracker, &opts), &opts)?;
     for b in batches {
         let b = crate::answer::compact(b.clone());
-        let n = if dictionaries { 1 } else { slices(values_of(&b)).min(b.num_rows()) };
+        let n = if dictionaries { 1 } else { slices(crate::answer::size(&b)).min(b.num_rows()) };
         if n <= 1 {
             let (dicts, batch) = generator.encode(&b, &mut tracker, &opts, &mut ctx)?;
             for m in dicts.into_iter().chain(std::iter::once(batch)) {
@@ -1869,11 +1869,6 @@ fn encode_slice(part: &RecordBatch, opts: &IpcWriteOptions) -> Result<Vec<u8>> {
         write_message(&mut out, m, opts)?;
     }
     Ok(out)
-}
-
-/// The bytes of a batch's values, as a batch's size is counted: each column's slice, not the buffers it shares.
-fn values_of(b: &RecordBatch) -> usize {
-    b.columns().iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or(usize::MAX)).fold(0, usize::saturating_add)
 }
 
 /// Whether a type holds a dictionary anywhere in it.

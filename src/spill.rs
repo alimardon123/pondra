@@ -626,6 +626,25 @@ mod tests {
         clear(&job, &node);
     }
 
+    /// 12-22 hunt F1: a bucket of long strings holds no more than the memory lets it either: they came as views, each
+    /// counted as its own 16 bytes, so 16 MB of them stayed in memory under a 1 MB line.
+    #[tokio::test]
+    async fn a_buckets_long_strings_count_as_what_they_hold() {
+        use datafusion::arrow::array::{ArrayRef, StringViewArray};
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let node = NodeState::unhosted();
+        let job = format!("strings-{}", uuid::Uuid::new_v4().simple());
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let mut buckets = Buckets::new(vec![Spill::new(dir(&job, &node).unwrap(), "b".into(), &node.metrics)], "a test's".into(), &pool);
+        for k in 0..8 {
+            let rows = StringViewArray::from_iter_values((0..200).map(|i| format!("{:02000}", k * 200 + i))); // (0.4 MB)
+            buckets.push(0, RecordBatch::try_from_iter([("s", Arc::new(rows) as ArrayRef)]).unwrap()).unwrap();
+        }
+        let bucket = buckets.into_inner().pop().unwrap();
+        assert!(bucket.files.len() >= 2 && bucket.in_memory() <= 1 << 20, "{} pieces on disk, {} bytes in memory", bucket.files.len(), bucket.in_memory());
+        clear(&job, &node);
+    }
+
     /// A bucket counts on its job's node: what one node sends another counts as the receiver's wire bytes alone.
     #[tokio::test]
     async fn two_nodes_buckets_count_apart() {
