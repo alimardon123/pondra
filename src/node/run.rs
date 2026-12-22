@@ -1828,6 +1828,7 @@ mod tests {
         assert_eq!(wire.sql("SELECT pg_typeof(ds) FROM t WHERE i = 1").await, ["date[]"]);
         assert_eq!(wire.sql("SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class k ON k.oid = a.attrelid WHERE k.relname = 't' AND a.attname IN ('v', 'ds') ORDER BY a.attnum").await, ["real[]", "date[]"]);
         assert_eq!(wire.sql("SELECT udt_name FROM information_schema.columns WHERE table_name = 't' AND column_name = 'ds'").await, ["_date"]);
+        assert_eq!(wire.sql("SELECT array_agg(d::timestamp - TIMESTAMP '2023-12-30 12:00:00' ORDER BY i) FROM t WHERE i < 3").await, [r#"{"1 day 12:00:00",NULL}"#], "a time between two counts its days");
         let said = wire.ask(&[query("SELECT array_agg(v ORDER BY i) FROM t")]).await;
         let (_, error) = said.iter().find(|(kind, _)| *kind == 'E').expect("a NULL vector refused");
         let way_out = "FILTER (WHERE v IS NOT NULL)";

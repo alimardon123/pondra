@@ -14,7 +14,7 @@ use crate::pg_types::Ty;
 use crate::answer::Kind;
 use crate::app::App;
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray};
 use datafusion::arrow::compute::{cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Fields, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, IntervalMonthDayNanoType, IntervalUnit, Schema, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -1650,7 +1650,7 @@ fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: im
         Some(show) if *t == DataType::Utf8 => show(c),
         // (a struct, a map, and a list Postgres has no array for, as `::text` writes them: `type_names::pg_of`)
         _ if *t == DataType::Utf8 && crate::casts::nested(c.data_type()) => crate::casts::nested_text(c).map_err(Into::into),
-        _ if matches!(c.data_type(), DataType::Duration(_)) && matches!(t, DataType::Interval(_)) => days_apart(c).map_err(Into::into),
+        _ if matches!(t, DataType::Interval(_) | DataType::List(_)) && apart(c.data_type()) => days_apart(c).map_err(Into::into),
         // (a value as kept, as every door sends it: a `varchar(n)` row written before writes cut trailing spaces to `n` is sent
         // as written, not cut here alone. 12-11 audit L6)
         // (a value past the type its Describe told is refused, never sent as NULL: `as_told`)
@@ -1662,8 +1662,25 @@ fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: im
     }
 }
 
-/// The time between two instants as Postgres's `-` answers it: an interval, its whole days counted as days (`1 day 02:00:00`).
+/// Is `t` the time between two instants, or a list of such times?
+fn apart(t: &DataType) -> bool {
+    match t {
+        DataType::Duration(_) => true,
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) | DataType::LargeListView(f) => apart(f.data_type()),
+        _ => false,
+    }
+}
+
+/// The time between two instants as Postgres's `-` answers it: an interval, its whole days counted as days (`1 day 02:00:00`),
+/// in a list too (`array_agg(t - u)`), which a cast would count in hours alone.
 fn days_apart(c: &ArrayRef) -> Result<ArrayRef, datafusion::arrow::error::ArrowError> {
+    if let DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) | DataType::LargeListView(f) = c.data_type() {
+        let lists = datafusion::arrow::compute::cast(c, &DataType::List(f.clone()))?; // (as `encode` reads one, whatever kind of list it is)
+        let lists = lists.as_list::<i32>();
+        let items = days_apart(lists.values())?;
+        let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+        return Ok(Arc::new(ListArray::try_new(item, lists.offsets().clone(), items, lists.nulls().cloned())?));
+    }
     let second: i64 = match c.data_type() {
         DataType::Duration(TimeUnit::Second) => 1,
         DataType::Duration(TimeUnit::Millisecond) => 1_000,
@@ -3759,10 +3776,10 @@ mod tests {
     }
 
     /// The time between two timestamps is an interval, its whole days counted as days, as Postgres's `-` answers it, however
-    /// long; and a decimal past 38 digits a numeric, in binary too.
+    /// long, and in a list; and a decimal past 38 digits a numeric, in binary too.
     #[test]
     fn a_span_goes_as_an_interval_and_a_long_decimal_as_a_numeric() {
-        use datafusion::arrow::{array::{Decimal256Array, DurationMicrosecondArray, DurationSecondArray}, datatypes::i256};
+        use datafusion::arrow::{array::{Decimal256Array, DurationMicrosecondArray, DurationSecondArray}, buffer::OffsetBuffer, datatypes::i256};
         for (c, text) in [
             (Arc::new(DurationMicrosecondArray::from(vec![180_000_000_000])) as ArrayRef, "2 days 02:00:00"),
             (Arc::new(DurationMicrosecondArray::from(vec![-90_000_000_000])), "-1 days -01:00:00"),
@@ -3770,6 +3787,14 @@ mod tests {
         ] {
             let (name, said, _) = sent(c);
             assert_eq!((name.as_str(), said.as_str()), ("interval", text));
+        }
+        let spans: ArrayRef = Arc::new(DurationMicrosecondArray::from(vec![Some(0), Some(129_600_000_000), None, Some(3_600_000_000)]));
+        let list = ListArray::new(Arc::new(Field::new("item", spans.data_type().clone(), true)), OffsetBuffer::from_lengths([1, 3]), spans, None);
+        for kind in [DataType::List, DataType::LargeList] {
+            let list = datafusion::arrow::compute::cast(&list, &kind(Arc::new(Field::new("item", list.value_type(), true)))).unwrap();
+            // (as Postgres 16 writes and sends this array: `array_send`)
+            let binary = "0000000100000001000004a20000000300000001000000100000000a0eebb0000000000100000000ffffffff0000001000000000d693a4000000000000000000";
+            assert_eq!(sent(list.slice(1, 1)), ("_interval".to_string(), r#"{"1 day 12:00:00",NULL,01:00:00}"#.to_string(), binary.to_string()));
         }
         let digits = format!("1{}", "0".repeat(39));
         let long = Decimal256Array::from(vec![i256::from_string(&digits)]).with_precision_and_scale(40, 0).unwrap();
