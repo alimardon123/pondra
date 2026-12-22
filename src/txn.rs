@@ -4270,9 +4270,13 @@ pub fn overlaid(ctx: &datafusion::prelude::SessionContext, table: &str, key: &[S
         // stack and took the node down. A key of several columns joins them with KEY_SEP (\u{1}), which no key's text holds in practice)
         // (the kept rows' keys, `ByKey`: as `key_texts` writes them)
         if !keys.is_empty() {
+            let one = |k: &String| match schema.field_with_name(k).is_ok_and(|f| crate::engine::bytes(f.data_type())) {
+                true => datafusion::functions::expr_fn::encode(col(k), lit("hex")), // (as `key_columns` writes a bytea)
+                false => cast(col(k), DataType::Utf8),
+            };
             let text = match key {
-                [one] => cast(col(one), DataType::Utf8),
-                _ => datafusion::functions::expr_fn::concat_ws(lit(KEY_SEP), key.iter().map(|k| cast(col(k), DataType::Utf8)).collect()),
+                [k] => one(k),
+                _ => datafusion::functions::expr_fn::concat_ws(lit(KEY_SEP), key.iter().map(one).collect()),
             };
             df = df.filter(not(text.in_list(keys.into_iter().map(lit).collect(), false)))?;
         }
@@ -4318,9 +4322,19 @@ fn keys_of(b: &RecordBatch, key: &[String]) -> Result<Keys> {
     Ok((0..b.num_rows()).map(|i| cols.iter().map(|c| c.as_string::<i32>().value(i).to_string()).collect()).collect())
 }
 
-/// A batch's key columns as text, -0.0 as 0.0, one key as `=` has it (`zeroed`).
+/// A batch's key columns as text, -0.0 as 0.0, one key as `=` has it (`zeroed`), and a bytea in hex: a cast reads its bytes as UTF-8, and
+/// made one NULL of every key that isn't.
 fn key_columns(b: &RecordBatch, key: &[String]) -> Result<Vec<ArrayRef>> {
-    key.iter().map(|k| Ok(datafusion::arrow::compute::cast(&crate::zeros_in::zeroed(b.column_by_name(k).with_context(|| format!("no key column {k}"))?), &DataType::Utf8)?)).collect()
+    let text = |k: &String| -> Result<ArrayRef> {
+        let c = crate::zeros_in::zeroed(b.column_by_name(k).with_context(|| format!("no key column {k}"))?);
+        if !crate::engine::bytes(c.data_type()) {
+            return Ok(datafusion::arrow::compute::cast(&c, &DataType::Utf8)?);
+        }
+        let options = Default::default();
+        let hex = datafusion::arrow::util::display::ArrayFormatter::try_new(c.as_ref(), &options)?;
+        Ok(Arc::new((0..c.len()).map(|i| c.is_valid(i).then(|| hex.value(i).to_string())).collect::<datafusion::arrow::array::StringArray>()))
+    };
+    key.iter().map(text).collect()
 }
 
 // ---------------------------------------------------------------- locking reads (SELECT … FOR UPDATE)
@@ -5689,8 +5703,10 @@ fn key_text(meta: &TableMeta, key: &[String]) -> Result<Vec<String>> {
         .zip(key)
         .map(|(c, v)| {
             let (_, ty) = meta.columns().find(|(n, _)| n == c).with_context(|| format!("no key column {c}"))?;
+            let to = crate::answer::dtype(ty)?;
+            ensure!(!crate::engine::bytes(&to), "a bytea is read from its text (`'\\xff'`) by SQL"); // (a cast takes the text's own bytes: an UPDATE found no row)
             let v = crate::serve::in_session(ty, v); // (a TIMESTAMPTZ key's text in the session's zone)
-            let typed = datafusion::arrow::compute::cast_with_options(&datafusion::arrow::array::StringArray::from(vec![v.as_ref()]), &crate::answer::dtype(ty)?, &strict)?;
+            let typed = datafusion::arrow::compute::cast_with_options(&datafusion::arrow::array::StringArray::from(vec![v.as_ref()]), &to, &strict)?;
             let text = datafusion::arrow::compute::cast(&typed, &DataType::Utf8)?;
             Ok(text.as_string::<i32>().value(0).to_string())
         })
@@ -5847,6 +5863,15 @@ mod tests {
         assert_eq!(key_texts(&b, &["k".into()])?, ["0.0", "0.0", "1.5"]);
         let both = key_texts(&b, &["k".into(), "j".into()])?;
         assert_eq!(both[0], both[1]);
+        Ok(())
+    }
+
+    /// A bytea key's text is its bytes in hex, whether or not they read as UTF-8: a transaction took `'\xff'` and `'\xfe'` for one key.
+    #[test]
+    fn a_bytea_keys_text_is_its_bytes() -> Result<()> {
+        let k: ArrayRef = Arc::new(datafusion::arrow::array::BinaryArray::from(vec![&[0xff_u8][..], &[0xfe], b"A"]));
+        let b = RecordBatch::try_from_iter([("k", k)])?;
+        assert_eq!(key_texts(&b, &["k".into()])?, ["ff", "fe", "41"]);
         Ok(())
     }
 
