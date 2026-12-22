@@ -889,7 +889,7 @@ pub(crate) async fn restarted(lake: &Lake, name: &str) -> Result<Option<Sequence
 
 /// Before a transaction's COMMIT: the lake's counters are past the numbers it took of its own copies `own` (`restarted`), by a
 /// block taken and left, and no node's block from before stands (the ALTER that says nothing else). So neither another node, nor
-/// this one stopped once the commit is in and before `put_back`, leaves an id of its rows to come again: the ids go on after them.
+/// the leader stopped once the commit is in and before `put_back`, leaves an id of its rows to come again: the ids go on after them.
 pub(crate) async fn cleared(lake: &Lake, own: &std::collections::BTreeMap<String, Sequence>) -> Result<()> {
     for (name, s) in own.iter().filter(|(_, s)| s.called) {
         let Some(now) = lake.cat.get::<Sequence>(&key(name)).await? else { continue };

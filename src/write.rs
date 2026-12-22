@@ -3723,6 +3723,7 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, how: Emptied,
         Ok(j!({"rows": rows}))
     };
     if crate::txn::open() && !crate::txn::sent_together() {
+        crate::txn::restarts(app, &counters).await?;
         let out = all().await?;
         crate::txn::restart(&app.lake, counters).await?;
         return Ok(out);
