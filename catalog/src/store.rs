@@ -3574,6 +3574,8 @@ pub struct Overlay {
     map: BTreeMap<String, (u64, Option<Bytes>)>,
     marks: usize,
     expiries: usize,
+    past: Vec<(Delta, Found)>, // the changes streamed past a gap, in order, until our view has passed it (`Catalog::apply`)
+    past_bytes: usize,
 }
 
 impl std::ops::Deref for Overlay {
@@ -3623,6 +3625,12 @@ impl Overlay {
     fn clear(&mut self) {
         self.map.clear();
         (self.marks, self.expiries) = (0, 0);
+    }
+
+    /// Takes the changes that wait past a gap out of it.
+    fn take_past(&mut self) -> Vec<(Delta, Found)> {
+        self.past_bytes = 0;
+        std::mem::take(&mut self.past)
     }
 
     /// Whether `k` is a producer's mark (`Some(true)`), an expiry (`Some(false)`), or neither.
@@ -3687,18 +3695,18 @@ pub struct Catalog {
     // Every commit also writes "c", its number. Follower: the leader's streamed changes (None =
     // deleted), each with its commit number, are laid over our own view of the catalog, which is
     // a few seconds behind. A read uses them only if our view isn't ahead of the stream (else
-    // they could be older than what the view has) and, after a gap, once the view passed `hold`.
+    // they could be older than what the view has).
     pub overlay: Mutex<Overlay>,
     view: (AtomicU64, AtomicU64), // our own view's "c" and the "n" it had at or before that "c"
     pruned: AtomicU64,            // streamed changes up to this commit were dropped (the view has them)
     pins: Mutex<BTreeMap<u64, usize>>, // scans in progress, by the view "c" they started from
     streamed: AtomicU64,          // the last commit streamed to us; with the view: the whole lake
-    hold: AtomicU64,              // commits before this one never arrived: read from the view alone
+    gap: AtomicU64,               // commits up to this one never arrived, and our view hasn't them yet: reads stay where the stream was (0: none; `apply`)
+    hold: AtomicU64,              // the last gap our view passed: what is streamed lies over a view from there on
     follows: bool,                // follower / read-only node that gets the commit stream
     pub mirror: AtomicBool,           // the overlay holds the whole catalog (but inline data): read only it
     loud: AtomicU64,              // the last commit a remembered answer may depend on (`quiet`, `version`)
     rights: AtomicU64,            // the last commit that changed who may do what (`moves_rights`, `rights_version`)
-    rights_held: AtomicU64,       // follower: one that did, not readable here yet (after a gap, until our view passes `hold`: `release_rights`)
     rights_moved: watch::Sender<u64>, // `rights` as told once its commit is readable (`rights_changed`, `told_rights`)
     marks: Option<&'static crate::records::Rights>, // the prefixes that do, as the registry has them: read once, here
     metas: Arc<ParsedCell<TableMeta>>, // tables' entries as parsed (`parsed`)
@@ -3998,6 +4006,7 @@ fn with_id(raw: &[u8], id: &str) -> Vec<u8> {
 type Write = (Arc<dyn Written>, Arc<Delta>, oneshot::Sender<()>, Instant); // (when it was handed to `commits`: `Catalog::stage`)
 
 /// One committed catalog write.
+#[derive(Clone)]
 pub struct Delta {
     pub id: u64, // the commit number, "c"
     pub puts: Vec<(String, Bytes)>,
@@ -4011,6 +4020,20 @@ impl Delta {
     /// its changes shows no gap (`peers::feed`, `objects::readable`).
     pub fn only(&self, keep: impl Fn(&str) -> bool) -> Delta {
         Delta { id: self.id, puts: self.puts.iter().filter(|(k, _)| keep(k)).cloned().collect(), deletes: self.deletes.iter().filter(|k| keep(k)).cloned().collect() }
+    }
+}
+
+/// What a commit touches, as `Catalog::lay` notes it: its tables (`tables_changed`) and its log segments (`segments_in`).
+/// Read before the overlay's lock, which no reader then waits on for it.
+struct Found {
+    tables: Option<BTreeMap<String, bool>>,
+    segs: Option<Vec<(u64, Vec<String>)>>,
+}
+
+impl Found {
+    fn of(d: &Delta) -> Found {
+        let segs = segments_in(d.puts.iter().map(|(k, v)| (k, v)));
+        Found { tables: tables_changed(d, segs.as_deref()), segs }
     }
 }
 
@@ -4321,9 +4344,9 @@ impl Catalog {
     fn new(kv: Arc<dyn Kv>, node: &NodeState) -> Self {
         let life = node.life.clone();
         let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
-        let (last_n, view, pruned, pins, streamed, hold, mirror, flushed, committed, loud, rights, rights_held) = Default::default();
+        let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, hold, follows: false, mirror, loud, rights, rights_held, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -4446,28 +4469,75 @@ impl Catalog {
         }
     }
 
+    /// Lays commit `d` over what this node's reads see: the leader's own as it commits it, a follower's as it is streamed.
+    ///
+    /// A gap (commits before `d` that never reached this node: its stream was cut for longer than the leader's `recent`
+    /// keeps, or a new leader at the same address goes on after commits this node was never told of) lays nothing: reads
+    /// stay where the stream was, as while it is down, `d` and what follows wait in `past`, and all of them go in at once
+    /// when our own view has the missing ones (`pass_gap`). Read from our view meanwhile, a node answered from the last
+    /// flush, up to five seconds older than it had answered before (12-21, resilience's `restart`: a writer's batch 714,
+    /// then 707).
     pub fn apply(&self, d: &Delta) {
         self.forget_segments(d);
-        let segs = segments_in(d.puts.iter().map(|(k, v)| (k, v))); // (before the overlay's lock: a segment's names are read, which no reader waits on)
-        let tables = tables_changed(d, segs.as_deref());
+        self.take(d, Found::of(d));
+        self.pass_gap(); // (at once, where our view has the missing ones already)
+    }
+
+    /// `apply`: `d` laid over what this node holds, or set aside past a gap.
+    fn take(&self, d: &Delta, found: Found) {
         let mut o = self.overlay.lock().unwrap();
-        if d.id <= self.pruned.load(Relaxed) {
-            return; // our own view has it, and newer changes to its keys may already be dropped
+        let (streamed, gap) = (self.streamed.load(Relaxed), self.gap.load(Relaxed));
+        if d.id <= self.pruned.load(Relaxed).max(streamed) {
+            return; // our own view has it, or a new term's stream sends it again: newer changes to its keys may be here already
         }
-        // A gap: commits between what we hold — the mirror, or the streamed commits plus our view
-        // — and this one never arrived.
-        let streamed = self.streamed.load(Relaxed);
-        let covered = if self.mirror.load(Relaxed) { streamed } else { streamed.max(self.view.0.load(Relaxed)) };
-        if d.id > covered + 1 {
-            // Some commits never arrived. What we hold is no longer a prefix of the lake, so
-            // drop it and read from our own view alone until the view has passed the gap.
-            o.clear();
-            self.mirror.store(false, Relaxed);
-            self.hold.fetch_max(d.id - 1, Relaxed);
-            self.rights_held.fetch_max(d.id, Relaxed); // (any of them may have changed who may do what: told once they are readable here)
-            self.written.lock().unwrap().clear(); // (the tables those wrote are unknown: each round's next look reads every table)
-            self.touched.lock().unwrap().all(d.id - 1); // (what those changed is unknown too)
+        let last = o.past.last().map_or(streamed.max(gap), |(p, _)| p.id); // (the last streamed one, or past a gap the last that waits)
+        if d.id > last + 1 {
+            o.take_past(); // (no use past a second gap: our view has to pass both)
+            self.gap.store(d.id - 1, Relaxed);
+        } else if gap == 0 {
+            return self.lay(&mut o, d, found);
+        } else if d.id <= last {
+            return; // (it waits already)
         }
+        // (a bucket that takes no flush for minutes doesn't fill the memory: our view has to pass these too)
+        if o.past_bytes + d.bytes() > RECENT_BYTES {
+            o.take_past();
+            return self.gap.store(d.id, Relaxed);
+        }
+        o.past_bytes += d.bytes();
+        o.past.push((d.clone(), found));
+    }
+
+    /// Our view has passed the gap in the stream (`apply`), if there is one: what this node held gives way to the view, with
+    /// the changes that waited over it. In one step, so no read sees less than one before it: the view has everything the
+    /// stream had brought up to the gap. (`refresh` then loads the whole catalog again: `seed`.)
+    fn pass_gap(&self) {
+        if self.gap.load(Relaxed) == 0 {
+            return; // (no lock: every statement of a node between seeds asks)
+        }
+        let mut o = self.overlay.lock().unwrap();
+        let gap = self.gap.load(Relaxed);
+        if gap == 0 || self.view.0.load(Relaxed) < gap {
+            return;
+        }
+        let past = o.take_past();
+        o.clear();
+        self.gap.store(0, Relaxed);
+        self.mirror.store(false, Relaxed);
+        self.hold.fetch_max(gap, Relaxed);
+        self.streamed.fetch_max(gap, Relaxed);
+        self.rights.fetch_max(gap, Relaxed); // (any of the missing ones may have changed who may do what)
+        self.written.lock().unwrap().clear(); // (the tables those wrote are unknown: each round's next look reads every table)
+        self.touched.lock().unwrap().all(gap); // (what those changed is unknown too)
+        for (d, found) in past {
+            self.lay(&mut o, &d, found);
+        }
+        drop(o);
+        self.told_rights();
+    }
+
+    /// Lays `d` over the overlay `o` (`apply`): nothing between it and what is there is missing.
+    fn lay(&self, o: &mut Overlay, d: &Delta, Found { tables, segs }: Found) {
         {
             let mut written = self.written.lock().unwrap(); // (the tables this commit writes, for each round that follows them)
             for (_, _, tables) in written.iter_mut() {
@@ -4499,9 +4569,9 @@ impl Catalog {
             self.loud.fetch_max(d.id, Relaxed);
         }
         if moves_rights(self.marks, d) {
-            self.rights_held.fetch_max(d.id, Relaxed);
+            self.rights.fetch_max(d.id, Relaxed);
         }
-        self.release_rights(); // (with the commit's keys in place: a stream woken by it signs in again on what it wrote)
+        self.told_rights(); // (with the commit's keys in place: a stream woken by it signs in again on what it wrote)
     }
 
     /// Lets go of the parses of the log segments `d` deletes: the tier drops a segment once every table has its rows, and no
@@ -4515,19 +4585,8 @@ impl Catalog {
         }
     }
 
-    /// Moves the rights to the last commit that moved them once that commit is readable here: at once, but after a gap
-    /// in the stream only when our view has passed it (`hold`), so a REVOKE among the commits that never arrived is in
-    /// place before a stream signs in again (11-30 audit M3). Then tells whoever follows them (`told_rights`). `apply`
-    /// calls it, and `mark` as our view moves.
-    fn release_rights(&self) {
-        if self.hold.load(Relaxed) <= self.view.0.load(Relaxed) {
-            self.rights.fetch_max(self.rights_held.swap(0, Relaxed), Relaxed);
-        }
-        self.told_rights();
-    }
-
     /// Tells whoever follows the rights (`rights_changed`) that they moved, once the commit that moved them is readable:
-    /// after `apply` and `seed` have put its keys in place, never before (a sign-in made again on the old grants would
+    /// after `lay` and `seed` have put its keys in place, never before (a sign-in made again on the old grants would
     /// carry the new version: L3's review of step 6 piece 4).
     fn told_rights(&self) {
         let now = self.rights.load(Relaxed);
@@ -4562,21 +4621,24 @@ impl Catalog {
         // at commit `c` (the other way round it could be from a newer view than `c`, and reads
         // held back to an older commit would miss segments this node thought it could read).
         let (n, c) = (get("n").await?.max(1), get("c").await?);
-        let pins = self.pins.lock().unwrap();
-        self.view.0.fetch_max(c, Relaxed); // (queries move them too, `settle`: an older read never wins)
-        self.view.1.fetch_max(n, Relaxed);
-        self.release_rights(); // (rights a gap held back are readable once the view has passed it)
-        Ok((c, pins.keys().next().map_or(c, |&p| p.min(c))))
+        let upto = {
+            let pins = self.pins.lock().unwrap();
+            self.view.0.fetch_max(c, Relaxed); // (queries move them too, `settle`: an older read never wins)
+            self.view.1.fetch_max(n, Relaxed);
+            pins.keys().next().map_or(c, |&p| p.min(c))
+        };
+        self.pass_gap();
+        Ok((c, upto))
     }
 
     /// Right after a query read table entries, on a node with no in-memory catalog (an attached
     /// lake, a follower between seeds): those entries are the reader as it is now, which moves on
     /// between refreshes, so the log's end the query reads to (`visible`) is brought up to them.
     /// Behind them, a change's old row was left out while its new one wasn't read yet (an attached
-    /// lake's changed row missing from half the reads: `harness.py attached`). Marks only: pruning
-    /// and seeding stay `refresh`'s, once a period (invariant 8).
+    /// lake's changed row missing from half the reads: `harness.py attached`). Marks, and a gap they
+    /// pass (`pass_gap`); pruning and seeding stay `refresh`'s, once a period (invariant 8).
     pub async fn settle(&self) -> Result<()> {
-        match self.mirror.load(Relaxed) {
+        match self.mirror.load(Relaxed) && self.gap.load(Relaxed) == 0 {
             true => Ok(()),
             false => self.mark().await.map(|_| ()),
         }
@@ -4624,11 +4686,11 @@ impl Catalog {
         let mut o = self.overlay.lock().unwrap();
         // One consistent picture: the scan saw one view, or the streamed commits we hold cover
         // every change it may have picked up after `before` (they win over it, below). A gap
-        // after `before`, or neither: try again at the next refresh (one try each, never a loop
+        // after `before` or still open, or neither: try again at the next refresh (one try each, never a loop
         // that a busy lake on slow storage could keep failing).
         let c = before;
         let covered = after <= self.streamed.load(Relaxed);
-        if self.hold.load(Relaxed) > c || self.mirror.load(Relaxed) || (after != before && !covered) {
+        if self.hold.load(Relaxed) > c || self.gap.load(Relaxed) > 0 || self.mirror.load(Relaxed) || (after != before && !covered) {
             return Ok(());
         }
         // Streamed changes newer than the snapshot win; everything older gives way to it.
@@ -4646,7 +4708,7 @@ impl Catalog {
             // (it, and every streamed one: those after it are noted as they commit, and those in it were noted as they streamed)
             touched.log_from(last.max(self.last_n.load(Relaxed).saturating_sub(1)), segs.as_deref());
         }
-        self.rights.fetch_max(c.max(self.rights_held.swap(0, Relaxed)), Relaxed); // (a whole snapshot: what changed in it isn't told apart)
+        self.rights.fetch_max(c, Relaxed); // (a whole snapshot: what changed in it isn't told apart)
         self.written.lock().unwrap().clear(); // (…nor which tables: each round's next look reads every table)
         self.last_n.fetch_max(n, Relaxed);
         self.mirror.store(true, Relaxed);
@@ -4662,22 +4724,13 @@ impl Catalog {
         Pin(self, c)
     }
 
-    fn overlaid(&self) -> bool {
-        let _o = self.overlay.lock().unwrap();
-        self.overlay_ok(self.view.0.load(Relaxed))
-    }
-
     /// The "n" of the newest commit this node's reads include.
     pub fn visible_n(&self) -> u64 {
-        if self.mirror.load(Relaxed) {
-            return self.last_n.load(Relaxed); // the mirror is the lake as of the last streamed commit
-        }
-        if self.kv.is_writer() {
-            return self.last_n.load(Relaxed);
-        }
-        match self.overlaid() {
-            true => self.view.1.load(Relaxed).max(self.last_n.load(Relaxed)),
-            false => self.view.1.load(Relaxed),
+        // (the whole catalog in memory is the lake as of the last commit laid over it, and a leader's as of its last)
+        let laid = self.last_n.load(Relaxed);
+        match self.mirror.load(Relaxed) || self.kv.is_writer() {
+            true => laid,
+            false => laid.max(self.view.1.load(Relaxed)), // (what is laid over our view, or in it already)
         }
     }
 
@@ -4969,12 +5022,12 @@ impl Catalog {
                 }
                 streamed
             };
-            // Our view alone, when the stream is newer than it or has a gap, and the view stood still while we read it (as
-            // the loop below requires: a view that moved mid-read is read again).
-            if (before >= streamed || before < self.hold.load(Relaxed)) && before == after {
-                return Ok((all, before)); // our view alone: newer than the stream (or the stream has a gap)
+            // Our view alone, when it is newer than the stream and stood still while we read it (as the loop below
+            // requires: a view that moved mid-read is read again).
+            if before >= streamed && before == after {
+                return Ok((all, before));
             }
-            tokio::time::sleep(Duration::from_millis(1)).await; // our view passed the stream mid-read: again
+            tokio::time::sleep(Duration::from_millis(1)).await; // our view passed the stream, or a gap in it, mid-read: again
         }
     }
 
@@ -5086,7 +5139,7 @@ impl Catalog {
 
     /// Leader: persist the catalog memtable if anything was committed since the last time (`checkpoint_due` says when). A
     /// restart then replays only the WAL written since, and the other nodes' views — which read
-    /// no WAL — catch up (a follower whose commit stream broke reads from its view until then).
+    /// no WAL — catch up (a follower whose stream missed commits goes on from what it holds until then: `apply`).
     pub async fn checkpoint(&self) -> Result<()> {
         if !self.kv.is_writer() {
             return Ok(());
