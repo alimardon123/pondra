@@ -9,10 +9,12 @@
 //! says is heard in one place too, across the messages a COPY takes (`cancel`, in `Pg::messages`).
 use super::*;
 use bytes::BytesMut;
+use datafusion::error::DataFusionError;
 use futures::channel::oneshot::Receiver;
 use pgwire::api::{ConnectionHandle, DefaultClient, PgWireConnectionState as State};
 use pgwire::messages::response::{ReadyForQuery, TransactionStatus};
 use pgwire::tokio::server::{negotiate_tls, MaybeTls, PgWireMessageServerCodec};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -69,6 +71,7 @@ pub(super) struct Rest {
     query: String,
     statements: Vec<String>,
     next: usize,
+    read: VecDeque<Arc<crate::context::Context>>, // (the contexts of the next ones, which keep what they parsed to: `Backend::read_ahead`)
     last: Option<PgWireBackendMessage>, // (its last statement's CommandComplete, held till what they wrote has landed: `Backend::landed`)
 }
 
@@ -450,11 +453,64 @@ impl Backend {
             client.feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new())).await?; // (nothing but comments or blanks)
             return self.ready(client).await;
         }
+        let read = match statements.len() {
+            1 => VecDeque::new(), // (a lone one is read as it runs)
+            _ => Box::pin(self.read_ahead(&self.user_of(client), &query, &statements)).await?,
+        };
         if let Some(b) = &self.block {
             b.several(statements.len() > 1);
         }
-        *self.rest.lock().unwrap() = Some(Rest { query, statements, next: 0, last: None });
+        *self.rest.lock().unwrap() = Some(Rest { query, statements, next: 0, read, last: None });
         self.go_on(client, cancel).await
+    }
+
+    /// Parses `statements` before the first of them runs, as Postgres parses the whole of a Query first: one that can't be read
+    /// refuses them all, and nothing of them is written (`INSERT …; SELEC 2`). What each parsed to is kept for its run, in the
+    /// context it then runs in, so none is parsed twice: for the first `parsed::SHORT` bytes of them, and up to one that may
+    /// change how what follows it is read. The rest are read as they run, as is all in another language or dialect than Pondra's.
+    async fn read_ahead(&self, user: &str, query: &str, statements: &[String]) -> PgWireResult<VecDeque<Arc<crate::context::Context>>> {
+        let (mut read, mut left) = (VecDeque::new(), crate::parsed::SHORT);
+        if self.language().is_some() || crate::temp::SESSION.sync_scope(self.named(), || crate::set::dialect().is_some()) {
+            return Ok(read);
+        }
+        for (i, q) in statements.iter().map(|q| q.trim()).enumerate() {
+            let Some(rest) = left.checked_sub(q.len()) else { break };
+            left = rest;
+            let context = crate::context::Context::new();
+            let unread = crate::temp::SESSION.scope(self.named(), Box::pin(self.unread(user, q)));
+            if let Some(e) = crate::context::carried(context.clone(), unread).await {
+                let at = crate::codes::at(&e);
+                let e = positioned(self.err()(e), |_| Some(at? + stands(query, statements, i)?));
+                return self.noted(q, Err(e)).await;
+            }
+            read.push_back(context);
+            if crate::text::contains_any_ci(q, &["language", "dialect", "install", "load", "extension"]) {
+                break;
+            }
+        }
+        Ok(read)
+    }
+
+    /// The syntax error the run of statement `q` would end in. None: it is read, or may be: a text is refused here only where
+    /// it says that it is a query or a write, or begins no statement at all, and its run would refuse it so (`unreadable`).
+    async fn unread(&self, user: &str, q: &str) -> Option<anyhow::Error> {
+        if crate::text::control(q).is_some() || crate::set::is(q) || !crate::parsed::refuses(q) {
+            return None;
+        }
+        let refused = crate::parsed::pondra(q).err()?;
+        let word = crate::text::first_word(q);
+        let reads = ["select", "with", "values"].iter().any(|w| word.eq_ignore_ascii_case(w)) || crate::statement::writes_rows(q);
+        if !reads && !refused.to_string().contains("Expected: an SQL statement") || session_command(q).is_some() || Copy::of(q).is_some() {
+            return None;
+        }
+        // (in a context of its own: what the front keeps for a run is this look's, not its run's)
+        let look = async {
+            let scope = self.signed().await.ok()?.scope;
+            let (text, ..) = self.read_for_run(q, user).await.ok()?;
+            crate::statement::unreadable(&self.app, &text, &scope).await.then_some(())
+        };
+        crate::context::scope(look).await?;
+        Some(crate::parsed::located(q, DataFusionError::SQL(Box::new(refused), None).into()))
     }
 
     /// The simple Query's statements still to run (`Rest`), to its ReadyForQuery, or to a COPY … FROM STDIN among them, whose
@@ -484,7 +540,7 @@ impl Backend {
     /// a COPY … FROM STDIN, which waits for its client's rows.
     async fn each(&self, client: &mut Client, rest: &mut Rest) -> PgWireResult<bool> {
         let user = self.user_of(client);
-        let Rest { query, statements, next, last } = rest;
+        let Rest { query, statements, next, read: ahead, last } = rest;
         while let Some(q) = statements.get(*next).map(|q| q.trim()) {
             let i = *next;
             *next += 1;
@@ -500,7 +556,11 @@ impl Backend {
                 // (a spot in the statement, said in the query as sent; none in a text another language's read made: E1)
                 out.map_err(|e| positioned(e, |at| Some(at? + stands(query, statements, i).filter(|_| read == q)?)))
             });
-            let answer = crate::context::scope(one).await; // (each statement in a context of its own)
+            // (each statement in a context of its own, which has its parse where it was read ahead)
+            let answer = match ahead.pop_front() {
+                Some(context) => crate::context::carried(context, one).await,
+                None => crate::context::scope(one).await,
+            };
             self.forgotten(client.portal_store()); // (before the next one runs, which drops others)
             let Some(done) = self.answer(client, answer?, false).await? else { return Ok(true) };
             self.ran();

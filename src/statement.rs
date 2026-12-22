@@ -948,6 +948,21 @@ pub(crate) async fn described_here(app: &App, read: &str, scope: &crate::rights:
     })
 }
 
+/// Can the run of `read`, a statement no parser takes as it was sent, only refuse it as that: a query or a write of rows whose
+/// front, expanded, no parser takes either? The Postgres door asks it of a Query's statements before the first one runs
+/// (`pg::Backend::read_ahead`). False for one that is read some way of its own, which `described_here` tells apart.
+#[cfg(feature = "doors")]
+pub(crate) async fn unreadable(app: &App, read: &str, scope: &crate::rights::Scope) -> bool {
+    let left = match writes_rows(read) {
+        true => front_of(app, read, false, scope).await.map(|one| one.map(|one| one.text).filter(|text| crate::write::parse(text).is_none() && crate::returning::of(text).is_none())),
+        false => described_here(app, read, scope).await.map(|d| if let Described::Query(text) = d { Some(text) } else { None }),
+    };
+    match left {
+        Ok(text) => text.is_some_and(|text| crate::sys::planned(&text).map_or(true, |text| crate::parsed::refuses(&text))),
+        Err(e) => matches!(e.downcast_ref::<datafusion::error::DataFusionError>(), Some(datafusion::error::DataFusionError::SQL(..))),
+    }
+}
+
 /// Changes data, the lake or a transaction (INSERT, CREATE, CALL, EXECUTE TASK, CHECKPOINT, BEGIN…) in any of `sql`'s
 /// statements: anything but a query, or a setting or variable of the session's own, and a query that moves a sequence
 /// (`nextval`, `setval`). A read door (MCP's query tool, a Flight ticket) refuses it by name, as Postgres's read-only

@@ -2335,4 +2335,26 @@ mod tests {
         assert_eq!(marks(&wire).await, 1, "two sent as one: one commit");
         wire.close();
     }
+
+    /// A Query is read whole before its first statement runs: one that no parser takes refuses them all, in every line as Postgres
+    /// 16 answers it, and says where in the Query it is. One that Pondra reads some way of its own is no such statement.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_is_read_before_its_first_statement_runs() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        wire.sql("INSERT INTO t VALUES (1)").await;
+        wire.holds([
+            (vec![query("UPDATE t SET a = 2 WHERE a = 1; SELEC 2")], "E 42601, Z I"),
+            (vec![query("CREATE TABLE x (a INT); INSERT INTO t VALUES (8")], "E 42601, Z I"),
+            (vec![query("BEGIN; SELECT 1 +")], "E 42601, Z I"),
+            (vec![query("SELECT a FROM x")], "E 42P01, Z I"),
+            (vec![query("SELECT a FROM t")], "T, D 1, C SELECT 1, Z I"),
+            (vec![query("CHECKPOINT; SELECT a FROM t")], "C CHECKPOINT, T, D 1, C SELECT 1, Z I"),
+            (vec![query("CHECKPOINT; FROM t")], "C CHECKPOINT, T, D 1, C SELECT 1, Z I"),
+        ]).await;
+        let said = wire.ask(&[query("SELECT 1; SELEC 2")]).await;
+        assert_eq!((line(&said).as_str(), field(&said[0].1, "P").as_str()), ("E 42601", "11"));
+        wire.close();
+    }
 }
