@@ -1748,3 +1748,11 @@ query I
 SELECT id FROM sc WHERE EXISTS (SELECT 1 FROM sa x JOIN sa y ON x.v <> y.v WHERE x.id = sc.id AND y.id = sc.id + 1) ORDER BY id
 ----
 1
+
+# (with no name written for its column: refused by a check until 12-22)
+query IBBB
+WITH t(x, g) AS (VALUES (1, 1), (2, 1), (3, 2)) SELECT x, x = ANY (SELECT x FROM t WHERE g = 2), x > ALL (SELECT x FROM t WHERE g = 1), x < ANY (SELECT x FROM t WHERE g = 1) FROM t ORDER BY 1
+----
+1 false false true
+2 false false false
+3 true true false

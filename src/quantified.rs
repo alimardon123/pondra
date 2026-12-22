@@ -37,9 +37,15 @@ impl AnalyzerRule for Quantified {
                 return Ok(Transformed::no(plan));
             }
             let names = NamePreserver::new(&plan);
+            let columns = matches!(plan, LogicalPlan::Projection(_));
             exprs_mapped(plan, &mut |e| {
+                // (DataFusion writes a CASE for one left as it is, and loses its column's name if it has none written)
+                let own = (columns && !matches!(e, Expr::Alias(_))).then(|| e.qualified_name());
                 let name = names.save(&e);
-                Ok(expr_up(e, &mut written)?.update_data(|e| name.restore(e)))
+                Ok(expr_up(e, &mut written)?.update_data(|e| match own {
+                    Some((of, named)) => e.alias_qualified(of, named),
+                    None => name.restore(e),
+                }))
             })
         })
     }
