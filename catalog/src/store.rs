@@ -1044,7 +1044,7 @@ pub struct TableMeta {
     /// The columns each column's values were written from, by column id: `(object, column)`, added before each write that
     /// read others' (`column_lineage.rs`, Q3), so their tags follow a copy. Kept only once the lake is at `format::FED`: a node
     /// from before drops it as it writes the entry again.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, deserialize_with = "fed_by_tables", skip_serializing_if = "BTreeMap::is_empty")]
     pub fed: BTreeMap<u32, std::collections::BTreeSet<(String, String)>>,
     /// The commit (the catalog's `c`) that wrote this entry last (`stamps::stamp`): the table's version. 0: last written
     /// before the lake was format 17 (`format::STAMPS`).
@@ -1080,6 +1080,17 @@ pub struct TableMeta {
     #[serde(skip)]
     pub column_memo: crate::memo::Memo<crate::column::Columns>,
 }
+}
+
+/// `TableMeta::fed`, the files a build before 12-22 kept among the tables left out (each file a load read, by each column it
+/// filled: an entry of a megabyte after a few hundred): the entry's next write is without them.
+fn fed_by_tables<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<BTreeMap<u32, std::collections::BTreeSet<(String, String)>>, D::Error> {
+    let mut fed = BTreeMap::<u32, std::collections::BTreeSet<(String, String)>>::deserialize(d)?;
+    fed.retain(|_, from| {
+        from.retain(|(object, _)| !crate::ext_spec::is(object));
+        !from.is_empty()
+    });
+    Ok(fed)
 }
 
 
@@ -7340,6 +7351,15 @@ pub(crate) mod tests {
         let mut d = TableMeta::default();
         d.follow_columns(&TableMeta::with_list(of));
         assert_eq!(d.list(), &r);
+    }
+
+    /// The files an older build kept among a column's sources go as the entry is read; the tables stay.
+    #[test]
+    fn a_files_name_is_no_column_source() {
+        let raw = br#"{"columns":[["id","Int64"]],"fed":{"1":[["ext:eyJ1cmxzIjpbXX0","id"]],"2":[["ext:eyJ1cmxzIjpbXX0","mail"],["people","email"]]}}"#;
+        let meta: TableMeta = serde_json::from_slice(raw).unwrap();
+        assert_eq!(meta.fed, BTreeMap::from([(2, std::collections::BTreeSet::from([("people".to_string(), "email".to_string())]))]));
+        assert!(!String::from_utf8(json(&meta)).unwrap().contains("ext:"));
     }
 
     /// An entry is written in the shape it was read in (`Record`): format 6's as the list alone, format 5's as its fields,
