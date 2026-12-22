@@ -129,6 +129,9 @@ fn parser_said(c: &str) -> Option<String> {
     if c.contains(crate::balanced::REFUSED) {
         return Some(c[c.find(crate::balanced::REFUSED)?..].trim_end_matches("\")").to_string()); // (its syntax is right: 54001)
     }
+    if c.starts_with("SQL error: RecursionLimitExceeded") || c == "sql parser error: recursion limit exceeded" {
+        return Some(format!("{}: a statement's parentheses, CASEs or subqueries nest deeper than its parser reads; name the inner ones in a WITH", crate::balanced::REFUSED)); // (the same)
+    }
     if let Some(rest) = c.strip_prefix("sql parser error: ") {
         return Some(inside_quotes(format!("syntax error: {rest}")));
     }
@@ -581,7 +584,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has(FULL) => "53100",                                                              // disk_full (a page's browser storage is over its quota: `FULL`, `web/`'s words)
         _ if has("or move the lake to a folder (alter database") => "53100", // a lake in memory past its spill cap or the disk's room (memory::full)
         _ if has("resources exhausted") || has("out of memory") || has("memory limit") => "53200", // out_of_memory
-        _ if has("nests more than") && has(" deep") => "54001", // statement_too_complex (an XPath, an XML document or a schema nested past its limit: `sparksql::xpath::DEEPEST`)
+        _ if has("nests more than") && has(" deep") || has(crate::balanced::REFUSED) => "54001", // statement_too_complex (a statement, an XPath, an XML document or a schema nested past its limit: `sparksql::xpath::DEEPEST`)
         _ if has("too many") && has("at once") => "53300",                                      // too_many_connections (a user's queries at once)
         _ if has("come in 1.0") || has("come in 1.1") || has("comes in 1.1") || has("coming in 1.1") => "0A000", // feature_not_supported (a statement 1.1 brings, or a table kept as Iceberg or Delta, refused by name where it is read as text: `kept.rs`)
         _ if has("come with extensions") || has("with vector indexes") => "0A000", // feature_not_supported (a table's format or a vector's type, kept free for 1.2 and after 1.0: `kept.rs`)
@@ -792,6 +795,10 @@ mod tests {
         }
         let e = anyhow::Error::from(datafusion::error::DataFusionError::SQL(Box::new(Parser::parse_sql(&GenericDialect {}, "SELEC 1").unwrap_err()), None));
         assert!(!super::words(&e).contains("inside quotes"), "{}", super::words(&e));
+        // (one nested deeper than the parser reads: its syntax is right)
+        let deep = format!("SELECT {}1{}", "(".repeat(400), ")".repeat(400));
+        let e = anyhow::Error::from(datafusion::error::DataFusionError::from(Parser::parse_sql(&GenericDialect {}, &deep).unwrap_err()));
+        assert!(super::words(&e).starts_with(crate::balanced::REFUSED) && super::of(&e) == "54001", "{}", super::words(&e));
     }
 
     /// A refusal from inside a rule leads with its own words: the analyzer's and optimizer's labels before it (the rules'

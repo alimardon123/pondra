@@ -24,7 +24,10 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::Token;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// The columns a column's values come from: each `(object, column)`, the object as the lake names it (`schema.name`, or
 /// `name` in public).
@@ -306,12 +309,15 @@ impl Write {
         of_query(lake, &format!("{} CROSS JOIN ({rows}) AS excluded({named})", self.query), scope).await
     }
 
-    /// What `Noted` knows it by: its words, whatever its numbers and strings, which fill no column from another.
-    fn key(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (&self.target, &self.into, self.excluded.as_ref().map(|(_, columns)| columns)).hash(&mut h);
-        for sql in std::iter::once(&self.query).chain(self.excluded.as_ref().map(|(rows, _)| rows)) {
+    /// The queries it reads.
+    fn texts(&self) -> impl Iterator<Item = &str> { std::iter::once(self.query.as_str()).chain(self.excluded.as_ref().map(|(rows, _)| rows.as_str())) }
+
+    /// What `Noted` knows it by: its words, whatever its numbers and strings, which fill no column from another, and what
+    /// its writer may read.
+    fn key(&self, scope: &crate::rights::Scope) -> u64 {
+        let mut h = DefaultHasher::new();
+        (&self.target, &self.into, self.excluded.as_ref().map(|(_, columns)| columns), scope.key()).hash(&mut h);
+        for sql in self.texts() {
             match crate::text::tokens(sql) {
                 Some(tokens) => tokens.solid_refs().into_iter().for_each(|t| match t {
                     Token::Number(..) => 0.hash(&mut h),
@@ -323,6 +329,30 @@ impl Write {
         }
         h.finish()
     }
+
+    /// The records its target's name and those its queries name are read from, each with what it says now (`says`); None
+    /// where they aren't known by name (a listing, a text of another parser's).
+    async fn reads(&self, lake: &Lake, scope: &crate::rights::Scope) -> Result<Option<Vec<(String, u64)>>> {
+        let texts: Vec<&str> = self.texts().collect();
+        let Some(named) = crate::query::named_records(lake, &lake.session(), &texts, None, scope).await?.filter(|n| !n.mentioned.every) else { return Ok(None) };
+        let mut reads = vec![];
+        for key in std::iter::once(table_key(&self.target)).chain(named.asked) {
+            let now = says(lake, &key).await?;
+            reads.push((key, now));
+        }
+        Ok(Some(reads))
+    }
+}
+
+/// What the record `key` says of its columns, as a number: a table's, each by its id and name in their order, whatever its
+/// rows; a view's whole; and none, where it isn't there.
+async fn says(lake: &Lake, key: &str) -> Result<u64> {
+    let mut h = DefaultHasher::new();
+    match key.starts_with("t/") {
+        true => lake.cat.meta(key).await?.map(|m| (m.placed(), m.list().columns.iter().filter(|c| !c.dropped).map(|c| (c.id, c.name.clone())).collect::<Vec<_>>())).hash(&mut h),
+        false => lake.cat.get_raw(key).await?.hash(&mut h),
+    }
+    Ok(h.finish())
 }
 
 /// What `stmt` fills its target's columns from: an `INSERT`'s query that may read a table (`FROM`), and each value that an
@@ -343,11 +373,29 @@ pub(crate) fn writes_of(stmt: &crate::write::Stmt) -> Vec<Write> {
     }
 }
 
+/// What a write fills its target's columns from, while each record it was worked out from says what it said (`says`).
+#[derive(Clone)]
+struct Fed {
+    reads: Arc<[(String, u64)]>,
+    columns: BTreeMap<String, Sources>,
+}
+
+impl Fed {
+    async fn stands(&self, lake: &Lake) -> bool {
+        for (key, said) in self.reads.iter() {
+            if says(lake, key).await.ok() != Some(*said) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// What the writes seen so far fill their targets' columns from, by the write (a pipeline's statements come again), so
-/// a query is planned for it once.
+/// a query is planned for it once, and again where a table or view it names has changed its columns.
 #[derive(Default)]
 pub(crate) struct Noted {
-    fed: std::sync::Mutex<HashMap<u64, BTreeMap<String, Sources>>>,
+    fed: std::sync::Mutex<HashMap<u64, Fed>>,
     /// The targets the log named already, a write to each not planned here: once a target, whatever the statement.
     told: std::sync::Mutex<HashSet<String>>,
 }
@@ -363,13 +411,21 @@ impl crate::lake_state::LakeState for Noted {
 /// `scope`, so a write that was refused, or rolled back, notes nothing; a session's temporary table it reads is none of the
 /// lake's (`of_query`). Best kept: a query that doesn't plan here notes nothing, and never stops the write.
 pub(crate) async fn note(app: &crate::app::App, w: Write, scope: &crate::rights::Scope) {
-    let key = w.key();
     let Ok(noted) = app.lake.state::<Noted>() else { return };
     let Ok(Some(meta)) = app.lake.cat.meta(&table_key(&w.target)).await else { return };
-    let known = noted.fed.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    // (one that names a session's temporary table or view reads the session's, not the lake's of that name)
+    let own = w.texts().any(crate::temp::mentioned);
+    let key = (!own).then(|| w.key(scope));
+    let known = key.and_then(|k| noted.fed.lock().unwrap_or_else(|e| e.into_inner()).get(&k).cloned());
+    let known = match known {
+        Some(k) if k.stands(&app.lake).await => Some(k.columns),
+        _ => None,
+    };
     let fed = match known {
         Some(fed) => fed,
         None => {
+            // (read before the plan: a change in between is seen the next time)
+            let reads = if own { None } else { w.reads(&app.lake, scope).await.ok().flatten() };
             // (one that doesn't plan here is kept as filling nothing: a door's same statement, many times a second, isn't
             // planned each time)
             let fed = match w.origins(&app.lake, &meta, scope).await {
@@ -381,11 +437,13 @@ pub(crate) async fn note(app: &crate::app::App, w: Write, scope: &crate::rights:
                     BTreeMap::new()
                 }
             };
-            let mut seen = noted.fed.lock().unwrap_or_else(|e| e.into_inner());
-            if seen.len() >= 10_000 {
-                seen.clear(); // (a bound: what goes is planned once more)
+            if let (Some(key), Some(reads)) = (key, reads) {
+                let mut seen = noted.fed.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.len() >= 10_000 {
+                    seen.clear(); // (a bound: what goes is planned once more)
+                }
+                seen.insert(key, Fed { reads: reads.into(), columns: fed.clone() });
             }
-            seen.insert(key, fed.clone());
             fed
         }
     };
@@ -580,7 +638,7 @@ mod tests {
         assert_eq!(of(&["n"], &["s.n"]).unwrap(), "SELECT s.n AS \"__0\" FROM \"t\"", "another table's column of its name");
         let inserted = |value: &str| Write::of_values("t", &["n".into()], &[value.into()], "s", &[]).is_some();
         assert!(inserted("n") && inserted("s.n") && !inserted("7"), "a MERGE's INSERT reads its source alone");
-        let key = |q: &str| Write { target: "t".into(), query: q.into(), into: vec![], excluded: None }.key();
+        let key = |q: &str| Write { target: "t".into(), query: q.into(), into: vec![], excluded: None }.key(&crate::auth::Principal::node().scope);
         assert_eq!(key("SELECT price * 7, 'a' FROM t"), key("SELECT  price * 19, 'b' FROM t"), "its numbers and strings aside");
         assert_ne!(key("SELECT price FROM t"), key("SELECT cost FROM t"));
     }

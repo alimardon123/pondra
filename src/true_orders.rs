@@ -32,7 +32,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::joins::utils::build_join_schema;
-use datafusion::physical_plan::joins::{HashJoinExec, JoinOnRef, NestedLoopJoinExec, SortMergeJoinExec};
+use datafusion::physical_plan::joins::{HashJoinExec, JoinOnRef, NestedLoopJoinExec, PiecewiseMergeJoinExec, SortMergeJoinExec, SymmetricHashJoinExec};
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, PlanProperties};
@@ -53,6 +53,12 @@ impl<'a> Join<'a> {
         }
         if let Some(j) = plan.downcast_ref::<NestedLoopJoinExec>() {
             return Some(Join { sides: [j.left(), j.right()], kind: *j.join_type(), on: &[], projection: j.projection().as_deref() });
+        }
+        if let Some(j) = plan.downcast_ref::<PiecewiseMergeJoinExec>() {
+            return Some(Join { sides: [&j.buffered, &j.streamed], kind: j.join_type, on: &[], projection: None }); // (its `on` is a `<`)
+        }
+        if let Some(j) = plan.downcast_ref::<SymmetricHashJoinExec>() {
+            return Some(Join { sides: [j.left(), j.right()], kind: *j.join_type(), on: j.on(), projection: None });
         }
         plan.downcast_ref::<SortMergeJoinExec>().map(|j| Join { sides: [j.left(), j.right()], kind: j.join_type(), on: j.on(), projection: None })
     }
@@ -104,7 +110,7 @@ fn of_sets(plan: &Arc<dyn ExecutionPlan>) -> bool {
 
 /// Whether `plan` is a step that may say too much (the module's doc) and still does.
 fn doubtful(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    ShownExec::is(plan).is_none() && (of_sets(plan) || Join::of(plan).is_some_and(|j| j.doubtful(&plan.maintains_input_order())))
+    ShownExec::is(plan).is_none() && (of_sets(plan) || doubtful_join(plan).is_some())
 }
 
 /// What holds of the rows of `plan`, a step that may say more; None for any other.
@@ -112,8 +118,12 @@ fn holds(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<EquivalenceProperties>>
     if of_sets(plan) {
         return Ok(Some(EquivalenceProperties::new(plan.schema())));
     }
-    let join = Join::of(plan).filter(|j| j.doubtful(&plan.maintains_input_order()));
-    join.map(|j| j.holds(plan)).transpose()
+    doubtful_join(plan).map(|j| j.holds(plan)).transpose()
+}
+
+/// `plan` as a join that says too much. (A PiecewiseMergeJoinExec says that the two it compares by `<` are equal.)
+fn doubtful_join(plan: &Arc<dyn ExecutionPlan>) -> Option<Join<'_>> {
+    Join::of(plan).filter(|j| plan.is::<PiecewiseMergeJoinExec>() || j.doubtful(&plan.maintains_input_order()))
 }
 
 /// A step as it is but for what it says of its rows.
@@ -301,8 +311,10 @@ mod tests {
     async fn a_sort_is_left_out_only_where_the_rows_are_in_order() {
         const SORTED: &str = "(SELECT id, v FROM (VALUES (1, 40), (2, 10), (3, 30), (4, 20)) AS t(id, v) ORDER BY v LIMIT 9) a";
         const KIND: &str = "(SELECT k, kind FROM (VALUES (1, 'x'), (3, 'x'), (4, 'y')) AS t(k, kind) WHERE kind = 'x') b";
-        let theirs = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-        let ours = crate::engine::session(SessionConfig::new().with_target_partitions(1), Arc::new(RuntimeEnv::default()));
+        let mut config = SessionConfig::new().with_target_partitions(1);
+        config.options_mut().optimizer.enable_piecewise_merge_join = true; // (off by default; a `<` alone joins by it)
+        let theirs = SessionContext::new_with_config(config.clone());
+        let ours = crate::engine::session(config, Arc::new(RuntimeEnv::default()));
         for (sql, keys, want) in [
             ("SELECT s, one FROM (SELECT s, 1 AS one FROM (VALUES ('k'), ('b')) AS t(s)) q GROUP BY ROLLUP (s, one) ORDER BY one, s".to_string(), 2, &["b,1", "k,1", "b,", "k,", ","][..]),
             ("SELECT x, y FROM (VALUES (3, 3), (1, 1), (4, 5)) AS t(x, y) WHERE x = y GROUP BY ROLLUP (x, y) ORDER BY y, x".to_string(), 2, &["1,1", "3,3", "1,", "3,", ","]),
@@ -311,6 +323,7 @@ mod tests {
             // (each side is in order only once the sort its window asks for is placed; and the first two rows are asked for)
             ("SELECT g, x FROM (SELECT r.g, l.x, l.s + r.s AS s FROM (SELECT x, y, avg(y) OVER (ORDER BY x) AS s FROM (VALUES (1, 2), (2, 3)) AS t(x, y)) l JOIN (SELECT g, v, avg(v) OVER (ORDER BY g) AS s FROM (VALUES (1, 3), (1, 2), (0, 2)) AS t(g, v)) r ON l.y = r.v ORDER BY r.g, l.x LIMIT 2) q WHERE s > 0".to_string(), 2, &["0,1", "1,1"]),
             ("SELECT r.g, l.x FROM (SELECT x, y FROM (VALUES (1, 2), (2, 3)) AS t(x, y) ORDER BY x LIMIT 9) l RIGHT JOIN (SELECT g, v FROM (VALUES (1, 3), (1, 2), (0, 2)) AS t(g, v) ORDER BY g LIMIT 9) r ON l.y = r.v ORDER BY r.g, l.x".to_string(), 2, &["0,1", "1,1", "1,2"]),
+            ("SELECT a.x, b.y FROM (VALUES (1), (2)) AS a(x) JOIN (VALUES (3), (2)) AS b(y) ON a.x < b.y ORDER BY a.x, b.y".to_string(), 2, &["1,2", "1,3", "2,3"]),
         ] {
             let (rows, plan) = answered(&ours, &sql).await;
             assert_eq!(rows, want, "{sql}\n{plan}");

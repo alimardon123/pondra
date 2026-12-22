@@ -2296,6 +2296,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
             }
             keys.extend(round);
         }
+        named.asked = keys;
         return Ok(Some(named));
     }
     Err(crate::codes::coded("40001", "could not serialize access: the catalog changed while the statement read its tables three times: run it again"))
@@ -2313,6 +2314,8 @@ pub struct Named {
     pub(crate) direct: std::collections::BTreeSet<String>,
     /// What it is told of the views it names: each one tagged deprecated.
     pub(crate) told: Vec<String>,
+    /// Every record looked up for them, there or not: a table's and a view's for each name.
+    pub(crate) asked: Vec<String>,
 }
 
 /// The names in a lake attached as `ns` of what `tables` names there (`ns.t`, a public table, and `ns.s.t`), as that lake
