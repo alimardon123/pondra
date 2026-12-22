@@ -14200,6 +14200,43 @@ mod tests {
         .await
     }
 
+    /// A CREATE TABLE … AS in a transaction reads as its other statements do: a table it made (empty under its own name, or under
+    /// a hidden one, or filled), altered or renamed, its rows of them included; and none it dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_table_as_in_a_transaction_reads_what_the_transaction_made() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for (first, then, query, rows) in [
+                ("CREATE TABLE a (x BIGINT)", "INSERT INTO a VALUES (7), (8)", "SELECT x + 1 AS y FROM a", "8\n9"),
+                ("CREATE TABLE a (x BIGINT PRIMARY KEY)", "INSERT INTO a VALUES (7), (8)", "SELECT x + 1 AS y FROM a", "8\n9"),
+                ("CREATE TABLE a AS SELECT CAST(7 AS BIGINT) AS x", "INSERT INTO a VALUES (8)", "SELECT x + 1 AS y FROM a", "8\n9"),
+                ("ALTER TABLE t ADD COLUMN w BIGINT", "INSERT INTO t (x, w) VALUES (3, 13)", "SELECT w FROM t WHERE w IS NOT NULL", "13"),
+                ("ALTER TABLE t RENAME TO a", "SELECT 1", "SELECT x FROM a", "1\n2"),
+                ("DROP TABLE t", "SELECT 1", "SELECT x FROM t", ""),
+            ] {
+                for sql in ["DROP TABLE IF EXISTS b", "DROP TABLE IF EXISTS a", "DROP TABLE IF EXISTS t", "CREATE TABLE t (x BIGINT)", "INSERT INTO t VALUES (1), (2)"] {
+                    run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+                for sql in ["BEGIN", first, then] {
+                    in_session(&app, "txn-1", sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+                }
+                let made = in_session(&app, "txn-1", &format!("CREATE TABLE b AS {query}")).await;
+                if rows.is_empty() {
+                    assert!(made.is_err(), "{first}: it is gone for the transaction");
+                    in_session(&app, "txn-1", "ROLLBACK").await.unwrap();
+                    continue;
+                }
+                made.unwrap_or_else(|e| panic!("{first}: {e:#}"));
+                assert_eq!(in_session_rows(&app, "txn-1", "SELECT * FROM b ORDER BY 1").await.unwrap(), rows, "{first}: in the transaction");
+                in_session(&app, "txn-1", "COMMIT").await.unwrap_or_else(|e| panic!("{first}: {e:#}"));
+                assert_eq!(run_sql(&app, &node, "SELECT * FROM b ORDER BY 1").await.unwrap(), rows, "{first}: committed");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A statement begun outside a transaction writes nothing in one its session began while it ran (another request of the
     /// session's): it is refused (25000) by every way in, and the transaction goes on to its COMMIT without it. A write that
     /// runs as a transaction of its own (`txn::as_one`) neither joins that one nor commits it.

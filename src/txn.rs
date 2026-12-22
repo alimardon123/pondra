@@ -890,7 +890,8 @@ impl Book {
 
 tokio::task_local! {
     /// Set by `at_once` around the statements that run at once in an open transaction (DDL, and the two steps of
-    /// CREATE TABLE … AS): `statement` lets them through as they are.
+    /// CREATE TABLE … AS): `statement` lets them through as they are. Whether they read the lake as it is, without what the
+    /// transaction made of its own (`unowned`): not a CREATE TABLE … AS whose table the transaction keeps (`made_as`).
     static AT_ONCE: bool;
     /// The transaction a statement began in (`began`; None: in none its client began): it keeps nothing in another (`its_own`).
     static BEGAN: Option<String>;
@@ -996,7 +997,7 @@ pub fn made_in(lake: &Lake, name: &str) -> Option<Arc<TableMeta>> { own_in(lake,
 /// table it made or altered (`made_in`), or an own table it wrote, its pointer at the metadata its last INSERT wrote (`Pointed`); Some(None), one it dropped (step 10, T2), which they read as no table whatever the lake has until
 /// COMMIT. None: nothing of its own (the lake's entry as it is), and outside a transaction and under `at_once`.
 pub fn own_in(lake: &Lake, name: &str) -> Option<Option<Arc<TableMeta>>> {
-    if once() {
+    if unowned() {
         return None;
     }
     with_txn(|t| {
@@ -1019,7 +1020,7 @@ pub fn own_in(lake: &Lake, name: &str) -> Option<Option<Arc<TableMeta>>> {
 /// make again (`own_in`), for a statement that reads or lists every table (`query::session_reading`, `pg_catalog`). Empty
 /// outside a transaction and under `at_once`.
 pub fn own_tables_in(lake: &Lake) -> (Vec<String>, Vec<String>) {
-    if once() {
+    if unowned() {
         return Default::default();
     }
     with_txn(|t| match t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)) {
@@ -1417,7 +1418,7 @@ pub async fn read_in(lake: &Lake, name: &str, own: Arc<TableMeta>) -> Result<Arc
 /// The name the lake keeps table `name`'s rows under, for this session's transaction, when that is another: a table it renamed
 /// (`Renamed`), whose log rows and files are its old name's until COMMIT (`query::session_reading` reads them so).
 pub fn stored_as(lake: &Lake, name: &str) -> Option<String> {
-    if once() {
+    if unowned() {
         return None;
     }
     with_txn(|t| t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)).then(|| t.kept.renamed.iter().find(|r| r.to == name).map(|r| r.from.clone())).flatten()).flatten()
@@ -1900,7 +1901,8 @@ async fn made_as(app: &crate::app::App, c: &datafusion::sql::sqlparser::ast::Cre
     let job = format!("{}-{n}", made_by(&id)); // (the transaction's: `sys::staged_in_txn`; and each one's own name)
     let staged = crate::sys::staged(&name, &job);
     with_own(|t| t.staged.push(Staged { name: staged.clone(), job: job.clone(), drop: Some((app.clone(), by.clone())) }))?.context(NO_SESSION)?;
-    let made = Box::pin(at_once(crate::write::create_staged(app, c, &staged, &job, files, by))).await;
+    // (its query reads as the transaction's statements do: the tables it made, altered, renamed and dropped)
+    let made = Box::pin(AT_ONCE.scope(c.query.is_none(), crate::write::create_staged(app, c, &staged, &job, files, by))).await;
     let mut out = made.map_err(|e| crate::replace::named(e, &staged, &name))?;
     crate::write::seen_there(lake, Some(table_key(&staged))).await; // (a follower reads it before what follows)
     let meta = lake.cat.meta(&table_key(&staged)).await?.with_context(|| format!("{name}: its table is gone"))?;
@@ -2945,7 +2947,10 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
 pub fn at_once<F: Future>(f: F) -> impl Future<Output = F::Output> + use<F> { AT_ONCE.scope(true, f) }
 
 /// Is the statement coming in one that runs at once (`at_once`)?
-fn once() -> bool { AT_ONCE.try_with(|v| *v).unwrap_or(false) }
+fn once() -> bool { AT_ONCE.try_with(|_| ()).is_ok() }
+
+/// Does it read the lake without what the transaction made of its own (`AT_ONCE`)?
+fn unowned() -> bool { AT_ONCE.try_with(|v| *v).unwrap_or(false) }
 
 /// Statements that change what a lake holds (its catalog, not its rows): DDL. A temporary table is the session's
 /// (`temp.rs`), so its CREATE is not one of these.
