@@ -313,6 +313,154 @@ NULL
 3
 4
 
+# (the FROM's other names stay as they are, and a table's own column of the name is its own)
+query IITIT rowsort
+SELECT * FROM ul RIGHT JOIN ur USING (k) WHERE (k, b) IN (SELECT 3, 300)
+----
+3 NULL NULL 300 r3
+
+query IITITIT rowsort
+SELECT * FROM ul FULL JOIN ur USING (k) JOIN (SELECT k, z FROM uc WHERE k = 4) c ON b = 200
+----
+2 20 l2 200 r2 4 c4
+
+query IITI rowsort
+SELECT ur.*, k FROM ul FULL JOIN ur USING (k) WHERE k < 4
+----
+200 2 r2 2
+300 3 r3 3
+301 3 r3b 3
+NULL NULL NULL 1
+
+query IB rowsort
+SELECT b, ARRAY(SELECT m FROM (SELECT m FROM uc) c WHERE m = k) = ARRAY[3] FROM ul RIGHT JOIN ur USING (k)
+----
+200 false
+300 true
+301 true
+400 false
+
+# Two types: the one column has the type they have in common, a filter on it included
+statement ok
+CREATE TABLE un (k NUMERIC(10,2), u TEXT)
+
+statement ok
+INSERT INTO un VALUES (2.00, 'n2'), (2.50, 'n25'), (3.00, 'n3')
+
+query IBT rowsort
+SELECT a, k / 4 = 0.5, u FROM ul JOIN un USING (k)
+----
+20 true n2
+
+query IBT rowsort
+SELECT a, k / 4 < 0.5, u FROM ul LEFT JOIN un USING (k)
+----
+10 true NULL
+20 false n2
+30 NULL NULL
+
+query IB rowsort
+SELECT b, k / 4 > 0.5 FROM un RIGHT JOIN ur USING (k) WHERE k >= 2
+----
+200 false
+300 true
+301 true
+
+query IBT rowsort
+SELECT a, k > 2.2, u FROM ul FULL JOIN un USING (k) WHERE k > 1.5
+----
+20 false n2
+NULL true n25
+NULL true n3
+
+query IB rowsort
+SELECT m, k / 2 = 1.5 FROM ul FULL JOIN ur USING (k) JOIN un USING (k) JOIN uc USING (k)
+----
+3 true
+3 true
+
+# Names in common found among a function's rows, a VALUES list's and a recursive query's own
+query IIT rowsort
+SELECT * FROM ul NATURAL RIGHT JOIN generate_series(2, 3) AS g(k)
+----
+2 20 l2
+3 NULL NULL
+
+query II rowsort
+SELECT k, b FROM generate_series(1, 2) AS g(k) NATURAL FULL JOIN ur WHERE k < 4
+----
+1 NULL
+2 200
+3 300
+3 301
+
+query ITT rowsort
+SELECT * FROM (VALUES (1, 'v1'), (5, 'v5')) AS v(k, w) NATURAL LEFT JOIN (SELECT k, z FROM uc) c
+----
+1 v1 c1
+5 v5 NULL
+
+query I
+WITH RECURSIVE t AS (SELECT 1 AS k UNION ALL SELECT k + 1 FROM ul NATURAL RIGHT JOIN t WHERE k < 5) SELECT k FROM t ORDER BY k
+----
+1
+2
+3
+4
+5
+
+# A NATURAL join of no name in common keeps the rows its side keeps, with none on the other
+query II rowsort
+SELECT a, m FROM (SELECT a FROM ul) l NATURAL LEFT JOIN (SELECT m FROM uc WHERE m > 9) c
+----
+10 NULL
+20 NULL
+30 NULL
+
+query II rowsort
+SELECT a, m FROM (SELECT a FROM ul WHERE a > 90) l NATURAL FULL JOIN (SELECT m FROM uc) c
+----
+NULL 1
+NULL 3
+NULL 4
+
+query I
+SELECT count(*) FROM (SELECT a FROM ul) l NATURAL JOIN (SELECT m FROM uc) c
+----
+9
+
+# The first row of each, by the one column
+query III rowsort
+SELECT k, b, q.m FROM ul RIGHT JOIN ur USING (k), LATERAL (SELECT m FROM (SELECT k AS n, m FROM uc) c WHERE n = k ORDER BY m DESC LIMIT 1) q
+----
+3 300 3
+3 301 3
+
+# A key a side hasn't, or has twice, in Postgres's words
+statement error column "nope" specified in USING clause does not exist in left table
+SELECT 1 FROM ul JOIN ur USING (nope)
+
+statement error column "a" specified in USING clause does not exist in right table
+SELECT 1 FROM ul LEFT JOIN ur USING (k, a)
+
+statement error column name "k" appears more than once in USING clause
+SELECT 1 FROM ul JOIN ur USING (k, k)
+
+statement error common column name "k" appears more than once in left table
+SELECT 1 FROM ul JOIN ur ON ul.k = ur.k JOIN uc USING (k)
+
+statement error common column name "k" appears more than once in right table
+SELECT 1 FROM ul NATURAL JOIN (ur CROSS JOIN uc)
+
+statement error common column name "k" appears more than once in right table
+SELECT 1 FROM ul JOIN (SELECT 1 AS k, 2 AS k) s USING (k)
+
+# (a subquery the join isn't of may have it twice)
+query I
+SELECT count(*) FROM ul JOIN ur USING (k) JOIN (SELECT 1 AS k, 2 AS k) s ON true
+----
+1
+
 # Refused as in Postgres: another relation has the name too
 statement error 42702
 SELECT k FROM ul JOIN ur USING (k), uc
