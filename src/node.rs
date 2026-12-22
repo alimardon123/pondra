@@ -15665,6 +15665,11 @@ mod tests {
         let (mut other, _) = Client::open(&door, &[("user", "bob")]).await;
         other.ask("SET application_name = 'other'").await;
         assert_eq!(client.ask("SELECT 1").await, ["D 1", "C SELECT 1", "Z I"]);
+        // (what a pool sends to reset a connection, asyncpg's: all of it runs)
+        let reset = client.ask("SELECT pg_advisory_unlock_all();\nCLOSE ALL;\nUNLISTEN *;\nRESET ALL;").await;
+        let (told, done): (Vec<_>, Vec<_>) = reset.into_iter().partition(|m| m.starts_with("S "));
+        assert_eq!(told, ["S application_name=", "S TimeZone=UTC"]);
+        assert_eq!(done, ["D ", "C SELECT 1", "C CLOSE CURSOR ALL", "C UNLISTEN", "C RESET", "Z I"]);
         marks.abort();
         crate::memory_lake::forget_memory(&app.lake.url);
     }

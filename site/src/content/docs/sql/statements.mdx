@@ -1661,7 +1661,6 @@ stands in a script. The node lists them with what it takes in
 | `SHOW TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks` (`0A000`) |
 | `SHOW TERSE TABLES HISTORY` | `SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
 | `SHOW VOLUMES IN main.raw` | `SHOW VOLUMES is Databricks': here a volume's files are the lake's own (files/), SELECT * FROM files() lists them, and SELECT * FROM pondra.dropped WHERE kind = 'file' those deleted, with the UNDROP FILE that brings each back` (`0A000`) |
-| `UNLISTEN` | `UNLISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
 | `UPSERT INTO orders VALUES (1, 'new')` | `UPSERT is CockroachDB's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
 {/* /refused:statements */}
 

@@ -33945,7 +33945,8 @@ def pooled():
     refused (25001). DISCARD TEMP, SEQUENCES and PLANS each drop their part and keep the rest, and RESET ALL the
     settings. psycopg's own prepared statements are made again after DISCARD ALL. A session over HTTP is reset the
     same. What a session can't hold yet (a role other than its sign-in's, LISTEN, an advisory lock) is still refused:
-    each goes into DISCARD ALL once it is."""
+    each goes into DISCARD ALL once it is. asyncpg's pool resets a connection with a query of its own, which runs whole. A
+    setting the connection's startup gave is what each reset goes back to."""
     import psycopg
     lake = new_lake()
     node = Node(lake, A.port, pg=f"127.0.0.1:{A.port + 12}").start()
@@ -34016,19 +34017,29 @@ def pooled():
             c.execute(how)
             mine += [c.execute("SELECT %s::int + 1 AS a", (1,), prepare=True).fetchall() for _ in range(2)]
         not_yet = {}
-        for s in ("SET ROLE pondra_other", "SET SESSION AUTHORIZATION pondra_other", "LISTEN pooled", "SELECT pg_advisory_unlock_all()"):
+        for s in ("SET ROLE pondra_other", "SET SESSION AUTHORIZATION pondra_other", "LISTEN pooled", "SELECT pg_advisory_lock(1)"):
             try:
                 c.execute(s)
                 not_yet[s] = "run"
             except psycopg.Error as e:
                 not_yet[s] = e.sqlstate
+    # What libpq is told of the settings (`parameter_status`): the startup's, then each as a statement changes it.
+    resets = {}
+    with psycopg.connect(f"host=127.0.0.1 port={A.port + 12} user=pondra dbname=pondra application_name=pool options='-c TimeZone=Asia/Tokyo -c geqo=off'", autocommit=True) as c:
+        told = lambda: [c.info.parameter_status(n) for n in ("TimeZone", "application_name")]
+        for how in ("SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL;", "DISCARD ALL"):
+            began = told()
+            c.execute("SET TimeZone = 'Europe/Rome'; SET application_name = 'mine'; SET geqo = on")
+            set_ = told()
+            c.execute(how)
+            resets[how] = [began, set_, told(), c.execute("SHOW geqo").fetchone()[0]]
     # Over HTTP, a client's session is reset the same; without one, DISCARD ALL says what a session is.
     session = {"x-pondra-session": "harness-pooled-http"}
     said = lambda s: call(A.port, "POST", "/sql", s.encode(), headers=session)
     said("SET language = 'spark'")
     said("DISCARD ALL")
     http = [said("SHOW language"), said("SELECT 7 / 2 AS h"), _raises_text(lambda: q("DISCARD ALL"))]
-    info.update(before=before, after=after, in_txn=in_txn, temp_in_txn=temp_in_txn, parsed=parsed, mine=mine, not_yet=not_yet, http=http)
+    info.update(before=before, after=after, in_txn=in_txn, temp_in_txn=temp_in_txn, parsed=parsed, mine=mine, not_yet=not_yet, resets=resets, http=http)
     refused = lambda v: isinstance(v, str)
     but = lambda d, *parts: {k: v for k, v in d.items() if k not in parts}
     checks["each part a connection holds is there before a reset: a setting, the language, a prepared statement, a temporary table, view and function, a cursor WITH HOLD, a variable, a sequence's currval"] = \
@@ -34053,6 +34064,8 @@ def pooled():
         http[:2] == [[{"language": "pondra"}], [{"h": 3}]] and "is a session" in http[2]
     checks["what a session can't hold yet is refused (each goes into DISCARD ALL once it is): SET ROLE, SET SESSION AUTHORIZATION, LISTEN, advisory locks"] = \
         all(v != "run" for v in not_yet.values())
+    checks["asyncpg's reset and DISCARD ALL go back to what the startup gave, and libpq is told of each setting as it changes"] = \
+        all(v == [["Asia/Tokyo", "pool"], ["Europe/Rome", "mine"], ["Asia/Tokyo", "pool"], "off"] for v in resets.values())
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"pooled": checks, "ok": ok, "info": info}, indent=1, default=str))

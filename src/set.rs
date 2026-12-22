@@ -36,7 +36,7 @@ pub const NO_SESSION: &str = "a setting or a prepared statement is a session's: 
 /// Is this one of the statements kept here? (`USE`, too: the session's search path, `path.rs`.)
 pub fn is(sql: &str) -> bool {
     let word = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_uppercase();
-    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "VACUUM" | "USE")
+    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "VACUUM" | "USE" | "UNLISTEN")
         && crate::runs::execute_of(sql).is_none()) // (EXECUTE TASK: the leader's)
         || crate::extension::is(sql) // (DuckDB's INSTALL, FORCE INSTALL and LOAD, and Pondra's: `extension.rs`)
 }
@@ -169,6 +169,12 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         set(&session()?, "search_path", schema, false)?;
         return Ok(Done::Said(Kind::new("SET")));
     }
+    // `UNLISTEN *`, which a pool sends as it resets a connection (asyncpg): nobody listens here (LISTEN is refused:
+    // `kept.rs`), so it is done as Postgres does one that stops nothing. (Its own dialect reads it.)
+    if crate::text::head(sql) == "unlisten" {
+        Parser::parse_sql(&datafusion::sql::sqlparser::dialect::PostgreSqlDialect {}, sql)?;
+        return Ok(Done::Said(Kind::new("UNLISTEN")));
+    }
     let mut parsed = Parser::parse_sql(&GenericDialect {}, sql)?;
     ensure!(parsed.len() == 1, "one statement at a time");
     Ok(match parsed.remove(0) {
@@ -203,6 +209,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         }
         Statement::Set(Set::SetRole { role_name: None, .. }) => Done::Said(Kind::new("SET")), // (SET ROLE NONE: the sign-in's own rights, which a session always has)
         Statement::Set(Set::SetRole { role_name: Some(role), .. }) => return Err(crate::codes::coded("0A000", format!("SET ROLE {role}: {}", ROLE_IS_SIGN_INS.replacen("the role", &role.to_string(), 1)))), // (the role named: "GRANT analyst TO …")
+        Statement::Set(Set::SetSessionAuthorization(a)) if a.kind == ast::SetSessionAuthorizationParamKind::Default => Done::Said(Kind::new("SET")), // (its sign-in's, which it always is: a pool's reset sends it)
         Statement::Set(Set::SetSessionAuthorization(_)) => return Err(crate::codes::coded("0A000", format!("SET SESSION AUTHORIZATION: {AUTHORIZATION_IS_SIGN_INS}"))),
         Statement::Set(Set::SetNames { charset_name, .. }) => {
             set(&session()?, "client_encoding", charset_name.value, false)?; // (Postgres's SET NAMES is client_encoding)
