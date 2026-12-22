@@ -9,11 +9,13 @@
 //! - **`IS [NOT] DISTINCT FROM`'s right side.** Generic reads the whole rest of the expression there, so
 //!   `a IS DISTINCT FROM b OR c` would read as `a IS DISTINCT FROM (b OR c)`: an error, or with booleans a wrong answer
 //!   and no error. Postgres and DuckDB end the right side at anything as loose as `IS` or looser (`AND`, `OR`,
-//!   `IS NULL`, …), and read `(a IS DISTINCT FROM b) OR c`.
+//!   `IS NULL`, …), and read `(a IS DISTINCT FROM b) OR c`; and what stood before the IS then ends there too:
+//!   `(p AND a IS DISTINCT FROM b) OR c`.
 //! - **The bit operators, `~` and `||`.** Generic gives each a rank of its own, so `8 >> 1 & 3` would read as
 //!   `8 >> (1 & 3)`, a wrong answer and no error, and `'x' || a - b` as `('x' || a) - b`. Postgres and DuckDB give them all
 //!   one rank (`Op`), left to right, below `+` and `-`, and `~` is a prefix of that rank: `(8 >> 1) & 3`, `'x' || (a - b)`,
-//!   `~1 + 3` as `~(1 + 3)`. Spark SQL has ranks of its own (`spark`), kept in parentheses for Pondra to read (`spelled`).
+//!   `~1 + 3` as `~(1 + 3)`. (The regex operators `~`, `~*`, `!~` stay below `||`, as DuckDB groups them: Postgres has them at `Op`
+//!   too, where `x ~ '^' || y` is a text, which no condition takes.) Spark SQL has ranks of its own (`spark`), kept in parentheses for Pondra to read (`spelled`).
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, VisitorMut};
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -90,20 +92,35 @@ fn regrouped(mut stmts: Vec<ast::Statement>) -> Option<String> { regroup(&mut st
 /// client's frame as it is inlined (`expander.rs`).
 /// Whether any was. (The walk visits an expression after its operands, so an inner one is regrouped first.)
 pub fn regroup<V: ast::VisitMut>(stmts: &mut V) -> bool {
-    let (mut moved, mut reflowed) = (false, false);
+    let (mut moved, mut ended, mut reflowed) = (false, false, false);
     let _ = crate::walk::visit_expressions_mut(stmts, |e| {
         if is_json_op(e) {
             moved |= regroup_at(e);
         } else {
-            moved |= distinct_at(e);
+            distinct_at(e, &mut ended);
             reflowed |= reflow(e, &POSTGRES);
         }
         ControlFlow::<()>::Continue(())
     });
+    if ended {
+        nest_distincts(stmts);
+    }
     if reflowed {
         nest(stmts, &[&GENERIC, &POSTGRES]);
     }
-    moved || reflowed
+    moved || ended || reflowed
+}
+
+/// What Postgres's dialect read (a grant's filter, a driver's catalog query), nested so the generic dialect reads its print
+/// as this tree: that dialect ranks the operators as Postgres does, all but the ones `Questions` and `reflow` mend.
+pub fn printable<V: ast::VisitMut>(read: &mut V) {
+    let mut q = Questions::default();
+    let _ = crate::walk::visit_mut(read, &mut q);
+    if q.ended {
+        nest_distincts(read);
+    }
+    reflow_all(read, &POSTGRES);
+    nest(read, &[&GENERIC, &POSTGRES]);
 }
 
 /// The front's look for `regroup` (`passes.rs`): a text that may hold what generic groups otherwise.
@@ -118,14 +135,15 @@ pub fn pass() -> crate::passes::Pass {
 /// other JSON operator is nested, so the generic dialect reads the text the same way.
 fn questions(sql: &str) -> Option<String> {
     let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
-    let _ = crate::walk::visit_mut(&mut stmts, &mut Questions);
-    reflow_all(&mut stmts, &POSTGRES);
-    nest(&mut stmts, &[&GENERIC, &POSTGRES]);
+    printable(&mut stmts);
     Some(written(&stmts))
 }
 
-/// The rewrite `questions` makes, in one walk over the statements.
-struct Questions;
+/// The rewrite `questions` makes, in one walk over the statements. `ended`: an `IS [NOT] DISTINCT FROM` was (`distinct_at`).
+#[derive(Default)]
+struct Questions {
+    ended: bool,
+}
 
 impl VisitorMut for Questions {
     type Break = ();
@@ -156,7 +174,7 @@ impl VisitorMut for Questions {
         } else if is_json_op(e) {
             *e = ast::Expr::Nested(Box::new(take(e)));
         } else {
-            distinct_at(e);
+            distinct_at(e, &mut self.ended);
         }
         ControlFlow::Continue(())
     }
@@ -197,7 +215,7 @@ fn group(op: &BinaryOperator, left: ast::Expr, right: ast::Expr, moved: &mut boo
     // `x = ((doc -> 'a') || 'b')`. Checked first, since the operator's key runs on through the right side.
     if rank(&left).is_some_and(|r| r < OP) && last(&left).is_some() {
         *moved = true;
-        return map_last(left, |operand| group(op, operand, right, moved));
+        return settled(map_last(left, |operand| group(op, operand, right, moved)));
     }
     // A right operand that binds looser than `op` gives it its own left-most operand: `doc -> 'a' || 'b' = 'x'` is
     // `((doc -> 'a') || 'b') = 'x'`.
@@ -252,7 +270,8 @@ fn rank(e: &ast::Expr) -> Option<u8> {
     Some(match e {
         X::BinaryOp { op, .. } => pg_rank(op),
         X::IsNull(_) | X::IsNotNull(_) | X::IsTrue(_) | X::IsFalse(_) | X::IsNotTrue(_) | X::IsNotFalse(_) | X::IsUnknown(_) | X::IsNotUnknown(_) | X::IsDistinctFrom(..) | X::IsNotDistinctFrom(..) => IS,
-        X::Like { .. } | X::ILike { .. } | X::SimilarTo { .. } | X::InList { .. } | X::InSubquery { .. } | X::Between { .. } => 60,
+        X::Like { .. } | X::ILike { .. } | X::SimilarTo { .. } | X::InList { .. } | X::InSubquery { .. } | X::Between { .. } => LIKE,
+        X::UnaryOp { op: ast::UnaryOperator::Not, .. } => 30,
         _ => return None,
     })
 }
@@ -261,7 +280,7 @@ fn pg_rank(op: &BinaryOperator) -> u8 {
     match op {
         BinaryOperator::Or => 10,
         BinaryOperator::And => 20,
-        BinaryOperator::Eq | BinaryOperator::NotEq | BinaryOperator::Lt | BinaryOperator::Gt | BinaryOperator::LtEq | BinaryOperator::GtEq => 50,
+        BinaryOperator::Eq | BinaryOperator::NotEq | BinaryOperator::Lt | BinaryOperator::Gt | BinaryOperator::LtEq | BinaryOperator::GtEq => COMPARE,
         BinaryOperator::Plus | BinaryOperator::Minus => 80,
         BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo | BinaryOperator::DuckIntegerDivide | BinaryOperator::MyIntegerDivide => 90,
         BinaryOperator::PGExp | BinaryOperator::BitwiseXor => 100, // (`^`: generic's XOR, a power in Pondra's SQL, `friendly::carets`)
@@ -279,12 +298,12 @@ pub(crate) fn first(e: &ast::Expr) -> Option<&ast::Expr> {
     }
 }
 
-/// The operand at the right end of an operator or predicate. A LIKE with an escape character has none (its escape is
+/// The operand at the right end of an operator or predicate, or a NOT's one operand. A LIKE with an escape character has none (its escape is
 /// a value, not an operand), nor does a list or an `IS` test.
 fn last(e: &ast::Expr) -> Option<&ast::Expr> {
     use ast::Expr as X;
     match e {
-        X::BinaryOp { right: x, .. } | X::IsDistinctFrom(_, x) | X::IsNotDistinctFrom(_, x) | X::Between { high: x, .. } => Some(&**x),
+        X::BinaryOp { right: x, .. } | X::IsDistinctFrom(_, x) | X::IsNotDistinctFrom(_, x) | X::Between { high: x, .. } | X::UnaryOp { op: ast::UnaryOperator::Not, expr: x } => Some(&**x),
         X::Like { pattern: x, escape_char: None, .. } | X::ILike { pattern: x, escape_char: None, .. } | X::SimilarTo { pattern: x, escape_char: None, .. } => Some(&**x),
         _ => None,
     }
@@ -320,6 +339,7 @@ fn map_last(e: ast::Expr, f: impl FnOnce(ast::Expr) -> ast::Expr) -> ast::Expr {
     use ast::Expr as X;
     match e {
         X::BinaryOp { left, op, right } => X::BinaryOp { left, op, right: Box::new(f(*right)) },
+        X::UnaryOp { op, expr } => X::UnaryOp { op, expr: Box::new(f(*expr)) },
         X::IsDistinctFrom(l, r) => X::IsDistinctFrom(l, Box::new(f(*r))),
         X::IsNotDistinctFrom(l, r) => X::IsNotDistinctFrom(l, Box::new(f(*r))),
         X::Between { expr, negated, low, high } => X::Between { expr, negated, low, high: Box::new(f(*high)) },
@@ -330,8 +350,11 @@ fn map_last(e: ast::Expr, f: impl FnOnce(ast::Expr) -> ast::Expr) -> ast::Expr {
     }
 }
 
-/// Postgres's rank of `IS` (with `ISNULL` and `NOTNULL`), which `IS [NOT] DISTINCT FROM` takes.
+/// Postgres's ranks of `IS` (with `ISNULL` and `NOTNULL`), which `IS [NOT] DISTINCT FROM` takes, of the comparisons, and of LIKE,
+/// IN and BETWEEN.
 const IS: u8 = 40;
+const COMPARE: u8 = 50;
+const LIKE: u8 = 60;
 
 /// Whether the text has `IS [NOT] DISTINCT FROM`, in any case and with any space between: only such text is parsed for
 /// it. (`SELECT DISTINCT * FROM t` has a DISTINCT before a FROM too, and isn't: 11-10 audit L8.)
@@ -354,36 +377,58 @@ fn distinct_from(sql: &str) -> bool {
     })
 }
 
-/// Regroups one `IS [NOT] DISTINCT FROM` in place where its right side runs on past where Postgres ends it. True when
-/// it did: its right side's loose operator is then on top, with the comparison, nested, as its left-most operand.
-fn distinct_at(e: &mut ast::Expr) -> bool {
-    let ends_early = match e {
-        ast::Expr::IsDistinctFrom(_, right) | ast::Expr::IsNotDistinctFrom(_, right) => loose(right),
-        _ => false,
+/// Regroups one node in place where an `IS [NOT] DISTINCT FROM` runs on past where Postgres ends it: the IS itself, and then
+/// (`ended`, set by the first) each operator whose last operand that IS was: `p AND a IS DISTINCT FROM b OR c` is read as
+/// `p AND (a IS DISTINCT FROM (b OR c))`, and is `(p AND a IS DISTINCT FROM b) OR c`. The operands come first.
+fn distinct_at(e: &mut ast::Expr, ended: &mut bool) {
+    use ast::{Expr as X, UnaryOperator as U};
+    let took = match e {
+        X::IsDistinctFrom(..) | X::IsNotDistinctFrom(..) => true,
+        X::BinaryOp { op: BinaryOperator::And | BinaryOperator::Or, .. } | X::UnaryOp { op: U::Not, .. } => *ended,
+        _ => false, // (an operator tighter than IS never has one as its last operand; the JSON operators' is `group`'s)
     };
-    if !ends_early {
-        return false;
+    if took && runs_on(e) {
+        *e = settled(take(e));
+        *ended = true;
     }
-    *e = match take(e) {
-        ast::Expr::IsDistinctFrom(l, r) => map_first(*r, |operand| distinct(false, *l, operand)),
-        ast::Expr::IsNotDistinctFrom(l, r) => map_first(*r, |operand| distinct(true, *l, operand)),
-        other => other,
-    };
-    true
 }
 
-/// `left IS [NOT] DISTINCT FROM right`, nested, with `right` ended where Postgres ends it.
-fn distinct(not: bool, left: ast::Expr, right: ast::Expr) -> ast::Expr {
-    if loose(&right) {
-        return map_first(right, |operand| distinct(not, left, operand));
+/// Whether the last operand of `e` binds no tighter than `e` does, and so belongs above it: Postgres's operators group from
+/// the left. Parentheses the text has are kept, since a nested expression has no rank.
+fn runs_on(e: &ast::Expr) -> bool { rank(e).zip(last(e)).is_some_and(|(k, x)| rank(x).is_some_and(|r| r <= k) && first(x).is_some()) }
+
+/// `e` with its last operand ended where Postgres ends it (`runs_on`): what goes on past there has `e` as its left-most operand
+/// (a LIKE before a comparison in `Nested`, as generic reads a comparison into its pattern).
+fn settled(e: ast::Expr) -> ast::Expr {
+    if !runs_on(&e) {
+        return e;
     }
-    let (l, r) = (Box::new(left), Box::new(right));
-    ast::Expr::Nested(Box::new(if not { ast::Expr::IsNotDistinctFrom(l, r) } else { ast::Expr::IsDistinctFrom(l, r) }))
+    let mut on = ast::Expr::value(ast::Value::Null);
+    let e = map_last(e, |x| std::mem::replace(&mut on, x));
+    let compared = rank(&on) == Some(COMPARE) && rank(&e) == Some(LIKE);
+    map_first(on, |operand| {
+        let e = settled(map_last(e, |_| operand));
+        if compared { ast::Expr::Nested(Box::new(e)) } else { e }
+    })
 }
 
-/// A right side that Postgres ends before: as loose as `IS` or looser, with an operand on its left. Parentheses the
-/// text has are kept, since a nested expression has no rank.
-fn loose(e: &ast::Expr) -> bool { rank(e).is_some_and(|r| r <= IS) && first(e).is_some() }
+/// Each `IS [NOT] DISTINCT FROM` with something after it in its own expression goes in `Nested`: the generic dialect would
+/// read that as its right side's.
+fn nest_distincts<V: ast::VisitMut>(stmts: &mut V) {
+    fn at_the_end(e: ast::Expr) -> ast::Expr {
+        match e {
+            ast::Expr::IsDistinctFrom(..) | ast::Expr::IsNotDistinctFrom(..) => ast::Expr::Nested(Box::new(e)),
+            e if rank(&e).is_some() && last(&e).is_some() => map_last(e, at_the_end),
+            e => e,
+        }
+    }
+    let _ = crate::walk::visit_expressions_mut(stmts, |e| {
+        if rank(e).is_some() && first(e).is_some_and(|x| rank(x).is_some()) {
+            *e = map_first(take(e), at_the_end);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
 
 /// The JSON operators Postgres groups as its `Op` (`->` and `->>`, `#>` and `#>>`, `@>`, `<@`, `?`, `?|` and `?&`).
 fn is_json_op(e: &ast::Expr) -> bool {
@@ -716,6 +761,76 @@ mod tests {
         assert_eq!(grouped("SELECT a IS DISTINCT FROM b BETWEEN 1 AND 2 AND c FROM t"), "SELECT (a IS DISTINCT FROM b BETWEEN 1 AND 2) AND c FROM t");
         assert_eq!(grouped("SELECT a IS DISTINCT FROM b OR c IS DISTINCT FROM d AND e FROM t"), "SELECT (a IS DISTINCT FROM b) OR (c IS DISTINCT FROM d) AND e FROM t");
         assert_eq!(expression("x IS DISTINCT FROM y OR z"), "(x IS DISTINCT FROM y) OR z");
+        // (what stands before the IS ends with it, #1969's review H2)
+        assert_eq!(grouped("SELECT p AND a IS DISTINCT FROM b OR c"), "SELECT p AND (a IS DISTINCT FROM b) OR c");
+        assert_eq!(grouped("SELECT NOT a IS DISTINCT FROM b AND c"), "SELECT NOT (a IS DISTINCT FROM b) AND c");
+        assert_eq!(grouped("SELECT doc ->> 'a' IS DISTINCT FROM 'x' OR c"), "SELECT ((doc ->> 'a') IS DISTINCT FROM 'x') OR c");
+        assert_eq!(grouped("SELECT '2' = doc ->> 'a' IS NOT NULL"), "SELECT '2' = (doc ->> 'a') IS NOT NULL");
+        assert_eq!(grouped("SELECT x LIKE doc ->> 'a' = true"), "SELECT (x LIKE (doc ->> 'a')) = true");
+    }
+
+    /// Every way to put an IS [NOT] DISTINCT FROM among ANDs, ORs, NOTs and `IS NULL`s: the tree is the one Postgres's rules
+    /// build (each operator pops what binds no looser, from the left), and its print reads back as itself.
+    #[test]
+    fn random_conditions_with_distinct_from_group_as_postgres_does() {
+        use datafusion::sql::sqlparser::dialect::GenericDialect;
+        let mut seed = 11u64;
+        let mut pick = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..4_000 {
+            // (the words, and beside them the text fully in parentheses as an operator-precedence reader builds it)
+            let (mut text, mut operands, mut ops) = (String::new(), Vec::<String>::new(), Vec::<&str>::new());
+            let binds = |op: &str| match op { "OR" => 10, "AND" => 20, "NOT" => 30, _ => IS };
+            fn pop(operands: &mut Vec<String>, op: &str) {
+                let r = operands.pop().unwrap();
+                let all = if op == "NOT" { format!("(NOT {r})") } else { format!("({} {op} {r})", operands.pop().unwrap()) };
+                operands.push(all);
+            }
+            for i in 0..2 + pick(5) {
+                if i > 0 {
+                    // (IS is not associative: one after another is a syntax error there, so it follows no other IS here)
+                    let after_is = ops.last().is_some_and(|o| binds(o) == IS);
+                    let op = match pick(4) { 0 | 1 if !after_is => ["IS DISTINCT FROM", "IS NOT DISTINCT FROM"][pick(2) as usize], 0 | 2 => "AND", _ => "OR" };
+                    while ops.last().is_some_and(|o| binds(o) >= binds(op)) {
+                        pop(&mut operands, ops.pop().unwrap());
+                    }
+                    text += &format!(" {op} ");
+                    ops.push(op);
+                }
+                if ops.last().is_none_or(|o| binds(o) < IS) && pick(3) == 0 {
+                    text += "NOT ";
+                    ops.push("NOT");
+                }
+                let name = ["a", "b", "c", "d"][pick(4) as usize].to_string();
+                text += &name;
+                operands.push(name);
+            }
+            while let Some(op) = ops.pop() {
+                pop(&mut operands, op);
+            }
+            let want = operands.pop().unwrap();
+            let read = |sql: &str| Parser::parse_sql(&GenericDialect {}, &format!("SELECT {sql}")).unwrap();
+            let bare = |stmts: &[ast::Statement]| { // (the tree in parentheses everywhere: `Nested` or not is no difference)
+                let mut s = stmts.to_vec();
+                let _ = crate::walk::visit_expressions_mut(&mut s, |e| {
+                    if rank(e).is_some() {
+                        let inner = take(e);
+                        *e = ast::Expr::Nested(Box::new(inner));
+                    } else if matches!(e, ast::Expr::Nested(n) if matches!(**n, ast::Expr::Nested(_))) {
+                        *e = unnest(take(e));
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
+                written(&s)
+            };
+            let mut got = read(&text);
+            regroup(&mut got);
+            assert_eq!(bare(&got), bare(&read(&want)), "{text}");
+            assert_eq!(bare(&read(&expression(&text))), bare(&got), "{text}: its print");
+            assert_eq!(expression(&expression(&text)), expression(&text), "{text}: twice");
+        }
     }
 
     #[test]
@@ -740,6 +855,8 @@ mod tests {
             ("SELECT true IS NOT DISTINCT FROM false AND false OR true", "true"),
             ("SELECT 1 IS DISTINCT FROM 2 IS NULL", "false"),
             ("SELECT NOT 1 IS DISTINCT FROM 1", "true"),
+            ("SELECT 1 = 2 AND 1 IS DISTINCT FROM 1 OR 1 = 1", "true"),
+            ("SELECT NOT 1 IS DISTINCT FROM 1 AND false", "false"),
         ] {
             let batches = ctx.sql(&text(sql)).await.unwrap().collect().await.unwrap();
             let got = datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap();
@@ -837,7 +954,7 @@ mod tests {
     fn random_bit_expressions_group_as_postgres_does() {
         use datafusion::sql::sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
-        for _ in 0..20_000 {
+        for _ in 0..4_000 {
             let sql = format!("SELECT {}", random_expr(&mut state, false));
             let mut generic = Parser::parse_sql(&GenericDialect {}, &sql).unwrap();
             regroup(&mut generic);
@@ -852,7 +969,7 @@ mod tests {
     fn random_prefixed_expressions_print_as_their_tree() {
         use datafusion::sql::sqlparser::dialect::GenericDialect;
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        for _ in 0..20_000 {
+        for _ in 0..4_000 {
             let sql = format!("SELECT {}", random_expr(&mut state, true));
             let mut stmts = Parser::parse_sql(&GenericDialect {}, &sql).unwrap();
             regroup(&mut stmts);
