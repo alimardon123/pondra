@@ -1547,6 +1547,7 @@ follow this table, as the node lists them.
 | `ALTER TABLE t ADD COLUMN c …` with a `CHECK`, `UNIQUE`, a key or a reference beside it | refused (`0A000`): add the column, then `ADD CONSTRAINT` |
 | a `NOT NULL` column given no value, or a `DEFAULT` that doesn't cast | refused, naming the column |
 | a value that doesn't cast to its column's type (`'abc'` into a `BIGINT`) | refused, naming the value; never stored as `NULL` |
+| `INDEX (a)`, `KEY k (a)`, `FULLTEXT KEY k (a)` in a `CREATE TABLE`'s list | refused (`0A000`): MySQL's; write `CREATE INDEX k ON t (a)` after it |
 | `INSERT … ON DUPLICATE KEY UPDATE` | refused: it is MySQL's; write `ON CONFLICT (…) DO UPDATE SET …` or `MERGE` |
 | `DELETE … LIMIT n`, `UPDATE … ORDER BY … LIMIT n` | refused (`0A000`): name the rows in the `WHERE`, `DELETE FROM t WHERE id IN (SELECT id FROM t WHERE … ORDER BY … LIMIT n)` |
 | `UPDATE t SET u.c = …`, or a struct's field, `SET s.a = …` | refused (`0A000`): only `t`'s own columns are set, each whole |

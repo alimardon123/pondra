@@ -96,6 +96,11 @@ pub fn of(k: &ast::TableConstraint, table: &str, links: Option<&[(String, crate:
         ast::TableConstraint::Unique(u) => Some(unique(name(&u.name), cols(&u.columns)?, u, table)?),
         ast::TableConstraint::PrimaryKey(p) if informational(&p.characteristics) => Some(fact(name(&p.name), Kind::PrimaryKey, cols(&p.columns)?, None, table)),
         ast::TableConstraint::ForeignKey(f) => Some(foreign(name(&f.name), f.columns.iter().map(crate::text::ident).collect(), f, table, links)?),
+        // (MySQL's index in a table's list, dropped without a word before: the table was made, and the index not)
+        ast::TableConstraint::Index(ast::IndexConstraint { columns, name, .. }) | ast::TableConstraint::FulltextOrSpatial(ast::FullTextOrSpatialConstraint { columns, opt_index_name: name, .. }) => {
+            let (called, on) = (name.as_ref().map(|n| format!("{n} ")).unwrap_or_default(), columns.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", "));
+            return Err(crate::codes::coded("0A000", format!("{k} is MySQL's: write CREATE INDEX {called}ON {table} ({on}), a statement of its own")));
+        }
         _ => None,
     })
 }
@@ -1309,7 +1314,7 @@ mod tests {
     }
 
     /// Statements the node refuses, each with the SQLSTATE and the words its refusal has.
-    const REFUSED: [(&str, &str, &str); 29] = [
+    const REFUSED: [(&str, &str, &str); 32] = [
         ("CREATE TABLE t (a INT) ON COMMIT DELETE ROWS", "42P16", "ON COMMIT can only be used on temporary tables"),
         ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x))", "0A000", "a FOREIGN KEY is taken NOT ENFORCED"),
         ("CREATE TABLE t (a INT GENERATED ALWAYS AS (a * 2) STORED)", "0A000", "generated columns come after 1.0"),
@@ -1340,6 +1345,10 @@ mod tests {
         ("CREATE TABLE t (a INT, b INT, CONSTRAINT x UNIQUE (b), CONSTRAINT x CHECK (a > 1))", "42710", "constraint \"x\" for relation \"t\" already exists"),
         ("CREATE TABLE t (a INT, b INT, CONSTRAINT x PRIMARY KEY (b), CONSTRAINT x CHECK (a > 1))", "42710", "constraint \"x\" for relation \"t\" already exists"),
         ("CREATE TABLE t (a INT, b INT, CONSTRAINT x UNIQUE (a), CONSTRAINT x FOREIGN KEY (b) REFERENCES s (x) NOT ENFORCED)", "42710", "constraint \"x\" for relation \"t\" already exists"),
+        // (MySQL's index in the list was dropped, and nothing said)
+        ("CREATE TABLE t (a INT, b INT, INDEX (a, b))", "0A000", "INDEX (a, b) is MySQL's: write CREATE INDEX ON t (a, b)"),
+        ("CREATE TABLE t (a INT, KEY k USING BTREE (a))", "0A000", "write CREATE INDEX k ON t (a)"),
+        ("CREATE TABLE t (a TEXT, FULLTEXT KEY k (a))", "0A000", "FULLTEXT KEY k (a) is MySQL's"),
     ];
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
