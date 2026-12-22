@@ -3591,7 +3591,7 @@ fn marks_of(stmt: &Stmt, job: &str) -> Option<Vec<String>> {
         return None;
     }
     let made = || format!("ddl:{job}:table");
-    let rows = || [format!("sql:{job}"), format!("job:{job}")];
+    let rows = || rows_marks(job);
     Some(match stmt {
         Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) if crate::sys::staged_for(&stmt.table()).is_none() => rows().into(),
         Stmt::Create(c) if !c.or_replace => std::iter::once(made()).chain(rows().into_iter().filter(|_| c.query.is_some())).collect(),
@@ -3600,12 +3600,32 @@ fn marks_of(stmt: &Stmt, job: &str) -> Option<Vec<String>> {
     })
 }
 
+/// The marks a statement's rows leave under `job`: a change's, and its files'.
+fn rows_marks(job: &str) -> [String; 2] { [format!("sql:{job}"), format!("job:{job}")] }
+
+/// The mark that `job`'s CREATE TABLE … AS was undone though its rows were in (their answer was lost).
+fn undone_mark(job: &str) -> String { format!("ddl:{job}:undone") }
+
+/// What the undo of the table `job` made commits beside its drop (`ddl::drop_table`): `undone_mark`, where its rows are marked
+/// as in. Its statement sent again isn't taken for one that ran, with no table there (`run_once`): it is refused (`rows_let_go`).
+pub(crate) async fn undone(lake: &Lake, job: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    for m in rows_marks(job) {
+        if lake.cat.get::<u64>(&producer_key(&m)).await?.unwrap_or(0) > 0 {
+            return Ok(crate::log::own_mark(&undone_mark(job), crate::log::now_ms()));
+        }
+    }
+    Ok(vec![])
+}
+
 /// `run_here`, unless one of `marks` (`marks_of`) says the statement ran before: then its answer is a duplicate's.
 async fn run_once(app: &crate::app::App, stmt: Stmt, marks: &[String], job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let Ok((other, table)) = crate::ddl::resolve(&app.lake, &stmt.table()).await else { return run_here(app, stmt, job, files, by).await }; // (no name of a table's: refused, or written, in its own way)
     let lake = other.clone().unwrap_or_else(|| app.lake.arc());
     if lake.cat.meta(&table_key(&table)).await?.is_some_and(|m| m.kept_by().is_some()) {
         return run_here(app, stmt, job, files, by).await; // (another format's: its snapshot holds the job, rows or none, and a duplicate's answer names it)
+    }
+    if matches!(stmt, Stmt::Create(_)) && lake.cat.get::<u64>(&producer_key(&undone_mark(job.as_deref().unwrap_or_default()))).await?.is_some() {
+        return run_here(app, stmt, job, files, by).await;
     }
     for m in marks {
         if lake.cat.get::<u64>(&producer_key(m)).await?.unwrap_or(0) > 0 {

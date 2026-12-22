@@ -1732,6 +1732,9 @@ async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, 
         return Ok(j!({"table": name, "dropped": false}));
     };
     let mut d = dropping(lake, name, &meta, purge, with, by).await?;
+    if let Some(job) = made_by {
+        d.puts.extend(crate::write::undone(lake, job).await?);
+    }
     lake.cat.commit(std::mem::take(&mut d.puts), &std::mem::take(&mut d.gone)).await?;
     Ok(d.dropped(lake).await)
 }

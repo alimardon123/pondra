@@ -1466,7 +1466,8 @@ mod tests {
 
     /// A CREATE TABLE … AS sent again under its job, whose first try's table went after its rows were in (its answer was lost,
     /// and its undo dropped it), is refused, and leaves no table: its job's mark answered the rows as written, and the table
-    /// it made again stood there empty. As the leader writes it alone, and through the log (VALUES).
+    /// it made again stood there empty. As the leader writes it alone, and through the log (VALUES). One whose table a later
+    /// statement dropped is a duplicate (a script sent again whole), and makes none either.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_ctas_sent_again_after_its_table_went_leaves_no_empty_table() {
         let (app, _marks) = lake_app().await;
@@ -1476,14 +1477,22 @@ mod tests {
                 let stmt = crate::write::parse(&format!("CREATE TABLE {t} AS {query}")).unwrap();
                 crate::write::on_node(&app, stmt, Some(job.to_string()), &node)
             };
+            let missing = || async {
+                let gone = run_sql(&app, &node, &format!("SELECT * FROM {t}")).await.err().unwrap();
+                assert_eq!(crate::codes::of(&gone), "42P01", "{t}: {gone:#}");
+            };
             make(&format!("{t}1")).await.unwrap();
-            run_sql(&app, &node, &format!("DROP TABLE {t}")).await.unwrap();
-            let again = make(&format!("{t}1")).await.unwrap_err();
-            assert!(format!("{again:#}").contains("run the statement again with a new job"), "{t}: {again:#}");
-            let gone = run_sql(&app, &node, &format!("SELECT * FROM {t}")).await.err().unwrap();
-            assert_eq!(crate::codes::of(&gone), "42P01", "{t}: {gone:#}");
+            assert_eq!(crate::write::drop_made(&app, t, &format!("{t}1"), &node).await.unwrap()["dropped"], true, "{t}"); // (its undo)
+            for _ in 0..2 {
+                let again = make(&format!("{t}1")).await.unwrap_err();
+                assert!(format!("{again:#}").contains("run the statement again with a new job"), "{t}: {again:#}");
+                missing().await;
+            }
             make(&format!("{t}2")).await.unwrap();
             assert!(run_sql(&app, &node, &format!("SELECT * FROM {t}")).await.is_ok());
+            run_sql(&app, &node, &format!("DROP TABLE {t}")).await.unwrap();
+            assert_eq!(make(&format!("{t}2")).await.unwrap(), serde_json::json!({"duplicate": true}), "{t}");
+            missing().await;
         }
     }
 
