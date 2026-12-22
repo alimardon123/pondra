@@ -222,7 +222,7 @@ mod tests {
             let c: ArrayRef = Arc::new(datafusion::arrow::array::Decimal128Array::from(digits.clone()).with_precision_and_scale(p, s).unwrap());
             let (double, real) = (nearest(&c, &DataType::Float64).unwrap(), nearest(&c, &DataType::Float32).unwrap());
             for (i, v) in digits.iter().enumerate() {
-                let text = Decimal128Type::format_decimal(*v, p, s);
+                let text = <Decimal128Type as datafusion::arrow::datatypes::DecimalType>::format_decimal(*v, p, s);
                 assert_eq!(double.as_primitive::<Float64Type>().value(i), text.parse::<f64>().unwrap(), "{text}");
                 assert_eq!(real.as_primitive::<Float32Type>().value(i), text.parse::<f32>().unwrap(), "{text}");
                 let value = |v: i128| ScalarValue::Decimal128(Some(v), p, s);
