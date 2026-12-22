@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 // ---------------------------------------------------------------- the builder
 // (how a function meets DataFusion: every Postgres function the core registers is made with these)
-pub(crate) use crate::udf::{function, int_arg, text_arg, texts_out};
+pub(crate) use pondra_base::columnar::{function, int_arg, text_arg, texts_out};
 
 /// The field metadata that marks an answer's column with its Postgres type (`uuid`, `json`, `jsonb`): the port reads it, other
 /// doors pass it by. The column types section's (`column_types::MARK`).
@@ -33,13 +33,13 @@ pub use crate::column_types::MARK;
 /// `function`, whose answers are JSON text marked `mark` ("json" or "jsonb"): the column they make is sent as that type.
 pub(crate) fn marked(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, mark: Option<&'static str>, body: impl Fn(&[ArrayRef], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
     // (the mark rides on the field the function returns, so a projection of it keeps it: the port sends json as json)
-    crate::udf::with_field(name, signature, returns, move |f, _| as_marked(f, mark), body)
+    pondra_base::columnar::with_field(name, signature, returns, move |f, _| as_marked(f, mark), body)
 }
 
 /// `function`, whose answers are JSON exactly when its first argument is (`doc -> 'a'` of a JSON column is JSON, of a
 /// text one text, as Postgres has the operator for JSON only): the mark is the first argument's, if it is JSON's.
 pub(crate) fn follows_json(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, body: impl Fn(&[ArrayRef], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    crate::udf::with_field(name, signature, returns, |f, args| as_marked(f, args.first().and_then(json_mark)), body)
+    pondra_base::columnar::with_field(name, signature, returns, |f, args| as_marked(f, args.first().and_then(json_mark)), body)
 }
 
 /// A field marked with a Postgres type, where it has one.

@@ -872,7 +872,7 @@ fn call_of(f: &ast::TableFactor) -> Option<Call> {
 }
 
 /// Each element's position in its list, from 1 (`WITH ORDINALITY`): a second unnest zipped beside the list's own, over `generate_series` since `range` types the count DECIMAL.
-pub fn positions(list: &str) -> String { numbered(&format!("cardinality({list})")) }
+pub fn positions(list: &str) -> String { numbered(&format!("array_length({list})")) }
 
 /// The positions 1 to `len` (an expression of a count), one a row, zipped beside the lists' own unnests.
 fn numbered(len: &str) -> String { format!("unnest(generate_series(1, CAST({len} AS BIGINT)))") }
@@ -921,7 +921,7 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
             let ord = named(n).unwrap_or_else(|| ast::Ident::new("ordinality"));
             let at = match n {
                 1 => positions(&l(0)),
-                _ => numbered(&format!("greatest({})", (0..n).map(|i| format!("cardinality({})", l(i))).collect::<Vec<_>>().join(", "))),
+                _ => numbered(&format!("greatest({})", (0..n).map(|i| format!("array_length({})", l(i))).collect::<Vec<_>>().join(", "))),
             };
             items.push(format!("{at} AS {ord}"));
         }

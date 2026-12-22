@@ -8,6 +8,7 @@
 //! cut at its first offset, its offsets shifted), and a NULL row hides its values, which no function gives out.
 
 use crate::codes::{coded, for_datafusion};
+use crate::columnar;
 use datafusion::arrow::array::{
     make_comparator, Array, ArrayRef, AsArray, BooleanArray, Int32Array, Int64Array, ListArray, StringBuilder, UInt32Array,
 };
@@ -65,9 +66,7 @@ impl ScalarUDFImpl for Arr {
         Ok((self.returns)(&c))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
-        let n = args.number_rows;
-        let arrays = args.args.iter().map(|a| a.to_array(n)).collect::<DfResult<Vec<_>>>()?;
-        Ok(ColumnarValue::Array((self.body)(&arrays, n).map_err(for_datafusion)?))
+        columnar::answered(args, |args| (self.body)(&columnar::arrays(&args)?, args.number_rows).map_err(for_datafusion))
     }
 }
 

@@ -15,20 +15,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::codes::coded;
-use crate::udf;
+use crate::columnar;
 
 /// `regexp_like`, `regexp_match`, `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_replace`, `regexp_split_to_array` and
 /// `pondra_regexp_matches`, as Postgres answers them.
 pub fn functions() -> Vec<ScalarUDF> {
     vec![
-        udf::function("regexp_like", args(2, 3), returns_bool, like),
-        udf::function("regexp_match", args(2, 3), returns_list_text, matched),
-        udf::function("pondra_regexp_matches", args(2, 3), returns_list_list_text, all_matches),
-        udf::function("regexp_count", args(2, 4), returns_int, count),
-        udf::function("regexp_instr", args(2, 7), returns_int, instr),
-        udf::function("regexp_substr", args(2, 6), returns_text, substr),
-        udf::function("regexp_replace", args(3, 6), returns_text, replace),
-        udf::function("regexp_split_to_array", args(2, 3), returns_list_text, split),
+        columnar::function("regexp_like", args(2, 3), returns_bool, like),
+        columnar::function("regexp_match", args(2, 3), returns_list_text, matched),
+        columnar::function("pondra_regexp_matches", args(2, 3), returns_list_list_text, all_matches),
+        columnar::function("regexp_count", args(2, 4), returns_int, count),
+        columnar::function("regexp_instr", args(2, 7), returns_int, instr),
+        columnar::function("regexp_substr", args(2, 6), returns_text, substr),
+        columnar::function("regexp_replace", args(3, 6), returns_text, replace),
+        columnar::function("regexp_split_to_array", args(2, 3), returns_list_text, split),
     ]
 }
 

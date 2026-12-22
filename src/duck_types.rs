@@ -2,10 +2,11 @@
 //! writes it (`duck_name`), and `strip_accents(s)` and `nfc_normalize(s)`, the text in Unicode's NFD without its combining
 //! marks, and in NFC. Each is NULL for a NULL.
 use crate::answer::cast_name;
-use datafusion::arrow::array::{ArrayRef, AsArray, StringArray};
+use datafusion::arrow::array::{AsArray, StringArray};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use pondra_base::columnar;
 use std::sync::Arc;
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
@@ -28,10 +29,7 @@ impl ScalarUDFImpl for TypeOf {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let [x] = &args.args[..] else { return exec_err!("typeof takes one value") };
         let name = Some(duck_name(&x.data_type()));
-        Ok(match x {
-            ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::Utf8(name)),
-            ColumnarValue::Array(_) => ColumnarValue::Array(ScalarValue::Utf8(name).to_array_of_size(args.number_rows)?),
-        })
+        columnar::answered(args, |args| Ok(ScalarValue::Utf8(name).to_array_of_size(args.number_rows)?))
     }
 }
 
@@ -43,7 +41,7 @@ impl ScalarUDFImpl for StripAccents {
     fn name(&self) -> &str { "strip_accents" }
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { each_text(&args, strip_accents) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { each_text(args, strip_accents) }
 }
 
 /// `nfc_normalize(s)`: `s` in NFC.
@@ -54,18 +52,16 @@ impl ScalarUDFImpl for NfcNormalize {
     fn name(&self) -> &str { "nfc_normalize" }
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { each_text(&args, nfc) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { each_text(args, nfc) }
 }
 
 /// `f` of each text of the one argument, NULL where the text is; a scalar where the argument is one.
-fn each_text(args: &ScalarFunctionArgs, f: fn(&str) -> String) -> Result<ColumnarValue> {
-    let [s] = &args.args[..] else { return exec_err!("this function takes one string") };
-    let array = s.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?;
-    let out: StringArray = array.as_string::<i32>().iter().map(|text| text.map(f)).collect();
-    let out: ArrayRef = Arc::new(out);
-    Ok(match s {
-        ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-        ColumnarValue::Array(_) => ColumnarValue::Array(out),
+fn each_text(args: ScalarFunctionArgs, f: fn(&str) -> String) -> Result<ColumnarValue> {
+    columnar::answered(args, |args| {
+        let [s] = &args.args[..] else { return exec_err!("this function takes one string") };
+        let array = s.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?;
+        let out: StringArray = array.as_string::<i32>().iter().map(|text| text.map(f)).collect();
+        Ok(Arc::new(out))
     })
 }
 

@@ -12,7 +12,7 @@ use datafusion::arrow::datatypes::{DurationSecondType, Field, FieldRef, Int64Typ
 use datafusion::common::{plan_err, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator, ScalarUDF, Signature, Volatility};
-use crate::{codes, udf};
+use crate::{codes, columnar};
 use std::sync::Arc;
 
 const DAY_NS: i128 = 86_400_000_000_000;
@@ -299,18 +299,13 @@ impl datafusion::logical_expr::ScalarUDFImpl for Factor {
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(interval_type()) }
 
     fn invoke_with_args(&self, args: datafusion::logical_expr::ScalarFunctionArgs) -> Result<datafusion::logical_expr::ColumnarValue> {
-        use datafusion::logical_expr::ColumnarValue;
-        // (every argument a scalar: one row, and one answer; `values_to_arrays` makes one row of each, which is no
-        // count of `number_rows` but the arrays' own, so the loop runs over the arrays' length)
-        let all_scalars = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
-        let (i, f): (&IntervalMonthDayNanoArray, &Float64Array) = (arrays[0].as_primitive(), arrays[1].as_primitive());
-        let op = |r: usize| if self.divide { divided(i.value(r), f.value(r)) } else { scale(i.value(r), f.value(r)) };
-        let out: IntervalMonthDayNanoArray = (0..i.len()).map(|r| (!i.is_null(r) && !f.is_null(r)).then(|| op(r)).transpose()).collect::<Result<_>>()?;
-        if all_scalars {
-            return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?));
-        }
-        Ok(ColumnarValue::Array(Arc::new(out) as ArrayRef))
+        columnar::answered(args, |args| {
+            let arrays = columnar::arrays(&args)?;
+            let (i, f): (&IntervalMonthDayNanoArray, &Float64Array) = (arrays[0].as_primitive(), arrays[1].as_primitive());
+            let op = |r: usize| if self.divide { divided(i.value(r), f.value(r)) } else { scale(i.value(r), f.value(r)) };
+            let out: IntervalMonthDayNanoArray = (0..i.len()).map(|r| (!i.is_null(r) && !f.is_null(r)).then(|| op(r)).transpose()).collect::<Result<_>>()?;
+            Ok(Arc::new(out))
+        })
     }
 }
 
@@ -491,7 +486,7 @@ impl GroupsAccumulator for Totals {
 /// Duration (as `of_duration`), or any other type Arrow casts to an interval (text, as the engine's casts do not reach here).
 pub fn functions() -> Vec<ScalarUDF> {
     let justified = |name: &'static str, f: fn(IntervalMonthDayNano) -> Result<IntervalMonthDayNano>| {
-        udf::function(name, Signature::any(1, Volatility::Immutable), |_| interval_type(), move |args, _| {
+        columnar::function(name, Signature::any(1, Volatility::Immutable), |_| interval_type(), move |args, _| {
             let a = as_intervals(&args[0])?;
             let out: IntervalMonthDayNanoArray = a.as_primitive::<IntervalMonthDayNanoType>().iter().map(|i| i.map(f).transpose()).collect::<Result<_>>()?;
             Ok(Arc::new(out))

@@ -1,9 +1,10 @@
 //! `div(y, x)`: the integer quotient of two numbers, cut toward zero, as a NUMERIC with no places, as Postgres's `div` gives.
 //! Whole numbers and DECIMALs only: Postgres has no `div` of DOUBLEs, so a FLOAT is a plan error here too.
-use datafusion::arrow::array::{ArrayRef, AsArray, PrimitiveArray};
+use datafusion::arrow::array::{AsArray, PrimitiveArray};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type};
-use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
+use datafusion::common::{exec_err, plan_err, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// The function `div(y, x)`, ready to register in a session.
@@ -74,33 +75,30 @@ impl ScalarUDFImpl for Div {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [y, x] = args.args.as_slice() else {
-            return exec_err!("div takes two numbers: div(y, x)");
-        };
-        let (DataType::Decimal128(_, sy), DataType::Decimal128(_, sx)) = (y.data_type(), x.data_type()) else {
-            return exec_err!("div takes DECIMAL128 arguments after coercion, not {} and {}", y.data_type(), x.data_type());
-        };
-        let s = i32::from(sy.max(sx));
-        let (fy, fx) = (power_of_ten(s - i32::from(sy)), power_of_ten(s - i32::from(sx)));
+        columnar::answered(args, |args| {
+            let [y, x] = args.args.as_slice() else {
+                return exec_err!("div takes two numbers: div(y, x)");
+            };
+            let (DataType::Decimal128(_, sy), DataType::Decimal128(_, sx)) = (y.data_type(), x.data_type()) else {
+                return exec_err!("div takes DECIMAL128 arguments after coercion, not {} and {}", y.data_type(), x.data_type());
+            };
+            let s = i32::from(sy.max(sx));
+            let (fy, fx) = (power_of_ten(s - i32::from(sy)), power_of_ten(s - i32::from(sx)));
 
-        let rows = args.number_rows;
-        let (ya, xa) = (y.to_array(rows)?, x.to_array(rows)?);
-        let (ya, xa) = (ya.as_primitive::<Decimal128Type>(), xa.as_primitive::<Decimal128Type>());
-        let values = ya
-            .iter()
-            .zip(xa.iter())
-            .map(|(y, x)| match (y, x) {
-                (Some(y), Some(x)) => quotient(y, x, fy, fx).map(Some),
-                _ => Ok(None),
-            })
-            .collect::<Result<Vec<Option<i128>>>>()?;
-        let out = PrimitiveArray::<Decimal128Type>::from(values).with_precision_and_scale(38, 0)?;
-
-        if args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) {
-            return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?));
-        }
-        let out: ArrayRef = Arc::new(out);
-        Ok(ColumnarValue::Array(out))
+            let rows = args.number_rows;
+            let (ya, xa) = (y.to_array(rows)?, x.to_array(rows)?);
+            let (ya, xa) = (ya.as_primitive::<Decimal128Type>(), xa.as_primitive::<Decimal128Type>());
+            let values = ya
+                .iter()
+                .zip(xa.iter())
+                .map(|(y, x)| match (y, x) {
+                    (Some(y), Some(x)) => quotient(y, x, fy, fx).map(Some),
+                    _ => Ok(None),
+                })
+                .collect::<Result<Vec<Option<i128>>>>()?;
+            let out = PrimitiveArray::<Decimal128Type>::from(values).with_precision_and_scale(38, 0)?;
+            Ok(Arc::new(out))
+        })
     }
 }
 

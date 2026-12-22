@@ -1038,16 +1038,12 @@ impl ScalarUDFImpl for ToNumber {
         Ok(Arc::new(Field::new("to_number", DataType::Decimal128(38, scale), true)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let n = args.number_rows;
-        let arrays = args.args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
-        let scale = match args.return_field.data_type() {
-            DataType::Decimal128(_, s) => usize::try_from(*s).unwrap_or(0),
-            _ => 0,
-        };
-        let [text, template] = arrays.as_slice() else {
-            return Err(for_datafusion(coded("42883", "to_number takes a text and a template")));
-        };
-        Ok(ColumnarValue::Array(to_number_rows(text, template, scale).map_err(for_datafusion)?))
+        crate::columnar::answered(args, |args| {
+            let DataType::Decimal128(_, scale) = args.return_field.data_type() else { return Err(for_datafusion(coded("42883", "to_number answers a numeric"))) };
+            let arrays = crate::columnar::arrays(&args)?;
+            let [text, template] = arrays.as_slice() else { return Err(for_datafusion(coded("42883", "to_number takes a text and a template"))) };
+            to_number_rows(text, template, usize::try_from(*scale).unwrap_or(0)).map_err(for_datafusion)
+        })
     }
 }
 
