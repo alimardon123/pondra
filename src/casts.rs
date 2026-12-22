@@ -511,9 +511,8 @@ pub fn nested_text(a: &ArrayRef) -> Result<ArrayRef> {
 }
 
 /// The text Postgres's array_out writes for an array whose items are `items` (a list row's values, `concat`'s): `{a,"b c",NULL}`.
-/// Its leaves are written as a cast writes them (`leaf`), but a float's infinities and NaN as Postgres writes them and a
-/// boolean `t` or `f`; an item is quoted as array_out quotes one (`array_quoted`). A nested list's text is its own,
-/// unquoted; a struct's or a map's is a cast's, quoted.
+/// Its leaves are written as Postgres writes each (`postgres_leaf`), quoted as array_out quotes one (`array_quoted`). A nested
+/// list's text is its own, unquoted; a struct's or a map's is a cast's, quoted.
 pub(crate) fn array_out(items: &ArrayRef) -> Result<String> {
     let writer = Writer::of(items.as_ref(), Style::Postgres)?;
     let mut s = String::from("{");
@@ -524,6 +523,22 @@ pub(crate) fn array_out(items: &ArrayRef) -> Result<String> {
         writer.write(i, &mut s)?;
     }
     s.push('}');
+    Ok(s)
+}
+
+/// Row `i` of `a` as Postgres's output functions write the value alone (a key's, in an error's DETAIL: `rules::keys::shown`):
+/// a list as its array text, any other as `postgres_leaf`, unquoted. A struct or a map, which Postgres has not, is as a cast
+/// writes it, and a NULL is `null`, as a DETAIL says one.
+pub(crate) fn postgres_text(a: &ArrayRef, i: usize) -> Result<String> {
+    if a.is_null(i) {
+        return Ok("null".into());
+    }
+    let writer = Writer::of(a.as_ref(), Style::Postgres)?;
+    if let Kind::Leaf(f) = &writer.kind {
+        return postgres_leaf(a.as_ref(), f, i);
+    }
+    let mut s = String::new();
+    writer.body(i, &mut s)?;
     Ok(s)
 }
 
@@ -577,8 +592,7 @@ impl<'a> Writer<'a> {
         let a = self.array;
         if self.style == Style::Postgres {
             match &self.kind {
-                Kind::Leaf(_) if a.data_type() == &DataType::Boolean => s.push(if a.as_boolean().value(i) { 't' } else { 'f' }),
-                Kind::Leaf(f) => array_quoted(&postgres_float(a, leaf(a, f, i)?), s),
+                Kind::Leaf(f) => array_quoted(&postgres_leaf(a, f, i)?, s),
                 Kind::Struct(_) | Kind::Map(..) => {
                     let mut text = String::new();
                     self.body(i, &mut text)?;
@@ -723,6 +737,30 @@ fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
     match crate::interval_text::at(a, i) {
         Some(interval) => Ok(crate::interval_text::write(interval)),
         None => Ok(leaf_text(a, f.value(i).try_to_string()?)),
+    }
+}
+
+/// Row `i` of a leaf array, not NULL, as Postgres's output function for its type writes it: a boolean `t` or `f`, a bytea's hex
+/// after `\x`, a float's shortest digits in Postgres's notation (`1`, `1e+20`, `Infinity`; a cast's text here has DuckDB's
+/// `1.0`), any other as `leaf` writes it.
+fn postgres_leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
+    Ok(match a.data_type() {
+        DataType::Boolean => String::from(if a.as_boolean().value(i) { "t" } else { "f" }),
+        DataType::Float32 => float_out(a.as_primitive::<Float32Type>().value(i), 6),
+        DataType::Float64 => float_out(a.as_primitive::<Float64Type>().value(i), 15),
+        t if crate::engine::bytes(t) => format!("\\x{}", f.value(i).try_to_string()?),
+        _ => leaf(a, f, i)?,
+    })
+}
+
+/// A float as Postgres's float4out (`whole` 6) or float8out (15) writes it (`pg_json_make::float_text`).
+fn float_out<T: std::fmt::LowerExp + Copy + Into<f64>>(v: T, whole: i32) -> String {
+    let x: f64 = v.into();
+    match x {
+        f64::INFINITY => "Infinity".into(),
+        f64::NEG_INFINITY => "-Infinity".into(),
+        _ if x.is_nan() => "NaN".into(),
+        _ => crate::pg_json_make::float_text(&format!("{v:e}"), whole),
     }
 }
 

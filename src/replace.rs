@@ -328,8 +328,7 @@ async fn keyable(lake: &Lake, name: &str, key: &[String], called: &str, at: u64)
     let found = rows(format!("SELECT {cols} FROM {} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1", crate::write::sql_name(name))).await?;
     if let Some(b) = found.iter().find(|b| b.num_rows() > 0) {
         let twice = crate::rules::keys::shown(b.columns(), 0);
-        let e = crate::codes::coded("23505", format!("could not create unique index \"{called}\": Key ({})=({twice}) is duplicated", key.join(", ")));
-        return Err(crate::codes::About::constraint(name, called).on(e));
+        return Err(crate::rules::keys::duplicated(name, called, key, twice));
     }
     Ok(())
 }

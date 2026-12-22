@@ -41,14 +41,16 @@ pub(crate) fn distinct(arrays: Vec<ArrayRef>, rows: usize) -> datafusion::common
     Ok((arrays, Some((firsts.len(), which.into()))))
 }
 
-/// The 23503 refusal for a row whose key no parent holds: Postgres's words, `shown` the key's values as `keys::shown` makes them.
+/// The 23503 refusal for a row whose key no parent holds: Postgres's words, `shown` the key's values as `keys::shown` makes them
+/// (its columns are not quoted, as in Postgres).
 pub(crate) fn not_present(name: &str, link: &Link, shown: &str) -> anyhow::Error {
-    broken(name, link, &format!("Key ({})=({shown}) is not present in table \"{}\"", link.columns.join(", "), link.parent))
+    broken(name, link, &format!("Key ({})=({shown}) is not present in table \"{}\"", link.columns.join(", "), crate::text::split(&link.parent).1))
 }
 
-/// The 23503 a row of the table `name` that breaks `link` gives, in Postgres's words: `why`, its DETAIL.
+/// The 23503 a row of the table `name` that breaks `link` gives, in Postgres's words, which name a table with no schema (that is in
+/// a field of its own: `About`): `why`, its DETAIL.
 fn broken(name: &str, link: &Link, why: &str) -> anyhow::Error {
-    let e = crate::codes::Violation(format!("insert or update on table \"{name}\" violates foreign key constraint \"{}\": {why}", link.rule.name), "23503");
+    let e = crate::codes::Violation(format!("insert or update on table \"{}\" violates foreign key constraint \"{}\": {why}", crate::text::split(name).1, link.rule.name), "23503");
     crate::codes::About::constraint(name, &link.rule.name).on(e.into())
 }
 

@@ -20,7 +20,7 @@
 use crate::codes::About;
 use crate::text::quoted;
 use crate::log::{Ack, Append, Outcome, Sequencer, Src, To};
-use crate::rules::keys::{once, shown, twice, violated};
+use crate::rules::keys::{duplicated, once, shown, twice, violated};
 use crate::store::{Lake, TableMeta};
 use anyhow::{bail, ensure, Result};
 use datafusion::arrow::array::{Array, RecordBatch};
@@ -430,7 +430,7 @@ pub(crate) async fn still_there(lake: &Lake, c: &Constraint) -> Result<bool> {
 /// (`apply`, and a transaction's, `txn::link_kept`).
 pub(crate) fn broken_already(table: &str, name: &str, parent: &str, n: u64) -> anyhow::Error {
     let (rows, have) = if n == 1 { ("row", "has") } else { ("rows", "have") };
-    let e = crate::codes::Violation(format!("insert or update on table \"{table}\" violates foreign key constraint \"{name}\": {n} {rows} already there {have} a key no row of \"{parent}\" holds (delete or fix them first, or add it without ON VIOLATION FAIL, which counts them)"), "23503");
+    let e = crate::codes::Violation(format!("insert or update on table \"{}\" violates foreign key constraint \"{name}\": {n} {rows} already there {have} a key no row of \"{parent}\" holds (delete or fix them first, or add it without ON VIOLATION FAIL, which counts them)", crate::text::split(table).1), "23503");
     About::constraint(table, name).on(e.into())
 }
 
@@ -581,8 +581,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 if found.is_err() || twice.is_some() {
                     lake.cat.commit(vec![(key, crate::store::json(&before))], &[]).await?; // (under the lock: nothing else rewrote the entry)
                     found?;
-                    let e = crate::codes::coded("23505", format!("could not create unique constraint \"{name}\": Key ({})=({}) is duplicated", c.columns.join(", "), twice.unwrap_or_default()));
-                    return Err(About::constraint(table, &name).on(e));
+                    return Err(duplicated(table, &name, &c.columns, twice.unwrap_or_default()));
                 }
                 return Ok(serde_json::json!({"table": table, "constraint": name}));
             }
