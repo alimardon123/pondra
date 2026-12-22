@@ -287,7 +287,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
     if crate::text::head(sql) == "prepare" && matches!(&crate::text::first_words(sql, 3)[..], [_, transaction, id] if transaction == "TRANSACTION" && id.starts_with('\'')) {
         return Err(crate::codes::coded("0A000", "PREPARE TRANSACTION, which keeps a transaction for a COMMIT PREPARED, isn't built here: write COMMIT in the session that began it"));
     }
-    let mut parsed = crate::parsed::once(sql).or_else(|_| crate::parsed::read(sql))?; // (a form the front's hooks read: `PREPARE p AS UPDATE ONLY t AS a …`)
+    let mut parsed = crate::parsed::read(sql)?; // (as the front reads it, its hooks' forms too: `PREPARE p AS SELECT * FROM ONLY t` names no table `only`)
     ensure!(parsed.len() == 1, "one statement at a time");
     Ok(match parsed.remove(0) {
         Statement::Set(Set::SingleAssignment { scope, variable, values, .. }) => {
