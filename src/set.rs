@@ -1633,12 +1633,12 @@ mod tests {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
             for d in ["mysql", "hive", "postgresql"] {
-                set(&s, DIALECT, d.into()).unwrap();
+                set(&s, DIALECT, d.into(), false).unwrap();
                 for sql in ["DELETE FROM t WHERE name = $1", "UPDATE t SET name = $1 WHERE name IN ($2, 'a')", "INSERT INTO t VALUES ($1, 'a')", "DELETE FROM t WHERE name < $top"] {
                     written_as_read(sql).unwrap_or_else(|e| panic!("{d}, {sql}: {e:#}"));
                 }
             }
-            set(&s, DIALECT, "mysql".into()).unwrap();
+            set(&s, DIALECT, "mysql".into(), false).unwrap();
             for sql in [r#"DELETE FROM t WHERE name = $1 OR name = "a""#, r"UPDATE t SET name = $1 WHERE name = 'a\\b'", "DELETE FROM t WHERE name = $a$b$a$"] {
                 assert_eq!(crate::codes::of(&written_as_read(sql).expect_err(sql)), "0A000", "{sql}");
             }
@@ -1653,7 +1653,7 @@ mod tests {
     async fn only_a_text_with_a_write_is_parsed_for_the_sessions_dialect() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
-            set(&s, DIALECT, "mysql".into()).unwrap();
+            set(&s, DIALECT, "mysql".into(), false).unwrap();
             for sql in ["SELECT name FROM t WHERE name = 'a'", "SET ack = 'durable'", "CREATE TABLE u (a INT);", "SELECT 1; SELECT 2", "SELECT 'a; DELETE FROM t'", "SELECT 1; -- b; DELETE FROM t\nSELECT 2"] {
                 crate::context::sync_scope(|| {
                     written_as_read(sql).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
