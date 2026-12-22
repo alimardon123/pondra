@@ -22,7 +22,7 @@ use datafusion::arrow::array::{Array, ArrayData, ArrayRef, AsArray, BinaryViewAr
 use datafusion::arrow::buffer::{BooleanBuffer, MutableBuffer, NullBuffer};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
@@ -569,6 +569,7 @@ impl PhysicalOptimizerRule for FewGroups {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::arrow::array::{Date32Array, Decimal128Array, Float64Array, Int32Array, StringArray, StringViewArray};
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::execution::SessionStateBuilder;

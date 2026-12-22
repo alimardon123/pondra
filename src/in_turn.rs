@@ -21,7 +21,7 @@ use datafusion::arrow::buffer::{BooleanBuffer, MutableBuffer};
 use datafusion::arrow::compute::take;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{internal_err, Result};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::expressions::Column;
@@ -218,6 +218,9 @@ impl PhysicalOptimizerRule for Turns {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::physical_plan::filter_pushdown::FilterPushdownPhase;
+    use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
     use datafusion::arrow::array::{Date32Array, Float64Array, Int32Array, StringArray};
     use datafusion::arrow::datatypes::Field;
     use datafusion::execution::SessionStateBuilder;
