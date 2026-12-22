@@ -187,11 +187,12 @@ impl crate::lake_state::LakeState for Shapes {
     fn cache(self: Arc<Self>) -> Option<Arc<dyn crate::ledger::Charged>> { Some(self.0.clone()) }
 }
 
-/// Which of `sql`'s parameters are uuids or jsonbs, by their number less one (`$1` is 0), with that type. A uuid: one cast
+/// Which of `sql`'s parameters are uuids, jsons or jsonbs, by their number less one (`$1` is 0), with that type. A uuid: one cast
 /// to uuid, one a uuid column is compared with in any expression (a WHERE, a join's ON, an item, a CASE), an INSERT's
 /// value for a uuid column, an UPDATE's `SET c = $1`. A jsonb: one a jsonb column is compared with by equality, as its
-/// string would be read as jsonb's text (`Trace::jsonb_string`).
-pub async fn params(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Vec<(usize, Ty)> {
+/// string would be read as jsonb's text (`Trace::jsonb_string`). With `written`, for a Describe, also those a json or jsonb
+/// column takes (`Trace::json_params`), whose text the write reads as well untyped.
+pub async fn params(lake: &Lake, sql: &str, scope: &crate::rights::Scope, written: bool) -> Vec<(usize, Ty)> {
     if !sql.contains('$') {
         return vec![];
     }
@@ -207,7 +208,8 @@ pub async fn params(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Vec
         ControlFlow::<()>::Continue(())
     });
     let uuids = t.params.into_inner().into_iter().map(|i| (i, Ty::Uuid));
-    uuids.chain(t.jsonb_params.into_inner().into_iter().map(|i| (i, Ty::Jsonb))).collect()
+    let json = t.json_params.into_inner().into_iter().filter(|_| written);
+    uuids.chain(t.jsonb_params.into_inner().into_iter().map(|i| (i, Ty::Jsonb))).chain(json).collect()
 }
 
 /// `sql` parsed, with the columns of every table and view it names. None for one with nothing to trace:

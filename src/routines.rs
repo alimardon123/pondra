@@ -710,7 +710,12 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
     }
     crate::dialect_stmts::hint_refused(sql)?; // (MySQL's `/*! … */`: binding prints the text back without it, 11-07 audit M2)
     let sql = &crate::languages::inline(sql)?; // (a parameter of Spark SQL's is in its text: bound once it is Pondra's)
-    let mut stmts = crate::parsed::read(sql)?; // (as the front reads it: `[x * $k FOR x IN l]`, `LAMBDA x: x * $k`, `t AT (VERSION => $v)`)
+    // (as the front reads it: `[x * $k FOR x IN l]`, `LAMBDA x: x * $k`, `t AT (VERSION => $v)`; and `doc ? $k`, which only
+    // Postgres's dialect reads as its operator)
+    let mut stmts = crate::parsed::read(sql).or_else(|e| match crate::grouping::text(sql) {
+        std::borrow::Cow::Owned(grouped) => crate::parsed::read(&grouped),
+        std::borrow::Cow::Borrowed(_) => Err(e),
+    })?;
     let values = params.iter().map(|(k, v)| Ok((k.clone(), literal(v).map_err(|e| unbound(&[format!("${k}")], Some(format!("{e:#}"))))?))).collect::<Result<HashMap<_, _>>>()?;
     let bound = |p: &str| numbered || p.trim_start_matches('$').starts_with(|c: char| c.is_alphabetic() || c == '_');
     named_as_written(&mut stmts, |e| {
@@ -2196,6 +2201,17 @@ mod tests {
         for p in own {
             assert!(KEPT.contains(&p.names), "{:?}: keep its names in routines' KEPT", p.names);
         }
+    }
+
+    /// A parameter of `?`, `?|` and `?&`, which only Postgres's dialect reads as operators, is bound as any other is.
+    #[test]
+    fn a_parameter_beside_a_json_key_operator_is_bound() {
+        let given = |v: Value| HashMap::from([("1".to_string(), v)]);
+        for op in ["?", "?|", "?&"] {
+            let bound = bind(&format!("SELECT doc {op} $1 FROM t"), &given(j!("a"))).unwrap_or_else(|e| panic!("{op}: {e}"));
+            assert!(bound.contains("'a'") && !bound.contains('$'), "{op}: {bound}");
+        }
+        assert!(bind("SELECT doc ? ? $1", &given(j!("a"))).is_err(), "what no dialect reads is refused as before");
     }
 
     /// A parameter bound typed is the constant its literal plans to (`typed`), the value the same parameter bound into the

@@ -33,6 +33,8 @@ pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
     Ok(match (c.data_type(), t) {
         (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Timestamp(_, None)) => crate::casts::into(&with_seconds(&local(c)?)?, t)?,
         (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Timestamp(..)) => crate::casts::into(&with_seconds(c)?, t)?, // ('… 10:00')
+        (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Date32 | DataType::Date64) if zoned(c, 10) => crate::casts::into(&local(c)?, t)?, // ('2026-01-31 +00')
+        (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Time32(_) | DataType::Time64(_)) if zoned(c, 5) => crate::casts::into(&local(c)?, t)?, // ('10:11:12+00')
         (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Interval(_)) => crate::casts::into(&intervals(c)?, t)?,
         (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::Binary | DataType::LargeBinary | DataType::BinaryView) => crate::casts::into(&bytea(c)?, t)?,
         (DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) => crate::casts::into(&lists(c)?, t)?,
@@ -95,6 +97,17 @@ fn local(c: &ArrayRef) -> Result<ArrayRef> {
     use datafusion::arrow::array::StringArray;
     let text = datafusion::arrow::compute::cast(c, &DataType::Utf8)?;
     Ok(Arc::new(text.as_string::<i32>().iter().map(|s| s.map(crate::casts::local_text)).collect::<StringArray>()) as ArrayRef)
+}
+
+/// Does one of the texts, longer than `least` bytes, name a zone after its date or time (`casts::local_text`)? A date's ten
+/// bytes and a time's five have none, so a column of plain dates is only measured.
+fn zoned(c: &ArrayRef, least: usize) -> bool {
+    let names = |s: Option<&str>| s.is_some_and(|s| s.len() > least && crate::casts::local_text(s).len() != s.len());
+    match c.data_type() {
+        DataType::Utf8 => c.as_string::<i32>().iter().any(names),
+        DataType::LargeUtf8 => c.as_string::<i64>().iter().any(names),
+        _ => c.as_string_view().iter().any(names),
+    }
 }
 
 /// Text meant as INTERVALs, each read as Postgres reads it and written as the text Arrow's cast reads as the same interval
@@ -408,6 +421,19 @@ mod tests {
         let iv = iv.as_primitive::<datafusion::arrow::datatypes::IntervalMonthDayNanoType>();
         assert_eq!((iv.value(0), iv.value(1), iv.is_null(2)), (IntervalMonthDayNano::new(0, 0, 5_000_000_000), IntervalMonthDayNano::new(0, 1, 7_200_000_000_000), true));
         assert_eq!(crate::codes::of(&strict(&text(&[Some("soon")]), &DataType::Interval(IntervalUnit::MonthDayNano)).unwrap_err()), "22007");
+    }
+
+    #[test]
+    fn text_into_a_date_or_a_time_column_drops_its_zone() {
+        use datafusion::arrow::util::display::array_value_to_string;
+        let read = |xs: Vec<&str>, t: DataType| -> Vec<String> {
+            let c = strict(&(Arc::new(StringArray::from(xs.clone())) as ArrayRef), &t).unwrap();
+            (0..xs.len()).map(|i| array_value_to_string(&c, i).unwrap()).collect()
+        };
+        // (pgjdbc's setDate, the day the text writes, not UTC's; beside one with no zone)
+        assert_eq!(read(vec!["2026-01-31 +00", "2026-01-31 23:00:00-02", "2026-02-01"], DataType::Date32), ["2026-01-31", "2026-01-31", "2026-02-01"]);
+        assert_eq!(read(vec!["10:11:12+02", "10:11:13"], DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Microsecond)), ["10:11:12", "10:11:13"]);
+        assert!(strict(&(Arc::new(StringArray::from(vec!["2026-01-31 soon"])) as ArrayRef), &DataType::Date32).is_err(), "what isn't a zone is no date");
     }
 
     #[test]

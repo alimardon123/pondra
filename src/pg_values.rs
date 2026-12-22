@@ -3,6 +3,8 @@
 //! and the TIME and INTERVAL text Postgres prints (`pg::PgTime`, `pg::PgInterval`).
 //! Pure, with no portal and no pgwire encoder, so the unit tests at the end run alone.
 
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
+use datafusion::arrow::datatypes::{DataType, Date32Type, IntervalMonthDayNanoType, IntervalUnit, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType};
 use pgwire::api::Type;
 use postgres_types::Kind;
 use crate::type_names::VECTOR;
@@ -20,16 +22,213 @@ use crate::pg_text::{interval_text, time_text};
 /// Parameter `raw` (None: NULL) of type `t` as the value a client sends `POST /sql` for it (`routines::Request::params`),
 /// so the run binds it as it binds that one, typed in the plan where it can (`routines::typed`): NULL `null`; a text
 /// (`Read::Text`: a string type, JSON, a jsonb as jsonb writes it, an enum, a UUID, UNKNOWN's non-number, or any type with no literal of its own
-/// here, an integer or a boolean the door reads itself) a JSON string, which binds as the same
-/// untyped `'…'` its literal is; any other its literal as an expression, `{"sql": …}` (a float's CAST, `DATE '…'`, a
+/// here) a JSON string, which binds as the same
+/// untyped `'…'` its literal is; an integer or a boolean JSON's own; an array the list of its values (`list`); any other its
+/// literal as an expression, `{"sql": …}` (a float's CAST, `DATE '…'`, a
 /// number bare). Read as text or, binary, by its type (`text_of`).
 pub(crate) fn param(t: &Type, raw: Option<&[u8]>, binary: bool) -> anyhow::Result<serde_json::Value> {
     let Some(raw) = raw else { return Ok(serde_json::Value::Null) };
+    match (t, t.kind()) {
+        (&(Type::INT2 | Type::INT4 | Type::INT8 | Type::OID), _) => return Ok(integer(t, raw, binary)?.into()), // (from its bytes: pgbench binds one each run)
+        (&Type::BOOL, _) => return Ok(boolean(raw, binary)?.into()),
+        (_, Kind::Array(e)) => return list(e, raw, binary),
+        _ => {}
+    }
     let text = text_of(t, raw, binary)?;
     Ok(match read(t, &text)? {
         Read::Text(s) => serde_json::Value::String(s),
         Read::Sql(s) => serde_json::json!({"sql": s}),
     })
+}
+
+/// An integer parameter of type `t` (an int2, an int4, an int8 or an oid), refused as Postgres refuses one: a text that is no
+/// integer (22P02), one past its type's range (22003), a binary value of another width (22P03).
+fn integer(t: &Type, raw: &[u8], binary: bool) -> anyhow::Result<i64> {
+    let (name, least, most, width) = match *t {
+        Type::INT2 => ("smallint", i16::MIN.into(), i16::MAX.into(), 2),
+        Type::INT4 => ("integer", i32::MIN.into(), i32::MAX.into(), 4),
+        Type::OID => ("oid", 0, u32::MAX.into(), 4),
+        _ => ("bigint", i64::MIN, i64::MAX, 8),
+    };
+    if binary {
+        let negative = least < 0 && raw.first().is_some_and(|b| *b >= 0x80);
+        return match raw.len() == width {
+            true => Ok(raw.iter().fold(if negative { -1 } else { 0 }, |n, b| n << 8 | i64::from(*b))),
+            false => Err(misshapen()),
+        };
+    }
+    let within = |n: &i64| (least..=most).contains(n);
+    if let Some(n) = std::str::from_utf8(raw).ok().and_then(|s| s.trim().parse().ok()).filter(within) {
+        return Ok(n); // (nearly every one: no text is made of it)
+    }
+    let text = utf8(raw)?;
+    let digits = text.trim().trim_start_matches(['+', '-']);
+    Err(match !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        true => crate::codes::coded("22003", format!("value \"{text}\" is out of range for type {name}")),
+        false => crate::codes::coded("22P02", format!("invalid input syntax for type {name}: \"{text}\"")),
+    })
+}
+
+/// The refusal of a binary value of another width than its type's.
+fn misshapen() -> anyhow::Error { crate::codes::coded("22P03", "incorrect binary data format in bind parameter") }
+
+/// A boolean parameter: a byte, or one of Postgres's words for one in any case (`t`, `yes`, `on`, `1`, and any start of
+/// `true`, `false`, `yes` and `no`).
+fn boolean(raw: &[u8], binary: bool) -> anyhow::Result<bool> {
+    if binary {
+        return match raw {
+            [b] => Ok(*b != 0),
+            _ => Err(misshapen()),
+        };
+    }
+    let text = utf8(raw)?;
+    let word = text.trim().to_ascii_lowercase();
+    let starts = |whole: &str| !word.is_empty() && whole.starts_with(&word);
+    match word.as_str() {
+        "1" | "on" => Ok(true),
+        "0" | "of" | "off" => Ok(false),
+        _ if starts("true") || starts("yes") => Ok(true),
+        _ if starts("false") || starts("no") => Ok(false),
+        _ => Err(crate::codes::coded("22P02", format!("invalid input syntax for type boolean: \"{text}\""))),
+    }
+}
+
+/// An array parameter whose elements are of type `e` (`{1,2}`, or Postgres's binary form), as the list of its values, each
+/// read as a parameter of its own type is (`param`). One with no value to say its type is cast to it (`CAST([] AS TEXT[])`).
+/// Floats go as one text of numbers (an embedding's hundreds, for vector search: not a tree each).
+fn list(e: &Type, raw: &[u8], binary: bool) -> anyhow::Result<serde_json::Value> {
+    use std::borrow::Cow;
+    let (e, items): (Type, Vec<Option<Cow<[u8]>>>) = match binary {
+        true => {
+            let (of, items) = binary_items(raw)?;
+            (Type::from_oid(of).unwrap_or_else(|| e.clone()), items.into_iter().map(|x| x.map(Cow::from)).collect())
+        }
+        false => (e.clone(), crate::casts::list_literal(&utf8(raw)?)?.into_iter().map(|x| x.map(|x| x.into_bytes().into())).collect()),
+    };
+    if items.iter().all(Option::is_none) {
+        let nulls = vec!["NULL"; items.len()].join(", ");
+        return Ok(serde_json::json!({"sql": named(&e).map_or(format!("[{nulls}]"), |name| format!("CAST([{nulls}] AS {name}[])"))}));
+    }
+    if matches!(e, Type::FLOAT4 | Type::FLOAT8) {
+        let number = |x: &Option<Cow<[u8]>>| -> anyhow::Result<String> {
+            let Some(x) = x else { return Ok("NULL".into()) };
+            let (shown, sql) = float(&text_of(&e, x, binary)?, &e)?;
+            Ok(if shown.ends_with(|c: char| c.is_ascii_digit()) { shown } else { format!("CAST('{shown}' AS {sql})") }) // (NaN, an infinity)
+        };
+        return Ok(serde_json::json!({"sql": format!("[{}]", items.iter().map(number).collect::<anyhow::Result<Vec<_>>>()?.join(", "))}));
+    }
+    items.iter().map(|x| param(&e, x.as_deref(), binary)).collect::<anyhow::Result<Vec<_>>>().map(Into::into)
+}
+
+/// The elements of an array in Postgres's binary form, and their type's oid: its dimensions, whether it holds a NULL and
+/// the oid (an int4 each), its length and lower bound, then each element's length (-1: NULL) and bytes. One of more than
+/// one dimension is refused, as its text is (`casts::list_literal`).
+fn binary_items(raw: &[u8]) -> anyhow::Result<(u32, Vec<Option<&[u8]>>)> {
+    fn word(raw: &mut &[u8]) -> Option<i32> {
+        let (word, rest) = raw.split_first_chunk::<4>()?;
+        *raw = rest;
+        Some(i32::from_be_bytes(*word))
+    }
+    fn item<'a>(raw: &mut &'a [u8]) -> Option<Option<&'a [u8]>> {
+        let Ok(len) = usize::try_from(word(raw)?) else { return Some(None) };
+        let (item, rest) = raw.split_at_checked(len)?;
+        *raw = rest;
+        Some(Some(item))
+    }
+    let malformed = || crate::codes::coded("22P03", "the binary value of an array parameter is malformed");
+    let mut rest = raw;
+    let (dims, _nulls, oid) = (word(&mut rest).ok_or_else(malformed)?, word(&mut rest).ok_or_else(malformed)?, word(&mut rest).ok_or_else(malformed)?);
+    let count = match dims {
+        0 => return Ok((oid as u32, vec![])),
+        1 => word(&mut rest).filter(|_| word(&mut rest).is_some()).ok_or_else(malformed)?, // (then its lower bound)
+        _ => return Err(crate::codes::coded("0A000", "an array parameter of more than one dimension isn't supported yet: write it as ARRAY[ARRAY[…], ARRAY[…]]")),
+    };
+    let items = (0..count).map(|_| item(&mut rest)).collect::<Option<Vec<_>>>().ok_or_else(malformed)?;
+    Ok((oid as u32, items))
+}
+
+/// A type a parameter is read as, by its name in SQL as a cast says it: None for one read as a text, whatever its type.
+fn named(t: &Type) -> Option<&'static str> {
+    Some(match *t {
+        Type::BOOL => "BOOLEAN",
+        Type::INT2 => "SMALLINT",
+        Type::INT4 => "INT",
+        Type::INT8 => "BIGINT",
+        Type::NUMERIC => "DECIMAL",
+        Type::FLOAT4 => "REAL",
+        Type::FLOAT8 => "DOUBLE",
+        Type::DATE => "DATE",
+        Type::TIME => "TIME",
+        Type::TIMESTAMP => "TIMESTAMP",
+        Type::TIMESTAMPTZ => "TIMESTAMPTZ",
+        Type::INTERVAL => "INTERVAL",
+        Type::BYTEA => "BYTEA",
+        Type::INET => "INET",
+        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UUID | Type::JSON | Type::JSONB => "TEXT",
+        _ => return None,
+    })
+}
+
+/// The type of a list of `e`s (`INT4`: `INT4_ARRAY`), of the types a parameter is read as.
+pub(crate) fn list_of(e: &Type) -> Option<Type> {
+    Some(match *e {
+        Type::BOOL => Type::BOOL_ARRAY,
+        Type::INT2 => Type::INT2_ARRAY,
+        Type::INT4 => Type::INT4_ARRAY,
+        Type::INT8 => Type::INT8_ARRAY,
+        Type::OID => Type::OID_ARRAY,
+        Type::NUMERIC => Type::NUMERIC_ARRAY,
+        Type::FLOAT4 => Type::FLOAT4_ARRAY,
+        Type::FLOAT8 => Type::FLOAT8_ARRAY,
+        Type::DATE => Type::DATE_ARRAY,
+        Type::TIME => Type::TIME_ARRAY,
+        Type::TIMESTAMP => Type::TIMESTAMP_ARRAY,
+        Type::TIMESTAMPTZ => Type::TIMESTAMPTZ_ARRAY,
+        Type::INTERVAL => Type::INTERVAL_ARRAY,
+        Type::BYTEA => Type::BYTEA_ARRAY,
+        Type::INET => Type::INET_ARRAY,
+        Type::TEXT | Type::UNKNOWN => Type::TEXT_ARRAY,
+        Type::VARCHAR => Type::VARCHAR_ARRAY,
+        Type::UUID => Type::UUID_ARRAY,
+        Type::JSON => Type::JSON_ARRAY,
+        Type::JSONB => Type::JSONB_ARRAY,
+        _ => return None,
+    })
+}
+
+/// A value of type `t` to describe a statement with where a parameter of it stands, read as one sent is (`param`): so the
+/// plan that says the columns' types is made of the same expressions as the run's. None (NULL) for a type read as a text,
+/// whose text may be read further (`CAST($1 AS date)`).
+pub(crate) fn sample(t: &Type) -> Option<&'static str> {
+    Some(match *t {
+        Type::INT2 | Type::INT4 | Type::INT8 | Type::NUMERIC | Type::FLOAT4 | Type::FLOAT8 => "1",
+        Type::BOOL => "t",
+        Type::DATE => "2000-01-01",
+        Type::TIME => "00:00:00",
+        Type::TIMESTAMP | Type::TIMESTAMPTZ => "2000-01-01 00:00:00",
+        Type::INTERVAL => "1 day",
+        Type::BYTEA => "",
+        _ if matches!(t.kind(), Kind::Array(_)) => "{}",
+        _ => return None,
+    })
+}
+
+/// `v`, an integer's, a whole numeric's or a NULL's value (`param`), cast to its type `t`, for where that type decides what is
+/// worked out: `i + $1` is an int4 for an int4, and `$1 / 2` a numeric for a numeric, while a literal's digits alone are a
+/// bigint.
+pub(crate) fn exact(t: &Type, v: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let sql = match (t, &v) {
+        (_, Value::Null) => sample(t).and_then(|_| named(t)).map(|name| format!("CAST(NULL AS {name})")),
+        (&Type::INT2, Value::Number(n)) => Some(format!("CAST({n} AS SMALLINT)")),
+        (&Type::INT4, Value::Number(n)) => Some(format!("CAST({n} AS INT)")),
+        (&Type::NUMERIC, Value::Object(o)) => o.get("sql").and_then(Value::as_str).and_then(|n| {
+            let digits = n.bytes().filter(u8::is_ascii_digit).count();
+            (!n.contains('.') && digits <= 38).then(|| format!("CAST({n} AS DECIMAL({digits}, 0))"))
+        }),
+        _ => None,
+    };
+    sql.map_or(v, |sql| serde_json::json!({"sql": sql}))
 }
 
 /// Parameter `raw` of type `t` as the text it is read from: binary decoded by its type, text as it is.
@@ -82,7 +281,10 @@ fn read(t: &Type, text: &str) -> anyhow::Result<Read> {
 /// of Postgres's float type: `CAST('2.5' AS DOUBLE)`, or REAL for a float4. The number is quoted, so the
 /// cast reads it as the float it is (a bare decimal would go through DECIMAL and round again). A value
 /// past the type's range is refused (22003), as Postgres refuses it.
-fn float_literal(text: &str, t: &Type) -> anyhow::Result<String> {
+fn float_literal(text: &str, t: &Type) -> anyhow::Result<String> { float(text, t).map(|(shown, sql)| format!("CAST('{shown}' AS {sql})")) }
+
+/// A float's digits as its literal has them (or `NaN`, `Infinity`, `-Infinity`), and its type's name (`float_literal`).
+fn float(text: &str, t: &Type) -> anyhow::Result<(String, &'static str)> {
     let text = text.trim();
     let bad = || crate::codes::coded("22P02", format!("invalid input syntax for type {}: \"{text}\"", t.name()));
     let (sql, name, shown) = match *t {
@@ -101,7 +303,7 @@ fn float_literal(text: &str, t: &Type) -> anyhow::Result<String> {
         "-inf" => "-Infinity".to_string(),
         _ => shown,
     };
-    Ok(format!("CAST('{shown}' AS {sql})"))
+    Ok((shown, sql))
 }
 
 /// A number as SQL reads it: plain digits and a point, the exponent worked out (`1.5E+3` is 1500),
@@ -135,13 +337,29 @@ fn sql_number(text: &str) -> Option<String> {
     Some(if negative { format!("(-{plain})") } else { plain })
 }
 
-fn date_of(text: &str) -> Option<chrono::NaiveDate> { chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok() }
+// (each reads the form the drivers send first; any other as a string written into a column of that type is read (`written`):
+// `20240105`, `2024-01-01 10:00`, `2026-01-31T10:11:12Z`, whose zone a type with none drops, pgjdbc's `2026-01-31 +00`)
+fn date_of(text: &str) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok().or_else(|| written(text, DataType::Date32)?.as_primitive::<Date32Type>().value_as_date(0))
+}
 
-fn time_of(text: &str) -> Option<chrono::NaiveTime> { chrono::NaiveTime::parse_from_str(text, "%H:%M:%S%.f").ok() }
+fn time_of(text: &str) -> Option<chrono::NaiveTime> {
+    chrono::NaiveTime::parse_from_str(text, "%H:%M:%S%.f").ok().or_else(|| written(text, DataType::Time64(TimeUnit::Microsecond))?.as_primitive::<Time64MicrosecondType>().value_as_time(0))
+}
 
 /// A wall-clock time, with a space or a `T` between the date and the time (psycopg sends a space).
 fn timestamp_of(text: &str) -> Option<chrono::NaiveDateTime> {
+    wall_clock(text).or_else(|| written(text, DataType::Timestamp(TimeUnit::Microsecond, None))?.as_primitive::<TimestampMicrosecondType>().value_as_datetime(0))
+}
+
+fn wall_clock(text: &str) -> Option<chrono::NaiveDateTime> {
     ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"].iter().find_map(|f| chrono::NaiveDateTime::parse_from_str(text, f).ok())
+}
+
+/// `text` as a string written into a column of type `t` is read (`rules::fit::strict`): None where it is refused.
+fn written(text: &str, t: DataType) -> Option<ArrayRef> {
+    let one: ArrayRef = std::sync::Arc::new(StringArray::from(vec![text.trim()]));
+    crate::rules::fit::strict(&one, &t).ok().filter(|v| v.is_valid(0))
 }
 
 /// An instant: with its zone (`+00:00`, `+01`, `Z`), or without one, which is UTC.
@@ -150,12 +368,22 @@ fn instant_of(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .ok()
         .or_else(|| ["%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%dT%H:%M:%S%.f%#z"].iter().find_map(|f| chrono::DateTime::parse_from_str(text, f).ok()))
         .map(|t| t.with_timezone(&chrono::Utc))
-        .or_else(|| timestamp_of(text).map(|t| t.and_utc()))
+        .or_else(|| wall_clock(text).map(|t| t.and_utc()))
+        .or_else(|| written(text, DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())))?.as_primitive::<TimestampMicrosecondType>().value_as_datetime(0).map(|t| t.and_utc())) // (a date alone, a zone by its name)
+}
+
+/// An interval as Postgres reads one, as months, days and microseconds: in the form it writes (`interval_words`), else as a
+/// string written into an INTERVAL column is read (`P1D`, `1.5 months`).
+fn interval_of(text: &str) -> Option<(i64, i64, i64)> {
+    interval_words(text).or_else(|| {
+        let v = written(text, DataType::Interval(IntervalUnit::MonthDayNano))?.as_primitive::<IntervalMonthDayNanoType>().value(0);
+        Some((v.months.into(), v.days.into(), v.nanoseconds / 1000))
+    })
 }
 
 /// An interval as Postgres writes it (`1 year 2 mons 3 days 04:05:06.000004`, `1 day 0:00:03`) or in
 /// its unit words (`+1 day +3 second`): months, days and microseconds. None for anything else.
-fn interval_of(text: &str) -> Option<(i64, i64, i64)> {
+fn interval_words(text: &str) -> Option<(i64, i64, i64)> {
     let (mut months, mut days, mut micros) = (0i64, 0i64, 0i64);
     let mut words = text.split_whitespace().map(|w| w.trim_end_matches(','));
     while let Some(word) = words.next() {
@@ -606,6 +834,112 @@ mod tests {
         assert_eq!(bin(Type::FLOAT8, &f64::NAN.to_be_bytes()), "CAST('NaN' AS DOUBLE)");
         assert_eq!(bin(Type::FLOAT4, &1.5f32.to_be_bytes()), "CAST('1.5' AS REAL)");
         assert_eq!(bin(Type::FLOAT4, &f32::NEG_INFINITY.to_be_bytes()), "CAST('-Infinity' AS REAL)");
+    }
+
+    #[test]
+    fn an_integer_or_a_boolean_is_its_own_and_refused_in_postgres_words() {
+        assert_eq!((lit(Type::INT2, "-7"), lit(Type::INT4, " 7 "), lit(Type::INT8, "+7"), lit(Type::OID, "4294967295")), ("-7".into(), "7".into(), "7".into(), "4294967295".into()));
+        assert_eq!(lit(Type::INT2, "32768"), "ERR 22003: value \"32768\" is out of range for type smallint");
+        assert_eq!(lit(Type::INT4, "-2147483649"), "ERR 22003: value \"-2147483649\" is out of range for type integer");
+        assert_eq!(lit(Type::INT8, "9223372036854775808"), "ERR 22003: value \"9223372036854775808\" is out of range for type bigint");
+        assert_eq!(lit(Type::INT4, "1.5"), "ERR 22P02: invalid input syntax for type integer: \"1.5\"");
+        assert_eq!(lit(Type::INT4, ""), "ERR 22P02: invalid input syntax for type integer: \"\"");
+        assert_eq!((bin(Type::INT2, &(-7i16).to_be_bytes()), bin(Type::INT4, &i32::MIN.to_be_bytes()), bin(Type::INT8, &i64::MAX.to_be_bytes())), ("-7".into(), i32::MIN.to_string(), i64::MAX.to_string()));
+        assert_eq!(bin(Type::OID, &u32::MAX.to_be_bytes()), "4294967295", "an oid has no sign");
+        // (an int4 sent where the statement has an int8, untyped: refused, never read as other digits)
+        assert!(bin(Type::INT8, &7i32.to_be_bytes()).starts_with("ERR 22P03"));
+        for (text, want) in [("t", "true"), ("TRUE", "true"), ("yes", "true"), ("on", "true"), ("1", "true"), ("f", "false"), ("n", "false"), ("off", "false"), ("0", "false")] {
+            assert_eq!(lit(Type::BOOL, text), want, "{text}");
+        }
+        assert_eq!(lit(Type::BOOL, "2"), "ERR 22P02: invalid input syntax for type boolean: \"2\"");
+        assert!(lit(Type::BOOL, "o").starts_with("ERR 22P02"), "on or off");
+        assert_eq!((bin(Type::BOOL, &[1]), bin(Type::BOOL, &[0])), ("true".into(), "false".into()));
+        assert!(bin(Type::BOOL, &[]).starts_with("ERR 22P03"));
+    }
+
+    /// An array of `items` (None: NULL) of the type `oid` in Postgres's binary form.
+    fn array(oid: u32, items: &[Option<&[u8]>]) -> Vec<u8> {
+        let dims = i32::from(!items.is_empty());
+        let mut raw = [dims, i32::from(items.contains(&None)), oid as i32].map(i32::to_be_bytes).concat();
+        if dims == 1 {
+            raw.extend([items.len() as i32, 1].map(i32::to_be_bytes).concat());
+        }
+        for x in items {
+            raw.extend(x.map_or(-1, |x| x.len() as i32).to_be_bytes());
+            raw.extend(x.unwrap_or_default());
+        }
+        raw
+    }
+
+    #[test]
+    fn an_array_of_any_type_is_the_list_of_its_values_in_both_forms() {
+        assert_eq!(lit(Type::INT4_ARRAY, "{1,NULL,-3}"), "[1,null,-3]");
+        assert_eq!(lit(Type::TEXT_ARRAY, "{a,\"b,c\",NULL,\"NULL\"}"), r#"["a","b,c",null,"NULL"]"#);
+        assert_eq!(lit(Type::BOOL_ARRAY, "{t,f}"), "[true,false]");
+        assert_eq!(lit(Type::NUMERIC_ARRAY, "{1.50}"), r#"[{"sql":"1.50"}]"#);
+        assert_eq!(lit(Type::DATE_ARRAY, "{2026-01-31}"), r#"[{"sql":"DATE '2026-01-31'"}]"#);
+        assert_eq!(lit(Type::UUID_ARRAY, "{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}"), r#"["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"]"#);
+        assert!(lit(Type::INT4_ARRAY, "{1,x}").starts_with("ERR 22P02"), "each read as its type is");
+        assert_eq!(bin(Type::INT4_ARRAY, &array(23, &[Some(&1i32.to_be_bytes()), None])), "[1,null]");
+        assert_eq!(bin(Type::TEXT_ARRAY, &array(25, &[Some(b"a"), Some(b"it's")])), r#"["a","it's"]"#);
+        assert_eq!(bin(Type::BOOL_ARRAY, &array(16, &[Some(&[1])])), "[true]");
+        assert_eq!(bin(Type::DATE_ARRAY, &array(1082, &[Some(&7305i32.to_be_bytes())])), r#"[{"sql":"DATE '2020-01-01'"}]"#);
+        assert_eq!(bin(Type::TIMESTAMPTZ_ARRAY, &array(1184, &[Some(&631_195_200_000_000i64.to_be_bytes())])), r#"[{"sql":"TIMESTAMPTZ '2020-01-01T12:00:00Z'"}]"#);
+        // (the bytes say their own type: a varchar[]'s elements are a varchar's, whatever the array was declared)
+        assert_eq!(bin(Type::TEXT_ARRAY, &array(1043, &[Some(b"a")])), r#"["a"]"#);
+        // no value says the type: the cast does
+        assert_eq!((lit(Type::TEXT_ARRAY, "{}"), bin(Type::INT4_ARRAY, &array(23, &[]))), ("CAST([] AS TEXT[])".into(), "CAST([] AS INT[])".into()));
+        assert_eq!(lit(Type::DATE_ARRAY, "{NULL,NULL}"), "CAST([NULL, NULL] AS DATE[])");
+        // floats: numbers in one text
+        assert_eq!(lit(Type::FLOAT8_ARRAY, "{1.5,-2,NULL,NaN,-Infinity}"), "[1.5, -2, NULL, CAST('NaN' AS DOUBLE), CAST('-Infinity' AS DOUBLE)]");
+        assert_eq!(bin(Type::FLOAT4_ARRAY, &array(700, &[Some(&0.5f32.to_be_bytes()), Some(&f32::INFINITY.to_be_bytes())])), "[0.5, CAST('Infinity' AS REAL)]");
+        // what is no array of one dimension is refused
+        assert!(lit(Type::INT4_ARRAY, "{{1},{2}}").starts_with("ERR 0A000"));
+        assert!(bin(Type::INT4_ARRAY, &[2, 0, 23].map(i32::to_be_bytes).concat()).starts_with("ERR 0A000"));
+        assert!(lit(Type::INT4_ARRAY, "1,2").starts_with("ERR 22P02"));
+        let whole = array(23, &[Some(&1i32.to_be_bytes())]);
+        for cut in [0, 4, 12, 20, 24, 27] {
+            assert!(bin(Type::INT4_ARRAY, &whole[..cut]).starts_with("ERR 22P03"), "{cut} of its bytes");
+        }
+        let mut counts = whole;
+        counts[12..16].copy_from_slice(&i32::MAX.to_be_bytes());
+        assert!(bin(Type::INT4_ARRAY, &counts).starts_with("ERR 22P03"), "more elements than it has");
+    }
+
+    /// A date's, a time's, a timestamp's and an interval's texts are read as a literal of the type is, past the forms the
+    /// drivers write: a zone that the type has no place for is dropped, as Postgres drops it.
+    #[test]
+    fn a_typed_text_is_read_as_its_types_literal_is() {
+        for text in ["2026-01-31 +00", "2026-01-31 10:11:12", "2026-01-31T23:11:12-02:00", "20260131"] {
+            assert_eq!(lit(Type::DATE, text), "DATE '2026-01-31'", "{text}");
+        }
+        for text in ["10:11:12+00", "10:11:12-05:30", "10:11:12Z"] {
+            assert_eq!(lit(Type::TIME, text), "TIME '10:11:12'", "{text}");
+        }
+        assert_eq!(lit(Type::TIME, "10:11"), "TIME '10:11:00'");
+        for text in ["2026-01-31T10:11:12Z", "2026-01-31 10:11:12+02", "2026-01-31 10:11:12 America/New_York"] {
+            assert_eq!(lit(Type::TIMESTAMP, text), "TIMESTAMP '2026-01-31 10:11:12'", "{text}");
+        }
+        assert_eq!((lit(Type::TIMESTAMP, "2026-01-31 10:11"), lit(Type::TIMESTAMP, "2026-01-31")), ("TIMESTAMP '2026-01-31 10:11:00'".into(), "TIMESTAMP '2026-01-31 00:00:00'".into()));
+        assert_eq!((lit(Type::TIMESTAMPTZ, "2026-01-31"), lit(Type::TIMESTAMPTZ, "2026-01-31 10:11+02")), ("TIMESTAMPTZ '2026-01-31T00:00:00Z'".into(), "TIMESTAMPTZ '2026-01-31T08:11:00Z'".into()));
+        assert_eq!(lit(Type::INTERVAL, "P1DT2H"), "INTERVAL '0 months 1 days 7200000000 microseconds'");
+        assert_eq!(lit(Type::INTERVAL, "1.5 hours"), "INTERVAL '0 months 0 days 5400000000 microseconds'");
+        for (t, text) in [(Type::DATE, "2026-02-30"), (Type::DATE, "soon"), (Type::TIME, "25:00"), (Type::TIMESTAMP, "2026-01-31 +zz"), (Type::INTERVAL, "soon")] {
+            assert!(lit(t.clone(), text).starts_with("ERR 22007"), "{t} {text}");
+        }
+    }
+
+    /// What a Describe plans with: a sample of each type that has a literal of its own, exact in the type that says what an
+    /// arithmetic answers.
+    #[test]
+    fn a_sample_is_read_as_a_value_sent_and_exact_where_its_type_counts() {
+        let exactly = |t: Type| shown(&exact(&t, param(&t, sample(&t).map(str::as_bytes), false).unwrap()));
+        assert_eq!((exactly(Type::INT2), exactly(Type::INT4), exactly(Type::INT8)), ("CAST(1 AS SMALLINT)".into(), "CAST(1 AS INT)".into(), "1".into()));
+        assert_eq!((exactly(Type::NUMERIC), exactly(Type::FLOAT8)), ("CAST(1 AS DECIMAL(1, 0))".into(), "CAST('1' AS DOUBLE)".into()));
+        assert_eq!((exactly(Type::TEXT), exactly(Type::UNKNOWN), exactly(Type::INT4_ARRAY)), ("NULL".into(), "NULL".into(), "CAST([] AS INT[])".into()));
+        let null = |t: Type| shown(&exact(&t, serde_json::Value::Null));
+        assert_eq!((null(Type::INT4), null(Type::DATE), null(Type::TEXT)), ("CAST(NULL AS INT)".into(), "CAST(NULL AS DATE)".into(), "NULL".into()));
+        assert_eq!(shown(&exact(&Type::NUMERIC, serde_json::json!({"sql": "1.5"}))), "1.5", "a point says its scale");
     }
 
     #[test]

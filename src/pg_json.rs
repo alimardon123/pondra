@@ -41,7 +41,11 @@ pub fn planner() -> Arc<dyn ExprPlanner> { Arc::new(Operators) }
 struct Operators;
 
 impl ExprPlanner for Operators {
-    fn plan_binary_op(&self, e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
+    fn plan_binary_op(&self, mut e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
+        // (`doc ->> 0::int`, SQLAlchemy's index: functions-json's `->>` takes a bigint one only)
+        if matches!(e.op, BinaryOperator::LongArrow) && e.right.get_type(schema).is_ok_and(|t| t.is_integer() && t != DataType::Int64) {
+            e.right = e.right.cast_to(&DataType::Int64, schema)?;
+        }
         let Some((name, both_text)) = operator(&e.op) else { return Ok(PlannerResult::Original(e)) };
         let text = |x: &Expr| x.get_type(schema).is_ok_and(|t| is_text(&t));
         let planned = match e.op {
@@ -884,6 +888,17 @@ mod tests {
         assert_eq!(arrow(r#"{"a":1,"b":2,"a":3}"#, Step::Key("a")).as_deref(), Some("3"));
         assert_eq!(arrow(r#"{"a": [1, {"x": 2}], "a": {"y": 3}}"#, Step::Key("a")).as_deref(), Some(r#"{"y": 3}"#));
         assert_eq!(arrow(r#"{ "a" : 1 }"#, Step::Key("a")).as_deref(), Some("1"), "a value after spaces starts at its first character");
+    }
+
+    /// `->>` takes an index of any integer type, as `->` does.
+    #[tokio::test]
+    async fn arrow_text_takes_an_index_of_any_integer_type() {
+        let ctx = crate::engine::session(Default::default(), Default::default());
+        for index in ["1", "CAST(1 AS INT)", "CAST(1 AS SMALLINT)", "CAST(1 AS BIGINT)"] {
+            let sql = format!("SELECT '[7,8]' ->> {index}");
+            let rows = ctx.sql(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(datafusion::arrow::util::display::array_value_to_string(rows[0].column(0), 0).unwrap(), "8", "{sql}");
+        }
     }
 
     #[test]
