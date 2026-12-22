@@ -241,10 +241,10 @@ async fn written(lake: &Lake, way: &Way<'_>, rows: Rows, job: &str, replace: boo
                           "schema-id": meta["current-schema-id"], "summary": {"operation": operation, "added-data-files": written.len().to_string(), "added-records": rows.to_string(),
                           "added-files-size": written.iter().map(|w| w.bytes).sum::<u64>().to_string(), "total-records": total("total-records", rows),
                           "total-data-files": total("total-data-files", written.len() as u64), "pondra.job": job}});
-        if let Way::Own(o) = way {
+        if let (Way::Own(o), true) = (way, crate::adopt::long_ago(lake, Some(began))) {
             // (its folder's sweep, `tier::own_orphans`, takes what no snapshot names a day after it was put)
-            let paths = written.iter().filter_map(|w| lake.inside(&format!("{location}/{}", w.path)));
-            crate::adopt::still_there(lake, o.table, Some(began), paths).await?;
+            let paths = written.iter().filter_map(|w| lake.inside(&format!("{location}/{}", w.path))).collect();
+            crate::adopt::still_there(lake, o.table, paths).await?;
         }
         // (None: committed. Some: another writer's came first; an own table's pointer is named where it is now)
         let lost: Option<String> = match way {

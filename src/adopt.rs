@@ -377,14 +377,14 @@ pub async fn file(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommi
 /// the day the sweep leaves an object no entry names (`tier::collect_orphans`).
 const UNNAMED_FOR_MS: i64 = 12 * 3_600_000;
 
-/// Refuses a write into `table` that began so long ago (`began`, by the bucket's clock) that the sweep took one of the files it
-/// put (`paths`) as no write's: its rows would be recorded, and gone (12-22 hunt C5). A file commit's under the lake's lock, as
-/// the sweep is. (54000, not 40001: run again as it is, the statement would take as long.)
-pub(crate) async fn still_there(lake: &Lake, table: &str, began: Option<i64>, paths: impl Iterator<Item = String>) -> Result<()> {
-    if began.is_none_or(|at| lake.bucket_ms() - at < UNNAMED_FOR_MS) {
-        return Ok(());
-    }
-    let looked = futures::stream::iter(paths.map(|p| {
+/// Did a write begin so long ago (`began`, by the bucket's clock) that the sweep may have taken a file it put (`still_there`)?
+pub(crate) fn long_ago(lake: &Lake, began: Option<i64>) -> bool { began.is_some_and(|at| lake.bucket_ms() - at >= UNNAMED_FOR_MS) }
+
+/// Refuses a write into `table` that ran so `long_ago` that the sweep took one of the files it put (`paths`) as no write's: its
+/// rows would be recorded, and gone (12-22 hunt C5). A file commit's under the lake's lock, as the sweep is. (54000, not 40001:
+/// run again as it is, the statement would take as long.)
+pub(crate) async fn still_there(lake: &Lake, table: &str, paths: Vec<String>) -> Result<()> {
+    let looked = futures::stream::iter(paths.into_iter().map(|p| {
         let store = lake.store.clone();
         async move {
             match object_store::ObjectStoreExt::head(&store, &object_store::path::Path::from(p.as_str())).await {
@@ -409,7 +409,9 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
     use crate::log::{Append, Filing, Outcome, Src};
     let mut added = vec![];
     for c in commits {
-        still_there(lake, &c.table, c.began, c.added.iter().map(|f| f.path.clone())).await?;
+        if long_ago(lake, c.began) {
+            still_there(lake, &c.table, c.added.iter().map(|f| f.path.clone()).collect()).await?;
+        }
         added.push(with_ids(lake, seq, &c.added).await?);
     }
     loop {
