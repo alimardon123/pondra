@@ -332,11 +332,11 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
     let before: Vec<Arc<dyn Looks>> = vec![
         Arc::new(WholeLiterals), // (first: FloatsWin and type coercion see whole decimals)
         Arc::new(crate::lateral::Lateral), // (before type coercion, as the analyzer's own: a function's rows of a column, one pass)
+        Arc::new(crate::untyped::Beside), // (before FloatsWin, which sees the number a bare text is by then, and type coercion, which refuses one beside a CASE's or a UNION's booleans, intervals, byteas or lists)
         Arc::new(FloatsWin),
         Arc::new(crate::lifted::Lifted), // (just before: a subquery of the outer row in an aggregate or a window, worked out in a projection under it)
         Arc::new(crate::one_row::OneRow), // (a scalar subquery that reads the outer row and isn't aggregated, or ends in LIMIT 1: one DataFusion runs)
         Arc::new(crate::set_all::SetsAll), // (INTERSECT ALL and EXCEPT ALL count copies: before type coercion casts the join's columns)
-        Arc::new(crate::untyped::Beside), // (before type coercion, which refuses it: a bare text beside a CASE's or a UNION's booleans, intervals, byteas or lists)
         Arc::new(crate::zones::Paired), // (before type coercion: a DATE beside a TIMESTAMPTZ, and two of them of two zones, paired in the session's zone; nothing in UTC)
         Arc::new(crate::casts::TextCasts(readers)), // (before type coercion: a timestamp's, a float's or an interval's text is written as DuckDB and Postgres write it, the casts a query writes only)
         Arc::new(crate::window_exclude::Excluded), // (before type coercion: a marked window call becomes the call its frame's EXCLUDE makes)
@@ -702,7 +702,7 @@ pub(crate) fn settled(plan: LogicalPlan) -> Result<LogicalPlan> {
                 LogicalPlan::Values(typed) => typed,
                 _ => unreachable!("LogicalPlanBuilder::values makes a VALUES list"),
             };
-            let fields: Vec<Field> = typed.schema.fields().iter().zip(old.schema.fields().iter()).map(|(t, o)| Field::new(o.name(), t.data_type().clone(), t.is_nullable())).collect();
+            let fields: Vec<Field> = typed.schema.fields().iter().zip(old.schema.fields().iter()).map(|(t, o)| t.as_ref().clone().with_name(o.name())).collect(); // (its marks too: an INET's)
             let schema = DFSchema::from_unqualified_fields(fields.into(), old.schema.metadata().clone())?;
             Ok(LogicalPlan::Values(Values { schema: Arc::new(schema), values: typed.values }))
         }
@@ -1070,7 +1070,7 @@ fn as_floats(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
 
 /// `united`, the type `types` unite as, with each DECIMAL where a float is among `types` (or among their lists' items, at
 /// the same depth) the widest of those floats.
-fn floated(united: &DataType, types: &[&DataType]) -> DataType {
+pub(crate) fn floated(united: &DataType, types: &[&DataType]) -> DataType {
     let items = || types.iter().filter_map(|t| match t {
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Some(f.data_type()),
         _ => None,
@@ -1275,6 +1275,10 @@ pub fn seconds(s: &str) -> Option<String> {
     static HHMM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^(\s*\d{4}-\d{1,2}-\d{1,2}[T ]\d{1,2}:\d{2})(\s*(?:[Zz]|[+-]\d{1,2}(?::?\d{2})?|[A-Za-z][\w/+-]*)?\s*)$").expect("a regex")
     });
+    // (`2024-05-01 10:30:00…`, which writes them, in two looks: a column of texts asks this of each row, `zones::texts_in`)
+    if let (Some(b':'), Some(b':')) = (s.as_bytes().get(13), s.as_bytes().get(16)) {
+        return None;
+    }
     HHMM.captures(s).map(|c| format!("{}:00{}", &c[1], &c[2]))
 }
 

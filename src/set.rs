@@ -313,7 +313,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
                         }
                     };
                     let ctx = crate::query::session_for(lake, &body, "", None, scope).await?;
-                    ctx.execute_logical_plan(ctx.state().create_logical_plan(&checked).await?).await?; // (its parameters and their types agree; its tables are there)
+                    ctx.execute_logical_plan(crate::engine::planned(&ctx, &checked).await?).await?; // (its parameters and their types agree; its tables are there)
                     anyhow::Ok(())
                 })
                 .await?;

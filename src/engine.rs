@@ -67,7 +67,6 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::duck_dates::extracts()); // (extract(second FROM x) with its fraction)
-    state.relation_planners().get_or_insert_with(Vec::new).push(Arc::new(crate::untyped::Arguments)); // (a FROM's function's arguments, read as a statement's own expressions are)
     let mut ctx = SessionContext::new_with_state(state.build());
     for set in &crate::registry::get().section::<Functions>().0 {
         if let Tier::Process(add) = set.tier {
@@ -799,15 +798,16 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
 /// (a clone of all of it, about 0.3M instructions with its drop), so `run_planned` runs a query on it rather than copy
 /// it again. The copy is taken here, so a query's `now()` is the statement's start.
 async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, again: bool) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
-    #[cfg_attr(not(feature = "lake"), allow(unused_mut))]
     let mut state = ctx.state();
+    crate::untyped::listen(&mut state, [sql])?; // (a FROM's function's arguments, read as a statement's own expressions are)
     #[cfg(feature = "lake")]
     crate::telemetry::carry(&mut state); // (the statement's open span, if it has one, for the plan's tasks: a model call's child span)
     Ok((planned_in(&state, sql, tree, again).await?, state))
 }
 
 /// A view's query planned as `sql` plans it, in `state`: a copy of its session's state taken once for every view a session
-/// registers (`query::register_views`), where `sql` made two for each, one of them a frame's.
+/// registers (`query::register_views`, which has it `listen` for their FROMs' functions), where `sql` made two for each, one
+/// of them a frame's.
 pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -> anyhow::Result<LogicalPlan> {
     let plan = planned_in(state, sql, None, true).await?;
     read_only().verify_plan(&plan)?;
