@@ -2897,7 +2897,7 @@ async fn a_spread_copy_ends_unsure_when_a_member_stops_answering() {
 async fn a_spread_query_that_fails_leaves_nothing_on_a_members_disk() {
     for seed in seeds() {
         let c = Cluster::new(seed, 3);
-        c.set_setting("PONDRA_SHUFFLE_MEMORY_MB", "1"); // (a batch of these rows is 1.1 MB: each goes to disk as it comes)
+        c.set_setting("PONDRA_MEMORY_GB", "0.03"); // (a line of the nodes' own, held below)
         let c = up(c, seed).await;
         let list = |f: &dyn Fn(usize) -> String| (1..17).map(f).collect::<Vec<_>>().join(", ");
         c.sql(0, &format!("CREATE TABLE w (k BIGINT, {})", list(&|n| format!("c{n} BIGINT")))).await.unwrap();
@@ -2909,6 +2909,13 @@ async fn a_spread_query_that_fails_leaves_nothing_on_a_members_disk() {
         for m in 0..3 {
             c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "w").await == Some(60_000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         }
+        // (each member's memory is held, so the rows a share hands on go to its disk as they come: `spill::Buckets`)
+        let _held: Vec<_> = (0..3).map(|m| {
+            let lake = c.lake(m).unwrap();
+            let all = datafusion::execution::memory_pool::MemoryConsumer::new("the test's").register(&lake.session().runtime_env().memory_pool);
+            all.grow(lake.ledger().unwrap().line());
+            all
+        }).collect();
         for bad in 0..3 {
             // (a gather: each member hands on the rows its LIMIT keeps. The last row of a file can't be read: the batches
             // before it are on its member's disk by then)
