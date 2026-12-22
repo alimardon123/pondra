@@ -87,23 +87,9 @@ pub(crate) struct Probes {
     pub(crate) texts: Vec<String>,
     /// The parameters that are lists (`x = ANY($1)`), each planned as one of its values.
     pub(crate) lists: Vec<usize>,
-    /// The operands of `+ - * / %`, with their operator, each planned as another of what it is worked out with (`coalesce`):
-    /// DataFusion types it so too, but then plans no `timestamp + timestamp`.
-    worked: Vec<(usize, Op)>,
-}
-
-impl Probes {
-    /// What parameter `i` is, planned as `f`: a time is moved by an interval (`t + $1`), and an interval multiplied by a
-    /// number (`iv * $1`); any other is as it was planned.
-    pub(crate) fn is(&self, i: usize, f: FieldRef) -> FieldRef {
-        let by = |ops: &[Op]| self.worked.iter().any(|(j, op)| *j == i && ops.contains(op));
-        let t = match f.data_type() {
-            DataType::Timestamp(..) | DataType::Date32 | DataType::Time64(_) if by(&[Op::Plus]) => DataType::Interval(IntervalUnit::MonthDayNano),
-            DataType::Interval(_) if by(&[Op::Multiply, Op::Divide]) => DataType::Float64,
-            _ => return f,
-        };
-        Arc::new(Field::new("", t, true))
-    }
+    /// The operands of `+ - * / %`, with their operator, each planned as another of what it is worked out with
+    /// (`coalesce(x, $1, NULL)`): DataFusion types it so too, but then plans no `timestamp + timestamp` (`Implied::operand`).
+    pub(crate) worked: Vec<(usize, Op)>,
 }
 
 /// `sql`'s probes, `statement` its tree: a query is its own text; an INSERT is planned without what comes after its rows,
@@ -136,8 +122,8 @@ pub(crate) fn probes(sql: &str, statement: Option<&Statement>) -> Probes {
 }
 
 /// Rewrites `statement` where its plan would type no parameter, or not be made: `x = ANY($1)` as `x = $1` (`Probes::lists`),
-/// `x + $1` as `coalesce(x, $1)` (`Probes::worked`), and a row's comparison as its values' (`(a, b) = ($1, $2)` as `a = $1
-/// AND b = $2`). Did it change?
+/// `x + $1` as `coalesce(x, $1, NULL)` (`Probes::worked`, the NULL telling it from one written so), and a row's comparison as
+/// its values' (`(a, b) = ($1, $2)` as `a = $1 AND b = $2`). Did it change?
 fn beside(statement: &mut Statement, probes: &mut Probes) -> bool {
     let compared = |a: &Expr, op: &Op, b: &Expr| Expr::Nested(Box::new(Expr::BinaryOp { left: Box::new(a.clone()), op: op.clone(), right: Box::new(b.clone()) }));
     let all = |each: Vec<Expr>| each.into_iter().reduce(|a, b| compared(&a, &Op::And, &b));
@@ -151,7 +137,7 @@ fn beside(statement: &mut Statement, probes: &mut Probes) -> bool {
             Expr::BinaryOp { left, op, right } if crate::pg::is_arithmetic(op) => {
                 let operands: Vec<usize> = [left, right].into_iter().filter_map(|e| param(e)).collect();
                 probes.worked.extend(operands.iter().map(|i| (*i, op.clone())));
-                (!operands.is_empty()).then(|| crate::text::function("coalesce", vec![left.as_ref().clone(), right.as_ref().clone()]))
+                (!operands.is_empty()).then(|| crate::text::function("coalesce", vec![left.as_ref().clone(), right.as_ref().clone(), Expr::Value(ast::Value::Null.into())]))
             }
             Expr::BinaryOp { left, op, right } => match (left.as_ref(), right.as_ref()) {
                 (Expr::Tuple(a), Expr::Tuple(b)) => all(a.iter().zip(b).map(|(a, b)| compared(a, op, b)).collect()),
@@ -245,43 +231,74 @@ fn is_default(e: &Expr) -> bool { matches!(e, Expr::Identifier(w) if w.quote_sty
 
 /// The field each parameter of `plan` has by where it stands, by its number less one, as Postgres types it: as what it is
 /// compared, added or listed with, a condition a boolean, a function's argument as the function takes it, an INSERT's
-/// item as its column; else as DataFusion typed it. Where two places differ, the first one (Postgres refuses such a one).
-pub(crate) fn implied(plan: &LogicalPlan) -> HashMap<usize, FieldRef> {
-    let mut found = Implied::default();
-    let _ = plan.apply_with_subqueries(|node| {
-        let schema = merge_schema(&node.inputs());
-        match node {
-            LogicalPlan::Filter(f) => found.is(&f.predicate, DataType::Boolean),
-            LogicalPlan::Dml(d) if matches!(d.op, WriteOp::Insert(_)) => found.inserted(&d.input),
-            LogicalPlan::Union(u) => {
-                for i in 0..u.schema.fields().len() {
-                    if let Some(f) = u.inputs.iter().map(|x| x.schema().field(i)).find(|f| !f.data_type().is_null()) {
-                        found.item(node, i, f);
-                    }
-                }
-            }
-            _ => {}
-        }
-        node.apply_expressions(|e| {
-            e.apply(|e| {
-                found.within(e, &schema);
-                Ok(TreeNodeRecursion::Continue)
-            })
-        })
-    });
-    let Implied { by_place, mut typed } = found;
+/// item as its column; else as DataFusion typed it. Where two places differ, the first one Postgres reads (`Implied::query`).
+/// `worked`: the operands its text has as another's kind (`Probes::worked`).
+pub(crate) fn implied(plan: &LogicalPlan, worked: &[(usize, Op)]) -> HashMap<usize, FieldRef> {
+    let mut found = Implied { worked, ..Default::default() };
+    found.query(plan);
+    let Implied { by_place, mut typed, .. } = found;
     typed.extend(by_place); // (where it stands says more than DataFusion's typing)
     typed
 }
 
 #[derive(Default)]
-struct Implied {
+struct Implied<'a> {
+    worked: &'a [(usize, Op)],
     by_place: HashMap<usize, FieldRef>,
     /// Those DataFusion typed as it planned: an INSERT's VALUES, an `IN (SELECT …)`.
     typed: HashMap<usize, FieldRef>,
 }
 
-impl Implied {
+impl Implied<'_> {
+    /// A query's places in the order Postgres reads them: its FROM, its items, its WHERE, its HAVING and its ORDER BY, each
+    /// with its subqueries; then the columns an INSERT puts it in. DataFusion's plan has them from the last to the first.
+    fn query(&mut self, plan: &LogicalPlan) {
+        let (mut own, mut reads) = (vec![plan], plan.inputs());
+        while reads.len() == 1 && !matches!(own[own.len() - 1], LogicalPlan::SubqueryAlias(_)) {
+            let next = reads[0];
+            own.push(next);
+            reads = next.inputs();
+        }
+        reads.into_iter().for_each(|from| self.query(from));
+        own.reverse();
+        own.sort_by_key(|node| match node {
+            LogicalPlan::Projection(_) | LogicalPlan::Aggregate(_) | LogicalPlan::Window(_) => 1,
+            LogicalPlan::Filter(_) => 2,
+            LogicalPlan::Sort(_) | LogicalPlan::Dml(_) => 3,
+            _ => 0, // (what it reads: a join's ON, a UNION's queries)
+        });
+        for node in own {
+            self.node(node);
+            let _ = node.apply_subqueries(|q| {
+                self.query(q);
+                Ok(TreeNodeRecursion::Continue)
+            });
+        }
+    }
+
+    /// The places of one node of a plan, its inputs' and its subqueries' apart.
+    fn node(&mut self, node: &LogicalPlan) {
+        let schema = merge_schema(&node.inputs());
+        match node {
+            LogicalPlan::Filter(f) => self.is(&f.predicate, DataType::Boolean),
+            LogicalPlan::Dml(d) if matches!(d.op, WriteOp::Insert(_)) => self.inserted(&d.input),
+            LogicalPlan::Union(u) => {
+                for i in 0..u.schema.fields().len() {
+                    if let Some(f) = u.inputs.iter().map(|x| x.schema().field(i)).find(|f| !f.data_type().is_null()) {
+                        self.item(node, i, f);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let _ = node.apply_expressions(|e| {
+            e.apply(|e| {
+                self.within(e, &schema);
+                Ok(TreeNodeRecursion::Continue)
+            })
+        });
+    }
+
     /// `e` is of type `t`, if it is a parameter.
     fn is(&mut self, e: &Planned, t: DataType) { self.as_field(e, &Arc::new(Field::new("", t, true))) }
 
@@ -291,20 +308,68 @@ impl Implied {
         }
     }
 
+    /// What `e` is in `schema`: None for a NULL, and for a parameter no place read before has typed. A whole number that fits
+    /// one is an int4, and whole numbers worked out together are as wide as the widest of them, as Postgres reads them
+    /// (`pg::number_type`), not the engine's bigint.
+    fn field(&self, e: &Planned, schema: &DFSchema) -> Option<FieldRef> {
+        if let Some(i) = number(e) {
+            return self.by_place.get(&i).cloned();
+        }
+        let together: Vec<&Planned> = match e {
+            Planned::Literal(ScalarValue::Int64(Some(n)), _) if i32::try_from(*n).is_ok() => return Some(Arc::new(Field::new("", DataType::Int32, true))),
+            Planned::BinaryExpr(b) if b.op.is_numerical_operators() => vec![b.left.as_ref(), b.right.as_ref()],
+            Planned::ScalarFunction(f) if f.name() == "coalesce" => f.args.iter().collect(),
+            Planned::Negative(x) => vec![x.as_ref()],
+            _ => vec![],
+        };
+        let width = |f: &FieldRef| match f.data_type() {
+            DataType::Int16 => 2,
+            DataType::Int32 => 4,
+            DataType::Int64 => 8,
+            _ => 0,
+        };
+        let sides: Vec<FieldRef> = together.into_iter().filter_map(|e| self.field(e, schema)).collect();
+        match sides.iter().all(|f| width(f) > 0) {
+            true if !sides.is_empty() => sides.into_iter().max_by_key(width),
+            _ => e.to_field(schema).ok().map(|(_, f)| f).filter(|f| !f.data_type().is_null()),
+        }
+    }
+
     /// The parameters among `es` are of the type the others are.
     fn alike<'a>(&mut self, es: impl Iterator<Item = &'a Planned> + Clone, schema: &DFSchema) {
-        if let Some(f) = es.clone().find_map(|e| field(e, schema)) {
+        if !es.clone().any(|e| number(e).is_some()) {
+            return;
+        }
+        if let Some(f) = es.clone().find_map(|e| self.field(e, schema)) {
             es.for_each(|e| self.as_field(e, &f));
         }
     }
 
     /// `list` holds values as `item` is.
     fn holds(&mut self, list: &Planned, item: &Planned, schema: &DFSchema) {
-        if let Some(DataType::List(of) | DataType::LargeList(of) | DataType::FixedSizeList(of, _)) = field(list, schema).map(|f| f.data_type().clone()) {
-            self.as_field(item, &of);
+        if number(item).is_some() {
+            if let Some(DataType::List(of) | DataType::LargeList(of) | DataType::FixedSizeList(of, _)) = self.field(list, schema).map(|f| f.data_type().clone()) {
+                self.as_field(item, &of);
+            }
         }
-        if let Some(f) = field(item, schema) {
-            self.is(list, DataType::List(f));
+        if number(list).is_some() {
+            if let Some(f) = self.field(item, schema) {
+                self.is(list, DataType::List(f));
+            }
+        }
+    }
+
+    /// `e` is worked out with `other` by one of `+ - * / %`: it is as that is, but a time is moved by an interval (`t + $1`),
+    /// and an interval multiplied by a number (`iv * $1`).
+    fn operand(&mut self, e: &Planned, other: &Planned, schema: &DFSchema) {
+        let Some(i) = number(e) else { return };
+        let Some(f) = self.field(other, schema) else { return };
+        let worked = self.worked;
+        let by = |ops: &[Op]| worked.iter().any(|(j, op)| *j == i && ops.contains(op));
+        match f.data_type() {
+            DataType::Timestamp(..) | DataType::Date32 | DataType::Time64(_) if by(&[Op::Plus]) => self.is(e, DataType::Interval(IntervalUnit::MonthDayNano)),
+            DataType::Interval(_) if by(&[Op::Multiply, Op::Divide]) => self.is(e, DataType::Float64),
+            _ => self.as_field(e, &f),
         }
     }
 
@@ -312,7 +377,10 @@ impl Implied {
         match e {
             Planned::BinaryExpr(b) => {
                 for (one, other) in [(&b.left, &b.right), (&b.right, &b.left)] {
-                    match (b.op, field(other, schema)) {
+                    if number(one).is_none() {
+                        continue; // (asking what its other side is walks all of that)
+                    }
+                    match (b.op, self.field(other, schema)) {
                         (Operator::And | Operator::Or, _) => self.is(one, DataType::Boolean),
                         (Operator::StringConcat, Some(f)) if !f.data_type().is_list() => self.is(one, DataType::Utf8),
                         (_, Some(f)) => self.as_field(one, &f),
@@ -352,6 +420,10 @@ impl Implied {
     /// list's, a place or a count (an int4) or a path (a `text[]`) for.
     fn argument(&mut self, name: &str, args: &[Planned], schema: &DFSchema) {
         let counts: &[usize] = match (name, args) {
+            ("coalesce", [left, right, Planned::Literal(ScalarValue::Null, _)]) => {
+                self.operand(left, right, schema);
+                return self.operand(right, left, schema);
+            }
             ("coalesce" | "greatest" | "least" | "nullif" | "array_has_all" | "array_has_any" | "array_concat", _) => return self.alike(args.iter(), schema),
             ("array_has" | "array_append" | "array_remove" | "array_position" | "array_positions", [list, item, ..]) | ("array_prepend", [item, list]) => return self.holds(list, item, schema),
             ("pondra_json_path" | "pondra_json_path_text" | "jsonb_exists_any" | "jsonb_exists_all" | "jsonb_delete_path", [_, path]) => {
@@ -406,17 +478,6 @@ fn number(e: &Planned) -> Option<usize> {
     }
 }
 
-/// What `e` is in `schema`: None for a parameter and a NULL, which say nothing. A whole number that fits one is an int4, as
-/// Postgres reads it (`pg::number_type`).
-fn field(e: &Planned, schema: &DFSchema) -> Option<FieldRef> {
-    if let Planned::Literal(ScalarValue::Int64(Some(n)), _) = e {
-        if i32::try_from(*n).is_ok() {
-            return Some(Arc::new(Field::new("", DataType::Int32, true)));
-        }
-    }
-    number(e).is_none().then(|| e.to_field(schema).ok())?.map(|(_, f)| f).filter(|f| !f.data_type().is_null())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,7 +492,7 @@ mod tests {
         assert_eq!(texts("select  i from t where i = $1"), ["select  i from t where i = $1"], "as sent");
         assert_eq!(texts("INSERT INTO t (a, b) VALUES ($1, DEFAULT) RETURNING a"), ["INSERT INTO t (a, b) VALUES ($1, NULL)"]);
         assert_eq!(texts("INSERT INTO t AS x (a) VALUES ($1) ON CONFLICT (a) DO UPDATE SET b = x.b + $2, c = 1 WHERE x.c < $3 RETURNING a + $4"),
-            ["INSERT INTO t (a) VALUES ($1)", "SELECT x.b = (coalesce(x.b, $2)) FROM t AS x, t AS excluded WHERE x.c < $3", "SELECT coalesce(a, $4) FROM t AS x"]);
+            ["INSERT INTO t (a) VALUES ($1)", "SELECT x.b = (coalesce(x.b, $2, NULL)) FROM t AS x, t AS excluded WHERE x.c < $3", "SELECT coalesce(a, $4, NULL) FROM t AS x"]);
         assert_eq!(texts("UPDATE s.t SET a = $1, (b, c) = ($2, 3), d = DEFAULT FROM u WHERE t.id = u.id"), ["SELECT t.a = ($1), t.b = ($2) FROM s.t, u"]);
         assert_eq!(texts("DELETE FROM t AS x USING u WHERE x.id = u.id AND u.n = $1"), ["SELECT 1 FROM t AS x, u WHERE x.id = u.id AND u.n = $1"]);
         assert_eq!(texts("WITH a AS (SELECT 1 AS id) UPDATE t SET b = $1 FROM a WHERE t.id = a.id"), ["WITH a AS (SELECT 1 AS id) SELECT t.b = ($1) FROM t, a"]);
@@ -446,13 +507,9 @@ mod tests {
             let p = probed(sql);
             (p.texts, p.lists)
         };
-        let field = |t: DataType| Arc::new(Field::new("", t, true));
-        let time = DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None);
-        let interval = DataType::Interval(IntervalUnit::MonthDayNano);
         let worked = probed("SELECT t + $1, t - $2, iv * $3, t + $4 * iv FROM t");
-        assert_eq!(worked.texts, ["SELECT coalesce(t, $1), coalesce(t, $2), coalesce(iv, $3), t + coalesce($4, iv) FROM t"]);
-        assert_eq!([worked.is(0, field(time.clone())).data_type(), worked.is(1, field(time.clone())).data_type()], [&interval, &time]);
-        assert_eq!([worked.is(2, field(interval.clone())).data_type(), worked.is(3, field(interval.clone())).data_type()], [&DataType::Float64; 2]);
+        assert_eq!(worked.texts, ["SELECT coalesce(t, $1, NULL), coalesce(t, $2, NULL), coalesce(iv, $3, NULL), t + coalesce($4, iv, NULL) FROM t"]);
+        assert_eq!(worked.worked, [(0, Op::Plus), (1, Op::Minus), (2, Op::Multiply), (3, Op::Multiply)]);
         assert_eq!(read("SELECT 1 FROM t WHERE a = ANY($2) AND b <> ALL($1)"), (vec!["SELECT 1 FROM t WHERE (a = $2) AND (b = $1)".to_string()], vec![1, 0]));
         assert_eq!(read("SELECT 1 FROM t WHERE a = ANY($1::int[])").1, Vec::<usize>::new(), "a cast says its own");
         assert_eq!(read("SELECT 1 FROM t WHERE (a, b) > ($1, $2)").0, ["SELECT 1 FROM t WHERE ((a > $1) AND (b > $2))"]);

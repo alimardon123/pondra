@@ -2869,43 +2869,44 @@ impl Backend {
         let statement = crate::pg_types::one(sql);
         let read = statement.as_ref().map(crate::pg_params::Read::of).unwrap_or_default();
         let mut types = vec![Type::TEXT; n]; // (text when the query doesn't say, as the doc above has it)
+        arithmetic_types(sql, &mut types); // (an operand of + - * / %: a number's own type, as Postgres gives it)
         // (a row write is planned and never run, for a Describe or for a parameter whose text says nothing untyped, a list's:
         // DataFusion gives INSERT's VALUES and UPDATE's SET their columns' types, and a WHERE's what it compares with, so
         // asyncpg sends an int as one. Any other write stays text)
         let rows = matches!(statement, Some(ast::Statement::Query(_) | ast::Statement::Insert(_) | ast::Statement::Update(_) | ast::Statement::Delete(_)));
         let plans = crate::write::parse(sql).is_none() || rows && (planned || read.listed);
+        let mut found = std::collections::HashMap::new();
         if plans && session_command(sql).is_none() && !crate::set::is(sql) && Copy::of(sql).is_none() && !crate::script::is(sql) {
             let probes = crate::pg_params::probes(sql, statement.as_ref());
-            let mut found = std::collections::HashMap::new();
             for probe in &probes.texts {
-                for (i, f) in self.implied(probe).await.unwrap_or_default() {
+                for (i, f) in self.implied(probe, &probes.worked).await.unwrap_or_default() {
                     found.entry(i).or_insert(f);
                 }
             }
-            for (i, f) in found {
-                let f = probes.is(i, f);
+            // (over what arithmetic says: the first place that types it does, as `pg_params::implied` reads them)
+            for (i, f) in &found {
                 // (by its field, so one compared with an INET is an inet, which asyncpg then sends as one)
-                let t = match field_type(&f, FieldFormat::Text).0 {
+                let t = match field_type(f, FieldFormat::Text).0 {
                     Type::INET => Type::INET,
                     _ => pg_type(f.data_type(), FieldFormat::Text).0,
                 };
-                if let Some(slot) = types.get_mut(i) {
-                    *slot = if probes.lists.contains(&i) { crate::pg_values::list_of(&t).unwrap_or(Type::TEXT_ARRAY) } else { t };
+                let t = if probes.lists.contains(i) { crate::pg_values::list_of(&t).unwrap_or(Type::TEXT_ARRAY) } else { t };
+                if let Some(slot) = types.get_mut(*i).filter(|slot| t != Type::TEXT || **slot != Type::UNKNOWN) {
+                    *slot = t;
                 }
             }
         }
-        arithmetic_types(sql, &mut types); // (an operand of + - * / %: a number's own type, as Postgres gives it)
         for i in &read.counts {
             types.get_mut(*i).into_iter().for_each(|t| *t = Type::INT8);
         }
-        cast_types(sql, &mut types); // ($1::vector, CAST($2 AS date): the cast's type, over the plan's, which reads the cast's input untyped)
+        cast_types(sql, &mut types, |i| found.contains_key(&i)); // ($1::vector, CAST($2 AS date): the cast's type)
         Params { types, computed: read.computed }
     }
 
     /// The fields of a probe's parameters, by number less one, from its plan (`pg_params::implied`). None where it doesn't plan.
-    async fn implied(&self, probe: &str) -> Option<std::collections::HashMap<usize, FieldRef>> {
+    async fn implied(&self, probe: &str, worked: &[(usize, BinaryOperator)]) -> Option<std::collections::HashMap<usize, FieldRef>> {
         let sql = crate::routines::expand(&self.app.lake, probe, &self.scope()).await.ok()?;
-        planned_parameters(&self.session(&sql, "").await.ok()?, &sql).await
+        planned_parameters(&self.session(&sql, "").await.ok()?, &sql, worked).await
     }
 
     /// `sql` with the session's search path written in (`path.rs`). Only a session that set one:
@@ -2986,11 +2987,11 @@ impl Backend {
     }
 }
 
-/// The fields of `$1`, `$2`… of `sql` in `ctx` by where they stand in its plan, made and never run, by number less one. None
-/// where it doesn't plan.
-async fn planned_parameters(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Option<std::collections::HashMap<usize, FieldRef>> {
+/// The fields of `$1`, `$2`… of `sql`, a probe, in `ctx` by where they stand in its plan, made and never run, by number less
+/// one (`pg_params::implied`, with the probes' `worked`). None where it doesn't plan.
+async fn planned_parameters(ctx: &datafusion::prelude::SessionContext, sql: &str, worked: &[(usize, BinaryOperator)]) -> Option<std::collections::HashMap<usize, FieldRef>> {
     let sql = crate::sys::planned(sql).ok()?;
-    Some(crate::pg_params::implied(&crate::engine::planned(ctx, &sql).await.ok()?))
+    Some(crate::pg_params::implied(&crate::engine::planned(ctx, &sql).await.ok()?, worked))
 }
 
 /// Does `sql` start with a WITH, which may write (`with_writes::of`)?
@@ -2998,10 +2999,9 @@ fn is_with(sql: &str) -> bool { crate::text::first_word(sql).get(..4).is_some_an
 
 /// Where an unknown parameter is an operand of `+ - * / %` (`$1 * 1000000000000000 + $2`), its type as Postgres gives it: the
 /// other operand's. A client that sends text (pgbench, node-postgres, psycopg's str) then lands as that number, not as text.
-/// Written into `types`, over what the plan gave, whose number literals are bigints. A parameter whose other operand is a
-/// column or a function keeps what the plan gave it, and is UNKNOWN where `types` holds TEXT, nothing having said, which
-/// `pg_values::literal` writes as a number when it reads as one. A parse and a walk, with no plan, so a write
-/// takes it too (`INSERT … VALUES ($1 * …)`).
+/// Written into `types`, before what a plan says, which knows its other places too. A parameter whose other operand is a
+/// column or a function is UNKNOWN, which `pg_values::read` writes as a number when it reads as one. A parse and a walk, with
+/// no plan, so a write takes it too (`INSERT … VALUES ($1 * …)`).
 fn arithmetic_types(sql: &str, types: &mut [Type]) {
     let Some(statement) = crate::pg_types::one(sql) else { return };
     let mut typed: Vec<Option<Type>> = vec![None; types.len()];
@@ -3031,7 +3031,7 @@ fn arithmetic_types(sql: &str, types: &mut [Type]) {
         typed[i] = Some(Type::UNKNOWN);
     }
     for (t, found) in types.iter_mut().zip(typed) {
-        if let Some(found) = found.filter(|f| *f != Type::UNKNOWN || *t == Type::TEXT) {
+        if let Some(found) = found {
             *t = found;
         }
     }
@@ -3094,17 +3094,25 @@ fn number_type(n: &str) -> Type {
 
 /// Where a parameter is cast (`$1::vector`, `CAST($2 AS date)`), the cast's type, as Postgres describes such a parameter:
 /// a client then sends its value as that type (asyncpg sends a registered `vector`, pgvector's codec, or a `date` as one).
-/// Written into `types` over what the plan gave, which reads a cast's input as untyped. A type `named_type` doesn't name
-/// is left as found. A parse and a walk, only for a statement that says `::` or CAST.
-fn cast_types(sql: &str, types: &mut [Type]) {
+/// Written into `types` over what the plan gave (`said`: did it say of this one?), but where that is an earlier place's
+/// (`b = $1 OR $1::int IS NULL`: b's), as the first place that types a parameter does. A type `named_type` doesn't name is left
+/// as found. A parse and a walk, only for a statement that says `::` or CAST.
+fn cast_types(sql: &str, types: &mut [Type], said: impl Fn(usize) -> bool) {
     if !sql.contains("::") && !crate::text::contains_ci(sql, "cast") {
         return;
     }
     let Some(statement) = crate::pg_types::one(sql) else { return };
+    let mut met = vec![false; types.len()]; // (typed by a place already: a cast's own `$1` is met after it)
     let _ = crate::walk::visit_expressions(&statement, |e| {
-        if let Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, .. } = e {
-            if let (Some(t), Some(slot)) = (named_type(data_type), crate::pg_trace::param(expr).and_then(|i| types.get_mut(i))) {
-                *slot = t;
+        let cast = match e {
+            Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, .. } => crate::pg_trace::param(expr).zip(named_type(data_type)),
+            _ => None,
+        };
+        let place = cast.as_ref().map(|(i, _)| *i).or_else(|| crate::pg_trace::param(e).filter(|i| said(*i)));
+        if let Some(i) = place.filter(|i| met.get(*i) == Some(&false)) {
+            met[i] = true;
+            if let Some((_, t)) = cast {
+                types[i] = t;
             }
         }
         ControlFlow::<()>::Continue(())
@@ -3354,7 +3362,7 @@ mod tests {
         crate::write::create_table(&lake, "users", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["score", "Float64"]]}"#).await?;
         let types = async |sql: &str| -> anyhow::Result<Vec<String>> {
             let ctx = crate::query::session_for(&lake, sql, "", None, &crate::rights::Scope::everything()).await?;
-            let mut fields: Vec<_> = planned_parameters(&ctx, sql).await.unwrap_or_default().into_iter().collect();
+            let mut fields: Vec<_> = planned_parameters(&ctx, sql, &[]).await.unwrap_or_default().into_iter().collect();
             fields.sort_by(|a, b| a.0.cmp(&b.0));
             Ok(fields.into_iter().map(|(n, f)| format!("${}:{}", n + 1, f.data_type())).collect())
         };
@@ -3380,17 +3388,21 @@ mod tests {
     /// zone's timestamp… A type a parameter isn't read as here, and a parameter not cast, are left as found.
     #[test]
     fn a_cast_parameter_is_its_casts_type() {
-        let cast = |sql: &str, n: usize| {
+        let over = |sql: &str, n: usize, said: bool| {
             let mut types = vec![Type::TEXT; n];
-            cast_types(sql, &mut types);
+            cast_types(sql, &mut types, |_| said);
             types.iter().map(|t| t.name().to_string()).collect::<Vec<_>>()
         };
+        let cast = |sql: &str, n: usize| over(sql, n, false);
         assert_eq!(cast("INSERT INTO items (id, embedding) VALUES ($1, $2::vector)", 2), ["text", "vector"]);
         assert_eq!(cast("SELECT cosine_distance(v, $1::vector(3)), $2::inet FROM t", 2), ["vector", "inet"]);
         assert_eq!(cast("SELECT * FROM t WHERE d > CAST($1 AS date) AND n = $2::int AND ok = $3::boolean AND id = ($4)::bigint", 4), ["date", "int4", "bool", "int8"]);
         assert_eq!(cast("SELECT $1::timestamptz, $2::timestamp with time zone, $3::timestamp, $4::jsonb, $5::uuid, $6::interval", 6),
             ["timestamptz", "timestamptz", "timestamp", "jsonb", "uuid", "interval"]);
         assert_eq!(cast("SELECT $1::text[], $2 || 'x', $3::varchar, $4::int[], $5::point", 5), ["_text", "text", "varchar", "_int4", "text"], "no cast, or a type not read here: as found");
+        // (the first place that types it does: a plan's, where that says)
+        let sql = "SELECT 1 FROM t WHERE (b = $1 OR $1::int IS NULL) AND ($2::int IS NULL OR b = $2) AND $3::int < $3::bigint";
+        assert_eq!((over(sql, 3, true), over(sql, 3, false)), (["text", "int4", "int4"].map(String::from).to_vec(), ["int4"; 3].map(String::from).to_vec()));
     }
 
     /// The types of `n` parameters of `sql`, as `arithmetic_types` leaves them (TEXT where nothing says).
@@ -3417,10 +3429,6 @@ mod tests {
         assert_eq!(typed("SELECT $2::BIGINT + $1", 2), [Type::INT8, Type::TEXT]);
         assert_eq!(typed("SELECT $1 + $2", 2), [Type::UNKNOWN, Type::UNKNOWN]);
         assert_eq!(typed("SELECT $1 + 1 + abalance * $2", 2), [Type::INT4, Type::UNKNOWN]);
-        // (a plan's types keep where the tree says nothing, and give way to a literal's, a bigint to the engine)
-        let mut planned = vec![Type::INT4, Type::INT8];
-        arithmetic_types("SELECT abalance * $1, $2 + 1", &mut planned);
-        assert_eq!(planned, [Type::INT4, Type::INT4]);
     }
 
     /// Which answers go out under the columns their client was told: the same types, other widths of whole numbers, and what a
@@ -3638,7 +3646,7 @@ mod tests {
         let (types, rewritten) = said("WITH RECURSIVE typeinfo_tree(oid, attrtypoids, depth) AS (SELECT 1, 2, 0) SELECT * FROM typeinfo_tree, pg_type WHERE pg_type.oid = any($1::oid[])");
         assert!(types.contains("tree AS") && types.contains("CAST($1 AS INT UNSIGNED[])") && !types.contains("typeinfo_tree") && rewritten, "{types}");
         let mut sent = vec![Type::TEXT]; // (its parameter goes as oid[], whose codec asyncpg has without a lookup of its own)
-        cast_types(&types, &mut sent);
+        cast_types(&types, &mut sent, |_| false);
         assert_eq!(sent, [Type::OID_ARRAY]);
         let lookup = "WITH RECURSIVE typeinfo_tree(oid, attrtypoids, depth) AS (SELECT 1, 2, 0) SELECT * FROM typeinfo_tree, pg_type WHERE pg_type.oid = any([23, 25]::oid[])";
         let (bound, _) = said(lookup); // (as it runs: the list bound in its parameter's place is the answer's)

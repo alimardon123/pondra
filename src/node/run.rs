@@ -1136,7 +1136,7 @@ mod tests {
     /// The tables the tests below describe and run over.
     #[cfg(unix)]
     const TABLES: [&str; 2] = [
-        "CREATE TABLE p (i INT PRIMARY KEY, b BIGINT, si SMALLINT, s TEXT, n NUMERIC(10, 2), d DATE, t TIMESTAMP, iv INTERVAL, u UUID, j JSONB, y BYTEA, bo BOOLEAN, tags TEXT[], ia INT[])",
+        "CREATE TABLE p (i INT PRIMARY KEY, b BIGINT, si SMALLINT, s TEXT, n NUMERIC(10, 2), d DATE, t TIMESTAMP, iv INTERVAL, u UUID, j JSONB, y BYTEA, bo BOOLEAN, tags TEXT[], ia INT[], f DOUBLE PRECISION)",
         "CREATE TABLE q (i INT, s TEXT, x INT)",
     ];
 
@@ -1167,6 +1167,22 @@ mod tests {
             ("SELECT t + $1, iv * $2 FROM p", "interval float8", "timestamp interval"),
             ("SELECT i + $1, si * $2 FROM p WHERE b > $3 + 1", "int4 int2 int4", "int4 int2"),
             ("SELECT $1, $2::int[]", "text _int4", "text _int4"),
+            // (of two places, the first that types it, in the order Postgres reads them: FROM, the items, WHERE, ORDER BY)
+            ("SELECT i FROM p WHERE b >= $1 AND b < $1 + 100", "int8", "int4"),
+            ("SELECT i FROM p WHERE n >= $1 AND n < $1 + 10", "numeric", "int4"),
+            ("SELECT i FROM p WHERE d BETWEEN $1 AND $1 + 6", "date", "int4"),
+            ("SELECT i FROM p WHERE f >= $1 AND f < $1 + 1", "float8", "int4"),
+            ("SELECT i FROM p WHERE t >= $1 AND t < $1 + interval '1 day'", "timestamp", "int4"),
+            ("SELECT i FROM p WHERE t BETWEEN $1 AND $1 + interval '7 days'", "timestamp", "int4"),
+            ("SELECT i FROM p WHERE iv >= $1 AND iv < $1 * 2", "interval", "int4"),
+            ("SELECT i FROM p WHERE b < $1 + 100 AND b >= $1", "int4", "int4"),
+            ("SELECT i FROM p WHERE b >= $1 AND b < $1 + $2", "int8 int8", "int4"),
+            ("SELECT i FROM p WHERE t >= $1 AND t < $1 + $2", "timestamp interval", "int4"),
+            ("SELECT * FROM (SELECT i FROM p WHERE b = $1) z WHERE i = $1", "int8", "int4"),
+            ("SELECT i + $1 FROM p WHERE b = $1", "int4", "int4"),
+            ("SELECT i FROM p WHERE b = $1 ORDER BY i + $1", "int8", "int4"),
+            ("SELECT i FROM p WHERE b = $1 OR $1::int IS NULL", "int8", "int4"),
+            ("SELECT i FROM p WHERE $1::int IS NULL OR b = $1", "int4", "int4"),
         ] {
             let split = |s: &str| if s == "no data" { vec![s.to_string()] } else { s.split(' ').map(String::from).collect() };
             assert_eq!(wire.described("", sql, &[]).await, (split(params), split(columns)), "{sql}");
@@ -1189,6 +1205,7 @@ mod tests {
             wire.sql(table).await;
         }
         wire.sql("INSERT INTO p (i, s, tags, j) VALUES (1, 'a', ARRAY['x', 'y'], '{\"k\": 1}'), (2, 'b', ARRAY['y'], '{\"m\": 2}'), (3, 'c', NULL, NULL)").await;
+        wire.sql("UPDATE p SET b = 5000000050, t = '2024-01-01 10:00:00' WHERE i = 2").await;
         for (sql, values, rows) in [
             ("SELECT i FROM p ORDER BY i LIMIT $1 OFFSET $2", &["1", "1"][..], &["2"][..]),
             ("SELECT i FROM p WHERE i = ANY($1) ORDER BY i", &["{1,3}"], &["1", "3"]),
@@ -1197,6 +1214,8 @@ mod tests {
             ("SELECT i FROM p WHERE tags @> $1", &["{x}"], &["1"]),
             ("SELECT i FROM p WHERE j ? $1", &["m"], &["2"]),
             ("DELETE FROM p WHERE i = ANY($1) RETURNING s", &["{3}"], &["c"]),
+            ("SELECT i FROM p WHERE b >= $1 AND b < $1 + 100", &["5000000000"], &["2"]),
+            ("SELECT i FROM p WHERE t >= $1 AND t < $1 + interval '1 day'", &["2024-01-01"], &["2"]),
         ] {
             assert_eq!(wire.untyped(sql, values).await, Ok(rows.iter().map(ToString::to_string).collect()), "{sql}");
         }
