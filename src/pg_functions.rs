@@ -360,7 +360,7 @@ impl ScalarUDFImpl for Templated {
         let want = args.return_field.data_type().clone();
         let values = args.args[0].to_array(args.number_rows)?;
         let out = match self.kind {
-            Kind::Char => to_char(&crate::zones::clock(&values, self.zone.as_deref())?, &templates)?,
+            Kind::Char => to_char(&values, &templates, self.zone.as_deref())?,
             Kind::Date => read(&values, &templates, |s, t| Ok(pg_formats::to_date(s, t)?.signed_duration_since(epoch()).num_days()), DataType::Date32)?,
             Kind::Timestamp => {
                 let read = read(&values, &templates, |s, t| stamp(pg_formats::to_timestamp(s, t)?, &want), want.clone())?;
@@ -390,14 +390,22 @@ fn is_moment(t: &DataType) -> bool { matches!(t, DataType::Date32 | DataType::Da
 
 fn epoch() -> chrono::NaiveDate { chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("1970-01-01 is a date") }
 
-/// `to_char` over dates and timestamps, a zoned one as its clock in the session's zone (`zones::clock`).
-fn to_char(values: &ArrayRef, templates: &[Option<String>]) -> Result<ArrayRef> {
-    let micros = cast(values, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
-    let micros = micros.as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>();
+/// `to_char` over dates and timestamps: a zoned one as its clock in the session's zone (`zone`, where it isn't UTC) and that
+/// clock's offset (OF, TZH, TZM, TZ), and a DATE there as its midnight's, which is a TIMESTAMPTZ to Postgres's `to_char`.
+fn to_char(values: &ArrayRef, templates: &[Option<String>], zone: Option<&str>) -> Result<ArrayRef> {
+    use datafusion::arrow::datatypes::TimestampMicrosecondType;
+    let instants = DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()));
+    let there = match zone {
+        Some(z) if !matches!(values.data_type(), DataType::Timestamp(_, None)) => Some((cast(&crate::zones::given_in(values, z, &instants)?, &instants)?, crate::zones::offsets(z)?)),
+        _ => None,
+    };
+    let micros = crate::zones::clock(there.as_ref().map_or(values, |(at, _)| at), zone)?;
+    let micros = micros.as_primitive::<TimestampMicrosecondType>();
     let rows = (0..values.len()).map(|i| match (micros.is_valid(i), &templates[i]) {
         (true, Some(t)) => {
             let Some(at) = chrono::DateTime::from_timestamp_micros(micros.value(i)) else { return exec_err!("to_char: a time out of range") };
-            pg_formats::to_char(at.naive_utc(), t).map(Some).or_else(|e| exec_err!("to_char: {e}"))
+            let offset = || there.as_ref().map_or((0, String::new()), |(at, offset)| offset(at.as_primitive::<TimestampMicrosecondType>().value(i)));
+            pg_formats::to_char(at.naive_utc(), t, &offset).map(Some).or_else(|e| exec_err!("to_char: {e}"))
         }
         _ => Ok(None),
     });

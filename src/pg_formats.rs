@@ -66,17 +66,28 @@ pub fn is_template(f: &str) -> bool {
     !f.contains('%')
 }
 
-/// to_char(timestamp, template), as Postgres 16 formats it.
-pub fn to_char(t: NaiveDateTime, template: &str) -> Result<String, String> {
+/// to_char(timestamp, template), as Postgres 16 formats it. `zone` is asked by the patterns that write one (OF, TZH, TZM,
+/// TZ): how many seconds east of UTC the clock `t` was read on is, and its name (`EST`; none for a time with no zone).
+pub fn to_char(t: NaiveDateTime, template: &str, zone: &dyn Fn() -> (i32, String)) -> Result<String, String> {
     let tpl = tokenize(template);
     let mut out = String::new();
     for piece in &tpl.pieces {
         match piece {
             Piece::Text(c) => out.push(*c),
-            Piece::Pat(p) => out.push_str(&render::pattern(&t, p)?),
+            Piece::Pat(p) => out.push_str(&render::pattern(&t, p, zone)?),
         }
     }
     Ok(out)
+}
+
+/// An offset in seconds east of UTC as Postgres writes one: `+05`, `-02:30`; its hours with no zero in front under FM.
+pub fn offset_text(east: i32, fm: bool) -> String {
+    let (sign, off) = (if east < 0 { '-' } else { '+' }, east.unsigned_abs());
+    let hours = format!("{sign}{:0width$}", off / 3600, width = if fm { 1 } else { 2 });
+    match off % 3600 / 60 {
+        0 => hours,
+        minutes => format!("{hours}:{minutes:02}"),
+    }
 }
 
 /// to_timestamp(text, template): the timestamp Postgres 16 reads. Fields missing
@@ -256,7 +267,7 @@ mod postgres16 {
         let differ: Vec<String> = all.iter().filter_map(|c| {
             let (input, template, want) = (c[1].as_str().unwrap(), c[2].as_str().unwrap(), c[3].as_str());
             let ours = match c[0].as_str().unwrap() {
-                "to_char" => super::to_char(stamp(input), template),
+                "to_char" => super::to_char(stamp(input), template, &|| (0, String::new())),
                 "to_timestamp" => super::to_timestamp(input, template).map(stamp_text),
                 "to_date" => super::to_date(input, template).map(date_text),
                 other => panic!("no such case kind: {other}"),
@@ -264,6 +275,20 @@ mod postgres16 {
             differs(c, want, ours)
         }).collect();
         report("template", differ, all.len());
+    }
+
+    /// The patterns that write a zone, on clocks away from UTC (Postgres 16.15's, `SET TIME ZONE` to a zone of each offset).
+    #[test]
+    fn a_template_writes_its_clocks_offset() {
+        for (east, name, want) in [
+            (18_000, "PKT", "+05 +5 +05:00 PKT pkt"),
+            (-14_400, "EDT", "-04 -4 -04:00 EDT edt"),
+            (-9_000, "NDT", "-02:30 -2:30 -02:30 NDT ndt"),
+            (19_800, "+05:30", "+05:30 +5:30 +05:30 +05:30 +05:30"),
+        ] {
+            let ours = super::to_char(stamp("2024-07-01 00:00:00"), "OF FMOF TZH:TZM TZ tz", &|| (east, name.to_string()));
+            assert_eq!(ours.as_deref(), Ok(want));
+        }
     }
 
     #[test]

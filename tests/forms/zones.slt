@@ -218,6 +218,12 @@ SELECT to_char(tz, 'YYYY-MM-DD HH24:MI') FROM z ORDER BY k
 2024-03-01 05:00
 2024-03-01 01:00
 
+# with the clock's own offset and name; a DATE is its midnight there, and a TIMESTAMP has no zone
+query TTT
+SELECT to_char(TIMESTAMPTZ '2024-03-01 00:00', 'YYYY-MM-DD HH24:MI OF TZH:TZM TZ tz'), to_char(DATE '2024-03-01', 'HH24 OF'), to_char(TIMESTAMP '2024-03-01 00:00', 'HH24 OF TZH:TZM')
+----
+2024-03-01 00:00 +05 +05:00 PKT pkt 00 +05 00 +00 +00:00
+
 # (1 mon 2 days on UTC's calendar)
 query II
 SELECT CAST(extract(month FROM age(x, y)) AS BIGINT), CAST(extract(day FROM age(x, y)) AS BIGINT) FROM (SELECT TIMESTAMPTZ '2024-03-31 22:00:00Z' AS x, TIMESTAMPTZ '2024-02-29 22:00:00Z' AS y) AS q
@@ -438,6 +444,11 @@ SELECT k, CAST(tz + INTERVAL '1 month' AS VARCHAR) FROM zc ORDER BY k
 1 2024-04-10 03:30:00-04
 2 2024-12-03 01:30:00-05
 3 2024-12-03 01:30:00-05
+
+query TT
+SELECT to_char(TIMESTAMPTZ '2024-07-01 00:00', 'HH24 OF FMOF TZH:TZM TZ'), to_char(TIMESTAMPTZ '2024-01-01 00:00', 'HH24 OF FMOF TZH:TZM TZ')
+----
+00 -04 -4 -04:00 EDT 00 -05 -5 -05:00 EST
 
 # a series steps on the session's clock too (Postgres gives these rows from its set-returning generate_series)
 query T

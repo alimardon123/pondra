@@ -316,6 +316,22 @@ pub fn clock(x: &ArrayRef, zone: Option<&str>) -> Result<ArrayRef> {
     }
 }
 
+/// How far east of UTC the clock of the session's zone `text` is at an instant (microseconds since 1970), in seconds, and
+/// what it is called there, `EST` (its offset for a zone with no names): what `to_char` writes of it.
+pub fn offsets(text: &str) -> Result<impl Fn(i64) -> (i32, String)> {
+    let zone = session(text)?;
+    #[cfg(feature = "lake")]
+    let named = text.parse::<chrono_tz::Tz>().ok(); // (Arrow's own zone writes its offset for its name; a page has that alone)
+    Ok(move |us: i64| {
+        let east = wall_of(us, zone).map_or(0, |wall| ((wall - us) / MICROS_PER_SEC) as i32);
+        #[cfg(feature = "lake")]
+        if let (Some(tz), Some(at)) = (named, DateTime::<Utc>::from_timestamp_micros(us)) {
+            return (east, tz.offset_from_utc_datetime(&at.naive_utc()).to_string());
+        }
+        (east, crate::pg_formats::offset_text(east, false))
+    })
+}
+
 /// `x` with `f` run over its values, or over a list's (at any depth), whose type becomes that of what `f` gives.
 fn leaves(x: &ArrayRef, f: &dyn Fn(&ArrayRef) -> Result<ArrayRef>) -> Result<ArrayRef> {
     let item = |of: &FieldRef, v: &ArrayRef| Arc::new(of.as_ref().clone().with_data_type(v.data_type().clone()));

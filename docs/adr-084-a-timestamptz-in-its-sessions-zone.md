@@ -45,5 +45,5 @@ missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`
 
 - `CREATE TABLE … AS SELECT to_timestamp(n)` makes a `TIMESTAMPTZ` column in a zoned session and a `TIMESTAMP` in UTC.
 - A client's text of a `TIMESTAMPTZ` is still written with `+00`: the same instant, which every driver reads. `to_char`'s
-  `TZH`, `OF` and `TZ` are UTC's too.
+  `OF`, `TZH`, `TZM` and `TZ` are the session's, as the clock beside them is.
 - Invariants 140 and 503. `tests/forms/zones.slt` holds the answers, each asked of Postgres 16.15.
