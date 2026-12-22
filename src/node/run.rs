@@ -1227,6 +1227,12 @@ mod tests {
             ("SELECT i FROM p WHERE b = $1 OR $1::int IS NULL", "int8", "int4"),
             ("SELECT i FROM p WHERE $1::int IS NULL OR b = $1", "int4", "int4"),
             ("SELECT d + $1::interval FROM p", "interval", "timestamp"),
+            // (a WITH that writes, each part's by the parts before it)
+            ("WITH a AS (INSERT INTO q (i) VALUES ($1) RETURNING i) SELECT i + $2 FROM a", "int4 int4", "int4"),
+            ("WITH a AS (UPDATE p SET b = $1 RETURNING i, b) SELECT b FROM a WHERE i = $2", "int8 int4", "int8"),
+            ("WITH n AS (SELECT i FROM p WHERE b = $1), a AS (DELETE FROM q USING n WHERE q.i = n.i RETURNING q.s) SELECT s FROM a WHERE s = $2", "int8 text", "text"),
+            ("WITH a AS (INSERT INTO q (i) VALUES ($1) RETURNING i) INSERT INTO p (i, b) SELECT i, $2 FROM a", "int4 int8", "no data"),
+            ("WITH a AS (DELETE FROM q RETURNING i) UPDATE p SET n = $1 FROM a WHERE p.i = a.i", "numeric", "no data"),
         ] {
             let split = |s: &str| if s == "no data" { vec![s.to_string()] } else { s.split(' ').map(String::from).collect() };
             assert_eq!(wire.described("", sql, &[]).await, (split(params), split(columns)), "{sql}");
@@ -1235,7 +1241,7 @@ mod tests {
         let (varchar, int4, int8) = (1043, 23, 20);
         assert_eq!(wire.described("", "INSERT INTO q (s, i) VALUES ($1, $2)", &[varchar]).await.0, ["varchar", "int4"]);
         assert_eq!(wire.described("", "SELECT i FROM p WHERE i = $1", &[int8]).await.0, ["int8"]);
-        for sql in ["SELECT $1", "VALUES ($1)", "UPDATE q SET x = x RETURNING x + $1"] {
+        for sql in ["SELECT $1", "VALUES ($1)", "UPDATE q SET x = x RETURNING x + $1", "SELECT max($1)", "SELECT min($1) FROM q", "SELECT $1::int4", "SELECT max($1) OVER ()"] {
             assert_eq!(wire.described("", sql, &[int4]).await, (vec!["int4".to_string()], vec!["int4".to_string()]), "{sql}");
         }
         wire.close();
@@ -1771,6 +1777,140 @@ mod tests {
             (vec![query("COPY t FROM STDIN CSV HEADER"), data("a,\"b\n1,2\n"), DONE], "G, C COPY 0, Z I"),
             (vec![query("COPY t FROM STDIN CSV HEADER"), DONE], "G, C COPY 0, Z I"),
         ]).await;
+        wire.close();
+    }
+
+    /// What a binary COPY's data starts with: its signature, no flags and no extension. And what ends it.
+    #[cfg(unix)]
+    const BINARY: &[u8] = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
+    #[cfg(unix)]
+    const TRAILER: &[u8] = &[0xff, 0xff];
+
+    /// A row of a binary COPY's data: its count, then each value's size and its bytes (None: NULL).
+    #[cfg(unix)]
+    fn tuple(values: &[Option<&[u8]>]) -> Vec<u8> {
+        let mut row = (values.len() as i16).to_be_bytes().to_vec();
+        for value in values {
+            row.extend(value.map_or(-1, |v| v.len() as i32).to_be_bytes());
+            row.extend_from_slice(value.unwrap_or_default());
+        }
+        row
+    }
+
+    /// The rows of a COPY … TO STDOUT among `said`.
+    #[cfg(unix)]
+    fn copied(said: &[Message]) -> Vec<u8> { said.iter().filter(|(kind, _)| *kind == 'd').flat_map(|(_, body)| body.clone()).collect() }
+
+    /// A binary COPY … FROM STDIN loads what a binary COPY TO sends, a value of each type as it was, however its data is cut
+    /// into messages; and its client is told that it reads binary.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_binary_copy_loads_what_one_sends() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TYPE mood AS ENUM ('ok', 'sad')").await;
+        for table in ["p", "q"] {
+            wire.sql(&format!(
+                "CREATE TABLE {table} (i INT, s SMALLINT, b BIGINT, f REAL, d DOUBLE, n NUMERIC(12, 3), t TEXT, v VARCHAR(5), y BYTEA, o BOOLEAN, da DATE, ti TIME, ts TIMESTAMP, \
+                 tz TIMESTAMPTZ, iv INTERVAL, u UUID, j JSON, jb JSONB, a INT[], ta TEXT[], fa DOUBLE[], ip INET, ve VECTOR(2), m mood)"
+            )).await;
+        }
+        wire.sql(
+            "INSERT INTO p VALUES (1, -2, 9007199254740993, 0.1, '-1e300', -1234.500, 'é, \"x\"', 'ab', '\\x00ff', true, '1969-12-31', '23:59:59.5', '2024-02-29 12:34:56.789', \
+             '2024-02-29 12:34:56+02', '1 mon 2 days 03:04:05', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{\"b\": 1,  \"a\": 2}', '{\"b\": 1, \"a\": [2]}', '{1,NULL,-3}', \
+             '{\"a,b\",NULL,\"\"}', '{0.5,-1e300}', '10.0.0.1', '[1,-2.5]', 'sad')",
+        ).await;
+        wire.sql("INSERT INTO p (i, d, t, a) VALUES (2, 'NaN', '', '{}'), (3, '-Infinity', NULL, NULL)").await;
+        let sent = copied(&wire.ask(&[query("COPY (SELECT * FROM p ORDER BY i) TO STDOUT (FORMAT binary)")]).await);
+        let mut copy = vec![query("COPY q FROM STDIN (FORMAT binary)")];
+        copy.extend(sent.chunks(7).map(|part| ('d', part.to_vec())));
+        copy.push(DONE);
+        let said = wire.ask(&copy).await;
+        assert_eq!(line(&said), "G, C COPY 3", "{:?}", said.iter().find(|(kind, _)| *kind == 'E').map(|(_, e)| field(e, "M")));
+        let told = said.iter().find(|(kind, _)| *kind == 'G').map(|(_, body)| body[..5].to_vec());
+        assert_eq!(told, Some(vec![1, 0, 24, 0, 1])); // (binary, 24 columns, the first of them binary)
+        let mut rows = vec![];
+        for table in ["p", "q"] {
+            rows.push(String::from_utf8(copied(&wire.ask(&[query(&format!("COPY (SELECT * FROM {table} ORDER BY i) TO STDOUT"))]).await)).unwrap());
+        }
+        assert_eq!(rows[0].lines().count(), 3);
+        assert_eq!(rows[0], rows[1]);
+        wire.close();
+    }
+
+    /// A binary COPY … FROM STDIN is a COPY as any other: by the extended protocol, into a temporary table, of some columns, in a
+    /// transaction and undone with it; its data may have no end marker; and a VECTOR's column takes pgvector's own `vector`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_binary_copy_is_a_copy_as_any_other() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT, b TEXT DEFAULT 'd', v VECTOR(2))").await;
+        wire.sql("CREATE TEMP TABLE mine (a INT, b TEXT)").await;
+        let sent = |rows: &[&[u8]]| ('d', [&[BINARY][..], rows].concat().concat());
+        let one = |a: i32| tuple(&[Some(&a.to_be_bytes())]);
+        let vector = tuple(&[Some(&5_i32.to_be_bytes()), Some(&[&[0, 2, 0, 0][..], &1.5_f32.to_be_bytes(), &(-2_f32).to_be_bytes()].concat())]);
+        let copy = "COPY t (a) FROM STDIN (FORMAT binary)";
+        wire.holds([
+            (vec![query(copy), sent(&[&one(1), TRAILER]), DONE], "G, C COPY 1, Z I"),
+            (vec![parse("", "COPY t (a) FROM STDIN WITH BINARY", &[]), bind("", ""), execute("", 0), sent(&[&one(2)]), DONE, SYNC], "1, 2, G, C COPY 1, Z I"),
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![query(copy), sent(&[&one(3), TRAILER]), DONE], "G, C COPY 1, Z T"),
+            (vec![query("SELECT count(*) FROM t")], "T, D 3, C SELECT 1, Z T"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            (vec![query("COPY t (a, v) FROM STDIN (FORMAT binary)"), sent(&[&vector, TRAILER]), DONE], "G, C COPY 1, Z I"),
+            (vec![query("SELECT string_agg(concat(a, b), ' ' ORDER BY a) FROM t")], "T, D 1d 2d 5d, C SELECT 1, Z I"),
+            (vec![query("COPY mine FROM STDIN (FORMAT binary)"), sent(&[&tuple(&[Some(&[0, 0, 0, 7]), Some(b"x")]), TRAILER]), DONE], "G, C COPY 1, Z I"),
+            (vec![query("SELECT concat(a, b) FROM mine")], "T, D 7x, C SELECT 1, Z I"),
+            (vec![query(copy), sent(&[]), DONE], "G, C COPY 0, Z I"),
+            (vec![query("INSERT INTO t (a, v) VALUES (6, '[1.5,-2]')")], "C INSERT 0 1, Z I"),
+        ]).await;
+        assert_eq!(wire.sql("SELECT v FROM t WHERE a = 5").await, wire.sql("SELECT v FROM t WHERE a = 6").await);
+        wire.close();
+    }
+
+    /// A binary COPY … FROM STDIN that is refused says why, on which row and in which column, as Postgres 16 does, and writes no
+    /// row: a wrong header, a row or a value of another shape, and one its column doesn't take.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_binary_copy_says_where_as_postgres_does() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT, b TEXT, n NUMERIC(3, 1))").await;
+        let one = tuple(&[Some(&[0, 0, 0, 1]), Some(b"x"), None]);
+        let large = tuple(&[None, None, Some(&[0, 2, 0, 1, 0, 0, 0, 0, 0, 1, 9, 41])]); // (12345)
+        for (sent, code, message, context) in [
+            (vec![], "22P04", "COPY file signature not recognized", ""),
+            (b"1\tx\t1\n2\ty\t2\n".to_vec(), "22P04", "COPY file signature not recognized", ""),
+            ([BINARY, &one, &tuple(&[Some(&[0, 1]), None, None]), TRAILER].concat(), "08P01", "insufficient data left in message", "COPY t, line 2, column a"),
+            ([BINARY, &tuple(&[Some(&[0; 8]), None, None]), TRAILER].concat(), "22P03", "incorrect binary data format", "COPY t, line 1, column a"),
+            ([BINARY, &tuple(&[None, Some(&[0xff]), None]), TRAILER].concat(), "22021", "invalid byte sequence for encoding \"UTF8\": 0xff", "COPY t, line 1, column b"),
+            ([BINARY, &one, &large, TRAILER].concat(), "22003", "", "COPY t, line 2, column n"),
+            ([BINARY, &one, &tuple(&[None]), TRAILER].concat(), "22P04", "row field count is 1, expected 3", "COPY t, line 2"),
+            ([BINARY, &one, TRAILER, b"more"].concat(), "22P04", "received copy data after EOF marker", "COPY t, line 2"),
+            ([BINARY, &one[..one.len() - 1]].concat(), "22P04", "unexpected EOF in COPY data", "COPY t, line 1, column n"),
+        ] {
+            let said = wire.ask(&[query("COPY t FROM STDIN (FORMAT binary)"), ('d', sent.clone()), DONE]).await;
+            let error = &said.iter().find(|(kind, _)| *kind == 'E').unwrap_or_else(|| panic!("{sent:x?} was taken")).1;
+            assert_eq!((field(error, "C").as_str(), field(error, "W").as_str()), (code, context), "{sent:x?}");
+            assert!(field(error, "M").starts_with(message), "{message}: {}", field(error, "M"));
+        }
+        assert_eq!(wire.sql("SELECT count(*) FROM t").await, ["0"]);
+        wire.close();
+    }
+
+    /// A binary COPY past 32 MB is loaded a chunk at a time, as a text one is: its header is read once, and a row it refuses later is
+    /// numbered from its first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_long_binary_copy_is_loaded_in_chunks() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (b TEXT)").await;
+        let row = tuple(&[Some(&vec![b'x'; 1 << 20])]);
+        let mut copy = vec![query("COPY t FROM STDIN (FORMAT binary)"), ('d', BINARY.to_vec())];
+        copy.extend((0..34).map(|_| ('d', row.clone())));
+        copy.extend([('d', tuple(&[])), DONE]);
+        let said = wire.ask(&copy).await;
+        let error = &said.iter().find(|(kind, _)| *kind == 'E').expect("refused").1;
+        assert_eq!((field(error, "M").as_str(), field(error, "W").as_str()), ("row field count is 0, expected 1", "COPY t, line 35"));
+        assert_eq!(wire.sql("SELECT count(*) > 30 FROM t").await, ["t"]); // (its first chunk stays, as a text COPY's does)
         wire.close();
     }
 
@@ -2702,6 +2842,59 @@ mod tests {
         let said = wire.ask(&[query("COMMIT")]).await;
         let notice = &said.iter().find(|(kind, _)| *kind == 'N').expect("a warning").1;
         assert_eq!(field(notice, "V"), "WARNING");
+        wire.close();
+    }
+
+    /// What a query makes ends as a SELECT of the rows it holds, a materialized view as a table, and in the statement's own words
+    /// where IF NOT EXISTS left what was there, as in Postgres.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_query_makes_ends_as_a_select_of_its_rows() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (id BIGINT, n BIGINT)").await;
+        wire.sql("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)").await;
+        wire.holds([
+            (vec![query("CREATE MATERIALIZED VIEW v AS SELECT id, n FROM t WHERE n > 10")], "C SELECT 2, Z I"),
+            (vec![parse("", "CREATE MATERIALIZED VIEW w AS SELECT n, count(*) AS c FROM t GROUP BY n", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, C SELECT 3, Z I"),
+            (vec![query("CREATE MATERIALIZED VIEW IF NOT EXISTS v AS SELECT id, n FROM t")], "C CREATE MATERIALIZED VIEW, Z I"),
+            (vec![query("CREATE TABLE c AS SELECT * FROM t")], "C SELECT 3, Z I"),
+            (vec![query("CREATE TABLE IF NOT EXISTS c AS SELECT * FROM t")], "C CREATE TABLE AS, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A write's own queries read Postgres's catalog as a SELECT does: an INSERT's and a CREATE TABLE AS's source, an UPDATE's
+    /// values and its rows, a DELETE's, a MERGE's and a WITH's, on a table with a key and on one without, in a transaction
+    /// and out of one, by either protocol (`'t'::regclass` was 42883, no such function).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_reads_postgress_catalog_as_a_select_does() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (id BIGINT)").await;
+        let oid = wire.sql("SELECT 't'::regclass::oid").await.concat();
+        for (table, key) in [("k", " PRIMARY KEY"), ("a", "")] {
+            wire.sql(&format!("CREATE TABLE {table} (id BIGINT{key}, o BIGINT, s VARCHAR)")).await;
+            let read = format!("SELECT id::text || ' ' || coalesce(o::text, '-') || ' ' || coalesce(s, '-') FROM {table} ORDER BY id");
+            wire.sql(&format!("INSERT INTO {table} SELECT 1, 't'::regclass::oid, 't'::regclass::text")).await;
+            wire.sql(&format!("INSERT INTO {table} VALUES (2, 't'::regclass::oid, 'x')")).await;
+            wire.sql(&format!("INSERT INTO {table} (s, id) SELECT relname, 3 FROM pg_class WHERE oid = 't'::regclass")).await;
+            assert_eq!(wire.sql(&read).await, [format!("1 {oid} t"), format!("2 {oid} x"), "3 - t".to_string()], "{table}");
+            let insert = format!("INSERT INTO {table} (id, o) SELECT 4, 't'::regclass::oid");
+            wire.holds([(vec![parse("", &insert, &[]), bind("", ""), execute("", 0), SYNC], "1, 2, C INSERT 0 1, Z I")]).await;
+            wire.sql("BEGIN").await;
+            wire.sql(&format!("UPDATE {table} SET o = 't'::regclass::oid WHERE id = 3")).await;
+            wire.sql(&format!("UPDATE {table} SET s = 'u' WHERE id = 4 AND o = 't'::regclass")).await;
+            wire.sql(&format!("DELETE FROM {table} WHERE id = 2 AND o = 't'::regclass")).await;
+            wire.sql("COMMIT").await;
+            assert_eq!(wire.sql(&read).await, [format!("1 {oid} t"), format!("3 {oid} t"), format!("4 {oid} u")], "{table}");
+            wire.sql(&format!("UPDATE {table} SET s = 'w' WHERE id = 4 AND o = 't'::regclass")).await;
+            wire.sql(&format!("DELETE FROM {table} WHERE id = 1 AND o = 't'::regclass")).await;
+            wire.sql(&format!("MERGE INTO {table} USING (SELECT 3 AS id, 't'::regclass::text AS s) n ON {table}.id = n.id WHEN MATCHED THEN UPDATE SET s = 'm' || n.s")).await;
+            wire.sql(&format!("WITH w AS (SELECT 5 AS id, 't'::regclass::oid AS o) INSERT INTO {table} (id, o) SELECT id, o FROM w")).await;
+            assert_eq!(wire.sql(&read).await, [format!("3 {oid} mt"), format!("4 {oid} w"), format!("5 {oid} -")], "{table}");
+        }
+        wire.sql("CREATE TABLE c AS SELECT 't'::regclass::oid AS o, 't'::regclass::text AS s").await;
+        assert_eq!(wire.sql("SELECT o::text || ' ' || s FROM c").await, [format!("{oid} t")]);
         wire.close();
     }
 

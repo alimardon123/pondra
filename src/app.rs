@@ -383,7 +383,7 @@ impl App {
         if crate::query::sent() {
             return Some(Why::Sent);
         }
-        if crate::lists::now(query) {
+        if crate::lists::of_a_node(query) {
             return Some(Why::ListNow);
         }
         if crate::temp::mentioned(query) {
@@ -1085,10 +1085,10 @@ impl App {
     pub(crate) async fn remembers(&self, query: &str, scope: &crate::rights::Scope) -> Option<u64> {
         let asks = |text: &str| moves(text) || (crate::past_names::mentioned(text) && moves(&crate::past_names::spelled(text)));
         let volatile = asks(query) // (a catalog's answer is kept under its speaker too, or not at all: `version_for`)
-            || crate::lists::now(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes)
+            || crate::lists::of_a_node(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes; `pondra.settings` too: `set::on_node`)
             || crate::temp::mentioned(query) || crate::temp::called(query).is_some() // (the session's temporary tables change without a commit, and its functions are its own)
             || crate::set::any() // (and its settings may change the answer; its time zone is in the key: `remembered`)
-            || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && (asks(&t) || catalog_reads(&t).1)) // (and so may a view it reads: `now()`, files, `pondra.parts`)
+            || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && (asks(&t) || catalog_reads(&t).1 || crate::lists::of_a_node(&t))) // (and so may a view it reads: `now()`, files, `pondra.parts`)
             || crate::routines::volatile(&self.lake, query, scope).await // (a Python function may answer differently each time)
             || (crate::path::current(&self.lake, scope).is_some() && crate::path::reads_current(&self.lake, query).await) // (a view's current_schema() is its reader's: not one answer for every session)
             || scope.limits().and_then(|l| l.measure_checks()) == Some(crate::users::Checks::Off); // (a role that says MEASURE_CHECKS OFF is told nothing: an answer made for it isn't one for a reader the checks tell, or refuse)

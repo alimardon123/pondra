@@ -115,11 +115,17 @@ fn list(e: &Type, raw: &[u8], binary: bool) -> anyhow::Result<serde_json::Value>
     items.iter().map(|x| param(&e, x.as_deref(), binary)).collect::<anyhow::Result<Vec<_>>>().map(Into::into)
 }
 
-/// An array parameter's elements, each its bytes (None: NULL), and their type: `e`, or what its binary form says they are.
+/// An array parameter's elements, each its bytes (None: NULL), and their type: `e`, or what its binary form says they are,
+/// which is never an array's own: read as one, an array in an array in an array … goes as deep as its sender likes, past the
+/// stack's end.
 fn elements<'a>(e: &Type, raw: &'a [u8], binary: bool) -> anyhow::Result<(Type, Vec<Option<Cow<'a, [u8]>>>)> {
     if binary {
-        let (of, items) = binary_items(raw)?;
-        return Ok((Type::from_oid(of).unwrap_or_else(|| e.clone()), items.into_iter().map(|x| x.map(Cow::from)).collect()));
+        let (oid, items) = binary_items(raw)?;
+        let of = Type::from_oid(oid).unwrap_or_else(|| e.clone());
+        if matches!(of.kind(), Kind::Array(_)) {
+            return Err(crate::codes::coded("42804", format!("binary data has array element type {oid} ({}) instead of expected {} ({})", of.name(), e.oid(), e.name())));
+        }
+        return Ok((of, items.into_iter().map(|x| x.map(Cow::from)).collect()));
     }
     let items = crate::casts::list_literal(&utf8(raw)?)?;
     Ok((e.clone(), items.into_iter().map(|x| x.map(|x| Cow::from(x.into_bytes()))).collect()))
@@ -153,9 +159,65 @@ pub(crate) fn list_text(t: &Type, raw: &[u8], binary: bool) -> anyhow::Result<Op
     Ok(Some(crate::casts::array_out(&texts)?))
 }
 
+/// A field of a binary COPY FROM, whose column is told as type `t`, as the text Postgres writes its value in, which the column
+/// reads as it reads a text COPY's (`pg_copy::typed`): decoded as a Bind's value is. One of another size than its type's is
+/// refused as Postgres refuses it, too short 08P01 and too long 22P03.
+pub(crate) fn field_text(t: &Type, raw: &[u8]) -> anyhow::Result<String> {
+    let misshapen = || crate::codes::coded("22P03", "incorrect binary data format");
+    let size = match *t {
+        Type::BOOL => 1,
+        Type::INT2 => 2,
+        Type::INT4 | Type::OID | Type::FLOAT4 | Type::DATE => 4,
+        Type::INT8 | Type::FLOAT8 | Type::TIME | Type::TIMESTAMP | Type::TIMESTAMPTZ => 8,
+        Type::UUID | Type::INTERVAL => 16,
+        _ => raw.len(),
+    };
+    if raw.len() < size {
+        return Err(crate::codes::coded("08P01", "insufficient data left in message"));
+    }
+    if raw.len() > size {
+        return Err(misshapen());
+    }
+    let text = match (t, t.kind()) {
+        (&(Type::INT2 | Type::INT4 | Type::INT8 | Type::OID), _) => integer(t, raw, true).map(|n| n.to_string()),
+        (&Type::BOOL, _) => boolean(raw, true).map(|b| if b { "t" } else { "f" }.to_string()),
+        // (with its exponent, so 1e300 isn't 301 digits; Rust writes the fewest that read back to it)
+        (&Type::FLOAT4, _) => <[u8; 4]>::try_from(raw).map(|b| brief(f32::from_be_bytes(b))).map_err(|_| misshapen()),
+        (&Type::FLOAT8, _) => <[u8; 8]>::try_from(raw).map(|b| brief(f64::from_be_bytes(b))).map_err(|_| misshapen()),
+        // (a VECTOR's column is told as real[], and pgvector's clients send it as a `vector`, whose first two bytes, how many
+        // numbers it has, are never both 0; an array's, the first half of how many dimensions it has, always are)
+        (&Type::FLOAT4_ARRAY, _) if raw.get(..2).is_some_and(|n| n != [0, 0]) => vector_text(raw),
+        // (no column holds more than 76 digits, so what comes after the 80th rounds none: a few bytes may say 16,383 of them)
+        (&Type::NUMERIC, _) => numeric_text(raw, 80),
+        (_, Kind::Array(e)) => array_text(e, raw),
+        _ => binary_text(t, raw),
+    };
+    // (a Bind's words for a malformed value are about a parameter; an inet's and a numeric's are Postgres's own)
+    text.map_err(|e| if crate::codes::of(&e) == "22P03" && e.to_string().contains("parameter") { misshapen() } else { e })
+}
+
+/// A binary COPY's array as Postgres writes it (`{1,2,NULL}`), each element read by the type the array says it is of, as a
+/// Bind's is (`elements`), or else of `e`.
+fn array_text(e: &Type, raw: &[u8]) -> anyhow::Result<String> {
+    let (e, items) = elements(e, raw, true)?;
+    let texts = items.iter().map(|x| x.as_deref().map(|x| field_text(&e, x)).transpose()).collect::<anyhow::Result<Vec<_>>>()?;
+    let texts: ArrayRef = std::sync::Arc::new(StringArray::from(texts));
+    Ok(crate::casts::array_out(&texts)?)
+}
+
+/// A float as the shortest text that reads back to it, with an exponent.
+fn brief<F: std::fmt::LowerExp + Into<f64> + Copy>(x: F) -> String {
+    let wide: f64 = x.into();
+    match wide.is_infinite() {
+        true if wide > 0.0 => "Infinity".into(),
+        true => "-Infinity".into(),
+        false => format!("{x:e}"),
+    }
+}
+
 /// The elements of an array in Postgres's binary form, and their type's oid: its dimensions, whether it holds a NULL and
-/// the oid (an int4 each), its length and lower bound, then each element's length (-1: NULL) and bytes. One of more than
-/// one dimension is refused, as its text is (`casts::list_literal`).
+/// the oid (an int4 each), its length and lower bound, then each element's length (-1: NULL) and bytes, and nothing after
+/// them. One of more than one dimension is refused, as its text is (`casts::list_literal`).
 fn binary_items(raw: &[u8]) -> anyhow::Result<(u32, Vec<Option<&[u8]>>)> {
     fn word(raw: &mut &[u8]) -> Option<i32> {
         let (word, rest) = raw.split_first_chunk::<4>()?;
@@ -163,8 +225,11 @@ fn binary_items(raw: &[u8]) -> anyhow::Result<(u32, Vec<Option<&[u8]>>)> {
         Some(i32::from_be_bytes(*word))
     }
     fn item<'a>(raw: &mut &'a [u8]) -> Option<Option<&'a [u8]>> {
-        let Ok(len) = usize::try_from(word(raw)?) else { return Some(None) };
-        let (item, rest) = raw.split_at_checked(len)?;
+        let len = word(raw)?;
+        if len == -1 {
+            return Some(None);
+        }
+        let (item, rest) = raw.split_at_checked(usize::try_from(len).ok()?)?;
         *raw = rest;
         Some(Some(item))
     }
@@ -172,11 +237,11 @@ fn binary_items(raw: &[u8]) -> anyhow::Result<(u32, Vec<Option<&[u8]>>)> {
     let mut rest = raw;
     let (dims, _nulls, oid) = (word(&mut rest).ok_or_else(malformed)?, word(&mut rest).ok_or_else(malformed)?, word(&mut rest).ok_or_else(malformed)?);
     let count = match dims {
-        0 => return Ok((oid as u32, vec![])),
+        0 => 0,
         1 => word(&mut rest).filter(|_| word(&mut rest).is_some()).ok_or_else(malformed)?, // (then its lower bound)
         _ => return Err(crate::codes::coded("0A000", "an array parameter of more than one dimension isn't supported yet: write it as ARRAY[ARRAY[…], ARRAY[…]]")),
     };
-    let items = (0..count).map(|_| item(&mut rest)).collect::<Option<Vec<_>>>().ok_or_else(malformed)?;
+    let items = (0..count).map(|_| item(&mut rest)).collect::<Option<Vec<_>>>().filter(|_| rest.is_empty()).ok_or_else(malformed)?;
     Ok((oid as u32, items))
 }
 
@@ -488,15 +553,17 @@ pub(crate) fn stamp_text(at: chrono::NaiveDateTime, zoned: bool) -> String {
 }
 
 /// Postgres's binary NUMERIC as its decimal text: base-10000 digits from weight, a sign and the
-/// display scale. NaN and the infinities are refused by name.
-fn numeric_text(raw: &[u8]) -> anyhow::Result<String> {
+/// display scale, each refused as Postgres refuses one it never writes. NaN and the infinities are refused by name, and
+/// a number of more than `most` digits before its point (its weight says up to 131,072 of them in 10 bytes); those past
+/// `most` after it are left out.
+fn numeric_text(raw: &[u8], most: i64) -> anyhow::Result<String> {
     let bad = || crate::codes::coded("22P03", "the binary value of a numeric parameter is malformed");
     let word = |at: usize| -> anyhow::Result<i64> {
         let bytes: [u8; 2] = raw.get(at..at + 2).ok_or_else(bad)?.try_into().map_err(|_| bad())?;
         Ok(i16::from_be_bytes(bytes).into())
     };
     let (count, weight, sign, scale) = (word(0)?, word(2)?, word(4)? as u16, word(6)?);
-    if count < 0 || scale < 0 || raw.len() as i64 != 8 + 2 * count {
+    if count < 0 || raw.len() as i64 != 8 + 2 * count {
         return Err(bad());
     }
     let special = match sign {
@@ -508,28 +575,34 @@ fn numeric_text(raw: &[u8]) -> anyhow::Result<String> {
     if let Some(s) = special {
         return Err(crate::codes::coded("22P02", format!("invalid input syntax for type numeric: \"{s}\"")));
     }
+    let nth = |k: i64| word(8 + 2 * k as usize).unwrap_or(0);
+    let wrong = [("sign", !matches!(sign, 0 | 0x4000)), ("scale", !(0..=0x3FFF).contains(&scale)), ("digit", (0..count).any(|k| !(0..10_000).contains(&nth(k))))];
+    if let Some((what, _)) = wrong.into_iter().find(|(_, wrong)| *wrong) {
+        return Err(crate::codes::coded("22P03", format!("invalid {what} in external \"numeric\" value")));
+    }
+    let first = (0..count).find(|&k| nth(k) != 0).map_or(-1, |k| weight - k); // (its first digit's place, zeros before it passed over)
+    if (first + 1) * 4 > most {
+        return Err(crate::codes::coded("22003", "value overflows numeric format"));
+    }
+    let scale = scale.min(most);
     // the base-10000 digit whose place is 10000^e
     let digit = |e: i64| match weight - e {
-        k if (0..count).contains(&k) => word(8 + 2 * k as usize).unwrap_or(0),
+        k if (0..count).contains(&k) => nth(k),
         _ => 0,
     };
     let mut int = String::new();
-    for e in (0..=weight).rev() {
+    for e in (0..=first).rev() {
         int.push_str(&format!("{:04}", digit(e)));
     }
     let int = match int.trim_start_matches('0') {
         "" => "0".to_string(),
         s => s.to_string(),
     };
-    let last = (weight - count + 1).min(-((scale + 3) / 4)); // (as many fraction digits as the scale needs, and every digit it has)
     let mut frac = String::new();
-    for e in (last..0).rev() {
+    for e in (-((scale + 3) / 4)..0).rev() {
         frac.push_str(&format!("{:04}", digit(e)));
     }
-    frac.truncate(scale as usize);
-    while (frac.len() as i64) < scale {
-        frac.push('0');
-    }
+    frac.truncate(scale as usize); // (its digits past its scale are none of it, as Postgres reads one)
     let mut text = int;
     if scale > 0 {
         text.push('.');
@@ -555,13 +628,13 @@ fn pg_epoch() -> chrono::NaiveDate { chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
 /// Parameter `raw` of type `t` in binary, written as the text Postgres would have sent.
 fn binary_text(t: &Type, raw: &[u8]) -> anyhow::Result<String> {
     let short = || crate::codes::coded("22P03", format!("the binary value of a {} parameter has the wrong length", t.name()));
-    let out_of_range = || crate::codes::coded("22008", format!("the binary value of a {} parameter is out of range", t.name()));
+    let out_of_range = || crate::codes::coded("22008", format!("{} out of range", if *t == Type::TIMESTAMPTZ { "timestamp" } else { t.name() }));
     let eight = || -> anyhow::Result<i64> { Ok(i64::from_be_bytes(raw.try_into().map_err(|_| short())?)) };
     let four = || -> anyhow::Result<i64> { Ok(i32::from_be_bytes(raw.try_into().map_err(|_| short())?).into()) };
     Ok(match *t {
         // bytea's bytes as Postgres writes them, which the literal reads back
         Type::BYTEA => pg_bytea::text(raw),
-        Type::NUMERIC => numeric_text(raw)?,
+        Type::NUMERIC => numeric_text(raw, 16_384)?, // (as many as Postgres keeps after the point)
         // a float's bits, read as the text Rust writes it (which reads back to the same value)
         Type::FLOAT8 => f64::from_bits(eight()? as u64).to_string(),
         Type::FLOAT4 => f32::from_bits(four()? as u32).to_string(),
@@ -592,6 +665,7 @@ fn binary_text(t: &Type, raw: &[u8]) -> anyhow::Result<String> {
             interval_text(months.into(), days.into(), micros)
         }
         ref t if t.oid() == VECTOR => vector_text(raw)?,
+        ref t if matches!(t.kind(), Kind::Enum(_)) => utf8(raw)?, // (its label)
         Type::INET => inet_text(raw)?,
         _ => return Err(crate::codes::coded("0A000", format!("a {} parameter in binary isn't taken: send it as text", t.name()))),
     })
@@ -719,6 +793,70 @@ mod tests {
         assert!(lit(Type::NUMERIC, "NaN").starts_with("ERR 22P02"));
         assert!(lit(Type::NUMERIC, "Infinity").starts_with("ERR 22P02"));
         assert!(lit(Type::NUMERIC, "1.2.3").starts_with("ERR 22P02"));
+    }
+
+    #[test]
+    fn a_binary_copys_field_is_its_values_text_or_refused_as_postgres_refuses_it() {
+        let text = |t: Type, raw: &[u8]| field_text(&t, raw).unwrap_or_else(|e| format!("ERR {}: {e}", crate::codes::of(&e)));
+        assert_eq!(text(Type::INT4, &(-7_i32).to_be_bytes()), "-7");
+        assert_eq!(text(Type::BOOL, &[1]), "t");
+        assert_eq!(text(Type::FLOAT8, &1e300_f64.to_be_bytes()), "1e300"); // (not its 301 digits)
+        assert_eq!(text(Type::FLOAT4, &f32::NEG_INFINITY.to_be_bytes()), "-Infinity");
+        assert_eq!(text(Type::JSONB, b"\x01{}"), "{}");
+        assert_eq!(text(Type::BYTEA, &[0, 0xff]), "\\x00ff");
+        // (an array: one dimension, a NULL in it, of int4s, two of them from the first; pgvector's own form of a VECTOR's numbers)
+        let array: Vec<u8> = [1, 1, 23, 2, 1, 4, 9, -1].iter().flat_map(|n: &i32| n.to_be_bytes()).collect();
+        assert_eq!(text(Type::INT4_ARRAY, &array), "{9,NULL}");
+        assert_eq!(text(Type::FLOAT4_ARRAY, &[0, 2, 0, 0, 0x3f, 0xc0, 0, 0, 0xc0, 0, 0, 0]), "[1.5,-2]");
+        assert_eq!(text(Type::INT4, &[0, 1]), "ERR 08P01: insufficient data left in message");
+        for (t, raw) in [(Type::INT4, vec![0; 8]), (Type::NUMERIC, vec![0, 1]), (Type::JSONB, vec![2]), (Type::INT4_ARRAY, vec![0, 0])] {
+            assert_eq!(text(t.clone(), &raw), "ERR 22P03: incorrect binary data format", "{t}");
+        }
+        assert_eq!(text(Type::TEXT, &[b'a', 0]), "ERR 22021: invalid byte sequence for encoding \"UTF8\": 0x00");
+        let mood = Type::new("enum".into(), 70_000, Kind::Enum(vec![]), String::new());
+        assert_eq!(text(mood, b"happy"), "happy");
+        assert_eq!(text(Type::TIMESTAMPTZ, &(i64::MAX - 1).to_be_bytes()), "ERR 22008: timestamp out of range");
+    }
+
+    /// An array's binary form holds its elements and nothing more, none of them an array: one nested a million deep was read a
+    /// level on the stack at a time, and the process went with it.
+    #[test]
+    fn a_binary_arrays_elements_are_all_it_holds_and_no_arrays() {
+        let words = |ws: &[i32]| ws.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+        let mut deep = words(&[1, 0, 23, 1, 1, 4, 9]);
+        for _ in 0..200 {
+            deep = [words(&[1, 0, 1007, 1, 1, deep.len() as i32]), deep].concat();
+        }
+        let refused = "ERR 42804: binary data has array element type 1007 (_int4) instead of expected 23 (int4)";
+        let copied = |raw: &[u8]| field_text(&Type::INT4_ARRAY, raw).unwrap_or_else(|e| format!("ERR {}: {e}", crate::codes::of(&e)));
+        assert_eq!((bin(Type::INT4_ARRAY, &deep), copied(&deep)), (refused.to_string(), refused.to_string()));
+        assert_eq!(copied(&words(&[0, 0, 23])), "{}");
+        for wrong in [&[1, 0, 23, 1, 1, 4, 9, 0][..], &[0, 0, 23, 0], &[1, 0, 23, 1, 1, -2]] {
+            assert_eq!(copied(&words(wrong)), "ERR 22P03: incorrect binary data format", "{wrong:?}");
+            assert!(bin(Type::INT4_ARRAY, &words(wrong)).starts_with("ERR 22P03"), "{wrong:?}");
+        }
+    }
+
+    /// A binary numeric says what Postgres writes or is refused in its words, and a few bytes of one make no long text: its
+    /// weight says up to 131,072 digits before its point, its scale up to 16,383 after it.
+    #[test]
+    fn a_binary_numeric_is_one_postgres_writes() {
+        let number = |head: [i32; 3], digits: &[i32]| [&[digits.len() as i32][..], &head, digits].concat().iter().flat_map(|w| (*w as u16).to_be_bytes()).collect::<Vec<u8>>();
+        let copied = |raw: &[u8]| field_text(&Type::NUMERIC, raw).unwrap_or_else(|e| format!("ERR {}: {e}", crate::codes::of(&e)));
+        for (raw, words) in [
+            (number([0, 0, 0], &[10_000]), "invalid digit in external \"numeric\" value"),
+            (number([0, 0, 0], &[-1]), "invalid digit in external \"numeric\" value"),
+            (number([0, 1, 0], &[1]), "invalid sign in external \"numeric\" value"),
+            (number([0, 0, -1], &[1]), "invalid scale in external \"numeric\" value"),
+        ] {
+            assert_eq!((copied(&raw), bin(Type::NUMERIC, &raw)), (format!("ERR 22P03: {words}"), format!("ERR 22P03: {words}")));
+        }
+        assert_eq!(copied(&number([0, 0, 1], &[1, 5678])), "1.5"); // (a digit past its scale is none of it)
+        assert_eq!(copied(&number([32_767, 0, 1], &[0, 0])), "0.0");
+        assert_eq!(copied(&number([19, 0, 0], &[1])).len(), 77);
+        assert_eq!(copied(&number([32_767, 0, 0], &[1])), "ERR 22003: value overflows numeric format");
+        assert_eq!(copied(&number([-32_768, 0, 16_383], &[1])).len(), 82);
+        assert!(bin(Type::NUMERIC, &number([100, 0, 0], &[1])).starts_with("1000"), "a double holds one of 400 digits, near enough");
     }
 
     #[test]

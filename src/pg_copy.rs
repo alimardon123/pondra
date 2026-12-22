@@ -1,6 +1,7 @@
 //! COPY's rows as Postgres reads and writes them: a COPY's options, in either spelling (`options`), the lines, fields,
 //! escapes and quotes of its text and CSV formats (`Chunk`, `Lines::write`), where its whole rows and its data end
-//! (`RowEnds`, `data_end`), and each field's text as its column's type (`typed`), a bytea's as Postgres reads one.
+//! (`RowEnds`, `data_end`), its binary format's header and rows (`header`, `tuples_end`, `tuples`), and each field's text as
+//! its column's type (`typed`), a bytea's as Postgres reads one.
 
 use crate::codes::coded;
 use crate::pg_bytea;
@@ -134,7 +135,6 @@ pub(crate) fn options(p: &mut Parser, to: bool) -> anyhow::Result<(String, Lines
         (header == Header::Match && to, "0A000", "cannot use \"match\" with HEADER in COPY TO"),
         (default.is_some() && to, "0A000", "COPY DEFAULT only available using COPY FROM"),
         (default.is_some(), "0A000", "COPY FROM's DEFAULT option isn't taken yet: a column left out of the COPY's column list takes its DEFAULT"),
-        (format == "binary" && !to, "0A000", "COPY FROM STDIN in binary format isn't taken yet: send the rows as text or CSV (FORMAT text, FORMAT csv)"),
     ];
     if let Some((_, code, words)) = wrong.into_iter().find(|(wrong, ..)| *wrong) {
         return Err(coded(code, words));
@@ -290,14 +290,15 @@ pub(crate) struct Refused {
     pub(crate) error: anyhow::Error,
     line: usize, // (from 0)
     column: Option<String>,
-    text: String, // (the line's, or the value's, as much of it as Postgres shows)
+    text: Option<String>, // (the line's, or the value's, as much of it as Postgres shows: nothing of a binary COPY's)
 }
 
 impl Refused {
     /// Where it is, as Postgres says it in an error's CONTEXT, `before` lines of the data read before its chunk.
     pub(crate) fn context(&self, table: &str, before: usize) -> String {
         let column = self.column.as_ref().map_or(String::new(), |c| format!(", column {c}"));
-        format!("COPY {table}, line {}{column}: \"{}\"", before + self.line + 1, self.text)
+        let text = self.text.as_ref().map_or(String::new(), |t| format!(": \"{t}\""));
+        format!("COPY {table}, line {}{column}{text}", before + self.line + 1)
     }
 }
 
@@ -325,6 +326,20 @@ fn first_refused(mut n: usize, read: impl Fn(usize, usize) -> anyhow::Result<()>
         }
     }
     read(from, n).err().map(|e| (from, e))
+}
+
+/// The first value of `columns` that `read` refuses (given some of a column's, by the column's place), in the rows' order and
+/// each row's, as Postgres reads them: its row, its column and why. None where it refuses none by itself. For an error's way
+/// out: a column is read twice over, at most.
+fn first_misread(columns: &[ArrayRef], read: impl Fn(usize, ArrayRef) -> anyhow::Result<()>) -> Option<(usize, usize, anyhow::Error)> {
+    let mut found: Option<(usize, usize, anyhow::Error)> = None;
+    for (c, column) in columns.iter().enumerate() {
+        let before = found.as_ref().map_or(column.len(), |(row, ..)| *row); // (a later column's counts in an earlier row alone)
+        if let Some((row, e)) = first_refused(before, |from, n| read(c, column.slice(from, n))) {
+            found = Some((row, c, e));
+        }
+    }
+    found
 }
 
 /// Whole lines of a COPY's data, written as `how` says.
@@ -374,22 +389,13 @@ impl Chunk<'_> {
         }
     }
 
-    /// The first value of `columns`, its rows as read, that `read` refuses (given some of a column's, by the column's place),
-    /// in the rows' order and each row's, as Postgres reads them; None where it refuses none by itself. For an error's way
-    /// out: a column is read twice over, at most.
+    /// The first value of `columns`, its rows as read, that `read` refuses (`first_misread`), and its line.
     pub(crate) fn misread(&self, columns: &[ArrayRef], names: &[String], read: impl Fn(usize, ArrayRef) -> anyhow::Result<()>) -> Option<Refused> {
-        let mut found: Option<(usize, usize, anyhow::Error)> = None;
-        for (c, column) in columns.iter().enumerate() {
-            let before = found.as_ref().map_or(column.len(), |(row, ..)| *row); // (a later column's counts in an earlier row alone)
-            if let Some((row, e)) = first_refused(before, |from, n| read(c, column.slice(from, n))) {
-                found = Some((row, c, e));
-            }
-        }
-        let (row, c, error) = found?;
+        let (row, c, error) = first_misread(columns, read)?;
         let (mut r, nth) = (Reader::new(self), row + usize::from(self.headed()));
         (0..nth).try_for_each(|_| r.skip()).ok()?;
         let line = r.refused(r.at, nth, error);
-        Some(Refused { column: Some(names[c].clone()), text: shown(columns[c].as_string::<i32>().value(row)), ..line })
+        Some(Refused { column: Some(names[c].clone()), text: Some(shown(columns[c].as_string::<i32>().value(row))), ..line })
     }
 }
 
@@ -468,7 +474,7 @@ impl<'a> Reader<'a> {
     fn refused(&mut self, start: usize, nth: usize, error: anyhow::Error) -> Refused {
         let end = self.end_of(start);
         let line = if self.how.csv { newlines(&self.chunk.as_bytes()[..end], self.cr) } else { nth };
-        Refused { error, line, column: None, text: shown(&self.chunk[start..end]) }
+        Refused { error, line, column: None, text: Some(shown(&self.chunk[start..end])) }
     }
 
     /// The header line, read past whatever it holds; under HEADER MATCH it must name `names`, the COPY's columns, in order.
@@ -762,6 +768,134 @@ pub(crate) fn data_end(data: &[u8], how: &Lines, cr: Option<bool>) -> anyhow::Re
         at = i + 1;
     }
     Ok(None)
+}
+
+/// What a binary COPY's data starts with, before its flags and its header's extension (each an int4 first).
+const SIGNATURE: &[u8] = b"PGCOPY\n\xff\r\n\0";
+
+/// How long the header of a binary COPY's `data` is, or what is wrong with it, as Postgres says it (22P04). Its extension is
+/// read past, as Postgres reads past it.
+pub(crate) fn header(data: &[u8]) -> anyhow::Result<usize> {
+    let invalid = |what: &str| coded("22P04", format!("invalid COPY file header ({what})"));
+    if !data.starts_with(SIGNATURE) {
+        return Err(coded("22P04", "COPY file signature not recognized"));
+    }
+    let mut r = Tuples { data, at: SIGNATURE.len() };
+    let flags = r.word().ok_or_else(|| invalid("missing flags"))? as u32;
+    if flags & (1 << 16) != 0 {
+        return Err(invalid("WITH OIDS")); // (an oid before each row, as Postgres wrote them before 12)
+    }
+    if flags >> 17 != 0 {
+        return Err(coded("22P04", "unrecognized critical flags in COPY file header"));
+    }
+    let more = r.word().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| invalid("missing length"))?;
+    r.take(more).ok_or_else(|| invalid("wrong length"))?;
+    Ok(r.at)
+}
+
+/// Where the whole rows of a binary COPY's `data`, past its header, end. What is no row (the end marker, a count or a size no
+/// row has) takes all that follows with it, for `tuples` to end at or to refuse.
+pub(crate) fn tuples_end(data: &[u8]) -> usize {
+    let mut r = Tuples { data, at: 0 };
+    loop {
+        let row = r.at;
+        if r.skip().is_none() {
+            return row;
+        }
+    }
+}
+
+/// A binary COPY's rows, past its header, as one text array per column (`names`), each value as the text Postgres writes it in
+/// (`text`, given its column's place and its bytes: `pg_values::field_text`), so they go on as a text COPY's do; and has the
+/// data's end marker come? Refused as Postgres refuses them (22P04): a row of another count, a field cut short, anything after
+/// the marker.
+pub(crate) fn tuples(data: &[u8], names: &[String], text: impl Fn(usize, &[u8]) -> anyhow::Result<String>) -> Result<(Vec<ArrayRef>, bool), Refused> {
+    let mut columns: Vec<StringBuilder> = names.iter().map(|_| StringBuilder::new()).collect();
+    let (mut r, mut line, mut ended) = (Tuples { data, at: 0 }, 0, false);
+    let wrong = |line: usize, words: String| Refused { error: coded("22P04", words), line, column: None, text: None };
+    while let Some(n) = r.count() {
+        if n == -1 {
+            if r.at < data.len() {
+                return Err(wrong(line, "received copy data after EOF marker".into()));
+            }
+            ended = true;
+            break;
+        }
+        if usize::try_from(n).ok() != Some(names.len()) {
+            return Err(wrong(line, format!("row field count is {n}, expected {}", names.len())));
+        }
+        for (c, (column, name)) in columns.iter_mut().zip(names).enumerate() {
+            let value = r.field().and_then(|raw| raw.map(|raw| text(c, raw)).transpose()).and_then(|value| match value {
+                // (a value's text may be longer than its bytes, a bytea's twice, and a message is up to 1 GB: an array holds 2)
+                Some(v) if column.values_slice().len() + v.len() > i32::MAX as usize => Err(coded("54000", "the rows of one message of COPY data are too long: send them in shorter messages")),
+                value => Ok(value),
+            });
+            column.append_option(value.map_err(|error| Refused { error, line, column: Some(name.clone()), text: None })?);
+        }
+        line += 1;
+    }
+    Ok((columns.iter_mut().map(|c| Arc::new(c.finish()) as ArrayRef).collect(), ended))
+}
+
+/// The first value of a binary COPY's `columns`, as `tuples` read them, that `read` refuses (`first_misread`): Postgres shows
+/// none of its bytes.
+pub(crate) fn misread_tuple(columns: &[ArrayRef], names: &[String], read: impl Fn(usize, ArrayRef) -> anyhow::Result<()>) -> Option<Refused> {
+    let (line, c, error) = first_misread(columns, read)?;
+    Some(Refused { error, line, column: Some(names[c].clone()), text: None })
+}
+
+/// The rows of a binary COPY, read from `at`: each a count of its fields (an int2; -1 ends the data), then each field's size (an
+/// int4; -1: NULL) and its bytes. None, wherever the data ends first.
+struct Tuples<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Tuples<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.at.checked_add(n)?;
+        let bytes = self.data.get(self.at..end)?;
+        self.at = end;
+        Some(bytes)
+    }
+
+    fn count(&mut self) -> Option<i16> { self.take(2).map(|b| i16::from_be_bytes([b[0], b[1]])) }
+
+    fn word(&mut self) -> Option<i32> { self.take(4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]])) }
+
+    /// The field at `at`: its bytes, or None for NULL.
+    fn field(&mut self) -> anyhow::Result<Option<&'a [u8]>> {
+        let cut = || coded("22P04", "unexpected EOF in COPY data");
+        match self.word().ok_or_else(cut)? {
+            -1 => Ok(None),
+            n => {
+                let n = usize::try_from(n).map_err(|_| coded("22P04", "invalid field size"))?;
+                self.take(n).ok_or_else(cut).map(Some)
+            }
+        }
+    }
+
+    /// Past the row at `at`, or past everything where there is none (`tuples_end`).
+    fn skip(&mut self) -> Option<()> {
+        let Ok(n) = usize::try_from(self.count()?) else { return self.rest() };
+        for _ in 0..n {
+            match self.word()? {
+                -1 => {}
+                n => match usize::try_from(n) {
+                    Ok(n) => {
+                        self.take(n)?;
+                    }
+                    Err(_) => return self.rest(),
+                },
+            }
+        }
+        Some(())
+    }
+
+    fn rest(&mut self) -> Option<()> {
+        self.at = self.data.len();
+        Some(())
+    }
 }
 
 /// `columns`, text as a COPY's reader gave them, as `schema`'s columns: a column already of its type as it is, and
@@ -1081,6 +1215,67 @@ b
         }
     }
 
+    /// A binary COPY's data is Postgres 16's, and refused in its words: its header, and each row's count and sizes.
+    #[test]
+    fn a_binary_copys_header_and_rows() {
+        let named = |bytes: &[&[u8]]| header(&bytes.concat()).map_err(|e| (crate::codes::of(&e), e.to_string()));
+        let (none, two) = (0_i32.to_be_bytes(), 2_i32.to_be_bytes());
+        assert_eq!(named(&[SIGNATURE, &none, &none, b"rows"]), Ok(19));
+        assert_eq!(named(&[SIGNATURE, &1_i32.to_be_bytes(), &two, b"exrows"]), Ok(21)); // (a flag below the 16th may be passed over)
+        let invalid = |words: &str| -> Result<usize, (&'static str, String)> { Err(("22P04", words.to_string())) };
+        for (data, words) in [
+            (vec![], "COPY file signature not recognized"),
+            (vec![&b"1\tx\n2\ty\n3\tz\n4\tw\n"[..]], "COPY file signature not recognized"),
+            (vec![SIGNATURE], "invalid COPY file header (missing flags)"),
+            (vec![SIGNATURE, &[0, 1, 0, 0], &none], "invalid COPY file header (WITH OIDS)"),
+            (vec![SIGNATURE, &[0x80, 0, 0, 0], &none], "unrecognized critical flags in COPY file header"),
+            (vec![SIGNATURE, &none], "invalid COPY file header (missing length)"),
+            (vec![SIGNATURE, &none, &[0xff; 4]], "invalid COPY file header (missing length)"),
+            (vec![SIGNATURE, &none, &two, b"x"], "invalid COPY file header (wrong length)"),
+        ] {
+            assert_eq!(named(&data), invalid(words), "{data:?}");
+        }
+
+        let row = |id: i32, s: Option<&[u8]>| {
+            let s = s.map_or((-1_i32).to_be_bytes().to_vec(), |s| [&(s.len() as i32).to_be_bytes()[..], s].concat());
+            [&[0, 2, 0, 0, 0, 4][..], &id.to_be_bytes(), &s].concat()
+        };
+        let (one, null, end) = (row(1, Some(b"a")), row(-2, None), [0xff_u8, 0xff]);
+        let read = |data: &[u8]| {
+            let said = tuples(data, &names(), |c, raw| Ok(match c {
+                0 => i32::from_be_bytes(raw.try_into()?).to_string(),
+                _ => String::from_utf8(raw.to_vec())?,
+            }));
+            said.map(|(columns, ended)| (columns.iter().map(|c| c.as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect::<Vec<_>>()).collect::<Vec<_>>(), ended))
+                .map_err(|r| (crate::codes::of(&r.error), r.error.to_string(), r.context("vv", 0)))
+        };
+        let both = vec![sv(&[Some("1"), Some("-2")]), sv(&[Some("a"), None])];
+        assert_eq!(read(&[&one[..], &null, &end].concat()), Ok((both.clone(), true)));
+        assert_eq!(read(&[&one[..], &null].concat()), Ok((both, false))); // (Postgres takes data with no end marker)
+        assert_eq!(read(&end), Ok((vec![vec![], vec![]], true)));
+        for (data, words, context) in [
+            ([&one[..], &[0, 1], &one[2..]].concat(), "row field count is 1, expected 2", "COPY vv, line 2"),
+            (vec![0xff, 0xfe], "row field count is -2, expected 2", "COPY vv, line 1"),
+            ([&one[..], &end, b"x"].concat(), "received copy data after EOF marker", "COPY vv, line 2"),
+            (one[..one.len() - 1].to_vec(), "unexpected EOF in COPY data", "COPY vv, line 1, column s"),
+            (vec![0, 2, 0, 0], "unexpected EOF in COPY data", "COPY vv, line 1, column id"),
+            ([&[0, 2][..], &[0xff, 0xff, 0xff, 0xfe]].concat(), "invalid field size", "COPY vv, line 1, column id"),
+        ] {
+            assert_eq!(read(&data), Err(("22P04", words.to_string(), context.to_string())), "{data:?}");
+        }
+
+        // (cut anywhere, the whole rows before the cut are taken, and what no row starts with takes the rest)
+        let rows = [&one[..], &null].concat();
+        for cut in 0..=rows.len() {
+            let whole = [0, one.len(), rows.len()].into_iter().filter(|end| *end <= cut).max();
+            assert_eq!(Some(tuples_end(&rows[..cut])), whole, "{cut}");
+        }
+        for rest in [&[0xff, 0xff][..], b"\xff\xffmore", &[0, 1, 0xff, 0xff, 0xff, 0xfe, 9]] {
+            let data = [&one[..], rest].concat();
+            assert_eq!(tuples_end(&data), data.len(), "{rest:?}");
+        }
+    }
+
     #[test]
     fn a_header_is_read_past_or_matched() {
         let header = |with: &str, text: &str| read(with, text, &names()).map(|c| c[0].clone());
@@ -1110,6 +1305,7 @@ b
             ("(FORMAT csv, FORCE_QUOTE *, HEADER 1)", "CSV HEADER FORCE QUOTE *", true),
             ("(FORMAT csv, FORCE_QUOTE (a), HEADER ON, FREEZE off)", "FREEZE CSV HEADER FORCE QUOTE a", true),
             ("(FORMAT binary)", "BINARY", true),
+            ("(FORMAT binary)", "BINARY", false),
             ("(ENCODING 'UTF-8', HEADER false, DELIMITER E'\\x01')", "ENCODING 'utf8' DELIMITER E'\\x01'", false),
         ] {
             assert_eq!(options_of(new, to).expect(new), options_of(old, to).expect(old), "{new}");
@@ -1149,12 +1345,12 @@ b
             ("(HEADER match)", true, "0A000", "cannot use \"match\" with HEADER in COPY TO"),
             ("BINARY DELIMITER ','", true, "42601", "cannot specify DELIMITER in BINARY mode"),
             ("(FORMAT binary, HEADER)", true, "0A000", "cannot specify HEADER in BINARY mode"),
+            ("(FORMAT binary, NULL '')", false, "42601", "cannot specify NULL in BINARY mode"),
             ("(DEFAULT 'd')", true, "0A000", "COPY DEFAULT only available using COPY FROM"),
             ("CSV FORCE a", false, "42601", "syntax error at or near \"a\""),
             ("CSV nope", false, "42601", "syntax error at or near \"nope\""),
             ("(FORMAT csv) HEADER", false, "42601", "syntax error at or near \"HEADER\""),
             // (what Postgres does and this doesn't, by its name)
-            ("(FORMAT binary)", false, "0A000", "in binary format isn't taken yet: send the rows as text or CSV"),
             ("(DEFAULT 'd')", false, "0A000", "DEFAULT option isn't taken yet"),
             ("(ENCODING 'latin1')", false, "0A000", "ENCODING 'latin1' isn't taken"),
             ("CSV WHERE a > 1", false, "0A000", "WHERE isn't taken"),

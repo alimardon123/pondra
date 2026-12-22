@@ -119,6 +119,28 @@ pub async fn over_http(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
     answer(lake, &sql, &user, scope).await
 }
 
+/// A session for a query a write runs itself (an INSERT's or a CREATE TABLE AS's source, the rows an UPDATE, a DELETE or a
+/// MERGE reads), `query::session_for`'s, with Postgres's catalog and its functions where the query reads them
+/// (`of_write`), as a SELECT's has them: `INSERT INTO t SELECT 's'::regclass::oid`, `UPDATE t SET o = 's'::regclass`.
+pub(crate) async fn session_for_write(lake: &Lake, sql: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<SessionContext> {
+    let ctx = crate::query::session_for(lake, sql, "", upto, scope).await?;
+    if of_write(sql) {
+        let user = POSTGRES.try_with(|s| s.user.clone()).ok().flatten().map_or_else(|| scope.user(), |u| u.to_string());
+        register(&ctx, lake, &user, sql).await?;
+    }
+    Ok(ctx)
+}
+
+/// Does a query a write runs itself read Postgres's catalog: the request speaks Postgres and its text does (`wanted`), or
+/// the text holds a call only `rewrite` writes (`REGS`), as a change a leader works out for another node's door does? Such
+/// a query runs where it is, never spread (`write::everywhere`): another node's part has no catalog. So a word that only
+/// holds one of the catalog's (a column `jpg_url`), or a string that does, is none of it: a load of such a table stays
+/// spread, and lists no catalog.
+pub(crate) fn of_write(sql: &str) -> bool {
+    static WITHIN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"[a-z0-9_]*[a-z0-9]pg_").expect("a regex"));
+    (POSTGRES.try_with(|_| ()).is_ok() && wanted(sql) && wanted(&WITHIN.replace_all(&code(sql), "_"))) || ["pondra_reg", "pondra_oid("].iter().any(|w| crate::text::contains_ci(sql, w))
+}
+
 /// The session's current schema as Postgres's catalog says it, by its search path (`path::current`): `public` with none.
 /// One definition for `over_http` and the Postgres door (`pg::pg_said`), which reads the path once.
 pub(crate) fn schema_of(path: Option<&crate::path::Path>) -> String { path.map_or_else(|| "public".to_string(), |p| p.schema().to_string()) }
@@ -2283,7 +2305,8 @@ fn identity_options(l: &Lakes, relid: u32, column: &str, kind: &str) -> Option<S
         "maxvalue": shape.max, "cache": shape.cache, "cycle": shape.cycle}).to_string())
 }
 
-fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
+/// `node`: the lake's, whose own settings `current_setting` says (`process`: to one who may examine them all, `set::on_node`).
+fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node_state::NodeState>, process: bool) {
     let to_text = |_: &[DataType]| DataType::Utf8;
     let to_bool = |_: &[DataType]| DataType::Boolean;
     let yes = |n: usize| -> ArrayRef { Arc::new(datafusion::arrow::array::BooleanArray::from(vec![true; n])) };
@@ -2399,7 +2422,10 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
         let (names, missing_ok) = (text_arg(&a[0])?, a.get(1).map(yes_arg).transpose()?);
         let read = |i: usize| -> anyhow::Result<Option<String>> {
             let Some(name) = names[i].as_deref() else { return Ok(None) };
-            let value = setting(name);
+            let value = match crate::settings::named(name).filter(|s| !s.session) {
+                Some(s) => Some(crate::set::on_node(&node.settings, s, process)?.unwrap_or_default()), // (the node's own)
+                None => setting(name),
+            };
             if value.is_none() && !missing_ok.as_ref().is_some_and(|m| m[i]) {
                 return Err(crate::codes::coded("42704", format!("unrecognized configuration parameter \"{name}\"")));
             }
@@ -2598,7 +2624,8 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         info.register_table(name.to_string(), t)?;
     }
     catalog.register_schema(PG_INFO, info)?;
-    register_functions(ctx, l);
+    let process = words.contains("current_setting") && crate::node_metrics::sees_process(lake, &scope).await; // (a node's own settings that only whoever runs it may examine)
+    register_functions(ctx, l, lake.node.clone(), process);
     register_signals(ctx, lake, scope);
     Ok(())
 }
@@ -3806,6 +3833,22 @@ mod tests {
         }
     }
 
+    /// A write's own query reads Postgres's catalog where it names something of it, not where a name or a string holds its words.
+    #[tokio::test]
+    async fn a_writes_query_reads_the_catalog_by_its_names() {
+        speaking_as("ann", true, async {
+            for sql in ["SELECT id, jpg_url FROM photos", "SELECT mpg_city + epg_id AS jpg_ FROM cars", "SELECT * FROM t WHERE s = 'pg_class'", "SELECT 'current_setting'"] {
+                assert!(!of_write(sql), "{sql}");
+            }
+            for sql in ["SELECT jpg_url, relname FROM photos, pg_class", "SELECT oid FROM pg_catalog.pg_class", "SELECT current_setting('timezone')", "SELECT pondra_regclass('t')", "SELECT 't'::regclass",
+                "SELECT CAST('t' AS regclass)", "SELECT table_name FROM information_schema.tables"] {
+                assert!(of_write(sql), "{sql}");
+            }
+        })
+        .await;
+        assert!(!of_write("SELECT oid FROM pg_class") && of_write("SELECT pondra_regclass('t')"), "a request that doesn't speak Postgres");
+    }
+
     /// The words a catalog query's tables are found by are its code's: not a string's or a comment's, and a quoted name's too.
     #[test]
     fn a_catalog_query_reads_the_tables_its_code_names() {
@@ -3973,7 +4016,7 @@ mod tests {
         for (name, t) in information_schema(&l, &|_| true).unwrap() {
             ctx.register_table(name, t).unwrap();
         }
-        register_functions(&ctx, l);
+        register_functions(&ctx, l, crate::node_state::NodeState::unhosted(), true);
         ctx
     }
 

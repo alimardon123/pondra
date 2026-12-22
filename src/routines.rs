@@ -1527,8 +1527,10 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
     if let Some(stmt) = crate::write::parse(sql) {
         crate::rights::may_write(&who.asker(), &stmt)?;
         crate::history::parsed(&stmt); // (the history writer then doesn't parse the text again: `history::touched`)
-        let kind = stmt.kind(sql);
-        return Ok(Answer::done(crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?).kinded(kind, None));
+        let (kind, view) = (stmt.kind(sql), stmt.makes_view());
+        let out = crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?;
+        let (kind, rows) = crate::write::ended_as(app, kind, view, &out, &who.scope).await;
+        return Ok(Answer::done(out).kinded(kind, rows));
     }
     if let Some(answer) = Box::pin(crate::statements::installed(app, sql, &who, job.clone())).await? {
         return Ok(answer); // (a statement a lake's installed extension adds, none of the core's: step 15-5)

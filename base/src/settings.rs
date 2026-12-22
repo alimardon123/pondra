@@ -813,8 +813,8 @@ pub static SETTINGS: crate::registry::BuiltIn = crate::registry::BuiltIn {
 };
 
 /// `pondra.settings`' columns: each name, and its name in the environment (none for a session's own), what it takes, what
-/// it is when unset here (worked out on this machine, where it is), what it is now in the session that reads it (for a
-/// setting a session may set: a node's own shows none), where it holds, when it may change, who it is for, and whether a
+/// it is when unset here (worked out on this machine, where it is), what it is now in the session that reads it (a node's
+/// own, what it is on the node that answers, which that node says: `lists::Told`, `set::on_node`; none here), where it holds, when it may change, who it is for, and whether a
 /// session may set it, what it is (`about`), the part of the docs that tells it (`topic`), and the default the docs show
 /// (`shown_default`: what `says_default` gives, else what it is when unset: its value, or none).
 const COLUMNS: &[(&str, crate::lists::Cell)] = {

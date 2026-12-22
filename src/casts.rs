@@ -343,6 +343,11 @@ impl ScalarUDFImpl for IntervalText {
 /// +00`, pgjdbc's setDate). A DATE's and a TIME's text drops it so too. Any other text is as it is (the cast reads it, or
 /// refuses it).
 pub fn local_text(s: &str) -> &str {
+    // (nearly every one is a date and digits with what stands between them, which name no zone: one look at its bytes)
+    let b = s.as_bytes();
+    if b.len() >= 10 && b[4] == b'-' && b[7] == b'-' && b[10..].iter().all(|c| c.is_ascii_digit() || matches!(c, b' ' | b'T' | b':' | b'.')) {
+        return s;
+    }
     let cut = match s.find(':') {
         Some(colon) => colon + s[colon..].bytes().take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b'.')).count(),
         None => s.find(' ').unwrap_or(s.len()),
@@ -1016,6 +1021,10 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }))
 }
 
+/// `e`, a text, without the zone it names (`local_text`): what a cast of it to a TIMESTAMP, or a DATE, reads as Postgres
+/// does, in any session.
+pub fn local(e: Expr) -> Expr { WHOLE[4].call(vec![e]) }
+
 /// Is `e` a cast to a TIMESTAMP with no zone?
 fn to_local(e: &Expr) -> bool {
     match e {
@@ -1064,10 +1073,9 @@ fn localized(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             e => e,
         }));
     }
-    let local = |v: Expr| Box::new(WHOLE[4].call(vec![v]));
     Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(local(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(local(*c.expr), c.field)),
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(local(*c.expr)), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(local(*c.expr)), c.field)),
         e => e,
     }))
 }
@@ -1595,6 +1603,9 @@ mod tests {
             assert_eq!(array_value_to_string(batches[0].column(0), 0).unwrap(), text, "{sql}");
         }
         assert_eq!((local_text("2026-01-31"), local_text("2026-01-31 soon"), local_text("soon")), ("2026-01-31", "2026-01-31 soon", "soon"), "no zone in any");
+        for (text, local) in [("2026-01-31T10:11:12.5", "2026-01-31T10:11:12.5"), ("2026-01-31 10:11:12-05", "2026-01-31 10:11:12"), ("2026-01-31T10:11:12Z", "2026-01-31T10:11:12"), ("10:11:12+02", "10:11:12"), ("2026-01-31 +05", "2026-01-31")] {
+            assert_eq!(local_text(text), local, "{text}");
+        }
     }
 
     /// A cast that keeps no order (`disorders`) leaves out no rows, whoever wrote it (`arrow_cast` too), and sorts what it is

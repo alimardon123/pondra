@@ -20,8 +20,8 @@ use std::sync::Arc;
 pub(crate) struct Stands {
     /// It is a LIMIT's, an OFFSET's or a FETCH's count: a bigint.
     pub(crate) count: bool,
-    /// Its own type is an answer's, or one is worked out from it (`SELECT i + $1`), or a division's answer is (`$1 / 2`): the
-    /// digits of a value alone would be a bigint's (`pg_values::exact`).
+    /// Its own type is an answer's, or one is worked out from it (`SELECT i + $1`, `max($1)`), or a division's answer is
+    /// (`$1 / 2`): the digits of a value alone would be a bigint's (`pg_values::exact`).
     pub(crate) computed: bool,
     /// It stands anywhere in an answer but beside what it is compared with (`round($1, 2)`): a numeric is one there,
     /// whatever its digits. Beside a column they stay bare, as a key lookup reads them.
@@ -46,6 +46,11 @@ pub(crate) fn stands(statement: &Statement) -> Vec<Stands> {
     let _ = crate::walk::visit(statement, &mut read);
     read.stands
 }
+
+/// The functions whose answer is of their arguments' type, or a list of it: an int4's `max($1)` is an int4. (Another's stay as
+/// a run has them: `round(n, $1)` reads its digits as a constant, which a cast isn't.)
+const AS_ITS_ARGUMENT: [&str; 18] = ["coalesce", "greatest", "least", "nullif", "abs", "max", "min", "any_value", "array_agg", "first_value", "last_value", "nth_value", "lag", "lead",
+    "bit_and", "bit_or", "bit_xor", "mod"];
 
 #[derive(Default)]
 struct Read {
@@ -92,8 +97,10 @@ impl Read {
                 Expr::UnaryOp { expr, .. } => self.mark(param(expr), Stands::worked_out),
                 Expr::Array(a) => self.mark(a.elem.iter().filter_map(param), Stands::worked_out),
                 Expr::Case { conditions, else_result, .. } => self.mark(conditions.iter().map(|w| &w.result).chain(else_result.as_deref()).filter_map(param), Stands::worked_out),
-                Expr::Function(f) if ["coalesce", "greatest", "least", "nullif", "abs"].iter().any(|n| f.name.to_string().eq_ignore_ascii_case(n)) => {
-                    self.mark(args(f).unwrap_or_default().into_iter().filter_map(param), Stands::worked_out);
+                Expr::Function(f) if AS_ITS_ARGUMENT.iter().any(|n| f.name.to_string().eq_ignore_ascii_case(n)) => {
+                    // (how many rows away a lag, a lead or an nth_value reads, its second, is a constant, as a round's digits are)
+                    let away = ["lag", "lead", "nth_value"].iter().any(|n| f.name.to_string().eq_ignore_ascii_case(n));
+                    self.mark(args(f).unwrap_or_default().into_iter().enumerate().filter(|(i, _)| !(away && *i == 1)).filter_map(|(_, e)| param(e)), Stands::worked_out);
                 }
                 _ => {}
             }
@@ -187,26 +194,109 @@ pub(crate) fn probes(sql: &str, statement: Option<&Statement>) -> Probes {
     let mut probes = Probes { texts: vec![], lists: vec![], worked: vec![] };
     let Some(mut statement) = statement.cloned() else { return Probes { texts: vec![sql.to_string()], ..probes } };
     let changed = beside(&mut statement, &mut probes);
-    let writes = |q: &Query| match q.body.as_ref() {
-        SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) => Some(s.clone()),
-        _ => None,
-    };
     probes.texts = match &statement {
-        // (`WITH a AS (INSERT …) …`: each write in it on its own; `WITH a AS (…) UPDATE …`: with what it reads)
-        Statement::Query(q) => {
-            let within = q.with.iter().flat_map(|w| &w.cte_tables).filter_map(|c| writes(&c.query)).flat_map(|s| of_write(&s, None)).collect::<Vec<_>>();
-            match writes(q) {
-                Some(s) => [within, of_write(&s, q.with.as_ref())].concat(),
-                None if !within.is_empty() => within,
-                None if changed => vec![crate::text::sql(&statement)],
-                None => vec![sql.to_string()],
-            }
-        }
+        Statement::Query(q) => match in_parts(q) {
+            Some(texts) => texts,
+            None if changed => vec![crate::text::sql(&statement)],
+            None => vec![sql.to_string()],
+        },
         Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => of_write(&statement, None),
         _ => vec![sql.to_string()],
     };
     probes.texts.retain(|t| t.contains('$'));
     probes
+}
+
+/// The probes of a WITH that writes (`WITH a AS (INSERT … RETURNING id) SELECT … FROM a`), or that a write reads (`WITH a AS (…)
+/// UPDATE …`), in the order Postgres reads its parts: each CTE under those before it, then the statement itself. A CTE that
+/// writes stands there as the query of what it returns, as DataFusion plans no write in a WITH. None: `q` writes nowhere.
+fn in_parts(q: &Query) -> Option<Vec<String>> {
+    let writes = |q: &Query| match q.body.as_ref() {
+        SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) => Some(s.clone()),
+        _ => None,
+    };
+    let with = q.with.as_ref()?;
+    if writes(q).is_none() && with.cte_tables.iter().all(|c| writes(&c.query).is_none()) {
+        return None;
+    }
+    let mut before = ast::With { cte_tables: vec![], ..with.clone() };
+    let mut texts = vec![];
+    for cte in &with.cte_tables {
+        let mut cte = cte.clone();
+        match writes(&cte.query) {
+            Some(write) => {
+                let own = cte.query.with.take();
+                texts.extend(of_write(&write, under(Some(&before), own.clone()).as_ref()));
+                let Some(answers) = returned(&write) else { continue }; // (nothing reads one that returns nothing)
+                cte.query = Box::new(Query { with: own, ..answers });
+                before.cte_tables.push(cte);
+            }
+            None => {
+                let (reads, name) = (print(&cte).contains('$'), crate::text::print_name(&cte.alias.name));
+                before.cte_tables.push(cte);
+                if reads {
+                    texts.push(format!("{} SELECT * FROM {name}", print(&before)));
+                }
+            }
+        }
+    }
+    let before = under(Some(&before), None);
+    match writes(q) {
+        Some(write) => texts.extend(of_write(&write, before.as_ref())),
+        None => {
+            let rest = Query { with: None, ..q.clone() };
+            if print(&rest).contains('$') {
+                texts.push(print(&Query { with: before, ..rest }));
+            }
+        }
+    }
+    Some(texts)
+}
+
+/// `own`'s names after `outer`'s, as a statement with a WITH of its own inside another's reads them. None: neither has any.
+fn under(outer: Option<&ast::With>, own: Option<ast::With>) -> Option<ast::With> {
+    let Some(outer) = outer.filter(|w| !w.cte_tables.is_empty()) else { return own };
+    let mut all = outer.clone();
+    if let Some(own) = own {
+        all.recursive |= own.recursive;
+        all.cte_tables.extend(own.cte_tables);
+    }
+    Some(all)
+}
+
+/// What a write returns, as a query of its table. None: it returns nothing, or stands where no query can be made of it.
+fn returned(write: &Statement) -> Option<Query> {
+    let items = match write {
+        Statement::Insert(i) => i.returning.as_ref(),
+        Statement::Update(u) => u.returning.as_ref(),
+        Statement::Delete(d) => d.returning.as_ref(),
+        _ => None,
+    }?;
+    let items = items.iter().map(print).collect::<Vec<_>>().join(", ");
+    match crate::pg_types::one(&format!("SELECT {items} FROM {}", from_of(write)?))? {
+        Statement::Query(q) => Some(*q),
+        _ => None,
+    }
+}
+
+/// The FROM a write's items and its WHERE are read in: its table, by the name it gives it, and those it reads beside it.
+fn from_of(write: &Statement) -> Option<String> {
+    let tables = |t: &[ast::TableWithJoins]| t.iter().map(print).collect::<Vec<_>>().join(", ");
+    Some(match write {
+        Statement::Insert(i) => {
+            let ast::TableObject::TableName(name) = &i.table else { return None };
+            i.table_alias.as_ref().map_or_else(|| name.to_string(), |a| format!("{name} AS {}", a.alias))
+        }
+        Statement::Update(u) => match &u.from {
+            Some(ast::UpdateTableFromKind::BeforeSet(t) | ast::UpdateTableFromKind::AfterSet(t)) => format!("{}, {}", print(&u.table), tables(t)),
+            None => print(&u.table),
+        },
+        Statement::Delete(d) => {
+            let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = &d.from;
+            d.using.as_ref().map_or_else(|| tables(from), |t| format!("{}, {}", tables(from), tables(t)))
+        }
+        _ => return None,
+    })
 }
 
 /// Rewrites `statement` where its plan would type no parameter, or not be made: `x = ANY($1)` as `x = $1` (`Probes::lists`),
@@ -248,7 +338,7 @@ fn beside(statement: &mut Statement, probes: &mut Probes) -> bool {
 /// The probes of a write of rows, under `with`'s names.
 fn of_write(write: &Statement, with: Option<&ast::With>) -> Vec<String> {
     let named = with.map_or(String::new(), |w| format!("{} ", print(w)));
-    let tables = |t: &[ast::TableWithJoins]| t.iter().map(print).collect::<Vec<_>>().join(", ");
+    let Some(from) = from_of(write) else { return vec![] };
     // (what a statement calls its table: its alias, else the name's last part)
     let called = |t: &ast::TableFactor| match t {
         ast::TableFactor::Table { alias: Some(a), .. } => a.name.to_string(),
@@ -261,34 +351,21 @@ fn of_write(write: &Statement, with: Option<&ast::With>) -> Vec<String> {
             let mut plain = i.clone();
             (plain.on, plain.returning, plain.table_alias) = (None, None, None);
             if let Some(source) = plain.source.as_mut() {
-                source.with = source.with.take().or_else(|| with.cloned());
+                source.with = under(with, source.with.take());
                 if let SetExpr::Values(v) = source.body.as_mut() {
                     v.rows.iter_mut().flat_map(|row| row.iter_mut()).filter(|e| is_default(e)).for_each(|e| *e = Expr::Value(ast::Value::Null.into()));
                 }
             }
             let mut texts = vec![crate::text::sql(&Statement::Insert(plain))];
-            let (into, called) = match &i.table_alias {
-                Some(a) => (format!("{name} AS {}", a.alias), a.alias.to_string()),
-                None => (name.to_string(), last(name)),
-            };
+            let called = i.table_alias.as_ref().map_or_else(|| last(name), |a| a.alias.to_string());
             if let Some(ast::OnInsert::OnConflict(ast::OnConflict { action: ast::OnConflictAction::DoUpdate(to), .. })) = &i.on {
-                texts.extend(taken(&named, &called, &to.assignments, &[], &format!("{into}, {name} AS excluded"), to.selection.as_ref()));
+                texts.extend(taken(&named, &called, &to.assignments, &[], &format!("{from}, {name} AS excluded"), to.selection.as_ref()));
             }
-            texts.extend(taken(&named, &called, &[], i.returning.as_deref().unwrap_or_default(), &into, None));
+            texts.extend(taken(&named, &called, &[], i.returning.as_deref().unwrap_or_default(), &from, None));
             texts
         }
-        Statement::Update(u) => {
-            let from = match &u.from {
-                Some(ast::UpdateTableFromKind::BeforeSet(t) | ast::UpdateTableFromKind::AfterSet(t)) => format!(", {}", tables(t)),
-                None => String::new(),
-            };
-            taken(&named, &called(&u.table.relation), &u.assignments, u.returning.as_deref().unwrap_or_default(), &format!("{}{from}", print(&u.table)), u.selection.as_ref()).into_iter().collect()
-        }
-        Statement::Delete(d) => {
-            let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = &d.from;
-            let using = d.using.as_ref().map_or(String::new(), |t| format!(", {}", tables(t)));
-            taken(&named, "", &[], d.returning.as_deref().unwrap_or_default(), &format!("{}{using}", tables(from)), d.selection.as_ref()).into_iter().collect()
-        }
+        Statement::Update(u) => taken(&named, &called(&u.table.relation), &u.assignments, u.returning.as_deref().unwrap_or_default(), &from, u.selection.as_ref()).into_iter().collect(),
+        Statement::Delete(d) => taken(&named, "", &[], d.returning.as_deref().unwrap_or_default(), &from, d.selection.as_ref()).into_iter().collect(),
         _ => vec![],
     }
 }
@@ -585,6 +662,12 @@ mod tests {
         assert_eq!(texts("DELETE FROM t AS x USING u WHERE x.id = u.id AND u.n = $1"), ["SELECT 1 FROM t AS x, u WHERE x.id = u.id AND u.n = $1"]);
         assert_eq!(texts("WITH a AS (SELECT 1 AS id) UPDATE t SET b = $1 FROM a WHERE t.id = a.id"), ["WITH a AS (SELECT 1 AS id) SELECT t.b = ($1) FROM t, a"]);
         assert_eq!(texts("WITH a AS (INSERT INTO t (b) VALUES ($1) RETURNING id) SELECT id FROM a"), ["INSERT INTO t (b) VALUES ($1)"]);
+        // (a WITH's parts, each under those before it, one that writes as the query of what it returns)
+        assert_eq!(texts("WITH a AS (INSERT INTO t AS x (b) VALUES ($1) RETURNING x.id) SELECT id + $2 FROM a"),
+            ["INSERT INTO t (b) VALUES ($1)", "WITH a AS (SELECT x.id FROM t AS x) SELECT coalesce(id, $2, NULL) FROM a"]);
+        assert_eq!(texts("WITH a AS (DELETE FROM t USING u WHERE t.id = u.id RETURNING t.id), n AS (SELECT id FROM a WHERE id > $1), w AS (UPDATE v SET k = 1) INSERT INTO log SELECT id, $2 FROM n"),
+            ["WITH a AS (SELECT t.id FROM t, u), n AS (SELECT id FROM a WHERE id > $1) SELECT * FROM n",
+             "INSERT INTO log WITH a AS (SELECT t.id FROM t, u), n AS (SELECT id FROM a WHERE id > $1) SELECT id, $2 FROM n"]);
         assert!(texts("UPDATE t SET a = 1").is_empty(), "nothing to type");
     }
 
@@ -618,6 +701,8 @@ mod tests {
         assert_eq!(read("SELECT i FROM (SELECT i FROM t LIMIT $1) x FETCH FIRST $2 ROWS ONLY", count), [0, 1]);
         assert_eq!(read("SELECT i FROM t WHERE i + $1 > 2 LIMIT $2 OFFSET $3", shown), [0usize; 0], "beside what it is compared with, or a count");
         assert_eq!(read("SELECT $1, i + $2, coalesce($3, i), length($4) FROM t", computed), [0, 1, 2]);
+        assert_eq!(read("SELECT lag(i, $1, $2) OVER (ORDER BY i), nth_value($3, $4) OVER (ORDER BY i) FROM t", computed), [1, 2], "not how many rows away");
+        assert_eq!(read("SELECT max($1), MIN($2) OVER (), round(n, $3), array_agg($4 ORDER BY i) FROM t HAVING max($5) > 1", computed), [0, 1, 3]);
         assert_eq!(read("SELECT $1, round($2, 2), CASE WHEN n > $3 THEN n END, n IN ($4, $5), $6 = ANY(l), sum(n) FILTER (WHERE n BETWEEN $7 AND 9) FROM t WHERE n = $8", shown), [0, 1]);
         assert_eq!(read("SELECT $1 FROM t WHERE n = $1", shown), [0], "in one of its places");
         assert_eq!(read("UPDATE t SET i = i + $1, n = $2 / 2", computed), [1]);

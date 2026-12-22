@@ -759,7 +759,9 @@ pub fn keys(found: &[Found], spec: &Spec, hive_types: &[FieldRef], columns: &[(S
 
 /// The rows of these files (each its full URL and its folders, `k=v/…`, as `DataFile::part` writes them) as
 /// `schema`, read by DataFusion's listing tables a folder at a time, each folder's keys as its value, cast to the
-/// schema's types.
+/// schema's types. A CSV's columns declared a TIMESTAMP or a DATE (`columns`, `types`) are read as texts and cast as
+/// Postgres casts them, the zone one names dropped (`casts::local`): Arrow's reader moved `2024-03-01 00:00:00+02` to UTC's
+/// clock. One whose type was inferred names no zone (`csv_schema`), and stays that reader's.
 pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str)], schema: &SchemaRef, spec: &Spec) -> Result<DataFrame> {
     use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTableConfig};
     use datafusion::prelude::{cast, ident, lit};
@@ -768,6 +770,14 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str)], schema: &S
     let fields: Vec<FieldRef> = schema.fields().iter().filter(|f| !folder_keys.contains(f.name())).cloned().collect();
     let stored = crate::answer::schema(&fields.iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect::<Vec<_>>())?; // (as the files hold it)
     let in_files = if spec.format == "parquet" { Arc::new(datafusion::arrow::datatypes::Schema::new(fields)) } else { stored };
+    // (`columns` declares them all, `types` those it names, `"at" TIMESTAMP`: COPY INTO names its texts and integers there, and
+    // its files' times stay Arrow's reader's)
+    let declared = |f: &FieldRef| spec.options.contains_key("columns") || spec.options.get("types").is_some_and(|t| t.contains(&format!("{} ", crate::text::quoted(f.name()))));
+    let written = |f: &FieldRef| spec.format == "csv" && matches!(f.data_type(), DataType::Timestamp(_, None) | DataType::Date32) && declared(f); // (read as the texts the file writes)
+    let in_files: SchemaRef = match in_files.fields().iter().any(written) {
+        true => Arc::new(Schema::new(in_files.fields().iter().map(|f| if written(f) { Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8)) } else { f.clone() }).collect::<Vec<FieldRef>>())),
+        false => in_files,
+    };
     let mut by_folder: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     files.iter().for_each(|&(path, part)| by_folder.entry(part).or_default().push(path));
     let state = ctx.state();
@@ -796,7 +806,10 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str)], schema: &S
         for (k, v) in part_keys(part) {
             df = df.with_column(&k, lit(datafusion::common::ScalarValue::Utf8(hive_value(&v))))?; // (a folder's value, for each of its rows)
         }
-        let typed = schema.fields().iter().map(|f| cast(ident(f.name()), f.data_type().clone()).alias(f.name())).collect::<Vec<_>>();
+        let typed = schema.fields().iter().map(|f| {
+            let value = if written(f) && !folder_keys.contains(f.name()) { crate::casts::local(ident(f.name())) } else { ident(f.name()) };
+            cast(value, f.data_type().clone()).alias(f.name())
+        }).collect::<Vec<_>>();
         let df = df.select(typed)?;
         out = Some(match out {
             Some(o) => o.union(df)?,
@@ -1153,6 +1166,30 @@ mod tests {
         let rows = read_files(&ctx, &[("mem:///z/a.csv", "")], &schema, &of("z")).await.unwrap().collect().await.unwrap();
         let at = rows[0].column(0).as_primitive::<TimestampSecondType>();
         assert_eq!(at.iter().collect::<Vec<_>>(), [Some(1_709_251_200), None, Some(1_709_244_000)]);
+    }
+
+    /// A CSV's column declared a TIMESTAMP or a DATE keeps the time its texts write, whatever zone they name, as Postgres's cast
+    /// of such a text does (`2024-03-01 00:00:00+02` was 22:00 the day before); a text that names none reads as before.
+    #[tokio::test]
+    async fn a_csv_column_declared_a_timestamp_keeps_the_time_written() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::{Date32Type, TimeUnit, TimestampMicrosecondType};
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let text = "at,day\n2024-03-01T00:00:00+02,2024-03-01 00:00:00+02\n,\n2024-03-01 00:00:00.5 America/New_York,2024-03-01T23:30:00-05:00\n2024-03-01 00:00:00,2024-03-01\n";
+        store.put(&Path::from("w/a.csv"), PutPayload::from(bytes::Bytes::from(text))).await.unwrap();
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, None), true), Field::new("day", DataType::Date32, true)]));
+        for option in ["columns", "types"] {
+            let options = BTreeMap::from([(option.to_string(), "\"at\" TIMESTAMP, \"day\" DATE".to_string())]);
+            let spec = Spec { urls: vec!["mem:///w/a.csv".to_string()], format: "csv".to_string(), options };
+            let rows = read_files(&ctx, &[("mem:///w/a.csv", "")], &schema, &spec).await.unwrap().collect().await.unwrap();
+            let rows = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap();
+            let (at, day) = (rows.column(0).as_primitive::<TimestampMicrosecondType>(), rows.column(1).as_primitive::<Date32Type>());
+            const MIDNIGHT: i64 = 1_709_251_200_000_000; // (2024-03-01 00:00:00)
+            assert_eq!(at.iter().collect::<Vec<_>>(), [Some(MIDNIGHT), None, Some(MIDNIGHT + 500_000), Some(MIDNIGHT)], "{option}");
+            assert_eq!(day.iter().collect::<Vec<_>>(), [Some(19_783), None, Some(19_783), Some(19_783)], "{option}");
+        }
     }
 
     /// A name's compression ending is read as the format before it, with the compression as an option: `x.csv.gz` is gzip-ed
