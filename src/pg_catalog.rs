@@ -4365,12 +4365,13 @@ mod tests {
     #[tokio::test]
     async fn roles_and_memberships() {
         let ctx = catalog().await;
-        // The session's user is role 10, whatever says so, and is listed once; every other is by its name.
+        // The session's user is role 10, whatever says so, and is listed once; every other it may see is by its name (`members_of`:
+        // not the lake's superuser, whose role it isn't in).
         assert_eq!(column(&ctx, "SELECT concat_ws(' ', CAST(oid AS VARCHAR), rolname, CAST(rolsuper AS VARCHAR)) FROM pg_roles ORDER BY rolname").await,
-            vec![format!("{} analyst false", oid("u", "analyst")), format!("{} pondra true", oid("u", "pondra")), "10 u false".to_string()]);
+            vec![format!("{} analyst false", oid("u", "analyst")), "10 u false".to_string()]);
         assert_eq!(column(&ctx, "SELECT DISTINCT rolname FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner UNION SELECT tableowner FROM pg_tables UNION SELECT pg_get_userbyid(10)").await, vec!["u"]);
         assert_eq!(column(&ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'analyst'").await, vec!["false"]);
-        assert_eq!(column(&ctx, "SELECT usename FROM pg_user ORDER BY usename").await, vec!["pondra", "u"]);
+        assert_eq!(column(&ctx, "SELECT usename FROM pg_user ORDER BY usename").await, vec!["u"]);
         let (analyst, u) = (oid("u", "analyst"), 10);
         assert_eq!(column(&ctx, &format!("SELECT count(*) FROM pg_auth_members WHERE roleid = {analyst} AND member = {u}")).await, vec!["1"]);
         assert_eq!(column(&ctx, &format!("SELECT pg_get_userbyid({analyst})")).await, vec!["analyst"]);
