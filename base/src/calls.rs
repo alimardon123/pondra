@@ -38,11 +38,13 @@ pub struct Call {
     pub user: Option<String>,
     /// Headers of its own (a follower's beat says what it holds: `cluster::said`).
     pub headers: Vec<(String, String)>,
+    /// Asked of whoever leads, whatever term its node follows (`TERM`): what it asks reads nothing its term could have changed.
+    pub any_term: bool,
 }
 
 impl Call {
     fn new(verb: Verb, path: impl Into<String>, body: Option<Bytes>) -> Call {
-        Call { verb, path: path.into(), body, json: false, timeout: None, bearer: None, user: None, headers: vec![] }
+        Call { verb, path: path.into(), body, json: false, timeout: None, bearer: None, user: None, headers: vec![], any_term: false }
     }
 
     /// `GET path`; a query string goes in `path`.
@@ -63,6 +65,9 @@ impl Call {
     pub fn as_json(self) -> Call { Call { json: true, ..self } }
 
     pub fn timeout(self, d: Duration) -> Call { Call { timeout: Some(d), ..self } }
+
+    /// Asked of any term's leader (`any_term`), when `any`.
+    pub fn any_term(self, any: bool) -> Call { Call { any_term: any, ..self } }
 
     pub fn bearer(self, key: String) -> Call { Call { bearer: Some(key), ..self } }
 
@@ -193,8 +198,21 @@ pub fn who(release: &str) -> [(&'static str, String); 2] {
 /// The URL `to` is reached at, by node `node`'s dial.
 pub fn url(node: &crate::node_state::NodeState, to: &str) -> String { node.dial.url(to) }
 
-/// Sends `c` to `to` from node `node`, by its dial (see `Dial::call`).
-pub async fn call(node: &crate::node_state::NodeState, to: &str, c: Call) -> Result<Reply> { node.dial.call(node, to, c).await }
+/// Sends `c` to `to` from node `node`, by its dial (see `Dial::call`). To the leader this node follows it says that leader's
+/// term (`TERM`).
+pub async fn call(node: &crate::node_state::NodeState, to: &str, c: Call) -> Result<Reply> {
+    let term = node.calls.follows.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(leader, _)| leader == to && !c.any_term).map(|(_, n)| *n);
+    node.dial.call(node, to, term.into_iter().fold(c, |c, n| c.header(TERM, n.to_string()))).await
+}
+
+/// The term a node says it follows, on each call to that term's leader. A leader started again at its own address leads the
+/// next term there, while a node of the old one may still finish what it runs, its reads standing where the old term's
+/// stream ended: a write of its, taken by the new term, would be built on rows it can't see. So what only a leader does is
+/// done for its own term's nodes alone (`server::its_term`, invariant 524).
+pub const TERM: &str = "x-pondra-term";
+
+/// Node `node` follows the leader at `addr`, of term `n` (`Cluster::join`).
+pub fn follow(node: &crate::node_state::NodeState, addr: &str, n: u64) { *node.calls.follows.write().unwrap_or_else(|e| e.into_inner()) = Some((addr.into(), n)); }
 
 /// Is `e` a call of node `node`'s that got no answer?
 pub fn unreached(node: &crate::node_state::NodeState, e: &anyhow::Error) -> bool { node.dial.unreached(e) }
