@@ -30,7 +30,8 @@ use pgwire::api::store::{Entry, PortalStore};
 use pgwire::api::{ClientInfo, ClientPortalStore, ConnectionManager, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
-use pgwire::messages::extendedquery::{Bind, BindComplete, Describe, Execute, Parse, ParseComplete, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT};
+use pgwire::messages::extendedquery::{Bind, BindComplete, Describe, Execute, Parse, ParseComplete, PortalSuspended, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT};
+use pgwire::messages::response::EmptyQueryResponse;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use pgwire::messages::data::{NoData, ParameterDescription, RowDescription};
 use std::fmt::Debug;
@@ -153,7 +154,7 @@ struct Backend {
     parsed: std::sync::Mutex<std::collections::HashSet<String>>, // (the names its Parses gave, which pgwire's store can't list: `forgotten`)
     forget: std::sync::Mutex<Option<Forget>>,              // (what the statement just run dropped of them: `forgets`)
     ended: std::sync::Mutex<Option<crate::answer::Ended>>, // (the End of the answer `told` just gave as it is made: what its statement said after its rows, `rows_out`)
-    late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers pgwire writes a few rows an Execute: written once their rows are, `on_execute`)
+    late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers written a few rows an Execute: written once their rows are, `on_execute`)
     running: std::sync::Mutex<Option<Arc<Found>>>, // (what a Describe found of the prepared statement running, where it told its client its columns: `Told`)
     taken: std::sync::Mutex<Option<crate::node_state::Busy>>, // (a statement taken during a stop holds its count until its message's answer is written: `Answered`, ADR-079)
     sessions: Option<Arc<crate::temp::Sessions>>, // (its node's, whose count of settings changed says when to look: `report`)
@@ -642,6 +643,9 @@ fn in_line(e: PgWireError, line: String) -> PgWireError {
         e => e,
     }
 }
+
+/// A statement's or a portal's name as its client gave it: nothing, for the one pgwire keeps as `DEFAULT_NAME`.
+fn as_sent(name: &str) -> &str { if name == pgwire::api::DEFAULT_NAME { "" } else { name } }
 
 /// An error the door gives itself, `code` its SQLSTATE.
 fn error(code: &str, why: impl Into<String>) -> PgWireError { PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), code.into(), why.into()))) }
@@ -2439,10 +2443,9 @@ fn bound(sql: &str, values: &Values) -> anyhow::Result<String> {
 }
 
 /// Writes an answer's rows as its plan makes them, then what its statement said after them (`ended`: its End's
-/// `answer::Status::notices`, in order), and returns the count its tag carries (`counted`). For a lone simple query and an Execute with no row
-/// limit; pgwire's portal would first collect every row (`Portal::fetch`, outside the query's memory) and, on an error
-/// after some, drop them all. Here the rows before an error reach the client, then the error, as in Postgres.
-async fn rows_out<C>(client: &mut C, rows: &mut QueryResponse, ended: Option<crate::answer::Ended>) -> PgWireResult<usize>
+/// `answer::Status::notices`, in order), and returns the count its tag carries (`counted`). None once it has written `most`
+/// (0: any number), what is left of them in `rows`. The rows before an error reach the client, then the error, as in Postgres.
+async fn rows_out<C>(client: &mut C, rows: &mut QueryResponse, ended: Option<crate::answer::Ended>, most: usize) -> PgWireResult<Option<usize>>
 where
     C: Sink<PgWireBackendMessage> + Unpin + Send,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
@@ -2451,13 +2454,16 @@ where
     while let Some(row) = futures::StreamExt::next(rows.data_rows()).await {
         client.feed(PgWireBackendMessage::DataRow(row?)).await?;
         n += 1;
+        if n == most {
+            return Ok(None);
+        }
     }
     let status = ended.and_then(|e| e.lock().unwrap_or_else(|e| e.into_inner()).take()).unwrap_or_default();
     let count = counted(&status, n);
     for n in status.notices {
         client.feed(notice(n)).await?;
     }
-    Ok(count)
+    Ok(Some(count))
 }
 
 /// The rows of a run its Describe said answers none (a CALL's, a DO's, a script's: only its run knows them,
@@ -2488,8 +2494,7 @@ where
 
 /// The count a rows answer's tag carries: the rows sent, but a write's own where its End has one (`Status::rows`), a
 /// RETURNING's rows written, of which `MAX_ROWS` may have sent fewer. psycopg's and JDBC's rowcount is the tag's, and it
-/// says what the write did, as in Postgres. (A portal read a few rows an Execute, which
-/// pgwire writes, counts its last Execute's, as Postgres's does.)
+/// says what the write did, as in Postgres. (A portal read a few rows an Execute counts its last Execute's, as Postgres's does.)
 fn counted(status: &crate::answer::Status, sent: usize) -> usize {
     match (rows_tag(status.kind.as_ref()), status.rows) {
         (Some(_), Some(n)) => n as usize,
@@ -2507,31 +2512,19 @@ impl ExtendedQueryHandler for Backend {
 
     fn query_parser(&self) -> Arc<Self::QueryParser> { self.parser.clone() }
 
-    // (pgwire races the portal's statement with a cancel request, as `go_on` does a simple query's.)
-    async fn on_execute<C>(&self, client: &mut C, mut message: Execute) -> PgWireResult<()>
+    async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         C::PortalStore: PortalStore<Statement = Self::Statement>,
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        // (pgwire writes the rows this Execute sends inside this call, so the drain counts the call until they are written)
+        // (the rows this Execute sends are written inside this call, so the drain counts it until they are)
         let _busy = self.app.lake.node.drain.busy();
         let _talking = crate::txn::talking(self.named()); // (nor is the session idle in its transaction while this message is answered: rows a slow client takes slowly included)
-        message.max_rows = message.max_rows.max(0); // (fewer than none is no limit, as Postgres reads it)
-        // (a suspended portal's next Execute never reaches a statement, so its transaction's idle end is asked here: the portal
-        // goes on only as Postgres has it, and a fresh one (`Initial`) keeps the statement path's words)
-        let name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
-        if let Some(portal) = client.portal_store().get_portal(name).and_then(|e| e.value().cloned()) {
-            let state = portal.state();
-            if !matches!(*state.lock().await, PortalExecutionState::Initial) {
-                if let Some(e) = crate::txn::ended_while_idle(&self.named()) {
-                    return Err(self.err()(e));
-                }
-            }
-        }
-        let out = self._on_execute(&mut Corked::new(client), message).await;
-        // (what a statement said after its rows, once a portal read a few at a time has sent its last, `do_query`; one whose
+        let most = message.max_rows.max(0) as usize; // (fewer than none is no limit, as Postgres reads it)
+        let out = self.executed(&mut Corked::new(client), message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME), most).await;
+        // (what a statement said after its rows, once a portal read a few at a time has sent its last, `executed`; one whose
         // portal went before its end, its rows' stream with it, is let go)
         let said: Vec<crate::answer::Notice> = {
             let mut said = vec![];
@@ -2637,7 +2630,7 @@ impl ExtendedQueryHandler for Backend {
         Ok(())
     }
 
-    async fn do_query<C>(&self, client: &mut C, portal: &Portal<Self::Statement>, max_rows: usize) -> PgWireResult<Response>
+    async fn do_query<C>(&self, client: &mut C, portal: &Portal<Self::Statement>, _max_rows: usize) -> PgWireResult<Response>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
@@ -2675,25 +2668,13 @@ impl ExtendedQueryHandler for Backend {
             true => positioned(e, |_| None),
             false => e,
         })?;
-        let ended = self.ended.lock().unwrap().take(); // (a portal's: pgwire writes its rows, and what came after them is the run log's)
-        match self.answered(&portal.statement).await {
-            Ok(()) => match out {
-                Response::Query(mut rows) if statement.answers_none() => unsent(client, &mut rows, ended, &statement.sql).await,
-                Response::Query(mut rows) if max_rows == 0 => {
-                    let n = rows_out(client, &mut rows, ended).await?;
-                    Ok(Response::Execution(Tag::new(rows.command_tag()).with_rows(n)))
-                }
-                // (a portal read a few rows an Execute, JDBC's fetchSize: pgwire writes them, across Executes, and what its
-                // statement said after them is written once they are all sent, `on_execute`: 12-01 audit L8; its tag counts
-                // the rows of its last Execute, as Postgres's does)
-                out @ Response::Query(_) => {
-                    self.late.lock().unwrap().extend(ended);
-                    Ok(out)
-                }
-                Response::CopyOut(rows) => Ok(Response::Execution(copied_out(client, rows, ended).await?)),
-                out => Ok(out),
-            },
-            Err(e) => Err(e),
+        self.answered(&portal.statement).await?;
+        match out {
+            Response::Query(mut rows) if statement.answers_none() => {
+                let ended = self.ended.lock().unwrap().take();
+                unsent(client, &mut rows, ended, &statement.sql).await
+            }
+            out => Ok(out), // (written by `executed`)
         }
     }
 
@@ -2739,6 +2720,58 @@ impl ExtendedQueryHandler for Backend {
 }
 
 impl Backend {
+    /// An Execute of the portal `name`, for `most` rows at most (0: all of them). Its rows are written as its plan makes them: none
+    /// is gathered first, and what a cancel or an error stops goes at once, its query's turn with it. A portal is run once, as
+    /// Postgres runs it: one read in part goes on, one read to its end answers no more rows, and any other isn't run again.
+    async fn executed<C>(&self, client: &mut C, name: &str, most: usize) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Prepared>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let portal = match client.portal_store().get_portal(name) {
+            Some(Entry::Value(portal)) => portal,
+            Some(Entry::Empty) => return Ok(client.feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new())).await?),
+            None => return Err(PgWireError::PortalNotFound(name.to_owned())),
+        };
+        let state = portal.state();
+        let mut state = state.lock().await;
+        // (one that ran already never reaches a statement's gate, so its transaction is asked here: a failed one, or one that
+        // ended while idle, reads no further. The portal is left as it is: a ROLLBACK TO a savepoint after it lets it go on)
+        if !matches!(*state, PortalExecutionState::Initial) {
+            if let Some(e) = self.sessions.as_ref().and_then(|at| crate::txn::stops_a_portal(at, &self.session)) {
+                return Err(self.err()(e));
+            }
+        }
+        let (mut rows, ended) = match std::mem::replace(&mut *state, PortalExecutionState::Finished) {
+            PortalExecutionState::Initial => match self.do_query(client, &portal, most).await? {
+                Response::Query(rows) => (rows, self.ended.lock().unwrap().take()),
+                done => return self.answer(client, done, true).await.map(|_| ()),
+            },
+            PortalExecutionState::Suspended(rows) => (rows, None),
+            PortalExecutionState::Finished => return Err(error("55000", format!("portal \"{}\" cannot be run", as_sent(name)))),
+        };
+        let last = match rows_out(client, &mut rows, ended.clone(), most).await? {
+            Some(n) => {
+                let tag = Tag::new(rows.command_tag()).with_rows(n);
+                let mut none = QueryResponse::new(rows.row_schema(), stream::empty());
+                none.set_command_tag(rows.command_tag());
+                *state = PortalExecutionState::Suspended(none);
+                PgWireBackendMessage::CommandComplete(tag.into())
+            }
+            // (JDBC's fetchSize: what its statement says after its rows is written once they are all sent, `on_execute`: 12-01
+            // audit L8)
+            None => {
+                self.late.lock().unwrap().extend(ended);
+                *state = PortalExecutionState::Suspended(rows);
+                PgWireBackendMessage::PortalSuspended(PortalSuspended::new())
+            }
+        };
+        client.feed(last).await?;
+        Ok(())
+    }
+
     /// Is `sql` a key lookup this connection's user may read (`serve::point`)? Its plan is worked out once for its text,
     /// whatever values it is sent with, and its run reads no tree.
     async fn pointed(&self, sql: &str) -> bool { matches!(crate::serve::point(&self.app.lake, sql, &self.scope()).await, Ok(Some(_))) }

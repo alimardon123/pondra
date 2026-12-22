@@ -1497,12 +1497,68 @@ mod tests {
         wire.close();
     }
 
-    /// An Execute that asks for fewer rows than none is given them all.
+    /// An Execute that asks for fewer rows than none is given them all, and so is one that asks for as many as can be said
+    /// (JDBC's `setMaxRows`), which costs no memory for the rows that aren't there.
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_execute_with_a_negative_row_count_reads_every_row() {
+    async fn an_execute_for_any_number_of_rows_reads_every_row() {
         let mut wire = Wire::open().await;
-        wire.holds([(vec![parse("", THREE, &[]), bind("", ""), execute("", -1), SYNC], "1, 2, D 1, D 2, D 3, C SELECT 3, Z I")]).await;
+        for rows in [-1, i32::MAX] {
+            wire.holds([(vec![parse("", THREE, &[]), bind("", ""), execute("", rows), SYNC], "1, 2, D 1, D 2, D 3, C SELECT 3, Z I")]).await;
+        }
+        wire.close();
+    }
+
+    /// A portal is run once: read to its end it answers no more rows, and one whose statement answers none isn't run again
+    /// (55000), as in Postgres.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_portal_is_run_once() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        wire.holds([
+            (vec![parse("", "SELECT 1", &[]), bind("", ""), execute("", 0), execute("", 0), SYNC], "1, 2, D 1, C SELECT 1, C SELECT 0, Z I"),
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![parse("", "INSERT INTO t VALUES (1)", &[]), bind("", ""), execute("", 0), execute("", 0), SYNC], "1, 2, C INSERT 0 1, E 55000, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A portal read in part goes no further once its transaction failed (25P02), and on from where it was after a ROLLBACK TO
+    /// a savepoint taken since.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_transactions_portal_goes_no_further() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![parse("", THREE, &[]), bind("p", ""), execute("p", 1), SYNC], "1, 2, D 1, s, Z T"),
+            (vec![query("SAVEPOINT s")], "C SAVEPOINT, Z T"),
+            (vec![query("SELECT 1/0")], "E 22012, Z E"),
+            (vec![execute("p", 1), SYNC], "E 25P02, Z E"),
+            (vec![query("ROLLBACK TO s")], "C ROLLBACK, Z T"),
+            (vec![execute("p", 1), SYNC], "D 2, s, Z T"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A cancel request stops a portal that is read on (JDBC's fetchSize, then `Statement.cancel()`), not only the Execute that
+    /// ran its query.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_request_stops_a_portal_that_is_read_on() {
+        let mut wire = Wire::open().await;
+        wire.sql("BEGIN").await;
+        let said = wire.ask(&[parse("", "SELECT * FROM generate_series(1, 5000000)", &[]), bind("p", ""), execute("p", 1), SYNC]).await;
+        assert_eq!((refused(&said), said.last().map(|(kind, _)| *kind)), (None, Some('s')));
+        wire.send(&[execute("p", 0), SYNC]).await;
+        wire.heard('D').await; // (its rows are on their way, and wait for a client that reads no more of them)
+        wire.cancel().await;
+        let rest = wire.heard('Z').await;
+        assert!(rest.ends_with(", E 57014, Z E"), "{}", &rest[rest.len().saturating_sub(100)..]);
+        wire.holds([(vec![query("ROLLBACK")], "C ROLLBACK, Z I")]).await;
         wire.close();
     }
 

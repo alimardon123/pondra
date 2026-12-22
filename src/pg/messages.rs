@@ -1,6 +1,7 @@
-//! A connection's messages, from its first to its last (`Pg::serve`). pgwire reads and writes them (its codec, its TLS
-//! negotiation) and answers the extended protocol's (`ExtendedQueryHandler`). What the connection is between two of them is
-//! said here, once: not signed in yet (`Socket`), in a transaction or out of one (`Backend::ready`: a ReadyForQuery's status
+//! A connection's messages, from its first to its last (`Pg::serve`). pgwire reads their fields and writes the answers (its
+//! codec, its TLS negotiation); the extended protocol's are answered by its `ExtendedQueryHandler`, `pg.rs`'s. Each is cut out
+//! of what came by its own length (`cut`), and its turn ends in an answer or an error, a panic too (`caught`). One place holds
+//! what a cancel request says to what runs (`cancel`, in `Pg::messages`). What the connection is between two messages is said here, once: not signed in yet (`Socket`), in a transaction or out of one (`Backend::ready`: a ReadyForQuery's status
 //! is the session's own transaction's, `txn::failing`), after an error (`Pg::refused`: it fails that transaction, whatever
 //! message it answers), or in a COPY … FROM STDIN, which its client's rows, its timeout or a cancel request ends
 //! (`Pg::quiet`).
@@ -8,7 +9,7 @@ use super::*;
 use bytes::BytesMut;
 use futures::channel::oneshot::Receiver;
 use pgwire::api::{ConnectionHandle, DefaultClient, PgWireConnectionState as State};
-use pgwire::messages::response::{EmptyQueryResponse, ReadyForQuery, TransactionStatus};
+use pgwire::messages::response::{ReadyForQuery, TransactionStatus};
 use pgwire::tokio::server::{negotiate_tls, MaybeTls, PgWireMessageServerCodec};
 use std::future::Future;
 use std::io;
@@ -131,7 +132,7 @@ async fn caught<T>(turn: impl Future<Output = PgWireResult<T>>) -> PgWireResult<
     std::panic::AssertUnwindSafe(turn).catch_unwind().await.unwrap_or_else(|p| Err(plain(anyhow::anyhow!(crate::spawns::said(&*p)))))
 }
 
-/// What a cancel request that names this connection's key says from now on, to the statement or the COPY that asks here.
+/// What a cancel request that names this connection's key says from now on, to the statement or the COPY it stops.
 async fn cancel_of(client: &Client) -> Option<Receiver<()>> {
     let handle = client.session_extensions().get::<Arc<ConnectionHandle>>()?;
     Some(handle.start_query().await)
@@ -223,11 +224,9 @@ impl Pg {
                     }
                 }
             }
-            cancel = match client.state() {
-                State::CopyInProgress(_) if cancel.is_none() => cancel_of(client).await,
-                State::CopyInProgress(_) => cancel,
-                _ => None,
-            };
+            if !matches!(client.state(), State::CopyInProgress(_)) {
+                cancel = None; // (nothing runs: a request that comes now stops nothing)
+            }
         }
         Ok(())
     }
@@ -297,7 +296,10 @@ impl Pg {
             (_, M::Parse(p)) => backend.on_parse(client, p).await?,
             (_, M::Bind(b)) => backend.on_bind(client, b).await?,
             (_, M::Describe(d)) => backend.on_describe(client, d).await?,
-            (_, M::Execute(e)) => backend.on_execute(client, e).await?,
+            (_, M::Execute(e)) => {
+                *cancel = cancel_of(client).await;
+                unless(cancel, backend.on_execute(client, e)).await? // (to its last row: one read in parts too, whose rows go with it)
+            }
             (_, M::Close(c)) => backend.on_close(client, c).await?,
             (_, M::Flush(f)) => backend.on_flush(client, f).await?,
             _ => {} // (a COPY's rows and its end, sent before its client read that it had failed)
@@ -402,28 +404,34 @@ impl Backend {
                 out.map_err(|e| positioned(e, |at| Some(at? + stands(query, statements, i).filter(|_| read == q)?)))
             });
             let answer = crate::context::scope(one).await?; // (each statement in a context of its own)
-            if self.answer(client, answer).await? {
+            if self.answer(client, answer, false).await? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Writes one statement's `answer` to a simple Query. True for a COPY … FROM STDIN, whose client sends its rows now.
-    async fn answer(&self, client: &mut Client, answer: Response) -> PgWireResult<bool> {
+    /// Writes one statement's `answer` to a simple Query, or, `extended`, to an Execute (one's rows are `executed`'s to write).
+    /// True for a COPY … FROM STDIN, whose client sends its rows now.
+    pub(super) async fn answer<C>(&self, client: &mut C, answer: Response, extended: bool) -> PgWireResult<bool>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
         let ended = self.ended.lock().unwrap().take();
         let last = match answer {
             Response::EmptyQuery => PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new()),
             Response::Query(mut rows) => {
                 let fields = rows.row_schema();
                 client.feed(PgWireBackendMessage::RowDescription(RowDescription::new(fields.iter().map(Into::into).collect()))).await?;
-                let n = rows_out(client, &mut rows, ended).await?;
+                let n = rows_out(client, &mut rows, ended, 0).await?.unwrap_or_default();
                 PgWireBackendMessage::CommandComplete(Tag::new(rows.command_tag()).with_rows(n).into())
             }
             Response::Execution(tag) | Response::TransactionStart(tag) | Response::TransactionEnd(tag) => PgWireBackendMessage::CommandComplete(tag.into()),
             Response::CopyOut(rows) => PgWireBackendMessage::CommandComplete(copied_out(client, rows, ended).await?.into()),
             Response::CopyIn(asks) => {
-                client.set_state(State::CopyInProgress(false));
+                client.set_state(State::CopyInProgress(extended));
                 pgwire::api::copy::send_copy_in_response(client, asks).await?;
                 return Ok(true);
             }

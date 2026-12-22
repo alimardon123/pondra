@@ -2165,12 +2165,17 @@ pub fn failing(named: &Option<crate::temp::Named>) -> Option<bool> {
     n.at.book.lock().unwrap().txns.get(&n.name).map(|t| t.failed.is_some() || t.state != State::Open)
 }
 
-/// The error a session's suspended portal gets when its transaction ended while idle (25P03, `Idle::ended`), if it did: the
-/// Postgres door asks before a portal goes on, since that Execute never reaches a statement's gate. None when the session's
-/// transaction is open, or it has none.
+/// The error session `s`'s suspended portal gets where its transaction takes nothing more but its end (`failing`): it failed
+/// (25P02), or it ended while idle (25P03, `Idle::ended`). The Postgres door asks before a portal goes on, since that Execute
+/// never reaches a statement's gate. None when the session's transaction is open, or it has none.
 #[cfg(feature = "doors")]
-pub fn ended_while_idle(named: &Option<crate::temp::Named>) -> Option<anyhow::Error> {
-    named.as_ref().and_then(|n| ended_in(&n.at, &n.name)).map(Idle::ended)
+pub fn stops_a_portal(at: &crate::temp::Sessions, s: &str) -> Option<anyhow::Error> {
+    let book = at.book.lock().unwrap();
+    let t = book.txns.get(s)?;
+    match t.state {
+        State::Open => t.failed.as_deref().map(aborted),
+        State::Ended(_) => Some(t.idle.ended()),
+    }
 }
 
 /// How long after its last statement a transaction still counts as at work when its node is told to stop (`finishing`): an
