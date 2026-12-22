@@ -105,8 +105,9 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut().filter(|r| r.name() == "eliminate_outer_join") {
         *r = Arc::new(crate::asof::KeepOuter(r.clone()));
     }
-    // (a `sum` beside a `count(DISTINCT …)`: the GROUP BY it becomes sums the sums, which DataFusion types wider)
-    for r in rules.iter_mut().filter(|r| r.name() == "single_distinct_aggregation_to_group_by") {
+    // (a `sum` beside a `count(DISTINCT …)`: the GROUP BY it becomes sums the sums, which DataFusion types wider; a LATERAL
+    // subquery's join: it answers what the subquery's WHERE reads too, which the steps above don't know of)
+    for r in rules.iter_mut().filter(|r| matches!(r.name(), "single_distinct_aggregation_to_group_by" | "decorrelate_lateral_join")) {
         *r = Arc::new(KeepTypes(r.clone()));
     }
     // (the rules that answer a part with no scan: never one that reads a table its reader reads in part, `KeepGuarded`)
@@ -375,7 +376,9 @@ fn analyzer_rules_checked() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
 /// to those: the plan's types are its rows' everywhere (`query::run_schema`: a Flight or Postgres description, a table made
 /// of a query), and a door that announces them before the rows come says what they are (invariant 88). DataFusion's
 /// COUNT(DISTINCT …) rewrite sums a `sum`'s sums: `sum(DECIMAL(7,2))` is DECIMAL(17,2), and its sum of those DECIMAL(27,2)
-/// (TPC-DS q16 over ADBC: "inconsistent schema"). The sum is the same number, so it fits the type it had.
+/// (TPC-DS q16 over ADBC: "inconsistent schema"). The sum is the same number, so it fits the type it had. A step that
+/// answers more columns than it did answers its own alone: a window over such a LATERAL join was refused ("Window schema has
+/// wrong number of fields").
 #[derive(Debug)]
 pub struct KeepTypes(pub Arc<dyn OptimizerRule + Send + Sync>);
 
@@ -387,6 +390,10 @@ impl OptimizerRule for KeepTypes {
         let was = plan.schema().clone();
         let t = self.0.rewrite(plan, config)?;
         let now = t.data.schema().clone();
+        if t.transformed && now.fields().len() > was.fields().len() && was.columns().iter().all(|c| now.has_column(c)) {
+            let own = was.columns().into_iter().map(Expr::Column).collect();
+            return Ok(Transformed::yes(LogicalPlan::Projection(Projection::try_new(own, Arc::new(t.data))?)));
+        }
         if !t.transformed || now.fields().len() != was.fields().len() || now.fields().iter().zip(was.fields().iter()).all(|(n, w)| n.data_type() == w.data_type()) {
             return Ok(t);
         }
