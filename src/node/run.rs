@@ -2450,6 +2450,19 @@ mod tests {
         wire.close();
     }
 
+    /// A binary COPY of a query that casts to uuid sends the 16 bytes that a binary answer does, not the text's 36.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_binary_copy_sends_a_cast_uuid_as_its_bytes() {
+        let mut wire = Wire::open().await;
+        let said = wire.ask(&[query("COPY (SELECT '00112233-4455-6677-8899-aabbccddeeff'::uuid AS u) TO STDOUT (FORMAT binary)")]).await;
+        assert_eq!(refused(&said), None);
+        let sent: Vec<u8> = said.iter().filter(|(kind, _)| *kind == 'd').flat_map(|(_, body)| body.clone()).collect();
+        let row: Vec<u8> = [0, 1, 0, 0, 0, 16].into_iter().chain((0..16).map(|i| i * 0x11)).collect(); // (one column, 16 bytes long)
+        assert!(sent.windows(row.len()).any(|at| at == row), "{sent:x?}");
+        wire.close();
+    }
+
     /// What pg_dump writes of a serial column and of an identity (its sequence made alone and given to the column, the DEFAULT set
     /// from `nextval('…'::regclass)`, ADD GENERATED with its SEQUENCE NAME) makes columns that number on from its `setval`.
     #[cfg(unix)]
