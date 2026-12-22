@@ -1066,6 +1066,26 @@ mod tests {
         (app, marks)
     }
 
+    /// A COPY … TO a folder names its files under the folder and the partitions as they are: a value or a folder with characters a
+    /// path escapes is read back as it was written.
+    #[tokio::test]
+    async fn a_copy_to_a_folder_escapes_a_name_once() {
+        crate::ext::scope(true, async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let dir = std::env::temp_dir().join(format!("pondra-copy~{}", uuid::Uuid::new_v4().simple()));
+            run_sql(&app, &node, "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'Zürich'), (2, '50% off'), (3, 'a#b')) v(k, city)").await.unwrap();
+            run_sql(&app, &node, &format!("COPY t TO '{}/' (FORMAT parquet, PARTITION_BY (city))", dir.display())).await.unwrap();
+            let read = run_sql(&app, &node, &format!("SELECT string_agg(k || ' ' || city, ', ' ORDER BY k) FROM '{}/**/*.parquet'", dir.display())).await.unwrap();
+            assert_eq!(read, "1 Zürich, 2 50% off, 3 a#b");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+            std::fs::remove_dir_all(&dir).unwrap();
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A session its node lost is refused, not run: a client told `held` says so with each request, and a node that no longer
     /// keeps the session answers 08006 before anything runs. A COMMIT that ends its transaction keeps the session.
     #[tokio::test]

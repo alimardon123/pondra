@@ -3611,7 +3611,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     }
     // (COPY … TO reads the lake and writes no lake: a reader may export, as Postgres's read-only transactions allow it)
     if let Stmt::CopyTo(query, to, options) = &stmt {
-        let over = Box::pin(crate::spmd::Over::of(&*app.members, &app.lake, query, None)).await?;
+        let over = Box::pin(copied_over(app, query, &by.scope)).await?;
         return Box::pin(crate::copy::copy_to(&app.lake, query, to, options, &over, app.members.me(), &by.scope)).await; // (files outside the lake: from here, or every node its share)
     }
     let named = job.is_some(); // (a job a client sent: its retry may be a duplicate already committed)
@@ -3628,7 +3628,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         return crate::files::undrop(&app.lake, path, &by.name, &by.scope).await; // (the lake's files: a writer's, and a `.py` an admin's, `rights::asks`)
     }
     if let Some((query, to, options)) = crate::ext::view_write(&app.lake, &stmt, &by.scope).await? {
-        let over = Box::pin(crate::spmd::Over::of(&*app.members, &app.lake, &query, None)).await?;
+        let over = Box::pin(copied_over(app, &query, &by.scope)).await?;
         let out = Box::pin(crate::copy::copy_to(&app.lake, &query, &to, &options, &over, app.members.me(), &by.scope)).await?; // (a view of a folder: a new file in it)
         return Ok(j!({"rows": out["copied"]}));
     }
@@ -4011,6 +4011,16 @@ fn staged_refusal(e: anyhow::Error) -> anyhow::Error {
         _ => None,
     };
     mapped.unwrap_or(e)
+}
+
+/// The members a `COPY … TO` of `query` is written over: none but this one where the query reads what only this node has,
+/// as any query's and INSERT's (`App::here_only_for`): a member knows nothing of the session, so its share of the folder was
+/// written in UTC under `SET TimeZone`, and from the lake's table where a temporary one has its name.
+async fn copied_over(app: &crate::app::App, query: &str, scope: &crate::rights::Scope) -> Result<crate::spmd::Over> {
+    match app.here_only_for(query, scope).await {
+        true => Ok(crate::spmd::Over::here()),
+        false => crate::spmd::Over::of(&*app.members, &app.lake, query, None).await,
+    }
 }
 
 /// The name a write's table is attached under (`crm` of `crm.customers`, `crm.s.t`).

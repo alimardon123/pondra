@@ -213,9 +213,11 @@ async fn commit(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 async fn stage(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(slice): Json<crate::spmd::Slice>) -> Result<Response, E> {
     let who = signed_of(who);
     let part = app.lake.node.drain.part(); // (a spread part: counted until its answer is sent, `Drain::part`)
-    let (shape, parts) = crate::spmd::stage(&app.lake, &slice, &who.scope).await?;
+    // (from before it runs: a share that fails, or whose coordinator goes, leaves nothing on this disk either)
     let done = slice.shuffle.is_none().then(|| crate::spill::Gone(slice.id.clone(), app.lake.node.clone()));
-    Ok(Body::from_stream(crate::spmd::reply(&shape, parts, (done, part))).into_response())
+    let (shape, parts) = crate::spmd::stage(&app.lake, &slice, &who.scope).await?;
+    let job = crate::spmd::answering(&app.lake, &slice);
+    Ok(Body::from_stream(crate::spmd::reply(&shape, parts, (done, part, job))).into_response())
 }
 
 /// A shuffle's job opened here, its part planned, none of its steps run: its coordinator's word as it plans its own part
@@ -259,9 +261,9 @@ async fn bucket(State(app): State<App>, Query(p): Query<BucketParams>) -> Result
         crate::spmd::forget(&app.lake, &p.id);
         return Ok(Body::empty().into_response());
     }
-    let buckets = crate::spmd::bucket(&app.lake, &p.id, p.exchange, p.to, p.part, p.wait).await?;
+    let (buckets, job) = crate::spmd::bucket(&app.lake, &p.id, p.exchange, p.to, p.part, p.wait).await?;
     let part = app.lake.node.drain.part(); // (taken once the take has its buckets, not across its wait: `Drain::part`)
-    Ok(Body::from_stream(crate::spmd::reply("", buckets, part)).into_response()) // (a piece at a time: a big bucket is on disk)
+    Ok(Body::from_stream(crate::spmd::reply("", buckets, (part, job))).into_response()) // (a piece at a time: a big bucket is on disk)
 }
 
 /// A join's build keys, merged over every member, for a probe step of a shuffle whose steps run at once (`spmd::told`).
