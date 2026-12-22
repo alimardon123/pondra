@@ -1914,12 +1914,17 @@ pub async fn whole_rows(lake: &Lake, table: &str, names: &[String], query: &str,
     let none = || format!("no table {table}");
     if let Some(other) = other {
         // (another database's table: the columns left out take their numbers of that one's sequences, `seq::attached`. Whoever
-        // may not write it is refused here, in the words `across_write` has, before a number of it is taken)
-        let db = table.split('.').next().unwrap_or_default();
-        crate::users::across(lake, &other, db, scope).await?;
-        crate::users::named_there(db, &name, &[crate::rights::Action::Insert], scope)?;
-        let meta = other.cat.meta(&table_key(&name)).await?.with_context(none)?;
-        return whole_rows_of(lake, table, crate::seq::attached(db, &meta)?.as_ref(), names, query, None, scope).await;
+        // may not write it is refused here, in the words `across_write` has, before a number of it is taken. On the heap: an
+        // INSERT into this lake's table holds neither that entry nor its future)
+        return Box::pin(async {
+            let db = table.split('.').next().unwrap_or_default();
+            crate::users::across(lake, &other, db, scope).await?;
+            crate::users::named_there(db, &name, &[crate::rights::Action::Insert], scope)?;
+            let meta = other.cat.meta(&table_key(&name)).await?.with_context(none)?;
+            let named = crate::seq::attached(db, &meta)?;
+            whole_rows_of(lake, table, named.as_ref(), names, query, None, scope).await
+        })
+        .await;
     }
     let meta = match crate::txn::own_in(lake, &name) {
         Some(own) => own.with_context(none)?, // (a table this session's transaction made, or dropped)
@@ -4715,7 +4720,12 @@ pub(crate) fn already_breaking(constraint: &str, table: &str, n: u64) -> String 
 async fn through_bucket_one(lake: &Arc<Lake>, stmt: Stmt, statement_job: &str, files: bool, scope: &crate::rights::Scope, author: Option<&crate::log::By>) -> Result<Value> {
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     let named = other.is_some().then(|| crate::auth::catalog_name(&stmt.table())); // (another database's, as its grants here name it)
-    let (stmt, target) = (stmt.on(table.clone()), other.unwrap_or_else(|| lake.clone())); // (a write to an attached lake goes to its leader)
+    // (a write to an attached lake goes to its leader, and keeps its table's name here, as `run_listed` hands it to `prepare`: by it
+    // a change names that table, and that lake's sequences, as its leader knows them, `change::for_leader`)
+    let (stmt, target) = match other {
+        Some(other) => (stmt, other),
+        None => (stmt.on(table.clone()), lake.clone()),
+    };
     crate::users::node_key_in_hand(&target).await;
     let Some(req) = prepare(lake, &target, &table, named.as_deref(), &stmt, statement_job, files, scope, author).await? else {
         return Ok(j!({"duplicate": true})); // (a retry: the write it asks is recorded already)

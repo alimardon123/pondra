@@ -63,7 +63,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 125. **A change to another lake's table is its leader's, with everything it reads that the leader
    can't read sent along** (`change::for_leader`: this lake's tables, files here, the session's
    temporary tables, as `__sent_N`). `harness.py across`: that lake has tables of the same names
-   with other rows, so a relation not sent reads the wrong rows.
+   with other rows, so a relation not sent reads the wrong rows. That leader carries it out as its node, so what the
+   caller may do is asked here: another table of that lake is left to it only where the caller reads all of it, and is
+   read here by the caller's grants otherwise (test: 510's).
 127. **A folder named relatively is where the node runs, made absolute** (`ddl::full`: canonical if
    it exists, otherwise absolute with `.` and `..` removed, since object stores refuse them).
    Delta and Iceberg tables written to one (`write_delta("out/x")`) and read back
@@ -290,9 +292,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 
 510. **A sequence is moved by the lake it is in, and a table of an attached database takes that database's numbers**
    (`seq::Meant`, `seq::attached`). A row filled here for `b.t` has its DEFAULTs and identities by the names their sequences
-   have here (`nextval('b.t_id_seq')`), so `seq::next` alone finds the lake: its record, its leader (or whoever leads it for
+   have here (`nextval('b.public.t_id_seq')`, in full, as a schema here may be called `b` too: `seq::in_full`), so
+   `seq::next` alone finds the lake: its record, its leader (or whoever leads it for
    the moment, `write::sequence_there`), its block, and the caller's grants on `b.t`. What fills such a row reads its DEFAULTs
    off `seq::attached`'s entry, or through `defaults::Node::of_database`: off the plain entry, they would move this lake's
-   sequence of the name, silently. A change sent to that database's leader names its sequences as it knows them, and one of
-   this lake's in it is refused (`seq::for_its_leader`). `cargo test --lib node::tests::an_attached_databases_table_takes`,
+   sequence of the name, silently. A change sent to that database's leader names its sequences as it knows them, once the
+   caller's grants here let it move each; one of this lake's in it is refused (`seq::for_its_leader`). `cargo test --lib node::tests::an_attached_databases_table_takes`,
    `seq::tests::another_databases_sequences`; `harness.py schemas`, "an INSERT into an attached database nobody leads…".

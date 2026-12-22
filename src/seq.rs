@@ -9,7 +9,7 @@
 //!
 //! A sequence is moved by the lake it is in (`Meant`): its record, its leader, its blocks, and who may write that
 //! lake's tables. So a table of another database, attached here as `b`, takes its numbers by the name its sequence has
-//! here: its DEFAULT, `nextval('t_id_seq')` there, is `nextval('b.t_id_seq')` in a statement of this lake (`attached`),
+//! here: its DEFAULT, `nextval('t_id_seq')` there, is `nextval('b.public.t_id_seq')` in a statement of this lake (`attached`),
 //! never this lake's sequence of the same name. The session keeps such a number as `b`'s, and `lastval()` answers it, as
 //! it answers any `nextval` of the session's; `currval` tells the two apart by the name.
 //!
@@ -292,20 +292,27 @@ impl Meant {
     /// The name its database is attached under. None: it is this lake's.
     fn db(&self) -> Option<&str> { self.other.as_ref().map(|(db, _)| db.as_str()) }
 
-    /// Its name in the statement's lake: `b.s`, for another database's.
-    fn said(&self) -> String { self.db().map_or_else(|| self.name.clone(), |db| format!("{db}.{}", self.name)) }
+    /// Its name in the statement's lake: another database's in full (`in_full`).
+    fn said(&self) -> String { self.db().map_or_else(|| self.name.clone(), |db| in_full(db, &self.name)) }
 
     /// Ask the leader of the lake it is in to move it, for a statement of `lake`: another database's however its leader is
     /// reached, as the rows its number goes into are sent (`write::sequence_there`).
     async fn submit(&self, lake: &Lake, op: Op) -> Result<Ack> {
         match &self.other {
-            Some((_, home)) if home.to.get().is_none() => crate::write::sequence_there(home, op).await,
+            Some((_, home)) if home.to.get().is_none() => Box::pin(crate::write::sequence_there(home, op)).await, // (on the heap: a number of this lake's holds none of it)
             _ => submit(self.home(lake), op).await,
         }
     }
 
     /// What a session keeps of it: the `value` its `nextval` gave, or its `setval` set (`set`).
     fn moved(self, value: i64, set: bool) -> Moved { Moved { db: self.other.map(|(db, _)| db), sequence: self.name, id: self.s.object_id, value, set } }
+}
+
+/// The name here of the sequence `name` of the database attached here as `db`: with its schema, `public` too. A schema of this
+/// lake may have that database's name, and `b.s` is then the schema's (`ddl::resolve`): a number of this lake's again.
+fn in_full(db: &str, name: &str) -> String {
+    let (schema, own) = crate::text::split(name);
+    format!("{db}.{schema}.{own}")
 }
 
 /// The sequence a statement means by `name`: this lake's, or another database's by the name that one is attached under
@@ -619,16 +626,14 @@ pub(crate) fn shown(expr: &str, bare: impl Fn(&str, &str) -> bool) -> Option<Str
 /// Does table `m` take a number for a column a row leaves out: a DEFAULT, or an identity's, that calls a sequence?
 pub(crate) fn numbers(m: &TableMeta) -> bool { columns(m).any(|c| c.default.as_deref().is_some_and(calls)) }
 
-/// The argument that names the sequence in a call of one (`nextval`, `setval`, `currval`), if `e` is one.
-fn sequence_in(e: &mut ast::Expr) -> Option<&mut ast::Expr> {
+/// Which call of a sequence `e` is (`nextval`, `setval`, `currval`), if it is one, and its argument that names the sequence.
+fn sequence_in(e: &mut ast::Expr) -> Option<(&'static str, &mut ast::Expr)> {
     let ast::Expr::Function(f) = e else { return None };
     let name = &f.name.0.last()?.as_ident()?.value;
-    if !["nextval", "setval", "currval"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
-        return None;
-    }
+    let call = ["nextval", "setval", "currval"].into_iter().find(|n| name.eq_ignore_ascii_case(n))?;
     let ast::FunctionArguments::List(l) = &mut f.args else { return None };
     match l.args.first_mut()? {
-        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e),
+        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some((call, e)),
         _ => None,
     }
 }
@@ -648,13 +653,13 @@ fn written_out(arg: &ast::Expr) -> Option<String> {
 fn argument(name: &str) -> ast::Expr { ast::Expr::value(ast::Value::SingleQuotedString(crate::text::name_text(name))) }
 
 /// `expr`, a DEFAULT of a table of the database attached here as `db`, as a statement of this lake says it: each sequence it
-/// takes from by the name it has here (`nextval('b.t_id_seq')`), so `next` asks that database for its number.
+/// takes from by the name it has here (`nextval('b.public.t_id_seq')`, `in_full`), so `next` asks that database for its number.
 pub(crate) fn in_database(db: &str, expr: &str) -> Result<String> {
     let mut e = crate::expander::parse_expr(expr)?;
     let _ = crate::walk::visit_expressions_mut(&mut e, |e| {
-        if let Some(arg) = sequence_in(e) {
+        if let Some((_, arg)) = sequence_in(e) {
             *arg = match written_out(arg) {
-                Some(name) => argument(&format!("{db}.{name}")),
+                Some(name) => argument(&in_full(db, &name)),
                 None => {
                     let at = ast::Expr::value(ast::Value::SingleQuotedString(format!("{}.", crate::text::name_text(db))));
                     ast::Expr::BinaryOp { left: Box::new(at), op: ast::BinaryOperator::StringConcat, right: Box::new(ast::Expr::Nested(Box::new(arg.clone()))) }
@@ -677,7 +682,7 @@ pub(crate) fn attached<'a>(db: &str, m: &'a TableMeta) -> Result<std::borrow::Co
     let mut named = m.clone();
     for c in columns(m) {
         match (&c.identity, &c.default) {
-            (Some(i), _) => named.set_identity(c.stored_name(), Identity { sequence: format!("{db}.{}", i.sequence), ..i.clone() }),
+            (Some(i), _) => named.set_identity(c.stored_name(), Identity { sequence: in_full(db, &i.sequence), ..i.clone() }),
             (None, Some(e)) if calls(e) => named.set_default(c.stored_name(), Some(in_database(db, e)?)),
             _ => {}
         }
@@ -685,27 +690,50 @@ pub(crate) fn attached<'a>(db: &str, m: &'a TableMeta) -> Result<std::borrow::Co
     Ok(std::borrow::Cow::Owned(named))
 }
 
-/// `stmts`, the change `sql` for the leader of the database attached here as `db`, with each sequence it names as that leader
-/// knows it: `nextval('b.s')` is its own `s`. One of this lake's is refused by name (0A000), where that leader would move its
-/// own of the name, or say there is none; and so is one whose name is worked out as it runs, which could be either's.
-pub(crate) fn for_its_leader(db: &str, sql: &str, stmts: &mut Vec<ast::Statement>) -> Result<()> {
+/// `stmts`, the change `sql` for the leader of `target`, the database attached here as `db`, with each sequence it names as that
+/// leader knows it (`as_there`), once `scope` may move each one it moves: that leader carries the change out as its node, which
+/// may move any, so whose grants let it is asked here or nowhere.
+pub(crate) async fn for_its_leader(lake: &Lake, target: &Lake, db: &str, sql: &str, stmts: &mut Vec<ast::Statement>, scope: &crate::rights::Scope) -> Result<()> {
     if !calls(sql) && !asks(sql) {
         return Ok(());
     }
-    let at = format!("{db}.");
+    let shared = crate::ddl::has_schema(lake, db).await?;
+    for (name, set) in as_there(db, shared, stmts)? {
+        let said = in_full(db, &name);
+        let (name, s) = of_lake(target, name, &said).await?;
+        may_move(lake, &Meant { other: Some((db.to_string(), target.arc())), name, s }, set, scope).await?;
+    }
+    Ok(())
+}
+
+/// Each sequence `stmts` name as the database attached here as `db` knows it: `nextval('b.s')` is its own `s`. One of this lake's
+/// is refused by name (0A000), where that database's leader would move its own of the name, or say there is none; and so is one
+/// whose name is worked out as it runs, which could be either's. `shared`: a schema here has the name `db` too, so `b.s` is that
+/// schema's (`in_full`). The sequences the statements move, by their names there, and whether by `setval`.
+fn as_there(db: &str, shared: bool, stmts: &mut Vec<ast::Statement>) -> Result<Vec<(String, bool)>> {
+    let there = |said: String| {
+        let name = said.strip_prefix(db)?.strip_prefix('.')?;
+        let (schema, own) = crate::text::split(name);
+        (name.contains('.') || !shared).then(|| crate::text::join(schema, own))
+    };
+    let mut moves = vec![];
     let said = crate::walk::visit_expressions_mut(stmts, |e| {
-        let Some(arg) = sequence_in(e) else { return ControlFlow::Continue(()) };
-        match written_out(arg).and_then(|s| s.strip_prefix(&at).map(argument)) {
-            Some(own) => {
-                *arg = own;
+        let Some((call, arg)) = sequence_in(e) else { return ControlFlow::Continue(()) };
+        match written_out(arg).and_then(there) {
+            Some(name) => {
+                *arg = argument(&name);
+                let moved = (name, call == "setval");
+                if call != "currval" && !moves.contains(&moved) {
+                    moves.push(moved);
+                }
                 ControlFlow::Continue(())
             }
             None => ControlFlow::Break(crate::text::print(&*e)),
         }
     });
     match said {
-        ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break(call) => Err(crate::codes::coded("0A000", format!("{call} in a change of a table of {db}, which {db}'s leader carries out: it moves the sequences of {db} alone. SELECT {call} before it and write that number, or take one of {db}'s, by its name here ('{db}.…')"))),
+        ControlFlow::Continue(()) => Ok(moves),
+        ControlFlow::Break(call) => Err(crate::codes::coded("0A000", format!("{call} in a change of a table of {db}, which {db}'s leader carries out: it moves the sequences of {db} alone. SELECT {call} before it and write that number, or take one of {db}'s, by its name here ('{db}.public.…')"))),
     }
 }
 
@@ -944,7 +972,7 @@ fn asked_in<V: ast::Visit>(of: &V) -> Vec<(String, String)> {
 pub(crate) enum Asked {
     /// `lastval()`: whichever sequence moved last.
     Last,
-    /// `currval`'s sequence, as the catalog has it, or as it is named here (`b.s`), another database's.
+    /// `currval`'s sequence, as the catalog has it, or by its name here in full (`in_full`), another database's.
     Of(String),
     /// `currval(NULL)`: NULL.
     Null,
@@ -1116,10 +1144,9 @@ pub async fn known(lake: &Lake, target: &Lake, db: Option<&str>, table: &str, sq
     if let (true, Some(call)) = (calls(sql), asked.keys().next()) {
         return Err(refused(call));
     }
-    let stored = target.cat.meta(&table_key(table)).await?;
-    let meta = match (db, stored.as_deref()) {
-        (Some(db), Some(m)) => Some(attached(db, m)?),
-        (_, m) => m.map(std::borrow::Cow::Borrowed),
+    let meta = match (db, target.cat.meta(&table_key(table)).await?) {
+        (Some(db), Some(m)) => Some(Arc::new(attached(db, &m)?.into_owned())),
+        (_, m) => m,
     };
     let words = crate::text::words_of(sql);
     let fills = words.contains("insert") || words.contains("default"); // (a MERGE's INSERT; SET c = DEFAULT)
@@ -1556,23 +1583,30 @@ mod tests {
     fn another_databases_sequences_go_by_their_names_here() {
         use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
         for (there, here) in [
-            ("nextval('s')", "nextval('b.s')"),
-            ("nextval('s'::regclass)", "nextval('b.s')"),
-            ("nextval('public.s')", "nextval('b.s')"),
+            ("nextval('s')", "nextval('b.public.s')"),
+            ("nextval('s'::regclass)", "nextval('b.public.s')"),
+            ("nextval('public.s')", "nextval('b.public.s')"),
             ("nextval('crm.s')", "nextval('b.crm.s')"),
-            ("nextval('\"Mx1_Id_seq\"')", "nextval('b.\"Mx1_Id_seq\"')"),
-            ("100 + nextval('s')", "100 + nextval('b.s')"),
+            ("nextval('\"Mx1_Id_seq\"')", "nextval('b.public.\"Mx1_Id_seq\"')"),
+            ("100 + nextval('s')", "100 + nextval('b.public.s')"),
             ("nextval(lower('S'))", "nextval('b.' || (lower('S')))"),
             ("'nextval(''s'')'", "'nextval(''s'')'"),
         ] {
             assert_eq!(super::in_database("b", there).unwrap(), here, "{there}");
         }
-        let sent = |sql: &str| {
+        // (what it is sent as, and the sequences it moves there, whose grants are asked here; `shared`: a schema here is called `b` too)
+        let told = |sql: &str, shared: bool| {
             let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
-            super::for_its_leader("b", sql, &mut stmts).map(|()| crate::text::print(&stmts[0])).map_err(|e| crate::codes::of(&e))
+            super::as_there("b", shared, &mut stmts).map(|moves| (crate::text::print(&stmts[0]), moves)).map_err(|e| crate::codes::of(&e))
         };
+        let sent = |sql: &str| told(sql, false).map(|(sent, _)| sent);
         assert_eq!(sent("UPDATE t SET n = nextval('b.s')"), Ok("UPDATE t SET n = nextval('s')".into()));
         assert_eq!(sent("UPDATE t SET n = 'nextval(''s'')'"), Ok("UPDATE t SET n = 'nextval(''s'')'".into()), "a string alone");
+        let several = "UPDATE t SET n = nextval('b.public.s') + setval('b.crm.S', 5) + currval('b.r') + nextval('b.s')";
+        let moves = vec![("s".to_string(), false), ("crm.s".to_string(), true)];
+        assert_eq!(told(several, false), Ok(("UPDATE t SET n = nextval('s') + setval('crm.s', 5) + currval('r') + nextval('s')".into(), moves)));
+        assert_eq!(told("UPDATE t SET n = nextval('b.public.s')", true), Ok(("UPDATE t SET n = nextval('s')".into(), vec![("s".into(), false)])));
+        assert_eq!(told("UPDATE t SET n = nextval('b.s')", true), Err("0A000"), "this lake's, in its schema b");
         for sql in ["UPDATE t SET n = nextval('s')", "UPDATE t SET n = setval('s', 5)", "UPDATE t SET n = nextval(lower('B.S'))", "UPDATE t SET n = nextval('bb.s')"] {
             assert_eq!(sent(sql), Err("0A000"), "{sql}");
         }
