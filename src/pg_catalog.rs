@@ -357,7 +357,7 @@ fn linked(l: &Lakes) -> BTreeSet<u32> {
 }
 
 /// The oid of a column's default (`pg_attrdef`), and of the rule that is a view's query (`pg_rewrite`).
-fn default_oid(r: &Rel, column: &str) -> u32 { oid("d", &format!("{}.{}.{column}", r.schema, r.name)) }
+fn default_oid(schema: &str, table: &str, column: &str) -> u32 { oid("d", &format!("{schema}.{table}.{column}")) }
 fn rule_oid(r: &Rel) -> u32 { oid("rw", &format!("{}.{}", r.schema, r.name)) }
 
 /// What goes with what (`pg_depend`): an identity column's sequence with its column (Django's `get_sequences`, DBeaver's columns), a
@@ -917,13 +917,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
                 keys: idents(&c.columns), options: vec![0; c.columns.len()], def: unique_def(&c.name, r, &c.columns), unique: true });
         }
     }
-    // (what each default takes its numbers from, read before it is said as this path reads it: `pg_depend`)
     let mut takes = vec![];
-    for r in &rels {
-        for (column, name) in r.columns.iter().flat_map(|(c, _, _, d)| d.iter().flat_map(|d| crate::seq::named(d)).map(move |name| (c, name))) {
-            takes.extend(sequences.iter().find(|q| q.lake_name == name).map(|q| (default_oid(r, column), q.oid)));
-        }
-    }
     for r in rels.iter_mut() {
         for (column, t, _, default) in r.columns.iter_mut() {
             let Some(d) = default else { continue };
@@ -932,6 +926,11 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
             }
             let held = r.typed.get(column.as_str()).and_then(|(oid, _)| type_shown(&types, &visible, *oid, -1));
             let sequence = crate::seq::shown(d, |schema, name| !visible.hidden(Fam::Relation, schema, name));
+            if sequence.is_some() {
+                // (what it takes its numbers from, for `pg_depend`: by the text before, whose `s` is public's and not the path's)
+                let from = crate::seq::named(d).into_iter().filter_map(|name| sequences.iter().find(|q| q.lake_name == name));
+                takes.extend(from.map(|q| (default_oid(&r.schema, &r.name, column), q.oid)));
+            }
             *d = sequence.unwrap_or_else(|| shown_default(d, t, held));
         }
         if let Some(whole) = &whole {
@@ -1333,7 +1332,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
                     .str("i").str(storage(typ, len)).str("").flag(not_null).flag(default.is_some()).flag(false).str(identity).str("").flag(false).flag(true)
                     .int4(Some(0)).oid(if matches!(typ, 25 | 1043) { 100 } else { 0 }).no_list().no_list().no_list().text(None);
                 if let Some(d) = default {
-                    defs.push(vec![o(default_oid(r, name)), o(r.oid), i2(i as i16 + 1), s(d.clone())]);
+                    defs.push(vec![o(default_oid(&r.schema, &r.name, name)), o(r.oid), i2(i as i16 + 1), s(d.clone())]);
                 }
             }
         }
@@ -2645,7 +2644,9 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         })))
     }));
     // Functions and procedures: what they take and give, as `\df` shows them (and a built-in's, as `functions` said them: `\dfS`).
-    let said: Arc<BTreeMap<u32, [Option<String>; 4]>> = Arc::new(l.routines.iter().map(|(oid, _, _, r)| (*oid, signature(&l, r))).collect());
+    // Made at the first call, as each body is parsed for it: a catalog query that asks for none pays nothing.
+    let made = l.clone();
+    let said = Arc::new(std::sync::LazyLock::new(move || made.routines.iter().map(|(oid, _, _, r)| (*oid, signature(&made, r))).collect::<BTreeMap<u32, [Option<String>; 4]>>()));
     for (at, name) in ["pg_get_function_result", "pg_get_function_arguments", "pg_get_function_identity_arguments", "pg_get_function_sqlbody"].into_iter().enumerate() {
         let (said, l) = (said.clone(), l.clone());
         ctx.register_udf(udf(name, to_text, move |a, n| {
