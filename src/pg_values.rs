@@ -7,6 +7,7 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
 use datafusion::arrow::datatypes::{DataType, Date32Type, IntervalMonthDayNanoType, IntervalUnit, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType};
 use pgwire::api::Type;
 use postgres_types::Kind;
+use std::borrow::Cow;
 use crate::type_names::VECTOR;
 use crate::pg_bytea;
 use crate::pg_text::{interval_text, time_text};
@@ -95,16 +96,10 @@ fn boolean(raw: &[u8], binary: bool) -> anyhow::Result<bool> {
 
 /// An array parameter whose elements are of type `e` (`{1,2}`, or Postgres's binary form), as the list of its values, each
 /// read as a parameter of its own type is (`param`). One with no value to say its type is cast to it (`CAST([] AS TEXT[])`).
-/// Floats go as one text of numbers (an embedding's hundreds, for vector search: not a tree each).
+/// Floats go as one text of numbers (an embedding's hundreds, for vector search: not a tree each), each quoted and the list
+/// cast to their type, as a float alone is (`float_literal`): bare, they are decimals, and whole ones bigints.
 fn list(e: &Type, raw: &[u8], binary: bool) -> anyhow::Result<serde_json::Value> {
-    use std::borrow::Cow;
-    let (e, items): (Type, Vec<Option<Cow<[u8]>>>) = match binary {
-        true => {
-            let (of, items) = binary_items(raw)?;
-            (Type::from_oid(of).unwrap_or_else(|| e.clone()), items.into_iter().map(|x| x.map(Cow::from)).collect())
-        }
-        false => (e.clone(), crate::casts::list_literal(&utf8(raw)?)?.into_iter().map(|x| x.map(|x| x.into_bytes().into())).collect()),
-    };
+    let (e, items) = elements(e, raw, binary)?;
     if items.iter().all(Option::is_none) {
         let nulls = vec!["NULL"; items.len()].join(", ");
         return Ok(serde_json::json!({"sql": named(&e).map_or(format!("[{nulls}]"), |name| format!("CAST([{nulls}] AS {name}[])"))}));
@@ -112,12 +107,50 @@ fn list(e: &Type, raw: &[u8], binary: bool) -> anyhow::Result<serde_json::Value>
     if matches!(e, Type::FLOAT4 | Type::FLOAT8) {
         let number = |x: &Option<Cow<[u8]>>| -> anyhow::Result<String> {
             let Some(x) = x else { return Ok("NULL".into()) };
-            let (shown, sql) = float(&text_of(&e, x, binary)?, &e)?;
-            Ok(if shown.ends_with(|c: char| c.is_ascii_digit()) { shown } else { format!("CAST('{shown}' AS {sql})") }) // (NaN, an infinity)
+            Ok(format!("'{}'", float(&text_of(&e, x, binary)?, &e)?.0))
         };
-        return Ok(serde_json::json!({"sql": format!("[{}]", items.iter().map(number).collect::<anyhow::Result<Vec<_>>>()?.join(", "))}));
+        let numbers = items.iter().map(number).collect::<anyhow::Result<Vec<_>>>()?.join(", ");
+        return Ok(serde_json::json!({"sql": format!("CAST([{numbers}] AS {}[])", named(&e).unwrap_or("DOUBLE"))}));
     }
     items.iter().map(|x| param(&e, x.as_deref(), binary)).collect::<anyhow::Result<Vec<_>>>().map(Into::into)
+}
+
+/// An array parameter's elements, each its bytes (None: NULL), and their type: `e`, or what its binary form says they are.
+fn elements<'a>(e: &Type, raw: &'a [u8], binary: bool) -> anyhow::Result<(Type, Vec<Option<Cow<'a, [u8]>>>)> {
+    if binary {
+        let (of, items) = binary_items(raw)?;
+        return Ok((Type::from_oid(of).unwrap_or_else(|| e.clone()), items.into_iter().map(|x| x.map(Cow::from)).collect()));
+    }
+    let items = crate::casts::list_literal(&utf8(raw)?)?;
+    Ok((e.clone(), items.into_iter().map(|x| x.map(|x| Cow::from(x.into_bytes()))).collect()))
+}
+
+/// An array parameter as the text Postgres writes it in (`{a,"b,c",NULL}`), each element read as its type is: what its column
+/// reads in an INSERT's row (`rules::fit`), and what Postgres keeps of it in a text column. None for any other parameter, and
+/// for an array whose elements have literals of their own (`read`), whose texts a column may read another way than a Bind does,
+/// one with no value too: another row's of the type is a list (`list`).
+pub(crate) fn list_text(t: &Type, raw: &[u8], binary: bool) -> anyhow::Result<Option<String>> {
+    use serde_json::Value;
+    let Kind::Array(e) = t.kind() else { return Ok(None) };
+    if matches!(*e, Type::NUMERIC | Type::DATE | Type::TIME | Type::TIMESTAMP | Type::TIMESTAMPTZ | Type::INTERVAL | Type::BYTEA | Type::INET) {
+        return Ok(None);
+    }
+    let (e, items) = elements(e, raw, binary)?;
+    let mut texts: Vec<Option<String>> = Vec::with_capacity(items.len());
+    for x in &items {
+        texts.push(match x {
+            None => None,
+            Some(x) if matches!(e, Type::FLOAT4 | Type::FLOAT8) => Some(float(&text_of(&e, x, binary)?, &e)?.0),
+            Some(x) => match param(&e, Some(&**x), binary)? {
+                Value::String(s) => Some(s),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(if b { "t" } else { "f" }.to_string()),
+                _ => return Ok(None),
+            },
+        });
+    }
+    let texts: ArrayRef = std::sync::Arc::new(StringArray::from(texts));
+    Ok(Some(crate::casts::array_out(&texts)?))
 }
 
 /// The elements of an array in Postgres's binary form, and their type's oid: its dimensions, whether it holds a NULL and
@@ -215,10 +248,16 @@ pub(crate) fn sample(t: &Type) -> Option<&'static str> {
 
 /// `v`, an integer's, a whole numeric's or a NULL's value (`param`), cast to its type `t`, for where that type decides what is
 /// worked out: `i + $1` is an int4 for an int4, and `$1 / 2` a numeric for a numeric, while a literal's digits alone are a
-/// bigint.
+/// bigint. A list's numerics each so; an interval as one of an hour, which stands for any: a date moved by whole days would be
+/// a date.
 pub(crate) fn exact(t: &Type, v: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
+    let v = match v {
+        Value::Array(items) if *t == Type::NUMERIC_ARRAY => return items.into_iter().map(|x| if x.is_null() { x } else { exact(&Type::NUMERIC, x) }).collect(),
+        v => v,
+    };
     let sql = match (t, &v) {
+        (&Type::INTERVAL, _) => Some("INTERVAL '1 hour'".to_string()),
         (_, Value::Null) => sample(t).and_then(|_| named(t)).map(|name| format!("CAST(NULL AS {name})")),
         (&Type::INT2, Value::Number(n)) => Some(format!("CAST({n} AS SMALLINT)")),
         (&Type::INT4, Value::Number(n)) => Some(format!("CAST({n} AS INT)")),
@@ -890,9 +929,9 @@ mod tests {
         // no value says the type: the cast does
         assert_eq!((lit(Type::TEXT_ARRAY, "{}"), bin(Type::INT4_ARRAY, &array(23, &[]))), ("CAST([] AS TEXT[])".into(), "CAST([] AS INT[])".into()));
         assert_eq!(lit(Type::DATE_ARRAY, "{NULL,NULL}"), "CAST([NULL, NULL] AS DATE[])");
-        // floats: numbers in one text
-        assert_eq!(lit(Type::FLOAT8_ARRAY, "{1.5,-2,NULL,NaN,-Infinity}"), "[1.5, -2, NULL, CAST('NaN' AS DOUBLE), CAST('-Infinity' AS DOUBLE)]");
-        assert_eq!(bin(Type::FLOAT4_ARRAY, &array(700, &[Some(&0.5f32.to_be_bytes()), Some(&f32::INFINITY.to_be_bytes())])), "[0.5, CAST('Infinity' AS REAL)]");
+        // floats: numbers in one text, floats whatever their digits
+        assert_eq!(lit(Type::FLOAT8_ARRAY, "{1.5,-2,NULL,NaN,-Infinity}"), "CAST(['1.5', '-2', NULL, 'NaN', '-Infinity'] AS DOUBLE[])");
+        assert_eq!(bin(Type::FLOAT4_ARRAY, &array(700, &[Some(&0.5f32.to_be_bytes()), Some(&f32::INFINITY.to_be_bytes())])), "CAST(['0.5', 'Infinity'] AS REAL[])");
         // what is no array of one dimension is refused
         assert!(lit(Type::INT4_ARRAY, "{{1},{2}}").starts_with("ERR 0A000"));
         assert!(bin(Type::INT4_ARRAY, &[2, 0, 23].map(i32::to_be_bytes).concat()).starts_with("ERR 0A000"));
@@ -904,6 +943,22 @@ mod tests {
         let mut counts = whole;
         counts[12..16].copy_from_slice(&i32::MAX.to_be_bytes());
         assert!(bin(Type::INT4_ARRAY, &counts).starts_with("ERR 22P03"), "more elements than it has");
+    }
+
+    /// In an INSERT's row an array is the text Postgres writes it in, its elements read, and refused, as their type is; one
+    /// whose elements have literals of their own stays a list.
+    #[test]
+    fn a_rows_array_is_its_text() {
+        let text = |t: Type, raw: &str| list_text(&t, raw.as_bytes(), false).map_err(|e| crate::codes::of(&e).to_string());
+        let said = |s: &str| -> Result<Option<String>, String> { Ok(Some(s.to_string())) };
+        assert_eq!(text(Type::TEXT_ARRAY, r#"{a,"b,c", "d\"e\\f" ,NULL,"NULL",""}"#), said(r#"{a,"b,c","d\"e\\f",NULL,"NULL",""}"#));
+        assert_eq!((text(Type::TEXT_ARRAY, "{}"), text(Type::INT4_ARRAY, "{NULL}")), (said("{}"), said("{NULL}")));
+        assert_eq!((text(Type::INT4_ARRAY, "{+1, 2}"), text(Type::BOOL_ARRAY, "{yes,0}"), text(Type::FLOAT8_ARRAY, "{1.50,inf}")), (said("{1,2}"), said("{t,f}"), said("{1.5,Infinity}")));
+        assert_eq!(list_text(&Type::INT4_ARRAY, &array(23, &[Some(&7i32.to_be_bytes()), None]), true).unwrap(), Some("{7,NULL}".to_string()));
+        assert_eq!(text(Type::INT4_ARRAY, "{1,x}"), Err("22P02".to_string()));
+        for (t, raw) in [(Type::DATE_ARRAY, "{2026-01-31}"), (Type::DATE_ARRAY, "{}"), (Type::NUMERIC_ARRAY, "{1.5}"), (Type::BYTEA_ARRAY, r#"{"\\\\xff"}"#), (Type::TEXT, "a"), (Type::INT4, "1")] {
+            assert_eq!(text(t.clone(), raw), Ok(None), "{t}");
+        }
     }
 
     /// A date's, a time's, a timestamp's and an interval's texts are read as a literal of the type is, past the forms the
@@ -940,6 +995,9 @@ mod tests {
         let null = |t: Type| shown(&exact(&t, serde_json::Value::Null));
         assert_eq!((null(Type::INT4), null(Type::DATE), null(Type::TEXT)), ("CAST(NULL AS INT)".into(), "CAST(NULL AS DATE)".into(), "NULL".into()));
         assert_eq!(shown(&exact(&Type::NUMERIC, serde_json::json!({"sql": "1.5"}))), "1.5", "a point says its scale");
+        assert_eq!((exactly(Type::INTERVAL), null(Type::INTERVAL)), ("INTERVAL '1 hour'".into(), "INTERVAL '1 hour'".into()), "a date moved by it is a timestamp");
+        let list = exact(&Type::NUMERIC_ARRAY, param(&Type::NUMERIC_ARRAY, Some(b"{1,NULL,2.5}"), false).unwrap());
+        assert_eq!(list, serde_json::json!([{"sql": "CAST(1 AS DECIMAL(1, 0))"}, null, {"sql": "2.5"}]));
     }
 
     #[test]

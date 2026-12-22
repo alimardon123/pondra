@@ -1004,44 +1004,30 @@ mod tests {
         /// What a Describe says of `sql` prepared as `name`, its parameters' types given so: theirs and its columns', by name,
         /// a statement that answers no rows (NoData) said so.
         async fn described(&mut self, name: &str, sql: &str, given: &[u32]) -> (Vec<String>, Vec<String>) {
-            let named = |oid: &[u8]| {
-                let oid = u32::from_be_bytes(oid.try_into().unwrap());
-                postgres_types::Type::from_oid(oid).map_or(oid.to_string(), |t| t.name().to_string())
-            };
             let said = self.ask(&[parse(name, sql, given), ('D', [&b"S"[..], name.as_bytes(), b"\0"].concat()), ('S', vec![])]).await;
             assert_eq!(refused(&said), None, "{sql}");
             let [_, ('t', params), columns] = &said[..] else { panic!("{sql}: {said:?}") };
-            let columns = match columns {
-                ('n', _) => vec!["no data".to_string()],
-                ('T', body) => {
-                    let mut rest = &body[2..];
-                    let mut types = vec![];
-                    while !rest.is_empty() {
-                        let name = rest.iter().position(|b| *b == 0).unwrap() + 1; // (then its table's oid and its place there)
-                        types.push(named(&rest[name + 6..name + 10]));
-                        rest = &rest[name + 18..];
-                    }
-                    types
-                }
-                other => panic!("{sql}: {other:?}"),
-            };
-            (params[2..].chunks(4).map(named).collect(), columns)
+            (params[2..].chunks(4).map(named).collect(), columns_of(columns))
         }
 
         /// Binds `values` to the statement prepared as `name`, all in the format `sent`, and runs it with no Describe
         /// between: its rows, in the format `asked`, or its error's code.
         async fn run(&mut self, name: &str, sent: u16, values: &[Option<&[u8]>], asked: u16) -> Result<Vec<Vec<Option<Vec<u8>>>>, String> {
-            let mut bind = [&b"\0"[..], name.as_bytes(), b"\0", &1u16.to_be_bytes()[..], &sent.to_be_bytes(), &(values.len() as u16).to_be_bytes()].concat();
-            for v in values {
-                bind.extend(v.map_or(-1, |v| v.len() as i32).to_be_bytes());
-                bind.extend(v.unwrap_or_default());
-            }
-            bind.extend([1u16.to_be_bytes(), asked.to_be_bytes()].concat());
-            let said = self.ask(&[('B', bind), ('E', b"\0\0\0\0\0".to_vec()), ('S', vec![])]).await;
+            let said = self.ask(&[bound(name, sent, values, asked), ('E', b"\0\0\0\0\0".to_vec()), ('S', vec![])]).await;
             match refused(&said) {
                 Some(code) => Err(code),
                 None => Ok(said.iter().filter(|(kind, _)| *kind == 'D').map(|(_, body)| cells(body)).collect()),
             }
+        }
+
+        /// Binds texts to the statement prepared as `name`, asks what that portal answers and runs it, as pgjdbc and pgx do: its
+        /// columns' types, and its rows' first column, or its error's code.
+        async fn portal(&mut self, name: &str, values: &[Option<&str>]) -> (Vec<String>, Result<Vec<String>, String>) {
+            let values: Vec<Option<&[u8]>> = values.iter().map(|v| v.map(str::as_bytes)).collect();
+            let said = self.ask(&[bound(name, 0, &values, 0), ('D', b"P\0".to_vec()), execute("", 0), SYNC]).await;
+            let columns = said.iter().find(|(kind, _)| ['T', 'n'].contains(kind)).map_or(vec![], columns_of);
+            let rows = said.iter().filter(|(kind, _)| *kind == 'D').map(|(_, body)| String::from_utf8(cells(body)[0].clone().unwrap_or_default()).unwrap()).collect();
+            (columns, refused(&said).map_or(Ok(rows), Err))
         }
 
         /// `sql` prepared with no type given, bound texts and run, no Describe anywhere: its rows' first column.
@@ -1056,6 +1042,42 @@ mod tests {
     fn parse(name: &str, sql: &str, given: &[u32]) -> Message {
         let given = [(given.len() as u16).to_be_bytes().to_vec(), given.iter().flat_map(|t| t.to_be_bytes()).collect()].concat();
         ('P', [name.as_bytes(), b"\0", sql.as_bytes(), b"\0", &given].concat())
+    }
+
+    /// A Bind of `values` to the statement `name`, all in the format `sent`, its rows asked in the format `asked`.
+    #[cfg(unix)]
+    fn bound(name: &str, sent: u16, values: &[Option<&[u8]>], asked: u16) -> Message {
+        let mut bind = [&b"\0"[..], name.as_bytes(), b"\0", &1u16.to_be_bytes()[..], &sent.to_be_bytes(), &(values.len() as u16).to_be_bytes()].concat();
+        for v in values {
+            bind.extend(v.map_or(-1, |v| v.len() as i32).to_be_bytes());
+            bind.extend(v.unwrap_or_default());
+        }
+        bind.extend([1u16.to_be_bytes(), asked.to_be_bytes()].concat());
+        ('B', bind)
+    }
+
+    /// A type's name, by its oid as a message has it.
+    #[cfg(unix)]
+    fn named(oid: &[u8]) -> String {
+        let oid = u32::from_be_bytes(oid.try_into().unwrap());
+        postgres_types::Type::from_oid(oid).map_or(oid.to_string(), |t| t.name().to_string())
+    }
+
+    /// The types of a RowDescription's columns, by name; a NoData said so.
+    #[cfg(unix)]
+    fn columns_of(said: &Message) -> Vec<String> {
+        let ('T', body) = said else {
+            assert_eq!(said.0, 'n', "{said:?}");
+            return vec!["no data".to_string()];
+        };
+        let mut rest = &body[2..];
+        let mut types = vec![];
+        while !rest.is_empty() {
+            let name = rest.iter().position(|b| *b == 0).unwrap() + 1; // (then its table's oid and its place there)
+            types.push(named(&rest[name + 6..name + 10]));
+            rest = &rest[name + 18..];
+        }
+        types
     }
 
     #[cfg(unix)]
@@ -1136,7 +1158,7 @@ mod tests {
     /// The tables the tests below describe and run over.
     #[cfg(unix)]
     const TABLES: [&str; 2] = [
-        "CREATE TABLE p (i INT PRIMARY KEY, b BIGINT, si SMALLINT, s TEXT, n NUMERIC(10, 2), d DATE, t TIMESTAMP, iv INTERVAL, u UUID, j JSONB, y BYTEA, bo BOOLEAN, tags TEXT[], ia INT[])",
+        "CREATE TABLE p (i INT PRIMARY KEY, b BIGINT, si SMALLINT, s TEXT, n NUMERIC(10, 2), d DATE, t TIMESTAMP, iv INTERVAL, u UUID, j JSONB, y BYTEA, bo BOOLEAN, tags TEXT[], ia INT[], f DOUBLE PRECISION)",
         "CREATE TABLE q (i INT, s TEXT, x INT)",
     ];
 
@@ -1167,6 +1189,23 @@ mod tests {
             ("SELECT t + $1, iv * $2 FROM p", "interval float8", "timestamp interval"),
             ("SELECT i + $1, si * $2 FROM p WHERE b > $3 + 1", "int4 int2 int4", "int4 int2"),
             ("SELECT $1, $2::int[]", "text _int4", "text _int4"),
+            // (of two places, the first that types it, in the order Postgres reads them: FROM, the items, WHERE, ORDER BY)
+            ("SELECT i FROM p WHERE b >= $1 AND b < $1 + 100", "int8", "int4"),
+            ("SELECT i FROM p WHERE n >= $1 AND n < $1 + 10", "numeric", "int4"),
+            ("SELECT i FROM p WHERE d BETWEEN $1 AND $1 + 6", "date", "int4"),
+            ("SELECT i FROM p WHERE f >= $1 AND f < $1 + 1", "float8", "int4"),
+            ("SELECT i FROM p WHERE t >= $1 AND t < $1 + interval '1 day'", "timestamp", "int4"),
+            ("SELECT i FROM p WHERE t BETWEEN $1 AND $1 + interval '7 days'", "timestamp", "int4"),
+            ("SELECT i FROM p WHERE iv >= $1 AND iv < $1 * 2", "interval", "int4"),
+            ("SELECT i FROM p WHERE b < $1 + 100 AND b >= $1", "int4", "int4"),
+            ("SELECT i FROM p WHERE b >= $1 AND b < $1 + $2", "int8 int8", "int4"),
+            ("SELECT i FROM p WHERE t >= $1 AND t < $1 + $2", "timestamp interval", "int4"),
+            ("SELECT * FROM (SELECT i FROM p WHERE b = $1) z WHERE i = $1", "int8", "int4"),
+            ("SELECT i + $1 FROM p WHERE b = $1", "int4", "int4"),
+            ("SELECT i FROM p WHERE b = $1 ORDER BY i + $1", "int8", "int4"),
+            ("SELECT i FROM p WHERE b = $1 OR $1::int IS NULL", "int8", "int4"),
+            ("SELECT i FROM p WHERE $1::int IS NULL OR b = $1", "int4", "int4"),
+            ("SELECT d + $1::interval FROM p", "interval", "timestamp"),
         ] {
             let split = |s: &str| if s == "no data" { vec![s.to_string()] } else { s.split(' ').map(String::from).collect() };
             assert_eq!(wire.described("", sql, &[]).await, (split(params), split(columns)), "{sql}");
@@ -1175,7 +1214,9 @@ mod tests {
         let (varchar, int4, int8) = (1043, 23, 20);
         assert_eq!(wire.described("", "INSERT INTO q (s, i) VALUES ($1, $2)", &[varchar]).await.0, ["varchar", "int4"]);
         assert_eq!(wire.described("", "SELECT i FROM p WHERE i = $1", &[int8]).await.0, ["int8"]);
-        assert_eq!(wire.described("", "SELECT $1", &[int4]).await, (vec!["int4".to_string()], vec!["int4".to_string()]));
+        for sql in ["SELECT $1", "VALUES ($1)", "UPDATE q SET x = x RETURNING x + $1"] {
+            assert_eq!(wire.described("", sql, &[int4]).await, (vec!["int4".to_string()], vec!["int4".to_string()]), "{sql}");
+        }
         wire.close();
     }
 
@@ -1189,6 +1230,7 @@ mod tests {
             wire.sql(table).await;
         }
         wire.sql("INSERT INTO p (i, s, tags, j) VALUES (1, 'a', ARRAY['x', 'y'], '{\"k\": 1}'), (2, 'b', ARRAY['y'], '{\"m\": 2}'), (3, 'c', NULL, NULL)").await;
+        wire.sql("UPDATE p SET b = 5000000050, t = '2024-01-01 10:00:00' WHERE i = 2").await;
         for (sql, values, rows) in [
             ("SELECT i FROM p ORDER BY i LIMIT $1 OFFSET $2", &["1", "1"][..], &["2"][..]),
             ("SELECT i FROM p WHERE i = ANY($1) ORDER BY i", &["{1,3}"], &["1", "3"]),
@@ -1197,9 +1239,17 @@ mod tests {
             ("SELECT i FROM p WHERE tags @> $1", &["{x}"], &["1"]),
             ("SELECT i FROM p WHERE j ? $1", &["m"], &["2"]),
             ("DELETE FROM p WHERE i = ANY($1) RETURNING s", &["{3}"], &["c"]),
+            ("SELECT i FROM p WHERE b >= $1 AND b < $1 + 100", &["5000000000"], &["2"]),
+            ("SELECT i FROM p WHERE t >= $1 AND t < $1 + interval '1 day'", &["2024-01-01"], &["2"]),
+            ("INSERT INTO p (i, tags, ia) VALUES (9, $1, $2) RETURNING tags", &["{a,\"b,c\",NULL}", "{1,2}"], &["{a,\"b,c\",NULL}"]),
         ] {
             assert_eq!(wire.untyped(sql, values).await, Ok(rows.iter().map(ToString::to_string).collect()), "{sql}");
         }
+        // (a list the client typed itself, in a row, in either format)
+        wire.ask(&[parse("ia", "INSERT INTO p (i, ia) VALUES ($1, $2) RETURNING ia", &[23, 1007]), SYNC]).await;
+        assert_eq!(wire.portal("ia", &[Some("10"), Some("{1,NULL}")]).await, (vec!["_int4".to_string()], Ok(vec!["{1,NULL}".to_string()])));
+        let seven = [1i32, 0, 23, 1, 1, 4, 7].map(i32::to_be_bytes).concat();
+        assert_eq!(wire.run("ia", 1, &[Some(&11i32.to_be_bytes()), Some(&seven)], 0).await, Ok(vec![vec![Some(b"{7}".to_vec())]]));
         wire.ask(&[parse("y", "INSERT INTO p (i, y) VALUES ($1, $2)", &[]), ('S', vec![])]).await;
         for (i, bytes) in [(4u32, &br"\x4142"[..]), (5, b"\0\xff")] {
             assert_eq!(wire.run("y", 1, &[Some(&i.to_be_bytes()), Some(bytes)], 0).await, Ok(vec![]));
@@ -1238,6 +1288,72 @@ mod tests {
         assert_eq!(wire.sql("SELECT count(*) FROM q").await, ["1"], "the refused write wrote nothing");
         assert_eq!(wire.described("again", "SELECT i FROM q", &[]).await.1, ["text"]);
         assert_eq!(wire.run("again", 0, &[], 1).await, Ok(vec![vec![Some(b"abcd".to_vec())]]));
+        wire.close();
+    }
+
+    /// What a run's values alone make of a column is no change of the statement's columns, by a portal's Describe as by the
+    /// statement's: a numeric is one whatever its digits, a list of floats one of floats, a date moved by whole days a
+    /// timestamp as by hours, and a whole number a write's RETURNING works out an int4.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_values_digits_change_no_column() {
+        let mut wire = Wire::open().await;
+        for table in TABLES {
+            wire.sql(table).await;
+        }
+        wire.sql("INSERT INTO p (i, d, f) VALUES (1, '2024-01-01', 2.5)").await;
+        wire.sql("INSERT INTO q (x) VALUES (1)").await;
+        let (int4, numeric, floats, numerics) = (23, 1700, 1022, 1231);
+        let runs: [(&str, &[u32], &str, &[(&str, &str)]); 7] = [
+            ("SELECT $1", &[numeric], "numeric", &[("1.5", "1.5"), ("100", "100")]),
+            ("VALUES ($1)", &[numeric], "numeric", &[("1.5", "1.5"), ("100", "100")]),
+            ("UPDATE q SET x = x RETURNING x + $1", &[numeric], "numeric", &[("1.5", "2.5"), ("100", "101")]),
+            ("SELECT i FROM p WHERE f = ANY($1)", &[floats], "int4", &[("{2.5,3}", "1"), ("{3}", "")]),
+            ("SELECT d + $1::interval FROM p", &[], "timestamp", &[("1 day", "2024-01-02 00:00:00"), ("1 hour", "2024-01-01 01:00:00")]),
+            ("UPDATE p SET s = 'x' RETURNING d + $1::interval", &[], "timestamp", &[("1 day", "2024-01-02 00:00:00"), ("1 hour", "2024-01-01 01:00:00")]),
+            ("INSERT INTO q (x) VALUES (9) RETURNING x / $1", &[int4], "int4", &[("2", "4"), ("3", "3")]),
+        ];
+        for (sql, given, column, values) in runs {
+            let rows = |row: &str| -> Result<Vec<String>, String> { Ok(if row.is_empty() { vec![] } else { vec![row.to_string()] }) };
+            for first in [0, 1] {
+                wire.ask(&[parse("", sql, given), SYNC]).await; // (described by its first portal, with either value)
+                for (value, row) in [values[first], values[1 - first]] {
+                    assert_eq!(wire.portal("", &[Some(value)]).await, (vec![column.to_string()], rows(row)), "{sql} {value}, the portal's");
+                }
+            }
+            assert_eq!(wire.described("", sql, given).await.1, [column], "{sql}");
+            for &(value, row) in values {
+                let ran: Result<Vec<String>, String> = wire.run("", 0, &[Some(value.as_bytes())], 0).await.map(|rows| rows.into_iter().map(|row| String::from_utf8(row[0].clone().unwrap()).unwrap()).collect());
+                assert_eq!(ran, rows(row), "{sql} {value}, the statement's");
+            }
+        }
+        for given in [floats, numerics] {
+            wire.ask(&[parse("", "SELECT $1", &[given]), SYNC]).await;
+            let (whole, ran) = wire.portal("", &[Some("{1,2}")]).await;
+            assert!(ran.is_ok() && whole != ["_int8"], "{given}: {whole:?} {ran:?}");
+            assert_eq!(wire.run("", 0, &[Some(b"{1.5,2}")], 0).await.map(|rows| rows.len()), Ok(1), "{given}, a fraction after whole ones");
+            assert_eq!(wire.described("", "SELECT $1", &[given]).await.1, whole);
+        }
+        wire.close();
+    }
+
+    /// A WITH that writes and answers other columns than its client was told is refused before it writes, and the parts whose
+    /// rows only its next part reads are asked nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_writing_with_is_refused_before_it_writes() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE w (a INT)").await;
+        let int4 = vec!["int4".to_string()];
+        assert_eq!(wire.described("all", "WITH n AS (INSERT INTO w (a) VALUES ($1) RETURNING *) SELECT * FROM n", &[]).await, (int4.clone(), int4));
+        assert_eq!(wire.described("count", "WITH n AS (INSERT INTO w (a) VALUES ($1) RETURNING a, a * 2 AS twice) SELECT count(*) FROM n", &[]).await.1, ["int8"]);
+        for name in ["all", "count"] {
+            assert!(wire.run(name, 0, &[Some(b"1")], 0).await.is_ok(), "{name}");
+        }
+        wire.sql("ALTER TABLE w ADD COLUMN z INT").await;
+        assert_eq!(wire.run("all", 0, &[Some(b"2")], 0).await, Err("0A000".to_string()));
+        assert_eq!(wire.sql("SELECT count(*) FROM w").await, ["2"], "the refused one wrote nothing");
+        assert_eq!(wire.run("count", 0, &[Some(b"3")], 0).await, Ok(vec![vec![Some(b"1".to_vec())]]));
         wire.close();
     }
 

@@ -64,6 +64,9 @@ pub type Promise = Arc<dyn Fn(&Schema) -> bool + Send + Sync>;
 /// altered since) is refused before it writes anything.
 pub fn promised<F: Future>(told: Promise, go: F) -> impl Future<Output = F::Output> { PROMISED.scope(told, go) }
 
+/// What the client of the prepared write being run was told, if it was (`with_writes::run` asks it of a whole WITH).
+pub fn promise() -> Option<Promise> { PROMISED.try_with(Clone::clone).ok() }
+
 /// The refusal of a prepared statement whose columns changed since its client was told them, in Postgres's words.
 pub fn changed() -> anyhow::Error { crate::codes::coded("0A000", "cached plan must not change result type") }
 
