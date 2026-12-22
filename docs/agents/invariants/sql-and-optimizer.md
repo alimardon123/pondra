@@ -235,18 +235,18 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    otherwise every condition runs on every row. `InTurn` runs the conditions on the whole batch while they keep more
    than a fifth of its rows (a mask, ANDed), then on the rows left (their indices, each condition's own columns taken).
    A row's answer is the same, no condition runs on a row it didn't before (no error the written order hid shows up),
-   and the conditions keep their written order. `Turns`, last of the physical rules, wraps each filter of two or more
-   conditions in an `InTurnExec`, which is that filter to everything that looks at a plan (its downcasts through
-   `downcast_delegate`, its name, its EXPLAIN text, its properties and estimates) and runs it with `InTurn` for its
-   predicate. It replaces `AndsOnce`'s right-deep ANDs. q6's five conditions: 14.2-17.8 ns a row as DataFusion plans
-   them, 8.5-10.0 right-deep, 4.9-5.6 in turn. In a node, hot, TPC-H SF10: q6 0.65x, q12 0.64x, q19 0.82x, the other
+   and the conditions keep their written order. `Turns`, last of the physical rules, has each filter of two or more
+   conditions run with `InTurn` for its predicate, and it stays the filter it was to everything that looks at a plan:
+   `shown::ShownExec`, which 481 and 520 use too, answers with the operator's own downcasts (`downcast_delegate`), name,
+   EXPLAIN text, properties and estimates, and a rule says only how it runs (`shown::Runs`). It replaces `AndsOnce`'s
+   right-deep ANDs. q6's five conditions: 14.2-17.8 ns a row as DataFusion plans them, 8.5-10.0 right-deep, 4.9-5.6 in turn. In a node, hot, TPC-H SF10: q6 0.65x, q12 0.64x, q19 0.82x, the other
    12 it touches level; TPC-DS SF1 0.98x in all (q28 0.53x); SF10 the same within the noise (the 34 that swung, cold:
    0.97x, 0.87x to 1.03x each); every answer the same (`logs/round36/in-turn-2026-12-01.txt`).
    `cargo test --lib in_turn::`
 481. **A partial aggregate finds few groups with a table of its own** (`few_groups.rs`). DataFusion finds the group of
    a row of two or more keys a column at a time (a hash of each, a probe, each column compared in its own pass), and
    of one string key by its bytes: TPC-H q1's `GROUP BY l_returnflag, l_linestatus` took 14.6 ns a row at SF10, a
-   third of the query. `FewGroupsExec` reads each key as one 128-bit word (a fixed-width value's bits, a string of 12
+   third of the query. `few_groups::Few` reads each key as one 128-bit word (a fixed-width value's bits, a string of 12
    bytes or fewer its view, which holds all of it; NULL a word no value has) and finds the group with one hash and one
    probe of a table that stays in cache; the accumulators are DataFusion's own, made as it makes them, taking the same
    rows, arguments and filters. Past `MOST` (8,192) groups, once more than half of 4,096 or more rows began a group of
@@ -254,16 +254,25 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    longer than 12 bytes, or where the memory pool refuses the table's growth, the groups so far go up as they are and
    the rest of the input, that batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds
    to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
-   physical rules, wraps a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
+   physical rules, does so for a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
    filter and no DISTINCT or ordered aggregate, whose keys are fixed-width, boolean or view columns, two or more of
-   them or one string (one fixed-width key DataFusion finds about as fast); the wrapper is that aggregate to
-   everything that looks at a plan, as `in_turn::InTurnExec` is its filter. TPC-H SF10 hot, both nodes up and
+   them or one string (one fixed-width key DataFusion finds about as fast); it stays that aggregate to everything that
+   looks at a plan (`shown`, 480). TPC-H SF10 hot, both nodes up and
    interleaved in both orders: q1 0.89-0.92x with the rule on against off in one program (0.93x against main); q4, q5
    and q21 (which it takes or hands on) 0.98-1.01x; q3, q7, q9, q12, q16, q20 and q22 level within their A/A spread.
    TPC-DS SF1 0.995x over the 99, the ten it flagged level when run 41 times in both orders, every answer the same;
    SF10, one node at a time, 0.973x over the 99, q01 0.955x. Against main, q5 read 1.05x where the rule on and off in
    one program read 0.99x: two programs differ by where their code lands, so a few percent is settled within one.
    `cargo test --lib few_groups::`
+520. **No part of a join waits for a part nobody reads** (`one_report.rs`). A hash join that builds one table for all its
+   parts tells its keys to its other side's scans (a dynamic filter), and in DataFusion each part waits until every one
+   has said the table is built. A part of an outer join with no rows to join drops its other side unread, and with it
+   one part of such a join within: the others waited for ever, with nothing running (12-22: `a JOIN (SELECT … FROM small
+   JOIN big …)` with both sides of the outer join hashed in parts). All parts share one table, so the first says all
+   there is. `OneReport`, last of the physical rules and of a spread step's (`spmd::filtered`), has such a join run over
+   an other side that says it is one part, so DataFusion waits for one report. LEFT, FULL, LEFT SEMI, LEFT ANTI and LEFT
+   MARK joins count their parts for the rows without a match too and stay as they are: an exchange that reads all their
+   parts always stands above them. `cargo test --lib one_report::`, tests/forms/joins_in_parts.slt
 486. **A query wrapped whole answers in its own order** (`wrap_order.rs`, L2's doors' `AT` wrap). `SELECT * FROM (q) AS s`
    or `SELECT * FROM (q) AT (…) AS s`, with nothing else around it, says q's ORDER BY again outside (a selected key by its
    column, a position as it is, another key selected under `__pondra_order_N` and left out by `* EXCLUDE`), because

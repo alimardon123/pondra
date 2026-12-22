@@ -1882,6 +1882,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(Arc::new(crate::held::HeldValues)); // (after the exchanges: its pair goes around the aggregate, above them)
     rules.push(Arc::new(crate::held::Windows)); // (last: nothing after it moves a window)
     rules.push(looked(Arc::new(crate::few_groups::FewGroups::default()))); // (after it: a partial aggregate's groups found with a table of its own while they're few, once nothing moves it)
+    rules.push(looked(Arc::new(crate::one_report::OneReport))); // (last: the joins have their filters and are where they will run)
     let post = rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len());
     rules.insert(post + 1, looked(Arc::new(crate::keys_below::KeysUnused))); // (a `KeysExec` no filter came down to goes again)
     rules.insert(post, Arc::new(crate::keys_below::KeysBelow::default())); // (just before: the joins' dynamic filters come down to it)

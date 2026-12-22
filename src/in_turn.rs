@@ -13,10 +13,8 @@
 //! by a zero an earlier condition rules out) shows up that the written order hid, and the conditions keep their
 //! written order.
 //!
-//! `InTurnExec` runs the filter it was made from with `InTurn` for its predicate, and is that filter to everything
-//! that looks at a plan: its downcasts (`downcast_delegate`), its name, its text in EXPLAIN, its properties (the
-//! constants and equal columns a filter's `=`s give) and its estimates. `Turns` wraps each filter of two or more
-//! conditions, last of the physical rules, where the filters are where they will run.
+//! `Turns` has each filter of two or more conditions run with `InTurn` for its predicate, last of the physical rules,
+//! where the filters are where they will run. To everything that looks at a plan it stays the filter it was (`shown`).
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
 use datafusion::arrow::buffer::{BooleanBuffer, MutableBuffer};
@@ -31,15 +29,8 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
-use datafusion::physical_plan::filter_pushdown::{ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation};
-use datafusion::physical_plan::metrics::MetricsSet;
-use datafusion::physical_plan::execution_plan::CardinalityEffect;
-use datafusion::physical_plan::{
-    ChildStats, ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, InputDistributionRequirements, PhysicalExpr, PlanProperties,
-    ReplaceChildrenOptions, SendableRecordBatchStream, Statistics, StatisticsArgs,
-};
-use datafusion::physical_expr::OrderingRequirements;
-use std::any::Any;
+use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use crate::shown::{in_place, ShownExec};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -190,162 +181,30 @@ impl PhysicalExpr for InTurn {
     }
 }
 
-/// A filter run with its conditions in turn, and shown as the filter it was made from (the module's doc).
-#[derive(Debug)]
-pub struct InTurnExec {
-    shown: Arc<dyn ExecutionPlan>,
-    runs: Arc<dyn ExecutionPlan>,
-}
-
-impl InTurnExec {
-    /// `filter` (a `FilterExec`) with its conditions in turn; None for one of fewer than two conditions.
-    pub fn of(filter: Arc<dyn ExecutionPlan>) -> Result<Option<Self>> {
-        let Some(f) = filter.downcast_ref::<FilterExec>() else { return Ok(None) };
-        let terms: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(f.predicate()).into_iter().cloned().collect();
-        if terms.len() < 2 {
-            return Ok(None);
-        }
-        let runs = Arc::new(FilterExecBuilder::from(f).with_predicate(Arc::new(InTurn::new(terms)?)).build()?);
-        Ok(Some(InTurnExec { shown: filter, runs }))
+/// `filter` (a `FilterExec`) with its conditions in turn; None for one of fewer than two conditions, or another operator.
+fn turned(filter: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(f) = filter.downcast_ref::<FilterExec>() else { return Ok(None) };
+    let terms: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(f.predicate()).into_iter().cloned().collect();
+    if terms.len() < 2 {
+        return Ok(None);
     }
-}
-
-impl DisplayAs for InTurnExec {
-    fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        self.shown.fmt_as(t, f)
-    }
-}
-
-impl ExecutionPlan for InTurnExec {
-    fn name(&self) -> &str {
-        self.shown.name()
-    }
-
-    fn downcast_delegate(&self) -> Option<&dyn ExecutionPlan> {
-        Some(self.shown.as_ref())
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        self.shown.properties()
-    }
-
-    fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
-        self.shown.apply_expressions(f)
-    }
-
-    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
-        self.shown.input_distribution_requirements()
-    }
-
-    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
-        self.shown.required_input_ordering()
-    }
-
-    fn maintains_input_order(&self) -> Vec<bool> {
-        self.shown.maintains_input_order()
-    }
-
-    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        self.shown.benefits_from_input_partitioning()
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        self.shown.children()
-    }
-
-    /// The filter over `children`, in turn again (a fresh run's metrics too: `reset_state` comes here).
-    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
-        let filter = self.shown.clone().replace_children(children, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))?;
-        Ok(match InTurnExec::of(filter.clone())? {
-            Some(again) => Arc::new(again),
-            None => filter,
-        })
-    }
-
-    fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        self.runs.execute(partition, context)
-    }
-
-    fn metrics(&self) -> Option<MetricsSet> {
-        self.runs.metrics()
-    }
-
-    #[allow(deprecated)]
-    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
-        self.shown.partition_statistics(partition)
-    }
-
-    fn statistics_from_inputs(&self, input_stats: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
-        self.shown.statistics_from_inputs(input_stats, args)
-    }
-
-    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
-        self.shown.child_stats_requests(partition)
-    }
-
-    fn supports_limit_pushdown(&self) -> bool {
-        self.shown.supports_limit_pushdown()
-    }
-
-    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        let filter = self.shown.with_fetch(limit)?;
-        Some(match InTurnExec::of(filter.clone()).ok()? {
-            Some(again) => Arc::new(again),
-            None => filter,
-        })
-    }
-
-    fn fetch(&self) -> Option<usize> {
-        self.shown.fetch()
-    }
-
-    fn cardinality_effect(&self) -> CardinalityEffect {
-        self.shown.cardinality_effect()
-    }
-
-    /// A filter offered from above goes on to the scans below as through the filter it is (a join's filter within a
-    /// spread step, `spmd::filtered`: DataFusion's Post pushdown, after this module's rule), and the filter's own
-    /// conditions as the filter's go.
-    fn gather_filters_for_pushdown(&self, phase: FilterPushdownPhase, parent_filters: Vec<Arc<dyn PhysicalExpr>>, config: &ConfigOptions) -> Result<FilterDescription> {
-        self.shown.gather_filters_for_pushdown(phase, parent_filters, config)
-    }
-
-    /// As the filter takes what its input took; a filter it then makes anew runs in turn again.
-    fn handle_child_pushdown_result(&self, phase: FilterPushdownPhase, child_pushdown_result: ChildPushdownResult, config: &ConfigOptions) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
-        let mut done = self.shown.handle_child_pushdown_result(phase, child_pushdown_result, config)?;
-        if let Some(node) = done.updated_node.take() {
-            done.updated_node = Some(match InTurnExec::of(node.clone())? {
-                Some(again) => Arc::new(again),
-                None => node,
-            });
-        }
-        Ok(done)
-    }
+    Ok(Some(Arc::new(FilterExecBuilder::from(f).with_predicate(Arc::new(InTurn::new(terms)?)).build()?)))
 }
 
 /// Each filter of two or more conditions runs them in turn (the module's doc).
 #[derive(Debug)]
 pub struct Turns;
 
-/// It turns a filter of two or more terms and nothing else (`InTurnExec::of`).
+/// It turns a filter of two or more terms and nothing else (`turned`).
 impl crate::optimize::PhysicalLooks for Turns {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
-        crate::optimize::any_exec(plan, &mut |p| !(p.as_ref() as &dyn Any).is::<InTurnExec>() && p.downcast_ref::<FilterExec>().is_some_and(|f| split_conjunction(f.predicate()).len() > 1))
+        crate::optimize::any_exec(plan, &mut |p| ShownExec::is(p).is_none() && p.downcast_ref::<FilterExec>().is_some_and(|f| split_conjunction(f.predicate()).len() > 1))
     }
 }
 
 impl PhysicalOptimizerRule for Turns {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| {
-            if (p.as_ref() as &dyn Any).is::<InTurnExec>() {
-                return Ok(Transformed::no(p));
-            }
-            Ok(match InTurnExec::of(p.clone())? {
-                Some(t) => Transformed::yes(Arc::new(t) as Arc<dyn ExecutionPlan>),
-                None => Transformed::no(p),
-            })
-        })
-        .data()
+        crate::shown::each(plan, &|p| in_place(turned, p))
     }
 
     fn name(&self) -> &str {
@@ -406,7 +265,7 @@ mod tests {
     }
 
     fn in_turn_filters(plan: &Arc<dyn ExecutionPlan>) -> usize {
-        let here = usize::from((plan.as_ref() as &dyn Any).is::<InTurnExec>());
+        let here = usize::from(ShownExec::is(plan).is_some() && plan.downcast_ref::<FilterExec>().is_some());
         here + plan.children().into_iter().map(in_turn_filters).sum::<usize>()
     }
 
@@ -485,12 +344,12 @@ mod tests {
         })
         .unwrap();
         let found = found.expect("a filter");
-        let wrapped: Arc<dyn ExecutionPlan> = Arc::new(InTurnExec::of(found.clone()).unwrap().expect("two conditions"));
+        let wrapped: Arc<dyn ExecutionPlan> = Turns.optimize(found.clone(), &ConfigOptions::default()).unwrap();
         assert!(wrapped.downcast_ref::<FilterExec>().is_some());
         assert_eq!(wrapped.name(), "FilterExec");
         assert!(Arc::ptr_eq(wrapped.properties(), found.properties()));
         assert_eq!(displayable(wrapped.as_ref()).one_line().to_string(), displayable(found.as_ref()).one_line().to_string());
-        let is_turn = |p: &Arc<dyn ExecutionPlan>| (p.as_ref() as &dyn Any).is::<InTurnExec>();
+        let is_turn = |p: &Arc<dyn ExecutionPlan>| ShownExec::is(p).is_some();
         assert!(is_turn(&wrapped.clone().reset_state().unwrap()));
         let children = found.children().into_iter().cloned().collect();
         assert!(is_turn(&wrapped.clone().replace_children(children, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute)).unwrap()));
@@ -525,7 +384,7 @@ mod tests {
         })
         .unwrap();
         let found = found.expect("a filter");
-        let wrapped: Arc<dyn ExecutionPlan> = Arc::new(InTurnExec::of(found.clone()).unwrap().expect("two conditions"));
+        let wrapped: Arc<dyn ExecutionPlan> = Turns.optimize(found.clone(), &ConfigOptions::default()).unwrap();
         let walk = |p: &Arc<dyn ExecutionPlan>, part: Option<usize>| StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new().with_partition(part)).unwrap();
         let whole = walk(&wrapped, None);
         assert!(whole.num_rows.get_value().is_some(), "its rows are known: {whole:?}");

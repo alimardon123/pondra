@@ -185,6 +185,8 @@ host engine
 hot engine
 in_task engine
 in_turn engine
+shown engine
+one_report engine
 index engine
 intervals engine
 interval_text engine

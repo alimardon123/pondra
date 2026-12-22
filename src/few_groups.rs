@@ -13,11 +13,10 @@
 //! aggregate: a partial aggregate may send a group up more than once (DataFusion's does when memory runs short), and
 //! the final one merges them.
 //!
-//! `FewGroupsExec` is the partial aggregate it was made from to everything that looks at a plan (its downcasts, name,
-//! text, properties), as `in_turn::InTurnExec` is its filter. `FewGroups` wraps each partial aggregate of one grouping
-//! set, of input in no order, with no limit, no dynamic filter and no DISTINCT or ordered aggregate, whose keys are of
-//! the types `Kind` takes and are two or more columns or a string one (one fixed-width key DataFusion finds about as
-//! fast); last of the physical rules.
+//! `FewGroups` has each partial aggregate of one grouping set run so, of input in no order, with no limit, no dynamic
+//! filter and no DISTINCT or ordered aggregate, whose keys are of the types `Kind` takes and are two or more columns or a
+//! string one (one fixed-width key DataFusion finds about as fast); last of the physical rules. To everything that looks
+//! at a plan it stays the partial aggregate it was (`shown`).
 
 use datafusion::arrow::array::{Array, ArrayData, ArrayRef, AsArray, BinaryViewArray, BooleanArray, RecordBatch};
 use datafusion::arrow::buffer::{BooleanBuffer, MutableBuffer, NullBuffer};
@@ -30,18 +29,16 @@ use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::GroupsAccumulatorAdapter;
-use datafusion::physical_expr::OrderingRequirements;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{aggregate_expressions, evaluate_group_by, AggregateExec, AggregateMode};
-use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    ChildStats, ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, InputDistributionRequirements, InputOrderMode, PhysicalExpr,
-    PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream, Statistics, StatisticsArgs,
+    ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, InputOrderMode, PhysicalExpr, PlanProperties, ReplaceChildrenOptions,
+    SendableRecordBatchStream,
 };
+use crate::shown::{Runs, ShownExec};
 use futures::{StreamExt, TryStreamExt};
-use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 /// Groups a partial aggregate keeps in its own table before it hands the rest of its input on: past them the table
@@ -420,11 +417,9 @@ impl ExecutionPlan for Rest {
     }
 }
 
-/// A partial aggregate whose groups are found with a table of its own while they are few, shown as the aggregate it
-/// was made from (the module's doc).
+/// How a partial aggregate runs whose groups are found with a table of its own while they are few (the module's doc).
 #[derive(Debug)]
-pub struct FewGroupsExec {
-    shown: Arc<dyn ExecutionPlan>,
+struct Few {
     kinds: Vec<Kind>,
     most: usize,
     metrics: ExecutionPlanMetricsSet,
@@ -432,10 +427,10 @@ pub struct FewGroupsExec {
     handed: Arc<Mutex<Vec<Arc<dyn ExecutionPlan>>>>,
 }
 
-impl FewGroupsExec {
+impl Few {
     /// `plan` (a partial `AggregateExec` the module's doc names) with groups found here while there are `most` or
     /// fewer; None for any other plan.
-    pub fn of(plan: Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Self>> {
+    fn of(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Arc<dyn Runs>>> {
         let Some(a) = plan.downcast_ref::<AggregateExec>() else { return Ok(None) };
         let g = a.group_expr();
         if *a.mode() != AggregateMode::Partial
@@ -453,11 +448,11 @@ impl FewGroupsExec {
         if kinds.len() < 2 && kinds != [Kind::View] {
             return Ok(None);
         }
-        Ok(Some(FewGroupsExec { shown: plan, kinds, most, metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
+        Ok(Some(Arc::new(Few { kinds, most, metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() })))
     }
 
-    fn run(&self, partition: usize, ctx: &Arc<TaskContext>) -> Result<Run> {
-        let Some(a) = self.shown.downcast_ref::<AggregateExec>() else { return internal_err!("few groups of no aggregate") };
+    fn run(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: &Arc<TaskContext>) -> Result<Run> {
+        let Some(a) = shown.downcast_ref::<AggregateExec>() else { return internal_err!("few groups of no aggregate") };
         let args = aggregate_expressions(a.aggr_expr(), a.mode(), a.group_expr().num_group_exprs())?;
         let accs = a
             .aggr_expr()
@@ -467,7 +462,7 @@ impl FewGroupsExec {
             .map(|((e, args), filter)| Ok(Acc { args, filter: filter.clone(), groups: accumulator(e)? }))
             .collect::<Result<Vec<_>>>()?;
         Ok(Run {
-            shown: self.shown.clone(),
+            shown: shown.clone(),
             kinds: self.kinds.clone(),
             table: Table::new(),
             accs,
@@ -479,62 +474,15 @@ impl FewGroupsExec {
     }
 }
 
-impl DisplayAs for FewGroupsExec {
-    fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        self.shown.fmt_as(t, f)
-    }
-}
-
-impl ExecutionPlan for FewGroupsExec {
-    fn name(&self) -> &str {
-        self.shown.name()
+impl Runs for Few {
+    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+        Few::of(plan, self.most)
     }
 
-    fn downcast_delegate(&self) -> Option<&dyn ExecutionPlan> {
-        Some(self.shown.as_ref())
-    }
-
-    fn properties(&self) -> &Arc<PlanProperties> {
-        self.shown.properties()
-    }
-
-    fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
-        self.shown.apply_expressions(f)
-    }
-
-    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
-        self.shown.input_distribution_requirements()
-    }
-
-    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
-        self.shown.required_input_ordering()
-    }
-
-    fn maintains_input_order(&self) -> Vec<bool> {
-        self.shown.maintains_input_order()
-    }
-
-    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        self.shown.benefits_from_input_partitioning()
-    }
-
-    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        self.shown.children()
-    }
-
-    /// The aggregate over `children`, its groups found here again (a fresh run's metrics too: `reset_state` comes here).
-    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
-        let agg = self.shown.clone().replace_children(children, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))?;
-        Ok(match FewGroupsExec::of(agg.clone(), self.most)? {
-            Some(again) => Arc::new(again),
-            None => agg,
-        })
-    }
-
-    fn execute(&self, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let mut input = self.shown.children()[0].execute(partition, ctx.clone())?;
-        let mut run = self.run(partition, &ctx)?;
-        let (shown, schema, most, size) = (self.shown.clone(), self.shown.schema(), self.most, ctx.session_config().batch_size());
+    fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let mut input = shown.children()[0].execute(partition, ctx.clone())?;
+        let mut run = self.run(shown, partition, &ctx)?;
+        let (shown, schema, most, size) = (shown.clone(), shown.schema(), self.most, ctx.session_config().batch_size());
         let handed = MetricBuilder::new(&self.metrics).counter("handed_on", partition);
         let groups = MetricBuilder::new(&self.metrics).counter("groups", partition);
         let elapsed = run.baseline.elapsed_compute().clone();
@@ -582,23 +530,6 @@ impl ExecutionPlan for FewGroupsExec {
         }
         Some(all)
     }
-
-    #[allow(deprecated)]
-    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
-        self.shown.partition_statistics(partition)
-    }
-
-    fn statistics_from_inputs(&self, input_stats: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
-        self.shown.statistics_from_inputs(input_stats, args)
-    }
-
-    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
-        self.shown.child_stats_requests(partition)
-    }
-
-    fn cardinality_effect(&self) -> CardinalityEffect {
-        self.shown.cardinality_effect()
-    }
 }
 
 /// Each partial aggregate the module's doc names finds its groups with a table of its own while they are `most` or
@@ -614,25 +545,16 @@ impl Default for FewGroups {
     }
 }
 
-/// It changes a partial aggregate `FewGroupsExec::of` takes and nothing else (a look that fails says yes: the rule fails as it did).
+/// It changes a partial aggregate `Few::of` takes and nothing else (a look that fails says yes: the rule fails as it did).
 impl crate::optimize::PhysicalLooks for FewGroups {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
-        crate::optimize::any_exec(plan, &mut |p| !(p.as_ref() as &dyn Any).is::<FewGroupsExec>() && FewGroupsExec::of(Arc::clone(p), self.most).map_or(true, |f| f.is_some()))
+        crate::optimize::any_exec(plan, &mut |p| ShownExec::is(p).is_none() && Few::of(p, self.most).map_or(true, |f| f.is_some()))
     }
 }
 
 impl PhysicalOptimizerRule for FewGroups {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| {
-            if (p.as_ref() as &dyn Any).is::<FewGroupsExec>() {
-                return Ok(Transformed::no(p));
-            }
-            Ok(match FewGroupsExec::of(p.clone(), self.most)? {
-                Some(f) => Transformed::yes(Arc::new(f) as Arc<dyn ExecutionPlan>),
-                None => Transformed::no(p),
-            })
-        })
-        .data()
+        crate::shown::each(plan, &|p| Few::of(p, self.most))
     }
 
     fn name(&self) -> &str {
@@ -709,14 +631,19 @@ mod tests {
         ctx
     }
 
+    /// Whether this aggregate finds its groups here.
+    fn is_few(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        ShownExec::is(plan).is_some() && plan.downcast_ref::<AggregateExec>().is_some()
+    }
+
     fn few(plan: &Arc<dyn ExecutionPlan>) -> usize {
-        let here = usize::from((plan.as_ref() as &dyn Any).is::<FewGroupsExec>());
+        let here = usize::from(is_few(plan));
         here + plan.children().into_iter().map(few).sum::<usize>()
     }
 
     /// The rows each aggregate whose groups are found here says it sent up, with those of the aggregates it handed on to.
     fn sent(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
-        let here = (plan.as_ref() as &dyn Any).is::<FewGroupsExec>().then(|| plan.metrics().and_then(|m| m.output_rows()).unwrap_or(0));
+        let here = is_few(plan).then(|| plan.metrics().and_then(|m| m.output_rows()).unwrap_or(0));
         here.into_iter().chain(plan.children().into_iter().flat_map(sent)).collect()
     }
 
@@ -748,8 +675,8 @@ mod tests {
         let plan = ctx.sql("SELECT s, n, count(*) FROM t WHERE a < 1500 GROUP BY s, n").await.unwrap().create_physical_plan().await.unwrap();
         let mut found: Option<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> = None;
         plan.apply(|p| {
-            if let Some(f) = (p.as_ref() as &dyn Any).downcast_ref::<FewGroupsExec>() {
-                found = Some((p.clone(), f.shown.clone()));
+            if let Some(f) = ShownExec::is(p).filter(|_| is_few(p)) {
+                found = Some((p.clone(), f.shown().clone()));
                 return Ok(TreeNodeRecursion::Stop);
             }
             Ok(TreeNodeRecursion::Continue)
