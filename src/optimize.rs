@@ -1709,8 +1709,13 @@ fn marked(e: Expr, input: &mut LogicalPlan, config: &dyn OptimizerConfig) -> Res
 /// has none.
 fn filter_marked(f: &Filter, config: &dyn OptimizerConfig) -> Result<Option<LogicalPlan>> {
     let terms = split_conjunction(&f.predicate);
-    let whole = |e: &Expr| matches!(e, Expr::InSubquery(_)) || matches!(e, Expr::Not(e) if matches!(e.as_ref(), Expr::InSubquery(_)));
-    let tells = |e: &Expr| !whole(e) && nulls_tell(e); // (a whole term is a semi or an anti join of DataFusion's)
+    // (a whole term is a semi or an anti join of DataFusion's. Not a constant's, `1 NOT IN (SELECT y …)`: the anti join's only
+    // condition is then the subquery's own, `y = 1`, which filters it before the join can see a NULL among its rows)
+    let whole = |e: &Expr| match e {
+        Expr::InSubquery(x) => !x.subquery.outer_ref_columns.is_empty() || x.expr.any_column_refs(),
+        _ => false,
+    };
+    let tells = |e: &Expr| !(whole(e) || matches!(e, Expr::Not(e) if whole(e))) && nulls_tell(e);
     if !terms.iter().any(|e| tells(e)) {
         return Ok(None);
     }
