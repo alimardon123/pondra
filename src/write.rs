@@ -1067,7 +1067,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 let on = match oc.conflict_target {
                     None => vec![],
                     Some(ast::ConflictTarget::Columns(c)) => c.iter().map(ident).collect(),
-                    Some(_) => return Some(Stmt::Invalid("ON CONFLICT ON CONSTRAINT: name the columns instead, ON CONFLICT (id) …".into())),
+                    Some(_) => return Some(Stmt::Refused("0A000", "ON CONFLICT ON CONSTRAINT: name the columns instead, ON CONFLICT (id) …".into())),
                 };
                 let update = match oc.action {
                     ast::OnConflictAction::DoNothing => None,
