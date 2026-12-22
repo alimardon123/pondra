@@ -6,9 +6,10 @@
 //! (`pg_text.rs`, `pg_formats.rs`); this file is only how they meet DataFusion.
 
 use crate::pg_json::is_text;
+use crate::pg_formats::numbers::{Number, Template};
 use crate::{pg_formats, pg_text};
 use datafusion::arrow::array::builder::{ListBuilder, StringBuilder};
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array, StringArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Int32Array, Int64Array, StringArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, TimeUnit};
 use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
@@ -16,7 +17,7 @@ use datafusion::common::{exec_err, Result, ScalarValue, UnnestOptions};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::{MemTable, ViewTable};
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, DocSection, Documentation, Expr, LogicalPlanBuilder, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, Coercion, ColumnarValue, DocSection, Documentation, Expr, LogicalPlanBuilder, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, TypeSignatureClass, Volatility};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast;
 use std::ops::ControlFlow;
@@ -88,9 +89,10 @@ pub(crate) fn function(name: &'static str, signature: Signature, returns: fn(&[D
 
 /// `function`, with its line in the list of functions (`pondra.functions`): what it answers, and how it is called.
 pub(crate) fn listed(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, [about, example]: [&str; 2], body: impl Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    let docs = Documentation::builder(DocSection { include: true, label: "Postgres", description: None }, about, example).build();
-    ScalarUDF::new_from_impl(PgFn { name, signature, returns, body: Arc::new(body), marks: None, follows: false, docs: Some(docs) })
+    ScalarUDF::new_from_impl(PgFn { name, signature, returns, body: Arc::new(body), marks: None, follows: false, docs: Some(said(about, example)) })
 }
+
+fn said(about: &str, example: &str) -> Documentation { Documentation::builder(DocSection { include: true, label: "Postgres", description: None }, about, example).build() }
 
 /// `function`, whose answers are JSON text marked `mark` ("json" or "jsonb"): the column they make is sent as that type.
 pub(crate) fn marked(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, mark: Option<&'static str>, body: impl Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
@@ -167,6 +169,7 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(listed("num_nulls", Signature::variadic_any(Volatility::Immutable), |_| DataType::Int32, ["How many of the arguments are NULL.", "num_nulls(a, b, …)"], |a, n| Ok(nulls(a, n, true))));
     ctx.register_udf(listed("num_nonnulls", Signature::variadic_any(Volatility::Immutable), |_| DataType::Int32, ["How many of the arguments are not NULL.", "num_nonnulls(a, b, …)"], |a, n| Ok(nulls(a, n, false))));
     crate::intervals::justifies().into_iter().for_each(|f| ctx.register_udf(f)); // justify_hours(i), justify_days(i), justify_interval(i)
+    ctx.register_udf(ScalarUDF::new_from_impl(ToNumber::new()));
     ctx.register_udf(crate::pg_regex::matches()); // (the list `regexp_matches(…)` is the rows of: `dialect_fns::call`, `from_calls`)
     ctx.register_udf(function("pondra_options", pure(2), |_| DataType::new_list(DataType::Utf8, true), options));
     ctx.register_udtf("pg_partition_tree", Arc::new(PartitionTree)); // (nothing here is partitioned: see `PartitionTree`)
@@ -175,7 +178,7 @@ pub fn register(ctx: &SessionContext) {
     for (name, kind) in [("to_char", Kind::Char), ("to_date", Kind::Date), ("to_timestamp", Kind::Timestamp)] {
         if let Ok(inner) = ctx.udf(name) {
             let zone = crate::zones::elsewhere(ctx.copied_config().options());
-            ctx.register_udf(ScalarUDF::new_from_impl(Templated { inner, kind, zone }));
+            ctx.register_udf(Templated::over(inner, kind, zone));
         }
     }
     // (DataFusion's `to_char` is `date_format` too, and stays so under that name alone: a session built again from this
@@ -381,30 +384,45 @@ enum Kind {
 
 /// `to_char(ts, 'YYYY-MM-DD')`, `to_date(text, 'DD Mon YYYY')`, `to_timestamp(text, 'HH24:MI')`: a format
 /// with no `%` is a Postgres template, read as Postgres 16 reads it; one with `%` (chrono's) is DataFusion's,
-/// and so is every other call (`to_timestamp(epoch)`, several formats, a number to `to_char`).
+/// and so is every other call (`to_timestamp(epoch)`, several formats). And `to_char(1234.5, '9,999.99')`, whose template
+/// is a number's (`pg_formats::numbers`), a `%` in it a text's.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Templated {
     inner: Arc<ScalarUDF>,
+    signature: Signature,
     kind: Kind,
     /// The session's zone where it isn't UTC: a template writes a zoned timestamp's wall clock there, and reads one.
     zone: Option<String>,
 }
 
+impl Templated {
+    fn over(inner: Arc<ScalarUDF>, kind: Kind, zone: Option<String>) -> ScalarUDF {
+        let mut signature = inner.signature().clone();
+        if kind == Kind::Char { // (DataFusion's takes no number)
+            let text = TypeSignatureClass::Native(datafusion::common::types::logical_string());
+            let number = TypeSignature::Coercible(vec![Coercion::new_exact(TypeSignatureClass::Numeric), Coercion::new_exact(text)]);
+            signature.type_signature = TypeSignature::OneOf(vec![signature.type_signature, number]);
+        }
+        ScalarUDF::new_from_impl(Templated { inner, signature, kind, zone })
+    }
+}
+
 impl ScalarUDFImpl for Templated {
     fn name(&self) -> &str { self.inner.name() }
-    fn signature(&self) -> &Signature { self.inner.signature() }
+    fn signature(&self) -> &Signature { &self.signature }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> { self.inner.coerce_types(types) }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> { self.inner.return_field_from_args(args) }
     fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
         let inner = self.inner.inner().with_updated_config(config).map_or_else(|| self.inner.clone(), Arc::new);
-        Some(ScalarUDF::new_from_impl(Templated { inner, kind: self.kind, zone: crate::zones::elsewhere(config) }))
+        Some(Templated::over(inner, self.kind, crate::zones::elsewhere(config)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         // (Postgres's signatures: `to_char(timestamp, text)`, `to_date(text, text)`, `to_timestamp(text, text)`;
         // a number, or a format that isn't text, is DataFusion's call: `to_timestamp(123.5, name)` ignores
-        // its format there, and `to_date(x, 12345)` is refused)
+        // its format there, and `to_date(x, 12345)` is refused; but a number's `to_char` is `numbers_out`)
         let templates = match args.args.as_slice() {
+            [value, f] if self.kind == Kind::Char && value.data_type().is_numeric() => return Ok(ColumnarValue::Array(numbers_out(value, f, args.number_rows)?)),
             [value, f] if is_text(&f.data_type()) && if self.kind == Kind::Char { is_moment(&value.data_type()) } else { is_text(&value.data_type()) } => templates(f, args.number_rows)?,
             _ => None,
         };
@@ -429,6 +447,84 @@ impl ScalarUDFImpl for Templated {
         let out = ColumnarValue::Array(out);
         if out.data_type() == want { Ok(out) } else { out.cast_to(&want, None) }
     }
+}
+
+/// Each row's answer by its number's template, which is read once for the rows after one another that share it; NULL where
+/// the template is.
+fn by_template<T>(formats: &ColumnarValue, n: usize, mut row: impl FnMut(usize, &Template) -> anyhow::Result<Option<T>>) -> Result<Vec<Option<T>>> {
+    let formats = text_arg(&formats.to_array(n)?)?;
+    let mut last: Option<(&str, Template)> = None;
+    let mut out = Vec::with_capacity(n);
+    for (i, format) in formats.iter().enumerate() {
+        let Some(format) = format.as_deref() else {
+            out.push(None);
+            continue;
+        };
+        let template = match last.take() {
+            Some((read, t)) if read == format => t,
+            _ => Template::read(format).map_err(crate::codes::for_datafusion)?,
+        };
+        out.push(row(i, &template).map_err(crate::codes::for_datafusion)?);
+        last = Some((format, template));
+    }
+    Ok(out)
+}
+
+/// `to_char` over numbers: a DOUBLE and a REAL by the digits they hold, and any other exactly. A whole number written in the
+/// statement is an INT to Postgres where it fits one, and a BIGINT here.
+fn numbers_out(value: &ColumnarValue, formats: &ColumnarValue, n: usize) -> Result<ArrayRef> {
+    let int = matches!(value.data_type(), DataType::Int8 | DataType::Int16 | DataType::Int32) || matches!(value, ColumnarValue::Scalar(ScalarValue::Int64(_)));
+    let (real, floats) = (value.data_type() == DataType::Float32, value.data_type().is_floating());
+    let values = cast(&value.to_array(n)?, &if floats { DataType::Float64 } else { DataType::Utf8 })?;
+    let rows = by_template(formats, n, |i, t| {
+        if values.is_null(i) {
+            return Ok(None);
+        }
+        let number = if floats {
+            let x = values.as_primitive::<datafusion::arrow::datatypes::Float64Type>().value(i);
+            if real { Number::Real(x as f32) } else { Number::Double(x) }
+        } else {
+            let s = values.as_string::<i32>().value(i);
+            s.parse().ok().filter(|_| int).map_or(Number::Exact(s), Number::Whole)
+        };
+        pg_formats::numbers::to_char(number, t).map(Some)
+    })?;
+    Ok(texts_out(rows))
+}
+
+/// `to_number('1,234.50', '9,999.99')`: the number a text is by its template, a DECIMAL of the template's digits after the
+/// point (a NUMERIC's 10 where the template is a column's). Postgres's shows the digits the text has, 12.5 for our 12.50.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ToNumber {
+    signature: Signature,
+    docs: Documentation,
+}
+
+impl ToNumber {
+    fn new() -> ToNumber {
+        ToNumber { signature: Signature::string(2, Volatility::Immutable), docs: said("The number a text is by a Postgres template.", "to_number('1,234.50', '9,999.99')") }
+    }
+}
+
+impl ScalarUDFImpl for ToNumber {
+    fn name(&self) -> &str { "to_number" }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Decimal128(38, 10)) }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let format = args.scalar_arguments.get(1).copied().flatten().and_then(|f| f.try_as_str()).flatten();
+        let scale = format.and_then(|f| Template::read(f).ok()).map_or(10, |t| t.scale().min(38)); // (one that is refused is refused as it runs)
+        Ok(Arc::new(Field::new("to_number", DataType::Decimal128(38, scale as i8), true)))
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let DataType::Decimal128(precision, scale) = *args.return_field.data_type() else { return exec_err!("to_number is a DECIMAL") };
+        let texts = text_arg(&args.args[0].to_array(args.number_rows)?)?;
+        let rows = by_template(&args.args[1], args.number_rows, |i, t| match &texts[i] {
+            Some(s) if !t.is_empty() => pg_formats::numbers::to_number(s, t, scale as usize).map(Some),
+            _ => Ok(None),
+        })?;
+        Ok(ColumnarValue::Array(Arc::new(Decimal128Array::from(rows).with_precision_and_scale(precision, scale)?)))
+    }
+    fn documentation(&self) -> Option<&Documentation> { Some(&self.docs) }
 }
 
 /// The rows' templates, when every format given is one (None when any is chrono's).
@@ -780,6 +876,27 @@ mod tests {
         assert!(changed && s.contains("FROM UNNEST(string_to_array('a,b', ',')) AS string_to_table (string_to_table)"), "{s}");
         let (s, changed) = from_sql("SELECT * FROM t, LATERAL regexp_matches(t.s, 'a', 'g') WITH ORDINALITY AS m(x, n)");
         assert!(changed && s.contains("UNNEST(pondra_regexp_matches(t.s, 'a', 'g')) WITH ORDINALITY AS m (x, n)"), "{s}");
+    }
+
+    /// `to_char` of a number of each type and `to_number`, a template a row, its answers' types, and what is refused
+    /// (tests/forms/number_templates.slt; the templates' own cases are `pg_formats`').
+    #[tokio::test]
+    async fn numbers_are_written_and_read_by_their_templates() {
+        let written = one("SELECT to_char(CAST(1234.5 AS DECIMAL(10, 2)), '9,999.99') AS n, to_char(-42, 'FM999PR') AS i, to_char(CAST(485 AS BIGINT), '9.9EEEE') AS b, to_char(485, '9.9EEEE') AS e, to_char(CAST(0.1 AS DOUBLE), 'FM0.99999999999999999999') AS f, to_char(CAST(0.1 AS REAL), 'FM0.999999999') AS r").await;
+        assert!(written.contains("|  1,234.50 | <42> |  4.9e+02 |  4.8e+02 | 0.1 | 0.1 |"), "{written}");
+        let rows = one("SELECT to_char(x, f) AS s, to_number(to_char(x, f), f) = x AS same FROM (VALUES (5, 'FM000'), (7, '9S'), (7, NULL), (NULL, '9')) AS v(x, f) WHERE f IS NOT NULL ORDER BY s").await;
+        assert!(rows.contains("| 005 | true |") && rows.contains("| 7+  | true |") && rows.contains("|     |      |"), "{rows}");
+        let ctx = SessionContext::new();
+        register(&ctx);
+        for (sql, of) in [("to_number('12.5', '99.99')", DataType::Decimal128(38, 2)), ("to_number('125', '99V9')", DataType::Decimal128(38, 1)), ("to_number('12.5', concat('99.', x))", DataType::Decimal128(38, 10)), ("to_char(1, '9')", DataType::Utf8)] {
+            let df = ctx.sql(&format!("SELECT {sql} AS n FROM (VALUES ('9')) AS v(x)")).await.unwrap();
+            assert_eq!(df.schema().field(0).data_type(), &of, "{sql}");
+        }
+        for (sql, code) in [("to_char(1, '9.9.9')", "42601"), ("to_number('x', '9')", "22P02"), ("to_number('123', '9.9')", "22003")] {
+            let refused = async { ctx.sql(&format!("SELECT {sql}")).await?.collect().await }.await.unwrap_err();
+            assert_eq!(crate::codes::of(&anyhow::Error::new(refused)), code, "{sql}");
+        }
+        assert!(ctx.sql("SELECT to_char(true, '9')").await.is_err());
     }
 
     #[tokio::test]

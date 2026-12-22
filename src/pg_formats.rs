@@ -2,10 +2,11 @@
 //!
 //! A template is read the way the server's formatting.c reads it: at each place the
 //! longest pattern keyword wins, `"..."` is literal text, and any other character is
-//! copied. Rendering lives in `render.rs`, reading input in `parse.rs`. A pattern
+//! copied. Rendering lives in `render.rs`, reading input in `parse.rs`, a number's templates in `numbers.rs`. A pattern
 //! either gets the server's text or an "isn't supported" error, never a guess.
 
 mod fields;
+pub(crate) mod numbers;
 mod parse;
 mod render;
 
@@ -210,7 +211,7 @@ fn modifier_at(cs: &[char], i: usize, word: &str) -> bool {
 
 /// Postgres 16's own answers (`pg_formats/postgres16.json`): 2,000 of the 28,890 template cases a
 /// Postgres 16.15 server answered (the first case of every template, and a fixed sample of the rest,
-/// years past 9999 and BC among them) and every one of the 612 cases of `pg_text`'s functions. A
+/// years past 9999 and BC among them), 599 of a number's templates and every one of the 612 cases of `pg_text`'s functions. A
 /// case whose answer is null is one the server refused, and so must we.
 #[cfg(test)]
 mod postgres16 {
@@ -275,6 +276,34 @@ mod postgres16 {
             differs(c, want, ours)
         }).collect();
         report("template", differ, all.len());
+    }
+
+    /// A number's templates (`numbers.rs`): the documentation's and the server's own tests' cases, and random ones.
+    #[test]
+    fn number_templates_answer_as_postgres_16_does() {
+        use super::numbers::{to_char, to_number, Number, Template};
+        use datafusion::arrow::datatypes::{Decimal128Type, DecimalType};
+        let all = cases("numbers");
+        assert_eq!(all.len(), 599);
+        let differ: Vec<String> = all.iter().filter_map(|c| {
+            let (kind, input, template) = (c[0].as_str().unwrap(), c[1].as_str().unwrap(), c[2].as_str().unwrap());
+            let scale = c[3].as_str().and_then(|n| n.split_once('.')).map_or(0, |(_, part)| part.len()); // (a read number's own)
+            let ours = Template::read(template).and_then(|t| match kind {
+                "to_number" => to_number(input, &t, scale).map(|n| Decimal128Type::format_decimal(n, 38, scale as i8)),
+                "integer" => to_char(Number::Whole(input.parse().unwrap()), &t),
+                "float8" => to_char(Number::Double(input.parse().unwrap()), &t),
+                "real" => to_char(Number::Real(input.parse().unwrap()), &t),
+                _ => to_char(Number::Exact(input), &t),
+            });
+            differs(c, c[3].as_str(), ours.map_err(|e| e.to_string()))
+        }).collect();
+        report("number template", differ, all.len());
+        let read = |s: &str, t: &str, scale: usize| to_number(s, &Template::read(t).unwrap(), scale).unwrap();
+        assert_eq!((read("-1.255", "9.999", 2), read("0.004", "9.999", 2), read("12345", "999V99", 1)), (-126, 0, 1235)); // (a scale that holds less)
+        for (template, code) in [("9.9.9", "42601"), ("9EEEE", "0A000"), ("RN", "0A000"), ("L", "22P02")] {
+            let refused = Template::read(template).and_then(|t| to_number("x", &t, 0)).unwrap_err();
+            assert_eq!(crate::codes::of(&refused), code, "{template}: {refused}");
+        }
     }
 
     /// The patterns that write a zone, on clocks away from UTC (Postgres 16.15's, `SET TIME ZONE` to a zone of each offset).

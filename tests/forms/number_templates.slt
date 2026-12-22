@@ -1,0 +1,82 @@
+# to_char of a number and to_number, by Postgres's number templates (`pg_formats::numbers`), each answer Postgres 16's
+# (the templates' own cases: src/pg_formats/postgres16.json). A `_` stands for a space here.
+
+query TTTT
+SELECT replace(to_char(1234.5, '9,999.99'), ' ', '_'), replace(to_char(-5, '999'), ' ', '_'), to_char(0.5, 'FM90.00'), replace(to_char(485, 'RN'), ' ', '_')
+----
+_1,234.50 __-5 0.50 ________CDLXXXV
+
+statement ok
+CREATE TABLE amounts (id INT, n DECIMAL(12, 3), i INT, b BIGINT, f DOUBLE PRECISION, r REAL, t VARCHAR)
+
+statement ok
+INSERT INTO amounts VALUES (1, 1234.565, 1234, 9223372036854775807, 0.1, 0.1, 'FM9,999.99'), (2, -0.005, -42, -1, -1234.5, 1234.5678, '0000S'), (3, NULL, NULL, NULL, NULL, NULL, '9'), (4, 0, 0, 0, 1e15, 0, NULL)
+
+query ITTTTT
+SELECT id, to_char(n, 'FM999,990.00'), to_char(i, 'FM9,999PR'), to_char(b, 'FM9G999G999G999G999G999G999'), to_char(f, 'FM9999999999999990.0099'), to_char(r, 'FM9999.999999') FROM amounts ORDER BY id
+----
+1 1,234.57 1,234 9,223,372,036,854,775,807 0.10 .1
+2 -0.01 <42> -1 -1234.50 1234.57
+3 NULL NULL NULL NULL NULL
+4 0.00 0 0 1000000000000000 0.
+
+# A template of each row's own; a number it has no room for
+query IT
+SELECT id, to_char(i, t) FROM amounts ORDER BY id
+----
+1 1,234.
+2 0042-
+3 NULL
+4 NULL
+
+query TTT
+SELECT replace(to_char(12345, '999'), ' ', '_'), replace(to_char(1234.5, '9.99EEEE'), ' ', '_'), to_char(21, 'FM99th') || to_char(5, '"%"FM9%')
+----
+_### _1.23e+03 21st%5%
+
+query T
+SELECT to_char(sum(n), 'FM9,990.00') FROM amounts WHERE to_char(i, 'S9999') <> '+1234' OR id = 1
+----
+1,234.56
+
+query TTTT
+SELECT CAST(to_number('1,234.50', '9,999.99') AS VARCHAR), CAST(to_number('12,454.8-', '99G999D9S') AS VARCHAR), CAST(to_number('<485>', '999PR') AS VARCHAR), CAST(to_number('$ 12.5', 'L99.9') AS VARCHAR)
+----
+1234.50 -12454.8 -485 12.5
+
+query I
+SELECT count(*) FROM (SELECT id FROM amounts WHERE to_number(to_char(i, '9999MI'), '9999MI') = i) AS same
+----
+3
+
+query TT
+SELECT to_number(CAST(NULL AS VARCHAR), '99'), to_number('1', '')
+----
+NULL NULL
+
+# A date's and a timestamp's templates are theirs still
+query TT
+SELECT to_char(DATE '2024-01-05', 'DD Mon YYYY'), to_char(TIMESTAMP '2024-01-05 10:00:00', 'HH24:MI')
+----
+05 Jan 2024 10:00
+
+statement error 42601
+SELECT to_char(5, '9.9.9')
+
+statement error 42601
+SELECT to_number('5', '9S9S')
+
+statement error 22P02
+SELECT to_number('abc', '999')
+
+statement error 22003
+SELECT to_number('1234', '9.9')
+
+statement error 0A000
+SELECT to_number('XII', 'RN')
+
+# Deep inside a query as alone
+query TT
+WITH a AS (SELECT id, to_char(n, 'FM9,999.000') AS s FROM amounts WHERE n IS NOT NULL), b AS (SELECT id, to_number(s, '9,999.999') AS n FROM a) SELECT CAST(sum(b.n) AS VARCHAR), max(to_char(m.n, 'FM0.000')) FROM b JOIN amounts m ON b.n = m.n AND to_char(b.n, '9999D999') IN (SELECT to_char(n, '9999.999') FROM amounts)
+----
+1234.560 0.000
