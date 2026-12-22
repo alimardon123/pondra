@@ -2766,7 +2766,7 @@ async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[Re
     // (each group once: a group the old and the new rows both touch is one marker)
     let marks = {
         let converter = datafusion::arrow::row::RowConverter::new(keys.columns().iter().map(|c| datafusion::arrow::row::SortField::new(c.data_type().clone())).collect())?;
-        let rows = converter.convert_columns(keys.columns())?;
+        let rows = converter.convert_columns(&keys.columns().iter().map(crate::zeros_in::zeroed).collect::<Vec<_>>())?; // (-0.0 and 0.0 are one group)
         let mut seen = std::collections::HashSet::new();
         let once = datafusion::arrow::array::BooleanArray::from((0..keys.num_rows()).map(|i| Some(seen.insert(rows.row(i).as_ref().to_vec()))).collect::<Vec<_>>());
         filter_record_batch(&keys, &once)?

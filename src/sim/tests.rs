@@ -724,6 +724,35 @@ async fn a_new_leader_deletes_no_file_a_followers_old_node_still_reads() {
     }
 }
 
+/// A statement that ends while no node leads is in the history once one does, whichever its node becomes: the one that
+/// claims the term or one that follows it. Each starts a node beside itself and halts, and its history went to the leader
+/// that was gone, then went with it (`history::hand`).
+#[tokio::test(start_paused = true)]
+async fn a_statement_between_two_leaders_is_in_the_history() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears all three", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        c.until("the others see it", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(0) && count(&c, 2, "t").await == Some(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "SELECT 'led'").await.unwrap();
+        c.kill(0);
+        for m in [1, 2] {
+            c.sql(m, &format!("SELECT 'between leaders on {m}'")).await.unwrap_or_else(|e| panic!("seed {seed}: member {m} reads with no leader: {e}"));
+        }
+        assert!(c.role(1).await.as_deref() != Some("leader") && c.role(2).await.as_deref() != Some("leader"), "seed {seed}: no node leads yet");
+        c.until("another leads", Duration::from_secs(60), || async { c.role(1).await.as_deref() == Some("leader") || c.role(2).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let kept = "SELECT count(*) AS n, count(DISTINCT statement) AS each FROM pondra.history WHERE statement LIKE 'SELECT ''between leaders%'";
+        c.until("both statements are in the history, once each", Duration::from_secs(60), || async {
+            c.sql(1, kept).await.is_ok_and(|a| a[0]["n"] == 2 && a[0]["each"] == 2)
+        })
+        .await
+        .unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+    }
+}
+
 /// A new leader whose machine's clock is two minutes behind the last leader's (past SlateDB's 10 s of grace) still writes,
 /// and keeps leading: its term claim read the bucket's clock in its own record's stamp, and its catalog ticks on that
 /// (`terms::read_clock`). On its own clock, its catalog's first write was refused (a tick behind the catalog's last), and

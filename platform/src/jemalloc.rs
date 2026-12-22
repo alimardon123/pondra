@@ -37,9 +37,10 @@ pub fn thread_net() -> i64 {
 /// asks an arena of its own, up to eight a core, and keeps what is freed there: a soak's leader on R2 (12-20) held ~100 MB in
 /// 26 arenas with a few KB of them in use, and failed the soak's memory line. Two arenas, and a trim threshold set (which
 /// also stops glibc raising it, and its mmap threshold, as it goes), hold it to a few MB. The program's alone (`main.rs`):
-/// in the library a host's malloc is the host's. `GLIBC_TUNABLES`, where whoever runs it set them, win.
+/// in the library a host's malloc is the host's. `GLIBC_TUNABLES` that name malloc's, where whoever runs it set them, win
+/// (one for the CPU or the threads' stacks says nothing of malloc: the arenas stay two).
 pub fn few_glibc_arenas() {
-    if std::env::var_os("GLIBC_TUNABLES").is_none() {
+    if !std::env::var("GLIBC_TUNABLES").is_ok_and(|t| t.contains("glibc.malloc.")) {
         // SAFETY: mallopt only sets malloc's parameters, under malloc's own lock.
         unsafe {
             libc::mallopt(libc::M_ARENA_MAX, 2);
