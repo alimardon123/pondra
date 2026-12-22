@@ -104,31 +104,49 @@ fn step(p: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
 
 /// Whether `e` holds a subquery this rule takes, in a step whose inputs have `scope`. DataFusion takes none in a join's ON.
 fn ours(e: &Expr, scope: &[&DFSchema], on: bool) -> Result<bool> {
-    e.exists(|e| {
-        let asks = match e {
-            Expr::Exists(_) | Expr::SetComparison(_) => Asks::Exists,
-            Expr::InSubquery(x) => match x.negated {
-                true => Asks::NotIn,
-                false => Asks::In,
-            },
-            Expr::ScalarSubquery(_) => Asks::Value,
-            _ => return Ok(false),
-        };
-        let Some(s) = subquery(e) else { return Ok(false) };
-        if open(s)?.is_empty() {
-            return Ok(false);
-        }
-        if let (Asks::NotIn, Expr::InSubquery(x)) = (asks, e) {
-            // (DataFusion's NOT IN minds NULLs on one key alone)
-            if x.expr.nullable(scope.first().copied().unwrap_or(&DFSchema::empty())).unwrap_or(true) || s.schema().fields().iter().any(|f| f.is_nullable()) {
-                return Ok(true);
-            }
-        }
-        Ok(on || !scope.first().is_some_and(|scope| stock(asks, s, scope).unwrap_or(false)))
+    if let Expr::BinaryExpr(BinaryExpr { left, op: Operator::And | Operator::Or, right }) = e {
+        return Ok(ours(left, scope, on)? || ours(right, scope, on)?);
+    }
+    let whole = e;
+    e.exists(|e| match std::ptr::eq(e, whole) {
+        true => mine(e, scope, on, false),
+        false => mine(e, scope, on, true),
     })
 }
 
-/// What a subquery's step hands up to `stock`.
+/// Whether `e` is a subquery this rule takes. `within`: under more than the ANDs and ORs of a WHERE (a NOT, a CASE, an IS
+/// NULL), where an IN that is NULL isn't one that is false.
+fn mine(e: &Expr, scope: &[&DFSchema], on: bool, within: bool) -> Result<bool> {
+    let asks = match e {
+        Expr::Exists(_) | Expr::SetComparison(_) => Asks::Exists,
+        Expr::InSubquery(x) => match x.negated || within {
+            true => Asks::NotIn,
+            false => Asks::In,
+        },
+        Expr::ScalarSubquery(_) => Asks::Value,
+        _ => return Ok(false),
+    };
+    let Some(s) = subquery(e) else { return Ok(false) };
+    if open(s)?.is_empty() {
+        return Ok(false);
+    }
+    let none = DFSchema::empty();
+    let scope = scope.first().copied();
+    let mut cast = false;
+    if let Expr::InSubquery(x) = e {
+        let reads = scope.unwrap_or(&none);
+        // (DataFusion's NOT IN minds NULLs on one key alone)
+        if asks == Asks::NotIn && (x.expr.nullable(reads).unwrap_or(true) || s.schema().fields().iter().any(|f| f.is_nullable())) {
+            return Ok(true);
+        }
+        cast = x.expr.get_type(reads).map_or(true, |t| t != *s.schema().field(0).data_type());
+    }
+    let Some(below) = scope.filter(|_| !on).map(|scope| carried(asks, s, scope)).transpose()?.flatten() else { return Ok(true) };
+    // (DataFusion casts an IN's value under its column's name, and carries the column up beside it: one name twice)
+    Ok(cast && below.cols.contains(&column(s)))
+}
+
+/// What a subquery's step hands up to `carried`.
 struct Below {
     /// The columns the terms that read the outer row compare, which DataFusion carries up to the join it makes.
     cols: BTreeSet<Column>,
@@ -138,12 +156,15 @@ struct Below {
     lone: bool,
 }
 
-/// Whether DataFusion makes a join of `plan`, a subquery of a step that reads `scope`, and gives it its answers: it reads the
-/// outer row in WHEREs alone, which every step over them lets past (its `PullUpCorrelatedExpr`). Where this says no, the
-/// subquery is one that it refuses, or answers wrong; the shapes are tried in `tests/forms/correlated.slt`.
-fn stock(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<bool> {
+/// Whether DataFusion makes a join of `plan`, a subquery of a step that reads `scope`, and gives it its answers (`carried`).
+fn stock(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<bool> { Ok(carried(asks, plan, scope)?.is_some()) }
+
+/// What DataFusion carries up from `plan`, a subquery of a step that reads `scope`, to the join it makes of it: it reads the
+/// outer row in WHEREs alone, which every step over them lets past (its `PullUpCorrelatedExpr`). None: the subquery is one
+/// that it refuses, or answers wrong; the shapes are tried in `tests/forms/correlated.slt`.
+fn carried(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<Option<Below>> {
     if !open(plan)?.iter().all(|(c, _)| scope.has_column(c)) {
-        return Ok(false); // (it reads a row further out)
+        return Ok(None); // (it reads a row further out)
     }
     fn walk(p: &LogicalPlan, asks: Asks) -> Result<Option<Below>> {
         if open(p)?.is_empty() {
@@ -175,7 +196,7 @@ fn stock(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<bool> {
                 // (a HAVING of a LATERAL's, or of an EXISTS's: the row an empty group has is lost, or kept)
                 (!below.lone || asks == Asks::Value).then_some(below)
             }
-            LogicalPlan::Projection(x) => walk(&x.input, asks)?,
+            LogicalPlan::Projection(x) => walk(&x.input, asks)?.filter(|b| !hides(p, &b.cols)),
             LogicalPlan::SubqueryAlias(x) => {
                 let Some(below) = walk(&x.input, asks)? else { return Ok(None) };
                 // (the alias keeps the columns it had: one its input gained isn't seen past it)
@@ -188,7 +209,7 @@ fn stock(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<bool> {
             }
             LogicalPlan::Aggregate(x) => {
                 let lone = x.group_expr.is_empty();
-                let below = walk(&x.input, asks)?.filter(|b| !b.lone && b.plain && !x.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_))));
+                let below = walk(&x.input, asks)?.filter(|b| !b.lone && b.plain && !hides(p, &b.cols) && !x.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_))));
                 below.filter(|_| !lone || matches!(asks, Asks::Value | Asks::Lateral)).map(|b| Below { lone, ..b })
             }
             LogicalPlan::Distinct(Distinct::All(x)) => walk(x, asks)?.filter(|b| !b.lone && (b.plain || matches!(asks, Asks::Exists | Asks::In | Asks::NotIn))),
@@ -208,7 +229,13 @@ fn stock(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<bool> {
             _ => None, // (a sort, a window, a union, VALUES, a function's rows)
         })
     }
-    Ok(walk(plan, asks)?.is_some())
+    walk(plan, asks)
+}
+
+/// Whether `p` gives a column of its own the bare name of one of `cols`, which is then ambiguous where DataFusion carries it
+/// up: `(SELECT max(u.w) AS n FROM u WHERE u.n = o.x)`.
+fn hides(p: &LogicalPlan, cols: &BTreeSet<Column>) -> bool {
+    p.schema().iter().zip(p.expressions()).any(|((of, f), e)| of.is_none() && cols.iter().any(|c| c.name == *f.name() && !matches!(&e, Expr::Column(own) if own == c)))
 }
 
 /// Whether `plan` gives at most one row, whatever it reads.
@@ -341,16 +368,21 @@ struct Values<'a> {
 impl Values<'_> {
     /// `e` with the value of each subquery of this rule's in its place; None where one stays as it was.
     fn of(&mut self, e: Expr, on: bool) -> Result<Option<Expr>> {
-        let mut stays = false;
+        if let Expr::BinaryExpr(BinaryExpr { left, op: op @ (Operator::And | Operator::Or), right }) = e {
+            let (Some(left), Some(right)) = (self.of(*left, on)?, self.of(*right, on)?) else { return Ok(None) };
+            return Ok(Some(Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))));
+        }
+        let (mut stays, mut within) = (false, false);
         let e = e.transform_down(|e| {
+            let under = std::mem::replace(&mut within, true);
             if subquery(&e).is_none() || stays {
                 return Ok(Transformed::no(e));
             }
             let own = match &e {
                 // (`x` of `x IN (…)` may hold one of its own, asked in its turn)
-                Expr::InSubquery(InSubquery { subquery: s, negated, .. }) => ours(&Expr::InSubquery(InSubquery { expr: Box::new(Expr::Literal(datafusion::common::ScalarValue::Null, None)), subquery: s.clone(), negated: *negated }), &[self.base.schema()], on)?,
+                Expr::InSubquery(InSubquery { subquery: s, negated, .. }) => mine(&Expr::InSubquery(InSubquery { expr: Box::new(Expr::Literal(datafusion::common::ScalarValue::Null, None)), subquery: s.clone(), negated: *negated }), &[self.base.schema()], on, under)?,
                 Expr::SetComparison(x) => !open(&x.subquery.subquery)?.is_empty() && (on || !stock(Asks::Exists, &x.subquery.subquery, self.base.schema())?),
-                e => ours(e, &[self.base.schema()], on)?,
+                e => mine(e, &[self.base.schema()], on, under)?,
             };
             if !own {
                 return Ok(Transformed::no(e));

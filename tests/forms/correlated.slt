@@ -1499,3 +1499,91 @@ SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT y FROM cu u WHERE u.k = t.k 
 3 NULL
 4 NULL
 
+# An alias with the name of the column the subquery compares, and an IN whose NULL isn't its false.
+query III
+SELECT t.x, (SELECT max(y) AS k FROM cu u WHERE u.k = t.k) AS a, (SELECT count(*) AS k FROM cu u WHERE u.k = t.k) AS b FROM ct t ORDER BY 1, 2, 3
+----
+1 2 2
+2 5 2
+2 5 2
+3 NULL 1
+4 NULL 0
+
+query III
+SELECT t.x, l.k, l.n FROM ct t CROSS JOIN LATERAL (SELECT u.y * 2 AS k, count(*) AS n FROM cu u WHERE u.k = t.k GROUP BY u.y * 2) AS l ORDER BY 1, 2, 3
+----
+1 2 1
+1 4 1
+2 4 1
+2 4 1
+2 10 1
+2 10 1
+3 NULL 1
+
+query II
+SELECT t.x, l.k FROM ct t LEFT JOIN LATERAL (SELECT DISTINCT u.y AS k FROM cu u WHERE u.k = t.k) AS l ON true ORDER BY 1, 2
+----
+1 1
+1 2
+2 2
+2 2
+2 5
+2 5
+3 NULL
+4 NULL
+
+query II
+SELECT x, k FROM ct t WHERE x NOT IN (SELECT y FROM cu u WHERE u.k = t.k) ORDER BY 1, 2
+----
+4 NULL
+
+query II
+SELECT x, k FROM ct t WHERE x NOT IN (SELECT y AS k FROM cu u WHERE u.k = t.k AND u.y > 1) OR x = 2 ORDER BY 1, 2
+----
+1 10
+2 20
+2 20
+3 30
+4 NULL
+
+query IBBBT
+SELECT x, x IN (SELECT y FROM cu u WHERE u.k = t.k) AS a, x NOT IN (SELECT y FROM cu u WHERE u.k = t.k) AS b, (x IN (SELECT y FROM cu u WHERE u.k = t.k)) IS NULL AS c, CASE WHEN x IN (SELECT y FROM cu u WHERE u.k = t.k) THEN 'in' ELSE 'not' END AS d FROM ct t ORDER BY 1, 2, 3, 4, 5
+----
+1 true false false in
+2 true false false in
+2 true false false in
+3 NULL NULL true not
+4 false true false not
+
+query I
+SELECT x FROM ct t WHERE NOT (x IN (SELECT y FROM cu u WHERE u.k = t.k)) ORDER BY 1
+----
+4
+
+query I
+SELECT x FROM ct t WHERE (x IN (SELECT y FROM cu u WHERE u.k = t.k)) IS NOT TRUE ORDER BY 1
+----
+3
+4
+
+query I
+SELECT x FROM ct t WHERE k IN (SELECT u.k::int FROM cu u WHERE u.k = t.k) ORDER BY 1
+----
+1
+2
+2
+3
+
+query I
+SELECT x FROM ct t WHERE x::numeric IN (SELECT u.y FROM cu u WHERE u.y = t.x) ORDER BY 1
+----
+1
+2
+2
+
+query I
+SELECT x FROM ct t WHERE x::smallint IN (SELECT u.y FROM cu u WHERE u.y > 0 AND u.y <= t.x AND u.k = t.k) ORDER BY 1
+----
+1
+2
+2
