@@ -1137,18 +1137,31 @@ fn agent_rows(b: &RecordBatch) -> Result<Vec<Vec<u8>>> {
         .collect())
 }
 
-/// A column as JavaScript can hold it exactly: decimals as their digits (`1.50`), and 64-bit
-/// integers past 2^53 as text.
-fn exact(c: &datafusion::arrow::array::ArrayRef) -> anyhow::Result<datafusion::arrow::array::ArrayRef> {
-    use datafusion::arrow::{array::AsArray, compute, datatypes::{DataType, Int64Type, UInt64Type}};
+/// The type JavaScript can hold `c` in exactly, at any depth: text for decimals (their digits, `1.50`) and for 64-bit integers past 2^53.
+fn exact_type(c: &ArrayRef) -> DataType {
+    use datafusion::arrow::{array::AsArray, compute, datatypes::{Int64Type, UInt64Type}};
     const SAFE: i64 = (1 << 53) - 1;
-    let text = match c.data_type() {
-        DataType::Decimal32(..) | DataType::Decimal64(..) | DataType::Decimal128(..) | DataType::Decimal256(..) => true,
-        DataType::Int64 => compute::min(c.as_primitive::<Int64Type>()).is_some_and(|m| m < -SAFE) || compute::max(c.as_primitive::<Int64Type>()).is_some_and(|m| m > SAFE),
-        DataType::UInt64 => compute::max(c.as_primitive::<UInt64Type>()).is_some_and(|m| m > SAFE as u64),
-        _ => false,
-    };
-    Ok(if text { compute::cast(c, &DataType::Utf8)? } else { c.clone() })
+    let of = |f: &Arc<Field>, c: &ArrayRef| Arc::new(f.as_ref().clone().with_data_type(exact_type(c)));
+    match c.data_type() {
+        DataType::Decimal32(..) | DataType::Decimal64(..) | DataType::Decimal128(..) | DataType::Decimal256(..) => DataType::Utf8,
+        DataType::Int64 if compute::min(c.as_primitive::<Int64Type>()).is_some_and(|m| m < -SAFE) || compute::max(c.as_primitive::<Int64Type>()).is_some_and(|m| m > SAFE) => DataType::Utf8,
+        DataType::UInt64 if compute::max(c.as_primitive::<UInt64Type>()).is_some_and(|m| m > SAFE as u64) => DataType::Utf8,
+        DataType::List(f) => DataType::List(of(f, c.as_list::<i32>().values())),
+        DataType::LargeList(f) => DataType::LargeList(of(f, c.as_list::<i64>().values())),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(of(f, c.as_fixed_size_list().values()), *n),
+        DataType::Struct(fs) => DataType::Struct(fs.iter().zip(c.as_struct().columns()).map(|(f, c)| of(f, c)).collect()),
+        DataType::Map(f, sorted) => DataType::Map(of(f, &(Arc::new(c.as_map().entries().clone()) as ArrayRef)), *sorted),
+        t => t.clone(),
+    }
+}
+
+/// `c` as JavaScript can hold it exactly (`exact_type`); a column with nothing to change as it is.
+fn exact(c: &ArrayRef) -> Result<ArrayRef> {
+    fn written(c: &ArrayRef, to: &DataType) -> datafusion::common::Result<ArrayRef> {
+        if c.data_type() == to { return Ok(c.clone()) }
+        if to == &DataType::Utf8 { Ok(datafusion::arrow::compute::cast(c, to)?) } else { crate::nested::rebuilt(c, to, &written) }
+    }
+    Ok(written(c, &exact_type(c))?)
 }
 
 /// Batches as an Arrow IPC stream.
@@ -1629,6 +1642,31 @@ mod tests {
         let typed: Value = serde_json::from_slice(&typed(&[sample(2)], SHOWN, &|_| None)?)?;
         let columns: Vec<(&str, &str, &str)> = typed["columns"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap(), c["type"].as_str().unwrap(), c["sql"].as_str().unwrap())).collect();
         assert_eq!(columns, vec![("n", "Int64", "bigint"), ("s", "Utf8", "text"), ("f", "Float64", "double precision")]);
+        Ok(())
+    }
+
+    /// A number inside a list, a struct or a map comes exact as the column does (`exact_type`, finding 17): a decimal as its
+    /// digits, an integer past 2^53 as text; a NULL row stays NULLs.
+    #[test]
+    fn the_consoles_answer_keeps_inner_numbers_exact() -> Result<()> {
+        use datafusion::arrow::array::{new_null_array, Decimal128Array, Int64Builder, ListArray, MapBuilder, StringBuilder, StructArray};
+        use datafusion::arrow::buffer::OffsetBuffer;
+        use datafusion::arrow::datatypes::Int64Type;
+        let decimals = Decimal128Array::from(vec![99_999_999_999_999_999_999i128]).with_precision_and_scale(38, 3)?;
+        let decimal_list = ListArray::new(Arc::new(Field::new_list_field(DataType::Decimal128(38, 3), true)), OffsetBuffer::from_lengths([1]), Arc::new(decimals) as ArrayRef, None);
+        let big_list = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(9007199254740993i64)])]);
+        let struct_x = StructArray::try_from(vec![("x", Arc::new(Decimal128Array::from(vec![110i128]).with_precision_and_scale(9, 2)?) as ArrayRef)])?;
+        let mut m = MapBuilder::new(None, StringBuilder::new(), Int64Builder::new());
+        (m.keys().append_value("a"), m.values().append_value(9007199254740993));
+        m.append(true)?;
+        let small_list = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(1), Some(2)])]);
+        let row = RecordBatch::try_from_iter([
+            ("d", Arc::new(decimal_list) as ArrayRef), ("b", Arc::new(big_list) as ArrayRef), ("s", Arc::new(struct_x) as ArrayRef),
+            ("m", Arc::new(m.finish()) as ArrayRef), ("l", Arc::new(small_list) as ArrayRef),
+        ])?;
+        let nulls = RecordBatch::try_new(row.schema(), row.columns().iter().map(|c| new_null_array(c.data_type(), 1)).collect())?;
+        let answer: Value = serde_json::from_slice(&typed(&[row, nulls], SHOWN, &|_| None)?)?;
+        assert_eq!(answer["rows"], j!([[["99999999999999999.999"], ["9007199254740993"], {"x": "1.10"}, {"a": "9007199254740993"}, [1, 2]], [null, null, null, null, null]]));
         Ok(())
     }
 
