@@ -17,7 +17,7 @@ use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, Sca
 use datafusion::sql::sqlparser::ast::{Expr, TableFactor, Value};
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 pub use crate::ext_spec::{is, readable, spec, Spec};
@@ -651,19 +651,40 @@ pub fn retyped(schema: &SchemaRef, types: &[(String, DataType)], later: bool) ->
     Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
 }
 
-/// Each CSV file's column names, from its first line, 32 files at once: a request a file, as Parquet's footers are read. An empty file has none.
+/// Each CSV file's column names, from its first line, 32 files at once: a small request a file, as Parquet's footers are read. An
+/// empty file has none. Files whose first lines are the same bytes have the same names, so one of them is parsed. A line that may
+/// not end where it seems to (it holds a quote, or is longer than what is read), and a file compressed or with comments, is each
+/// parsed by itself.
 async fn headers(state: &SessionState, spec: &Spec, found: &[Found]) -> Result<Vec<Vec<String>>> {
-    let mut plain = spec.clone();
-    plain.options.insert("all_varchar".into(), "true".into()); // (the names alone: no row is read for a type)
-    let format = file_format(&plain, state)?;
-    let each: Vec<_> = found.iter().map(|f| {
+    use datafusion::object_store::ObjectStoreExt;
+    const HEAD: u64 = 4096;
+    let plain = !["compression", "quote", "comment", "new_line"].iter().any(|o| spec.options.contains_key(*o));
+    let first_line = |f: &Found| {
+        let (store, object) = (f.store.clone(), f.object.clone());
+        async move {
+            if !plain || object.size == 0 {
+                return anyhow::Ok(None);
+            }
+            let head = store.get_range(&object.location, 0..object.size.min(HEAD)).await?;
+            let end = head.iter().position(|b| *b == b'\n').or((head.len() as u64 == object.size).then_some(head.len()));
+            Ok(end.map(|end| head.slice(..end)).filter(|l| !l.contains(&b'"') && !l.trim_ascii().is_empty()))
+        }
+    };
+    let lines: Vec<_> = futures::stream::iter(found.iter().map(first_line).collect::<Vec<_>>()).buffered(32).try_collect().await?;
+    let mut seen = HashMap::new();
+    let parsed: Vec<usize> = lines.iter().enumerate().map(|(i, l)| l.as_ref().map_or(i, |l| *seen.entry(l).or_insert(i))).collect(); // (whose names each file's are)
+    let mut names = spec.clone();
+    names.options.insert("all_varchar".into(), "true".into()); // (the names alone: no row is read for a type)
+    let format = file_format(&names, state)?;
+    let each: Vec<_> = found.iter().enumerate().filter(|(i, _)| parsed[*i] == *i).map(|(i, f)| {
         let (format, state, store, object) = (format.clone(), state.clone(), f.store.clone(), f.object.clone());
         async move {
             let s = format.infer_schema(&state, &store, std::slice::from_ref(&object)).await?;
-            anyhow::Ok(s.fields().iter().map(|f| f.name().clone()).collect::<Vec<String>>())
+            anyhow::Ok((i, s.fields().iter().map(|f| f.name().clone()).collect::<Vec<String>>()))
         }
     }).collect();
-    futures::stream::iter(each).buffered(32).try_collect().await
+    let own: HashMap<usize, Vec<String>> = futures::stream::iter(each).buffered(32).try_collect().await?;
+    Ok(parsed.iter().map(|i| own[i].clone()).collect())
 }
 
 /// The columns of CSV files whose headers differ, by name: each header's files (their first 16) guessed on their own. A column guessed
