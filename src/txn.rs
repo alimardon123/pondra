@@ -4828,7 +4828,8 @@ fn key_text(meta: &TableMeta, key: &[String]) -> Result<Vec<String>> {
         .zip(key)
         .map(|(c, v)| {
             let (_, ty) = meta.columns().find(|(n, _)| n == c).with_context(|| format!("no key column {c}"))?;
-            let typed = datafusion::arrow::compute::cast_with_options(&datafusion::arrow::array::StringArray::from(vec![v.as_str()]), &crate::answer::dtype(ty)?, &strict)?;
+            let v = crate::serve::in_session(ty, v); // (a TIMESTAMPTZ key's text in the session's zone)
+            let typed = datafusion::arrow::compute::cast_with_options(&datafusion::arrow::array::StringArray::from(vec![v.as_ref()]), &crate::answer::dtype(ty)?, &strict)?;
             let text = datafusion::arrow::compute::cast(&typed, &DataType::Utf8)?;
             Ok(text.as_string::<i32>().value(0).to_string())
         })
@@ -4849,18 +4850,33 @@ async fn change_one(lake: &Lake, name: &str, meta: &TableMeta, key: &[String], s
         Some((alias, proposed)) => Some(joined(alias, &row, proposed)?),
         None => None,
     };
+    let zone = crate::set::clock(); // (None in UTC, whose values are worked out here as SQL would)
     let mut new = row.clone();
     for (c, e) in set_to {
         // (a value that won't evaluate here goes the planned way, which says what is wrong: `rules::fit::evaluate` errs on an
         // unsimplified `now()`, which a default may be)
         let expr = crate::rules::rows::value(meta, c, e);
+        // (in another zone, one that may read the session's clock goes the planned way too: `defaults::base` is in UTC)
+        if zone.is_some() {
+            let schema = match &both {
+                Some((_, schema)) => schema.clone(),
+                None => datafusion::common::DFSchema::try_from(row.schema().as_ref().clone())?,
+            };
+            if !crate::defaults::base().parse_sql_expr(&expr, &schema).is_ok_and(|e| crate::zones::reads_no_clock(&e, &schema)) {
+                return Ok(None);
+            }
+        }
         let value = match &both {
             Some((rows, schema)) => crate::rules::fit::evaluate_in(crate::defaults::base(), rows, schema, &expr).ok().flatten(),
             None => crate::rules::fit::evaluate(crate::defaults::base(), &row, &expr).ok().flatten(),
         };
         let Some(v) = value else { return Ok(None) };
         let f = new.schema().field_with_name(c)?.clone(); // (marked as an INET column's: its text is read as one, `fit::strict_to`)
-        new = set(&new, c, crate::rules::fit::strict_to(&v, &f)?)?;
+        let v = match &zone {
+            Some(zone) => crate::rules::fit::strict_from(&v, &crate::zones::given_field(v.data_type(), zone), &f)?,
+            None => crate::rules::fit::strict_to(&v, &f)?,
+        };
+        new = set(&new, c, v)?;
     }
     let keep: Vec<usize> = (0..new.num_columns()).filter(|&i| new.schema().field(i).name() != crate::text::VERSION).collect();
     Ok(Some((vec![row], vec![new.project(&keep)?])))
