@@ -71,7 +71,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    statement that can't be held in it (`write::held_together`) goes through `apart` before it writes, never refused for what
    it was sent with; so a new kind of write is held, or asks `apart`. `cargo test --lib node::run::tests::a_querys_statements`,
    `a_pipelines_statements`, `what_no_transaction_holds`, `a_statement_sent_alone`.
-509. **A FOREIGN KEY to a table only its transaction has is kept in the transaction, with its parent by the lake's name**
+523. **A FOREIGN KEY to a table only its transaction has is kept in the transaction, with its parent by the lake's name**
    (`txn::Renamed::links`, `KeptLink`, `link_kept`). The hidden entries never hold it before COMMIT, so ROLLBACK TO forgets
    it with the rest of `Kept`; its statements read it through `Kept::named` alone, which gives each parent the name the
    transaction has for it, so no hidden name is ever said. COMMIT writes the keys first (`write_links`), before the rows whose

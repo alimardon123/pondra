@@ -42,6 +42,7 @@ impl Member {
         }
         if let Some(node) = lock(&self.node).upgrade() {
             node.tasks.abort_all();
+            node.claims.clear(); // (the locks of a process that ended are let go: started again, it leads a new term, not its old one)
         }
         lock(&self.host).take();
         lock(&self.running).take();
