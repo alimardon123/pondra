@@ -106,6 +106,24 @@ SELECT k, a[1] FROM (VALUES (1, ARRAY[1, 2]), (2, '{3,4}')) AS v(k, a) ORDER BY 
 1 1
 2 3
 
+query B
+SELECT b FROM (VALUES ('yes'), (true)) AS v(b)
+----
+true
+true
+
+query T
+SELECT d + 1 FROM (VALUES ('2024-01-01'), (DATE '2024-01-02')) AS v(d) ORDER BY 1
+----
+2024-01-02
+2024-01-03
+
+query T
+SELECT a[1] FROM (VALUES ('{y}'), (ARRAY['x'])) AS v(a) ORDER BY 1
+----
+x
+y
+
 query IT
 SELECT k, encode(b, 'hex') FROM (VALUES (1, '\x61'::bytea), (2, '\x6263')) AS v(k, b) ORDER BY k
 ----
@@ -122,6 +140,17 @@ query I
 SELECT count(*) FROM (VALUES ('10.0.0.1'::inet), ('10.0.0.2')) AS v(ip) WHERE ip = '10.0.0.2'
 ----
 1
+
+# (nor is a NULL beside one of a type that its cast alone gives)
+query II
+SELECT count(ip), count(*) FROM (VALUES (NULL), ('10.0.0.1'::inet), ('10.0.0.2')) AS v(ip)
+----
+2 3
+
+query II
+SELECT count(j), count(*) FROM (VALUES ('{"b": 1}'::jsonb), (NULL)) AS v(j)
+----
+1 2
 
 # (a text of a type is no bare one, and two types with none in common stay refused)
 query error 42804 VALUES types text and date cannot be matched
@@ -154,6 +183,19 @@ SELECT k, CAST(d AS VARCHAR), CAST(z AS VARCHAR), CAST(b AS VARCHAR), s FROM un 
 
 statement error 22P02 maybe
 INSERT INTO un (k, b) VALUES (6, now() = now()), (7, 'maybe')
+
+statement ok
+CREATE TABLE un_lists (k INT PRIMARY KEY, a TEXT[], n INT)
+
+statement ok
+INSERT INTO un_lists VALUES (1, ARRAY['x'], 1), (2, '{y,z}', '2'), (3, NULL, NULL)
+
+query II
+SELECT k, coalesce(cardinality(a), 0) + coalesce(n, 0) FROM un_lists ORDER BY k
+----
+1 2
+2 4
+3 0
 
 statement ok
 INSERT INTO un (k, d, b) VALUES (1, '2024-08-01', now() = now()), (6, now()::date, 'f') ON CONFLICT (k) DO UPDATE SET d = EXCLUDED.d, b = EXCLUDED.b
@@ -220,6 +262,24 @@ SELECT k, encode(b, 'hex') FROM (SELECT 1 AS k, '\x61'::bytea AS b UNION ALL SEL
 
 query error 22P02 maybe
 SELECT true AS b UNION ALL SELECT 'maybe'
+
+# (beside a number it is one, by its own digits: as texts, the greatest was 9)
+query II
+SELECT max(CASE k WHEN 1 THEN 9 ELSE '10' END), sum(CASE k WHEN 1 THEN 9 ELSE '10' END) FROM (VALUES (1), (2)) AS v(k)
+----
+10 19
+
+query T
+SELECT CAST(max(CASE k WHEN 1 THEN 9.5 ELSE '10.25' END) AS VARCHAR) FROM (VALUES (1), (2)) AS v(k)
+----
+10.25
+
+query I
+SELECT v FROM (SELECT 1 AS v UNION ALL SELECT '10' UNION ALL SELECT 9) AS x ORDER BY v
+----
+1
+9
+10
 
 # a comparison with a time's text that leaves out its seconds, unnamed: its column keeps its name
 query B

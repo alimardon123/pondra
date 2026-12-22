@@ -7,13 +7,16 @@
 //! - a column of a VALUES: `values`, once DataFusion has refused the list, so one whose rows agree costs nothing. (An INSERT's
 //!   takes its table's columns' types: `write::values_told`.)
 //! - a CASE's results and a UNION's branches: `Beside`, for the types DataFusion's coercion doesn't take a text as. It takes
-//!   one as a number, a date or a time itself.
+//!   one as a date or a time itself.
+//!
+//! What a text is beside values of a type is two functions that stand alone, for any rule: `peers_type`, the type its peers
+//! give it, and `read_beside`, the text as a value of it.
 //!
 //! Each is a cast the statement could have written itself (`typed`), so the rules that read those read these: a text that
 //! says no such value is refused as `'x'::date` is. A text of a type (`'a'::text`, a column's, a function's) is given none:
 //! beside a DATE it is refused, as in Postgres.
 use crate::optimize::{self, Looks, PlanStep};
-use datafusion::arrow::datatypes::{DataType, FieldRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{plan_err, DFSchema, DataFusionError, Result, ScalarValue, TableReference};
 use datafusion::config::ConfigOptions;
@@ -21,6 +24,7 @@ use datafusion::execution::SessionState;
 use datafusion::logical_expr::expr::{Case, Cast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning};
+use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
 use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, Union, Values};
 use datafusion::optimizer::analyzer::{Analyzer, AnalyzerRule};
 use datafusion::sql::parser::Statement;
@@ -41,6 +45,48 @@ fn typed(text: &str, t: &DataType) -> Result<Expr> {
         _ => literal(Some(text.into())),
     };
     Ok(Expr::Cast(Cast::new(Box::new(value), t.clone())))
+}
+
+/// The type a bare text beside values of the types `peers` is of: the one they have, or the one they become one column as (a
+/// float where one meets a DECIMAL). A NULL's says nothing. None where a text is among them (it is one too), where no type
+/// takes them all, and for no peers.
+pub(crate) fn peers_type(peers: impl IntoIterator<Item = DataType>) -> Option<DataType> {
+    let mut types: Vec<DataType> = vec![];
+    for t in peers {
+        if crate::zones::worded(&t) {
+            return None;
+        }
+        if !t.is_null() && !types.contains(&t) {
+            types.push(t);
+        }
+    }
+    match &types[..] {
+        [one] => Some(one.clone()),
+        several => type_union_resolution(several).map(|t| optimize::floated(&t, &several.iter().collect::<Vec<_>>())),
+    }
+}
+
+/// `text` as the value of type `t` it says beside others of it (`peers_type`). A number is read by its own digits, so no
+/// peer's scale cuts it (`'2.25'` beside `1.5` is 2.25), and one that says no number of `t`'s kind is None: such a column
+/// has always been one of texts here, as in Spark. A text that says no value of any other type is refused as `'…'::t` is.
+pub(crate) fn read_beside(text: &str, t: &DataType) -> Result<Option<Expr>> {
+    let digits = text.trim();
+    let own = match t {
+        t if t.is_decimal() => decimal(digits),
+        t if t.is_integer() => digits.parse::<i128>().ok().map(|_| t.clone()),
+        t if t.is_floating() => digits.parse::<f64>().ok().map(|_| t.clone()),
+        t => return typed(text, t).map(Some),
+    };
+    own.map(|own| typed(digits, &own)).transpose()
+}
+
+/// The DECIMAL that holds just the digits a text writes: `-12.50`'s is (4, 2). None for any other text, or past 38 digits.
+fn decimal(text: &str) -> Option<DataType> {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+    let n = whole.len() + part.len();
+    let written = (1..=38).contains(&n) && whole.bytes().chain(part.bytes()).all(|b| b.is_ascii_digit());
+    written.then(|| DataType::Decimal128(n as u8, part.len() as i8))
 }
 
 // ---- A FROM's function's arguments ----
@@ -211,7 +257,7 @@ fn tree(s: &mut Statement) -> Option<&mut ast::Statement> {
 /// What the parameter in place of a taken text is named, before its place in `Texts::taken`.
 const TAKEN: &str = "$pondra_text_";
 
-/// The bare texts taken out of a statement's VALUES (`values`), and whether one was found.
+/// The bare texts taken out of a statement's VALUES (`values`), and whether a value was written another way.
 #[derive(Default)]
 struct Texts {
     taken: Vec<String>,
@@ -235,20 +281,29 @@ impl VisitorMut for Texts {
 }
 
 impl Texts {
-    /// The bare texts of a column of `rows` that holds something of a type too, taken out.
+    /// The bare texts of a column of `rows` that holds something of a type too, taken out; or, where that type is one its own
+    /// cast marks (`marked`), each cast as that one is, and each bare NULL, which has no mark either.
     fn take(&mut self, rows: &mut [ast::Parens<Vec<ast::Expr>>], column: usize) {
         let cells = || rows.iter().filter_map(|r| r.content.get(column));
-        if !cells().any(|e| quoted(e).is_some()) || cells().all(|e| quoted(e).is_some() || untold(e)) {
+        if cells().all(|e| quoted(e).is_some() || untold(e)) {
             return;
         }
-        let like = cells().find(|e| marked(e, "").is_some()).cloned();
+        let like = cells().find(|e| marked(e, ast::Value::Null).is_some()).cloned();
         for cell in rows.iter_mut().filter_map(|r| r.content.get_mut(column)) {
-            let Some(text) = quoted(cell).map(String::from) else { continue };
-            *cell = like.as_ref().and_then(|e| marked(e, &text)).unwrap_or_else(|| {
-                self.taken.push(text);
-                ast::Expr::value(ast::Value::Placeholder(format!("{TAKEN}{}", self.taken.len() - 1)))
-            });
-            self.found = true;
+            let text = quoted(cell).map(String::from);
+            let read = match (&like, text) {
+                (Some(like), Some(s)) => marked(like, ast::Value::SingleQuotedString(s)),
+                (Some(like), None) if null(cell) => marked(like, ast::Value::Null),
+                (None, Some(s)) => {
+                    self.taken.push(s);
+                    Some(ast::Expr::value(ast::Value::Placeholder(format!("{TAKEN}{}", self.taken.len() - 1))))
+                }
+                _ => None,
+            };
+            if let Some(read) = read {
+                *cell = read;
+                self.found = true;
+            }
         }
     }
 }
@@ -275,22 +330,30 @@ pub(crate) fn untold(e: &ast::Expr) -> bool {
     }
 }
 
-/// `text` cast as `e` is, where `e` is a cast to a type kept as another marked with its name (`'10.0.0.1'::inet`, and
-/// `'{}'::jsonb`, which the front has made a `pondra_jsonb('{}')`): only its own cast gives a value that mark, and
-/// DataFusion refuses a column of values marked apart.
-fn marked(e: &ast::Expr, text: &str) -> Option<ast::Expr> {
-    let value = || ast::Expr::value(ast::Value::SingleQuotedString(text.into()));
+/// Whether `e` is a bare NULL.
+fn null(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::Nested(e) => null(e),
+        ast::Expr::Value(v) => matches!(v.value, ast::Value::Null),
+        _ => false,
+    }
+}
+
+/// `value`, a text or a NULL, cast as `e` is, where `e` is a cast to a type kept as another marked with its name
+/// (`'10.0.0.1'::inet`, and `'{}'::jsonb`, which the front has made a `pondra_jsonb('{}')`): only its own cast gives a value
+/// that mark, and DataFusion refuses a column of values marked apart, a NULL's too.
+fn marked(e: &ast::Expr, value: ast::Value) -> Option<ast::Expr> {
     let to = match e {
-        ast::Expr::Nested(e) => return marked(e, text),
+        ast::Expr::Nested(e) => return marked(e, value),
         ast::Expr::Function(f) => {
             let name = f.name.to_string();
-            return matches!(name.as_str(), "pondra_json" | "pondra_jsonb").then(|| crate::text::function(&name, vec![value()]));
+            return matches!(name.as_str(), "pondra_json" | "pondra_jsonb").then(|| crate::text::function(&name, vec![ast::Expr::value(value)]));
         }
         ast::Expr::Cast { data_type, .. } => data_type,
         ast::Expr::TypedString(t) => &t.data_type,
         _ => return None,
     };
-    matches!(to, ast::DataType::Custom(..)).then(|| crate::text::cast(value(), to.clone()))
+    matches!(to, ast::DataType::Custom(..)).then(|| crate::text::cast(ast::Expr::value(value), to.clone()))
 }
 
 /// `v` with the texts `taken` back in their places, each of the type its column has by now.
@@ -326,16 +389,17 @@ fn worded(e: DataFusionError) -> DataFusionError {
 
 // ---- A CASE's results, a UNION's branches ----
 
-/// A bare text among a CASE's results or a UNION's branches as the type the others have, where that is one DataFusion's
-/// coercion doesn't take a text as (`takes`): `CASE WHEN x THEN true ELSE 'f' END` was refused, and a text beside a bytea was
-/// its own bytes, `\x61`'s four characters. Before type coercion, which refuses them.
+/// A bare text among a CASE's results or a UNION's branches as a value of the type the others have, where that is one
+/// DataFusion's coercion doesn't take a text as (`takes`): `CASE WHEN x THEN true ELSE 'f' END` was refused, a text beside a
+/// bytea was its own bytes (`\x61`'s four characters), and one beside a number made texts of them all, `ORDER BY`'s 10 before
+/// its 9. Before type coercion, which does those; and before `FloatsWin`, which then sees the number a text is.
 #[derive(Debug)]
 pub struct Beside;
 
 /// Whether a text beside values of this type is left to `Beside`.
 fn takes(t: &DataType) -> bool {
     use DataType::*;
-    matches!(t, Boolean | Interval(_) | Binary | LargeBinary | BinaryView | List(_) | LargeList(_) | FixedSizeList(..))
+    t.is_numeric() || matches!(t, Boolean | Interval(_) | Binary | LargeBinary | BinaryView | List(_) | LargeList(_) | FixedSizeList(..))
 }
 
 /// The text of a bare one.
@@ -346,12 +410,12 @@ fn bare(e: &Expr) -> Option<&str> {
     }
 }
 
-/// The text a UNION's branch gives as its column `i`, where the branch writes a bare one there.
-fn branch_text(p: &LogicalPlan, i: usize) -> Option<&str> {
+/// What a UNION's branch writes as its column `i`, under the name it gives it.
+fn written(p: &LogicalPlan, i: usize) -> Option<&Expr> {
     let LogicalPlan::Projection(p) = p else { return None };
     match p.expr.get(i)? {
-        Expr::Alias(a) => bare(&a.expr),
-        e => bare(e),
+        Expr::Alias(a) => Some(a.expr.as_ref()),
+        e => Some(e),
     }
 }
 
@@ -360,36 +424,66 @@ fn results(c: &Case) -> impl Iterator<Item = &Expr> {
     c.when_then_expr.iter().map(|(_, then)| then.as_ref()).chain(c.else_expr.as_deref())
 }
 
+/// Whether a bare text is among a CASE's results.
+fn has_text(c: &Case) -> bool { results(c).any(|e| bare(e).is_some()) }
+
 impl Looks for Beside {
     fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
         let LogicalPlan::Union(u) = step else { return false };
-        (0..u.schema.fields().len()).any(|i| {
-            let types = || u.inputs.iter().filter_map(|p| p.schema().fields().get(i)).map(|f| f.data_type());
-            types().any(crate::zones::worded) && types().any(takes)
-        })
+        let text = |i: usize| u.inputs.iter().any(|p| written(p, i).and_then(bare).is_some());
+        let taking = |i: usize| u.inputs.iter().filter_map(|p| p.schema().fields().get(i)).any(|f| takes(f.data_type()));
+        (0..u.schema.fields().len()).any(|i| text(i) && taking(i))
     }
 
     fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
-        matches!(e, Expr::Case(c) if results(c).any(|e| bare(e).is_some()) && results(c).any(|e| bare(e).is_none()))
+        let may_take = |e: &Expr| match e {
+            Expr::Literal(v, _) => takes(&v.data_type()),
+            Expr::Cast(c) => takes(c.field.data_type()),
+            Expr::TryCast(c) => takes(c.field.data_type()),
+            _ => true, // (a column's or a function's: `gives`, by its step's schema)
+        };
+        matches!(e, Expr::Case(c) if has_text(c) && results(c).any(may_take))
     }
 
     fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
+        // (`CASE WHEN … THEN 'none' ELSE name END` is in many a query: asked by a walk that reads, as the one below takes a plan apart)
+        if !optimize::any_step(&plan, &mut |step| self.gives(step, config)) {
+            return Ok(Transformed::no(plan));
+        }
+        // (a subquery holds the type each column it reads of its outer row was planned as: a text there may be one of these)
+        let outer = |e: &Expr| matches!(e, Expr::OuterReferenceColumn(f, _) if crate::zones::worded(f.data_type()));
+        let held = optimize::any_step(&plan, &mut |step| optimize::any_expr(step, &mut |e| outer(e)));
         retyped(plan, &mut |plan| match plan {
             plan if !optimize::wants(self, &plan, config) => Ok(Transformed::no(plan)),
-            LogicalPlan::Union(u) => branches(u),
+            LogicalPlan::Union(u) => branches(u, held),
             plan => {
                 let schema = crate::casts::plan_schema(&plan)?;
                 let names = NamePreserver::new(&plan);
-                optimize::exprs_mapped(plan, &mut |e| {
+                let read = optimize::exprs_mapped(plan, &mut |e| {
                     let name = names.save(&e);
                     let read = optimize::expr_up(e, &mut |e| match e {
-                        Expr::Case(c) => cases(c, &schema),
+                        Expr::Case(c) => cases(c, &schema, held),
                         e => Ok(Transformed::no(e)),
                     })?;
                     Ok(read.update_data(|e| name.restore(e)))
-                })
+                })?;
+                if read.transformed { read.map_data(optimize::settled) } else { Ok(read) }
             }
         })
+    }
+}
+
+impl Beside {
+    /// Whether a text of this step's own is read as another type.
+    fn gives(&self, step: &LogicalPlan, config: &ConfigOptions) -> bool {
+        match step {
+            LogicalPlan::Union(u) => self.looks(step, config) && (0..u.schema.fields().len()).any(|i| !matches!(branch_texts(u, i, false), Ok(None))),
+            step if optimize::any_expr(step, &mut |e| self.looks_in(e, config)) => match crate::casts::plan_schema(step) {
+                Ok(schema) => optimize::any_expr(step, &mut |e| matches!(e, Expr::Case(c) if !matches!(case_texts(c, &schema, false), Ok(None)))),
+                Err(_) => true,
+            },
+            _ => false,
+        }
     }
 }
 
@@ -402,77 +496,95 @@ impl AnalyzerRule for Beside {
 }
 
 /// `plan` rewritten bottom-up by `f`, with the schema of each step over one that changed made again: a column's type is now
-/// another.
+/// another. (`recompute_schema` keeps a UNION's as it was.)
 fn retyped(plan: LogicalPlan, f: &mut PlanStep) -> Result<Transformed<LogicalPlan>> {
     let mut changed = false;
     optimize::plans_told(plan, &mut |plan| {
         let plan = f(plan)?;
         changed |= plan.transformed;
-        match changed {
-            true => plan.data.recompute_schema().map(Transformed::yes),
-            false => Ok(plan),
+        match (changed, plan.data) {
+            (true, LogicalPlan::Union(u)) => Union::try_new_with_loose_types(u.inputs).map(|u| Transformed::yes(LogicalPlan::Union(u))),
+            (true, plan) => plan.recompute_schema().map(Transformed::yes),
+            (false, plan) => Ok(Transformed::no(plan)),
         }
     })
 }
 
-/// The one type of the values beside bare texts, where it is one a text is given here: none where they have several, or a
-/// type of a name of its own (an extension's, marked on the field).
-fn one_type(others: impl Iterator<Item = Option<FieldRef>>) -> Option<DataType> {
-    let mut one: Option<DataType> = None;
-    for field in others {
-        let field = field?;
-        let t = field.data_type();
-        if t.is_null() {
-            continue;
-        }
-        if !takes(t) || !field.metadata().is_empty() || one.as_ref().is_some_and(|one| one != t) {
-            return None;
-        }
-        one = Some(t.clone());
+/// A field's type as `peers_type` is asked of it: a text's, which gives a text none, for one `Beside` leaves as it was, and
+/// for one marked with the name of a type of its own (an extension's, kept as bytes).
+fn told(f: &Field) -> DataType {
+    let named = [crate::column_types::MARK, crate::column_types::EXTENSION].iter().any(|k| f.metadata().contains_key(*k));
+    match f.data_type() {
+        t if !named && (t.is_null() || takes(t)) => t.clone(),
+        _ => DataType::Utf8,
     }
-    one
+}
+
+/// The type of `e` as `told` tells it. A CASE that still has a bare text will be of texts, or a date's: DataFusion says its
+/// first result's type until its coercion.
+fn told_of(e: &Expr, schema: &DFSchema) -> DataType {
+    match e {
+        Expr::Case(c) if has_text(c) => DataType::Utf8,
+        e => e.to_field(schema).map_or(DataType::Utf8, |(_, f)| told(&f)),
+    }
+}
+
+/// The bare texts of a CASE's results, in their order, each read as the others' type. None where they are left as they are.
+/// `held`: a type the plan holds elsewhere by then (`analyze_told`) can't change, a CASE's that was planned as a text's.
+fn case_texts(c: &Case, schema: &DFSchema, held: bool) -> Result<Option<Vec<Expr>>> {
+    if !has_text(c) || held && results(c).find(|e| !matches!(e, Expr::Literal(v, _) if v.is_null())).is_some_and(|e| bare(e).is_some()) {
+        return Ok(None);
+    }
+    let Some(t) = peers_type(results(c).filter(|e| bare(e).is_none()).map(|e| told_of(e, schema))) else { return Ok(None) };
+    results(c).filter_map(bare).map(|s| read_beside(s, &t).transpose()).collect::<Option<Result<Vec<_>>>>().transpose()
 }
 
 /// A CASE with its bare texts of its other results' type.
-fn cases(mut c: Case, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    let others = results(&c).filter(|e| bare(e).is_none()).map(|e| e.to_field(schema).ok().map(|(_, f)| f));
-    let Some(t) = one_type(others) else { return Ok(Transformed::no(Expr::Case(c))) };
-    let mut any = false;
-    for e in c.when_then_expr.iter_mut().map(|(_, then)| then).chain(c.else_expr.as_mut()) {
-        let read = bare(e).map(|s| typed(s, &t)).transpose()?;
-        if let Some(read) = read {
-            **e = read;
-            any = true;
-        }
+fn cases(mut c: Case, schema: &DFSchema, held: bool) -> Result<Transformed<Expr>> {
+    let Some(read) = case_texts(&c, schema, held)? else { return Ok(Transformed::no(Expr::Case(c))) };
+    let texts = c.when_then_expr.iter_mut().map(|(_, then)| then).chain(c.else_expr.as_mut()).filter(|e| bare(e).is_some());
+    for (text, read) in texts.zip(read) {
+        **text = read;
     }
-    Ok(Transformed::new_transformed(Expr::Case(c), any))
+    Ok(Transformed::yes(Expr::Case(c)))
+}
+
+/// The bare texts a UNION's branches write as column `i`, each with its branch's place, read as `case_texts` reads a CASE's.
+fn branch_texts(u: &Union, i: usize, held: bool) -> Result<Option<Vec<(usize, Expr)>>> {
+    let text = |p: &LogicalPlan| written(p, i).and_then(bare).is_some();
+    if !u.inputs.iter().any(|p| text(p)) || held && crate::zones::worded(u.schema.field(i).data_type()) {
+        return Ok(None);
+    }
+    let peers = u.inputs.iter().filter(|p| !text(p)).map(|p| match written(p, i) {
+        Some(Expr::Case(c)) if has_text(c) => DataType::Utf8,
+        _ => p.schema().fields().get(i).map_or(DataType::Utf8, |f| told(f)),
+    });
+    let Some(t) = peers_type(peers) else { return Ok(None) };
+    let texts = u.inputs.iter().enumerate().filter_map(|(branch, p)| Some((branch, bare(written(p, i)?)?)));
+    texts.map(|(branch, s)| Some(read_beside(s, &t).transpose()?.map(|e| (branch, e)))).collect::<Option<Result<Vec<_>>>>().transpose()
 }
 
 /// A UNION with its branches' bare texts of the other branches' types, column by column.
-fn branches(u: Union) -> Result<Transformed<LogicalPlan>> {
-    let wanted: Vec<Option<DataType>> = (0..u.schema.fields().len()).map(|i| {
-        let (texts, others): (Vec<_>, Vec<_>) = u.inputs.iter().partition(|p| branch_text(p, i).is_some());
-        one_type(others.into_iter().map(|p| p.schema().fields().get(i).cloned())).filter(|_| !texts.is_empty())
-    }).collect();
-    if wanted.iter().all(Option::is_none) {
+fn branches(u: Union, held: bool) -> Result<Transformed<LogicalPlan>> {
+    let mut read: Vec<Vec<(usize, Expr)>> = vec![vec![]; u.inputs.len()];
+    for i in 0..u.schema.fields().len() {
+        for (branch, e) in branch_texts(&u, i, held)?.unwrap_or_default() {
+            read[branch].push((i, e));
+        }
+    }
+    if read.iter().all(Vec::is_empty) {
         return Ok(Transformed::no(LogicalPlan::Union(u)));
     }
-    let inputs = u.inputs.into_iter().map(|p| {
-        let texts = wanted.iter().enumerate().map(|(i, t)| match (t, branch_text(&p, i)) {
-            (Some(t), Some(s)) => typed(s, t).map(Some),
-            _ => Ok(None),
-        }).collect::<Result<Vec<_>>>()?;
-        if texts.iter().all(Option::is_none) {
+    let inputs = u.inputs.into_iter().zip(read).map(|(p, read)| {
+        if read.is_empty() {
             return Ok(p);
         }
         let LogicalPlan::Projection(p) = Arc::unwrap_or_clone(p) else { unreachable!("a branch that writes a text is a projection") };
-        let columns = p.expr.into_iter().zip(texts).enumerate().map(|(i, (e, text))| match text {
-            Some(read) => {
-                let (table, field) = p.schema.qualified_field(i);
-                read.alias_qualified(table.cloned(), field.name())
-            }
-            None => e,
-        }).collect::<Vec<_>>();
+        let mut columns = p.expr;
+        for (i, e) in read {
+            let (table, field) = p.schema.qualified_field(i);
+            columns[i] = e.alias_qualified(table.cloned(), field.name());
+        }
         Ok(Arc::new(LogicalPlan::Projection(Projection::try_new(columns, p.input)?)))
     }).collect::<Result<Vec<_>>>()?;
     Ok(Transformed::yes(LogicalPlan::Union(Union::try_new_with_loose_types(inputs)?)))
@@ -597,6 +709,8 @@ mod tests {
             ("(('2024-07-01')), ($$2024-07-03$$), (DATE '2024-07-04')", &["2024-07-01", "2024-07-03", "2024-07-04"]),
             ("('a'), ('b'::text)", &["a", "b"]),
             ("(1), ('2')", &["1", "2"]),
+            ("('yes'), (true)", &["true", "true"]),
+            ("('{y}'), (ARRAY['x'])", &["[y]", "[x]"]),
         ];
         agree(&ctx, &one.iter().map(|(rows, texts)| (format!("SELECT CAST(column1 AS VARCHAR) FROM (VALUES {rows}) AS v"), *texts)).collect::<Vec<_>>()).await;
         // (wherever the list is, and each of its columns)
@@ -646,6 +760,16 @@ mod tests {
             (union("SELECT 1, 'f' UNION ALL SELECT 2, true UNION ALL SELECT 3, 't'"), &["false", "true", "true"]),
             (union("SELECT 1, INTERVAL '1 day' UNION ALL SELECT 2, '02:00'"), &["1 day", "02:00:00"]),
             (union("SELECT 1, ARRAY[1, 2] UNION SELECT 2, '{3}'"), &["[1, 2]", "[3]"]),
+            // (a number is one, not a text after which '9' comes last; by its own digits, and whichever comes first)
+            ("SELECT CAST(max(CASE n WHEN 1 THEN 9 ELSE '10' END) AS VARCHAR) FROM (VALUES (1), (2)) AS x(n)".into(), &["10"]),
+            ("SELECT CAST(max(CASE n WHEN 1 THEN '10.25' WHEN 2 THEN 9.5 END) AS VARCHAR) FROM (VALUES (1), (2), (3)) AS x(n)".into(), &["10.25"]),
+            ("SELECT CAST(CAST(max(CASE n WHEN 1 THEN CAST(9 AS DOUBLE PRECISION) WHEN 2 THEN 8.5 ELSE '1e1' END) AS BIGINT) AS VARCHAR) FROM (VALUES (1), (2), (3)) AS x(n)".into(), &["10"]),
+            ("SELECT CAST(v AS VARCHAR) FROM (SELECT 1 AS v UNION ALL SELECT '10' UNION ALL SELECT 9) AS x ORDER BY x.v".into(), &["1", "9", "10"]),
+            ("SELECT CAST(max(v) AS VARCHAR) FROM (SELECT '10' AS v UNION ALL SELECT 9) AS x".into(), &["10"]),
+            // (what reads one that was planned as a text: a UNION over it, a VALUES that holds it, a subquery of its row)
+            ("SELECT CAST(max(v) AS VARCHAR) FROM (SELECT CASE WHEN true THEN '10' ELSE 1 END AS v UNION ALL SELECT 9) AS x".into(), &["10"]),
+            ("SELECT CAST(v AS VARCHAR) FROM (VALUES (CASE WHEN true THEN '2' ELSE 10 END)) AS x(v)".into(), &["2"]),
+            ("SELECT CAST(v AS VARCHAR) FROM (SELECT '2' AS v UNION ALL SELECT 1) AS x WHERE EXISTS (SELECT 1 FROM (VALUES (2), (3)) AS y(n) WHERE y.n = x.v)".into(), &["2"]),
             // (a name a branch gives its column is the first's, bare text or not)
             ("SELECT v FROM (SELECT true AS v UNION SELECT 't') AS x".into(), &["true"]),
         ]).await;
@@ -658,6 +782,42 @@ mod tests {
         ] {
             let said = answer(&ctx, sql).await.expect_err(sql);
             assert!(said.starts_with(code), "{sql}: {said}");
+        }
+        // (Postgres refuses a text that is no number beside one: here they are all texts, as in Spark, and as written)
+        agree(&ctx, &[
+            (case("WHEN 1 THEN 1 WHEN 2 THEN '02' ELSE 'x'"), &["1", "02", "x"]),
+            (case("WHEN 1 THEN CASE WHEN n > 1 THEN 1 ELSE 'x' END ELSE '02'"), &["x", "02", "02"]),
+            (union("SELECT 1, 1 UNION ALL SELECT 2, '2' UNION ALL SELECT 3, 'x'"), &["1", "2", "x"]),
+        ]).await;
+    }
+
+    #[test]
+    fn a_text_is_of_its_peers_type_by_its_own_digits() {
+        use DataType::*;
+        for (peers, t) in [
+            (vec![Date32], Some(Date32)),
+            (vec![Null, Boolean, Boolean], Some(Boolean)),
+            (vec![Int32, Int64], Some(Int64)),
+            (vec![Decimal128(2, 1), Float32], Some(Float32)),
+            (vec![Int64, Utf8], None),
+            (vec![Boolean, Int64], None),
+            (vec![Null], None),
+            (vec![], None),
+        ] {
+            assert_eq!(peers_type(peers.clone()), t, "{peers:?}");
+        }
+        for (text, t, read) in [
+            ("2.25", Decimal128(2, 1), Some(Decimal128(3, 2))),
+            ("-.5", Decimal128(9, 0), Some(Decimal128(1, 1))),
+            ("1e3", Decimal128(9, 0), None),
+            (" 7 ", Int32, Some(Int32)),
+            ("7.5", Int64, None),
+            ("", Int64, None),
+            ("1e3", Float64, Some(Float64)),
+            ("x", Float64, None),
+            ("x", Date32, Some(Date32)), // (refused as it is read, as `'x'::date` is)
+        ] {
+            assert_eq!(read_beside(text, &t).unwrap().map(|e| e.get_type(&DFSchema::empty()).unwrap()), read, "{text} beside {t}");
         }
     }
 
