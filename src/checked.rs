@@ -507,16 +507,7 @@ fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     }
     let t = e.get_type(schema).ok()?;
     let (lo, hi) = bounds(&t)?;
-    let value = |x: &Expr| -> Option<i128> {
-        if x.is_volatile() {
-            return None;
-        }
-        let simplifier = datafusion::optimizer::simplify_expressions::ExprSimplifier::new(datafusion::logical_expr::simplify::SimplifyContext::builder().build());
-        match simplifier.simplify(x.clone()).ok()? {
-            Expr::Literal(v, _) => whole(&v),
-            _ => None,
-        }
-    };
+    let value = |x: &Expr| crate::optimize::constant(x).and_then(|v| whole(&v));
     let (answer, text) = match e {
         Expr::BinaryExpr(b) => {
             let (l, r) = (value(&b.left)?, value(&b.right)?);
