@@ -355,7 +355,7 @@ struct Kept {
 }
 
 /// The name a table's kept copy says dropped it (`ddl::Dropped::by`), of who did, `by`: the node's own (`auth::user_named`) for none.
-fn user_of(by: Option<&crate::log::By>) -> &str { by.map_or("pondra", |b| b.user.as_str()) }
+fn user_of(by: Option<&crate::log::By>) -> &str { by.map_or(crate::auth::NODE_USER, |b| b.user.as_str()) }
 
 impl Txn {
     /// Takes out of its kept DDL, and every savepoint's, what `forget` takes (`made_at_once`: what ran at once is kept no more).
@@ -602,8 +602,8 @@ impl Drop for Staged {
             return; // (no runtime: the node is gone, and the stale sweep lets it go)
         }
         let (name, job, node) = (std::mem::take(&mut self.name), std::mem::take(&mut self.job), app.lake.node.clone());
-        // (at once: the session may have begun another transaction meanwhile, which this is none of; carried, as `write::Undo`'s
-        // drop is: the session's caller, or the node's own work at the idle end)
+        // (at once: the session may have begun another transaction meanwhile, which this is none of; as `by` and in its session,
+        // as `write::Undo`'s drop is)
         node.tasks.spawn_as(crate::auth::caller(), async move {
             if let Err(e) = Box::pin(at_once(crate::write::drop_made(&app, &name, &job, &by))).await {
                 eprintln!("left {name} as it is, the table a transaction's CREATE TABLE made: its drop after the transaction ended didn't answer: {e:#}");
@@ -772,6 +772,9 @@ async fn noted(app: &crate::app::App, fed: Vec<(crate::column_lineage::Write, cr
 
 /// Does the session have a transaction in `at`'s book (open, or ended)? Keeps its temporary tables.
 pub fn held(at: &crate::temp::Sessions, session: &str) -> bool { at.book.lock().unwrap().txns.contains_key(session) }
+
+/// Is a door's message in progress on session `s` (`talking`)? The reaper asks it, under the sessions' lock: one answering its client isn't idle.
+pub fn answering(at: &crate::temp::Sessions, s: &str) -> bool { at.book.lock().unwrap().talking.contains_key(s) }
 
 /// The current session's open transaction's id, if it has one (a cursor without HOLD lives as long as it).
 pub fn id() -> Option<String> { with_txn(|t| t.id.clone()) }
@@ -1693,8 +1696,14 @@ pub fn shown(name: &str) -> Option<String> {
 }
 
 /// A session ended (its connection closed), or its transaction is over: it is removed from `at`'s book, and its locks let go.
-pub fn end(at: &crate::temp::Sessions, session: &str) {
-    let gone = at.book.lock().unwrap().txns.remove(session);
+pub fn end(at: &crate::temp::Sessions, session: &str) { end_if(at, session, |_| true) }
+
+/// `end`, where the session's transaction is one `which` says yes to.
+fn end_if(at: &crate::temp::Sessions, session: &str, which: impl FnOnce(&Txn) -> bool) {
+    let gone = {
+        let mut book = at.book.lock().unwrap();
+        book.txns.get(session).is_some_and(which).then(|| book.txns.remove(session)).flatten()
+    };
     if let Some(t) = gone {
         release_txn(&t);
     }
@@ -1896,7 +1905,8 @@ enum Ends {
 }
 
 impl Idle {
-    /// Session `s`'s limit, in `at`: read before the book is locked, so the sessions' lock and the book's are never held together.
+    /// Session `s`'s limit, in `at`: read with the book unlocked, as its settings are peeked under the sessions' lock, which the
+    /// book's is taken inside of (`temp::Sessions::stale`), never the other way round.
     fn of(at: &crate::temp::Sessions, s: &str) -> Idle {
         let node = Idle { after: idle_limit(), by: Ends::Setting("PONDRA_TXN_IDLE_SECS") };
         match crate::set::shown_by(at, s, IDLE_SETTING).as_deref().and_then(crate::settings::limit) {
@@ -2096,6 +2106,10 @@ pub fn talking(named: Option<crate::temp::Named>) -> Talking {
 impl Drop for Talking {
     fn drop(&mut self) {
         let Some(n) = self.0.take() else { return };
+        // (its session's idle time starts as its answer ends, said before the mark goes, or the reaper could see neither)
+        if crate::temp::idles(&n.name) {
+            n.at.touch(&n.name);
+        }
         let open = {
             let mut book = n.at.book.lock().unwrap();
             let left = book.talking.get_mut(&n.name).map(|c| {
@@ -3953,13 +3967,15 @@ where
         }
     }
     let caller = crate::temp::current();
-    let s = caller.clone().unwrap_or_else(|| crate::temp::of_script("")); // (a session of its own, which no client names)
+    let own = caller.is_none().then(|| crate::temp::Owned::script(&app.lake, "")).flatten(); // (a session of its own, which no client names)
+    let s = caller.clone().or_else(|| own.as_ref().map(|o| o.named().name)).context(NO_SESSION)?;
     let job = job.map(|j| as_job(&j));
     let run = async {
         let mut tries = 0;
         loop {
             tries += 1;
-            start(app, &s, Level::Committed, false, job.clone(), false);
+            // (the caller's session is kept, the transaction begun here not)
+            let _ends = start(app, &s, Level::Committed, false, job.clone(), false).then(|| crate::temp::named(&app.lake, Some(s.clone())).and_then(Ends::of)).flatten();
             let out = {
                 // (a busy mark while the body runs: the idle upkeep must not end the transaction mid-statement)
                 let _busy = Busy(crate::temp::sessions(&app.lake).and_then(|at| {
@@ -3985,16 +4001,26 @@ where
             }
         }
     };
-    let out = crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(s.clone())), run).await;
-    if let Some(at) = crate::temp::sessions(&app.lake) {
-        match caller {
-            Some(_) => end(&at, &s), // (refused before its COMMIT: rolled back, the session kept)
-            None => {
-                at.end(&s);
-            }
-        }
+    crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(s.clone())), run).await
+}
+
+/// The transaction `as_one` just began, by its id, rolled back as this is dropped unless its COMMIT took it: a body that never
+/// ends (its request dropped midway: Ctrl-C, an HTTP client gone) leaves none open for the session's next statement. Another
+/// one, which a second request in the same session began since the COMMIT, isn't its to end.
+struct Ends {
+    session: crate::temp::Named,
+    id: String,
+}
+
+impl Ends {
+    fn of(session: crate::temp::Named) -> Option<Ends> {
+        let id = at_in(&session.at, &session.name, |t| t.id.clone())?;
+        Some(Ends { session, id })
     }
-    out
+}
+
+impl Drop for Ends {
+    fn drop(&mut self) { end_if(&self.session.at, &self.session.name, |t| t.id == self.id); }
 }
 
 /// Leader: checks the transaction against what committed since the points it read at, and writes it as one flush (a
@@ -5044,17 +5070,39 @@ mod tests {
         Ok(())
     }
 
+    /// An open transaction `id` for session `ann~t` of `at`, fresh, with nothing in it.
+    fn open(at: &crate::temp::Sessions, id: &str) -> Txn {
+        Txn {
+            id: id.into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
+            protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None,
+        }
+    }
+
+    /// What `as_one` began ends as its guard goes (`Ends`), by its id: a transaction a second request in the same session began
+    /// since the COMMIT took the first stays open.
+    #[test]
+    fn a_dropped_write_ends_its_own_transaction_alone() {
+        let a = std::sync::Arc::new(crate::temp::Sessions::default());
+        let guard = || Ends::of(crate::temp::Named { name: "ann~t".into(), at: a.clone() });
+        assert!(guard().is_none(), "none open");
+        a.book.lock().unwrap().txns.insert("ann~t".into(), open(&a, "first"));
+        let ends = guard().expect("the first");
+        assert!(take(&a, "ann~t").is_some(), "its COMMIT took it");
+        a.book.lock().unwrap().txns.insert("ann~t".into(), open(&a, "second"));
+        drop(ends);
+        assert!(held(&a, "ann~t"), "the second isn't the first's to end");
+        drop(guard());
+        assert!(!held(&a, "ann~t"), "its own guard ends it");
+    }
+
     /// A transaction at work (ADR-079): open, and busy, talking or quiet under `WORKING`. `working` counts them, and `works`
     /// asks one session's, its own message aside; an idle or ended one, or none, is not.
     #[cfg(feature = "doors")]
     #[tokio::test(start_paused = true)]
     async fn a_transaction_at_work_is_one_busy_talking_or_quiet_under_a_second() {
         let a = std::sync::Arc::new(crate::temp::Sessions::default());
-        let txn = || Txn {
-            id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
-            protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None,
-        };
+        let txn = || open(&a, "t");
         assert_eq!((any_at_work(&a), works(&a, "ann~t")), (false, false), "no transaction");
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
         assert_eq!((any_at_work(&a), works(&a, "ann~t")), (true, true), "fresh and open");
@@ -5103,11 +5151,7 @@ mod tests {
     #[test]
     fn two_nodes_keep_their_transactions_apart() {
         let (a, b) = (std::sync::Arc::new(crate::temp::Sessions::default()), std::sync::Arc::new(crate::temp::Sessions::default()));
-        let txn = || Txn {
-            id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
-            protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None,
-        };
+        let txn = || open(&a, "t");
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
         assert!(held(&a, "ann~t") && !held(&b, "ann~t"), "in a's book alone");
         b.book.lock().unwrap().txns.insert("ann~t".into(), txn());

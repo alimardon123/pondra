@@ -122,6 +122,7 @@ async fn session(dir: &str, base: &str, key: &str, node: &mut Child, log: &Path)
     // One session for the whole shell: SET, USE, DECLARE, temporary tables and BEGIN last from one
     // line to the next (a session is the `x-pondra-session` header, `temp.rs`).
     let session = format!("shell-{}", uuid::Uuid::new_v4().simple());
+    let mut held = false; // (its node holds the session: the statements say so, `statement::WAS_HELD`, until an answer doesn't)
     let tty = std::io::stdin().is_terminal();
     if tty {
         let others = databases(&http, base).await.unwrap_or_default();
@@ -138,9 +139,12 @@ async fn session(dir: &str, base: &str, key: &str, node: &mut Child, log: &Path)
         let mut line = String::new();
         let end = std::io::stdin().lock().read_line(&mut line)? == 0;
         if let Some(target) = sql.is_empty().then(|| save_target(&line)).flatten() {
-            if let Err(e) = save(&http, base, key, &session, node, log, &target).await {
-                eprintln!("Error: {e:#}");
-                failed = true;
+            match save(&http, base, key, &session, node, log, &target).await {
+                Ok(()) => held = false, // (the node started again at its new place: it holds nothing of the session now)
+                Err(e) => {
+                    eprintln!("Error: {e:#}");
+                    failed = true;
+                }
             }
             if end {
                 break;
@@ -159,9 +163,14 @@ async fn session(dir: &str, base: &str, key: &str, node: &mut Child, log: &Path)
         sql = rest;
         for statement in statements.iter().filter(|s| !s.trim().is_empty()) {
             let at = Instant::now();
-            let answer = match http.post(format!("{base}/sql?format=table")).header("x-pondra-owner", key).header("x-pondra-session", &session).body(statement.trim().to_string()).send().await {
+            let mut request = http.post(format!("{base}/sql?format=table")).header("x-pondra-owner", key).header("x-pondra-session", &session).body(statement.trim().to_string());
+            if held {
+                request = request.header(crate::statement::WAS_HELD, "1"); // (its node must still hold the session: else it refuses, 08006)
+            }
+            let answer = match request.send().await {
                 Ok(r) => {
                     let position = r.headers().get("x-pondra-position").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+                    held = held_after(held, &r);
                     Ok((r.status().is_success(), notices(r.headers()), position, r.text().await.unwrap_or_default()))
                 }
                 Err(_) if node.try_wait()?.is_some() => bail!("the node stopped: {}", std::fs::read_to_string(log).unwrap_or_default()),
@@ -194,6 +203,21 @@ async fn session(dir: &str, base: &str, key: &str, node: &mut Child, log: &Path)
         }
     }
     Ok(failed && !tty)
+}
+
+/// Whether a `/sql` answer leaves the shell's session held by its node (`was`, as it stood): true when the answer says so
+/// (`HELD_SESSION`); false when it doesn't and the answer is a success or a 08006 that says the node lost the session; else
+/// unchanged (a refusal of the door's own says nothing of the session).
+fn held_after(was: bool, r: &reqwest::Response) -> bool {
+    let says = r.headers().get(crate::statement::HELD_SESSION.0).and_then(|v| v.to_str().ok()) == Some(crate::statement::HELD_SESSION.1);
+    let lost = r.headers().get("x-pondra-sqlstate").and_then(|v| v.to_str().ok()) == Some("08006");
+    if says {
+        true
+    } else if r.status().is_success() || lost {
+        false
+    } else {
+        was
+    }
 }
 
 /// The target of a `.save` line (`.save <target>`, its quotes optional), if the line is one.

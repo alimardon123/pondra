@@ -533,7 +533,7 @@ pub async fn drop_stale_staged(lake: &Lake, tables: &mut Vec<(String, TableMeta)
         if crate::sys::staged_view(name) {
             drop_view(lake, name, true, Removal::Replaced).await?; // (a staged view: its entries and tables, as a replace's drop takes them)
         } else {
-            drop_table(lake, name, true, true, None, &[], "pondra").await?; // (the node's own work, as `Principal::user` names it)
+            drop_table(lake, name, true, true, None, &[], crate::auth::NODE_USER).await?;
         }
     }
     tables.retain(|(key, _)| !stale.iter().any(|name| name.as_str() == &key[2..]));
