@@ -4697,7 +4697,7 @@ async fn outputs_over_body(lake: &Lake, sql: &str, over: &[(String, Vec<(String,
     }
     // (a plain view was planned with the session, over the tables as they were: planned again, over these)
     let views = crate::query::stored_views(lake, &planned, false, node).await?.into_iter().filter(|(v, _)| !over.iter().any(|(t, _)| t == v)).collect();
-    crate::query::register_views(&ctx, views, false, false).await?;
+    crate::query::register_views(&ctx, views, &[], false, false).await?;
     let df = crate::engine::sql(&ctx, &planned).await?;
     Ok(df.schema().fields().iter().map(|f| f.name().clone()).collect())
 }

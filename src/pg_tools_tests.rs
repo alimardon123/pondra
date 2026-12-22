@@ -520,10 +520,11 @@ mod tests {
             run(app, "CREATE USER bob PASSWORD 'long enough'").await.unwrap();
             let bob = crate::users::principal(&app.lake, "bob").await.unwrap();
             crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("bob's own".into())), async {
-                for sql in ["CREATE TEMPORARY TABLE tickets (last_value BIGINT)", "INSERT INTO tickets VALUES (5)", "CREATE TEMPORARY VIEW customers_id_seq AS SELECT last_value + 1 AS last_value FROM tickets"] {
+                for sql in ["CREATE TEMPORARY TABLE tickets (last_value BIGINT)", "INSERT INTO tickets VALUES (5)", "CREATE TEMPORARY VIEW customers_id_seq AS SELECT last_value + 1 AS last_value FROM tickets",
+                    "CREATE TEMPORARY VIEW orders AS SELECT last_value + 2 AS last_value FROM tickets"] { // (and a table's name, which bob may not read)
                     run_as(app, bob.clone(), sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                 }
-                for (own, answer) in [("tickets", "5"), ("customers_id_seq", "6")] {
+                for (own, answer) in [("tickets", "5"), ("customers_id_seq", "6"), ("orders", "7")] {
                     assert_eq!(texts(&run_as(app, bob.clone(), &format!("SELECT last_value FROM {own}")).await.unwrap(), &[]), [answer], "{own}");
                 }
                 let e = run_as(app, bob.clone(), "SELECT last_value FROM crm.seats").await.expect_err("bob holds nothing on what it numbers");

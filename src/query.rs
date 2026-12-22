@@ -2491,7 +2491,8 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
     };
     views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n));
-    let temp_views = !temps.is_empty();
+    let own: Vec<String> = temps.iter().map(|(n, _)| n.clone()).collect(); // (by these names, no lake's view is among `views` now)
+    let temp_views = !own.is_empty();
     views.extend(temps);
     let text = views.iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
     // (each function it calls, `mentioned.rs`; an unparsed text's words)
@@ -2927,8 +2928,8 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     // (a listing shows what it can; and so does a session without `except`, whose caller registers that table after, as a
     // view's new rows: a view over it, only named in the query (a subquery's alias, `views::written_in`), can't be planned
     // yet, and the query fails by itself if it reads one)
-    register_views(&ctx, views, !listing && except.is_empty(), listing).await?;
-    for name in planned_only {
+    register_views(&ctx, views, &own, !listing && except.is_empty(), listing).await?;
+    for name in planned_only.into_iter().filter(|n| !own.iter().any(|o| table_ref(o) == *n)) {
         ctx.deregister_table(name)?;
     }
     if listing {
@@ -3231,8 +3232,10 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
 /// Stored views over the tables `ctx` has now — again, if they are there already: a node's shares
 /// of its tables replace them (`spmd.rs`), and the views must read those. One view may use
 /// another: until none is left. A view its user may not see (`guarded`) is there for the views over it to be planned
-/// against, and taken out after, as a table is (`session`'s `unlisted`).
-pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, strict: bool, listing: bool) -> Result<()> {
+/// against, and taken out after, as a table is (`session`'s `unlisted`). `own`: those that are the session's temporary ones,
+/// which no grant names, so none is asked for: what each reads is guarded as it is anywhere (a user granted some tables was
+/// told their own view isn't there).
+pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, own: &[String], strict: bool, listing: bool) -> Result<()> {
     if views.is_empty() {
         return Ok(()); // (most statements name no view: the state's copy below and its drop were 0.23M instructions of each)
     }
@@ -3251,7 +3254,8 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
                 Ok(plan) => {
                     ctx.deregister_table(table_ref(&name))?;
                     let view = Arc::new(datafusion::catalog::view::ViewTable::new(plan, Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
-                    match guarded(scope, &name, view.clone(), listing, &asked) {
+                    let read = if own.contains(&name) { Some(view.clone() as Arc<dyn TableProvider>) } else { guarded(scope, &name, view.clone(), listing, &asked) };
+                    match read {
                         Some(v) => ctx.register_table(table_ref(&name), v)?,
                         None => {
                             planned_only.push(table_ref(&name));

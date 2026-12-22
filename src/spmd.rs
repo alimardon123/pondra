@@ -1369,7 +1369,7 @@ async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Re
         ctx.deregister_table(table_ref(&p.table))?;
         ctx.register_table(table_ref(&p.table), table)?;
     }
-    crate::query::register_views(&ctx, crate::query::stored_views(lake, &s.sql, false, node).await?, true, false).await?; // (over the shares)
+    crate::query::register_views(&ctx, crate::query::stored_views(lake, &s.sql, false, node).await?, &[], true, false).await?; // (over the shares)
     let df = crate::engine::sql_from(&ctx, &s.sql, parse.get(), &[]).await?; // (its columns noted: a spread read's and a spread write's too)
     Ok((ctx, df))
 }
