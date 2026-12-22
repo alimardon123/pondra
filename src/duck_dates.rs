@@ -1,5 +1,6 @@
 //! DuckDB's date parts (`year(d)`, `week(ts)`, `millisecond(t)`, `era(d)`), each a BIGINT, and the functions around them that
-//! DataFusion doesn't have: `make_timestamp_ms` and `make_timestamp_ns`, `to_quarters` and a zone's offset (`timezone`).
+//! DataFusion doesn't have: `make_timestamp_ms` and `make_timestamp_ns`, `to_quarters`, a day's number (`julian`), a zone's
+//! offset (`timezone`) and Postgres's `(a, b) OVERLAPS (c, d)` (`Overlaps`).
 
 use chrono::{Datelike, Offset, TimeZone};
 use datafusion::arrow::array::timezone::Tz;
@@ -14,8 +15,8 @@ use pondra_base::columnar;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-/// Registers the date parts and the functions around them in `ctx`.
-pub fn register(ctx: &SessionContext) {
+/// The functions that read one part of a moment, by name: `year(x)`, `century(x)`, `julian(x)`, `timezone_hour(x)`.
+fn parts() -> Vec<ScalarUDF> {
     let sig = || Signature::any(1, Volatility::Immutable);
     let parts: [(&'static str, Option<DatePart>); 13] = [
         ("year", Some(DatePart::Year)), ("month", Some(DatePart::Month)), ("day", Some(DatePart::Day)), ("quarter", Some(DatePart::Quarter)),
@@ -23,11 +24,20 @@ pub fn register(ctx: &SessionContext) {
         ("microsecond", Some(DatePart::Microsecond)), ("nanosecond", Some(DatePart::Nanosecond)), ("era", None),
         ("hour", Some(DatePart::Hour)), ("minute", Some(DatePart::Minute)), ("second", Some(DatePart::Second)),
     ];
-    for (name, part) in parts {
-        ctx.register_udf(ScalarUDF::new_from_impl(Part { name, part, years: 1, signature: sig() }));
-    }
-    for (name, years) in [("decade", 10), ("century", 100), ("millennium", 1000)] {
-        ctx.register_udf(ScalarUDF::new_from_impl(Part { name, part: Some(DatePart::Year), years, signature: sig() }));
+    let years = [("decade", 10), ("century", 100), ("millennium", 1000)];
+    let zones: [(&'static str, fn(i64) -> i64); 3] = [("timezone", |s| s), ("timezone_hour", |s| s / 3600), ("timezone_minute", |s| s / 60 % 60)];
+    parts.map(|(name, part)| ScalarUDF::new_from_impl(Part { name, part, years: 1, signature: sig() })).into_iter()
+        .chain(years.map(|(name, years)| ScalarUDF::new_from_impl(Part { name, part: Some(DatePart::Year), years, signature: sig() })))
+        .chain(zones.map(|(name, of)| ScalarUDF::new_from_impl(Zone { name, of, signature: sig() })))
+        .chain([ScalarUDF::new_from_impl(Julian(sig()))])
+        .collect()
+}
+
+/// Registers the date parts and the functions around them in `ctx`.
+pub fn register(ctx: &SessionContext) {
+    let sig = || Signature::any(1, Volatility::Immutable);
+    for part in parts() {
+        ctx.register_udf(part);
     }
     for (name, ns) in [("make_timestamp_ms", false), ("make_timestamp_ns", true)] {
         ctx.register_udf(ScalarUDF::new_from_impl(Make { name, ns, signature: sig() }));
@@ -43,10 +53,7 @@ pub fn register(ctx: &SessionContext) {
     for (name, finite) in [("isfinite", true), ("isinf", false)] {
         ctx.register_udf(ScalarUDF::new_from_impl(Finite { name, finite, signature: sig() }));
     }
-    let zones: [(&'static str, fn(i64) -> i64); 3] = [("timezone", |s| s), ("timezone_hour", |s| s / 3600), ("timezone_minute", |s| s / 60 % 60)];
-    for (name, of) in zones {
-        ctx.register_udf(ScalarUDF::new_from_impl(Zone { name, of, signature: sig() }));
-    }
+    ctx.register_udf(ScalarUDF::new_from_impl(Overlaps(Signature::user_defined(Volatility::Immutable))));
 }
 
 /// DuckDB's date part `name` of a date, a timestamp or an interval (a time for the sub-second parts), a BIGINT. `part` is None
@@ -177,6 +184,82 @@ impl ScalarUDFImpl for Quarters {
                 .as_primitive::<Int64Type>()
                 .unary_opt::<_, IntervalMonthDayNanoType>(|n| n.checked_mul(3).and_then(|m| i32::try_from(m).ok()).map(|months| IntervalMonthDayNano { months, days: 0, nanoseconds: 0 }));
             Ok(Arc::new(out))
+        })
+    }
+}
+
+/// `julian(x)`: the Julian day of a date or a timestamp with the day's fraction, a DOUBLE, as Postgres's `extract(julian …)` and
+/// DuckDB have it: 2440588.25 at 06:00 on 1970-01-01.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Julian(Signature);
+
+impl ScalarUDFImpl for Julian {
+    fn name(&self) -> &str { "julian" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        match args {
+            [t] if t.is_null() || t.is_string() || matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)) => Ok(DataType::Float64),
+            [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("julian takes a date or a timestamp, not {t}")))),
+            _ => plan_err!("julian takes one value"),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        columnar::answered(args, |args| {
+            let us = cast(&args.args[0].to_array(args.number_rows)?, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
+            Ok(Arc::new(us.as_primitive::<TimestampMicrosecondType>().unary::<_, Float64Type>(|us| us as f64 / 86_400_000_000.0 + 2_440_588.0)))
+        })
+    }
+}
+
+/// `(a, b) OVERLAPS (c, d)`, which `friendly` writes as `pondra_overlaps(a, b, c, d)`: whether two spans of time share a
+/// moment, each from the earlier of its two ends up to the later, or a start and an interval. Postgres's rules: two spans
+/// that only touch don't, two that start together do, and an end that is NULL is unknown where the answer hangs on it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Overlaps(Signature);
+
+impl Overlaps {
+    /// Whether the spans overlap, None where that isn't known.
+    fn overlap(a: [Option<i64>; 2], b: [Option<i64>; 2]) -> Option<bool> {
+        // (a span's start, the end it has where the other is NULL, and its end)
+        let span = |[x, y]: [Option<i64>; 2]| Some(match (x, y) { (Some(x), Some(y)) => (x.min(y), Some(x.max(y))), (x, y) => (x.or(y)?, None) });
+        let (first, second) = (span(a)?, span(b)?);
+        let (first, second) = if first.0 <= second.0 { (first, second) } else { (second, first) };
+        match first.0 == second.0 {
+            true => first.1.and(second.1).map(|_| true),
+            false if second.0 < first.1? => Some(true),
+            false => second.1.map(|_| false),
+        }
+    }
+}
+
+impl ScalarUDFImpl for Overlaps {
+    fn name(&self) -> &str { "pondra_overlaps" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Boolean) }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        let [_, b, _, d] = types else { return plan_err!("(start, end) OVERLAPS (start, end) takes two pairs") };
+        let length = |t: &DataType| matches!(t, DataType::Interval(_));
+        let ends: Vec<DataType> = types.iter().enumerate().filter(|(i, t)| i % 2 == 0 || !length(t)).map(|(_, t)| if t.is_string() { DataType::Null } else { t.clone() }).collect();
+        let one = match pondra_base::united::united(&ends) {
+            Some(DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Null) => DataType::Timestamp(TimeUnit::Microsecond, None),
+            Some(DataType::Time32(_) | DataType::Time64(_)) => DataType::Time64(TimeUnit::Microsecond),
+            _ => return Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("(start, end) OVERLAPS (start, end) takes dates, times or timestamps, or a start and an interval, not {}", types.iter().map(crate::answer::type_name).collect::<Vec<_>>().join(", "))))),
+        };
+        let end = |t: &DataType| if length(t) { DataType::Interval(IntervalUnit::MonthDayNano) } else { one.clone() };
+        Ok(vec![one.clone(), end(b), one.clone(), end(d)])
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        columnar::answered(args, |args| {
+            let [a, b, c, d]: [ArrayRef; 4] = args.args.iter().map(|x| x.to_array(args.number_rows)).collect::<Result<Vec<_>>>()?.try_into().map_err(|_| datafusion::common::internal_datafusion_err!("pondra_overlaps takes four values"))?;
+            let end = |start: &ArrayRef, end: ArrayRef| match end.data_type() {
+                DataType::Interval(_) => datafusion::arrow::compute::kernels::numeric::add(start, &end),
+                _ => Ok(end),
+            };
+            let whole = |x: &ArrayRef| Ok::<_, datafusion::error::DataFusionError>(cast(x, &DataType::Int64)?.as_primitive::<Int64Type>().clone());
+            let (b, d) = (end(&a, b)?, end(&c, d)?);
+            let [a, b, c, d] = [whole(&a)?, whole(&b)?, whole(&c)?, whole(&d)?];
+            let at = |x: &Int64Array, i: usize| x.is_valid(i).then(|| x.value(i));
+            Ok(Arc::new((0..args.number_rows).map(|i| Self::overlap([at(&a, i), at(&b, i)], [at(&c, i), at(&d, i)])).collect::<datafusion::arrow::array::BooleanArray>()))
         })
     }
 }
@@ -456,7 +539,8 @@ pub(crate) fn epoch_of(x: &ColumnarValue, rows: usize, unit_ns: i128) -> Result<
 /// Postgres and Spark answer them (his pick on 12-07, of the five cases where Postgres and DuckDB differ); DataFusion's, and
 /// DuckDB's, are whole (1), and DuckDB's `second(x)` stays whole (`Part`). The parts of an interval, and of the difference of
 /// two timestamps (which reads as the interval Postgres makes of it, whole days and a time), are Postgres's
-/// (`interval_math::part_of`). Every other part is DataFusion's `date_part`, wrapped here under its names.
+/// (`interval_math::part_of`), and those DataFusion hasn't (a century, a zone's offset) are this module's functions (`of_ours`).
+/// Every other part is DataFusion's `date_part`, wrapped here under its names.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Seconds(Arc<ScalarUDF>);
 
@@ -474,6 +558,19 @@ pub(crate) fn extracts() -> Arc<dyn datafusion::logical_expr::planner::ExprPlann
         }
     }
     Arc::new(Extracts)
+}
+
+/// The function of this module that answers `part`, where DataFusion's `date_part` hasn't it, by every name Postgres takes.
+fn of_ours(part: &str) -> Option<&'static ScalarUDF> {
+    static PARTS: std::sync::LazyLock<Vec<ScalarUDF>> = std::sync::LazyLock::new(parts);
+    let name = match part {
+        "decades" | "dec" | "decs" => "decade",
+        "centuries" | "cent" | "c" => "century",
+        "millennia" | "mil" | "mils" => "millennium",
+        "decade" | "century" | "millennium" | "julian" | "timezone" | "timezone_hour" | "timezone_minute" => part,
+        _ => return None,
+    };
+    PARTS.iter().find(|f| f.name() == name)
 }
 
 impl Seconds {
@@ -503,7 +600,10 @@ impl ScalarUDFImpl for Seconds {
             _ if Self::seconds(&part) => DataType::Float64,
             true if part == "epoch" => DataType::Float64,
             true => DataType::Int32,
-            false => return self.0.return_field_from_args(args),
+            false => match (of_ours(&part), x) {
+                (Some(ours), Some(x)) => ours.return_type(&[x.data_type().clone()])?,
+                _ => return self.0.return_field_from_args(args),
+            },
         };
         Ok(Arc::new(Field::new(self.name(), to, x.is_none_or(|f| f.is_nullable()))))
     }
@@ -515,6 +615,9 @@ impl ScalarUDFImpl for Seconds {
         let Some(x) = args.args.get(1).map(|x| x.data_type()) else { return self.0.invoke_with_args(args) };
         if Self::of_a_span(&part, &x) {
             return columnar::answered(args, |args| Ok(cast(&pondra_base::interval_math::part_of(&part, &args.args[1].to_array(args.number_rows)?)?, args.return_field.data_type())?));
+        }
+        if let Some(ours) = of_ours(&part) {
+            return ours.invoke_with_args(ScalarFunctionArgs { args: vec![args.args[1].clone()], arg_fields: vec![args.arg_fields[1].clone()], ..args });
         }
         if !Self::seconds(&part) {
             return self.0.invoke_with_args(args);
@@ -556,6 +659,7 @@ mod tests {
         assert_eq!(row("SELECT year(INTERVAL '14 months'), month(INTERVAL '14 months'), day(INTERVAL '40 days'), quarter(INTERVAL '14 months')").await.unwrap(), ["1", "2", "40", "1"]);
         assert_eq!(row("SELECT era(DATE '2021-01-01'), era(DATE '0001-01-01' - INTERVAL 1 DAY), year(DATE '0001-01-01' - INTERVAL 1 DAY)").await.unwrap(), ["1", "0", "0"]);
         assert_eq!(row("SELECT year(NULL)").await.unwrap(), ["NULL"]);
+        assert_eq!(row("SELECT extract(century FROM DATE '2000-06-01'), date_part('decade', DATE '2019-05-01'), extract(julian FROM TIMESTAMP '2024-12-30 12:00'), date_part('timezone', TIMESTAMP '2024-01-01')").await.unwrap(), ["20", "201", "2460675.5", "0"]);
         assert_eq!(row("SELECT century(DATE '2000-06-01'), century(DATE '2001-01-01'), millennium(DATE '2000-06-01'), millennium(DATE '2001-01-01'), decade(DATE '2019-05-01')").await.unwrap(), ["20", "21", "2", "3", "201"]);
         let bc = "DATE '0001-01-01' - INTERVAL";
         assert_eq!(row(&format!("SELECT century({bc} 1 DAY), century({bc} '100 years'), century({bc} '101 years'), decade({bc} '11 years'), millennium({bc} 1 DAY)")).await.unwrap(), ["-1", "-1", "-2", "-1", "-1"]);
