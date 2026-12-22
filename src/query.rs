@@ -920,8 +920,12 @@ impl datafusion::optimizer::OptimizerRule for KeepGuarded {
         // with no join, its subqueries' plans none either, is its own answer: the rule's walk was about 13k instructions a
         // pass on such a plan, its look a fraction of that, step 8)
         if self.0.name() == "eliminate_join" && !crate::optimize::any_step(&plan, &mut |p| matches!(p, datafusion::logical_expr::LogicalPlan::Join(_))) {
-            // (where the checks are on, the rule runs anyway and must change nothing: every plan a test makes proves the look)
-            if crate::env::front_checked() && self.0.rewrite(plan.clone(), config).is_ok_and(|t| t.transformed || t.data != plan) {
+            // (where the checks are on, the rule runs anyway and must change nothing: every plan a test makes proves the look.
+            // Compared as printed, each step with its columns, their types and which may be NULL: the walk also takes an
+            // alias's schema from its input again, so one over a DISTINCT in a subquery, a GROUP BY by then, gains its key as
+            // a functional dependency, which says nothing the rows don't)
+            let printed = |p: &datafusion::logical_expr::LogicalPlan| p.display_indent_schema().to_string();
+            if crate::env::front_checked() && self.0.rewrite(plan.clone(), config).is_ok_and(|t| t.transformed || printed(&t.data) != printed(&plan)) {
                 return datafusion::common::plan_err!("eliminate_join changed a plan with no join: {}", plan.display_indent());
             }
             return Ok(datafusion::common::tree_node::Transformed::no(plan));
