@@ -144,12 +144,15 @@ fn read(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     Ok(if any { Transformed::yes(e) } else { Transformed::no(e) })
 }
 
+/// The functions whose arguments are of one type with each other: `register`'s.
+pub(crate) const ALIKE: [&str; 4] = ["coalesce", "nullif", "greatest", "least"];
+
 /// `coalesce`, `nullif`, `greatest` and `least`, a text among their values read as the type the others have, where DataFusion
 /// finds the two no type: `coalesce(day, '2024-01-01')`. (Their arguments' types are all they are told, so a text column is
 /// read so too, and a text that isn't a date is refused by its value.)
 pub fn register(ctx: &datafusion::prelude::SessionContext) {
     use datafusion::execution::FunctionRegistry;
-    for name in ["coalesce", "nullif", "greatest", "least"] {
+    for name in ALIKE {
         let inner = ctx.udf(name).expect("DataFusion's own");
         ctx.register_udf(ScalarUDF::new_from_impl(Beside { inner, signature: Signature::user_defined(Volatility::Immutable) }));
     }

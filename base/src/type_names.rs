@@ -38,6 +38,11 @@ pub const VECTORS: u32 = 2_100_000_002;
 /// Postgres's `inet`: an INET column (`column_types::inet`) is sent as one.
 pub const INET: u32 = 869;
 
+/// The bytes an INET is held in (`column_types::inet`), a width that no other type has: a value of `FixedSizeBinary(17)` is an
+/// address wherever it is, inside a list or out of a function that keeps no mark. A column of that width in a file of
+/// another program's is read as a bytea (`column_types::outside`).
+pub const INET_BYTES: i32 = 17;
+
 /// A type's schema: pg_catalog's (11), or public's (2200) for pgvector's.
 pub fn schema(oid: u32) -> u32 { if oid == VECTOR || oid == VECTORS { 2200 } else { 11 } }
 
@@ -153,6 +158,7 @@ pub fn of(t: &DataType) -> Option<&'static TypeName> {
         D::Float64 => "double precision",
         D::Decimal32(..) | D::Decimal64(..) | D::Decimal128(..) | D::Decimal256(..) => "numeric",
         D::Utf8 | D::LargeUtf8 | D::Utf8View => "text",
+        D::FixedSizeBinary(INET_BYTES) => "inet",
         D::Binary | D::LargeBinary | D::BinaryView | D::FixedSizeBinary(_) => "bytea",
         D::Date32 | D::Date64 => "date",
         D::Time32(_) | D::Time64(_) => "time without time zone",

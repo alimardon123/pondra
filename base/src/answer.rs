@@ -711,32 +711,26 @@ impl Shown {
 }
 
 /// `b` as a text answer writes it (`Shown`): each column of a type whose storage isn't text as its text, but for one a JSON
-/// answer (`json`) writes as JSON itself, a struct (FILE's object); and each interval in any other as its text
-/// (`interval_math::spans_as_text`). A batch with neither, nearly every one, is as it was.
+/// answer (`json`) writes as JSON itself, a struct marked as one (FILE's object); and each address and interval inside a list,
+/// a struct or a map as its text (`interval_math::spans_as_text`). A batch with none, nearly every one, is as it was.
 fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBatch>> {
     use crate::interval_math::{holds_spans, spans_as_text};
     use std::borrow::Cow;
-    let registered = match b.schema_ref().fields().iter().all(|f| f.metadata().is_empty()) {
-        true => None,
-        false => crate::registry::get().find::<Shown>().and_then(|s| s.0),
-    };
-    let show_of = |f: &Field| registered.and_then(|of| of(f)).filter(|_| !(json && f.data_type().is_nested()));
+    let registered = crate::registry::get().find::<Shown>().and_then(|s| s.0);
+    let object = |f: &Field| f.data_type().is_nested() && f.metadata().contains_key(crate::type_names::MARK);
+    let show_of = |f: &Field| registered.and_then(|of| of(f)).filter(|_| !(json && object(f)));
     if !b.schema_ref().fields().iter().any(|f| holds_spans(f.data_type()) || show_of(f).is_some()) {
         return Ok(Cow::Borrowed(b));
     }
     let (mut fields, mut columns) = (vec![], vec![]);
     for (f, c) in b.schema_ref().fields().iter().zip(b.columns()) {
-        match show_of(f) {
-            Some(show) => {
-                columns.push(show(c)?);
-                fields.push(Field::new(f.name(), DataType::Utf8, f.is_nullable()));
-            }
-            None => {
-                let c = spans_as_text(c)?;
-                fields.push(f.as_ref().clone().with_data_type(c.data_type().clone()));
-                columns.push(c);
-            }
-        }
+        let (field, c) = match show_of(f) {
+            Some(show) => (Field::new(f.name(), DataType::Utf8, f.is_nullable()), show(c)?),
+            None => (f.as_ref().clone(), c.clone()),
+        };
+        let c = spans_as_text(&c)?;
+        fields.push(field.with_data_type(c.data_type().clone()));
+        columns.push(c);
     }
     let schema = Arc::new(Schema::new_with_metadata(fields, b.schema_ref().metadata().clone()));
     Ok(Cow::Owned(RecordBatch::try_new_with_options(schema, columns, &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows())))?))
@@ -1282,6 +1276,7 @@ pub fn cast_name(d: &DataType) -> String {
         D::Float16 | D::Float32 => "REAL".into(),
         D::Float64 => "DOUBLE".into(),
         D::Utf8 | D::LargeUtf8 | D::Utf8View => "VARCHAR".into(),
+        D::FixedSizeBinary(crate::type_names::INET_BYTES) => "INET".into(),
         D::Binary | D::LargeBinary | D::BinaryView | D::FixedSizeBinary(_) => "BYTEA".into(),
         D::Date32 | D::Date64 => "DATE".into(),
         D::Time32(_) | D::Time64(_) => "TIME".into(),

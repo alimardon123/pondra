@@ -1446,7 +1446,10 @@ impl<'a> Takes<'a> {
 /// rather than cast wrongly at its first INSERT (12-13), by CREATE … USING (`kept_first`) and ALTER … SET USING (`ddl::given_refused`,
 /// 12-14 audit M2) alike.
 pub(crate) fn column_not_taken(meta: &TableMeta) -> Option<String> {
-    let held = meta.live().find_map(|(s, _, _)| meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some()))?;
+    let held = meta.live().find_map(|(s, _, t)| match meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some()) {
+        Some(held) => Some(held.to_string()),
+        None => crate::answer::dtype(t).ok().filter(crate::column_types::holds_own).map(|t| crate::type_names::name(&t)), // (INET[])
+    })?;
     Some(format!("a column of type {} isn't taken on it yet", held.to_uppercase()))
 }
 
