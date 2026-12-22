@@ -460,17 +460,21 @@ fn places<T: ast::VisitMut>(r: &Routine, body: &mut T) -> Result<()> {
 
 /// Leader: `DROP MACRO`, `DROP FUNCTION`, `DROP PROCEDURE`. A user's drop refuses while a view, materialized view or streaming
 /// task calls it (`ddl::callers`).
-pub async fn drop(lake: &Lake, name: &str, if_exists: bool, removal: Removal) -> Result<Value> {
+pub async fn drop(lake: &Lake, name: &str, if_exists: bool, removal: Removal<'_>) -> Result<Value> {
     let name = crate::ddl::local(lake, name).with_context(|| format!("{name}: not this lake's"))?;
     let Some(r) = lake.cat.get::<Routine>(&key(&name)).await? else {
         ensure!(if_exists, "no function or procedure {name}");
         return Ok(j!({"dropped": false}));
     };
-    if removal == Removal::User {
+    if removal.is_users() {
         let callers = crate::ddl::callers(lake, &name).await?;
         ensure!(callers.is_empty(), crate::ddl::still_used(&name, "called", &callers, Some(format!("DROP FUNCTION {name} CASCADE"))));
     }
-    lake.cat.commit(crate::undrop::aside(lake, r.kind_name(), &name, &[key(&name)]).await?, &[key(&name)]).await?; // (kept to be undropped)
+    let kept = match removal.by() { // (kept to be undropped, unless a replace takes it)
+        Some(by) => crate::undrop::aside(lake, r.kind_name(), &name, &[key(&name)], by).await?,
+        None => vec![],
+    };
+    lake.cat.commit(kept, &[key(&name)]).await?;
     Ok(j!({r.what(): name, "dropped": true}))
 }
 

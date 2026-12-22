@@ -1518,13 +1518,13 @@ async fn kept_refusal(name: &str, format: &str, spec: &TableSpec, target: &Lake)
 
 /// Create a table (or change it: a spec sent again) from any node: the leader does it.
 /// `DROP TABLE name` carried out at once: here, under the lake's lock, when this node leads, else by the leader (a
-/// transaction's drop that must land before a statement that runs at once: `txn::made_at_once`).
-pub async fn drop_now(app: &crate::app::App, name: &str, purge: bool) -> Result<Value> {
+/// transaction's drop, by `by`, that must land before a statement that runs at once: `txn::made_at_once`).
+pub async fn drop_now(app: &crate::app::App, name: &str, purge: bool, by: &str) -> Result<Value> {
     match app.seq {
         None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(crate::ddl::Ddl::DropTable { name: name.into(), if_exists: false, purge, made_by: None }, None)).await,
         Some(_) => {
             let _guard = app.lock.lock().await;
-            crate::ddl::drop_table(&app.lake, name, false, purge, None, &[]).await
+            crate::ddl::drop_table(&app.lake, name, false, purge, None, &[], by).await
         }
     }
 }
@@ -1541,9 +1541,9 @@ pub async fn ddl_now(app: &crate::app::App, d: crate::ddl::Ddl) -> Result<Value>
 /// `ALTER TABLE t SET USING format` (I12a; `layout::clauses` writes it `SET (table_format = 'format')`, which is taken as said too): the
 /// format that keeps `t`'s versions from now on. Pondra's on a Pondra table changes nothing; a format not made here is refused as CREATE …
 /// USING refuses it (`kept::using_refused`); Pondra's on an own table (its take-in) isn't taken yet. Another: the leader gives it out
-/// (`ddl::give_out`, through `ddl_now`: its purge and its commit under the lake's lock, which refuses the rest by name), never in a transaction (its DDL runs at
+/// (`ddl::give_out`: its purge and its commit under the lake's lock, which refuses the rest by name), never in a transaction (its DDL runs at
 /// once, and its ROLLBACK wouldn't take this back).
-async fn set_using(app: &crate::app::App, table: &str, options: &[(String, String)]) -> Result<Value> {
+async fn set_using(app: &crate::app::App, table: &str, options: &[(String, String)], by: &crate::auth::Principal) -> Result<Value> {
     let [(_, said)] = options else {
         return Err(crate::codes::coded("42601", format!("ALTER TABLE {table} SET (table_format = …) is set alone: ALTER TABLE {table} SET USING iceberg")));
     };
@@ -1569,7 +1569,10 @@ async fn set_using(app: &crate::app::App, table: &str, options: &[(String, Strin
     if crate::txn::open() {
         return Err(TableMeta::given_elsewhere(table, &format, "it isn't given out in a transaction: ALTER it outside BEGIN … COMMIT"));
     }
-    ddl_now(app, crate::ddl::Ddl::GiveOut { name: table.into(), format }).await
+    match &app.seq {
+        None => ddl_now(app, crate::ddl::Ddl::GiveOut { name: table.into(), format }).await,
+        Some(_) => crate::ddl::give_out(&app.lake, &app.lock, table, &format, &by.user()).await, // (not `ddl_now`'s, the node's own: the entry kept aside says whose statement it was)
+    }
 }
 
 /// `ALTER TABLE name ADD COLUMN …` carried out at once, as outside a transaction (`alter_spec`, then `define`): a transaction's
@@ -3560,7 +3563,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
             return raced(c.if_not_exists, &object(&c.name), Box::pin(define(app, &table, &spec)).await);
         }
         Stmt::Define(_, spec) => return Box::pin(define(app, &table, spec)).await,
-        Stmt::SetOptions(t, o, _) if o.iter().any(|(k, _)| k == "table_format") => return Box::pin(set_using(app, t, o)).await, // (I12a: ALTER TABLE … SET USING)
+        Stmt::SetOptions(t, o, _) if o.iter().any(|(k, _)| k == "table_format") => return Box::pin(set_using(app, t, o, by)).await, // (I12a: ALTER TABLE … SET USING)
         Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) => {
             return match alter_spec(lake, &table, &stmt).await? {
                 Some(spec) => Box::pin(define(app, t, &spec)).await,
@@ -4486,7 +4489,7 @@ pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
 /// only `apply` knows; one on its first would answer a resend of a DDL half done "duplicate", which is worse.
 pub(crate) async fn apply_once(lake: &Lake, lock: &crate::lake_lock::LakeLock, d: crate::ddl::Ddl, by: &crate::auth::Principal, job: Option<&str>) -> Result<Value> {
     if let crate::ddl::Ddl::GiveOut { name, format } = &d {
-        return crate::ddl::give_out(lake, lock, name, format).await; // (it takes the lock for its purge and its commit: `ddl::give_out`)
+        return crate::ddl::give_out(lake, lock, name, format, &by.user()).await; // (it takes the lock for its purge and its commit: `ddl::give_out`)
     }
     let _guard = lock.lock().await;
     let mark = once_mark(job, &d);
