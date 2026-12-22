@@ -61,7 +61,7 @@ CREATE TABLE few AS SELECT unnest(['NaN'::DOUBLE, 5, 70000]) AS d
 query IR
 SELECT count(*), min(nans.d) FROM nans JOIN few ON nans.d = few.d
 ----
-61 5.0
+61 5
 
 query I
 SELECT count(*) FROM nans JOIN few ON nans.d = few.d WHERE few.d < 100
