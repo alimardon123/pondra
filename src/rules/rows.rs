@@ -128,7 +128,7 @@ fn is_default(e: &ast::Expr) -> bool { matches!(e, ast::Expr::Identifier(i) if i
 /// Does this `VALUES` item say DEFAULT within it, as a mark around it does (`spark_stored(DEFAULT, zone)`: a Spark session's
 /// write marks each of a column's values, its DEFAULTs too, 12-06 audit M3)? The word stands for the column's default
 /// wherever it is in the item (`rows_for`).
-fn holds_default(e: &ast::Expr) -> bool { crate::walk::visit_expressions(e, |x| if is_default(x) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break() }
+pub(crate) fn holds_default(e: &ast::Expr) -> bool { crate::walk::visit_expressions(e, |x| if is_default(x) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break() }
 
 /// `item` with each DEFAULT within it the column's default, `default` (its SQL), as a tree.
 fn with_default_tree(item: &ast::Expr, default: &str) -> Result<ast::Expr> {
@@ -183,6 +183,18 @@ impl Whole<'_> {
                 }
             }
             Whole::Sql(s) => s.clone(),
+        }
+    }
+
+    /// `values` in place of the rows' own of a `VALUES`, each by its row and its place among `names`, the columns the statement
+    /// gives (a call's number worked out: `seq::answered`).
+    #[cfg(feature = "lake")]
+    pub(crate) fn fill(&mut self, names: &[String], values: Vec<(usize, usize, ast::Expr)>) {
+        let Whole::Values(columns, rows) = self else { return };
+        for (row, i, value) in values {
+            if let Some(at) = columns.iter().position(|c| *c == names[i]) {
+                rows[row][at] = Cell::Filled(value);
+            }
         }
     }
 

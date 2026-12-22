@@ -1921,12 +1921,35 @@ pub(crate) async fn whole_of<'q>(lake: &Lake, table: &str, meta: &TableMeta, nam
     let order = crate::rules::rows::row_columns(meta.sql_order(), names); // (SQL's order: what a row without a column list gives, first to last)
     let names = if names.is_empty() { implicit(&order, crate::rules::rows::query_width(parsed)) } else { names }; // (`INSERT INTO t VALUES (1, DEFAULT)`: the columns its rows give)
     let default = |c: &str| crate::rules::rows::default_sql(meta, c);
-    if meta.list().columns.iter().filter_map(|c| c.default.as_ref()).any(|d| crate::seq::calls(d)) && crate::rules::rows::values_of(parsed).is_some() {
+    let numbers = meta.list().columns.iter().filter_map(|c| c.default.as_ref()).any(|d| crate::seq::calls(d));
+    let values = crate::rules::rows::values_of(parsed).filter(|_| numbers);
+    // (what a `currval` or `lastval()` in the rows answers goes by where it stands among the numbers taken here: `seq::places`)
+    let asked = match numbers && crate::seq::asks(query) {
+        true if values.is_some() => Box::pin(crate::seq::asked_of(lake, parsed, scope)).await?,
+        true if !crate::seq::calls(query) => Box::pin(crate::seq::asked_of(lake, parsed, scope)).await.unwrap_or_default(), // (one a column names is worked out as the rows are)
+        _ => Default::default(),
+    };
+    if let Some(v) = values {
         // (`nextval` in rows of VALUES: taken here, in the rows' order: `seq::taken`)
         let used = std::cell::RefCell::new(vec![]);
         crate::rules::rows::whole_for(table, &columns, names, query, parsed, &|c| default(c).inspect(|d| used.borrow_mut().push(d.clone())), scope)?;
-        let taken = std::cell::RefCell::new(crate::seq::taken(lake, &used.into_inner(), scope).await?);
-        return crate::rules::rows::whole_for(table, &columns, names, query, parsed, &|c| default(c).map(|d| crate::seq::put(&d, &mut taken.borrow_mut())), scope);
+        let used = used.into_inner();
+        let places = if asked.is_empty() { vec![] } else { crate::seq::places(v, names, &columns, &order, &default, &asked) };
+        let before = crate::seq::before(lake, &asked, &crate::seq::from_before(&places)).await?;
+        let taken = crate::seq::taken(lake, &used, scope).await?;
+        let answered = crate::seq::answered(v, &places, &before, &taken);
+        let taken = std::cell::RefCell::new(taken);
+        let mut whole = crate::rules::rows::whole_for(table, &columns, names, query, parsed, &|c| default(c).map(|d| crate::seq::put(&d, &mut taken.borrow_mut())), scope)?;
+        whole.fill(names, answered);
+        return Ok(whole);
+    }
+    if !asked.is_empty() {
+        // (a query's rows are worked out before the numbers its table takes for them)
+        let numbers = crate::seq::before(lake, &asked, &asked.keys().collect::<Vec<_>>()).await?;
+        let mut told = parsed.clone();
+        crate::seq::written(&mut told, &numbers);
+        let sql = crate::rules::rows::whole_for(table, &columns, names, &crate::text::print(&told), &told, &default, scope)?.sql();
+        return Ok(crate::rules::rows::Whole::Sql(sql));
     }
     crate::rules::rows::whole_for(table, &columns, names, query, parsed, &default, scope)
 }
@@ -1934,7 +1957,8 @@ pub(crate) async fn whole_of<'q>(lake: &Lake, table: &str, meta: &TableMeta, nam
 /// A plain INSERT (no column list) into a table that moved a column (`TableMeta::set_order`), as the INSERT that names the
 /// columns its rows fill: SQL's first ones, as `SELECT *` lists them. Below the doors, a query without a column list
 /// fills the columns as stored (`rows_sql`, `write_rows`), so this is the one place SQL's order is put in. Every other
-/// statement, and every INSERT into a table that never moved a column, as it is. With it, for a plain INSERT into this
+/// statement, and every INSERT into a table that never moved a column, as it is, but for one whose rows ask for a number of
+/// the session's where the table takes some (`seq::asks_among`). With it, for a plain INSERT into this
 /// lake's table: the table and the order its values go by (`TableMeta::placed`), which the leader checks
 /// (`log::placed_for`). A MERGE that puts values by position (`Merge::by_position`: an `INSERT … ON CONFLICT` or `INSERT OR …`
 /// without a column list) puts SQL's order in itself, and is checked the same way: its node may not have seen a move either
@@ -1949,7 +1973,7 @@ pub(crate) async fn in_sql_order(lake: &Lake, stmt: Stmt, scope: &crate::rights:
     let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok((stmt, None)) };
     let placed = other.is_none().then(|| (name, meta.placed())); // (another lake's leader records its own: not checked)
     let Stmt::Insert(t, q) = &stmt else { return Ok((stmt, placed)) };
-    if !meta.moved() {
+    if !meta.moved() && !(placed.is_some() && crate::seq::asks_among(&meta, q)) {
         return Ok((stmt, placed));
     }
     let names = filled(lake, &meta, t, q, scope).await?;
