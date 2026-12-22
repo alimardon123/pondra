@@ -1040,8 +1040,9 @@ mod tests {
         let all: std::collections::HashSet<String> = AGGREGATES.iter().flat_map(|a| a.names.iter().map(|n| n.to_string())).collect();
         for a in AGGREGATES.iter().filter(|a| a.kept != Partial::State) {
             for name in a.names {
+                let of = if *name == "approx_percentile_cont" { "x, 0.5" } else { "x" }; // (a percentile says which)
                 for parts in [true, false] {
-                    let split = crate::finish::split(&format!("SELECT k, {name}(x) AS v FROM t GROUP BY k"), &["k".into(), "v".into()], &all, parts).expect("a split");
+                    let split = crate::finish::split(&format!("SELECT k, {name}({of}) AS v FROM t GROUP BY k"), &["k".into(), "v".into()], &all, parts).expect("a split");
                     assert_eq!(split.is_none(), matches!(a.kept, Partial::Merged(_)), "{name}");
                 }
             }
