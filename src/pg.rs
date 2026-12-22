@@ -920,7 +920,7 @@ impl Backend {
     /// another name (26000); a name both gave goes there, and `forgotten` drops the Parse's too.
     fn protocols_only(&self, forget: Option<&Forget>) -> bool {
         let Some(Forget::One(name)) = forget else { return false };
-        self.parsed.lock().unwrap().contains_key(name) && !crate::set::prepared(&name.to_lowercase())
+        self.parsed.lock().unwrap().contains_key(name) && !crate::set::prepared(name)
     }
 
     /// A statement, in a transaction or out of one, through the statement path every door takes (`statement::run`): read in the

@@ -278,12 +278,12 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
                 })
                 .await?;
             }
-            let name = name.value.to_lowercase();
+            let name = crate::text::ident(&name);
             crate::temp::with(&session()?, false, |s| Ok(s.prepared.insert(name, sql.to_string())))?;
             Done::Said(Kind::new("PREPARE"))
         }
         Statement::Execute { name: Some(name), parameters, .. } if !name.to_string().starts_with('\'') => {
-            let name = name.to_string().to_lowercase();
+            let name = crate::text::object(&name);
             let kept = crate::temp::with(&session()?, false, |s| Ok(s.prepared.get(&name).cloned()))?;
             let kept = kept.ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist")))?;
             let run = filled(&name, &kept, parameters, false)?;
@@ -292,12 +292,13 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         }
         Statement::Execute { .. } => bail!("EXECUTE statement requires a name (EXECUTE name, or EXECUTE name(1, 'a') with its values)"),
         Statement::Deallocate { name, .. } => {
-            let name = name.value.to_lowercase();
-            crate::temp::with(&session()?, false, |s| match name.as_str() {
-                "all" => Ok(s.prepared.clear()),
-                _ => s.prepared.remove(&name).map(drop).ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist"))),
+            let all = name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all"); // (`"all"` is a name)
+            let name = crate::text::ident(&name);
+            crate::temp::with(&session()?, false, |s| match all {
+                true => Ok(s.prepared.clear()),
+                false => s.prepared.remove(&name).map(drop).ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist"))),
             })?;
-            Done::Said(Kind::new(if name == "all" { "DEALLOCATE ALL" } else { "DEALLOCATE" })) // (Postgres's tags: psycopg forgets its own prepared statements at DEALLOCATE ALL's)
+            Done::Said(Kind::new(if all { "DEALLOCATE ALL" } else { "DEALLOCATE" })) // (Postgres's tags: psycopg forgets its own prepared statements at DEALLOCATE ALL's)
         }
         Statement::Discard { object_type } => {
             discard(&session()?, object_type)?;
@@ -1367,7 +1368,7 @@ pub fn executed(sql: &str) -> Option<String> {
         return None; // (a word read, nothing allocated: the Postgres door asks it of every answer it types, L3)
     }
     let Some(Statement::Execute { name: Some(name), .. }) = Parser::parse_sql(&GenericDialect {}, sql).ok()?.pop() else { return None };
-    let name = name.to_string().to_lowercase();
+    let name = crate::text::object(&name);
     let kept = crate::temp::peek(&crate::temp::current()?, |s| s.prepared.get(&name).cloned())?; // (read: a session isn't made for it)
     match Parser::parse_sql(&GenericDialect {}, &kept).ok()?.pop()? {
         Statement::Prepare { statement, .. } => Some(crate::text::sql(&statement)),
@@ -1384,8 +1385,7 @@ pub fn explains(sql: &str, parsed: impl FnOnce(&str) -> Option<String>) -> Resul
     let Some(Statement::Execute { name: Some(name), parameters, .. }) = Parser::parse_sql(&GenericDialect {}, sql)?.pop() else {
         return Err(crate::codes::coded("42601", "EXPLAIN EXECUTE takes a prepared statement's name, and its values: EXPLAIN EXECUTE p(1)"));
     };
-    let name = name.to_string();
-    let name = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')).map_or_else(|| name.to_lowercase(), str::to_string);
+    let name = crate::text::object(&name);
     let kept = crate::temp::current().and_then(|s| crate::temp::peek(&s, |s| s.prepared.get(&name).cloned()));
     let kept = kept.or_else(|| parsed(&name).map(|text| format!("PREPARE p AS {text}")));
     filled(&name, &kept.ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist")))?, parameters, true)
@@ -1404,7 +1404,7 @@ fn filled(name: &str, kept: &str, values: Vec<Expr>, open: bool) -> Result<Strin
     Ok(crate::text::sql(&statement)) // (`text::sql`: a value's `''` and `\'` read back as written)
 }
 
-/// Did this session PREPARE a statement `name` (lower case, as PREPARE keeps one)? The Postgres door asks it of a
+/// Did this session PREPARE a statement `name` (as SQL reads it, `text::ident`, which PREPARE keeps it by)? The Postgres door asks it of a
 /// DEALLOCATE whose name one of its Parses gave (`pg::Backend::protocols_only`).
 pub fn prepared(name: &str) -> bool {
     crate::temp::current().is_some_and(|s| crate::temp::peek(&s, |x| x.prepared.contains_key(name).then_some(())).is_some())
@@ -1907,6 +1907,30 @@ mod tests {
         });
         at.end(&s);
         assert_eq!(executed("EXECUTE put(6)"), None, "no session");
+    }
+
+    /// A prepared statement's name is read as SQL reads names: folded unless quoted, in PREPARE, EXECUTE and DEALLOCATE alike,
+    /// and `"all"` in quotes is a name (Postgres 16's answers).
+    #[tokio::test]
+    async fn a_prepared_statements_name_is_read_as_a_name() {
+        let lake = Lake::open(&format!("memory://prepared-names-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.scope(Some(crate::temp::Named::new(s.clone(), at.clone())), async {
+            let scope = crate::auth::Principal::node().scope;
+            let runs = async |sql: &str| match statement(&lake, sql, &scope).await {
+                Ok(Done::Run(run)) => run,
+                Ok(Done::Said(kind)) => kind.words().to_string(),
+                Err(e) => crate::codes::of(&e).to_string(),
+            };
+            for (sql, does) in [
+                (r#"PREPARE "P" AS SELECT 1"#, "PREPARE"), ("EXECUTE P", "26000"), ("EXECUTE p", "26000"), (r#"EXECUTE "P""#, "SELECT 1"), ("DEALLOCATE P", "26000"),
+                (r#"DEALLOCATE "P""#, "DEALLOCATE"), (r#"EXECUTE "P""#, "26000"), ("PREPARE Q AS SELECT 2", "PREPARE"), (r#"EXECUTE "q""#, "SELECT 2"), ("EXECUTE Q", "SELECT 2"),
+                (r#"DEALLOCATE "all""#, "26000"), ("EXECUTE q", "SELECT 2"), ("DEALLOCATE ALL", "DEALLOCATE ALL"), ("EXECUTE q", "26000"),
+            ] {
+                assert_eq!(runs(sql).await, does, "{sql}");
+            }
+        }).await;
+        at.end(&s);
     }
 
     /// An EXECUTE's values are put into its statement, which runs as printed the way the parse reads it back (`text::sql`): a
