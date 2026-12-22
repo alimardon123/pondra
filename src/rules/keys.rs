@@ -180,19 +180,19 @@ mod tests {
     #[test]
     fn two_rows_of_one_value_are_found_by_their_hash_as_by_their_bytes() {
         let names: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), Some("b"), None, Some("a")]));
-        let cases: Vec<(Vec<ArrayRef>, Vec<ArrayRef>, Option<&str>)> = vec![
+        let cases: Vec<(Vec<ArrayRef>, Vec<ArrayRef>, Option<usize>)> = vec![
             (vec![ints(&[Some(1), Some(2), Some(3)])], vec![], None),
-            (vec![ints(&[Some(1), Some(2), Some(1)])], vec![], Some("1")),
+            (vec![ints(&[Some(1), Some(2), Some(1)])], vec![], Some(2)),
             (vec![ints(&[None, Some(2), None])], vec![], None), // (NULLs never meet)
-            (vec![names.clone()], vec![], Some("a")),
+            (vec![names.clone()], vec![], Some(3)),
             (vec![ints(&[Some(1), Some(1), Some(2), Some(2)]), names.clone()], vec![], None), // (two columns: each pair differs)
             (vec![ints(&[Some(7), Some(7)])], vec![ints(&[Some(1), Some(1)])], None), // (UNIQUE: one key's versions)
-            (vec![ints(&[Some(7), Some(7)])], vec![ints(&[Some(1), Some(2)])], Some("7")), // (UNIQUE: two keys)
+            (vec![ints(&[Some(7), Some(7)])], vec![ints(&[Some(1), Some(2)])], Some(1)), // (UNIQUE: two keys)
         ];
         for (values, keys, want) in cases {
             let by_hash = hashed(&values, &keys).expect("decided");
             assert_eq!(by_hash, exactly(&values, &keys).expect("decided"), "{values:?} {keys:?}");
-            assert_eq!(by_hash.as_deref(), want, "{values:?} {keys:?}");
+            assert_eq!(by_hash, want, "{values:?} {keys:?}");
         }
     }
 

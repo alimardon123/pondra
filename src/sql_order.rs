@@ -138,7 +138,7 @@ fn sort_keys(keys: &mut [SortKey], schema: &DFSchema) {
 
 /// The keys `a` and `b` compare by, where both are of a type `of` holds for. A jsonb compares with another, or with a quoted
 /// text, which is read as one.
-fn both(a: &Expr, b: &Expr, schema: &DFSchema, of: Asked) -> Option<By> { beside(&field(a, schema)?, a, &field(b, schema)?, Some(b), of) }
+fn both(a: &Expr, b: &Expr, schema: &DFSchema, of: Asked) -> Option<By> { beside(field(a, schema)?.as_ref(), a, field(b, schema)?.as_ref(), Some(b), of) }
 
 /// `both`, of `a`, whose field is `f`, and of what `g` is the field of: `b`, or a subquery's rows.
 fn beside(f: &Field, a: &Expr, g: &Field, b: Option<&Expr>, of: Asked) -> Option<By> {
@@ -243,7 +243,7 @@ fn once(f: &AggregateFunction, schema: &DFSchema) -> Option<Arc<AggregateUDF>> {
 }
 
 /// The keys `x` and `subquery`'s one column compare by (`both`).
-fn rows(x: &Expr, subquery: &Subquery, schema: &DFSchema, of: Asked) -> Option<By> { beside(&field(x, schema)?, x, subquery.subquery.schema().field(0), None, of) }
+fn rows(x: &Expr, subquery: &Subquery, schema: &DFSchema, of: Asked) -> Option<By> { beside(field(x, schema)?.as_ref(), x, subquery.subquery.schema().field(0), None, of) }
 
 /// `subquery`'s one column as its key.
 fn keyed_rows(subquery: Subquery, by: By) -> Result<Subquery> {
