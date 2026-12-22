@@ -1543,6 +1543,20 @@ mod tests {
         wire.close();
     }
 
+    /// A message whose turn panics ends in an error (XX000), and in a sign-in with the connection, as any error there does:
+    /// its task goes on to say so, and to let its session go. (An empty password message: pgwire's SASL reader takes its
+    /// fields unseen.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_message_whose_turn_panics_is_answered_as_an_error() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE USER ann PASSWORD 'ann-password-1'").await;
+        let mut ann = wire.beside("ann").await;
+        ann.send(&[('p', vec![])]).await;
+        assert_eq!(ann.heard('Z').await, "FATAL XX000, end");
+        wire.close();
+    }
+
     /// A session quiet for its `idle_session_timeout` is ended, but not one in a transaction, which has a limit of its own.
     #[cfg(unix)]
     #[tokio::test]

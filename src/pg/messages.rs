@@ -10,6 +10,7 @@ use futures::channel::oneshot::Receiver;
 use pgwire::api::{ConnectionHandle, DefaultClient, PgWireConnectionState as State};
 use pgwire::messages::response::{EmptyQueryResponse, ReadyForQuery, TransactionStatus};
 use pgwire::tokio::server::{negotiate_tls, MaybeTls, PgWireMessageServerCodec};
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -123,6 +124,13 @@ fn cut(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
     Some((kind, message))
 }
 
+/// `turn`, what one message does, to its end: a panic in it is the error XX000 its statement gets, in `panics::door`'s words,
+/// so none ends the connection's task and leaves its session's transaction and row locks behind.
+async fn caught<T>(turn: impl Future<Output = PgWireResult<T>>) -> PgWireResult<T> {
+    use futures::FutureExt;
+    std::panic::AssertUnwindSafe(turn).catch_unwind().await.unwrap_or_else(|p| Err(plain(anyhow::anyhow!(crate::spawns::said(&*p)))))
+}
+
 /// What a cancel request that names this connection's key says from now on, to the statement or the COPY that asks here.
 async fn cancel_of(client: &Client) -> Option<Receiver<()>> {
     let handle = client.session_extensions().get::<Arc<ConnectionHandle>>()?;
@@ -170,14 +178,25 @@ impl Pg {
                     self.2.on_cancel_request(asked).await; // (all its connection is for)
                     break;
                 }
-                Ok(m) => self.message(client, m).await,
+                Ok(m) => {
+                    let turn = std::pin::pin!(self.message(client, m)); // (run where it is made: its few KB aren't copied into `caught`)
+                    caught(turn).await
+                }
                 // (one that can't be read is dropped with what else comes before the Sync that is waited for)
                 Err(PgWireError::UserError(info)) if matches!(client.state(), State::AwaitingSync) && kind != b'S' && !info.is_fatal() => continue,
                 Err(e) => Err(e),
             };
             if let Err(e) = answered {
-                if !self.refused(client, e, extended).await? {
-                    break;
+                match caught(Box::pin(self.refused(client, e, extended))).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    // (what an error does failed itself: what the connection is can't be trusted, so it ends here)
+                    Err(e) => {
+                        let mut info = ErrorInfo::from(e);
+                        info.severity = "FATAL".into();
+                        client.send(PgWireBackendMessage::ErrorResponse(info.into())).await?;
+                        break;
+                    }
                 }
             }
             cancel = match client.state() {
