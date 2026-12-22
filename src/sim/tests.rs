@@ -2824,9 +2824,9 @@ async fn a_spread_copy_ends_unsure_when_a_member_stops_answering() {
         dealt_t(&c, seed).await;
         let folder = Folder::new();
         c.faults(2).freeze();
-        let (status, body) = c.ask(0, "POST", "/sql?spread=1", format!("COPY t TO '{}/' (FORMAT csv, HEADER true)", folder.0.display()).into_bytes()).await.unwrap();
+        let (_, code, body) = c.ask_with(0, "POST", "/sql?spread=1", &[], format!("COPY t TO '{}/' (FORMAT csv, HEADER true)", folder.0.display()).into_bytes()).await.unwrap();
         let said = String::from_utf8_lossy(&body);
-        assert!(status != 200 && said.contains("stopped answering while it wrote its share"), "seed {seed}: {status}: {said}");
+        assert_eq!(code.as_deref(), Some("40003"), "seed {seed}: {said}");
         c.faults(2).thaw();
         c.until("its share comes", Duration::from_secs(20), || async { std::fs::read_dir(&folder.0).is_ok_and(|d| d.count() > 0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
