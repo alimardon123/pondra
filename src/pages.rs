@@ -186,26 +186,24 @@ mod tests {
 
     #[tokio::test]
     async fn only_whoever_asked_reads_pages() {
-        use crate::auth::{Principal, Role, WHO};
+        use crate::auth::{Principal, Role};
         let (lake, reader, ann) = (lake().await, Principal::of(Role::Read).scope, Principal { name: "ann".into(), door: "http", ..Principal::of(Role::Read) }.asking().scope);
         let id = keep(&lake, &reader, &[batch(0, 3)]).unwrap();
         assert!(page(&lake, &Principal::of(Role::Read).reading().scope, &id, 0, 3).is_some()); // (the same asker, at a door that reads only too)
         assert!(page(&lake, &Principal::of(Role::Admin).scope, &id, 0, 3).is_none()); // (another's: as if gone)
         assert!(page(&lake, &ann, &id, 0, 3).is_none() && page(&lake, &Principal::token(Role::Read).scope, &id, 0, 3).is_none()); // (another name; whoever runs the nodes)
         assert!(page(&lake, &Scope::everything(), &id, 0, 3).is_none()); // (the node's own work is no asker of it)
-        // (whose it is comes from the scope given, not the task's caller: a door's answer kept as it runs work under another)
-        assert!(WHO.sync_scope(Principal::of(Role::Admin), || page(&lake, &reader, &id, 0, 3)).is_some());
     }
 
     /// A ticket's answer is read once, only by whoever asked for it, and holds its memory in the pool until then.
     #[tokio::test]
     async fn a_ticket_s_answer_is_read_once_by_whoever_asked() {
-        use crate::auth::{Principal, Role, WHO};
+        use crate::auth::{Principal, Role};
         use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
         let lake = lake().await;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
         let (reader, admin) = (Principal::of(Role::Read).scope, Principal::of(Role::Admin).scope);
-        let id = WHO.sync_scope(Principal::of(Role::Admin), || hold(&lake, &reader, vec![batch(0, 3)], &pool)).unwrap(); // (the scope's, not the task's caller's)
+        let id = hold(&lake, &reader, vec![batch(0, 3)], &pool).unwrap();
         assert!(pool.reserved() > 0, "held in the query memory");
         assert!(take(&lake, &admin, &id).is_none(), "another's ticket finds it gone");
         assert_eq!(xs(&take(&lake, &reader, &id).unwrap()), vec![0, 1, 2]);

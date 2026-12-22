@@ -45,8 +45,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    parquet|xlsx` runs the statement again and writes all its rows, not the 10,000 the console
    shows; a workbook over Excel's 1,048,575 rows is refused with the way out (CSV, Parquet), never
    cut. `harness.py clients` (each format read back: pandas, pyarrow, openpyxl).
-176. **One check at every door** (`auth::WHO`, ADR-035): HTTP, Postgres, Kafka and Flight each work
-   out a `Principal` (a token's role, or a user's grants) and run the request inside `WHO.scope`;
+176. **One check at every door** (`auth::Principal`, ADR-035): HTTP, Postgres, Kafka and Flight each work
+   out a `Principal` (a token's role, or a user's grants) and pass it, or its `scope`, down to what they ask for; no
+   task-local holds who asks (`tools/scope_check.py` refuses one: a spawned task would lose it);
    anything that reads tables for it (`query::guarded`), writes (`auth::allows`), streams rows
    (`auth::check_all`) or uses a secret (`ext::usable`) asks it. Work no door started (tasks, the
    leader's own) runs as the node. A door that can't tell who it is refuses (no principal is never

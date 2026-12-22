@@ -1893,7 +1893,7 @@ async fn run(app: &App, name: String, r: Routine, row: RecordBatch, who: Who, jo
 fn start<'a>(app: &'a App, name: &'a str, args: &'a [FunctionArg], column: &'a str, who: Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Answer>> {
     Box::pin(async move {
         // (an apply's statement can't start one: it would run after the apply ended, with the apply's
-        // admin rights and no record of it; `auth::carried` would keep both. `CALL` waits for it instead)
+        // admin rights and no record of it: its `who` keeps both. `CALL` waits for it instead)
         ensure!(!crate::protect::applying(), "an apply's statements don't start a procedure (pondra.start, START CALL): it would run after the apply ends, outside its record. CALL it, which waits for it");
         let id = crate::runs::new_id();
         let (app2, id2) = (app.clone(), id.clone());
