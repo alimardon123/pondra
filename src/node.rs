@@ -20448,6 +20448,33 @@ mod tests {
         .await
     }
 
+    /// A view's `nextval` asks its reader for the right to move the sequence, as Postgres does (not the view's maker, nor whoever
+    /// owns it), and a materialized view reads none: one that read a plain view with a `nextval` was made, and the node moved
+    /// the sequence as itself, for a maker who may not.
+    #[tokio::test]
+    async fn a_views_nextval_asks_its_reader() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (a BIGINT)", "INSERT INTO t VALUES (1)", "CREATE SEQUENCE s", "CREATE TABLE q (n BIGINT DEFAULT nextval('s'), what TEXT)",
+                "CREATE VIEW numbered AS SELECT a, nextval('s') AS n FROM t", "CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON numbered TO ann"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            let e = run_sql(&app, &ann, "SELECT n FROM numbered").await.expect_err("a reader who may not move s");
+            assert!(format!("{e:#}").contains("permission denied for sequence s"), "{e:#}");
+            for sql in ["CREATE MATERIALIZED VIEW kept AS SELECT a, n FROM numbered", "CREATE MATERIALIZED VIEW kept AS WITH v AS (SELECT * FROM numbered) SELECT a, n FROM v"] {
+                let e = run_sql(&app, &node, sql).await.expect_err(sql);
+                assert!(format!("{e:#}").contains("a materialized view can't call nextval"), "{sql}: {e:#}");
+            }
+            run_sql(&app, &node, "GRANT INSERT ON q TO ann").await.unwrap(); // (whoever may write a table that takes its values moves it: `seq::may_move`)
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            assert_eq!(run_sql(&app, &ann, "SELECT n FROM numbered").await.unwrap(), "1", "and nothing moved it before");
+            marks.abort();
+        }
+        .await
+    }
+
     /// `lastval()` and `currval` in an INSERT's rows answer as Postgres works the rows out: a lone row's before a serial key's column
     /// are the parent's, and after it the row's own; several rows' are worked out one after another, each as written before the
     /// columns it leaves out; and a query's before its table's numbers. All the table's numbers were taken first, so a child
