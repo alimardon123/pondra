@@ -3757,6 +3757,24 @@ async fn those_there(app: &crate::app::App, tables: Vec<String>) -> Result<Vec<S
     Ok(out)
 }
 
+/// Is there a relation `name` as a statement of this session reads it: its own temporary one, one its transaction made (not one it
+/// dropped), or a lake's table, view, sequence or index? A schema that isn't there holds none.
+pub(crate) async fn relation_there(lake: &Lake, name: &str) -> Result<bool> {
+    if crate::temp::made(name).is_some() {
+        return Ok(true);
+    }
+    let (other, name) = match crate::ddl::resolve(lake, name).await {
+        Err(e) if crate::codes::of(&e) == "3F000" => return Ok(false),
+        found => found?,
+    };
+    if entry_as_read(lake, other.as_deref(), &name).await?.is_some() {
+        return Ok(true);
+    }
+    let dropped = other.is_none() && matches!(crate::txn::own_in(lake, &name), Some(None));
+    let lake = other.as_deref().unwrap_or(lake);
+    Ok(!dropped && crate::ddl::taken(lake, &name).await? || crate::ddl::unclaimed(lake, &name).await.is_err())
+}
+
 /// `TRUNCATE … CASCADE`'s tables: those named, then each of this lake's that references one of them by a FOREIGN KEY, checked or
 /// not, and each that references that one, on. The caller's rights on them are asked, and a notice says each, as Postgres does.
 async fn with_referencing(lake: &Lake, mut tables: Vec<String>, by: &crate::auth::Principal) -> Result<Vec<String>> {

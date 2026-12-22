@@ -182,6 +182,9 @@ pub(crate) fn added(sql: &str) -> Option<Stmt> {
 
 pub use crate::text::object_of;
 
+/// What an `ALTER SEQUENCE IF EXISTS` of a sequence that isn't there answers, in Postgres's words.
+fn skipping(name: &str) -> Value { j!({"sequence": name, "exists": false, "notice": format!("relation \"{}\" does not exist, skipping", crate::text::split(name).1)}) }
+
 /// Leader: carry one out (under the lake's lock); the counters move in the sequencer (`Held`).
 pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
     match c {
@@ -202,7 +205,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         Change::Alter { name, declared, restart, rename, if_exists } => {
             let Some((name, s)) = there(lake, &name).await? else {
                 ensure!(if_exists, "relation \"{name}\" does not exist");
-                return Ok(j!({"sequence": name, "exists": false}));
+                return Ok(skipping(&name));
             };
             if let Some(to) = rename {
                 ensure!(s.owned.is_none(), "sequence {name} numbers {}: it is named with its table", s.owned.unwrap_or_default());
@@ -248,7 +251,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         Change::Own { name, by, if_exists } => {
             let Some((name, s)) = there(lake, &name).await? else {
                 ensure!(if_exists, "relation \"{name}\" does not exist");
-                return Ok(j!({"sequence": name, "exists": false}));
+                return Ok(skipping(&name));
             };
             if s.owned.is_some() {
                 return Err(crate::codes::coded("0A000", format!("cannot change ownership of identity sequence: {name} numbers {}", s.owned.unwrap_or_default())));

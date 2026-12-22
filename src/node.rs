@@ -17314,6 +17314,56 @@ mod tests {
         crate::memory_lake::forget_memory(&app.lake.url);
     }
 
+    /// An ALTER … IF EXISTS of a relation that isn't there is a notice, whatever its actions, and a transaction goes on, as
+    /// Postgres 16 answers each of these: a missing schema too, one this transaction dropped, and a statement it hasn't is refused all
+    /// the same. One that is there is changed. Who may change nothing is refused alike, there or not.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_alter_if_exists_of_nothing_is_a_notice() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
+        let nope = r#"N 00000 relation "nope" does not exist, skipping"#;
+        for (sql, tag) in [
+            ("ALTER TABLE IF EXISTS nope ADD COLUMN c INT", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS nope ADD COLUMN c nosuchtype", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS nope ADD COLUMN c INT, DROP COLUMN d", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS ONLY public.nope DROP CONSTRAINT IF EXISTS nope_pkey", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS ONLY nope ADD CONSTRAINT x PRIMARY KEY (a)", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS nope ADD CONSTRAINT x FOREIGN KEY (a) REFERENCES b (c)", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS nosuch.nope RENAME TO other", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS nope RENAME CONSTRAINT a TO b", "ALTER TABLE"),
+            ("ALTER TABLE IF EXISTS nope OWNER TO ann", "ALTER TABLE"),
+            ("/* a dump */ alter table if exists nope alter column a type bigint;", "ALTER TABLE"),
+            ("ALTER VIEW IF EXISTS nope RENAME TO other", "ALTER VIEW"),
+            ("ALTER INDEX IF EXISTS nope RENAME TO other", "ALTER INDEX"),
+            ("ALTER SEQUENCE IF EXISTS nope RESTART WITH 4", "ALTER SEQUENCE"),
+        ] {
+            assert_eq!(client.ask(sql).await, [nope.to_string(), format!("C {tag}"), "Z I".into()], "{sql}");
+            assert!(client.prepared(sql).await.iter().any(|m| m == nope), "{sql}, prepared");
+        }
+        assert!(client.ask("ALTER TABLE IF EXISTS nope FROBNICATE").await[0].starts_with("E 42601 "));
+        assert!(client.ask("ALTER TABLE nope ADD COLUMN c INT").await[0].starts_with("E 42P01 "));
+        for sql in ["CREATE TABLE there (a INT)", "ALTER TABLE IF EXISTS there ADD COLUMN b INT", "BEGIN"] {
+            assert!(client.ask(sql).await[0].starts_with("C "), "{sql}");
+        }
+        assert_eq!(client.ask("ALTER TABLE IF EXISTS nope ADD COLUMN c INT").await, [nope, "C ALTER TABLE", "Z T"]);
+        for sql in ["CREATE TABLE made (a INT)", "ALTER TABLE IF EXISTS made ADD COLUMN b INT", "INSERT INTO made (a, b) VALUES (1, 2)", "DROP TABLE there"] {
+            assert!(client.ask(sql).await[0].starts_with("C "), "{sql}");
+        }
+        assert_eq!(client.ask("ALTER TABLE IF EXISTS there ADD COLUMN c INT").await[0], r#"N 00000 relation "there" does not exist, skipping"#);
+        assert_eq!(client.ask("ROLLBACK").await, ["C ROLLBACK", "Z I"]);
+        assert_eq!(client.value("SELECT count(b) FROM there").await, "0");
+        for sql in ["ALTER TABLE IF EXISTS there ADD COLUMN c INT", "ALTER TABLE IF EXISTS nope ADD COLUMN c INT"] {
+            let who = crate::routines::Who::signed(crate::auth::Principal::token(crate::auth::Role::Read), crate::auth::Role::Read, false);
+            let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
+            let e = Box::pin(crate::statement::run_rows(&app, req, crate::statement::How::NONE, who)).await.map(|_| ()).expect_err(sql);
+            assert_eq!(crate::codes::of(&e), "42501", "{sql}: {e:#}");
+        }
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// A name no setting has is refused everywhere one is named (42704), and one with a dot is a setting of the client's own,
     /// kept as given: what row-level security in Postgres reads its tenant by.
     #[cfg(unix)]

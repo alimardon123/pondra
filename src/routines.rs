@@ -1511,6 +1511,11 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
     }
     if takes_apart(sql) {
         // (its first word first: any other statement builds no `steps` future and clones no `Who` here, S3)
+        if let Some((tag, name)) = altered_if_there(sql) {
+            if Box::pin(skipped(app, &name, &who)).await? {
+                return Ok(Answer::done(j!({"table": name, "exists": false})).kinded(crate::answer::Kind::new(tag), None));
+            }
+        }
         if let Some(steps) = Box::pin(steps(app, sql, who.clone())).await? {
             return Box::pin(run_steps(app, steps, who, job)).await; // (several statements: an ALTER's actions, a DROP's views)
         }
@@ -1584,6 +1589,42 @@ async fn steps(app: &App, sql: &str, who: Who) -> Result<Option<Vec<(String, Opt
     Ok(Some(parts))
 }
 
+/// The relation an `ALTER TABLE | [MATERIALIZED] VIEW IF EXISTS t …` changes, with the statement's command tag. None: another
+/// statement, or one that doesn't read, whose own path says why.
+fn altered_if_there(sql: &str) -> Option<(&'static str, String)> {
+    if !crate::text::first_words(sql, 4).iter().skip(2).any(|w| w == "IF") {
+        return None;
+    }
+    let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql).ok()?;
+    let kinds: [(&'static str, &[Keyword]); 3] = [("ALTER TABLE", &[Keyword::ALTER, Keyword::TABLE]), ("ALTER VIEW", &[Keyword::ALTER, Keyword::VIEW]), ("ALTER MATERIALIZED VIEW", &[Keyword::ALTER, Keyword::MATERIALIZED, Keyword::VIEW])];
+    let (tag, _) = kinds.into_iter().find(|(_, words)| p.parse_keywords(words))?;
+    if !p.parse_keywords(&[Keyword::IF, Keyword::EXISTS]) {
+        return None;
+    }
+    let _ = p.parse_keyword(Keyword::ONLY);
+    let name = object(&p.parse_object_name(false).ok()?);
+    let reads = || !crate::parsed::refuses(sql) || crate::write::parse(sql).is_some_and(|s| !matches!(s, Stmt::Invalid(_) | Stmt::Refused(..)));
+    reads().then_some((tag, name))
+}
+
+/// Is no relation called `name`, which an ALTER … IF EXISTS names? Then its notice is told, and none of the statement's actions is
+/// looked at, whatever they are, as in Postgres: a script written for two states of a schema goes on. The right to change it is
+/// asked first, so who hasn't it is refused alike, there or not. A node that follows its leader looks again once it has seen
+/// what the leader committed: the table may have been made a moment ago.
+async fn skipped(app: &App, name: &str, who: &Who) -> Result<bool> {
+    if crate::write::relation_there(&app.lake, name).await? {
+        return Ok(false);
+    }
+    crate::rights::may(&who.asker(), crate::rights::Action::Define, crate::rights::Object::Table(name))?;
+    crate::write::seen_here(app).await;
+    if crate::write::relation_there(&app.lake, name).await? {
+        return Ok(false);
+    }
+    let short = name.rsplit('.').next().unwrap_or(name);
+    heard(crate::answer::Notice::notice(format!("relation \"{short}\" does not exist, skipping")));
+    Ok(true)
+}
+
 /// One part of a statement taken apart (`steps`, `explained_drop`) as the statement it is: `write::parse`'s answer, with
 /// the code a refusal or a bad statement carries.
 fn one_part(part: &str) -> Result<Stmt> {
@@ -1607,15 +1648,15 @@ fn takes_apart(sql: &str) -> bool {
     v.eq_ignore_ascii_case("alter") || v.eq_ignore_ascii_case("drop")
 }
 
-/// Whether `steps` takes `sql` apart: an ALTER TABLE with several actions, a DROP with CASCADE. The
-/// fast path of `statement::run` (a statement `write::parse` doesn't know, sent to the query path)
-/// leaves these to `one_of`; the first word is looked at first, so other statements pay nothing.
+/// Whether `steps` takes `sql` apart (an ALTER TABLE with several actions, a DROP with CASCADE), or it is an ALTER TABLE IF EXISTS,
+/// whose table may not be there (`skipped`). The fast path of `statement::run` (a statement `write::parse` doesn't know, sent
+/// to the query path) leaves these to `one_of`; the first word is looked at first, so other statements pay nothing.
 pub fn several(sql: &str) -> bool {
     if !takes_apart(sql) {
         return false;
     }
     match crate::parsed::generic(sql).as_deref() {
-        Ok([Statement::AlterTable(a)]) => a.operations.len() > 1,
+        Ok([Statement::AlterTable(a)]) => a.operations.len() > 1 || a.if_exists,
         Ok([Statement::Drop { cascade, .. }]) => *cascade,
         Ok([Statement::DropFunction(f)]) => f.drop_behavior == Some(ast::DropBehavior::Cascade),
         Ok([Statement::DropProcedure { drop_behavior, .. }]) => *drop_behavior == Some(ast::DropBehavior::Cascade),

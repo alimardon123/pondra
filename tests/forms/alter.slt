@@ -422,3 +422,16 @@ DROP TABLE whole2, whole
 
 statement error
 SELECT * FROM whole
+
+# An ALTER … IF EXISTS of a table that isn't there changes nothing and is no error, whatever its actions; one that isn't SQL is.
+statement ok
+ALTER TABLE IF EXISTS nowhere ADD COLUMN c INT
+
+statement ok
+ALTER TABLE IF EXISTS ONLY nowhere ADD COLUMN c INT, DROP CONSTRAINT IF EXISTS nowhere_pkey
+
+statement ok
+ALTER VIEW IF EXISTS nowhere RENAME TO elsewhere
+
+statement error 42601
+ALTER TABLE IF EXISTS nowhere FROBNICATE
