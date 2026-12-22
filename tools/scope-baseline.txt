@@ -1,11 +1,9 @@
 # tools/scope_check.py's counts on main: each may only fall (`--write-baseline` after one does).
-# (a count's note says why it stays. Tests aren't counted: oom.rs's reads the task's caller, as it proves a task
-# DataFusion spawns keeps it)
+# (a count's note says why it stays)
 node apply.rs 1
 node backup.rs 2
 node branch.rs 3
 node cache.rs 1
-node cli.rs 1
 node cluster.rs 7
 node column_lineage.rs 2  # (column_lineage: a write's sources are the data's, not its asker's, so its query is planned and its table's entry noted as the node, as lineage needs every name)
 node constraints.rs 2
@@ -29,14 +27,11 @@ node log.rs 4
 node matches.rs 4
 node monitors.rs 2  # (monitors::marks reads the versions its sweep kept from its own rows, and the sweep makes its table: the node's own work, as history.rs does)
 node node.rs 11
-node node/kept.rs 1
 node node/run.rs 4
 node once.rs 2
-node page.rs 1
 node read_by.rs 1  # (read_by::readers: who read a column, from every row of the history whoever drops it, as learned.rs reads its facts)
 node replica.rs 1
 node rerun.rs 3
-node rights.rs 1
 node runs.rs 6
 node spmd.rs 2
 node store.rs 3
@@ -44,7 +39,7 @@ node terms.rs 1
 node tier.rs 1
 node txn.rs 1
 node users.rs 2
-node views.rs 10  # (views::taken: a window's or a session's run the leader hands a member is the node's own work there, as on the leader: `aside`)
+node views.rs 9  # (views::taken: a window's or a session's run the leader hands a member is the node's own work there, as on the leader: `aside`)
 node write.rs 2  # (write::holds_rows: before a keyed table's SEQUENCE BY changes, the leader asks whether it has any row, granted or not, as constraints.rs's checks do)
 node writer.rs 1  # (`Unstage`: a staged INSERT stopped before it answered leaves its page's files to the node's own task, which deletes them)
 whole apply.rs 1

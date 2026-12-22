@@ -54,7 +54,7 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
     let sent = req.sql.clone();
     let spread = how.spread == Some("1"); // (its writes' shuffles too: `spmd::SPREAD`)
     // (boxed: a statement's work held inline made every door's future several MB, and a Flight script's GetFlightInfo
-    // overflowed its worker's 8 MB stack, moving it from frame to frame, 12-02: `flight::kept` under `auth::reading`. Boxed
+    // overflowed its worker's 8 MB stack, moving it from frame to frame, 12-02: `flight::kept`. Boxed
     // where it is made, before the scopes take it by value, each holding it again)
     let parent = how.trace.and_then(crate::context::Traceparent::parse); // (read before `how` moves into `run_in`)
     let answer = crate::spmd::SPREAD.scope(spread, crate::context::scope_traced(parent, Box::pin(run_in(app, req, how, who, takes)))).await.map_err(|e| crate::parsed::located(&sent, e))?;
@@ -1477,7 +1477,7 @@ pub async fn in_session<F: std::future::Future>(session: Option<Session>, f: F) 
 pub fn in_session_now<T>(session: Option<Session>, f: impl FnOnce() -> T) -> T { temp::SESSION.sync_scope(session.and_then(|s| s.named()), f) }
 
 /// A door's statement work (`f`, boxed where it is made: a statement's future is big), as a request's: in `session`
-/// (`in_session`), as its caller (`auth::carried`, which a spawned task would lose), and through `panics::work` on `node`,
+/// (`in_session`), its run's record with it (`auth::carried`, which a spawned task would lose), and through `panics::work` on `node`,
 /// where a panic is its error and the node stays up, the memory watch (`oom.rs`) may stop it, and a long one moves to the
 /// queries' runtime (invariant 231). A statement the node stopped for memory fails its session's transaction, as on HTTP
 /// and Postgres (`Session::failed`). Err: the panic's or the stop's words. (Not `routines::guarded`, a statement's gate.)
@@ -1877,12 +1877,9 @@ mod tests {
         let mut req = crate::routines::Request { sql: "SELECT h FROM f".into(), views: [("f".to_string(), r#"SELECT 7 / 2 AS h, "x" AS s"#.to_string())].into(), ..Default::default() };
         in_its_language(Some("spark"), &mut req).unwrap();
         assert_eq!((req.sql.as_str(), req.views["f"].as_str()), ("SELECT h FROM f", "SELECT spark_divide(7, 2) AS h, 'x' AS s"));
-        // (the cluster's own call is read as written, by who sent it (`spoken`), not by the task's caller: a text read for
-        // whoever asks, `spark_sql_text`'s, is read under the nodes' own token too)
+        // (the cluster's own call is read as written, by who sent it: `spoken`)
         use crate::auth::{Principal, Role};
         assert!(spoken(&Principal::token(Role::Admin).scope).is_none() && spoken(&Principal::of(Role::Read).scope).is_some());
-        let theirs = crate::auth::WHO.sync_scope(Principal::token(Role::Admin), || read(r#"SELECT "x""#));
-        assert_eq!(theirs.as_deref(), Some(r#"SELECT 'x' AS "x""#));
         for own in ["SHOW language", "RESET language", "BEGIN", "COMMIT", "CHECKPOINT", "$n = 1", "CREATE SEQUENCE s", "COPY t TO 'x.csv'", "DISCARD ALL", "DECLARE c CURSOR WITH HOLD FOR SELECT x FROM t", "FETCH 1 FROM c", "CLOSE ALL"] {
             assert_eq!(read(own), None, "{own}: Pondra's own, as written");
         }
