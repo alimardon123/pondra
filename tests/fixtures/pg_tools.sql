@@ -799,3 +799,98 @@ JOIN (
 LEFT OUTER JOIN pg_attrdef attdef ON attdef.adrelid = att.attrelid AND attdef.adnum = att.attnum AND table_schema = namespace
 WHERE table_schema = ANY ( ARRAY['public'] )
 ORDER BY namespace, table_name, ordinal_position
+
+-- @ Prisma indexes
+WITH rawindex AS (
+    SELECT
+        indrelid,
+        indexrelid,
+        indisunique,
+        indisprimary,
+        unnest(indkey) AS indkeyid,
+        generate_subscripts(indkey, 1) AS indkeyidx,
+        unnest(indclass) AS indclass,
+        unnest(indoption) AS indoption
+    FROM pg_index -- https://www.postgresql.org/docs/current/catalog-pg-index.html
+    WHERE
+        indpred IS NULL -- filter out partial indexes
+        AND NOT indisexclusion -- filter out exclusion constraints
+)
+SELECT
+    schemainfo.nspname AS namespace,
+    indexinfo.relname AS index_name,
+    tableinfo.relname AS table_name,
+    columninfo.attname AS column_name,
+    rawindex.indisunique AS is_unique,
+    rawindex.indisprimary AS is_primary_key,
+    rawindex.indkeyidx AS column_index,
+    opclass.opcname AS opclass,
+    opclass.opcdefault AS opcdefault,
+    indexaccess.amname AS index_algo,
+    CASE rawindex.indoption & 1
+        WHEN 1 THEN 'DESC'
+        ELSE 'ASC' END
+        AS column_order,
+    CASE rawindex.indoption & 2
+        WHEN 2 THEN true
+        ELSE false END
+        AS nulls_first,
+    pc.condeferrable AS condeferrable,
+    pc.condeferred AS condeferred
+FROM
+    rawindex
+    INNER JOIN pg_class AS tableinfo ON tableinfo.oid = rawindex.indrelid
+    INNER JOIN pg_class AS indexinfo ON indexinfo.oid = rawindex.indexrelid
+    INNER JOIN pg_namespace AS schemainfo ON schemainfo.oid = tableinfo.relnamespace
+    LEFT JOIN pg_attribute AS columninfo
+        ON columninfo.attrelid = tableinfo.oid AND columninfo.attnum = rawindex.indkeyid
+    INNER JOIN pg_am AS indexaccess ON indexaccess.oid = indexinfo.relam
+    LEFT JOIN pg_opclass AS opclass -- left join because crdb has no opclasses
+        ON opclass.oid = rawindex.indclass
+    LEFT JOIN pg_constraint pc ON rawindex.indexrelid = pc.conindid AND pc.contype <> 'f'
+WHERE schemainfo.nspname = ANY ( ARRAY['public'] )
+ORDER BY namespace, table_name, index_name, column_index
+
+-- @ Drizzle indexes
+SELECT  DISTINCT ON (t.relname, ic.relname, k.i) t.relname as table_name, ic.relname AS indexname,
+        k.i AS index_order,
+        i.indisunique as is_unique,
+        am.amname as method,
+        ic.reloptions as with,
+        coalesce(a.attname, pg_get_indexdef(i.indexrelid, k.i, false)) AS column_name,
+          CASE
+        WHEN pg_get_expr(i.indexprs, i.indrelid) IS NOT NULL THEN 1
+        ELSE 0
+    END AS is_expression,
+        i.indoption[k.i-1] & 1 = 1 AS descending,
+        i.indoption[k.i-1] & 2 = 2 AS nulls_first,
+        pg_get_expr(
+                              i.indpred,
+                              i.indrelid
+                          ) as where,
+         opc.opcname
+      FROM pg_class t
+          LEFT JOIN pg_index i ON t.oid = i.indrelid
+          LEFT JOIN pg_class ic ON ic.oid = i.indexrelid
+		  CROSS JOIN LATERAL (SELECT unnest(i.indkey), generate_subscripts(i.indkey, 1) + 1) AS k(attnum, i)
+          LEFT JOIN pg_attribute AS a
+            ON i.indrelid = a.attrelid AND k.attnum = a.attnum
+          JOIN pg_namespace c on c.oid = t.relnamespace
+        LEFT JOIN pg_am AS am ON ic.relam = am.oid
+        JOIN pg_opclass opc ON opc.oid = ANY(i.indclass)
+      WHERE
+      c.nspname = 'public' AND
+      t.relname = 'orders'
+
+-- @ Drizzle indexes and their constraints
+SELECT
+          idx.indexrelname AS index_name,
+          idx.relname AS table_name,
+          schemaname,
+          CASE WHEN con.conname IS NOT NULL THEN 1 ELSE 0 END AS generated_by_constraint
+        FROM
+          pg_stat_user_indexes idx
+        LEFT JOIN
+          pg_constraint con ON con.conindid = idx.indexrelid
+        WHERE idx.relname = 'orders' and schemaname = 'public'
+        group by index_name, table_name,schemaname, generated_by_constraint

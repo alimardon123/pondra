@@ -178,14 +178,13 @@ mod tests {
     async fn psqls_describe_commands_answer() {
         over_the_lake(|app| async move {
             let app = &app;
-            let calls: [(&str, &[&str]); 11] = [
+            let calls: [(&str, &[&str]); 10] = [
                 (r"psql \dp", &["public|big_orders|view|||", "public|customers|table|||", "public|customers_id_seq|sequence|||", "public|orders|table|||", "public|tickets|sequence|||"]),
                 (r"psql \sv", &["public|big_orders|v|SELECT id, amount FROM orders WHERE amount > 10;||"]),
                 (r"psql \dL", &[]),
                 (r"psql \dd", &[]),
                 (r"psql \do", &[]),
                 (r"psql \dF", &[]),
-                (r"psql \dAc", &[]),
                 (r"psql \d of an index, its columns", &["customer_id|bigint|yes|customer_id", "item|text|yes|item"]),
                 (r"psql \d of an index, its footer", &["false|false|false|true|false|false|false|false|btree|orders|"]),
                 ("SELECT count(*) FROM pg_operator o JOIN pg_namespace n ON n.oid = o.oprnamespace", &["0"]),
@@ -195,6 +194,8 @@ mod tests {
                 let sql = if call.starts_with("SELECT") { call.to_string() } else { said(app, call).await };
                 assert_eq!(rows(app, &sql, &[]).await, answer, "{call}");
             }
+            let classes = answers(app, r"psql \dAc", &[]).await; // (those an index's keys may be of)
+            assert!(["btree|anyarray||array_ops|yes", "btree|bigint||int8_ops|yes", "btree|text||text_ops|yes"].iter().all(|c| classes.iter().any(|x| x == c)), "{classes:?}");
             // (a foreign key is shown at both its ends, as Postgres 16 says one that rows already there may break; a table with none is asked for none)
             assert_eq!(rows(app, "SELECT relname, relhastriggers, hastriggers FROM pg_class JOIN pg_tables ON tablename = relname WHERE relkind = 'r' ORDER BY 1", &[]).await,
                 ["customers|true|true", "notes|false|false", "orders|true|true"]);
@@ -228,7 +229,7 @@ mod tests {
         over_the_lake(|app| async move {
             let app = &app;
             for none in ["extensions", "extension members", "extensions' keys", "default privileges", "event triggers", "triggers", "policies", "subscriptions", "initial privileges", "labels",
-                "aggregates", "operators", "operator classes", "operator families", "text search parsers", "text search templates", "text search dictionaries", "text search configurations", "foreign-data wrappers",
+                "aggregates", "operators", "operator families", "text search parsers", "text search templates", "text search dictionaries", "text search configurations", "foreign-data wrappers",
                 "foreign servers", "collations", "conversions", "casts", "transforms", "inheritance", "partitioned tables", "extended statistics", "publications", "publication tables", "publication schemas",
                 "large objects", "columns with rights", "materialized views' order", "foreign keys of no table"] {
                 assert!(answers(app, &format!("pg_dump {none}"), &[]).await.is_empty(), "{none}");
@@ -253,11 +254,12 @@ mod tests {
                 assert_eq!(answers(app, &format!("pg_dump {picked}"), &[]).await, rows(app, &format!("SELECT {oid}::oid"), &[]).await, "{picked}");
             }
             // (among others, in the order of their oids)
-            let calls: [(&str, &[&str], &[&str]); 5] = [
+            let calls: [(&str, &[&str], &[&str]); 6] = [
                 ("namespaces", &["tableoid", "nspname", "acldefault"], &["2615|crm|[ann=UC/ann]"]),
                 ("tables", &["relname", "relkind", "acldefault", "is_identity_sequence"],
                     &["customers|r|[ann=arwdDxt/ann]|false", "customers_id_seq|S|[ann=rwU/ann]|true", "tickets|S|[ann=rwU/ann]|false", "big_orders|v|[ann=arwdDxt/ann]|false"]),
                 ("types", &["typname", "typrelkind", "isarray"], &["int4| |false", "_int4| |true", "orders|r|false", "big_orders|v|false"]), // (a relation's row type: it writes none)
+                ("operator classes", &["opcname", "opcnamespace"], &["int8_ops|11", "text_ops|11"]),
                 ("columns", &["attname", "atttypname", "attstorage", "attnotnull", "attidentity"],
                     &["id|bigint|p|true|d", "name|character varying(40)|x|true|", "credit|numeric(10,2)|m|false|", "customer_id|bigint|p|true|", "amount|double precision|p|false|"]),
                 ("indexes", &["indexname", "indexdef", "contype", "condef"], &["orders_pkey|CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)|p|PRIMARY KEY (id)",
@@ -852,7 +854,7 @@ mod tests {
         .await
     }
 
-    /// Prisma's `db pull` reads a relation's columns only where `pg_class.reltype` is one: a table
+    /// Prisma's `db pull` reads a relation's columns only where `pg_class.reltype` is one, and each index's operator class: a table
     /// and a view have a row type, in `pg_type` as Postgres 16 has it, an index and a sequence none, and psql's `\dT` lists none.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_relation_has_a_row_type_and_prisma_reads_its_columns() {
@@ -862,6 +864,9 @@ mod tests {
                 ["public|big_orders|id|bigint||YES|NO", "public|big_orders|amount|double precision||YES|NO", "public|customers|id|bigint||NO|YES", "public|customers|name|character varying(40)||NO|NO",
                     "public|customers|email|text||YES|NO", "public|customers|region|text|'north'::text|YES|NO", "public|customers|credit|numeric(10,2)||YES|NO", "public|orders|id|bigint||NO|NO",
                     "public|orders|customer_id|bigint||NO|NO", "public|orders|item|text||NO|NO", "public|orders|amount|double precision||YES|NO"]);
+            assert_eq!(answers(app, "Prisma indexes", &["index_name", "column_name", "is_unique", "is_primary_key", "column_index", "opclass", "opcdefault", "column_order", "nulls_first", "condeferrable"]).await,
+                ["customers_email_key|email|true|false|0|text_ops|true|ASC|false|false", "customers_pkey|id|true|true|0|int8_ops|true|ASC|false|false",
+                    "orders_by_customer|customer_id|false|false|0|int8_ops|true|ASC|false|", "orders_by_customer|item|false|false|1|text_ops|true|DESC|true|", "orders_pkey|id|true|true|0|int8_ops|true|ASC|false|false"]);
             for (sql, answer) in [
                 ("SELECT relname, reltype = 0 FROM pg_class WHERE relname IN ('orders', 'orders_pkey', 'tickets', 'big_orders') ORDER BY 1", &["big_orders|false", "orders|false", "orders_pkey|true", "tickets|true"][..]),
                 ("SELECT t.typname, n.nspname, t.typtype, t.typcategory, t.typrelid::regclass, t.typinput, t.typlen, t.typalign, t.typstorage, pg_type_is_visible(t.oid) FROM pg_class c
@@ -875,6 +880,30 @@ mod tests {
             ] {
                 assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
             }
+        })
+        .await
+    }
+
+    /// Drizzle's introspection reads each index with the operator classes of its keys, and `pg_stat_user_indexes`, which lists the
+    /// indexes there are. A key's class is its type's, as Postgres 16 gives it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_index_says_its_operator_classes_and_its_statistics() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TYPE mood AS ENUM ('sad', 'ok')", "CREATE TABLE every_type (a VARCHAR(4), b TEXT[], c INET, d UUID, e BOOLEAN, f JSONB, g TIMESTAMPTZ, h mood, i DATE, j REAL, k SMALLINT, l NUMERIC(10, 2), m TIMESTAMP, n INT)",
+                "CREATE INDEX every_index ON every_type (a, b, c, d, e, f, g, h, i, j, k, l, m, n)"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let classes = "SELECT o.opcname FROM (SELECT unnest(indclass) AS c, generate_subscripts(indclass, 1) AS ord FROM pg_index WHERE indexrelid = 'every_index'::regclass) x JOIN pg_opclass o ON o.oid = x.c ORDER BY x.ord";
+            assert_eq!(rows(app, classes, &[]).await,
+                ["text_ops", "array_ops", "inet_ops", "uuid_ops", "bool_ops", "jsonb_ops", "timestamptz_ops", "enum_ops", "date_ops", "float4_ops", "int2_ops", "numeric_ops", "timestamp_ops", "int4_ops"]);
+            let mut indexes = answers(app, "Drizzle indexes", &["indexname", "index_order", "is_unique", "method", "column_name", "is_expression", "descending", "nulls_first"]).await;
+            indexes.sort();
+            assert_eq!(indexes, ["orders_by_customer|1|false|btree|customer_id|0|false|false", "orders_by_customer|2|false|btree|item|0|true|true", "orders_pkey|1|true|btree|id|0|false|false"]);
+            let mut made = answers(app, "Drizzle indexes and their constraints", &[]).await;
+            made.sort();
+            assert_eq!(made, ["orders_by_customer|orders|public|0", "orders_pkey|orders|public|1"]);
+            assert_eq!(rows(app, "SELECT relid::regclass, indexrelid::regclass, idx_scan, last_idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_all_indexes WHERE schemaname = 'crm'", &[]).await, ["crm.notes|crm.notes_pkey|0||0|0"]);
         })
         .await
     }

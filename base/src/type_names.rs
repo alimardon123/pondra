@@ -95,7 +95,9 @@ pub fn type_of(t: &DataType) -> String {
 
 /// `format_type(oid, typmod)`.
 pub fn format_type(oid: u32, typmod: i32) -> Option<String> {
-    let name = TYPES.iter().find(|t| t.0 == oid).map(|t| t.2.to_string()).or_else(|| arrays().find(|a| a.0 == oid).map(|a| a.2))?;
+    // (the pseudo-types an operator class takes, of which no value is: psql's `\dAc` names them)
+    let pseudo = || [(2277, "anyarray"), (3500, "anyenum")].iter().find(|t| t.0 == oid).map(|t| t.1.to_string());
+    let name = TYPES.iter().find(|t| t.0 == oid).map(|t| t.2.to_string()).or_else(|| arrays().find(|a| a.0 == oid).map(|a| a.2)).or_else(pseudo)?;
     Some(match (oid, typmod) {
         (1700, m) if m >= 4 => format!("numeric({},{})", (m - 4) >> 16, (m - 4) & 0xffff),
         (1043, m) if m >= 4 => format!("character varying({})", m - 4), // (a VARCHAR(n) column: n + 4, as Postgres keeps it)

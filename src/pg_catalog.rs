@@ -313,6 +313,7 @@ struct PgIndex {
     table: u32,
     table_name: String,
     at: Vec<i16>, // its keys' columns, numbered from 1 (0: an expression)
+    types: Vec<u32>, // each key's type (0: an expression's, which isn't kept)
     keys: Vec<String>, // each key as its definition says it, without its order: `pg_get_indexdef(index, n, …)`
     options: Vec<i16>, // each key's order, as `indoption` says it (`key_option`)
     def: String,
@@ -676,7 +677,7 @@ const CATALOG: &[(&str, u32)] = &[("pg_class", 1259), ("pg_namespace", 2615), ("
     ("pg_stat_user_tables", 12007), ("pg_stat_all_tables", 12008), ("pg_sequences", 12009), ("pg_policies", 12010), ("pg_available_extensions", 12011), ("pg_default_acl", 826),
     ("pg_db_role_setting", 2964), ("pg_aggregate", 2600), ("pg_conversion", 2607), ("pg_foreign_data_wrapper", 2328), ("pg_foreign_server", 1417), ("pg_auth_members", 1261),
     ("pg_operator", 2617), ("pg_opfamily", 2753), ("pg_amop", 2602), ("pg_amproc", 2603), ("pg_transform", 3576), ("pg_ts_config", 3602), ("pg_ts_dict", 3600), ("pg_ts_parser", 3601), ("pg_ts_template", 3764),
-    ("pg_subscription", 6100), ("pg_init_privs", 3394), ("pg_seclabel", 3596), ("pg_seclabels", 12012), ("pg_largeobject_metadata", 2995), ("pg_user_mappings", 12013)];
+    ("pg_subscription", 6100), ("pg_init_privs", 3394), ("pg_seclabel", 3596), ("pg_seclabels", 12012), ("pg_largeobject_metadata", 2995), ("pg_user_mappings", 12013), ("pg_stat_user_indexes", 12014), ("pg_stat_all_indexes", 12015)];
 
 /// The rows each table holds in the log and not yet in its files. Tiering takes them within seconds,
 /// but until then a table filled a moment ago would read as empty to a tool that sizes tables by
@@ -922,12 +923,13 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
         }
         let def = crate::index::create_sql(&crate::objects::ident(&name), &table, &i, meta.as_deref());
         let (keys, options) = (crate::index::keys_sql(&i, meta.as_deref()), i.keys.iter().map(|key| key_option(&key.rest)).collect());
-        indexes.push(PgIndex { oid: oid("ix", &k[3..]), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), at, keys, options, def, unique: false });
+        indexes.push(PgIndex { oid: oid("ix", &k[3..]), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at, keys, options, def, unique: false });
     }
     // An enforced UNIQUE is an index too, as Postgres makes one for it (`\d` lists it).
     for r in &rels {
         for c in r.constraints.iter().filter(|c| c.enforced && c.kind == crate::constraints::Kind::Unique) {
-            indexes.push(PgIndex { oid: unique_index(r, c), schema: r.schema.clone(), name: c.name.clone(), table: r.oid, table_name: r.name.clone(), at: at_of(r, &c.columns),
+            let at = at_of(r, &c.columns);
+            indexes.push(PgIndex { oid: unique_index(r, c), schema: r.schema.clone(), name: c.name.clone(), table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at,
                 keys: idents(&c.columns), options: vec![0; c.columns.len()], def: unique_def(&c.name, r, &c.columns), unique: true });
         }
     }
@@ -1201,6 +1203,34 @@ fn names_any(text: &str, columns: &[String]) -> bool {
 
 /// Columns' places in a relation, numbered from 1 (0: not one of its columns).
 fn at_of(r: &Rel, columns: &[String]) -> Vec<i16> { columns.iter().map(|c| r.columns.iter().position(|(n, ..)| n == c).map_or(0, |p| p as i16 + 1)).collect() }
+
+/// The types of `r`'s columns numbered `at`, from 1 (0 for an expression: no column's).
+fn types_at(r: &Rel, at: &[i16]) -> Vec<u32> {
+    at.iter().map(|k| usize::try_from(k - 1).ok().and_then(|k| r.columns.get(k)).map_or(0, |(c, t, ..)| r.column_type(c, t).0)).collect()
+}
+
+/// Postgres 16's default btree operator classes of the types here, each its oid, its name, its family and the type it takes: what an
+/// index's `indclass` says of its keys. Tools join `pg_opclass` to describe an index (Drizzle, Prisma, SQLAlchemy).
+const OPCLASSES: &[(u32, &str, u32, u32)] = &[(1978, "int4_ops", 1976, 23), (1979, "int2_ops", 1976, 21), (1981, "oid_ops", 1989, 26), (3122, "date_ops", 434, 1082), (3123, "float8_ops", 1970, 701),
+    (3124, "int8_ops", 1976, 20), (3125, "numeric_ops", 1988, 1700), (TEXT_OPS, "text_ops", 1994, 25), (3127, "timestamptz_ops", 434, 1184), (3128, "timestamp_ops", 434, 1114),
+    (ARRAY_OPS, "array_ops", 397, 2277), (10002, "bit_ops", 423, 1560), (10003, "bool_ops", 424, 16), (10004, "bpchar_ops", 426, 1042), (10006, "bytea_ops", 428, 17), (10007, "char_ops", 429, 18),
+    (10012, "float4_ops", 1970, 700), (10015, "inet_ops", 1974, 869), (10022, "interval_ops", 1982, 1186), (10038, "time_ops", 1996, 1083), (10065, "uuid_ops", 2968, 2950),
+    (ENUM_OPS, "enum_ops", 3522, 3500), (10088, "jsonb_ops", 4033, 3802)];
+const TEXT_OPS: u32 = 3126;
+const ARRAY_OPS: u32 = 10_000;
+const ENUM_OPS: u32 = 10_069;
+
+/// The operator class of an index's key of type `typ` (`OPCLASSES`): any array's is one, any enum's another, and a varchar's is
+/// text's, as in Postgres. So is an expression's, whose type isn't kept: most are of text (`lower(email)`).
+fn operator_class(l: &Lakes, typ: u32) -> u32 {
+    match OPCLASSES.iter().find(|c| c.3 == typ) {
+        Some(class) => class.0,
+        None if TYPES.iter().any(|t| t.5 != 0 && t.5 == typ) => ARRAY_OPS,
+        None if l.enum_type(typ).is_some() => ENUM_OPS,
+        None => TEXT_OPS,
+    }
+}
+
 /// The oid of a relation's row type: Postgres makes one with each table and view (`pg_class.reltype`, a `pg_type` of kind 'c'),
 /// and none with an index or a sequence. Prisma takes no relation without one for a table.
 fn row_type(r: &Rel) -> u32 { oid("rt", &format!("{}.{}", r.schema, r.name)) }
@@ -1424,11 +1454,12 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     // Keys: an index and a constraint for each keyed table.
     let (mut indexes, mut constraints) = (vec![], vec![]);
     if want("pg_index") || want("pg_constraint") {
+        let classes = |types: &[u32]| ScalarValue::List(ScalarValue::new_list_nullable(&types.iter().map(|t| o(operator_class(l, *t))).collect::<Vec<_>>(), &OID));
         for r in l.rels.iter().filter(|r| !r.key.is_empty()) {
             let at: Vec<i16> = r.key.iter().filter_map(|k| r.columns.iter().position(|(c, ..)| c == k).map(|i| i as i16 + 1)).collect();
             let full = format!("{}.{}", r.schema, r.name);
             indexes.push(vec![o(oid("i", &full)), o(r.oid), i2(at.len() as i16), i2(at.len() as i16), b(true), b(false), b(true), b(false), b(true), b(false), b(true), b(false), b(true), b(true), b(false), i2s(&at), ScalarValue::List(ScalarValue::new_list_nullable(&at.iter().map(|_| o(0)).collect::<Vec<_>>(), &OID)),
-                ScalarValue::List(ScalarValue::new_list_nullable(&at.iter().map(|_| o(3124)).collect::<Vec<_>>(), &OID)), i2s(&at.iter().map(|_| 0).collect::<Vec<_>>()), n(), n()]);
+                classes(&types_at(r, &at)), i2s(&at.iter().map(|_| 0).collect::<Vec<_>>()), n(), n()]);
             // (a materialized view's key says no index: Postgres's have an index and no key, so pg_dump writes that alone)
             let by = if r.kind == 'm' { 0 } else { oid("i", &full) };
             constraints.push(vec![o(oid("c", &full)), s(format!("{}_pkey", r.name)), o(ns(&r.schema)), s("p"), b(false), b(false), b(true), o(r.oid), o(0), o(by), o(0), o(0), s(" "), s(" "), s(" "),
@@ -1437,7 +1468,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         for i in &l.indexes {
             let each = |v: ScalarValue| ScalarValue::List(ScalarValue::new_list_nullable(&i.at.iter().map(|_| v.clone()).collect::<Vec<_>>(), &OID));
             indexes.push(vec![o(i.oid), o(i.table), i2(i.at.len() as i16), i2(i.at.len() as i16), b(i.unique), b(false), b(false), b(false), b(true), b(false), b(true), b(false), b(true), b(true), b(false), i2s(&i.at), each(o(0)),
-                each(o(3124)), i2s(&i.options), n(), n()]);
+                classes(&i.types), i2s(&i.options), n(), n()]);
         }
         for r in &l.rels {
             for (name, cond) in &r.checks {
@@ -1470,6 +1501,8 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("conrelid", OID), ("contypid", OID), ("conindid", OID), ("conparentid", OID), ("confrelid", OID), ("confupdtype", TEXT), ("confdeltype", TEXT), ("confmatchtype", TEXT),
         ("conislocal", BOOL), ("coninhcount", INT4), ("connoinherit", BOOL), ("conkey", list(INT2)), ("confkey", list(INT2)), ("conpfeqop", list(OID)), ("conppeqop", list(OID)),
         ("conffeqop", list(OID)), ("confdelsetcols", list(INT2)), ("conexclop", list(OID)), ("conbin", TEXT), ("conenforced", BOOL)], constraints);
+    add!("pg_opclass", &[("oid", OID), ("opcmethod", OID), ("opcname", TEXT), ("opcnamespace", OID), ("opcowner", OID), ("opcfamily", OID), ("opcintype", OID), ("opcdefault", BOOL), ("opckeytype", OID)],
+        OPCLASSES.iter().map(|(oid, name, family, of)| vec![o(*oid), o(403), s(*name), o(11), o(owner), o(*family), o(*of), b(true), o(0)]).collect());
     // Sequences: their type and options, as `seq::shape` works them out (Postgres's oids for the types).
     let sequence_rows = l.sequences.iter().map(|q| {
         let typ = match q.shape.as_type { "SMALLINT" => 21, "INTEGER" => 23, _ => 20 };
@@ -1490,6 +1523,16 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     }
     add!("pg_stat_user_tables", &stat_columns(), stats.clone());
     add!("pg_stat_all_tables", &stat_columns(), stats);
+    // Statistics of each index, whose scans aren't counted.
+    let mut stats: Vec<Vec<ScalarValue>> = vec![];
+    if want("pg_stat_user_indexes") || want("pg_stat_all_indexes") {
+        let row = |table: u32, index: u32, schema: &str, of: &str, name: String| vec![o(table), o(index), s(schema), s(of), s(name), i8(0), n(), i8(0), i8(0)];
+        stats = l.rels.iter().filter(|r| !r.key.is_empty() && r.schema != TEMP).map(|r| row(r.oid, key_index(r), &r.schema, &r.name, format!("{}_pkey", r.name)))
+            .chain(l.indexes.iter().map(|i| row(i.table, i.oid, &i.schema, &i.table_name, i.name.clone()))).collect();
+    }
+    let index_stats = [("relid", OID), ("indexrelid", OID), ("schemaname", TEXT), ("relname", TEXT), ("indexrelname", TEXT), ("idx_scan", INT8), ("last_idx_scan", timestamptz()), ("idx_tup_read", INT8), ("idx_tup_fetch", INT8)];
+    add!("pg_stat_user_indexes", &index_stats, stats.clone());
+    add!("pg_stat_all_indexes", &index_stats, stats);
     add!("pg_sequences", &[("schemaname", TEXT), ("sequencename", TEXT), ("sequenceowner", TEXT), ("data_type", TEXT), ("start_value", INT8), ("min_value", INT8),
         ("max_value", INT8), ("increment_by", INT8), ("cycle", BOOL), ("cache_size", INT8), ("last_value", INT8)],
         l.sequences.iter().map(|q| vec![s(q.schema.clone()), s(q.name.clone()), s(l.user.clone()), s(match q.shape.as_type { "SMALLINT" => "smallint", "INTEGER" => "integer", _ => "bigint" }),
@@ -1592,7 +1635,6 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("pg_publication", vec![("oid", OID), ("pubname", TEXT), ("pubowner", OID), ("puballtables", BOOL)]),
         ("pg_event_trigger", vec![("oid", OID), ("evtname", TEXT), ("evtevent", TEXT), ("evtowner", OID), ("evtfoid", OID), ("evtenabled", TEXT), ("evttags", list(TEXT))]),
         ("pg_cast", vec![("oid", OID), ("castsource", OID), ("casttarget", OID), ("castfunc", OID), ("castcontext", TEXT), ("castmethod", TEXT)]),
-        ("pg_opclass", vec![("oid", OID), ("opcmethod", OID), ("opcname", TEXT), ("opcnamespace", OID), ("opcowner", OID), ("opcfamily", OID), ("opcintype", OID), ("opcdefault", BOOL), ("opckeytype", OID)]),
         ("pg_policies", vec![("schemaname", TEXT), ("tablename", TEXT), ("policyname", TEXT), ("permissive", TEXT), ("roles", list(TEXT)), ("cmd", TEXT), ("qual", TEXT), ("with_check", TEXT)]),
         ("pg_default_acl", vec![("oid", OID), ("defaclrole", OID), ("defaclnamespace", OID), ("defaclobjtype", TEXT), ("defaclacl", list(TEXT))]),
         ("pg_db_role_setting", vec![("setdatabase", OID), ("setrole", OID), ("setconfig", list(TEXT))]),
@@ -3342,7 +3384,7 @@ fn vector_text(e: &ast::Expr) -> Option<ast::Expr> { expr(&format!("array_to_str
 
 /// Catalog tables that are always empty here: a subquery that joins one gives no row.
 const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_inherits", "pg_collation", "pg_extension", "pg_range", "pg_trigger",
-    "pg_foreign_table", "pg_partitioned_table", "pg_policy", "pg_statistic_ext", "pg_publication", "pg_event_trigger", "pg_cast", "pg_opclass", "pg_policies",
+    "pg_foreign_table", "pg_partitioned_table", "pg_policy", "pg_statistic_ext", "pg_publication", "pg_event_trigger", "pg_cast", "pg_policies",
     "pg_default_acl", "pg_db_role_setting", "pg_aggregate", "pg_conversion", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_available_extensions", "pg_operator", "pg_opfamily", "pg_amop", "pg_amproc",
     "pg_transform", "pg_ts_config", "pg_ts_dict", "pg_ts_parser", "pg_ts_template", "pg_subscription", "pg_init_privs", "pg_seclabel", "pg_seclabels", "pg_largeobject_metadata", "pg_user_mappings"];
 
