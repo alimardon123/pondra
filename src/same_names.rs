@@ -337,8 +337,16 @@ mod tests {
     async fn a_join_on_zeros_or_lists_filters_nothing() {
         let ctx = session(false);
         tables(&ctx).await;
+        // (files of `a` and `s`: a table in memory takes no filter, so a plan without a misled node would show none on any key)
+        let dir = std::env::temp_dir().join(format!("pondra-join-keys-{}", uuid::Uuid::new_v4()));
+        for t in ["a", "s"] {
+            let file = dir.join(format!("{t}.parquet"));
+            for sql in [format!("COPY {t} TO '{}' STORED AS PARQUET", file.display()), format!("CREATE EXTERNAL TABLE {t}_file STORED AS PARQUET LOCATION '{}'", file.display())] {
+                ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            }
+        }
         let misled = format!("SELECT count(*) n FROM ({FIRST}) x JOIN s ON ");
-        for from in ["SELECT count(*) n FROM (SELECT k AS e FROM a WHERE c > 5001) x JOIN s ON ", misled.as_str()] {
+        for from in ["SELECT count(*) n FROM (SELECT k AS e FROM a_file WHERE c > 5001) x JOIN s_file AS s ON ", misled.as_str()] {
             let (text, n) = run(&ctx, &format!("{from} x.e = s.k")).await;
             assert!(text.contains("DynamicFilter"), "{text}");
             for on in ["x.e::DOUBLE = s.k::DOUBLE", "[x.e] = [s.k]", "x.e::DOUBLE = s.k::DOUBLE AND x.e = s.k"] {
@@ -348,9 +356,10 @@ mod tests {
                 assert_eq!(same, n, "{on}");
             }
         }
-        let (_, n) = run(&ctx, "SELECT count(*) n FROM (SELECT d, count(*) AS c FROM (SELECT CASE k % 2 WHEN 0 THEN 0.0 ELSE -0.0 END::DOUBLE AS d FROM a) GROUP BY d) x \
+        let (_, n) = run(&ctx, "SELECT count(*) n FROM (SELECT d, count(*) AS c FROM (SELECT CASE k % 2 WHEN 0 THEN 0.0 ELSE '-0.0'::DOUBLE END AS d FROM a) GROUP BY d) x \
             JOIN (SELECT 0.0::DOUBLE AS d) o ON x.d = o.d").await;
         assert_eq!(n, 1, "both zeros are one group and one key");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `sound` on small built plans: a filter's projected output keeps only the names its input holds once, and a
