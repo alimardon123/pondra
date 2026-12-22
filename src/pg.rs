@@ -2379,8 +2379,14 @@ fn values_of(portal: &Portal<Prepared>, params: &Params, described: bool) -> PgW
     let mut values = Values::with_capacity(portal.parameter_len());
     for i in 0..portal.parameter_len() {
         let (t, binary) = read_as(given(&portal.statement, i), params.types.get(i), portal.parameter_format.is_binary(i));
-        let v = crate::pg_values::param(&t, portal.parameters[i].as_deref(), binary).map_err(plain)?;
-        values.insert((i + 1).to_string(), exact(params, i, &t, v, described));
+        let raw = portal.parameters[i].as_deref();
+        // (a list in an INSERT's rows goes as its text, which its column reads: a row of literals is written with no plan)
+        let row = raw.filter(|_| params.stands.get(i).is_some_and(|s| s.row()));
+        let v = match row.map(|raw| crate::pg_values::list_text(&t, raw, binary)).transpose().map_err(plain)?.flatten() {
+            Some(text) => serde_json::Value::String(text),
+            None => exact(params, i, &t, crate::pg_values::param(&t, raw, binary).map_err(plain)?, described),
+        };
+        values.insert((i + 1).to_string(), v);
     }
     Ok(values)
 }
@@ -3435,6 +3441,27 @@ mod tests {
         assert!(asked(list, &[], false) && asked(list, &[Some(Type::UNKNOWN)], false) && !asked(list, &[Some(Type::INT4_ARRAY)], false));
         assert!(!asked(update, &[], false) && !asked("INSERT INTO t (id, tags) VALUES ($1, $2)", &[], false), "a write's run");
         assert!(asked(update, &[], true) && asked(update, &[Some(Type::INT4)], true) && !asked(update, &[Some(Type::INT4), Some(Type::INT8)], true));
+    }
+
+    /// A list in an INSERT's rows is bound as its text, so they stay rows of literals, written with no plan; the same list
+    /// anywhere else is a list.
+    #[test]
+    fn a_rows_list_leaves_it_a_row_of_literals() {
+        let bound_as = |sql: &str| {
+            let statement = StoredStatement::new(String::new(), Prepared::new(sql.into()), vec![Some(Type::INT4), Some(Type::TEXT_ARRAY)]);
+            let given = ["1", r#"{a,"b,c"}"#].map(|v| Some(bytes::Bytes::from_static(v.as_bytes()))).to_vec();
+            let portal = Portal::try_new(&Bind::new(None, None, vec![], given, vec![]), Arc::new(statement)).unwrap();
+            let params = Params { stands: crate::pg_params::stands(&crate::pg_types::one(sql).unwrap()), ..Default::default() };
+            bound(sql, &values_of(&portal, &params, false).unwrap()).unwrap()
+        };
+        let row = bound_as("INSERT INTO t (id, tags) VALUES ($1, $2)");
+        assert!(row.ends_with(r#"VALUES (1, '{a,"b,c"}')"#), "{row}");
+        let target = Schema::new(vec![Field::new("id", DataType::Int32, true), Field::new("tags", DataType::new_list(DataType::Utf8, true), true)]);
+        assert!(crate::literals::literal_rows(&row[row.find("VALUES").unwrap()..], &target).is_some(), "{row}");
+        for sql in ["INSERT INTO t (id, tags) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET tags = $2", "INSERT INTO t (id, tags) VALUES ($1, $2), (2, ARRAY['x'])"] {
+            let list = bound_as(sql);
+            assert!(!list.contains('{') && list.contains("'b,c'"), "{list}");
+        }
     }
 
     /// The types of `n` parameters of `sql`, as `arithmetic_types` leaves them (TEXT where nothing says).

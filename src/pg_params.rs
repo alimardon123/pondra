@@ -28,9 +28,15 @@ pub(crate) struct Stands {
     pub(crate) shown: bool,
     /// It stands where its text is no value untyped: a list (`= ANY($1)`), a side of an operator on lists or JSON.
     pub(crate) listed: bool,
+    /// Its places, and those of them that are an item of an INSERT's rows, in a column of values alone.
+    places: usize,
+    rows: usize,
 }
 
 impl Stands {
+    /// Is it an item of an INSERT's rows, among values alone, and nothing else?
+    pub(crate) fn row(&self) -> bool { self.places > 0 && self.places == self.rows }
+
     fn worked_out(&mut self) { (self.computed, self.shown) = (true, true) }
 }
 
@@ -122,8 +128,17 @@ impl Visitor for Read {
         let fetched = q.fetch.as_ref().and_then(|f| f.quantity.as_ref());
         self.mark([limit, offset, fetched].into_iter().flatten().filter_map(param), |s| s.count = true);
         let inserted = std::mem::take(&mut self.rows);
-        if let (SetExpr::Values(v), false) = (q.body.as_ref(), inserted) {
+        let SetExpr::Values(v) = q.body.as_ref() else { return ControlFlow::Continue(()) };
+        if !inserted {
             v.rows.iter().flat_map(|row| row.iter()).for_each(|e| self.item(e));
+            return ControlFlow::Continue(());
+        }
+        for at in 0..v.rows.first().map_or(0, |row| row.len()) {
+            let column = || v.rows.iter().filter_map(|row| row.get(at));
+            // (beside another row's `ARRAY[…]` a list stays one: a text and a list make no column)
+            if column().all(|e| matches!(e, Expr::Value(_))) {
+                self.mark(column().filter_map(param), |s| s.rows += 1);
+            }
         }
         ControlFlow::Continue(())
     }
@@ -135,6 +150,7 @@ impl Visitor for Read {
 
     fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
         match e {
+            Expr::Value(_) => self.mark(param(e), |s| s.places += 1),
             Expr::BinaryOp { left, op: Op::Divide, right } => self.mark([left, right].into_iter().filter_map(|e| param(e)), Stands::worked_out),
             Expr::BinaryOp { left, op: Op::AtArrow | Op::ArrowAt | Op::QuestionPipe | Op::QuestionAnd | Op::HashArrow | Op::HashLongArrow | Op::HashMinus, right } => {
                 self.mark([left, right].into_iter().filter_map(|e| param(e)), |s| s.listed = true);
@@ -582,14 +598,14 @@ mod tests {
 
     /// What the tree says alone: a LIMIT's, an OFFSET's and a FETCH's counts; the parameters whose own type is an answer's, in a
     /// query's items, in a RETURNING's and either side of a division, and those an answer shows wherever they stand in it but
-    /// beside what they are compared with; and the lists.
+    /// beside what they are compared with; the lists; and those that are only an INSERT's rows.
     #[test]
     fn a_tree_says_where_each_parameter_stands() {
         let read = |sql: &str, is: fn(&Stands) -> bool| -> Vec<usize> {
             let stands = stands(&crate::pg_types::one(sql).expect(sql));
             stands.iter().enumerate().filter(|(_, s)| is(s)).map(|(i, _)| i).collect()
         };
-        let (count, computed, shown, listed) = (|s: &Stands| s.count, |s: &Stands| s.computed, |s: &Stands| s.shown, |s: &Stands| s.listed);
+        let (count, computed, shown, listed, row) = (|s: &Stands| s.count, |s: &Stands| s.computed, |s: &Stands| s.shown, |s: &Stands| s.listed, Stands::row);
         assert_eq!(read("SELECT i FROM t WHERE i + $1 > 2 LIMIT $2 OFFSET $3", count), [1, 2]);
         assert_eq!(read("SELECT i FROM (SELECT i FROM t LIMIT $1) x FETCH FIRST $2 ROWS ONLY", count), [0, 1]);
         assert_eq!(read("SELECT i FROM t WHERE i + $1 > 2 LIMIT $2 OFFSET $3", shown), [0usize; 0], "beside what it is compared with, or a count");
@@ -601,6 +617,8 @@ mod tests {
         assert_eq!(read("INSERT INTO t (i) VALUES ($1) RETURNING $2", shown), [1]);
         assert_eq!(read("DELETE FROM t WHERE i = $1 RETURNING round($2, 1)", shown), [1]);
         assert_eq!(read("VALUES ($1), ($2)", computed), [0, 1], "a query's own rows");
+        assert_eq!(read("INSERT INTO t (i, n, s) VALUES ($1, $2 + 1, $3), ($4, 1, $3) ON CONFLICT (i) DO UPDATE SET n = $4", row), [0, 2]);
+        assert_eq!(read("INSERT INTO t (i, l) VALUES ($1, ARRAY['a']), ($2, $3)", row), [0, 1], "a list beside a list");
         assert_eq!(read("INSERT INTO t (i) SELECT x FROM (VALUES ($1)) v (x)", computed), [0]);
         for sql in ["DELETE FROM t WHERE i = ANY($1)", "SELECT 1 FROM t WHERE tags @> $1"] {
             assert_eq!(read(sql, listed), [0], "{sql}");

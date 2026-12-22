@@ -1241,9 +1241,15 @@ mod tests {
             ("DELETE FROM p WHERE i = ANY($1) RETURNING s", &["{3}"], &["c"]),
             ("SELECT i FROM p WHERE b >= $1 AND b < $1 + 100", &["5000000000"], &["2"]),
             ("SELECT i FROM p WHERE t >= $1 AND t < $1 + interval '1 day'", &["2024-01-01"], &["2"]),
+            ("INSERT INTO p (i, tags, ia) VALUES (9, $1, $2) RETURNING tags", &["{a,\"b,c\",NULL}", "{1,2}"], &["{a,\"b,c\",NULL}"]),
         ] {
             assert_eq!(wire.untyped(sql, values).await, Ok(rows.iter().map(ToString::to_string).collect()), "{sql}");
         }
+        // (a list the client typed itself, in a row, in either format)
+        wire.ask(&[parse("ia", "INSERT INTO p (i, ia) VALUES ($1, $2) RETURNING ia", &[23, 1007]), SYNC]).await;
+        assert_eq!(wire.portal("ia", &[Some("10"), Some("{1,NULL}")]).await, (vec!["_int4".to_string()], Ok(vec!["{1,NULL}".to_string()])));
+        let seven = [1i32, 0, 23, 1, 1, 4, 7].map(i32::to_be_bytes).concat();
+        assert_eq!(wire.run("ia", 1, &[Some(&11i32.to_be_bytes()), Some(&seven)], 0).await, Ok(vec![vec![Some(b"{7}".to_vec())]]));
         wire.ask(&[parse("y", "INSERT INTO p (i, y) VALUES ($1, $2)", &[]), ('S', vec![])]).await;
         for (i, bytes) in [(4u32, &br"\x4142"[..]), (5, b"\0\xff")] {
             assert_eq!(wire.run("y", 1, &[Some(&i.to_be_bytes()), Some(bytes)], 0).await, Ok(vec![]));
