@@ -1,0 +1,258 @@
+# A column's tags follow its values (`src/column_lineage.rs`), into every shape of a view and by every write that fills a
+# table: each to the column the values went to, and to no other. A tag taken this way is `inherited` in pondra.tags.
+statement ok
+CREATE TABLE people (id INT PRIMARY KEY, email TEXT, name TEXT, branch TEXT, tags TEXT[], joined TIMESTAMP)
+
+statement ok
+INSERT INTO people VALUES (1, 'a@x.com', 'ann', 'N', ARRAY['red', 'big'], TIMESTAMP '2024-01-01'), (2, 'b@x.com', 'bob', 'S', ARRAY['red'], TIMESTAMP '2024-02-01')
+
+statement ok
+CREATE TABLE loans (loan INT, person INT, branch TEXT, at TIMESTAMP, cents INT)
+
+statement ok
+INSERT INTO loans VALUES (10, 1, 'N', TIMESTAMP '2024-03-01', 250), (11, 2, 'S', TIMESTAMP '2024-03-05', 100)
+
+statement ok
+ALTER TABLE people ALTER COLUMN email SET TAG pii
+
+statement ok
+ALTER TABLE people ALTER COLUMN tags SET TAG label
+
+statement ok
+ALTER TABLE people ALTER COLUMN joined SET TAG moment
+
+statement ok
+ALTER TABLE loans ALTER COLUMN cents SET TAG money
+
+statement ok
+CREATE FUNCTION masked(e TEXT) RETURNS TEXT AS $$ left(e, 1) || '***' $$
+
+# Forms the front writes out first: a function of DuckDB's, a SQL function, a struct, COLUMNS, PIVOT, UNPIVOT, ASOF JOIN.
+statement ok
+CREATE VIEW v_date_diff AS SELECT id, email AS mail, date_diff('day', joined, TIMESTAMP '2025-01-01') AS days FROM people
+
+statement ok
+CREATE VIEW v_function AS SELECT id, masked(email) AS mail, name FROM people
+
+statement ok
+CREATE VIEW v_struct AS SELECT id, struct_pack(m := email, n := name) AS who FROM people
+
+statement ok
+CREATE VIEW v_columns AS SELECT COLUMNS('e.*l|id') FROM people
+
+statement ok
+CREATE VIEW v_pivot AS SELECT * FROM (SELECT person, branch, cents FROM loans) PIVOT (sum(cents) FOR branch IN ('N' AS north, 'S' AS south))
+
+statement ok
+CREATE VIEW v_unpivot AS SELECT id, what, said FROM (SELECT id, email, name FROM people) UNPIVOT (said FOR what IN (email, name))
+
+statement ok
+CREATE VIEW v_asof AS SELECT l.loan, p.email FROM loans l ASOF JOIN people p ON l.person = p.id AND l.at >= p.joined
+
+# Shapes whose columns move: a grouping set, rows of a list beside their row, a correlated subquery, a window, a union.
+statement ok
+CREATE VIEW v_rollup AS SELECT branch, email, count(*) AS n FROM people GROUP BY ROLLUP (branch, email)
+
+statement ok
+CREATE VIEW v_sets AS SELECT email, branch, max(joined) AS last FROM people GROUP BY GROUPING SETS ((branch), (email))
+
+statement ok
+CREATE VIEW v_unnest AS SELECT p.id, t.tag FROM people p, unnest(p.tags) AS t(tag)
+
+statement ok
+CREATE VIEW v_unnest_place AS SELECT p.id, t.tag FROM people p, unnest(p.tags) WITH ORDINALITY AS t(tag, place)
+
+statement ok
+CREATE VIEW v_unnested AS SELECT id, unnest(tags) AS tag FROM people
+
+statement ok
+CREATE VIEW v_correlated AS SELECT loan, (SELECT p.email FROM people p WHERE p.id = l.person) AS mail FROM loans l
+
+statement ok
+CREATE VIEW v_lateral AS SELECT l.loan, x.mail, x.owed FROM loans l, LATERAL (SELECT p.email AS mail, l.cents / 100.0 AS owed FROM people p WHERE p.id = l.person) AS x
+
+statement ok
+CREATE VIEW v_window AS SELECT id, lag(email) OVER (PARTITION BY branch ORDER BY joined) AS before, row_number() OVER (PARTITION BY email ORDER BY id) AS place FROM people
+
+statement ok
+CREATE VIEW v_union AS SELECT name AS said FROM people UNION ALL SELECT email FROM people
+
+statement ok
+CREATE VIEW v_recursive AS WITH RECURSIVE r(a, b, n) AS (SELECT name, email, 1 FROM people UNION ALL SELECT b, a, n + 1 FROM r WHERE n < 2) SELECT a, n FROM r
+
+statement ok
+CREATE VIEW v_list AS SELECT id, list_transform(tags, t -> upper(t)) AS loud, string_agg(name, ', ') AS names FROM people GROUP BY id, tags
+
+query TTTT
+SELECT object, column_name, tag, source FROM pondra.tags WHERE inherited AND object LIKE 'v\_%' ORDER BY object, column_name, tag
+----
+v_asof email pii people.email
+v_columns email pii people.email
+v_correlated mail pii people.email
+v_date_diff days moment people.joined
+v_date_diff mail pii people.email
+v_function mail pii people.email
+v_lateral mail pii people.email
+v_lateral owed money loans.cents
+v_list loud label people.tags
+v_pivot north money loans.cents
+v_pivot south money loans.cents
+v_recursive a pii people.email
+v_rollup email pii people.email
+v_sets email pii people.email
+v_sets last moment people.joined
+v_struct who pii people.email
+v_union said pii people.email
+v_unnest tag label people.tags
+v_unnest_place tag label people.tags
+v_unnested tag label people.tags
+v_unpivot said pii people.email
+v_window before pii people.email
+
+# Writes: each column takes the tags of the values it was given, whatever its name.
+statement ok
+CREATE TABLE w_merge (id INT PRIMARY KEY, contact TEXT, email TEXT)
+
+statement ok
+INSERT INTO w_merge VALUES (1, 'none', 'none')
+
+statement ok
+MERGE INTO w_merge t USING people s ON t.id = s.id WHEN MATCHED THEN UPDATE SET contact = s.email WHEN NOT MATCHED THEN INSERT (id, contact) VALUES (s.id, s.email)
+
+statement ok
+CREATE TABLE w_from (id INT PRIMARY KEY, contact TEXT, email TEXT)
+
+statement ok
+INSERT INTO w_from VALUES (1, 'none', 'none')
+
+statement ok
+UPDATE w_from SET contact = s.email FROM people s WHERE s.id = w_from.id
+
+# (the source's column of the name the target's has is the source's)
+statement ok
+CREATE TABLE w_same (id INT PRIMARY KEY, email TEXT)
+
+statement ok
+MERGE INTO w_same t USING people s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, email) VALUES (s.id, s.email)
+
+statement ok
+CREATE TABLE w_same_from (id INT PRIMARY KEY, email TEXT)
+
+statement ok
+INSERT INTO w_same_from VALUES (1, 'none')
+
+statement ok
+UPDATE w_same_from SET email = s.email FROM people s WHERE s.id = w_same_from.id
+
+statement ok
+CREATE TABLE w_update (id INT PRIMARY KEY, contact TEXT, other TEXT, n INT)
+
+statement ok
+INSERT INTO w_update VALUES (1, 'none', 'none', 0)
+
+statement ok
+UPDATE w_update SET contact = (SELECT max(email) FROM people), n = n + 1
+
+statement ok
+UPDATE w_update SET other = contact
+
+statement ok
+CREATE TABLE w_values (id INT, contact TEXT)
+
+statement ok
+INSERT INTO w_values VALUES (1, (SELECT max(email) FROM people)), (2, 'none')
+
+statement ok
+CREATE TABLE w_upsert (id INT PRIMARY KEY, contact TEXT, kept TEXT)
+
+statement ok
+INSERT INTO w_upsert (id, contact) SELECT id, email FROM people
+
+statement ok
+INSERT INTO w_upsert (id, contact) SELECT id, name FROM people ON CONFLICT (id) DO UPDATE SET kept = w_upsert.contact
+
+# (its rows' columns are the table's where the statement lists none, and a DEFAULT comes from no column)
+statement ok
+CREATE TABLE w_unlisted (id INT PRIMARY KEY, contact TEXT, kept TEXT)
+
+statement ok
+INSERT INTO w_unlisted SELECT id, name, name FROM people ON CONFLICT (id) DO UPDATE SET kept = excluded.contact
+
+statement ok
+INSERT INTO w_unlisted SELECT id, email FROM people ON CONFLICT (id) DO UPDATE SET kept = excluded.contact
+
+statement ok
+CREATE TABLE w_default (id INT PRIMARY KEY, contact TEXT, n INT DEFAULT 5)
+
+statement ok
+INSERT INTO w_default VALUES (1, 'none', 0)
+
+statement ok
+UPDATE w_default SET contact = s.email, n = DEFAULT FROM people s WHERE s.id = w_default.id
+
+statement ok
+CREATE TABLE w_default_merge (id INT PRIMARY KEY, n INT DEFAULT 5, contact TEXT)
+
+statement ok
+MERGE INTO w_default_merge t USING people s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, DEFAULT, s.email)
+
+# (`excluded` is an upsert's word: a MERGE's source may have the name)
+statement ok
+CREATE TABLE w_excluded (id INT PRIMARY KEY, email TEXT)
+
+statement ok
+INSERT INTO w_excluded VALUES (1, 'none')
+
+statement ok
+MERGE INTO w_excluded t USING people AS excluded ON t.id = excluded.id WHEN MATCHED THEN UPDATE SET email = excluded.email
+
+statement ok
+CREATE TABLE w_rollup AS SELECT branch, email, sum(id) AS s FROM people GROUP BY ROLLUP (branch, email)
+
+query TTTT
+SELECT object, column_name, tag, source FROM pondra.tags WHERE inherited AND object LIKE 'w\_%' ORDER BY object, column_name, tag
+----
+w_default contact pii people.email
+w_default_merge contact pii people.email
+w_excluded email pii people.email
+w_from contact pii people.email
+w_merge contact pii people.email
+w_rollup email pii people.email
+w_same email pii people.email
+w_same_from email pii people.email
+w_unlisted contact pii people.email
+w_unlisted kept pii people.email
+w_update contact pii people.email
+w_update other pii people.email
+w_upsert contact pii people.email
+w_upsert kept pii people.email
+w_values contact pii people.email
+
+# A copy of what a table, a view or a query held at a moment has the tags of what it copied.
+statement ok
+CREATE VIEW then_v AS SELECT id AS n, email AS contact FROM people
+
+statement ok
+CREATE TABLE then_table AS SELECT id, email FROM people AT (OFFSET => 0)
+
+statement ok
+CREATE TABLE then_joined AS SELECT p.id, lower(q.email) AS low FROM people p JOIN people AT (OFFSET => 0) q ON p.id = q.id
+
+statement ok
+CREATE TABLE then_view AS SELECT n, contact FROM then_v AT (OFFSET => 0)
+
+statement ok
+CREATE TABLE then_query AS SELECT * FROM (SELECT id, email AS e FROM people) AT (OFFSET => 0) q
+
+statement ok
+CREATE TABLE then_cte AS WITH c AS (SELECT id, email AS e FROM people) SELECT * FROM c AT (OFFSET => 0)
+
+query TTTT
+SELECT object, column_name, tag, source FROM pondra.tags WHERE inherited AND object LIKE 'then\_%' ORDER BY object, column_name, tag
+----
+then_cte e pii people.email
+then_joined low pii people.email
+then_query e pii people.email
+then_table email pii people.email
+then_v contact pii people.email
+then_view contact pii people.email

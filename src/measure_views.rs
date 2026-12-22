@@ -5,8 +5,6 @@ use anyhow::{ensure, Result};
 use datafusion::sql::sqlparser::{
     ast::{self, Expr, SelectItem},
     ast::{SetExpr, Statement, TableFactor, VisitorMut},
-    dialect::GenericDialect,
-    parser::Parser,
 };
 use std::{borrow::Cow, ops::ControlFlow, sync::Arc};
 
@@ -77,7 +75,7 @@ impl Definition {
         if !sql.contains(MARK) {
             return Ok(None);
         }
-        match Parser::parse_sql(&GenericDialect {}, sql)?.as_slice() {
+        match crate::parsed::once(sql)?.as_slice() {
             [Statement::Query(q)] => Definition::of(q),
             _ => Err(invalid("a view with measures is one SELECT")),
         }

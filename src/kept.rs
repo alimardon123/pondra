@@ -49,7 +49,7 @@ static FUNCTIONS: &[RefusedName] = &[
     kept_name(
         Named::Function,
         "pg_export_snapshot",
-        "pg_export_snapshot(): a transaction's snapshot is its session's alone here, so pg_dump runs without --jobs (-j), over one connection",
+        "pg_export_snapshot(): a transaction's snapshot is its session's alone here: run pg_dump without --jobs (-j), over one connection",
     ),
     #[cfg(not(feature = "spark"))]
     spark_absent("spark_sql", "spark_sql(…) runs Spark SQL, which this lean build leaves out (built without the spark feature): use the standard pondra program, which has it and opens the same lake and settings as they are"),

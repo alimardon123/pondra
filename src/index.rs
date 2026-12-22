@@ -14,7 +14,6 @@ use crate::store::{json, table_key, Lake, TableMeta};
 use crate::write::Stmt;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast;
-use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::BTreeSet;
@@ -325,7 +324,7 @@ async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Index)>> {
 /// An expression with each column it names put another way (`to`: SQL's name to the stored one,
 /// kept quoted, or back to SQL's as it is written), or the first column `to` refuses.
 fn rewrite(text: &str, quoted: bool, to: &dyn Fn(&str) -> Result<String>) -> Result<String> {
-    let mut e = Parser::new(&GenericDialect {}).try_with_sql(text)?.parse_expr()?;
+    let mut e = crate::parsed::expression(text)?;
     let mut failed = None;
     let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
         let named = match x {
@@ -353,7 +352,7 @@ fn rewrite(text: &str, quoted: bool, to: &dyn Fn(&str) -> Result<String>) -> Res
 /// The columns an expression names, as kept (stored names).
 fn columns(text: &str) -> Vec<String> {
     let mut out = vec![];
-    if let Ok(e) = Parser::new(&GenericDialect {}).try_with_sql(text).and_then(|mut p| p.parse_expr()) {
+    if let Ok(e) = crate::parsed::expression(text) {
         let _ = crate::walk::visit_expressions(&e, |x| {
             if let ast::Expr::Identifier(i) = x {
                 out.push(i.value.clone());
@@ -366,7 +365,7 @@ fn columns(text: &str) -> Vec<String> {
 
 /// The column a key is, if it is one and not an expression.
 fn plain(text: &str) -> Option<String> {
-    match Parser::new(&GenericDialect {}).try_with_sql(text).and_then(|mut p| p.parse_expr()) {
+    match crate::parsed::expression(text) {
         Ok(ast::Expr::Identifier(i)) => Some(i.value),
         _ => None,
     }
@@ -404,7 +403,7 @@ pub fn create_sql(index: &str, table: &str, i: &Index, meta: Option<&TableMeta>)
 /// A key as written back: an expression that isn't a column or a call goes in parentheses, as
 /// Postgres writes it (`lower(email)`, `(a + b)`).
 fn shown(expr: &str) -> String {
-    let bare = Parser::new(&GenericDialect {}).try_with_sql(expr).and_then(|mut p| p.parse_expr()).is_ok_and(|e| matches!(e, ast::Expr::Identifier(_) | ast::Expr::Function(_)));
+    let bare = crate::parsed::expression(expr).is_ok_and(|e| matches!(e, ast::Expr::Identifier(_) | ast::Expr::Function(_)));
     if bare { expr.to_string() } else { format!("({expr})") }
 }
 

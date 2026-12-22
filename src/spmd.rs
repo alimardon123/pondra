@@ -1369,7 +1369,7 @@ async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Re
         ctx.deregister_table(table_ref(&p.table))?;
         ctx.register_table(table_ref(&p.table), table)?;
     }
-    crate::query::register_views(&ctx, crate::query::stored_views(lake, &s.sql, false, node).await?, true, false).await?; // (over the shares)
+    crate::query::register_views(&ctx, crate::query::stored_views(lake, &s.sql, false, node).await?, &[], true, false).await?; // (over the shares)
     let df = crate::engine::sql_from(&ctx, &s.sql, parse.get(), &[]).await?; // (its columns noted: a spread read's and a spread write's too)
     Ok((ctx, df))
 }
@@ -3397,7 +3397,7 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
 /// (`StepFilters`): a step's plan stops at its exchanges, leaves here (`received`), so no filter reaches an earlier step's.
 /// Around that pushdown, as one node runs them around its own, a join's keys cut the rows an aggregate or a costly filter
 /// on its probe side works on (`KeysBelow::in_step` just before, `KeysUnused` just after; step 11.8c): they cut only rows
-/// the step itself reads.
+/// the step itself reads. And as there, last, no part of a join waits for one nobody reads (`OneReport`).
 fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     let state = job.ctx.state();
@@ -3416,7 +3416,7 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
             crate::join_filters::offered(top, filter.clone(), wait, &config)?
         }
     };
-    Ok(crate::keys_below::KeysUnused.optimize(top, &config)?)
+    Ok(crate::one_report::OneReport.optimize(crate::keys_below::KeysUnused.optimize(top, &config)?, &config)?)
 }
 
 /// How long a probe step that waits for its join's build keys (`waits`) waits at most: past it, it runs as it would
@@ -4074,8 +4074,7 @@ async fn views_read(lake: &Lake, sql: &str) -> Result<Vec<(String, String)>> { c
 /// each, CTE names left out. None for anything that isn't one query. Whether the query can be
 /// split is not decided here but from its plan (`spread`), operator by operator.
 pub fn tables(sql: &str) -> Option<Vec<String>> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let stmts = crate::parsed::once(sql).ok()?;
     tables_of(&stmts)
 }
 

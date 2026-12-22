@@ -3,7 +3,6 @@
 //! too, ADR-072), so every form takes the same statements and says the same thing.
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast::{Statement, TransactionAccessMode, TransactionIsolationLevel, TransactionMode};
-use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -50,7 +49,7 @@ pub fn begin_modes(sql: &str) -> Result<Vec<TransactionMode>> {
     static DEFERRABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i),\s*(?:not\s+)?deferrable\b|\b(?:not\s+)?deferrable\b\s*,?").expect("a regex"));
     let sql = DEFERRABLE.replace_all(sql, "");
     let sql = TRAN.replace(&sql, "${1}BEGIN TRANSACTION");
-    Ok(match Parser::parse_sql(&GenericDialect {}, &sql)?.pop() {
+    Ok(match crate::parsed::once(&sql)?.pop() {
         Some(Statement::StartTransaction { modes, .. }) => modes,
         _ => vec![],
     })
@@ -86,7 +85,7 @@ pub fn plan(modes: &[TransactionMode]) -> Result<(Option<Level>, Option<bool>)> 
 
 /// The name a savepoint statement gives: an unquoted one lower-cased, as Postgres folds it.
 pub fn savepoint_name(sql: &str) -> Result<String> {
-    let ident = match Parser::parse_sql(&GenericDialect {}, sql)?.pop() {
+    let ident = match crate::parsed::once(sql)?.pop() {
         Some(Statement::Savepoint { name }) | Some(Statement::ReleaseSavepoint { name }) => name,
         Some(Statement::Rollback { savepoint: Some(name), .. }) => name,
         _ => return Err(crate::codes::coded("42601", "a savepoint statement needs a savepoint's name")),
@@ -177,7 +176,7 @@ pub fn write_word(sql: &str) -> Option<String> {
 /// The write a `WITH` statement makes (`WITH … INSERT`, `… UPDATE`, `… DELETE`, `… MERGE`), by its parse; None for one
 /// that only reads, or doesn't parse (the door reports that).
 fn with_write(sql: &str) -> Option<String> {
-    let Statement::Query(q) = Parser::parse_sql(&GenericDialect {}, sql).ok()?.pop()? else { return None };
+    let Statement::Query(q) = crate::parsed::once(sql).ok()?.pop()? else { return None };
     crate::text::write_of(&q).map(str::to_string)
 }
 

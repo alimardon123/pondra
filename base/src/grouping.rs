@@ -108,6 +108,9 @@ pub fn regroup<V: ast::VisitMut>(stmts: &mut V) -> bool {
     if reflowed {
         nest(stmts, &[&GENERIC, &POSTGRES]);
     }
+    if moved || ended {
+        crate::balanced::rechain(stmts);
+    }
     moved || ended || reflowed
 }
 
@@ -118,6 +121,7 @@ pub fn printable<V: ast::VisitMut>(read: &mut V) {
     let _ = crate::walk::visit_mut(read, &mut q);
     if q.ended {
         nest_distincts(read);
+        crate::balanced::rechain(read);
     }
     reflow_all(read, &POSTGRES);
     nest(read, &[&GENERIC, &POSTGRES]);
@@ -135,6 +139,7 @@ pub fn pass() -> crate::passes::Pass {
 /// other JSON operator is nested, so the generic dialect reads the text the same way.
 fn questions(sql: &str) -> Option<String> {
     let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    crate::balanced::settle(&mut stmts).ok()?;
     printable(&mut stmts);
     Some(written(&stmts))
 }
@@ -278,7 +283,7 @@ fn rank(e: &ast::Expr) -> Option<u8> {
 
 fn pg_rank(op: &BinaryOperator) -> u8 {
     match op {
-        BinaryOperator::Or => 10,
+        BinaryOperator::Or => OR,
         BinaryOperator::And => 20,
         BinaryOperator::Eq | BinaryOperator::NotEq | BinaryOperator::Lt | BinaryOperator::Gt | BinaryOperator::LtEq | BinaryOperator::GtEq => COMPARE,
         BinaryOperator::Plus | BinaryOperator::Minus => 80,
@@ -350,8 +355,9 @@ fn map_last(e: ast::Expr, f: impl FnOnce(ast::Expr) -> ast::Expr) -> ast::Expr {
     }
 }
 
-/// Postgres's ranks of `IS` (with `ISNULL` and `NOTNULL`), which `IS [NOT] DISTINCT FROM` takes, of the comparisons, and of LIKE,
+/// Postgres's ranks of OR, of `IS` (with `ISNULL` and `NOTNULL`), which `IS [NOT] DISTINCT FROM` takes, of the comparisons, and of LIKE,
 /// IN and BETWEEN.
+const OR: u8 = 10;
 const IS: u8 = 40;
 const COMPARE: u8 = 50;
 const LIKE: u8 = 60;
@@ -394,8 +400,9 @@ fn distinct_at(e: &mut ast::Expr, ended: &mut bool) {
 }
 
 /// Whether the last operand of `e` binds no tighter than `e` does, and so belongs above it: Postgres's operators group from
-/// the left. Parentheses the text has are kept, since a nested expression has no rank.
-fn runs_on(e: &ast::Expr) -> bool { rank(e).zip(last(e)).is_some_and(|(k, x)| rank(x).is_some_and(|r| r <= k) && first(x).is_some()) }
+/// the left. Parentheses the text has are kept, since a nested expression has no rank. An OR in an OR stands: a long chain
+/// of them is a balanced tree (`balanced`), and `rechain` has the last word on every chain.
+fn runs_on(e: &ast::Expr) -> bool { rank(e).filter(|k| *k > OR).zip(last(e)).is_some_and(|(k, x)| rank(x).is_some_and(|r| r <= k) && first(x).is_some()) }
 
 /// `e` with its last operand ended where Postgres ends it (`runs_on`): what goes on past there has `e` as its left-most operand
 /// (a LIKE before a comparison in `Nested`, as generic reads a comparison into its pattern).

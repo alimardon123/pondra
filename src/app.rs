@@ -1210,7 +1210,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!later.is_finished(), "in the order they came");
         drop(begun);
-        later.await.unwrap().unwrap();
+        drop(later.await.unwrap().unwrap());
     }
 
     /// Each word is found where a word starts, and only there: `now()` in `now()` and `NOW()`, `pondra.history` in a
