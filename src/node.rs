@@ -1298,7 +1298,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
             let seq = app.seq.as_ref().unwrap();
-            let req = || Request::Ddl(Ddl::RenameTable { name: "t".into(), to: "u".into(), stays: false, binding: None }, Some("j1#ddl0".into()));
+            let req = || Request::Ddl(Ddl::RenameTable { name: "t".into(), to: "u".into(), stays: false, binding: None }, Some("j1#ddl0".into()), None);
             handle(&app.lake, seq, &app.lock, req()).await.unwrap();
             let again = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
             assert_eq!(again, serde_json::json!({"duplicate": true}));
@@ -1320,7 +1320,7 @@ mod tests {
         crate::auth::as_node(async {
             let (app, _marks) = lake_app().await;
             let seq = app.seq.as_ref().unwrap();
-            let req = || Request::Ddl(Ddl::CreateSchema { name: "s".into(), if_not_exists: true, defaults: Default::default() }, Some("j2#ddl0".into()));
+            let req = || Request::Ddl(Ddl::CreateSchema { name: "s".into(), if_not_exists: true, defaults: Default::default() }, Some("j2#ddl0".into()), None);
             let first = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
             assert!(first.get("unchanged").is_none() && first.get("duplicate").is_none(), "the first makes it: {first}");
             let second = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
@@ -1341,21 +1341,21 @@ mod tests {
             run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
             let seq = app.seq.as_ref().unwrap();
             let rename = Ddl::RenameTable { name: "t".into(), to: "v".into(), stays: false, binding: None };
-            let plain = Request::Ddl(rename.clone(), None);
+            let plain = Request::Ddl(rename.clone(), None, None);
             let body = serde_json::to_vec(&rename).unwrap();
             assert_eq!(plain.http().unwrap(), ("/cluster/ddl".to_string(), body.clone()));
             assert_eq!(plain.inbox().unwrap().0, "ddl");
-            let sent = Request::Ddl(rename.clone(), Some("j3#ddl0".into()));
+            let sent = Request::Ddl(rename.clone(), Some("j3#ddl0".into()), None);
             assert_eq!(sent.http().unwrap().0, "/cluster/ddl/once");
             assert_eq!(sent.inbox().unwrap().0, "ddl-once");
             assert_eq!(sent.older().unwrap().http().unwrap(), ("/cluster/ddl".to_string(), body.clone()));
             assert!(plain.older().is_none());
             let (kind, bytes) = plain.inbox().unwrap();
             let back = Request::from_inbox(&kind, bytes::Bytes::from(bytes)).unwrap();
-            assert!(matches!(back, Request::Ddl(_, None)));
+            assert!(matches!(back, Request::Ddl(_, None, None)));
             handle(&app.lake, seq, &app.lock, back).await.unwrap();
             assert!(run_sql(&app, &node, "SELECT id FROM v").await.is_ok());
-            assert!(handle(&app.lake, seq, &app.lock, Request::Ddl(rename.clone(), None)).await.is_err(), "no mark: it runs again, and finds no t");
+            assert!(handle(&app.lake, seq, &app.lock, Request::Ddl(rename.clone(), None, None)).await.is_err(), "no mark: it runs again, and finds no t");
             assert_eq!(once_mark(None, &rename), None);
             assert_eq!(once_mark(Some(""), &rename), None);
             assert_eq!(once_mark(Some("j3"), &rename).as_deref(), Some("ddl:j3:rename_table"));
@@ -1378,7 +1378,7 @@ mod tests {
             let seq = app.seq.as_ref().unwrap();
             let spec = r#"{"columns": [["id", "Int64"]], "made_by": "j9"}"#;
             let undo = Ddl::DropTable { name: "t".into(), if_exists: true, purge: true, made_by: Some("j9".into()) };
-            let req = || Request::Ddl(undo.clone(), Some("j9#ddl0".into()));
+            let req = || Request::Ddl(undo.clone(), Some("j9#ddl0".into()), None);
             crate::write::create_table(&app.lake, "t", spec).await.unwrap();
             let first = handle(&app.lake, seq, &app.lock, req()).await.unwrap();
             assert_ne!(first, serde_json::json!({"duplicate": true}), "{first}");

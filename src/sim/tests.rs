@@ -2453,6 +2453,71 @@ async fn a_followers_changes_are_planned_in_its_sessions_time_zone() {
     }
 }
 
+/// What a user's statement on a follower drops is kept as theirs, as on the leader (`pondra.dropped`'s `dropped_by`): a table, a
+/// view, what a CREATE OR REPLACE set aside, what SET USING gave out, and a transaction's DROP made at once before DDL it doesn't
+/// keep (`txn::made_at_once`). The follower tells its leader who asked (`write::DdlBody`); each said `admin` before, the nodes'
+/// own sign-in. The nodes alone are believed: a caller of an open node's route names nobody else, and a user's never reaches it.
+#[tokio::test(start_paused = true)]
+async fn what_a_followers_statement_drops_is_kept_as_its_users() {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let json = ("content-type".to_string(), "application/json".to_string());
+    let boss = vec![("authorization".to_string(), format!("Basic {}", B64.encode("boss:boss-password-1")))];
+    // (a DROP TABLE that says it is ann's, sent by hand)
+    let as_anns = |table: &str| serde_json::to_vec(&("a-job-by-hand", crate::ddl::Ddl::DropTable { name: table.into(), if_exists: false, purge: false, made_by: None }, "ann")).unwrap();
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.start(0).await.unwrap();
+        for t in ["by_hand", "not_theirs"] {
+            c.sql(0, &format!("CREATE TABLE {t} (a INT)")).await.unwrap();
+        }
+        let (status, _, said) = c.ask_with(0, "POST", "/cluster/ddl/once", std::slice::from_ref(&json), as_anns("by_hand")).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: an open node takes it: {}", String::from_utf8_lossy(&said));
+        c.sql(0, "CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER").await.unwrap(); // (the lake signs its users in from now on)
+        let run = |m: usize, sql: String| {
+            let (c, boss) = (&c, &boss);
+            async move {
+                let (status, _, said) = c.ask_with(m, "POST", "/sql", boss, sql.clone().into_bytes()).await.unwrap();
+                assert_eq!(status, 200, "seed {seed}, member {m}: {sql}: {}", String::from_utf8_lossy(&said));
+            }
+        };
+        for m in 0..2 {
+            for t in ["dropped", "replaced", "given", "at_once"] {
+                run(0, format!("CREATE TABLE {t}{m} (a INT)")).await;
+            }
+            run(0, format!("CREATE VIEW seen{m} AS SELECT 1 AS one")).await;
+        }
+        crate::format::set(&c.lake(0).unwrap(), crate::format::AUTHORS).await.unwrap(); // (whose every leader reads who asked)
+        c.start(1).await.unwrap();
+        let ready = || async {
+            let reads = c.ask_with(1, "POST", "/sql", &boss, b"SELECT one FROM seen1".to_vec()).await.is_ok_and(|(s, ..)| s == 200);
+            reads && crate::format::at_authors(&c.lake(1).unwrap().cat).await
+        };
+        c.until("the follower signs boss in, with the tables and the format", Duration::from_secs(30), ready).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        for m in 0..2 {
+            for sql in [
+                format!("DROP TABLE dropped{m}"),
+                format!("DROP VIEW seen{m}"),
+                format!("CREATE OR REPLACE TABLE replaced{m} (b INT)"),
+                format!("ALTER TABLE given{m} SET USING iceberg"),
+                format!("BEGIN; DROP TABLE at_once{m}; CREATE VIEW v{m} AS SELECT 1 AS one; COMMIT"),
+            ] {
+                run(m, sql).await;
+            }
+        }
+        let signed = [boss[0].clone(), json.clone()];
+        let (status, ..) = c.ask_with(0, "POST", "/cluster/ddl/once", &signed, as_anns("not_theirs")).await.unwrap();
+        assert_eq!(status, 403, "seed {seed}: a superuser's sign-in is no node's");
+        let lake = c.lake(0).unwrap();
+        let tables = crate::ddl::dropped(&lake).await.unwrap().into_iter().map(|(n, d)| (n, d.by));
+        let mut kept: Vec<(String, String)> = crate::undrop::all(&lake).await.unwrap().into_iter().map(|(n, k)| (n, k.by)).chain(tables).collect();
+        kept.sort();
+        let theirs = (0..2).flat_map(|m| ["dropped", "seen", "replaced", "given", "at_once"].map(|n| (format!("{n}{m}"), "boss".to_string())));
+        let mut want: Vec<(String, String)> = theirs.chain([("by_hand".to_string(), "admin".to_string())]).collect();
+        want.sort();
+        assert_eq!(kept, want, "seed {seed}: each its user's, from either member, and the one sent by hand nobody's but the caller's");
+    }
+}
+
 /// An `INSERT … SELECT … GROUP BY` spread over three members (`/sql?spread=1`) is shuffled, and each member writes its
 /// last step's rows into the table's folder itself (`spmd::shuffled_insert`, B1c): the leader records every member's files
 /// in one commit, each row with an id of its own. A member stopped once its files are written, before it answers, is

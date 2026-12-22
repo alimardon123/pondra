@@ -1583,7 +1583,7 @@ async fn kept_refusal(name: &str, format: &str, spec: &TableSpec, target: &Lake)
 /// transaction's drop, by `by`, that must land before a statement that runs at once: `txn::made_at_once`).
 pub async fn drop_now(app: &crate::app::App, name: &str, purge: bool, by: &str) -> Result<Value> {
     match app.seq {
-        None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(crate::ddl::Ddl::DropTable { name: name.into(), if_exists: false, purge, made_by: None }, None)).await,
+        None => post(&app.lake.node, &app.members.leader().addr, &ddl_for(&app.lake, crate::ddl::Ddl::DropTable { name: name.into(), if_exists: false, purge, made_by: None }, None, Some(by)).await).await,
         Some(_) => {
             let _guard = app.lock.lock().await;
             crate::ddl::drop_table(&app.lake, name, false, purge, None, &[], by).await
@@ -1592,11 +1592,11 @@ pub async fn drop_now(app: &crate::app::App, name: &str, purge: bool, by: &str) 
 }
 
 /// DDL carried out at once, as `drop_now` carries out a DROP TABLE: a transaction's ALTER that must land before a statement
-/// that runs at once (`txn::made_at_once`).
+/// that runs at once (`txn::made_at_once`), or the node's own work (`agent`): `pondra`'s, here or at the leader (`auth::NODE_USER`).
 pub async fn ddl_now(app: &crate::app::App, d: crate::ddl::Ddl) -> Result<Value> {
     match &app.seq {
-        None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d, None)).await,
-        Some(seq) => handle(&app.lake, seq, &app.lock, Request::Ddl(d, None)).await, // (as the leader takes a follower's)
+        None => post(&app.lake.node, &app.members.leader().addr, &ddl_for(&app.lake, d, None, Some(crate::auth::NODE_USER)).await).await,
+        Some(seq) => handle(&app.lake, seq, &app.lock, Request::Ddl(d, None, None)).await, // (as the leader takes a follower's)
     }
 }
 
@@ -1632,7 +1632,7 @@ async fn set_using(app: &crate::app::App, table: &str, options: &[(String, Strin
         return Err(TableMeta::given_elsewhere(table, &format, "it isn't given out in a transaction: ALTER it outside BEGIN … COMMIT"));
     }
     match &app.seq {
-        None => ddl_now(app, crate::ddl::Ddl::GiveOut { name: table.into(), format }).await,
+        None => post(&app.lake.node, &app.members.leader().addr, &ddl_for(&app.lake, crate::ddl::Ddl::GiveOut { name: table.into(), format }, None, Some(&by.user())).await).await,
         Some(_) => crate::ddl::give_out(&app.lake, &app.lock, table, &format, &by.user()).await, // (not `ddl_now`'s, the node's own: the entry kept aside says whose statement it was)
     }
 }
@@ -4011,12 +4011,23 @@ pub struct ChangeBody {
     pub zone: Option<String>,
 }
 
+/// A DDL's body as a leader reads it where it says more than the DDL (`/cluster/ddl/once`, the inbox's "ddl-once"):
+/// `[job, ddl]`, then who asked for it (`auth::Principal::for_user`), which serde reads or leaves None. A leader from before
+/// reads two and refuses a third.
+#[derive(Deserialize)]
+pub struct DdlBody {
+    pub job: Option<String>,
+    pub ddl: crate::ddl::Ddl,
+    #[serde(default)]
+    pub by: Option<String>,
+}
+
 /// What a writer asks the leader to record: new files, a log flush, or a table.
 pub enum Request {
     Files(Files),
     Flush(Bytes), // the body of POST /cluster/commit
     Table(String, String),
-    Ddl(crate::ddl::Ddl, Option<String>), // (the job it was sent with, if any: `once_mark`; None: sent without one)
+    Ddl(crate::ddl::Ddl, Option<String>, Option<String>), // (the job it was sent with, if any: `once_mark`; and who asked for it, where a node tells its leader: `ddl_for`)
     Change(String, String, crate::change::Sent, Option<crate::log::By>, Option<String>), // an UPDATE, DELETE or MERGE the leader carries out (`change.rs`): SQL, job, the rows it reads that the leader can't, who made its rows (W1), and its session's time zone (`change_for`)
     Iceberg(Vec<crate::adopt::Commit>), // another engine's commit (ADR-028), or its transaction over several tables
     Pointer(Vec<crate::adopt::Pointer>), // own tables' metadata pointers moved (I9d; several: a REST transaction's): checked and committed by the leader
@@ -4030,8 +4041,9 @@ impl Request {
             Request::Files(f) => ("/cluster/files".into(), serde_json::to_vec(f)?),
             Request::Flush(b) => ("/cluster/commit".into(), b.to_vec()),
             Request::Table(name, spec) => (format!("/tables/{name}"), spec.clone().into_bytes()),
-            Request::Ddl(d, None) => ("/cluster/ddl".into(), serde_json::to_vec(d)?),
-            Request::Ddl(d, Some(job)) => ("/cluster/ddl/once".into(), serde_json::to_vec(&(job, d))?),
+            Request::Ddl(d, None, None) => ("/cluster/ddl".into(), serde_json::to_vec(d)?),
+            Request::Ddl(d, Some(job), None) => ("/cluster/ddl/once".into(), serde_json::to_vec(&(job, d))?),
+            Request::Ddl(d, job, by) => ("/cluster/ddl/once".into(), serde_json::to_vec(&(job, d, by))?),
             Request::Change(sql, job, sent, None, None) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent))?), // (as before W1: an older leader reads it)
             Request::Change(sql, job, sent, by, None) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent, by))?),
             Request::Change(sql, job, sent, by, zone) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent, by, zone))?),
@@ -4049,8 +4061,8 @@ impl Request {
             Request::Table(name, spec) => ("table".into(), serde_json::to_vec(&(name, spec))?),
             Request::Files(_) => ("files".into(), self.http()?.1),
             Request::Flush(_) => ("flush".into(), self.http()?.1),
-            Request::Ddl(_, None) => ("ddl".into(), self.http()?.1),
-            Request::Ddl(_, Some(_)) => ("ddl-once".into(), self.http()?.1),
+            Request::Ddl(_, None, None) => ("ddl".into(), self.http()?.1),
+            Request::Ddl(..) => ("ddl-once".into(), self.http()?.1),
             Request::Change(..) => ("change".into(), self.http()?.1),
             Request::Iceberg(_) => ("iceberg".into(), self.http()?.1),
             Request::Pointer(_) => ("pointer".into(), self.http()?.1),
@@ -4067,10 +4079,10 @@ impl Request {
             "flush" => Request::Flush(body),
             "iceberg" => Request::Iceberg(serde_json::from_slice(&body)?),
             "pointer" => Request::Pointer(serde_json::from_slice(&body)?),
-            "ddl" => Request::Ddl(serde_json::from_slice(&body)?, None),
+            "ddl" => Request::Ddl(serde_json::from_slice(&body)?, None, None),
             "ddl-once" => {
-                let (job, d): (String, crate::ddl::Ddl) = serde_json::from_slice(&body)?;
-                Request::Ddl(d, Some(job))
+                let b: DdlBody = serde_json::from_slice(&body)?;
+                Request::Ddl(b.ddl, b.job, b.by)
             }
             "txn" | "txn-kept" => Request::Txn(crate::txn::Commit::sent(&body)?),
             "change" => {
@@ -4087,11 +4099,11 @@ impl Request {
 }
 
 impl Request {
-    /// The request an older leader takes, when this one can't be carried out whole there: a DDL sent with its job goes
-    /// without it (the older leader doesn't know the job, so it runs the DDL as it always did, with no mark). None: nothing older.
+    /// The request an older leader takes, when this one can't be carried out whole there: a DDL sent with its job, or who asked
+    /// for it, goes without them (the older leader knows neither, so it runs the DDL as it always did, with no mark). None: nothing older.
     pub(crate) fn older(&self) -> Option<Request> {
         match self {
-            Request::Ddl(d, Some(_)) => Some(Request::Ddl(d.clone(), None)),
+            Request::Ddl(d, job, by) if job.is_some() || by.is_some() => Some(Request::Ddl(d.clone(), None, None)),
             _ => None,
         }
     }
@@ -4120,7 +4132,14 @@ async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::Lake
             let _guard = lock.lock().await;
             create_table(lake, &name, &spec).await
         }
-        Request::Ddl(d, job) => ddl_here(lake, seq, lock, d, by, job.as_deref()).await,
+        Request::Ddl(d, job, asked) => {
+            // (whose statement it is, where it says so: whoever writes the bucket's inbox owns the lake, invariant 18)
+            let by = &match asked {
+                Some(name) => by.clone().for_user(name),
+                None => by.clone(),
+            };
+            ddl_here(lake, seq, lock, d, by, job.as_deref()).await
+        }
         Request::Change(sql, job, sent, author, zone) => {
             let _guard = lock.lock().await;
             let run = crate::query::SENT.scope(Arc::new(crate::change::unpack(&sent)?), crate::change::run(lake, seq, &sql, None, &job, &by.scope, author.as_ref()));
@@ -4243,10 +4262,10 @@ pub(crate) async fn sent_one(app: &crate::app::App, d: crate::ddl::Ddl, job: &st
         // (a backup's and an extension's futures on the heap: 59 and 48 KB, which every DDL would hold)
         crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. } => Box::pin(crate::backup::statement(lake, lock, d.clone(), &by.scope)).await,
         crate::ddl::Ddl::FetchExtension { .. } => Box::pin(crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope)).await,
-        _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope, None).await, // (a definition: no rows)
+        _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope, Some(&by.author())).await, // (who asked for it: `ddl_for`)
         _ => match &app.seq {
             Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by, named.then_some(job)).await,
-            None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone(), Some(job.into()))).await,
+            None => post(&app.lake.node, &app.members.leader().addr, &ddl_for(lake, d.clone(), Some(job), Some(&by.user())).await).await,
         },
     }
 }
@@ -4326,7 +4345,7 @@ fn request_mark(req: &Request, job: &str) -> Option<String> {
         Request::Files(f) => Some(producer_key(&format!("job:{}", f.job))),
         Request::Flush(_) | Request::Change(..) => Some(producer_key(&format!("sql:{job}"))),
         Request::Table(name, _) => Some(table_key(name)),
-        Request::Ddl(d, job) => once_mark(job.as_deref(), d).map(|p| producer_key(&p)),
+        Request::Ddl(d, job, _) => once_mark(job.as_deref(), d).map(|p| producer_key(&p)),
         _ => None,
     }
 }
@@ -4444,7 +4463,8 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
 /// Do the work of a write here: the query runs over `query`'s tables (and attached lakes'), the
 /// result goes into `target`'s `table`. What its leader has to record (None: a retried job).
 /// `files`: the query may read local files (`FROM 'jan.parquet'`) — on the author's own machine.
-/// `author`: who made its rows (W1), which its request names: a change's only once `target` is at `format::AUTHORS` (`to_leader`).
+/// `author`: who made its rows (W1), or asks for its DDL, which its request names: a change's and a DDL's only once `target` is at
+/// `format::AUTHORS` (`change_for`, `ddl_for`).
 #[allow(clippy::too_many_arguments)]
 async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&str>, stmt: &Stmt, job: &str, files: bool, scope: &crate::rights::Scope, author: Option<&crate::log::By>) -> Result<Option<Request>> {
     if crate::backup::frozen(target) && !crate::backup::reads_only(stmt) {
@@ -4457,7 +4477,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
     match stmt {
         Stmt::Create(c) => return Ok(Some(Request::Table(table.into(), made_by_job(create_spec(c, query, files, scope).await?, job)?))),
         Stmt::Define(_, spec) => return Ok(Some(Request::Table(table.into(), spec.clone()))),
-        Stmt::Ddl(d) => return Ok(Some(Request::Ddl(d.first().cloned().ok_or_else(|| anyhow::anyhow!("nothing to do"))?, Some(job.into())))),
+        Stmt::Ddl(d) => return Ok(Some(ddl_for(target, d.first().cloned().ok_or_else(|| anyhow::anyhow!("nothing to do"))?, Some(job), author.map(|b| b.user.as_str())).await)),
         _ => {}
     }
     if let Stmt::AddColumn(..) | Stmt::SetOptions(..) = stmt {
@@ -4587,7 +4607,7 @@ pub(crate) fn read_only_refused(dir: &str) -> anyhow::Error {
 /// bucket (no inbox, no term claimed), and only a branch's pin goes to its leader, at its
 /// ENDPOINT, with the pondra secret's token or the branch's own key.
 async fn across(dir: &str, r: &crate::reaches::Reach, req: Option<Request>, node: &NodeState) -> Result<Value> {
-    let Some(req @ Request::Ddl(crate::ddl::Ddl::Pin { .. } | crate::ddl::Ddl::Unpin { .. }, _)) = req else {
+    let Some(req @ Request::Ddl(crate::ddl::Ddl::Pin { .. } | crate::ddl::Ddl::Unpin { .. }, ..)) = req else {
         return Err(read_only_refused(dir));
     };
     // (never sent without one: this server's own key, or its user's token, must not go to another
@@ -4656,6 +4676,14 @@ async fn may_read_the_zone(lake: &Lake, sql: &str) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// The DDL `d` for `target`'s leader, with the job it is sent under, and who asked for it (`by`: `Principal::user`) once that
+/// leader can be told (`to_leader`): what it drops keeps that name (`ddl::Dropped::by`). A name alone, never rights (`AS_USER`):
+/// the leader carries it out with the node's, as it always did, the user's checked where the statement came in.
+async fn ddl_for(target: &Lake, d: crate::ddl::Ddl, job: Option<&str>, by: Option<&str>) -> Request {
+    let told = by.is_some() && crate::format::at_authors(&target.cat).await;
+    Request::Ddl(d, job.map(str::to_string), by.filter(|_| told).map(str::to_string))
 }
 
 /// `post`, naming the user a change is for to this lake's own leader, which runs it as them
@@ -4943,6 +4971,17 @@ mod tests {
             let Request::Change(_, _, _, got, zone) = Request::from_inbox(&kind, body.into())? else { panic!("a change") };
             assert_eq!((got, zone.as_deref()), (by, Some("Asia/Karachi")), "the inbox keeps both");
         }
+        // (a DDL's: the two parts a leader from before reads, and who asked for it third, `ddl_for`)
+        let asks = |job: Option<&str>, by: Option<&str>| Request::Ddl(crate::ddl::Ddl::RefreshView { name: "v".into() }, job.map(str::to_string), by.map(str::to_string));
+        for (job, by, parts) in [(Some("j"), None, 2), (Some("j"), Some("ann"), 3), (None, Some("ann"), 3)] {
+            let (kind, body) = asks(job, by).inbox()?;
+            assert_eq!((kind.as_str(), serde_json::from_slice::<serde_json::Value>(&body)?.as_array().map(Vec::len)), ("ddl-once", Some(parts)));
+            assert_eq!(serde_json::from_slice::<(String, crate::ddl::Ddl)>(&body).is_ok(), parts == 2, "a leader from before refuses a third part");
+            let Request::Ddl(_, sent, asked) = Request::from_inbox(&kind, body.into())? else { panic!("a DDL") };
+            assert_eq!((sent.as_deref(), asked.as_deref()), (job, by), "the inbox keeps both");
+            assert_eq!(asks(job, by).older().context("an older leader's")?.http()?.0, "/cluster/ddl");
+        }
+        assert_eq!((asks(None, None).http()?.0.as_str(), asks(None, None).inbox()?.0.as_str()), ("/cluster/ddl", "ddl"), "neither: as it always was");
         let f = Files::new("t", "j", vec![], vec![]);
         assert!(serde_json::to_value(&f)?.get("by").is_none(), "no author, no key: as every file before W1");
         let mut named_files = Files::new("t", "j", vec![], vec![]);

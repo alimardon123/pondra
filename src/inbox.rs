@@ -128,7 +128,7 @@ pub async fn drain(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLo
         let answer = match async {
             let req = Request::from_inbox(kind, body)?;
             if !first_runs {
-                if let Request::Ddl(d, _) = &req {
+                if let Request::Ddl(d, ..) = &req {
                     crate::backup::sent(d)?;
                 }
             }

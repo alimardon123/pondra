@@ -522,7 +522,7 @@ pub async fn fetch(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, d: Dd
             let _guard = lock.lock().await;
             crate::ddl::apply(lake, install, &crate::auth::Principal::node()).await // (its record, kept by the node: nothing planned)
         }
-        None => Box::pin(crate::write::send(&lake.url, Request::Ddl(install, None), &lake.node)).await,
+        None => Box::pin(crate::write::send(&lake.url, Request::Ddl(install, None, None), &lake.node)).await,
     }
 }
 
