@@ -675,6 +675,7 @@ mod passes {
                 (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
                 (Phase::Wants, "agent_checks.joins"), // (an aggregate across a join, told of its fan-out: semantic S3-7)
                 (Phase::Wants, "pattern.wanted"),
+                (Phase::Wants, "using.joins"), // (a join by its columns' names: the one column is written as the side's it is)
                 (Phase::Wants, "pg_casts.placed"), // (a compared placeholder, while a value sent with it would be read written there)
                 (Phase::Wants, "pg_casts.names_a_type"),
                 (Phase::Wants, "lateral.implicit"), // (DuckDB's LATERAL without the word: a FROM's subquery reading an earlier item)

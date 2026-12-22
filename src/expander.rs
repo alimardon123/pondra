@@ -244,6 +244,12 @@ pub(crate) fn named_apart(sql: &str) -> Option<String> {
     if sql.len() > 64 << 10 || !MAY.is_match(sql) && !VALUES_SUB.is_match(sql) {
         return None; // (a SELECT with more than one column or a cast, or VALUES with a subquery; not a long INSERT's rows)
     }
+    let mut stmts = crate::parsed::generic(sql).ok()?; // (parsed once for the front's looks: `parsed.rs`)
+    names_apart(&mut stmts).then(|| crate::text::text_kept(stmts)) // (the tree kept as its text's parse: `parsed::keep`)
+}
+
+/// `named_apart` of a tree: whether any of its columns was named.
+pub(crate) fn names_apart(stmts: &mut [Statement]) -> bool {
     struct Names(bool, usize);
     impl VisitorMut for Names {
         type Break = ();
@@ -256,12 +262,11 @@ pub(crate) fn named_apart(sql: &str) -> Option<String> {
             ControlFlow::Continue(())
         }
     }
-    let mut stmts = crate::parsed::generic(sql).ok()?; // (parsed once for the front's looks: `parsed.rs`)
     let mut names = Names(false, 0);
     for s in stmts.iter_mut().filter(|s| !matches!(s, Statement::CreateMacro { .. })) {
         let _ = crate::walk::visit_mut(s, &mut names);
     }
-    names.0.then(|| crate::text::text_kept(stmts)) // (the tree kept as its text's parse: `parsed::keep`)
+    names.0
 }
 
 /// VALUES that may hold a subquery (`values_apart`).

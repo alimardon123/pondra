@@ -78,7 +78,7 @@ pub fn named_by_grants(table: &str, column: &str, drop: bool) -> anyhow::Error {
 fn coded_for(drop: bool, words: String) -> anyhow::Error { crate::codes::coded(if drop { "2BP01" } else { "0A000" }, words) }
 
 /// A name as an identifier, as users type it: bare when it is (`remark`), quoted otherwise (the name as it is, whatever its case).
-fn ident_for(name: &str) -> ast::Ident { if crate::objects::ident(name) == name { ast::Ident::new(name) } else { ast::Ident::with_quote('"', name) } }
+pub(crate) fn ident_for(name: &str) -> ast::Ident { if crate::objects::ident(name) == name { ast::Ident::new(name) } else { ast::Ident::with_quote('"', name) } }
 
 /// The column `from` named `to` wherever `node` (a CHECK's condition, a whole CREATE TABLE) names it in an expression: a
 /// CHECK's condition, and a key's or a UNIQUE's columns, which sqlparser holds as expressions. A column's own definition

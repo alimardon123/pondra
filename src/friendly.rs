@@ -2061,7 +2061,7 @@ fn or_break(r: Result<()>) -> ControlFlow<anyhow::Error> { r.map_or_else(Control
 /// Postgres and Spark answer both columns, where DataFusion refuses the list. The later one gets a name of its own, the
 /// next free `a_1`, `a_2`…, as DataFusion names a second bare `x` itself. The Postgres port still sends Postgres's names,
 /// read from the statement as written (`pg_names`); a reference to the name is refused (`names_twice`), as Postgres's is.
-fn distinct_aliases(s: &mut Select) {
+pub(crate) fn distinct_aliases(s: &mut Select) {
     let names: Vec<Option<(String, bool)>> = s
         .projection
         .iter()
@@ -2342,7 +2342,7 @@ struct Reads<'a> {
 }
 
 /// A lambda's parameters' names, in lower case.
-fn lambda_params(l: &LambdaFunction) -> Vec<String> {
+pub(crate) fn lambda_params(l: &LambdaFunction) -> Vec<String> {
     let ps: Vec<&LambdaFunctionParameter> = match &l.params {
         OneOrManyWithParens::One(p) => vec![p],
         OneOrManyWithParens::Many(ps) => ps.iter().collect(),
@@ -2844,7 +2844,7 @@ fn made_here(stmts: &[Statement], lake: &str) -> BTreeSet<String> {
 }
 
 /// A stored view's or function's text, kept as it was written: it is rewritten where it is read.
-fn kept_text(s: &Statement) -> bool { matches!(s, Statement::CreateMacro { .. } | Statement::CreateView(CreateView { materialized: false, .. })) }
+pub(crate) fn kept_text(s: &Statement) -> bool { matches!(s, Statement::CreateMacro { .. } | Statement::CreateView(CreateView { materialized: false, .. })) }
 
 /// A name of more parts called (not Pondra's own, Postgres's catalogs' or BigQuery's `SAFE.`), or a call after a dot in
 /// an access (`'abc'.length()`, `x.lower().upper()`): `methods`' to read.
