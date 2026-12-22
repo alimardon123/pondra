@@ -19617,6 +19617,36 @@ mod tests {
         .await
     }
 
+    /// `ON CONFLICT DO NOTHING` with no columns named reads, for each of a table's unique constraints, the files that may hold
+    /// its rows' values, not the whole table once a constraint (`change::unheld`).
+    #[tokio::test]
+    async fn a_do_nothing_reads_only_the_files_that_may_hold_its_rows() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { Box::pin(run_sql(app, node, &sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            run("CREATE TABLE w (a BIGINT UNIQUE, b BIGINT UNIQUE)".into()).await;
+            for lo in [0, 100, 200, 300] {
+                run(format!("INSERT INTO w SELECT value, value FROM range({lo}, {})", lo + 100)).await;
+                app.tier_all(0).await.unwrap();
+            }
+            let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("w")).await.unwrap().unwrap();
+            assert_eq!(meta.files.len(), 4, "a file a round");
+            let scanned = || app.lake.node.metrics.files_scanned.load(std::sync::atomic::Ordering::Relaxed);
+            for (row, files, rows) in [("(150, 1000)", 1, "400"), ("(1000, 150)", 1, "400"), ("(2000, 2000)", 0, "401")] {
+                let before = scanned();
+                run(format!("INSERT INTO w VALUES {row} ON CONFLICT DO NOTHING")).await;
+                assert!(scanned() - before <= files, "{row}: {} files read", scanned() - before);
+                assert_eq!(run("SELECT count(*) FROM w".into()).await, rows, "{row}");
+            }
+            marks.abort();
+        })
+        .await
+    }
+
     /// `currval` reads a sequence by any name it goes by, and `lastval()` the last one the session moved, as Postgres's do: the
     /// session's own (55000 before it moved one, and once that one is gone), and a table with capitals in its name counts too.
     #[tokio::test]

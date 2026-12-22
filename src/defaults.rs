@@ -122,8 +122,8 @@ impl crate::rules::Host for Node<'_> {
         let there = self.lake.cat.meta(&crate::store::table_key(parent)).await?.filter(|m| keys.iter().all(|k| m.logical_columns().iter().any(|(n, _)| n == k)));
         let Some(m) = there else { return Ok(datafusion::arrow::array::BooleanArray::from(vec![false; values.num_rows()])) };
         match crate::txn::snapshot() {
-            Some(at) => crate::constraints::held_of(self.lake, parent, &values, keys, at).await, // (its own rows laid over the table's)
-            None => crate::constraints::held_now(self.lake, parent, &m, &values, keys).await,
+            Some(at) => crate::constraints::held_of(self.lake, parent, &values, keys, at, false).await, // (its own rows laid over the table's)
+            None => crate::constraints::held_now(self.lake, parent, &m, &values, keys, false).await,
         }
     }
 }

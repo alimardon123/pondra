@@ -4341,7 +4341,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             true => (false, new.into_iter().chain(free).collect()),
             false => (true, new),
         };
-        let (mut p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, false, made_for.as_ref(), c.by.as_ref())).await?;
+        let (mut p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, crate::change::Looked::No, made_for.as_ref(), c.by.as_ref())).await?;
         // (its statements' checks' counts and rows left out, with its rows: on its own append, or on one of no rows that moves its
         // producer as its rows' would, when the checks left every row out)
         let mut also = vec![];

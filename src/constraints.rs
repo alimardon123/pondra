@@ -152,7 +152,7 @@ pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch
         let held = crate::serve::held_many(lake, stored.as_deref().unwrap_or(table), meta, keys.columns()).await?;
         return Ok(held.iter().position(|h| *h).map(|i| shown(keys.columns(), i)));
     }
-    let found = holders(lake, table, keys, lake.visible(), " LIMIT 1").await?;
+    let found = holders(lake, table, keys, lake.visible(), "", " LIMIT 1").await?;
     Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)))
 }
 
@@ -171,12 +171,12 @@ pub(crate) fn pointable(meta: &TableMeta, rows: usize) -> bool {
 /// row of `table` (its entry `meta`) holds now. Where `on` is the table's PRIMARY KEY in its order, `pointable`, and each column
 /// an integer or text (a FOREIGN KEY may join a DOUBLE or a DECIMAL child column to an integer parent key: a cast would truncate
 /// 5.7 to 5 and call it held, where `=` refuses it; those take `held_of`), one batched lookup, as a key's check is (`held`): a
-/// one-row write asks no query. Else one query (`held_of`).
-pub async fn held_now(lake: &Lake, table: &str, meta: &TableMeta, values: &RecordBatch, on: &[String]) -> Result<datafusion::arrow::array::BooleanArray> {
+/// one-row write asks no query. Else one query (`held_of`, with its `own`).
+pub async fn held_now(lake: &Lake, table: &str, meta: &TableMeta, values: &RecordBatch, on: &[String], own: bool) -> Result<datafusion::arrow::array::BooleanArray> {
     use datafusion::arrow::datatypes::DataType::{Int16, Int32, Int64, Int8, LargeUtf8, UInt16, UInt32, UInt64, UInt8, Utf8, Utf8View};
     let plain = |c: &str| values.column_by_name(c).is_some_and(|a| matches!(a.data_type(), Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Utf8 | LargeUtf8 | Utf8View));
     if !(pointable(meta, values.num_rows()) && sql_key(meta) == on && on.iter().all(|c| plain(c.as_str()))) {
-        return held_of(lake, table, values, on, lake.visible()).await;
+        return held_of(lake, table, values, on, lake.visible(), own).await;
     }
     let keys = RecordBatch::try_from_iter(on.iter().map(|c| Ok((c.as_str(), values.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))?))).collect::<Result<Vec<_>>>()?)?;
     let stored = crate::txn::stored_as(lake, table);
@@ -187,14 +187,16 @@ pub async fn held_now(lake: &Lake, table: &str, meta: &TableMeta, values: &Recor
 
 /// Which rows of `rows` a live row of `table` holds the `on` columns of (as SQL names them), as of `upto`: an upsert's whose
 /// writer a filter on the table's rows holds asks it of the rows its MERGE inserts, whose keys no row it reads holds
-/// (`change::merge`). A row NULL in one of them is held by none: NULLs never conflict.
-pub async fn held_of(lake: &Lake, table: &str, rows: &RecordBatch, on: &[String], upto: u64) -> Result<datafusion::arrow::array::BooleanArray> {
+/// (`change::merge`). A row NULL in one of them is held by none: NULLs never conflict. `own`: the rows are made for the table
+/// itself, each value of its column's type, so its read is narrowed to them where they are few (`change::narrowed`).
+pub async fn held_of(lake: &Lake, table: &str, rows: &RecordBatch, on: &[String], upto: u64, own: bool) -> Result<datafusion::arrow::array::BooleanArray> {
     let columns = on.iter().map(|c| Ok((c.as_str(), rows.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))?))).collect::<Result<Vec<_>>>()?;
-    let keys = RecordBatch::try_from_iter(columns)?;
-    if keys.num_rows() == 0 {
-        return Ok(datafusion::arrow::array::BooleanArray::from(Vec::<bool>::new()));
+    if columns.iter().any(|(_, c)| c.null_count() == c.len()) {
+        return Ok(datafusion::arrow::array::BooleanArray::from(vec![false; rows.num_rows()])); // (no row, or each is NULL there)
     }
-    let found = holders(lake, table, &keys, upto, "").await?;
+    let keys = RecordBatch::try_from_iter(columns)?;
+    let near = own.then(|| crate::change::narrowed(&keys, on, "t")).flatten().map(|near| format!(" AND {near}")).unwrap_or_default();
+    let found = holders(lake, table, &keys, upto, &near, "").await?;
     let found = match found.first() {
         Some(f) => datafusion::arrow::compute::concat_batches(&f.schema(), &found)?,
         None => return Ok(datafusion::arrow::array::BooleanArray::from(vec![false; keys.num_rows()])),
@@ -254,13 +256,14 @@ pub async fn violations(lake: &Lake, object: &str, c: &Constraint, at: u64) -> R
 }
 
 /// The rows of `table` as of `upto` that hold one of `keys` (columns as SQL names them, one row per key), in one query, the
-/// keys as a table of their own, so the files' key ranges prune; `limit` ends it. The leader's check: every row, granted or not.
-async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, limit: &str) -> Result<Vec<RecordBatch>> {
+/// keys as a table of their own, so the files' key ranges prune; `near` is more for its ON to ask, `limit` ends it. The
+/// leader's check: every row, granted or not.
+async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, near: &str, limit: &str) -> Result<Vec<RecordBatch>> {
     let names: Vec<String> = keys.schema().fields().iter().map(|f| f.name().clone()).collect();
     let cols = names.iter().map(|c| format!("t.{}", quoted(c))).collect::<Vec<_>>().join(", ");
     let on = names.iter().map(|c| format!("t.{0} = n.{0}", quoted(c))).collect::<Vec<_>>().join(" AND ");
-    let sql = format!("SELECT {cols} FROM {} AS t JOIN __pondra_keys AS n ON {on}{limit}", crate::write::sql_name(table));
-    let ctx = every_row(lake, &sql, upto).await?;
+    let sql = format!("SELECT {cols} FROM {} AS t JOIN __pondra_keys AS n ON {on}{near}{limit}", crate::write::sql_name(table));
+    let ctx = crate::query::for_printed(every_row(lake, &sql, upto).await?); // (`near`'s texts, as `text::literal` writes them)
     ctx.register_batch("__pondra_keys", keys.clone())?;
     Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?)
 }
@@ -817,7 +820,7 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     // (an empty batch still moves its producer's seq: `change::appends` has nothing to append for it)
     let mut pending = match batch.num_rows() {
         0 => vec![Append { table: table.into(), src: src.clone(), batch: RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }],
-        _ => crate::change::appends(lake, seq, table, &meta, old, vec![batch], "", false, false, None, None).await?.0, // (a loader's rows: upserts)
+        _ => crate::change::appends(lake, seq, table, &meta, old, vec![batch], "", false, crate::change::Looked::No, None, None).await?.0, // (a loader's rows: upserts)
     };
     let table_append = pending.first_mut().ok_or_else(|| anyhow::anyhow!("no rows for {table}"))?;
     table_append.src = src;

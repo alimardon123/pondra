@@ -666,13 +666,14 @@ pub(crate) async fn proposed_rows(lake: &Lake, name: &str, meta: &TableMeta, rul
 /// the read it saves.
 const NARROWED: usize = 1024;
 
-/// An upsert's target narrowed to the keys it proposes (`rows`' values of its conflict columns `on`), for its join's ON:
+/// An upsert's target narrowed to the keys it proposes (`rows`' values of its conflict columns `on`), for its join's ON, or
+/// that of a look for who holds them (`constraints::held_of`):
 /// `"t"."id" IN ('a', 'b')` for each column, text quoted as `text::literal` quotes it. A target row that matches a
 /// proposed row holds one of those values in each, so the join keeps every match; and the condition reaches the table's
 /// reads below their newest-per-key step (`query::upsert_view`: the log tail's and the files'), so an upsert reads its keys'
 /// rows, not the whole tail and table (L6's P1: 100 keys' upsert cost grew with the unfolded log). None past `NARROWED`
 /// keys, for a column of another type than text or an integer, or with no key that isn't NULL (a NULL key never matches).
-fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
+pub(crate) fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
     use datafusion::arrow::util::display::array_value_to_string;
     let mut each = vec![];
     for c in on {
@@ -726,11 +727,19 @@ fn first_of_each(rows: &RecordBatch, sets: &[Vec<String>]) -> Result<RecordBatch
 
 /// The rows a DO NOTHING that names no columns inserts into a table that keeps several `sets` of columns unique (or none: all of
 /// them), as Postgres goes over its unique indexes: those no row of the table conflicts with on any, whoever may read it, then the
-/// first of each that conflict with one another.
+/// first of each that conflict with one another. Each look reads what holds the rows' values, not the table: the key's is one
+/// batched lookup, as a plain INSERT's (not in a transaction, whose own rows lie over the table's), and the others' are narrowed.
 async fn unheld(lake: &Lake, table: &str, rows: RecordBatch, sets: &[Vec<String>], upto: u64) -> Result<RecordBatch> {
+    let stored = match crate::txn::snapshot() {
+        None => lake.cat.meta(&table_key(table)).await?,
+        Some(_) => None,
+    };
     let mut rows = rows;
     for on in sets {
-        let held = crate::constraints::held_of(lake, table, &rows, on, upto).await?;
+        let held = match &stored {
+            Some(meta) => crate::constraints::held_now(lake, table, meta, &rows, on, true).await?,
+            None => crate::constraints::held_of(lake, table, &rows, on, upto, true).await?,
+        };
         rows = datafusion::arrow::compute::filter_record_batch(&rows, &datafusion::arrow::compute::not(&held)?)?;
     }
     first_of_each(&rows, sets)
@@ -856,7 +865,22 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
             crate::constraints::distinct_keys(&stored, &table, &new)?;
         }
     }
-    commit(lake, seq, &table, &stored, (old, new), job, plain, insert, (found, made_for), by).await
+    let looked = match &stmt {
+        _ if insert => Looked::Shaped,
+        crate::write::Stmt::Merge(m) if m.upsert.as_ref().is_some_and(|u| u.conflicts(&meta, &m.target).is_ok_and(|sets| sets.len() != 1)) => Looked::Unheld, // (`merge` went through `unheld`)
+        _ => Looked::No,
+    };
+    commit(lake, seq, &table, &stored, (old, new), job, plain, looked, (found, made_for), by).await
+}
+
+/// What of a change's new rows was looked at before `appends`, which doesn't look again.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Looked {
+    No,
+    /// A plain INSERT's that `run` shaped for the table under this same lock (`How::Insert`): its rules, and no key twice.
+    Shaped,
+    /// A DO NOTHING's over all the table keeps unique (`unheld`), under this same lock: no row holds a value of theirs.
+    Unheld,
 }
 
 /// A plain INSERT's rows into `table` (one with an enforced UNIQUE: `constraints.rs`), as of `upto`, shaped once
@@ -1458,7 +1482,7 @@ fn news_of(rows: &RecordBatch, cols: &[&str], i: usize, marks: Option<&[std::col
 async fn not_unseen(lake: &Lake, table: &str, rows: Vec<RecordBatch>, on: &[String], updates: bool, upto: u64) -> Result<Vec<RecordBatch>> {
     let mut kept = vec![];
     for b in rows {
-        let held = crate::constraints::held_of(lake, table, &b, on, upto).await?;
+        let held = crate::constraints::held_of(lake, table, &b, on, upto, true).await?;
         if held.true_count() > 0 && updates {
             return Err(crate::codes::coded("42501", format!("a row of {table} you can't read (a filter on its rows in your grant) holds a key these rows give: ON CONFLICT DO UPDATE can't update it")));
         }
@@ -1470,19 +1494,19 @@ async fn not_unseen(lake: &Lake, table: &str, rows: Vec<RecordBatch>, on: &[Stri
 /// The change as one commit: new versions and new rows into the table; the old versions into
 /// `{t}$deleted` (an append table) or as delete markers (a keyed one). `meta` as stored; the rows
 /// are under their SQL names (the log takes them so: `log::pack`). `plain`: a plain INSERT's rows.
-/// `shaped`: the rows are a plain INSERT's that `run` shaped for `meta`, its job found new first.
+/// `looked`: `Shaped`, the rows are a plain INSERT's that `run` shaped for `meta`, its job found new first.
 #[allow(clippy::too_many_arguments)]
 /// `found`: what the change's checks that keep or leave out a row found (`decided`, `inserted`), committed with its rows, and
 /// the rules its new rows were checked for (`appends`' `made_for`).
 #[allow(clippy::too_many_arguments)]
-async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, (old, new): (Vec<RecordBatch>, Vec<RecordBatch>), job: &str, plain: bool, shaped: bool, (found, made_for): (Expected, Option<&Arc<crate::rules::Table>>), by: Option<&crate::log::By>) -> Result<Value> {
+async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, (old, new): (Vec<RecordBatch>, Vec<RecordBatch>), job: &str, plain: bool, looked: Looked, (found, made_for): (Expected, Option<&Arc<crate::rules::Table>>), by: Option<&crate::log::By>) -> Result<Value> {
     // A retried job's change is in already: say so before the key check, which would find the
     // change's own rows and refuse a retried plain INSERT (23505) where the job is a duplicate.
-    if !shaped && !job.is_empty() && lake.cat.get::<u64>(&producer_key(&format!("sql:{job}"))).await?.unwrap_or(0) > 0 {
+    if looked != Looked::Shaped && !job.is_empty() && lake.cat.get::<u64>(&producer_key(&format!("sql:{job}"))).await?.unwrap_or(0) > 0 {
         return Ok(j!({"duplicate": true}));
     }
     let producer = format!("sql:{job}");
-    let (mut pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &producer, plain, shaped, made_for, by).await?;
+    let (mut pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &producer, plain, looked, made_for, by).await?;
     carry(&mut pending, table, meta, &producer, crate::views::table_checked(meta, table, &producer, &found)?, by)?;
     if pending.is_empty() {
         return Ok(j!({"rows": 0}));
@@ -1529,12 +1553,11 @@ async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], d
 /// A change of `table` as appends, stamped (producer `{producer}` and `{producer}:deleted`, seq 1):
 /// and its counts, (rows replaced, rows added, of them new). None to append: nothing changes.
 /// `plain`: the new rows are a plain INSERT's (their keys must be new: `constraints::check`); a
-/// loader's, a view's or a transaction's own changes are not. `shaped`: the new rows are a plain INSERT's that `run`
-/// shaped for `meta` under this same lock (`How::Insert`): they aren't checked again, and no key is looked for twice
-/// among them again. `made_for`: the rules a writer shaped the new rows for (`Writer::shape`, a transaction's statements):
+/// loader's, a view's or a transaction's own changes are not. `looked`: what of them `run` looked at already, for `meta` and
+/// under this same lock (`Looked`): that isn't looked at again. `made_for`: the rules a writer shaped the new rows for (`Writer::shape`, a transaction's statements):
 /// they aren't checked again while `meta`'s rules are those, as the log's queue doesn't (`Writer::queue`).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, producer: &str, plain: bool, shaped: bool, made_for: Option<&Arc<crate::rules::Table>>, by: Option<&crate::log::By>) -> Result<(Vec<Append>, (usize, usize, usize))> {
+pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, producer: &str, plain: bool, looked: Looked, made_for: Option<&Arc<crate::rules::Table>>, by: Option<&crate::log::By>) -> Result<(Vec<Append>, (usize, usize, usize))> {
     crate::history::resolved(table, &meta.object_id.0); // (the table it writes, as its statement's history keeps it: `write_ids`)
     let rows = |b: &[RecordBatch]| b.iter().map(|b| b.num_rows()).sum::<usize>();
     let (replaced, added) = (rows(&old), rows(&new));
@@ -1554,7 +1577,7 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
         None => None,
     };
     let new = match one(new, ids.clone())? {
-        Some(n) if !shaped => {
+        Some(n) if looked != Looked::Shaped => {
             let rules = meta.rules()?;
             match made_for {
                 Some(t) if crate::rules::Table::same(t, &rules) => Some(n),
@@ -1566,8 +1589,8 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
         }
         n => n,
     };
-    if crate::constraints::needs_check(meta, plain) {
-        crate::constraints::check(lake, table, meta, old.as_ref(), new.as_ref(), plain, shaped).await?; // (under the lake's lock: no other write of the table between)
+    if looked != Looked::Unheld && crate::constraints::needs_check(meta, plain) {
+        crate::constraints::check(lake, table, meta, old.as_ref(), new.as_ref(), plain, looked == Looked::Shaped).await?; // (under the lake's lock: no other write of the table between)
     }
     let inserted = new.as_ref().and_then(|n| Some(n.column_by_name(ROW_ID)?.null_count())).unwrap_or(0); // (new rows: no id yet)
     let src = |p: &str| Src { producer: format!("{producer}{p}"), seq: 1, prev: None, door: false, for_table: None, by: by.cloned() };

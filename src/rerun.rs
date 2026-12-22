@@ -3005,7 +3005,7 @@ async fn commit_away(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lak
 pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str, job: &str, meta: &Arc<TableMeta>, old: Vec<RecordBatch>, new: Vec<RecordBatch>, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64) -> Result<crate::runs::Did> {
     let producer = producer(job);
     let rows = new.iter().map(|b| b.num_rows() as u64).sum();
-    let (mut pending, _) = crate::change::appends(lake, seq, view, meta, old, new, &producer, false, false, None, None).await?; // (a view's rows: upserts, each side's batches made one there)
+    let (mut pending, _) = crate::change::appends(lake, seq, view, meta, old, new, &producer, false, crate::change::Looked::No, None, None).await?; // (a view's rows: upserts, each side's batches made one there)
     let progress_only = pending.is_empty();
     if progress_only {
         // (nothing came out different: only its progress moves, both parts' together)
