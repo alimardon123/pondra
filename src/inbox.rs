@@ -70,7 +70,7 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
         if free {
             let _ = store.delete(&req).await;
             if let Some(w) = woke {
-                w.await?.map_err(|e| NotLed(format!("{e:#}")))?;
+                w.await.map_err(Into::into).and_then(|r| r).map_err(|e| NotLed(format!("{e:#}")))?; // (its task's own panic too)
             }
             return Ok(None);
         }
