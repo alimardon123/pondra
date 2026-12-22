@@ -4299,7 +4299,8 @@ impl Visitor for Locking {
 
 /// A locking read (ADR-067 §3): a single table's `SELECT … FOR UPDATE` (or `FOR SHARE`, the same locks here) locks the rows
 /// it returns. It runs with their keys appended to its columns, so `ORDER BY 1` means what it says. Outside a transaction it
-/// is one of its own, as Postgres's is: it waits for whoever holds its rows, or is refused, and lets its locks go as it ends.
+/// is one of its own, as Postgres's is: it waits for whoever holds its rows, or is refused, and lets its locks go as it ends;
+/// what this can't lock (a join, a view, more rows than `LOCK_MAX`), Postgres could, and it is answered there as a plain read is.
 /// Any other statement: None. `who` asks it: its scope reads the rows, and it may lock them (`lock_select`).
 pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines::Who) -> Result<Option<Vec<RecordBatch>>> {
     if !may_lock(sql) {
@@ -4311,16 +4312,15 @@ pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines
     let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, &expanded) else { return Ok(None) }; // (the door reports the error)
     for stmt in &stmts {
         // (SKIP LOCKED: refused here, and outside a transaction at the front, `dialect_stmts::skip_locked`)
-        if let Some((q, lock)) = lock_clause(stmt)? {
-            let rows = match with_txn(|t| (t.level, t.read_only, t.snapshot)) {
-                Some(open) => lock_select(app, open, q, lock, who).await?,
-                None => {
-                    let alone = || lock_select(app, (Level::Committed, default_read_only(), app.lake.visible()), q, lock, who);
-                    Box::pin(as_one(app, None, false, alone)).await?.unwrap_or_default() // (no job names it, so it is no duplicate)
-                }
-            };
-            return Ok(Some(rows));
+        let Some((q, lock)) = lock_clause(stmt)? else { continue };
+        if let Some(open) = with_txn(|t| (t.level, t.read_only, t.snapshot)) {
+            return lock_select(app, open, q, lock, who).await.map(Some);
         }
+        let alone = || lock_select(app, (Level::Committed, default_read_only(), app.lake.visible()), q, lock, who);
+        return match Box::pin(as_one(app, None, false, alone)).await {
+            Err(e) if crate::codes::of(&e) == "0A000" => Ok(None),
+            rows => Ok(Some(rows?.unwrap_or_default())), // (no job names it, so it is no duplicate)
+        };
     }
     Ok(None)
 }
@@ -4382,7 +4382,7 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
     if !meta.merge.is_empty() {
         return Err(crate::codes::coded("0A000", format!("{name} is a merge table: its rows add up as they're read, so there is no row to lock")));
     }
-    ensure!(meta.ids, "{name} holds rows from before row ids (made before Pondra 0.19): copy it once and change the copy");
+    ensure!(meta.ids, crate::codes::coded("0A000", format!("{name} holds rows from before row ids (made before Pondra 0.19): copy it once and change the copy")));
     crate::rights::may(&who.asker(), crate::rights::Action::Lock, crate::rights::Object::Table(&name))?; // (the right to UPDATE it: Postgres asks that of FOR UPDATE)
     let append = meta.key.is_empty();
     let cols = if append { vec![crate::text::ROW_ID.to_string()] } else { meta.key.clone() };
