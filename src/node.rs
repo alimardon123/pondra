@@ -6270,13 +6270,45 @@ mod tests {
             let meta = crate::store::TableMeta::with_columns(vec![("x".into(), "Int64".into())]);
             let mut keys = vec![];
             for _ in 0..3 {
-                let (puts, _, aside) = crate::ddl::set_aside(&lake, "z", &meta, true, false, false).await.unwrap();
+                let (puts, _, aside) = crate::ddl::set_aside(&lake, "z", &meta, true, false, false, "pondra").await.unwrap();
                 lake.cat.commit(puts, &[]).await.unwrap();
                 keys.push(aside.expect("kept"));
             }
             let kept = crate::ddl::dropped(&lake).await.unwrap().into_iter().filter(|(n, _)| n == "z").count();
             assert_eq!(kept, 3, "each copy kept: {keys:?}");
             marks.abort();
+        })
+        .await
+    }
+
+    /// A table's kept copy says who set it aside (`ddl::Dropped::by`): the statement's own principal, never the task's caller,
+    /// here the node's own. So for a DROP, a CREATE OR REPLACE, an ALTER … SET USING, and a transaction's DROP: at its COMMIT,
+    /// with rows or alone, and at once before DDL that isn't kept (`txn::made_at_once`). The node's own drop says `pondra`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tables_kept_copy_names_who_set_it_aside() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let ann = crate::auth::Principal { name: "ann".into(), ..crate::auth::Principal::node() }.at("http", None);
+            for t in ["dropped", "replaced", "given", "alone", "with_rows", "at_once", "nodes", "stays"] {
+                run_sql(&app, &node, &format!("CREATE TABLE {t} (a INT)")).await.unwrap();
+            }
+            for (by, sql) in [
+                (&ann, "DROP TABLE dropped"),
+                (&ann, "CREATE OR REPLACE TABLE replaced (b INT)"),
+                (&ann, "ALTER TABLE given SET USING iceberg"),
+                (&ann, "BEGIN; DROP TABLE alone; COMMIT"),
+                (&ann, "BEGIN; INSERT INTO stays VALUES (1); DROP TABLE with_rows; COMMIT"),
+                (&ann, "BEGIN; DROP TABLE at_once; CREATE VIEW v AS SELECT 1 AS one; COMMIT"),
+                (&node, "BEGIN; DROP TABLE nodes; COMMIT"),
+            ] {
+                run_sql(&app, by, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let kept: Vec<(String, String)> = crate::ddl::dropped(&app.lake).await.unwrap().into_iter().map(|(n, d)| (n, d.by)).collect();
+            let want = [("alone", "ann"), ("at_once", "ann"), ("dropped", "ann"), ("given", "ann"), ("nodes", "pondra"), ("replaced", "ann"), ("with_rows", "ann")];
+            assert_eq!(kept, want.map(|(n, by)| (n.to_string(), by.to_string())));
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
     }
@@ -18244,7 +18276,7 @@ mod tests {
             let written = crate::ddl::give_written(&app.lake, "t", "iceberg", &giving).await.unwrap();
             let committed = tokio::time::timeout(std::time::Duration::from_secs(30), run_sql(&app, &node, "BEGIN; INSERT INTO t VALUES (2); COMMIT")).await;
             committed.expect("the transaction ends: no hold kept across the give-out's gap").unwrap();
-            let out = crate::ddl::give_committed(&app.lake, &app.lock, "t", "iceberg", giving, written).await.unwrap();
+            let out = crate::ddl::give_committed(&app.lake, &app.lock, "t", "iceberg", giving, written, "pondra").await.unwrap();
             assert_eq!(out["kept_by"], "iceberg", "{out}");
             assert_eq!(run_sql(&app, &node, "SELECT a FROM t ORDER BY a").await.unwrap(), "1\n2", "the row committed in its gap, given with the rest");
             marks.abort();

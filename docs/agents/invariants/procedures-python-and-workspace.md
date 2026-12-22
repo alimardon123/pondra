@@ -120,9 +120,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `CREATE TASK` refuses a graph with two starts or a loop; `DROP TASK` one that others follow.
    Every pass of a script's loop yields (`Runner::pass`), or a task's `timeout` never fires.
    `harness.py tasks`.
-241. **A procedure started without waiting runs as its caller** (`auth::carried`: `routines::start`
-   runs the spawned work in the caller's `auth::WHO` and session). A spawned task keeps no
-   task-local, so it ran with no grants at all. `harness.py users`: "a procedure started without
+241. **A procedure started without waiting runs as its caller** (`routines::start` gives the spawned
+   work the caller's `Who`, and runs it in its session: `auth::caller`). A spawned task keeps no
+   task-local, so it once ran with no grants at all. `harness.py users`: "a procedure started without
    waiting (pondra.start) has its caller's grants…".
 270. **A branch's tasks wait to be resumed** (`runs::create_task`): in a lake with a base, a task made
    is suspended unless the one it replaces was resumed. `environments_check.py`: "a task dev makes

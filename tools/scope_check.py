@@ -1,25 +1,18 @@
 #!/usr/bin/env python3
 """Who a scope is for, counted (11-08 audit M8; design v2.1 §5, step 6).
 
-What a request may see is its principal's scope, read today from the task it runs in (`rights::scope()`,
-`auth::current()`), and work no request asked for runs as the node's own (`auth::as_node`), whose scope is whole. Step 6
-passes the asker's scope to planning as an argument, so each of these places is one to go. This counts them in src/
-(outside `#[cfg(test)] mod`s, comments and strings), by file:
+What a request may see is its principal's scope, which its door passes to what it asks for, as an argument all the way
+down: nothing reads who asks from the task it runs in (a spawned task would lose it, and then see nothing or everything).
+Work no request asked for plans as the node's own (`Principal::node`), whose scope is whole. This counts, in src/ and the
+crates (outside `#[cfg(test)] mod`s, comments and strings), by file:
 
-  reads  a read of the task's caller: `rights::scope()` or `auth::current()` outside auth.rs and rights.rs, and a call of
-         rights.rs's that read it for theirs, `may_here(` (may the request being served…), `rights::said` (its planning
-         error as it is told it), `may_as(`, `may_run(` and `as_role(` (its rights with a statement's role), outside
-         rights.rs (11-09 audit M4, 11-10 audit L14)
-  node   a place that runs work as the node's own: `as_node(`, `spawn_node(` or `spawns::Node` (a task of the node's
-         own, `spawns::Tasks`), or that plans or lists as the node's own, `Principal::node()` (a view's run, the lake's
-         own definitions a column's move rewrites, a count over every row), outside auth.rs and spawns.rs, which define
-         them. The baseline names each file's, so a new one shows in review.
-  helper  a call of auth.rs's that answers from the task's caller, so its read hides from `reads`: `auth::name(` (its
-         name, as `current_user` says it), `auth::holder(` (whose kept answer), `auth::operator(` (whoever runs the nodes),
-         outside auth.rs; the asker's `Scope::user`, or the principal a caller holds, says the same (12-21 audit M4)
+  task   a task-local (or thread-local) that holds who asks: a `static` of a `Principal`, `Scope`, `Asker`, `Access` or
+         `Role` in a `task_local!` or `thread_local!`. None: pass it instead.
+  node   a place that runs work as the node's own: `spawn_node(` or `spawns::Node` (a task of the node's own,
+         `spawns::Tasks`), or that plans or lists as the node's own, `Principal::node()` (a view's run, the lake's own
+         definitions a column's move rewrites, a count over every row), outside auth.rs and spawns.rs, which define them.
+         The baseline names each file's, so a new one shows in review.
   whole  a whole scope made by name: `Scope::everything()` outside rights.rs
-  unscoped  a planning session made for the task's caller: a call of `query::session` or `query::session_at`, which
-         read it, where `query::session_for` is given the scope (M8 piece 3b retires them)
 
 With --baseline, a count above tools/scope-baseline.txt's, or a file the baseline doesn't name, fails: each may only fall.
 
@@ -36,30 +29,17 @@ from layers import SOURCES, SHOWN, CRATE_FOLDER, SRC, strip_comments  # noqa: E4
 BASELINE = os.path.join(ROOT, "tools", "scope-baseline.txt")
 
 KINDS = {
-    "reads": (re.compile(r"\b(?:rights::scope|auth::current|rights::said)\b|\b(?:may_here|may_as|may_run|as_role)\(|\bfollow::may\(None\b"), {"auth.rs", "rights.rs"}),  # (a call, or the function passed as a value; `follow::may(None, …)` is `may_here`'s)
-    "node": (re.compile(r"\b(?:as_node|spawn_node)\(|\bspawns::Node\b|\bPrincipal::node\(\)"), {"auth.rs", "spawns.rs"}),
-    "helper": (re.compile(r"\bauth::(?:name|holder|operator)\("), {"auth.rs"}),
+    "node": (re.compile(r"\bspawn_node\(|\bspawns::Node\b|\bPrincipal::node\(\)"), {"auth.rs", "spawns.rs"}),
     "whole": (re.compile(r"\bScope::everything\(\)"), {"rights.rs"}),
 }
-WRAPPERS = ("session", "session_at")  # (query.rs's, which plan for the task's caller: `unscoped`)
-QUALIFIED = re.compile(r"\bquery::(?:session|session_at)\(")
-IMPORTED = re.compile(r"use crate::query::(?:\{([^}]*)\}|(\w+));")
-DESCRIBED = dict({k: p.pattern for k, (p, _) in KINDS.items()}, unscoped="query::session( or query::session_at(")
+LOCALS = re.compile(r"\b(?:task_local|thread_local)!\s*[{(](.*?)\n[})]", re.S)  # (a block, its closing brace at a line's start)
+WHO = re.compile(r"\bstatic\s+\w+\s*:[^;]*\b(?:Principal|Scope|Asker|Access|Role)\b")
+DESCRIBED = dict({k: p.pattern for k, (p, _) in KINDS.items()}, task="a task-local that holds who asks (pass it instead)")
 
 
-def unscoped(rel, text):
-    """The calls of query.rs's wrappers in `text`: by their path, or by the name a `use crate::query::…` brought in (in
-    query.rs, by name), never a function of the same name of the file's own, nor the wrappers' own lines."""
-    names = set(WRAPPERS) if rel == "query.rs" else set()
-    for m in IMPORTED.finditer(text):
-        names |= {w.strip() for w in (m.group(1) or m.group(2)).split(",")} & set(WRAPPERS)
-    n = 0
-    for line in text.split("\n"):
-        if re.search(r"\bfn (?:session|session_at)\(", line):
-            continue
-        n += len(QUALIFIED.findall(line))
-        n += sum(len(re.findall(rf"(?<![\w.:]){w}\(", line)) for w in names)
-    return n
+def task(text):
+    """The statics of `text`'s task- and thread-locals that hold who asks."""
+    return sum(len(WHO.findall(block)) for block in LOCALS.findall(text))
 
 
 def code(path):
@@ -83,9 +63,9 @@ def counts():
                         n = len(pattern.findall(text))
                         if n:
                             out[(kind, rel)] += n
-                n = unscoped(rel, text)
+                n = task(text)
                 if n:
-                    out[("unscoped", rel)] += n
+                    out[("task", rel)] += n
     return out
 
 

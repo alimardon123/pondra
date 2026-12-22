@@ -1103,8 +1103,8 @@ pub async fn create_task(lake: &Lake, name: &str, mut task: Task, replace: bool)
     Ok(out)
 }
 
-/// `DROP TASK name`: a scheduled task (`j/`) or a streaming one made over HTTP (`k/`, `tasks.rs`).
-pub async fn drop_task(lake: &Lake, name: &str, if_exists: bool) -> Result<serde_json::Value> {
+/// `DROP TASK name`, by `by`: a scheduled task (`j/`) or a streaming one made over HTTP (`k/`, `tasks.rs`).
+pub async fn drop_task(lake: &Lake, name: &str, if_exists: bool, by: &str) -> Result<serde_json::Value> {
     let name = crate::ddl::local(lake, name).with_context(|| format!("{name}: not this lake's"))?;
     let (streaming, scheduled) = (crate::tasks::exists(lake, &name).await?, lake.cat.get::<Task>(&task_key(&name)).await?.is_some());
     if !streaming && !scheduled {
@@ -1116,7 +1116,7 @@ pub async fn drop_task(lake: &Lake, name: &str, if_exists: bool) -> Result<serde
         ensure!(waiting.is_empty(), crate::ddl::still_used(&name, "waited for", &waiting, None));
         // (kept to be undropped with its last tick: back, it runs as a resumed task does, from where it was)
         let keys = [task_key(&name), tick_key(&name)];
-        lake.cat.commit(crate::undrop::aside(lake, "task", &name, &keys).await?, &keys).await?;
+        lake.cat.commit(crate::undrop::aside(lake, "task", &name, &keys, by).await?, &keys).await?;
     }
     if streaming {
         crate::tasks::drop_task(lake, &name).await?;
@@ -1177,7 +1177,7 @@ pub(crate) async fn ticks(app: App) -> Result<()> {
         let n = app.lake.node.clone();
         n.tasks.spawn_node(crate::spawns::Vital::Own, async move {
             // (as the task's owner, an asked run only when the owner asked: `Tick::as_owner`; the node's own work, which
-            // no request asked for: `auth::as_node`)
+            // no request asked for)
             crate::ext::scope(as_owner, run_tick(&app, &name, &task, tick, parent)).await;
             drop(ran);
         });
@@ -1889,7 +1889,7 @@ mod tests {
             let mut tick = Tick { at: 1, ..Default::default() };
             tick.owner = signed(&lake, &tick.what(name));
             lake.cat.commit(vec![(tick_key(name), json(&tick))], &[]).await?;
-            crate::ext::scope(true, drop_task(&lake, name, false)).await?; // (the owner drops it)
+            crate::ext::scope(true, drop_task(&lake, name, false, "pondra")).await?; // (the owner drops it)
             crate::ext::scope(by_owner, crate::undrop::undrop(&lake, "task", name, &node)).await?;
             let task = lake.cat.get::<Task>(&task_key(name)).await?.context("the task is back")?;
             let tick = lake.cat.get::<Tick>(&tick_key(name)).await?.context("its tick is back")?;

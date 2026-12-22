@@ -352,18 +352,6 @@ pub async fn caught<T>(f: impl Future<Output = T>) -> Result<T, String> {
     }
 }
 
-tokio::task_local! {
-    /// Set around the node's own work, which no request asked for ([`as_node`]: a loop of the node's, a task's tick).
-    static NODE: ();
-}
-
-/// `f` as the node's own work: with no principal set, rights take it for the node's (`auth::Principal::node`), and work
-/// with neither is refused and sees nothing. A spawned task keeps no task-local, so [`Tasks::spawn_node`] sets it. (not an `async` fn: one that awaits the future it is given holds it twice, `leaving`)
-pub fn as_node<F: Future>(f: F) -> impl Future<Output = F::Output> { NODE.scope((), f) }
-
-/// Is this the node's own work ([`as_node`])?
-pub fn node_work() -> bool { NODE.try_with(|_| ()).is_ok() }
-
 /// Whether a panic in the node's own task stops the node ([`Tasks::spawn_node`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Vital {
@@ -374,9 +362,9 @@ pub enum Vital {
 }
 
 /// Whose work a task a request starts is, carried into it ([`Tasks::spawn_as`]): a spawned task keeps no task-local, so
-/// what it would read of its caller (its principal, its session) is captured here when it is started, and set again
-/// around it. `auth` makes them: the caller's (`auth::Carried`), or a door's connection (`auth::Door`), which sets each
-/// request's principal itself.
+/// what it would read of its caller (its session) is captured here when it is started, and set again around it. `auth`
+/// makes them: the caller's (`auth::Carried`), or a door's connection (`auth::Door`). Whom the work asks as is no part of
+/// it: the work is given its principal or its scope.
 pub trait Carry: Send + 'static {
     /// `f`, run as whoever this says.
     fn carry<F: Future + Send + 'static>(self, f: F) -> impl Future<Output = F::Output> + Send + 'static
@@ -402,10 +390,10 @@ impl Tasks {
     /// The same, its work all kept on the runtime it runs on when `one` (`Given::one_runtime`: the sim's member).
     pub(crate) fn kept_on_one_runtime(self, one: bool) -> Tasks { Tasks { one_runtime: one, ..self } }
 
-    /// Start the node's own work (no request asked for it), as [`as_node`]. A panic in it stops the node (its lifecycle's
+    /// Start the node's own work, which no request asked for. A panic in it stops the node (its lifecycle's
     /// `stop`) when `vital` is [`Vital::Stop`], and ends only the task otherwise.
     pub fn spawn_node<T: Send + 'static>(&self, vital: Vital, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
-        let (f, life) = (as_node(f), self.life.clone());
+        let life = self.life.clone();
         let f = async move {
             match vital {
                 Vital::Stop => stops_the_node(life, f).await,
@@ -450,7 +438,7 @@ impl Tasks {
     pub fn ended(&self) -> bool { self.started.lists.iter().any(|l| lock(l).ended) }
 }
 
-/// The node's own work, as a [`Carry`] ([`Tasks::aside`] of a view's run): [`as_node`].
+/// The node's own work, as a [`Carry`] ([`Tasks::aside`] of a view's run): in no session.
 pub struct Node;
 
 impl Carry for Node {
@@ -458,7 +446,7 @@ impl Carry for Node {
     where
         F::Output: Send,
     {
-        as_node(f)
+        f
     }
 }
 

@@ -348,7 +348,7 @@ fn carried(old: &TableMeta) -> Option<crate::store::ObjectId> {
 }
 
 /// `CREATE OR REPLACE TABLE`'s last step (leader, under the lock): the staged table, filled, takes `name`'s place in one commit.
-/// `name`'s entries are set aside as a drop sets them, so UNDROP brings them back; the kept copy is unpublished, since its
+/// `name`'s entries are set aside as a drop by `by` sets them, so UNDROP brings them back; the kept copy is unpublished, since its
 /// published copies are the new table's now. The staged table's entries move under its name with the folder they have (the old
 /// one's, `create_table`), so the published copies stay where other engines read them. A format the new table publishes too
 /// continues its state: the same log and metadata, as Delta's own CREATE OR REPLACE does (Iceberg's snapshots are let go, as
@@ -357,7 +357,7 @@ fn carried(old: &TableMeta) -> Option<crate::store::ObjectId> {
 /// `exchange` does). The new table was made now, so `name AT (…)` before this is refused rather than answered with the staged
 /// rows (`past_from`). A staged table is never published: the new table publishes after the commit, and a format it can't
 /// publish (or whose round fails) is taken out, so no engine reads the old rows as `name`.
-pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Option<&Rewrite>) -> Result<Value> {
+pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Option<&Rewrite>, by: &str) -> Result<Value> {
     if lake.cat.get::<TableMeta>(&table_key(staged)).await?.is_none() {
         // (a repeat of a replace that committed, or the staged table was let go: the job that made `name` says which)
         let job = lake.cat.get::<TableMeta>(&table_key(name)).await?.and_then(|m| m.made_by);
@@ -406,7 +406,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
         // unpublished, its past isn't whole, so AT before the replace refuses it)
         // Its lasting id goes on in the replacing table (below), so the copy kept aside gets a new one: an UNDROP of it once
         // the name is free again (the replacement renamed) brings back another object, not a second of the same id.
-        Some(m) => set_aside(lake, name, &{ let mut entry = m.clone(); if !m.key.is_empty() && !m.publish.is_empty() { entry.past_from = None; } entry.publish = vec![]; entry.object_id = crate::store::ObjectId(uuid::Uuid::new_v4().simple().to_string()); entry }, kept, false, false).await?,
+        Some(m) => set_aside(lake, name, &{ let mut entry = m.clone(); if !m.key.is_empty() && !m.publish.is_empty() { entry.past_from = None; } entry.publish = vec![]; entry.object_id = crate::store::ObjectId(uuid::Uuid::new_v4().simple().to_string()); entry }, kept, false, false, by).await?,
         None => (vec![], vec![], None),
     };
     let stamp = |m: &mut TableMeta| {
@@ -514,7 +514,7 @@ pub async fn drop_stale_staged(lake: &Lake, tables: &mut Vec<(String, TableMeta)
         if crate::sys::staged_view(name) {
             drop_view(lake, name, true, Removal::Replaced).await?; // (a staged view: its entries and tables, as a replace's drop takes them)
         } else {
-            drop_table(lake, name, true, true, None, &[]).await?;
+            drop_table(lake, name, true, true, None, &[], crate::auth::NODE_USER).await?;
         }
     }
     tables.retain(|(key, _)| !stale.iter().any(|name| name.as_str() == &key[2..]));

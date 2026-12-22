@@ -292,7 +292,7 @@ struct Made {
     if_not_exists: bool,
 }
 
-fn make<'a>(lake: &'a Lake, tree: Value) -> BoxFuture<'a, Result<Value>> {
+fn make<'a>(lake: &'a Lake, tree: Value, _: &'a str) -> BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
         let m: Made = serde_json::from_value(tree)?;
         let d = Definition { object_id: Default::default(), ty: m.ty, options: m.options };
@@ -323,7 +323,7 @@ struct Altered {
     if_exists: bool,
 }
 
-fn change<'a>(lake: &'a Lake, tree: Value) -> BoxFuture<'a, Result<Value>> {
+fn change<'a>(lake: &'a Lake, tree: Value, _: &'a str) -> BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
         let a: Altered = serde_json::from_value(tree)?;
         let Some(mut d) = lake.cat.get::<Definition>(&key(&a.name)).await? else {
@@ -367,7 +367,7 @@ struct Dropped {
     if_exists: bool,
 }
 
-fn remove<'a>(lake: &'a Lake, tree: Value) -> BoxFuture<'a, Result<Value>> {
+fn remove<'a>(lake: &'a Lake, tree: Value, by: &'a str) -> BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
         let d: Dropped = serde_json::from_value(tree)?;
         if lake.cat.get::<Value>(&key(&d.name)).await?.is_none() {
@@ -377,7 +377,7 @@ fn remove<'a>(lake: &'a Lake, tree: Value) -> BoxFuture<'a, Result<Value>> {
             return Ok(j!({"connection": d.name, "dropped": false}));
         }
         not_attached(lake, &d.name, &format!("DROP CONNECTION {}", d.name)).await?;
-        lake.cat.commit(crate::undrop::aside(lake, "connection", &d.name, &[key(&d.name)]).await?, &[key(&d.name)]).await?; // (kept to be undropped)
+        lake.cat.commit(crate::undrop::aside(lake, "connection", &d.name, &[key(&d.name)], by).await?, &[key(&d.name)]).await?; // (kept to be undropped)
         Ok(j!({"connection": d.name, "dropped": true}))
     })
 }
@@ -414,7 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_is_made_shown_changed_renamed_and_dropped() -> Result<()> {
-        crate::auth::as_node(async move { // (the operator's statements, as `pondra sql` runs them: `auth::as_node`)
+        crate::auth::as_node(async move { // (the operator's statements, as `pondra sql` runs them)
             let lake = lake().await?;
             run(&lake, "CREATE CONNECTION drop_zone TYPE s3 WITH (url = 's3://bucket/incoming')").await.unwrap();
             let kept: Definition = lake.cat.get(&key("drop_zone")).await?.expect("kept");
@@ -527,8 +527,7 @@ mod tests {
             let lake = lake.clone();
             async move {
                 let ana = crate::users::principal(&lake, "ana").await.unwrap();
-                let scope = ana.scope.clone();
-                crate::auth::WHO.scope(ana, async { crate::ext::through("cn://drop_zone/a.csv", privilege, &scope) }).await
+                crate::ext::through("cn://drop_zone/a.csv", privilege, &ana.scope)
             }
         };
         let e = may("READ").await.unwrap_err();

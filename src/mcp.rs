@@ -443,11 +443,11 @@ async fn query_shown(app: &App, who: &crate::auth::Principal, sql: &str, params:
     let req = crate::statement::Request { sql: sql.to_string(), params: params.as_object().map(|o| o.clone().into_iter().collect()).unwrap_or_default(), ..Default::default() };
     let how = crate::statement::How { job: None, spread: None, after: None, stale: None, read: None, placed: false, types: true, trace };
     let scope = &who.scope; // (whose its kept answer is: `pages::keep`)
-    let who = crate::statement::Who::signed(who.clone().reading(), who.role, false);
+    let who = crate::statement::Who::signed(who.clone().reading(), who.role, false); // (nothing it runs moves a sequence: a view's nextval neither)
     // (its rows, kept nowhere: no results cache for a tool's answer, and none streamed; written as an agent reads them once
     // what it printed is known)
     let ran = async { crate::statement::whole(crate::statement::run(app, req, how, who, crate::answer::Takes::Rows).await?).await };
-    let (out, heard) = crate::statement::with_notices(crate::auth::reading(ran)).await; // (nothing it runs moves a sequence: a view's nextval neither)
+    let (out, heard) = crate::statement::with_notices(ran).await;
     let mut with = said(&heard); // (a cut answer's WARNING among them, `answer::cut_said`)
     if shown {
         with.insert(0, ("sql", json!(sql)));

@@ -57,11 +57,10 @@ pub(crate) enum Ended {
 
 /// Keeps the node `options` start until it is closed (`Event::Close`, or its host let go of), saying what it does in
 /// `state` and holding its doors in `running` while it runs. The first start's outcome goes to `first`. A lake that moves
-/// (a library's, whose lake may be in memory) is settled at its new place and the node started there. The node's own work
-/// (`auth::as_node`), whichever host keeps it: a request is its caller's. The program's host (`Host::ends`) also stops its
+/// (a library's, whose lake may be in memory) is settled at its new place and the node started there. The program's host (`Host::ends`) also stops its
 /// node when it is idle (`--idle-exit`), and a failure ends the program with why.
 pub(crate) async fn supervise(options: Options, state: Arc<Mutex<State>>, running: Slot, told: super::Told, first: std::sync::mpsc::Sender<Result<(), String>>) -> Ended {
-    crate::auth::as_node(supervised(options, state, running, told, first)).await
+    supervised(options, state, running, told, first).await
 }
 
 /// `supervising`, with a panic that unwinds through it caught rather than taking its host down with it. A restart asked

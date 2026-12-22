@@ -9,7 +9,7 @@
 //! own: a user with its password (or one of its tokens), or `reader`, `writer`, `admin` with that
 //! role's token. A user with no password sends an identity provider's token as its password, or, when
 //! the provider says `POSTGRES 'oauth'`, through OAUTHBEARER, which psql 18 fetches itself (ADR-074).
-//! Each statement runs as whoever signed in (`auth::WHO`).
+//! Each statement runs as whoever signed in (`Backend::signed`).
 use crate::pg_types::Ty;
 use crate::answer::Kind;
 use crate::app::App;
@@ -401,12 +401,12 @@ impl Startup {
                 let sql = format!("USE DATABASE {}", crate::objects::ident(&db));
                 let who = self.backend.who();
                 let into = crate::set::statement(lake, &sql, &who.scope);
-                crate::temp::SESSION.scope(self.backend.named(), crate::auth::WHO.scope(who.clone(), into)).await.map_err(said)?;
+                crate::temp::SESSION.scope(self.backend.named(), into).await.map_err(said)?;
             }
         }
         let settings = startup_settings(client.metadata()).map_err(said)?;
         let set = crate::set::at_start(lake, &settings);
-        crate::temp::SESSION.scope(self.backend.named(), crate::auth::WHO.scope(self.backend.who(), set)).await.map_err(said)?;
+        crate::temp::SESSION.scope(self.backend.named(), set).await.map_err(said)?;
         finish(client, &self.cancels, Opening(self.backend.untold())).await
     }
 
@@ -951,10 +951,10 @@ impl Backend {
         *self.ended.lock().unwrap() = None; // (an earlier statement's End: none. A collected answer's own count sets one, `response`)
         let me = self.me.upgrade().expect("its connection holds it");
         let (u, q, f) = (user.to_string(), sql.to_string(), format.clone());
-        let who = self.signed().await?;
+        self.signed().await?; // (`caught` reads who it is: `who`)
         // (boxed where it is made: a statement's future is big, and the scopes around it would each move it; `query::told`
         // takes it boxed)
-        let statement = Box::pin(crate::temp::SESSION.scope(me.named(), crate::auth::WHO.scope(who, Box::pin(async move { me.caught(&u, &q, &values, &f).await }))));
+        let statement = Box::pin(crate::temp::SESSION.scope(me.named(), Box::pin(async move { me.caught(&u, &q, &values, &f).await })));
         let node = self.app.lake.node.clone();
         // (stoppable for memory, `oom.rs`, until its answer is handed over; then its rest is, aside: `query::told`)
         let told = crate::panics::work(&self.app.lake.node, true, async move { crate::query::told(&node, statement, streams, statement_end).await });
@@ -971,7 +971,7 @@ impl Backend {
             Ok(done) => done.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))),
             Err(answer) => {
                 // (its columns as the client wrote the statement, read in the statement's session and sign-in: `shape_of`)
-                let shape = crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.who(), self.shape_of(sql))).await;
+                let shape = crate::temp::SESSION.scope(self.named(), self.shape_of(sql)).await;
                 let (rows, ended) = self.streamed(answer, &shape, format);
                 *self.ended.lock().unwrap() = Some(ended);
                 Ok(Response::Query(rows))
@@ -2572,7 +2572,10 @@ impl SimpleQueryHandler for Backend {
             let one = Box::pin(async {
                 let read = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
                 let out = match Copy::of(read) {
-                    Some(Ok(c)) if !c.to => crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, read, c))).await,
+                    Some(Ok(c)) if !c.to => {
+                        self.signed().await?; // (as whoever signs in now: `copy_in` reads `who`)
+                        crate::temp::SESSION.scope(self.named(), self.copy_in(client, read, c)).await
+                    }
                     _ => self.told(client, &user, read, Values::new(), &Format::UnifiedText, streams).await,
                 };
                 // (a spot in the statement, said in the query as sent; none in a text another language's read made: E1)
@@ -2831,9 +2834,10 @@ impl ExtendedQueryHandler for Backend {
         let user = self.user_of(client);
         let statement = &portal.statement.statement;
         if let Some(Ok(c)) = Copy::of(&statement.sql).filter(|c| c.as_ref().is_ok_and(|c| !c.to)) {
-            return crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.signed().await?, self.copy_in(client, &statement.sql, c))).await;
+            self.signed().await?; // (as whoever signs in now: `copy_in` reads `who`)
+            return crate::temp::SESSION.scope(self.named(), self.copy_in(client, &statement.sql, c)).await;
         }
-        let who = self.signed().await?; // (a key lookup's and a plan's types, of what it may read: as whoever signed in)
+        self.signed().await?; // (a key lookup's and a plan's types, of what it may read: as whoever signed in, `scope`)
         // (its values go to the run as its request's (`piped`), which binds them typed in its plan or into its text by its
         // tree; a COPY's query and a read of Postgres's catalog read their literals in their text (`Copy::of`, `pg_said`'s
         // rewrite), so theirs are written into it first, `bound`)
@@ -2845,7 +2849,7 @@ impl ExtendedQueryHandler for Backend {
             if !crate::statement::writes_rows(&statement.sql) && !self.pointed(&statement.sql).await {
                 let _ = crate::parsed::read(&statement.sql);
             }
-            crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, untyped_binary(portal)))).await
+            crate::temp::SESSION.scope(self.named(), self.types(statement, untyped_binary(portal))).await
         });
         let _told = self.telling(statement); // (its rows go as its Describe told them: `as_told`)
         let run = Box::pin(async {
@@ -2904,10 +2908,9 @@ impl ExtendedQueryHandler for Backend {
             return Ok(DescribePortalResponse::new(fields));
         }
         // (the history says the statement as its Parse sent it, its values apart, as an Execute's line does: `caught`)
-        let who = match self.signed().await {
-            Ok(who) => who,
-            Err(e) => return self.noted(&statement.sql, Err(e)).await,
-        };
+        if let Err(e) = self.signed().await {
+            return self.noted(&statement.sql, Err(e)).await;
+        }
         let described = Box::pin(async {
             let values = values_of(portal, crate::context::carried(statement.found.context.clone(), self.types(statement, untyped_binary(portal))).await, true)?;
             // (a text that reads its literals has them written in first, as its Execute's has: `do_query`'s `written`)
@@ -2922,7 +2925,7 @@ impl ExtendedQueryHandler for Backend {
             statement.keep(columns);
             Ok(DescribePortalResponse::new(fields))
         });
-        let out = crate::context::carried(statement.context.clone(), crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, described))).await; // (as whoever signed in, as above; in its portal's context)
+        let out = crate::context::carried(statement.context.clone(), crate::temp::SESSION.scope(self.named(), described)).await; // (as whoever signed in, as above; in its portal's context)
         self.noted(&statement.sql, out).await
     }
 }
@@ -2937,7 +2940,7 @@ impl Backend {
     async fn said_of(&self, stmt: &StoredStatement<Prepared>) -> PgWireResult<(Vec<Type>, Vec<FieldInfo>, Columns)> {
         let statement = &stmt.statement;
         let sql = pg_dialect(&self.app.lake, &statement.sql, "", &self.scope());
-        let who = self.signed().await?; // (as whoever signed in, as the statement will run: its grants decide what it is told, 11-08 audit M6)
+        self.signed().await?; // (as whoever signed in, as the statement will run: its grants decide what it is told, 11-08 audit M6)
         let described = Box::pin(async {
             let params = self.types(statement, true).await;
             let said = |i: usize| given(stmt, i).or_else(|| params.types.get(i).filter(|t| **t != Type::UNKNOWN).cloned()).unwrap_or(Type::TEXT);
@@ -2953,7 +2956,7 @@ impl Backend {
             };
             Ok((types, fields, columns))
         });
-        crate::context::carried(statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, described))).await // (its temporary tables too)
+        crate::context::carried(statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), described)).await // (its temporary tables too)
     }
 
     /// `statement`'s run keeps to the columns a Describe told its client, until the guard drops (`as_told`).
@@ -2989,7 +2992,7 @@ impl Backend {
         let Err(e) = out else { return out };
         let by = self.who();
         let failed = crate::audit::statement(&self.app, Some(&by), sql, async { Err::<T, _>(e) });
-        crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(self.who(), failed)).await
+        crate::temp::SESSION.scope(self.named(), failed).await
     }
 
     /// A statement's `param_types`, worked out once (`Prepared`). `described`: for a Describe of the statement, whose answer
