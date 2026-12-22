@@ -16023,7 +16023,8 @@ mod tests {
         client.ask("BEGIN").await;
         for sql in ["CREATE TEMP TABLE d (a INT) ON COMMIT DROP", "CREATE TEMP TABLE e ON COMMIT DELETE ROWS AS SELECT 1 AS a", "CREATE TEMP TABLE p (a INT) ON COMMIT PRESERVE ROWS", "INSERT INTO d VALUES (1)", "INSERT INTO p VALUES (1)"] {
             let out = client.ask(sql).await;
-            assert!(out[0].starts_with("C "), "{sql}: {out:?}");
+            let kept = sql.contains("ON COMMIT") && !sql.contains("ON COMMIT DROP"); // (its table outlives a ROLLBACK, and it says so)
+            assert!(out[0].starts_with(if kept { "N 00000 CREATE TEMP TABLE ran at once" } else { "C " }), "{sql}: {out:?}");
         }
         let counts = "SELECT (SELECT count(*) FROM d) AS d, (SELECT count(*) FROM e) AS e, (SELECT count(*) FROM p) AS p";
         assert_eq!(client.value(counts).await, "1|1|1", "until it ends");

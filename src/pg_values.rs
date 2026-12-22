@@ -1026,7 +1026,7 @@ mod tests {
         let bad = param(&Type::UUID, Some(b"nope"), false).unwrap_err();
         assert_eq!(crate::codes::of(&bad), "22P02");
         assert_eq!(par(Type::INT8, "42"), 42);
-        assert_eq!(par(Type::BOOL, "t"), "t");
+        assert_eq!(par(Type::BOOL, "t"), true);
         assert_eq!(par(Type::UNKNOWN, "abc"), "abc");
         assert_eq!(par(Type::UNKNOWN, "12"), serde_json::json!({"sql": lit(Type::UNKNOWN, "12")}));
         assert_eq!(par(Type::UNKNOWN, "-3"), serde_json::json!({"sql": lit(Type::UNKNOWN, "-3")}));
