@@ -189,6 +189,7 @@ pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Princi
         // A job sent again writes nothing, and its first answer's rows aren't kept: no rows would read as nothing written.
         return Err(crate::codes::coded("55000", format!("{} … RETURNING with job {} was applied already, by an earlier send of it: its rows went with that answer and aren't kept, so read them with a SELECT", r.word(), job.unwrap_or_default())));
     }
+    crate::landing::ended(); // (its rows are all that is left: "canceled" would be said of a write that is in, however long its client takes to read them; nothing where a transaction holds it)
     let answered = waiting.answer.lock().unwrap().take();
     answered.with_context(|| format!("{} into {table} landed, but its rows weren't handed to its RETURNING: read them with a SELECT", r.word()))
 }

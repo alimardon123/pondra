@@ -2340,9 +2340,10 @@ mod tests {
         wire.close();
     }
 
-    /// A RETURNING's rows are all that is left of a write that is in: a stop that comes while they are worked out, a timeout's
-    /// here, or while their client reads them on in a portal, a cancel request's, hears them to the last, however long they take
-    /// ("canceled", its client wrote them again: 12-22). Where a transaction holds the write a cancel stops it, and nothing is in.
+    /// A RETURNING's rows are all that is left of a write that is in: a cancel request that comes while their client reads them,
+    /// in one answer or on in a portal, hears them to the last, however long it takes ("canceled", its client wrote them again:
+    /// 12-22). A stop that comes while they are worked out, a timeout's here, comes before the write lands, and nothing is in,
+    /// as in Postgres; nor where a transaction holds the write.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_returnings_rows_are_heard_to_the_last_once_its_write_is_in() {
@@ -2350,9 +2351,16 @@ mod tests {
         for sql in ["CREATE TABLE t (a INT)", "INSERT INTO t SELECT * FROM generate_series(1, 3000)", "CREATE TABLE s (a INT)", "SET statement_timeout = '500ms'"] {
             wire.sql(sql).await;
         }
-        // (past the 5 s that a statement whose commit is in has to end by itself, `landing::MOMENT`)
-        wire.holds([(vec![query("INSERT INTO s VALUES (1) RETURNING pg_sleep(7) IS NOT NULL")], "T, D t, C INSERT 0 1, Z I")]).await;
+        wire.holds([(vec![query("INSERT INTO s VALUES (1) RETURNING pg_sleep(7) IS NOT NULL")], "E 57014, Z I")]).await;
         wire.sql("SET statement_timeout = 0").await;
+        assert!(wire.sql("SELECT a FROM s").await.is_empty(), "stopped as its rows were worked out: not in");
+        // (read past the 5 s that a statement whose commit is in has to end by itself, `landing::MOMENT`)
+        wire.send(&[query("UPDATE t SET a = a RETURNING repeat('x', 1000)")]).await;
+        wire.heard('D').await;
+        wire.cancel().await;
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        let rest = wire.until('Z').await;
+        assert_eq!((refused(&rest), rows_in(&rest)), (None, 2999), "one answer, read slowly");
         for (begun, left) in [(vec![], (None, 2998)), (vec![query("BEGIN")], (Some("57014".to_string()), 0))] {
             let update = [parse("", "UPDATE t SET a = a + 1 RETURNING repeat('x', 1000)", &[]), bind("p", ""), execute("p", 1), FLUSH];
             wire.send(&[&begun[..], &update].concat()).await;
