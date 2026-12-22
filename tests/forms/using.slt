@@ -324,6 +324,17 @@ SELECT * FROM ul FULL JOIN ur USING (k) JOIN (SELECT k, z FROM uc WHERE k = 4) c
 ----
 2 20 l2 200 r2 4 c4
 
+# (a subquery whose own `*` gives the name twice shows both, beside the one column)
+query IITITIIITTI
+SELECT * FROM (SELECT * FROM ul CROSS JOIN uc) q JOIN (ur FULL JOIN uc d USING (k)) ON a = 20 AND q.m = 4 AND b = 300
+----
+20 2 l2 4 c4 4 3 300 r3 c3 3
+
+query IIITIITTI
+SELECT * FROM (SELECT a, l.k, c.k, z FROM ul l CROSS JOIN uc c) q JOIN (ur FULL JOIN uc d USING (k)) ON a = 20 AND q.z = 'c4' AND b = 300
+----
+20 2 4 c4 3 300 r3 c3 3
+
 query IITI rowsort
 SELECT ur.*, k FROM ul FULL JOIN ur USING (k) WHERE k < 4
 ----

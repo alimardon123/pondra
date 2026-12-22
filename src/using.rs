@@ -423,14 +423,24 @@ fn star(o: &WildcardAdditionalOptions, shown: &[Shown]) -> Option<Vec<SelectItem
 }
 
 /// Each `t.*` that gives a column the name another item has with no table (a COALESCE's `k`), a column at a time: DataFusion
-/// refuses the two in one list, where `friendly::distinct_aliases` gives the later a name of its own (`k_1`).
-fn spread(items: &mut Vec<SelectItem>, shown: &[Shown]) {
+/// refuses the two in one list, where `friendly::distinct_aliases` gives the later a name of its own (`k_1`). A relation that
+/// gives a name twice, as a subquery's own `*` may, can't be read by its names: it keeps its `*`, and the other item takes the
+/// free name. Whether a relation whose columns aren't known here stands beside such an item, not one of the statement's own
+/// (`aliased`).
+fn spread(items: &mut Vec<SelectItem>, shown: &[Shown], aliased: &[String]) -> bool {
     let made: HashSet<String> = items.iter().filter_map(|i| if let SelectItem::ExprWithAlias { alias, .. } = i { Some(ident(alias)) } else { None }).collect();
-    let each = |item: &SelectItem| -> Option<Vec<SelectItem>> {
+    let (mut unknown, mut whole) = (false, HashSet::new());
+    let mut each = |item: &SelectItem| -> Option<Vec<SelectItem>> {
         let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) = item else { return None };
         let (r, options) = (named(n, shown)?, Options::of(o)?);
+        unknown |= r.cols.is_none() && made.iter().any(|m| !aliased.contains(m));
         let cols = options.left(r.cols.clone()?);
         if !cols.iter().any(|(c, _)| made.contains(c)) || cols.iter().any(|(c, _)| c.is_empty()) {
+            return None;
+        }
+        let names: HashSet<&String> = cols.iter().map(|(c, _)| c).collect();
+        if names.len() < cols.len() {
+            whole.extend(names.into_iter().cloned());
             return None;
         }
         Some(cols.iter().map(|(c, _)| match options.replaces(c) {
@@ -439,6 +449,16 @@ fn spread(items: &mut Vec<SelectItem>, shown: &[Shown]) {
         }).collect())
     };
     *items = std::mem::take(items).into_iter().flat_map(|i| each(&i).unwrap_or_else(|| vec![i])).collect();
+    let given = |n: &String| made.contains(n) || shown.iter().any(|s| matches!(s, Shown::Own(r) if r.cols.iter().flatten().any(|(c, _)| c == n)));
+    for item in items {
+        let SelectItem::ExprWithAlias { alias, .. } = item else { continue };
+        let name = ident(alias);
+        if whole.contains(&name) {
+            let free = (1..).map(|n| format!("{name}_{n}")).find(|n| !given(n) && whole.insert(n.clone()));
+            *alias = ident_for(&free.unwrap_or(name));
+        }
+    }
+    unknown
 }
 
 /// The rewrite's walk of one statement, a query at a time: what its FROM shows, then every name read over it.
@@ -593,7 +613,7 @@ impl Rewrite<'_> {
         }
         let shown = self.scopes.pop().unwrap_or_default();
         if shared {
-            spread(&mut items, &shown);
+            self.wrote.wanting |= spread(&mut items, &shown, &aliased);
         }
         (s.projection, s.from) = (items, from);
         if shared {
@@ -892,6 +912,8 @@ mod tests {
             // (a relation's own column of the name beside the COALESCE, which DataFusion takes only by another name)
             ("SELECT l.*, k FROM l FULL JOIN r USING (k)", "SELECT l.a, l.k, l.x, COALESCE(l.k, r.k) AS \"k_1\" FROM l FULL JOIN r USING(k)"),
             ("SELECT * FROM l FULL JOIN r USING (k), big", "SELECT COALESCE(l.k, r.k) AS k, l.* EXCLUDE (k), r.* EXCLUDE (k), big.k AS \"k_1\", big.w FROM l FULL JOIN r USING(k), big"),
+            // (a relation with the name twice can't be written out by it: it keeps its `*`, and the COALESCE takes the other name)
+            ("SELECT * FROM (SELECT * FROM l CROSS JOIN c) AS q JOIN (r FULL JOIN big USING (k)) ON true", "SELECT q.*, COALESCE(r.k, big.k) AS k_1, r.* EXCLUDE (k), big.* EXCLUDE (k) FROM (SELECT * FROM l CROSS JOIN c) AS q JOIN (r FULL JOIN big USING(k)) ON true"),
             // (ORDER BY reads the answer's column first, and the FROM's inside an expression or by a DISTINCT ON)
             ("SELECT b AS k FROM l RIGHT JOIN r USING (k) ORDER BY k, k + 1", "SELECT b AS k FROM l RIGHT JOIN r USING(k) ORDER BY k, r.k + 1"),
             ("SELECT DISTINCT ON (k) k, b FROM l RIGHT JOIN r USING (k) ORDER BY k, b DESC", "SELECT DISTINCT ON (r.k) r.k, b FROM l RIGHT JOIN r USING(k) ORDER BY r.k, b DESC"),
@@ -928,6 +950,7 @@ mod tests {
             ("SELECT * FROM l NATURAL RIGHT JOIN g(1)", "g(1)", "SELECT \"g\".k, l.* EXCLUDE (k), \"g\".* EXCLUDE (k) FROM l NATURAL RIGHT JOIN g(1)"),
             ("SELECT k FROM f AS e JOIN g(1) AS q ON true RIGHT JOIN l USING (k)", "f AS e; g(1) AS q", "SELECT l.k FROM f AS e JOIN g(1) AS q ON true RIGHT JOIN l USING(k)"),
             ("SELECT * EXCLUDE (p) FROM l RIGHT JOIN f AS e USING (k)", "f AS e", "SELECT e.k, l.* EXCLUDE (k), e.* EXCLUDE (k, p) FROM l RIGHT JOIN f AS e USING(k)"),
+            ("SELECT * FROM l FULL JOIN r USING (k), f AS e", "f AS e", "SELECT COALESCE(l.k, r.k) AS k, l.* EXCLUDE (k), r.* EXCLUDE (k), e.k AS \"k_1\", e.p FROM l FULL JOIN r USING(k), f AS e"),
             ("SELECT (SELECT max(q) FROM g(1) WHERE k = q) FROM l RIGHT JOIN r USING (k)", "g(1)", "SELECT (SELECT max(q) FROM g(1) WHERE r.k = q) FROM l RIGHT JOIN r USING(k)"),
         ] {
             let mut told = told();
