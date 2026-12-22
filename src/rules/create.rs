@@ -218,7 +218,7 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
 
 // ---------------------------------------------------------------- identity columns (`seq.rs`)
 
-pub use crate::table_record::{Identity, Opt};
+pub use crate::table_record::{identity_default, Identity, Opt};
 pub use crate::sequencer::{options_sql, shape, Shape};
 
 /// The parser's options (an identity column's), checked.
@@ -369,10 +369,6 @@ pub fn identity_sequence(table: &str, column: &str) -> String {
     let (schema, t) = crate::text::split(table);
     crate::text::join(schema, &format!("{t}_{column}_seq"))
 }
-
-/// The DEFAULT of an identity column that counts in `sequence`: `nextval('…')`, the name as SQL reads it back (a capital's part
-/// in double quotes, as Postgres writes it), its quotes doubled.
-pub fn identity_default(sequence: &str) -> String { format!("nextval('{}')", crate::text::name_text(sequence).replace('\'', "''")) }
 
 // ---------------------------------------------------------------- types (`types.rs`)
 

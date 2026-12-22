@@ -5,7 +5,7 @@
 //! moment it is durable, and they lay those changes over their own (slightly behind) view of the
 //! catalog: every node sees a commit within milliseconds, while the bucket stays the source of truth.
 use anyhow::{bail, Context, Result};
-use crate::table_record::{Enum, Finish, Identity};
+use crate::table_record::{identity_default, Enum, Finish, Identity};
 use bytes::Bytes;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -656,12 +656,20 @@ impl Record {
     /// The list, written as it or not.
     fn new(list: Stored, listed: bool) -> Record { Record { list, listed, ..Default::default() } }
 
-    /// A decoded entry's: the list it was written as, or the list of its format 5's fields.
+    /// A decoded entry's: the list it was written as, or the list of its format 5's fields. An identity column's DEFAULT is made
+    /// from the sequence it counts in, whatever text the entry keeps: older builds left a name with capitals unquoted there
+    /// (`nextval('Mx_id_seq')`), which SQL reads as another sequence's.
     fn read(list: Option<Stored>, m: Made) -> Record {
-        match list {
+        let mut r = match list {
             Some(list) => Record::new(list, true),
             None => Record::of(m),
+        };
+        for c in &mut r.list.columns {
+            if let (Some(i), Some(default)) = (c.identity.as_ref().filter(|i| !i.sequence.is_empty()), &mut c.default) {
+                *default = identity_default(&i.sequence);
+            }
         }
+        r
     }
 
     /// The column stored as `stored`: looked through, or found by its index on a wide table.
@@ -7305,6 +7313,23 @@ pub(crate) mod tests {
         }
         println!("{entries} entries of {} releases: {releases:?}", releases.len());
         assert!(releases.contains("0.22.0") && releases.len() >= 10 && entries >= 100, "{releases:?}, {entries} entries");
+    }
+
+    /// An identity column's DEFAULT is read from the sequence it counts in, whichever shape the entry has (`Record::read`): an
+    /// older build left a name with capitals unquoted there, which SQL reads as another's. A DEFAULT of one's own stays as written.
+    #[test]
+    fn an_identitys_default_is_read_from_its_sequence() {
+        let own = "nextval('Mx_Id_seq')".to_string();
+        let made = Made {
+            columns: vec![("Id".into(), "Int64".into()), ("n".into(), "Int64".into())],
+            defaults: [("Id".to_string(), own.clone()), ("n".to_string(), own)].into(),
+            identity: [("Id".to_string(), Identity { sequence: "Mx_Id_seq".into(), ..Default::default() })].into(),
+            ..Default::default()
+        };
+        for r in [Record::read(None, made.clone()), Record::read(Some(Stored::of(&made)), Made::default())] {
+            let defaults: Vec<Option<&str>> = r.list.columns.iter().map(|c| c.default.as_deref()).collect();
+            assert_eq!(defaults, [Some("nextval('\"Mx_Id_seq\"')"), Some("nextval('Mx_Id_seq')")]);
+        }
     }
 
     fn old_entry_reads_as_before(at: &str, raw: &serde_json::Value) {

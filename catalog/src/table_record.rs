@@ -275,6 +275,10 @@ pub struct Identity {
     pub sequence: String,
 }
 
+/// The DEFAULT of an identity column that counts in `sequence`: `nextval('…')`, the name as SQL reads it back (a capital's part
+/// in double quotes, as Postgres writes it), its quotes doubled.
+pub fn identity_default(sequence: &str) -> String { format!("nextval('{}')", crate::text::name_text(sequence).replace('\'', "''")) }
+
 /// One option as written (`INCREMENT BY 2`, `NO MAXVALUE`, `AS integer`); a later one of a kind wins.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
