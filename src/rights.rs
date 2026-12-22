@@ -245,6 +245,46 @@ pub fn said_to(scope: &Scope, e: datafusion::error::DataFusionError) -> datafusi
     }
 }
 
+/// `e`, as `scope` is told it. Where a write broke a constraint, what stands after the constraint's name (a key's columns and the
+/// row's values of them, a CHECK's condition) is for one who may read what it names, as Postgres gives its DETAIL: a key's
+/// columns, and the table a FOREIGN KEY asks one it knows is there; every column, for a condition.
+pub fn broken(scope: &Scope, e: anyhow::Error) -> anyhow::Error {
+    let Some(about) = crate::codes::about(&e).filter(|_| !scope.whole()).cloned() else { return e };
+    let Some(named) = about.constraint.as_ref().map(|c| format!("\"{c}\"")) else { return e };
+    let said = crate::codes::words(&e);
+    let Some((before, why)) = said.split_once(&format!("{named}: ")) else { return e };
+    let parent = why.rsplit_once("is not present in table \"").and_then(|(_, t)| t.strip_suffix('"'));
+    let reads = match why.strip_prefix("Key (").and_then(|key| key.split_once(")=(")) {
+        Some((key, _)) => scope.reads(&about.table, key.split(", ")) && parent.is_none_or(|t| scope.knows(t)),
+        None => why.starts_with("MATCH FULL") || scope.reads_all(&about.table),
+    };
+    match reads {
+        true => e,
+        false => about.on(crate::codes::coded(crate::codes::of(&e), format!("{before}{named}"))),
+    }
+}
+
+/// Does SQL text `text` name any of `columns` (by its words, as a CHECK's `conkey` is read; one that is no word, `"card number"`,
+/// as it is quoted)?
+pub fn names_any(text: &str, columns: &[String]) -> bool {
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    columns.iter().any(|c| match c.chars().all(word) {
+        true => text.split(|ch: char| !word(ch)).any(|w| c.eq_ignore_ascii_case(w)),
+        false => text.contains(&crate::text::quoted(c)),
+    })
+}
+
+/// Does an error's `text` name the column `name` as DataFusion writes one: with its table (`s.t.pay`), or past a `.` or a
+/// quote (`p.pay`, `'pay'`), or as a `field name pay`? A bare word of it may be a word like any other.
+pub fn says_column(text: &str, table: Option<&str>, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let found = table.map_or_else(|| name.to_string(), |t| format!("{t}.{name}"));
+    text.match_indices(&found).any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + found.len()..]);
+        !after.starts_with(part) && (table.is_some() && !before.ends_with(part) || before.ends_with(['.', '"', '\'', '`']) || before.ends_with("field name "))
+    })
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.text) }
 }
@@ -855,6 +895,24 @@ mod tests {
     }
 
     fn said(r: Result<(), Refusal>) -> String { r.err().map(|r| r.text).unwrap_or_else(|| "ok".into()) }
+
+    /// An error names a column where DataFusion wrote one (`says_column`): by its table's name, an alias's or in quotes, never
+    /// by a word that is spelled as it.
+    #[test]
+    fn a_column_is_told_from_a_word() {
+        for (text, table, named) in [
+            ("column \"crm.t.pay\" must appear in the GROUP BY clause", Some("crm.t"), true),
+            ("Too many columns! The subquery should only return one column: t.id, t.pay", Some("t"), true),
+            ("column \"s.pay\" must appear in the GROUP BY clause", None, true),
+            ("Incompatible inputs for Union on column 'pay'", None, true),
+            ("Schema error: Ambiguous reference to unqualified field name pay", None, true),
+            ("one of the rows to pay is short", None, false),
+            ("t.payroll is short, last.pay is not", Some("t"), false),
+            ("t.payroll is short", None, false),
+        ] {
+            assert_eq!(says_column(text, table, "pay"), named, "{text}");
+        }
+    }
 
     /// A privilege is kept as the word a grant always kept (users' files read as before), shown in upper case, and a word
     /// no core privilege names is an extension kind's own.

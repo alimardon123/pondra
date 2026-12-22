@@ -1096,10 +1096,7 @@ impl Backend {
             None => "SELECT 1".into(), // (a write's says no step below it)
         };
         let ctx = self.session(&sql, user).await?;
-        let plan = crate::engine::planned(&ctx, &sql).await.map_err(self.err())?;
-        if query.is_some() {
-            crate::query::described(&ctx, &plan).map_err(self.err())?; // (its steps name what they read: refused as its run is, by a column its reader may not read)
-        }
+        let plan = crate::engine::planned(&ctx, &sql).await.map_err(self.err())?; // (told already that it may be: `text` ran first, `query::may_be_told`)
         crate::explain::in_postgres_json(&ctx.state(), query.map(|_| &plan), text).await.map_err(self.err())
     }
 
@@ -1248,8 +1245,8 @@ impl Backend {
     }
 
     fn err(&self) -> impl Fn(anyhow::Error) -> PgWireError + Send + Sync + 'static {
-        let shows = self.scope().shows_code();
-        move |e| worded(e, shows)
+        let scope = self.scope();
+        move |e| worded(crate::rights::broken(&scope, e), scope.shows_code())
     }
 
     /// The name this connection's statements run under, as `current_user` and the catalog say it: the name it gave, or, when
@@ -3727,14 +3724,15 @@ impl Backend {
             true => nulled(sql),
             false => bound(sql, values).map_err(self.err())?,
         };
-        let schema = match crate::statement::described_here(&self.app, &probe, &self.scope()).await.map_err(self.err())? {
+        // (planned as the statement the client sent: a refusal names the columns that one names, `script::asked`)
+        let schema = match crate::authored::door(client, crate::statement::described_here(&self.app, &probe, &self.scope())).await.map_err(self.err())? {
             // (FETCH's columns are its cursor's, which a DECLARE may change: asked each time)
             Described::Cursor(columns) => return Ok((columns.map_or(vec![], |s| described(&s, &[], format)), Columns::Each)),
             Described::Count | Described::Nothing | Described::Runs => return Ok((vec![], Columns::None)), // (a transaction's word sends none)
             Described::Said(schema) | Described::Rows(schema) => schema,
             Described::Query(text) => {
                 let text = crate::sys::planned(&text).map_err(self.err())?;
-                let ctx = self.session(&text, "").await?;
+                let ctx = crate::authored::door(client, self.session(&text, "")).await?;
                 match planned_schema(&ctx, &text).await {
                     Ok(schema) => schema,
                     Err(e) => {

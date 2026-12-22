@@ -56,6 +56,9 @@ pub fn door<T>(sql: &str, f: impl std::future::Future<Output = T>) -> impl std::
     }
 }
 
+/// The statement being run, as it was sent; none outside one.
+pub(crate) fn text() -> Option<Arc<str>> { SENT.try_with(|s| s.clone()).ok() }
+
 /// The query of `CREATE [OR REPLACE] [MATERIALIZED] VIEW name … AS query` as the statement being run wrote it, `query`
 /// as it reads. When the text sent makes `name` more than once (a script), the one that reads as `query`, else none.
 pub fn candidate(name: &str, materialized: bool, query: &str) -> Option<String> {

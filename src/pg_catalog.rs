@@ -8,7 +8,7 @@
 //! looks a table up and then asks about its columns by oid gets the same table.
 use crate::path::{Fam, Visible};
 use crate::pg_functions::{int_arg, text_arg, texts_out};
-use crate::rights::Privilege;
+use crate::rights::{names_any, Privilege};
 use crate::type_names::{arrays, format_type, pg_of, schema, PgType, TYPES};
 use crate::store::{Lake, TableMeta};
 use crate::users::On;
@@ -848,6 +848,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     // (`ddl::seen`, invariant 382). Postgres's pg_class names every table; Pondra names none its reader may not read,
     // so a BI tool's table list is the user's.
     let mut hidden: BTreeMap<u32, Vec<String>> = BTreeMap::new(); // (each relation's columns its reader may not read)
+    let mut unseen = std::collections::HashSet::new(); // (the sequences that identity columns its reader may not see count by: one's name says its table's and its column's)
     let mut rights = Rights { attached: attached.map(String::from), ..Rights::of(scope.clone()) };
     if !scope.whole() {
         // (a lake attached here, under `USE`, is read by the grants naming its tables, `l.t`, as its reads are: 11-09 audit L1)
@@ -856,6 +857,8 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
                 let name = crate::text::join(&r.schema, &r.name);
                 if attached.map_or_else(|| scope.knows(&name), |db| scope.knows_named(&format!("{db}.{name}"))) {
                     rights.unread.push((r.oid, r.schema.clone(), r.name.clone()));
+                } else {
+                    unseen.extend(r.identity.values().map(|i| i.sequence.clone()));
                 }
                 false
             }
@@ -875,6 +878,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
                 r.constraints.retain(|c| !c.columns.iter().any(|k| gone.contains(k)));
                 r.checks.retain(|(_, cond)| !names_any(cond, &gone));
                 r.comments.retain(|c, _| these.contains(c));
+                unseen.extend(r.identity.iter().filter(|(c, _)| !these.contains(*c)).map(|(_, i)| i.sequence.clone()));
                 r.identity.retain(|c, _| these.contains(c));
                 r.typed.retain(|c, _| these.contains(c));
                 hidden.insert(r.oid, gone);
@@ -898,11 +902,14 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
         rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'v', read_as_view: false, columns: vec![], key: vec![], key_name: String::new(), sql: Some(sql), identity: Default::default(), constraints: vec![], checks: vec![], typed: BTreeMap::new(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
     }
     // Sequences (`sq/`): relations of their own, which an identity column counts by. One whose options
-    // don't make sense (none can be made) is left out.
+    // don't make sense (none can be made) is left out, and one of a column its reader may not see (`unseen`).
     let mut sequences = vec![];
     for (k, seq) in lake.cat.scan::<crate::seq::Sequence>("sq/", "sq0").await? {
         let Ok(shape) = crate::seq::shape(&seq.declared) else { continue };
         let name = &k[3..];
+        if unseen.contains(name) {
+            continue;
+        }
         let (schema, short) = crate::text::split(name);
         sequences.push(SeqRel { oid: oid("sq", name), lake_name: name.into(), schema: schema.into(), name: short.into(), table: crate::seq::table_of(&seq).map(String::from), shape, last: seq.called.then_some(seq.last) });
     }
@@ -1208,15 +1215,6 @@ fn i8(v: i64) -> ScalarValue { ScalarValue::Int64(Some(v)) }
 fn n() -> ScalarValue { ScalarValue::Null }
 /// A timestamp with time zone, as `timestamptz` columns are typed.
 fn timestamptz() -> DataType { DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())) }
-/// Does SQL text `text` name any of `columns` (by its words, as a CHECK's `conkey` is read; one that is no word, `"card number"`,
-/// as it is quoted)?
-fn names_any(text: &str, columns: &[String]) -> bool {
-    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
-    columns.iter().any(|c| match c.chars().all(word) {
-        true => text.split(|ch: char| !word(ch)).any(|w| c.eq_ignore_ascii_case(w)),
-        false => text.contains(&crate::text::quoted(c)),
-    })
-}
 
 /// Columns' places in a relation, numbered from 1 (0: not one of its columns).
 fn at_of(r: &Rel, columns: &[String]) -> Vec<i16> { columns.iter().map(|c| r.columns.iter().position(|(n, ..)| n == c).map_or(0, |p| p as i16 + 1)).collect() }

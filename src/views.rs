@@ -3831,6 +3831,14 @@ fn span(rows: &[RecordBatch], c: &str, within_secs: u64) -> Option<(i64, i64)> {
     Some((lo? - w, hi? + w))
 }
 
+/// The columns of `table` that `scope`, granted some of them, may not read, by SQL's names (`shown`: the table's, as a grant
+/// names it).
+async fn unread(lake: &Lake, table: &str, shown: &str, scope: &crate::rights::Scope) -> Result<Vec<String>> {
+    let Some(these) = scope.columns(shown).flatten() else { return Ok(vec![]) };
+    let columns = lake.cat.meta(&table_key(table)).await?.map_or_else(Vec::new, |m| m.sql_columns());
+    Ok(columns.into_iter().map(|(c, _)| c).filter(|c| !these.contains(c)).collect())
+}
+
 /// `pondra.flows` (a row per materialized view: what it follows, its kind, what else it reads,
 /// its checks, and `error`: the last error of its runs on the node that runs them, once two
 /// in a row failed; NULL while they work; `why`: its newest run's pick (by key, whole, a span…) on the node that paces
@@ -3885,7 +3893,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
         ("follows", s(&|_, (_, v)| code_for_caller(scope, || v.join.as_ref().map_or_else(|| crate::rerun::follows(v).join(", "), |j| j.tables.join(", "))))),
         ("kind", s(&|i, _| Some(kinds[i].to_string()))),
         ("refresh", s(&|_, (_, v)| Some(v.rerun.as_ref().map_or("incremental", |r| if r.full.is_some() { "full" } else { "by key" }).to_string()))),
-        ("reason", s(&|_, (_, v)| v.rerun.as_ref().map(|b| b.reason.clone()))),
+        ("reason", s(&|_, (_, v)| code_for_caller(scope, || v.rerun.as_ref().map(|b| b.reason.clone())).flatten())), // (it names what the query reads, as `how` does)
         ("how", { // (G1f: each node of its plan, top down, with its rule; NULL for a view with none, and for a reader who can't see its code: the plan's shape is its code's, 12-11 audit L7)
             let mut how = datafusion::arrow::array::ListBuilder::new(datafusion::arrow::array::StringBuilder::new());
             for (_, v) in &views {
@@ -3911,7 +3919,8 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
     type Row = (String, Expect, Option<i64>, Option<bool>, &'static str);
     let mut all: Vec<Row> = vec![];
     for (n, v) in &views {
-        for x in &v.expect {
+        let gone = unread(lake, n, v.shown(n), scope).await?;
+        for x in v.expect.iter().filter(|x| !crate::rights::names_any(&x.check, &gone)) {
             let whole = !x.id.is_empty(); // (a view's whole-table rules alone have ids: its other checks count under its filling's)
             let holds = match whole && counted(n, v) {
                 true => whole_holds(lake, n, x, upto, scope).await?,
@@ -3925,8 +3934,13 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
     let tables = crate::store::TABLES.all(&lake.cat).await?.into_iter().filter(|(_, m)| !m.expect.is_empty() || !m.checks.is_empty() || m.constraints.iter().any(|c| c.kind == crate::constraints::Kind::ForeignKey));
     for (n, m) in tables.filter(|(n, _)| !crate::sys::hidden(n) && scope.sees(crate::rights::Object::Table(n))) {
         let counts = scope.whole() || scope.reads_all(&n);
+        // (one that names a column its reader may not read, or a table they may not, is in no listing: its name says it too)
+        let gone = unread(lake, &n, &n, scope).await?;
+        let reads = |t: &str| scope.sees(crate::rights::Object::Table(&crate::text::join(crate::text::split(t).0, crate::text::split(t).1)));
+        let unseen: Vec<&str> = m.constraints.iter().filter(|c| c.references.as_ref().is_some_and(|(parent, _)| !reads(parent))).map(|c| c.name.as_str()).collect();
+        let told = |x: &Expect| !crate::rights::names_any(&x.check, &gone) && !unseen.contains(&x.name.as_str());
         let must = m.checks.iter().map(|(name, check)| (Expect { name: name.clone(), check: check.clone(), on: OnViolation::Fail, id: String::new() }, 0));
-        for (x, c) in must.chain(m.expect.iter().map(|x| (x.clone(), count(&x.id, x)))) {
+        for (x, c) in must.chain(m.expect.iter().map(|x| (x.clone(), count(&x.id, x)))).filter(|(x, _)| told(x)) {
             let whole = crate::rules::whole::is_whole(&x);
             let holds = match whole && counts {
                 true => whole_holds(lake, &n, &x, upto, scope).await?,
@@ -3937,14 +3951,14 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
         }
         // (its links, each counted under its own id, its condition its clause: as a write sees them, `to_rules`)
         if m.links().next().is_some() {
-            for x in m.to_rules()?.links.into_iter().map(|l| l.rule) {
+            for x in m.to_rules()?.links.into_iter().map(|l| l.rule).filter(&told) {
                 let (c, on) = (count(&x.id, &x), x.on.word());
                 all.push((n.clone(), x, counts.then_some(c), None, on));
             }
         }
         // (a FOREIGN KEY made before links (`on` None, Q1): 'unchecked', no count; a materialized view's are its facts,
         // never checked by design, and not listed)
-        let unchecked: Vec<Expect> = m.constraints.iter().filter(|c| c.kind == crate::constraints::Kind::ForeignKey && c.on.is_none()).map(|c| Expect { name: c.name.clone(), check: m.clause_of(c), on: OnViolation::Keep, id: String::new() }).collect();
+        let unchecked: Vec<Expect> = m.constraints.iter().filter(|c| c.kind == crate::constraints::Kind::ForeignKey && c.on.is_none()).map(|c| Expect { name: c.name.clone(), check: m.clause_of(c), on: OnViolation::Keep, id: String::new() }).filter(&told).collect();
         if !unchecked.is_empty() && !crate::facts::is_view(lake, &n).await? {
             all.extend(unchecked.into_iter().map(|x| (n.clone(), x, None, None, "unchecked")));
         }

@@ -287,16 +287,19 @@ pub(crate) fn guarded<S: Stream>(flag: Arc<AtomicBool>, s: S) -> impl Stream<Ite
 
 /// An error a door says: an error of its own kind (`code`: Postgres's SQLSTATE). Flight's statements fail as `anyhow::Error`s,
 /// whose code `flight::Worded::status` turns into the gRPC code and `x-pondra-sqlstate`.
-pub trait Refusal {
+pub trait Refusal: Sized {
     fn refusal(code: &'static str, message: String) -> Self;
     /// The SQLSTATE of an error a statement failed with, for its span (`telemetry::statement_ended`); None where it has none.
     fn sqlstate(&self) -> Option<String>;
+    /// This, as `scope`, its asker's, is told it (`rights::broken`).
+    fn told(self, scope: &crate::rights::Scope) -> Self;
 }
 
 impl Refusal for anyhow::Error {
     // (coded, so HTTP, MCP and Flight answer the code too: a timeout is 57014 at every door, as Postgres's says, not XX000)
     fn refusal(code: &'static str, message: String) -> Self { crate::codes::coded(code, message) }
     fn sqlstate(&self) -> Option<String> { Some(crate::codes::of(self).to_string()) }
+    fn told(self, scope: &crate::rights::Scope) -> Self { crate::rights::broken(scope, self) }
 }
 
 #[cfg(feature = "doors")]
@@ -308,6 +311,7 @@ impl Refusal for pgwire::error::PgWireError {
             _ => None,
         }
     }
+    fn told(self, _: &crate::rights::Scope) -> Self { self } // (told as its door worded it: `pg::Backend::err`)
 }
 
 /// A statement dropped before it ended, its client gone (a Stop, a closed tab, a timeout): a row of
@@ -356,6 +360,7 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
         }
     }))))))
     .await;
+    let out = out.map_err(|e| match by { Some(by) => e.told(&by.scope), None => e });
     if out.is_ok() {
         crate::landing::ended();
     }

@@ -136,6 +136,11 @@ pub(crate) async fn keys(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn
         asked.push(name.clone());
         for c in crate::facts::key_facts_in(lake, &name).await?.unwrap_or_default().into_iter().filter(crate::monitors::countable) {
             let reads = |t: &str| scope.whole() || scope.reads_all(t);
+            // (a key over a column its reader may not read, or to a table or a column they may not, is in no listing: its name says it)
+            let these = |t: &str, columns: &[String]| scope.columns(t).is_some_and(|c| c.is_none_or(|c| columns.iter().all(|k| c.contains(k))));
+            if !these(&name, &c.columns) || c.references.as_ref().is_some_and(|(p, k)| !these(&crate::text::join(crate::text::split(p).0, crate::text::split(p).1), k)) {
+                continue;
+            }
             let counts = reads(&name) && c.references.as_ref().is_none_or(|(p, _)| reads(p));
             let key = (name.clone(), c.name.clone());
             let (last, count) = newest.get(&key).copied().map_or((None, None), |(last, counted)| (Some(last), counted));

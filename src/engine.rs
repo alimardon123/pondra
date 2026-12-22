@@ -869,7 +869,7 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     let plan = planned.map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
         let names = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys());
-        let e = crate::rights::said_to(&crate::rights::Scope::of_session(state.config()), crate::dialect_fns::hinted(e, names.map(String::as_str)));
+        let e = crate::query::said(state, crate::dialect_fns::hinted(e, names.map(String::as_str)));
         let rewords = crate::registry::get().find::<Rewords>().map_or(&[][..], |r| &r.0[..]);
         rewords.iter().find_map(|r| r(&e, sql)).unwrap_or_else(|| anyhow::Error::new(e))
     })?;
@@ -1019,6 +1019,9 @@ pub async fn run(ctx: &SessionContext, plan: LogicalPlan) -> anyhow::Result<data
 /// (CREATE VIEW, SET, PREPARE…, which it runs itself); any other plan is a query, its frame on `state` (the copy it was
 /// planned with, not a second one), then `text_unions` as `run` gives it.
 async fn run_planned(ctx: &SessionContext, plan: LogicalPlan, state: datafusion::execution::SessionState) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    if let LogicalPlan::Explain(e) = &plan {
+        crate::query::may_be_told(&state, &e.plan)?; // (every door's, in each of its forms: its steps name what they read, so it is refused as its query's run is)
+    }
     match plan {
         LogicalPlan::Ddl(_) | LogicalPlan::Statement(_) => run(ctx, plan).await,
         plan => Ok(text_unions(datafusion::dataframe::DataFrame::new(state, plan))?),

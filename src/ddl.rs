@@ -3505,7 +3505,7 @@ pub(crate) async fn seen_edges(lake: &Lake, scope: &crate::rights::Scope) -> Res
                 k
             }
         };
-        if !depends_seen(lake, scope, e.name.as_deref(), kind, reader, reader_kind) {
+        if !depends_seen(lake, scope, e.name.as_deref(), kind, reader, reader_kind) || reader_kind == "index" && !scope.whole() && crate::index::unread(lake, reader, scope).await? {
             continue;
         }
         rows.push(SeenEdge { name: e.name, kind, reader: reader.to_string(), reader_kind, how: e.how });
@@ -3531,7 +3531,7 @@ pub async fn depends_tables(lake: &Lake, text: &str, scope: &crate::rights::Scop
 /// view or materialized view when the scope may read it, `sees` or `sees_named` for another lake's; a function or task for anyone,
 /// as `pondra.objects` lists them to every scope; nothing it can't name a kind for, unless it may read it as a table), and its
 /// reader the same way (a view or materialized view by `sees`; a share for a whole scope only, as `pondra.objects` shows a share's
-/// tables to the lake's admin; an index is its table's, which the name is).
+/// tables to the lake's admin; an index is its table's, which the name is, and `seen_edges` asks of its columns).
 fn depends_seen(lake: &Lake, scope: &crate::rights::Scope, name: Option<&str>, kind: Option<&str>, reader: &str, reader_kind: &str) -> bool {
     use crate::rights::Object;
     let name_seen = name.is_none_or(|n| seen_by(lake, scope, n, kind));
