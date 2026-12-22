@@ -1019,7 +1019,7 @@ fn deal_manifests(parts: &mut [Part], load: &mut [u64], manifests: Vec<Manifest>
 /// ranges cut at the same keys within its range (`ranges::within`), every share listing all the files, of which its scan
 /// prunes those outside its own range; a table dealt by size dealt again (`redealt`). None: its range can't be cut.
 #[cfg_attr(not(test), allow(dead_code))] // (called by the next piece: step 11a)
-fn shares(parts: &[Part], k: usize) -> Option<Vec<Vec<Part>>> {
+fn dealt_again(parts: &[Part], k: usize) -> Option<Vec<Vec<Part>>> {
     let ranged: Vec<&Part> = parts.iter().filter(|p| p.range.is_some()).collect();
     let cuts = if ranged.is_empty() { vec![] } else { crate::ranges::within(&ranged, k)? };
     let mut out: Vec<Vec<Part>> = vec![vec![]; k];
@@ -2713,7 +2713,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
 }
 
 /// Whether what `p` makes depends on its rows alone, not on the order they come in: a list of what may, not of what may not.
-/// Once a lost member's scans are dealt again (`shares`), some live members hold pieces of the first dealing and others of
+/// Once a lost member's scans are dealt again (`dealt_again`), some live members hold pieces of the first dealing and others of
 /// the second, the same rows in another order. An operator that breaks a tie by the order of its input (a window, a top K,
 /// a LIMIT, `first_value`, `array_agg`, `any_value`) would keep other rows from each, so a row would count twice or not at
 /// all; one this list doesn't know keeps the lost part whole on one stand-in, which is only slower. Not `order_sensitivity()`:
@@ -5153,7 +5153,7 @@ mod tests {
         assert_eq!(spread(&top(sales), &mut vec![]), None, "over each node's share as it is");
     }
 
-    /// A lost member's parts cut into shares (`shares`): each file, split and manifest of a table dealt by size is in exactly
+    /// A lost member's parts cut into shares (`dealt_again`): each file, split and manifest of a table dealt by size is in exactly
     /// one share (its splits in the share that lists their file), its tail is in one, and a ranged table's files are in every
     /// share, with the ranges meeting end to end.
     #[test]
@@ -5190,7 +5190,7 @@ mod tests {
             tail: Some((5, 9)),
             ..Default::default()
         };
-        let shared = shares(&[sliced, dealt], 2).expect("a cut for two shares");
+        let shared = dealt_again(&[sliced, dealt], 2).expect("a cut for two shares");
         assert_eq!(shared.len(), 2);
         let of = |table: &str| -> Vec<&Part> { shared.iter().flatten().filter(|p| p.table == table).collect() };
 
@@ -5225,7 +5225,7 @@ mod tests {
     #[tokio::test]
     async fn what_may_be_dealt_again_is_a_list() -> Result<()> {
         use datafusion::arrow::array::{ArrayRef, Int64Array};
-        async fn dealt_again(ctx: &SessionContext, sql: &str) -> Result<bool> {
+        async fn listed(ctx: &SessionContext, sql: &str) -> Result<bool> {
             Ok(by_rows(&ctx.sql(sql).await?.create_physical_plan().await?))
         }
         let ctx = SessionContext::new();
@@ -5233,15 +5233,15 @@ mod tests {
         let x: ArrayRef = Arc::new(Int64Array::from_iter_values(0..100));
         ctx.register_batch("t", RecordBatch::try_from_iter([("g", g), ("x", x)])?)?;
         let filtered = "SELECT g, sum(x), count(DISTINCT x) FROM t WHERE x > 1 GROUP BY g";
-        assert!(dealt_again(&ctx, filtered).await?, "a filter, a sum, a count of DISTINCT");
-        assert!(dealt_again(&ctx, "SELECT x FROM t ORDER BY x").await?, "an ORDER BY alone");
-        assert!(!dealt_again(&ctx, "SELECT g, row_number() OVER (ORDER BY x) FROM t").await?, "a window");
-        assert!(!dealt_again(&ctx, "SELECT g, array_agg(x) FROM t GROUP BY g").await?, "an array");
-        assert!(!dealt_again(&ctx, "SELECT g, any_value(x) FROM t GROUP BY g").await?, "any value");
-        assert!(!dealt_again(&ctx, "SELECT g, first_value(x) FROM t GROUP BY g").await?, "a first value");
-        assert!(!dealt_again(&ctx, "SELECT g, sum(DISTINCT x) FROM t GROUP BY g").await?, "a sum of DISTINCT rows");
-        assert!(!dealt_again(&ctx, "SELECT x FROM t LIMIT 5").await?, "a LIMIT");
-        assert!(!dealt_again(&ctx, "SELECT x FROM t ORDER BY x LIMIT 5").await?, "an ORDER BY with a LIMIT");
+        assert!(listed(&ctx, filtered).await?, "a filter, a sum, a count of DISTINCT");
+        assert!(listed(&ctx, "SELECT x FROM t ORDER BY x").await?, "an ORDER BY alone");
+        assert!(!listed(&ctx, "SELECT g, row_number() OVER (ORDER BY x) FROM t").await?, "a window");
+        assert!(!listed(&ctx, "SELECT g, array_agg(x) FROM t GROUP BY g").await?, "an array");
+        assert!(!listed(&ctx, "SELECT g, any_value(x) FROM t GROUP BY g").await?, "any value");
+        assert!(!listed(&ctx, "SELECT g, first_value(x) FROM t GROUP BY g").await?, "a first value");
+        assert!(!listed(&ctx, "SELECT g, sum(DISTINCT x) FROM t GROUP BY g").await?, "a sum of DISTINCT rows");
+        assert!(!listed(&ctx, "SELECT x FROM t LIMIT 5").await?, "a LIMIT");
+        assert!(!listed(&ctx, "SELECT x FROM t ORDER BY x LIMIT 5").await?, "an ORDER BY with a LIMIT");
         Ok(())
     }
 }
