@@ -748,10 +748,26 @@ pub fn written_as_read(sql: &str) -> Result<()> {
     if !ours.iter().any(rows) {
         return Ok(());
     }
-    match Parser::parse_sql(theirs.as_ref(), sql).map(crate::parsed::signed_all) {
+    match read_in(theirs.as_ref(), sql) {
         Ok(read) if read != ours => Err(crate::codes::coded("0A000", format!("this write reads otherwise in the session's SQL dialect ({name}) than Pondra reads a write, so it could change other rows than the same condition picks in a query: write each string in single quotes without backslash escapes, each name in backticks or bare, or SET datafusion.sql_parser.dialect = 'generic'"))),
         _ => Ok(()),
     }
+}
+
+/// `sql` as `theirs` reads it, but for its placeholders, read as Pondra reads them: MySQL, Hive and Teradata begin a name
+/// with `$`, so `$1` and `$day` are names to them. Pondra's reader finds a placeholder and writes its value in
+/// (`routines::bind_given`) before the session's dialect reads the text, a query's and a write's alike.
+fn read_in(theirs: &dyn datafusion::sql::sqlparser::dialect::Dialect, sql: &str) -> Result<Vec<Statement>> {
+    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+    let mut tokens = Tokenizer::new(theirs, sql).tokenize_with_location()?;
+    for t in &mut tokens {
+        let name = match &t.token {
+            Token::Word(w) if w.quote_style.is_none() && w.value.starts_with('$') => w.value.clone(),
+            _ => continue,
+        };
+        t.token = Token::Placeholder(name);
+    }
+    Ok(crate::parsed::signed_all(Parser::new(theirs).with_tokens_with_locations(tokens).parse_statements()?))
 }
 
 /// Whether the session's dialect (`dialect`) would read the string value `s`, written into a text as Pondra's own SQL
@@ -1239,6 +1255,27 @@ mod tests {
             let refused = set(&s, "language", "cobol".into()).unwrap_err();
             assert_eq!(crate::codes::of(&refused), "22023");
             assert!(refused.to_string().contains("(the languages are pondra (Pondra's SQL) or spark (Spark SQL))"), "{refused}");
+        });
+        at.end(&s);
+    }
+
+    /// A write with placeholders is taken where the session's dialect begins a name with `$` (MySQL, Hive), as in one that
+    /// doesn't (`read_in`): refused with words about its quotes before, though it has none. What those dialects do read
+    /// otherwise beside one is refused still.
+    #[tokio::test]
+    async fn a_write_s_placeholders_are_placeholders_in_every_dialect() {
+        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+            for d in ["mysql", "hive", "postgresql"] {
+                set(&s, DIALECT, d.into()).unwrap();
+                for sql in ["DELETE FROM t WHERE name = $1", "UPDATE t SET name = $1 WHERE name IN ($2, 'a')", "INSERT INTO t VALUES ($1, 'a')", "DELETE FROM t WHERE name < $top"] {
+                    written_as_read(sql).unwrap_or_else(|e| panic!("{d}, {sql}: {e:#}"));
+                }
+            }
+            set(&s, DIALECT, "mysql".into()).unwrap();
+            for sql in [r#"DELETE FROM t WHERE name = $1 OR name = "a""#, r"UPDATE t SET name = $1 WHERE name = 'a\\b'", "DELETE FROM t WHERE name = $a$b$a$"] {
+                assert_eq!(crate::codes::of(&written_as_read(sql).expect_err(sql)), "0A000", "{sql}");
+            }
         });
         at.end(&s);
     }

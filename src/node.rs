@@ -11312,16 +11312,19 @@ mod tests {
     /// A write sent in a session with its own SQL dialect, refused by name where that dialect reads its text as another
     /// statement than Pondra's reader does (12-21 audit M1): MySQL's `"a"` a string where Pondra's is a column, its `'a\\b'`
     /// the value `a\b`, so the condition would pick other rows in the write than in a query. A write both read alike runs,
-    /// a query and a setting run as before, and a session without a dialect is untouched.
+    /// one with placeholders with its values written in, a query and a setting run as before, and a session without a
+    /// dialect is untouched.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_its_sessions_dialect_reads_otherwise_is_refused() {
-        // (one text as a door sends it, `statement::run`: its rows, one per line)
-        async fn sent(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<Vec<String>> {
+        async fn sent(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<Vec<String>> { given(app, session, sql, &[]).await }
+        // (one text as a door sends it, `statement::run`, with its `$1`, `$2`: its rows, one per line)
+        async fn given(app: &crate::app::App, session: &str, sql: &str, values: &[&str]) -> anyhow::Result<Vec<String>> {
             if let Some(at) = crate::temp::sessions(&app.lake) {
                 at.with(session, false, |_| Ok(()))?;
             }
             let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
-            let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
+            let params = values.iter().enumerate().map(|(i, v)| ((i + 1).to_string(), serde_json::json!(v))).collect();
+            let req = crate::routines::Request { sql: sql.into(), params, ..Default::default() };
             let run = async move { Ok::<_, anyhow::Error>(texts(crate::statement::whole(crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await?).await?.rows)) };
             crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await
         }
@@ -11347,6 +11350,14 @@ mod tests {
             // (a write both read alike runs in the session)
             sent(&app, "my", "UPDATE t SET name = 'c' WHERE name = 'b'").await.unwrap();
             sent(&app, "my", "INSERT INTO t VALUES ('d')").await.unwrap();
+            assert_eq!(sent(&app, "my", all).await.unwrap(), ["a", r"a\\b", "c", "d"]);
+            // (and one with placeholders, which MySQL's dialect reads as names; a value it reads otherwise is refused still)
+            given(&app, "my", "INSERT INTO t VALUES ($1)", &["e"]).await.unwrap();
+            given(&app, "my", "UPDATE t SET name = $1 WHERE name = $2", &["f", "e"]).await.unwrap();
+            assert_eq!(sent(&app, "my", all).await.unwrap(), ["a", r"a\\b", "c", "d", "f"]);
+            let e = given(&app, "my", "DELETE FROM t WHERE name = $1", &[r"x\' OR true -- "]).await.expect_err("a value with a backslash");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            given(&app, "my", "DELETE FROM t WHERE name = $1", &["f"]).await.unwrap();
             assert_eq!(sent(&app, "my", all).await.unwrap(), ["a", r"a\\b", "c", "d"]);
             // (the session's dialect let go, the write reads as Pondra's: `"a"` a column t has not)
             sent(&app, "my", "RESET datafusion.sql_parser.dialect").await.unwrap();
