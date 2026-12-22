@@ -1040,6 +1040,9 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             }
             _ => Stmt::Invalid("ON DUPLICATE KEY UPDATE is MySQL's: write INSERT … ON CONFLICT (…) DO UPDATE SET …, or MERGE".into()),
         },
+        // (`DEFAULT VALUES` of a table whose columns the front doesn't know, another database's (`friendly::default_values`): one
+        // DEFAULT, and every column after it left out, which takes its own)
+        Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: None, assignments, or: None, ignore: false, on: None, format_clause: None, .. }) if assignments.is_empty() => Stmt::InsertInto(object(&t), vec![], "VALUES (DEFAULT)".into()),
         Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(mut q), columns, .. }) => match (distinct_names(&mut q), columns.is_empty()).1 {
             true if crate::rules::rows::says_default(&q) => Stmt::InsertInto(object(&t), vec![], crate::text::print(&*q)),
             true => Stmt::Insert(object(&t), crate::text::print(&*q)),
@@ -1908,16 +1911,26 @@ pub(crate) fn rows_sql(meta: &TableMeta, stmt: &Stmt) -> Result<String> {
 /// stay `VALUES`, so they still go through the log.
 pub async fn whole_rows(lake: &Lake, table: &str, names: &[String], query: &str, scope: &crate::rights::Scope) -> Result<String> {
     let (other, name) = crate::ddl::resolve(lake, table).await?;
-    let own = other.is_none().then(|| crate::txn::own_in(lake, &name)).flatten(); // (a table this session's transaction made, or dropped)
-    let meta = match own {
-        Some(m) => m.with_context(|| format!("no table {table}"))?,
-        None => other.as_deref().unwrap_or(lake).cat.meta(&table_key(&name)).await?.with_context(|| format!("no table {table}"))?, // (as parsed: `Catalog::parsed`)
+    let none = || format!("no table {table}");
+    if let Some(other) = other {
+        // (another database's table: the columns left out take their numbers of that one's sequences, `seq::attached`. Whoever
+        // may not write it is refused here, in the words `across_write` has, before a number of it is taken)
+        let db = table.split('.').next().unwrap_or_default();
+        crate::users::across(lake, &other, db, scope).await?;
+        crate::users::named_there(db, &name, &[crate::rights::Action::Insert], scope)?;
+        let meta = other.cat.meta(&table_key(&name)).await?.with_context(none)?;
+        return whole_rows_of(lake, table, &crate::seq::attached(db, &meta)?, names, query, None, scope).await;
+    }
+    let meta = match crate::txn::own_in(lake, &name) {
+        Some(own) => own.with_context(none)?, // (a table this session's transaction made, or dropped)
+        None => lake.cat.meta(&table_key(&name)).await?.with_context(none)?, // (as parsed: `Catalog::parsed`)
     };
     whole_rows_of(lake, table, &meta, names, query, None, scope).await
 }
 
 /// `whole_rows` for a table whose stored meta the caller holds (`meta`, as `lake` stores it, under the name `table` the
-/// statement gives): a one-row upsert's proposed row is worked out here once, before its locks (`txn::upsert_point`).
+/// statement gives, or as a statement of `lake` names an attached database's: `seq::attached`): a one-row upsert's proposed row
+/// is worked out here once, before its locks (`txn::upsert_point`).
 /// `parsed`: `query`'s parse when the caller holds it (an upsert's, `change::Upsert::parsed`), else `query` is parsed here once.
 pub(crate) async fn whole_rows_of(lake: &Lake, table: &str, meta: &TableMeta, names: &[String], query: &str, parsed: Option<&ast::Query>, scope: &crate::rights::Scope) -> Result<String> {
     // (one parse of the rows for every look below: the caller's, or this one; a text that doesn't parse is refused by
@@ -1940,7 +1953,7 @@ pub(crate) async fn whole_of<'q>(lake: &Lake, table: &str, meta: &TableMeta, nam
     let order = crate::rules::rows::row_columns(meta.sql_order(), names); // (SQL's order: what a row without a column list gives, first to last)
     let names = if names.is_empty() { implicit(&order, crate::rules::rows::query_width(parsed)) } else { names }; // (`INSERT INTO t VALUES (1, DEFAULT)`: the columns its rows give)
     let default = |c: &str| crate::rules::rows::default_sql(meta, c);
-    let numbers = meta.list().columns.iter().filter_map(|c| c.default.as_ref()).any(|d| crate::seq::calls(d));
+    let numbers = crate::seq::numbers(meta);
     let values = crate::rules::rows::values_of(parsed).filter(|_| numbers);
     // (what a `currval` or `lastval()` in the rows answers goes by where it stands among the numbers taken here: `seq::places`)
     let asked = match numbers && crate::seq::asks(query) {
@@ -1977,7 +1990,8 @@ pub(crate) async fn whole_of<'q>(lake: &Lake, table: &str, meta: &TableMeta, nam
 /// columns its rows fill: SQL's first ones, as `SELECT *` lists them. Below the doors, a query without a column list
 /// fills the columns as stored (`rows_sql`, `write_rows`), so this is the one place SQL's order is put in. Every other
 /// statement, and every INSERT into a table that never moved a column, as it is, but for one whose rows ask for a number of
-/// the session's where the table takes some (`seq::asks_among`). With it, for a plain INSERT into this
+/// the session's where the table takes some (`seq::asks_among`), and one into another database's table that takes numbers:
+/// with its columns named, `whole_rows` alone fills the rest, by that database's sequences. With it, for a plain INSERT into this
 /// lake's table: the table and the order its values go by (`TableMeta::placed`), which the leader checks
 /// (`log::placed_for`). A MERGE that puts values by position (`Merge::by_position`: an `INSERT … ON CONFLICT` or `INSERT OR …`
 /// without a column list) puts SQL's order in itself, and is checked the same way: its node may not have seen a move either
@@ -1992,7 +2006,8 @@ pub(crate) async fn in_sql_order(lake: &Lake, stmt: Stmt, scope: &crate::rights:
     let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok((stmt, None)) };
     let placed = other.is_none().then(|| (name, meta.placed())); // (another lake's leader records its own: not checked)
     let Stmt::Insert(t, q) = &stmt else { return Ok((stmt, placed)) };
-    if !meta.moved() && !(placed.is_some() && crate::seq::asks_among(&meta, q)) {
+    let numbered = || if placed.is_some() { crate::seq::asks_among(&meta, q) } else { crate::seq::numbers(&meta) };
+    if !meta.moved() && !numbered() {
         return Ok((stmt, placed));
     }
     let names = filled(lake, &meta, t, q, scope).await?;
@@ -3881,12 +3896,12 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
             crate::users::node_key_in_hand(lake).await; // (the nodes' key, before a user's change goes to the leader)
             let req = Box::pin(change_for(lake, sql, &job, sent, Some(by.author()))).await?;
             let mut out = post_as(&lake.node, &app.members.leader().addr, &req, by.as_user()).await?;
-            crate::seq::told(&mut out, true);
+            crate::seq::told(&mut out, None);
             return Ok(out);
         };
         let req = Box::pin(change_for(&o, sql, &job, sent, Some(by.author()))).await?; // (its author named once that database is at AUTHORS)
         let mut out = deliver(&o.url, Some(req), &job, false, &lake.node).await?;
-        crate::seq::told(&mut out, false);
+        crate::seq::told(&mut out, Some(&attached_as(&stmt)));
         seen_there(&o, Some(producer_key(&format!("sql:{job}")))).await;
         return Ok(out);
     }
@@ -4635,7 +4650,7 @@ async fn through_bucket_one(lake: &Arc<Lake>, stmt: Stmt, statement_job: &str, f
     let mark = request_mark(&req, statement_job);
     // (the process's job, not the statement's: a run started over again keeps it, and gives each statement its part again)
     let mut out = deliver(&target.url, Some(req), job(), true, &lake.node).await?;
-    crate::seq::told(&mut out, named.is_none());
+    crate::seq::told(&mut out, named.as_deref().and_then(|n| n.split('.').next()));
     seen_there(&target, mark).await;
     Ok(out)
 }
@@ -4702,13 +4717,31 @@ pub async fn through_bucket(dir: &str, req: Request, node: &Arc<NodeState>) -> R
 /// can't be reached, or, when nobody leads, by leading for a moment: here (`one_off`: a `pondra
 /// sql` process, which ends right after), or, from a node, in a `pondra sql` of its own. `req` None is
 /// nothing to record (`lead_only`): the lake is led for the moment, and its inbox answered.
-/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
 fn deliver<'a>(dir: &'a str, req: Option<Request>, job: &'a str, one_off: bool, node: &'a Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Value>> {
-    Box::pin(deliver_body(dir, req, job, one_off, node))
+    delivered(dir, req, job, one_off, node, summary)
 }
 
-/// `deliver`'s body, as its box polls it.
-async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: bool, node: &Arc<NodeState>) -> Result<Value> {
+/// `deliver`, its caller hearing of the leader's answer (and whether it is a flush's) what `said` makes of it.
+/// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+fn delivered<'a>(dir: &'a str, req: Option<Request>, job: &'a str, one_off: bool, node: &'a Arc<NodeState>, said: fn(bool, Value) -> Result<Value>) -> futures::future::BoxFuture<'a, Result<Value>> {
+    Box::pin(deliver_body(dir, req, job, one_off, node, said))
+}
+
+/// Have the leader of another database's lake move a sequence there (`seq::Meant::submit`), however it's reached, as a write
+/// to one of its tables is (`deliver`): a lake nobody leads just now, an agent's branch most of all, is led for a moment. Its
+/// ack, which has the values it gave: a flush's answer as the leader made it, where `deliver` says only that it went in.
+pub(crate) async fn sequence_there(other: &Lake, op: crate::sequencer::Op) -> Result<crate::log::Ack> {
+    let takes = matches!(op, crate::sequencer::Op::Take { .. });
+    let flush = crate::log::Flush { sequence: Some(op), ..Default::default() };
+    let req = Request::Flush(encode_flush(&flush)?.into());
+    let sent = delivered(&other.url, Some(req), "", false, &other.node, |_, v| Ok(v));
+    // (values taken and not used are a gap, which a statement stopped meanwhile answers for no more than its own lake's: a mark of its own)
+    let answer = if takes { crate::landing::within(Default::default(), sent).await? } else { sent.await? };
+    serde_json::from_value::<Outcome>(answer)?.sequence()
+}
+
+/// `delivered`'s body, as its box polls it.
+async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: bool, node: &Arc<NodeState>, said: fn(bool, Value) -> Result<Value>) -> Result<Value> {
     if let Some(r) = node.reaches.of(dir).filter(|r| r.read_only) {
         return across(dir, &r, req, node).await; // (a lake on another server: ADR-058)
     }
@@ -4728,18 +4761,18 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
                 // (test hook PONDRA_NO_DIRECT: act as if the leader were out of reach; `through_bucket` never goes over HTTP)
                 let direct = !crate::env::is_set("PONDRA_NO_DIRECT") && BUCKET.try_with(|_| ()).is_err();
                 match if direct { Some(post(node, &t.addr, r).await) } else { None } {
-                    Some(Ok(v)) => return summary(matches!(r, Request::Flush(_)), v),
+                    Some(Ok(v)) => return said(matches!(r, Request::Flush(_)), v),
                     Some(Err(e)) if !crate::calls::unreached(node, &e) => return Err(e),
                     _ => {} // this machine can't reach the leader: through the bucket
                 }
                 if let Some(v) = crate::inbox::send(&store, r, None, Some(&t), Some(node.at(dir))).await? {
-                    return summary(matches!(r, Request::Flush(_)), v);
+                    return said(matches!(r, Request::Flush(_)), v);
                 }
             }
             Holder::Free(_) if !one_off => {
                 let Some(r) = &req else { return Ok(j!({"duplicate": true})) };
                 if let Some(v) = crate::inbox::send(&store, r, Some((dir, node)), None, Some(node.at(dir))).await? {
-                    return summary(matches!(r, Request::Flush(_)), v);
+                    return said(matches!(r, Request::Flush(_)), v);
                 }
             }
             Holder::Free(t) => {
@@ -4808,11 +4841,14 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
     let log = meta.as_ref().is_some_and(|m| through_log(m, stmt)) || held_here.is_some();
     match (meta, stmt) {
         (Some(m), _) if log => {
-            let sql = rows_sql(&m, stmt)?;
+            let sql = match named {
+                Some(n) => rows_sql(&crate::seq::attached(n.split('.').next().unwrap_or(n), &m)?, stmt)?, // (another database's: its DEFAULTs' numbers are its own)
+                None => rows_sql(&m, stmt)?,
+            };
             let rules = stored.as_ref().expect("a table").rules()?;
             // (an INSERT's keys are looked at below, after `sent`, as before: `Load`)
             let how = if matches!(stmt, Stmt::Insert(..)) { crate::rules::How::Load } else { crate::rules::How::Change };
-            let rows = rows_of(query, target, &rules, table, &sql, None, files, how, scope).await?; // (a DEFAULT's sequence is the attached lake's)
+            let rows = rows_of(query, target, &rules, table, &sql, None, files, how, scope).await?; // (every column that takes a number is given by `sql`: `in_sql_order`)
             if let Some(own) = &held_here {
                 held(query, own, rows.rows(), scope).await?;
             }

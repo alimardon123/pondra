@@ -1448,7 +1448,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("max_value", INT8), ("increment_by", INT8), ("cycle", BOOL), ("cache_size", INT8), ("last_value", INT8)],
         l.sequences.iter().map(|q| vec![s(q.schema.clone()), s(q.name.clone()), s(l.user.clone()), s(match q.shape.as_type { "SMALLINT" => "smallint", "INTEGER" => "integer", _ => "bigint" }),
             i8(q.shape.start), i8(q.shape.min), i8(q.shape.max), i8(q.shape.increment), b(q.shape.cycle), i8(q.shape.cache),
-            q.last.filter(|_| crate::seq::read_by(&l.rights.own, l.rights.takers(q.oid))).map_or_else(n, i8)]).collect());
+            q.last.filter(|_| crate::seq::read_by(&l.rights.own, l.rights.attached.as_deref(), l.rights.takers(q.oid))).map_or_else(n, i8)]).collect());
     // The views Postgres builds over those.
     let rel_rows = |kind: char| l.rels.iter().filter(move |r| r.kind == kind);
     add!("pg_tables", &[("schemaname", TEXT), ("tablename", TEXT), ("tableowner", TEXT), ("tablespace", TEXT), ("hasindexes", BOOL), ("hasrules", BOOL), ("hastriggers", BOOL), ("rowsecurity", BOOL)],
@@ -2231,14 +2231,15 @@ fn takes(kind: &str, word: &str) -> Option<Takes> {
     Some(if grants { Takes::Definer } else { takes })
 }
 
-/// Does `scope` hold what `takes` says? `granted`: on what, for a grant's; `taken`: the tables a sequence's values go into.
-fn held(scope: &crate::rights::Scope, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool, taken: &[String]) -> bool {
+/// Does `scope` hold what `takes` says? `granted`: on what, for a grant's; `taken`: the tables a sequence's values go into, of the
+/// database `db` where another's catalog is shown (`Rights::attached`).
+fn held(scope: &crate::rights::Scope, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool, db: Option<&str>, taken: &[String]) -> bool {
     use crate::rights::{may_scoped, Action, Object};
     match takes {
         Takes::Anyone => true,
         Takes::Grant(p) => granted(scope, p),
-        Takes::Nextval | Takes::Setval => crate::seq::moved_by(scope, matches!(takes, Takes::Setval), taken.iter().map(String::as_str)),
-        Takes::Stands => crate::seq::read_by(scope, taken.iter().map(String::as_str)),
+        Takes::Nextval | Takes::Setval => crate::seq::moved_by(scope, db, matches!(takes, Takes::Setval), taken.iter().map(String::as_str)),
+        Takes::Stands => crate::seq::read_by(scope, db, taken.iter().map(String::as_str)),
         Takes::Definer => may_scoped(scope, Action::Define, Object::Lake).is_ok(),
     }
 }
@@ -2325,7 +2326,7 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
                     None => *p == Privilege::Select, // (Postgres's catalog, an index or a sequence: read by anyone, written by no one)
                 };
                 let taken = l.rights.taken.get(&object).map_or(&[][..], Vec::as_slice);
-                Ok(Some(asked.iter().any(|t| held(scope, t, &granted, taken))))
+                Ok(Some(asked.iter().any(|t| held(scope, t, &granted, l.rights.attached.as_deref(), taken))))
             };
             Ok(Arc::new((0..n).map(answer).collect::<datafusion::error::Result<datafusion::arrow::array::BooleanArray>>()?))
         }));
@@ -2686,16 +2687,16 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
     let counts = ["n_live_tup", "reltuples", "pg_stat"].iter().any(|w| code.contains(w));
     // (under `USE` of an attached lake, its catalog is shown, as Postgres shows the connection's database's: its tables,
     // and its name as `table_catalog` and `current_database`'s row; the list of databases stays this node's)
-    let mut l = match crate::path::current(lake, &scope) {
+    let (mut l, other) = match crate::path::current(lake, &scope) {
         Some(p) if p.database() != p.here => {
             let db = p.database();
             let shown = crate::ddl::database(lake, db).await?.ok_or_else(|| anyhow::anyhow!("no database {db}"))?;
             let mut l = lakes(&shown, user, columns, counts, &scope, Some(db)).await?;
             l.database = db.to_string(); // (the name it is attached by here, not its own lake's folder's)
             l.databases = std::iter::once(crate::ddl::lake_name(lake)).chain(lake.attached.read().unwrap().iter().map(|(n, _)| n.clone())).collect();
-            l
+            (l, Some(shown))
         }
-        _ => lakes(lake, user, columns, counts, &scope, None).await?,
+        _ => (lakes(lake, user, columns, counts, &scope, None).await?, None),
     };
     crate::query::mark("catalog's relations listed");
     if words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
@@ -2719,9 +2720,9 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         }
         l.rights.others.entry("public".into()).or_insert_with(crate::rights::Scope::nothing);
     }
-    if ["has_sequence_privilege", "pg_sequences"].iter().any(|w| words.contains(w)) && l.rights.attached.is_none() {
-        // (an attached lake's sequence is read and moves at a node of that lake, by the grants there: from here only whoever may do everything has it)
-        let mut takers = crate::seq::all_takers(lake).await?;
+    if ["has_sequence_privilege", "pg_sequences"].iter().any(|w| words.contains(w)) {
+        // (an attached lake's sequence moves from here too, for whoever's grants name a table of it that takes from it: `seq::may_move`)
+        let mut takers = crate::seq::all_takers(other.as_deref().unwrap_or(lake)).await?;
         l.rights.taken = l.sequences.iter().map(|q| (q.oid, q.table.iter().cloned().chain(takers.remove(&q.lake_name).unwrap_or_default()).collect())).collect();
     }
     let l = Arc::new(l);
