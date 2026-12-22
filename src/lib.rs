@@ -179,6 +179,7 @@ mod true_orders;
 mod struct_nulls;
 mod zeros_in;
 mod sql_order;
+mod jsonb_order;
 mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)

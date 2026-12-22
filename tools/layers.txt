@@ -320,6 +320,7 @@ writer engine
 struct_nulls engine
 zeros_in engine
 sql_order engine
+jsonb_order engine
 zones engine
 
 # engine: Postgres's SQL, which every session speaks, a page's too (lib.rs builds it without the doors): its functions, JSON,
