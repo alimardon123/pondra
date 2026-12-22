@@ -110,6 +110,10 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "eliminate_filter" | "eliminate_limit" | "propagate_empty_relation" | "eliminate_join")) {
         *r = Arc::new(crate::query::KeepGuarded(r.clone()));
     }
+    // (a DISTINCT, a sort key, a grouping column and a join dropped for a key: one the rows do have)
+    for r in rules.iter_mut().filter(|r| crate::true_keys::BY_KEYS.contains(&r.name())) {
+        *r = Arc::new(crate::true_keys::ByKeys(r.clone()));
+    }
     let at = rules.iter().position(|r| r.name() == "push_down_filter").map_or(rules.len(), |i| i + 1);
     let ordered = crate::env::get("PONDRA_JOIN_ORDER").as_deref() != Some("0");
     rules.insert(at, Arc::new(GroupOnlyJoined));

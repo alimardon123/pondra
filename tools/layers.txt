@@ -221,6 +221,8 @@ morsels engine
 multiply engine
 once engine
 one_row engine
+true_keys engine
+whole_windows engine
 oom engine
 checked engine
 optimize engine

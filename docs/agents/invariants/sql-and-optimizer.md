@@ -270,9 +270,18 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    one part of such a join within: the others waited for ever, with nothing running (12-22: `a JOIN (SELECT … FROM small
    JOIN big …)` with both sides of the outer join hashed in parts). All parts share one table, so the first says all
    there is. `OneReport`, last of the physical rules and of a spread step's (`spmd::filtered`), has such a join run over
-   an other side that says it is one part, so DataFusion waits for one report. LEFT, FULL, LEFT SEMI, LEFT ANTI and LEFT
-   MARK joins count their parts for the rows without a match too and stay as they are: an exchange that reads all their
-   parts always stands above them. `cargo test --lib one_report::`, tests/forms/joins_in_parts.slt
+   an other side that says it is one part, so DataFusion waits for one report. LEFT, LEFT SEMI, LEFT ANTI and LEFT MARK
+   joins count their parts to put their first side's rows out too and stay as they are: an exchange that reads all their
+   parts always stands above them. The other kinds tell no keys. `cargo test --lib one_report::`,
+   tests/forms/joins_in_parts.slt
+521. **A key a plan says its rows have is one they have** (`true_keys.rs`). DataFusion drops a DISTINCT, a sort key and a
+   grouping column that a key tells, and makes a join to a table by its key a look whether a row is there. Its nodes
+   carry the keys up (`FunctionalDependencies`), and four of them say too much: an unnest (a row for each value of a
+   list), a GROUP BY over a join (`GROUP BY c.id, o.status`, `c.id` a PRIMARY KEY, came back unsorted by status), a
+   recursive query, and a table with NULLs in a UNIQUE column. `kept` puts their keys right, from the lowest node up: in
+   each relation of a FROM as it is planned (`Relations`: the columns allowed beside a GROUP BY, a window's frame), and
+   before each optimizer rule that reads keys (`ByKeys`), since the rules between make nodes anew. A new DataFusion rule
+   that reads `functional_dependencies()` goes in `BY_KEYS`. `cargo test --lib true_keys::`, tests/forms/true_keys.slt
 486. **A query wrapped whole answers in its own order** (`wrap_order.rs`, L2's doors' `AT` wrap). `SELECT * FROM (q) AS s`
    or `SELECT * FROM (q) AT (…) AS s`, with nothing else around it, says q's ORDER BY again outside (a selected key by its
    column, a position as it is, another key selected under `__pondra_order_N` and left out by `* EXCLUDE`), because

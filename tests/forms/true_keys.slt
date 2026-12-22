@@ -1,0 +1,345 @@
+# A PRIMARY KEY, a UNIQUE column and a GROUP BY's columns tell rows apart only while no row is repeated and none is NULL. An
+# unnest, a join, a recursive query and NULLs of a UNIQUE column each took that away, and a sort key, a grouping column, a
+# DISTINCT or a join was dropped as if they hadn't (`true_keys.rs`). The answers are Postgres 16's.
+
+statement ok
+CREATE TABLE tk_c (id INT PRIMARY KEY, name TEXT)
+
+statement ok
+INSERT INTO tk_c VALUES (1, 'x'), (2, 'y'), (3, 'x')
+
+statement ok
+CREATE TABLE tk_o (cid INT, status TEXT, amount INT)
+
+statement ok
+INSERT INTO tk_o VALUES (1, 'z', 5), (1, 'a', 6), (1, 'm', 7), (2, 'k', 8), (2, 'b', 9), (1, 'a', 1)
+
+statement ok
+CREATE TABLE tk_tags (id INT PRIMARY KEY, xs INT[])
+
+statement ok
+INSERT INTO tk_tags VALUES (1, '{3,1,1}'), (2, '{2,1}'), (3, '{}')
+
+statement ok
+CREATE TABLE tk_u (email TEXT UNIQUE, name TEXT, n INT)
+
+statement ok
+INSERT INTO tk_u VALUES ('a@x', 'ann', 1), (NULL, 'bob', 2), (NULL, 'cat', 3), (NULL, 'bob', 4)
+
+query ITI
+SELECT c.id, o.status, count(*) AS n FROM tk_c c JOIN tk_o o ON c.id = o.cid GROUP BY c.id, o.status ORDER BY c.id, o.status
+----
+1 a 2
+1 m 1
+1 z 1
+2 b 1
+2 k 1
+
+query ITI
+SELECT c.id, o.status, count(*) AS n FROM tk_c c JOIN tk_o o ON c.id = o.cid GROUP BY 1, 2 ORDER BY 1, 2 DESC
+----
+1 z 1
+1 m 1
+1 a 2
+2 k 1
+2 b 1
+
+query ITTI
+SELECT c.id, c.name, o.status, sum(o.amount) AS n FROM tk_c c JOIN tk_o o ON c.id = o.cid GROUP BY c.id, c.name, o.status ORDER BY c.id, c.name, o.status DESC
+----
+1 x z 5
+1 x m 7
+1 x a 7
+2 y k 8
+2 y b 9
+
+query ITI
+SELECT c.id, c.name, sum(o.amount) AS n FROM tk_c c LEFT JOIN tk_o o ON c.id = o.cid GROUP BY c.id ORDER BY c.id
+----
+1 x 19
+2 y 17
+3 x NULL
+
+query IT
+SELECT DISTINCT c.id, o.status FROM tk_c c JOIN tk_o o ON c.id = o.cid ORDER BY c.id, o.status
+----
+1 a
+1 m
+1 z
+2 b
+2 k
+
+query I
+SELECT DISTINCT q.id FROM (SELECT c.id, o.status, count(*) AS n FROM tk_c c JOIN tk_o o ON c.id = o.cid GROUP BY c.id, o.status) q ORDER BY q.id
+----
+1
+2
+
+query ITR
+SELECT q.id, q.status, sum(q.n) OVER (ORDER BY q.id) AS s FROM (SELECT c.id, o.status, count(*) AS n FROM tk_c c JOIN tk_o o ON c.id = o.cid GROUP BY c.id, o.status) q ORDER BY q.id, q.status
+----
+1 a 4
+1 m 4
+1 z 4
+2 b 6
+2 k 6
+
+query TR
+SELECT c.name, sum(q.n) AS n FROM (SELECT c.id, o.status, count(*) AS n FROM tk_c c JOIN tk_o o ON c.id = o.cid GROUP BY c.id, o.status) q JOIN tk_c c ON c.id = q.id GROUP BY c.name ORDER BY c.name
+----
+x 4
+y 2
+
+query T
+SELECT c.name FROM tk_c c JOIN (SELECT c.id, o.status FROM tk_c c JOIN tk_o o ON c.id = o.cid GROUP BY c.id, o.status) q ON c.id = q.id ORDER BY c.name
+----
+x
+x
+x
+y
+y
+
+query IT
+SELECT c.id, max(o.status) AS m FROM tk_c c LEFT JOIN tk_o o ON c.id = o.cid GROUP BY c.id, o.status ORDER BY c.id, m NULLS FIRST
+----
+1 a
+1 m
+1 z
+2 b
+2 k
+3 NULL
+
+query I
+SELECT DISTINCT id FROM (SELECT id, unnest(xs) AS x FROM tk_tags) q ORDER BY id
+----
+1
+2
+
+query II
+SELECT id, x FROM (SELECT id, unnest(xs) AS x FROM tk_tags) q ORDER BY id, x
+----
+1 1
+1 1
+1 3
+2 1
+2 2
+
+query III
+SELECT id, x, count(*) AS n FROM (SELECT id, unnest(xs) AS x FROM tk_tags) q GROUP BY id, x ORDER BY id, x
+----
+1 1 2
+1 3 1
+2 1 1
+2 2 1
+
+query II
+SELECT id, count(*) AS n FROM (SELECT id, unnest(xs) AS x FROM tk_tags) q GROUP BY id, x ORDER BY id, n
+----
+1 1
+1 2
+2 1
+2 1
+
+query III
+SELECT id, x, sum(x) OVER (ORDER BY id) AS s FROM (SELECT id, unnest(xs) AS x FROM tk_tags) q ORDER BY id, x + 0
+----
+1 1 5
+1 1 5
+1 3 5
+2 1 8
+2 2 8
+
+query II
+SELECT id, unnest(xs) AS x FROM tk_tags ORDER BY id, x
+----
+1 1
+1 1
+1 3
+2 1
+2 2
+
+query II
+SELECT t.id, x FROM tk_tags t, unnest(t.xs) AS u(x) ORDER BY t.id, x
+----
+1 1
+1 1
+1 3
+2 1
+2 2
+
+query I
+SELECT DISTINCT t.id FROM tk_tags t, unnest(t.xs) AS u(x) ORDER BY t.id
+----
+1
+2
+
+query III
+SELECT t.id, x, sum(x) OVER (ORDER BY t.id) AS s FROM tk_tags t, unnest(t.xs) AS u(x) ORDER BY t.id, x + 0
+----
+1 1 5
+1 1 5
+1 3 5
+2 1 8
+2 2 8
+
+query TI
+SELECT c.name, count(*) AS n FROM (SELECT id, unnest(xs) AS x FROM tk_tags) q JOIN tk_c c ON c.id = q.id GROUP BY c.name ORDER BY 1
+----
+x 3
+y 2
+
+query T
+SELECT c.name FROM (SELECT id, unnest(xs) AS x FROM tk_tags) q JOIN tk_c c ON c.id = q.id ORDER BY 1
+----
+x
+x
+x
+y
+y
+
+query T
+SELECT c.name FROM tk_c c JOIN (SELECT id, unnest(xs) AS x FROM tk_tags) q ON c.id = q.id ORDER BY 1
+----
+x
+x
+x
+y
+y
+
+statement ok
+CREATE VIEW tk_v AS SELECT id, unnest(xs) AS x FROM tk_tags
+
+query I
+SELECT DISTINCT id FROM tk_v ORDER BY id
+----
+1
+2
+
+query II
+SELECT id, sum(x) OVER (ORDER BY id) AS s FROM tk_v ORDER BY id
+----
+1 5
+1 5
+1 5
+2 8
+2 8
+
+query II
+WITH q AS (SELECT id, unnest(xs) AS x FROM tk_tags) SELECT id, x FROM q GROUP BY id, x ORDER BY id, x DESC
+----
+1 3
+1 1
+2 2
+2 1
+
+query TTI
+SELECT email, name, count(*) AS n FROM tk_u GROUP BY email, name ORDER BY email NULLS LAST, name
+----
+a@x ann 1
+NULL bob 2
+NULL cat 1
+
+query TTI
+SELECT email, name, n FROM tk_u ORDER BY email NULLS LAST, name DESC, n DESC
+----
+a@x ann 1
+NULL cat 3
+NULL bob 4
+NULL bob 2
+
+query T
+SELECT DISTINCT email FROM tk_u ORDER BY email NULLS LAST
+----
+a@x
+NULL
+
+query TII
+SELECT email, n, sum(n) OVER (ORDER BY email NULLS LAST) AS s FROM tk_u ORDER BY email NULLS LAST, n
+----
+a@x 1 1
+NULL 2 10
+NULL 3 10
+NULL 4 10
+
+query I
+SELECT count(*) AS n FROM (SELECT DISTINCT email, name FROM tk_u) q
+----
+3
+
+query I
+WITH RECURSIVE r AS (SELECT id, 1 AS d FROM tk_c UNION ALL SELECT id, d + 1 FROM r WHERE d < 3) SELECT DISTINCT id FROM r ORDER BY id
+----
+1
+2
+3
+
+query II
+WITH RECURSIVE r AS (SELECT id, 1 AS d FROM tk_c UNION ALL SELECT id, d + 1 FROM r WHERE d < 3) SELECT id, d FROM r ORDER BY id, d DESC
+----
+1 3
+1 2
+1 1
+2 3
+2 2
+2 1
+3 3
+3 2
+3 1
+
+query III
+WITH RECURSIVE r AS (SELECT id, 1 AS d FROM tk_c UNION ALL SELECT id, d + 1 FROM r WHERE d < 3) SELECT id, d, count(*) OVER (ORDER BY id) AS n FROM r ORDER BY id, d
+----
+1 1 3
+1 2 3
+1 3 3
+2 1 6
+2 2 6
+2 3 6
+3 1 9
+3 2 9
+3 3 9
+
+query TI
+WITH RECURSIVE r AS (SELECT id, 1 AS d FROM tk_c UNION ALL SELECT id, d + 1 FROM r WHERE d < 3) SELECT c.name, count(*) AS n FROM tk_c c JOIN r ON c.id = r.id GROUP BY c.name ORDER BY c.name
+----
+x 6
+y 3
+
+query I
+SELECT DISTINCT a FROM (SELECT a, count(*) AS c FROM (VALUES (1, 2), (NULL, 2), (1, 3)) AS t(a, b) GROUP BY ROLLUP (a)) r ORDER BY a NULLS LAST
+----
+1
+NULL
+
+query III
+SELECT t.a, u.b, count(*) AS n FROM (SELECT a FROM (VALUES (1), (2)) AS t(a) GROUP BY a) t CROSS JOIN (VALUES (1), (2)) AS u(b) GROUP BY t.a, u.b ORDER BY t.a, u.b
+----
+1 1 1
+1 2 1
+2 1 1
+2 2 1
+
+query II
+SELECT t.a, sum(g.x) OVER (ORDER BY t.a) AS s FROM (SELECT a FROM (VALUES (1), (2)) AS t(a) GROUP BY a) t, LATERAL generate_series(1, t.a + 1) AS g(x) ORDER BY t.a, g.x + 0
+----
+1 3
+1 3
+2 9
+2 9
+2 9
+
+query I
+SELECT DISTINCT t.a FROM (SELECT a FROM (VALUES (1), (2)) AS t(a) GROUP BY a) t, LATERAL generate_series(1, t.a + 1) AS g(x) ORDER BY t.a
+----
+1
+2
+
+statement error 42803 must appear in the GROUP BY
+SELECT id, x FROM (SELECT id, unnest(xs) AS x FROM tk_tags) q GROUP BY id
+
+statement error 42803 must appear in the GROUP BY
+SELECT q.id, q.status FROM (SELECT c.id, o.status FROM tk_c c JOIN tk_o o ON c.id = o.cid GROUP BY c.id, o.status) q GROUP BY q.id
+
+statement error 42803 must appear in the GROUP BY
+SELECT email, name FROM tk_u GROUP BY email
+

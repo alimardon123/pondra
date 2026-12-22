@@ -53,7 +53,7 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
 pub fn typed(config: SessionConfig) -> SessionStateBuilder {
     let config = crate::optimize::config(config);
     let types = Arc::new(crate::column_sql::Named(config.options().clone()));
-    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types)
+    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types).with_relation_planners(vec![Arc::new(crate::true_keys::Relations)])
 }
 
 /// The session every query starts from: DataFusion's, with Pondra's rules and planners, and every function set of the
@@ -823,6 +823,14 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     if let (Some(stmt), true) = (&stmt, kept && crate::parsed::checked()) {
         datafusions_parse(state, sql, stmt)?;
     }
+    let stmt = match crate::whole_windows::wanted(sql) {
+        true => {
+            let mut stmt = stmt.or_else(|| state.sql_to_statement(sql, &state.config().options().sql_parser.dialect).ok()); // (a text that doesn't parse is refused below)
+            stmt.as_mut().map(crate::whole_windows::made).transpose()?;
+            stmt
+        }
+        false => stmt,
+    };
     let plan = match stmt {
         Some(stmt) => state.statement_to_plan(stmt).await,
         None => state.create_logical_plan(sql).await,
