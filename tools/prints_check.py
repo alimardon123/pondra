@@ -29,7 +29,7 @@ is not one. Left out on purpose: `Ident`, `ObjectName` and `Value` (a name print
 
 Not seen (so not counted): a tree from a call the script doesn't know; a field of a field (`a.b.c.to_string()`); a tree in a
 tuple; a struct literal printed directly (`Statement::Prepare { … }.to_string()`); a tree passed through a generic; a tree
-bound by a macro.
+bound by a macro; the names inside a format string that goes over several lines.
 A print shown only to a person (an error message, EXPLAIN) is still counted: its baseline note says "shown, never parsed".
 
   python3 tools/prints_check.py                  # report: the total, then every file's count
@@ -129,6 +129,7 @@ def sites(rel, raw, ix):
     if "ast::" not in code and "sqlparser" not in code:
         return []
     lines = code.split("\n")
+    assert len(lines) == keep.count("\n") + 1, f"{rel}: its text with strings and without don't have the same lines"
     start = [0]
     for line in lines:
         start.append(start[-1] + len(line) + 1)

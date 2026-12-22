@@ -1651,7 +1651,7 @@ mod tests {
     }
 
     /// A view's text as it is stored: read as the front reads it, with the fallback dialect's `AS MEASURE name`, printed.
-    fn stored(sql: &str) -> String { crate::parsed::read(sql).expect("reads").iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ") }
+    fn stored(sql: &str) -> String { crate::parsed::read(sql).expect("reads").iter().map(text::sql).collect::<Vec<_>>().join("; ") }
 
     /// `AS MEASURE name` reads as the tree generic reads its stored text as (each measure an alias `"pondra_measure:name"`),
     /// in a view, a subquery, beside another hook's form and an alias named measure, so the kept tree is the stored text's.

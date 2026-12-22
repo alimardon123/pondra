@@ -171,7 +171,7 @@ def strip_comments(text, strings=False):
             close = '"' + m.group(1)
             j = text.find(close, i + m.end())
             j = n if j < 0 else j + len(close)
-            out.append((text[i:j] if strings else '""') + "\n" * text.count("\n", i, j))
+            out.append(text[i:j] if strings else '""' + "\n" * text.count("\n", i, j))
             i = j
         elif c == '"' or (c in "bc" and text.startswith('"', i + 1) and not (i and (text[i - 1].isalnum() or text[i - 1] == "_"))):
             i += 1 if c == '"' else 2
