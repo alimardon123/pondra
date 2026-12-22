@@ -246,7 +246,7 @@ async fn target(app: &App, r: &Returning, stmt: &Stmt) -> Result<(String, Schema
     let table = stmt.table();
     if r.joined && r.items.iter().any(|i| matches!(i, SelectItem::Wildcard(_))) {
         // (Postgres's `*` is both tables' columns, and the rows a write hands over (`wrote`) are its own table's alone)
-        return Err(crate::codes::coded("0A000", format!("{} … RETURNING * answers the other table's columns too, which isn't supported yet: RETURNING {table}.* answers {table}'s", r.word())));
+        return Err(crate::codes::coded("0A000", format!("{} … RETURNING * answers the other table's columns too, which isn't supported yet: write RETURNING {table}.* for {table}'s own", r.word())));
     }
     let shown = |meta: &crate::store::TableMeta| crate::answer::schema(&meta.sql_columns().into_iter().filter(|(c, _)| c != "_deleted").collect::<Vec<_>>()); // (SQL's order)
     if crate::temp::own(stmt) {

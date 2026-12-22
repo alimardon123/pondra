@@ -468,7 +468,7 @@ fn numbers(name: &str, args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
 }
 
 /// A series' step of nothing, in Postgres's words.
-pub(crate) fn no_step() -> DataFusionError { refused("22023", "step size cannot equal zero".into()) }
+pub(crate) fn no_step() -> DataFusionError { refused("22023", "step size cannot equal zero") }
 
 fn too_large(name: &str) -> datafusion::error::DataFusionError {
     refused("54000", format!("{name}: the answer would take more than 1 GB (Postgres's limit for one value): ask for less, or fewer rows at once"))
@@ -558,7 +558,7 @@ fn steps(a: &[ArrayRef]) -> Result<Vec<u64>> {
                     (0, 0) => Ok(0),
                     _ if least > 0 => Ok(least),
                     _ if most < 0 => Ok(-most),
-                    _ => Err(refused("22023", "a step that may go forward or back is not one a series can take".into())),
+                    _ => Err(refused("22023", "a step that may go forward or back is not one a series can take")),
                 }
             };
             (s.as_primitive::<IntervalMonthDayNanoType>().iter().map(|v| v.map_or(Ok(0), shortest)).collect::<Result<Vec<i128>>>()?, false)

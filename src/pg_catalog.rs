@@ -2539,7 +2539,7 @@ impl datafusion::optimizer::analyzer::AnalyzerRule for Shown {
             let mark = f.metadata().get(crate::column_types::MARK)?;
             REGS.iter().map(|r| r.0).filter(|_| oids).chain(vectors).find(|k| k == mark)
         };
-        let kinds: Vec<Option<&str>> = typed_by(&plan).schema().fields().iter().map(|f| kind(f)).collect();
+        let kinds: Vec<Option<&str>> = (0..plan.schema().fields().len()).map(|i| kind(typed_by(&plan, i))).collect();
         if kinds.iter().all(Option::is_none) {
             return Ok(plan);
         }
@@ -2556,14 +2556,26 @@ impl datafusion::optimizer::analyzer::AnalyzerRule for Shown {
     }
 }
 
-/// The part of `plan` that types its columns as Postgres types a union's: the first side (DataFusion's union keeps a mark any
-/// side has: pg_dump's `SELECT classid … UNION ALL SELECT 'pg_opfamily'::regclass` is of oids).
-fn typed_by(plan: &datafusion::logical_expr::LogicalPlan) -> &datafusion::logical_expr::LogicalPlan {
-    use datafusion::logical_expr::{Distinct, LogicalPlan};
-    match plan {
-        LogicalPlan::Union(u) => typed_by(&u.inputs[0]),
-        LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Distinct(Distinct::All(_)) => typed_by(plan.inputs()[0]),
-        _ => plan,
+/// The field that types column `i` of `plan` as Postgres types a union's: the first side's (DataFusion's union keeps a mark any
+/// side has: pg_dump's `SELECT classid … UNION ALL SELECT 'pg_opfamily'::regclass` is of oids), through the projection that
+/// gives a side of several the others' types.
+fn typed_by(plan: &datafusion::logical_expr::LogicalPlan, i: usize) -> &Field {
+    use datafusion::logical_expr::{Distinct, Expr, LogicalPlan};
+    let from = match plan {
+        LogicalPlan::Union(u) => Some((u.inputs[0].as_ref(), i)),
+        LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Filter(_) | LogicalPlan::Distinct(Distinct::All(_)) => Some((plan.inputs()[0], i)),
+        LogicalPlan::Projection(p) => {
+            let column = match &p.expr[i] {
+                Expr::Alias(a) if a.metadata.is_none() => a.expr.as_ref(),
+                e => e,
+            };
+            column.try_as_col().and_then(|c| p.input.schema().maybe_index_of_column(c)).map(|at| (p.input.as_ref(), at))
+        }
+        _ => None,
+    };
+    match from {
+        Some((input, i)) => typed_by(input, i),
+        None => plan.schema().field(i),
     }
 }
 
