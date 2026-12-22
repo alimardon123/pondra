@@ -1490,15 +1490,18 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
     })
 }
 
+/// What a transaction's commit writes beside its rows and tables: the records it puts and those it deletes (`Flush::puts`: its
+/// drops, and what goes with its ALTERs), and the sequences that exchange their names (`Flush::swaps`).
+pub type Beside<'a> = (&'a [(String, Vec<u8>)], &'a [String], &'a [(String, String)]);
+
 /// Appends as one flush, packed again while the views change under it.
-pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> { submit_defining(lake, seq, pending, &[], &[], &[]).await }
+pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> { submit_defining(lake, seq, pending, &[], (&[], &[], &[])).await }
 
 /// `submit`, writing `defined`'s entries in the same commit (`Flush::defined`: a transaction's new and altered tables, whose rows
-/// are packed for them), and the records `puts` and `deletes` (`Flush::puts`: its drops, and what goes with its ALTERs), for
-/// `txn::write_changes`.
-pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<Outcome> {
+/// are packed for them), and what goes with them (`Beside`), for `txn::write_changes`.
+pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], beside: Beside<'_>) -> Result<Outcome> {
     loop {
-        match queue_defining(lake, seq, pending, defined, puts, deletes).await?.await? {
+        match queue_defining(lake, seq, pending, defined, beside).await?.await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: pack again)
             o => return Ok(o),
         }
@@ -1508,16 +1511,16 @@ pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], d
 /// `submit_defining`'s flush, packed and queued in the log: its outcome is to be waited for (a transaction's commit in its turn
 /// of the lake's lock, `txn::write_changes`).
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-pub fn queue_defining<'a>(lake: &'a Lake, seq: &'a Sequencer, pending: &'a [Append], defined: &'a [(String, Arc<TableMeta>)], puts: &'a [(String, Vec<u8>)], deletes: &'a [String]) -> futures::future::BoxFuture<'a, Result<tokio::sync::oneshot::Receiver<Outcome>>> {
-    Box::pin(queue_defining_body(lake, seq, pending, defined, puts, deletes))
+pub fn queue_defining<'a>(lake: &'a Lake, seq: &'a Sequencer, pending: &'a [Append], defined: &'a [(String, Arc<TableMeta>)], beside: Beside<'a>) -> futures::future::BoxFuture<'a, Result<tokio::sync::oneshot::Receiver<Outcome>>> {
+    Box::pin(queue_defining_body(lake, seq, pending, defined, beside))
 }
 
 /// `queue_defining`'s body, as its box polls it.
-async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<tokio::sync::oneshot::Receiver<Outcome>> {
+async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], (puts, deletes, swaps): Beside<'_>) -> Result<tokio::sync::oneshot::Receiver<Outcome>> {
     // (its rows met the UNIQUE constraints: `appends`. A write to a table GROUP BY views join holds their sources' appends
     // before it is packed, M18b2)
     let hold = crate::views::holding(lake, seq, pending).await?;
-    seq.enqueue(crate::log::Flush { checked: true, defined: defined.to_vec(), puts: puts.to_vec(), deletes: deletes.to_vec(), hold, ..crate::log::pack_as(lake, pending, defined).await? }).await
+    seq.enqueue(crate::log::Flush { checked: true, defined: defined.to_vec(), puts: puts.to_vec(), deletes: deletes.to_vec(), swaps: swaps.to_vec(), hold, ..crate::log::pack_as(lake, pending, defined).await? }).await
 }
 
 /// A change of `table` as appends, stamped (producer `{producer}` and `{producer}:deleted`, seq 1):

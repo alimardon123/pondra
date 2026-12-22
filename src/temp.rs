@@ -136,8 +136,7 @@ pub struct Session {
     pub zone: Option<String>,                                       // their time zone, where it isn't the node's own (`set::zone`), worked out so too
     pub prepared: HashMap<String, String>,                          // PREPARE name AS …: its text
     pub variables: std::collections::BTreeMap<String, crate::vars::Var>, // DECLARE $name …, $name = … (`vars.rs`)
-    pub currval: HashMap<String, i64>,                              // each sequence's last value its nextval gave, by the sequence (`seq::own`)
-    pub lastval: Option<String>,                                    // the sequence its nextval moved last, by name (`lastval()`: its currval)
+    pub moved: Vec<crate::seq::Moved>,                              // the sequences its nextval moved, each with the last value it gave (`currval`), the last moved last (`lastval()`)
     used: Option<Instant>,
     version: u64, // changes so far (`live.rs` watches them)
 }

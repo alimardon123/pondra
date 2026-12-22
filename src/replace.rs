@@ -460,9 +460,10 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
         }
     }
     gone.retain(|k| !puts.iter().any(|(p, _)| p == k));
-    lake.cat.commit(puts, &gone).await?;
+    let swaps = crate::seq::again(lake, &[name], &mut puts, &gone).await?; // (its identity takes the old one's sequence's name)
+    crate::seq::commit(lake, puts, &gone, &swaps).await?;
     if let (false, Some(m)) = (kept, &old) {
-        crate::seq::drop_owned(lake, m).await?; // (after the commit: the new table's identity sequences are its own now)
+        crate::seq::drop_owned(lake, m, &swaps).await?; // (after the commit: the new table's identity sequences are its own now)
     }
     // After the commit each step is logged, not returned: the replace has happened.
     dropped.delete(lake).await;

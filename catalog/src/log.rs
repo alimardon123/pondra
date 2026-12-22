@@ -235,6 +235,10 @@ pub struct Flush {
     pub puts: Vec<(String, Vec<u8>)>,
     #[serde(skip)]
     pub deletes: Vec<String>,
+    /// Sequences that exchange their names in this commit, by pairs (`sequencer::Held::swap`): a table made again takes the
+    /// sequence's name of the one the commit drops (`seq::again`). Their acks come after the parts', in order. Never sent.
+    #[serde(skip)]
+    pub swaps: Vec<(String, String)>,
     /// The commit its views' rows were derived as of (`Lake::visible` as it was packed): what they read of the tables a view
     /// joins is that commit's (M18b2). 0: not said (a node from before).
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -249,7 +253,7 @@ impl Flush {
     /// Asks nothing of a commit: no rows, files, numbers, blocks or sequence (`Sequencer::hold`). Alone in its batch, it
     /// writes no commit: it is answered once the commit before it is (`commit`).
     fn barrier(&self) -> bool {
-        self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty()
+        self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty() && self.swaps.is_empty()
     }
 }
 
@@ -1526,7 +1530,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             }
             bad.push(i);
         }
-        if !bad.is_empty() && (!f.filed.is_empty() || !f.defined.is_empty() || !f.puts.is_empty() || !f.deletes.is_empty()) {
+        if !bad.is_empty() && (!f.filed.is_empty() || !f.defined.is_empty() || !f.puts.is_empty() || !f.deletes.is_empty() || !f.swaps.is_empty()) {
             replies.push((reply, Outcome::Acks(acks))); // (a file commit already in: its job's seq; new tables and their rows, or drops: neither)
             continue;
         }
@@ -1545,6 +1549,12 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         // (and its drops' records: `txn::write_changes`)
         puts.append(&mut f.puts);
         lost.append(&mut f.deletes);
+        let mut swapped = vec![];
+        for (a, b) in std::mem::take(&mut f.swaps) {
+            takes = Some(false); // (what a read sees changed)
+            swapped.push(sequences.swap(lake, &a, &b, *next).await?);
+            *next += 1; // (a number of its own, as a sequence's op above)
+        }
         // 4. An object flush becomes the next segment, and so does a file commit; inline flushes
         // all go into one (below).
         let filings = std::mem::take(&mut f.filed);
@@ -1590,6 +1600,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             }
         };
         acks.iter_mut().enumerate().filter(|(i, _)| !bad.contains(i)).for_each(|(_, a)| a.seg = seg);
+        acks.append(&mut swapped);
         replies.push((reply, Outcome::Acks(acks)));
     }
     if !inline_parts.is_empty() {

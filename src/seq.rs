@@ -12,8 +12,9 @@
 //! owns, as in Postgres: `DEFAULT nextval('{table}_{column}_seq')` and NOT NULL, made with the
 //! table and gone with it (`DROP TABLE … PURGE`; a table kept to be undropped keeps it, under
 //! another name once its own is wanted, `make_way`), and not an object of its own. `ALWAYS` refuses a value given for it, and an UPDATE of it.
-use crate::log::Ack;
-use crate::store::{Lake, TableMeta};
+use crate::log::{Ack, Flush, Outcome, To};
+use crate::records::Of;
+use crate::store::{json, table_key, Lake, ObjectId, TableMeta};
 use crate::write::Stmt;
 use anyhow::{bail, ensure, Context};
 use datafusion::arrow::array::{Array, AsArray, Int64Array};
@@ -144,7 +145,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             Ok(j!({"sequence": name}))
         }
         Change::Alter { name, declared, restart, rename, if_exists } => {
-            let Some((name, s)) = find(lake, &name).await? else {
+            let Some((name, s)) = there(lake, &name).await? else {
                 ensure!(if_exists, "relation \"{name}\" does not exist");
                 return Ok(j!({"sequence": name, "exists": false}));
             };
@@ -155,7 +156,8 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 }
                 let to = crate::ddl::new_name(lake, &to).await?;
                 ensure!(!relation(lake, &to).await? && lake.cat.get::<Sequence>(&key(&to)).await?.is_none(), "relation \"{to}\" already exists");
-                submit(lake, Op::Rename { name: name.clone(), to: to.clone() }).await?;
+                let ack = submit(lake, Op::Rename { name: name.clone(), to: to.clone() }).await?;
+                followed(lake, &[(name.clone(), to.clone())], &[ack]).await;
                 return Ok(j!({"sequence": name, "renamed": to}));
             }
             let all = [s.declared.clone(), declared.clone()].concat();
@@ -169,7 +171,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         Change::Drop { names, if_exists } => {
             let mut dropped = vec![];
             for n in names {
-                match find(lake, &n).await? {
+                match there(lake, &n).await? {
                     Some((name, s)) => {
                         ensure!(s.owned.is_none(), "sequence {name} numbers {}: it goes with its table (DROP TABLE … PURGE)", s.owned.unwrap_or_default());
                         if let Some(c) = used_by(lake, &name).await? {
@@ -188,7 +190,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
 
 /// A table, view or index of that name?
 async fn relation(lake: &Lake, name: &str) -> Result<bool> {
-    Ok(lake.cat.get::<Value>(&crate::store::table_key(name)).await?.is_some() || lake.cat.get::<Value>(&crate::ddl::query_key(name)).await?.is_some() || lake.cat.get::<Value>(&crate::index::key(name)).await?.is_some())
+    Ok(lake.cat.get::<Value>(&table_key(name)).await?.is_some() || lake.cat.get::<Value>(&crate::ddl::query_key(name)).await?.is_some() || lake.cat.get::<Value>(&crate::index::key(name)).await?.is_some())
 }
 
 /// The sequence a name resolves to in this lake.
@@ -198,57 +200,166 @@ async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Sequence)>> {
     Ok(lake.cat.get::<Sequence>(&key(&local)).await?.map(|s| (local, s)))
 }
 
-/// Refused while the table a sequence went with is not live (dropped and kept for UNDROP, or gone):
-/// Postgres drops a SERIAL's sequence with its table, so its values stop with it (42P01). A table
-/// renamed keeps its sequence's name, and a clone shares it, so a live table that names the sequence
-/// (as an identity or a default) keeps it going. Checked where values are taken (`next`, `set`,
-/// `currval`), so `DROP SEQUENCE IF EXISTS` still finds it as it is.
-async fn gone_with(lake: &Lake, name: &str, s: &Sequence) -> Result<()> {
-    match table_gone(lake, name, s).await? {
-        // (Postgres's own words for a missing relation: through `currval`'s UDF the typed code is lost, and
-        // `codes::by_words` reads "relation … does not exist" as 42P01 everywhere)
-        Some(table) => Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist: it went with table {table}; UNDROP TABLE {table} brings both back"))),
-        None => Ok(()),
+/// The sequence a statement means by `name`: refused (42P01) where there is none, or its table took it along (`gone_with`), as
+/// Postgres's DROP TABLE does; one kept for UNDROP names that. Where the table was made again and counts in another, that one,
+/// as Postgres gives it the name: a transaction's before its COMMIT (`again`), and a table an older build left so.
+async fn meant(lake: &Lake, name: &str) -> Result<(String, Sequence)> {
+    // (Postgres's own words for a missing relation: through `currval`'s UDF the typed code is lost, and `codes::by_words`
+    // reads "relation … does not exist" as 42P01 everywhere)
+    let Some((name, s)) = find(lake, name).await? else {
+        return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist (CREATE SEQUENCE {name})")));
+    };
+    let Some((table, its)) = gone_with(lake, &name, &s).await? else { return Ok((name, s)) };
+    if let Some(its) = its {
+        if let Some(s) = lake.cat.get::<Sequence>(&key(&its)).await? {
+            return Ok((its, s));
+        }
+    }
+    Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist: it went with table {table}; UNDROP TABLE {table} brings both back")))
+}
+
+/// `meant`, for a statement that changes sequences (IF EXISTS): None where there is none.
+async fn there(lake: &Lake, name: &str) -> Result<Option<(String, Sequence)>> {
+    match meant(lake, name).await {
+        Err(e) if crate::codes::of(&e) == "42P01" => Ok(None),
+        r => r.map(Some),
     }
 }
 
-/// The table the sequence `name` went with, where that one is not live and no live table takes values from it (`gone_with`).
-async fn table_gone<'s>(lake: &Lake, name: &str, s: &'s Sequence) -> Result<Option<&'s str>> {
-    let Some((table, _)) = s.owned.as_deref().and_then(|o| o.rsplit_once('.')) else { return Ok(None) };
-    if lake.cat.get::<TableMeta>(&crate::store::table_key(table)).await?.is_some() {
+/// The table the sequence `name` went with, once no table counts in it: not the one it was made with (dropped, or made again
+/// since, counting in another: that one's name), nor one renamed, cloned or with a DEFAULT that names it. None: it is there
+/// still, or is no table's. The tables are the ones the statement reads, its transaction's own first (`txn::own_in`).
+async fn gone_with(lake: &Lake, name: &str, s: &Sequence) -> Result<Option<(String, Option<String>)>> {
+    let Some((table, column)) = s.owned.as_deref().and_then(|o| o.rsplit_once('.')) else { return Ok(None) };
+    let live = read_as(lake, table).await?;
+    if live.as_ref().is_some_and(|m| m.list().columns.iter().any(|c| c.identity.as_ref().is_some_and(|i| i.sequence == name))) {
         return Ok(None);
     }
-    for (_, m) in crate::store::TABLES.all(&lake.cat).await? {
-        if m.list().columns.iter().filter_map(|c| c.identity.as_ref()).any(|i| i.sequence == name) {
+    for t in takers(lake, name).await?.into_iter().chain(crate::txn::own_tables_in(lake).0) {
+        if read_as(lake, &t).await?.is_some_and(|m| takes_from(&m).iter().any(|n| n == name)) {
             return Ok(None);
         }
     }
-    Ok(used_by(lake, name).await?.is_none().then_some(table))
+    let its = live.and_then(|m| m.list().columns.iter().find(|c| c.stored_name() == column)?.identity.as_ref().map(|i| i.sequence.clone()));
+    Ok(Some((table.to_string(), its)))
+}
+
+/// The table `name` as the statement reads it: its transaction's own, else the lake's.
+async fn read_as(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> {
+    match crate::txn::own_in(lake, name) {
+        Some(own) => Ok(own),
+        None => lake.cat.meta(&table_key(name)).await,
+    }
 }
 
 /// The name `name` freed where only a dropped table's sequence has it (leader): in Postgres that one went with its table, so a
 /// table made again under the name counts in `{table}_{column}_seq` again, from its start. Kept for UNDROP, it takes the first
-/// free `…_seq1`, `…_seq2`, and the dropped tables that count in it say so first: a stop between the two is mended when the
-/// name is next asked for. One read where nothing has the name.
-async fn make_way(lake: &Lake, name: &str) -> Result<()> {
+/// free `…_seq1`, `…_seq2`, and the dropped tables that count in it say so, in one commit. One read where nothing has the name.
+pub(crate) async fn make_way(lake: &Lake, name: &str) -> Result<()> {
     let Some(s) = lake.cat.get::<Sequence>(&key(name)).await? else { return Ok(()) };
-    if table_gone(lake, name, &s).await?.is_none() {
+    if gone_with(lake, name, &s).await?.is_none() {
         return Ok(());
     }
     let to = free(lake, name, 1).await?;
-    let default = crate::rules::create::identity_default(&to);
-    let dropped = crate::records::Of::<crate::ddl::Dropped>::new("dt/");
-    let mut kept = vec![];
-    for (at, mut d) in dropped.all(&lake.cat).await? {
-        if d.meta.renumber(name, &to, &default) {
-            kept.push(dropped.put(&at, &d));
+    let mut puts = vec![];
+    renumbered(lake, name, &to, &mut puts, &[]).await?;
+    commit(lake, puts, &[], &[(name.to_string(), to)]).await
+}
+
+/// The dropped tables kept for UNDROP that count in the sequence `a` count in `b`, and those in `b` in `a`, once `puts` is
+/// committed: by the records in it, and by ones added to it for the rest (but those `gone` deletes).
+async fn renumbered(lake: &Lake, a: &str, b: &str, puts: &mut Vec<(String, Vec<u8>)>, gone: &[String]) -> Result<()> {
+    let dropped = Of::<crate::ddl::Dropped>::new("dt/");
+    for (_, raw) in puts.iter_mut().filter(|(k, _)| dropped.name_of(k).is_some()) {
+        let mut d: crate::ddl::Dropped = serde_json::from_slice(raw)?;
+        if d.meta.renumber(a, b) {
+            *raw = json(&d);
         }
     }
-    if !kept.is_empty() {
-        lake.cat.commit(kept, &[]).await?;
+    for (at, mut d) in dropped.all(&lake.cat).await? {
+        let k = dropped.key(&at);
+        if !gone.contains(&k) && !puts.iter().any(|(p, _)| *p == k) && d.meta.renumber(a, b) {
+            puts.push((k, json(&d)));
+        }
     }
-    submit(lake, Op::Rename { name: name.to_string(), to }).await?;
     Ok(())
+}
+
+/// The tables `made` again by a commit (a transaction's, or a replace's) that drops the tables which had their names: each was
+/// made aside while the old one lived, so its identity took the next free `…_seq1`. In Postgres the old sequence is gone by
+/// then, so in this commit the two exchange names: `puts` is changed to say so (the new table's entry, the old one's record),
+/// and the pairs are answered (`Flush::swaps`, `commit`). Not where another table still counts in one of the two (the old
+/// one, renamed; a clone): it keeps its own, as in Postgres.
+pub async fn again(lake: &Lake, made: &[&str], puts: &mut Vec<(String, Vec<u8>)>, gone: &[String]) -> Result<Vec<(String, String)>> {
+    let mut swaps = vec![];
+    for table in made {
+        let Some(at) = puts.iter().position(|(k, _)| *k == table_key(table)) else { continue };
+        let mut m: TableMeta = serde_json::from_slice(&puts[at].1)?;
+        let identities: Vec<(String, String)> = m.list().columns.iter().filter_map(|c| Some((crate::rules::create::identity_sequence(table, c.stored_name()), c.identity.as_ref()?.sequence.clone()))).collect();
+        for (own, its) in identities {
+            let next = its.strip_prefix(own.as_str()).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if !next || !lake.cat.get::<Sequence>(&key(&own)).await?.is_some_and(|s| s.owned.is_some()) || still_counted(lake, [&own, &its], at, puts, gone).await? {
+                continue;
+            }
+            m.renumber(&its, &own);
+            puts[at].1 = json(&m);
+            renumbered(lake, &own, &its, puts, gone).await?;
+            swaps.push((own, its));
+        }
+    }
+    Ok(swaps)
+}
+
+/// Does a table count in one of the two `sequences` after a commit of `puts` and `gone`, but the one whose entry is `puts[but]`?
+async fn still_counted(lake: &Lake, sequences: [&str; 2], but: usize, puts: &[(String, Vec<u8>)], gone: &[String]) -> Result<bool> {
+    for s in sequences {
+        for t in takers(lake, s).await? {
+            let k = table_key(&t);
+            if !gone.contains(&k) && !puts.iter().any(|(p, _)| *p == k) {
+                return Ok(true);
+            }
+        }
+    }
+    for (_, raw) in puts.iter().enumerate().filter(|(i, (k, _))| *i != but && crate::store::TABLES.name_of(k).is_some()).map(|(_, p)| p) {
+        if takes_from(&serde_json::from_slice(raw)?).iter().any(|s| sequences.contains(&s.as_str())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Leader: commit `puts` and `gone`, the pairs of `swaps` exchanging their sequences' names in the same commit (`again`).
+pub async fn commit(lake: &Lake, puts: Vec<(String, Vec<u8>)>, gone: &[String], swaps: &[(String, String)]) -> Result<()> {
+    if swaps.is_empty() {
+        return lake.cat.commit(puts, gone).await;
+    }
+    let Some(To::Local(seq)) = lake.to.get() else { bail!("a sequence takes another name on the lake's leader, and this node isn't it") };
+    match seq.submit(Flush { puts, deletes: gone.to_vec(), swaps: swaps.to_vec(), ..Default::default() }).await? {
+        Outcome::Acks(acks) => followed(lake, swaps, &acks).await,
+        Outcome::Refused(why) => bail!("{why}"),
+        Outcome::Retry(_) => bail!("a commit without rows was asked for again"), // (only a flush with rows is)
+    }
+    Ok(())
+}
+
+/// This node's blocks of the sequences that exchanged their names (`swaps`, the last of `acks` theirs: `Held::swap`) go on
+/// under the new ones, so the values it took are given out still. Another node's go, as after any change: a gap.
+pub async fn followed(lake: &Lake, swaps: &[(String, String)], acks: &[Ack]) {
+    let Ok(blocks) = lake.state::<Blocks>() else { return };
+    let mut blocks = blocks.0.lock().await;
+    for ((a, b), ack) in swaps.iter().rev().zip(acks.iter().rev()) {
+        // (one taken since the commit is of the sequence that has the name now, and one from before the sequence last changed is of none)
+        let mut old = |name: &str, was: u64| match blocks.get(name).is_some_and(|x| x.version < ack.seg) {
+            true => blocks.remove(name).filter(|x| x.version >= was),
+            false => None,
+        };
+        let (of_a, of_b) = (old(a, ack.block), old(b, ack.row));
+        for (name, block) in [(b, of_a), (a, of_b)] {
+            if let Some(block) = block {
+                blocks.entry(name.clone()).or_insert(Block { version: ack.seg, ..block });
+            }
+        }
+    }
 }
 
 /// The first of `base`, `{base}1`, `{base}2`…, from the `from`th on, that no relation or sequence has.
@@ -273,9 +384,11 @@ pub async fn owned(lake: &Lake, table: &str, column: &str, declared: Vec<Opt>) -
 }
 
 /// The sequences a table's identity columns own, dropped with it (leader). A clone shares its
-/// source's sequence, so one a table still numbers by (live, or kept to be undropped) stays.
-pub async fn drop_owned(lake: &Lake, meta: &TableMeta) -> Result<()> {
-    let owned: Vec<&Identity> = meta.list().columns.iter().filter_map(|c| c.identity.as_ref()).collect();
+/// source's sequence, so one a table still numbers by (live, or kept to be undropped) stays. `swaps`: the sequences that
+/// exchanged their names in the commit that dropped it (`again`).
+pub async fn drop_owned(lake: &Lake, meta: &TableMeta, swaps: &[(String, String)]) -> Result<()> {
+    let now = |n: &str| swaps.iter().find_map(|(a, b)| if n == a { Some(b) } else { (n == b).then_some(a) }).cloned().unwrap_or_else(|| n.to_string());
+    let owned: Vec<String> = meta.list().columns.iter().filter_map(|c| Some(now(&c.identity.as_ref()?.sequence))).collect();
     if owned.is_empty() {
         return Ok(());
     }
@@ -287,9 +400,9 @@ pub async fn drop_owned(lake: &Lake, meta: &TableMeta) -> Result<()> {
     for (_, d) in crate::ddl::dropped(lake).await? {
         used.extend(numbered(&d.meta));
     }
-    for i in owned {
-        if !used.contains(&i.sequence) && lake.cat.get::<Sequence>(&key(&i.sequence)).await?.is_some_and(|s| s.owned.is_some()) {
-            submit(lake, Op::Drop { name: i.sequence.clone() }).await?;
+    for name in owned {
+        if !used.contains(&name) && lake.cat.get::<Sequence>(&key(&name)).await?.is_some_and(|s| s.owned.is_some()) {
+            submit(lake, Op::Drop { name }).await?;
         }
     }
     Ok(())
@@ -337,7 +450,7 @@ pub fn put(expr: &str, taken: &mut HashMap<String, std::collections::VecDeque<i6
 pub async fn named_exist(lake: &Lake, expr: &str) -> Result<()> {
     ensure!(!regex::Regex::new(r"(?i)\bsetval\s*\(").expect("a regex").is_match(expr), "DEFAULT {expr}: a default may take a sequence's next value, not set it");
     for name in named(expr) {
-        ensure!(find(lake, &name).await?.is_some(), "relation \"{name}\" does not exist (CREATE SEQUENCE {name} first)");
+        meant(lake, &name).await?;
     }
     Ok(())
 }
@@ -396,8 +509,7 @@ const MOST: u64 = 1 << 20;
 
 /// `n` values of the sequence `name` for this node's rows, in order.
 pub async fn next(lake: &Lake, name: &str, n: usize, scope: &crate::rights::Scope) -> Result<Vec<i64>> {
-    let (name, s) = find(lake, name).await?.ok_or_else(|| crate::codes::coded("42P01", format!("relation \"{name}\" does not exist (CREATE SEQUENCE {name})")))?;
-    gone_with(lake, &name, &s).await?;
+    let (name, s) = meant(lake, name).await?;
     may_move(lake, &name, &s, false, scope).await?;
     let base = (shape(&s.declared)?.cache as u64).max(if lake.to.get().is_some() { FIRST } else { 1 });
     let blocks = lake.state::<Blocks>()?;
@@ -423,51 +535,79 @@ pub async fn next(lake: &Lake, name: &str, n: usize, scope: &crate::rights::Scop
         b.left -= k;
         b.next = b.next.wrapping_add(k as i64 * b.step); // (past the block's end only when it's used up)
     }
-    if let (Some(session), Some(last)) = (crate::temp::current(), out.last()) {
-        let _ = crate::temp::with(&session, false, |x| {
-            x.currval.insert(own(&name, &s), *last);
-            x.lastval = Some(name);
-            Ok(())
-        });
+    if let (Some(session), Some(last)) = (crate::temp::here(), out.last()) {
+        Moved { sequence: name, id: s.object_id, value: *last }.kept(&session);
     }
     Ok(out)
 }
 
-/// What a session keeps the last value of the sequence `s`, named `name`, under: its lasting id, so any name it goes by reads the
-/// same and another made under the name later doesn't (its name, in a lake from before the ids).
-fn own(name: &str, s: &Sequence) -> String { if s.object_id.is_empty() { name.to_string() } else { s.object_id.0.clone() } }
+/// A sequence a session's `nextval` moved: the last value it gave, for `currval`, and the last of the session's (`Session::moved`)
+/// for `lastval`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Moved {
+    pub sequence: String,
+    #[serde(default, skip_serializing_if = "ObjectId::is_empty")]
+    pub id: ObjectId,
+    pub value: i64,
+}
+
+impl Moved {
+    /// Is it the sequence with the lasting id `id`, named `name`: the same id, whatever name each has it by, as another made under
+    /// the name later isn't; or the same name where either has no id (one from a lake older than the ids has none before the
+    /// first value taken from it gives it one).
+    fn of(&self, name: &str, id: &ObjectId) -> bool {
+        match self.id.is_empty() || id.is_empty() {
+            true => self.sequence == name,
+            false => self.id.0 == id.0,
+        }
+    }
+
+    /// `session` keeps it, as the last it moved, in place of what it kept of the same sequence.
+    pub fn kept(self, session: &crate::temp::Named) {
+        let _ = session.at.with(&session.name, false, |x| {
+            x.moved.retain(|m| !m.of(&self.sequence, &self.id));
+            x.moved.push(self);
+            Ok(())
+        });
+    }
+}
 
 /// `currval(name)`, the session's last `nextval` of the sequence, by whatever name; or `lastval()` (no name), its last of any.
-/// A sequence whose table is gone is refused as `nextval` refuses it (`gone_with`).
+/// A sequence whose table is gone is refused as `nextval` refuses it (`meant`).
 async fn current(lake: &Lake, session: &crate::temp::Named, name: Option<&str>) -> Result<i64> {
     let undefined = |what: &str| crate::codes::coded("55000", format!("{what} is not yet defined in this session"));
-    let last = session.at.with(&session.name, false, |x| Ok(x.lastval.clone())).ok().flatten();
-    let asked = match name {
-        Some(n) => object_of(n),
-        None => last.ok_or_else(|| undefined("lastval"))?,
-    };
-    let (local, s) = match find(lake, &asked).await? {
-        Some((local, s)) if name.is_some() => {
-            gone_with(lake, &local, &s).await?;
-            (local, s)
+    let moved = session.at.peek(&session.name, |x| Some(x.moved.clone())).unwrap_or_default();
+    match name {
+        Some(name) => {
+            let (name, s) = meant(lake, &object_of(name)).await?;
+            let last = moved.iter().rfind(|m| m.of(&name, &s.object_id));
+            last.map(|m| m.value).ok_or_else(|| undefined(&format!("currval of sequence \"{}\"", crate::text::split(&name).1)))
         }
-        Some((local, s)) if table_gone(lake, &local, &s).await?.is_none() => (local, s),
-        _ if name.is_none() => return Err(undefined("lastval")), // (dropped since, or its table was: as Postgres says it)
-        _ => return Err(crate::codes::coded("42P01", format!("relation \"{asked}\" does not exist"))),
+        None => match moved.last() {
+            Some(last) if stands(lake, last).await? => Ok(last.value),
+            _ => Err(undefined("lastval")), // (nothing moved, or that one was dropped since, or its table: as Postgres says it)
+        },
+    }
+}
+
+/// Is the sequence `m` moved there still, by whatever name, and not gone with its table?
+async fn stands(lake: &Lake, m: &Moved) -> Result<bool> {
+    let named = lake.cat.get::<Sequence>(&key(&m.sequence)).await?.filter(|s| m.of(&m.sequence, &s.object_id));
+    let found = match named {
+        Some(s) => Some((m.sequence.clone(), s)),
+        None if m.id.is_empty() => None,
+        None => Of::<Sequence>::new("sq/").all(&lake.cat).await?.into_iter().find(|(name, s)| m.of(name, &s.object_id)), // (renamed since)
     };
-    let own = own(&local, &s);
-    let value = session.at.with(&session.name, false, |x| Ok(x.currval.get(&own).copied())).ok().flatten();
-    value.ok_or_else(|| match name {
-        Some(_) => undefined(&format!("currval of sequence \"{}\"", crate::text::split(&local).1)),
-        None => undefined("lastval"),
-    })
+    match found {
+        Some((name, s)) => Ok(gone_with(lake, &name, &s).await?.is_none()),
+        None => Ok(false),
+    }
 }
 
 /// `setval('s', value [, is_called])`: the sequence's next value is the one after `value` (or
 /// `value` itself when not called). Every node's block from before goes.
 async fn set(lake: &Lake, name: &str, value: i64, called: bool, scope: &crate::rights::Scope) -> Result<i64> {
-    let (name, s) = find(lake, name).await?.ok_or_else(|| crate::codes::coded("42P01", format!("relation \"{name}\" does not exist")))?;
-    gone_with(lake, &name, &s).await?;
+    let (name, s) = meant(lake, name).await?;
     may_move(lake, &name, &s, true, scope).await?;
     submit(lake, Op::Set { name: name.clone(), value, called }).await?;
     lake.state::<Blocks>()?.0.lock().await.remove(&name);
@@ -522,7 +662,7 @@ async fn takers(lake: &Lake, name: &str) -> Result<Vec<String>> {
         match lake.cat.written(TAKERS, crate::tier::SWEEP) {
             Some(tables) => {
                 for t in tables {
-                    match lake.cat.meta(&crate::store::table_key(&t)).await?.map(|m| takes_from(&m)) {
+                    match lake.cat.meta(&table_key(&t)).await?.map(|m| takes_from(&m)) {
                         Some(of) if !of.is_empty() => by_table.insert(t, of),
                         _ => by_table.remove(&t), // (dropped, renamed away, or takes from none)
                     };
@@ -609,7 +749,7 @@ impl AsyncScalarUDFImpl for Current {
         let mut out = vec![];
         for i in 0..args.number_rows {
             let name = names.as_ref().map(|n| n.as_string::<i32>().value(i));
-            out.push(current(&self.lake, &session, name).await.map_err(crate::codes::for_datafusion)?);
+            out.push(crate::temp::SESSION.scope(Some(session.clone()), current(&self.lake, &session, name)).await.map_err(crate::codes::for_datafusion)?); // (its transaction's own tables: `gone_with`)
         }
         Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
     }

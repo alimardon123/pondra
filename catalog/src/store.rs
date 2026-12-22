@@ -1454,15 +1454,15 @@ impl TableMeta {
     /// SET or DROP DEFAULT.
     pub fn set_default(&mut self, stored: &str, expr: Option<String>) { self.edit(|f| f.set_default(stored, expr)) }
 
-    /// Its identity columns that count in the sequence `from` count in `to` from now on, by the DEFAULT `default`: a dropped
-    /// table's, whose sequence gave its name up (`seq::make_way`). Whether one did.
-    pub fn renumber(&mut self, from: &str, to: &str, default: &str) -> bool {
+    /// Its identity columns that count in the sequence `a` count in `b` from now on, and those in `b` in `a`, as the two
+    /// exchange their names (`seq::again`, `seq::make_way`). Whether one did.
+    pub fn renumber(&mut self, a: &str, b: &str) -> bool {
         let mut found = false;
         self.edit(|l| {
             for c in l.columns.iter_mut() {
-                if let Some(i) = c.identity.as_mut().filter(|i| i.sequence == from) {
-                    i.sequence = to.to_string();
-                    c.default = Some(default.to_string());
+                if let Some(i) = c.identity.as_mut().filter(|i| i.sequence == a || i.sequence == b) {
+                    i.sequence = if i.sequence == a { b } else { a }.to_string();
+                    c.default = Some(identity_default(&i.sequence));
                     found = true;
                 }
             }

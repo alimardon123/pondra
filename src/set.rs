@@ -416,7 +416,7 @@ fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
             at.set(session, |x| (x.settings, x.start) = (start.clone(), start)); // (told to its client even where it has none: `pg::Backend::report`)
         }
         ast::DiscardObject::TEMP => crate::temp::discard_temporary(session)?,
-        ast::DiscardObject::SEQUENCES => crate::temp::with(session, false, |s| Ok(s.currval.clear()))?,
+        ast::DiscardObject::SEQUENCES => crate::temp::with(session, false, |s| Ok(s.moved.clear()))?,
         ast::DiscardObject::PLANS => {} // (a session keeps no plan: each statement is planned as it runs)
     }
     Ok(())
@@ -1709,17 +1709,17 @@ mod tests {
             let kept = |f: fn(&crate::temp::Session) -> bool| crate::temp::peek(&s, |x| Some(f(x))).unwrap_or(false);
             let fill = || {
                 set(&s, "language", "spark".into(), false).unwrap();
-                crate::temp::with(&s, false, |x| Ok(x.currval.insert("s".into(), 1))).unwrap();
+                crate::seq::Moved { sequence: "s".into(), id: Default::default(), value: 1 }.kept(&crate::temp::here().unwrap());
             };
             fill();
             discard(&s, ast::DiscardObject::SEQUENCES).unwrap();
-            assert!(kept(|x| x.currval.is_empty() && !x.settings.is_empty()), "SEQUENCES: currval alone");
+            assert!(kept(|x| x.moved.is_empty() && !x.settings.is_empty()), "SEQUENCES: currval alone");
             discard(&s, ast::DiscardObject::PLANS).unwrap();
             discard(&s, ast::DiscardObject::TEMP).unwrap();
             assert_eq!(own_language(), Some("spark"), "PLANS and TEMP keep the settings");
             fill();
             discard(&s, ast::DiscardObject::ALL).unwrap();
-            assert_eq!((own_language(), kept(|x| !x.currval.is_empty())), (None, false), "ALL: the session starts again");
+            assert_eq!((own_language(), kept(|x| !x.moved.is_empty())), (None, false), "ALL: the session starts again");
         });
         at.end(&s);
         for form in ["DISCARD ALL", "discard temp;", "/* a pooler's */ DISCARD  ALL"] {

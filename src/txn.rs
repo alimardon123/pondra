@@ -4396,7 +4396,11 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         puts.insert(crate::index::key(&k.name), json(&k.index));
     }
     let deletes: Vec<String> = gone.into_iter().filter(|k| !puts.contains_key(k) && !defined.iter().any(|(n, _)| table_key(n) == *k)).collect();
-    let puts: Vec<(String, Vec<u8>)> = puts.into_iter().collect();
+    let mut puts: Vec<(String, Vec<u8>)> = puts.into_iter().collect();
+    // (a table it dropped and made again counts in the sequence of the name, as in Postgres: `seq::again`)
+    let made: Vec<&str> = c.renamed.iter().filter(|r| r.made).map(|r| r.to.as_str()).collect();
+    let swaps = crate::seq::again(lake, &made, &mut puts, &deletes).await?;
+    let beside = (&puts[..], &deletes[..], &swaps[..]);
     // (an altered table's entry goes in as a made one's does: written in the commit, and its rows packed for it)
     let entries: Vec<(String, Arc<TableMeta>)> = defined.iter().chain(&altered).cloned().collect();
     let outcome = match turn {
@@ -4404,15 +4408,15 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         // flight meanwhile: what a turn checks after this reads it once it lands, `Turn::wait_rows`. Rows alone: no entries,
         // puts or deletes, `Commit::rows_alone`)
         Some(turn) => {
-            let queued = crate::change::queue_defining(lake, seq, &pending, &entries, &puts, &deletes).await?;
+            let queued = crate::change::queue_defining(lake, seq, &pending, &entries, beside).await?;
             let _flight = turn.fly(flown);
             turn.checked();
             match queued.await? {
-                crate::log::Outcome::Retry(r) if r.is_empty() => crate::change::submit_defining(lake, seq, &pending, &entries, &puts, &deletes).await?, // (views changed: packed again)
+                crate::log::Outcome::Retry(r) if r.is_empty() => crate::change::submit_defining(lake, seq, &pending, &entries, beside).await?, // (views changed: packed again)
                 o => o,
             }
         }
-        None => crate::change::submit_defining(lake, seq, &pending, &entries, &puts, &deletes).await?,
+        None => crate::change::submit_defining(lake, seq, &pending, &entries, beside).await?,
     };
     if !entries.is_empty() || !drops.is_empty() || !c.renamed.is_empty() || !c.indexes.is_empty() || !c.own.is_empty() {
         // (a flush that makes tables is written whole or not at all: `log::commit`. Not written, nothing was)
@@ -4425,8 +4429,11 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         }
     }
     done.landed = true;
+    if let crate::log::Outcome::Acks(acks) = &outcome {
+        crate::seq::followed(lake, &swaps, acks).await;
+    }
     for d in drops {
-        d.dropped(lake).await?; // (its commit is in: its published copies' objects go, and its sequences if it isn't kept)
+        d.dropped(lake, &swaps).await?; // (its commit is in: its published copies' objects go, and its sequences if it isn't kept)
     }
     // (other engines read the new columns once its commit is in, as after an ALTER at once: `table_def_as`)
     let changed = |n: &str| c.altered.iter().any(|a| a.name == n && a.alters.iter().any(Alter::shown));
