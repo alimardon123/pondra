@@ -15329,7 +15329,7 @@ mod tests {
             let key = crate::store::table_key("t");
             let mut meta = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
             let based = format!("{}/abc/{}", crate::backup::BASES, meta.files[0].path);
-            let bytes = app.lake.store.get(&object_store::path::Path::from(meta.files[0].path.as_str())).await.unwrap().bytes().await.unwrap();
+            let bytes = object_store::ObjectStoreExt::get(&app.lake.store, &object_store::path::Path::from(meta.files[0].path.as_str())).await.unwrap().bytes().await.unwrap();
             app.lake.put(&based, bytes.to_vec()).await.unwrap();
             meta.files[0].path = based.clone();
             app.lake.cat.commit(vec![(key, crate::store::json(&meta))], &[]).await.unwrap();

@@ -1248,11 +1248,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pondra-branch-pin-{}", uuid::Uuid::new_v4().simple()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let said = |p: Option<Pin>| p.and_then(|p| p.release);
-        pin(&lake, "b", None, true, Some("0.40.0".into()), None).await?;
+        pin(&lake, "b", None, true, Some("0.40.0".into()), false, None).await?;
         assert_eq!(said(lake.cat.get::<Pin>(&pin_key("b")).await?).as_deref(), Some("0.40.0"));
-        pin(&lake, "b", None, true, None, None).await?;
+        pin(&lake, "b", None, true, None, true, None).await?;
         assert_eq!(said(lake.cat.get::<Pin>(&pin_key("b")).await?).as_deref(), Some("0.40.0"), "a renewal that says nothing keeps it");
-        pin(&lake, "b", None, true, Some("0.41.0".into()), None).await?;
+        pin(&lake, "b", None, true, Some("0.41.0".into()), true, None).await?;
         assert_eq!(said(lake.cat.get::<Pin>(&pin_key("b")).await?).as_deref(), Some("0.41.0"), "a renewal that says more makes it so");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
