@@ -7,7 +7,8 @@
 //! and types (a decimal sum cast back to the view's sum's type, a count that is 0 over no rows). A sum or an average of
 //! floating point numbers is never rolled up: added in another order, its last bits could differ. An average of integers
 //! is the view's sums added exactly (as DECIMAL(38, 0): no total of them overflows) over its count, where avg's own sums
-//! in floats (`fvar`): the two agree while a sum stays under 2^53. A distinct count (`approx_distinct`) is the view's sketches of its column unioned (`hll_combine`): exactly the
+//! in floats (`fvar`): the two agree while a sum stays under 2^53. A distinct count (`approx_distinct`) is the view's sketches of its column unioned (`hll_combine`), and a
+//! percentile (`approx_percentile_cont`, `approx_median`) its sketches of the values merged (`approx_percentile_combine`): exactly the
 //! table's own. A view that finishes its answers as it reads them (an average, a distinct count) is read by the partial
 //! query its table keeps, from its parts (`Rollup::parts`): an average there is its own state (`pondra_mean_parts`)
 //! combined, a whole number's or a decimal's, as the query's own answer. `SET rollups = off` turns it off for a session; EXPLAIN shows the
@@ -67,6 +68,12 @@ enum Agg {
     ApproxDistinct,
     /// A distinct count's sketch, `hll_accumulate(x)`: what a view keeps for one, merged by `hll_combine`.
     Sketch,
+    /// A percentile, `approx_percentile_cont(x, p)`: from a view's sketches of the column's values (`Values`), merged.
+    Percentile,
+    /// `approx_median(x)`, the percentile at 0.5.
+    Median,
+    /// A percentile's sketch, `approx_percentile_accumulate(x)`: what a view keeps for one, merged by `approx_percentile_combine`.
+    Values,
     /// An average's own state, `pondra_mean_parts(x)` (`fvar`): what a view that finishes its averages keeps for one, merged
     /// by itself. Read for an average; a query that asks for the state itself reads the table.
     MeanParts,
@@ -83,6 +90,9 @@ impl Agg {
             "max" => Agg::Max,
             "approx_distinct" => Agg::ApproxDistinct,
             "hll_accumulate" => Agg::Sketch,
+            "approx_percentile_cont" => Agg::Percentile,
+            "approx_median" => Agg::Median,
+            "approx_percentile_accumulate" => Agg::Values,
             crate::fvar::MEAN_PARTS => Agg::MeanParts,
             _ => return None,
         })
@@ -97,31 +107,40 @@ impl Agg {
             Agg::Max => "max",
             Agg::ApproxDistinct => "approx_distinct",
             Agg::Sketch => "hll_accumulate",
+            Agg::Percentile => "approx_percentile_cont",
+            Agg::Median => "approx_median",
+            Agg::Values => "approx_percentile_accumulate",
             Agg::MeanParts => crate::fvar::MEAN_PARTS,
         }
     }
 
     /// Whether a view's column combined as `merge` (`TableMeta::merge`) keeps this aggregate: a sum or a count by a sum
     /// (`count(x)` is kept so), a count also by a count (`count(*)`, kept so to tell a group its rows emptied), a min by
-    /// a min, a max by a max, a sketch by hll_combine, an average's state by itself (an average and a distinct count are read
-    /// from those).
+    /// a min, a max by a max, a sketch by hll_combine or approx_percentile_combine, an average's state by itself (an average, a
+    /// distinct count and a percentile are read from those).
     fn kept_by(self, merge: &str) -> bool {
         match self {
             Agg::Sum => merge == "sum",
             Agg::Count => merge == "sum" || merge == "count",
-            Agg::Avg | Agg::ApproxDistinct => false,
+            Agg::Avg | Agg::ApproxDistinct | Agg::Percentile | Agg::Median => false,
             Agg::Min => merge == "min",
             Agg::Max => merge == "max",
             Agg::Sketch => merge == "hll_combine",
+            Agg::Values => merge == "approx_percentile_combine",
             Agg::MeanParts => merge == crate::fvar::MEAN_PARTS,
         }
     }
 }
 
 /// A call of one of the aggregates over one plain column (`None`: `count(*)`): no DISTINCT, FILTER, ORDER BY, window or
-/// other argument (C4). None for any other call.
+/// other argument (C4) but a percentile's own (`finish::percentile`). None for any other call.
 fn call<C>(f: &Function, column: impl Fn(&Expr) -> Option<C>) -> Option<(Agg, Option<C>)> {
     let agg = Agg::of(f)?;
+    let values = matches!(agg, Agg::Percentile | Agg::Median).then(|| crate::finish::percentile(f));
+    let f = match &values {
+        Some(of) => &of.as_ref()?.0,
+        None => f,
+    };
     let FunctionArguments::List(list) = &f.args else { return None };
     let plain = list.duplicate_treatment.is_none() && list.clauses.is_empty() && f.filter.is_none() && f.null_treatment.is_none() && f.over.is_none() && f.within_group.is_empty() && matches!(f.parameters, FunctionArguments::None) && !f.uses_odbc_syntax;
     match (plain, &list.args[..]) {
@@ -596,7 +615,7 @@ fn rewritten(q: &Query, s: &ast::Select, k: &Kept, rels: &Relations, by: &[(usiz
                 let named = match &*e {
                     Expr::Identifier(_) | Expr::CompoundIdentifier(_) => col(e)?.1,
                     Expr::Function(f) => {
-                        let (agg, of) = call(f, col)?;
+                        let (agg, of) = call(f, col).filter(|(agg, _)| *agg != Agg::Percentile)?; // (one unnamed is named by its number's type too)
                         rels.df_name(agg, of.as_ref())
                     }
                     _ => return None,
@@ -653,6 +672,8 @@ fn rewritten(q: &Query, s: &ast::Select, k: &Kept, rels: &Relations, by: &[(usiz
 /// None where the view keeps none for it.
 fn rolled_up(f: &Function, agg: Agg, of: Option<(usize, String)>, k: &Kept, at: &dyn Fn(&str) -> Expr) -> Option<Expr> {
     let kept = |a: Agg| k.aggs.get(&(a, of.clone()));
+    let asked = crate::finish::percentile(f);
+    let f = asked.as_ref().map_or(f, |(values, _)| values); // (a percentile's call without its WITHIN GROUP)
     let called = |name: &str, args: Vec<Expr>| {
         let mut g = f.clone();
         g.name = ObjectName::from(vec![Ident::new(name)]);
@@ -711,6 +732,16 @@ fn rolled_up(f: &Function, agg: Agg, of: Option<(usize, String)>, k: &Kept, at: 
             let (c, _) = kept(Agg::Sketch)?;
             called("hll_combine", vec![at(c)])
         }
+        // (a percentile's sketch is a function of the values alone: merged, the table's own, NULL over no rows)
+        Agg::Percentile | Agg::Median => {
+            let (c, _) = kept(Agg::Values)?;
+            let p = Expr::Value(Value::Number(asked.as_ref()?.1.clone(), false).into());
+            called("approx_percentile_estimate", vec![called("approx_percentile_combine", vec![at(c)]), p])
+        }
+        Agg::Values => {
+            let (c, _) = kept(Agg::Values)?;
+            called("approx_percentile_combine", vec![at(c)])
+        }
         Agg::MeanParts => return None,
     })
 }
@@ -730,6 +761,8 @@ fn alike(agg: Agg, t: &str, now: Option<&str>) -> bool {
         }
         Agg::Sum | Agg::Count | Agg::Avg => true,
         Agg::ApproxDistinct | Agg::Sketch => true, // (a widened column's values hash as they did: `hashes::value_hashes`)
+        Agg::Values => now.is_some_and(|n| n != "Float32" && n != "Float16"), // (a REAL's percentile is a REAL, where a sketch answers a DOUBLE)
+        Agg::Percentile | Agg::Median => true,
         // (an average's state of whole numbers, exact while its sum stays under 2^53; a DECIMAL(p, s)'s while it keeps the
         // sum type the column has today, DECIMAL(p + 10, s); a float's could differ in its last bits, combined in another order)
         Agg::MeanParts => match now {
@@ -879,6 +912,35 @@ mod tests {
         );
         assert!(read("SELECT region, sum(qty) FROM orders GROUP BY 2", daily()).is_none(), "a position naming an aggregate");
         assert!(read("SELECT region, sum(qty) FROM orders GROUP BY 3", daily()).is_none(), "a position past the items");
+    }
+
+    /// S2-4: a view's sketch of a column's values answers every percentile of it, in either spelling, and a median by its own
+    /// name. A percentile with no name, one worked out from every row, and a REAL's (a sketch answers a DOUBLE) read the table.
+    #[test]
+    fn a_split_views_values_answer_every_percentile() {
+        let rolled = |now: &str| {
+            let r = Rollup {
+                parts: true,
+                ..rollup(
+                    "spread",
+                    "SELECT region AS \"region\", approx_percentile_accumulate(x) AS \"__approx_percentile_combine_1\", count(*) AS \"__count\" FROM orders GROUP BY 1",
+                    &[("region", "Utf8", None), ("__approx_percentile_combine_1", "Binary", Some("approx_percentile_combine")), ("__count", "Int64", Some("count"))],
+                    10,
+                )
+            };
+            let types = types().into_iter().map(|(c, t)| if c == "x" { (c, now.to_string()) } else { (c, t) }).collect();
+            HashMap::from([("orders".to_string(), Rolled { rows: 1000, views: vec![r], types: HashMap::from([("orders".to_string(), types)]) })])
+        };
+        let combined = "approx_percentile_combine(orders.\"__approx_percentile_combine_1\")";
+        let got = read("SELECT approx_percentile_cont(x, 0.9) AS p90, approx_median(x), approx_percentile_cont(0.1) WITHIN GROUP (ORDER BY x) AS p10, approx_percentile_accumulate(x) FROM orders", rolled("Float64"));
+        assert_eq!(got, Some(format!(
+            "SELECT approx_percentile_estimate({combined}, 0.9) AS p90, approx_percentile_estimate({combined}, 0.5) AS \"approx_median(orders.x)\", \
+             approx_percentile_estimate({combined}, 0.1) AS p10, {combined} AS \"approx_percentile_accumulate(orders.x)\" FROM \"parts:spread\" AS orders"
+        )));
+        for sql in ["SELECT approx_percentile_cont(x, 0.9) FROM orders", "SELECT approx_percentile_cont(0.1) WITHIN GROUP (ORDER BY x DESC) AS p FROM orders", "SELECT approx_percentile_cont(x, qty) AS p FROM orders", "SELECT approx_median(qty) AS m FROM orders"] {
+            assert!(read(sql, rolled("Float64")).is_none(), "{sql}");
+        }
+        assert!(read("SELECT approx_median(x) AS m FROM orders", rolled("Float32")).is_none(), "a REAL's");
     }
 
     #[test]

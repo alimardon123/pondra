@@ -27,7 +27,7 @@ pub struct Kept {
     pub keep_ms: u64,
     /// Its kind, as SQL names it (`view`).
     pub kind: String,
-    /// Who dropped it (`auth::name`).
+    /// Who dropped it (`Principal::user`).
     pub by: String,
     /// Its records as the drop found them: its own, and the comments on it and on its columns.
     pub records: Vec<(String, Value)>,
@@ -67,16 +67,17 @@ fn family(kind: &str) -> Result<&'static str> {
     crate::objects::kind(kind).map(|k| k.family).ok_or_else(|| anyhow::anyhow!("no kind {kind}"))
 }
 
-/// The puts that keep `name`, of `kind`, as `keys` hold it now, with the comments on it: they go in the drop's own commit.
-/// A key that holds nothing is left out.
-pub async fn aside(lake: &Lake, kind: &str, name: &str, keys: &[String]) -> Result<Vec<(String, Vec<u8>)>> {
-    aside_with(lake, kind, name, keys, vec![], vec![], crate::ddl::KEEP_MS).await
+/// The puts that keep `name`, of `kind`, as `keys` hold it now, with the comments on it, dropped by `by`: they go in the
+/// drop's own commit. A key that holds nothing is left out.
+pub async fn aside(lake: &Lake, kind: &str, name: &str, keys: &[String], by: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    aside_with(lake, kind, name, keys, vec![], vec![], crate::ddl::KEEP_MS, by).await
 }
 
 /// The same, for a drop that took `with` along, and `lost` that it kept nowhere (kept for `keep_ms`: as long as the
 /// longest kept of them, and never less than the default).
-pub async fn aside_with(lake: &Lake, kind: &str, name: &str, keys: &[String], with: Vec<(String, String)>, lost: Vec<Value>, keep_ms: u64) -> Result<Vec<(String, Vec<u8>)>> {
-    record(lake, kind, name, keys, with, lost, keep_ms, String::new(), vec![]).await
+#[allow(clippy::too_many_arguments)]
+pub async fn aside_with(lake: &Lake, kind: &str, name: &str, keys: &[String], with: Vec<(String, String)>, lost: Vec<Value>, keep_ms: u64, by: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    record(lake, kind, name, keys, with, lost, keep_ms, String::new(), vec![], by).await
 }
 
 /// The puts that keep each of `with` but its tables (which keep their own retention) for `keep_ms` at least: what a drop took
@@ -94,12 +95,12 @@ pub async fn kept_as_long(lake: &Lake, with: &[(String, String)], keep_ms: u64) 
 
 /// The puts that keep `name`, of `kind`, as the statement `made` that makes it again, with the comments on it, and the lasting
 /// ids `ids` of the entries it makes (by key), which UNDROP puts back.
-pub async fn aside_made(lake: &Lake, kind: &str, name: &str, made: String, ids: Vec<(String, String)>) -> Result<Vec<(String, Vec<u8>)>> {
-    record(lake, kind, name, &[], vec![], vec![], crate::ddl::KEEP_MS, made, ids).await
+pub async fn aside_made(lake: &Lake, kind: &str, name: &str, made: String, ids: Vec<(String, String)>, by: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    record(lake, kind, name, &[], vec![], vec![], crate::ddl::KEEP_MS, made, ids, by).await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn record(lake: &Lake, kind: &str, name: &str, keys: &[String], with: Vec<(String, String)>, lost: Vec<Value>, keep_ms: u64, made: String, ids: Vec<(String, String)>) -> Result<Vec<(String, Vec<u8>)>> {
+async fn record(lake: &Lake, kind: &str, name: &str, keys: &[String], with: Vec<(String, String)>, lost: Vec<Value>, keep_ms: u64, made: String, ids: Vec<(String, String)>, by: &str) -> Result<Vec<(String, Vec<u8>)>> {
     let family = family(kind)?;
     let mut records = vec![];
     for k in keys.iter().cloned().chain([format!("cm/{family}/{name}")]) {
@@ -113,7 +114,7 @@ async fn record(lake: &Lake, kind: &str, name: &str, keys: &[String], with: Vec<
     // (later than the name's last kept copy, so two drops in one millisecond keep two)
     let last = lake.cat.scan::<Times>(&format!("{PREFIX}{family}/{name}/"), &format!("{PREFIX}{family}/{name}0")).await?.last().map(|(_, t)| t.at_ms);
     let at_ms = crate::log::now_ms().max(last.map_or(0, |l| l + 1));
-    let kept = Kept { at_ms, keep_ms: keep_ms.max(crate::ddl::KEEP_MS), kind: kind.to_string(), by: crate::auth::name(), records, with, lost, made, ids };
+    let kept = Kept { at_ms, keep_ms: keep_ms.max(crate::ddl::KEEP_MS), kind: kind.to_string(), by: by.to_string(), records, with, lost, made, ids };
     Ok(vec![(key(family, name, at_ms), json(&kept))])
 }
 
@@ -301,7 +302,7 @@ pub const LAKE_MARK: &str = "dropped.json";
 pub struct KeptLake {
     pub at_ms: u64,
     pub keep_ms: u64,
-    /// Who dropped it (`auth::name`).
+    /// Who dropped it (`Principal::user`).
     pub by: String,
 }
 
@@ -381,13 +382,15 @@ mod tests {
     }
 
     /// Statements through the core's one path: `write::parse`, then the leader's `ddl::apply`, as the operator's.
-    async fn run(lake: &Lake, sql: &str) -> Result<Value> {
-        let node = crate::auth::Principal::node();
+    async fn run(lake: &Lake, sql: &str) -> Result<Value> { run_as(lake, sql, &crate::auth::Principal::node()).await }
+
+    /// The same, as `by`'s.
+    async fn run_as(lake: &Lake, sql: &str, by: &crate::auth::Principal) -> Result<Value> {
         let mut out = Value::Null;
         match crate::write::parse(sql) {
             Some(crate::write::Stmt::Ddl(ds)) => {
                 for d in ds {
-                    out = crate::ddl::apply(lake, d, &node).await?;
+                    out = crate::ddl::apply(lake, d, by).await?;
                 }
             }
             _ => anyhow::bail!("{sql}: not a statement of the catalog's"),
@@ -428,6 +431,44 @@ mod tests {
             let again = run(&lake, undrop).await.unwrap_err();
             assert!(format!("{again:#}").contains("pondra.dropped"), "{undrop} again: {again:#}");
         }
+    }
+
+    /// Every kept copy says who dropped it (`pondra.dropped`'s `dropped_by`): the statement's own principal, `ann`, whoever's
+    /// task runs the drop (here the node's own), and `pondra` for the node's own work. A schema's says it of all it took along.
+    #[tokio::test]
+    async fn each_kept_copy_names_who_dropped_it() {
+        let ann = crate::auth::Principal { name: "ann".into(), ..crate::auth::Principal::node() }.at("http", None);
+        for (by, name) in [(ann, "ann"), (crate::auth::Principal::node(), "pondra")] {
+            crate::auth::as_node(each_dropped_by(&by, name)).await
+        }
+    }
+
+    async fn each_dropped_by(by: &crate::auth::Principal, name: &str) {
+        let lake = lake().await;
+        let _leads = crate::log::Sequencer::start(lake.clone(), None).await.unwrap(); // (a DROP TABLE's entry is moved by the leader)
+        run(&lake, "CREATE SCHEMA s").await.unwrap();
+        for t in ["t", "u", "s.t"] {
+            crate::write::create_table(&lake, t, r#"{"columns": [["a", "Int64"]]}"#).await.unwrap();
+        }
+        for sql in [
+            "CREATE VIEW v AS SELECT a FROM u", "CREATE MATERIALIZED VIEW mv AS SELECT a, count(*) AS n FROM u GROUP BY a", "CREATE MACRO m(x) AS x + 1",
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')", "CREATE TASK nightly SCHEDULE '1 day' AS SELECT 1", "CREATE SECRET k (TYPE s3, KEY_ID 'a', SECRET 'b')",
+            "CREATE CONNECTION landing TYPE s3 WITH (url = 's3://bucket/incoming')",
+            "CREATE VIEW s.v AS SELECT a FROM s.t", "CREATE MATERIALIZED VIEW s.mv AS SELECT a, count(*) AS n FROM s.t GROUP BY a", "CREATE MACRO s.m(x) AS x + 1",
+        ] {
+            run(&lake, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        }
+        for sql in [
+            "DROP TABLE t", "DROP VIEW v", "DROP MATERIALIZED VIEW mv", "DROP MACRO m", "DROP TYPE mood", "DROP TASK nightly", "DROP SECRET k",
+            "DROP CONNECTION landing", "DROP SCHEMA s CASCADE",
+        ] {
+            run_as(&lake, sql, by).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        }
+        let tables = crate::ddl::dropped(&lake).await.unwrap().into_iter().map(|(n, d)| (format!("table {n}"), d.by));
+        let mut kept: Vec<(String, String)> = all(&lake).await.unwrap().into_iter().map(|(n, k)| (format!("{} {n}", k.kind), k.by)).chain(tables).collect();
+        kept.sort();
+        let want = ["connection landing", "macro m", "macro s.m", "materialized view mv", "materialized view s.mv", "schema s", "secret k", "table s.t", "table t", "task nightly", "type mood", "view s.v", "view v"];
+        assert_eq!(kept, want.map(|what| (what.to_string(), name.to_string())), "each says who dropped it");
     }
 
     #[tokio::test]
@@ -695,7 +736,7 @@ mod tests {
         // (two drops of one name in one millisecond keep two copies: the second is a millisecond on)
         run(&lake, "CREATE VIEW v AS SELECT 2 AS two").await.unwrap();
         let first = kept[0].1.at_ms;
-        let puts = aside(&lake, "view", "v", &["q/v".to_string()]).await.unwrap();
+        let puts = aside(&lake, "view", "v", &["q/v".to_string()], "pondra").await.unwrap();
         let again: Kept = serde_json::from_slice(&puts[0].1).unwrap();
         assert!(again.at_ms > first, "{} after {first}", again.at_ms);
     }

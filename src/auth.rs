@@ -80,13 +80,13 @@ impl Principal {
     /// audit H1). With a token's and a superuser's sign-in, the only whole scope.
     pub fn node() -> Principal { Principal::of(Role::Admin) }
 
-    /// The one place a principal becomes a `By` (W1): its name, the door it came in by, and the statement running here
-    /// (`history::statement_id`: its row's id in `pondra.history`; none outside one, as a row door's rows). The node's own
-    /// work and the program's (door "node") are "pondra", as `current_user` says it, so a task's rows don't read as a person
-    /// named admin.
+    /// Its name as `current_user` says it and as what it drops keeps it (`user_named`): `pondra` for the node's own work.
+    pub fn user(&self) -> String { user_named(&self.name, self.door) }
+
+    /// The one place a principal becomes a `By` (W1): its name (`user`), the door it came in by, and the statement running
+    /// here (`history::statement_id`: its row's id in `pondra.history`; none outside one, as a row door's rows).
     pub fn author(&self) -> crate::log::By {
-        let user = user_named(&self.name, self.door);
-        crate::log::By { user, door: self.door.to_string(), statement: crate::history::statement_id() }
+        crate::log::By { user: self.user(), door: self.door.to_string(), statement: crate::history::statement_id() }
     }
 
     /// An admin token's rights, or a superuser's: an admin whose scope is whole.
@@ -164,17 +164,13 @@ pub fn as_node<F: std::future::Future>(f: F) -> impl std::future::Future<Output 
 /// Is this the node's own work (`as_node`)?
 pub fn node_work() -> bool { crate::spawns::node_work() }
 
-/// Who `name`, come in by `door`, is as `current_user` says it and a write's author is stamped (`Principal::author`,
+/// Who `name`, come in by `door`, is as `current_user` says it and a write's author or a drop's is stamped (`Principal::user`,
 /// `Scope::user`): the name, or `pondra` for the node's own work and the program's (door "node") and for no one, so a
 /// task's rows and its `current_user` don't read as a person named admin.
 pub fn user_named(name: &str, door: &str) -> String { if door == "node" || name.is_empty() { "pondra".into() } else { name.into() } }
 
 /// The principal of the request being served (None: no door set one: this process's own work).
 pub fn current() -> Option<Principal> { WHO.try_with(|p| p.clone()).ok() }
-
-/// Who is asking, as `current_user` says it: the principal's name, or `pondra` where no one signed in (an open node, the
-/// process's own work), as the Postgres port says it.
-pub fn name() -> String { current().map(|p| p.name).filter(|n| !n.is_empty()).unwrap_or_else(|| "pondra".into()) }
 
 /// `f` as the request that makes it, for work it starts and doesn't wait for (`pondra.start`): the
 /// same user (its grants) and session. A spawned task keeps no task-local, and with no principal a

@@ -105,8 +105,8 @@ fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Stat
 }
 
 /// Refuses, by name and with what to write, a MATCH_RECOGNIZE the front can't take: SUBSET, which sqlparser doesn't read,
-/// and a materialized view over one of a subquery or a CTE, which reads a lake table by its name (an EMIT FINAL one is refused by
-/// `write`, in its own words). `front::expand` asks first, at every door.
+/// and a materialized view over one of a subquery or a CTE, which reads a lake table by its name (an EMIT FINAL one is refused in
+/// its own words, `view_clauses::carried`). `front::expand` asks first, at every door.
 pub fn refused(sql: &str) -> Result<()> {
     static SUBSET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bsubset\s+[a-z_][a-z0-9_]*\s*=").expect("a regex"));
     static VIEW: LazyLock<Regex> =
@@ -240,7 +240,7 @@ pub fn shown(sql: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// An EMIT FINAL view's statement without its EMIT FINAL (`write::parse`): None with no MATCH_RECOGNIZE, else whether a
+/// An EMIT FINAL view's statement without its EMIT FINAL (`view_clauses::carried`): None with no MATCH_RECOGNIZE, else whether a
 /// subquery stands before one (`hoistable`), which the view refuses in its own words where `hoist` would read it as a CTE.
 pub(crate) fn under_emit_final(sql: &str) -> Option<bool> { wanted(sql).then(|| hoistable(sql)) }
 
@@ -252,7 +252,7 @@ fn hoistable(sql: &str) -> bool { Parser::new(&GenericDialect {}).try_with_sql(s
 /// `(WITH __mr_input AS (SELECT …) SELECT * FROM __mr_input [AS] [x] MATCH_RECOGNIZE (…))`, so the clause reads it as a
 /// table: sqlparser takes MATCH_RECOGNIZE after a table's name only. A hook of the fallback dialect, from the statement's
 /// tokens (`dialect::spliced`); a subquery in the subquery is read when the statement is read again. An EMIT FINAL view's
-/// stays as it is: `write` refuses it, in its words.
+/// stays as it is: it is refused in its words (`view_clauses::carried`).
 fn hoist(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let r = Rest::of(p);
     if emit_final(&r) {
@@ -270,9 +270,9 @@ fn hoist(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserErro
     spliced(d, p, edits.collect())
 }
 
-/// Whether a statement's tokens are `CREATE [OR REPLACE] MATERIALIZED VIEW … EMIT FINAL`, which no dialect reads: `write`
-/// reads it without its last two words (`once::emit_final`), through the hooks then. A hook leaves it be, so the text's
-/// error is generic's, and the front hands the text on (`front::expand_front`).
+/// Whether a statement's tokens are `CREATE [OR REPLACE] MATERIALIZED VIEW … EMIT FINAL`: a hook reads it without its last two
+/// words (`view_clauses.rs`), and these then, unless it refuses it. These leave such a one be, so the text's error is
+/// generic's, and the front hands the text on (`front::expand_front`) to be refused in its words.
 fn emit_final(r: &Rest) -> bool {
     let n = r.len();
     let view = r.is(0, Keyword::CREATE) && (r.is(1, Keyword::MATERIALIZED) || r.is(1, Keyword::OR) && r.is(2, Keyword::REPLACE) && r.is(3, Keyword::MATERIALIZED));
@@ -321,7 +321,7 @@ fn subqueries(r: &Rest) -> Vec<(usize, usize, usize)> {
 fn spelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let r = Rest::of(p);
     if emit_final(&r) {
-        return None; // (read without its EMIT FINAL, `write`: here then)
+        return None; // (read without its EMIT FINAL, `view_clauses.rs`: here then)
     }
     let mut edits = vec![];
     let clauses = (0..r.len()).filter(|&m| r.is(m, Keyword::MATCH_RECOGNIZE) && matches!(r.token(m + 1), Token::LParen));
@@ -616,7 +616,8 @@ fn earlier(hex: &str) -> Result<(String, Option<Expr>)> {
 /// Every `MATCH_RECOGNIZE` in `stmts`, as the derived table it stands for; whether any was. A stored view keeps its
 /// clause (it is read again, as its functions are), and so does a macro (expanded where it is called).
 pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement]) -> Result<bool> {
-    let kept = |s: &Statement| matches!(s, Statement::CreateMacro { .. } | Statement::CreateView(CreateView { materialized: false, .. }));
+    // (an EMIT FINAL view keeps its clause too: its matches are worked out as they end, `matches.rs`)
+    let kept = |s: &Statement| matches!(s, Statement::CreateMacro { .. } | Statement::CreateView(CreateView { materialized: false, .. })) || matches!(s, Statement::CreateView(v) if crate::view_clauses::emits_final(v));
     let mut scan = Scan::default();
     for s in stmts.iter().filter(|s| !kept(s)) {
         let _ = crate::walk::visit(s, &mut scan);
@@ -2216,14 +2217,14 @@ mod tests {
         }
     }
 
-    /// An EMIT FINAL view is `write`'s, read without its last two words: the hook reads it then, and leaves the whole
-    /// statement's error generic's, so the front hands the text on (a WITHIN, 12-09 CI).
+    /// An EMIT FINAL view is read without its last two words (`view_clauses.rs`), and this module's hook reads it then (a
+    /// WITHIN, 12-09 CI); its clause stays the view's, whose matches are worked out as they end.
     #[test]
     fn an_emit_final_view_is_spelled_without_its_last_words() {
         let view = "CREATE MATERIALIZED VIEW v AS SELECT * FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FINAL last(b.x) AS y PATTERN (a b+) WITHIN INTERVAL '1' HOUR DEFINE b AS true) EMIT FINAL";
-        assert_eq!(crate::parsed::read(view).expect_err("no dialect reads it"), crate::parsed::generic(view).expect_err("generic refuses it"));
-        let rest = crate::once::emit_final(view).expect("an EMIT FINAL view");
-        assert!(text(&rest).contains("pondra_final(last(b.x)) AS y PATTERN (a b+) DEFINE __mr_within AS INTERVAL '1' HOUR, b AS true"), "{}", text(&rest));
+        assert!(crate::parsed::generic(view).is_err());
+        assert!(text(view).contains("pondra_final(last(b.x)) AS y PATTERN (a b+) DEFINE __mr_within AS INTERVAL '1' HOUR, b AS true"), "{}", text(view));
+        assert!(matches!(&crate::parsed::read(view).expect("read")[..], [Statement::CreateView(v)] if crate::view_clauses::emits_final(v)));
         assert!(matches!(crate::write::parse(view), Some(crate::write::Stmt::Ddl(_))));
     }
 
@@ -2618,7 +2619,7 @@ mod tests {
         assert!(refused("CREATE MATERIALIZED VIEW v AS SELECT * FROM t MATCH_RECOGNIZE (PARTITION BY s ORDER BY ts PATTERN (a b+) DEFINE b AS true) m").is_ok());
         assert!(refused(&format!("CREATE MATERIALIZED VIEW v AS {SUBQUERY} EMIT FINAL")).is_ok(), "write refuses it, in its own words");
         for sql in [format!("CREATE MATERIALIZED VIEW v AS {SUBQUERY} EMIT FINAL"), format!("CREATE MATERIALIZED VIEW v AS {} EMIT FINAL", SUBQUERY.replacen(") t MATCH_RECOGNIZE", ") MATCH_RECOGNIZE", 1))] {
-            let Some(crate::write::Stmt::Invalid(e)) = crate::write::parse(&sql) else { panic!("{sql}: refused") };
+            let Some(crate::write::Stmt::Refused("0A000", e)) = crate::write::parse(&sql) else { panic!("{sql}: refused") };
             assert!(e.contains("the view reads a lake table by its name") && e.contains("FROM t MATCH_RECOGNIZE"), "{sql}: {e}");
         }
         // (wherever `hoist` reads one, a `)` right before the clause or a comment after it, so does the refusal: one detector)
