@@ -121,8 +121,8 @@ where
     let read_at = lake.visible(); // (the rows checked, and the rows copied: those of this commit)
     let (local, m) = entry_to_rewrite(lake, name, "ADD PRIMARY KEY").await?;
     let name = local.as_str();
-    if m.made_by.as_deref() == Some(job) {
-        return Ok(j!({"table": name, "duplicate": true})); // (a retry: the replace this job sent went through)
+    if made_again(&m, job) {
+        return Ok(j!({"table": name, "duplicate": true})); // (sent again: a run of it made this table)
     }
     let m = m.logical(); // (as SQL names it)
     let short = name.rsplit('.').next().unwrap_or(name);
@@ -152,6 +152,18 @@ where
     }
     Ok(out)
 }
+
+/// The job a run of an ALTER that makes its table again goes by (`add_key`, `add_filled`): one of its own, under its statement's
+/// (`{job}:run-…`), which names its staged table and marks the sets it copies. A run that was refused, or whose node died, leaves
+/// its marks: under the same ones, the statement sent again would find its first sets written already, into a table that is
+/// gone, and put one without them in the table's place.
+pub(crate) fn run_of(job: &str) -> String { format!("{job}:run-{}", crate::log::new_marks()) }
+
+/// The job of the statement a run is one of (`run_of`).
+fn statement_of(run: &str) -> &str { run.rsplit_once(":run-").map_or(run, |(job, _)| job) }
+
+/// Did a run of the statement that `run` is one of make the table `m` is? Then it is done, and was sent again.
+fn made_again(m: &TableMeta, run: &str) -> bool { m.made_by.as_deref().is_some_and(|by| statement_of(by) == statement_of(run)) }
 
 /// The table an ALTER (`what`) makes again, `add_key`'s or `add_filled`'s: its name as its lake keeps it (`public.t` is `t`,
 /// with any search_path), and its entry now.
@@ -202,8 +214,8 @@ where
     let (local, m) = entry_to_rewrite(lake, name, "ADD COLUMN").await?;
     let (name, c) = (local.as_str(), f.column.as_str());
     if m.stored(c).is_some() {
-        if crate::write::ran_apart(lake, job).await? {
-            return Ok(j!({"table": name, "duplicate": true})); // (a retry: this job added it)
+        if made_again(&m, job) || crate::write::ran_apart(lake, statement_of(job)).await? {
+            return Ok(j!({"table": name, "duplicate": true})); // (sent again: a run of it added the column)
         }
         ensure!(if_not_exists, crate::rules::alter::has_column(name, c));
         return Ok(j!({"table": name, "unchanged": true}));
@@ -355,10 +367,9 @@ struct Copied {
 
 /// A rewrite's rows (`add_key`, `add_filled`): `from`'s (`copied`), every column, into the staged table `to`, as a load's (a
 /// COPY's) go in: a set of about `REWRITE_SET` bytes at a time, each one commit, through `to`'s writer, so a table of any size is
-/// streamed, not held. Each set is the job's producer's next (`rewrite:{job}`): a statement run again with its job writes
-/// none twice. Rows of one key replace each other in a keyed table, and `keyable` found none. Its identity columns keep
-/// their values, which a load gives as it is. `now()` in a DEFAULT is one instant in every set, the statement's. Returns how
-/// many rows.
+/// streamed, not held. Each set is the run's producer's next (`rewrite:{job}`, `run_of`). Rows of one key replace each other in a
+/// keyed table, and `keyable` found none. Its identity columns keep their values, which a load gives as it is. `now()` in a
+/// DEFAULT is one instant in every set, the statement's. Returns how many rows.
 async fn copy_rows(app: &crate::app::App, from: &str, to: &str, copied: &Copied, job: &str, by: &crate::auth::Principal) -> Result<u64> {
     use futures::StreamExt;
     let lake = &app.lake;

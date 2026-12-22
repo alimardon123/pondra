@@ -3333,6 +3333,7 @@ pub(crate) async fn drop_made(app: &crate::app::App, name: &str, job: &str, by: 
 /// statements runs here, as the caller (`on_node_as`), and its rows are written from here. A request stopped before its steps
 /// answer drops the table it staged (`Undo`), as `create_on_node`'s does.
 async fn rewritten_on_node(app: &crate::app::App, stmt: &Stmt, job: &str, by: &crate::auth::Principal) -> Result<Value> {
+    let job = &crate::replace::run_of(job); // (this run's own: one sent again under its job copies every row again)
     let (app_run, job_run, by_run) = (app.clone(), job.to_string(), by.clone());
     let run = move |s: Stmt| -> futures::future::BoxFuture<'static, Result<Value>> {
         let (app, job, by) = (app_run.clone(), job_run.clone(), by_run.clone());
