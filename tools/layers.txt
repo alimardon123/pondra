@@ -14,6 +14,7 @@ column base
 dialect base
 env base
 grouping base
+balanced base
 lifecycle base
 machine base
 clock base
@@ -185,6 +186,8 @@ host engine
 hot engine
 in_task engine
 in_turn engine
+shown engine
+one_report engine
 index engine
 intervals engine
 interval_text engine
@@ -220,6 +223,9 @@ morsels engine
 multiply engine
 once engine
 one_row engine
+true_keys engine
+true_orders engine
+whole_windows engine
 oom engine
 checked engine
 optimize engine

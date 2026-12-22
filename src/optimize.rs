@@ -119,6 +119,10 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             _ => {}
         }
     }
+    // (a DISTINCT, a sort key, a grouping column and a join dropped for a key: one the rows do have)
+    for r in rules.iter_mut().filter(|r| crate::true_keys::BY_KEYS.contains(&r.name())) {
+        *r = Arc::new(crate::true_keys::ByKeys(r.clone()));
+    }
     let at = rules.iter().position(|r| r.name() == "push_down_filter").map_or(rules.len(), |i| i + 1);
     let ordered = crate::env::get("PONDRA_JOIN_ORDER").as_deref() != Some("0");
     rules.insert(at, Arc::new(GroupOnlyJoined));
@@ -1509,8 +1513,17 @@ fn cheap_first(e: &Expr, schema: &DFSchema) -> Expr {
             parts.sort_by_key(|p| cost(p, schema)); // stable: equal costs keep their order
             conjunction(parts).expect("at least two conditions")
         }
-        Expr::BinaryExpr(b) if b.op == Operator::Or => disjunction(split_binary(e, Operator::Or).into_iter().map(|p| cheap_first(p, schema))).expect("at least two"),
+        Expr::BinaryExpr(b) if b.op == Operator::Or => any_of(split_binary(e, Operator::Or).into_iter().map(|p| cheap_first(p, schema)).collect()),
         _ => e.clone(),
+    }
+}
+
+/// At least one condition, joined by OR: a long list as a balanced tree, as the front holds it (`balanced`), since every later
+/// walk of the plan goes as deep as it is.
+fn any_of(parts: Vec<Expr>) -> Expr {
+    match parts.len() > crate::balanced::LONG {
+        true => crate::balanced::balanced(&mut parts.into_iter(), &Expr::or),
+        false => disjunction(parts).expect("at least one condition"),
     }
 }
 
@@ -1656,9 +1669,9 @@ impl OptimizerRule for InListOfRows {
             let name = names.save(&e);
             e.transform_up(|e| match e {
                 Expr::InList(i) if !i.list.is_empty() && !i.list.iter().all(value) => {
-                    let (op, join) = if i.negated { (Operator::NotEq, Operator::And) } else { (Operator::Eq, Operator::Or) };
-                    let each = i.list.into_iter().map(|x| datafusion::logical_expr::binary_expr((*i.expr).clone(), op, x));
-                    Ok(Transformed::yes(each.reduce(|a, b| datafusion::logical_expr::binary_expr(a, join, b)).expect("a list")))
+                    let op = if i.negated { Operator::NotEq } else { Operator::Eq };
+                    let each = i.list.into_iter().map(|x| datafusion::logical_expr::binary_expr((*i.expr).clone(), op, x)).collect();
+                    Ok(Transformed::yes(if i.negated { conjunction(each).expect("a list") } else { any_of(each) }))
                 }
                 e => Ok(Transformed::no(e)),
             })
@@ -1894,6 +1907,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
             "FilterPushdown" | "FilterPushdown(Post)" => *r = Arc::new(crate::same_names::Unmixed(r.clone())),
             "HashJoinBuffering" => *r = Arc::new(EarlyProbes),
             "WindowTopN" => *r = Arc::new(LoneRanking(r.clone())),
+            "EnsureRequirements" => *r = Arc::new(crate::true_orders::Placed(r.clone())),
+            "SanityCheckPlan" => *r = Arc::new(crate::true_orders::Met(r.clone())),
             _ => {}
         }
     }
@@ -1927,9 +1942,11 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(Arc::new(crate::held::LeanBuilds)); // (and a join whose rows another join gathers; after it: below a lean sort nothing is asked)
     let sanity = rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len());
     rules.insert(sanity, looked(Arc::new(crate::morsels::Morsels))); // (after the exchanges and the scans' ranges are in place)
+    rules.insert(sanity + 1, looked(Arc::new(crate::true_orders::TrueOrders))); // (after the rules that make steps anew: a GROUP BY takes its rows by this)
     rules.push(Arc::new(crate::held::HeldValues)); // (after the exchanges: its pair goes around the aggregate, above them)
     rules.push(Arc::new(crate::held::Windows)); // (last: nothing after it moves a window)
     rules.push(looked(Arc::new(crate::few_groups::FewGroups::default()))); // (after it: a partial aggregate's groups found with a table of its own while they're few, once nothing moves it)
+    rules.push(looked(Arc::new(crate::one_report::OneReport))); // (last: the joins have their filters and are where they will run)
     let post = rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len());
     rules.insert(post + 1, looked(Arc::new(crate::keys_below::KeysUnused))); // (a `KeysExec` no filter came down to goes again)
     rules.insert(post, Arc::new(crate::keys_below::KeysBelow::default())); // (just before: the joins' dynamic filters come down to it)
