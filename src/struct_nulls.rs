@@ -24,7 +24,7 @@
 
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Column, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::logical_plan::{Projection, Unnest};
@@ -165,13 +165,13 @@ fn unnest_arm(u: Unnest) -> Result<Transformed<LogicalPlan>> {
 fn walk(plan: LogicalPlan, config: &ConfigOptions) -> Result<(Transformed<LogicalPlan>, bool)> {
     let before = plan.schema().clone(); // (before its inputs change: a Filter, a Sort or a Limit says its input's schema)
     let mut below = false;
-    let t = plan.map_children(|c| {
+    let t = crate::optimize::inputs_mapped(plan, &mut |c| {
         let (t, retyped) = walk(c, config)?;
         below |= retyped;
         Ok(t)
     })?;
     let t = t.transform_data(|p| {
-        p.map_subqueries(|q| match q {
+        crate::optimize::subqueries_mapped(p, &mut |q| match q {
             LogicalPlan::Subquery(mut s) => {
                 let (r, retyped) = walk(s.subquery.as_ref().clone(), config)?;
                 below |= retyped;
@@ -257,7 +257,7 @@ mod tests {
     use datafusion::arrow::array::{Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StructArray};
     use datafusion::arrow::buffer::NullBuffer;
     use datafusion::arrow::datatypes::{Field, Fields, Schema};
-    use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::execution::SessionStateBuilder;
     use datafusion::functions::expr_fn::get_field;
     use datafusion::logical_expr::{cast, col};

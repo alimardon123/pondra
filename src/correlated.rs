@@ -27,7 +27,7 @@ use datafusion::logical_expr::{lit, not, when, BinaryExpr, Expr, ExprSchemable, 
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
 use datafusion::optimizer::analyzer::AnalyzerRule;
 
-use crate::optimize::{any_expr, any_in, any_step, expr_up, exprs_mapped, settled as settled_step, Looks};
+use crate::optimize::{any_expr, any_in, any_step, expr_down, expr_up, exprs_mapped, plans_told, settled as settled_step, subqueries_mapped, Looks};
 use crate::pushed::{join, lateral, matched, name, open, or_empty, project, subquery, Names, Pushed, Rows};
 use crate::steady::steady;
 
@@ -45,7 +45,7 @@ impl Looks for Correlated {
 
     fn analyze_told(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
         let names = Names::default();
-        plan.transform_up_with_subqueries(|p| {
+        plans_told(plan, &mut |p| {
             // (what a subquery reads of the outer row, told again where one inside it became a step of its own)
             if let LogicalPlan::Subquery(s) = &p {
                 let reads = s.subquery.all_out_ref_exprs();
@@ -104,7 +104,7 @@ impl Looks for OuterTypes {
                     j.right = Arc::new(right.data);
                     LogicalPlan::Join(j).recompute_schema().map(Transformed::yes)
                 }
-                p => p.map_subqueries(read)?.map_data(settled_step),
+                p => subqueries_mapped(p, &mut |s| read(s))?.map_data(settled_step),
             }
         })
     }
@@ -418,7 +418,7 @@ impl Rows<'_> {
 
     /// `e`, a value of the subquery's in the outer row's columns.
     fn outside(&self, e: Expr) -> Result<Expr> {
-        e.transform_up(|e| {
+        expr_up(e, &mut |e| {
             Ok(match e {
                 Expr::OuterReferenceColumn(_, c) if self.cols.iter().any(|(o, _)| *o == c) => Transformed::yes(Expr::Column(c)),
                 e => Transformed::no(e),
@@ -509,7 +509,7 @@ impl<'a> Values<'a> {
     /// `e`, which stands at `at`, with the value of each subquery of this rule's in its place; None where one stays as it was.
     fn of(&mut self, e: Expr, at: At) -> Result<Option<Expr>> {
         let (mut stays, mut at) = (false, at);
-        let e = e.transform_down(|e| {
+        let e = expr_down(e, &mut |e| {
             if stays {
                 return Ok(Transformed::no(e));
             }

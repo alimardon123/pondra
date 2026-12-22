@@ -1,0 +1,201 @@
+# An ORDER BY key that is more than a name reads the FROM's column, though the list gives another value its name
+statement ok
+DROP TABLE IF EXISTS sn
+
+statement ok
+CREATE TABLE sn (id INT, v INT, s TEXT)
+
+statement ok
+INSERT INTO sn VALUES (10, 3, 'c'), (9, 1, 'b'), (2, 2, 'a')
+
+# (a name alone is the list's)
+query I
+SELECT v AS id FROM sn ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT v AS id FROM sn ORDER BY (id)
+----
+1
+2
+3
+
+# (in an expression it is the table's column)
+query I
+SELECT v AS id FROM sn ORDER BY id + 0
+----
+2
+1
+3
+
+query I
+SELECT -id AS id FROM sn ORDER BY -id
+----
+-10
+-9
+-2
+
+query T
+SELECT s AS id FROM sn ORDER BY id::text
+----
+c
+a
+b
+
+query IT
+SELECT CASE WHEN id > 5 THEN 1 ELSE 2 END AS id, s FROM sn ORDER BY id * 2, v
+----
+2 a
+1 b
+1 c
+
+query I
+SELECT -v AS v FROM sn ORDER BY (SELECT v)
+----
+-1
+-2
+-3
+
+query I
+SELECT -v AS v FROM sn ORDER BY (SELECT max(u.v) FROM sn u WHERE u.v = sn.v)
+----
+-1
+-2
+-3
+
+query I
+SELECT -v AS v FROM sn ORDER BY row_number() OVER (ORDER BY v)
+----
+-1
+-2
+-3
+
+# (so it is by the table's name)
+query T
+SELECT CAST(id AS VARCHAR) AS id FROM sn ORDER BY sn.id
+----
+2
+9
+10
+
+query I
+SELECT v AS id FROM sn x ORDER BY x.id + 1 DESC
+----
+3
+1
+2
+
+query IT
+SELECT v AS id, s FROM sn ORDER BY s DESC, sn.id FETCH FIRST 2 ROWS ONLY
+----
+3 c
+1 b
+
+query I
+SELECT v AS id FROM sn ORDER BY sn.id LIMIT 1 OFFSET 1
+----
+1
+
+query I
+SELECT a.id AS v FROM sn a JOIN sn b ON a.id = b.id ORDER BY b.v
+----
+9
+2
+10
+
+query II
+SELECT v AS id, row_number() OVER (ORDER BY sn.id) AS n FROM sn ORDER BY sn.id
+----
+2 1
+1 2
+3 3
+
+query II
+SELECT -v, v AS id FROM sn ORDER BY sn.id
+----
+-2 2
+-1 1
+-3 3
+
+query I
+SELECT * FROM (SELECT v AS id FROM sn ORDER BY sn.id LIMIT 2) q ORDER BY id
+----
+1
+2
+
+query I
+WITH c AS (SELECT * FROM sn) SELECT v AS id FROM c ORDER BY c.id
+----
+2
+1
+3
+
+# (an aggregate of the column whose name it has)
+query TI
+SELECT s, sum(v) AS v FROM sn GROUP BY s ORDER BY sum(v) DESC
+----
+c 3
+a 2
+b 1
+
+query TI
+SELECT s, -sum(v) AS v FROM sn GROUP BY s ORDER BY max(v)
+----
+b -1
+a -2
+c -3
+
+query TI
+SELECT s, -sum(v) AS v FROM sn GROUP BY s ORDER BY sum(v) DESC, s LIMIT 2
+----
+c -3
+a -2
+
+query TI
+SELECT id::text AS id, count(*) FROM sn GROUP BY id ORDER BY id + 0
+----
+2 1
+9 1
+10 1
+
+query TI
+SELECT id::text AS id, count(*) FROM sn GROUP BY sn.id ORDER BY count(id), sn.id
+----
+2 1
+9 1
+10 1
+
+query TI
+SELECT s, -v AS v FROM sn GROUP BY s, sn.v HAVING sum(id) > 0 ORDER BY sn.v + 1
+----
+b -1
+a -2
+c -3
+
+# (DISTINCT: a key the list has)
+query I
+SELECT DISTINCT -v AS v FROM sn ORDER BY -v
+----
+-3
+-2
+-1
+
+# (an alias the FROM has no column of, as DuckDB has it; Postgres refuses it)
+query I
+SELECT v AS q FROM sn ORDER BY q + 0
+----
+1
+2
+3
+
+# (DuckDB's share of the rows, in the key's order)
+query I
+SELECT v AS id FROM sn ORDER BY sn.id LIMIT 50%
+----
+2
+
+statement ok
+DROP TABLE sn

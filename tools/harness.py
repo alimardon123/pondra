@@ -24617,7 +24617,7 @@ def ddlgaps():
     checks["ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b TEXT: both added; one with an action that can't run: refused, nothing added"] = \
         several == (200, None, "") and len(added) == 2 and refused_many[0] != 200 and c_missing
 
-    # (a, b) IN (SELECT …) deletes those rows, keyed and append; NOT IN is refused naming NOT EXISTS
+    # (a, b) IN (SELECT …) deletes those rows, keyed and append; NOT IN the others, and none that a NULL leaves unknown
     q("CREATE TABLE rk (k1 INT, k2 INT, v INT, PRIMARY KEY (k1, k2))")
     q("CREATE TABLE ra (k1 INT, k2 INT, v INT)")
     q("INSERT INTO rk VALUES (1, 1, 10), (1, 2, 20), (2, 1, 30)")
@@ -24628,10 +24628,16 @@ def ddlgaps():
     q("DELETE FROM ra WHERE (k1, k2) IN (SELECT DISTINCT k1, k2 FROM ds)")
     rk_left = [r["v"] for r in q("SELECT v FROM rk ORDER BY v")]
     ra_left = [r["v"] for r in q("SELECT v FROM ra ORDER BY v")]
-    not_in = err("DELETE FROM ra WHERE (k1, k2) NOT IN (SELECT k1, k2 FROM ds)")
-    info["row_in"] = [rk_left, ra_left, not_in]
-    checks["DELETE … WHERE (k1, k2) IN (SELECT …) deletes those rows (keyed and append); NOT IN refused naming NOT EXISTS"] = \
-        rk_left == [10] and ra_left == [10] and not_in[0] != 200 and "NOT EXISTS" in not_in[2]
+    q("INSERT INTO ra VALUES (2, 1, 30), (3, 9, 40)")
+    q("DELETE FROM ra WHERE (k1, k2) NOT IN (SELECT k1, k2 FROM ds)")
+    ra_not_in = [r["v"] for r in q("SELECT v FROM ra ORDER BY v")]
+    q("INSERT INTO ds VALUES (NULL, 1)")  # (it may be (1, 1), so that row stays; it is never (1, 7), whose k2 isn't 1)
+    q("INSERT INTO rk VALUES (1, 7, 70)")
+    q("DELETE FROM rk WHERE (k1, k2) NOT IN (SELECT k1, k2 FROM ds)")
+    rk_not_in = [r["v"] for r in q("SELECT v FROM rk ORDER BY v")]
+    info["row_in"] = [rk_left, ra_left, ra_not_in, rk_not_in]
+    checks["DELETE … WHERE (k1, k2) IN (SELECT …) deletes those rows (keyed and append); NOT IN deletes the others, but for one a NULL may match"] = \
+        rk_left == [10] and ra_left == [10] and ra_not_in == [30] and rk_not_in == [10]
 
     # DELETE and UPDATE with an alias and a correlated EXISTS (append and keyed), and a self-reference
     q("CREATE TABLE da (id INT, v INT)")

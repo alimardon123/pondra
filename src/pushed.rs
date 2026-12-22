@@ -124,7 +124,7 @@ pub(crate) fn open(plan: &LogicalPlan) -> Result<Vec<(Column, FieldRef)>> {
 
 /// `e` with each column written as `by` says.
 fn written(e: Expr, by: &HashMap<Column, Expr>) -> Result<Expr> {
-    e.transform_up(|e| match &e {
+    crate::optimize::expr_up(e, &mut |e| match &e {
         Expr::Column(c) => Ok(by.get(c).map_or(Transformed::no(e.clone()), |w| Transformed::yes(w.clone()))),
         _ => Ok(Transformed::no(e)),
     })
@@ -221,7 +221,7 @@ impl Rows<'_> {
 
     /// `e` with each outer column read from its key, and named as it was.
     fn bound(&self, e: Expr, keys: &BTreeMap<usize, Key>) -> Result<Expr> {
-        e.transform_up(|e| match &e {
+        crate::optimize::expr_up(e, &mut |e| match &e {
             Expr::OuterReferenceColumn(_, c) => Ok(match self.number(c).and_then(|i| keys.get(&i)) {
                 Some(k) => Transformed::yes(Expr::Column(k.column.clone())),
                 None => Transformed::no(e), // (a query further out gives it: the rule is there next)
@@ -533,7 +533,7 @@ impl Rows<'_> {
     fn grouped(&self, a: &Aggregate, p: Pushed) -> Result<Pushed> {
         let sorted = |e: Expr| -> Result<Expr> {
             // (an aggregate that reads its rows in order reads them in the subquery's, which the grouping may not keep)
-            e.transform_up(|e| match e {
+            crate::optimize::expr_up(e, &mut |e| match e {
                 Expr::AggregateFunction(mut f) if !p.order.is_empty() && f.params.order_by.is_empty() && !f.func.order_sensitivity().is_insensitive() => {
                     f.params.order_by = p.order.clone();
                     Ok(Transformed::yes(Expr::AggregateFunction(f)))

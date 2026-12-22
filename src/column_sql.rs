@@ -277,9 +277,9 @@ impl AnalyzerRule for Casts {
         if !touches(&plan)? {
             return Ok(plan);
         }
-        plan.transform_up_with_subqueries(|plan| {
+        crate::optimize::plans_told(plan, &mut |plan| {
             let schema = input_schema(&plan);
-            crate::optimize::named_exprs(plan, &mut |e| e.transform_up(|e| rewrite(e, &schema)))
+            crate::optimize::named_exprs(plan, &mut |e| crate::optimize::expr_up(e, &mut |e| rewrite(e, &schema)))
         })
         .data()
     }

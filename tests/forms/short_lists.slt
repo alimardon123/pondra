@@ -1,0 +1,68 @@
+# A list of names shorter than what it names: the columns past it keep theirs
+statement ok
+DROP TABLE IF EXISTS sl
+
+statement ok
+CREATE TABLE sl (a INT, b INT, c TEXT)
+
+statement ok
+INSERT INTO sl VALUES (1, 2, 'x'), (3, 4, 'y')
+
+query IIT
+SELECT x, b, c FROM sl AS v (x) ORDER BY x
+----
+1 2 x
+3 4 y
+
+query IIT
+SELECT v.* FROM sl v (x, y) ORDER BY y DESC
+----
+3 4 y
+1 2 x
+
+query IT
+SELECT x + y AS s, c FROM sl v (x, y, c) ORDER BY 1
+----
+3 x
+7 y
+
+query II
+SELECT * FROM (SELECT 1 AS p, 2 AS q) AS s (x)
+----
+1 2
+
+query II
+SELECT s.x, q FROM (SELECT a, b AS q FROM sl) AS s (x) JOIN sl t (k) ON t.k = s.x ORDER BY 1
+----
+1 2
+3 4
+
+query IT
+SELECT x, column2 FROM (VALUES (1, 'a'), (2, 'b')) AS s (x) ORDER BY 1
+----
+1 a
+2 b
+
+query IIT
+WITH w (x) AS (SELECT * FROM sl) SELECT x, b, c FROM w ORDER BY x
+----
+1 2 x
+3 4 y
+
+query II
+WITH w (x) AS (SELECT 1, 2 AS y), z (n) AS (SELECT x + y, 5 AS m FROM w) SELECT n, m FROM z
+----
+3 5
+
+query III
+SELECT t.a, l.k, l.d FROM sl t CROSS JOIN LATERAL (SELECT t.a + 1, t.b AS d) AS l (k) ORDER BY 1
+----
+1 2 2
+3 4 4
+
+statement error 42P10 columns available
+SELECT * FROM sl AS v (x, y, z, w)
+
+statement ok
+DROP TABLE sl
+

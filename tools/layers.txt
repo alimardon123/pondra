@@ -200,6 +200,7 @@ columnar base
 interval_math base
 interval_text base
 join_using engine
+sort_names engine
 meant engine
 pg_arrays engine
 pg_matches engine
@@ -229,6 +230,7 @@ sort_by engine
 late_rows engine
 layout engine
 learned engine
+log_rows engine
 lineage engine
 column_lineage engine
 usage engine
@@ -247,6 +249,7 @@ morsels engine
 multiply engine
 once engine
 one_row engine
+short_lists engine
 true_keys engine
 true_orders engine
 whole_groups engine

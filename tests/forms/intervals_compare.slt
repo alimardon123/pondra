@@ -82,3 +82,51 @@ NULL 3600 2
 NULL NULL 1
 NULL NULL 3
 
+
+# a materialized view of an interval's sum and average, through writes that take a value back, a group's last row too
+statement ok
+CREATE TABLE spans (id INT, g TEXT, i INTERVAL)
+
+statement ok
+INSERT INTO spans VALUES (1, 'a', '1 month 2 days 03:00'), (2, 'a', '-5 days 01:00'), (3, 'b', '1 year'), (4, 'b', NULL), (5, 'c', NULL)
+
+statement ok
+CREATE MATERIALIZED VIEW span_sums AS SELECT g, sum(i) AS s, count(i) AS n FROM spans GROUP BY g
+
+statement ok
+CREATE MATERIALIZED VIEW span_means AS SELECT g, avg(i) AS a, count(*) AS n FROM spans GROUP BY g
+
+statement ok
+INSERT INTO spans VALUES (6, 'a', '40 days 25:00'), (7, 'd', '1 month')
+
+statement ok
+DELETE FROM spans WHERE id IN (1, 7)
+
+statement ok
+UPDATE spans SET i = '-1 month 3 days 00:00:01' WHERE id = 4
+
+statement ok
+CHECKPOINT
+
+statement ok
+DELETE FROM spans WHERE id = 3
+
+statement ok
+REFRESH MATERIALIZED VIEW span_sums
+
+statement ok
+REFRESH MATERIALIZED VIEW span_means
+
+query TTI
+SELECT g, s::text, n FROM span_sums ORDER BY g
+----
+a 35 days 26:00:00 2
+b -1 mons +3 days 00:00:01 1
+c NULL 0
+
+query TTI
+SELECT g, a::text, n FROM span_means ORDER BY g
+----
+a 17 days 25:00:00 2
+b -1 mons +3 days 00:00:01 1
+c NULL 1
