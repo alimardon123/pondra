@@ -666,6 +666,54 @@ async fn a_new_leader_deletes_no_file_a_followers_old_node_still_reads() {
     }
 }
 
+/// A write a follower sends its leader, whose answer is lost on its way back, is told as one that may have landed (40003),
+/// never as one to send again (58030, which Postgres's clients take as passing), and it landed once: whichever way it goes
+/// there (audit 12-22 H2). With a job its client named it is 08006, and sent again it lands once.
+#[tokio::test(start_paused = true)]
+async fn a_followers_write_whose_answer_is_lost_isnt_said_to_be_safe_to_send_again() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        for m in 0..2 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears its follower", Duration::from_secs(30), || async { c.known(0).await == 2 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE a (id BIGINT, x BIGINT)").await.unwrap();
+        c.sql(0, "CREATE TABLE u (id BIGINT UNIQUE)").await.unwrap();
+        c.sql(0, "INSERT INTO a VALUES (1, 0)").await.unwrap();
+        c.until("the follower sees them", Duration::from_secs(30), || async { count(&c, 1, "a").await == Some(1) && count(&c, 1, "u").await == Some(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        for sql in ["BEGIN", "INSERT INTO a VALUES (2, 0)"] {
+            assert_eq!(c.code_in(1, "open", sql).await, "ok", "seed {seed}: {sql}");
+        }
+        let lost = |path: &'static str, sql: &'static str, landed: &'static str| {
+            let c = &c;
+            async move {
+                c.faults(1).lose_answer(path);
+                assert_eq!(c.code_in(1, "open", sql).await, "40003", "seed {seed}: {sql}");
+                assert!(!c.faults(1).losing(), "seed {seed}: {sql} went to {path}");
+                c.until(&format!("{sql} landed"), Duration::from_secs(30), || async { c.sql(1, landed).await.is_ok_and(|a| rows(&a)[0]["n"] == 1) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            }
+        };
+        lost("/cluster/txn", "COMMIT", "SELECT count(*) AS n FROM a WHERE id = 2").await;
+        lost("/cluster/txn", "INSERT INTO a VALUES (3, 0) RETURNING id", "SELECT count(*) AS n FROM a WHERE id = 3").await;
+        lost("/cluster/change", "UPDATE a SET x = x + 1 WHERE id = 1", "SELECT x AS n FROM a WHERE id = 1").await;
+        lost("/cluster/change", "MERGE INTO a USING (SELECT 2 AS id) s ON a.id = s.id WHEN MATCHED THEN UPDATE SET x = a.x + 1", "SELECT x AS n FROM a WHERE id = 2").await;
+        lost("/cluster/files", "INSERT INTO a SELECT i, 0 FROM generate_series(10, 10) AS s(i)", "SELECT count(*) AS n FROM a WHERE id = 10").await;
+        lost("/cluster/checked", "INSERT INTO u VALUES (1)", "SELECT count(*) AS n FROM u").await;
+        lost("/cluster/ddl/once", "CREATE SCHEMA s", "SELECT count(*) AS n FROM information_schema.schemata WHERE schema_name = 's'").await;
+        for (path, sql, n) in [
+            ("/cluster/change", "UPDATE a SET x = x + 1 WHERE id = 1", "SELECT x AS n FROM a WHERE id = 1"),
+            ("/cluster/files", "INSERT INTO a SELECT i, 2 FROM generate_series(20, 20) AS s(i)", "SELECT count(*) + 1 AS n FROM a WHERE id = 20"),
+        ] {
+            c.faults(1).lose_answer(path);
+            let named = format!("/sql?job=nightly{path}");
+            let (_, code, said) = c.ask_with(1, "POST", &named, &[], sql.as_bytes().to_vec()).await.unwrap();
+            assert_eq!((code.as_deref(), c.faults(1).losing()), (Some("08006"), false), "seed {seed}: {sql}: {}", String::from_utf8_lossy(&said));
+            assert_eq!(c.ask(1, "POST", &named, sql.as_bytes().to_vec()).await.unwrap().0, 200, "seed {seed}: {sql} again");
+            c.until(&format!("{sql} landed once"), Duration::from_secs(30), || async { c.sql(1, n).await.is_ok_and(|a| rows(&a)[0]["n"] == 2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+    }
+}
+
 /// A statement that ends while no node leads is in the history once one does, whichever its node becomes: the one that
 /// claims the term or one that follows it. Each starts a node beside itself and halts, and its history went to the leader
 /// that was gone, then went with it (`history::hand`).
