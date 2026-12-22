@@ -2420,6 +2420,12 @@ fn exact(params: &Params, i: usize, t: &Type, v: serde_json::Value, described: b
 /// The type the client gave parameter `i` (`$1` is 0) at its Parse: None where it left it to the statement.
 fn given(statement: &StoredStatement<Prepared>, i: usize) -> Option<Type> { statement.parameter_types.get(i).cloned().flatten().filter(|t| *t != Type::UNKNOWN) }
 
+/// Is a plan asked for the types of `stmt`'s `n` parameters, which stand at `stands`? For one its client left to the statement:
+/// any, for a Describe and for a query (`planned`); in a row write's run, a list alone, whose text says nothing untyped.
+fn unsaid(stmt: &StoredStatement<Prepared>, n: usize, stands: &[crate::pg_params::Stands], planned: bool) -> bool {
+    (0..n).any(|i| (planned || stands.get(i).is_some_and(|s| s.listed)) && given(stmt, i).is_none())
+}
+
 /// Did the client send a value in binary whose type it left to the statement? Only that type says what its bytes are.
 fn untyped_binary(portal: &Portal<Prepared>) -> bool {
     (0..portal.parameter_len()).any(|i| portal.parameter_format.is_binary(i) && portal.parameters[i].is_some() && given(&portal.statement, i).is_none())
@@ -2849,7 +2855,7 @@ impl Backend {
     /// The types of `$1`, `$2`… as the query implies them (`WHERE id = $1`: id's type); text when it doesn't say, and for
     /// some of those `stmt`'s client gave types itself (`given`). `planned`: a row write's too (`types`).
     async fn param_types(&self, sql: &str, stmt: &StoredStatement<Prepared>, planned: bool) -> Params {
-        let mut params = self.inferred(sql, planned).await;
+        let mut params = self.inferred(sql, stmt, planned).await;
         for (i, ty) in crate::pg_types::params(&self.app.lake, sql, &self.scope(), planned).await {
             // (a uuid's: asyncpg sends it as one, and `pg_values` takes it as Postgres's text or binary; a jsonb's is
             // read as jsonb's text there, as the string it is compared with would be)
@@ -2869,7 +2875,7 @@ impl Backend {
     }
 
     /// `param_types`, but for uuids and jsons (`pg_types`), which are text to the planner.
-    async fn inferred(&self, sql: &str, planned: bool) -> Params {
+    async fn inferred(&self, sql: &str, stmt: &StoredStatement<Prepared>, planned: bool) -> Params {
         if let Ok(Some(p)) = crate::serve::point(&self.app.lake, sql, &self.scope()).await {
             return Params { types: p.parameters(sql).iter().map(|t| pg_type(t, FieldFormat::Text).0).collect(), ..Default::default() }; // (a key lookup's: its key's types, unplanned)
         }
@@ -2881,13 +2887,12 @@ impl Backend {
         let stands = statement.as_ref().map(crate::pg_params::stands).unwrap_or_default();
         let mut types = vec![Type::TEXT; n]; // (text when the query doesn't say, as the doc above has it)
         arithmetic_types(sql, &mut types); // (an operand of + - * / %: a number's own type, as Postgres gives it)
-        // (a row write is planned and never run, for a Describe or for a parameter whose text says nothing untyped, a list's:
-        // DataFusion gives INSERT's VALUES and UPDATE's SET their columns' types, and a WHERE's what it compares with, so
-        // asyncpg sends an int as one. Any other write stays text)
+        // (a row write is planned and never run where its types are asked for, `unsaid`: DataFusion gives INSERT's VALUES and
+        // UPDATE's SET their columns' types, and a WHERE's what it compares with, so asyncpg sends an int as one. Any other
+        // write stays text)
         let rows = matches!(statement, Some(ast::Statement::Query(_) | ast::Statement::Insert(_) | ast::Statement::Update(_) | ast::Statement::Delete(_)));
-        let plans = crate::write::parse(sql).is_none() || rows && (planned || stands.iter().any(|s| s.listed));
         let mut found = std::collections::HashMap::new();
-        if plans && session_command(sql).is_none() && !crate::set::is(sql) && Copy::of(sql).is_none() && !crate::script::is(sql) {
+        if unsaid(stmt, n, &stands, planned) && (rows || crate::write::parse(sql).is_none()) && session_command(sql).is_none() && !crate::set::is(sql) && Copy::of(sql).is_none() && !crate::script::is(sql) {
             let probes = crate::pg_params::probes(sql, statement.as_ref());
             for probe in &probes.texts {
                 for (i, f) in self.implied(probe, &probes.worked).await.unwrap_or_default() {
@@ -3416,6 +3421,20 @@ mod tests {
         // (the first place that types it does: a plan's, where that says)
         let sql = "SELECT 1 FROM t WHERE (b = $1 OR $1::int IS NULL) AND ($2::int IS NULL OR b = $2) AND $3::int < $3::bigint";
         assert_eq!((over(sql, 3, true), over(sql, 3, false)), (["text", "int4", "int4"].map(String::from).to_vec(), ["int4"; 3].map(String::from).to_vec()));
+    }
+
+    /// A plan is made for the types its client left to the statement, and for no other: none for a statement given them all,
+    /// nor in a row write's run (pgbench's, node-postgres's), but for a list, whose text says nothing untyped.
+    #[test]
+    fn a_plan_is_made_only_for_a_type_left_to_the_statement() {
+        let asked = |sql: &str, given: &[Option<Type>], planned: bool| {
+            let stands = crate::pg_params::stands(&crate::pg_types::one(sql).unwrap());
+            unsaid(&StoredStatement::new(String::new(), Prepared::new(sql.into()), given.to_vec()), sql.matches('$').count(), &stands, planned)
+        };
+        let (list, update) = ("DELETE FROM t WHERE id = ANY($1)", "UPDATE pgbench_accounts SET abalance = abalance + $1 WHERE aid = $2");
+        assert!(asked(list, &[], false) && asked(list, &[Some(Type::UNKNOWN)], false) && !asked(list, &[Some(Type::INT4_ARRAY)], false));
+        assert!(!asked(update, &[], false) && !asked("INSERT INTO t (id, tags) VALUES ($1, $2)", &[], false), "a write's run");
+        assert!(asked(update, &[], true) && asked(update, &[Some(Type::INT4)], true) && !asked(update, &[Some(Type::INT4), Some(Type::INT8)], true));
     }
 
     /// The types of `n` parameters of `sql`, as `arithmetic_types` leaves them (TEXT where nothing says).
