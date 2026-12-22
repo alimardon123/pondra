@@ -89,6 +89,10 @@ impl ShownExec {
         (plan.as_ref() as &dyn Any).downcast_ref()
     }
 
+    /// Whether `plan` runs as it is, so another way may be found for it: it is none of these, or one that only says less of
+    /// its rows.
+    pub fn as_is(plan: &Arc<dyn ExecutionPlan>) -> bool { ShownExec::is(plan).is_none_or(|s| s.runs.properties().is_some()) }
+
     /// The operator changed to `shown`, run this way again where it can.
     fn again(&self, shown: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
         let runs = self.runs.again(&shown)?;
@@ -96,11 +100,10 @@ impl ShownExec {
     }
 }
 
-/// `plan` with each operator `how` finds another way for run that way; one that already runs another way stays (one that
-/// only says less of its rows runs as it is).
+/// `plan` with each operator `how` finds another way for run that way; one that already runs another way stays.
 pub fn each(plan: Arc<dyn ExecutionPlan>, how: &dyn Fn(&Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>>) -> Result<Arc<dyn ExecutionPlan>> {
     plan.transform_up(|p| {
-        let runs = if ShownExec::is(&p).is_some_and(|s| s.runs.properties().is_none()) { None } else { how(&p)? };
+        let runs = if ShownExec::as_is(&p) { how(&p)? } else { None };
         Ok(match runs {
             Some(_) => Transformed::yes(ShownExec::over(p, runs)),
             None => Transformed::no(p),

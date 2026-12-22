@@ -72,27 +72,23 @@ impl Merge {
     pub(crate) fn fed_from(&self) -> Vec<crate::column_lineage::Write> {
         use crate::column_lineage::Write;
         let mine = format!("{} AS {}", crate::text::sql_name(&self.target), crate::text::quoted(&self.alias));
-        let sets = |set: &[(String, String)], from: &str| {
+        let sets = |set: &[(String, String)], from: &str, also: &[&str]| {
             let (into, values): (Vec<String>, Vec<String>) = set.iter().cloned().unzip();
-            Write::of_values(&self.target, &into, &values, from, &[&self.alias, "excluded"])
+            Write::of_values(&self.target, &into, &values, from, &[&[self.alias.as_str()], also].concat())
         };
         if let Some(u) = &self.upsert {
-            let rows = crate::text::mentions(&u.query, "from").then(|| Write { target: self.target.clone(), query: u.query.clone(), into: u.columns.clone() });
-            let named = match u.columns.is_empty() {
-                true => String::new(),
-                false => format!("({})", u.columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", ")),
-            };
+            let rows = crate::text::mentions(&u.query, "from").then(|| Write { target: self.target.clone(), query: u.query.clone(), into: u.columns.clone(), excluded: None });
             // (rows of VALUES come from no column: one says their types, and the statement is known by it, however many it has)
             let one = match (&rows, crate::rules::rows::values_of(&u.parsed).and_then(|v| v.rows.first())) {
                 (None, Some(row)) => format!("VALUES ({})", row.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
                 _ => u.query.clone(),
             };
-            let updated = u.update.as_ref().and_then(|(set, _)| sets(set, &format!("{mine} CROSS JOIN ({one}) AS excluded{named}")));
-            return rows.into_iter().chain(updated).collect();
+            let updated = u.update.as_ref().and_then(|(set, _)| sets(set, &mine, &["excluded"]));
+            return rows.into_iter().chain(updated.map(|w| Write { excluded: Some((one, u.columns.clone())), ..w })).collect();
         }
         self.clauses.iter().filter_map(|c| match (&c.action, c.kind) {
-            (Action::Update(set), Kind::NotMatchedBySource) => sets(set, &mine),
-            (Action::Update(set), _) => sets(set, &format!("{mine} CROSS JOIN {}", self.source)),
+            (Action::Update(set), Kind::NotMatchedBySource) => sets(set, &mine, &[]),
+            (Action::Update(set), _) => sets(set, &format!("{mine} CROSS JOIN {}", self.source), &[]),
             (Action::Insert(columns, values), _) => Write::of_values(&self.target, columns, values, &self.source, &[]),
             (Action::Delete, _) => None,
         }).collect()
