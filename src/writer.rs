@@ -591,6 +591,14 @@ impl Writer {
         }
     }
 
+    /// `e`, a row's or the log's refusal: of another database's table where that is the writer's (`codes::there`).
+    fn said_of(&self, e: anyhow::Error) -> anyhow::Error {
+        match &self.there {
+            Some(_) => crate::codes::there(e, self.table.split('.').next().unwrap_or_default()),
+            None => e,
+        }
+    }
+
     /// One batch: `shape`, then `queue`.
     pub async fn put(&self, rows: Rows, src: Src) -> Result<Queued, Refused> {
         let shaped = self.shape(rows).await?;
@@ -650,7 +658,7 @@ impl Writer {
         if self.there.is_some() {
             node = node.of_database(&self.app.lake, self.table.split('.').next().unwrap_or_default());
         }
-        let shaped = crate::rules::shape(&self.rules, table, rows, self.how, &node).await.map_err(Refused::Rows)?;
+        let shaped = crate::rules::shape(&self.rules, table, rows, self.how, &node).await.map_err(|e| Refused::Rows(self.said_of(e)))?;
         let name = crate::auth::catalog_name(&self.table);
         if let Ask::Load { .. } = self.ask {
             let marked = shaped.rows().column_by_name("_deleted").and_then(|c| c.as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>()).is_some_and(|d| d.true_count() > 0);
@@ -689,7 +697,7 @@ impl Writer {
             // (another database's: through its leader's log, answered once in, so its ack is ready)
             let placed = crate::log::placed_for(&self.table); // (a COPY's without a column list: by the order of the columns there)
             // (its future on the heap: 66 KB, which every door's write would hold for this rare one)
-            let ack = Box::pin(crate::write::flush_there(other, table, &self.meta, shaped.rows().clone(), src.clone(), placed, shaped.derived().to_vec())).await.map_err(Refused::Log)?;
+            let ack = Box::pin(crate::write::flush_there(other, table, &self.meta, shaped.rows().clone(), src.clone(), placed, shaped.derived().to_vec())).await.map_err(|e| Refused::Log(self.said_of(e)))?;
             return Ok(Queued { ack: Box::pin(std::future::ready(Ok(ack))), src, rows: shaped });
         }
         let log = self.app.log().map_err(Refused::Log)?;

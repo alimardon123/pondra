@@ -269,14 +269,17 @@ pub struct About {
     pub column: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<String>,
+    /// Another database's table: that database, as it is attached here (`there`). None: this one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
 }
 
 /// The header one node tells another what its refusal is about in, beside `x-pondra-sqlstate`: an `About` as JSON.
 pub const ABOUT: &str = "x-pondra-about";
 
 impl About {
-    pub fn column(table: &str, name: &str) -> About { About { table: table.into(), column: Some(name.into()), constraint: None } }
-    pub fn constraint(table: &str, name: &str) -> About { About { table: table.into(), column: None, constraint: Some(name.into()) } }
+    pub fn column(table: &str, name: &str) -> About { About { table: table.into(), column: Some(name.into()), constraint: None, database: None } }
+    pub fn constraint(table: &str, name: &str) -> About { About { table: table.into(), column: None, constraint: Some(name.into()), database: None } }
 
     /// `error`, about this: found again by `about`, its words and its code as they were.
     pub fn on(self, error: anyhow::Error) -> anyhow::Error { anyhow::Error::new(Named { about: self, error }) }
@@ -289,6 +292,15 @@ pub fn about(e: &anyhow::Error) -> Option<&About> {
         (_, Some(a)) => about(&a.error),
         _ => None,
     })
+}
+
+/// `e`, a write's into a table of the database attached here as `database`: about that database's table, which a user's grants
+/// name by it (`Scope::told`), never this one's of the same name.
+pub fn there(e: anyhow::Error, database: &str) -> anyhow::Error {
+    match about(&e).cloned() {
+        Some(a) => About { database: Some(database.into()), ..a }.on(e),
+        None => e,
+    }
 }
 
 /// `e`, another node's refusal read back, about what that node said in `ABOUT` (None, or a node from before it: `e` as it is).

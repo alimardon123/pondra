@@ -5956,6 +5956,15 @@ mod tests {
             assert_eq!(run("SELECT id > 515 FROM far.t WHERE v = 31").await.unwrap(), "true");
             assert_eq!(run("SELECT count(*) - count(DISTINCT id) FROM shop.t").await.unwrap(), "0", "no number twice");
 
+            // A row its CHECK refuses is told by the grants that name that table here, never by those on this lake's `t`
+            // (`rights::Scope::told`).
+            for (table, whole) in [("shop.t", true), ("t", false)] {
+                let grants = [("insert", "shop.t"), ("select", table)].map(|(p, t)| Grant { privilege: p.into(), on: On::Table(t.into()), columns: vec![], rows: None });
+                let who = Principal { name: "ann".into(), scope: crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(grants.into()))), ..Principal::of(Role::Write) }.asking();
+                let e = Box::pin(run_sql(&here, &who, "INSERT INTO shop.t (v) VALUES (1000)")).await.expect_err("past its CHECK");
+                assert!(crate::codes::of(&e) == "23514" && format!("{e:#}").contains("CHECK (") == whole, "SELECT on {table}: {e:#}");
+            }
+
             // A schema of this lake that takes that database's name has the names of two parts; that database's table is `shop.public.t`
             // then, and takes that database's numbers still, not those of this lake's `shop.t`.
             for sql in [

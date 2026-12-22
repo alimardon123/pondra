@@ -608,6 +608,9 @@ mod tests {
                 "CREATE FUNCTION top() RETURNS BIGINT LANGUAGE sql AS 'SELECT max(salary) FROM staff'",
                 "CREATE USER bob PASSWORD 'long enough'",
                 "CREATE USER eve PASSWORD 'long enough'",
+                "CREATE USER kim PASSWORD 'long enough'",
+                "GRANT SELECT ON staff TO kim",
+                "GRANT INSERT ON staff TO kim",
                 "GRANT SELECT (id) ON staff TO bob",
                 "GRANT SELECT ON paid TO bob",
                 "GRANT INSERT ON staff TO bob",
@@ -617,6 +620,7 @@ mod tests {
             }
             let bob = crate::users::principal(&app.lake, "bob").await.unwrap();
             let eve = crate::users::principal(&app.lake, "eve").await.unwrap();
+            let kim = crate::users::principal(&app.lake, "kim").await.unwrap();
             let unnamed = |sql: &str, said: &str| {
                 for name in ["salary", "mentor", "topsecret", "payroll"].into_iter().filter(|n| !sql.contains(n)) {
                     assert!(!said.contains(name), "{sql} says {name}: {said}");
@@ -659,6 +663,9 @@ mod tests {
                 let e = run_as(app, bob.clone(), sql).await.expect_err(sql);
                 assert!(format!("{e:#}").contains("permission denied: SELECT (salary) on staff"), "{sql}: {e:#}");
             }
+            // (nor is an error that quotes a word of theirs taken for one that names the column of that name)
+            let e = run_as(app, bob.clone(), "SELECT id FROM staff WHERE id = 'salary'").await.expect_err("no number");
+            assert!(crate::codes::of(&e) == "22P02" && format!("{e:#}").contains("'salary'"), "{e:#}");
             // (a query read at a moment, over a table they know nothing of and over none: the same)
             for sql in ["SELECT * FROM (SELECT * FROM it) AT (TIMESTAMP => now())", "DESCRIBE SELECT * FROM (SELECT * FROM it) AT (TIMESTAMP => now())", "SELECT nope FROM (SELECT * FROM it) AT (TIMESTAMP => now())"] {
                 let mut told = vec![];
@@ -684,7 +691,7 @@ mod tests {
                 planned.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                 assert_eq!(note.columns.unwrap_or_default().into_iter().map(|(_, c)| c).collect::<Vec<_>>(), [kept], "{sql}");
             }
-            // (a constraint broken: bob reads the key's column, eve none)
+            // (a constraint broken: bob reads the key's column, eve none, kim every one but nothing of the table one asks)
             let doubled = "duplicate key value violates unique constraint \"staff_pkey\"";
             let link = "insert or update on table \"staff\" violates foreign key constraint \"led\"";
             for (by, sql, code, words) in [
@@ -693,6 +700,8 @@ mod tests {
                 (&bob, "INSERT INTO staff VALUES (3, 999, 1, 'a')", "23514", "new row for relation \"staff\" violates check constraint \"capped\"".to_string()),
                 (&bob, "INSERT INTO staff VALUES (3, 300, 77, 'a')", "23503", link.to_string()),
                 (&eve, "INSERT INTO staff VALUES (3, 300, 77, 'a')", "23503", link.to_string()),
+                (&kim, "INSERT INTO staff VALUES (3, 999, 1, 'a')", "23514", "new row for relation \"staff\" violates check constraint \"capped\": CHECK (salary < 900)".to_string()),
+                (&kim, "INSERT INTO staff VALUES (3, 300, 77, 'a')", "23503", format!("{link}: Key (mentor)=(77) is not present in the table it references")),
             ] {
                 let e = run_as(app, by.clone(), sql).await.expect_err(sql);
                 assert_eq!((crate::codes::of(&e), crate::codes::words(&e)), (code, words), "{}: {sql}", by.name);
