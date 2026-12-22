@@ -290,7 +290,7 @@ pub fn kept(sql: &str) -> Result<Option<String>> {
     if !sql.contains(MARK) {
         return Ok(None);
     }
-    let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let stmts = crate::parsed::once(sql)?;
     let [Statement::Query(query)] = stmts.as_slice() else { return Err(invalid("a view with measures is one SELECT")) };
     let Some(d) = Definition::of(query)? else { return Err(invalid("a materialized view's measures are in its own SELECT (… AS MEASURE m), not in a subquery")) };
     shape(&d, query)?;
@@ -319,14 +319,14 @@ pub(crate) fn query_of(select: ast::Select) -> ast::Query { as_query(select) }
 
 /// A SELECT of nothing yet, its parts to fill.
 pub(crate) fn empty_select() -> ast::Select {
-    let q = Parser::new(&GenericDialect {}).try_with_sql("SELECT 1").and_then(|mut p| p.parse_query()).expect("SELECT 1 parses");
+    let q = crate::parsed::query("SELECT 1").expect("SELECT 1 parses");
     let SetExpr::Select(s) = *q.body else { unreachable!("SELECT 1 is a SELECT") };
     ast::Select { projection: vec![], ..*s }
 }
 
 /// `count(*)`.
 pub(crate) fn count_star() -> Expr {
-    Parser::new(&GenericDialect {}).try_with_sql("count(*)").and_then(|mut p| p.parse_expr()).expect("count(*) parses")
+    crate::parsed::expression("count(*)").expect("count(*) parses")
 }
 
 /// `MEASURE(name)`, a use of a measure by name.
@@ -473,7 +473,7 @@ fn from_rows(d: &Definition, stored: &Stored, used_dims: &HashSet<String>, used:
             let h = format!("{}.{}", ident_for(alias), hidden(n));
             let merge = crate::finish::merged(kind, &h, t);
             let combine = if counts(&col) { format!("coalesce({merge}, 0)") } else { merge };
-            match Parser::new(&GenericDialect {}).try_with_sql(&combine).and_then(|mut p| p.parse_expr()) {
+            match crate::parsed::expression(&combine) {
                 Ok(c) => {
                     *x = c;
                     replaced += 1;
@@ -510,7 +510,7 @@ fn answers(meta: &crate::store::TableMeta) -> Option<HashMap<String, Expr>> {
     let Some(f) = &meta.finish else {
         return Some(meta.columns().map(|(c, _)| (c.to_string(), Expr::Identifier(ast::Ident::with_quote('"', c)))).collect());
     };
-    let stmts = Parser::parse_sql(&GenericDialect {}, &f.sql).ok()?;
+    let stmts = crate::parsed::once(&f.sql).ok()?;
     let [Statement::Query(q)] = stmts.as_slice() else { return None };
     let SetExpr::Select(s) = q.body.as_ref() else { return None };
     let grouped = matches!(&s.group_by, ast::GroupByExpr::Expressions(g, _) if !g.is_empty());

@@ -55,6 +55,10 @@ pub(crate) static OURS: &[RefusedName] = &[
 /// stood stays, and any other error is as it was.
 pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterator<Item = &'a str>) -> datafusion::error::DataFusionError {
     use datafusion::{common::{Column, Diagnostic, SchemaError}, error::DataFusionError};
+    let placed = |plain: DataFusionError| match e.diagnostic().cloned() {
+        Some(d) => plain.with_diagnostic(d),
+        None => plain,
+    };
     // (an Arrow type's name in a cast, `CAST(x AS Utf8)`: its one name, which CAST takes, `text`; another type name is as it was)
     let arrow = match e.find_root() {
         DataFusionError::NotImplemented(said) => said.strip_prefix("Unsupported SQL type "),
@@ -66,10 +70,7 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
             return e;
         }
         let plain = DataFusionError::Plan(format!("type \"{t}\" does not exist: write {named} ({t} is Arrow's name for it)"));
-        return match e.diagnostic().cloned() {
-            Some(d) => plain.with_diagnostic(d),
-            None => plain,
-        };
+        return placed(plain);
     }
     // (a column named alone that isn't there: the ones that are, and the one it may have meant, named as a query writes
     // them, `category` and not `s.category`, where no other has that name)
@@ -83,12 +84,14 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
         }
         let valid_fields = valid_fields.iter().map(|c| if alone(c) { Column::new_unqualified(&c.name) } else { c.clone() }).collect();
         let plain = DataFusionError::SchemaError(Box::new(SchemaError::FieldNotFound { field: field.clone(), valid_fields }), Box::new(None));
-        return match e.diagnostic().cloned() {
-            Some(d) => plain.with_diagnostic(d),
-            None => plain,
-        };
+        return placed(plain);
     }
     let DataFusionError::Plan(said) = e.find_root() else { return e };
+    // (a column beside a GROUP BY that doesn't have it: Postgres's words, where DataFusion's speak of a wildcard)
+    if let Some((column, _)) = said.split_once(": While expanding wildcard, column \"").and_then(|(_, r)| r.split_once("\" must appear in the GROUP BY clause")) {
+        let plain = DataFusionError::Plan(format!("column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function (any_value({column}) takes one row's value)"));
+        return placed(plain);
+    }
     let Some((name, _)) = said.strip_prefix("Invalid function '").and_then(|r| r.split_once('\'')) else { return e };
     let name = name.to_string();
     // (a function the spark set adds, in a build without it: refused by name, not hinted; `kept::spark_function`)
