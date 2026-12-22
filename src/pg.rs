@@ -592,8 +592,16 @@ impl Debug for App {
 /// An error's words as the client reads them, for the audit log.
 fn said(e: &PgWireError) -> String {
     match e {
-        PgWireError::UserError(info) => info.message.clone(),
+        PgWireError::UserError(info) => in_one(info),
         e => e.to_string(),
+    }
+}
+
+/// An error's words in one line, its detail after them (`informed`), as every other door says them.
+fn in_one(info: &ErrorInfo) -> String {
+    match &info.detail {
+        Some(detail) => format!("{}: {detail}", info.message),
+        None => info.message.clone(),
     }
 }
 
@@ -603,7 +611,25 @@ fn said(e: &PgWireError) -> String {
 fn worded(e: anyhow::Error, shows_code: bool) -> PgWireError {
     let (_, code, words) = crate::codes::answer(&e, shows_code);
     let severity = if code == "25P03" { "FATAL" } else { "ERROR" };
-    PgWireError::UserError(Box::new(ErrorInfo::new(severity.into(), code.into(), words)))
+    let mut info = ErrorInfo::new(severity.into(), code.into(), words);
+    if let Some(about) = crate::codes::about(&e) {
+        informed(&mut info, about);
+    }
+    PgWireError::UserError(Box::new(info))
+}
+
+/// What an error is about, in the fields Postgres's own have (`s t c n`), and as its detail (`D`) what our words say after a
+/// constraint's name: `Key (id)=(1) already exists.` A driver gives each to an application (`e.diag.constraint_name`).
+fn informed(info: &mut ErrorInfo, about: &crate::codes::About) {
+    let (schema, table) = crate::text::split(&about.table);
+    (info.schema, info.table) = (Some(schema.to_string()), Some(table.to_string()));
+    (info.column, info.constraint) = (about.column.clone(), about.constraint.clone());
+    let named = about.constraint.as_ref().map(|c| format!("\"{c}\""));
+    let split = named.and_then(|n| info.message.split_once(&format!("{n}: ")).map(|(before, why)| (format!("{before}{n}"), why.to_string())));
+    if let Some((message, why)) = split {
+        let stop = if why.starts_with("Key (") { "." } else { "" }; // (Postgres's sentence; a CHECK's text stays as it was written)
+        (info.message, info.detail) = (message, Some(format!("{why}{stop}")));
+    }
 }
 
 /// A COPY's error, with the rows it wrote before it as its detail: each 32 MB of its data is committed as it comes (`load`), so
@@ -611,7 +637,8 @@ fn worded(e: anyhow::Error, shows_code: bool) -> PgWireError {
 fn written_before(e: PgWireError, rows: u64) -> PgWireError {
     match e {
         PgWireError::UserError(mut info) if rows > 0 => {
-            info.detail = Some(format!("{rows} rows before it were written: COPY commits each 32 MB of its data as it comes"));
+            let written = format!("{rows} rows before it were written: COPY commits each 32 MB of its data as it comes");
+            info.detail = Some(info.detail.take().map_or(written.clone(), |d| format!("{d} {written}")));
             PgWireError::UserError(info)
         }
         e => e,
@@ -1552,8 +1579,8 @@ fn statement_end(out: Result<PgWireResult<Response>, String>) -> anyhow::Result<
     match out {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(PgWireError::UserError(info))) => Err(match crate::codes::received(&info.code) {
-            Some(code) => crate::codes::coded(code, info.message.clone()),
-            None => anyhow::anyhow!(info.message.clone()),
+            Some(code) => crate::codes::coded(code, in_one(&info)),
+            None => anyhow::anyhow!(in_one(&info)),
         }),
         Ok(Err(e)) => Err(anyhow::anyhow!(e.to_string())),
         Err(panicked) => Err(anyhow::anyhow!(panicked)),
@@ -3820,5 +3847,30 @@ mod tests {
         assert_eq!(at(positioned(error(), |p| Some(p? + 16))), Some("24".to_string()));
         assert_eq!(at(positioned(error(), |_| None)), None);
         assert_eq!(at(positioned(plain(anyhow::anyhow!("no spot")), |p| Some(p? + 16))), None);
+    }
+
+    /// An error says what it is about in Postgres's own fields (M7): its table's schema and name, the constraint or the column,
+    /// and what the words say after the constraint's name as its detail. In one line again for the audit log; an error about
+    /// nothing has none.
+    #[test]
+    fn an_error_says_its_table_and_constraint_in_fields() {
+        use crate::codes::{coded, About};
+        let info = |e: anyhow::Error| match plain(e) {
+            PgWireError::UserError(info) => info,
+            e => panic!("{e}"),
+        };
+        let at = |i: &ErrorInfo| [&i.schema, &i.table, &i.column, &i.constraint].map(|f| f.clone().unwrap_or_default()).join("|");
+        let twice = || crate::rules::keys::violated("sales.t", "t_pkey", &["id".to_string()], "1".into());
+        let i = info(twice());
+        assert_eq!((i.code.as_str(), i.message.as_str(), i.detail.as_deref()), ("23505", "duplicate key value violates unique constraint \"t_pkey\"", Some("Key (id)=(1) already exists.")));
+        assert_eq!(at(&i), "sales|t||t_pkey");
+        assert_eq!(said(&plain(twice())), "duplicate key value violates unique constraint \"t_pkey\": Key (id)=(1) already exists.");
+        let i = info(About::constraint("t", "small").on(coded("23514", "new row for relation \"t\" violates check constraint \"small\": CHECK (n < 10)")));
+        assert_eq!((i.message.as_str(), i.detail.as_deref(), at(&i).as_str()), ("new row for relation \"t\" violates check constraint \"small\"", Some("CHECK (n < 10)"), "public|t||small"));
+        let i = info(About::column("t", "n").on(coded("23502", "t.n is NOT NULL, and a row gives it no value")));
+        assert_eq!((i.message.as_str(), i.detail.as_deref(), at(&i).as_str()), ("t.n is NOT NULL, and a row gives it no value", None, "public|t|n|"));
+        let PgWireError::UserError(after) = written_before(plain(twice()), 7) else { panic!("a user's error") };
+        assert_eq!(after.detail.as_deref(), Some("Key (id)=(1) already exists. 7 rows before it were written: COPY commits each 32 MB of its data as it comes"));
+        assert_eq!(at(&info(coded("42P01", "relation \"t\" does not exist"))), "|||");
     }
 }

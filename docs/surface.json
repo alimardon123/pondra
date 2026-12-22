@@ -1069,6 +1069,7 @@
   "lag",
   "last_day",
   "last_value",
+  "lastval",
   "lcm",
   "lead",
   "least",

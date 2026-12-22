@@ -1595,7 +1595,7 @@ async fn expectations(lake: &Lake, name: &str, source: &str, planned: &str, meta
 }
 
 /// Was this error a row refused by a CHECK or an expectation?
-fn refused(e: &anyhow::Error) -> bool { e.chain().any(|c| c.is::<crate::codes::Violation>()) }
+fn refused(e: &anyhow::Error) -> bool { crate::codes::violates(e) }
 
 /// A row-by-row view's rows taken back (`{view}$deleted`), less those its expectations never let
 /// in: a view that adds them up must not take back what it never had.

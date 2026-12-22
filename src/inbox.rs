@@ -88,16 +88,20 @@ pub fn serve(lake: Arc<Lake>, seq: Arc<Sequencer>, lock: Arc<crate::lake_lock::L
 /// The answer a leader leaves for a refused request: its words, and its SQLSTATE (`codes::of`), so the writer refuses its
 /// statement with the leader's code, as a refusal over HTTP keeps it (`write::post_as`): a CHECK's 23514, a conflict's 40001
 /// (which a client retries), not XX000.
-fn refused(e: &anyhow::Error) -> Value { json!({"error": format!("{e:#}"), "code": crate::codes::of(e)}) }
+fn refused(e: &anyhow::Error) -> Value { json!({"error": format!("{e:#}"), "code": crate::codes::of(e), "about": crate::codes::about(e)}) }
 
 /// What the writer makes of a leader's answer (`send`): its value, or its refusal under the leader's code (`codes::received`;
 /// a leader older than this one leaves none, and XX000 says nothing).
 fn read(answer: &Value) -> Result<Value> {
     let Some(e) = answer.get("error") else { return Ok(answer["ok"].clone()) };
     let words = format!("the leader: {}", e.as_str().unwrap_or_default());
-    Err(match answer["code"].as_str().and_then(crate::codes::received) {
+    let e = match answer["code"].as_str().and_then(crate::codes::received) {
         Some(code) => crate::codes::coded(code, words),
         None => anyhow::anyhow!(words),
+    };
+    Err(match serde_json::from_value::<crate::codes::About>(answer["about"].clone()) {
+        Ok(about) => about.on(e),
+        Err(_) => e, // (null: it said none)
     })
 }
 
@@ -152,6 +156,9 @@ mod tests {
         let back = read(&refused(&check)).unwrap_err();
         assert_eq!(crate::codes::of(&back), "23514");
         assert!(format!("{back:#}").starts_with("the leader: new row for relation"), "{back:#}");
+        let about = crate::codes::About::constraint("t", "c");
+        let back = read(&refused(&about.clone().on(back))).unwrap_err();
+        assert_eq!((crate::codes::of(&back), crate::codes::about(&back)), ("23514", Some(&about)), "and what it is about");
         let conflict = crate::codes::coded("40001", "could not serialize access due to concurrent update");
         assert_eq!(crate::codes::of(&read(&refused(&conflict)).unwrap_err()), "40001");
         // (a leader older than this one leaves no code: the words are read as before)

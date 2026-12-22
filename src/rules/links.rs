@@ -43,10 +43,13 @@ pub(crate) fn distinct(arrays: Vec<ArrayRef>, rows: usize) -> datafusion::common
 
 /// The 23503 refusal for a row whose key no parent holds: Postgres's words, `shown` the key's values as `keys::shown` makes them.
 pub(crate) fn not_present(name: &str, link: &Link, shown: &str) -> anyhow::Error {
-    anyhow::Error::new(crate::codes::Violation(
-        format!("insert or update on table \"{name}\" violates foreign key constraint \"{}\": Key ({})=({shown}) is not present in table \"{}\"", link.rule.name, link.columns.join(", "), link.parent),
-        "23503",
-    ))
+    broken(name, link, &format!("Key ({})=({shown}) is not present in table \"{}\"", link.columns.join(", "), link.parent))
+}
+
+/// The 23503 a row of the table `name` that breaks `link` gives, in Postgres's words: `why`, its DETAIL.
+fn broken(name: &str, link: &Link, why: &str) -> anyhow::Error {
+    let e = crate::codes::Violation(format!("insert or update on table \"{name}\" violates foreign key constraint \"{}\": {why}", link.rule.name), "23503");
+    crate::codes::About::constraint(name, &link.rule.name).on(e.into())
 }
 
 /// The columns `names` (a link's keys, in the parent's names) hold, as one batch.
@@ -80,10 +83,7 @@ pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch,
         // (MATCH FULL: a live row whose key is part NULL breaks the link, asked of no one; all NULL passes)
         let mut bad: Vec<bool> = (0..n).map(|i| link.full && !deleted(i) && !candidate[i] && key_columns.iter().any(|c| c.is_valid(i))).collect();
         if link.rule.on == OnViolation::Fail && bad.contains(&true) {
-            return Err(anyhow::Error::new(crate::codes::Violation(
-                format!("insert or update on table \"{name}\" violates foreign key constraint \"{}\": MATCH FULL does not allow mixing of null and nonnull key values.", link.rule.name),
-                "23503",
-            )));
+            return Err(broken(name, link, "MATCH FULL does not allow mixing of null and nonnull key values."));
         }
         // (a self-reference of a write that spans batches waits for `write::settled`: its parent may be in another batch)
         let waits = host.spans() && link.parent == name;

@@ -548,15 +548,25 @@ fn same_key_type(key: &DataType, source: &DataType) -> bool {
 }
 
 impl Upsert {
-    /// The columns a conflict is on: the statement's own, else the table's key. `given` and `merge` both take them from here.
-    fn on_columns(&self, meta: &TableMeta, target: &str) -> Result<Vec<String>> {
-        let on = if self.on.is_empty() { meta.key.clone() } else { self.on.clone() };
-        ensure!(!on.is_empty(), "INSERT … ON CONFLICT: name the columns a conflict is on (ON CONFLICT (id) …), or give {target} a PRIMARY KEY");
-        Ok(on)
+    /// The sets of columns a conflict is on: the statement's own; else the table's key for an update, and for DO NOTHING all
+    /// the table keeps unique, its key and each UNIQUE's columns, as Postgres looks at every unique index then (none at all: no
+    /// row conflicts).
+    fn conflicts(&self, meta: &TableMeta, target: &str) -> Result<Vec<Vec<String>>> {
+        if let Some(c) = self.on.iter().find(|c| !meta.columns().any(|(n, _)| n == c.as_str())) {
+            return Err(crate::codes::coded("42703", format!("column \"{c}\" does not exist")));
+        }
+        let own = if self.on.is_empty() { &meta.key } else { &self.on };
+        let mut sets: Vec<Vec<String>> = Some(own.clone()).filter(|c| !c.is_empty()).into_iter().collect();
+        if self.on.is_empty() && self.update.is_none() {
+            sets.extend(meta.constraints.iter().filter(|c| c.enforced && c.kind == crate::table_record::Kind::Unique).map(|c| c.columns.clone()));
+        }
+        ensure!(!sets.is_empty() || self.update.is_none(), "INSERT … ON CONFLICT: name the columns a conflict is on (ON CONFLICT (id) …), or give {target} a PRIMARY KEY");
+        Ok(sets)
     }
 
     /// The columns the rows give: the statement's own, else the table's first columns, as many as the rows give (`write::implicit`).
-    /// The rows must be as wide as those (42601, in Postgres's words, not DataFusion's), and must give the conflict's columns.
+    /// The rows must be as wide as those (42601, in Postgres's words, not DataFusion's). A conflict's column they don't give holds
+    /// its default in the proposed rows, a serial key's next number, as Postgres looks a row's conflict up.
     fn given(&self, meta: &TableMeta, target: &str) -> Result<Vec<String>> {
         let width = crate::rules::rows::query_width(&self.parsed);
         let given: Vec<String> = match self.columns.is_empty() {
@@ -566,16 +576,13 @@ impl Upsert {
         if let Some(w) = width.filter(|&w| w != given.len()) {
             return Err(crate::rules::rows::width_refused(target, given.len(), w));
         }
-        let on = self.on_columns(meta, target)?;
-        ensure!(on.iter().all(|c| given.contains(c)), "INSERT … ON CONFLICT ({}): the rows must give those columns", on.join(", "));
         Ok(given)
     }
 
     /// The MERGE this is, for a table of these columns, whose rows `given` names: a row whose `on` columns match one of the
     /// table's updates it (DO UPDATE) or is skipped (DO NOTHING); the others are inserted. The rows are the proposed ones
     /// `merge` shaped once for the table, as a plain INSERT's are, and `excluded` holds them as an INSERT writes them.
-    fn merge(&self, meta: &TableMeta, m: &Merge, given: &[String]) -> Result<Merge> {
-        let on = self.on_columns(meta, &m.target)?;
+    fn merge(&self, meta: &TableMeta, m: &Merge, given: &[String], on: &[String]) -> Merge {
         // Every column of the table is in `excluded` and the insert: one the rows leave out holds its default (NULL with none),
         // as the rows were shaped. `_deleted` only when the rows give it.
         let columns: Vec<String> = meta.columns().map(|(c, _)| c.to_string()).filter(|c| c != "_deleted" || given.contains(c)).collect();
@@ -596,7 +603,7 @@ impl Upsert {
             }
         }
         clauses.push(insert);
-        Ok(Merge { sql: m.sql.clone(), target: m.target.clone(), alias: m.alias.clone(), source, on: on_sql, clauses, semi: false, upsert: None })
+        Merge { sql: m.sql.clone(), target: m.target.clone(), alias: m.alias.clone(), source, on: on_sql, clauses, semi: false, upsert: None }
     }
 }
 
@@ -689,15 +696,41 @@ fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
 }
 
 /// `rows` keeping each conflict key's first row, in the rows' order, and every row NULL in a conflict column (NULLs never
-/// conflict): what DO NOTHING keeps of rows that give a key twice (`merge`).
-fn first_of_each(rows: &RecordBatch, on: &[String]) -> Result<RecordBatch> {
+/// conflict): what DO NOTHING keeps of rows that give a key twice (`merge`). With several `sets` of columns a conflict may be on
+/// (`unheld`), a row stays when it gives none of them a value a row that stays gave.
+fn first_of_each(rows: &RecordBatch, sets: &[Vec<String>]) -> Result<RecordBatch> {
     use datafusion::arrow::row::{RowConverter, SortField};
-    // (-0.0 as 0.0, the one key `=` makes them: `zeros_in::zeroed`; the rows kept keep their own)
-    let columns = on.iter().map(|c| rows.column_by_name(c).map(crate::zeros_in::zeroed).with_context(|| format!("no column {c}"))).collect::<Result<Vec<_>>>()?;
-    let keys = RowConverter::new(columns.iter().map(|c| SortField::new(c.data_type().clone())).collect())?.convert_columns(&columns)?;
+    let mut keys = vec![];
+    for on in sets {
+        // (-0.0 as 0.0, the one key `=` makes them: `zeros_in::zeroed`; the rows kept keep their own)
+        let columns = on.iter().map(|c| rows.column_by_name(c).map(crate::zeros_in::zeroed).with_context(|| format!("no column {c}"))).collect::<Result<Vec<_>>>()?;
+        let texts = RowConverter::new(columns.iter().map(|c| SortField::new(c.data_type().clone())).collect())?.convert_columns(&columns)?;
+        keys.push((columns, texts));
+    }
     let mut seen = std::collections::HashSet::new();
-    let keep: BooleanArray = (0..rows.num_rows()).map(|i| Some(columns.iter().any(|c| c.is_null(i)) || seen.insert(keys.row(i)))).collect();
+    let keep: BooleanArray = (0..rows.num_rows())
+        .map(|i| {
+            let own: Vec<_> = keys.iter().enumerate().filter(|(_, (columns, _))| !columns.iter().any(|c| c.is_null(i))).map(|(set, (_, texts))| (set, texts.row(i))).collect();
+            let first = !own.iter().any(|k| seen.contains(k));
+            if first {
+                seen.extend(own);
+            }
+            Some(first)
+        })
+        .collect();
     Ok(datafusion::arrow::compute::filter_record_batch(rows, &keep)?)
+}
+
+/// The rows a DO NOTHING that names no columns inserts into a table that keeps several `sets` of columns unique (or none: all of
+/// them), as Postgres goes over its unique indexes: those no row of the table conflicts with on any, whoever may read it, then the
+/// first of each that conflict with one another.
+async fn unheld(lake: &Lake, table: &str, rows: RecordBatch, sets: &[Vec<String>], upto: u64) -> Result<RecordBatch> {
+    let mut rows = rows;
+    for on in sets {
+        let held = crate::constraints::held_of(lake, table, &rows, on, upto).await?;
+        rows = datafusion::arrow::compute::filter_record_batch(&rows, &datafusion::arrow::compute::not(&held)?)?;
+    }
+    first_of_each(&rows, sets)
 }
 
 /// Leader: carry out an UPDATE or DELETE of an append table, or a MERGE into any table (`sql`),
@@ -1032,21 +1065,24 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     let m = match &m.upsert {
         Some(u) => {
             let given = u.given(meta, &m.target)?; // (its width and conflict columns are checked before its rows are worked out)
-            let on = u.on_columns(meta, &m.target)?;
-            conflict = Some(on.clone());
+            let sets = u.conflicts(meta, &m.target)?;
             let mut rows = proposed_rows(lake, table, meta, rules, &given, u, upto, scope).await?;
+            let [on] = &sets[..] else {
+                return Ok((vec![], vec![unheld(lake, table, rows, &sets, upto).await?]));
+            };
+            conflict = Some(on.clone());
             // (one row of VALUES, an ORM's upsert, can't repeat a key: its rows aren't looked at for one)
-            if !crate::rules::rows::one_row(&u.parsed) && crate::rules::keys::twice(&rows, &on, &[])?.is_some() {
+            if !crate::rules::rows::one_row(&u.parsed) && crate::rules::keys::twice(&rows, on, &[])?.is_some() {
                 // A DO UPDATE refuses a key a second time, as Postgres does; Postgres lets a second row through when the first
                 // one's DO UPDATE WHERE failed on the existing key, and so is this refusal too.
                 if u.update.is_some() {
                     return Err(crate::codes::coded("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time: ensure that no rows proposed for insertion within the same command have duplicate constrained values"));
                 }
-                rows = first_of_each(&rows, &on)?;
+                rows = first_of_each(&rows, &sets)?;
             }
-            built = u.merge(meta, m, &given)?;
+            built = u.merge(meta, m, &given, on);
             // (its target read narrowed to the keys it proposes: `narrowed`)
-            if let Some(keys) = narrowed(&rows, &on, &q(&m.alias)) {
+            if let Some(keys) = narrowed(&rows, on, &q(&m.alias)) {
                 built.on = format!("{} AND {keys}", built.on);
             }
             proposed = Some(rows);

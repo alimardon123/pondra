@@ -135,7 +135,8 @@ pub struct Session {
     pub pinned: bool,                                               // they keep its queries to its node (`set::any`), worked out as they change
     pub prepared: HashMap<String, String>,                          // PREPARE name AS …: its text
     pub variables: std::collections::BTreeMap<String, crate::vars::Var>, // DECLARE $name …, $name = … (`vars.rs`)
-    pub currval: HashMap<String, i64>,                              // each sequence's last value its nextval gave (`seq.rs`)
+    pub currval: HashMap<String, i64>,                              // each sequence's last value its nextval gave, by the sequence (`seq::own`)
+    pub lastval: Option<String>,                                    // the sequence its nextval moved last, by name (`lastval()`: its currval)
     used: Option<Instant>,
     version: u64, // changes so far (`live.rs` watches them)
 }
@@ -795,12 +796,13 @@ fn check_key(name: &str, meta: &TableMeta, rows: &[RecordBatch]) -> Result<()> {
             for (k, &i) in key.iter().zip(&at) {
                 let c = b.column(i);
                 if c.is_null(r) {
-                    return Err(crate::codes::coded("23502", format!("null value in column \"{k}\" of relation \"{name}\" violates not-null constraint")));
+                    let e = crate::codes::coded("23502", format!("null value in column \"{k}\" of relation \"{name}\" violates not-null constraint"));
+                    return Err(crate::codes::About::column(&crate::text::join("pg_temp", name), k).on(e));
                 }
                 values.push(datafusion::arrow::util::display::array_value_to_string(c, r)?);
             }
             if !seen.insert(values.clone()) {
-                return Err(crate::codes::coded("23505", format!("duplicate key value violates unique constraint \"{name}_pkey\": Key ({})=({}) already exists", key.join(", "), values.join(", "))));
+                return Err(crate::rules::keys::violated(&crate::text::join("pg_temp", name), &crate::rules::keys::pkey(name), key, values.join(", ")));
             }
         }
     }

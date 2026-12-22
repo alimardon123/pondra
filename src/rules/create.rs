@@ -370,8 +370,9 @@ pub fn identity_sequence(table: &str, column: &str) -> String {
     crate::text::join(schema, &format!("{t}_{column}_seq"))
 }
 
-/// The DEFAULT of an identity column that counts in `sequence`: `nextval('…')`, the name's quotes doubled.
-pub fn identity_default(sequence: &str) -> String { format!("nextval('{}')", sequence.replace('\'', "''")) }
+/// The DEFAULT of an identity column that counts in `sequence`: `nextval('…')`, the name as SQL reads it back (a capital's part
+/// in double quotes, as Postgres writes it), its quotes doubled.
+pub fn identity_default(sequence: &str) -> String { format!("nextval('{}')", crate::text::name_text(sequence).replace('\'', "''")) }
 
 // ---------------------------------------------------------------- types (`types.rs`)
 

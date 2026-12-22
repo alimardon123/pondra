@@ -1067,7 +1067,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 let on = match oc.conflict_target {
                     None => vec![],
                     Some(ast::ConflictTarget::Columns(c)) => c.iter().map(ident).collect(),
-                    Some(_) => return Some(Stmt::Invalid("ON CONFLICT ON CONSTRAINT: name the columns instead, ON CONFLICT (id) …".into())),
+                    Some(_) => return Some(Stmt::Refused("0A000", "ON CONFLICT ON CONSTRAINT: name the columns instead, ON CONFLICT (id) …".into())),
                 };
                 let update = match oc.action {
                     ast::OnConflictAction::DoNothing => None,
@@ -2670,11 +2670,15 @@ fn refusals(rows: datafusion::execution::SendableRecordBatchStream) -> datafusio
 
 /// A write rule's refusal as a stream's error: a DataFusion error (a cast's, `casts::into`) as it is, a coded refusal or a
 /// rule's violation boxed as itself, so `codes::of` finds its code (a held type's 22001 or 22P02 by INSERT … SELECT was
-/// XX000, 12-13); any other inside it.
+/// XX000, 12-13), and what it is about with it (`codes::about`); any other inside it.
 fn refused(e: anyhow::Error) -> datafusion::error::DataFusionError {
     use datafusion::error::DataFusionError::External;
     let e = match e.downcast::<datafusion::error::DataFusionError>() {
         Ok(d) => return d,
+        Err(e) => e,
+    };
+    let e = match e.downcast::<crate::codes::Named>() {
+        Ok(n) => return External(Box::new(n)),
         Err(e) => e,
     };
     let e = match e.downcast::<crate::codes::Coded>() {
@@ -4639,8 +4643,9 @@ async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>
     }
     if !res.ok() {
         // (the leader's refusal keeps its SQLSTATE: a follower's client tells it apart as the leader's would)
-        let sqlstate = res.sqlstate.clone();
-        return Err(refusal(sqlstate.as_deref(), format!("the leader at {addr}: {}", res.text().await?)));
+        let (sqlstate, about) = (res.sqlstate.clone(), res.headers.get(crate::codes::ABOUT).cloned());
+        let e = refusal(sqlstate.as_deref(), format!("the leader at {addr}: {}", res.text().await?));
+        return Err(crate::codes::about_said(e, about.as_ref().map(|a| a.as_bytes())));
     }
     Ok(res.json().await?)
 }

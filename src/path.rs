@@ -793,7 +793,7 @@ impl<'a> Walk<'a> {
         let FunctionArguments::List(l) = &mut f.args else { return };
         let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))) = l.args.first_mut() else { return };
         let Value::SingleQuotedString(s) = &mut v.value else { return };
-        let parts: Vec<String> = s.split('.').map(str::to_string).collect();
+        let parts = crate::text::parts(s); // (as the call reads it: `"Order_id_seq"` is its own name, `Order_id_seq` lower case)
         if self.free(&parts, Fam::Relation) {
             return;
         }
@@ -900,11 +900,9 @@ impl VisitorMut for Walk<'_> {
                     self.view = true; // (a materialized view computes its rows now; a temporary one is the session's)
                 }
             }
+            // (the index's own name isn't placed by the path: an index is made in its table's schema, `index::made`)
             Statement::CreateIndex(i) => {
                 self.name(&mut i.table_name, Fam::Relation, false);
-                if let Some(n) = &mut i.name {
-                    self.name(n, Fam::Relation, true);
-                }
             }
             Statement::Drop { object_type, names, .. } => {
                 let fam = match object_type {
@@ -1173,6 +1171,9 @@ mod tests {
         let two = parse("lake", "crm, public");
         let in_public = world(&[(Fam::Relation, "lake", "t")], &[]);
         assert_eq!(rewrite(&two, &in_public, "SELECT * FROM t"), "SELECT * FROM t");
+        // (an index is made in its table's schema, whatever the path: its own name stays as written)
+        assert!(rewrite(&crm, &none, "CREATE INDEX i ON s.t (a)").starts_with("CREATE INDEX i ON s.t"));
+        assert!(rewrite(&crm, &none, "CREATE INDEX i ON t (a)").starts_with("CREATE INDEX i ON crm.t"));
     }
 
     #[test]

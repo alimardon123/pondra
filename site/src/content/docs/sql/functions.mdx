@@ -586,7 +586,8 @@ read it and move it.
 | Function | Returns |
 |---|---|
 | `nextval('s')` | the next value of sequence `s`, and moves the sequence on |
-| `currval('s')` | the value this session's last `nextval('s')` gave. It is an error (`55000`) before that session's first `nextval`, and outside a session |
+| `currval('s')` | the value this session's last `nextval('s')` gave, whichever of its names each says (`s`, `public.s`). It is an error (`55000`) before that session's first `nextval`, and outside a session |
+| `lastval()` | the value this session's last `nextval` gave, of any sequence: the key an `INSERT` just took from its default, as Postgres's drivers ask for it. It is an error (`55000`) before the first, and once that sequence is dropped |
 | `setval('s', n)` | `n`, and the next value becomes the one after `n`. `setval('s', n, false)` returns `n` too, and the next value is `n` |
 
 A session is a Postgres connection, or a client that sends an `x-pondra-session` header (of 8 to
