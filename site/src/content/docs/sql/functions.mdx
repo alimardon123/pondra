@@ -748,8 +748,9 @@ Other string functions don't take bytes: `CAST(b AS VARCHAR)` first, then use th
 
 DataFusion's `to_timestamp` turns text or a number into a time. It answers a `TIMESTAMP`, a wall-clock time
 with no zone, as DataFusion, Spark and DuckDB's `strptime` do. `to_timestamp_seconds`, `to_timestamp_millis`,
-`to_timestamp_micros` and `to_timestamp_nanos` answer the same. For text that names a zone, the answer is
-UTC's time of day:
+`to_timestamp_micros` and `to_timestamp_nanos` answer the same. In a session whose
+[time zone](/pondra/sql/statements/#settings-and-prepared-statements) isn't UTC they answer a `TIMESTAMPTZ`, as Postgres's does. For text
+that names a zone, the answer is UTC's time of day:
 
 ```sql
 SELECT to_timestamp('2020-09-08T13:42:29+02:00') AS ts;

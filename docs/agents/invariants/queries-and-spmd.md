@@ -277,7 +277,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    entries) as two, and a keyed table's upserts rebuilt its whole log tail every other statement (12-19). The log
    tail's forms (`query::Form`) and the flush plans' keys (`fresh::Key`) hold the `Fields` themselves.
    `cargo test --lib query::tests::a_json_columns_tail_is_one_form_however_its_metadata_prints`.
-499. **A session's time zone goes with what it asks**: every slice carries it (`Slice::of`, one place) and each node plans its
+500. **A session's time zone goes with what it asks**: every slice carries it (`Slice::of`, one place) and each node plans its
    part in it (`shared`, `set::in_zone`), and an answer is kept and found under it (`App::remembered`); so a zone, which
    pgjdbc sends on every connection, keeps no query on its node (`set::pins`) and no session is given another zone's
    answer. A lake not yet at `format::AUTHORS` may have a member that would plan in UTC: there a zoned session's queries
@@ -285,3 +285,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    to its leader (`write::change_for`, `ChangeBody::zone`). A view's rows are planned in the node's zone, whoever writes
    (`derive_hook`). `cargo test --lib time_zone` (the sim's spread queries and INSERT, a follower's changes, the answers of
    three zones, a view's rows).
+503. **A TIMESTAMPTZ meets its session's time zone in one place** (ADR-084): a plan's casts, calls and sums in
+   `zones::InZone`, after type coercion (`zones::Paired` before it, for the pairs coercion would match in UTC), and the
+   rows a statement gives a table where they are fitted, by the zone their fields carry (`zones::given`, read by
+   `fit::strict_from`). `fit::strict` and `conform` know no zone: rows no session wrote are in UTC. A new path that casts
+   a statement's values outside a plan marks them, or their texts are read in UTC. A constant is an instant before the
+   query runs, so files are pruned and a key is looked up; a session in UTC has no step of either. What is kept (a
+   column's type, a CHECK, a DEFAULT's value, a grant's filter, a view's rows) never says who wrote it.
+   `tests/forms/zones.slt`, `cargo test --lib zones::`, `cargo test --lib time_zone`.
