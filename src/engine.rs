@@ -841,6 +841,9 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     if let (Ok(stmt), true) = (&mut stmt, crate::whole_windows::wanted(sql)) {
         crate::whole_windows::made(stmt)?;
     }
+    if let (Ok(stmt), true) = (&mut stmt, crate::short_lists::wanted(sql)) {
+        crate::short_lists::made(stmt);
+    }
     let whole = stmt.as_ref().ok().filter(|_| crate::whole_groups::wanted(sql)).and_then(crate::whole_groups::whole);
     let plan = match (stmt, whole) {
         (Ok(stmt), Some(whole)) => Box::pin(whole.planned(state, stmt)).await,
