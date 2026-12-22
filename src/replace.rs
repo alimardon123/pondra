@@ -28,27 +28,45 @@ pub(crate) async fn replacing<F>(run: &F, lake: &Lake, c: &ast::CreateTable, nam
 where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
+    // (its query reads the table it replaces, `CREATE OR REPLACE TABLE t AS SELECT DISTINCT * FROM t`: what lands in `t`
+    // while it runs would be gone with the old one, so the replace is refused then, as a rewrite's is)
+    let itself = match &c.query {
+        Some(q) => rewrites_itself(lake, name, &crate::text::print(&**q)).await?,
+        None => None,
+    };
     let fill = |staged: String| -> futures::future::BoxFuture<'static, Option<Result<Value>>> {
         let insert = c.query.as_ref().map(|q| run(Stmt::Insert(staged, crate::text::print(&**q))));
         Box::pin(async move { Some(insert?.await) })
     };
-    replacing_with(run, lake, New::Create(c), name, job, files, armed, scope, fill).await
+    replacing_with(run, lake, New::Create(c, itself), name, job, files, armed, scope, fill).await
+}
+
+/// What the leader checks of a replace of `name` whose `query` reads `name` itself, by its name or through a view: that nothing
+/// landed in it since now. None: it reads other tables, or there is no such table yet.
+async fn rewrites_itself(lake: &Lake, name: &str, query: &str) -> Result<Option<Rewrite>> {
+    let read_at = lake.visible(); // (before the query is planned: a commit it reads too is refused then, never lost)
+    let (other, local) = crate::ddl::resolve(lake, name).await?;
+    let Some(m) = lake.cat.get::<TableMeta>(&table_key(&local)).await?.filter(|_| other.is_none()) else { return Ok(None) };
+    let (reads, _) = crate::rerun::reads(lake, query, &local).await?;
+    Ok(reads.contains(&local).then(|| Rewrite { read_at, was: definition(&local, &m.logical()), anew: true }))
 }
 
 /// What a replace makes in the table's place: a CREATE OR REPLACE TABLE's table, or the table itself made again with
 /// another definition (`add_key`): its spec, and what the replace checks of it (`Rewrite`).
 pub(crate) enum New<'a> {
-    Create(&'a ast::CreateTable),
+    Create(&'a ast::CreateTable, Option<Rewrite>),
     Rewrite(String, Rewrite),
 }
 
 impl New<'_> {
     /// The statement, as its refusals name it.
-    fn said(&self) -> &'static str {
-        match self {
-            New::Create(_) => "CREATE OR REPLACE TABLE",
-            New::Rewrite(..) => "ALTER TABLE … ADD PRIMARY KEY",
-        }
+    fn said(&self) -> &'static str { said(matches!(self, New::Create(..))) }
+}
+
+fn said(anew: bool) -> &'static str {
+    match anew {
+        true => "CREATE OR REPLACE TABLE",
+        false => "ALTER TABLE … ADD PRIMARY KEY",
     }
 }
 
@@ -60,6 +78,10 @@ impl New<'_> {
 pub struct Rewrite {
     pub read_at: u64,
     pub was: String,
+    /// A CREATE OR REPLACE TABLE whose query reads the table it replaces: checked alike, and nothing of the old table is taken
+    /// over, since the statement says all of the new one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anew: bool,
 }
 
 /// What a rewrite reads the table as: its CREATE TABLE (`objects::table_sql`) and its other engines' properties. Its columns'
@@ -115,7 +137,7 @@ where
     replaceable(lake, name).await?; // (a view, a hidden table, one followed: refused before any row is read)
     Box::pin(keyable(lake, name, key, read_at)).await?;
     let spec = rewrite_spec(&m, key);
-    let rewrite = Rewrite { read_at, was: definition(name, &m) };
+    let rewrite = Rewrite { read_at, was: definition(name, &m), anew: false };
     let (on, as_by, from, given, at_job) = (app.clone(), by.clone(), name.to_string(), key.to_vec(), job.to_string());
     let fill = move |staged: String| -> futures::future::BoxFuture<'static, Option<Result<Value>>> {
         Box::pin(async move {
@@ -144,7 +166,7 @@ where
     let staged = crate::sys::staged(name, job);
     let existed = lake.cat.get::<TableMeta>(&table_key(&staged)).await?.is_some(); // (a node left this job's staged table: its rows are in it)
     let (spec, rewrite) = match new {
-        New::Create(c) => (create_spec(c, lake, files, scope).await?, None),
+        New::Create(c, itself) => (create_spec(c, lake, files, scope).await?, itself),
         New::Rewrite(spec, rewrite) => (spec, Some(rewrite)),
     };
     let spec = made_by_job(spec, job)?;
@@ -375,9 +397,10 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
             None => true,
         };
         if changed {
-            return Err(crate::codes::coded("40001", format!("could not serialize access due to concurrent update of {name}: it changed while ALTER TABLE … ADD PRIMARY KEY ran (try again)")));
+            return Err(crate::codes::coded("40001", format!("could not serialize access due to concurrent update of {name}: it changed while {} ran (try again)", said(r.anew))));
         }
     }
+    let rewrite = rewrite.filter(|r| !r.anew);
     // (a rewrite's table keeps what its columns mean, as they are now: the old one's comments and tags)
     let abouts: Vec<(String, crate::store::About)> = match (rewrite, &old) {
         (Some(_), Some(m)) => m.logical_ref().star_cols().filter_map(|c| Some((c.name.clone(), (**c.about.as_ref()?).clone()))).collect(),

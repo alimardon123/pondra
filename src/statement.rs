@@ -1339,7 +1339,7 @@ where
         let (app, who, job) = (app_.clone(), who_.clone(), job_.clone());
         Box::pin(async move { crate::write::on_node_as(&app, stmt, Some(job), false, &who).await })
     };
-    Some(crate::replace::replacing_with(&run, lake, crate::replace::New::Create(&c), name, job, false, &mut |_: &str| {}, &who.scope, fill).await)
+    Some(crate::replace::replacing_with(&run, lake, crate::replace::New::Create(&c, None), name, job, false, &mut |_: &str| {}, &who.scope, fill).await)
 }
 
 /// Every session's changes on this node, as they are counted (`Session::version`): a door that watches what a session
