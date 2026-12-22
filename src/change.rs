@@ -534,8 +534,8 @@ async fn compared_as_keys(lake: &Lake, meta: &TableMeta, sources: &[(String, (St
     let cols: Vec<String> = sources.iter().map(|(_, (a, c))| format!("{}.{}", q(a), q(c))).collect();
     let sql = format!("SELECT {} FROM {} LIMIT 0", cols.join(", "), m.source);
     let ctx = session(lake, &sql, upto, scope).await?;
-    let df = ctx.sql(&sql).await?;
-    let schema = crate::query::run_schema(&ctx, df.logical_plan())?; // (the types the query gives: a literal's as the analyzer types it)
+    let plan = crate::engine::planned(&ctx, &sql).await?; // (as the MERGE itself plans its source: a VALUES' bare texts too)
+    let schema = crate::query::run_schema(&ctx, &plan)?; // (the types the query gives: a literal's as the analyzer types it)
     let fields = schema.fields();
     Ok(sources.iter().zip(fields.iter()).all(|((k, _), f)| {
         let key = meta.columns().find(|(c, _)| c == k).map(|(_, t)| crate::answer::dtype(t));
@@ -1151,7 +1151,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         if twice && !takes.is_empty() {
             let twice = format!("SELECT {a}.{} FROM {t} JOIN {s} ON {on} WHERE CASE WHEN NOT coalesce(({on}), false) THEN 0 {} END > 0 GROUP BY 1 HAVING count(*) > 1 LIMIT 1", q(ROW_ID), takes.join(" "));
             let ctx = session(lake, &twice, upto, scope).await?;
-            let check = ctx.sql(&twice).await?;
+            let check = crate::engine::sql(&ctx, &twice).await?;
             // (this check reads the source too, so its plan tells whether the source draws: no session of its own; ON and the
             // WHENs draw nothing by now, `steady`)
             if drawn(check.logical_plan())? {
@@ -1414,7 +1414,7 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
         }
         let values: Vec<String> = values.iter().enumerate().map(|(k, v)| format!("({v}) AS __v{k}")).collect();
         let alone = format!("SELECT {} FROM {s} WHERE coalesce(({}), false)", values.join(", "), c.when.as_deref().unwrap_or("true"));
-        marks[i] = Some(ctx.sql(&crate::asof::as_of(&alone)?).await?.schema().fields().iter().map(|f| f.metadata().clone()).collect());
+        marks[i] = Some(crate::engine::planned(&ctx, &crate::asof::as_of(&alone)?).await?.schema().fields().iter().map(|f| f.metadata().clone()).collect());
     }
     let planned = crate::engine::sql_from(&ctx, &crate::asof::as_of(&sql)?, None, &[]).await?; // (its source query: its columns noted)
     // (a volatile WHEN `steady` didn't know by its name: refused as it is there, never drawn again for each column's CASE)
@@ -2006,7 +2006,7 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
             let read = format!("SELECT * FROM {k}");
             let ctx = crate::query::session_for(query, &read, "", None, scope).await?;
             let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
-            let batches = ctx.sql(&crate::sys::planned(&read)?).await?.collect().await.with_context(|| format!("reading {k} for the change"))?;
+            let batches = crate::engine::sql(&ctx, &crate::sys::planned(&read)?).await?.collect().await.with_context(|| format!("reading {k} for the change"))?;
             let alias = if rows_of_call { None } else { name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone()) }; // (a table's name stays its rows' name)
             let as_sent = format!("__sent_{}", sent.len() + 1);
             kept.insert(k, (as_sent.clone(), alias));

@@ -159,6 +159,19 @@ SELECT k, CAST(d AS VARCHAR), CAST(b AS VARCHAR) FROM un WHERE k IN (1, 2, 7) OR
 2 2024-09-01 true
 7 2024-09-02 false
 
+# (a value worked out of the source's, which is read by a query of its own; and a PREPARE's, planned as its EXECUTE is)
+statement ok
+MERGE INTO un AS t USING (VALUES (7, '2024-10-01'), (8, DATE '2024-10-02')) AS s(k, d) ON t.k = s.k WHEN MATCHED THEN UPDATE SET d = s.d WHEN NOT MATCHED THEN INSERT (k, d) VALUES (s.k, s.d + 1)
+
+statement ok
+PREPARE undated AS SELECT CAST(un.d AS VARCHAR), CAST(v.d AS VARCHAR) FROM un JOIN (VALUES (7, '2024-10-01'), (8, DATE '2024-10-02')) AS v(k, d) ON v.k = un.k WHERE un.k > $1 ORDER BY 1
+
+query TT
+EXECUTE undated(1)
+----
+2024-10-01 2024-10-01
+2024-10-03 2024-10-02
+
 statement ok
 UPDATE un SET b = v.b FROM (VALUES (1, 'f'), (2, now() < now())) AS v(k, b) WHERE un.k = v.k
 
