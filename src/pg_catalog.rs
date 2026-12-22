@@ -924,7 +924,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
             continue; // (its definition would name a column its reader may not read, 11-09 audit M2)
         }
         let name = crate::text::split(&k[3..]).1.to_string();
-        let at = i.keys.iter().map(|key| {
+        let at: Vec<i16> = i.keys.iter().map(|key| {
             let column = key.expr.strip_prefix('"').and_then(|e| e.strip_suffix('"')).filter(|c| !c.contains('"'));
             let named = column.map(|c| meta.as_ref().map_or(c, |m| m.name_of(c)));
             named.and_then(|c| r.columns.iter().position(|(n, ..)| n == c)).map_or(0, |p| p as i16 + 1)
