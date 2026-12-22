@@ -211,7 +211,7 @@ async fn write(app: &App, r: &Returning, table: &str, stmt: Stmt, job: Option<St
                 return Ok(serde_json::json!({"duplicate": true})); // (asked first: run again, a row it wrote may refuse it, a key it holds)
             }
         }
-        return crate::txn::alone(app, &r.write, job, files, by).await;
+        return crate::txn::alone(app, &r.write, stmt, job, files, by).await;
     }
     crate::write::on_node_as(app, stmt, job, files, by).await
 }

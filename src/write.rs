@@ -3422,7 +3422,7 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<S
             return Err(TableMeta::kept_elsewhere(&o.table, &o.format, "TRUNCATE of it with other tables isn't taken yet: TRUNCATE it alone"));
         }
     }
-    Ok(crate::txn::as_one(app, job, all).await?.unwrap_or_else(|| j!({"duplicate": true})))
+    Ok(crate::txn::as_one(app, job, false, all).await?.unwrap_or_else(|| j!({"duplicate": true})))
 }
 
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {

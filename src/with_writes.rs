@@ -57,10 +57,23 @@ struct Part {
     write: Option<Write>,
 }
 
-/// The table a part writes, as SQL names it, and the words a refusal names the write by (`DELETE FROM orders`).
+/// The table a part writes, as SQL names it, the words a refusal names the write by (`DELETE FROM orders`), and whether it
+/// skips the rows another writer's conflict with (`skips`).
 struct Write {
     table: String,
     said: String,
+    skips: bool,
+}
+
+impl Write {
+    /// `stmt`'s, which writes `table`.
+    fn of(stmt: &Statement, table: String) -> Write { Write { said: format!("{} {table}", word(stmt)), skips: skips(stmt), table } }
+}
+
+/// Is it an `INSERT … ON CONFLICT DO NOTHING`, or an `INSERT OR IGNORE`?
+fn skips(stmt: &Statement) -> bool {
+    let Statement::Insert(i) = stmt else { return false };
+    i.ignore || matches!(i.or, Some(ast::SqliteOnConflict::Ignore)) || matches!(&i.on, Some(ast::OnInsert::OnConflict(c)) if matches!(c.action, ast::OnConflictAction::DoNothing))
 }
 
 /// Counts a statement's queries that write, and whether any of them locks rows, as the walk meets them.
@@ -140,7 +153,7 @@ fn build(sql: &str) -> Result<Option<WithWrites>> {
                     returns: returns(stmt),
                     columns: c.alias.columns.iter().map(|d| ident(&d.name)).collect(),
                 });
-                parts.push(Part { reads: with_name(relations(&*c.query), &table), write: Some(Write { said: format!("{} {table}", word(stmt)), table }) });
+                parts.push(Part { reads: with_name(relations(&*c.query), &table), write: Some(Write::of(stmt, table)) });
             }
             None if before_last || (after_last && tail_steps) => {
                 steps.push(Step::Rows { name, sql: format!("WITH {}{} SELECT * FROM {}", if with.recursive { "RECURSIVE " } else { "" }, crate::text::print_cte(c), crate::text::print_name(&c.alias.name)) });
@@ -171,7 +184,7 @@ fn build(sql: &str) -> Result<Option<WithWrites>> {
         }
     };
     let rest_part = match target(&rest_stmt) {
-        Some(table) => Part { reads: with_name(relations(&rest_stmt), &table), write: Some(Write { said: format!("{} {table}", word(&rest_stmt)), table }) },
+        Some(table) => Part { reads: with_name(relations(&rest_stmt), &table), write: Some(Write::of(&rest_stmt, table)) },
         None => Part { reads: relations(&rest_stmt), write: None },
     };
     parts.push(rest_part);
@@ -245,7 +258,8 @@ pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Re
     if crate::txn::open() {
         return steps(app, w, who).await;
     }
-    let out = crate::txn::as_one(app, job.clone(), move || steps(app, w, who.clone())).await?;
+    let skips = w.parts.iter().any(|p| p.write.as_ref().is_some_and(|w| w.skips));
+    let out = crate::txn::as_one(app, job.clone(), skips, move || steps(app, w, who.clone())).await?;
     out.ok_or_else(|| applied(job.as_deref().unwrap_or_default()))
 }
 

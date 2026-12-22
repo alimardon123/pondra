@@ -3943,11 +3943,13 @@ pub async fn committed(lake: &Lake, job: &str, table: &str) -> Result<bool> {
 /// It is for a change the leader would otherwise work out (`write::changes`): here its rows are worked out where they can be
 /// returned, and they still land in one commit. A COMMIT refused with 40001 runs it again, three times at most, since nothing
 /// has been answered yet (as Postgres works an UPDATE out again on the newest version of a row it waited for). A job names the
-/// transaction's commit, so its commit sent again is a duplicate.
-pub async fn alone(app: &crate::app::App, sql: &str, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
-    let out = as_one(app, job, move || async move {
-        let stmt = crate::write::parse(sql).context("not a write")?;
-        Box::pin(crate::write::on_node_as(app, stmt, None, files, by)).await // (refused: the session's end rolls it back)
+/// transaction's commit, so its commit sent again is a duplicate. `stmt` is `sql` parsed.
+pub async fn alone(app: &crate::app::App, sql: &str, stmt: crate::write::Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let skips = matches!(&stmt, crate::write::Stmt::Merge(m) if m.skips());
+    let mut first = Some(stmt);
+    let out = as_one(app, job, skips, move || {
+        let stmt = first.take().or_else(|| crate::write::parse(sql)); // (run again: parsed again)
+        async move { Box::pin(crate::write::on_node_as(app, stmt.context("not a write")?, None, files, by)).await } // (refused: the session's end rolls it back)
     })
     .await?;
     Ok(out.unwrap_or_else(|| j!({"duplicate": true})))
@@ -3957,9 +3959,11 @@ pub async fn alone(app: &crate::app::App, sql: &str, job: Option<String>, files:
 /// open there: its temporary tables and settings are read as the body's own would be), or one of its own. A job names the commit,
 /// so a commit sent again is a duplicate (None), and what it wrote lands nowhere. A COMMIT refused with 40001 runs the body again,
 /// three times at most, since nothing has been answered yet (as Postgres works an UPDATE out again on the newest version of a row
-/// it waited for). A commit that answers ROLLBACK, or finds no transaction open, is a 40001 error and never a success: nothing was
+/// it waited for). `skips`: it writes an INSERT … ON CONFLICT DO NOTHING, so a COMMIT refused with 23505 runs it again too: another
+/// writer committed a row its rows conflict with since it looked, which it skips now, as Postgres's waits for that writer and
+/// does. A commit that answers ROLLBACK, or finds no transaction open, is a 40001 error and never a success: nothing was
 /// written.
-pub async fn as_one<T, F, Fut>(app: &crate::app::App, job: Option<String>, mut body: F) -> Result<Option<T>>
+pub async fn as_one<T, F, Fut>(app: &crate::app::App, job: Option<String>, skips: bool, mut body: F) -> Result<Option<T>>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -3993,7 +3997,7 @@ where
             };
             match sent {
                 Ok(sent) => return Ok((sent["duplicate"] != true).then_some(out)),
-                Err(e) if crate::codes::of(&e) == "40001" && tries < 3 => continue,
+                Err(e) if tries < 3 && matches!((crate::codes::of(&e), skips), ("40001", _) | ("23505", true)) => crate::write::seen_here(app).await, // (a follower reads what refused it)
                 Err(e) => return Err(e),
             }
         }
