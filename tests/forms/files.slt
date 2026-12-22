@@ -59,3 +59,38 @@ Int32
 
 statement error 42P01
 SELECT * FROM 'nope.csv'
+
+# A glob's `*` stays within a name, with or without `**` in it, and a `key=value` folder is a folder the glob matches over, not
+# a name left out of the match.
+put g/top.csv
+id
+1
+
+put g/x/a.csv
+id
+2
+
+put g/k=1/a.csv
+id
+3
+
+query I
+SELECT id FROM 'g/*/*.csv' ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM 'g/*.csv'
+----
+1
+
+query I
+SELECT count(*) FROM 'g/**/*.csv'
+----
+3
+
+query I
+SELECT id FROM 'g/k=*/a.csv'
+----
+3

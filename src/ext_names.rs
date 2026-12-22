@@ -542,21 +542,29 @@ pub(crate) fn as_url(full: &str) -> String {
 /// Folders as text, `k=v/…`, as `DataFile::part` holds them and `read_files` reads them.
 pub fn part_of(folders: &[(String, String)]) -> String { folders.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("/") }
 
-/// The files a spec names, listed as every form lists them: a glob, `**` or a glob over folders reaches into
-/// folders, and a folder (`…/`) gives its files of the spec's format. Sorted by name, so every node lists them in
-/// one order. A URL's store must be in the session already (a node registers it with its secret: `ext::register`;
-/// a page has `mem://`). A URL with no files is `none(url)`'s error, or allowed when it gives None.
+/// The files a spec names, listed as every form lists them: a folder (`…/`) gives its files of the spec's format, and a glob
+/// matches the whole path below its folder (`*` within a name, `**` across folders, `key=value` folders too). Sorted by name,
+/// so every node lists them in one order. A URL's store must be in the session already (a node registers it with its secret:
+/// `ext::register`; a page has `mem://`). A URL with no files is `none(url)`'s error, or allowed when it gives None.
 pub async fn listed(state: &SessionState, spec: &Spec, none: impl Fn(&str) -> Option<anyhow::Error>) -> Result<Vec<Found>> {
-    let deep = spec.urls.iter().any(|u| u.contains("**") || glob_at(u).is_some_and(|i| u[i..].contains('/')));
     let mut state = state.clone(); // (a copy: the caller's session keeps its own listing)
-    state.config_mut().options_mut().execution.listing_table_ignore_subdirectory = !deep; // (`**`, `*/x.parquet`: into folders)
     let mut found = vec![];
     for u in &spec.urls {
         let url = listing_url(u)?;
+        // (DataFusion matches a glob without the path's `key=value` parts, so `g/*/*.csv` left out `g/k=1/a.csv` and `g/*.csv` took
+        // it in: the folder is listed whole, and the glob matched over the whole path below it. `*` stays within a name, `**` doesn't)
+        let glob = url.get_glob().clone();
+        let folder = match glob { Some(_) => ListingTableUrl::try_new(url.get_url().clone(), None)?, None => url.clone() };
+        state.config_mut().options_mut().execution.listing_table_ignore_subdirectory = glob.is_none(); // (a folder named alone: its own files)
+        let below = |o: &ObjectMeta| o.location.as_ref().strip_prefix(url.prefix().as_ref()).unwrap_or_default().trim_start_matches('/').to_string();
+        let within = glob::MatchOptions { case_sensitive: true, require_literal_separator: true, require_literal_leading_dot: false };
         let store = state.runtime_env().object_store(&url)?;
         let ending = state.config().get_extension::<Formats>().and_then(|f| f.0.get(&spec.format).map(|a| a.suffix.clone())).unwrap_or_else(|| spec.format.clone()); // (an extension's format: its files' ending)
         let wanted = if u.ends_with('/') { format!(".{ending}{}", compression(spec)?.get_ext()) } else { String::new() }; // (a folder: its files of that format, compressed as it is)
-        let objects: Vec<ObjectMeta> = url.list_all_files(&state, store.as_ref(), &wanted).await?.try_collect().await?;
+        let mut objects: Vec<ObjectMeta> = folder.list_all_files(&state, store.as_ref(), &wanted).await?.try_collect().await?;
+        if let Some(g) = &glob {
+            objects.retain(|o| g.matches_with(&below(o), within));
+        }
         if objects.is_empty() {
             if let Some(e) = none(u) {
                 return Err(e);
