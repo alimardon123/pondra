@@ -768,7 +768,7 @@ lock the rows with `SELECT … FOR UPDATE`.
 | `SHARE MODE` | refused (`0A000`): it keeps out only writes |
 
 The wait is as long as `lock_timeout` lets it be, and `NOWAIT` doesn't wait (`55P03` for both). `ROLLBACK TO` a savepoint keeps
-the lock. It asks what Postgres asks: a transaction (`25P01`), a table that is there (`42P01`), and a right to it
+the lock, and a new leader starts with none. It asks what Postgres asks: a transaction (`25P01`), a table that is there (`42P01`), and a right to it
 (`42501`): `UPDATE` or `DELETE` for any mode, `INSERT` for the three weakest, and `SELECT` for `ACCESS SHARE`,
 which `pg_dump` sends for every table it reads.
 

@@ -3486,6 +3486,12 @@ mod tests {
             assert_eq!(line(&said), format!("C BEGIN, {answer}"), "{mode}");
             wire.sql("ROLLBACK").await;
         }
+        // (nothing would hold it to the end of these: refused, not said to be taken)
+        wire.holds([
+            (vec![query("DO LANGUAGE sql $$ LOCK TABLE t; INSERT INTO t VALUES (1) $$")], "E 25P01, Z I"),
+            (vec![query("SELECT 1; LOCK TABLE t")], "T, D 1, C SELECT 1, E 25P01, Z I"),
+            (vec![query("SELECT count(*) FROM t")], "T, D 0, C SELECT 1, Z I"),
+        ]).await;
         wire.close();
     }
 
