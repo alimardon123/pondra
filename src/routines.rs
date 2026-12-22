@@ -1494,6 +1494,10 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
         // SET, RESET, PREPARE, EXECUTE, DEALLOCATE: the session's (round 31)
         return match Box::pin(crate::set::statement(&app.lake, sql, &who.scope)).await? {
             crate::set::Done::Said(kind) => Ok(Answer::done(j!({"command": kind.words()})).kinded(kind, None)),
+            crate::set::Done::Lock { tables, nowait } => {
+                Box::pin(crate::txn::lock_tables(app, &tables, nowait)).await?;
+                Ok(Answer::done(j!({"command": "LOCK TABLE"})).kinded(crate::answer::Kind::new("LOCK TABLE"), None))
+            }
             crate::set::Done::Run(sql) => {
                 let sql = expand(&app.lake, &sql, &who.scope).await?; // (as if sent: a `pondra.diff_steps` call its PREPARE left is answered in this statement, `diff::rewrite`)
                 // (the statement it runs meets the transaction's gate as one sent does, which saw only the EXECUTE: READ

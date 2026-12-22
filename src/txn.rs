@@ -3186,6 +3186,26 @@ pub fn mark_locked() {
     with_txn(|t| t.locked = true);
 }
 
+/// `LOCK TABLE` in a mode that keeps itself out (`set::lock`): each table's name is locked for this session's transaction, as a
+/// row's is (`locks::resources`: a row's lock names its key too), until it ends. So another session's LOCK of the table in such
+/// a mode waits, as `lock_timeout` or NOWAIT says; its reads and writes ask no such lock, which the notice says. A Query of
+/// several statements holds it in the transaction of theirs; with nothing sent behind the LOCK, that one is over with it.
+pub async fn lock_tables(app: &crate::app::App, tables: &[String], nowait: bool) -> Result<()> {
+    if sent_together() {
+        together(app).await?;
+    }
+    // (marked first: a wait that fails still lets go of the locks it took, at the transaction's end)
+    let own = with_own(|t| {
+        t.locked = true;
+        t.id.clone()
+    })?;
+    let Some(id) = own else { return Ok(()) };
+    let wait = if nowait { Some(Duration::ZERO) } else { lock_wait() };
+    crate::locks::take_on(app, &id, tables, wait, None).await?;
+    crate::routines::heard(crate::answer::Notice::notice(crate::rules::txn::locked(tables)));
+    Ok(())
+}
+
 /// Every transaction's row locks in `at`'s book, marked as let go: the node is stopping, and they go to their leaders
 /// (`locks::release_all`).
 pub fn unlock_all(at: &crate::temp::Sessions) -> Vec<Place> {

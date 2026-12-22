@@ -90,22 +90,33 @@ async fn there(lake: &Lake, tables: &[ast::ObjectName], scope: &crate::rights::S
     Ok(())
 }
 
-/// `LOCK TABLE t [, …] IN … MODE` (pg_dump sends one for the tables it is about to read), checked as Postgres checks it: a
-/// transaction block (25P01), its tables (42P01) and what its asker holds on them (42501). The three weakest modes wait for
-/// nobody's rows and make nobody's wait, which holds here with no lock, so none is kept; what they also keep out in Postgres,
-/// another session's DROP, ALTER or TRUNCATE, nothing keeps out here (the site's change-rows page says what is read then). A
-/// stronger one would keep writes out too: refused by name.
-async fn lock(lake: &Lake, l: &ast::Lock, scope: &crate::rights::Scope) -> Result<()> {
+/// `LOCK TABLE t [, …] [IN … MODE]`, checked as Postgres checks it: a transaction block (25P01), its tables (42P01) and what
+/// its asker holds on them (42501). The three weakest modes (pg_dump's, for the tables it is about to read) wait for nobody's
+/// rows and make nobody's wait, which holds here with no lock, so none is kept; what they also keep out in Postgres, another
+/// session's DROP, ALTER or TRUNCATE, nothing keeps out here (the site's change-rows page says what is read then). The modes
+/// that keep each other out (ACCESS EXCLUSIVE, which none written is, and EF Core's migrations) answer the names to lock
+/// (`txn::lock_tables`), which the next session's LOCK in one of them waits for: two migrations run one after the other. SHARE
+/// keeps only writes out, as nothing here does: refused by name.
+async fn lock(lake: &Lake, l: &ast::Lock, scope: &crate::rights::Scope) -> Result<Vec<String>> {
     use crate::codes::coded;
+    use crate::rights::Privilege;
+    use ast::LockTableMode as Mode;
     if crate::temp::here().is_none_or(|n| crate::txn::lone(&n)) {
         return Err(crate::rules::txn::outside("LOCK TABLE"));
     }
-    let mode = l.lock_mode.clone().unwrap_or(ast::LockTableMode::AccessExclusive); // (Postgres's, where none is written)
-    let reads = match mode {
-        ast::LockTableMode::AccessShare => true,
-        ast::LockTableMode::RowShare | ast::LockTableMode::RowExclusive => false,
-        _ => return Err(coded("0A000", format!("LOCK TABLE … IN {mode} MODE isn't built here, as nothing locks a whole table: SELECT … FOR UPDATE locks the rows it returns until the COMMIT, and BEGIN ISOLATION LEVEL REPEATABLE READ reads every table as of one moment"))),
+    let mode = l.lock_mode.clone().unwrap_or(Mode::AccessExclusive); // (Postgres's, where none is written)
+    // (UPDATE or DELETE is enough for any mode, INSERT for the three weakest, SELECT for the first: `LockTableAclCheck`)
+    let any = Privilege::TABLE;
+    let (enough, or) = match mode {
+        Mode::AccessShare => (&any[..], "SELECT, INSERT, "),
+        Mode::RowShare | Mode::RowExclusive => (&any[1..], "INSERT, "),
+        Mode::Share => {
+            return Err(coded("0A000", "LOCK TABLE … IN SHARE MODE isn't built here, as nothing keeps a table's writes out: SELECT … FOR UPDATE locks the rows it returns until the COMMIT, and BEGIN ISOLATION LEVEL REPEATABLE READ reads every table as of one moment"))
+        }
+        _ => (&any[2..], ""),
     };
+    let keeps_out = !matches!(mode, Mode::AccessShare | Mode::RowShare | Mode::RowExclusive);
+    let mut names = vec![];
     for table in &l.tables {
         let name = crate::text::object(&table.name);
         if crate::pg_catalog::columns_of(&name).is_some() || crate::temp::made(&name).is_some() {
@@ -123,11 +134,14 @@ async fn lock(lake: &Lake, l: &ast::Lock, scope: &crate::rights::Scope) -> Resul
         }
         // (as grants name it: another lake's by the name it is attached as)
         let granted = if other.is_some() { format!("{}.{local}", name.split('.').next().unwrap_or_default()) } else { local.clone() };
-        // (SELECT is enough for ACCESS SHARE alone, any of the others for all three)
-        let holds = |p: &crate::rights::Privilege| (reads || *p != crate::rights::Privilege::Select) && scope.holds(p, &granted, other.is_some()) == Some(None);
-        ensure!(crate::rights::Privilege::TABLE.iter().any(holds), coded("42501", format!("permission denied for table {local}: LOCK TABLE … IN {mode} MODE needs {}INSERT, UPDATE or DELETE on it", if reads { "SELECT, " } else { "" })));
+        let holds = |p: &Privilege| scope.holds(p, &granted, other.is_some()) == Some(None);
+        ensure!(enough.iter().any(holds), coded("42501", format!("permission denied for table {local}: LOCK TABLE … IN {mode} MODE needs {or}UPDATE or DELETE on it")));
+        if keeps_out {
+            ensure!(other.is_none(), coded("0A000", format!("LOCK TABLE {granted}: an attached lake's table is locked on the lake that holds it")));
+            names.push(crate::txn::stored_as(lake, &local).unwrap_or(local));
+        }
     }
-    Ok(())
+    Ok(names)
 }
 
 /// What a VACUUM says it did (`statement`).
@@ -194,6 +208,7 @@ fn listed(p: &mut Parser) -> Result<Vec<ast::ObjectName>> {
 /// What a statement kept here comes to.
 pub enum Done {
     Said(Kind), // (its command tag)
+    Lock { tables: Vec<String>, nowait: bool }, // a `LOCK TABLE` whose tables' names the transaction is to lock (`txn::lock_tables`)
     Run(String),        // an `EXECUTE`: this statement, run as if sent (the front reads it: a diff call its PREPARE left is answered there)
 }
 
@@ -345,8 +360,8 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             Done::Said(Kind::new(format!("DISCARD {object_type}")))
         }
         Statement::Lock(l) => {
-            lock(lake, &l, scope).await?;
-            Done::Said(Kind::new("LOCK TABLE"))
+            let tables = lock(lake, &l, scope).await?;
+            if tables.is_empty() { Done::Said(Kind::new("LOCK TABLE")) } else { Done::Lock { tables, nowait: l.nowait } }
         }
         _ => bail!("not a setting or a prepared statement (SET name = value or SHOW name for a setting, PREPARE name AS … for a statement)"),
     })

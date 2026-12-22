@@ -113,6 +113,11 @@ pub fn outside(what: &str) -> anyhow::Error {
     crate::codes::coded("25P01", format!("{what} can only be used in transaction blocks"))
 }
 
+/// What `LOCK TABLE` in a mode that keeps itself out did, and what it doesn't do here (`txn::lock_tables`).
+pub fn locked(tables: &[String]) -> String {
+    format!("LOCK TABLE {}: another session's LOCK of it waits until this transaction ends, and its reads and writes don't", tables.join(", "))
+}
+
 /// The error for a statement in a failed transaction (25P02): until its end, only ROLLBACK (or COMMIT) goes on.
 pub fn aborted(why: &str) -> anyhow::Error {
     crate::codes::coded("25P02", format!("current transaction is aborted, commands ignored until end of transaction block (it failed: {why})"))

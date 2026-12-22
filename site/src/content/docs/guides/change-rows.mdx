@@ -753,11 +753,23 @@ enforced `UNIQUE` runs at once, with a notice that says so.
 
 ### Lock table
 
-`LOCK TABLE t IN ACCESS SHARE MODE`, `ROW SHARE` and `ROW EXCLUSIVE` are taken in a transaction, as
-`pg_dump` sends the first of them for every table it reads. They ask what Postgres asks: a transaction
-(`25P01`), a table that is there (`42P01`), and a right to it (`42501`: `SELECT` is enough for `ACCESS SHARE`;
-`INSERT`, `UPDATE` or `DELETE` for all three). They hold nothing, as reads and writes of rows never wait for
-a table here. So, unlike in Postgres, another session can still change the table itself:
+`LOCK TABLE t` keeps other `LOCK TABLE t`s out until the transaction ends: two migrations that lock their
+history table first, as Entity Framework Core's do, run one after the other, and the second reads what the
+first wrote. It doesn't keep out reads and writes, which never wait for a table here, and a notice says so:
+lock the rows with `SELECT … FOR UPDATE`.
+
+| `LOCK TABLE t IN …` | here |
+|---|---|
+| `ACCESS EXCLUSIVE MODE` (none written is this one), `EXCLUSIVE`, `SHARE ROW EXCLUSIVE`, `SHARE UPDATE EXCLUSIVE` | each waits for another session's `LOCK TABLE t` in any of these four |
+| `ACCESS SHARE MODE`, `ROW SHARE`, `ROW EXCLUSIVE` | taken, and hold nothing |
+| `SHARE MODE` | refused (`0A000`): it keeps out only writes |
+
+The wait is as long as `lock_timeout` lets it be, and `NOWAIT` doesn't wait (`55P03` for both). `ROLLBACK TO` a savepoint keeps
+the lock. It asks what Postgres asks: a transaction (`25P01`), a table that is there (`42P01`), and a right to it
+(`42501`): `UPDATE` or `DELETE` for any mode, `INSERT` for the three weakest, and `SELECT` for `ACCESS SHARE`,
+which `pg_dump` sends for every table it reads.
+
+So, unlike in Postgres, another session can still change a table that is locked, in any mode:
 
 | Another session's | what `REPEATABLE READ` reads next | what `READ COMMITTED` reads next |
 |---|---|---|
@@ -768,9 +780,6 @@ a table here. So, unlike in Postgres, another session can still change the table
 Run `pg_dump` while nothing drops or alters a table it reads. Postgres doesn't restore what it hasn't: a view or a function in SQL
 that only Pondra reads, a Python function, one with an untyped parameter or no `RETURNS`, and a foreign key to columns with no
 `PRIMARY KEY` or `UNIQUE`. Take those out of the dump.
-
-A stronger mode, or none, which means `ACCESS EXCLUSIVE`, is refused
-(`0A000`): lock the rows with `SELECT … FOR UPDATE`.
 
 Two kinds of DDL are refused (`0A000`): DDL that runs at once on a table the transaction has already written
 to, and any DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `BEGIN`.

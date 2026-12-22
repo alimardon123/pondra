@@ -542,13 +542,13 @@ mod tests {
     }
 
     /// `LOCK TABLE` asks what Postgres asks of each table: that it is there, that it is no sequence, and what its asker holds on
-    /// it: SELECT locks it in ACCESS SHARE alone, a write's privilege in the three modes that are taken (Postgres 16's
+    /// it: SELECT locks it in ACCESS SHARE alone, INSERT in the three weakest modes, UPDATE or DELETE in any (Postgres 16's
     /// `LockTableAclCheck`). A table its asker knows nothing of isn't there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lock_table_asks_what_postgres_asks_of_its_tables() {
         over_the_lake(|app| async move {
             let app = &app;
-            for sql in ["CREATE USER bob PASSWORD 'long enough'", "GRANT SELECT ON orders TO bob", "GRANT INSERT ON customers TO bob", "GRANT SELECT (id) ON crm.notes TO bob"] {
+            for sql in ["CREATE USER bob PASSWORD 'long enough'", "GRANT SELECT ON orders TO bob", "GRANT INSERT ON customers TO bob", "GRANT SELECT (id) ON crm.notes TO bob", "CREATE TABLE done (id BIGINT)", "GRANT DELETE ON done TO bob"] {
                 run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             let dumps = said(app, "pg_dump lockTables").await;
@@ -571,6 +571,10 @@ mod tests {
                 ("bob", "LOCK TABLE orders IN ROW SHARE MODE", "42501 permission denied for table orders"),
                 ("bob", "LOCK TABLE customers IN ACCESS SHARE MODE", "taken"),
                 ("bob", "LOCK TABLE customers IN ROW EXCLUSIVE MODE", "taken"),
+                ("bob", "LOCK TABLE customers IN SHARE UPDATE EXCLUSIVE MODE", "42501 permission denied for table customers"),
+                ("bob", "LOCK TABLE orders", "42501 permission denied for table orders"),
+                ("bob", "LOCK TABLE done IN ACCESS EXCLUSIVE MODE", "taken"),
+                ("ann", "LOCK TABLE orders, pg_catalog.pg_class IN ACCESS EXCLUSIVE MODE", "taken"),
                 ("bob", "LOCK TABLE crm.notes IN ACCESS SHARE MODE", "42501 permission denied for table crm.notes"),
                 ("bob", "LOCK TABLE big_orders IN ACCESS SHARE MODE", "42P01 relation \"big_orders\" does not exist"),
             ] {

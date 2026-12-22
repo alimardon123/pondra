@@ -1,5 +1,6 @@
 //! Row locks, kept by the leader (ADR-067 §3–§7). A transaction's write locks the rows it changes;
 //! a write that finds a row held waits, first come first served, until its holder commits or ends.
+//! `LOCK TABLE` locks a table's name the same way (`txn::lock_tables`), which only another LOCK asks for.
 //! An autocommitted write registers as appending to its table once its locks are its own (`take`'s
 //! `flight`), and a writer that changes rows under the lake's lock closes the table first (`close`,
 //! the gate): the appends in flight land before it reads the rows, and no new one enters until it commits.
@@ -365,11 +366,12 @@ pub async fn take(node: &NodeState, lake: &Lake, owner: &str, keys: &[String], w
         };
         match asked {
             Ask::Granted => {}
-            Ask::Deadlock => return Err(coded("40P01", "deadlock detected: this write waits for a row another transaction holds, and that one waits for a row this one holds")),
+            Ask::Deadlock => return Err(coded("40P01", "deadlock detected: this statement waits for a lock another transaction holds, and that one waits for a lock this one holds")),
             Ask::Ended => return Err(coded("55P03", "its locks were let go: its transaction ended, so it takes no more")),
             Ask::Wait(_, token) if wait == Some(Duration::ZERO) => {
                 t.lock().unwrap().cancel(key, token, Instant::now()); // (its place in the queue goes: nothing waits)
-                return Err(coded("55P03", "could not obtain lock on a row: it is held by another transaction (NOWAIT)"));
+                let what = if key.contains(crate::txn::KEY_SEP) { "a row".to_string() } else { format!("relation \"{key}\"") }; // (a table's own name: `txn::lock_tables`)
+                return Err(coded("55P03", format!("could not obtain lock on {what}: it is held by another transaction (NOWAIT)")));
             }
             Ask::Wait(rx, token) => {
                 // (an appender waits for no row lock: a writer closing its table waits for this append, and this wait would

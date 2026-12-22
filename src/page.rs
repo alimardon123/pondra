@@ -1082,7 +1082,7 @@ async fn joined_part(lake: &crate::store::Lake, sql: &str, format_query: String,
         }
         match crate::set::statement(lake, sql, &crate::rights::Scope::nothing()).await? { // (an EXECUTE: it plans nothing here)
             crate::set::Done::Run(run) => run,
-            crate::set::Done::Said(_) => return Ok(Routed::Lake),
+            crate::set::Done::Said(_) | crate::set::Done::Lock { .. } => return Ok(Routed::Lake),
         }
     } else if crate::vars::change(sql).is_some() {
         return Ok(Routed::Lake); // (a variable's: the lake's)

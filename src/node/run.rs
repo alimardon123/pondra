@@ -3423,12 +3423,11 @@ mod tests {
         wire.close();
     }
 
-    /// `LOCK TABLE` in one of the weak modes is taken where a transaction or a Query of several statements is open, and refused
-    /// alone (25P01), by either protocol; a mode that would keep other sessions' writes out is refused by name (0A000), and so
-    /// is none, which is ACCESS EXCLUSIVE.
+    /// `LOCK TABLE` is taken where a transaction or a Query of several statements is open, and refused alone (25P01), by either
+    /// protocol: in every mode but SHARE, which would keep other sessions' writes out and not each other (0A000).
     #[cfg(unix)]
     #[tokio::test]
-    async fn lock_table_is_taken_in_a_transaction_in_its_weak_modes() {
+    async fn lock_table_is_taken_in_a_transaction() {
         let mut wire = Wire::open().await;
         written_to(&mut wire).await;
         let share = "LOCK TABLE t, ONLY public.k IN ACCESS SHARE MODE";
@@ -3447,12 +3446,55 @@ mod tests {
             (vec![query(share)], "E 25P02, Z E"),
             (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
         ]).await;
-        for refused in ["LOCK TABLE t", "LOCK t IN SHARE MODE", "LOCK TABLE t IN SHARE UPDATE EXCLUSIVE MODE", "LOCK TABLE t IN SHARE ROW EXCLUSIVE MODE", "LOCK TABLE t IN EXCLUSIVE MODE", "LOCK TABLE t IN ACCESS EXCLUSIVE MODE NOWAIT"] {
-            let said = wire.ask(&[query(&format!("BEGIN; {refused}"))]).await;
-            assert_eq!(line(&said), "C BEGIN, E 0A000", "{refused}");
+        for (mode, answer) in [("", "C LOCK TABLE"), ("IN SHARE UPDATE EXCLUSIVE MODE", "C LOCK TABLE"), ("IN SHARE ROW EXCLUSIVE MODE", "C LOCK TABLE"), ("IN EXCLUSIVE MODE", "C LOCK TABLE"),
+            ("IN ACCESS EXCLUSIVE MODE NOWAIT", "C LOCK TABLE"), ("IN SHARE MODE", "E 0A000")] {
+            let said = wire.ask(&[query(&format!("BEGIN; LOCK TABLE t {mode}"))]).await;
+            assert_eq!(line(&said), format!("C BEGIN, {answer}"), "{mode}");
             wire.sql("ROLLBACK").await;
         }
         wire.close();
+    }
+
+    /// A `LOCK TABLE` in a mode that keeps itself out waits for the transaction that holds one on the table, and is refused with
+    /// NOWAIT or past `lock_timeout` (55P03), naming it as Postgres does: two migrations that lock their history first run one
+    /// after the other, and the second reads what the first wrote. A COMMIT and a ROLLBACK let go of it, a ROLLBACK TO doesn't.
+    /// It keeps nobody's rows: another session writes and reads the table meanwhile, and locks it in a weak mode.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lock_table_waits_for_another_transactions() {
+        let mut first = Wire::open().await;
+        let mut second = first.beside("w").await;
+        first.sql("CREATE SCHEMA m").await;
+        first.sql("CREATE TABLE m.done (id BIGINT PRIMARY KEY)").await;
+        first.sql("CREATE TABLE other (id BIGINT)").await;
+        let lock = "LOCK TABLE m.done IN ACCESS EXCLUSIVE MODE";
+        for sql in ["BEGIN", "SAVEPOINT a", lock, "ROLLBACK TO a", "LOCK TABLE m.done NOWAIT"] {
+            first.sql(sql).await; // (the last one its own already: held once)
+        }
+        for (asked, words) in [("LOCK m.done NOWAIT", "could not obtain lock on relation \"m.done\""), ("SET LOCAL lock_timeout = '50ms'; LOCK TABLE other, m.done IN SHARE UPDATE EXCLUSIVE MODE", "lock")] {
+            let said = second.ask(&[query(&format!("BEGIN; {asked}"))]).await;
+            assert_eq!(refused(&said).as_deref(), Some("55P03"), "{asked}");
+            assert!(said.iter().any(|(kind, error)| *kind == 'E' && field(error, "M").contains(words)), "{asked}: {said:?}");
+            second.sql("ROLLBACK").await;
+        }
+        second.sql("INSERT INTO m.done VALUES (1)").await;
+        assert_eq!(second.sql("BEGIN; LOCK TABLE m.done IN ROW EXCLUSIVE MODE; SELECT count(*) FROM m.done; COMMIT").await, ["1"]);
+        second.sql("BEGIN").await;
+        second.send(&[query(lock)]).await;
+        first.sql("INSERT INTO m.done VALUES (2)").await;
+        first.sql("COMMIT").await;
+        assert_eq!(second.heard('Z').await, "C LOCK TABLE, Z T");
+        assert_eq!(second.sql("SELECT count(*) FROM m.done").await, ["2"]);
+        first.sql("BEGIN").await;
+        first.send(&[query(lock)]).await;
+        second.sql("ROLLBACK").await;
+        assert_eq!(first.heard('Z').await, "C LOCK TABLE, Z T");
+        first.sql("ROLLBACK").await;
+        // (a Query of several statements holds it till its end, and an error lets go of it too)
+        let said = second.ask(&[query(&format!("{lock}; SELECT 1 / 0"))]).await;
+        assert_eq!(refused(&said).as_deref(), Some("22012"));
+        first.holds([(vec![query(&format!("BEGIN; {lock} NOWAIT; COMMIT"))], "C BEGIN, C LOCK TABLE, C COMMIT, Z I")]).await;
+        first.close();
     }
 
     /// A statement sent alone pays for no transaction: by either protocol, as the last of a Query with nothing written before
