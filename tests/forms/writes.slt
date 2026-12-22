@@ -81,6 +81,19 @@ SELECT id, v, w FROM a ORDER BY id
 5 2 5
 6 2 5
 
+# Nested deep, the row's values and the query's.
+statement count 1
+UPDATE a SET (v, w) = ((SELECT a FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT v AS a, w AS b FROM seen WHERE at = 1 AND id = 3) d0) d1) d2) d3) d4) d5) d6) d7) d8) d9) d10) d11) d), ((((((((((((1 + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1)) WHERE id = 5
+
+statement count 1
+UPDATE a SET (v, w) = (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT a, b FROM (SELECT v AS a, w AS b FROM seen WHERE at = 1 AND id = 3) d0) d1) d2) d3) d4) d5) d6) d7) d8) d9) d10) d11) WHERE id = 6
+
+query III
+SELECT id, v, w FROM a WHERE id > 4 ORDER BY id
+----
+5 7 13
+6 7 8
+
 statement count 1
 UPDATE k SET (v, w) = (1, 2) WHERE id = 4
 
