@@ -216,7 +216,7 @@ pub struct Native {
     settings: crate::settings::Values, // (the node's, which the processes it starts are handed: `lead_elsewhere`)
     host: Option<Host>, // (who is told of its failures and restarts, and takes its lake's moves: `Options::host`)
     claims: Arc<crate::node_state::Claims>, // (the node's: its restart says in them that it is coming back, `restart_with`)
-    node: std::sync::OnceLock<std::sync::Weak<crate::node_state::NodeState>>, // (the node it is the lifecycle of: its restart lets its requests answer first)
+    node: std::sync::OnceLock<(std::sync::Weak<crate::node_state::NodeState>, crate::spawns::End)>, // (the node it is the lifecycle of: its restart lets its requests answer first; and that node's end, which outlives it: `retired`)
     handed: AtomicBool, // (a node beside it leads or follows now: its own trouble ends it alone, never the node its host runs now)
 }
 
@@ -229,18 +229,17 @@ pub(crate) fn native_with(guest: bool, settings: crate::settings::Values, host: 
     let claims = Arc::<crate::node_state::Claims>::default();
     let native = Arc::new(Native { guest, settings: settings.clone(), host, claims: claims.clone(), node: Default::default(), handed: Default::default() });
     let node = crate::node_state::NodeState::claiming(native.clone(), settings, claims, given);
-    let _ = native.node.set(Arc::downgrade(&node));
+    let _ = native.node.set((Arc::downgrade(&node), node.tasks.end()));
     node
 }
 
 impl Native {
     /// Is this node no longer the one its host runs? A node beside it leads or follows now (`handed`), or it was halted (its work ended:
     /// `Tasks::ended`; a connection's task of a door can outlive the halt, and meet a fenced catalog after the next start).
-    /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now.
-    fn retired(&self) -> bool {
-        // (a lifecycle whose node was never set is not retired: a test's Native; a node dropped or halted is)
-        self.handed.load(SeqCst) || self.node.get().is_some_and(|w| w.upgrade().is_none_or(|n| n.tasks.ended()))
-    }
+    /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now. A node let
+    /// go of and never halted is not retired: `pondra sql` keeps only its guest's lifecycle to run again by, and a server of
+    /// many lakes the one its own loops stop the process by.
+    fn retired(&self) -> bool { self.handed.load(SeqCst) || self.node.get().is_some_and(|(_, end)| end.came()) }
 }
 
 impl crate::lifecycle::Lifecycle for Native {
@@ -257,7 +256,7 @@ impl crate::lifecycle::Lifecycle for Native {
             // was: nothing starts again here)
             std::panic::resume_unwind(Box::new(Restarting(why.to_string())))
         }
-        let node = self.node.get().and_then(std::sync::Weak::upgrade);
+        let node = self.node.get().and_then(|(node, _)| node.upgrade());
         restart_with(self.guest, &self.claims, why, carried, self.host.as_ref(), node.as_deref())
     }
     fn hand_over(&self, why: &str, beside: crate::lifecycle::Beside) -> bool {
@@ -510,7 +509,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     if s.auth.on() {
         lake.node.tokens.store(true, std::sync::atomic::Ordering::Relaxed); // (this node's doors take tokens: `auth::tokens_on`)
     }
-    let app = app::App { lake: lake.clone(), members: members.clone(), log, seq, lock, retain_ms: s.retain_secs * 1000, results: Default::default(), replica: replica.clone(), auth: s.auth.clone(), tables: Default::default(), log_pass: Default::default(), merging: Default::default() };
+    let app = app::App::new(app::Parts { lake: lake.clone(), members: members.clone(), log, seq, lock, retain_ms: s.retain_secs * 1000, results: Default::default(), replica: replica.clone(), auth: s.auth.clone(), tables: Default::default(), log_pass: Default::default(), merging: Default::default() });
     if let Some(ledger) = lake.ledger() {
         ledger.charge("answers", Arc::downgrade(&app.results) as std::sync::Weak<dyn crate::ledger::Charged>); // (the remembered answers: `/metrics`' `cache_bytes`)
         // (the lake's state its doors use, made as it starts, so `/metrics` names it before its first use: what lookups
@@ -2652,6 +2651,68 @@ mod tests {
                 assert_eq!(rows("SELECT k, g, n, f, c FROM dv ORDER BY k, g".into()).await, rows(format!("{counts} ORDER BY k, g")).await, "after {sql}");
                 assert_eq!(rows("SELECT k, g, hll_estimate(s) AS n FROM ds ORDER BY k, g".into()).await, rows(by("k, g")).await, "the kept sketch, after {sql}");
                 assert_eq!(rows("SELECT k, hll_estimate(s) AS n FROM ds_k ORDER BY k".into()).await, rows(by("k")).await, "the view of it, after {sql}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        })
+        .await
+    }
+
+    /// S2-4: a GROUP BY view keeps a percentile as its values' sketch (approx_percentile_accumulate's state, merged by
+    /// approx_percentile_combine) and reads every percentile of the column from that one. The sketch is a function of the values
+    /// alone, so after each change and tiering round the view equals its query to the last digit, past the 1,024 values a
+    /// sketch keeps whole too, and so does a view of the sketches by fewer keys. While a node knows only the format before
+    /// `format::QUANTILES`, such a view is made as before, and CREATE says so.
+    #[tokio::test]
+    async fn a_view_keeps_a_percentiles_sketch() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move {
+                    let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                    crate::write::on_node(&app, stmt, None, &node).await
+                }
+            };
+            let rows = |sql: String| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                    let b = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+                }
+            };
+            run("CREATE TABLE q (id BIGINT, k VARCHAR, g BIGINT, x DECIMAL(10, 2), r REAL)".into()).await.unwrap();
+            let spread = "SELECT k, g, approx_percentile_cont(x, 0.9) AS p90, approx_percentile_cont(0.1) WITHIN GROUP (ORDER BY x) AS p10, approx_median(r) AS m, approx_median(x) FILTER (WHERE id > 2) AS f, count(*) AS c FROM q GROUP BY k, g";
+            crate::format::as_if_a_node_knew(&lake, crate::format::QUANTILES - 1);
+            let (made, heard) = crate::routines::with_notices(run(format!("CREATE MATERIALIZED VIEW qv AS {spread}"))).await;
+            made.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(heard.iter().any(|n| n.text.contains(&format!("a percentile's sketch (approx_percentile_cont, approx_median, approx_percentile_accumulate, approx_percentile_combine) once every node runs a release that knows the lake's format {}", crate::format::QUANTILES))), "{heard:?}");
+            let v: crate::views::View = lake.cat.get(&crate::views::view_key("qv")).await.unwrap().unwrap();
+            assert!(v.rerun.is_some(), "qv runs its query again");
+            run("DROP MATERIALIZED VIEW qv".into()).await.unwrap();
+            crate::format::as_if_a_node_knew(&lake, crate::format::QUANTILES);
+            run(format!("CREATE MATERIALIZED VIEW qv AS {spread}")).await.unwrap();
+            run("CREATE MATERIALIZED VIEW qs AS SELECT k, g, approx_percentile_accumulate(x) AS s FROM q GROUP BY k, g".into()).await.unwrap();
+            let kept = run("CREATE MATERIALIZED VIEW qs_k AS SELECT k, approx_percentile_combine(s) AS s FROM qs GROUP BY k".into()).await.unwrap().to_string();
+            assert!(!kept.contains("run whole"), "qs_k merges qs's sketches as they come: {kept}");
+            let qv = lake.cat.meta(&crate::store::table_key("qv")).await.unwrap().unwrap();
+            assert_eq!(qv.merge.values().filter(|m| *m == "approx_percentile_combine").count(), 3, "x's, r's and the FILTER's: {:?}", qv.merge);
+            assert!(!crate::views::subtracts(&qv));
+            assert_eq!(crate::format::of(&lake.cat).await.unwrap().format, crate::format::QUANTILES, "every node knows it: sketches kept");
+            for sql in ["INSERT INTO q VALUES (1, 'a', 1, 1.25, 0.1), (2, 'a', 2, -3, 2.5), (3, 'b', 1, 7.5, NULL), (4, 'a', 1, NULL, 1e9), (5, NULL, 1, 2, -0.5)",
+                "INSERT INTO q SELECT 100 + i, 'a', 1, i % 700 / 4.0, i / 3.0 FROM generate_series(1, 3000) AS s(i)", "tier",
+                "UPDATE q SET x = 99999.99 WHERE id = 1", "DELETE FROM q WHERE id BETWEEN 300 AND 2900", "tier",
+                "UPDATE q SET k = 'c' WHERE k = 'b'", "UPDATE q SET x = NULL WHERE k IS NULL", "tier", "DELETE FROM q WHERE k = 'c'", "tier"] {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => _ = run(sql.into()).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")),
+                }
+                assert_eq!(rows("SELECT k, g, p90, p10, m, f, c FROM qv ORDER BY k, g".into()).await, rows(format!("{spread} ORDER BY k, g")).await, "after {sql}");
+                assert_eq!(rows("SELECT k, approx_percentile_estimate(s, 0.75) AS p FROM qs_k ORDER BY k".into()).await,
+                    rows("SELECT k, approx_percentile_cont(x, 0.75) AS p FROM q GROUP BY k ORDER BY k".into()).await, "the view of the sketches, after {sql}");
             }
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
@@ -6333,13 +6394,45 @@ mod tests {
             let meta = crate::store::TableMeta::with_columns(vec![("x".into(), "Int64".into())]);
             let mut keys = vec![];
             for _ in 0..3 {
-                let (puts, _, aside) = crate::ddl::set_aside(&lake, "z", &meta, true, false, false).await.unwrap();
+                let (puts, _, aside) = crate::ddl::set_aside(&lake, "z", &meta, true, false, false, "pondra").await.unwrap();
                 lake.cat.commit(puts, &[]).await.unwrap();
                 keys.push(aside.expect("kept"));
             }
             let kept = crate::ddl::dropped(&lake).await.unwrap().into_iter().filter(|(n, _)| n == "z").count();
             assert_eq!(kept, 3, "each copy kept: {keys:?}");
             marks.abort();
+        })
+        .await
+    }
+
+    /// A table's kept copy says who set it aside (`ddl::Dropped::by`): the statement's own principal, never the task's caller,
+    /// here the node's own. So for a DROP, a CREATE OR REPLACE, an ALTER … SET USING, and a transaction's DROP: at its COMMIT,
+    /// with rows or alone, and at once before DDL that isn't kept (`txn::made_at_once`). The node's own drop says `pondra`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tables_kept_copy_names_who_set_it_aside() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let ann = crate::auth::Principal { name: "ann".into(), ..crate::auth::Principal::node() }.at("http", None);
+            for t in ["dropped", "replaced", "given", "alone", "with_rows", "at_once", "nodes", "stays"] {
+                run_sql(&app, &node, &format!("CREATE TABLE {t} (a INT)")).await.unwrap();
+            }
+            for (by, sql) in [
+                (&ann, "DROP TABLE dropped"),
+                (&ann, "CREATE OR REPLACE TABLE replaced (b INT)"),
+                (&ann, "ALTER TABLE given SET USING iceberg"),
+                (&ann, "BEGIN; DROP TABLE alone; COMMIT"),
+                (&ann, "BEGIN; INSERT INTO stays VALUES (1); DROP TABLE with_rows; COMMIT"),
+                (&ann, "BEGIN; DROP TABLE at_once; CREATE VIEW v AS SELECT 1 AS one; COMMIT"),
+                (&node, "BEGIN; DROP TABLE nodes; COMMIT"),
+            ] {
+                run_sql(&app, by, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let kept: Vec<(String, String)> = crate::ddl::dropped(&app.lake).await.unwrap().into_iter().map(|(n, d)| (n, d.by)).collect();
+            let want = [("alone", "ann"), ("at_once", "ann"), ("dropped", "ann"), ("given", "ann"), ("nodes", "pondra"), ("replaced", "ann"), ("with_rows", "ann")];
+            assert_eq!(kept, want.map(|(n, by)| (n.to_string(), by.to_string())));
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
     }
@@ -12640,6 +12733,28 @@ mod tests {
         assert!(elsewhere.to_string().contains("s3://b/l"), "{elsewhere}");
     }
 
+    /// A lifecycle may be kept past its node: `pondra sql` runs a fenced statement again by one, and a server of many lakes
+    /// stops by one. A node only let go of still restarts and stops through it (each was silent from 12-20 to 12-22: the
+    /// fenced `pondra sql` ended with 101, nothing written and nothing said). A node that was halted first tells its host
+    /// nothing, gone or not.
+    #[test]
+    fn a_lifecycle_kept_past_its_node_still_restarts_unless_it_was_halted() {
+        for halted in [false, true] {
+            let (host, mut told) = super::Host::beside();
+            let node = super::native_with(false, crate::settings::Values::now(), Some(host), &Default::default());
+            let life = node.life.clone();
+            if halted {
+                node.tasks.abort_all();
+            }
+            drop(node);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> () { life.restart("a test's restart", &[]) })).expect_err("a restart doesn't return");
+            assert!(unwound.downcast_ref::<super::Restarting>().is_some(), "it unwinds with Restarting");
+            assert_eq!(matches!(told.events.try_recv(), Ok(super::Event::Restart(_))), !halted, "halted {halted}: is its host told of the restart?");
+            life.stop("a test's stop".into());
+            assert_eq!(matches!(told.events.try_recv(), Ok(super::Event::Failed(_))), !halted, "halted {halted}: is its host told of the stop?");
+        }
+    }
+
     /// A table's checks that don't fail a write (`TableMeta::expect`): `small` keeps a row it fails and counts it, `positive`
     /// leaves it out and keeps it in `pondra$rejects`. Given by hand, as no SQL words say them yet: the table's entry, the
     /// expectations' table, and the rejects' table, committed together.
@@ -18054,7 +18169,7 @@ mod tests {
             let written = crate::ddl::give_written(&app.lake, "t", "iceberg", &giving).await.unwrap();
             let committed = tokio::time::timeout(std::time::Duration::from_secs(30), run_sql(&app, &node, "BEGIN; INSERT INTO t VALUES (2); COMMIT")).await;
             committed.expect("the transaction ends: no hold kept across the give-out's gap").unwrap();
-            let out = crate::ddl::give_committed(&app.lake, &app.lock, "t", "iceberg", giving, written).await.unwrap();
+            let out = crate::ddl::give_committed(&app.lake, &app.lock, "t", "iceberg", giving, written, "pondra").await.unwrap();
             assert_eq!(out["kept_by"], "iceberg", "{out}");
             assert_eq!(run_sql(&app, &node, "SELECT a FROM t ORDER BY a").await.unwrap(), "1\n2", "the row committed in its gap, given with the rest");
             marks.abort();

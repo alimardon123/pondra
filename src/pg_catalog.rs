@@ -29,7 +29,7 @@ tokio::task_local! {
     static POSTGRES: Spoken;
 }
 
-/// How a request speaks Postgres (`POSTGRES`): the user its `current_user` is (None: its principal's, `auth::name`), and
+/// How a request speaks Postgres (`POSTGRES`): the user its `current_user` is (None: its principal's, `Scope::user`), and
 /// whether its door rewrote its text for the catalog already. `rewrite` is no identity on its own output (a `vector`
 /// column's `[0]` becomes `[(0 + 1)]`, then `[((0 + 1) + 1)]`), so `over_http` answers such a text as it comes.
 #[derive(Clone, Default)]
@@ -105,7 +105,7 @@ pub async fn answer(lake: &Lake, sql: &str, user: &str, scope: &crate::rights::S
 /// `answer` for a request that speaks Postgres (`asked`): over HTTP, its SQL rewritten as the port rewrites it, its principal
 /// as `current_user`, the session's schema as `current_schema()`; at the port, as `speaking_as` says (`spoken`).
 pub async fn over_http(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
-    let (sql, user) = spoken(sql, || schema_of(crate::path::current(lake, scope).as_ref()));
+    let (sql, user) = spoken(sql, scope, || schema_of(crate::path::current(lake, scope).as_ref()));
     answer(lake, &sql, &user, scope).await
 }
 
@@ -113,11 +113,11 @@ pub async fn over_http(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
 /// One definition for `over_http` and the Postgres door (`pg::pg_said`), which reads the path once.
 pub(crate) fn schema_of(path: Option<&crate::path::Path>) -> String { path.map_or_else(|| "public".to_string(), |p| p.schema().to_string()) }
 
-/// The text `over_http` answers and the user it says: as `POSTGRES` says (`Spoken`), else the principal's, and the text
+/// The text `over_http` answers and the user it says: as `POSTGRES` says (`Spoken`), else `scope`'s, and the text
 /// rewritten here (`schema`: the session's current one, asked only then).
-fn spoken<'a>(sql: &'a str, schema: impl FnOnce() -> String) -> (std::borrow::Cow<'a, str>, String) {
+fn spoken<'a>(sql: &'a str, scope: &crate::rights::Scope, schema: impl FnOnce() -> String) -> (std::borrow::Cow<'a, str>, String) {
     let s = POSTGRES.try_with(Spoken::clone).unwrap_or_default();
-    let user = s.user.map_or_else(crate::auth::name, |u| u.to_string());
+    let user = s.user.map_or_else(|| scope.user(), |u| u.to_string());
     match s.rewritten {
         true => (std::borrow::Cow::Borrowed(sql), user),
         false => (std::borrow::Cow::Owned(rewrite(sql, &user, &schema())), user),
@@ -168,7 +168,7 @@ pub async fn kept_under(lake: &Lake, sql: &str, scope: &crate::rights::Scope, h:
     }
     let s = POSTGRES.try_with(Spoken::clone).ok();
     s.as_ref().map(|s| s.rewritten).hash(h);
-    s.and_then(|s| s.user).map_or_else(crate::auth::name, |u| u.to_string()).hash(h);
+    s.and_then(|s| s.user).map_or_else(|| scope.user(), |u| u.to_string()).hash(h);
     crate::path::current(lake, scope).map(|p| (p.here, p.entries)).hash(h);
     for (name, other) in lake.attached.read().unwrap().iter() {
         (name, other.cat.version()?).hash(h);
@@ -3063,14 +3063,15 @@ mod tests {
     /// here when the door's rewrite changed nothing (a CALL's body, a macro's).
     #[tokio::test]
     async fn the_port_says_its_user_and_rewrites_once() {
-        let me = crate::auth::name();
-        let (text, user) = speaking(true, async { spoken("SELECT current_user", || "public".into()) }).await;
+        let bob = crate::auth::Principal { name: "bob".into(), ..crate::auth::Principal::node() }.at("http", None).scope;
+        let me = bob.user();
+        let (text, user) = speaking(true, async { spoken("SELECT current_user", &bob, || "public".into()) }).await;
         assert_eq!((&*text, user.as_str()), (rewrite("SELECT current_user", &me, "public").as_str(), me.as_str()));
-        let (text, user) = speaking_as("ann", true, async { spoken("SELECT current_user", || unreachable!("rewritten already: no schema asked")) }).await;
+        let (text, user) = speaking_as("ann", true, async { spoken("SELECT current_user", &bob, || unreachable!("rewritten already: no schema asked")) }).await;
         assert_eq!((&*text, user.as_str()), ("SELECT current_user", "ann"));
-        let (text, user) = speaking_as("ann", false, async { spoken("SELECT current_user", || "public".into()) }).await;
+        let (text, user) = speaking_as("ann", false, async { spoken("SELECT current_user", &bob, || "public".into()) }).await;
         assert_eq!((&*text, user.as_str()), ("SELECT 'ann' AS current_user", "ann"));
-        assert_eq!(speaking_as("", false, async { spoken("SELECT 1", || "public".into()).1 }).await, "pondra");
+        assert_eq!(speaking_as("", false, async { spoken("SELECT 1", &bob, || "public".into()).1 }).await, "pondra");
         assert!(speaking_as("ann", true, async { asked("SELECT current_user") }).await && !asked("SELECT current_user"));
     }
 }

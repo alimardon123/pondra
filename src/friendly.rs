@@ -1558,7 +1558,13 @@ struct Friendly {
     froms: Vec<Vec<(String, bool)>>,
     /// The enclosing FROM items' columns that a select's later alias must lose to (parallel to `selects`).
     outer: Vec<Vec<Column>>,
+    /// Whether what is visited is a MATCH_RECOGNIZE's (`NAVIGATIONS`).
+    matching: bool,
 }
+
+/// MATCH_RECOGNIZE's own calls, which its clause reads its match with: no other database's names for a function there. (Only
+/// an EMIT FINAL view still holds a clause here, whose matches are worked out as they end; any other is SQL by now.)
+const NAVIGATIONS: [&str; 6] = ["first", "last", "prev", "next", "classifier", "match_number"];
 
 /// A query being visited: its WITH, which of its parent's CTEs it defines (if it is one), and how
 /// many of its own CTEs have been entered (they are visited first, in order).
@@ -1591,7 +1597,7 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
         unalias(s)?; // (`DELETE FROM t AS d`: `d.col` is `t.col` in the rows' query, which names the table)
         series_names(s);
     }
-    let mut f = Friendly { asks: Asks::Collect(Vec::new()), with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new(), froms: Vec::new(), outer: Vec::new() };
+    let mut f = Friendly { asks: Asks::Collect(Vec::new()), with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new(), froms: Vec::new(), outer: Vec::new(), matching: false };
     // (a stored view keeps its text: it is expanded as it is read, as its functions are)
     let kept = kept_text;
     for s in stmts.iter_mut().filter(|s| !kept(s)) {
@@ -1868,7 +1874,13 @@ impl VisitorMut for Friendly {
         })())
     }
 
+    fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<anyhow::Error> {
+        self.matching |= matches!(t, TableFactor::MatchRecognize { .. });
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<anyhow::Error> {
+        self.matching &= !matches!(t, TableFactor::MatchRecognize { .. });
         match t {
             TableFactor::Pivot { value_source, value_column, table, .. } => {
                 let dynamic = match value_source {
@@ -1906,7 +1918,7 @@ impl VisitorMut for Friendly {
     }
 
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<anyhow::Error> {
-        if self.collecting() {
+        if self.collecting() || self.matching && matches!(e, Expr::Function(f) if NAVIGATIONS.contains(&function_name(f).as_str())) {
             return ControlFlow::Continue(());
         }
         or_break(expression(e))
@@ -5236,13 +5248,24 @@ mod tests {
         assert_eq!(pivoted.matches("'x''''y'").count(), 2, "{pivoted}");
     }
 
+    /// `last(x)` is DuckDB's name for last_value outside a MATCH_RECOGNIZE's clause, and the clause's own LAST inside it, which an
+    /// EMIT FINAL view keeps here (#1968's CI: written last_value, the matches' query nested one in another).
+    #[test]
+    fn a_pattern_clauses_own_calls_keep_their_names() {
+        let mut f = Friendly { asks: Asks::Apply(VecDeque::new()), with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new(), froms: Vec::new(), outer: Vec::new(), matching: false };
+        let clause = "t MATCH_RECOGNIZE(PARTITION BY k ORDER BY ts MEASURES FIRST(a.x) AS f, LAST(b.x) AS l PATTERN (a b+) DEFINE b AS b.x > PREV(b.x))";
+        let mut stmts = crate::parsed::read(&format!("SELECT last(m.f), first(m.l) FROM {clause} AS m")).unwrap();
+        assert!(crate::walk::visit_mut(&mut stmts[0], &mut f).is_continue());
+        assert_eq!(crate::text::print(&stmts[0]), format!("SELECT last_value(m.f) AS \"last(m.f)\", first_value(m.l) AS \"first(m.l)\" FROM {clause} AS m"));
+    }
+
     /// A literal holding `''` keeps its value through a TABLESAMPLE, a USING SAMPLE over one relation, a dynamic PIVOT's
     /// values query and a CTE's probe (12-15 audit, M2's class: each printed a parsed tree with sqlparser's Display and
     /// parsed it again, which lost a quote). With no host to answer, the sample is the tree's visit alone, and the probes
     /// are collected (`Asks::Collect`) as `rewrite` collects them before it answers.
     #[test]
     fn a_literal_holding_two_quotes_keeps_them_through_a_sample_a_dynamic_pivot_and_a_ctes_probe() {
-        let friendly = |asks: Asks| Friendly { asks, with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new(), froms: Vec::new(), outer: Vec::new() };
+        let friendly = |asks: Asks| Friendly { asks, with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new(), froms: Vec::new(), outer: Vec::new(), matching: false };
         let visit = |sql: &str, f: &mut Friendly| {
             let mut stmts = crate::parsed::read(sql).unwrap();
             for s in stmts.iter_mut() {
