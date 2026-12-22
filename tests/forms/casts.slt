@@ -114,3 +114,15 @@ SELECT encode(string_agg(col, '\x42'::bytea ORDER BY col), 'hex'), encode(string
 FROM (VALUES ('\x01'::bytea), ('\x02'::bytea), (NULL), ('\x01'::bytea)) t(col)
 ----
 0142014202 012c02 bytea
+
+# What a text is joined to is written as a cast to text writes it
+query TTTTTT
+SELECT 'at ' || TIMESTAMP '2024-01-02 03:04:05.5' AS a, 'v' || 1e20::float8 AS b, 0.1::real || '' AS c, 'in ' || INTERVAL '1 day 2 hours' AS d, concat('t', TIMESTAMP '2024-01-02 10:00', 1e-7::float8, NULL::timestamp) AS e, concat_ws('-', TIMESTAMP '2024-01-02 10:00', 1.5::float8, INTERVAL '3 mons') AS f
+----
+at 2024-01-02 03:04:05.5 v1e+20 0.1 in 1 day 02:00:00 t2024-01-02 10:00:001e-07 2024-01-02 10:00:00-1.5-3 mons
+
+query TTT
+SELECT n || ' at ' || t AS a, d || '' AS b, string_agg(t::text, ',') OVER () AS c FROM (VALUES ('x', TIMESTAMP '2024-01-02 10:00', DATE '2024-05-06'), ('y', NULL, NULL)) v(n, t, d) ORDER BY n
+----
+x at 2024-01-02 10:00:00 2024-05-06 2024-01-02 10:00:00
+NULL NULL 2024-01-02 10:00:00
