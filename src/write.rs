@@ -3157,8 +3157,9 @@ where
         return raced(c.if_not_exists, name, defined); // (nothing was made here: no table to drop)
     }
     armed(name);
-    let Some(q) = &c.query else { return defined };
-    let out = run(Stmt::Insert(name.to_string(), crate::text::print(&**q))).await;
+    let Some(mut q) = c.query.clone() else { return defined };
+    distinct_names(&mut q); // (by position, as any INSERT's: `(a, b) AS SELECT 1, 1`)
+    let out = run(Stmt::Insert(name.to_string(), crate::text::print(&*q))).await;
     if out.is_err() {
         undo_made(run, name, job).await;
     }
