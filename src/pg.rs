@@ -1905,9 +1905,10 @@ fn days_apart(c: &ArrayRef) -> Result<ArrayRef, datafusion::arrow::error::ArrowE
         let item = Arc::new(Field::new("item", items.data_type().clone(), true));
         return Ok(Arc::new(ListArray::try_new(item, lists.offsets().clone(), items, lists.nulls().cloned())?));
     }
-    let DataType::Duration(unit) = c.data_type() else { return Ok(c.clone()) };
-    let apart = datafusion::arrow::compute::cast(c, &DataType::Int64)?;
-    Ok(Arc::new(apart.as_primitive::<Int64Type>().unary::<_, IntervalMonthDayNanoType>(|v| crate::interval_text::apart(v, unit))))
+    match c.data_type() {
+        DataType::Duration(_) => Ok(crate::interval_math::of_duration(c)?),
+        _ => Ok(c.clone()),
+    }
 }
 
 /// A column's Postgres type and the Arrow type its values are sent as: a uuid's, json's, jsonb's, a `varchar(n)`'s or a

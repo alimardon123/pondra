@@ -14,6 +14,7 @@ use datafusion::arrow::datatypes::{
     DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType, DurationSecondType, IntervalDayTimeType, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit,
     IntervalYearMonthType, TimeUnit,
 };
+use datafusion::common::Result;
 use std::fmt::Write;
 
 const DAY: u128 = 86_400_000_000_000;
@@ -96,22 +97,9 @@ pub fn canonical(text: &str) -> Result<String, String> {
     Ok(if parts.is_empty() { "0 seconds".to_string() } else { parts.join(" ") })
 }
 
-/// The time between two instants, `v` of `unit`, as the interval Postgres's `-` answers: its whole days counted as days (`1 day
-/// 02:00:00`), which Arrow counts in hours alone.
-pub fn apart(v: i64, unit: &TimeUnit) -> IntervalMonthDayNano {
-    let second: i64 = match unit {
-        TimeUnit::Second => 1,
-        TimeUnit::Millisecond => 1_000,
-        TimeUnit::Microsecond => 1_000_000,
-        TimeUnit::Nanosecond => 1_000_000_000,
-    };
-    let day = 86_400 * second;
-    IntervalMonthDayNano::new(0, (v / day) as i32, v % day * (1_000_000_000 / second))
-}
-
-/// Row `i` of an array of intervals, in any of Arrow's units, or of times between instants (`apart`). None: another type's.
-pub fn at(a: &dyn Array, i: usize) -> Option<IntervalMonthDayNano> {
-    Some(match a.data_type() {
+/// Row `i` of an array of intervals, in any of Arrow's units, or of times between instants (`interval_math::apart`). None: another type's.
+pub fn at(a: &dyn Array, i: usize) -> Result<Option<IntervalMonthDayNano>> {
+    Ok(Some(match a.data_type() {
         DataType::Interval(IntervalUnit::MonthDayNano) => a.as_primitive::<IntervalMonthDayNanoType>().value(i),
         DataType::Interval(IntervalUnit::YearMonth) => IntervalMonthDayNano::new(a.as_primitive::<IntervalYearMonthType>().value(i), 0, 0),
         DataType::Interval(IntervalUnit::DayTime) => {
@@ -125,10 +113,10 @@ pub fn at(a: &dyn Array, i: usize) -> Option<IntervalMonthDayNano> {
                 TimeUnit::Microsecond => a.as_primitive::<DurationMicrosecondType>().value(i),
                 TimeUnit::Nanosecond => a.as_primitive::<DurationNanosecondType>().value(i),
             };
-            apart(v, unit)
+            crate::interval_math::apart(v, unit)?
         }
-        _ => return None,
-    })
+        _ => return Ok(None),
+    }))
 }
 
 /// An interval as Postgres writes it (its default `IntervalStyle`, `postgres`): years and months of its months, its days,
@@ -660,7 +648,7 @@ mod tests {
     #[test]
     fn a_time_between_instants_counts_its_days() {
         use datafusion::arrow::array::{ArrayRef, DurationMicrosecondArray, DurationNanosecondArray, DurationSecondArray, Int64Array, IntervalYearMonthArray};
-        let text = |a: ArrayRef| at(a.as_ref(), 0).map(write);
+        let text = |a: ArrayRef| at(a.as_ref(), 0).unwrap().map(write);
         assert_eq!(text(std::sync::Arc::new(DurationSecondArray::from(vec![86_405]))).as_deref(), Some("1 day 00:00:05"));
         assert_eq!(text(std::sync::Arc::new(DurationMicrosecondArray::from(vec![-90_000_500_000]))).as_deref(), Some("-1 days -01:00:00.5"));
         assert_eq!(text(std::sync::Arc::new(DurationNanosecondArray::from(vec![1_000]))).as_deref(), Some("00:00:00.000001"));

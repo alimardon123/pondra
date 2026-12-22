@@ -314,6 +314,9 @@ impl ScalarUDFImpl for IntArg {
         &self.signature
     }
     fn coerce_types(&self, types: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
+        if types.is_empty() {
+            return Err(crate::codes::refused("42883", format!("{} takes a value", self.name()))); // (`space()` was a panic)
+        }
         Ok(types.iter().map(|t| if t.is_integer() { DataType::Int32 } else { t.clone() }).collect())
     }
     fn return_type(&self, types: &[DataType]) -> datafusion::common::Result<DataType> {

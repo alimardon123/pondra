@@ -935,8 +935,9 @@ async fn workspace(base: &Lake) -> Result<Vec<String>> {
 }
 
 async fn copy(from: &Lake, to: &Lake, path: String) -> Result<()> {
-    let bytes = from.store.get(&object_store::path::Path::from(path.as_str())).await?.bytes().await?;
-    match to.store.put(&object_store::path::Path::from(path.as_str()), bytes.into()).await {
+    let at = object_store::path::Path::parse(path.as_str())?; // (a name the listing gave: already the store's spelling)
+    let bytes = from.store.get(&at).await?.bytes().await?;
+    match to.store.put(&at, bytes.into()).await {
         Ok(_) => Ok(()),
         Err(e) => Err(anyhow::Error::new(e).context(format!("copying {path}"))),
     }

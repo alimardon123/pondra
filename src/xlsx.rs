@@ -31,6 +31,7 @@ pub fn workbook(batches: &[RecordBatch]) -> Result<Vec<u8>> {
     sheet.push_str("</row>");
     let mut r = 1;
     for b in batches {
+        let b = crate::answer::as_text(b, false)?; // (an INET's text, as the other answers show it)
         let opts = FormatOptions::default().with_null("");
         let shown: Vec<ArrayFormatter> = b.columns().iter().map(|c| ArrayFormatter::try_new(c.as_ref(), &opts)).collect::<Result<_, _>>()?;
         for i in 0..b.num_rows() {

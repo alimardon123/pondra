@@ -383,7 +383,7 @@ fn value(out: &mut String, a: &ArrayRef, i: usize, json: bool) -> Result<()> {
         DataType::FixedSizeList(item, _) => list(out, &a.as_fixed_size_list().value(i), item)?,
         DataType::Struct(_) => struct_row(out, a.as_struct(), i)?,
         DataType::Map(..) => map_row(out, a.as_map(), i)?,
-        _ => match crate::interval_text::at(a, i) {
+        _ => match crate::interval_text::at(a, i)? {
             Some(v) => json_string(out, &interval_text(v.months.into(), v.days.into(), v.nanoseconds / 1_000)), // (`1 day 02:00:00`)
             None => json_string(out, &display(a, i)),
         },

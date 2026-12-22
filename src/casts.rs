@@ -110,20 +110,37 @@ pub fn parse_refusal(text: &str) -> Option<DataFusionError> { refusal_of(text, N
 /// (` (file, line 2)`), which the caller works out (`copy::line_of`: Arrow's own count of lines is not a file's line).
 pub fn parse_refusal_in(text: &str, place: &str) -> Option<DataFusionError> { refusal_of(text, Some(place)) }
 
-/// The column (from 0) and the text of the value a CSV reader refused in `text`: the file's cell the caller finds the line
-/// of (`copy::line_of`).
-pub fn refused_cell(text: &str) -> Option<(usize, String)> {
-    let c = PARSE.captures(text)?;
-    Some((c[3].parse().ok()?, c[1].to_string()))
+/// The columns (from 0) and the text of the value a CSV reader refused in `text`: the file's cell the caller finds the line
+/// of (`copy::line_of`). A decimal's text names no column, so it is the file's decimal columns, `decimals`.
+pub fn refused_cell(text: &str, decimals: &[usize]) -> Option<(Vec<usize>, String)> {
+    if let Some(c) = PARSE.captures(text) {
+        return Some((vec![c[3].parse().ok()?], c[1].to_string()));
+    }
+    let c = DECIMAL.captures(text)?;
+    Some((decimals.to_vec(), c.get(1).or(c.get(2))?.as_str().to_string()))
 }
 
 static PARSE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)Error while parsing value '(.*?)' as type '([^']+)' for column (\d+) at line \d+").expect("a regex"));
 
+/// What Arrow's CSV and JSON readers say of a text that is no decimal, or too big for one: the text alone, no column.
+static DECIMAL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)can't parse the string value (.*?) to decimal|parse decimal overflow \((.*?)\)").expect("a regex"));
+
+/// What Arrow's JSON reader says of a number or a text that its column's type doesn't take: the text and the type's name, as PARSE has them.
+static JSON: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?s)failed to parse "(.*?)" as (\w+)"#).expect("a regex"));
+
 fn refusal_of(text: &str, place: Option<&str>) -> Option<DataFusionError> {
-    let c = PARSE.captures(text)?;
-    let t = c[2].parse::<DataType>().ok()?;
-    let value: ArrayRef = Arc::new(StringArray::from(vec![c[1].to_string()]));
-    let refusal = into(&value, &t).err()?;
+    let refusal = match (PARSE.captures(text).or_else(|| JSON.captures(text)), DECIMAL.captures(text)) {
+        (Some(c), _) => {
+            let t = c[2].parse::<DataType>().ok()?;
+            let value: ArrayRef = Arc::new(StringArray::from(vec![c[1].to_string()]));
+            into(&value, &t).err()?
+        }
+        (None, Some(c)) => match c.get(1) {
+            Some(value) => external(format!("invalid input syntax for type numeric: \"{}\"", value.as_str()), "22P02"),
+            None => external("numeric field overflow", "22003"),
+        },
+        (None, None) => return None,
+    };
     let Some(place) = place else { return Some(refusal) };
     let e = anyhow::Error::from(refusal);
     Some(external(format!("{} ({place})", crate::codes::words(&e)), crate::codes::of(&e)))
@@ -734,7 +751,7 @@ fn short_offset(mut text: String) -> String {
 /// Row `i` of a leaf array (`f`, its formatter) as its text: `leaf_text`'s, or an interval's as Postgres writes it
 /// (`interval_text::write`: `1 day 02:00:00`, where Arrow writes `1 days 2 hours`), the time between two instants too.
 fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
-    match crate::interval_text::at(a, i) {
+    match crate::interval_text::at(a, i)? {
         Some(interval) => Ok(crate::interval_text::write(interval)),
         None => Ok(leaf_text(a, f.value(i).try_to_string()?)),
     }
@@ -1039,7 +1056,7 @@ impl AnalyzerRule for TextCasts {
     }
 }
 
-/// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float or an interval), not by Arrow's cast.
+/// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float, an interval or a Duration), not by Arrow's cast.
 pub(crate) fn leaf_written(t: &DataType) -> bool {
     interval(t) || matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64)
 }
@@ -1047,7 +1064,7 @@ pub(crate) fn leaf_written(t: &DataType) -> bool {
 /// Whether `t` is an interval, or the time between two instants (`ts - ts`), which Postgres calls one.
 fn interval(t: &DataType) -> bool { matches!(t, DataType::Interval(_) | DataType::Duration(_)) }
 
-/// A cast to text of a timestamp, a time, a float or an interval as a cast of its `pondra_leaf_text`.
+/// A cast to text of a timestamp, a time, a float, an interval or a difference of timestamps as a cast of its `pondra_leaf_text`.
 fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let value = match &e {
         Expr::Cast(c) if to_text(&e) => c.expr.as_ref(),
@@ -1594,15 +1611,21 @@ mod tests {
         assert_eq!(words(&reader("99999999999", "Int32")), Some(("22003", "value \"99999999999\" is out of range for type integer".to_string())));
         assert_eq!(words(&reader("yes", "Boolean")), None, "a boolean the cast takes");
         assert_eq!(words("Division by zero"), None);
+        assert_eq!(words("can't parse the string value abc to decimal"), Some(("22P02", "invalid input syntax for type numeric: \"abc\"".to_string())));
+        assert_eq!(words("parse decimal overflow (99999999999999999999999999999999999999999)"), Some(("22003", "numeric field overflow".to_string())));
+        assert_eq!(words(r#"failed to parse "abc" as Float64"#), Some(("22P02", "invalid input syntax for type double precision: \"abc\"".to_string())), "a JSON number that is text");
     }
 
     /// The column and the text of the value a CSV reader refused, from its error: a value may span lines.
     #[test]
     fn the_cell_a_csv_reader_refused_is_its_column_and_text() {
         let reader = |v: &str| format!("Arrow error: Parser error: Error while parsing value '{v}' as type 'Int32' for column 1 at line 9999. Row data: '[7,{v}]'");
-        assert_eq!(refused_cell(&reader("2.5")), Some((1, "2.5".to_string())));
-        assert_eq!(refused_cell(&reader("a\nb")), Some((1, "a\nb".to_string())));
-        assert_eq!(refused_cell("Division by zero"), None);
+        assert_eq!(refused_cell(&reader("2.5"), &[]), Some((vec![1], "2.5".to_string())));
+        assert_eq!(refused_cell(&reader("a\nb"), &[]), Some((vec![1], "a\nb".to_string())));
+        assert_eq!(refused_cell(&reader("2.5"), &[0, 2]), Some((vec![1], "2.5".to_string())), "a column's cell names its own column");
+        assert_eq!(refused_cell("can't parse the string value abc to decimal", &[0, 2]), Some((vec![0, 2], "abc".to_string())), "a decimal's text names its file's decimal columns");
+        assert_eq!(refused_cell("parse decimal overflow (99999999999999999999)", &[1]), Some((vec![1], "99999999999999999999".to_string())));
+        assert_eq!(refused_cell("Division by zero", &[]), None);
     }
 
     /// Pondra's SQL rounds a cast's fraction and Spark SQL's casts cut it, as they arrive: casts of `pondra_truncate`

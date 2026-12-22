@@ -28,7 +28,7 @@ use datafusion::arrow::compute::{is_null, nullif};
 use datafusion::arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{exec_err, plan_err, Column, Result, ScalarValue};
+use datafusion::common::{exec_err, plan_err, Column, Result};
 use datafusion::functions_aggregate::expr_fn::{first_value, sum};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
@@ -37,6 +37,7 @@ use datafusion::common::DFSchemaRef;
 use datafusion::logical_expr::{lit, when, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{wants, Looks};
+use pondra_base::columnar;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -317,20 +318,18 @@ impl ScalarUDFImpl for Pick {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let scalar = matches!(args.args[0], ColumnarValue::Scalar(_));
-        let a = args.args[0].to_array(args.number_rows)?;
-        let s = a.as_struct();
-        let n = s.column(0).as_primitive::<Int64Type>();
-        if (0..s.len()).any(|i| s.is_valid(i) && n.is_valid(i) && n.value(i) > 1) {
-            return exec_err!("{MANY}");
-        }
-        let v = match s.null_count() {
-            0 => s.column(1).clone(),
-            _ => nullif(s.column(1), &is_null(&a)?)?,
-        };
-        Ok(match scalar {
-            true => ColumnarValue::Scalar(ScalarValue::try_from_array(&v, 0)?),
-            false => ColumnarValue::Array(v),
+        columnar::answered(args, |args| {
+            let a = args.args[0].to_array(args.number_rows)?;
+            let s = a.as_struct();
+            let n = s.column(0).as_primitive::<Int64Type>();
+            if (0..s.len()).any(|i| s.is_valid(i) && n.is_valid(i) && n.value(i) > 1) {
+                return exec_err!("{MANY}");
+            }
+            let v = match s.null_count() {
+                0 => s.column(1).clone(),
+                _ => nullif(s.column(1), &is_null(&a)?)?,
+            };
+            Ok(v)
         })
     }
 }

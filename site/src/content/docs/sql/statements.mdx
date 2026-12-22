@@ -159,6 +159,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `d + INTERVAL '1 hour'`, `d - n * INTERVAL '30 minutes'` | a `DATE` plus hours, minutes or seconds is a `TIMESTAMP` (the date's midnight plus them), as Postgres and DuckDB answer it; a `DATE` plus days or months is still a `DATE`. An interval times or over a number is scaled as Postgres scales one |
 | `json_extract(j, '$.a.b[0]')`, `json_extract_string(…)`, `x::JSON` | JSON as text: a path written as a literal |
 | `string_agg(x, ', ') WITHIN GROUP (ORDER BY y)`, `listagg(x, ', ') WITHIN GROUP (ORDER BY y)` | SQL Server's and Snowflake's spelling of `string_agg(x, ', ' ORDER BY y)` |
+| `mode() WITHIN GROUP (ORDER BY x)`, `every(x > 0)`, `num_nulls(a, b, …)`, `num_nonnulls(a, b, …)`, `(a, b) OVERLAPS (c, d)` | Postgres's: DuckDB's `mode(x)`, `bool_and`, how many of the values are `NULL` or aren't, and whether two spans of time share a moment (a span is two dates, times or timestamps, or a start and an interval) |
 | `SELECT TOP 3 …`, `GROUP_CONCAT(x ORDER BY y SEPARATOR ', ')`, `ARRAY_AGG(x ORDER BY y LIMIT 2)` | SQL Server's `LIMIT 3`, MySQL's `string_agg` (its separator `,` when none is given), BigQuery's first 2 of `array_agg` |
 | `INT64`, `FLOAT64`, `NUMBER(10, 2)`, `NUMBER`, `BYTEINT` | BigQuery's and Snowflake's names for `BIGINT`, `DOUBLE`, `DECIMAL(10, 2)`, `DECIMAL(38, 0)` and `TINYINT`, in a cast or a column |
 | `IFF(c, a, b)`, `ZEROIFNULL(x)`, `DECODE(x, 'a', 1, 'b', 2, 0)`, `ARRAY_CONSTRUCT(…)`, `ARRAY_SIZE(a)`, `OBJECT_CONSTRUCT('k', v, …)` | Snowflake's `CASE`, `coalesce(x, 0)`, a `CASE` in which NULL matches NULL, `make_array`, `cardinality` and a JSON object without its NULL values. Pondra's own `decode(bytes, 'hex')` keeps its meaning |
@@ -302,7 +303,9 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `'a_b' LIKE 'a\_b'` | true: a backslash escapes | false: no escape unless `ESCAPE` gives one | true, Postgres's |
 | `substring('abcdef', -1, 3)` | `'a'`: the positions before the text count | `'f'`: from the end | `'a'`, Postgres's |
 | `split_part(s, ',', 0)` | refused | `''` | refused (`22023`), Postgres's |
+| `CAST('abcdef' AS VARCHAR(3))` | `'abc'`: cut to its length | `'abcdef'` | `'abc'`, Postgres's. `CHAR(n)` is cut too, with no blanks added; a `CHAR` with no length isn't cut |
 | `x SIMILAR TO 'a%'` | the whole text against SQL's pattern (`%`, `_`, `.` literal) | a regular expression | Postgres's |
+| `'x' ~ '\bx'`, `'a b' ~ '\yb'` | `\b` is a backspace, so `'x' ~ '\bx'` is false; `\y` is a word boundary, so `'a b' ~ '\yb'` is true | `\b` is a word boundary, so `'x' ~ '\bx'` is true; `\y` is refused | `\b` is a word boundary, DuckDB's, so `'x' ~ '\bx'` is true; `\y` is one too, Postgres's |
 | `CAST(0.1 AS REAL) = 0.1` | false: compared as `DOUBLE`s | true: compared as `FLOAT`s | false, Postgres's. Where a `REAL` and a `DECIMAL` become one value (`coalesce`, `CASE`, `UNION`, a list, `VALUES`) it is a `REAL` in all three |
 | `CAST(INTERVAL '1 year 2 months' AS VARCHAR)`, `CAST(INTERVAL '-1 day' AS VARCHAR)` | `'1 year 2 mons'`, `'-1 days'` | `'1 year 2 months'`, `'-1 day'` | Postgres's |
 | `CAST(CAST('inf' AS DOUBLE) AS VARCHAR)`, of `'nan'` | `'Infinity'`, `'NaN'` | `'inf'`, `'nan'` | Postgres's; inside a list, whose text is DuckDB's, `[inf, nan]` |
@@ -316,6 +319,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `max(b)` of `BOOLEAN`s, `SELECT 1 UNION SELECT 'a'` | refused | `true`; `'1'`, `'a'` | DuckDB's |
 | `INTERVAL '1 day 1 day'` | refused | `2 days` | DuckDB's: a unit written twice adds up |
 | `extract(second FROM TIMESTAMP '… 00:00:01.5')` | `1.5` | `1` | `1.5`, Postgres's and Spark's (`date_part('second', ts)` too); DuckDB's `second(ts)` is `1` |
+| `date_trunc('century', DATE '2024-06-01')` | `2001-01-01` | `2000-01-01` | `2001-01-01`, Postgres's: a century and a millennium begin in their year 1, as `extract(century FROM d)` counts them in both |
 | `round(CAST(2.5 AS DOUBLE))` | `2`: a half to the even neighbour | `3`: a half away from zero | `3`, DuckDB's, as `round` of a `DECIMAL` is in all three; `round_even` takes a half to the even one |
 | `CAST(CAST(1 AS DOUBLE) AS VARCHAR)` | `'1'` | `'1.0'` | `'1.0'`, DuckDB's |
 | `DESCRIBE t`'s `column_type` | refused (psql's `\d t` says `integer`, `text`) | `INTEGER`, `VARCHAR` | `integer`, `text`: every door names a column's type by one name, Postgres's (`SHOW COLUMNS`, `SHOW ALL TABLES`, `pondra.parts`, `SUMMARIZE`, `SHOW CREATE`, an answer's header, the errors that name a type); `information_schema.columns` says it in Postgres's own words there (`numeric` with its precision and scale in columns of their own, `ARRAY`), at every door |
@@ -1730,7 +1734,6 @@ Each function name here is refused where it is called, with the function to call
 | `percentile_approx` | `PERCENTILE_APPROX is Spark's: write approx_percentile_cont(x, p)` (`42883`) |
 | `pg_export_snapshot` | `pg_export_snapshot(): a transaction's snapshot is its session's alone here, so pg_dump runs without --jobs (-j), over one connection` (`0A000`) |
 | `regexp_contains` | `REGEXP_CONTAINS is BigQuery's: write regexp_like(s, re)` (`42883`) |
-| `regexp_substr` | `REGEXP_SUBSTR is Snowflake's: write regexp_extract(s, re)` (`42883`) |
 | `stuff` | `STUFF is SQL Server's: write overlay(s PLACING x FROM start FOR n)` (`42883`) |
 | `timestamp_add` | `TIMESTAMP_ADD is BigQuery's: write ts + INTERVAL 1 HOUR` (`42883`) |
 | `timestamp_sub` | `TIMESTAMP_SUB is BigQuery's: write ts - INTERVAL 1 HOUR` (`42883`) |

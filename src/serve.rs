@@ -189,6 +189,8 @@ impl Point {
             crate::answer::schema(&columns)
         };
         let (schema, read) = (schema_of(&shown)?, schema_of(&names)?);
+        // (an INET and the like are marked as their type, so the answer shows its text; `read` stays as the row is read)
+        let schema = crate::column_types::parsing(schema, |n| shown.iter().position(|s| s == n).and_then(|i| meta.held_of(&names[i])));
         let (oid, listed) = (crate::pg_catalog::table_oid(&table), meta.sql_order());
         let listed: Vec<&String> = listed.iter().filter(|c| !meta.marker(c)).collect();
         let places = names.iter().map(|n| Some((oid, listed.iter().position(|c| *c == n)? as i16 + 1))).collect();

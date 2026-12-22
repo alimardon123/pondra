@@ -35,6 +35,7 @@ use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Statement, VisitorMut};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser, tokenizer::Token};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{json as j, Value};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -910,6 +911,33 @@ pub fn literal(v: &Value) -> Result<Expr> {
     })
 }
 
+/// Whether `v` holds a number JSON's reader keeps as a double: one with a fraction or an exponent, or a whole one past 64 bits.
+fn holds_double(v: &Value) -> bool {
+    match v { Value::Number(n) => n.is_f64(), Value::Array(a) => a.iter().any(holds_double), Value::Object(o) => o.values().any(holds_double), _ => false }
+}
+/// `v`, read from the JSON text `sent`, with each number a double doesn't hold as it was sent (`1234567890123456.78`, a whole one
+/// past 64 bits) as its digits, `{"sql": …}`, which `literal` reads as that number. `1.50` stays 1.5: the same number.
+pub(crate) fn keep_digits(v: &mut Value, sent: &str) {
+    if !holds_double(v) { return }
+    match v {
+        Value::Number(n) => {
+            // (a number and its nearest double with the same significant digits are one number: the point, the exponent and outer zeros needn't be read)
+            let figures = |n: &str| n.split(['e', 'E']).next().unwrap_or_default().chars().filter(char::is_ascii_digit).collect::<String>().trim_matches('0').to_string();
+            let (sent, read) = (sent.trim(), n.to_string());
+            // (a DECIMAL has 76 digits: a longer number, or one outside them, is the double it was)
+            let fits = sent.bytes().filter(u8::is_ascii_digit).count() <= 76 && n.as_f64().is_some_and(|f| f == 0.0 || (1e-38..1e76).contains(&f.abs()));
+            if fits && sent != read && (!sent.contains(['.', 'e', 'E']) || figures(sent) != figures(&read)) { *v = j!({"sql": sent}); }
+        }
+        Value::Array(a) => if let Ok(texts) = serde_json::from_str::<Vec<&RawValue>>(sent) {
+            a.iter_mut().zip(texts).for_each(|(x, t)| keep_digits(x, t.get()));
+        },
+        Value::Object(o) => if let Ok(texts) = serde_json::from_str::<HashMap<String, &RawValue>>(sent) {
+            o.iter_mut().for_each(|(k, x)| if let Some(t) = texts.get(k) { keep_digits(x, t.get()) });
+        },
+        _ => {}
+    }
+}
+
 fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 
 /// The one refusal of a parameter that can't be bound, at every door and either way it is bound (into the text: `bind_as`;
@@ -1236,14 +1264,18 @@ impl Request {
             #[serde(default)]
             tables: Vec<String>,
         }
-        let (head, streams): (Head, Vec<&[u8]>) = match kind.split(';').next().unwrap_or_default().trim() {
-            "application/json" => (serde_json::from_slice(body)?, vec![]),
-            crate::request_body::CONTENT_TYPE => {
-                let (json, streams) = crate::request_body::read(body)?;
-                (serde_json::from_slice(json)?, streams)
-            }
+        let (json, streams): (&[u8], Vec<&[u8]>) = match kind.split(';').next().unwrap_or_default().trim() {
+            "application/json" => (body, vec![]),
+            crate::request_body::CONTENT_TYPE => crate::request_body::read(body)?,
             _ => return Ok(Request { sql: String::from_utf8(body.to_vec())?, ..Default::default() }),
         };
+        let mut head: Head = serde_json::from_slice(json)?;
+        if head.params.values().any(holds_double) { // (its digits, from the same text: a request without a double pays this look alone)
+            #[derive(Deserialize)]
+            struct Sent<'a> { #[serde(borrow)] params: HashMap<String, &'a RawValue> }
+            let sent: Sent = serde_json::from_slice(json)?;
+            head.params.iter_mut().for_each(|(k, v)| if let Some(t) = sent.params.get(k) { keep_digits(v, t.get()) });
+        }
         // (each name is one stream, in order: a name with no stream is a body that was cut short)
         if head.tables.len() > streams.len() {
             return Err(anyhow::anyhow!("the request ends too soon"));
@@ -2668,6 +2700,34 @@ mod tests {
         }
     }
 
+    /// A JSON parameter keeps the digits it was sent with (12-22): a double would round them, so each number a double doesn't
+    /// hold is read again from the text, on the JSON door and in a request body of the same JSON with tables of its own.
+    #[test]
+    fn a_json_parameter_keeps_its_digits() {
+        let cases = [
+            ("1234567890123456.78", j!({"sql": "1234567890123456.78"})),
+            ("99999999999999999999", j!({"sql": "99999999999999999999"})),
+            ("100000000000000000000", j!({"sql": "100000000000000000000"})),
+            ("-0.12345678901234567890", j!({"sql": "-0.12345678901234567890"})),
+            ("[1, 1234567890123456.78, \"a\"]", j!([1, {"sql": "1234567890123456.78"}, "a"])),
+            ("1.50", j!(1.5)),
+            ("1e3", j!(1000.0)),
+            ("0.1", j!(0.1)),
+            ("9007199254740993", j!(9007199254740993u64)),
+            ("18446744073709551615", j!(u64::MAX)),
+            ("\"1234567890123456.78\"", j!("1234567890123456.78")),
+        ];
+        for (sent, wanted) in cases {
+            let json = format!(r#"{{"sql": "x", "params": {{"v": {sent}}}}}"#);
+            let by_json = Request::read("application/json", json.as_bytes()).unwrap();
+            assert_eq!(by_json.params["v"], wanted, "{sent}");
+            let framed = crate::request_body::write(json.as_bytes(), &[] as &[Vec<u8>]);
+            let by_frame = Request::read(crate::request_body::CONTENT_TYPE, &framed).unwrap();
+            assert_eq!(by_frame.params["v"], wanted, "{sent} in a request body");
+        }
+        assert_eq!(written_in(&j!({"sql": "-0.12345678901234567890"})).unwrap(), "(-0.12345678901234567890)");
+    }
+
     /// A list's literal is the list of its values' trees (`literal`): a string in it holding `\'` or `''` is that string,
     /// never the end of its literal and SQL after it (12-15 audit H3), bound into a text too (`written_in`, read back the
     /// same). An expression a caller writes (`{"sql": …}`) is one expression and nothing after it (`parse_expr`).
@@ -2758,6 +2818,17 @@ mod tests {
         assert_eq!(named_apart("SELECT id + 1, id + 1, id + 1 FROM t").unwrap(), "SELECT id + 1, id + 1 AS \"id + 1\", id + 1 AS \"id + 1_1\" FROM t");
         assert_eq!(named_apart("INSERT INTO t SELECT value, NULL, NULL FROM r").unwrap(), "INSERT INTO t SELECT value, NULL, NULL AS \"NULL_1\" FROM r");
         assert_eq!(named_apart("SELECT count(*), count(*) FROM t").unwrap(), "SELECT count(*), count(*) AS \"count(*)_1\" FROM t");
+    }
+
+    /// A column beside a `*` that has it is named apart (`id_1`); one the `*`'s EXCLUDE takes out isn't there twice, and keeps
+    /// its name: a table made of a join's `*` (`using.rs`) has the column `k`.
+    #[test]
+    fn a_column_a_star_excludes_keeps_its_name() {
+        assert_eq!(named_apart("SELECT id, * FROM t").unwrap(), "SELECT id AS \"id_1\", * FROM t");
+        assert_eq!(named_apart("SELECT t.id, t.* EXCLUDE (v), * EXCLUDE (id) FROM t").unwrap(), "SELECT t.id AS \"id_1\", t.* EXCLUDE (v), * EXCLUDE (id) FROM t");
+        for apart in ["SELECT id, * EXCLUDE (id) FROM t", "SELECT id, * EXCLUDE id FROM t", "SELECT l.k, l.* EXCLUDE (k), r.* EXCLUDE (k) FROM l JOIN r USING (k)"] {
+            assert_eq!(named_apart(apart), None, "{apart}");
+        }
     }
 
     /// SHOW TABLES is the current schema's tables and views by name, as DuckDB answers it; SHOW ALL TABLES every schema's.
