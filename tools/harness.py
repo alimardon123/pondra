@@ -8070,6 +8070,14 @@ $$""")
         state("CALL py_fail()") == (400, "38000") and state("SELECT py_raise(id) AS v FROM orders WHERE id < 3") == (400, "38000") \
         and "ZeroDivisionError" in err("SELECT py_raise(3) AS v") and state("DO LANGUAGE python $$\n1 / 0\n$$") == (400, "38000") \
         and state("CREATE FUNCTION py_unparsed(x BIGINT) RETURNS BIGINT LANGUAGE python AS $$\nreturn x +\n$$") == (400, "42601")
+    q("CREATE TABLE py_hosts (ip INET)")
+    q("INSERT INTO py_hosts VALUES ('10.0.0.1'), (NULL)")
+    q("""CREATE FUNCTION py_ip(ip INET, n BIGINT) RETURNS VARCHAR LANGUAGE python AS $$
+return f"{type(ip).__name__} {ip} {n}"
+$$""")
+    checks["a Python function takes an INET, a column's or a text, as its text; a text that isn't one is refused"] = \
+        q("SELECT py_ip(ip, 1) AS a, py_ip('10.0.0.2/32', 2) AS b FROM py_hosts ORDER BY ip") == [{"a": "str 10.0.0.1 1", "b": "str 10.0.0.2 2"}, {"a": "NoneType None 1", "b": "str 10.0.0.2 2"}] \
+        and state("SELECT py_ip('x', 1) AS a") == (400, "22P02")
     q("""CREATE PROCEDURE py_deep(n BIGINT) LANGUAGE python AS $$
 con.call("py_deep", n + 1)
 $$""")
