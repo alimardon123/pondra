@@ -158,7 +158,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `search_path`, or a path of nothing, is that database's, however it is set (`SET`, `SET LOCAL`, `SET SCHEMA`, `set_config`, a
    startup's `options`). The database is kept beside the settings (`set::DATABASE`), so what undoes a `SET` (a ROLLBACK, RESET,
    DISCARD ALL) undoes a `USE`, back to the database the session began in: this lake, the attached one its client named, or its
-   branch (`path::home`). A name of two parts that the database hasn't the schema of is refused there, never this lake's.
+   branch (`path::home`). A name of two parts that the database hasn't the schema of is refused there, never this lake's, unless
+   the path names that schema of this lake (`lake.crm`); what a path of two databases finds here is said in full (`Path::prefix`), so
+   a text placed twice is as placed once (`path::tests::a_text_placed_twice_is_as_placed_once`).
    Kept as `dev.public` in the path, the database was lost at the first `SET search_path`, which every pg_dump file begins with, and the
    file's tables were made here. `path::tests::a_paths_schemas_are_the_sessions_databases`,
    `node::tests::a_session_stays_in_the_database_it_connected_to`; `harness.py use`: "a dump restored with dbname=other…".

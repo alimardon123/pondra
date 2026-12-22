@@ -17876,6 +17876,13 @@ mod tests {
             assert_eq!(client.value(visible).await, seen);
             assert_eq!(client.prepared(count).await, ["D 1", "C SELECT 1", "Z I"]);
         }
+        // (LOCK TABLE asks by a text whose names are placed already: a table of this lake's that the path names is still this lake's)
+        Box::pin(in_session(&here, "made", "CREATE TABLE crm.k (id INTEGER)")).await.unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(client.ask("SET search_path = public, memory.crm").await, ["C SET", "Z I"]);
+        for sql in ["SELECT count(*) FROM k", "BEGIN", "LOCK TABLE k IN ACCESS SHARE MODE", "COMMIT"] {
+            let told = client.ask(sql).await;
+            assert!(!told.iter().any(|m| m.starts_with("E ")), "{sql}: {told:?}");
+        }
         // (and a startup that asks for its path's default has the database's)
         let (mut client, _) = Client::open(&door, &[("user", "ann"), ("database", "shop"), ("options", "-c search_path=default")]).await;
         assert_eq!(client.value("SELECT current_database() || ' ' || current_schema()").await, "shop public");

@@ -33,9 +33,11 @@ impl Path {
     pub fn database(&self) -> &str { &self.entries[0].0 }
     pub fn schema(&self) -> &str { &self.entries[0].1 }
     /// The parts a name of `e` gets in front: none for this lake's public (the name is as it was),
-    /// its schema for another schema here, the database and schema for another lake's.
+    /// its schema for another schema here, the database and schema for another lake's. On a path that starts in another
+    /// database this lake's are said in full too: `crm.t` is that database's there (`resolve`), and a placed text may be
+    /// placed again (the Postgres door's, by the front).
     fn prefix(&self, e: &(String, String)) -> Vec<String> {
-        match (e.0 == self.here, e.1 == PUBLIC) {
+        match (e.0 == self.here && self.database() == self.here, e.1 == PUBLIC) {
             (true, true) => vec![],
             (true, false) => vec![e.1.clone()],
             (false, _) => vec![e.0.clone(), e.1.clone()],
@@ -590,13 +592,15 @@ fn placed(path: &Path, w: &World, fam: Fam, name: &str, creating: bool) -> Optio
 /// is not a name the path places (a routine or a type nothing on the path has stays as written, so
 /// `run` and the others are never taken for a function of the session's). In another database `s.t` is its own, where it has the
 /// schema and, of a relation, where only this lake does too: it isn't there then, as Postgres says, and never this lake's of the
-/// name, which a dump's `CREATE TABLE crm.t` would else make. Any other `s.t` stays: `s` may be a database.
+/// name, which a dump's `CREATE TABLE crm.t` would else make, unless the path names that schema of this lake (`lake.crm`). Any
+/// other `s.t` stays: `s` may be a database.
 fn resolve(path: &Path, w: &World, fam: Fam, parts: &[String], creating: bool) -> Option<Vec<String>> {
     match parts {
         [n] => pick(path, w, fam, n, creating).map(|e| path.prefix(e)),
         [s, _] if path.database() != path.here => {
             let has = |db: &str| w.schemas.contains(&(db.to_string(), s.clone()));
-            (has(path.database()) || fam == Fam::Relation && has(&path.here)).then(|| vec![path.database().to_string()])
+            let ours = || path.entries.iter().any(|(db, schema)| *db == path.here && schema == s);
+            (has(path.database()) || fam == Fam::Relation && has(&path.here) && !ours()).then(|| vec![path.database().to_string()])
         }
         _ => None,
     }
@@ -1374,6 +1378,22 @@ mod tests {
         ] {
             assert_eq!(rewrite(&none, &w, sql), said);
         }
+    }
+
+    /// On a path of two databases a name is said in full wherever it is found, so a text placed twice (the Postgres door's, by the
+    /// front) is as it was placed once, though the session's database has a schema of the name, as a clone of this lake has them all.
+    #[test]
+    fn a_text_placed_twice_is_as_placed_once() {
+        let path = super::parse("lake", "dev", "app, lake.crm, lake.public");
+        let has = [(Fam::Relation, "dev", "app.t"), (Fam::Relation, "lake", "crm.u"), (Fam::Relation, "lake", "v"), (Fam::Routine, "lake", "f")];
+        for schemas in [&[("dev", "app"), ("lake", "crm")][..], &[("dev", "app"), ("dev", "crm"), ("lake", "crm")]] {
+            let w = world(&has, schemas);
+            let once = rewrite(&path, &w, "SELECT f(t.id) FROM t, u, v");
+            assert_eq!(once, "SELECT lake.public.f(t.id) FROM dev.app.t, lake.crm.u, lake.public.v");
+            assert_eq!(rewrite(&path, &w, &once), once);
+        }
+        // (a schema of this lake's that the path itself names is read by its name, where the session's database has none)
+        assert_eq!(rewrite(&path, &world(&has, &[("dev", "app"), ("lake", "crm")]), "SELECT * FROM crm.u"), "SELECT * FROM crm.u");
     }
 
     #[test]
