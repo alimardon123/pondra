@@ -208,7 +208,7 @@ text or CSV into a table, one batch at a time, through the log. `psql`'s `\copy`
 
 | | `COPY … TO STDOUT` | `COPY … FROM STDIN` |
 |---|---|---|
-| source or target | a table, columns of it, or `(query)` | a table, with a column list if you like |
+| source or target | a table, columns of it, or `(query)` | a table, your session's temporary table too, with a column list if you like |
 | `FORMAT` | `text` (default), `csv`, `binary` | `text` (default), `csv` |
 | options | `HEADER`, `DELIMITER`, `NULL` | `HEADER`, `HEADER MATCH`, `DELIMITER`, `NULL` |
 | CSV's own | `QUOTE`, `ESCAPE`, `FORCE_QUOTE` | `QUOTE`, `ESCAPE`, `FORCE_NOT_NULL`, `FORCE_NULL` |

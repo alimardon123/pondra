@@ -408,6 +408,12 @@ pub fn columns_of(name: &str) -> Option<Vec<(String, Option<String>)>> {
     peek(&current()?, |x| x.tables.get(name).map(|t| t.meta.list().columns.iter().map(|c| (c.stored_name().to_string(), c.held.clone())).collect()))
 }
 
+/// The rules of the current session's temporary table `name`: its columns and checks.
+#[cfg(feature = "doors")]
+pub fn rules_of(name: &str) -> Result<Arc<crate::rules::Table>> {
+    peek(&current().context(NO_SESSION)?, |x| x.tables.get(name).map(|t| t.rules.clone())).with_context(|| format!("no temporary table {name}"))
+}
+
 /// The session's temporary tables `text` names, as tables of `ctx` (over the lake's of the same
 /// name), with their system columns if `sys` (the statement names one: `query::session_reading`). A keyed table's
 /// `_deleted` (`TableMeta::marker`) only if `deleted` (the statement names it), as a lake table's is read (`query::named`):
@@ -620,6 +626,16 @@ async fn insert(app: &App, s: &str, name: &str, names: Option<&[String]>, query:
     let n = rows.rows().num_rows();
     apply(s, name, HashSet::new(), vec![rows])?;
     Ok(j!({"rows": n}))
+}
+
+/// `rows` a COPY sent for the current session's temporary table `name`, put in it as an INSERT's are: how many.
+#[cfg(feature = "doors")]
+pub async fn load(app: &App, name: &str, rows: crate::rules::Rows, scope: &crate::rights::Scope) -> Result<u64> {
+    let host = crate::defaults::Node::new(&app.lake, scope);
+    let shaped = crate::rules::shape(&rules_of(name)?, name, rows, crate::rules::How::Load, &host).await?;
+    let n = shaped.rows().num_rows() as u64;
+    apply(&current().context(NO_SESSION)?, name, HashSet::new(), vec![shaped])?;
+    Ok(n)
 }
 
 /// UPDATE, DELETE or MERGE: what changes, worked out as for a lake table, shaped for the table's rules, applied here.

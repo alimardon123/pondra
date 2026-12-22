@@ -1085,9 +1085,10 @@ impl Backend {
     }
 
     /// A COPY whose rows its transaction keeps (`Pending::kept`) failed, or its client gave it up: so does the transaction, as
-    /// Postgres's does, so its COMMIT can't write the chunks kept before (a ROLLBACK then, 25P02 until it ends).
+    /// Postgres's does, so its COMMIT can't write the chunks kept before (a ROLLBACK then, 25P02 until it ends). One into a
+    /// temporary table too, as an INSERT into it that fails.
     fn copy_failed(&self, p: &Pending, e: &PgWireError) {
-        if p.kept.is_some() {
+        if p.kept.is_some() || p.copy.temporary {
             crate::temp::SESSION.sync_scope(self.named(), || crate::txn::failed(&said(e)));
         }
     }
@@ -1098,6 +1099,13 @@ impl Backend {
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
         let placed = crate::path::table(&self.app.lake, &c.table, &self.scope()).await.map_err(self.err())?; // (as the session's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
         let placed = crate::text::object_of(&placed); // (by its name, not as SQL writes it: `"Vv"` is Vv, `"public"."vv"` is public.vv)
+        if let Ok(rules) = crate::temp::rules_of(&placed) {
+            // (this session's temporary table shadows a lake's of the name, and takes a COPY as it takes an INSERT: with no right
+            // asked, at once in a transaction too)
+            crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
+            let n = c.fills(&placed, &rules, &self.scope()).map_err(self.err())?.len();
+            return Ok((Copy { table: placed, temporary: true, ..c }, n, None));
+        }
         crate::writer::may(&self.who(), &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
         // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), and into a keyed
         // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table or one with an enforced UNIQUE, they go to the
@@ -1169,8 +1177,15 @@ impl Backend {
         let author = p.held.author(&who); // (who made these rows, under the COPY's statement id, W1: `txn::copied`, and its Src)
         let scope = who.scope.clone();
         let table = p.copy.table.clone();
-        let writer = crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, who, &table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?;
-        let rules = writer.rules().clone();
+        // (a temporary table is the session's, in its memory: no writer of the lake's puts its rows)
+        let writer = match p.copy.temporary {
+            true => None,
+            false => Some(crate::temp::SESSION.scope(self.named(), copy_writer(&self.app, who, &table, deletes(&p.copy))).await.map_err(|r| err(r.into()))?),
+        };
+        let rules = match &writer {
+            Some(w) => w.rules().clone(),
+            None => crate::temp::SESSION.sync_scope(self.named(), || crate::temp::rules_of(&table)).map_err(&err)?,
+        };
         let given = p.copy.fills(&table, &rules, &scope).map_err(&err)?;
         let schema = Arc::new(Schema::new(given.iter().map(|c| rules.schema.field_with_name(c).cloned()).collect::<Result<Vec<_>, _>>().map_err(|e| err(e.into()))?)); // (SQL's names: ADR-022)
         // each chunk as text columns, read as its format says; `pg_copy::typed` makes them the table's types
@@ -1192,18 +1207,19 @@ impl Backend {
         // is; a longer one refused past its first chunk keeps the chunks before it, and says so, `written_before`. Without a
         // column list, its fields fill the columns by this node's order, which the leader checks: `log::placed_for`, 11-07
         // audit M1)
-        let placed = p.copy.columns.is_empty().then(|| (table.clone(), writer.meta().placed()));
-        p.rows += match &p.kept {
+        let placed = writer.as_ref().filter(|_| p.copy.columns.is_empty()).map(|w| (table.clone(), w.meta().placed()));
+        p.rows += match (&writer, &p.kept) {
+            (None, _) => crate::temp::SESSION.scope(self.named(), crate::temp::load(&self.app, &table, rows, &scope)).await.map_err(&err)?,
             // (in a transaction: its rows, kept until COMMIT, under the order they were put by, as an INSERT's, a keyed
             // table's each replacing its key's: `txn::copied`)
-            Some(id) => {
+            (Some(writer), Some(id)) => {
                 let shaped = writer.shape(rows).await.map_err(|r| err(r.into()))?;
                 let n = shaped.rows().num_rows() as u64;
                 let kept = crate::log::placed_as(placed, crate::txn::copied(&self.app.lake, &table, shaped, writer.rules(), id, &mut p.kept_bytes, &author));
                 crate::temp::SESSION.scope(self.named(), kept).await.map_err(&err)?;
                 n
             }
-            None => {
+            (Some(writer), None) => {
                 let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false, for_table: None, by: Some(author.clone()) };
                 let queued = crate::log::placed_as(placed, writer.put(rows, src)).await.map_err(|r| err(r.into()))?;
                 let n = queued.rows.rows().num_rows() as u64;
@@ -1843,6 +1859,7 @@ struct Copy {
     to: bool,
     format: String, // text, csv or binary
     lines: crate::pg_copy::Lines,
+    temporary: bool, // (into this session's temporary table: `copy_begun`)
 }
 
 impl Copy {
@@ -1877,7 +1894,7 @@ impl Copy {
             anyhow::bail!("COPY reads and writes the client's files: psql's \\copy, or COPY … TO STDOUT / FROM STDIN");
         }
         let (format, lines) = crate::pg_copy::options(&mut p, to)?;
-        Ok(Copy { table, columns, query, to, format, lines })
+        Ok(Copy { table, columns, query, to, format, lines, temporary: false })
     }
 
     /// The columns of `table` that a COPY FROM's fields fill, in order: its column list's, checked as an INSERT's are, or

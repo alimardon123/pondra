@@ -7051,8 +7051,8 @@ def copies():
     every result as `COPY (query) TO STDOUT (FORMAT binary)`, gets them as Arrow. `COPY FROM` reads
     the text format as Postgres 16 does (escapes, octal and hex, an escaped delimiter) and loads bytea
     in text and CSV; COPY TO piped back gives the rows; over HTTP the same COPYs are refused by name. The end marker `\\.` ends the data in any chunk, a blank CSV
-    line is a row, and a number out of its type's range is 22003. CSV's options, HEADER MATCH, and a quoted name
-    are as Postgres has them, and an option not taken is refused by name. A row past 64 MB is refused (54000) as it comes, and the
+    line is a row, and a number out of its type's range is 22003. CSV's options, HEADER MATCH, a quoted name and the session's
+    temporary table are as Postgres has them, and an option not taken is refused by name. A row past 64 MB is refused (54000) as it comes, and the
     connection goes on; 40 MB of rows in 64 KB frames loads every row."""
     import io, psycopg, adbc_driver_postgresql.dbapi as adbc
     lake, pg = new_lake(), A.port + 10
@@ -7178,7 +7178,8 @@ def copies():
                 cp.write(filler[i:i + (1 << 20)])
         big_rows = sorted(r[0] for r in c.execute("SELECT a FROM big").fetchall())
     big_ok = big_rows == sorted(f"row {i}" for i in range(10))
-    # A table's name as SQL writes one, a refused line's CONTEXT, and what COPY TO writes: each with Postgres 16's answer.
+    # A table's name as SQL writes one, this session's temporary table (over the lake's of its name, in a transaction too), a
+    # refused line's CONTEXT, and what COPY TO writes: each with Postgres 16's answer.
     with psycopg.connect(dsn, autocommit=True) as c:
         cur = c.cursor()
 
@@ -7201,7 +7202,13 @@ def copies():
         except psycopg.Error as e:
             context = (e.sqlstate, e.diag.context)
         named.append((context, ("22P04", 'COPY vv, line 2: "5"')))
-        named += [(written("COPY (SELECT a, b FROM co ORDER BY a) TO STDOUT WITH (FORMAT csv, HEADER)"), b'a,b\n"",\n"x,""y",z\n'),
+        c.execute("CREATE TEMP TABLE vv (a INT, b TEXT DEFAULT 'd')")
+        named.append((sent("COPY vv (a) FROM STDIN", "1\n", "SELECT * FROM vv"), [(1, "d")]))
+        with c.transaction():
+            named.append((sent("COPY vv FROM STDIN CSV", '2,""\n', "SELECT * FROM vv ORDER BY a"), [(1, "d"), (2, "")]))
+        c.execute("DROP TABLE vv")
+        named += [(c.execute("SELECT count(*) FROM vv").fetchone()[0], 2),
+                  (written("COPY (SELECT a, b FROM co ORDER BY a) TO STDOUT WITH (FORMAT csv, HEADER)"), b'a,b\n"",\n"x,""y",z\n'),
                   (written("COPY (SELECT a, b FROM co ORDER BY a) TO STDOUT CSV NULL 'z' FORCE QUOTE a"), b'"",z\n"x,""y","z"\n'),
                   (written("COPY (SELECT a, b FROM co ORDER BY a) TO STDOUT WITH (HEADER)"), b'a\tb\n\t\\N\nx,"y\tz\n')]
     named_ok = all(got_ == want_ for got_, want_ in named)
@@ -7298,7 +7305,7 @@ def copies():
     node.kill()
     checks = {"COPY FROM STDIN, text and CSV": (text_in, csv_in) == (1000, 1000),
               "COPY FROM's end marker, blank lines, out-of-range values and options as Postgres 16 answers them (rows, or the SQLSTATE with nothing written)": edge_ok,
-              "COPY by a quoted name, a name with its schema and one in capitals; a refused line's CONTEXT; "
+              "COPY by a quoted name, a name with its schema and one in capitals, and into the session's temporary table; a refused line's CONTEXT; "
               "what COPY TO writes in CSV and text with a header: as Postgres 16": named_ok,
               "COPY FROM over 32 MB: the 10 rows before \\. only, the rows after the marker in later chunks not read": big_ok,
               "COPY FROM a line of another width (22P04) or a value that isn't its type (22P02): refused, nothing written":
