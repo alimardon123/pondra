@@ -852,7 +852,10 @@ pub(crate) fn arrow_type(t: &Value) -> Result<DataType> {
         },
         Value::Object(o) => match o.get("type").and_then(Value::as_str) {
             Some("list") => DataType::List(field("element", &o["element-id"], &o["element"], o["element-required"].as_bool().unwrap_or(false))?),
-            Some("struct") => DataType::Struct(o["fields"].as_array().into_iter().flatten().map(|f| field(f["name"].as_str().unwrap_or_default(), &f["id"], &f["type"], f["required"].as_bool().unwrap_or(false))).collect::<Result<Vec<_>>>()?.into()),
+            Some("struct") => DataType::Struct(o["fields"].as_array().into_iter().flatten().map(|f| {
+                ensure!(f.get("initial-default").is_none_or(Value::is_null), "the field {} has a default for older rows (a v3 feature not read yet)", f["name"]);
+                field(f["name"].as_str().unwrap_or_default(), &f["id"], &f["type"], f["required"].as_bool().unwrap_or(false))
+            }).collect::<Result<Vec<_>>>()?.into()),
             Some("map") => {
                 let entries = Field::new("key_value", DataType::Struct(vec![field("key", &o["key-id"], &o["key"], true)?, field("value", &o["value-id"], &o["value"], o["value-required"].as_bool().unwrap_or(false))?].into()), false);
                 DataType::Map(Arc::new(entries), false)
