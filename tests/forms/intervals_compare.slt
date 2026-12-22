@@ -120,13 +120,13 @@ REFRESH MATERIALIZED VIEW span_means
 query TTI
 SELECT g, s::text, n FROM span_sums ORDER BY g
 ----
-a 36 days 02:00:00 2
+a 35 days 26:00:00 2
 b -1 mons +3 days 00:00:01 1
 c NULL 0
 
 query TTI
 SELECT g, a::text, n FROM span_means ORDER BY g
 ----
-a 18 days 01:00:00 2
+a 17 days 25:00:00 2
 b -1 mons +3 days 00:00:01 1
 c NULL 1
