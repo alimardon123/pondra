@@ -215,10 +215,10 @@ pub fn planned(logical: &datafusion::logical_expr::LogicalPlan, plan: &Arc<dyn E
 
 /// The columns a query names (`columns`), each with the table or view it is of: read off its plan as SQL made it, before
 /// any rule moved a filter or a column, where a column still has the name its query gave its relation (the relation's own,
-/// or its alias). `SELECT *` names every column; `count(*)` none. A statement's queries add theirs up: a read's (planned here,
-/// or as its share of a read spread over the nodes is planned here), and a write's source query's (an INSERT's rows, a MERGE's
-/// source, a CREATE TABLE … AS's query, a staged INSERT's), each planned by the node the statement asked, through the one
-/// call that plans a statement's own query (`engine::sql_from`, 12-11 audit L9).
+/// or its alias). `SELECT *` names every column its asker may read (`query::columns_told`); `count(*)` none. A statement's
+/// queries add theirs up: a read's (planned here, or as its share of a read spread over the nodes is planned here), and a
+/// write's source query's (an INSERT's rows, a MERGE's source, a CREATE TABLE … AS's query, a staged INSERT's), each planned
+/// by the node the statement asked, through the one call that plans a statement's own query (`engine::sql_from`, 12-11 audit L9).
 /// Worked out only within a statement's note, and outside its lock (12-10 audit L7).
 pub fn named_columns(logical: &datafusion::logical_expr::LogicalPlan) {
     if NOTE.try_with(|_| ()).is_err() {
@@ -245,7 +245,7 @@ fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collectio
             _ => None,
         };
         if let Some((by, s)) = scan {
-            relations.entry(by.clone()).or_default().push((crate::learned::name(&s.table_name), s.source.schema()));
+            relations.entry(by.clone()).or_default().push((crate::learned::name(&s.table_name), crate::query::columns_told(s)));
         }
         n.apply_expressions(|e| {
             e.apply(|e| {

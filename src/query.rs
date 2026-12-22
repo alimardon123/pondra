@@ -792,6 +792,15 @@ struct Guarded {
     rows: Option<crate::row_scan::Rows>, // (its grant's filter on its rows: step 6 piece 5b, `row_scan`)
 }
 
+/// The columns of `scan`'s table that a statement's history may name (`history::named_columns`): all of them, but of a table
+/// its asker reads in part those they may read or named themselves. A `*` is every column in a plan, the rest too.
+pub fn columns_told(scan: &datafusion::logical_expr::TableScan) -> SchemaRef {
+    let all = scan.source.schema();
+    let Ok(p) = datafusion::datasource::source_as_provider(&scan.source) else { return all };
+    let Some(g) = p.downcast_ref::<Guarded>().filter(|g| !matches!(g.columns, Some(None))) else { return all };
+    Arc::new(Schema::new(all.fields().iter().filter(|f| g.reads(f.name()) || names_column(&g.asked, f.name())).cloned().collect::<Vec<_>>()))
+}
+
 /// Does `sql` name `column` itself: a word of it, not inside a string?
 fn names_column(sql: &str, column: &str) -> bool {
     use datafusion::sql::sqlparser::tokenizer::Token;
