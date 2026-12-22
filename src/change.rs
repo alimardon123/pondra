@@ -67,13 +67,35 @@ enum Action {
 }
 
 impl Merge {
-    /// What it writes from, for column lineage (`column_lineage::write_of`): an upsert's query and the columns it names
-    /// (none: the table's in order); a MERGE's source read whole, its columns going to the target's of the same name.
-    pub(crate) fn fed_from(&self) -> (String, Option<Vec<String>>) {
-        match &self.upsert {
-            Some(u) => (u.query.clone(), Some(u.columns.clone())),
-            None => (format!("SELECT * FROM {}", self.source), None),
+    /// What it fills its target's columns from, for column lineage (`column_lineage::writes_of`): an upsert's query and what
+    /// its DO UPDATE sets; and each value a MERGE's clause sets or inserts, over the rows that clause reads.
+    pub(crate) fn fed_from(&self) -> Vec<crate::column_lineage::Write> {
+        use crate::column_lineage::Write;
+        let mine = format!("{} AS {}", crate::text::sql_name(&self.target), crate::text::quoted(&self.alias));
+        let sets = |set: &[(String, String)], from: &str| {
+            let (into, values): (Vec<String>, Vec<String>) = set.iter().cloned().unzip();
+            Write::of_values(&self.target, &into, &values, from)
+        };
+        if let Some(u) = &self.upsert {
+            let rows = crate::text::mentions(&u.query, "from").then(|| Write { target: self.target.clone(), query: u.query.clone(), into: u.columns.clone() });
+            let named = match u.columns.is_empty() {
+                true => String::new(),
+                false => format!("({})", u.columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", ")),
+            };
+            // (rows of VALUES come from no column: one says their types, and the statement is known by it, however many it has)
+            let one = match (&rows, crate::rules::rows::values_of(&u.parsed).and_then(|v| v.rows.first())) {
+                (None, Some(row)) => format!("VALUES {}", crate::text::print(row)),
+                _ => u.query.clone(),
+            };
+            let updated = u.update.as_ref().and_then(|(set, _)| sets(set, &format!("{mine} CROSS JOIN ({one}) AS excluded{named}")));
+            return rows.into_iter().chain(updated).collect();
         }
+        self.clauses.iter().filter_map(|c| match (&c.action, c.kind) {
+            (Action::Update(set), Kind::NotMatchedBySource) => sets(set, &mine),
+            (Action::Update(set), _) => sets(set, &format!("{mine} CROSS JOIN {}", self.source)),
+            (Action::Insert(columns, values), _) => Write::of_values(&self.target, columns, values, &self.source),
+            (Action::Delete, _) => None,
+        }).collect()
     }
 
     /// The columns an INSERT … ON CONFLICT is on, when it is one (`Upsert::on`): its conflict target, whose values the rows it

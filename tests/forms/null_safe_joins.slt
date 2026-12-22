@@ -1,0 +1,70 @@
+# A join that matches NULL to NULL beside a plain equality, which doesn't: in its ON, in the WHERE over it, and in the joins
+# it stands among. Postgres 16's answers.
+query II
+SELECT a.x, a.y FROM (VALUES (1, NULL::int), (2, 5)) a(x,y) JOIN (VALUES (1, NULL::int), (2, 5)) b(x,y) ON a.x IS NOT DISTINCT FROM b.x WHERE a.y = b.y
+----
+2 5
+
+query IIT
+SELECT a.x, a.y, c.z FROM (VALUES (1, NULL::int), (2, 5), (NULL, 5)) a(x,y) JOIN (VALUES (1, NULL::int), (2, 5), (NULL, 6)) b(x,y) ON a.x IS NOT DISTINCT FROM b.x JOIN (VALUES (NULL::int, 'n'), (5, 'f')) c(y,z) ON a.y = c.y ORDER BY 1,2,3
+----
+2 5 f
+NULL 5 f
+
+query IIT
+SELECT a.x, a.y, c.z FROM (VALUES (1, NULL::int), (2, 5), (NULL, 5)) a(x,y), (VALUES (1, NULL::int), (2, 5), (NULL, 6)) b(x,y), (VALUES (NULL::int, 'n'), (5, 'f')) c(y,z) WHERE a.x IS NOT DISTINCT FROM b.x AND a.y = c.y ORDER BY 1,2,3
+----
+2 5 f
+NULL 5 f
+
+query IIT
+SELECT a.x, a.y, c.z FROM (VALUES (1, NULL::int), (2, 5), (NULL, 5)) a(x,y) JOIN (VALUES (NULL::int, 'n'), (5, 'f')) c(y,z) ON a.y = c.y JOIN (VALUES (1, NULL::int), (2, 5), (NULL, 6)) b(x,y) ON a.x IS NOT DISTINCT FROM b.x ORDER BY 1,2,3
+----
+2 5 f
+NULL 5 f
+
+query IIT
+SELECT a.x, a.y, c.z FROM (VALUES (1, NULL::int), (2, 5), (NULL, 5)) a(x,y) JOIN ((VALUES (1, NULL::int), (2, 5), (NULL, 6)) b(x,y) JOIN (VALUES (NULL::int, 'n'), (5, 'f')) c(y,z) ON b.y IS NOT DISTINCT FROM c.y) ON a.x = b.x WHERE a.y = c.y OR a.y IS NULL ORDER BY 1,2,3
+----
+1 NULL n
+2 5 f
+
+query II
+SELECT a.x, a.y FROM (VALUES (1, NULL::int), (2, 5)) a(x,y) LEFT JOIN (VALUES (1, NULL::int), (2, 5)) b(x,y) ON a.x IS NOT DISTINCT FROM b.x WHERE a.y = b.y
+----
+2 5
+
+query III
+SELECT a.x, a.y, b.x FROM (VALUES (1, NULL::int), (2, 5)) a(x,y) LEFT JOIN (VALUES (1, NULL::int), (2, 5)) b(x,y) ON a.x IS NOT DISTINCT FROM b.x AND a.y = b.y ORDER BY 1
+----
+1 NULL NULL
+2 5 2
+
+query II
+SELECT x, y FROM (VALUES (1, NULL::int), (2, 5), (NULL, 7)) a(x,y) WHERE EXISTS (SELECT 1 FROM (VALUES (1, NULL::int), (2, 5), (NULL, 7)) b(x,y) WHERE a.x IS NOT DISTINCT FROM b.x AND a.y = b.y) ORDER BY 1
+----
+2 5
+NULL 7
+
+query II
+SELECT x, y FROM (VALUES (1, NULL::int), (2, 5), (NULL, 7)) a(x,y) WHERE NOT EXISTS (SELECT 1 FROM (VALUES (1, NULL::int), (2, 5), (NULL, 7)) b(x,y) WHERE a.x IS NOT DISTINCT FROM b.x AND a.y = b.y) ORDER BY 1
+----
+1 NULL
+
+query II
+SELECT x, y FROM (VALUES (1, NULL::int), (2, 5), (NULL, 7)) a(x,y) WHERE y IN (SELECT y FROM (VALUES (1, NULL::int), (2, 5), (NULL, 7)) b(x,y) WHERE a.x IS NOT DISTINCT FROM b.x) ORDER BY 1
+----
+2 5
+NULL 7
+
+query II
+SELECT * FROM (VALUES (1, NULL::int), (2, 5)) a(x,y) INTERSECT SELECT * FROM (VALUES (1, NULL::int), (2, 5)) b(x,y) ORDER BY 1
+----
+1 NULL
+2 5
+
+query II
+SELECT i.x, c.y FROM (SELECT x, y FROM (VALUES (1, NULL::int), (2, 5)) a(x,y) INTERSECT SELECT * FROM (VALUES (1, NULL::int), (2, 5)) b(x,y)) i JOIN (VALUES (NULL::int), (5)) c(y) ON i.y = c.y
+----
+2 5
+
