@@ -1488,7 +1488,7 @@ pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<
 /// `txn::write_changes`.
 pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<Outcome> {
     loop {
-        match queue_defining(lake, seq, pending, defined, puts, deletes).await?.await? {
+        match queue_defining(lake, seq, pending, defined, puts, deletes).await?.outcome().await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: pack again)
             o => return Ok(o),
         }
@@ -1498,12 +1498,12 @@ pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], d
 /// `submit_defining`'s flush, packed and queued in the log: its outcome is to be waited for (a transaction's commit in its turn
 /// of the lake's lock, `txn::write_changes`).
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-pub fn queue_defining<'a>(lake: &'a Lake, seq: &'a Sequencer, pending: &'a [Append], defined: &'a [(String, Arc<TableMeta>)], puts: &'a [(String, Vec<u8>)], deletes: &'a [String]) -> futures::future::BoxFuture<'a, Result<tokio::sync::oneshot::Receiver<Outcome>>> {
+pub fn queue_defining<'a>(lake: &'a Lake, seq: &'a Sequencer, pending: &'a [Append], defined: &'a [(String, Arc<TableMeta>)], puts: &'a [(String, Vec<u8>)], deletes: &'a [String]) -> futures::future::BoxFuture<'a, Result<crate::log::Queued>> {
     Box::pin(queue_defining_body(lake, seq, pending, defined, puts, deletes))
 }
 
 /// `queue_defining`'s body, as its box polls it.
-async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<tokio::sync::oneshot::Receiver<Outcome>> {
+async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<crate::log::Queued> {
     // (its rows met the UNIQUE constraints: `appends`. A write to a table GROUP BY views join holds their sources' appends
     // before it is packed, M18b2)
     let hold = crate::views::holding(lake, seq, pending).await?;
