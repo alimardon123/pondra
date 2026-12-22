@@ -14241,6 +14241,10 @@ mod tests {
             let rows = |sql: &'static str| in_session_rows(&app, "s", sql);
             assert_eq!(rows("SELECT * FROM tk ORDER BY id").await.unwrap(), "1 a\n2 b", "its own columns");
             assert_eq!(rows("SELECT t.* FROM tk AS t JOIN ta USING (id)").await.unwrap(), "1 a", "and through a join");
+            for sql in ["CREATE TEMP TABLE tj (id INT PRIMARY KEY, n INT)", "INSERT INTO tj VALUES (1, 5), (3, 7)"] {
+                in_session(&app, "s", sql).await.unwrap();
+            }
+            assert_eq!(rows("SELECT * FROM tk NATURAL JOIN tj").await.unwrap(), "1 a 5", "two keyed ones have only their own names in common");
             assert_eq!(rows("SELECT * FROM ta").await.unwrap(), "1 a", "an append table's, as before");
             assert_eq!(rows("SELECT id, _deleted IS NULL FROM tk ORDER BY id").await.unwrap(), "1 true\n2 true", "named, it is read");
             in_session(&app, "s", "DELETE FROM tk WHERE id = 1").await.unwrap();
