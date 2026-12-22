@@ -4715,7 +4715,12 @@ pub(crate) fn already_breaking(constraint: &str, table: &str, n: u64) -> String 
 async fn through_bucket_one(lake: &Arc<Lake>, stmt: Stmt, statement_job: &str, files: bool, scope: &crate::rights::Scope, author: Option<&crate::log::By>) -> Result<Value> {
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     let named = other.is_some().then(|| crate::auth::catalog_name(&stmt.table())); // (another database's, as its grants here name it)
-    let (stmt, target) = (stmt.on(table.clone()), other.unwrap_or_else(|| lake.clone())); // (a write to an attached lake goes to its leader)
+    // (a write to an attached lake goes to its leader, and keeps its table's name here, as `run_listed` hands it to `prepare`: by it
+    // a change names that table, and that lake's sequences, as its leader knows them, `change::for_leader`)
+    let (stmt, target) = match other {
+        Some(other) => (stmt, other),
+        None => (stmt.on(table.clone()), lake.clone()),
+    };
     crate::users::node_key_in_hand(&target).await;
     let Some(req) = prepare(lake, &target, &table, named.as_deref(), &stmt, statement_job, files, scope, author).await? else {
         return Ok(j!({"duplicate": true})); // (a retry: the write it asks is recorded already)
