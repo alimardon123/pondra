@@ -2430,6 +2430,14 @@ pub async fn can_follow_joined(lake: &Lake, table: &str) -> Result<()> {
     marked(lake, &reworked).await
 }
 
+/// A run that takes rows back out of `table` (a view's own run, `rerun::commit`) marks the GROUP BY views that rework
+/// groups of it to take markers first, as `can_follow` does for a change. Unlike `can_follow` it doesn't refuse what can't
+/// follow: a run can't wait for a streaming task to stop following the view, and every run would fail for good.
+pub(crate) async fn mark_followers(lake: &Lake, table: &str) -> Result<()> {
+    let (_, reworked) = follows(lake, table, true, true, &mut vec![]).await?;
+    marked(lake, &reworked).await
+}
+
 /// What follows `table` and can't take its rows' changes, and why: its views, what follows them
 /// (a flow: a row-by-row view's rows change as its source's do; a GROUP BY view's partial rows
 /// taken back arrive as new ones), and its tasks.

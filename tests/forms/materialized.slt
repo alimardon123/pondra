@@ -409,3 +409,38 @@ SELECT 'is', g, n FROM bool_is UNION ALL SELECT 'coalesce', g, n FROM bool_co
 ----
 coalesce true 2
 is true 2
+
+# (a GROUP BY of sums and counts over a view that runs again: a change of its source's rows that takes no row back must
+# reach it too, its sums and counts from the view that reworks the groups; before, the run failed for good and the rows stayed)
+statement ok
+CREATE TABLE raws (k INT, v DOUBLE)
+
+statement ok
+INSERT INTO raws VALUES (1, 1.0), (1, 2.0), (1, 3.0), (2, 10.0)
+
+statement ok
+CREATE MATERIALIZED VIEW lows AS SELECT k, median(v) AS m FROM raws GROUP BY k
+
+statement ok
+CREATE MATERIALIZED VIEW ups AS SELECT k % 2 AS p, sum(m) AS s, count(*) AS n FROM lows GROUP BY 1
+
+statement ok
+INSERT INTO raws VALUES (1, 4.0), (1, 5.0)
+
+statement ok
+REFRESH MATERIALIZED VIEW lows
+
+statement ok
+REFRESH MATERIALIZED VIEW ups
+
+query IR rowsort
+SELECT k, m FROM lows
+----
+1 3
+2 10
+
+query IRI rowsort
+SELECT p, s, n FROM ups
+----
+0 10 1
+1 3 1
