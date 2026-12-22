@@ -631,7 +631,7 @@ impl ScalarUDFImpl for Lists {
                 Kind::Sized | Kind::Repeated => {
                     fits(&self.name, &args.args, args.number_rows)?;
                     let n = args.number_rows;
-                    self.inner.invoke_with_args(args)?.into_array(n)?
+                    self.inner.invoke_with_args(padded(&self.name, args))?.into_array(n)?
                 }
                 kind => {
                     let args = match kind { Kind::Has => alike(args, false)?, Kind::Element | Kind::Slice => near(args), _ => args };
@@ -642,6 +642,24 @@ impl ScalarUDFImpl for Lists {
             Ok(out)
         })
     }
+}
+
+/// `lpad`'s and `rpad`'s arguments, a length below 0 as 0: both give the empty text (Postgres's). DataFusion's adds up a column's
+/// lengths as they are to make room for its answer, and one below 0 made it ask for more than there is: a panic.
+fn padded(name: &str, mut args: ScalarFunctionArgs) -> ScalarFunctionArgs {
+    if !matches!(name, "lpad" | "rpad" | "spark_lpad" | "spark_rpad") {
+        return args;
+    }
+    match args.args.get_mut(1) {
+        Some(ColumnarValue::Scalar(ScalarValue::Int64(Some(n)))) => *n = (*n).max(0),
+        Some(ColumnarValue::Array(a)) => {
+            if let Some(n) = a.as_primitive_opt::<Int64Type>().filter(|n| n.iter().flatten().any(|n| n < 0)) {
+                *a = Arc::new(n.unary::<_, Int64Type>(|n| n.max(0)));
+            }
+        }
+        _ => {}
+    }
+    args
 }
 
 /// The arguments as a search compares them (`pg_arrays::normal`: -0.0 is 0, and 24 hours are a day). Where the answer shows

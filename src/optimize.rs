@@ -1091,12 +1091,15 @@ fn floated(united: &DataType, types: &[&DataType]) -> DataType {
 /// A VALUES list whose column has a float in one row and a DECIMAL in another: the column is the widest float (`floated`),
 /// as in Postgres and DuckDB. DataFusion typed it a DECIMAL and cast each row to it; a row is read through that cast.
 fn values_floats(v: Values) -> Result<Transformed<LogicalPlan>> {
-    // (a value's name is nobody's: a rule before this one kept `1e14`'s)
-    let v = Values { schema: v.schema, values: v.values.into_iter().map(|row| row.into_iter().map(Expr::unalias).collect()).collect() };
     let width = v.schema.fields().len();
     let empty = DFSchema::empty();
     let column = |j: usize| v.schema.field(j).data_type().clone();
+    // (a value's name is nobody's: a rule before this one kept `1e14`'s)
     let bare = |e: &Expr, t: &DataType| -> Option<DataType> {
+        let e = match e {
+            Expr::Alias(a) => a.expr.as_ref(),
+            e => e,
+        };
         let e = match e {
             Expr::Cast(c) if c.field.data_type() == t => c.expr.as_ref(),
             e => e,
@@ -1120,7 +1123,7 @@ fn values_floats(v: Values) -> Result<Transformed<LogicalPlan>> {
     let values = v.values.into_iter().map(|row| row.into_iter().enumerate().map(|(j, e)| match &wanted[j] {
         Some(w) => {
             let t = v.schema.field(j).data_type();
-            let e = match e {
+            let e = match e.unalias() {
                 Expr::Cast(c) if c.field.data_type() == t => *c.expr,
                 e => e,
             };
@@ -1250,17 +1253,30 @@ impl OptimizerRule for Seconds {
             Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::Utf8View(Some(s)) | ScalarValue::LargeUtf8(Some(s)), _) => seconds(s).map(|s| Box::new(Expr::Literal(ScalarValue::Utf8(Some(s)), None))),
             _ => None,
         };
-        plan.map_expressions(|e| e.transform_up(|e| Ok(match e {
-            Expr::Cast(mut c) if matches!(c.field.data_type(), DataType::Timestamp(..)) => match fixed(&c.expr) {
-                Some(l) => { c.expr = l; Transformed::yes(Expr::Cast(c)) }
-                None => Transformed::no(Expr::Cast(c)),
-            },
-            Expr::TryCast(mut c) if matches!(c.field.data_type(), DataType::Timestamp(..)) => match fixed(&c.expr) {
-                Some(l) => { c.expr = l; Transformed::yes(Expr::TryCast(c)) }
-                None => Transformed::no(Expr::TryCast(c)),
-            },
-            e => Transformed::no(e),
-        })))
+        let bare = |e: &Expr| match e {
+            Expr::Cast(c) if matches!(c.field.data_type(), DataType::Timestamp(..)) => fixed(&c.expr).is_some(),
+            Expr::TryCast(c) if matches!(c.field.data_type(), DataType::Timestamp(..)) => fixed(&c.expr).is_some(),
+            _ => false,
+        };
+        let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan); // (a column keeps the name its text gave it)
+        plan.map_expressions(|e| {
+            if !any_in(&e, &mut |e| bare(e)) {
+                return Ok(Transformed::no(e));
+            }
+            let name = names.save(&e);
+            let t = e.transform_up(|e| Ok(match e {
+                Expr::Cast(mut c) if matches!(c.field.data_type(), DataType::Timestamp(..)) => match fixed(&c.expr) {
+                    Some(l) => { c.expr = l; Transformed::yes(Expr::Cast(c)) }
+                    None => Transformed::no(Expr::Cast(c)),
+                },
+                Expr::TryCast(mut c) if matches!(c.field.data_type(), DataType::Timestamp(..)) => match fixed(&c.expr) {
+                    Some(l) => { c.expr = l; Transformed::yes(Expr::TryCast(c)) }
+                    None => Transformed::no(Expr::TryCast(c)),
+                },
+                e => Transformed::no(e),
+            }))?;
+            Ok(t.update_data(|e| name.restore(e)))
+        })
     }
 }
 

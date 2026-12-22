@@ -150,6 +150,10 @@ impl Runs for Less {
         less(plan, self.watched)
     }
 
+    fn over_alike(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+        Ok(Some(Arc::new(Less { plan: plan.clone(), says: self.says.clone(), watched: self.watched })))
+    }
+
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         shown.execute(partition, context)
     }
@@ -278,6 +282,7 @@ mod tests {
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::execution::SessionStateBuilder;
+    use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::physical_expr::expressions::col;
     use datafusion::physical_expr::PhysicalSortExpr;
     use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
@@ -286,6 +291,7 @@ mod tests {
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+    use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
     use datafusion::prelude::{SessionConfig, SessionContext};
 
     fn text(plan: &Arc<dyn ExecutionPlan>) -> String {
@@ -331,6 +337,29 @@ mod tests {
             let (_, plan) = answered(&theirs, &sql).await;
             assert!(!sorts_by(&plan, keys), "DataFusion sorts by each column now: {sql}\n{plan}");
         }
+    }
+
+    /// A step made anew over inputs that say what they did says what it did, to the pointer: that is how the steps above
+    /// see that they need not work theirs out again (3% of planning a TPC-DS query, 12-22).
+    #[tokio::test]
+    async fn a_step_over_inputs_that_say_the_same_says_the_same() -> Result<()> {
+        let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(1), Arc::new(RuntimeEnv::default()));
+        const SIDE: &str = "(SELECT v, v % 3 AS k, 'x' AS kind FROM generate_series(1, 9) AS t(v) WHERE v % 2 = 1)";
+        let plan = ctx.sql(&format!("SELECT b.kind, a.v FROM {SIDE} a LEFT JOIN {SIDE} b ON b.k = a.v ORDER BY b.kind, a.v")).await?.create_physical_plan().await?;
+        let keep = || ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep);
+        let mut seen = 0;
+        plan.apply(|p| {
+            if ShownExec::is(p).is_some() {
+                let anew = p.children().into_iter().map(|c| c.clone().replace_children(c.children().into_iter().cloned().collect(), keep()));
+                let again = replace_children_if_necessary(p.clone(), anew.collect::<Result<_>>()?)?;
+                assert!(ShownExec::is(&again).is_some() && !Arc::ptr_eq(&again, p), "{}", text(&plan));
+                assert!(Arc::ptr_eq(again.properties(), p.properties()), "{}", text(&plan));
+                seen += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert!(seen > 0, "{}", text(&plan));
+        Ok(())
     }
 
     /// A top-N's sort stays where DataFusion makes a join anew as it places the sorts, by a key order its parent has. (Left
