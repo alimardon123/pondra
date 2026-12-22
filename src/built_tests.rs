@@ -1712,6 +1712,7 @@ mod replica {
     async fn a_new_leader_reads_what_it_recovered() -> anyhow::Result<()> {
         let url = format!("memory://recovered-{}", uuid::Uuid::new_v4().simple());
         let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        lake.cat.commit(vec![("m".into(), crate::store::json(&["me"]))], &[]).await?; // (its followers: with none listed no copy counts, invariant 532)
         let (at, n, before) = (lake.cat.committed(), lake.cat.get::<u64>("n").await?.unwrap_or(1), lake.visible());
         let held = ReplicaLog::open(std::env::temp_dir().join(format!("pondra-recovered-{}", uuid::Uuid::new_v4().simple())))?;
         for i in 1..=3 {
