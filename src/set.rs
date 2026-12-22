@@ -1309,7 +1309,7 @@ mod tests {
     /// otherwise beside one is refused still.
     #[tokio::test]
     async fn a_write_s_placeholders_are_placeholders_in_every_dialect() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
             for d in ["mysql", "hive", "postgresql"] {
                 set(&s, DIALECT, d.into()).unwrap();
@@ -1330,7 +1330,7 @@ mod tests {
     /// holds a write's words; a write after another statement or a comment is still read, and refused.
     #[tokio::test]
     async fn only_a_text_with_a_write_is_parsed_for_the_sessions_dialect() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
             set(&s, DIALECT, "mysql".into()).unwrap();
             for sql in ["SELECT name FROM t WHERE name = 'a'", "SET ack = 'durable'", "CREATE TABLE u (a INT);", "SELECT 1; SELECT 2", "SELECT 'a; DELETE FROM t'", "SELECT 1; -- b; DELETE FROM t\nSELECT 2"] {
