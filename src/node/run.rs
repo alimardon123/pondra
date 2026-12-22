@@ -1554,4 +1554,91 @@ mod tests {
         assert_eq!((wire.heard('Z').await, wire.heard('Z').await), ("C COMMIT, Z I".to_string(), "FATAL 57P05, end".to_string()));
         wire.close();
     }
+
+    /// A Bind that says some of its values' formats, or some of its columns', and not all is refused (08P01): one says none,
+    /// one for them all, or each.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bind_with_too_few_formats_is_refused() {
+        let mut wire = Wire::open().await;
+        let one = [0u8, 0, 0, 1, b'1']; // (a value: its length, then `1`)
+        let values = [&[0u8; 2][..], &2u16.to_be_bytes(), &[0; 4], &3u16.to_be_bytes(), &one, &one, &one, &[0; 2]].concat();
+        let columns = [&[0u8; 6][..], &2u16.to_be_bytes(), &[0; 4]].concat();
+        wire.holds([
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![parse("", "SELECT $1::int, $2::int, $3::int", &[]), ('B', values), execute("", 0), SYNC], "1, E 08P01, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            (vec![parse("", "SELECT 1, 2, 3", &[]), ('B', columns), execute("", 0), SYNC], "1, E 08P01, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A cancel request ends whichever COPY … FROM STDIN of a Query waits for its client, not the first alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancel_request_ends_a_querys_second_copy() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        wire.send(&[query("COPY t FROM STDIN; COPY t FROM STDIN"), data("1\n"), DONE]).await;
+        assert_eq!((wire.heard('C').await.as_str(), wire.heard('G').await.as_str()), ("G, C COPY 1", "G"));
+        wire.cancel().await;
+        assert_eq!(wire.heard('Z').await, "E 57014, Z I");
+        wire.close();
+    }
+
+    /// Each DEALLOCATE of a Query lets its own statement go.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_deallocate_of_a_query_lets_its_statement_go() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![parse("a", "SELECT 1", &[]), parse("b", "SELECT 2", &[]), SYNC], "1, 1, Z I"),
+            (vec![query("DEALLOCATE a; DEALLOCATE b")], "C DEALLOCATE, C DEALLOCATE, Z I"),
+            (vec![bind("", "b"), SYNC], "E 26000, Z I"),
+            (vec![bind("", "a"), SYNC], "E 26000, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A session whose client hasn't sent its Sync yet isn't idle, however long that takes: `idle_session_timeout` counts from
+    /// a ReadyForQuery.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_that_waits_for_its_sync_isnt_idle() {
+        let mut wire = Wire::open().await;
+        wire.send(&[query("SET idle_session_timeout = '200ms'"), parse("", "SELECT 1", &[]), FLUSH]).await;
+        assert_eq!(wire.heard('1').await, "C SET, Z I, 1");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        wire.send(&[bind("", ""), execute("", 0), SYNC]).await;
+        assert_eq!(wire.heard('Z').await, "2, D 1, C SELECT 1, Z I");
+        wire.close();
+    }
+
+    /// A message shorter than its fields isn't read on into the next one, which came with it: its client is told, not left
+    /// waiting for the answer to a Sync that was read as a row count.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_message_shorter_than_its_fields_isnt_read_on_into_the_next() {
+        let mut wire = Wire::open().await;
+        wire.send(&[('E', vec![0]), SYNC]).await;
+        assert_eq!(wire.heard('Z').await, "FATAL 08P01, end");
+        wire.close();
+    }
+
+    /// COMMIT AND CHAIN commits and ROLLBACK AND CHAIN rolls back, each beginning the next transaction at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_chained_commit_commits_and_a_chained_rollback_rolls_back() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        wire.holds([
+            (vec![query("BEGIN; INSERT INTO t VALUES (1)")], "C BEGIN, C INSERT 0 1, Z T"),
+            (vec![query("COMMIT AND CHAIN")], "C COMMIT, Z T"),
+            (vec![query("INSERT INTO t VALUES (2)")], "C INSERT 0 1, Z T"),
+            (vec![query("ROLLBACK AND CHAIN")], "C ROLLBACK, Z T"),
+            (vec![query("COMMIT")], "C COMMIT, Z I"),
+            (vec![query("SELECT a FROM t")], "T, D 1, C SELECT 1, Z I"),
+        ]).await;
+        wire.close();
+    }
 }
