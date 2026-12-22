@@ -356,6 +356,16 @@ pub async fn lakes_kept(folder: &str, reaches: Option<&crate::reaches::Reaches>)
     Ok(out)
 }
 
+/// The dropped lake at `dir` deleted if its time is up at `now`, and whether it was. Its mark is read here, just before: a
+/// sweep that listed the marks and then deleted each lake in turn, minutes for a big one, deleted a database undropped, or
+/// dropped with PURGE and made again, in between (12-22 hunt G2).
+pub async fn let_go_if_due(dir: &str, now: u64, reaches: Option<&crate::reaches::Reaches>) -> Result<bool> {
+    match lake_kept(dir, reaches).await? {
+        Some(k) if now >= k.until() => crate::ddl::delete_lake(dir, reaches).await.map(|_| true),
+        _ => Ok(false),
+    }
+}
+
 /// `pondra serve`'s sweep: the dropped databases in `folder` whose time is up at `now`, deleted. The names let go. (The
 /// server's own folder, reached as the environment says.)
 pub async fn sweep_lakes(folder: &str, now: u64) -> Vec<String> {
@@ -365,8 +375,9 @@ pub async fn sweep_lakes(folder: &str, now: u64) -> Vec<String> {
         vec![]
     });
     for (name, dir, _) in kept.into_iter().filter(|(_, _, k)| now >= k.until()) {
-        match crate::ddl::delete_lake(&dir, None).await {
-            Ok(()) => gone.push(name),
+        match let_go_if_due(&dir, now, None).await {
+            Ok(true) => gone.push(name),
+            Ok(false) => {}
             Err(e) => eprintln!("letting dropped database {name} go ({dir}): {e:#}"),
         }
     }
@@ -665,6 +676,7 @@ mod tests {
         let out = run(&home, "UNDROP DATABASE b").await.unwrap();
         assert_eq!(out["undropped"], true, "{out}");
         assert_eq!(lake_kept(&at("b"), None).await.unwrap(), None);
+        assert!(!let_go_if_due(&at("b"), kept.until(), None).await.unwrap(), "undropped since a sweep listed it: a database again");
         let back = home.attached.read().unwrap().iter().find(|(n, _)| n == "b").map(|(_, l)| l.clone()).expect("attached again");
         assert!(back.cat.get::<Value>(&crate::store::table_key("t")).await.unwrap().is_some(), "with its tables");
         let again = format!("{:#}", run(&home, "UNDROP DATABASE b").await.unwrap_err());

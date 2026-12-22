@@ -15351,6 +15351,55 @@ mod tests {
         .await
     }
 
+    /// 12-22 hunt G1: a log segment whose rows are all in files may go while a backup or a branch is made (a pin keeps files,
+    /// not the log), and is no loss: neither fails for it, though an idle table's old mark is before it. One that holds rows
+    /// no file has is needed, and one that went is said so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_backup_or_branch_needs_only_the_log_its_tables_need() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE idle (a BIGINT)").await.unwrap(); // (its mark stays before what follows)
+            crate::write::create_table(&app.lake, "t", r#"{"columns": [["a", "Int64"], ["s", "Utf8"]]}"#).await.unwrap();
+            // (two segments with their rows in objects: past what one holds inline)
+            let wide = |n: i64| format!("INSERT INTO t VALUES {}", (0..n).map(|i| format!("({i}, '{}')", uuid::Uuid::new_v4().simple().to_string().repeat(8))).collect::<Vec<_>>().join(", "));
+            run_sql(&app, &node, &wide(500)).await.unwrap();
+            app.tier_all(0).await.unwrap();
+            run_sql(&app, &node, &wide(400)).await.unwrap();
+            let log = app.lake.cat.segments(&crate::store::seg_key(1), "s0").await.unwrap();
+            let of_t: Vec<String> = log.iter().filter(|(_, s)| s.parts.contains_key("t")).map(|(_, s)| s.path.clone()).collect();
+            let [tiered, waiting] = of_t.try_into().unwrap();
+            assert!(!tiered.is_empty() && !waiting.is_empty(), "their rows are in objects");
+            let gone = async |path: &str| object_store::ObjectStoreExt::delete(&app.lake.store, &object_store::path::Path::from(path)).await.unwrap();
+            let branch = async || {
+                let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
+                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+                let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
+                let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+                crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.map(|_| branch)
+            };
+            let backup = async || {
+                let dir = std::env::temp_dir().join(format!("pondra-log-{}", uuid::Uuid::new_v4().simple()));
+                crate::ext::scope(true, run_sql(&app, &node, &format!("BACKUP DATABASE TO '{}'", dir.display()))).await.map(|_| dir)
+            };
+            gone(&tiered).await; // (as the log's expiry lets it go once its rows are in files)
+            let made = branch().await.unwrap();
+            let logs: Vec<String> = made.cat.segments(&crate::store::seg_key(1), "s0").await.unwrap().iter().map(|(_, s)| s.path.clone()).filter(|p| !p.is_empty()).collect();
+            assert_eq!(logs, [waiting.clone()], "its log starts after the segment that went");
+            let dir = backup().await.unwrap();
+            assert!(dir.join(&waiting).exists() && !dir.join(&tiered).exists());
+            std::fs::remove_dir_all(dir).unwrap();
+            gone(&waiting).await;
+            for failed in [branch().await.err(), backup().await.err()] {
+                let failed = format!("{:#}", failed.expect("rows that are nowhere else"));
+                assert!(failed.contains(&waiting), "{failed}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// 12-22 hunt C4: a keyed table's past goes with it into a branch, whose entry names its history files in the base, and into a
     /// backup, which holds them; a branch WITH NO DATA begins one of its own. They were named and not there: an AT failed, and
     /// once enough of them were to be merged, every round's upkeep of the table with it.

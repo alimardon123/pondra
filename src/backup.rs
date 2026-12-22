@@ -525,12 +525,22 @@ async fn paths(lake: &Lake, cat: &BTreeMap<String, Bytes>) -> Result<BTreeMap<St
             out.insert(p, w);
         }
     }
-    let floor = all.iter().map(|(_, m)| m.tiered).min().unwrap_or(0);
+    let marks = marks(&all);
     for (k, v) in cat.range("s/".to_string().."s0".to_string()) {
         let seg: Segment = serde_json::from_slice(v).with_context(|| k.clone())?;
-        segment_objects(&seg, k[2..].parse::<u64>().unwrap_or(0) > floor, &mut out);
+        segment_objects(&seg, crate::log::holds_rows(&seg, k[2..].parse()?, |t| marks.get(t).copied()), &mut out);
     }
     Ok(out)
+}
+
+/// How far each table is tiered: its log's rows after that are in no file yet (`log::holds_rows`). A name twice, a table made
+/// again after a drop kept to be undropped, counts from the older.
+fn marks(tables: &[(String, TableMeta)]) -> BTreeMap<&str, u64> {
+    let mut out = BTreeMap::new();
+    for (name, m) in tables {
+        out.entry(name.as_str()).and_modify(|at: &mut u64| *at = m.tiered.min(*at)).or_insert(m.tiered);
+    }
+    out
 }
 
 /// Every table entry of a catalog, by its name: the live ones, and those kept to be undropped (and their `$deleted`).
@@ -587,7 +597,7 @@ fn file_objects(f: &DataFile, w: Wanted, out: &mut impl Extend<(String, Wanted)>
     }));
 }
 
-/// A segment's objects: its rows (when not inline: needed while a table hasn't tiered past it), and
+/// A segment's objects: its rows (when not inline: needed while a table they are of hasn't tiered past it), and
 /// the files a file commit named, which only the log's readers read.
 fn segment_objects(seg: &Segment, needed: bool, out: &mut BTreeMap<String, Wanted>) {
     if !seg.path.is_empty() {
@@ -631,7 +641,8 @@ async fn placed(source: &Lake, snap: &BTreeMap<String, Bytes>, target: &Store) -
             (e.1.needed, e.1.log, e.1.bytes) = (e.1.needed | w.needed, e.1.log | w.log, e.1.bytes.max(w.bytes)); // (a table's file a log segment names too)
         }
     };
-    let floor = tables(snap)?.iter().map(|(_, m)| m.tiered).min().unwrap_or(0);
+    let all = tables(snap)?;
+    let marks = marks(&all);
     for (k, v) in snap {
         if own(k) {
             continue;
@@ -658,7 +669,7 @@ async fn placed(source: &Lake, snap: &BTreeMap<String, Bytes>, target: &Store) -
             "s" => {
                 let mut seg: Segment = serde_json::from_slice(v).with_context(|| k.clone())?;
                 let mut objects = BTreeMap::new();
-                segment_objects(&seg, k[2..].parse::<u64>().unwrap_or(0) > floor, &mut objects);
+                segment_objects(&seg, crate::log::holds_rows(&seg, k[2..].parse()?, |t| marks.get(t).copied()), &mut objects);
                 want(objects.into_iter().collect());
                 for filed in seg.files.values_mut() {
                     filed.added.iter_mut().chain(filed.removed.iter_mut()).chain(filed.deleted.iter_mut().map(|(f, _)| f)).for_each(placed_file);
@@ -793,7 +804,11 @@ async fn folder_of(from: &Lake, to: &Store, folder: &str) -> Result<(u64, u64)> 
     let changed: Vec<_> = theirs.iter().filter(|o| mine.get(&o.location.to_string()).is_none_or(|m| m.size != o.size || m.last_modified < o.last_modified)).collect();
     let (mut copied, mut bytes) = (0, 0);
     for o in changed {
-        let body = from.store.get(&o.location).await?.bytes().await?;
+        let body = match from.store.get(&o.location).await {
+            Ok(got) => got.bytes().await?,
+            Err(object_store::Error::NotFound { .. }) => continue, // (deleted since it was listed)
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("reading {} of {}", o.location, from.url))),
+        };
         to.put(&o.location, body.into()).await.with_context(|| format!("writing {}", o.location))?;
         (copied, bytes) = (copied + 1, bytes + o.size);
     }

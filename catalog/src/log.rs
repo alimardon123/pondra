@@ -1918,6 +1918,10 @@ pub async fn backlog(lake: &Lake, after: u64, upto: Option<u64>) -> Result<BTree
     waiting(lake, after, upto, |_| None).await
 }
 
+/// Does segment `n` hold rows that a table hasn't tiered past (`mark`: a table's; None: there is no such table)? The log
+/// keeps every such segment (`tier::expire`); any other may go at any moment, though an idle table's old mark is before it.
+pub fn holds_rows(seg: &Segment, n: u64, mark: impl Fn(&str) -> Option<u64>) -> bool { seg.parts.keys().any(|t| mark(t).is_some_and(|m| n > m)) }
+
 /// `backlog`, each table's from its own mark (`mark`: its `tiered`, the segment its files hold the log to): the rows
 /// still to tier. A table's rows at or below its mark are in its files already, so a table whose mark is above `after`
 /// isn't counted for them; one with no mark counts from `after`.

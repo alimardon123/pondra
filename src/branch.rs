@@ -642,11 +642,9 @@ pub async fn pins(lake: &Lake) -> Result<Option<(u64, u64)>> {
 pub async fn sweep(lake: &Lake) -> Result<()> {
     let now = crate::log::now_ms();
     for (key, p) in lake.cat.scan::<Pin>("pn/", "pn0").await? {
-        if crate::undrop::lake_kept(&p.lake, Some(&lake.node.reaches)).await.ok().flatten().is_some_and(|k| now >= k.until()) {
-            if let Err(e) = crate::ddl::delete_lake(&p.lake, Some(&lake.node.reaches)).await {
-                eprintln!("letting dropped branch {} go: {e:#}", p.lake);
-                continue;
-            }
+        if let Err(e) = crate::undrop::let_go_if_due(&p.lake, now, Some(&lake.node.reaches)).await {
+            eprintln!("letting dropped branch {} go: {e:#}", p.lake);
+            continue;
         }
         if p.at_ms + 3_600_000 < now && !crate::ddl::has_catalog(&p.lake, Some(&lake.node.reaches)).await.unwrap_or(true) {
             lake.cat.commit(vec![], &[key]).await?;
@@ -766,7 +764,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         };
         Some(crate::rules::whole::tables_of(&rules)) // (one that won't read fails below)
     }).flatten().collect();
-    let (mut tables, mut tiered) = (0, end);
+    let (mut tables, mut tiered, mut marks) = (0, end, BTreeMap::new());
     for (k, v) in &snap {
         let (prefix, name) = k.split_once('/').map_or((k.as_str(), ""), |(p, n)| (p, n));
         match prefix {
@@ -790,6 +788,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 // (what the base deletes, publishes and shares is the base's: never the branch's)
                 (meta.garbage, meta.garbage_deletes, meta.replaced, meta.shares, meta.publish) = Default::default();
                 tiered = tiered.min(meta.tiered);
+                marks.insert(name, meta.tiered);
                 tables += usize::from(!totals.contains(k));
                 puts.push((k.clone(), json(&meta)));
             }
@@ -813,31 +812,45 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         puts.push((key, json(&crate::users::User { superuser: true, ..record.clone() })));
     }
     // The base's log after the oldest table's files, copied with its segment numbers: rows not
-    // yet in any file (seconds of them), with their ids and versions.
-    let mut objects = vec![];
+    // yet in any file (seconds of them), with their ids and versions. First: a pin doesn't keep the log, which lets a segment
+    // go once its rows are in files. One with none of these tables' rows left (`log::holds_rows`) may be gone already: then
+    // the branch's log starts after it, but for the segments that do hold some.
+    let (mut segments, mut log) = (vec![], vec![]);
     if m.data {
         for (k, v) in snap.range(crate::store::seg_key(tiered + 1)..crate::store::seg_key(next)) {
             let mut seg: crate::store::Segment = serde_json::from_slice(v).with_context(|| k.clone())?;
+            let n: u64 = k[2..].parse()?;
+            let needed = crate::log::holds_rows(&seg, n, |t| marks.get(t).copied());
             seg.files.values_mut().for_each(|f| f.added.iter_mut().chain(f.removed.iter_mut()).chain(f.deleted.iter_mut().map(|(d, _)| d)).for_each(|d| rebase_file(d, &id)));
             match seg.path.is_empty() {
                 true => {
                     // (inline rows in the catalog; a file commit has none)
-                    let data = crate::store::data_key(k[2..].parse()?);
+                    let data = crate::store::data_key(n);
                     match snap.get(&data) {
-                        Some(v) => puts.push((data, v.to_vec())),
+                        Some(v) => segments.push((n, needed, data, v.to_vec())),
                         None => ensure!(seg.parts.is_empty(), "{data} of {} is missing", m.base),
                     }
                 }
-                false => objects.push(seg.path.clone()),
+                false => log.push((seg.path.clone(), n, needed)),
             }
-            puts.push((k.clone(), json(&seg)));
+            segments.push((n, needed, k.clone(), json(&seg)));
         }
     }
-    // The workspace's files (their current versions): a project's code, as the base has it.
-    objects.extend(workspace(&base).await?);
-    objects.extend(crate::extension::files(&snap)); // (and each installed extension's file, as its record names it)
     use futures::{StreamExt, TryStreamExt};
-    futures::stream::iter(objects).map(|p| copy(&base, lake, p)).buffer_unordered(16).try_collect::<Vec<_>>().await?;
+    // (each object with its segment, if it is one's, and whether the branch can do without it)
+    let copy_all = |objects: Vec<(String, u64, bool)>| {
+        let base = &base;
+        futures::stream::iter(objects).map(move |(path, n, needed)| async move {
+            let there = copy(base, lake, &path).await?;
+            ensure!(there || !needed, "{path} of {} went as it was copied: make the branch again", base.url);
+            Ok::<_, anyhow::Error>(if there { 0 } else { n })
+        }).buffer_unordered(16).try_fold(0, |gone: u64, n| async move { Ok(gone.max(n)) })
+    };
+    let from = copy_all(log).await?;
+    puts.extend(segments.into_iter().filter(|(n, needed, _, _)| *needed || *n > from).map(|(_, _, k, v)| (k, v)));
+    // The workspace's files (their current versions): a project's code, as the base has it. One deleted since is left out.
+    let files = workspace(&base).await?.into_iter().map(|p| (p, 0, false));
+    copy_all(files.chain(crate::extension::files(&snap).into_iter().map(|p| (p, 0, true))).collect()).await?; // (and each installed extension's file, as its record names it)
     let n = next.max(lake.cat.get::<u64>("n").await?.unwrap_or(0));
     puts.push(("n".into(), json(&n)));
     puts.push(("b".into(), json(&block.max(lake.cat.get::<u64>("b").await?.unwrap_or(0)))));
@@ -952,12 +965,16 @@ async fn workspace(base: &Lake) -> Result<Vec<String>> {
     Ok(all.into_iter().map(|o| o.location.to_string()).filter(|p| ![crate::files::VERSIONS, crate::files::DELETED].iter().any(|d| p.starts_with(d))).collect())
 }
 
-async fn copy(from: &Lake, to: &Lake, path: String) -> Result<()> {
-    let bytes = from.store.get(&object_store::path::Path::from(path.as_str())).await?.bytes().await?;
-    match to.store.put(&object_store::path::Path::from(path.as_str()), bytes.into()).await {
-        Ok(_) => Ok(()),
-        Err(e) => Err(anyhow::Error::new(e).context(format!("copying {path}"))),
-    }
+/// `from`'s object at `path`, put at the same path of `to`. False: there is none.
+async fn copy(from: &Lake, to: &Lake, path: &str) -> Result<bool> {
+    let at = object_store::path::Path::from(path);
+    let bytes = match from.store.get(&at).await {
+        Ok(got) => got.bytes().await?,
+        Err(object_store::Error::NotFound { .. }) => return Ok(false),
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("reading {path}"))),
+    };
+    to.store.put(&at, bytes.into()).await.with_context(|| format!("copying {path}"))?;
+    Ok(true)
 }
 
 /// `DROP DATABASE` of a branch: its pins in its bases go once its lake has.
