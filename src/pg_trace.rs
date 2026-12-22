@@ -60,7 +60,7 @@ struct Whole {
 
 /// The first character of an item's name when the item has no name of its own (an expression, which Postgres names by
 /// its function or gives `?column?`). No identifier holds a NUL, so a lookup never finds such a name; the text follows it.
-const UNNAMED: char = '\0';
+pub(crate) const UNNAMED: char = '\0';
 
 /// A Postgres type the lake holds as text, which the port names: the `sql_types` a table keeps ("uuid", "json", "jsonb",
 /// "varchar(n)"), and a named enum type a column is of. A column of one is sent as that type, so drivers hand its values

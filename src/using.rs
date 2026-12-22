@@ -63,30 +63,37 @@ fn looks(s: &Statement) -> bool {
 async fn written(front: &(dyn Front + 'static), s: &mut Statement) -> Result<bool> {
     let mut told = Told::default();
     for (name, cols) in crate::pg_trace::known(front, s).await {
-        let Some(cols) = cols else { continue };
+        // (the trace of a view has its columns as its query writes them: with one that has no name, `COLUMNS(…)` among them,
+        // or two of one name, which the view names apart, it is as one the catalog hasn't)
+        let mut seen = HashSet::new();
+        let Some(cols) = cols.filter(|cols| cols.iter().all(|(c, ..)| !c.starts_with(crate::pg_trace::UNNAMED) && seen.insert(c.clone()))) else { continue };
         let types = Front::types(front, &name).await;
-        let typed = |c: String| if c.starts_with('\0') { Col::default() } else { (c.clone(), types.get(&c).cloned().unwrap_or_default()) }; // (a view's column with no name of its own)
-        told.tables.insert(name, cols.into_iter().map(|(c, ..)| typed(c)).collect());
+        let typed = |(c, ..): (String, _, _)| {
+            let t = types.get(&c).cloned().unwrap_or_default();
+            (c, t)
+        };
+        told.tables.insert(name, cols.into_iter().map(typed).collect());
     }
     let (mut out, mut wrote) = rewrite(s, &told);
-    if wrote.wanting {
-        for relation in wrote.unknown {
-            let ask = crate::asks::Ask::Maybe(format!("SELECT * FROM {relation} LIMIT 0"));
-            let cols = crate::asks::answer(front, ask).await.unwrap_or_default();
-            if let Some(table) = cols.first().map(|c| c.table.clone()) {
-                told.asked.insert(relation, (table, cols.into_iter().map(|c| (c.name, c.sql_type)).collect()));
+    if wrote.wanting || wrote.refused.is_some() {
+        // (a refusal stands on what each relation answers its asker: one it may not read is refused by the planner, and none
+        // of its columns told)
+        let (refused, mut answered) = (wrote.refused.is_some(), true);
+        for (name, text) in wrote.relations {
+            if (refused || !told.tables.contains_key(&name)) && !told.asked.contains_key(&text) {
+                let ask = crate::asks::Ask::Maybe(format!("SELECT * FROM {text} LIMIT 0"));
+                let cols = crate::asks::answer(front, ask).await.unwrap_or_default();
+                told.tables.remove(&name);
+                match cols.first().map(|c| c.table.clone()) {
+                    Some(table) => drop(told.asked.insert(text, (table, cols.into_iter().map(|c| (c.name, c.sql_type)).collect()))),
+                    None => answered = false,
+                }
             }
         }
         (out, wrote) = rewrite(s, &told);
-    }
-    if let Some(refused) = wrote.refused {
-        // (a table its asker may not read is refused first, by the planner, and none of its columns told)
-        for table in wrote.tables {
-            if Front::ask(front, &format!("SELECT * FROM {table} LIMIT 0")).await.is_err() {
-                return Ok(false);
-            }
+        if let Some(why) = wrote.refused.take().filter(|_| answered) {
+            return Err(why);
         }
-        return Err(refused);
     }
     if wrote.changed {
         *s = out;
@@ -104,7 +111,7 @@ type Col = (String, String);
 struct Told {
     /// The catalog's tables and views, by name.
     tables: HashMap<String, Vec<Col>>,
-    /// What others answered, by their text: the name a FROM that gives them none calls them, and their columns.
+    /// What relations answered, by their text: the name a FROM that gives them none calls them, and their columns.
     asked: HashMap<String, (Option<String>, Vec<Col>)>,
 }
 
@@ -112,10 +119,10 @@ struct Told {
 #[derive(Default)]
 struct Wrote {
     changed: bool,
-    /// The relations whose columns aren't known, as their FROMs write them, and whether a name couldn't be read for one.
-    unknown: Vec<String>,
+    /// Its tables and views, by name, and its functions' rows (by none), each as its FROM writes it.
+    relations: Vec<(String, String)>,
+    /// Whether a name couldn't be read, as the columns of one of them aren't known.
     wanting: bool,
-    tables: Vec<String>,
     /// A join by a name a side hasn't, or has twice: the first.
     refused: Option<anyhow::Error>,
 }
@@ -639,11 +646,13 @@ impl Rewrite<'_> {
                 if let Some((_, cols)) = self.ctes.iter().rev().find(|(n, _)| *n == called) {
                     return vec![relation(parts, alias.as_ref(), cols.clone())];
                 }
-                self.wrote.tables.push(print(&*name));
                 match self.told.tables.get(&called) {
-                    // (one named twice: the trace of a view's query has the names as written, where the view named the second apart)
-                    Some(cols) if cols.iter().map(|(c, _)| c).collect::<HashSet<_>>().len() == cols.len() => vec![relation(parts, alias.as_ref(), Some(cols.clone()))],
-                    _ => vec![self.answered(alias.as_ref().map_or(parts, |a| vec![a.name.clone()]), print(&*f))],
+                    Some(cols) => {
+                        let shown = relation(parts, alias.as_ref(), Some(cols.clone()));
+                        self.wrote.relations.push((called, print(&*f)));
+                        vec![shown]
+                    }
+                    _ => vec![self.answered(alias.as_ref().map_or(parts, |a| vec![a.name.clone()]), called, print(&*f))],
                 }
             }
             TableFactor::Derived { lateral, subquery, alias, .. } => {
@@ -669,7 +678,7 @@ impl Rewrite<'_> {
                     TableFactor::Table { alias, .. } | TableFactor::Function { alias, .. } | TableFactor::UNNEST { alias, .. } | TableFactor::TableFunction { alias, .. } => (before.to_vec(), alias),
                     _ => (vec![untold()], &None),
                 };
-                let shown = self.answered(alias.iter().map(|a| a.name.clone()).collect(), print(&*other));
+                let shown = self.answered(alias.iter().map(|a| a.name.clone()).collect(), String::new(), print(&*other));
                 self.scopes.push(scope);
                 self.reads(other);
                 self.scopes.pop();
@@ -678,11 +687,11 @@ impl Rewrite<'_> {
         }
     }
 
-    /// The relation a FROM writes as `text`, which the catalog hasn't: its columns as it answered them, its alias's names in
-    /// them, once it was asked (`written`).
-    fn answered(&mut self, name: Vec<Ident>, text: String) -> Shown {
+    /// The relation a FROM writes as `text`, which the catalog hasn't (`called`): its columns as it answered them, its alias's
+    /// names in them, once it was asked (`written`).
+    fn answered(&mut self, name: Vec<Ident>, called: String, text: String) -> Shown {
         let Some((table, cols)) = self.told.asked.get(&text) else {
-            self.wrote.unknown.push(text);
+            self.wrote.relations.push((called, text));
             return relation(name, None, None);
         };
         relation(if name.is_empty() { table.iter().map(|t| Ident::with_quote('"', t)).collect() } else { name }, None, Some(cols.clone()))
@@ -924,7 +933,8 @@ mod tests {
             let mut told = told();
             let (_, wrote) = written(sql, &told);
             assert!(wrote.wanting, "{sql}: asks");
-            assert_eq!(wrote.unknown.join("; "), lacks);
+            let unknown: Vec<_> = wrote.relations.into_iter().filter(|(name, _)| !told.tables.contains_key(name)).map(|(_, text)| text).collect();
+            assert_eq!(unknown.join("; "), lacks);
             for (text, table, of) in [("g(1)", "g", if sql.contains("max(q)") { "q" } else { "k q" }), ("f AS e", "e", "k p"), ("g(1) AS q", "q", "q")] {
                 told.asked.insert(text.to_string(), (Some(table.to_string()), cols(of)));
             }
