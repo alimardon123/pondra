@@ -74,8 +74,16 @@ impl Options {
     fn is_empty(&self) -> bool { *self == Options::default() }
 }
 
+impl Param {
+    /// Its name, if it has one (Postgres's unnamed parameters are numbered here).
+    pub fn named(&self) -> Option<&str> { Some(self.name.as_str()).filter(|n| !n.chars().all(|c| c.is_ascii_digit())) }
+}
+
 impl Routine {
     pub fn python(&self) -> bool { self.language == "python" }
+
+    /// Is its body one SQL expression, `RETURN x * 2`, not a query or a program in a string?
+    pub(crate) fn is_expression(&self) -> bool { self.kind == Kind::Macro && !self.python() && parse_expr(&self.body).is_ok() }
 
     /// What SQL calls it: a function (a macro, if made as one) or a procedure.
     pub fn what(&self) -> &'static str {

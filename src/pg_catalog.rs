@@ -1784,8 +1784,7 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                 s(if r.language == "python" { "EXTERNAL" } else { "SQL" }), if l.code { s(r.body.clone()) } else { n() }, s(if r.language.is_empty() { "SQL".to_string() } else { r.language.to_uppercase() }), s("NO"),
                 function_type, n(), n()]);
             for (i, p) in r.params.iter().enumerate() {
-                let named = p.name.parse::<usize>().is_err(); // (Postgres's unnamed parameters are numbered here: `Param`)
-                parameters.push(vec![db(), s(schema.clone()), s(specific.clone()), i4(i as i32 + 1), s("IN"), s("NO"), s("NO"), if named { s(p.name.clone()) } else { n() },
+                parameters.push(vec![db(), s(schema.clone()), s(specific.clone()), i4(i as i32 + 1), s("IN"), s("NO"), s("NO"), p.named().map_or_else(n, s),
                     p.ty.as_deref().map_or_else(n, declared), p.default.clone().map_or_else(n, s), b(false), ScalarValue::UInt8(Some(0))]);
             }
             if r.kind == Kind::Macro {
