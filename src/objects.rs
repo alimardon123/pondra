@@ -988,11 +988,11 @@ fn moved_key(prefix: &str, rest: &str, family: &str, from: &str, to: &str) -> Op
 /// their columns, and their indexes.
 pub(crate) async fn beside(lake: &Lake, names: &[String]) -> Result<Vec<(String, Value)>> {
     let mut out = vec![];
-    for prefix in ["cm/", "ab/", "ix/"] {
-        for (k, v) in lake.cat.scan::<Value>(prefix, &format!("{}0", prefix.trim_end_matches('/'))).await? {
-            let of = |n: &String| moved_key(prefix, &k[prefix.len()..], "relation", n, n).is_some() || prefix == "ix/" && v["table"] == n.as_str();
-            if names.iter().any(of) {
-                out.push((k, v));
+    for of in [crate::records::Of::<Value>::new("cm/"), crate::records::Of::new("ab/"), crate::records::Of::new("ix/")] {
+        for (k, v) in of.all(&lake.cat).await? {
+            let on = |n: &String| moved_key(of.prefix, &k, "relation", n, n).is_some() || of.prefix == "ix/" && v["table"] == n.as_str();
+            if names.iter().any(on) {
+                out.push((of.key(&k), v));
             }
         }
     }
