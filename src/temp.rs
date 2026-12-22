@@ -544,6 +544,9 @@ pub fn columns_of(name: &str) -> Option<Vec<(String, Option<String>)>> {
     peek(&current()?, |x| x.tables.get(name).map(|t| t.meta.list().columns.iter().map(|c| (c.stored_name().to_string(), c.held.clone())).collect()))
 }
 
+/// What `read` reads of the current session's temporary table `name`, if there is one: its entry is as a lake table's.
+pub fn entry<T>(name: &str, read: impl FnOnce(&TableMeta) -> T) -> Option<T> { peek(&current()?, |x| x.tables.get(name).map(|t| read(&t.meta))) }
+
 /// The rules of the current session's temporary table `name`: its columns and checks.
 #[cfg(feature = "doors")]
 pub fn rules_of(name: &str) -> Result<Arc<crate::rules::Table>> {

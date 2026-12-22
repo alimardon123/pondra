@@ -58,6 +58,12 @@ pub trait Host: Send + Sync {
         let _ = name;
         async { HashMap::new() }
     }
+    /// The type of each of a table's columns, by its one name (`type_names`: `integer`), from the catalog. Empty where
+    /// `declared` is.
+    fn types(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send {
+        let _ = name;
+        async { HashMap::new() }
+    }
     /// The views a statement's aggregates over a table may read instead (S2, `rollups.rs`), by the table's name inside the
     /// lake (`text::local_in`): each kept in every commit that writes the table, so its rows are the table's aggregated at
     /// the version the statement reads. Empty where the session turned them off (`SET rollups = off`), for a table the
@@ -148,6 +154,7 @@ pub trait Front: Send + Sync {
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>>;
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>>;
     fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>>;
+    fn types<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>>;
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>>;
     fn collect(&self, frame: DataFrame) -> BoxFuture<'_, Result<Vec<RecordBatch>>>;
 }
@@ -172,6 +179,7 @@ impl<H: Host + 'static> Front for H {
     }
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>> { Box::pin(Host::enum_labels(self, name)) }
     fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>> { Box::pin(Host::declared(self, name)) }
+    fn types<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>> { Box::pin(Host::types(self, name)) }
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>> { Box::pin(Host::ask(self, sql)) }
     fn collect(&self, frame: DataFrame) -> BoxFuture<'_, Result<Vec<RecordBatch>>> { Box::pin(Host::collect(self, frame)) }
 }
@@ -197,6 +205,7 @@ impl<'x> Host for dyn Front + 'x {
     }
     fn enum_labels(&self, name: &str) -> impl Future<Output = Option<Vec<String>>> + Send { async move { Front::enum_labels(self, name).await } }
     fn declared(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send { async move { Front::declared(self, name).await } }
+    fn types(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send { async move { Front::types(self, name).await } }
     fn ask(&self, sql: &str) -> impl Future<Output = Result<DataFrame>> + Send { async move { Front::ask(self, sql).await } }
     fn collect(&self, frame: DataFrame) -> impl Future<Output = Result<Vec<RecordBatch>>> + Send { Front::collect(self, frame) }
 }
