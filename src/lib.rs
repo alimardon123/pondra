@@ -64,6 +64,8 @@ use pondra_catalog::file_formats;
 pub use pondra_catalog::lake_files;
 pub use pondra_catalog::sketch;
 mod asof;
+mod correlated;
+mod pushed;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;

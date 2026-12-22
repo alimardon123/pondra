@@ -11,7 +11,7 @@
 //! reads an earlier item of it as LATERAL without the word (`FROM t, (SELECT t.n * 10 AS v) r`): `implicit`.
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{not_impl_err, plan_err, Column, DFSchema, DataFusionError, NullHandling, Result, ScalarValue, UnnestOptions};
+use datafusion::common::{plan_err, Column, DFSchema, NullHandling, Result, ScalarValue, UnnestOptions};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{Expr, Filter, Join, JoinType, LogicalPlan, Projection, SubqueryAlias, Unnest};
 use datafusion::optimizer::analyzer::AnalyzerRule;
@@ -32,136 +32,56 @@ fn passed(left: usize) -> impl Iterator<Item = Expr> { (0..left).map(|i| Expr::C
 #[derive(Debug)]
 pub struct Lateral;
 
-/// Whether a step is a join this rule takes (`takes`; the refusal `takes` makes is the rule's own, and `Err` says so). The
-/// rule's skip and its look both ask it of each step.
-fn ours_at(step: &LogicalPlan) -> Result<bool> {
-    match step {
-        LogicalPlan::Join(j) => takes(j),
-        _ => Ok(false),
-    }
-}
-
 impl Looks for Lateral {
-    /// A join this rule takes, or one whose refusal it gives (`takes` fails), or an unnest: `stray_outer` refuses a function's
-    /// rows over an outer column whether or not a join is taken, and it looks at unnests.
-    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
-        ours_at(step).unwrap_or(true) || matches!(step, LogicalPlan::Unnest(_))
-    }
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool { matches!(step, LogicalPlan::Join(j) if takes(j)) }
 }
 
 impl AnalyzerRule for Lateral {
     fn name(&self) -> &str { "pondra_lateral" }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         // (most plans have no lateral of this rule's: they are handed back as they came, never rebuilt)
-        let mut ours = false;
-        plan.apply_with_subqueries(|p| {
-            ours = ours_at(p)?;
-            Ok(if ours { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        })?;
-        if !ours {
-            stray_outer(&plan)?;
+        if !crate::optimize::any_step(&plan, &mut |p| self.looks(p, config)) {
             return Ok(plan);
         }
-        let plan = plan.transform_up_with_subqueries(|plan| {
-            let ours = ours_at(&plan)?;
-            if !ours {
-                return Ok(Transformed::no(plan)); // (every other lateral is DataFusion's, as before)
-            }
-            match plan {
-                LogicalPlan::Join(j) => Ok(Transformed::yes(join(j)?)),
-                plan => Ok(Transformed::no(plan)),
-            }
+        plan.transform_up_with_subqueries(|plan| match plan {
+            LogicalPlan::Join(j) if takes(&j) => Ok(Transformed::yes(join(j)?)),
+            plan => Ok(Transformed::no(plan)), // (every other lateral is `correlated`'s, or DataFusion's)
         })
-        .data()?;
-        stray_outer(&plan)?;
-        Ok(plan)
+        .data()
     }
 }
 
-/// Refuses a function's rows over a column of an outer query, as in `(SELECT count(*) FROM
-/// jsonb_array_elements(t.doc))` or `EXISTS (SELECT 1 FROM unnest(t.xs) …)`. The rule above has already
-/// turned the outer references of each join it takes into columns of the left side, so an outer
-/// reference left under an `Unnest` is one DataFusion's physical planner can't run: it would fail with
-/// its own words. Looks at subqueries too, since that is where these sit.
-fn stray_outer(plan: &LogicalPlan) -> Result<()> {
-    let mut outer: Vec<String> = vec![];
-    plan.apply_with_subqueries(|node| {
-        if let LogicalPlan::Unnest(u) = node {
-            u.input.apply(|under| {
-                if let LogicalPlan::Projection(p) = under {
-                    for e in &p.expr {
-                        e.apply(|e| {
-                            if let Expr::OuterReferenceColumn(_, c) = e {
-                                let name = c.to_string();
-                                if !outer.contains(&name) {
-                                    outer.push(name);
-                                }
-                            }
-                            Ok(TreeNodeRecursion::Continue)
-                        })?;
-                    }
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })?;
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    if outer.is_empty() {
-        return Ok(());
-    }
-    let message = format!(
-        "a function's rows over a column of an outer query (in a subquery: {}) aren't taken yet: join them in that query's FROM, as FROM t, jsonb_array_elements(t.doc) AS e, then filter or group there",
-        outer.join(", ")
-    );
-    Err(DataFusionError::External(Box::new(crate::codes::Coded("0A000", message))))
-}
-
-/// Whether a join is a lateral over a function's rows, or a lateral of one row computed from the left row's columns,
-/// that this rule rewrites. A LEFT one that one pass can't pad (Postgres keeps each left row with NULLs when its list is
-/// empty or its row filtered out) is refused by name.
-fn takes(j: &Join) -> Result<bool> {
+/// Whether a join is a lateral over a function's rows, or a lateral of one row computed from the left row's columns, that
+/// one pass over the left rows gives: a LEFT one only where that pass pads it (Postgres keeps each left row with NULLs when
+/// its list is empty or its row filtered out).
+fn takes(j: &Join) -> bool {
     let mut chain = vec![];
-    let subquery = match j.right.as_ref() {
-        LogicalPlan::SubqueryAlias(a) => matches!(a.input.as_ref(), LogicalPlan::Subquery(_)),
-        LogicalPlan::Subquery(_) => true,
-        _ => false,
-    };
-    if !subquery || !j.on.is_empty() || !matches!(j.join_type, JoinType::Inner | JoinType::Left) || !chain_of(&j.right, &mut chain) {
-        return Ok(false);
+    if crate::pushed::lateral(&j.right).is_none() || !j.on.is_empty() || !matches!(j.join_type, JoinType::Inner | JoinType::Left) || !chain_of(&j.right, &mut chain) {
+        return false;
     }
     let left = j.left.schema();
-    let mut outer = vec![];
-    let mut nested = false;
+    let (mut outer, mut nested) = (vec![], false);
     for e in chain.iter().flat_map(|p| p.expressions()) {
-        e.apply(|e| {
-            match e {
-                Expr::OuterReferenceColumn(_, c) => outer.push(c.clone()),
-                Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) => nested = true,
-                _ => {}
+        nested |= e.exists(|e| Ok(crate::pushed::subquery(e).is_some())).unwrap_or(true);
+        let _ = e.apply(|e| {
+            if let Expr::OuterReferenceColumn(_, c) = e {
+                outer.push(c.clone());
             }
             Ok(TreeNodeRecursion::Continue)
-        })?;
+        });
     }
     if nested || outer.is_empty() || outer.iter().any(|c| left.index_of_column(c).is_err()) {
-        return Ok(false);
+        return false;
     }
-    if !chain.iter().any(|p| matches!(p, LogicalPlan::Unnest(_))) {
-        // (one row made from each left row, `LATERAL (SELECT t.n * 10 AS v)`: DataFusion decorrelates one that reads the
-        // left side only in its WHERE, as before, and can't run one that computes from it, which this rule runs as a
-        // projection of each left row. A LEFT one keeps each left row only when nothing filters its one row: ON true, no WHERE)
-        if !chain.iter().any(|p| matches!(p, LogicalPlan::Projection(p) if p.expr.iter().any(reads_outer))) {
-            return Ok(false);
-        }
-        if j.join_type == JoinType::Left && !(padded(j) && !chain.iter().any(|p| matches!(p, LogicalPlan::Filter(_)))) {
-            return not_impl_err!("LEFT JOIN LATERAL over {} with a WHERE or an ON condition is not supported yet: join it ON true, and write the condition in its SELECT, CASE WHEN … THEN … END", name_of(&j.right));
-        }
-        return Ok(true);
+    if chain.iter().any(|p| matches!(p, LogicalPlan::Unnest(_))) {
+        return j.join_type == JoinType::Inner || padded(j) && one_unnest(&chain);
     }
-    if j.join_type == JoinType::Left && !(padded(j) && one_unnest(&chain)) {
-        return not_impl_err!("LEFT JOIN LATERAL over {} is not supported yet: it takes ON true, and one unnest or set function whose columns are its own, or read from them by a field, a JSON operator or a cast", name_of(&j.right));
-    }
-    Ok(true)
+    // (one row made from each left row, `LATERAL (SELECT t.n * 10 AS v)`: DataFusion decorrelates one that reads the left
+    // side only in its WHERE, as before, and can't run one that computes from it, which this rule runs as a projection of
+    // each left row. A LEFT one keeps each left row only when nothing filters its one row: ON true, no WHERE)
+    chain.iter().any(|p| matches!(p, LogicalPlan::Projection(p) if p.expr.iter().any(reads_outer)))
+        && (j.join_type == JoinType::Inner || padded(j) && !chain.iter().any(|p| matches!(p, LogicalPlan::Filter(_))))
 }
 
 /// Whether an expression reads a column of the outer query.
@@ -245,14 +165,6 @@ fn constant(e: &Expr) -> bool {
         // (a bound value, a `$name` or a procedure's argument, is written `arrow_cast('k', 'Utf8')`: routines::exact)
         Expr::ScalarFunction(f) if f.name() == "arrow_cast" => f.args.iter().all(constant),
         _ => false,
-    }
-}
-
-/// What the right side is called in an error: its alias.
-fn name_of(right: &LogicalPlan) -> String {
-    match right {
-        LogicalPlan::SubqueryAlias(a) => a.alias.to_string(),
-        _ => "a subquery".to_string(),
     }
 }
 

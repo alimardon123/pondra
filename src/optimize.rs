@@ -330,6 +330,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(FloatsWin),
         Arc::new(crate::lifted::Lifted), // (just before: a subquery of the outer row in an aggregate or a window, worked out in a projection under it)
         Arc::new(crate::one_row::OneRow), // (a scalar subquery that reads the outer row and isn't aggregated, or ends in LIMIT 1: one DataFusion runs)
+        Arc::new(crate::correlated::Correlated), // (after OneRow: any other subquery that reads the outer row, one DataFusion doesn't make a join of)
         Arc::new(crate::set_all::SetsAll), // (INTERSECT ALL and EXCEPT ALL count copies: before type coercion casts the join's columns)
         Arc::new(crate::casts::TextCasts(readers)), // (before type coercion: a timestamp's, a float's or an interval's text is written as DuckDB and Postgres write it, the casts a query writes only)
         Arc::new(crate::window_exclude::Excluded), // (before type coercion: a marked window call becomes the call its frame's EXCLUDE makes)

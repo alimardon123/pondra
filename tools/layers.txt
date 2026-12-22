@@ -104,6 +104,8 @@ agent engine
 applies engine # (an apply's record, as the lake keeps it: the project extension makes them)
 app engine
 asof engine
+correlated engine
+pushed engine
 audit engine
 auth engine
 origins engine
