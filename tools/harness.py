@@ -24396,11 +24396,11 @@ def constraints():
     info["catalog"] = [tc, pc, ix, rc, fk]
     checks["information_schema and pg_catalog list them (enforced YES/NO, contype, pg_get_constraintdef, the UNIQUE's index, MATCH FULL in pg_get_constraintdef, confmatchtype, match_option)"] = \
         ["accounts", "one_handle", "UNIQUE", "YES"] in tc and ["orders", "orders_code_key", "UNIQUE", "NO"] in tc and ["orders", "orders_user_id_fkey", "FOREIGN KEY", "NO"] in tc and \
-        ["orders_pkey", "p", "PRIMARY KEY (id) NOT ENFORCED"] in pc and ["orders_user_id_fkey", "f", "FOREIGN KEY (user_id) REFERENCES users(id) NOT ENFORCED"] in pc and \
+        ["orders_pkey", "p", "PRIMARY KEY (id) NOT ENFORCED"] in pc and ["orders_user_id_fkey", "f", "FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID"] in pc and \
         ["one_handle", "CREATE UNIQUE INDEX one_handle ON public.accounts USING btree (handle)"] in ix and \
         ["orders_user_id_fkey", "users_pkey", "NONE"] in rc and ["marks_spot_fkey", "spots_pkey", "FULL"] in rc and \
-        ["marks_spot_fkey", "f", "FOREIGN KEY (x, y) REFERENCES spots(x, y) MATCH FULL NOT ENFORCED"] in fk and \
-        ["orders_user_id_fkey", "s", "FOREIGN KEY (user_id) REFERENCES users(id) NOT ENFORCED"] in fk
+        ["marks_spot_fkey", "f", "FOREIGN KEY (x, y) REFERENCES spots(x, y) MATCH FULL NOT VALID"] in fk and \
+        ["orders_user_id_fkey", "s", "FOREIGN KEY (user_id) REFERENCES users(id) NOT VALID"] in fk
     for n in nodes:
         n.kill()
     ok = all(checks.values())

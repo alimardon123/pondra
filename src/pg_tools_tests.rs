@@ -82,7 +82,7 @@ mod tests {
     async fn said(app: &App, name: &str) -> String {
         let text = SAID.split("-- @ ").skip(1).find_map(|part| part.split_once('\n').filter(|(n, _)| *n == name)).unwrap_or_else(|| panic!("no statement {name:?}")).1;
         let mut sql = text.trim().trim_end_matches(';').to_string();
-        for relation in ["customers", "orders_by_customer", "orders", "big_orders"] {
+        for relation in ["customers", "orders_by_customer", "orders", "big_orders", "tickets"] {
             let place = format!("{{{relation}}}");
             if sql.contains(&place) {
                 let oid = rows(app, &format!("SELECT '{relation}'::regclass::oid"), &[]).await.concat();
@@ -195,6 +195,14 @@ mod tests {
                 let sql = if call.starts_with("SELECT") { call.to_string() } else { said(app, call).await };
                 assert_eq!(rows(app, &sql, &[]).await, answer, "{call}");
             }
+            // (a foreign key is shown at both its ends, as Postgres 16 says one that rows already there may break; a table with none is asked for none)
+            assert_eq!(rows(app, "SELECT relname, relhastriggers, hastriggers FROM pg_class JOIN pg_tables ON tablename = relname WHERE relkind = 'r' ORDER BY 1", &[]).await,
+                ["customers|true|true", "notes|false|false", "orders|true|true"]);
+            assert_eq!(answers(app, r"psql \d of a table", &["relkind", "relhastriggers", "relhasindex"]).await, ["r|true|true"]);
+            let key = "orders_customer_id_fkey|FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID|orders";
+            assert_eq!(answers(app, r"psql \d of a table, its foreign keys", &["conname", "condef", "ontable"]).await, [key]);
+            assert_eq!(answers(app, r"psql \d of a table, the foreign keys to it", &["conname", "condef", "ontable"]).await, [key]);
+            assert_eq!(answers(app, r"psql \d of a table, its triggers", &[]).await, Vec::<String>::new());
             assert_eq!(answers(app, r"psql \d of an index, by name", &["nspname", "relname"]).await, ["public|orders_by_customer"]);
             assert_eq!(answers(app, r"psql \d of an index", &["relkind", "amname"]).await, ["i|btree"]);
             let function = rows(app, "SELECT pg_catalog.pg_get_functiondef('plus1'::pg_catalog.regproc::pg_catalog.oid)", &[]).await.concat();
@@ -219,7 +227,10 @@ mod tests {
     async fn pg_dumps_catalog_queries_answer() {
         over_the_lake(|app| async move {
             let app = &app;
-            for none in ["extensions", "extension members", "extensions' keys", "default privileges", "event triggers", "triggers", "policies", "subscriptions", "initial privileges", "labels"] {
+            for none in ["extensions", "extension members", "extensions' keys", "default privileges", "event triggers", "triggers", "policies", "subscriptions", "initial privileges", "labels",
+                "aggregates", "operators", "operator classes", "operator families", "text search parsers", "text search templates", "text search dictionaries", "text search configurations", "foreign-data wrappers",
+                "foreign servers", "collations", "conversions", "casts", "transforms", "inheritance", "partitioned tables", "extended statistics", "publications", "publication tables", "publication schemas",
+                "large objects", "columns with rights", "materialized views' order", "foreign keys of no table"] {
                 assert!(answers(app, &format!("pg_dump {none}"), &[]).await.is_empty(), "{none}");
             }
             let calls: [(&str, &[&str], &[&str]); 6] = [
@@ -227,11 +238,19 @@ mod tests {
                 ("access methods", &["tableoid", "amname", "amhandler"], &["2601|heap|heap_tableam_handler", "2601|btree|bthandler"]),
                 ("defaults", &["tableoid", "adnum", "adsrc"], &["2604|4|'north'::text"]),
                 ("checks", &["conname", "consrc"], &["customers_credit_check|CHECK ((credit >= 0))"]),
-                ("foreign keys", &["conname", "condef"], &["orders_customer_id_fkey|FOREIGN KEY (customer_id) REFERENCES customers(id) NOT ENFORCED"]),
+                ("foreign keys", &["conname", "condef"], &["orders_customer_id_fkey|FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID"]),
                 ("comments", &["description", "objsubid"], &["the orders|0", "what was sold|3"]),
             ];
             for (call, columns, said) in calls {
                 assert_eq!(answers(app, &format!("pg_dump {call}"), columns).await, said, "{call}");
+            }
+            assert!(answers(app, "pg_dump roles", &["oid", "rolname"]).await.contains(&"10|ann".to_string()));
+            for (call, said) in [("the search path", "[public]"), ("a sequence's type", "bigint"), ("dumpTableSchema, a view", "SELECT id, amount FROM orders WHERE amount > 10;"),
+                ("dumpSequence", "bigint|100|5|9223372036854775807|1|1|false")] {
+                assert_eq!(answers(app, &format!("pg_dump {call}"), &[]).await, [said], "{call}");
+            }
+            for (picked, oid) in [("-t orders", "'orders'::regclass"), ("--schema=crm", "'crm'::regnamespace")] {
+                assert_eq!(answers(app, &format!("pg_dump {picked}"), &[]).await, rows(app, &format!("SELECT {oid}::oid"), &[]).await, "{picked}");
             }
             // (among others, in the order of their oids)
             let calls: [(&str, &[&str], &[&str]); 5] = [
@@ -249,7 +268,10 @@ mod tests {
                 assert!(said.iter().all(|row| all.iter().any(|r| r == row)), "{call}: {all:?}");
             }
             assert_eq!(answers(app, "pg_dump languages", &["tableoid"]).await, ["2612"]);
-            assert_eq!(answers(app, "pg_dump dependencies", &["classid", "deptype"]).await, ["1259|i"]); // (a union's first side types it: an oid, not a regclass)
+            // (each of the four relations with its schema, a sequence with its column, a view's rule with it and its table: a union's
+            // first side types a class, an oid and not a regclass)
+            assert_eq!(answers(app, "pg_dump dependencies", &["classid", "refclassid", "deptype"]).await.into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>(),
+                ["1259|1259|i", "1259|2615|n", "2618|1259|i", "2618|1259|n"]);
             // (a column's storage is its type's, so no SET STORAGE is written)
             assert_eq!(rows(app, "SELECT count(*) FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attstorage <> t.typstorage", &[]).await, ["0"]);
             // (it takes the `;` off a view's query)
@@ -267,6 +289,203 @@ mod tests {
                     (format!("EXECUTE keys('{index}')"), vec![], "2|3")] {
                     let batches = crate::pg_catalog::speaking_as("ann", false, run(app, &sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                     assert_eq!(texts(&batches, &columns).concat(), answer, "{sql}");
+                }
+            })
+            .await;
+        })
+        .await
+    }
+
+    /// pg_dump makes what a view, a materialized view and a DEFAULT read before each: it reads that of `pg_rewrite` and `pg_depend`,
+    /// and with nothing there it goes by the names, `big_orders` before `orders`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dump_makes_first_what_a_view_or_a_default_reads() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TABLE feel (n BIGINT DEFAULT nextval('tickets'), what TEXT)",
+                "CREATE VIEW best AS WITH big AS (SELECT id FROM big_orders) SELECT big.id, n.body FROM big JOIN crm.notes AS n ON n.id = big.id",
+                "CREATE MATERIALIZED VIEW moods AS SELECT what, count(*) AS n FROM feel GROUP BY what",
+                "CREATE MATERIALIZED VIEW tally AS SELECT what, sum(n) AS n FROM moods GROUP BY what"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert_eq!(answers(app, "pg_dump rules", &["tableoid", "rulename", "ev_type", "is_instead", "ev_enabled"]).await, ["2618|_RETURN|1|true|O"; 4]);
+            let reads = "SELECT v.relname, t.relname, d.deptype FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v ON v.oid = w.ev_class
+                JOIN pg_class t ON t.oid = d.refobjid WHERE d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n' ORDER BY 1, 2";
+            let read = ["best|big_orders|n", "best|notes|n", "big_orders|orders|n", "moods|feel|n", "tally|moods|n"];
+            assert_eq!(rows(app, reads, &[]).await, read);
+            let takes = "SELECT a.adrelid::regclass, d.refobjid::regclass, d.deptype FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid WHERE d.classid = 'pg_attrdef'::regclass";
+            assert_eq!(rows(app, takes, &[]).await, ["feel|tickets|n"]);
+            let pair = rows(app, "SELECT 'tally'::regclass::oid, 'moods'::regclass::oid", &[]).await;
+            assert_eq!(answers(app, "pg_dump materialized views' order", &["objid", "refobjid"]).await, pair);
+            assert_eq!(answers(app, r"psql \d+ of a view, its rules", &[]).await, Vec::<String>::new());
+            // (a materialized view's key is a unique index in a dump, as Postgres takes no key on one; a table's is its constraint)
+            let index = "SELECT c.contype, pg_get_indexdef(i.indexrelid) FROM pg_index i LEFT JOIN pg_constraint c ON c.conrelid = i.indrelid AND c.conindid = i.indexrelid AND c.contype IN ('p', 'u', 'x')
+                JOIN pg_class t ON t.oid = i.indrelid WHERE t.relname IN ('moods', 'notes') ORDER BY 2";
+            assert_eq!(rows(app, index, &[]).await, ["|CREATE UNIQUE INDEX moods_pkey ON public.moods USING btree (what)", "p|CREATE UNIQUE INDEX notes_pkey ON crm.notes USING btree (id)"]);
+            assert_eq!(rows(app, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'moods'::regclass", &[]).await, ["PRIMARY KEY (what)"]);
+            // (and with no search path, as pg_dump has it: the same)
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("a dump's order".into())), async {
+                asked(app, "SELECT pg_catalog.set_config('search_path', '', false)").await.unwrap();
+                assert_eq!(rows(app, reads, &[]).await, read);
+                assert_eq!(rows(app, takes, &[]).await, ["public.feel|public.tickets|n"]);
+            })
+            .await;
+        })
+        .await
+    }
+
+    /// pg_dump empties the search path, and what restores its dump has none: every name the catalog says then has its schema, in a
+    /// type, a definition, a view's query and a DEFAULT, and `current_schemas(false)` says there is none. On the path, as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dump_s_empty_path_says_every_name_with_its_schema() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TABLE queue (n BIGINT DEFAULT nextval('tickets'), what TEXT)",
+                "CREATE VIEW noted AS WITH big AS (SELECT * FROM orders WHERE amount > 10) SELECT plus1(big.id) AS id, n.body FROM big JOIN crm.notes AS n ON n.id = big.id"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let asks = [
+                "SELECT array_to_string(current_schemas(false), ','), array_to_string(current_schemas(true), ',')",
+                "SELECT pg_get_viewdef('public.big_orders'::regclass::oid)",
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f'",
+                "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'public.queue'::regclass",
+                "SELECT oid::regclass FROM pg_class WHERE relname IN ('orders', 'notes') ORDER BY relname",
+            ];
+            let noted = "SELECT definition FROM pg_views WHERE viewname = 'noted'";
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("a dump".into())), async {
+                let ask = |i: usize| async move { rows(app, asks[i], &[]).await.join(" ") };
+                assert_eq!([ask(0).await, ask(1).await, ask(2).await, ask(3).await, ask(4).await], ["public|pg_catalog,public", "SELECT id, amount FROM orders WHERE amount > 10;",
+                    "FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID", "nextval('tickets'::regclass)", "crm.notes orders"]);
+                asked(app, "SELECT pg_catalog.set_config('search_path', '', false)").await.unwrap();
+                assert_eq!([ask(0).await, ask(1).await, ask(2).await, ask(3).await, ask(4).await], ["|pg_catalog", "SELECT id, amount FROM public.orders WHERE amount > 10;",
+                    "FOREIGN KEY (customer_id) REFERENCES public.customers(id) NOT VALID", "nextval('public.tickets'::regclass)", "crm.notes public.orders"]);
+                // (a WITH's name is no table's, and a function the lake made is public's)
+                let noted = rows(app, noted, &[]).await.concat();
+                assert!(noted.contains("FROM public.orders") && noted.contains("FROM big JOIN crm.notes"), "{noted}");
+                assert_eq!(noted.matches("plus1(").count(), noted.matches("public.plus1(").count(), "{noted}");
+                // (what it reads by a bare name is there still, as pg_dump's own never are)
+                assert_eq!(rows(app, "SELECT count(*) FROM orders", &[]).await, ["2"]);
+            })
+            .await;
+        })
+        .await
+    }
+
+    /// With a schema before public on the path, a name that reads as that schema's is said with its own, as Postgres 16 says it: in a
+    /// foreign key, a DEFAULT, a view's query and a `regclass`. The table behind isn't visible, and `pg_depend` knows each sequence.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_behind_another_schema_s_is_said_with_its_own() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TABLE crm.orders (id BIGINT PRIMARY KEY)", "CREATE TABLE crm.customers (id BIGINT PRIMARY KEY)", "CREATE SEQUENCE crm.tickets",
+                "CREATE TABLE queue (n BIGINT DEFAULT nextval('tickets'), what TEXT)", "CREATE TABLE crm.queued (n BIGINT DEFAULT nextval('crm.tickets'), what TEXT)"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("crm first".into())), async {
+                asked(app, "SELECT pg_catalog.set_config('search_path', 'crm, public', false)").await.unwrap();
+                let asks: [(&str, &[&str]); 7] = [
+                    ("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f'", &["FOREIGN KEY (customer_id) REFERENCES public.customers(id) NOT VALID"]),
+                    ("SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_class c ON c.oid = d.adrelid WHERE c.relname LIKE 'queue%' ORDER BY c.relname", &["nextval('public.tickets'::regclass)", "nextval('tickets'::regclass)"]),
+                    ("SELECT pg_get_viewdef('public.big_orders'::regclass::oid)", &["SELECT id, amount FROM public.orders WHERE amount > 10;"]),
+                    ("SELECT oid::regclass FROM pg_class WHERE relname IN ('orders', 'big_orders') ORDER BY relname, relnamespace = 2200", &["big_orders", "orders", "public.orders"]),
+                    ("SELECT 'orders'::regclass = 'crm.orders'::regclass", &["true"]),
+                    ("SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 'orders' AND pg_table_is_visible(c.oid)", &["crm"]),
+                    ("SELECT c.relname, d.refobjid::regclass FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid JOIN pg_class c ON c.oid = a.adrelid WHERE d.classid = 'pg_attrdef'::regclass ORDER BY 1", &["queue|public.tickets", "queued|tickets"]),
+                ];
+                for (sql, answer) in asks {
+                    assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+                }
+            })
+            .await;
+        })
+        .await
+    }
+
+    /// A sequence is read as Postgres's one row, which pg_dump writes a `setval` from: before its first value, after one, in its
+    /// schema, and an identity column's; `pg_sequences` says its last value once it gave one. One that isn't there is refused, one that
+    /// went with its table too, and a table is never taken for one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sequence_is_read_as_its_one_row() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            let dumped = said(app, "pg_dump dumpSequenceData").await;
+            let given = "SELECT last_value FROM pg_sequences WHERE sequencename = 'tickets'";
+            assert_eq!((rows(app, &dumped, &[]).await, rows(app, given, &[]).await), (vec!["100|false".to_string()], vec![String::new()]));
+            for (moved, stands) in [("setval('tickets', 120)", ["120|true", "120"]), ("setval('tickets', 130, false)", ["130|false", ""])] {
+                run(app, &format!("SELECT {moved}")).await.unwrap();
+                assert_eq!([rows(app, &dumped, &[]).await.concat(), rows(app, given, &[]).await.concat()], stands, "{moved}");
+            }
+            run(app, "CREATE SEQUENCE crm.seats START 7").await.unwrap();
+            for (sql, answer) in [("SELECT * FROM crm.seats", "7|0|false"), ("SELECT s.last_value + 1 FROM customers_id_seq AS s", "2"), ("SELECT count(*) FROM tickets, crm.seats", "1"),
+                // (a WITH's name is read before it)
+                ("WITH tickets AS (SELECT 5 AS last_value) SELECT last_value FROM tickets", "5")] {
+                assert_eq!(rows(app, sql, &[]).await, [answer], "{sql}");
+            }
+            // (a session's own table or view of the name comes first, for one who may not read the sequence too)
+            run(app, "CREATE USER bob PASSWORD 'long enough'").await.unwrap();
+            let bob = crate::users::principal(&app.lake, "bob").await.unwrap();
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("bob's own".into())), async {
+                for sql in ["CREATE TEMPORARY TABLE tickets (last_value BIGINT)", "INSERT INTO tickets VALUES (5)", "CREATE TEMPORARY VIEW customers_id_seq AS SELECT last_value + 1 AS last_value FROM tickets"] {
+                    run_as(app, bob.clone(), sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+                for (own, answer) in [("tickets", "5"), ("customers_id_seq", "6")] {
+                    assert_eq!(texts(&run_as(app, bob.clone(), &format!("SELECT last_value FROM {own}")).await.unwrap(), &[]), [answer], "{own}");
+                }
+                let e = run_as(app, bob.clone(), "SELECT last_value FROM crm.seats").await.expect_err("bob holds nothing on what it numbers");
+                assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+            })
+            .await;
+            for sql in ["CREATE TABLE seen (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY)", "SELECT last_value FROM seen_id_seq", "DROP TABLE seen"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for gone in ["nope", "seen_id_seq"] {
+                let e = asked(app, &format!("SELECT last_value, is_called FROM {gone}")).await.expect_err(gone);
+                assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            }
+        })
+        .await
+    }
+
+    /// `LOCK TABLE` asks what Postgres asks of each table: that it is there, that it is no sequence, and what its asker holds on
+    /// it: SELECT locks it in ACCESS SHARE alone, a write's privilege in the three modes that are taken (Postgres 16's
+    /// `LockTableAclCheck`). A table its asker knows nothing of isn't there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lock_table_asks_what_postgres_asks_of_its_tables() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE USER bob PASSWORD 'long enough'", "GRANT SELECT ON orders TO bob", "GRANT INSERT ON customers TO bob", "GRANT SELECT (id) ON crm.notes TO bob"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let dumps = said(app, "pg_dump lockTables").await;
+            let locked = |user: &'static str, sql: String| async move {
+                let by = if user == "bob" { crate::users::principal(&app.lake, user).await.unwrap() } else { crate::auth::Principal::node() };
+                crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(format!("{user}'s dump"))), async {
+                    run_as(app, by.clone(), "BEGIN").await.unwrap();
+                    let sql = crate::pg_catalog::rewrite(&sql, user, "public");
+                    let taken = crate::pg_catalog::speaking_as(user, true, run_as(app, by.clone(), &sql)).await;
+                    run_as(app, by, "ROLLBACK").await.unwrap();
+                    taken.map_or_else(|e| format!("{} {e:#}", crate::codes::of(&e)), |_| "taken".to_string())
+                }).await
+            };
+            for (user, sql, answer) in [
+                ("ann", dumps.as_str(), "taken"),
+                ("ann", "LOCK TABLE big_orders, pg_catalog.pg_class IN ROW EXCLUSIVE MODE", "taken"),
+                ("ann", "LOCK TABLE orders, nope IN ACCESS SHARE MODE", "42P01 relation \"nope\" does not exist"),
+                ("ann", "LOCK TABLE tickets IN ACCESS SHARE MODE", "42809 cannot lock relation \"tickets\""),
+                ("bob", "LOCK TABLE orders IN ACCESS SHARE MODE", "taken"),
+                ("bob", "LOCK TABLE orders IN ROW SHARE MODE", "42501 permission denied for table orders"),
+                ("bob", "LOCK TABLE customers IN ACCESS SHARE MODE", "taken"),
+                ("bob", "LOCK TABLE customers IN ROW EXCLUSIVE MODE", "taken"),
+                ("bob", "LOCK TABLE crm.notes IN ACCESS SHARE MODE", "42501 permission denied for table crm.notes"),
+                ("bob", "LOCK TABLE big_orders IN ACCESS SHARE MODE", "42P01 relation \"big_orders\" does not exist"),
+            ] {
+                let said = locked(user, sql.to_string()).await;
+                assert!(said.starts_with(answer), "{user}: {sql}: {said}");
+            }
+            // (a name alone is the path's, as a query's is)
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("crm's dump".into())), async {
+                for sql in ["SET search_path = crm", "BEGIN", "LOCK TABLE notes IN ACCESS SHARE MODE", "ROLLBACK"] {
+                    run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                 }
             })
             .await;
@@ -318,7 +537,10 @@ mod tests {
                 ("bob", "has_sequence_privilege('seats', 'usage')", "true"),
                 ("bob", "has_sequence_privilege('seats', 'update')", "true"),
                 ("bob", "has_sequence_privilege('tickets', 'usage')", "false"),
-                ("bob", "has_sequence_privilege('tickets', 'select')", "true"),
+                // (and is read by whoever holds any privilege on such a table)
+                ("bob", "has_sequence_privilege('tickets', 'select')", "false"),
+                ("bob", "has_sequence_privilege('customers_id_seq', 'select')", "true"),
+                ("carol", "has_sequence_privilege('seats', 'select')", "false"),
                 ("carol", "has_sequence_privilege('seats', 'usage')", "false"),
                 ("ann", "has_sequence_privilege('tickets', 'usage, update')", "true"),
                 ("ann", "has_sequence_privilege('bob', 'tickets', 'update')", "false"),
@@ -339,7 +561,14 @@ mod tests {
                 };
                 assert_eq!(said, answer, "{user}: {call}");
             }
-            // (and the calls themselves say the same)
+            // (and the calls themselves say the same, and a sequence's own row)
+            for (user, sequence, reads) in [("bob", "customers_id_seq", true), ("bob", "seats", true), ("bob", "tickets", false), ("carol", "seats", false), ("ann", "tickets", true)] {
+                let read = match user {
+                    "ann" => asked(app, &format!("SELECT last_value FROM {sequence}")).await.map(|b| texts(&b, &[]).concat()),
+                    user => ask(user, format!("SELECT last_value FROM {sequence}")).await,
+                };
+                assert_eq!(read.as_ref().map_or_else(|e| crate::codes::of(e) == "42501", |_| false), !reads, "{user}: {sequence}: {read:?}");
+            }
             for (user, call, moves) in [("bob", "nextval('customers_id_seq')", true), ("bob", "setval('customers_id_seq', 5)", false), ("bob", "setval('seats', 5)", true), ("bob", "nextval('tickets')", false), ("carol", "nextval('seats')", false)] {
                 assert_eq!(ask(user, format!("SELECT {call}")).await.is_ok(), moves, "{user}: {call}");
             }

@@ -389,6 +389,50 @@ FROM pg_catalog.pg_opclass c
   LEFT JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
 ORDER BY 1, 2, 4;
 
+-- @ psql \d of a table
+SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids, c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END, c.relpersistence, c.relreplident, am.amname
+FROM pg_catalog.pg_class c
+ LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)
+LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)
+WHERE c.oid = '{orders}'
+
+-- @ psql \d of a table, its foreign keys
+SELECT true as sametable, conname,
+  pg_catalog.pg_get_constraintdef(r.oid, true) as condef,
+  conrelid::pg_catalog.regclass AS ontable
+FROM pg_catalog.pg_constraint r
+WHERE r.conrelid = '{orders}' AND r.contype = 'f'
+     AND conparentid = 0
+ORDER BY conname
+
+-- @ psql \d of a table, the foreign keys to it
+SELECT conname, conrelid::pg_catalog.regclass AS ontable,
+       pg_catalog.pg_get_constraintdef(oid, true) AS condef
+  FROM pg_catalog.pg_constraint c
+ WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors('{customers}')
+                     UNION ALL VALUES ('{customers}'::pg_catalog.regclass))
+       AND contype = 'f' AND conparentid = 0
+ORDER BY conname
+
+-- @ psql \d+ of a view, its rules
+SELECT r.rulename, trim(trailing ';' from pg_catalog.pg_get_ruledef(r.oid, true))
+FROM pg_catalog.pg_rewrite r
+WHERE r.ev_class = '{big_orders}' AND r.rulename != '_RETURN' ORDER BY 1
+
+-- @ psql \d of a table, its triggers
+SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal,
+  CASE WHEN t.tgparentid != 0 THEN
+    (SELECT u.tgrelid::pg_catalog.regclass
+     FROM pg_catalog.pg_trigger AS u,
+          pg_catalog.pg_partition_ancestors(t.tgrelid) WITH ORDINALITY AS a(relid, depth)
+     WHERE u.tgname = t.tgname AND u.tgrelid = a.relid
+           AND u.tgparentid = 0
+     ORDER BY a.depth LIMIT 1)
+  END AS parent
+FROM pg_catalog.pg_trigger t
+WHERE t.tgrelid = '{orders}' AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D'))
+ORDER BY 1
+
 -- @ psql \d of an index, by name
 SELECT c.oid,
   n.nspname,
@@ -531,6 +575,12 @@ SELECT t.tgrelid, t.tgname, t.tgfoid::pg_catalog.regproc AS tgfname, pg_catalog.
 FROM unnest('{{customers},{orders}}'::pg_catalog.oid[]) AS src(tbloid)
 JOIN pg_catalog.pg_trigger t ON (src.tbloid = t.tgrelid) LEFT JOIN pg_catalog.pg_trigger u ON (u.oid = t.tgparentid) WHERE ((NOT t.tgisinternal AND t.tgparentid = 0) OR t.tgenabled != u.tgenabled) ORDER BY t.tgrelid, t.tgname
 
+-- @ pg_dump rules
+SELECT tableoid, oid, rulename, ev_class AS ruletable, ev_type, is_instead, ev_enabled FROM pg_rewrite ORDER BY oid
+
+-- @ pg_dump materialized views' order
+WITH RECURSIVE w AS ( SELECT d1.objid, d2.refobjid, c2.relkind AS refrelkind FROM pg_depend d1 JOIN pg_class c1 ON c1.oid = d1.objid AND c1.relkind = 'm' JOIN pg_rewrite r1 ON r1.ev_class = d1.objid JOIN pg_depend d2 ON d2.classid = 'pg_rewrite'::regclass AND d2.objid = r1.oid AND d2.refobjid <> d1.objid JOIN pg_class c2 ON c2.oid = d2.refobjid AND c2.relkind IN ('m','v') WHERE d1.classid = 'pg_class'::regclass UNION SELECT w.objid, d3.refobjid, c3.relkind FROM w JOIN pg_rewrite r3 ON r3.ev_class = w.refobjid JOIN pg_depend d3 ON d3.classid = 'pg_rewrite'::regclass AND d3.objid = r3.oid AND d3.refobjid <> w.refobjid JOIN pg_class c3 ON c3.oid = d3.refobjid AND c3.relkind IN ('m','v') ) SELECT 'pg_class'::regclass::oid AS classid, objid, refobjid FROM w WHERE refrelkind = 'm'
+
 -- @ pg_dump policies
 SELECT pol.oid, pol.tableoid, pol.polrelid, pol.polname, pol.polcmd, pol.polpermissive, CASE WHEN pol.polroles = '{0}' THEN NULL ELSE    pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.quote_ident(rolname) from pg_catalog.pg_roles WHERE oid = ANY(pol.polroles)), ', ') END AS polroles, pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) AS polqual, pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) AS polwithcheck FROM unnest('{{customers},{orders}}'::pg_catalog.oid[]) AS src(tbloid)
 JOIN pg_catalog.pg_policy pol ON (src.tbloid = pol.polrelid)
@@ -559,6 +609,116 @@ UNION ALL
 SELECT 'pg_opfamily'::regclass AS classid, amprocfamily AS objid, refclassid, refobjid, deptype FROM pg_depend d, pg_amproc p WHERE deptype NOT IN ('p', 'e', 'i') AND classid = 'pg_amproc'::regclass AND objid = p.oid AND NOT (refclassid = 'pg_opfamily'::regclass AND amprocfamily = refobjid)
 ORDER BY 1,2
 
+-- @ pg_dump roles
+SELECT oid, rolname FROM pg_catalog.pg_roles ORDER BY 1
+
+-- @ pg_dump aggregates
+SELECT p.tableoid, p.oid, p.proname AS aggname, p.pronamespace AS aggnamespace, p.pronargs, p.proargtypes, p.proowner, p.proacl AS aggacl, acldefault('f', p.proowner) AS acldefault FROM pg_proc p LEFT JOIN pg_init_privs pip ON (p.oid = pip.objoid AND pip.classoid = 'pg_proc'::regclass AND pip.objsubid = 0) WHERE p.prokind = 'a' AND (p.pronamespace != (SELECT oid FROM pg_namespace WHERE nspname = 'pg_catalog') OR p.proacl IS DISTINCT FROM pip.initprivs)
+
+-- @ pg_dump operators
+SELECT tableoid, oid, oprname, oprnamespace, oprowner, oprkind, oprleft, oprright, oprcode::oid AS oprcode FROM pg_operator
+
+-- @ pg_dump operator classes
+SELECT tableoid, oid, opcmethod, opcname, opcnamespace, opcowner FROM pg_opclass
+
+-- @ pg_dump operator families
+SELECT tableoid, oid, opfmethod, opfname, opfnamespace, opfowner FROM pg_opfamily
+
+-- @ pg_dump text search parsers
+SELECT tableoid, oid, prsname, prsnamespace, prsstart::oid, prstoken::oid, prsend::oid, prsheadline::oid, prslextype::oid FROM pg_ts_parser
+
+-- @ pg_dump text search templates
+SELECT tableoid, oid, tmplname, tmplnamespace, tmplinit::oid, tmpllexize::oid FROM pg_ts_template
+
+-- @ pg_dump text search dictionaries
+SELECT tableoid, oid, dictname, dictnamespace, dictowner, dicttemplate, dictinitoption FROM pg_ts_dict
+
+-- @ pg_dump text search configurations
+SELECT tableoid, oid, cfgname, cfgnamespace, cfgowner, cfgparser FROM pg_ts_config
+
+-- @ pg_dump foreign-data wrappers
+SELECT tableoid, oid, fdwname, fdwowner, fdwhandler::pg_catalog.regproc, fdwvalidator::pg_catalog.regproc, fdwacl, acldefault('F', fdwowner) AS acldefault, array_to_string(ARRAY(SELECT quote_ident(option_name) || ' ' || quote_literal(option_value) FROM pg_options_to_table(fdwoptions) ORDER BY option_name), E', ') AS fdwoptions FROM pg_foreign_data_wrapper
+
+-- @ pg_dump foreign servers
+SELECT tableoid, oid, srvname, srvowner, srvfdw, srvtype, srvversion, srvacl, acldefault('S', srvowner) AS acldefault, array_to_string(ARRAY(SELECT quote_ident(option_name) || ' ' || quote_literal(option_value) FROM pg_options_to_table(srvoptions) ORDER BY option_name), E', ') AS srvoptions FROM pg_foreign_server
+
+-- @ pg_dump collations
+SELECT tableoid, oid, collname, collnamespace, collowner, collencoding FROM pg_collation
+
+-- @ pg_dump conversions
+SELECT tableoid, oid, conname, connamespace, conowner FROM pg_conversion
+
+-- @ pg_dump casts
+SELECT tableoid, oid, castsource, casttarget, castfunc, castcontext, castmethod FROM pg_cast c WHERE NOT EXISTS ( SELECT 1 FROM pg_range r WHERE c.castsource = r.rngtypid AND c.casttarget = r.rngmultitypid ) ORDER BY 3,4
+
+-- @ pg_dump transforms
+SELECT tableoid, oid, trftype, trflang, trffromsql::oid, trftosql::oid FROM pg_transform ORDER BY 3,4
+
+-- @ pg_dump inheritance
+SELECT inhrelid, inhparent FROM pg_inherits
+
+-- @ pg_dump partitioned tables
+SELECT partrelid FROM pg_partitioned_table WHERE
+(SELECT c.oid FROM pg_opclass c JOIN pg_am a ON c.opcmethod = a.oid
+WHERE opcname = 'enum_ops' AND opcnamespace = 'pg_catalog'::regnamespace AND amname = 'hash') = ANY(partclass)
+
+-- @ pg_dump extended statistics
+SELECT tableoid, oid, stxname, stxnamespace, stxowner, stxrelid, stxstattarget FROM pg_catalog.pg_statistic_ext
+
+-- @ pg_dump publications
+SELECT p.tableoid, p.oid, p.pubname, p.pubowner, p.puballtables, p.pubinsert, p.pubupdate, p.pubdelete, p.pubtruncate, p.pubviaroot FROM pg_publication p
+
+-- @ pg_dump publication tables
+SELECT tableoid, oid, prpubid, prrelid, pg_catalog.pg_get_expr(prqual, prrelid) AS prrelqual, (CASE
+  WHEN pr.prattrs IS NOT NULL THEN
+    (SELECT array_agg(attname)
+       FROM
+         pg_catalog.generate_series(0, pg_catalog.array_upper(pr.prattrs::pg_catalog.int2[], 1)) s,
+         pg_catalog.pg_attribute
+      WHERE attrelid = pr.prrelid AND attnum = prattrs[s])
+  ELSE NULL END) prattrs FROM pg_catalog.pg_publication_rel pr
+
+-- @ pg_dump publication schemas
+SELECT tableoid, oid, pnpubid, pnnspid FROM pg_catalog.pg_publication_namespace
+
+-- @ pg_dump large objects
+SELECT oid, lomowner, lomacl, acldefault('L', lomowner) AS acldefault FROM pg_largeobject_metadata
+
+-- @ pg_dump columns with rights
+SELECT DISTINCT attrelid FROM pg_attribute WHERE attacl IS NOT NULL
+
+-- @ pg_dump the search path
+SELECT pg_catalog.current_schemas(false)
+
+-- @ pg_dump a sequence's type
+SELECT pg_catalog.format_type('20'::pg_catalog.oid, NULL)
+
+-- @ pg_dump dumpTableSchema, a view
+SELECT pg_catalog.pg_get_viewdef('{big_orders}'::pg_catalog.oid) AS viewdef
+
+-- @ pg_dump dumpSequence
+SELECT format_type(seqtypid, NULL), seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle FROM pg_catalog.pg_sequence WHERE seqrelid = '{tickets}'::oid
+
+-- @ pg_dump -t orders
+SELECT c.oid
+FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_namespace n
+     ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+WHERE c.relkind OPERATOR(pg_catalog.=) ANY
+    (array['r', 'S', 'v', 'm', 'f', 'p'])
+  AND c.relname OPERATOR(pg_catalog.~) '^(orders)$' COLLATE pg_catalog.default
+  AND pg_catalog.pg_table_is_visible(c.oid)
+
+-- @ pg_dump --schema=crm
+SELECT oid FROM pg_catalog.pg_namespace n
+WHERE n.nspname OPERATOR(pg_catalog.~) '^(crm)$' COLLATE pg_catalog.default
+
+-- @ pg_dump foreign keys of no table
+SELECT c.tableoid, c.oid, conrelid, conname, confrelid, conindid, pg_catalog.pg_get_constraintdef(c.oid) AS condef
+FROM unnest('{}'::pg_catalog.oid[]) AS src(tbloid)
+JOIN pg_catalog.pg_constraint c ON (src.tbloid = c.conrelid)
+WHERE contype = 'f' AND conparentid = 0 ORDER BY conrelid, conname
+
 -- @ pg_dump initial privileges
 SELECT objoid, classoid, objsubid, privtype, initprivs FROM pg_init_privs
 
@@ -571,6 +731,12 @@ SELECT label, provider, classoid, objoid, objsubid FROM pg_catalog.pg_seclabels 
 -- @ pg_dump dumpEnumType
 PREPARE dumpEnumType(pg_catalog.oid) AS
 SELECT oid, enumlabel FROM pg_catalog.pg_enum WHERE enumtypid = $1 ORDER BY enumsortorder
+
+-- @ pg_dump lockTables
+LOCK TABLE public.customers, public.orders, crm.notes IN ACCESS SHARE MODE
+
+-- @ pg_dump dumpSequenceData
+SELECT last_value, is_called FROM public.tickets
 
 -- @ pg_dump dumpFunc
 PREPARE dumpFunc(pg_catalog.oid) AS

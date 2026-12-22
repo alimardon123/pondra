@@ -134,6 +134,7 @@ Over HTTP, MCP and Flight SQL each statement of a script is its own commit. Send
 | `DO LANGUAGE python \| sql $$ … $$` | the block's rows, or the tag `DO`. What Python prints comes as `NOTICE` messages. It needs an admin, and Python needs a node started with `--python` |
 | `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT` | a transaction: its statements one commit. `DEFERRABLE` is taken, and changes nothing; `PREPARE TRANSACTION` is refused (`0A000`) |
 | `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | savepoints, as Postgres has them. The connection stays in its transaction, so psycopg's nested `conn.transaction()` works. See [Transactions](/pondra/guides/change-rows/#savepoints) |
+| `LOCK TABLE t IN ACCESS SHARE MODE` | taken in a transaction, and `ROW SHARE` and `ROW EXCLUSIVE` too; it holds nothing. See [Lock table](/pondra/guides/change-rows/#lock-table) |
 | `SET`, `RESET`, `SHOW` | the connection's [settings](/pondra/sql/statements/#settings-and-prepared-statements): DataFusion's `datafusion.*` options checked and used by its queries, Postgres's names kept and shown, one of your own with a dot (`my.tenant`) too, and a name no setting has refused (`42704`). `SET LOCAL` lasts until its transaction ends, and a `SET` is undone by a `ROLLBACK` |
 | `PREPARE`, `EXECUTE`, `DEALLOCATE` | the connection's prepared statements (`DEALLOCATE name` and `DEALLOCATE ALL` drop the statements the protocol prepared too, as Postgres's) |
 | `DECLARE`, `FETCH`, `MOVE`, `CLOSE` | cursors: a query's rows a part at a time. See [Cursors](#cursors) |
@@ -387,6 +388,8 @@ lake's tables, views, schemas, functions and keys. It also has the enum types (`
 (`pg_sequence`), `CHECK` constraints and identity columns, so a tool shows them as it would for Postgres.
 `pg_proc` and `information_schema.routines` list the built-in functions too, under `pg_catalog`, so psql's
 `\dfS` and a tool's function list show every function a query can call.
+A foreign key is said as Postgres 16 can read it, `FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID`: rows
+that break it may be there, as only the child's writes are checked.
 That is what psql's backslash commands, SQLAlchemy, JDBC, ODBC and dbt read:
 
 ```bash

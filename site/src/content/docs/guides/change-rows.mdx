@@ -732,6 +732,23 @@ in memory until `COMMIT`, up to a quarter of the node's memory for queries: a bi
 (`53200`), and runs outside a transaction, where its rows stream. A `COPY` into a merge table or one with an
 enforced `UNIQUE` runs at once, with a notice that says so.
 
+### Lock table
+
+`LOCK TABLE t IN ACCESS SHARE MODE`, `ROW SHARE` and `ROW EXCLUSIVE` are taken in a transaction, as
+`pg_dump` sends the first of them for every table it reads. They ask what Postgres asks: a transaction
+(`25P01`), a table that is there (`42P01`), and a right to it (`42501`: `SELECT` is enough for `ACCESS SHARE`;
+`INSERT`, `UPDATE` or `DELETE` for all three). They hold nothing, as reads and writes of rows never wait for
+a table here. So, unlike in Postgres, another session can still change the table itself:
+
+| Another session's | what `REPEATABLE READ` reads next | what `READ COMMITTED` reads next |
+|---|---|---|
+| `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` | the rows as of its snapshot, or `40001` where the table keeps no past to read them from | the rows as they are now |
+| `ALTER TABLE` | the columns as they are now, with the snapshot's rows | the columns and rows as they are now |
+| `DROP TABLE` | nothing: refused (`42P01`). One made again under the name reads as empty, or is refused with `40001` | the same `42P01`, or the new table's rows |
+
+Run `pg_dump` while nothing drops or alters a table it reads. A stronger mode, or none, which means `ACCESS EXCLUSIVE`, is refused
+(`0A000`): lock the rows with `SELECT … FOR UPDATE`.
+
 Two kinds of DDL are refused (`0A000`): DDL that runs at once on a table the transaction has already written
 to, and any DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `BEGIN`.
 

@@ -19,7 +19,7 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{ScalarUDF, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, VisitorMut};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -204,6 +204,7 @@ pub async fn kept_under(lake: &Lake, sql: &str, scope: &crate::rights::Scope, h:
     s.and_then(|s| s.user).map_or_else(|| scope.user(), |u| u.to_string()).hash(h);
     scope.holder().hash(h); // (and as what: two tokens signed in under one name hold different rights, which `has_table_privilege` says)
     crate::path::current(lake, scope).map(|p| (p.here, p.entries)).hash(h);
+    crate::path::schemas_here(lake, scope).is_empty().hash(h); // (a path set to nothing reads as public's, and shows every name with its schema)
     for (name, other) in lake.attached.read().unwrap().iter() {
         (name, other.cat.version()?).hash(h);
     }
@@ -324,6 +325,76 @@ fn unique_def(index: &str, r: &Rel, columns: &[String]) -> String {
     format!("CREATE UNIQUE INDEX {} ON {}.{} USING btree ({})", name(index), name(&r.schema), name(&r.name), idents(columns).join(", "))
 }
 
+/// A table's constraint as `pg_get_constraintdef` says it. A foreign key as Postgres 16 does, so that a dump restores: its table named
+/// as the session's path reads it, and NOT VALID, Postgres's word for a key that rows already there may break, as they may here
+/// (a parent's DELETE asks nobody, a link may KEEP them, and one that is only a fact is never checked: `Constraint::on`).
+/// `convalidated` says the same.
+/// A UNIQUE or a key that is only a fact keeps NOT ENFORCED: it has no index, so pg_dump never asks for it.
+fn constraint_def(l: &Lakes, c: &crate::constraints::Constraint) -> String {
+    let ident = |n: &str| crate::objects::ident(n);
+    if c.kind != crate::constraints::Kind::ForeignKey {
+        return c.def(&ident);
+    }
+    let mut c = c.clone();
+    if let Some((table, _)) = &mut c.references {
+        let (schema, name) = crate::text::split(table);
+        *table = l.shown_name(schema, name);
+    }
+    format!("{}{}", c.clause(&ident), if c.enforced { "" } else { " NOT VALID" })
+}
+
+/// The tables a foreign key starts or ends at, by oid. Postgres checks one by triggers on both, and psql and pg_dump ask for a
+/// table's foreign keys only where it says that it has some (`relhastriggers`).
+fn linked(l: &Lakes) -> BTreeSet<u32> {
+    let mut on = BTreeSet::new();
+    for r in l.rels.iter().filter(|r| r.kind == 'r') {
+        for (table, _) in r.constraints.iter().filter_map(|c| c.references.as_ref()) {
+            on.extend([Some(r.oid), referred(&l.rels, table).filter(|t| t.kind == 'r').map(|t| t.oid)].into_iter().flatten());
+        }
+    }
+    on
+}
+
+/// The oid of a column's default (`pg_attrdef`), and of the rule that is a view's query (`pg_rewrite`).
+fn default_oid(r: &Rel, column: &str) -> u32 { oid("d", &format!("{}.{}.{column}", r.schema, r.name)) }
+fn rule_oid(r: &Rel) -> u32 { oid("rw", &format!("{}.{}", r.schema, r.name)) }
+
+/// What goes with what (`pg_depend`): an identity column's sequence with its column (Django's `get_sequences`, DBeaver's columns), a
+/// relation with its schema, a default with the sequence it takes, and a view's rule with the view and with each relation its
+/// query reads. pg_dump makes by them what a view or a default reads before it, and else goes by the names.
+fn depends(l: &Lakes) -> Vec<Vec<ScalarValue>> {
+    const CLASS: u32 = 1259;
+    let row = |class: u32, id: u32, on_class: u32, on: u32, column: i32, how: &str| vec![o(class), o(id), i4(0), o(on_class), o(on), i4(column), s(how)];
+    let known: HashMap<(&str, &str), u32> = l.rels.iter().map(|r| ((r.schema.as_str(), r.name.as_str()), r.oid)).collect();
+    let mut rows = vec![];
+    for r in &l.rels {
+        rows.push(row(CLASS, r.oid, 2615, schema_oid(&r.schema), 0, "n"));
+        for (column, id) in &r.identity {
+            if let (Some(q), Some(at)) = (l.sequences.iter().find(|q| q.lake_name == id.sequence), r.columns.iter().position(|(c, ..)| c == column)) {
+                rows.push(row(CLASS, q.oid, CLASS, r.oid, at as i32 + 1, "i"));
+            }
+        }
+        for (column, default) in r.columns.iter().filter(|c| !r.identity.contains_key(&c.0)).filter_map(|(c, _, _, d)| Some((c, d.as_ref()?))) {
+            for name in crate::seq::named(default) {
+                // (a default names it as this session's path does: `seq::shown`)
+                rows.extend(l.sequences.iter().find(|q| name.ends_with(&q.name) && l.shown_name(&q.schema, &q.name) == name).map(|q| row(2604, default_oid(r, column), CLASS, q.oid, 0, "n")));
+            }
+        }
+        if r.kind == 'r' {
+            continue;
+        }
+        rows.push(row(2618, rule_oid(r), CLASS, r.oid, 0, "i"));
+        for name in r.sql.as_deref().and_then(crate::spmd::relations).unwrap_or_default() {
+            let Some(local) = crate::text::local_in(&l.database, &name) else { continue }; // (another lake's)
+            let (schema, short) = crate::text::split(&local);
+            // (a temporary view's table may be the session's own, whose name comes first)
+            let own = known.get(&(TEMP, short)).filter(|_| r.schema == TEMP && !name.contains('.'));
+            rows.extend(own.or_else(|| known.get(&(schema, short))).map(|on| row(2618, rule_oid(r), CLASS, *on, 0, "n")));
+        }
+    }
+    rows
+}
+
 /// Columns' names as SQL writes them.
 fn idents(columns: &[String]) -> Vec<String> { columns.iter().map(|c| crate::objects::ident(c)).collect() }
 
@@ -336,6 +407,7 @@ struct SeqRel {
     name: String,
     table: Option<String>,
     shape: crate::seq::Shape,
+    last: Option<i64>, // (its last value, once it gave one)
 }
 
 struct Lakes {
@@ -349,6 +421,7 @@ struct Lakes {
     types: Vec<EnumType>,
     routines: Vec<(u32, String, String, crate::expander::Routine)>, // oid, schema, name
     visible: Vec<String>, // (this lake's schemas on the session's search path: `path.rs`; public when none is set)
+    behind: HashSet<(String, String)>, // (the relations whose name alone reads as another's on that path: `behind`)
     members: Vec<Member>, // the users and roles the caller may see (`pg_roles`, `pg_auth_members`, the grants)
     code: bool, // (the caller may see code: a routine's body, `Scope::shows_code`)
     others: Vec<Other>, // (the other databases the session reads by name, for information_schema: `others`)
@@ -364,11 +437,14 @@ struct Rights {
     others: BTreeMap<String, crate::rights::Scope>,
     attached: Option<String>,           // (under `USE` of a lake attached here: the name grants on its tables are by)
     unread: Vec<(u32, String, String)>, // (relations its user holds a write on but may not read, by oid, schema and name: no listing shows them)
-    taken: HashMap<u32, Vec<String>>,   // (for `has_sequence_privilege`: the tables each sequence's values go into, by its oid)
+    taken: HashMap<u32, Vec<String>>,   // (for what asks who may read or move a sequence: the tables its values go into, by its oid)
 }
 
 impl Rights {
     fn of(own: crate::rights::Scope) -> Rights { Rights { own, others: BTreeMap::new(), attached: None, unread: vec![], taken: HashMap::new() } }
+
+    /// The tables the values of the sequence `oid` go into.
+    fn takers(&self, oid: u32) -> impl Iterator<Item = &str> { self.taken.get(&oid).into_iter().flatten().map(String::as_str) }
 }
 
 /// The session's functions that aren't the lake's own (DataFusion's, Pondra's, Spark's, a Flight one), as DataFusion's own
@@ -474,12 +550,6 @@ struct Member {
     grants: Vec<crate::users::Grant>,
 }
 
-/// The name of the bootstrap role (oid 10, the first row of `pg_roles`); a lake user of this name is that row.
-const BOOTSTRAP: &str = "pondra";
-
-/// A role's oid: a hash of its name, or the bootstrap role's 10.
-fn role_oid(name: &str) -> u32 { if name == BOOTSTRAP { 10 } else { oid("u", name) } }
-
 /// The users and roles of the lake the caller may see. A limited caller sees what `users::principal`
 /// lets it name: itself, the roles it is a member of (and theirs), and public.
 fn members_of(all: &[(String, crate::users::User)], user: &str, whole: bool) -> Vec<Member> {
@@ -499,14 +569,23 @@ fn members_of(all: &[(String, crate::users::User)], user: &str, whole: bool) -> 
 }
 
 impl Lakes {
+    /// A role's oid: a hash of its name; the session's user is 10, Postgres's first role, whose every object is here. So the
+    /// owner pg_dump reads by it (`ALTER TABLE t OWNER TO ann`) is the user `tableowner` and `pg_get_userbyid` name.
+    fn role_oid(&self, name: &str) -> u32 { if name == self.user { 10 } else { oid("u", name) } }
+
     /// Is a schema off the search path? Its objects are shown qualified and hidden from the
     /// `pg_*_is_visible` functions. The search path is the session's (`visible`), and the session's
     /// temporary schema and `pg_catalog` are always on it.
     fn off_path(&self, schema: &str) -> bool { !self.visible.iter().any(|v| v == schema) && schema != TEMP && schema != "pg_catalog" }
 
-    /// A name as `format_type` says it: qualified when its schema is off the search path.
+    /// Does the name alone not read as `schema`'s: that is off the search path, or a schema before it has a relation of the name?
+    fn hidden(&self, schema: &str, name: &str) -> bool {
+        self.off_path(schema) || !self.behind.is_empty() && self.behind.contains(&(schema.to_string(), name.to_string()))
+    }
+
+    /// A name as `format_type` says it: with its schema where the name alone doesn't read as it.
     fn shown_name(&self, schema: &str, name: &str) -> String {
-        match self.off_path(schema) {
+        match self.hidden(schema, name) {
             true => format!("{schema}.{name}"),
             false => name.to_string(),
         }
@@ -801,9 +880,9 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
         let Ok(shape) = crate::seq::shape(&seq.declared) else { continue };
         let name = &k[3..];
         let (schema, short) = crate::text::split(name);
-        sequences.push(SeqRel { oid: oid("sq", name), lake_name: name.into(), schema: schema.into(), name: short.into(), table: crate::seq::table_of(&seq).map(String::from), shape });
+        sequences.push(SeqRel { oid: oid("sq", name), lake_name: name.into(), schema: schema.into(), name: short.into(), table: crate::seq::table_of(&seq).map(String::from), shape, last: seq.called.then_some(seq.last) });
     }
-    let routines = lake.cat.scan::<crate::expander::Routine>("r/", "r0").await?.into_iter().map(|(k, r)| {
+    let routines: Vec<(u32, String, String, crate::expander::Routine)> = lake.cat.scan::<crate::expander::Routine>("r/", "r0").await?.into_iter().map(|(k, r)| {
         let (s, n) = crate::text::split(&k[2..]);
         (oid("p", &k[2..]), s.to_string(), n.to_string(), r)
     }).collect();
@@ -833,13 +912,40 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
                 keys: idents(&c.columns), options: vec![0; c.columns.len()], def: unique_def(&c.name, r, &c.columns), unique: true });
         }
     }
+    // (as the session's path reads them: a DEFAULT's sequence, and what a view reads)
+    let visible = crate::path::schemas_here(lake, scope);
+    let behind = behind(&visible, rels.iter().map(|r| (r.schema.as_str(), r.name.as_str())).chain(sequences.iter().map(|q| (q.schema.as_str(), q.name.as_str()))));
+    for default in rels.iter_mut().flat_map(|r| r.columns.iter_mut()).filter_map(|c| c.3.as_mut()) {
+        let bare = |schema: &str, name: &str| visible.iter().any(|v| v == schema) && !behind.contains(&(schema.to_string(), name.to_string()));
+        if let Some(said) = crate::seq::shown(default, bare) {
+            *default = said;
+        }
+    }
+    let public = |s: &str| s == crate::text::PUBLIC;
+    if !visible.iter().any(|v| public(v)) || behind.iter().any(|(schema, _)| public(schema)) {
+        let whole = crate::path::Whole::new(lake, routines.iter().filter(|r| public(&r.1)).map(|r| r.2.clone()), types.iter().filter(|t| public(&t.schema)).map(|t| t.name.clone()), scope);
+        for sql in rels.iter_mut().filter_map(|r| r.sql.as_mut()) {
+            *sql = whole.said(sql);
+        }
+    }
     let database = crate::ddl::lake_name(lake);
     let mut databases = vec![database.clone()];
     databases.extend(lake.attached.read().unwrap().iter().map(|(n, _)| n.clone()));
     let mut all_schemas: Vec<(u32, String)> = vec![(11, "pg_catalog".into()), (13_000, "information_schema".into())];
     all_schemas.extend(schemas.iter().map(|s| (schema_oid(s), s.clone())));
     all_schemas.push((schema_oid(TEMP), TEMP.into()));
-    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible: crate::path::schemas_here(lake, scope), members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![], rights })
+    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible, behind, members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![], rights })
+}
+
+/// The relations of `all`, by schema and name, whose name alone reads as another's on the path `visible`: a schema before theirs
+/// has one of the name.
+fn behind<'a>(visible: &[String], all: impl Iterator<Item = (&'a str, &'a str)>) -> HashSet<(String, String)> {
+    if visible.len() < 2 {
+        return HashSet::new(); // (most sessions': nothing comes before)
+    }
+    let all: HashSet<(&str, &str)> = all.collect();
+    let hides = |schema: &str, name: &str| visible.iter().take_while(|v| *v != schema).any(|v| all.contains(&(v.as_str(), name)));
+    all.iter().filter(|(schema, name)| hides(schema, name)).map(|(schema, name)| (schema.to_string(), name.to_string())).collect()
 }
 
 /// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
@@ -1138,16 +1244,13 @@ fn storage(typ: u32, len: i16) -> &'static str {
 const ACL_DEFAULTS: &[(&str, &str, &str)] = &[("c", "", ""), ("r", "", "arwdDxt"), ("s", "", "rwU"), ("d", "Tc", "CTc"), ("f", "X", "X"), ("l", "U", "U"), ("L", "", "rw"), ("p", "", "sA"),
     ("n", "", "UC"), ("t", "", "C"), ("F", "", "U"), ("S", "", "U"), ("T", "U", "U")];
 
-/// The roles `pg_roles` lists, as (oid, name, superuser, login): the bootstrap role first, then the
-/// lake's users and roles the caller may see, then the session user when it is none of them (a token's
-/// user, such as `admin`).
+/// The roles `pg_roles` lists, as (oid, name, superuser, login): the session's user first, which may be no user of the
+/// lake's (a token's, such as `admin`), then the lake's other users and roles the caller may see.
 fn role_rows(l: &Lakes) -> Vec<(u32, String, bool, bool)> {
-    let mut rows = vec![(10, BOOTSTRAP.to_string(), true, true)];
-    rows.extend(l.members.iter().filter(|m| m.name != BOOTSTRAP).map(|m| (role_oid(&m.name), m.name.clone(), m.superuser, m.login)));
-    if l.user != BOOTSTRAP && !l.members.iter().any(|m| m.name == l.user) {
-        rows.push((oid("u", &l.user), l.user.clone(), l.user == "admin", true));
-    }
-    rows
+    let row = |m: &Member| (l.role_oid(&m.name), m.name.clone(), m.superuser, m.login);
+    let (own, others): (Vec<&Member>, Vec<&Member>) = l.members.iter().partition(|m| m.name == l.user);
+    let own = own.first().map_or_else(|| (l.role_oid(&l.user), l.user.clone(), l.user == "admin", true), |m| row(m));
+    std::iter::once(own).chain(others.into_iter().map(row)).collect()
 }
 
 fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, Arc<MemTable>)>> {
@@ -1169,10 +1272,11 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     // rows before, 20,000 of them on a lake of 1,000 tables of 20 columns)
     let mut classes = vec![];
     if want("pg_class") {
+        let linked = linked(l);
         for r in &l.rels {
             classes.push(vec![o(r.oid), s(r.name.clone()), o(ns(&r.schema)), o(0), o(0), o(owner), o(if r.kind == 'v' { 0 } else { 2 }), o(r.oid), o(0), i4((r.bytes / 8192) as i32),
                 f4(match r.rows { Some(rows) if r.kind != 'v' => rows as f32, _ => -1.0 }), i4(0), o(0), b(!r.key.is_empty() || l.indexes.iter().any(|i| i.table == r.oid)), b(false), s(if r.schema == TEMP { "t" } else { "p" }), s(r.kind.to_string()), i2(r.columns.len() as i16), i2(r.checks.len() as i16),
-                b(r.kind == 'v'), b(false), b(false), b(false), b(false), b(true), s("d"), b(false), o(0), o(0), o(0), n(), n(), n()]);
+                b(r.kind == 'v'), b(linked.contains(&r.oid)), b(false), b(false), b(false), b(true), s("d"), b(false), o(0), o(0), o(0), n(), n(), n()]);
             if !r.key.is_empty() {
                 classes.push(vec![o(oid("i", &format!("{}.{}", r.schema, r.name))), s(format!("{}_pkey", r.name)), o(ns(&r.schema)), o(0), o(0), o(owner), o(403), o(0), o(0), i4(1), f4(r.rows.map_or(-1.0, |rows| rows as f32)),
                     i4(0), o(0), b(false), b(false), s("p"), s("i"), i2(r.key.len() as i16), i2(0), b(false), b(false), b(false), b(false), b(false), b(true), s("n"), b(false), o(0), o(0), o(0), n(), n(), n()]);
@@ -1214,7 +1318,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
                     .str("i").str(storage(typ, len)).str("").flag(not_null).flag(default.is_some()).flag(false).str(identity).str("").flag(false).flag(true)
                     .int4(Some(0)).oid(if matches!(typ, 25 | 1043) { 100 } else { 0 }).no_list().no_list().no_list().text(None);
                 if let Some(d) = default {
-                    defs.push(vec![o(oid("d", &format!("{}.{}.{name}", r.schema, r.name))), o(r.oid), i2(i as i16 + 1), s(d.clone())]);
+                    defs.push(vec![o(default_oid(r, name)), o(r.oid), i2(i as i16 + 1), s(d.clone())]);
                 }
             }
         }
@@ -1279,7 +1383,9 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             let full = format!("{}.{}", r.schema, r.name);
             indexes.push(vec![o(oid("i", &full)), o(r.oid), i2(at.len() as i16), i2(at.len() as i16), b(true), b(false), b(true), b(false), b(true), b(false), b(true), b(false), b(true), b(true), b(false), i2s(&at), ScalarValue::List(ScalarValue::new_list_nullable(&at.iter().map(|_| o(0)).collect::<Vec<_>>(), &OID)),
                 ScalarValue::List(ScalarValue::new_list_nullable(&at.iter().map(|_| o(3124)).collect::<Vec<_>>(), &OID)), i2s(&at.iter().map(|_| 0).collect::<Vec<_>>()), n(), n()]);
-            constraints.push(vec![o(oid("c", &full)), s(format!("{}_pkey", r.name)), o(ns(&r.schema)), s("p"), b(false), b(false), b(true), o(r.oid), o(0), o(oid("i", &full)), o(0), o(0), s(" "), s(" "), s(" "),
+            // (a materialized view's key says no index: Postgres's have an index and no key, so pg_dump writes that alone)
+            let by = if r.kind == 'm' { 0 } else { oid("i", &full) };
+            constraints.push(vec![o(oid("c", &full)), s(format!("{}_pkey", r.name)), o(ns(&r.schema)), s("p"), b(false), b(false), b(true), o(r.oid), o(0), o(by), o(0), o(0), s(" "), s(" "), s(" "),
                 b(true), i4(0), b(true), i2s(&at), n(), n(), n(), n(), n(), n(), n(), b(true)]);
         }
         for i in &l.indexes {
@@ -1325,12 +1431,10 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             ScalarValue::Int64(Some(q.shape.min)), ScalarValue::Int64(Some(q.shape.cache)), b(q.shape.cycle)]
     }).collect();
     add!("pg_sequence", &[("seqrelid", OID), ("seqtypid", OID), ("seqstart", INT8), ("seqincrement", INT8), ("seqmax", INT8), ("seqmin", INT8), ("seqcache", INT8), ("seqcycle", BOOL)], sequence_rows);
-    // What goes with what: an identity column's sequence with its column (Django's `get_sequences`, DBeaver's columns).
-    add!("pg_depend", &[("classid", OID), ("objid", OID), ("objsubid", INT4), ("refclassid", OID), ("refobjid", OID), ("refobjsubid", INT4), ("deptype", TEXT)],
-        l.rels.iter().flat_map(|r| r.identity.iter().filter_map(move |(column, id)| {
-            let (sequence, at) = (l.sequences.iter().find(|q| q.lake_name == id.sequence)?, r.columns.iter().position(|(c, ..)| c == column)?);
-            Some(vec![o(1259), o(sequence.oid), i4(0), o(1259), o(r.oid), i4(at as i32 + 1), s("i")])
-        })).collect());
+    add!("pg_depend", &[("classid", OID), ("objid", OID), ("objsubid", INT4), ("refclassid", OID), ("refobjid", OID), ("refobjsubid", INT4), ("deptype", TEXT)], depends(l));
+    // (a view is its rule in Postgres, one named `_RETURN`: its query is `pg_get_viewdef`'s to say)
+    add!("pg_rewrite", &[("oid", OID), ("rulename", TEXT), ("ev_class", OID), ("ev_type", TEXT), ("ev_enabled", TEXT), ("is_instead", BOOL), ("ev_qual", TEXT), ("ev_action", TEXT)],
+        l.rels.iter().filter(|r| r.kind != 'r').map(|r| vec![o(rule_oid(r)), s("_RETURN"), o(r.oid), s("1"), s("O"), b(true), s("<>"), n()]).collect());
     // Statistics of each table and materialized view. Pondra keeps no counts but its rows, and BI tools
     // size a table by `n_live_tup`; both views list the same rows. (A temporary table is no one's.)
     let mut stats: Vec<Vec<ScalarValue>> = vec![];
@@ -1343,11 +1447,15 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     add!("pg_sequences", &[("schemaname", TEXT), ("sequencename", TEXT), ("sequenceowner", TEXT), ("data_type", TEXT), ("start_value", INT8), ("min_value", INT8),
         ("max_value", INT8), ("increment_by", INT8), ("cycle", BOOL), ("cache_size", INT8), ("last_value", INT8)],
         l.sequences.iter().map(|q| vec![s(q.schema.clone()), s(q.name.clone()), s(l.user.clone()), s(match q.shape.as_type { "SMALLINT" => "smallint", "INTEGER" => "integer", _ => "bigint" }),
-            i8(q.shape.start), i8(q.shape.min), i8(q.shape.max), i8(q.shape.increment), b(q.shape.cycle), i8(q.shape.cache), n()]).collect());
+            i8(q.shape.start), i8(q.shape.min), i8(q.shape.max), i8(q.shape.increment), b(q.shape.cycle), i8(q.shape.cache),
+            q.last.filter(|_| crate::seq::read_by(&l.rights.own, l.rights.takers(q.oid))).map_or_else(n, i8)]).collect());
     // The views Postgres builds over those.
     let rel_rows = |kind: char| l.rels.iter().filter(move |r| r.kind == kind);
     add!("pg_tables", &[("schemaname", TEXT), ("tablename", TEXT), ("tableowner", TEXT), ("tablespace", TEXT), ("hasindexes", BOOL), ("hasrules", BOOL), ("hastriggers", BOOL), ("rowsecurity", BOOL)],
-        rel_rows('r').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), n(), b(!r.key.is_empty()), b(false), b(false), b(false)]).collect());
+        {
+            let linked = linked(l);
+            rel_rows('r').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), n(), b(!r.key.is_empty()), b(false), b(linked.contains(&r.oid)), b(false)]).collect()
+        });
     let mut listed: Vec<Vec<ScalarValue>> = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| {
         let index = format!("{}_pkey", r.name);
         vec![s(r.schema.clone()), s(r.name.clone()), s(index.clone()), n(), s(unique_def(&index, r, &r.key))]
@@ -1389,7 +1497,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         roles.iter().filter(|r| r.3).map(|(oid, name, sup, _)| vec![s(name.clone()), o(*oid), b(*sup), b(*sup), b(false), b(false), s("********"), n(), n()]).collect());
     // Memberships: one row per role of each member, the role's oid even when the role isn't listed.
     let memberships: Vec<Vec<ScalarValue>> = l.members.iter().flat_map(|m| m.roles.iter().map(move |r| {
-        vec![o(oid("am", &format!("{}/{r}", m.name))), o(role_oid(r)), o(role_oid(&m.name)), o(owner), b(false), b(true), b(true)]
+        vec![o(oid("am", &format!("{}/{r}", m.name))), o(l.role_oid(r)), o(l.role_oid(&m.name)), o(owner), b(false), b(true), b(true)]
     })).collect();
     add!("pg_auth_members", &[("oid", OID), ("roleid", OID), ("member", OID), ("grantor", OID), ("admin_option", BOOL), ("inherit_option", BOOL), ("set_option", BOOL)], memberships);
     // (boot_val and reset_val are the setting: nothing here changes it from its default)
@@ -1421,7 +1529,6 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     // Present, and empty: nothing in Pondra is one of these.
     for (name, cols) in [
         ("pg_shdescription", vec![("objoid", OID), ("classoid", OID), ("description", TEXT)]),
-        ("pg_rewrite", vec![("oid", OID), ("rulename", TEXT), ("ev_class", OID), ("ev_type", TEXT), ("ev_enabled", TEXT), ("is_instead", BOOL), ("ev_qual", TEXT), ("ev_action", TEXT)]),
         ("pg_inherits", vec![("inhrelid", OID), ("inhparent", OID), ("inhseqno", INT4), ("inhdetachpending", BOOL)]),
         ("pg_collation", vec![("oid", OID), ("collname", TEXT), ("collnamespace", OID), ("collowner", OID), ("collprovider", TEXT), ("collisdeterministic", BOOL), ("collencoding", INT4), ("collcollate", TEXT), ("collctype", TEXT),
             ("colliculocale", TEXT), ("collicurules", TEXT), ("collversion", TEXT)]),
@@ -1885,7 +1992,7 @@ fn reg_objects(l: &Lakes, kind: &str) -> Vec<(u32, String, String, String)> {
         }
         "regnamespace" => l.schemas.iter().map(|(oid, name)| plain(*oid, "", name)).collect(),
         // (10 is the session's user, every object's owner here: `pg_get_userbyid`)
-        "regrole" => role_rows(l).iter().map(|(oid, name, ..)| plain(*oid, "", name)).chain([plain(10, "", &l.user)]).collect(),
+        "regrole" => role_rows(l).iter().map(|(oid, name, ..)| plain(*oid, "", name)).collect(),
         "regproc" | "regprocedure" => {
             use datafusion::arrow::array::AsArray;
             use datafusion::arrow::datatypes::UInt32Type;
@@ -1925,7 +2032,7 @@ impl Named {
         let (mut shown, mut oids) = (HashMap::new(), HashMap::new());
         for (oid, schema, name, args) in reg_objects(&l, kind) {
             let part = crate::objects::ident(&name);
-            shown.insert(oid, match schema.is_empty() || !l.off_path(&schema) {
+            shown.insert(oid, match schema.is_empty() || !l.hidden(&schema, &name) {
                 true => format!("{part}{args}"),
                 false => format!("{}.{part}{args}", crate::objects::ident(&schema)),
             });
@@ -2102,6 +2209,7 @@ enum Takes {
     Grant(Privilege), // (a grant's on the table)
     Nextval,          // (whoever may move the sequence so: `seq::moved_by`)
     Setval,
+    Stands,           // (whoever may read where the sequence stands: `seq::read_by`)
     Definer,          // (whoever may define the lake)
 }
 
@@ -2116,21 +2224,21 @@ fn takes(kind: &str, word: &str) -> Option<Takes> {
         ("table" | "column", "references") | ("table", "trigger") | ("schema" | "database" | "tablespace", "create") => Takes::Definer,
         ("sequence", "usage") => Takes::Nextval,
         ("sequence", "update") => Takes::Setval,
-        ("sequence", "select") | ("schema" | "type" | "language", "usage") | ("database", "connect" | "temporary" | "temp") | ("function", "execute") => Takes::Anyone,
+        ("sequence", "select") => Takes::Stands,
+        ("schema" | "type" | "language", "usage") | ("database", "connect" | "temporary" | "temp") | ("function", "execute") => Takes::Anyone,
         _ => return None,
     };
     Some(if grants { Takes::Definer } else { takes })
 }
 
-/// Does `scope` hold what `takes` says (None: Postgres's bootstrap superuser, which holds everything)? `granted`: on what, for a
-/// grant's; `taken`: the tables a sequence's values go into.
-fn held(scope: Option<&crate::rights::Scope>, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool, taken: &[String]) -> bool {
+/// Does `scope` hold what `takes` says? `granted`: on what, for a grant's; `taken`: the tables a sequence's values go into.
+fn held(scope: &crate::rights::Scope, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool, taken: &[String]) -> bool {
     use crate::rights::{may_scoped, Action, Object};
-    let Some(scope) = scope else { return true };
     match takes {
         Takes::Anyone => true,
         Takes::Grant(p) => granted(scope, p),
         Takes::Nextval | Takes::Setval => crate::seq::moved_by(scope, matches!(takes, Takes::Setval), taken.iter().map(String::as_str)),
+        Takes::Stands => crate::seq::read_by(scope, taken.iter().map(String::as_str)),
         Takes::Definer => may_scoped(scope, Action::Define, Object::Lake).is_ok(),
     }
 }
@@ -2166,11 +2274,10 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
             let words = text_arg(&a[a.len() - 1])?;
             let answer = |i: usize| -> datafusion::error::Result<Option<bool>> {
                 let scope = match who.as_ref().map(|who| who[i].as_deref()) {
-                    None => Some(&l.rights.own),
+                    None => &l.rights.own,
                     Some(None) => return Ok(None),
-                    Some(Some(user)) if user == l.user => Some(&l.rights.own),
-                    Some(Some(BOOTSTRAP)) => None,
-                    Some(Some(user)) => Some(l.rights.others.get(user).ok_or_else(|| for_datafusion(coded("42704", format!("role \"{user}\" does not exist"))))?),
+                    Some(Some(user)) if user == l.user => &l.rights.own,
+                    Some(Some(user)) => l.rights.others.get(user).ok_or_else(|| for_datafusion(coded("42704", format!("role \"{user}\" does not exist"))))?,
                 };
                 let Some(words) = words[i].as_deref() else { return Ok(None) };
                 let asked = words.split(',').map(|w| takes(kind, w).ok_or_else(|| for_datafusion(coded("22023", format!("unrecognized privilege type: \"{}\"", w.trim())))))
@@ -2219,17 +2326,13 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
     }
 }
 
-/// The roles an argument names: by name, or by oid (10 is the session's user: `role_rows`; one no role has holds what anyone
-/// does, `public`'s, as in Postgres).
+/// The roles an argument names: by name, or by oid (one no role has holds what anyone does, `public`'s, as in Postgres).
 fn role_names(l: &Lakes, a: &ArrayRef) -> datafusion::error::Result<Vec<Option<String>>> {
     if !a.data_type().is_integer() {
         return text_arg(a);
     }
     let roles = role_rows(l);
-    Ok(int_arg(a)?.into_iter().map(|oid| oid.map(|oid| match oid {
-        10 => l.user.clone(),
-        oid => roles.iter().find(|r| i64::from(r.0) == oid).map_or_else(|| "public".to_string(), |r| r.1.clone()),
-    })).collect())
+    Ok(int_arg(a)?.into_iter().map(|oid| oid.map(|oid| roles.iter().find(|r| i64::from(r.0) == oid).map_or_else(|| "public".to_string(), |r| r.1.clone()))).collect())
 }
 
 /// Shows an answer's columns of a type of `REGS` by their objects' names (`SELECT conrelid::regclass`) and its vectors as
@@ -2318,11 +2421,11 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
     }));
     ctx.register_udf(udf("pg_get_expr", to_text, |a, _| Ok(Arc::new(datafusion::arrow::compute::cast(&a[0], &DataType::Utf8)?))));
     // Visible: on the search path, which is `public` unless the session set one (and a session's
-    // temporary schema, and the catalog's own), as in Postgres: `\dt` and SQLAlchemy's default
-    // schema list only those.
+    // temporary schema, and the catalog's own), and behind no other of the name there, as in Postgres: `\dt` and SQLAlchemy's
+    // default schema list only those.
     let off_path = |schema: &str| l.off_path(schema);
-    let hidden: Arc<std::collections::HashSet<u32>> = Arc::new(l.rels.iter().filter(|r| off_path(&r.schema)).flat_map(|r| [r.oid, oid("i", &format!("{}.{}", r.schema, r.name))])
-        .chain(l.indexes.iter().filter(|i| off_path(&i.schema)).map(|i| i.oid)).chain(l.sequences.iter().filter(|q| off_path(&q.schema)).map(|q| q.oid))
+    let hidden: Arc<std::collections::HashSet<u32>> = Arc::new(l.rels.iter().filter(|r| l.hidden(&r.schema, &r.name)).flat_map(|r| [r.oid, oid("i", &format!("{}.{}", r.schema, r.name))])
+        .chain(l.indexes.iter().filter(|i| off_path(&i.schema)).map(|i| i.oid)).chain(l.sequences.iter().filter(|q| l.hidden(&q.schema, &q.name)).map(|q| q.oid))
         .chain(l.routines.iter().filter(|(_, schema, ..)| off_path(schema)).map(|(o, ..)| *o)).collect());
     for name in ["pg_table_is_visible", "pg_function_is_visible"] {
         let hidden = hidden.clone();
@@ -2377,11 +2480,12 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
     for name in ["shobj_description", "pg_get_function_sqlbody", "pg_get_triggerdef", "pg_get_ruledef", "pg_get_partkeydef", "pg_get_statisticsobjdef"] {
         ctx.register_udf(udf(name, to_text, move |_, n| Ok(nulls(n))));
     }
-    // A role's oid names it. 10 is the session's user (every object's owner here, as before), and any
-    // other oid Postgres's "unknown".
-    let who = l.user.clone();
+    // (no table is a partition: psql asks it for the tables whose foreign keys a table's would be)
+    ctx.register_udf(udf("pg_partition_ancestors", |_| OID, |_, n| Ok(new_null_array(&OID, n))));
+    // A role's oid names it (10 the session's user, every object's owner: `Lakes::role_oid`), and one of none is Postgres's
+    // "unknown".
     let names: BTreeMap<u32, String> = role_rows(&l).into_iter().map(|(id, name, ..)| (id, name)).collect();
-    let named = Arc::new(move |id: i64| if id == 10 { Some(who.clone()) } else { names.get(&(id as u32)).cloned() });
+    let named = Arc::new(move |id: i64| names.get(&(id as u32)).cloned());
     let role = named.clone();
     ctx.register_udf(udf("pg_get_userbyid", to_text, move |a, n| {
         let ids = int_arg(&a[0])?;
@@ -2446,10 +2550,12 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         let out = crate::temp::SESSION.sync_scope(here.clone(), || (0..n).map(set).collect::<anyhow::Result<Vec<_>>>());
         Ok(texts_out(out.map_err(crate::codes::for_datafusion)?))
     }));
+    // (`current_schemas(false)` is without the ones Postgres searches unasked: what pg_dump writes its dump's own path from)
     let on_path: Vec<ScalarValue> = std::iter::once(s("pg_catalog")).chain(l.visible.iter().map(|v| s(v.as_str()))).collect();
-    ctx.register_udf(udf("current_schemas", |_| list(DataType::Utf8), move |_, n| {
-        let one = ScalarValue::List(ScalarValue::new_list_nullable(&on_path, &DataType::Utf8));
-        Ok(ScalarValue::iter_to_array(std::iter::repeat_n(one, n.max(1)))?)
+    ctx.register_udf(udf("current_schemas", |_| list(DataType::Utf8), move |a, n| {
+        let implicit = a.first().map(yes_arg).transpose()?.unwrap_or_default();
+        let one = |i: usize| ScalarValue::List(ScalarValue::new_list_nullable(&on_path[usize::from(implicit.get(i) == Some(&false))..], &DataType::Utf8));
+        Ok(ScalarValue::iter_to_array((0..n.max(1)).map(one))?)
     }));
     ctx.register_udf(udf("pg_size_pretty", to_text, |a, n| {
         let v = int_arg(&a[0])?;
@@ -2473,9 +2579,10 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         };
         Ok(texts_out((0..n).map(|i| oids[i].and_then(|o| views.get(&o).cloned()))))
     }));
+    let lakes: &Lakes = &l;
     let declared: BTreeMap<u32, String> = l.rels.iter().flat_map(|r| {
         let key = (!r.key.is_empty()).then(|| (key_oid(r), format!("PRIMARY KEY ({})", idents(&r.key).join(", "))));
-        let constraints = r.constraints.iter().map(move |c| (constraint_oid(r, c), c.def(&|n| crate::objects::ident(n))));
+        let constraints = r.constraints.iter().map(move |c| (constraint_oid(r, c), constraint_def(lakes, c)));
         let checks = r.checks.iter().map(move |(name, cond)| (check_oid(r, name), format!("CHECK (({cond}))")));
         key.into_iter().chain(constraints).chain(checks)
     }).collect();
@@ -2606,8 +2713,8 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         }
         l.rights.others.entry("public".into()).or_insert_with(crate::rights::Scope::nothing);
     }
-    if words.contains("has_sequence_privilege") && l.rights.attached.is_none() {
-        // (an attached lake's sequence moves at a node of that lake, by the grants there: from here only a writer of everything has it)
+    if ["has_sequence_privilege", "pg_sequences"].iter().any(|w| words.contains(w)) && l.rights.attached.is_none() {
+        // (an attached lake's sequence is read and moves at a node of that lake, by the grants there: from here only whoever may do everything has it)
         let mut takers = crate::seq::all_takers(lake).await?;
         l.rights.taken = l.sequences.iter().map(|q| (q.oid, q.table.iter().cloned().chain(takers.remove(&q.lake_name).unwrap_or_default()).collect())).collect();
     }
@@ -2639,7 +2746,7 @@ fn activity(lake: &Lake, l: &Lakes, scope: &crate::rights::Scope) -> Vec<Vec<Sca
     let database = |of: &crate::rights::Scope| crate::path::current(lake, of).map(|p| p.database().to_string());
     backends.activity(scope, database).into_iter().map(|a| {
         let db = a.database.unwrap_or_else(|| crate::ddl::lake_name(lake));
-        let mut row = vec![o(l.database_oid(&db)), s(db), i4(a.pid), n(), o(role_oid(&a.user)), s(a.user), s(a.application)];
+        let mut row = vec![o(l.database_oid(&db)), s(db), i4(a.pid), n(), o(l.role_oid(&a.user)), s(a.user), s(a.application)];
         match a.seen {
             None => row.extend((0..13).map(|_| n()).chain([s("<insufficient privilege>"), n()])),
             Some(a) => {
@@ -3097,7 +3204,7 @@ fn marked(e: &ast::Expr, kind: &str) -> Option<ast::Expr> { expr(&format!("pondr
 #[allow(clippy::type_complexity)]
 fn shapes() -> &'static (HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>) {
     static SHAPES: std::sync::LazyLock<(HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>)> = std::sync::LazyLock::new(|| {
-        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], members: vec![], code: false, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()) };
+        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: vec![], behind: HashSet::new(), members: vec![], code: false, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()) };
         let schemas = |made: Result<Vec<(&'static str, Arc<MemTable>)>>| made.unwrap_or_default().into_iter().map(|(n, t)| (n, datafusion::datasource::TableProvider::schema(t.as_ref()))).collect::<Vec<_>>();
         let names = |s: &[(&'static str, datafusion::arrow::datatypes::SchemaRef)]| s.iter().map(|(n, t)| (*n, t.fields().iter().map(|f| f.name().clone()).collect())).collect();
         let (pg, info) = (schemas(tables(&empty, &|_| true)), schemas(information_schema(&empty, &|_| true)));
@@ -3147,7 +3254,7 @@ fn column_name(e: &ast::Expr) -> Option<String> {
 fn vector_text(e: &ast::Expr) -> Option<ast::Expr> { expr(&format!("array_to_string({}, ' ')", crate::text::print(e))) }
 
 /// Catalog tables that are always empty here: a subquery that joins one gives no row.
-const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_rewrite", "pg_inherits", "pg_collation", "pg_extension", "pg_range", "pg_trigger",
+const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_inherits", "pg_collation", "pg_extension", "pg_range", "pg_trigger",
     "pg_foreign_table", "pg_partitioned_table", "pg_policy", "pg_statistic_ext", "pg_publication", "pg_event_trigger", "pg_cast", "pg_opclass", "pg_policies",
     "pg_default_acl", "pg_db_role_setting", "pg_aggregate", "pg_conversion", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_available_extensions", "pg_operator", "pg_opfamily", "pg_amop", "pg_amproc",
     "pg_transform", "pg_ts_config", "pg_ts_dict", "pg_ts_parser", "pg_ts_template", "pg_subscription", "pg_init_privs", "pg_seclabel", "pg_seclabels", "pg_largeobject_metadata", "pg_user_mappings"];
@@ -3983,7 +4090,7 @@ mod tests {
 
     /// A lake of three relations and a sequence. `analyst` is a role with SELECT on `sales` and on schema
     /// `crm`; `u` is a user in `analyst` with INSERT on `sales` and SELECT on its `region`; `pondra` is
-    /// the lake's first user, listed once (as the bootstrap role).
+    /// the lake's first user, listed once.
     fn sample() -> Lakes {
         let grant = |privilege: &str, on: On, columns: &[&str]| Grant { privilege: privilege.into(), on, columns: columns.iter().map(|c| c.to_string()).collect(), rows: None };
         let users = vec![
@@ -3994,12 +4101,13 @@ mod tests {
         let sequence = SeqRel {
             oid: oid("sq", "sales_seq"), lake_name: "sales_seq".into(), schema: "public".into(), name: "sales_seq".into(), table: None,
             shape: crate::seq::Shape { start: 1, increment: 1, min: 1, max: i64::MAX, cache: 1, cycle: false, as_type: "BIGINT" },
+            last: Some(7),
         };
         Lakes {
             indexes: vec![], database: "lake".into(), databases: vec!["lake".into()], user: "u".into(),
             schemas: vec![(2200, "public".into()), (oid("n", "crm"), "crm".into())],
             rels: vec![rel("sales", 'r', 20000), rel("crm.customers", 'r', 2), rel("sales_by_region", 'v', 0), rel("mv", 'm', 4)],
-            sequences: vec![sequence], types: vec![], routines: vec![], visible: vec!["public".into()], members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()),
+            sequences: vec![sequence], types: vec![], routines: vec![], visible: vec!["public".into()], behind: HashSet::new(), members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()),
         }
     }
 
@@ -4174,11 +4282,13 @@ mod tests {
     #[tokio::test]
     async fn roles_and_memberships() {
         let ctx = catalog().await;
-        // The lake's first user is the bootstrap role's row, and only that.
-        assert_eq!(column(&ctx, "SELECT count(*) FROM pg_roles WHERE rolname = 'pondra'").await, vec!["1"]);
+        // The session's user is role 10, whatever says so, and is listed once; every other is by its name.
+        assert_eq!(column(&ctx, "SELECT concat_ws(' ', CAST(oid AS VARCHAR), rolname, CAST(rolsuper AS VARCHAR)) FROM pg_roles ORDER BY rolname").await,
+            vec![format!("{} analyst false", oid("u", "analyst")), format!("{} pondra true", oid("u", "pondra")), "10 u false".to_string()]);
+        assert_eq!(column(&ctx, "SELECT DISTINCT rolname FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner UNION SELECT tableowner FROM pg_tables UNION SELECT pg_get_userbyid(10)").await, vec!["u"]);
         assert_eq!(column(&ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'analyst'").await, vec!["false"]);
         assert_eq!(column(&ctx, "SELECT usename FROM pg_user ORDER BY usename").await, vec!["pondra", "u"]);
-        let (analyst, u) = (oid("u", "analyst"), oid("u", "u"));
+        let (analyst, u) = (oid("u", "analyst"), 10);
         assert_eq!(column(&ctx, &format!("SELECT count(*) FROM pg_auth_members WHERE roleid = {analyst} AND member = {u}")).await, vec!["1"]);
         assert_eq!(column(&ctx, &format!("SELECT pg_get_userbyid({analyst})")).await, vec!["analyst"]);
         assert_eq!(column(&ctx, "SELECT pg_get_userbyid(999)").await, vec!["unknown (OID=999)"]);
