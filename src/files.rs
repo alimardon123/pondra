@@ -107,8 +107,13 @@ impl TableProvider for Files {
     }
 }
 
-/// Does an error say that no object is there, and not that its bucket couldn't answer?
-fn missing(e: &anyhow::Error) -> bool { e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. })) }
+/// Does an error say that no object is there, and not that its bucket couldn't answer? (In a folder, a path under a file and a
+/// name longer than a file's may be, too: nothing is there.)
+fn missing(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{InvalidFilename, NotADirectory};
+    e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. }))
+        || e.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), NotADirectory | InvalidFilename)))
+}
 
 /// `file_read(path)`: an object's bytes (null if it isn't there, or is over `BIGGEST`).
 #[derive(Debug)]
@@ -598,6 +603,7 @@ mod tests {
         };
         assert!(!read("a.txt").await.unwrap());
         assert!(read("none.txt").await.unwrap());
+        assert!(read("a.txt/b").await.unwrap());
         assert!(format!("{:#}", read("loop").await.unwrap_err()).contains("files/loop"));
         lake.cat.close().await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

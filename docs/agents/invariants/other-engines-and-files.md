@@ -172,3 +172,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 406. **A scope covers a URL whole or followed by `/`, `?` or `#`** (`ext::within`, wherever a secret's
    scope is matched): `http://127.0.0.1:979` isn't port 9790, `s3://data` isn't `s3://data-other`.
    `harness.py reached`, `cargo test --lib ext::`.
+555. **What is kept of an object is for that object, not for its name** (`read_delta::Log::tip`, `cache::renewed`): a table deleted and
+   written again at the same place, or published again, starts its log over at 0. A Delta log kept from an earlier read is gone on
+   from only while its newest commit is the file it was read from (its e-tag, or its time and size), and of a web server's, once
+   the commits after it are read, still is. The node's memory and SSD tier never keep a name that is written again: a Delta log's,
+   `v3.metadata.json`, `version-hint.text`. `cargo test --lib a_table_written_again`, `a_name_that_is_written_again`.

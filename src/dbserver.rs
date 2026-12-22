@@ -110,7 +110,7 @@ struct Server {
     auth: Arc<Auth>,
     kafka: Option<String>, // (the Kafka address clients are told, if the server serves Kafka: each database's node is given it)
     nodes: Mutex<HashMap<String, Node>>,
-    listed: std::sync::Mutex<Vec<String>>, // (the folder's databases when it was last listed: `databases`)
+    listed: std::sync::Mutex<Vec<String>>, // (the folder's databases when it was last listed: at its start, or by `databases`)
     starting: Mutex<()>, // (one database's node started at a time: two requests don't start two)
     leaving: std::sync::Mutex<std::collections::HashSet<String>>, // (the databases being dropped or undropped now: `leave`)
     tasks: crate::spawns::Tasks, // (the server's own loops and connections, ended as it stops; a database's node has its own)
@@ -149,12 +149,14 @@ pub async fn is_lake(dir: &str) -> Result<bool> {
 /// Where database `name` is: a subfolder, or a prefix under the bucket's.
 fn place(folder: &str, name: &str) -> String { format!("{}/{name}", folder.trim_end_matches('/')) }
 
+/// The databases in the folder `folder`, by name.
+async fn names(folder: &str) -> Result<Vec<String>> { Ok(crate::ddl::lakes_in(folder, None).await?.into_iter().map(|(n, _)| n).collect()) }
+
 impl Server {
     /// The lakes in the folder: its subfolders that hold one, by name. Where it can't be listed, those of the last time it was.
     async fn databases(&self) -> Vec<String> {
-        match crate::ddl::lakes_in(&self.folder, None).await {
+        match names(&self.folder).await {
             Ok(all) => {
-                let all: Vec<String> = all.into_iter().map(|(n, _)| n).collect();
                 self.listed.lock().unwrap().clone_from(&all);
                 all
             }
@@ -174,7 +176,7 @@ impl Server {
     /// Is database `name` made when a client names it and it isn't there: the default database, on first use of a folder
     /// that holds no lake (`CREATE DATABASE` makes the others). Not where the folder can't be listed: it may hold some.
     async fn makes(&self, name: &str) -> bool {
-        name == self.default.as_deref().unwrap_or("lake") && crate::ddl::lakes_in(&self.folder, None).await.is_ok_and(|all| all.is_empty()) // (with none there, `default_db`'s answer)
+        name == self.default.as_deref().unwrap_or("lake") && names(&self.folder).await.is_ok_and(|all| all.is_empty()) // (with none there, `default_db`'s answer)
     }
 
     /// The node of database `name`, started if it isn't running: its doors (or why it has none for now: it is starting
@@ -333,7 +335,8 @@ pub async fn serve(folder: String, addr: String, pg: Option<String>, flight: Opt
         }
     };
     let tasks = crate::spawns::Tasks::new(crate::node::native(false).life.clone()); // (a panic in a loop of its own stops the process, as a node's)
-    let server: Shared = Arc::new(Server { folder: folder.clone(), addr: addr.clone(), default, start, auth, kafka: kafka_at, nodes: Default::default(), listed: Default::default(), starting: Default::default(), leaving: Default::default(), tasks });
+    let listed = std::sync::Mutex::new(names(&folder).await?); // (not listed, it doesn't start: it would say its databases aren't there)
+    let server: Shared = Arc::new(Server { folder: folder.clone(), addr: addr.clone(), default, start, auth, kafka: kafka_at, nodes: Default::default(), listed, starting: Default::default(), leaving: Default::default(), tasks });
     let s = server.clone();
     server.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         for round in 0u64.. {

@@ -73,6 +73,9 @@ impl Log {
         json(&self.protocol) + json(&self.metadata) + self.files.iter().map(|(k, v)| 64 + k.len() + json(v)).sum::<usize>() + self.txns.keys().map(|k| 64 + k.len()).sum::<usize>()
     }
 
+    /// Its newest commit, and the file it was read from, where that is known.
+    fn newest(&self) -> Option<(i64, &ObjectMeta)> { Some((self.version, self.tip.as_ref()?)) }
+
     /// The table's files, as their add actions.
     pub fn live(&self) -> impl Iterator<Item = &Value> { self.files.values() }
 
@@ -427,35 +430,55 @@ async fn from_checkpoint(reach: &impl Reach, root: &str, version: i64, files: &[
 
 /// The log of a web root, which can't list `_delta_log/`: it starts from the newest log known (`Logs`) or the
 /// checkpoint `_last_checkpoint` names, and reads the commits after its start by name until one isn't there. Only the
-/// latest is kept, as a listed read keeps it.
+/// latest is kept, as a listed read keeps it. A table written again from its start while its log is read is read once more.
 async fn replay_unlisted(reach: &impl Reach, root: &str, version: Option<i64>) -> Result<Arc<Log>> {
+    for _ in 0..2 {
+        if let Some(log) = replay_once(reach, root, version).await? {
+            return Ok(log);
+        }
+        if let Some(kept) = reach.state::<Logs>() {
+            kept.forget(root);
+        }
+    }
+    bail!("{root}: the table was written again from its start while its log was read: run the statement again")
+}
+
+/// `replay_unlisted`, once: None when the file it started from isn't the one it was any more, so that what it read may be of two
+/// tables. A listing would have named every file before any was read; here each commit is asked for when its turn comes.
+async fn replay_once(reach: &impl Reach, root: &str, version: Option<i64>) -> Result<Option<Arc<Log>>> {
     let kept = reach.state::<Logs>();
     let known = kept.as_ref().and_then(|k| k.known(root));
-    let (last, still) = futures::try_join!(last_checkpoint(reach, root), async { Ok(still_there(reach, root, known.as_deref()).await) })?;
+    let (last, still) = futures::try_join!(last_checkpoint(reach, root), async { Ok(still_there(reach, root, known.as_deref().and_then(Log::newest)).await) })?;
     let known = known.filter(|_| still);
     if let Some(l) = known.as_ref().filter(|l| Some(l.version) == version) {
-        return Ok(l.clone());
+        return Ok(Some(l.clone()));
     }
     // (the newest the table is known to have reached: a commit a named version needs and that isn't there is past it)
     let newest = known.as_ref().map_or(-1, |l| l.version).max(last.as_ref().map_or(-1, |(c, _)| *c));
     let mut log = start(reach, root, known.as_ref(), last.as_ref(), version).await?;
-    apply_commits(reach, root, &mut log, version, newest).await?;
-    if log.tip.is_none() {
-        log.tip = commit_file(reach, root, log.version).await.ok().flatten(); // (read from a checkpoint, with no commit after it)
+    let (from, began) = (log.version, log.newest().map(|(v, file)| (v, file.clone())));
+    let first = apply_commits(reach, root, &mut log, version, newest).await?;
+    let began = began.or_else(|| Some((from + 1, first?)));
+    if (log.version > from || known.is_none()) && !still_there(reach, root, began.as_ref().map(|(v, file)| (*v, file))).await {
+        return Ok(None);
     }
     let log = Arc::new(log);
     if let (None, Some(kept)) = (version, &kept) {
         kept.seen(root, &log);
     }
-    Ok(log)
+    Ok(Some(log))
 }
 
-/// Is the newest commit of the log `known` of a web root the file it was read from? Not when it is gone, or another: the
-/// table was deleted and written again. Yes when the server doesn't say (it refuses a HEAD): the log is kept, as before.
-async fn still_there(reach: &impl Reach, root: &str, known: Option<&Log>) -> bool {
-    let Some((l, tip)) = known.and_then(|l| Some((l, l.tip.as_ref()?))) else { return true };
-    match commit_file(reach, root, l.version).await {
-        Ok(now) => now.is_some_and(|now| same_file(&now, tip)),
+/// Is a web root's commit (its version, the file it was read from) still that file? Not when it is gone, or another: the table
+/// was deleted and written again. Yes when the server doesn't answer, or none is known: a log is kept, as before.
+async fn still_there(reach: &impl Reach, root: &str, commit: Option<(i64, &ObjectMeta)>) -> bool {
+    let Some((v, file)) = commit else { return true };
+    if commit_file(reach, root, v).await.ok().flatten().is_some_and(|now| same_file(&now, file)) {
+        return true;
+    }
+    // (a server may refuse a HEAD, which reads as no file there, or say its size otherwise than of the bytes: asked as it was read)
+    match crate::reach::found_as(reach, &format!("{root}/_delta_log/{v:020}.json")).await {
+        Ok(now) => now.is_some_and(|(now, _)| same_file(&now, file)),
         Err(_) => true,
     }
 }
@@ -474,7 +497,11 @@ async fn start(reach: &impl Reach, root: &str, known: Option<&Arc<Log>>, last: O
     };
     Ok(match (known, at) {
         (Some(l), Some((c, _))) if l.version >= c => (**l).clone(),
-        (_, Some((c, files))) => from_checkpoint(reach, root, c, &files).await?,
+        // (its commit's file looked at first: another once the checkpoint is read, and that was maybe another table's)
+        (_, Some((c, files))) => {
+            let tip = commit_file(reach, root, c).await.ok().flatten();
+            Log { tip, ..from_checkpoint(reach, root, c, &files).await? }
+        }
         (Some(l), None) => (**l).clone(),
         (None, None) => Log { version: -1, ..Default::default() },
     })
@@ -520,14 +547,14 @@ async fn head(reach: &impl Reach, url: &str) -> Result<Option<ObjectMeta>> {
 
 /// Applies the commits after `log`'s version, a GET each: up to `version`, or on a latest read until one isn't there.
 /// A commit a named version needs that isn't there is an error that says why: nothing at all is no table; a version past
-/// `newest` is not written yet; any other is a log that lost the commit.
-async fn apply_commits(reach: &impl Reach, root: &str, log: &mut Log, version: Option<i64>, newest: i64) -> Result<()> {
-    let mut k = log.version + 1;
+/// `newest` is not written yet; any other is a log that lost the commit. The first one's file, if it read any.
+async fn apply_commits(reach: &impl Reach, root: &str, log: &mut Log, version: Option<i64>, newest: i64) -> Result<Option<ObjectMeta>> {
+    let (mut k, mut first) = (log.version + 1, None);
     while version.is_none_or(|v| k <= v) {
         let Some((file, body)) = crate::reach::found_as(reach, &format!("{root}/_delta_log/{k:020}.json")).await? else {
             return match version {
                 _ if k == 0 && newest < 0 => bail!("{root}: no Delta table there (no _delta_log/)"),
-                None => Ok(()),
+                None => Ok(first),
                 Some(v) if k > newest => bail!("{root}: the table has no version {v} yet"),
                 Some(_) => bail!("{root}: the log has no commit {k} (its retention removed it?)"),
             };
@@ -535,10 +562,11 @@ async fn apply_commits(reach: &impl Reach, root: &str, log: &mut Log, version: O
         for a in lines(&body)? {
             log.apply(&a, k as u64, false);
         }
+        first.get_or_insert_with(|| file.clone());
         (log.version, log.tip) = (k, Some(file));
         k += 1;
     }
-    Ok(())
+    Ok(first)
 }
 
 /// A checkpoint's actions: its Parquet parts, or a v2 checkpoint's own actions and its sidecars'.
@@ -853,11 +881,17 @@ mod tests {
         store: Arc<InMemory>,
         states: crate::lake_state::States,
         lists: bool,
+        /// Once a URL ending so is asked for: the table is written again first, a commit a file (`write_again`).
+        then: std::sync::Mutex<Option<(&'static str, Vec<&'static str>)>>,
     }
 
     impl Reach for Web {
-        fn store(&self, url: &str) -> impl std::future::Future<Output = Result<(Arc<dyn ObjectStore>, Path)>> + Send {
-            std::future::ready(self.locate(url))
+        async fn store(&self, url: &str) -> Result<(Arc<dyn ObjectStore>, Path)> {
+            let due = self.then.lock().unwrap().take_if(|(at, _)| url.ends_with(*at));
+            if let Some((at, files)) = due {
+                write_again(self, url.trim_end_matches(at), &files).await;
+            }
+            self.locate(url)
         }
         fn session(&self) -> SessionContext { self.ctx.clone() }
         fn state<P: crate::lake_state::LakeState>(&self) -> Option<Arc<P>> { self.states.get::<P>(None).ok() }
@@ -875,7 +909,7 @@ mod tests {
         let ctx = SessionContext::new();
         let store = Arc::new(InMemory::new());
         ctx.register_object_store(&url::Url::parse(ROOT).unwrap(), store.clone());
-        Web { ctx, store, states: Default::default(), lists: false }
+        Web { ctx, store, states: Default::default(), lists: false, then: Default::default() }
     }
 
     fn add(path: &str) -> String { format!(r#"{{"add":{{"path":"{path}","size":10,"modificationTime":0,"dataChange":true}}}}"#) }
@@ -899,6 +933,18 @@ mod tests {
     async fn put(web: &Web, url: &str, body: Vec<u8>) {
         let (store, path) = web.locate(url).unwrap();
         store.put(&path, body.into()).await.unwrap();
+    }
+
+    /// The table under `root` deleted, and written again with a commit for each of `files`.
+    async fn write_again(web: &Web, root: &str, files: &[&str]) {
+        for v in 0..8 {
+            let (store, path) = web.locate(&format!("{root}/_delta_log/{v:020}.json")).unwrap();
+            let _ = store.delete(&path).await;
+        }
+        for (v, file) in files.iter().enumerate() {
+            let first = if v == 0 { vec![PROTOCOL.into(), METADATA.into()] } else { vec![] };
+            put(web, &format!("{root}/_delta_log/{v:020}.json"), commit(&[first, vec![add(file)]].concat())).await;
+        }
     }
 
     /// Puts the table's three commits under `root`, except the versions in `skip`.
@@ -949,7 +995,7 @@ mod tests {
         assert_eq!(bytes, log.bytes());
         assert_eq!(kept.held(), bytes);
         assert!(kept.inside());
-        let other = Web { ctx: web.ctx.clone(), store: web.store.clone(), states: Default::default(), lists: false };
+        let other = Web { ctx: web.ctx.clone(), store: web.store.clone(), states: Default::default(), lists: false, then: Default::default() };
         assert!(other.state::<Logs>().unwrap().known(&root).is_none(), "another lake's reads keep their own");
         kept.give_back(usize::MAX);
         assert!(kept.known(&root).is_none(), "given back");
@@ -963,14 +1009,7 @@ mod tests {
         for (lists, root) in [(true, "memory://lake.test/again".to_string()), (false, format!("{ROOT}/again"))] {
             let web = Web { lists, ..web() };
             for life in [vec!["a", "b", "c"], vec!["d", "e"], vec!["f", "g"], vec!["h", "i", "j", "k"], vec!["l"]] {
-                for v in 0..8 {
-                    let (store, path) = web.locate(&format!("{root}/_delta_log/{v:020}.json")).unwrap();
-                    let _ = store.delete(&path).await;
-                }
-                for (v, file) in life.iter().enumerate() {
-                    let first = if v == 0 { vec![PROTOCOL.into(), METADATA.into()] } else { vec![] };
-                    put(&web, &format!("{root}/_delta_log/{v:020}.json"), commit(&[first, vec![add(file)]].concat())).await;
-                }
+                write_again(&web, &root, &life).await;
                 let log = replay(&web, &root, None).await.unwrap();
                 let mut files: Vec<&str> = log.live().map(|a| a["path"].as_str().unwrap()).collect();
                 files.sort();
@@ -978,6 +1017,24 @@ mod tests {
                 let named = replay(&web, &root, Some(0)).await.unwrap();
                 assert_eq!(named.live().map(|a| a["path"].as_str().unwrap()).collect::<Vec<_>>(), life[..1], "listed: {lists}");
             }
+        }
+    }
+
+    /// One written again while a web server's log of it is read, a commit at a time, is read once more: never the first
+    /// commits of one table and the next ones of the other, from the log's start or from what is known.
+    #[tokio::test]
+    async fn a_table_written_again_as_its_log_is_read_is_read_whole() {
+        let (web, root) = (web(), format!("{ROOT}/during"));
+        for (before, at) in [(vec!["a", "b", "c"], "/_delta_log/00000000000000000001.json"), (vec!["a", "b", "c", "d"], "/_delta_log/00000000000000000004.json")] {
+            write_again(&web, &root, &before).await;
+            if before.len() == 4 {
+                replay(&web, &root, None).await.unwrap(); // (known to 3: the next read asks for 4, once it saw 3 still there)
+            }
+            *web.then.lock().unwrap() = Some((at, vec!["v", "w", "x", "y", "z"]));
+            let log = replay(&web, &root, None).await.unwrap();
+            let mut files: Vec<&str> = log.live().map(|a| a["path"].as_str().unwrap()).collect();
+            files.sort();
+            assert_eq!((log.version, files.join("")), (4, "vwxyz".to_string()), "rewritten as {at} was asked for");
         }
     }
 

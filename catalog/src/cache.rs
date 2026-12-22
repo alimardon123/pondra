@@ -78,7 +78,7 @@ impl Disk {
     /// `open`, in this start of the machine.
     fn open_in(dir: PathBuf, cap: Option<u64>, store: Arc<dyn object_store::ObjectStore>, node: Arc<crate::node_state::NodeState>, boot: Option<String>) -> std::io::Result<Arc<Disk>> {
         std::fs::create_dir_all(&dir)?;
-        let boot = boot.filter(|b| std::fs::read_to_string(dir.join(BOOT)).ok().as_ref() != Some(b));
+        let boot = boot.filter(|b| !std::fs::read_to_string(dir.join(BOOT)).is_ok_and(|was| same_start(&was, b)));
         let mut found = vec![];
         let mut todo = vec![dir.clone()];
         while let Some(d) = todo.pop() {
@@ -634,6 +634,15 @@ fn result((bytes, meta, range): Entry) -> GetResult {
     GetResult { payload, meta, range, attributes: Default::default() }
 }
 
+/// May this object of a lake's `data/` be written again under its name? A published table's Delta log and Iceberg's numbered
+/// metadata start over at 0 when it is published again, or dropped and brought back, and Iceberg's hint always is. Every other
+/// name there is one file's for good. Nothing keeps these by their names: each read is the bucket's.
+pub fn renewed(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let numbered = name.strip_prefix('v').and_then(|n| n.strip_suffix(".metadata.json")).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    path.contains("/_delta_log/") || numbered || name == "version-hint.text"
+}
+
 fn inside(lakes: &[String], location: &Path, sub: &str) -> bool { lakes.iter().any(|p| location.as_ref().starts_with(&format!("{p}{sub}"))) }
 
 /// An object's version: its e-tag and size, or (a store without e-tags) its time, to the second as
@@ -666,7 +675,7 @@ impl ObjectStore for CachedStore {
         if !self.in_lake(location, "") {
             return self.outside_get(location, options).await;
         }
-        if !self.in_lake(location, "data/") {
+        if !self.in_lake(location, "data/") || renewed(location.as_ref()) {
             return crate::bridge::Bridge(self.inner.clone()).get_opts(location, options).await; // (the lake's other objects: its own client's)
         }
         let key = format!("{location}|{:?}|{}", options.range, options.head);
@@ -724,6 +733,9 @@ pub struct DiskWrite {
     len: u64,
 }
 
+/// Are these two the same start of the machine (`Machine::boot`): its id, or its time, which a corrected clock moves a little?
+fn same_start(a: &str, b: &str) -> bool { a == b || a.parse::<i64>().ok().zip(b.parse::<i64>().ok()).is_some_and(|(a, b)| a.abs_diff(b) <= 10) }
+
 impl DiskWrite {
     /// More of the file. One that fails leaves the tier without it.
     pub fn write(&mut self, bytes: &[u8]) {
@@ -753,6 +765,17 @@ impl Drop for DiskWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name that a table published again takes again is never read from memory or disk: its new file is the bucket's alone.
+    #[test]
+    fn a_name_that_is_written_again_is_not_kept() {
+        for path in ["data/t/_delta_log/00000000000000000000.json", "data/t/_delta_log/00000000000000000010.checkpoint.parquet", "data/t/metadata/v3.metadata.json", "data/t/metadata/version-hint.text"] {
+            assert!(renewed(path), "{path}");
+        }
+        for path in ["data/t/0193-a.parquet", "data/t/metadata/snap-1-0193.avro", "data/t/metadata/00003-0193.metadata.json", "data/_delta_log.parquet"] {
+            assert!(!renewed(path), "{path}");
+        }
+    }
 
     #[test]
     fn the_tier_takes_the_disks_room_up_to_80_percent_and_yields_it_to_spills() {
@@ -805,6 +828,7 @@ mod tests {
         let again = open("two");
         again.put("new", &[3; 6]);
         assert_eq!(held(&open("two")), [true, true, false]);
+        assert!(same_start("1766440000", "1766440003") && !same_start("1766440000", "1766440200") && !same_start("a1", "a2"));
         let (path, _) = again.get("old").unwrap();
         assert_eq!(again.read(path, Range { start: 9, end: 6 }).await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
         std::fs::remove_dir_all(&dir).unwrap();
