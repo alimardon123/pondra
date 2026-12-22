@@ -564,3 +564,51 @@ DROP TABLE ra
 
 statement ok
 DROP TABLE rb
+
+# REFRESH MATERIALIZED VIEW reads what is committed: in a transaction that has written, it is refused by name (0A000)
+# rather than leaving out the transaction's own rows; with nothing written it runs as before (txn.rs `ddl_at_once`).
+statement ok
+CREATE TABLE rf_t (id INT)
+
+statement ok
+CREATE MATERIALIZED VIEW rf_h AS SELECT id FROM rf_t
+
+statement ok
+INSERT INTO rf_t VALUES (1)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO rf_t VALUES (2)
+
+statement error 0A000
+REFRESH MATERIALIZED VIEW rf_h
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM rf_h
+----
+1
+
+statement ok
+BEGIN
+
+statement ok
+REFRESH MATERIALIZED VIEW rf_h
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM rf_h
+----
+1
+
+statement ok
+DROP MATERIALIZED VIEW rf_h
+
+statement ok
+DROP TABLE rf_t

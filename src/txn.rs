@@ -2445,6 +2445,17 @@ pub async fn ddl_at_once(app: &crate::app::App, stmt: &Stmt) -> Result<Option<St
     if let Some(name) = with_txn(|t| names.iter().find(|n| t.tables.get(*n).is_some_and(pending) || t.kept.own.iter().any(|p| p.pointer.table == **n)).cloned()).flatten() {
         return Err(crate::rules::txn::ddl_pending(&name));
     }
+    // (a view worked out now reads what is committed, so it would leave out this transaction's own writes without a word)
+    let refreshed = match stmt {
+        Stmt::Ddl(ds) => ds.iter().find_map(|d| match d {
+            crate::ddl::Ddl::RefreshView { name } => Some(name),
+            _ => None,
+        }),
+        _ => None,
+    };
+    if let Some(name) = refreshed.filter(|_| with_txn(|t| t.tables.values().any(pending) || !t.kept.own.is_empty()) == Some(true)) {
+        return Err(crate::codes::coded("0A000", format!("REFRESH MATERIALIZED VIEW {name}: a view is worked out from what is committed, and this transaction's writes aren't yet: COMMIT, then REFRESH")));
+    }
     // (it may name or read a table this transaction made or dropped, which nobody else sees: those run at once first, as before)
     let making = if matches!(stmt, Stmt::Create(_)) { names } else { vec![] }; // (a CREATE's table is made as the renames run: `made_at_once`)
     let ran = Box::pin(made_at_once(app, &making)).await?; // (boxed: its future is made for DDL in a transaction alone)
