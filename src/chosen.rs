@@ -6,6 +6,7 @@
 //! the golden file `tests/paths/choices.txt` pins every statement's, so a change that flips one shows it for review,
 //! never silently ("no optimization makes any query slower"). Anywhere else a note costs one task-local lookup.
 
+use datafusion::datasource::source::DataSource;
 use datafusion::physical_plan::ExecutionPlan;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -86,22 +87,26 @@ fn chose(p: &Arc<dyn ExecutionPlan>) -> Option<String> {
     }
 }
 
+/// How a source reads, if it is a scan of one of these kinds: the hot columns, a file format, or memory (the log tail), and
+/// the filter pushed into it (None: none). None for any other source, which `scan` names by its operator. Shared with
+/// `idle_keys`, which asks whether a build side is a whole table.
+pub(crate) fn reads(source: &dyn DataSource) -> Option<(String, Option<String>)> {
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::physical_plan::FileScanConfig;
+    match (crate::hot::filter(source), source.downcast_ref::<FileScanConfig>()) {
+        (Some(filter), _) => Some(("hot".to_string(), filter)),
+        (None, Some(files)) => Some((files.file_source().file_type().to_string(), files.file_source().filter().map(|f| f.to_string()))),
+        (None, None) if source.downcast_ref::<MemorySourceConfig>().is_some() => Some(("memory".into(), None)),
+        (None, None) => None,
+    }
+}
+
 /// How a scan reads: the hot columns, a file format, the log tail (memory), or another leaf by its name; its columns (a
 /// table's, which say which table it is), and whether a filter was pushed into it: a dynamic one (a join's build keys, a top
 /// n's bound) or the query's.
 fn scan(p: &Arc<dyn ExecutionPlan>) -> String {
-    use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::datasource::physical_plan::FileScanConfig;
     use datafusion::datasource::source::DataSourceExec;
-    let (kind, filter) = match p.downcast_ref::<DataSourceExec>().map(|s| s.data_source()) {
-        Some(source) => match (crate::hot::filter(source.as_ref()), source.downcast_ref::<FileScanConfig>()) {
-            (Some(filter), _) => ("hot".to_string(), filter),
-            (None, Some(files)) => (files.file_source().file_type().to_string(), files.file_source().filter().map(|f| f.to_string())),
-            (None, None) if source.downcast_ref::<MemorySourceConfig>().is_some() => ("memory".into(), None),
-            (None, None) => (p.name().trim_end_matches("Exec").to_string(), None),
-        },
-        None => (p.name().trim_end_matches("Exec").to_string(), None),
-    };
+    let (kind, filter) = p.downcast_ref::<DataSourceExec>().and_then(|s| reads(s.data_source().as_ref())).unwrap_or_else(|| (p.name().trim_end_matches("Exec").to_string(), None));
     let columns: Vec<String> = p.schema().fields().iter().map(|f| f.name().clone()).collect();
     let filter = match filter {
         Some(f) if f.contains("DynamicFilter") => ", with a dynamic filter", // (a join's build keys, or a top n's bound)
