@@ -1532,12 +1532,12 @@ pub fn fixed_name(t: &DataType, fixed: bool) -> String {
 /// `t` without its nested fields' metadata (Parquet's field ids: an Iceberg struct's, map's), which a type's text can't
 /// say: Arrow's parser reads none back (`dtype`), and a table whose column's type it named was unreadable, every column of it.
 fn unmarked(t: &DataType) -> DataType {
-    renamed(t, &|n| n.to_string())
+    inner_names(t, &|n| n.to_string())
 }
 
 /// `t` with each nested field's name as `name` gives it (`unmarked`'s walk: the same types, NULLs and nesting).
-fn renamed(t: &DataType, name: &dyn Fn(&str) -> String) -> DataType {
-    let field = |f: &Arc<Field>| Arc::new(Field::new(name(f.name()), renamed(f.data_type(), name), f.is_nullable()));
+fn inner_names(t: &DataType, name: &dyn Fn(&str) -> String) -> DataType {
+    let field = |f: &Arc<Field>| Arc::new(Field::new(name(f.name()), inner_names(f.data_type(), name), f.is_nullable()));
     match t {
         DataType::Struct(fs) => DataType::Struct(fs.iter().map(field).collect()),
         DataType::List(f) => DataType::List(field(f)),
@@ -1700,7 +1700,7 @@ fn escaped(t: &str) -> Option<DataType> {
             c => c,
         });
     }
-    Some(renamed(&text.parse::<DataType>().ok()?, &|n| n.replace(QUOTE, "\"").replace(SLASH, "\\")))
+    Some(inner_names(&text.parse::<DataType>().ok()?, &|n| n.replace(QUOTE, "\"").replace(SLASH, "\\")))
 }
 
 /// The element type a list column's stored type names: `T` of `T[]`, and of a fixed-size list
@@ -2276,7 +2276,7 @@ mod tests {
     /// A map of intervals is written as text, its values as `storable` writes an interval, and reads back as the map.
     #[test]
     fn a_map_of_intervals_is_stored_as_text() {
-        use datafusion::arrow::array::{IntervalMonthDayNanoBuilder, MapBuilder, StringBuilder};
+        use datafusion::arrow::array::{Array, IntervalMonthDayNanoBuilder, MapBuilder, StringBuilder};
         use datafusion::arrow::datatypes::IntervalMonthDayNano;
         let mut m = MapBuilder::new(None, StringBuilder::new(), IntervalMonthDayNanoBuilder::new());
         m.keys().append_value("a");
