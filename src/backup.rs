@@ -81,7 +81,7 @@ pub struct Take {
 /// a branch's bases and a backup's entry, an apply under way, the pins others hold in it, and what
 /// it published to Delta and Iceberg (a restored lake publishes anew).
 fn own(k: &str) -> bool {
-    matches!(k, "c" | "n" | "b" | "m" | "format" | "dl" | KEY | crate::records::LAKE_KEYS | crate::store::QUIET | crate::branch::BASES | crate::branch::IDENTITY)
+    matches!(k, "c" | "n" | "b" | "m" | "mt" | "format" | "dl" | KEY | crate::records::LAKE_KEYS | crate::store::QUIET | crate::branch::BASES | crate::branch::IDENTITY)
         || ["pn/", "x/", "i/"].iter().any(|p| k.starts_with(p))
 }
 
@@ -785,7 +785,9 @@ async fn folder_of(from: &Lake, to: &Store, folder: &str) -> Result<(u64, u64)> 
     }
     let theirs: BTreeSet<String> = theirs.iter().map(|o| o.location.to_string()).collect();
     for gone in mine.keys().filter(|p| !theirs.contains(*p)) {
-        let _ = to.delete(&Path::from(gone.as_str())).await;
+        if let Ok(at) = Path::parse(gone) {
+            let _ = to.delete(&at).await;
+        }
     }
     Ok((copied, bytes))
 }
@@ -805,7 +807,7 @@ mod tests {
 
     #[test]
     fn a_lakes_own_keys_never_go() {
-        for k in ["c", "n", "b", "m", "format", "dl", "bk", "z/auth", "z/identity", "quiet", "bs", "pn/x", "x/t", "i/t"] {
+        for k in ["c", "n", "b", "m", "mt", "format", "dl", "bk", "z/auth", "z/identity", "quiet", "bs", "pn/x", "x/t", "i/t"] {
             assert!(own(k), "{k} is the lake's own");
         }
         for k in ["t/t", "dt/t/1", "s/00000000000000000001", "e/k", "u/ali", "j/nightly", "sh/s", "sr/r", "v/v", "f/f", "cm/table/t"] {

@@ -2,7 +2,6 @@
 beside it (`_child`). Queries become frames (`frame.py`); writes, scripts and procedures run at once."""
 import atexit
 import base64, contextlib
-import datetime as _dt
 import importlib.util
 import io
 import itertools
@@ -21,7 +20,7 @@ import urllib.parse
 import uuid
 import warnings
 
-from .frame import Frame, _literal, _quote, sql_type, trailing_order
+from .frame import _AS_IS, Frame, _literal, _plain, _quote, sql_type, trailing_order
 
 _names = itertools.count(1)
 _last = None  # the newest connection (what `%%sql` cells and `pondra.sql` use)
@@ -81,6 +80,7 @@ def _cell_condition(column, value):
     """One cell's condition as SQL: `"region" = 'north'`, `"day" IS NULL`; a column's name always quoted, so a word SQL
     keeps (`order`) is a column too, as the node's MCP door writes it (12-02 audit L8)."""
     name = '"' + column.replace('"', '""') + '"'
+    value = _plain(value)  # (pandas' NA and NaT are None too)
     return f"{name} IS NULL" if value is None else f"{name} = {_literal(value)}"
 
 
@@ -324,8 +324,9 @@ class Pondra:
         # (a user signs in with its name and password, or its token as the password: HTTP Basic)
         self._basic = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode() if user else None
         self.notices, self.echo = [], echo  # what the last statement's procedures printed; printed here too, unless echo=False
-        self.producer = producer or f"py-{uuid.uuid4().hex[:12]}"  # exactly-once: one name, increasing seq
+        self.producer = producer or f"py-{uuid.uuid4().hex[:12]}"  # exactly-once: one name, increasing seq, one append at a time (`_own`)
         self.seq, self._auto = 0, itertools.count(1)
+        self._names = (os.getpid(), self.producer, itertools.count(1), [])
         self.session = uuid.uuid4().hex  # (this connection's temporary tables and views: the node's, until close())
         self._headers, self._job, self._jobs, self._temp = dict(headers or {}), job, itertools.count(1), {}
         self._ca, self._http_ways = ca, None  # (`_http_ways`: made by the first request over HTTP, see `_http`)
@@ -474,7 +475,7 @@ class Pondra:
         if changes and not job:
             # (sent again after a node went, it is applied once. `auto-until<S>-`: S is the last moment this request may be sent again, its first send
             # plus `retry_secs`, so the node keeps its mark until then, and then the retry window: store::kept_ms)
-            job = f"auto-until{int(time.time() + self.retry_secs)}-{self.producer}-{next(self._auto)}"
+            job = f"auto-until{int(time.time() + self.retry_secs)}-{self._mine()[1]}-{next(self._auto)}"
         again = bool(changes) or _is_query(sql) and not re.search(r"(?i)\bstart\s*\(", _code(sql))  # (pondra.start runs something)
         path = f"/sql?format={format}" + (f"&job={urllib.parse.quote(job)}" if job else "") + (f"&catalog={catalog}" if catalog else "")
         if not params and not sent and not views:
@@ -835,9 +836,32 @@ class Pondra:
         """Append rows — a list of dicts, or a pandas / Polars / Arrow table — exactly once: sent
         again after a lost answer, on any node, it is recognised and not applied twice (for up to
         the connection's `retry_secs`)."""
-        self.seq += 1
         body, ctype = _encode(data)
-        return json.loads(self._call("POST", f"/append/{table}?producer={self.producer}&seq={self.seq}", body, {"content-type": ctype}, again=True))
+        _, name, made, free = self._mine()
+        # (a producer's batch numbered below its last one is taken for one sent again, so appends at once (from several
+        # threads), which may reach the lake in any order, each have a producer of their own: its name, and its last number)
+        try:
+            own = free.pop()
+        except IndexError:
+            n = next(made)
+            own = [name if n == 1 else f"{name}~{n}", 0]
+        own[1] += 1
+        self.seq = own[1]
+        try:
+            return json.loads(self._call("POST", f"/append/{table}?producer={own[0]}&seq={own[1]}", body, {"content-type": ctype}, again=True))
+        finally:
+            free.append(own)
+
+    def _mine(self):
+        """This process's producers: its id, the name they share (the first has it, then `~2`, `~3`, …), how many it
+        made, and those no append is using now. A process forked from the one that connected gets a name of its own: under its
+        parent's, its numbers would be its parent's too, and the lake would take its writes for ones it has."""
+        mine = self._names
+        if mine[0] != os.getpid():
+            name = f"{mine[1]}-{uuid.uuid4().hex[:8]}"
+            mine = self._names = (os.getpid(), name, itertools.count(1), [])
+            self.producer = name
+        return mine
 
     def view(self, name, query, materialized=None, temporary=False, replace=None, **options):
         """A view others read by name, as SQL's `CREATE VIEW` and a frame's `to_view` make one:
@@ -1441,21 +1465,13 @@ def _bound(frame, name, value):
 
 
 def _param(v):
-    """A parameter for the node: JSON's own values as they are; dates, times and decimals as SQL. A numpy
-    scalar (an int64 from a frame) is the Python value it stands for, known by its type's module so numpy is
-    never imported; a datetime64 or timedelta64 in microseconds first (in nanoseconds `item()` is an int). A
-    float that isn't finite is SQL, since JSON has no NaN. A time is a TIME, not text, and an aware datetime a
-    TIMESTAMPTZ, its offset kept."""
-    if type(v).__module__ == "numpy" and hasattr(v, "item") and getattr(v, "ndim", 0) == 0:
-        kind = v.dtype.kind
-        v = (v.astype("datetime64[us]" if kind == "M" else "timedelta64[us]") if kind in "Mm" else v).item()
-    if isinstance(v, float) and not math.isfinite(v):
-        return {"sql": _literal(v)}
-    if isinstance(v, _dt.time):
-        return {"sql": f"TIME '{v.isoformat()}'"}
-    if isinstance(v, _dt.datetime) and v.tzinfo is not None:
-        return {"sql": f"TIMESTAMPTZ '{v.isoformat(sep=' ')}'"}
-    return v if isinstance(v, (type(None), bool, int, float, str, list)) else {"sql": _literal(v)}
+    """A parameter for the node: JSON's own values as they are, a list by its items, anything else as the SQL `_literal`
+    writes (a float that isn't finite too: JSON has no NaN)."""
+    t = type(v)
+    if t in _AS_IS or t is float and math.isfinite(v): return v
+    if isinstance(v, (list, tuple)): return [_param(x) for x in v]
+    plain = _plain(v)
+    return {"sql": _literal(v)} if type(plain) is t else _param(plain)  # (the type, not `is`: a longdouble's item() is a new longdouble)
 
 
 def _encode(data):

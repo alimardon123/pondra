@@ -492,7 +492,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         None => {}
     }
     lake.node.trace("followers' changes recovered");
-    let lock: Arc<crate::lake_lock::LakeLock> = Default::default(); // (the lake's: everything that rewrites table metadata)
+    let lock = Arc::new(crate::lake_lock::LakeLock::of(&lake)); // (the lake's: everything that rewrites table metadata)
     let pace = (s.tier_secs > 0.0).then(|| log::Pace { rows: s.backlog, lock: lock.clone() }); // rows waiting to be tiered
     if leader && lives {
         lake.cat.keep_records().await?; // (its catalog hooks' records made whole, then kept by every write: a guest's statement reads past them)
@@ -1465,6 +1465,83 @@ mod tests {
             assert_eq!(once_mark(Some("j9#ddl0"), &unmade).as_deref(), Some("ddl:j9#ddl0:drop_table"));
         }
         .await
+    }
+
+    /// A CREATE TABLE … AS sent again under its job, whose first try's table went after its rows were in (its answer was lost,
+    /// and its undo dropped it), is refused, and leaves no table: its job's mark answered the rows as written, and the table
+    /// it made again stood there empty. As the leader writes it alone, and through the log (VALUES).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ctas_sent_again_after_its_table_went_leaves_no_empty_table() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for (t, query) in [("a", "SELECT 1 AS id"), ("b", "VALUES (1), (2)")] {
+            let make = |job: &str| {
+                let stmt = crate::write::parse(&format!("CREATE TABLE {t} AS {query}")).unwrap();
+                crate::write::on_node(&app, stmt, Some(job.to_string()), &node)
+            };
+            make(&format!("{t}1")).await.unwrap();
+            run_sql(&app, &node, &format!("DROP TABLE {t}")).await.unwrap();
+            let again = make(&format!("{t}1")).await.unwrap_err();
+            assert!(format!("{again:#}").contains("run the statement again with a new job"), "{t}: {again:#}");
+            let gone = run_sql(&app, &node, &format!("SELECT * FROM {t}")).await.err().unwrap();
+            assert_eq!(crate::codes::of(&gone), "42P01", "{t}: {gone:#}");
+            make(&format!("{t}2")).await.unwrap();
+            assert!(run_sql(&app, &node, &format!("SELECT * FROM {t}")).await.is_ok());
+        }
+    }
+
+    /// Sent again by a node that doesn't hold the table its first try made yet, a CREATE TABLE … AS is a duplicate, and the table
+    /// stays, one with no rows too: its INSERT is a duplicate there as well, and the table was taken for one made again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ctas_sent_again_keeps_the_table_its_first_try_made() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for (t, query, rows) in [("a", "SELECT 1 AS id WHERE 1 = 0", 0), ("b", "SELECT 1 AS id", 1)] {
+            let Some(crate::write::Stmt::Create(c)) = crate::write::parse(&format!("CREATE TABLE {t} AS {query}")) else { panic!("{t}") };
+            let first = crate::write::create_on_node(&app, &c, &format!("{t}1"), false, &node).await.unwrap();
+            assert_ne!(first["duplicate"], true, "{t}: {first}");
+            let again = crate::write::create_on_node(&app, &c, &format!("{t}1"), false, &node).await.unwrap();
+            assert_eq!(again["duplicate"], true, "{t}: {again}");
+            assert!(run_sql(&app, &node, &format!("SELECT 'rows: ' || count(*) AS n FROM {t}")).await.unwrap().contains(&format!("rows: {rows}")), "{t}");
+        }
+    }
+
+    /// `TRUNCATE a, b` sent again under its job is a duplicate whole, though its first try found rows in `a` alone: `b`'s,
+    /// written since, stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_truncate_of_two_tables_sent_again_takes_no_row_written_since() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for sql in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "INSERT INTO a VALUES (1)"] {
+            run_sql(&app, &node, sql).await.unwrap();
+        }
+        let both = || crate::write::on_node(&app, crate::write::parse("TRUNCATE a, b").unwrap(), Some("nightly".into()), &node);
+        assert_eq!(both().await.unwrap()["rows"], 1);
+        run_sql(&app, &node, "INSERT INTO b VALUES (2)").await.unwrap();
+        assert_eq!(both().await.unwrap(), serde_json::json!({"duplicate": true}));
+        assert!(run_sql(&app, &node, "SELECT 'kept' AS it FROM b").await.unwrap().contains("kept"));
+    }
+
+    /// An UPDATE or a DELETE sent again under its job is a duplicate, on a table with a key and one without: the rows it took are
+    /// gone, so it must not answer that it changed none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_sent_again_is_a_duplicate_though_it_finds_no_row_now() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for (table, columns) in [("k", "id BIGINT PRIMARY KEY, n BIGINT"), ("a", "id BIGINT, n BIGINT")] {
+            for sql in [format!("CREATE TABLE {table} ({columns})"), format!("INSERT INTO {table} VALUES (1, 1), (2, 2)")] {
+                run_sql(&app, &node, &sql).await.unwrap();
+            }
+            let change = |sql: String, job: String| {
+                let (app, node) = (&app, &node);
+                async move { crate::write::on_node(app, crate::write::parse(&sql).unwrap(), Some(job), node).await }
+            };
+            for (i, sql) in [format!("UPDATE {table} SET n = 5 WHERE n = 1"), format!("DELETE FROM {table} WHERE id = 1")].into_iter().enumerate() {
+                let first = change(sql.clone(), format!("{table}-{i}")).await.unwrap();
+                assert_eq!(first["rows"], 1, "{sql}: {first}");
+                assert_eq!(change(sql.clone(), format!("{table}-{i}")).await.unwrap(), serde_json::json!({"duplicate": true}), "{sql}");
+            }
+        }
     }
 
     /// A statement of several DDLs, sent again with its job, is done once, whether what it dropped is still gone or was made
@@ -7259,6 +7336,127 @@ mod tests {
             let e = row("md", "not a date").await.expect_err("a value its column's type can't read");
             assert_eq!(crate::codes::of(&e), "22P02", "{e:#}");
             marks.abort();
+        }
+        .await
+    }
+
+    /// A COPY's files hold what an answer of the same query shows, as they are written (CSV's and JSON's empty string, NULL,
+    /// bytes, NaN and infinities; a map's NULL value; an INTERVAL and an INET in Parquet), and read back by the readers.
+    #[test]
+    fn a_copys_files_hold_what_an_answer_shows() {
+        on_big_stack(copys_files_steps);
+    }
+
+    async fn copys_files_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let at = std::env::temp_dir().join(format!("pondra-copied-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&at).unwrap();
+            let at = at.display().to_string();
+            for sql in [
+                "CREATE TABLE c (k INT, s TEXT, b BYTEA, ip INET, d DOUBLE, iv INTERVAL)",
+                r"INSERT INTO c VALUES (1, 'a,b', '\x00ff', '10.0.0.1', 'NaN', INTERVAL '1 month 2 days 3 seconds')",
+                r"INSERT INTO c VALUES (2, '', '', '::3', '-Infinity', NULL)",
+                "INSERT INTO c VALUES (3, NULL, NULL, NULL, 1.5, NULL)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            // (the file's query, its name and its options, and the file's bytes)
+            let copies: [(&str, &str, &str, &str); 7] = [
+                ("SELECT k, s, b, ip FROM c ORDER BY k", "a.csv", "", "k,s,b,ip\n1,\"a,b\",\\x00ff,10.0.0.1\n2,\"\",\\x,::3\n3,,,\n"),
+                ("SELECT k, s, b, ip, d FROM c ORDER BY k", "a.json", "", "{\"k\":1,\"s\":\"a,b\",\"b\":\"\\\\x00ff\",\"ip\":\"10.0.0.1\",\"d\":\"NaN\"}\n{\"k\":2,\"s\":\"\",\"b\":\"\\\\x\",\"ip\":\"::3\",\"d\":\"-Infinity\"}\n{\"k\":3,\"d\":1.5}\n"),
+                ("SELECT MAP {1: 'x', 2: NULL} AS m", "m.json", "", "{\"m\":{\"1\":\"x\",\"2\":null}}\n"),
+                ("SELECT k, s FROM c WHERE k = 2", "h.csv", "(HEADER false)", "2,\"\"\n"),
+                ("SELECT k, s FROM c WHERE k = 9", "n.csv", "", "k,s\n"),
+                ("SELECT s FROM c WHERE k = 3", "o.csv", "", "s\n\"\"\n"),
+                ("SELECT k, b, ip FROM c WHERE k = 1", "q.csv", "(QUOTE_STYLE 'Always')", "\"k\",\"b\",\"ip\"\n\"1\",\"\\x00ff\",\"10.0.0.1\"\n"),
+            ];
+            for (query, file, options, bytes) in copies {
+                let sql = format!("COPY ({query}) TO '{at}/{file}' {options}");
+                crate::ext::scope(true, run_sql(&app, &node, &sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert_eq!(std::fs::read_to_string(format!("{at}/{file}")).unwrap(), bytes, "{file}");
+            }
+            // (the CSV answer of a.csv's query is a.csv's bytes: the same rows, as an answer writes them)
+            use futures::TryStreamExt;
+            let req = crate::routines::Request { sql: "SELECT k, s, b, ip FROM c ORDER BY k".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let takes = crate::answer::Takes::Format { format: Some("csv"), rows: None };
+            let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
+            let csv = answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat();
+            assert_eq!(csv, std::fs::read(format!("{at}/a.csv")).unwrap(), "the CSV answer and a.csv");
+            // (an INTERVAL and an INET are Parquet's text, and read back as their types; the parquet answer's bytes read back too)
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip, iv FROM c ORDER BY k) TO '{at}/a.parquet'"))).await.unwrap();
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT k, ip, iv FROM read_parquet('{at}/a.parquet') WHERE k = 1"))).await.unwrap(), "1 10.0.0.1 1 mon 2 days 00:00:03");
+            let req = crate::routines::Request { sql: "SELECT ip FROM c WHERE k = 1".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let takes = crate::answer::Takes::Format { format: Some("parquet"), rows: None };
+            let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
+            std::fs::write(format!("{at}/b.parquet"), answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap();
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT ip FROM read_parquet('{at}/b.parquet')"))).await.unwrap(), "10.0.0.1");
+            // (a name ending .tsv is written with tabs, unless the statement names another delimiter or a format; the bare name reads tabs)
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/t.tsv'"))).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/u.csv' (DELIMITER E'\\t')"))).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/v.tsv' (FORMAT csv)"))).await.unwrap();
+            assert_eq!(std::fs::read_to_string(format!("{at}/t.tsv")).unwrap(), "k\ts\n1\ta,b\n", "t.tsv");
+            assert_eq!(std::fs::read_to_string(format!("{at}/u.csv")).unwrap(), "k\ts\n1\ta,b\n", "u.csv");
+            assert_eq!(std::fs::read_to_string(format!("{at}/v.tsv")).unwrap(), "k,s\n1,\"a,b\"\n", "v.tsv");
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT s FROM '{at}/t.tsv'"))).await.unwrap(), "a,b");
+            // (a folder of partitions by k reads back as the rows)
+            // (a folder of partitions by k reads back as the rows)
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip FROM c WHERE k < 3) TO '{at}/p/' (FORMAT csv, PARTITION_BY (k))")))
+                .await
+                .unwrap();
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT k, ip FROM read_csv('{at}/p/', hive_partitioning => true) ORDER BY k"))).await.unwrap(), "1 10.0.0.1\n2 ::3");
+            // (a file written as the bytes it shows reads back as them: the same bytes, the same row's key and address)
+            for (f, table) in [("csv", "back_csv"), ("json", "back_json")] {
+                run_sql(&app, &node, &format!("CREATE TABLE {table} (k INT, s TEXT, b BYTEA, ip INET)")).await.unwrap();
+                let sql = format!("COPY (SELECT k, s, b, ip FROM c ORDER BY k) TO '{at}/back.{f}'");
+                crate::ext::scope(true, run_sql(&app, &node, &sql)).await.unwrap();
+                crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO {table} FROM '{at}/back.{f}'"))).await.unwrap();
+                assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM {table} x JOIN c ON x.k = c.k WHERE x.b = c.b AND x.ip = c.ip")).await.unwrap(), "2", "{f}");
+            }
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT d FROM read_json('{at}/a.json', columns => {{'k': 'INT', 'd': 'DOUBLE'}}) ORDER BY k"))).await.unwrap(), "NaN\n-inf\n1.5");
+            std::fs::remove_dir_all(&at).ok();
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// A row read by its key, or followed from the log, shows an INET as its text, as a query does (`TableMeta::marked`,
+    /// `Point::new`): each door that reads rows of a table by these had the address as its 17 bytes.
+    #[cfg(feature = "doors")]
+    #[tokio::test]
+    async fn a_row_read_by_its_key_or_followed_shows_an_inet_as_its_text() {
+        use futures::TryStreamExt;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE leases (k INT PRIMARY KEY, ip INET)",
+                "INSERT INTO leases VALUES (1, '10.0.0.1')",
+                "CREATE TABLE tops (k INT PRIMARY KEY, ip INET, ts BIGINT) WITH (order_by = 'ts')",
+                "INSERT INTO tops VALUES (1, '10.0.0.1', 5)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let by_key = crate::statement::key_row(&app.lake, "leases", "1", &node).await.unwrap();
+            assert_eq!(String::from_utf8(crate::answer::json_lines(&by_key).unwrap()).unwrap(), "{\"k\":1,\"ip\":\"10.0.0.1\"}\n");
+            let by_key = crate::statement::key_row(&app.lake, "tops", "1", &node).await.unwrap();
+            assert_eq!(String::from_utf8(crate::answer::json_lines(&by_key).unwrap()).unwrap(), "{\"k\":1,\"ip\":\"10.0.0.1\",\"ts\":5}\n");
+            for kind in [crate::follow::Kind::Rows, crate::follow::Kind::Changes] {
+                let rows = crate::follow::read(&app.lake, "leases", 0, app.lake.visible(), kind).await.unwrap();
+                let text = String::from_utf8(crate::answer::json_lines(&rows).unwrap()).unwrap();
+                assert!(text.contains("\"ip\":\"10.0.0.1\""), "{kind:?}: {text}");
+            }
+            let req = crate::routines::Request { sql: "SELECT ip AS a FROM leases WHERE k = 1".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let takes = crate::answer::Takes::Format { format: Some("json"), rows: None };
+            let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
+            assert_eq!(String::from_utf8(answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap(), "[{\"a\":\"10.0.0.1\"}]");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         }
         .await
     }
@@ -14956,6 +15154,9 @@ mod tests {
             }
             assert_eq!(kept_constraints(&app, "c").await, Some(j!([{"name": "c_p_fkey", "kind": "foreign_key", "columns": ["p"], "references": ["p", ["id"]], "on": "fail"}])));
             assert_eq!(run_sql(&app, &node, "SELECT a FROM c").await.unwrap(), "1");
+            // (a replace fills its table as a CREATE TABLE … AS does: two like items by position)
+            run("CREATE OR REPLACE TABLE c (a BIGINT, p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION FAIL) AS SELECT 1, 1").await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(run_sql(&app, &node, "SELECT a, p FROM c").await.unwrap(), "1 1");
             marks.abort();
         }
         .await

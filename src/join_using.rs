@@ -193,7 +193,7 @@ fn written(s: &mut Select, tables: Vec<Vec<Given>>) -> Result<HashMap<String, Ex
             }
             // (a column of the answer keeps the name it was written as)
             SelectItem::UnnamedExpr(e) => {
-                let was = if let Expr::Identifier(i) = &*e { ident(i) } else { e.to_string() };
+                let was = if let Expr::Identifier(i) = &*e { ident(i) } else { crate::text::print(e) };
                 if alone(e, &names) {
                     item = SelectItem::ExprWithAlias { expr: e.clone(), alias: Ident::with_quote('"', was) };
                 }

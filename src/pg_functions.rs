@@ -46,8 +46,10 @@ pub(crate) fn follows_json(name: &'static str, signature: Signature, returns: fn
 
 /// A field marked with a Postgres type, where it has one.
 fn as_marked(field: Field, mark: Option<&str>) -> Field {
-    match mark.and_then(crate::column_types::named) {
-        Some(t) => crate::column_types::mark(field, t),
+    match mark.map(|m| (m, crate::column_types::named(m))) {
+        Some((_, Some(t))) => crate::column_types::mark(field, t),
+        // (no column's type: a catalog query's `regclass`, an oid that is shown by name, `pg_catalog::Shown`)
+        Some((m, None)) => field.with_metadata(std::collections::HashMap::from([(MARK.to_string(), m.to_string())])),
         None => field,
     }
 }

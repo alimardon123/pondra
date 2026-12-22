@@ -226,6 +226,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    port and over `?catalog=postgres`) keeps the same rule, columns granted one by one included
    (`harness.py sqla`: "a user granted one table and one column of another…"). An index whose key, INCLUDE or
    WHERE names a column its reader may not read is in no listing (`Index::names_hidden`, `pg_tools_tests.rs`).
+   A session's own temporary view asks for no grant, since its user wrote it: it is planned as their own statement is, with
+   no table there that they may not know of (`query::register_views`), and DESCRIBE shows the columns a query of it may read
+   (`query::shown`; `a_users_own_view_tells_them_what_their_own_query_would`).
 399. **The Postgres port names an answer's columns as Postgres 16 does, and never names one wrongly**
    (`pg_names.rs`, `pg_types::columns`, `pg_names::shown`). The names come from the statement as
    written: its SELECT list (the leftmost of a set operation) or RETURNING, by Postgres's

@@ -17,7 +17,7 @@ use object_store::aws::AmazonS3Builder;
 use object_store::{path::Path, prefix::PrefixStore, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::kv::{self, Kv, Written};
-use crate::landing::Answer;
+use crate::lake_lock::Answer;
 use crate::lifecycle::Life;
 use crate::node_state::NodeState;
 use crate::records::Of;
@@ -26,13 +26,21 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use crate::clock::Instant;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, OwnedMutexGuard};
 
 pub type Store = Arc<dyn ObjectStore>;
 
 /// A user's file, next to the tables (`PUT /files`): the one kind of lake object that may be
 /// replaced or removed, so no cache keeps it (ADR-034). Everything else is written once.
 pub fn replaceable(path: &str) -> bool { path.starts_with("files/") }
+
+/// Where the store keeps `path`. A user's file keeps the letters of its name (`é`, `%`), so what lists it or reads it by name says the
+/// name it was put under; until 12-22 they were escaped (`Lake::user_file` finds those). Escaped still: what a Windows disk or a
+/// page's store can't have in a name, and the names Pondra gives itself (`files/.versions/`, `.deleted/`, `.deploys/`).
+pub fn file_place(path: &str) -> Path {
+    let plain = replaceable(path) && !path.starts_with("files/.") && !path.contains(['#', '?', '\\', '*', '<', '>', '|', '"']);
+    plain.then(|| Path::parse(path).ok()).flatten().unwrap_or_else(|| Path::from(path)) // (an empty, `.` or `..` part, a control character: `parse` refuses it, `from` drops or escapes it, as before)
+}
 
 pub use crate::store_wire::lake_file;
 
@@ -1045,7 +1053,7 @@ pub struct TableMeta {
     /// The columns each column's values were written from, by column id: `(object, column)`, added before each write that
     /// read others' (`column_lineage.rs`, Q3), so their tags follow a copy. Kept only once the lake is at `format::FED`: a node
     /// from before drops it as it writes the entry again.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, deserialize_with = "fed_by_tables", skip_serializing_if = "BTreeMap::is_empty")]
     pub fed: BTreeMap<u32, std::collections::BTreeSet<(String, String)>>,
     /// The commit (the catalog's `c`) that wrote this entry last (`stamps::stamp`): the table's version. 0: last written
     /// before the lake was format 17 (`format::STAMPS`).
@@ -1081,6 +1089,17 @@ pub struct TableMeta {
     #[serde(skip)]
     pub column_memo: crate::memo::Memo<crate::column::Columns>,
 }
+}
+
+/// `TableMeta::fed`, the files a build before 12-22 kept among the tables left out (each file a load read, by each column it
+/// filled: an entry of a megabyte after a few hundred): the entry's next write is without them.
+fn fed_by_tables<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<BTreeMap<u32, std::collections::BTreeSet<(String, String)>>, D::Error> {
+    let mut fed = BTreeMap::<u32, std::collections::BTreeSet<(String, String)>>::deserialize(d)?;
+    fed.retain(|_, from| {
+        from.retain(|(object, _)| !crate::ext_spec::is(object));
+        !from.is_empty()
+    });
+    Ok(fed)
 }
 
 
@@ -1190,6 +1209,18 @@ impl TableMeta {
     /// The type the column stored as `stored` is held as (`Col::held`: uuid, inet), if any: what `column_types::parsing`
     /// marks a schema of stored names by.
     pub fn held_of(&self, stored: &str) -> Option<&str> { self.list().columns.iter().find(|c| c.stored_name() == stored).and_then(|c| c.held.as_deref()) }
+
+    /// `b`, its columns under SQL's names, each of a type whose storage isn't text marked as one (`column_types::parsing`), so an answer
+    /// shows its text: a row read by its key or from the log has the table's plain schema. A table of no such type: `b` as it came.
+    pub fn marked(&self, b: RecordBatch) -> Result<RecordBatch> {
+        fn held<'a>(columns: &'a [Col], name: &str) -> Option<&'a str> { columns.iter().find(|c| !c.dropped && c.name == name).and_then(|c| c.held.as_deref()) }
+        let columns = &self.list().columns;
+        if columns.iter().all(|c| c.held.is_none()) {
+            return Ok(b);
+        }
+        let schema = crate::column_types::parsing(b.schema(), |name| held(columns, name));
+        Ok(b.with_schema(schema)?)
+    }
 
     /// The stored columns, taken out of an entry made for the purpose (`described`, `with_sys`).
     pub fn into_columns(self) -> Vec<(String, String)> { self.record.list.columns.into_iter().map(|c| (c.stored.unwrap_or(c.name), c.dtype)).collect() }
@@ -3354,7 +3385,7 @@ impl Lake {
         }
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
         let bytes: Bytes = bytes.into(); // (a `Vec` or `Bytes` as it is: a page's 232 MB file was held twice while it was put)
-        self.store.put_opts(&Path::from(path), bytes.clone().into(), opts).await?;
+        self.store.put_opts(&self.user_file(path).await, bytes.clone().into(), opts).await?;
         if let (Some(disk), false) = (&self.disk, published(path) || replaceable(path)) {
             disk.put(path, &bytes); // what a node writes, it keeps
         }
@@ -3368,7 +3399,7 @@ impl Lake {
         if self.cat.frozen.load(Relaxed) {
             return Err(crate::frozen::refused(Some(&self.url)));
         }
-        let up = self.store.put_multipart(&Path::from(path)).await?;
+        let up = self.store.put_multipart(&file_place(path)).await?;
         let disk = self.disk.as_ref().filter(|_| !(published(path) || replaceable(path))).and_then(|d| d.writer(path));
         Ok(Sending { path: path.into(), up: Some(up), held: vec![], parts: VecDeque::new(), disk, sent: 0 })
     }
@@ -3383,8 +3414,8 @@ impl Lake {
             }
         }
         let bytes = match base_path(path) {
-            Some((id, rest)) => self.base_store(id)?.get(&Path::from(rest)).await?.bytes().await?, // (a branch's base's: ADR-047)
-            None => self.store.get(&Path::from(path)).await?.bytes().await?,
+            Some((id, rest)) => self.base_store(id)?.get(&file_place(rest)).await?.bytes().await?, // (a branch's base's: ADR-047)
+            None => self.store.get(&self.user_file(path).await).await?.bytes().await?,
         };
         if let Some(disk) = disk {
             disk.put(path, &bytes);
@@ -3396,18 +3427,28 @@ impl Lake {
     /// backup copies through it, a piece at a time).
     pub fn reader(&self, path: &str) -> Result<(Store, Path)> {
         Ok(match base_path(path) {
-            Some((id, rest)) => (self.base_store(id)?, Path::from(rest)),
-            None => (self.store.clone(), Path::from(path)),
+            Some((id, rest)) => (self.base_store(id)?, file_place(rest)),
+            None => (self.store.clone(), file_place(path)),
         })
     }
 
     /// A user's file's version, for `If-Match` (`GET /files` gives it): its e-tag and size, or
     /// (a store without e-tags) its time and size.
-    pub async fn version(&self, path: &str) -> Result<String> { Ok(version_of(&self.store.head(&Path::from(path)).await?)) }
+    pub async fn version(&self, path: &str) -> Result<String> { Ok(version_of(&self.store.head(&self.user_file(path).await).await?)) }
+
+    /// Where a user's file is: under its name, or, when it was put before 12-22 and holds such a letter, under its escaped one. A
+    /// plain name has one spelling, and asks the store nothing.
+    async fn user_file(&self, path: &str) -> Path {
+        let (now, before) = (file_place(path), Path::from(path));
+        if now == before || self.store.head(&now).await.is_ok() || self.store.head(&before).await.is_err() {
+            return now;
+        }
+        before
+    }
 
     /// A user's file and the version of those very bytes (one request: `GET /files`).
     pub async fn file(&self, path: &str) -> Result<(Bytes, String)> {
-        let r = self.store.get(&Path::from(path)).await?;
+        let r = self.store.get(&self.user_file(path).await).await?;
         let v = version_of(&r.meta);
         Ok((r.bytes().await?, v))
     }
@@ -3422,7 +3463,7 @@ impl Lake {
         }
         static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()); // (a store with no conditional put: this node's saves one at a time)
         let _one = ONE.lock().await;
-        let at = Path::from(path);
+        let at = self.user_file(path).await;
         let m = match self.store.head(&at).await {
             Ok(m) => m,
             Err(object_store::Error::NotFound { .. }) => return Err(Changed.into()), // (no file is not the version the caller read: 412)
@@ -3454,8 +3495,9 @@ impl Lake {
         if self.cat.frozen.load(Relaxed) {
             return Err(crate::frozen::refused(Some(&self.url))); // (ADR-070)
         }
-        self.store.head(&Path::from(path)).await?; // (not there: an error that says so)
-        self.store.delete(&Path::from(path)).await?;
+        let at = self.user_file(path).await;
+        self.store.head(&at).await?; // (not there: an error that says so)
+        self.store.delete(&at).await?;
         Ok(())
     }
 
@@ -3704,7 +3746,9 @@ pub type Change<'a> = Box<dyn FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>> +
 /// One process holds the writer (the store fences out any other); any number can read.
 pub struct Catalog {
     pub kv: Arc<dyn Kv>,
-    pub order: tokio::sync::Mutex<u64>, // leader: next commit id; held while writing, so ids follow write order
+    pub order: Arc<tokio::sync::Mutex<u64>>, // leader: next commit id; held while writing, so ids follow write order
+    sent: Arc<AtomicU64>,           // leader: the last commit id written, on its way to commit (`settled`)
+    pub left: Arc<crate::lake_lock::Left>, // leader: the writes whose asker went away before they were committed (`settled`)
     flushed: AtomicU64,             // leader: `order` at the last memtable flush
     flushed_at: Mutex<Instant>,     // leader: when the catalog last had nothing unflushed (`checkpoint`)
     snapshotted: Mutex<(Option<(u64, u64)>, Instant)>, // leader: its last snapshot's commit and term, and when it was last tried (`snapshot`)
@@ -3719,7 +3763,7 @@ pub struct Catalog {
     pending: Mutex<BTreeMap<u64, Arc<Delta>>>, // follower: changes streamed but not yet committed
     feed: broadcast::Sender<Frame>, // leader: the commit stream
     recent: Recent, // leader: its last RECENT (and their bytes), for (re)connecting followers
-    last_n: AtomicU64, // the lake's "n" (next segment) after the latest commit written / streamed to us
+    last_n: Arc<AtomicU64>, // the lake's "n" (next segment) after the latest commit written / streamed to us
     // Every commit also writes "c", its number. Follower: the leader's streamed changes (None =
     // deleted), each with its commit number, are laid over our own view of the catalog, which is
     // a few seconds behind. A read uses them only if our view isn't ahead of the stream (else
@@ -3746,6 +3790,7 @@ pub struct Catalog {
     closing: AtomicBool,          // its own node's stop closed it (`close`): an error from it is no fence
     life: Life,                   // what a fence restarts: its lake's (`fatal`)
     metrics: Arc<crate::metrics::Metrics>, // its node's, which count its records read and written
+    tasks: crate::spawns::Tasks,  // its node's: a write whose asker goes away is gone on with there (`ordered`)
     stages: Arc<Stages>,          // where its commits spend their time, with `PONDRA_TRACE_COMMIT` (`stage`)
     written: Mutex<Vec<(&'static str, Instant, std::collections::HashSet<String>)>>, // each round that follows the tables committed (`written`): its last read of them all, and the ones since
     pub touched: Mutex<Touched>,      // which commit last changed each table, and what else a read may see (`seen`, `still`)
@@ -4316,7 +4361,7 @@ impl Catalog {
         };
         cat.last_n.store(cat.get::<u64>("n").await?.unwrap_or(1), Relaxed);
         let c = cat.get::<u64>("c").await?.unwrap_or(0);
-        *cat.order.get_mut() = c + 1;
+        *cat.order.lock().await = c + 1;
         let (tx, rx) = mpsc::unbounded_channel();
         (cat.writes, *cat.unstarted.get_mut().unwrap()) = (Some(tx), Some(rx));
         cat.committed.store(c, Relaxed);
@@ -4371,10 +4416,10 @@ impl Catalog {
 
     fn new(kv: Arc<dyn Kv>, node: &NodeState) -> Self {
         let life = node.life.clone();
-        let (feed, order) = (broadcast::channel(4096).0, tokio::sync::Mutex::new(1));
+        let (feed, order, sent, left) = (broadcast::channel(4096).0, Arc::new(tokio::sync::Mutex::new(1)), Default::default(), Default::default());
         let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -4477,6 +4522,19 @@ impl Catalog {
     /// Leader: wait until write `id` is in the bucket.
     pub async fn wait_durable(&self, id: u64) {
         let _ = self.durable.subscribe().wait_for(|&d| d >= id).await;
+    }
+
+    /// Leader: the writes whose asker went away before they were committed are committed: read here, and in the bucket
+    /// (`lake_lock::Left`). At once when there are none, as there nearly always are.
+    pub async fn settled(&self) {
+        let landed = async {
+            let order = self.order.lock().await; // (one being written is sent on first)
+            let sent = self.sent.load(Relaxed);
+            drop(order);
+            self.wait_durable(sent).await;
+            true
+        };
+        self.left.settle(landed).await
     }
 
     /// Leader: the last committed write.
@@ -5363,9 +5421,7 @@ impl Catalog {
                 return Ok(None);
             }
             dry.lock().unwrap().extend(puts.into_iter().chain(made));
-            let (done, said) = oneshot::channel();
-            let _ = done.send(());
-            return Ok(Some(Answer::new(said, None)));
+            return Ok(Some(self.left.answered(())));
         }
         let (true, Some(writes)) = (self.kv.is_writer(), &self.writes) else { bail!("read-only node") };
         crate::metrics::add(&self.metrics.catalog_writes, (puts.len() + deletes.len()) as u64); // (records put or deleted)
@@ -5386,7 +5442,7 @@ impl Catalog {
         let puts = listed(puts, format);
         let mut puts: Vec<(String, Bytes)> = puts.into_iter().map(|(k, v)| (k, v.into())).collect();
         let mut deletes = deletes.to_vec();
-        let mut id = self.order.lock().await;
+        let id = self.order.clone().lock_owned().await;
         let mut t1 = self.stage("order", t0);
         let mut olds = Olds::new(); // (each old value this write reads, read once, in the write order)
         let mut carried = Carried::default(); // (the ids its entries carry, read if one needs them)
@@ -5417,8 +5473,7 @@ impl Catalog {
             self.hooked(&mut puts, &mut deletes, &mut olds).await?; // (in the write order: each entry's old value is the one this replaces)
         }
         let way = crate::landing::under_way()?; // (once in the order, it lands whoever waits for it)
-        let done = self.ordered(&mut id, writes, puts, deletes, t1).await?;
-        Ok(Some(Answer::new(done, Some(way))))
+        Ok(Some(self.ordered(id, writes, puts, deletes, t1).await?.0.on_its_way(way)))
     }
 
     /// One record changed in the write order (`write_with`): `change` gives the record's new value from the one there, or None
@@ -5492,19 +5547,34 @@ impl Catalog {
         Ok(())
     }
 
-    /// A write, in its place in the order (`id`, the order's lock held): numbered, written, and sent on to commit.
-    async fn ordered(&self, id: &mut u64, writes: &mpsc::UnboundedSender<Write>, mut puts: Vec<(String, Bytes)>, deletes: Vec<String>, t1: Instant) -> Result<oneshot::Receiver<()>> {
+    /// A write, in its place in the order (`id`, the order's lock held, which it gives back): numbered, written, and sent on
+    /// to commit. All of it, though its caller goes away meanwhile (invariant 531): left between the store's write and the
+    /// rest, the store held a write that no catalog in memory was told of, this node's or a follower's, and the next write
+    /// took its number.
+    async fn ordered(&self, mut id: OwnedMutexGuard<u64>, writes: &mpsc::UnboundedSender<Write>, mut puts: Vec<(String, Bytes)>, deletes: Vec<String>, t1: Instant) -> Result<(Answer<()>, OwnedMutexGuard<u64>)> {
         // The commit number is the last put: the store takes the puts as they are, and the `Delta` keeps the same list.
         puts.push(("c".to_string(), Bytes::from(json(&*id))));
-        let handle = self.kv.write(&puts, &deletes).await.map_err(|e| self.fenced(e))?;
-        let t2 = self.stage("kv write", t1);
-        if let Some((_, v)) = puts.iter().find(|(k, _)| k == "n") {
-            self.last_n.store(serde_json::from_slice(v)?, Relaxed);
-        }
-        let (done, rx) = oneshot::channel();
-        let _ = writes.send((handle, Arc::new(Delta { id: *id, puts, deletes }), done, t2));
-        *id += 1;
-        Ok(rx)
+        let n: Option<u64> = puts.iter().find(|(k, _)| k == "n").map(|(_, v)| serde_json::from_slice(v)).transpose()?;
+        let (kv, writes, stages) = (self.kv.clone(), writes.clone(), self.stages.clone());
+        let (sent, last_n, left) = (self.sent.clone(), self.last_n.clone(), self.left.clone());
+        let write = async move {
+            let handle = kv.write(&puts, &deletes).await?;
+            let t2 = stages.stage("kv write", t1);
+            if let Some(n) = n {
+                last_n.store(n, Relaxed);
+            }
+            let (done, said) = oneshot::channel();
+            let _ = writes.send((handle, Arc::new(Delta { id: *id, puts, deletes }), done, t2));
+            sent.store(*id, Relaxed);
+            *id += 1;
+            Ok((left.answer(said), id))
+        };
+        // (one that ends with nobody waiting for it drops its answer, which counts it as left. Its asker's end counts it too, at
+        // once: whoever comes next waits for the order it holds)
+        let asked = self.left.asked();
+        let wrote = self.tasks.to_its_end(write).await.map_err(|e| self.fenced(e));
+        asked.heard();
+        wrote
     }
 
     /// This write's table entries stamped with its commit `c` (`stamps::stamp`), in the write order: each entry's old value
@@ -5577,7 +5647,7 @@ impl Catalog {
         let hooks = catalog_hooks();
         let (true, Some(writes), false) = (self.kv.is_writer(), &self.writes, hooks.is_empty()) else { return Ok(()) };
         let t0 = Instant::now();
-        let mut id = self.order.lock().await;
+        let mut id = self.order.clone().lock_owned().await;
         let (mut puts, mut deletes) = (vec![], vec![]);
         for h in hooks {
             let mut all: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -5594,7 +5664,8 @@ impl Catalog {
         if !puts.is_empty() || !deletes.is_empty() {
             crate::metrics::add(&self.metrics.catalog_writes, (puts.len() + deletes.len()) as u64);
             let t1 = self.stage("records", t0);
-            durable = Some(self.ordered(&mut id, writes, puts, deletes, t1).await?);
+            let (said, order) = self.ordered(id, writes, puts, deletes, t1).await?;
+            (durable, id) = (Some(said), order);
         }
         self.kept.store(true, Relaxed); // (under the order's lock: every write after this one keeps them)
         drop(id);
@@ -6203,6 +6274,34 @@ pub(crate) mod tests {
     /// receiver fires once it is durable.
     async fn in_memory_writer() -> Result<Arc<Lake>> {
         Lake::open(&format!("memory://amend-{}", uuid::Uuid::new_v4().simple()), true, false, NodeState::unhosted()).await
+    }
+
+    /// A write whose caller goes away at any moment of it is made whole or not at all (invariant 531): the catalog in memory
+    /// holds what the store does, and no two writes share a number. Left between the store's write and the rest, it was in
+    /// the store alone, until this node started again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_left_halfway_is_whole_or_nothing() -> Result<()> {
+        let lake = in_memory_writer().await?;
+        let cat = &lake.cat;
+        let (first, mut made) = (*cat.order.lock().await, 0);
+        for polls in 0..40 {
+            let key = format!("x/{polls}");
+            let mut write = Box::pin(cat.write(vec![(key.clone(), b"1".to_vec())], &[]));
+            for _ in 0..polls {
+                if futures::poll!(&mut write).is_ready() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            drop(write);
+            cat.settled().await;
+            let (in_store, in_memory) = (cat.kv.get(&key, false).await?, cat.get_raw(&key).await?);
+            assert_eq!(in_store, in_memory, "left after {polls} polls");
+            made += u64::from(in_store.is_some());
+            assert_eq!(*cat.order.lock().await, first + made, "a number each, after {polls} polls");
+        }
+        assert!(made > 0, "some were made");
+        cat.close().await
     }
 
     /// `amend` reads a write still in flight: the value the write order holds, not the one committed before it.
@@ -7346,6 +7445,16 @@ pub(crate) mod tests {
         let mut d = TableMeta::default();
         d.follow_columns(&TableMeta::with_list(of));
         assert_eq!(d.list(), &r);
+    }
+
+    /// The files an older build kept among a column's sources go as the entry is read; the tables stay.
+    #[test]
+    fn a_files_name_is_no_column_source() {
+        let from = |of: &[(&str, &str)]| of.iter().map(|(o, c)| (o.to_string(), c.to_string())).collect::<std::collections::BTreeSet<_>>();
+        let old = TableMeta { fed: BTreeMap::from([(1, from(&[("ext:eyJ1cmxzIjpbXX0", "id")])), (2, from(&[("ext:eyJ1cmxzIjpbXX0", "mail"), ("people", "email")]))]), ..TableMeta::with_columns(vec![("id".into(), "Int64".into())]) };
+        let meta: TableMeta = serde_json::from_slice(&json(&old)).unwrap();
+        assert_eq!(meta.fed, BTreeMap::from([(2, from(&[("people", "email")]))]));
+        assert!(!String::from_utf8(json(&meta)).unwrap().contains("ext:"));
     }
 
     /// An entry is written in the shape it was read in (`Record`): format 6's as the list alone, format 5's as its fields,

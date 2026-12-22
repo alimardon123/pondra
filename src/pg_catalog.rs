@@ -2229,7 +2229,7 @@ const PRIVILEGE_CALLS: [(&str, &str, usize); 10] = [("has_table_privilege", "tab
 /// parameter), which may be any role.
 fn roles_asked(sql: &str) -> Option<BTreeSet<String>> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled).ok()?;
     let mut roles = BTreeSet::new();
     let all_written = crate::walk::visit_expressions(&stmts, |e| {
         let ast::Expr::Function(ast::Function { name, args: ast::FunctionArguments::List(given), .. }) = e else { return ControlFlow::Continue(()) };
@@ -3518,13 +3518,13 @@ fn aggregated(e: &ast::Expr) -> bool {
 
 fn expr(sql: &str) -> Option<ast::Expr> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    Parser::new(&PostgreSqlDialect {}).try_with_sql(sql).ok()?.parse_expr().ok()
+    crate::parsed::next_expression(&mut Parser::new(&PostgreSqlDialect {}).try_with_sql(sql).ok()?).ok()
 }
 
 /// One relation of a FROM, from its text (`(SELECT …) AS a`).
 fn factor(sql: &str) -> Option<ast::TableFactor> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let q = Parser::new(&PostgreSqlDialect {}).try_with_sql(&format!("SELECT * FROM {sql}")).ok()?.parse_query().ok()?;
+    let q = crate::parsed::next_query(&mut Parser::new(&PostgreSqlDialect {}).try_with_sql(&format!("SELECT * FROM {sql}")).ok()?).ok()?;
     match *q.body {
         ast::SetExpr::Select(s) => s.from.into_iter().next().map(|t| t.relation),
         _ => None,

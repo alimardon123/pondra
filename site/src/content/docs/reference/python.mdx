@@ -125,6 +125,7 @@ True True True []
 
 In `sql` and `run`, a keyword argument is a `$name` parameter in the query. A keyword whose value
 is a frame, or pandas, Polars or Arrow data, is a table by that name, written `{name}` or plain.
+A value is a number, text, `True` or `False`, `None`, bytes, a date, a time, a datetime (an aware one keeps its offset), a `Decimal`, a `UUID`, or a list or numpy array of them; anything else, a dict say, is refused.
 Pondra also finds Python names in the code that called it: a DataFrame called `extra` is the table
 `extra`. `job`: a write retried with the same job is applied once.
 
@@ -229,7 +230,7 @@ here.close()
 
 | Method | Meaning |
 |---|---|
-| `db.append(table, data)` | append rows exactly once: a list of dicts, or a pandas, Polars or Arrow table. A retry after a lost answer is recognised and not applied twice. Each connection numbers its appends (`db.seq`) |
+| `db.append(table, data)` | append rows exactly once: a list of dicts, or a pandas, Polars or Arrow table. A retry after a lost answer is recognised and not applied twice. Each connection numbers its appends (`db.seq`); from several threads at once, each append under way has a name of its own (`db.producer`, then `~2`, `~3`…) |
 | `db.write_table(name, data, mode="create")` | rows into a table: `data` is a frame, SQL text, or pandas, Polars or Arrow data (or a list of dicts). `mode` is `"create"`, `"append"` or `"overwrite"`. `"append"` is a plain `INSERT … SELECT`: into a keyed table, a key it holds is refused (`23505`), so use `db.append` (which replaces) or an upsert in SQL |
 | `db.lookup(table, key)` | the current row of one key of a keyed table, or `None`. A composite key is its values, comma-separated, in the key's column order |
 

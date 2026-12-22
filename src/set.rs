@@ -233,7 +233,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
     // `UNLISTEN *`, which a pool sends as it resets a connection (asyncpg): nobody listens here (LISTEN is refused:
     // `kept.rs`), so it is done as Postgres does one that stops nothing. (Its own dialect reads it.)
     if crate::text::head(sql) == "unlisten" {
-        Parser::parse_sql(&datafusion::sql::sqlparser::dialect::PostgreSqlDialect {}, sql)?;
+        Parser::parse_sql(&datafusion::sql::sqlparser::dialect::PostgreSqlDialect {}, sql).and_then(crate::parsed::settled)?;
         return Ok(Done::Said(Kind::new("UNLISTEN")));
     }
     // (sqlparser reads it as the PREPARE of a statement named so; what would end one, COMMIT PREPARED, is refused by name too)

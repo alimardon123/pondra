@@ -1092,6 +1092,9 @@ impl Backend {
         };
         let ctx = self.session(&sql, user).await?;
         let plan = crate::engine::planned(&ctx, &sql).await.map_err(self.err())?;
+        if query.is_some() {
+            crate::query::described(&ctx, &plan).map_err(self.err())?; // (its steps name what they read: refused as its run is, by a column its reader may not read)
+        }
         crate::explain::in_postgres_json(&ctx.state(), query.map(|_| &plan), text).await.map_err(self.err())
     }
 
@@ -2438,7 +2441,7 @@ impl Copy {
         p.expect_keyword(Keyword::COPY)?;
         let (mut table, mut columns, mut query) = (String::new(), vec![], None);
         if p.consume_token(&Token::LParen) {
-            query = Some(crate::text::print(&*p.parse_query()?)); // (as written, its values' quotes too: `text::print`)
+            query = Some(crate::text::print(&*crate::parsed::next_query(&mut p)?)); // (as written, its values' quotes too: `text::print`)
             p.expect_token(&Token::RParen)?;
         } else {
             table = p.parse_object_name(false)?.to_string();
@@ -2562,7 +2565,8 @@ impl Backend {
         }
         p.held.end(None);
         // (a session that asked for durable acks: answered once its chunks are in the bucket, `statement::durably`)
-        crate::temp::SESSION.scope(self.named(), crate::statement::durably(&self.app)).await.map_err(self.err())?;
+        crate::temp::SESSION.scope(self.named(), crate::statement::durably(&self.app, None)).await.map_err(self.err())?;
+        // (written with the ReadyForQuery that follows: pgwire's, or the Sync's in the extended protocol)
         client.feed(PgWireBackendMessage::CommandComplete(tag(&Kind::new("COPY"), Some(p.rows)).into())).await?;
         Ok(())
     }

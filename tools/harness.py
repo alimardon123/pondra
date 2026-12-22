@@ -964,6 +964,28 @@ def loads():
         and typed == [{"zip": "007"}, {"zip": "02134"}]
         and "nope" in nope and "zip, n" in nope and "struct" in as_list)
 
+    # Check 16: a client over the network loads a file of the lake's own (PUT /files/…), named by its place in the lake, never by the server's folder
+    for name, text in (("a", "id,amount\n9,90\n"), ("b", "id,nope\n9,90\n")):
+        call(A.port, "PUT", f"/files/dl/{name}.csv", text.encode(), headers={"Authorization": boss_auth})
+    run("CREATE TABLE owned (id INT, amount INT)")
+    own, no = as_user(boss_auth, "COPY INTO owned FROM 'dl/a.csv'"), as_user(boss_auth, "COPY INTO owned FROM 'dl/b.csv'")
+    checks["16. a client loads the lake's own file: its row, the file as files/dl/a.csv in the answer and in pondra.loads; a refusal names no folder of the server's"] = (
+        isinstance(own, dict) and own["rows"] == 1 and own["loaded"][0]["file"] == "files/dl/a.csv"
+        and as_user(boss_auth, "SELECT file FROM pondra.loads WHERE name = 'owned'") == [{"file": "files/dl/a.csv"}]
+        and "files/dl/b.csv" in str(no) and str(lake) not in str(no))
+
+    # Check 17: values that first come after 1,000 rows load from CSV and JSON, a DEFAULT where the file has no such column; a decimal that isn't one is refused with its file and line
+    write("late/a.csv", "id,a\n" + "".join(f"{i},{i if i > 1500 else ''}\n" for i in range(1, 2001)))
+    write("late/a.json", "".join(json.dumps({"id": i, **({"a": i + 0.5} if i > 1500 else {})}) + "\n" for i in range(1, 2001)))
+    write("late/bad.csv", "id,c\n" + "".join(f"{i},1.25\n" for i in range(1, 1501)) + "1501,abc\n")
+    run("CREATE TABLE late (id INT, a DOUBLE, b INT DEFAULT 7)")
+    run("CREATE TABLE cents (id INT, c DECIMAL(10,2))")
+    run(f"COPY INTO late FROM '{d}/late/a.csv' (FORMAT csv, HEADER true)")
+    run(f"COPY INTO late FROM '{d}/late/a.json' (FORMAT json)")
+    late, bad = run("SELECT count(*) AS n, count(a) AS a, sum(b) AS b FROM late"), answer(f"COPY INTO cents FROM '{d}/late/bad.csv' (FORMAT csv, HEADER true)")
+    checks["17. values that first come after 1,000 rows load from CSV and JSON, a DEFAULT where the file has no such column; a decimal that isn't one is refused with its file and line"] = (
+        late == [{"n": 4000, "a": 1000, "b": 28000}] and bad[1] == "22P02" and 'invalid input syntax for type numeric: "abc"' in bad[2] and "bad.csv, line 1502)" in bad[2])
+
     # Check 8: a node that keeps records for two seconds (PONDRA_LOAD_RETENTION_SECS, read once): past
     # it, a load's record goes, and its old file (last changed before the window) isn't loaded again
     lake8 = new_lake()
@@ -1035,12 +1057,14 @@ def outside():
         put(f"hive_null/k={k}/data.parquet", parquet(pa.table({"v": list(range(n))})))
     web = tempfile.mkdtemp(prefix="pondra-web-")
     open(os.path.join(web, "small.parquet"), "wb").write(parquet(pa.table({"x": [1, 2, 3, 4]})))
+    for name, text in (("whole1.csv", "id,x\n1,2\n"), ("whole2.csv", "x,id\n20,10\n")):
+        open(os.path.join(web, name), "w").write(text)
 
     class Ranged(http.server.SimpleHTTPRequestHandler):  # (object stores read a file's footer by range)
         def log_message(self, *a): pass
         def send_head(self):
             path = self.translate_path(self.path)
-            if not os.path.isfile(path) or "Range" not in self.headers:
+            if not os.path.isfile(path) or "Range" not in self.headers or "whole" in path:  # (many a small server gives no part of a file)
                 return super().send_head()
             data = open(path, "rb").read()
             lo, hi = self.headers["Range"].split("=")[1].split("-")
@@ -1119,6 +1143,8 @@ def outside():
     eu = [r for r in sales if r["region"] == "eu"]
     checks["CREATE TABLE … AS and INSERT … SELECT from files"] = q("SELECT count(*) AS n FROM eu") == [{"n": len(eu) + sum(1 for r in eu if r["id"] < 100)}]
     checks["a web server's file, with its secret"] = q("SELECT sum(x) AS s FROM 'http://127.0.0.1:%d/small.parquet'" % webp) == [{"s": 10}]
+    checks["CSV files of a web server that gives no part of a file, each by its own header"] = q(
+        "SELECT id, x FROM read_csv(['http://127.0.0.1:%d/whole1.csv', 'http://127.0.0.1:%d/whole2.csv']) ORDER BY id" % (webp, webp)) == [{"id": 1, "x": 2}, {"id": 10, "x": 20}]
     total = "SELECT sum(amount) AS s FROM read_csv('s3://ext/drop/orders.csv', delim => ';')"
     before = q(total)
     put("drop/orders.csv", b"id;who;amount\n1;ann;50\n")
@@ -3060,7 +3086,7 @@ def retries():
 def clients():
     """SQL writes, the Python client, the Postgres protocol, tokens, the bucket inbox and attached
     lakes, all against one small cluster."""
-    import asyncio, asyncpg, pandas as pd, polars as pl, psycopg, psycopg2, sqlalchemy as sa
+    import asyncio, asyncpg, concurrent.futures, pathlib, pandas as pd, polars as pl, psycopg, psycopg2, sqlalchemy as sa
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
     import pondra
     tokens = {"read_token": "r-tok", "write_token": "w-tok", "admin_token": "a-tok"}
@@ -3087,6 +3113,28 @@ def clients():
     checks["lookup"] = reader.lookup("users", 3)["name"] == "cy"
     feed = list(itertools.islice(reader.watch("users", after=0), 5))
     checks["change feed replay (upserts + delete)"] = len(feed) == 5 and any(r.get("_deleted") for r in feed)
+    # appends at once through one connection: from threads, from a forked process beside its parent, and a page of JavaScript
+    # promises. They shared one producer's numbers, and a batch that came after a later one was answered as one sent again.
+    admin.sql("CREATE TABLE at_once (who VARCHAR, n BIGINT)")
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda n: writer.append("at_once", [{"who": "threads", "n": n}]), range(200)))
+    twenty = lambda first: [writer.append("at_once", [{"who": "fork", "n": n}]) for n in range(first, first + 20)]
+    child = os.fork()
+    if not child:
+        try:
+            twenty(20)
+        finally:
+            os._exit(0)  # (the forked harness ends here, whatever its appends did: its rows are counted below)
+    twenty(0)
+    os.waitpid(child, 0)
+    js = "import { connect } from " + json.dumps(pathlib.Path(__file__).resolve().parent.parent.joinpath("js", "index.js").as_uri()) + "; " \
+        f"const db = await connect('http://127.0.0.1:{A.port}', {{ token: 'w-tok' }}); " \
+        "await Promise.all(Array.from({ length: 100 }, (_, n) => db.append('at_once', [{ who: 'js', n }]))); await db.close();"
+    ran = subprocess.run(["node", "--input-type=module", "-e", js], capture_output=True, text=True, timeout=60)
+    landed = {r["who"]: (r["rows"], r["each"]) for r in reader.sql("SELECT who, count(*) AS rows, count(DISTINCT n) AS each FROM at_once GROUP BY who").rows()}
+    checks["appends at once each land once (threads, a fork, promises)"] = landed == {"threads": (200, 200), "fork": (40, 40), "js": (100, 100)}
+    if not checks["appends at once each land once (threads, a fork, promises)"]:
+        print("at once:", landed, ran.stderr[-300:])
     # Postgres protocol: psycopg 3 (extended, text and binary), psycopg2, SQLAlchemy + pandas, asyncpg
     dsn = f"host=127.0.0.1 port={A.port + 10} dbname=pondra user=writer password=w-tok"
     with psycopg.connect(dsn, autocommit=True) as c:
@@ -14519,12 +14567,19 @@ def users():
             if r.status == psycopg.pq.ExecStatus.COMMAND_OK:
                 r = c.pgconn.describe_prepared(b"s1")
             return [r.fname(i).decode() for i in range(r.nfields)] if r.status == psycopg.pq.ExecStatus.COMMAND_OK else f"ERROR {r.error_message.decode(errors='replace')}"
+    def pg_plan(q):  # (Postgres's JSON plan names each step's columns)
+        try:
+            with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=ann password=ann-password-1 dbname=lake", connect_timeout=10, autocommit=True) as c:
+                return json.dumps(c.execute("EXPLAIN (FORMAT JSON) " + q).fetchall())
+        except Exception as e:
+            return f"ERROR {e}"
     described = {"flight *": sql_info("SELECT * FROM sales.orders"), "flight cols": sql_info("SELECT id, item FROM sales.orders"),
+                 "pg plan *": pg_plan("SELECT * FROM sales.orders"), "pg plan cols": pg_plan("SELECT id, item FROM sales.orders"),
                  "pg *": pg_described("SELECT * FROM sales.orders"), "pg cols": pg_described("SELECT id, item FROM sales.orders"),
                  "flights": sorted(f.descriptor.path[0].decode() for f in client.list_flights(options=opts))}
     shown_info["described"] = {k: str(v)[:200] for k, v in described.items()}
-    checks["describing SELECT * of a table granted in part is refused as running it is (Flight's GetFlightInfo, Postgres's Describe), naming no column; ListFlights lists only tables read whole (M6)"] = \
-        all(str(described[k]).startswith("ERROR") and "permission denied" in str(described[k]) and "card" not in str(described[k]) for k in ("flight *", "pg *")) \
+    checks["describing SELECT * of a table granted in part is refused as running it is (Flight's GetFlightInfo, Postgres's Describe and its JSON plan), naming no column; ListFlights lists only tables read whole (M6)"] = \
+        all(str(described[k]).startswith("ERROR") and "permission denied" in str(described[k]) and "card" not in str(described[k]) for k in ("flight *", "pg *", "pg plan *")) and "item" in described["pg plan cols"] \
         and described["flight cols"] == described["pg cols"] == ["id", "item"] and "sales.orders" not in described["flights"] and "notes" in described["flights"] or described
     # Revoked and dropped: at once, on the leader and a follower
     ann_pg = psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=ann password=ann-password-1 dbname=lake", connect_timeout=10, autocommit=True)  # (open across the REVOKE and the DROP)
@@ -18126,6 +18181,21 @@ def served():
         r = answer(port, f"SELECT count(*) AS n FROM {table}")
         return r[0]["n"] if isinstance(r, list) else r
 
+    def written(port, q):  # (a write as the clients send it: refused as never run, 57P03, or its door shut, it is sent again)
+        for again in itertools.count():
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                c.request("POST", "/sql", q.encode(), H)
+                r = c.getresponse()
+                said, code = r.read(), r.getheader("x-pondra-sqlstate")
+            except ConnectionRefusedError as e:
+                said, code, r = str(e), "57P03", None
+            if r and r.status == 200:
+                return again
+            if code != "57P03" or again == 100:
+                raise RuntimeError(f"{code}: {said[:3000]!r}")
+            time.sleep(0.2)
+
     def door_of(port, token=None):  # (the store's door, read with http.client: its listing is NDJSON)
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         c.request("GET", "/cluster/store?prefix=", b"", {"Authorization": f"Bearer {token}"} if token else {})
@@ -18207,7 +18277,8 @@ def served():
         call(pa, "GET", "/stats", headers=H)["role"] == "leader" and until(lambda: count(pb), 2000, 60) == 2000 and until(lambda: count(pc), 2000, 60) == 2000
     checks["the follower that waited started once its holder answered"] = until(lambda: bool(box), True, 30) and isinstance(box[0], Node)
     C_node = box[0] if box and isinstance(box[0], Node) else C_node
-    sqlt(pb, "INSERT INTO t VALUES (2000, 'b')")
+    # (the holder leads a new term, and a follower that hasn't followed it yet, a second at most, writes nothing in it)
+    info["a write on a follower as its holder is back was sent again"] = written(pb, "INSERT INTO t VALUES (2000, 'b')")
     checks["a write on a follower after that goes through the holder: 2,001 on every node"] = all(until(lambda p=p: count(p), 2001, 20) == 2001 for p in (pa, pb, pc))
     # A follower whose holder goes away as it opens the lake (its door answers the follower's join, then nothing: the holder
     # stopping, or starting again) waits for it, as its start does, and opens the lake once it answers again.
@@ -26575,6 +26646,7 @@ def formats():
             ("booleans and negative numbers", b"id,ok,n\n1,true,-5\n2,false,-0.25\n", {}),
             ("unicode", "id,word\n1,café\n2,東京\n3,hi 🎉\n".encode("utf-8"), {}),
             ("header only", b"id,name\n", {}),
+            ("a column blank for its first 1,100 rows", ("id,note\n" + "\n".join(f"{k}," + ("late" if k > 1100 else "") for k in range(1, 1201)) + "\n").encode(), {}),
             ("one column", b"x\n1\n2\n3\n", {}),
             ("fifty columns", (",".join(f"c{c}" for c in range(50)) + "\n" +
                                "\n".join(",".join(str(r * 50 + c) for c in range(50)) for r in range(5)) + "\n").encode(), {}),

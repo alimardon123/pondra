@@ -758,7 +758,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
             _ if deny.iter().any(|d| k.starts_with(d)) => {}
             "u" if away => {}
             "ld" if !m.data || !loads.iter().any(|p| k.starts_with(p.as_str())) => {}
-            "c" | "n" | "b" | "m" | BASES | "format" | crate::store::QUIET | crate::backup::KEY => {} // (a clone of a backup is a database of its own)
+            "c" | "n" | "b" | "m" | "mt" | BASES | "format" | crate::store::QUIET | crate::backup::KEY => {} // (a clone of a backup is a database of its own)
             "t" if !totals.contains(k) && (name.starts_with("pondra$") || !wanted(name)) => {} // (the run log, audit, history: the branch's own)
             "t" => {
                 let mut meta: TableMeta = serde_json::from_slice(v).with_context(|| k.clone())?;
@@ -935,8 +935,9 @@ async fn workspace(base: &Lake) -> Result<Vec<String>> {
 }
 
 async fn copy(from: &Lake, to: &Lake, path: String) -> Result<()> {
-    let bytes = from.store.get(&object_store::path::Path::from(path.as_str())).await?.bytes().await?;
-    match to.store.put(&object_store::path::Path::from(path.as_str()), bytes.into()).await {
+    let at = object_store::path::Path::parse(path.as_str())?; // (a name the listing gave: already the store's spelling)
+    let bytes = from.store.get(&at).await?.bytes().await?;
+    match to.store.put(&at, bytes.into()).await {
         Ok(_) => Ok(()),
         Err(e) => Err(anyhow::Error::new(e).context(format!("copying {path}"))),
     }

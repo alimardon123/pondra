@@ -1740,7 +1740,7 @@ async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, 
     };
     let mut d = dropping(lake, name, &meta, purge, with, by).await?;
     lake.cat.commit(std::mem::take(&mut d.puts), &std::mem::take(&mut d.gone)).await?;
-    d.dropped(lake, &[]).await
+    Ok(d.dropped(lake, &[]).await)
 }
 
 /// The checks every DROP TABLE meets, as the leader drops the table (`dropping`) and as a transaction's DROP TABLE comes
@@ -1795,12 +1795,13 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
 impl Dropping {
     /// Its commit is in: its published copies' objects go, and a table not kept to be undropped lets its identity's sequences
     /// go, under the names that commit gave them (`swaps`: `seq::again`). The drop's answer.
-    pub(crate) async fn dropped(self, lake: &Lake, swaps: &[(String, String)]) -> Result<Value> {
+    pub(crate) async fn dropped(self, lake: &Lake, swaps: &[(String, String)]) -> Value {
         self.copies.delete(lake).await;
         if !self.kept {
-            crate::seq::drop_owned(lake, &self.meta, swaps).await?; // (a table kept to be undropped keeps its identity's sequences)
+            // (a table kept to be undropped keeps its identity's sequences)
+            crate::write::landed(&format!("dropping {}'s sequences", self.name), crate::seq::drop_owned(lake, &self.meta, swaps).await);
         }
-        Ok(left_shares(j!({"table": self.name, "dropped": true}), self.from))
+        left_shares(j!({"table": self.name, "dropped": true}), self.from)
     }
 }
 
@@ -4721,7 +4722,7 @@ async fn outputs_over_body(lake: &Lake, sql: &str, over: &[(String, Vec<(String,
     }
     // (a plain view was planned with the session, over the tables as they were: planned again, over these)
     let views = crate::query::stored_views(lake, &planned, false, node).await?.into_iter().filter(|(v, _)| !over.iter().any(|(t, _)| t == v)).collect();
-    crate::query::register_views(&ctx, views, &[], false, false).await?;
+    crate::query::register_views(&ctx, views, &[], vec![], false, false).await?;
     let df = crate::engine::sql(&ctx, &planned).await?;
     Ok(df.schema().fields().iter().map(|f| f.name().clone()).collect())
 }

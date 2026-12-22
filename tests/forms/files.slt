@@ -66,3 +66,177 @@ Int32
 
 statement error 42P01
 SELECT * FROM 'nope.csv'
+
+# A glob's `*` stays within a name, with or without `**` in it, and a `key=value` folder is a folder the glob matches over, not
+# a name left out of the match.
+put g/top.csv
+id
+1
+
+put g/x/a.csv
+id
+2
+
+put g/k=1/a.csv
+id
+3
+
+query I
+SELECT id FROM 'g/*/*.csv' ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM 'g/*.csv'
+----
+1
+
+query I
+SELECT count(*) FROM 'g/**/*.csv'
+----
+3
+
+query I
+SELECT id FROM 'g/k=*/a.csv'
+----
+3
+
+# The files of one folder with their columns in another order: each is read by its own header's names (a CSV's), so the
+# values land under the right names; a file that lacks one of the columns is refused by name, or NULL under union_by_name.
+put order/1.csv
+id,a,b
+1,x,2
+
+put order/2.csv
+b,a,id
+5,y,3
+
+query ITI
+SELECT id, a, b FROM 'order/*.csv' ORDER BY id
+----
+1 x 2
+3 y 5
+
+query ITI
+SELECT id, a, b FROM read_csv('order/*.csv', union_by_name => true) ORDER BY id
+----
+1 x 2
+3 y 5
+
+# Names that differ only in their letters' case are the same columns, spelled as the first file spells them.
+put cased/1.csv
+id,x
+1,2
+
+put cased/2.csv
+X,ID
+4,3
+
+query II
+SELECT id, x FROM 'cased/*.csv' ORDER BY id
+----
+1 2
+3 4
+
+put part/1.csv
+id,a
+1,2
+
+put part/2.csv
+b,id
+z,3
+
+put part/3.csv
+a,id
+1.5,4
+
+statement error 42703 has no column
+SELECT count(*) FROM 'part/*.csv'
+
+query IRT
+SELECT id, a, b FROM read_csv('part/*.csv', union_by_name => true) ORDER BY id
+----
+1 2 NULL
+3 NULL z
+4 1.5 NULL
+
+# (two headers whose first lines are the same bytes, and whose names, each past its line's end, are not)
+put quoted/1.csv
+id,"a
+x"
+1,2
+
+put quoted/2.csv
+id,"a
+y"
+3,4
+
+statement error 42703 has no column
+SELECT count(*) FROM 'quoted/*.csv'
+
+put kv/k=1/a.csv
+id,v
+1,x
+
+put kv/k=2/a.csv
+v,id
+y,2
+
+query IIT
+SELECT k, id, v FROM 'kv/**/*.csv' ORDER BY k
+----
+1 1 x
+2 2 y
+
+# A file of no rows gives no min and no max of its partition's value (a folder's value is no statistic of a row).
+put zero from tests/fixtures/scan/zero
+
+put dv from tests/fixtures/scan/all_deleted
+
+query III
+SELECT min(k), max(k), count(*) FROM read_parquet('zero/**/*.parquet', hive_partitioning => true)
+----
+1 5 2
+
+query II
+SELECT count(*), min(id) FROM read_parquet('zero/k=0/f.parquet')
+----
+0 NULL
+
+query III
+SELECT min(p), max(p), count(*) FROM delta_scan('dv')
+----
+1 5 3
+
+# A Parquet file's INTERVAL column loses its months in the reader: it is refused by name where it is read, and the
+# file's other columns still read.
+put interval.parquet from tests/fixtures/scan/interval.parquet
+
+put interval_flat.parquet from tests/fixtures/scan/interval_flat.parquet
+
+query I
+SELECT id FROM read_parquet('interval.parquet') ORDER BY id
+----
+1
+2
+
+statement error 0A000 months
+SELECT iv FROM read_parquet('interval.parquet')
+
+statement error 0A000 months
+SELECT s FROM read_parquet('interval.parquet')
+
+statement error 0A000 months
+CREATE TABLE ivc AS SELECT id, iv FROM read_parquet('interval.parquet')
+
+statement error 0A000 months
+CREATE TABLE ivk AS SELECT * FROM read_parquet('interval_flat.parquet')
+
+# A footer that doesn't count a column's NULLs gives no count for it: `count(s)` reads the column, not the statistic.
+put no_null_count.parquet from tests/fixtures/scan/no_null_count.parquet
+
+query II
+SELECT count(s), count(*) FROM read_parquet('no_null_count.parquet')
+----
+5 6

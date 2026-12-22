@@ -1369,7 +1369,7 @@ async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Re
         ctx.deregister_table(table_ref(&p.table))?;
         ctx.register_table(table_ref(&p.table), table)?;
     }
-    crate::query::register_views(&ctx, crate::query::stored_views(lake, &s.sql, false, node).await?, &[], true, false).await?; // (over the shares)
+    crate::query::register_views(&ctx, crate::query::stored_views(lake, &s.sql, false, node).await?, &[], vec![], true, false).await?; // (over the shares)
     let df = crate::engine::sql_from(&ctx, &s.sql, parse.get(), &[]).await?; // (its columns noted: a spread read's and a spread write's too)
     Ok((ctx, df))
 }
@@ -3405,7 +3405,7 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
     config.optimizer.enable_join_dynamic_filter_pushdown = state.config().get_extension::<StepFilters>().is_some_and(|f| f.0);
     let top = crate::keys_below::KeysBelow::in_step().optimize(top, &config)?;
     let top = match job.probes.get(&sh.step) {
-        None => crate::same_names::Unmixed::post().optimize(top, &config)?,
+        None => crate::join_filters::pushed(top, &config)?,
         Some(filter) => {
             let mut wait = None;
             match sh.filters.iter().find(|(k, _)| *k == sh.step) {

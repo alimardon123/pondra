@@ -11,6 +11,9 @@ pub use crate::routines::{Request, Who};
 /// A row of Arrow values as a request's parameters (`routines::arrow_params`): a Flight SQL prepared statement's.
 #[cfg(feature = "doors")]
 pub use crate::routines::arrow_params;
+/// A JSON number's digits as sent (`routines::keep_digits`): the MCP door reads its tool arguments with them.
+#[cfg(feature = "doors")]
+pub(crate) use crate::routines::keep_digits;
 use crate::answer::Takes;
 pub use crate::app::App;
 /// The node's lake as a door is handed it (`App::lake`), and each lake attached to it (`Lake::attached`): a door that says
@@ -53,13 +56,13 @@ impl How<'_> {
 /// every caller's inside the node: no other runs SQL from its start (step 8, l6/step8-run-plan.md; `only_run_starts_sql`).
 pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'_>) -> Result<Option<crate::answer::Answer>> {
     let sent = req.sql.clone();
-    let spread = how.spread == Some("1"); // (its writes' shuffles too: `spmd::SPREAD`)
+    let (spread, job) = (how.spread == Some("1"), how.job); // (its writes' shuffles too: `spmd::SPREAD`)
     // (boxed: a statement's work held inline made every door's future several MB, and a Flight script's GetFlightInfo
     // overflowed its worker's 8 MB stack, moving it from frame to frame, 12-02: `flight::kept`. Boxed
     // where it is made, before the scopes take it by value, each holding it again)
     let parent = how.trace.and_then(crate::context::Traceparent::parse); // (read before `how` moves into `run_in`)
     let answer = crate::spmd::SPREAD.scope(spread, crate::context::scope_traced(parent, Box::pin(run_in(app, req, how, who, takes)))).await.map_err(|e| crate::parsed::located(&sent, e))?;
-    acked(app, &sent).await?;
+    acked(app, &sent, job).await?;
     Ok(answer)
 }
 
@@ -68,24 +71,28 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
 /// in a transaction at its COMMIT (`durably`). `run` calls it for every door's statement (HTTP's, MCP's, Flight's, the
 /// Postgres door's: 3c-2); the Postgres door's COPY and Flight's EndTransaction call `durably`.
 /// (12-02 audit H4: the Postgres door answered its writes, COMMIT and COPY without it, so two nodes lost could lose one.)
-async fn acked(app: &App, sql: &str) -> Result<()> {
+async fn acked(app: &App, sql: &str, job: Option<&str>) -> Result<()> {
     if crate::set::durable() && (is_write(sql) || crate::set::executed(sql).is_some_and(|run| is_write(&run))) {
-        durably(app).await?;
+        durably(app, job).await?;
     }
     Ok(())
 }
 
 /// A write just answered, once every write acknowledged so far is in the bucket, when its session asked for durable acks
-/// (`set::durable`); in a transaction, nothing until its COMMIT. Where the bucket can't say so, or a cancel or a timeout ends
-/// the wait, the write stands: that is 40003, never "canceled" (57014) or a code a client sends its statement again on.
-pub(crate) async fn durably(app: &App) -> Result<()> {
+/// (`set::durable`); in a transaction, nothing until its COMMIT. The write is in, whatever ends the wait (its leader went, or its
+/// term ended, `server::its_term`; a cancel or a timeout): told as an answer lost (`log::Refusal::told`) to a client that named
+/// its `job` or didn't, never as one that never ran, nor as "canceled" (57014).
+pub(crate) async fn durably(app: &App, job: Option<&str>) -> Result<()> {
     if crate::set::durable() && !crate::txn::open() {
         let known = tokio::select! {
             biased; // (what is known by then is no longer asked)
             known = app.durable() => known,
             () = crate::landing::asked() => Err(anyhow::anyhow!("the wait was stopped, by a cancel request, a timeout or the node's memory line")),
         };
-        known.map_err(|e| crate::codes::coded("40003", format!("written and acknowledged by its nodes, but not yet known to be in the bucket, which this session asked for (SET ack = 'durable'): {e:#}")))?;
+        known.map_err(|e| {
+            let why = format!("written and acknowledged by its nodes, but not yet known to be in the bucket, which this session asked for (SET ack = 'durable'): {e:#}");
+            crate::log::Refusal { why, lost: true }.told(&job.map_or("copy:".into(), |j| format!("job:{j}")))
+        })?;
     }
     Ok(())
 }
@@ -794,8 +801,8 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
         // (invalid_parameter_value: a key of too few parts once read every row with the parts it had)
         return Err(crate::codes::coded("22023", format!("the key of {name} has {} parts, comma-separated in its columns' order ({}): {key:?} has {}", meta.key.len(), meta.key.join(", "), parts.len())));
     }
-    // (SQL's order, for a table that moved a column: as `SELECT *` lists them)
-    let in_order = |b: RecordBatch| meta.in_sql_order(&b);
+    // (SQL's order, for a table that moved a column: as `SELECT *` lists them; each column marked as its type)
+    let in_order = |b: RecordBatch| -> Result<RecordBatch> { meta.marked(meta.in_sql_order(&b)?) };
     if meta.merge.is_empty() && meta.ttl.is_none() && meta.order.is_none() {
         let shown = crate::answer::schema_of(meta.columns().filter(|(c, _)| *c != "_deleted"))?; // (as `SELECT *` shows it)
         let row = crate::serve::lookup(lake, name, &meta, &parts).await?.map(|r| crate::query::conform(&r, &shown)).transpose()?; // (by name: a row from before an ADD COLUMN lacks it)
