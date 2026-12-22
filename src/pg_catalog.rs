@@ -265,9 +265,27 @@ struct PgIndex {
     table: u32,
     table_name: String,
     at: Vec<i16>, // its keys' columns, numbered from 1 (0: an expression)
+    keys: Vec<String>, // each key as its definition says it, without its order: `pg_get_indexdef(index, n, …)`
+    options: Vec<i16>, // each key's order, as `indoption` says it (`key_option`)
     def: String,
     unique: bool, // an enforced UNIQUE constraint's
 }
+
+/// A key's order as Postgres's `indoption` keeps it: 1 for DESC, 2 for NULLS FIRST (`rest`: what its definition says after it).
+fn key_option(rest: &str) -> i16 {
+    let descending = rest.contains(" DESC");
+    let nulls_first = rest.contains(" NULLS FIRST") || (descending && !rest.contains(" NULLS LAST"));
+    i16::from(descending) | (i16::from(nulls_first) << 1)
+}
+
+/// The index Postgres makes for a key or a UNIQUE of `r`'s `columns`, as `pg_get_indexdef` says it.
+fn unique_def(index: &str, r: &Rel, columns: &[String]) -> String {
+    let name = |n: &str| crate::objects::ident(n);
+    format!("CREATE UNIQUE INDEX {} ON {}.{} USING btree ({})", name(index), name(&r.schema), name(&r.name), idents(columns).join(", "))
+}
+
+/// Columns' names as SQL writes them.
+fn idents(columns: &[String]) -> Vec<String> { columns.iter().map(|c| crate::objects::ident(c)).collect() }
 
 /// A sequence of the lake (`sq/`): its oid, its lake name (what an identity column names), its
 /// schema and name, and its options as Postgres counts them.
@@ -704,7 +722,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
         (oid("p", &k[2..]), s.to_string(), n.to_string(), r)
     }).collect();
     let mut indexes = vec![];
-    for (k, i) in lake.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
+    for (k, mut i) in lake.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
         let Some(r) = rels.iter().find(|r| r.oid == oid("r", &i.table)) else { continue };
         if hidden.get(&r.oid).is_some_and(|gone| i.keys.iter().any(|key| names_any(&key.expr, gone))) {
             continue; // (an index over a column its reader may not read: its definition would name it, 11-09 audit M2)
@@ -717,16 +735,16 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
             named.and_then(|c| r.columns.iter().position(|(n, ..)| n == c)).map_or(0, |p| p as i16 + 1)
         }).collect();
         let table = format!("{}.{}", crate::objects::ident(&r.schema), crate::objects::ident(&r.name));
+        i.using.get_or_insert_with(|| "btree".into()); // (Postgres says the method of every index)
         let def = crate::index::create_sql(&crate::objects::ident(&name), &table, &i, meta.as_deref());
-        indexes.push(PgIndex { oid: oid("ix", &k[3..]), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), at, def, unique: false });
+        let (keys, options) = (crate::index::keys_sql(&i, meta.as_deref()), i.keys.iter().map(|key| key_option(&key.rest)).collect());
+        indexes.push(PgIndex { oid: oid("ix", &k[3..]), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), at, keys, options, def, unique: false });
     }
     // An enforced UNIQUE is an index too, as Postgres makes one for it (`\d` lists it).
     for r in &rels {
         for c in r.constraints.iter().filter(|c| c.enforced && c.kind == crate::constraints::Kind::Unique) {
-            let table = format!("{}.{}", crate::objects::ident(&r.schema), crate::objects::ident(&r.name));
-            let cols = c.columns.iter().map(|c| crate::objects::ident(c)).collect::<Vec<_>>().join(", ");
-            let def = format!("CREATE UNIQUE INDEX {} ON {table} USING btree ({cols})", crate::objects::ident(&c.name));
-            indexes.push(PgIndex { oid: oid("uq", &format!("{}.{}.{}", r.schema, r.name, c.name)), schema: r.schema.clone(), name: c.name.clone(), table: r.oid, table_name: r.name.clone(), at: at_of(r, &c.columns), def, unique: true });
+            indexes.push(PgIndex { oid: unique_index(r, c), schema: r.schema.clone(), name: c.name.clone(), table: r.oid, table_name: r.name.clone(), at: at_of(r, &c.columns),
+                keys: idents(&c.columns), options: vec![0; c.columns.len()], def: unique_def(&c.name, r, &c.columns), unique: true });
         }
     }
     let database = crate::ddl::lake_name(lake);
@@ -842,11 +860,12 @@ async fn enum_types(lake: &Lake) -> Result<Vec<EnumType>> {
 
 // ---------------------------------------------------------------- tables
 
-/// A catalog table's schema: its columns, each nullable, Postgres's `"char"` ones as one (`CHARS`).
+/// A catalog table's schema: its columns, each nullable, Postgres's `"char"` ones as one (`CHARS`), and its vectors (`VECTORS`).
 fn catalog_schema(columns: &[(&str, DataType)]) -> Arc<Schema> {
-    let field = |n: &str, t: &DataType| match CHARS.contains(&n) && *t == TEXT {
-        true => crate::pg_types::char_field(Field::new(n, t.clone(), true)),
-        false => Field::new(n, t.clone(), true),
+    let field = |n: &str, t: &DataType| match VECTORS.iter().find(|v| v.0 == n) {
+        _ if CHARS.contains(&n) && *t == TEXT => crate::pg_types::char_field(Field::new(n, t.clone(), true)),
+        Some((_, mark)) if matches!(t, DataType::List(_)) => Field::new(n, t.clone(), true).with_metadata([(crate::column_types::MARK.to_string(), mark.to_string())].into()),
+        _ => Field::new(n, t.clone(), true),
     };
     Arc::new(Schema::new(columns.iter().map(|(n, t)| field(n, t)).collect::<Vec<_>>()))
 }
@@ -949,6 +968,26 @@ fn at_of(r: &Rel, columns: &[String]) -> Vec<i16> { columns.iter().map(|c| r.col
 /// The oid of a key's own index.
 fn key_index(r: &Rel) -> u32 { oid("i", &format!("{}.{}", r.schema, r.name)) }
 
+/// The oid of a key's constraint.
+fn key_oid(r: &Rel) -> u32 { oid("c", &format!("{}.{}", r.schema, r.name)) }
+
+/// The oid of the index an enforced UNIQUE is held by.
+fn unique_index(r: &Rel, c: &crate::constraints::Constraint) -> u32 { oid("uq", &format!("{}.{}.{}", r.schema, r.name, c.name)) }
+
+/// The key or UNIQUE of `t` a foreign key of its `columns` refers to: the constraint's name, and its index's oid (0: one not
+/// enforced has none).
+fn unique_of(t: &Rel, columns: &[String]) -> Option<(String, u32)> {
+    use crate::constraints::Kind;
+    if !t.key.is_empty() && t.key == columns {
+        return Some((format!("{}_pkey", t.name), key_index(t)));
+    }
+    let c = t.constraints.iter().find(|c| c.kind != Kind::ForeignKey && c.columns == columns)?;
+    Some((c.name.clone(), if c.enforced && c.kind == Kind::Unique { unique_index(t, c) } else { 0 }))
+}
+
+/// The columns of `t` a foreign key refers to: those it says, or `t`'s key.
+fn referred_columns<'a>(t: &'a Rel, said: &'a [String]) -> &'a [String] { if said.is_empty() { &t.key } else { said } }
+
 /// The relation a foreign key names, as the lake names tables (`schema.table`, or `table`).
 fn referred<'a>(rels: &'a [Rel], name: &str) -> Option<&'a Rel> {
     let (schema, table) = crate::text::split(name);
@@ -966,6 +1005,10 @@ const TEXT: DataType = DataType::Utf8;
 /// The catalog's columns of Postgres's `"char"`, sent as one (`pg_types::char_field`): pg_type's, which asyncpg reads as
 /// bytes. (Other catalogs' kinds, `relkind` among them, go as text: no driver has needed them otherwise.)
 const CHARS: &[&str] = &["typtype", "typcategory", "typdelim", "typalign", "typstorage"];
+/// The catalog's columns of Postgres's int2vector and oidvector: lists here, marked as the type, whose subscripts count from 0
+/// (`Rewriter`) and which an answer shows as Postgres prints them (`1 2`: `Shown`).
+const VECTORS: &[(&str, &str)] = &[("indkey", "int2vector"), ("indoption", "int2vector"), ("stxkeys", "int2vector"), ("partattrs", "int2vector"), ("tgattr", "int2vector"),
+    ("indclass", "oidvector"), ("indcollation", "oidvector"), ("proargtypes", "oidvector")];
 const BOOL: DataType = DataType::Boolean;
 const INT2: DataType = DataType::Int16;
 const INT4: DataType = DataType::Int32;
@@ -1124,7 +1167,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         for i in &l.indexes {
             let each = |v: ScalarValue| ScalarValue::List(ScalarValue::new_list_nullable(&i.at.iter().map(|_| v.clone()).collect::<Vec<_>>(), &OID));
             indexes.push(vec![o(i.oid), o(i.table), i2(i.at.len() as i16), i2(i.at.len() as i16), b(i.unique), b(false), b(false), b(false), b(true), b(false), b(true), b(false), b(true), b(true), b(false), i2s(&i.at), each(o(0)),
-                each(o(3124)), i2s(&i.at.iter().map(|_| 0).collect::<Vec<_>>()), n(), n()]);
+                each(o(3124)), i2s(&i.options), n(), n()]);
         }
         for r in &l.rels {
             for (name, cond) in &r.checks {
@@ -1136,19 +1179,16 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         }
         for r in &l.rels {
             for c in &r.constraints {
+                let to = c.references.as_ref().and_then(|(t, cols)| referred(&l.rels, t).map(|t| (t, referred_columns(t, cols))));
+                // (a foreign key's index is the one it is checked by, on the table it names: pgjdbc's `getImportedKeys` joins on it)
                 let (kind, index) = match c.kind {
-                    crate::constraints::Kind::Unique => ("u", if c.enforced { oid("uq", &format!("{}.{}.{}", r.schema, r.name, c.name)) } else { 0 }),
+                    crate::constraints::Kind::Unique => ("u", if c.enforced { unique_index(r, c) } else { 0 }),
                     crate::constraints::Kind::PrimaryKey => ("p", 0),
-                    crate::constraints::Kind::ForeignKey => ("f", 0),
+                    crate::constraints::Kind::ForeignKey => ("f", to.and_then(|(t, cols)| unique_of(t, cols)).map_or(0, |u| u.1)),
                 };
-                let to = c.references.as_ref().and_then(|(t, _)| referred(&l.rels, t));
-                let to_cols = match (to, &c.references) {
-                    (Some(t), Some((_, cols))) if !cols.is_empty() => i2s(&at_of(t, cols)),
-                    (Some(t), _) => i2s(&at_of(t, &t.key)),
-                    _ => n(),
-                };
+                let to_cols = to.map_or_else(n, |(t, cols)| i2s(&at_of(t, cols)));
                 let foreign = c.kind == crate::constraints::Kind::ForeignKey;
-                constraints.push(vec![o(constraint_oid(r, c)), s(c.name.clone()), o(ns(&r.schema)), s(kind), b(false), b(false), b(c.enforced), o(r.oid), o(0), o(index), o(0), o(to.map_or(0, |t| t.oid)),
+                constraints.push(vec![o(constraint_oid(r, c)), s(c.name.clone()), o(ns(&r.schema)), s(kind), b(false), b(false), b(c.enforced), o(r.oid), o(0), o(index), o(0), o(to.map_or(0, |(t, _)| t.oid)),
                     s(if foreign { "a" } else { " " }), s(if foreign { "a" } else { " " }), s(match (foreign, c.full) { (false, _) => " ", (true, true) => "f", (true, false) => "s" }), b(true), i4(0), b(true), i2s(&at_of(r, &c.columns)), if foreign { to_cols } else { n() }, n(), n(), n(), n(), n(), n(), b(c.enforced)]);
             }
         }
@@ -1185,8 +1225,8 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     add!("pg_tables", &[("schemaname", TEXT), ("tablename", TEXT), ("tableowner", TEXT), ("tablespace", TEXT), ("hasindexes", BOOL), ("hasrules", BOOL), ("hastriggers", BOOL), ("rowsecurity", BOOL)],
         rel_rows('r').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), n(), b(!r.key.is_empty()), b(false), b(false), b(false)]).collect());
     let mut listed: Vec<Vec<ScalarValue>> = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| {
-        let def = format!("CREATE UNIQUE INDEX {}_pkey ON {}.{} USING btree ({})", r.name, r.schema, r.name, r.key.join(", "));
-        vec![s(r.schema.clone()), s(r.name.clone()), s(format!("{}_pkey", r.name)), n(), s(def)]
+        let index = format!("{}_pkey", r.name);
+        vec![s(r.schema.clone()), s(r.name.clone()), s(index.clone()), n(), s(unique_def(&index, r, &r.key))]
     }).collect();
     listed.extend(l.indexes.iter().map(|i| vec![s(i.schema.clone()), s(i.table_name.clone()), s(i.name.clone()), n(), s(i.def.clone())]));
     add!("pg_indexes", &[("schemaname", TEXT), ("tablename", TEXT), ("indexname", TEXT), ("tablespace", TEXT), ("indexdef", TEXT)], listed);
@@ -1239,6 +1279,16 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("lanvalidator", OID), ("lanacl", list(TEXT))],
         vec![vec![o(12), s("internal"), o(owner), b(false), b(false), o(0), o(0), o(0), n()], vec![o(14), s("sql"), o(owner), b(false), b(true), o(0), o(0), o(0), n()],
             vec![o(13_000), s("python"), o(owner), b(true), b(false), o(0), o(0), o(0), n()]]);
+    // (`pg_get_keywords()`, which `Rewriter` reads as this table: each keyword's class, and whether it labels a column with no AS)
+    if want(KEYWORDS) {
+        let bare = |label: bool| s(if label { "can be bare label" } else { "requires AS" });
+        let mut words: Vec<(&str, &str, bool)> = UNRESERVED.split_whitespace().map(|w| (w, "U", !UNRESERVED_BY_AS.contains(&w))).collect();
+        words.extend(crate::pg_text::QUOTED_KEYWORDS.iter().flat_map(|(class, label, all)| all.iter().map(move |w| (*w, *class, *label))));
+        words.sort_unstable();
+        let class = |c: &str| s(match c { "U" => "unreserved", "C" => "unreserved (cannot be function or type name)", "T" => "reserved (can be function or type name)", _ => "reserved" });
+        out.push((KEYWORDS, table(&[("word", TEXT), ("catcode", TEXT), ("barelabel", BOOL), ("catdesc", TEXT), ("baredesc", TEXT)],
+            words.into_iter().map(|(w, c, label)| vec![s(w), s(c), b(label), class(c), bare(label)]).collect())?));
+    }
     // Present, and empty: nothing in Pondra is one of these.
     for (name, cols) in [
         ("pg_shdescription", vec![("objoid", OID), ("classoid", OID), ("description", TEXT)]),
@@ -1281,12 +1331,41 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     Ok(out)
 }
 
+/// Postgres's function of its keywords, a table here (`Rewriter`).
+const KEYWORDS: &str = "pg_get_keywords";
+
+/// Postgres 16's unreserved keywords (the others: `pg_text::QUOTED_KEYWORDS`), and those of them that label a column only after
+/// AS: what pgjdbc's `getSQLKeywords` lists.
+const UNRESERVED: &str = "abort absent absolute access action add admin after aggregate also alter always asensitive assertion assignment at \
+    atomic attach attribute backward before begin breadth by cache call called cascade cascaded catalog chain \
+    characteristics checkpoint class close cluster columns comment comments commit committed compression configuration \
+    conflict connection constraints content continue conversion copy cost csv cube current cursor cycle data database \
+    day deallocate declare defaults deferred definer delete delimiter delimiters depends depth detach dictionary disable \
+    discard document domain double drop each enable encoding encrypted enum escape event exclude excluding exclusive \
+    execute explain expression extension external family filter finalize first following force format forward function \
+    functions generated global granted groups handler header hold hour identity if immediate immutable implicit import \
+    include including increment indent index indexes inherit inherits inline input insensitive insert instead invoker \
+    isolation json key keys label language large last leakproof level listen load local location lock locked logged \
+    mapping match matched materialized maxvalue merge method minute minvalue mode month move name names new next nfc nfd \
+    nfkc nfkd no normalized nothing notify nowait nulls object of off oids old operator option options ordinality others \
+    over overriding owned owner parallel parameter parser partial partition passing password plans policy preceding \
+    prepare prepared preserve prior privileges procedural procedure procedures program publication quote range read \
+    reassign recheck recursive ref referencing refresh reindex relative release rename repeatable replace replica reset \
+    restart restrict return returns revoke role rollback rollup routine routines rows rule savepoint scalar schema \
+    schemas scroll search second security sequence sequences serializable server session set sets share show simple skip \
+    snapshot sql stable standalone start statement statistics stdin stdout storage stored strict strip subscription \
+    support sysid system tables tablespace temp template temporary text ties transaction transform trigger truncate \
+    trusted type types uescape unbounded uncommitted unencrypted unknown unlisten unlogged until update vacuum valid \
+    validate validator value varying version view views volatile whitespace within without work wrapper write xml year \
+    yes zone";
+const UNRESERVED_BY_AS: [&str; 11] = ["day", "filter", "hour", "minute", "month", "over", "second", "varying", "within", "without", "year"];
+
 /// Settings clients read (`SHOW`, `current_setting`, `pg_settings`).
 pub const SETTINGS: &[(&str, &str)] = &[("server_version", "16.0"), ("server_version_num", "160000"), ("server_encoding", "UTF8"), ("client_encoding", "UTF8"),
     ("standard_conforming_strings", "on"), ("integer_datetimes", "on"), ("TimeZone", "UTC"), ("DateStyle", "ISO, MDY"), ("IntervalStyle", "postgres"),
     ("max_identifier_length", "63"), ("default_transaction_isolation", "read committed"), ("transaction_isolation", "read committed"), ("search_path", "\"$user\", public"),
     ("is_superuser", "off"), ("application_name", ""), ("default_transaction_read_only", "off"), ("lc_collate", "C.UTF-8"), ("lc_ctype", "C.UTF-8"),
-    ("jit", "off")]; // (no JIT here: asyncpg reads it, and turns it off while it reads the catalog)
+    ("max_index_keys", "32"), ("jit", "off")]; // (32: pgjdbc's `getImportedKeys` looks at so many. No JIT here: asyncpg reads it, and turns it off while it reads the catalog)
 
 /// A setting's value in the current session: the open transaction's or the session's own (`SET`, `set_config`), else
 /// Postgres's as served here, else its default; '' for a setting of Postgres's that has none here, and for one
@@ -1408,8 +1487,8 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
             // (a foreign key's columns, and the key of the table it names: by place)
             let to = c.references.as_ref().and_then(|(t, _)| referred(&l.rels, t));
             let to_cols = match (&c.references, to) {
-                (Some((_, cols)), _) if !cols.is_empty() => cols.clone(),
-                (_, Some(t)) => t.key.clone(),
+                (Some((_, cols)), Some(t)) => referred_columns(t, cols).to_vec(),
+                (Some((_, cols)), None) => cols.clone(),
                 _ => vec![],
             };
             for (i, col) in c.columns.iter().enumerate() {
@@ -1422,10 +1501,7 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                         used.extend(to_cols.iter().map(|col| vec![db(), s(t.schema.clone()), s(t.name.clone()), s(col.clone()), db(), s(r.schema.clone()), s(c.name.clone())]));
                     }
                     // (the referred table's key or UNIQUE of those columns, when it has one)
-                    let unique = to.and_then(|t| match t.key == to_cols {
-                        true if !t.key.is_empty() => Some((t.schema.clone(), format!("{}_pkey", t.name))),
-                        _ => t.constraints.iter().find(|u| u.kind != Kind::ForeignKey && u.columns == to_cols).map(|u| (t.schema.clone(), u.name.clone())),
-                    });
+                    let unique = to.and_then(|t| Some((t.schema.clone(), unique_of(t, &to_cols)?.0)));
                     referential.push(vec![db(), s(r.schema.clone()), s(c.name.clone()), unique.as_ref().map_or(n(), |_| db()), unique.as_ref().map_or(n(), |u| s(u.0.clone())), unique.map_or(n(), |u| s(u.1)), s(if c.full { "FULL" } else { "NONE" }), s("NO ACTION"), s("NO ACTION")]);
                 }
                 _ => used.extend(c.columns.iter().map(|col| vec![db(), s(r.schema.clone()), s(r.name.clone()), s(col.clone()), db(), s(r.schema.clone()), s(c.name.clone())])),
@@ -1843,9 +1919,10 @@ fn register_regs(ctx: &SessionContext, l: &Arc<Lakes>) -> NamedLater {
     relations
 }
 
-/// Shows an answer's columns of a type of `REGS` by their objects' names (`SELECT conrelid::regclass`), at the plan's root
-/// alone: under it they are the oids Postgres compares, joins and sorts them by, through any derived table or CTE. The last
-/// of the analyzer's rules, in a catalog query's session, so a Describe of it says text as its run does.
+/// Shows an answer's columns of a type of `REGS` by their objects' names (`SELECT conrelid::regclass`) and its vectors as
+/// Postgres prints them (`VECTORS`: SQLAlchemy splits `indkey`'s text), at the plan's root alone: under it they are the oids
+/// Postgres compares, joins and sorts them by, and lists whose elements a query reads, through any derived table or CTE. The
+/// last of the analyzer's rules, in a catalog query's session, so a Describe of it says text as its run does.
 #[derive(Debug)]
 struct Shown(ScalarUDF);
 
@@ -1856,19 +1933,25 @@ impl datafusion::optimizer::analyzer::AnalyzerRule for Shown {
         use datafusion::logical_expr::{lit, Expr, LogicalPlanBuilder};
         // (one cast on, to an int8, keeps the mark but is a number: DataFusion's Cast keeps its source's metadata)
         let kind = |f: &Field| {
-            let oids = *f.data_type() == OID || matches!(f.data_type(), DataType::List(i) if *i.data_type() == OID);
-            let mark = f.metadata().get(crate::column_types::MARK).filter(|_| oids)?;
-            REGS.iter().map(|r| r.0).find(|k| k == mark)
+            let (list, oids) = match f.data_type() {
+                DataType::List(i) => (true, *i.data_type() == OID),
+                t => (false, *t == OID),
+            };
+            let vectors = VECTORS.iter().map(|v| v.1).filter(|_| list);
+            let mark = f.metadata().get(crate::column_types::MARK)?;
+            REGS.iter().map(|r| r.0).filter(|_| oids).chain(vectors).find(|k| k == mark)
         };
         if !plan.schema().fields().iter().any(|f| kind(f).is_some()) {
             return Ok(plan);
         }
         let columns: Vec<Expr> = plan.schema().iter().map(|(relation, f)| {
             let column = Expr::Column(datafusion::common::Column::new(relation.cloned(), f.name().clone()));
-            match kind(f) {
-                Some(k) => self.0.call(vec![column, lit(k)]).alias_qualified(relation.cloned(), f.name().clone()),
-                None => column,
-            }
+            let shown = match kind(f) {
+                Some("int2vector" | "oidvector") => datafusion::functions_nested::expr_fn::array_to_string(column, lit(" ")),
+                Some(k) => self.0.call(vec![column, lit(k)]),
+                None => return column,
+            };
+            shown.alias_qualified(relation.cloned(), f.name().clone())
         }).collect();
         LogicalPlanBuilder::from(plan).project(columns)?.build()
     }
@@ -2035,24 +2118,28 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
         };
         Ok(texts_out((0..n).map(|i| oids[i].and_then(|o| views.get(&o).cloned()))))
     }));
-    let keys: Arc<BTreeMap<u32, (String, Vec<String>)>> = Arc::new(l.rels.iter().filter(|r| !r.key.is_empty()).flat_map(|r| {
-        let full = format!("{}.{}", r.schema, r.name);
-        [(oid("c", &full), (r.name.clone(), r.key.clone())), (oid("i", &full), (r.name.clone(), r.key.clone()))]
-    }).collect());
-    let k2 = keys.clone();
     let declared: BTreeMap<u32, String> = l.rels.iter().flat_map(|r| {
+        let key = (!r.key.is_empty()).then(|| (key_oid(r), format!("PRIMARY KEY ({})", idents(&r.key).join(", "))));
         let constraints = r.constraints.iter().map(move |c| (constraint_oid(r, c), c.def(&|n| crate::objects::ident(n))));
         let checks = r.checks.iter().map(move |(name, cond)| (check_oid(r, name), format!("CHECK (({cond}))")));
-        constraints.chain(checks)
+        key.into_iter().chain(constraints).chain(checks)
     }).collect();
     ctx.register_udf(udf("pg_get_constraintdef", to_text, move |a, n| {
         let v = int_arg(&a[0])?;
-        Ok(texts_out((0..n).map(|i| v[i].and_then(|o| declared.get(&(o as u32)).cloned().or_else(|| k2.get(&(o as u32)).map(|(_, k)| format!("PRIMARY KEY ({})", k.join(", "))))))))
+        Ok(texts_out((0..n).map(|i| declared.get(&(v[i]? as u32)).cloned())))
     }));
-    let made: BTreeMap<u32, String> = l.indexes.iter().map(|i| (i.oid, i.def.clone())).collect();
+    // (an index's definition, or its `n`th key alone: `pg_get_indexdef(index, n, pretty)`, '' for a key it hasn't)
+    let keyed = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), (unique_def(&format!("{}_pkey", r.name), r, &r.key), idents(&r.key))));
+    let indexes: BTreeMap<u32, (String, Vec<String>)> = keyed.chain(l.indexes.iter().map(|i| (i.oid, (i.def.clone(), i.keys.clone())))).collect();
     ctx.register_udf(udf("pg_get_indexdef", to_text, move |a, n| {
-        let v = int_arg(&a[0])?;
-        Ok(texts_out((0..n).map(|i| v[i].and_then(|o| made.get(&(o as u32)).cloned().or_else(|| keys.get(&(o as u32)).map(|(t, k)| format!("CREATE UNIQUE INDEX {t}_pkey ON {t} USING btree ({})", k.join(", "))))))))
+        let (v, key) = (int_arg(&a[0])?, a.get(1).map(int_arg).transpose()?);
+        Ok(texts_out((0..n).map(|i| {
+            let (def, keys) = indexes.get(&(v[i]? as u32))?;
+            Some(match key.as_ref().map_or(Some(0), |k| k[i])? {
+                0 => def.clone(),
+                nth => keys.get(usize::try_from(nth - 1).ok()?).cloned().unwrap_or_default(),
+            })
+        })))
     }));
     // Functions and procedures: what they take and give, as `\df` shows them.
     let sigs: Arc<BTreeMap<u32, (String, String)>> = Arc::new(l.routines.iter().map(|(oid, _, _, r)| {
@@ -2348,8 +2435,9 @@ pub(crate) fn driver_query(sql: &str) -> Option<String> {
 pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, &plain_any(sql)) else { return sql.to_string() };
-    let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, expanded: vec![] };
+    let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, aliases: Aliases::default() };
     for s in stmts.iter_mut() {
+        let _ = crate::walk::visit(&*s, &mut r.aliases);
         // (a table a statement makes or writes keeps its name: Postgres makes `CREATE TABLE
         // pg_stat_user_tables (…)` in the current schema; only reads look in pg_catalog first)
         let written = target(s).cloned();
@@ -2378,7 +2466,39 @@ fn target(s: &mut ast::Statement) -> Option<&mut ast::ObjectName> {
 struct Rewriter<'a> {
     user: &'a str,
     schema: &'a str, // (the session's current schema: `current_schema()`)
-    expanded: Vec<String>, // the names of columns that are `_pg_expandarray` elements (pgjdbc's `(keys).x`)
+    aliases: Aliases,
+}
+
+/// The names a statement's own queries give the catalog's vectors (`i.indoption AS i_indoption`, whose subscripts count from 0
+/// too) and `_pg_expandarray`'s elements (pgjdbc's `(keys).x`): gathered before the rewrite, as a query's list is visited before
+/// the derived table it reads.
+#[derive(Default)]
+struct Aliases {
+    vectors: Vec<String>,
+    expanded: Vec<String>,
+}
+
+impl Aliases {
+    /// A column that is an int2vector or oidvector in Postgres.
+    fn vector(&self, e: &ast::Expr) -> bool { column_name(e).is_some_and(|n| VECTORS.iter().any(|v| v.0 == n) || self.vectors.contains(&n)) }
+}
+
+impl ast::Visitor for Aliases {
+    type Break = ();
+
+    // (a query's after those it reads from: a name given to a name is one too)
+    fn post_visit_select(&mut self, select: &ast::Select) -> ControlFlow<()> {
+        for item in &select.projection {
+            let ast::SelectItem::ExprWithAlias { expr, alias } = item else { continue };
+            if self.vector(expr) {
+                self.vectors.push(alias.value.to_lowercase());
+            }
+            if matches!(expr, ast::Expr::Function(f) if last_name(&f.name) == "_pg_expandarray") {
+                self.expanded.push(alias.value.to_lowercase());
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 fn is_pg_table(name: &str) -> bool { CATALOG.iter().any(|(n, _)| *n == name) }
@@ -2558,16 +2678,6 @@ fn boolean(e: &ast::Expr) -> bool {
     shapes().2.contains(&name)
 }
 
-/// A column that is an int2vector or oidvector in Postgres (its subscripts count from 0).
-fn vector(e: &ast::Expr) -> bool {
-    let name = match e {
-        ast::Expr::Identifier(i) => i.value.to_lowercase(),
-        ast::Expr::CompoundIdentifier(p) => p.last().map(|i| i.value.to_lowercase()).unwrap_or_default(),
-        _ => return false,
-    };
-    ["indkey", "indclass", "indcollation", "indoption", "proargtypes", "stxkeys"].contains(&name.as_str())
-}
-
 /// A column's name, lower-cased: the last part of `t.col`, or `col`.
 fn column_name(e: &ast::Expr) -> Option<String> {
     match e {
@@ -2577,24 +2687,8 @@ fn column_name(e: &ast::Expr) -> Option<String> {
     }
 }
 
-/// A projected int2vector or oidvector column as Postgres prints it: its elements, space-separated
-/// (`1 2`). SQLAlchemy splits that text to read an index's keys, which a list can't give it. Only a
-/// column projected alone changes; inside an expression it stays a list.
-fn vector_as_text(item: &mut ast::SelectItem) {
-    let text = |e: &ast::Expr| expr(&format!("array_to_string({}, ' ')", crate::text::print(e)));
-    let new = match item {
-        ast::SelectItem::UnnamedExpr(e) if vector(e) => match (text(e), column_name(e)) {
-            (Some(t), Some(n)) => ast::SelectItem::ExprWithAlias { expr: t, alias: ast::Ident::new(n) },
-            _ => return,
-        },
-        ast::SelectItem::ExprWithAlias { expr: e, alias } if vector(e) => match text(e) {
-            Some(t) => ast::SelectItem::ExprWithAlias { expr: t, alias: alias.clone() },
-            None => return,
-        },
-        _ => return,
-    };
-    *item = new;
-}
+/// A vector as Postgres prints it, its elements with spaces between (`1 2`): one cast to text.
+fn vector_text(e: &ast::Expr) -> Option<ast::Expr> { expr(&format!("array_to_string({}, ' ')", crate::text::print(e))) }
 
 /// Catalog tables that are always empty here: a subquery that joins one gives no row.
 const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_depend", "pg_rewrite", "pg_inherits", "pg_collation", "pg_extension", "pg_range", "pg_trigger",
@@ -2809,6 +2903,12 @@ impl VisitorMut for Rewriter<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, f: &mut ast::TableFactor) -> ControlFlow<()> {
+        // (`pg_get_keywords()`, a function of no arguments: a table of `tables`)
+        if let ast::TableFactor::Table { name, args: args @ Some(_), .. } = f {
+            if last_name(name) == KEYWORDS {
+                (*name, *args) = (ast::ObjectName::from(vec![ast::Ident::new("pg_catalog"), ast::Ident::new(KEYWORDS)]), None);
+            }
+        }
         let replaced = match f {
             ast::TableFactor::Table { name, args: Some(args), alias, .. } => match last_name(name).as_str() {
                 n if ONE_COLUMN.contains(&n) => {
@@ -2852,12 +2952,6 @@ impl VisitorMut for Rewriter<'_> {
                     *item = ast::SelectItem::ExprWithAlias { expr: e.clone(), alias: ast::Ident::new(word) };
                 }
             }
-            if let ast::SelectItem::ExprWithAlias { expr: ast::Expr::Function(f), alias } = item {
-                if f.name.to_string().to_lowercase().ends_with("_pg_expandarray") {
-                    self.expanded.push(alias.value.to_lowercase());
-                }
-            }
-            vector_as_text(item);
         }
         ControlFlow::Continue(())
     }
@@ -2869,8 +2963,8 @@ impl VisitorMut for Rewriter<'_> {
         // An int2vector (`i.indkey[0]`) counts from 0: DataFusion's lists from 1.
         for k in 0..access_chain.len() {
             let named = match k {
-                0 => vector(root),
-                _ => matches!(&access_chain[k - 1], ast::AccessExpr::Dot(x) if vector(x)),
+                0 => self.aliases.vector(root),
+                _ => matches!(&access_chain[k - 1], ast::AccessExpr::Dot(x) if self.aliases.vector(x)),
             };
             if let (true, ast::AccessExpr::Subscript(ast::Subscript::Index { index })) = (named, &mut access_chain[k]) {
                 *index = ast::Expr::Nested(Box::new(ast::Expr::BinaryOp { left: Box::new(index.clone()), op: ast::BinaryOperator::Plus, right: Box::new(expr("1").expect("a number")) }));
@@ -2910,7 +3004,7 @@ impl VisitorMut for Rewriter<'_> {
             },
             // (pgjdbc's `(result.keys).x`: the element itself, for a column `_pg_expandarray` made; any
             // other `(x).f` is a struct's field, as friendly.rs has it)
-            x @ (ast::Expr::CompoundIdentifier(_) | ast::Expr::Identifier(_)) if field == "x" && column_name(x).is_some_and(|n| self.expanded.contains(&n)) => Some(x.clone()),
+            x @ (ast::Expr::CompoundIdentifier(_) | ast::Expr::Identifier(_)) if field == "x" && column_name(x).is_some_and(|n| self.aliases.expanded.contains(&n)) => Some(x.clone()),
             _ => None,
         };
         if let Some(r) = replaced {
@@ -3033,6 +3127,7 @@ impl VisitorMut for Rewriter<'_> {
                         Some((**inner).clone())
                     }
                     "oid" | "oid[]" | "_oid" if of.is_some() => expr(&format!("pondra_oid({})", crate::text::print(inner.as_ref()))),
+                    "text" | "varchar" | "character varying" if self.aliases.vector(inner) => vector_text(inner),
                     // (`typinput::oid`: the function a catalog column names)
                     "oid" if held => expr(&format!("pondra_oid(pondra_regproc({}))", crate::text::print(inner.as_ref()))),
                     "oid" | "xid" | "cid" => cast("INT UNSIGNED"),
@@ -3100,8 +3195,15 @@ impl VisitorMut for Rewriter<'_> {
                 };
                 match Some(called) {
                     Some("current_user" | "session_user" | "current_role" | "user") if bare => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.user.to_string()).into())),
-                    // (beside `unnest(a)` in a select list, each element's place: zipped, as Postgres does)
-                    Some("generate_subscripts") => first.and_then(|a| expr(&format!("unnest(generate_series(1, cardinality({})))", crate::text::print(a)))),
+                    // (beside `unnest(a)` in a select list, each element's place: zipped, as Postgres does. A vector's from 0)
+                    Some("generate_subscripts") => first.and_then(|a| {
+                        let list = crate::text::print(a);
+                        let vector = matches!(a, ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(a)) if self.aliases.vector(a));
+                        expr(&match vector {
+                            true => format!("unnest(generate_series(0, CAST(cardinality({list}) AS BIGINT) - 1))"),
+                            false => format!("unnest(generate_series(1, cardinality({list})))"),
+                        })
+                    }),
                     Some("current_schema") => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.schema.to_string()).into())),
                     Some("current_database" | "current_catalog") => None,
                     _ => None,
