@@ -97,7 +97,11 @@ time while it takes writes. What follows is what you may have to change.
 - **The bit operators, `||` and `~` group as in Postgres and DuckDB**, left to right and after `+` and `-`: `8 >> 1 & 3` is
   `(8 >> 1) & 3`, 0, where 0.33 read `8 >> (1 & 3)`, 4. So does a grant's filter on rows and a view made before. A
   materialized view, a macro, a function, a `CHECK` or a `DEFAULT` made before keeps what it computed until you make it
-  again: look for those that mix `<<`, `>>`, `&`, `|` or `~` without parentheses.
+  again: look for those that mix `<<`, `>>`, `&`, `|` or `~` without parentheses, and make them with `CREATE OR REPLACE`
+  (a plain `CREATE` says the name exists with other SQL).
+- **`IS DISTINCT FROM` ends before `AND` and `OR`**: `hidden IS DISTINCT FROM true OR owner = current_user` is two
+  conditions, where 0.33 compared `hidden` with all of `true OR owner = …`. In a grant's `WHERE`, that can show a reader
+  rows it did not see before, or hide some: read each such filter in `pondra.grants` before you upgrade.
 - MySQL's codes in `date_format(ts, '%d/%m/%Y')` and a JSON path after `->>` (`payload->>'$.a.b'`) now read
   as those databases read them. 0.33 answered both wrongly.
 
