@@ -395,9 +395,7 @@ impl Backend {
         let rest = self.rest.lock().unwrap().take();
         if let Some(mut rest) = rest.filter(|r| r.next < r.statements.len()) { // (nothing is left to stop once a last COPY's rows are in)
             let run = Box::pin(self.each(client, &mut rest));
-            let ran = unless(cancel, run).await;
-            self.forgotten(client.portal_store());
-            if ran? {
+            if unless(cancel, run).await? {
                 *self.rest.lock().unwrap() = Some(rest);
                 return Ok(());
             }
@@ -422,8 +420,9 @@ impl Backend {
                 // (a spot in the statement, said in the query as sent; none in a text another language's read made: E1)
                 out.map_err(|e| positioned(e, |at| Some(at? + stands(query, statements, i).filter(|_| read == q)?)))
             });
-            let answer = crate::context::scope(one).await?; // (each statement in a context of its own)
-            if self.answer(client, answer, false).await? {
+            let answer = crate::context::scope(one).await; // (each statement in a context of its own)
+            self.forgotten(client.portal_store()); // (before the next one runs, which drops others)
+            if self.answer(client, answer?, false).await? {
                 return Ok(true);
             }
         }
