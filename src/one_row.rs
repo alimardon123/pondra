@@ -20,9 +20,8 @@
 //!   it is, and one inside another's expression is taken with it, once its columns are in scope (`inlined`).
 //!   `EXISTS (SELECT … [WHERE p])` with no FROM is `p IS TRUE` (true with no WHERE), and `NOT EXISTS` its negation.
 //!
-//! A subquery that reads no outer row, or is aggregated, or gives at most one row by its shape, is DataFusion's as before.
-//! So is one that compares the outer row by other than `=` (`c.day <= p.day`): DataFusion joins on equalities only, and
-//! can't run such a subquery aggregated or not.
+//! A subquery that reads no outer row, or is aggregated, or gives at most one row by its shape, is left as it is. What
+//! DataFusion still can't join (`c.day <= p.day`, an OFFSET) is `correlated`'s, the rule after this one.
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::compute::{is_null, nullif};
 use datafusion::arrow::datatypes::{DataType, Int64Type};
@@ -132,7 +131,6 @@ fn shape(s: &Subquery) -> Option<Shape> {
             LogicalPlan::Filter(f) if matches!(f.input.as_ref(), LogicalPlan::Aggregate(_)) => return None, // (a HAVING)
             LogicalPlan::Limit(l) if first_only(l) => return Some(Shape::First),
             _ if s.subquery.max_rows().is_some_and(|n| n <= 1) => return None,
-            LogicalPlan::Limit(_) => return None, // (an OFFSET, or more rows than one: as DataFusion says)
             _ => return Some(Shape::Many),
         };
     }
