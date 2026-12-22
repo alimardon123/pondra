@@ -204,3 +204,22 @@ true 2
 false 3
 false 4
 
+
+# Two aggregates of one GROUP BY, each in an order of its own.
+query TT
+SELECT string_agg(s, ',' ORDER BY s) AS a, string_agg(n::text, ',' ORDER BY n DESC) AS b FROM (VALUES (3, 'b', 'x'), (1, 'c', 'x'), (2, 'a', 'y')) AS t(n, s, g)
+----
+a,b,c 3,2,1
+
+query TTTTT
+SELECT g, string_agg(s, ',' ORDER BY s) AS a, string_agg(n::text, ',' ORDER BY n DESC) AS b, array_to_string(array_agg(n ORDER BY s DESC), ',') AS c, string_agg(DISTINCT s, '' ORDER BY s) AS d FROM (VALUES (3, 'b', 'x'), (1, 'c', 'x'), (2, 'a', 'y'), (4, 'b', 'x'), (5, NULL, 'y')) AS t(n, s, g) GROUP BY ROLLUP (g) ORDER BY 1
+----
+x b,b,c 4,3,1 1,3,4 bc
+y a 5,2 5,2 a
+NULL a,b,b,c 5,4,3,2,1 5,1,3,4,2 abc
+
+query TT
+SELECT string_agg(s::bytea, ','::bytea ORDER BY s) AS a, string_agg(s, ',' ORDER BY n) AS b FROM (VALUES (3, 'b'), (1, 'c'), (2, 'a')) AS t(n, s)
+----
+b'a,b,c' c,a,b
+
