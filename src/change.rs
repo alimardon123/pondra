@@ -1939,7 +1939,8 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
     use std::collections::{HashMap, HashSet};
     use std::ops::ControlFlow;
     let same = std::ptr::eq(query, target);
-    let mut stmts = crate::seq::known(query, same, local, sql, Parser::parse_sql(&GenericDialect {}, sql)?, scope).await?;
+    let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let mut stmts = crate::seq::known(query, same, local, sql, stmts, scope).await?;
     struct Seen {
         ctes: HashSet<String>,
         tables: Vec<(String, ObjectName, bool)>, // (key, name, a file or a function's rows)

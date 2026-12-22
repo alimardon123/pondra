@@ -4681,7 +4681,7 @@ fn timed(sql: &str) -> (bool, bool) {
         }
     }
     let parsed = crate::parsed::shared(sql);
-    let Ok(stmts) = parsed.as_ref() else { return (true, true) };
+    let Ok(stmts) = &*parsed else { return (true, true) };
     let mut seen = Timed(false, false);
     let _ = crate::walk::visit(stmts, &mut seen);
     (seen.0, seen.1)
