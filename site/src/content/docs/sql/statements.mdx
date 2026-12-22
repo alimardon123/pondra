@@ -56,6 +56,13 @@ DuckDB: `'2024-05-01 10:30'` is a timestamp in `INSERT`, `CAST`, `TIMESTAMP '…
 `to_timestamp(…)` answers a `TIMESTAMP`, not a `TIMESTAMPTZ`: see
 [dates and times](/pondra/sql/functions/#dates-and-times).
 
+A session reads and writes a `TIMESTAMPTZ` in its own time zone, as Postgres does. That is UTC until you
+[set one](#settings-and-prepared-statements). After `SET TIME ZONE 'Asia/Karachi'`, `'2024-03-01 00:00'` is midnight in Karachi wherever it
+becomes a `TIMESTAMPTZ`: in an `INSERT`, a `COPY`, a `WHERE` or a cast. A cast to `DATE`, `TIME` or text,
+`date_trunc` and `extract` read the clock there, and a day added is a day on that clock, also when the clocks
+change. A table keeps the instant, so another session reads the same row in its own zone. A materialized view's rows
+are worked out in UTC, whoever makes it, and a plain view is read in its reader's zone.
+
 A value that doesn't cast to its column's type is refused, and the error names the value: `'abc'` into
 a `BIGINT` is an error, never a `NULL`. A value longer than its `VARCHAR(n)` is refused with Postgres's
 22001 at every door (spaces at its end past `n` are taken, and cut to `n`, as Postgres stores them). A length only grows: `ALTER TABLE t ALTER COLUMN c TYPE

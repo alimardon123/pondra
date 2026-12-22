@@ -1015,6 +1015,10 @@ pub fn zone() -> Option<String> {
     IN_ZONE.try_with(Clone::clone).unwrap_or_else(|_| crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.zone.clone())))
 }
 
+/// The current session's time zone where it isn't UTC (`zone`'s, or the node's own): the one a text that names no zone is read
+/// in where it becomes a TIMESTAMPTZ outside any plan (a write's row, a key looked up: `zones`).
+pub fn clock() -> Option<String> { zone().or_else(|| node_option(ZONE)).filter(|z| !crate::zones::is_utc(Some(z))) }
+
 /// A query's session with the current session's settings of DataFusion's, where they change anything (`any`), and the time
 /// zone it is planned in (`zone`), before anything is planned there. (Spark SQL's meaning is in the statement itself, its
 /// functions and casts turned as it arrives: `sparksql.rs`, `statement::in_language`.)

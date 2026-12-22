@@ -96,9 +96,19 @@ pub(crate) fn typed<'a>(meta: &'a TableMeta, parts: &[String]) -> Result<Vec<(&'
             return Ok((c.as_str(), value));
         }
         let t: datafusion::arrow::datatypes::DataType = type_name.parse()?;
-        let value = ScalarValue::try_from_string(v.clone(), &t).map_err(|e| crate::codes::coded("22P02", format!("key column {c}: {v:?} isn't a {t}: {e}")))?;
+        let value = ScalarValue::try_from_string(in_session(type_name, v).into_owned(), &t).map_err(|e| crate::codes::coded("22P02", format!("key column {c}: {v:?} isn't a {t}: {e}")))?;
         Ok((c.as_str(), value))
     }).collect()
+}
+
+/// A key part's text for a column of the type named: a TIMESTAMPTZ's that names no zone is read in the session's, as the
+/// same comparison planned reads it (`zones`), so a lookup and SQL find one row. Any other's, and a session's in UTC, as it is.
+pub(crate) fn in_session<'a>(type_name: &str, v: &'a str) -> std::borrow::Cow<'a, str> {
+    let zoned = type_name.starts_with("Timestamp(") && type_name.contains('"');
+    match zoned.then(crate::set::clock).flatten() {
+        Some(zone) => crate::zones::text_in(v, &zone),
+        None => v.into(),
+    }
 }
 
 /// A key part typed by its column's type name, with no type parse and no cast: a whole number as digits, or a text, which

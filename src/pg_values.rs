@@ -403,13 +403,16 @@ fn written(text: &str, t: DataType) -> Option<ArrayRef> {
     crate::rules::fit::strict(&one, &t).ok().filter(|v| v.is_valid(0))
 }
 
-/// An instant: with its zone (`+00:00`, `+01`, `Z`), or without one, which is UTC.
+/// An instant: with its zone (`+00:00`, `+01`, `Z`), or without one, in the session's (`set::clock`), as Postgres reads it.
 fn instant_of(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::DateTime::parse_from_rfc3339(text)
         .ok()
         .or_else(|| ["%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%dT%H:%M:%S%.f%#z"].iter().find_map(|f| chrono::DateTime::parse_from_str(text, f).ok()))
         .map(|t| t.with_timezone(&chrono::Utc))
-        .or_else(|| wall_clock(text).map(|t| t.and_utc()))
+        .or_else(|| match crate::set::clock() {
+            Some(zone) => chrono::DateTime::parse_from_rfc3339(&crate::zones::text_in(text, &zone)).ok().map(|t| t.with_timezone(&chrono::Utc)),
+            None => wall_clock(text).map(|t| t.and_utc()),
+        })
         .or_else(|| written(text, DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())))?.as_primitive::<TimestampMicrosecondType>().value_as_datetime(0).map(|t| t.and_utc())) // (a date alone, a zone by its name)
 }
 
@@ -965,8 +968,8 @@ mod tests {
 
     /// A date's, a time's, a timestamp's and an interval's texts are read as a literal of the type is, past the forms the
     /// drivers write: a zone that the type has no place for is dropped, as Postgres drops it.
-    #[test]
-    fn a_typed_text_is_read_as_its_types_literal_is() {
+    #[tokio::test]
+    async fn a_typed_text_is_read_as_its_types_literal_is() {
         for text in ["2026-01-31 +00", "2026-01-31 10:11:12", "2026-01-31T23:11:12-02:00", "20260131"] {
             assert_eq!(lit(Type::DATE, text), "DATE '2026-01-31'", "{text}");
         }
@@ -979,6 +982,12 @@ mod tests {
         }
         assert_eq!((lit(Type::TIMESTAMP, "2026-01-31 10:11"), lit(Type::TIMESTAMP, "2026-01-31")), ("TIMESTAMP '2026-01-31 10:11:00'".into(), "TIMESTAMP '2026-01-31 00:00:00'".into()));
         assert_eq!((lit(Type::TIMESTAMPTZ, "2026-01-31"), lit(Type::TIMESTAMPTZ, "2026-01-31 10:11+02")), ("TIMESTAMPTZ '2026-01-31T00:00:00Z'".into(), "TIMESTAMPTZ '2026-01-31T08:11:00Z'".into()));
+        // (one with no zone is in the session's; one that names its own is that instant in any: Postgres 16)
+        let there = |z: &str, text: &'static str| crate::set::in_zone(Some(z.to_string()), async move { lit(Type::TIMESTAMPTZ, text) });
+        assert_eq!(there("Asia/Karachi", "2024-03-01 00:00:00").await, "TIMESTAMPTZ '2024-02-29T19:00:00Z'");
+        assert_eq!(there("Asia/Karachi", "2024-03-01").await, "TIMESTAMPTZ '2024-02-29T19:00:00Z'");
+        assert_eq!(there("Asia/Karachi", "2024-03-01 00:00:00+00").await, "TIMESTAMPTZ '2024-03-01T00:00:00Z'");
+        assert_eq!(there("America/New_York", "2024-03-10 02:30:00").await, "TIMESTAMPTZ '2024-03-10T07:30:00Z'", "a time its clock skips");
         assert_eq!(lit(Type::INTERVAL, "P1DT2H"), "INTERVAL '0 months 1 days 7200000000 microseconds'");
         assert_eq!(lit(Type::INTERVAL, "1.5 hours"), "INTERVAL '0 months 0 days 5400000000 microseconds'");
         for (t, text) in [(Type::DATE, "2026-02-30"), (Type::DATE, "soon"), (Type::TIME, "25:00"), (Type::TIMESTAMP, "2026-01-31 +zz"), (Type::INTERVAL, "soon")] {

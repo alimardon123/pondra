@@ -1,0 +1,49 @@
+# ADR-084: A TIMESTAMPTZ is read and written in its session's zone
+
+**Date:** 2026-12-22 · **Status:** accepted, built · **Builds on:** ADR-080 (a slice and a change carry the session's zone).
+**Replaces:** ADR-032 §2 for a session whose time zone isn't UTC.
+
+## Context
+
+`SET TimeZone = 'Asia/Karachi'` changed what `TIMESTAMPTZ '…'`, `tz::timestamp` and `AT TIME ZONE` said, and little else. A
+text written into a `TIMESTAMPTZ` column was read in UTC, so a row said five hours later than its writer meant; `WHERE
+tz >= '2024-03-01 00:00'`, `tz::date`, `date_trunc('day', tz)`, `extract` and `to_char` read UTC's clock; and a day added
+over a clock change was 24 hours. pgjdbc sends the JVM's zone on every connection, so a Java client outside UTC met all
+of it unasked. Postgres 16 is the measure.
+
+A column is typed and kept in UTC (`Timestamp(µs, "+00:00")`), and Arrow's casts read the zone in a type. So the zone is
+missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`, a `DATE`, a function's clock.
+
+## Decision
+
+1. **One rule over a plan decides** (`zones::InZone`). It runs after type coercion, so it sees the casts a query writes and
+   those coercion adds. A text, a `TIMESTAMP` or a `DATE` cast to a `TIMESTAMPTZ` is the instant the session's clock reads
+   it at; a `TIMESTAMPTZ` cast to one of them is the session's wall clock; a function is given it labelled with the
+   session's zone; a day or a month is added on the wall clock. Each expression keeps its type. `zones::Paired` goes before
+   coercion for the two pairs coercion would match in UTC: a `DATE` beside a `TIMESTAMPTZ`, and a difference.
+2. **A statement's rows carry the zone.** They are cast to the columns' types outside any plan, so their fields are marked
+   (`zones::given`) and `fit::strict_from` reads them by the same functions. A batch with no mark is in UTC: an append's, a
+   log's.
+3. **A constant becomes an instant before the query runs**, so files are pruned and a key is looked up as in UTC. A
+   `TIMESTAMP` column beside an instant is turned round to the bare column, but within two days of a clock change.
+4. **What is kept doesn't say who made it.** A table's types are `+00:00`. A `CHECK`, a `DEFAULT`, a generated column, a
+   grant's filter and a materialized view's rows are worked out in the node's zone. The time a `DEFAULT` writes is its maker's
+   instant, as Postgres keeps it. A rollup answers no query of a zoned session that reads a clock.
+5. **`to_timestamp` and its kind answer a `TIMESTAMPTZ` in a zoned session**, as Postgres's does. A `TIMESTAMP` on UTC's
+   clock would be another instant as soon as it met a `TIMESTAMPTZ` there. In a session in UTC they answer a `TIMESTAMP`,
+   as they did.
+6. **A session in UTC pays nothing:** neither rule looks at its plans, and its rows carry no mark.
+
+## Turned down
+
+- *The zone in each column's type at the scan.* It changes every view's, answer's and cache's types by who asks.
+- *`fit::strict` asking the session.* It also casts rows no session wrote, and rows read back from the log.
+- *A mark on `to_timestamp`'s `TIMESTAMP` that says UTC.* `max`, `CASE` and `+ INTERVAL` lose it, and the instant with it.
+- *Turning a compared constant into a wall clock.* A clock that repeats an hour has no order to compare by.
+
+## Consequences
+
+- `CREATE TABLE … AS SELECT to_timestamp(n)` makes a `TIMESTAMPTZ` column in a zoned session and a `TIMESTAMP` in UTC.
+- A client's text of a `TIMESTAMPTZ` is still written with `+00`: the same instant, which every driver reads. `to_char`'s
+  `OF`, `TZH`, `TZM` and `TZ` are the session's, as the clock beside them is.
+- Invariants 140 and 503. `tests/forms/zones.slt` holds the answers, each asked of Postgres 16.15.

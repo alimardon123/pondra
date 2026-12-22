@@ -2466,9 +2466,8 @@ async fn a_member_frozen_mid_shuffle_is_stood_in_for_before_it_thaws() {
 
 /// A session's time zone goes with what it spreads (`spmd::Slice::zone`): every member plans its part in it, so a query, a
 /// GROUP BY that shuffles and the rows an INSERT … SELECT's members write are one node's in that zone, from the leader and
-/// from a follower, and what Postgres 16.15 answers (`lo` tells the zone's days from UTC's, which hold as many rows). The
-/// same texts with no session are UTC's still. (`tz::date`, `tz::text` and `date_trunc('day', tz)` of a column are held to
-/// one node's answer only, which reads them in UTC where Postgres reads them in the zone.)
+/// from a follower, and what Postgres 16.15 answers (`lo` tells the zone's days from UTC's, which hold as many rows), a
+/// column's own `tz::date`, `tz::text` and `date_trunc('day', tz)` too. The same texts with no session are UTC's still.
 #[tokio::test(start_paused = true)]
 async fn a_sessions_time_zone_goes_with_its_spread_queries_and_writes() {
     const DAY: &str = "SELECT count(*) AS n, min(k) AS lo, max(k) AS hi FROM e WHERE tz >= TIMESTAMPTZ '2024-01-02 00:00:00' AND tz < TIMESTAMPTZ '2024-01-03 00:00:00'";
@@ -2512,6 +2511,12 @@ async fn a_sessions_time_zone_goes_with_its_spread_queries_and_writes() {
             assert_eq!(asked("/sql?spread=1", DAY.into(), true).await, serde_json::json!([{"n": 1440, "lo": 1140, "hi": 2579}]), "seed {seed}, member {m}: as Postgres");
             assert_eq!(asked("/sql?spread=1", DAY.into(), false).await, serde_json::json!([{"n": 1440, "lo": 1440, "hi": 2879}]), "seed {seed}, member {m}: UTC's, with no session");
             assert_eq!(asked("/sql?spread=1", ordered.clone(), true).await, days([0, 1140, 2580], [1140, 1440, 1420]), "seed {seed}, member {m}: as Postgres");
+            let columns = serde_json::json!([
+                {"d": "2024-01-01", "day": "2023-12-31T19:00:00Z", "n": 1140, "lo": "2024-01-01 05:00:00+05"},
+                {"d": "2024-01-02", "day": "2024-01-01T19:00:00Z", "n": 1440, "lo": "2024-01-02 00:00:00+05"},
+                {"d": "2024-01-03", "day": "2024-01-02T19:00:00Z", "n": 1420, "lo": "2024-01-03 00:00:00+05"},
+            ]);
+            assert_eq!(asked("/sql?spread=1", COLUMNS.into(), true).await, columns, "seed {seed}, member {m}: as Postgres");
             assert_eq!(asked("/sql?spread=1", ordered.clone(), false).await, days([0, 1440, 2880], [1440, 1440, 1120]), "seed {seed}, member {m}: UTC's, with no session");
         }
         // (an INSERT's share is each member's own work, written where it is made)
@@ -2529,7 +2534,8 @@ async fn a_sessions_time_zone_goes_with_its_spread_queries_and_writes() {
 
 /// A change a follower sends its leader is planned in its session's time zone (`write::change_for`): a DELETE, an UPDATE, a
 /// MERGE and an upsert of a session in Karachi leave the same rows from the follower as from the leader, and what Postgres
-/// 16.15 leaves. Planned in UTC, the follower's DELETE kept a row of the zone's day, and each time it set was five hours late.
+/// 16.15 leaves, a time written as text alone too. Planned in UTC, the follower's DELETE kept a row of the zone's day, and
+/// each time it set was five hours late.
 #[tokio::test(start_paused = true)]
 async fn a_followers_changes_are_planned_in_its_sessions_time_zone() {
     for seed in seeds() {
@@ -2549,10 +2555,10 @@ async fn a_followers_changes_are_planned_in_its_sessions_time_zone() {
         for m in 0..2 {
             for sql in [
                 "SET TIME ZONE 'Asia/Karachi'".to_string(),
-                format!("DELETE FROM e{m} WHERE tz >= TIMESTAMPTZ '2024-01-02 00:00:00'"),
-                format!("UPDATE e{m} SET tz = TIMESTAMPTZ '2024-03-01 00:00:00' WHERE k = 1"),
+                format!("DELETE FROM e{m} WHERE tz >= '2024-01-02 00:00:00'"),
+                format!("UPDATE e{m} SET tz = '2024-03-01 00:00:00' WHERE k = 1"),
                 format!("MERGE INTO e{m} USING (VALUES (4, '2024-05-01 00:00:00'), (6, '2024-06-01 00:00:00')) AS s (k, at) ON e{m}.k = s.k WHEN MATCHED THEN UPDATE SET tz = CAST(s.at AS TIMESTAMPTZ) WHEN NOT MATCHED THEN INSERT (k, tz) VALUES (s.k, CAST(s.at AS TIMESTAMPTZ))"),
-                format!("INSERT INTO u{m} VALUES (1, TIMESTAMPTZ '2024-07-01 00:00:00'), (2, TIMESTAMPTZ '2024-08-01 00:00:00') ON CONFLICT (k) DO UPDATE SET tz = excluded.tz"),
+                format!("INSERT INTO u{m} VALUES (1, '2024-07-01 00:00:00'), (2, TIMESTAMPTZ '2024-08-01 00:00:00') ON CONFLICT (k) DO UPDATE SET tz = excluded.tz"),
             ] {
                 assert_eq!(c.code_in(m, &format!("a-session-in-a-zone-{m}"), &sql).await, "ok", "seed {seed}, member {m}: {sql}");
             }

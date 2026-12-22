@@ -160,7 +160,8 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(AsyncScalarUDF::new(Arc::new(Sleep(Signature::any(1, Volatility::Volatile)))).into_scalar_udf());
     for (name, kind) in [("to_char", Kind::Char), ("to_date", Kind::Date), ("to_timestamp", Kind::Timestamp)] {
         if let Ok(inner) = ctx.udf(name) {
-            ctx.register_udf(ScalarUDF::new_from_impl(Templated { inner, kind }));
+            let zone = crate::zones::elsewhere(ctx.copied_config().options());
+            ctx.register_udf(ScalarUDF::new_from_impl(Templated { inner, kind, zone }));
         }
     }
     // (DataFusion's `to_char` is `date_format` too, and stays so under that name alone: a session built again from this
@@ -333,6 +334,8 @@ enum Kind {
 struct Templated {
     inner: Arc<ScalarUDF>,
     kind: Kind,
+    /// The session's zone where it isn't UTC: a template writes a zoned timestamp's wall clock there, and reads one.
+    zone: Option<String>,
 }
 
 impl ScalarUDFImpl for Templated {
@@ -340,9 +343,10 @@ impl ScalarUDFImpl for Templated {
     fn signature(&self) -> &Signature { self.inner.signature() }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> { self.inner.coerce_types(types) }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> { self.inner.return_field_from_args(args) }
     fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
-        let inner = self.inner.inner().with_updated_config(config)?;
-        Some(ScalarUDF::new_from_impl(Templated { inner: Arc::new(inner), kind: self.kind }))
+        let inner = self.inner.inner().with_updated_config(config).map_or_else(|| self.inner.clone(), Arc::new);
+        Some(ScalarUDF::new_from_impl(Templated { inner, kind: self.kind, zone: crate::zones::elsewhere(config) }))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         // (Postgres's signatures: `to_char(timestamp, text)`, `to_date(text, text)`, `to_timestamp(text, text)`;
@@ -356,9 +360,19 @@ impl ScalarUDFImpl for Templated {
         let want = args.return_field.data_type().clone();
         let values = args.args[0].to_array(args.number_rows)?;
         let out = match self.kind {
-            Kind::Char => to_char(&values, &templates)?,
+            Kind::Char => to_char(&values, &templates, self.zone.as_deref())?,
             Kind::Date => read(&values, &templates, |s, t| Ok(pg_formats::to_date(s, t)?.signed_duration_since(epoch()).num_days()), DataType::Date32)?,
-            Kind::Timestamp => read(&values, &templates, |s, t| stamp(pg_formats::to_timestamp(s, t)?, &want), want.clone())?,
+            Kind::Timestamp => {
+                let read = read(&values, &templates, |s, t| stamp(pg_formats::to_timestamp(s, t)?, &want), want.clone())?;
+                match &self.zone {
+                    // (what a template with no TZH reads is the session's clock, as in Postgres)
+                    Some(z) if !templates.iter().flatten().any(|t| crate::zones::names_zone(t)) => {
+                        let clock = cast(&read, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
+                        crate::zones::given_in(&clock, z, &want)?
+                    }
+                    _ => read,
+                }
+            }
         };
         let out = ColumnarValue::Array(out);
         if out.data_type() == want { Ok(out) } else { out.cast_to(&want, None) }
@@ -376,14 +390,22 @@ fn is_moment(t: &DataType) -> bool { matches!(t, DataType::Date32 | DataType::Da
 
 fn epoch() -> chrono::NaiveDate { chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("1970-01-01 is a date") }
 
-/// `to_char` over dates and timestamps (in UTC, the session's zone).
-fn to_char(values: &ArrayRef, templates: &[Option<String>]) -> Result<ArrayRef> {
-    let micros = cast(values, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
-    let micros = micros.as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>();
+/// `to_char` over dates and timestamps: a zoned one as its clock in the session's zone (`zone`, where it isn't UTC) and that
+/// clock's offset (OF, TZH, TZM, TZ), and a DATE there as its midnight's, which is a TIMESTAMPTZ to Postgres's `to_char`.
+fn to_char(values: &ArrayRef, templates: &[Option<String>], zone: Option<&str>) -> Result<ArrayRef> {
+    use datafusion::arrow::datatypes::TimestampMicrosecondType;
+    let instants = DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()));
+    let there = match zone {
+        Some(z) if !matches!(values.data_type(), DataType::Timestamp(_, None)) => Some((cast(&crate::zones::given_in(values, z, &instants)?, &instants)?, crate::zones::offsets(z)?)),
+        _ => None,
+    };
+    let micros = crate::zones::clock(there.as_ref().map_or(values, |(at, _)| at), zone)?;
+    let micros = micros.as_primitive::<TimestampMicrosecondType>();
     let rows = (0..values.len()).map(|i| match (micros.is_valid(i), &templates[i]) {
         (true, Some(t)) => {
             let Some(at) = chrono::DateTime::from_timestamp_micros(micros.value(i)) else { return exec_err!("to_char: a time out of range") };
-            pg_formats::to_char(at.naive_utc(), t).map(Some).or_else(|e| exec_err!("to_char: {e}"))
+            let offset = || there.as_ref().map_or((0, String::new()), |(at, offset)| offset(at.as_primitive::<TimestampMicrosecondType>().value(i)));
+            pg_formats::to_char(at.naive_utc(), t, &offset).map(Some).or_else(|e| exec_err!("to_char: {e}"))
         }
         _ => Ok(None),
     });

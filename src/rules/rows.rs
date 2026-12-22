@@ -11,10 +11,13 @@ use datafusion::sql::sqlparser::ast;
 pub fn is_word(text: &str) -> bool { text.trim().eq_ignore_ascii_case("default") }
 
 /// A column's default as SQL, for an INSERT that leaves the column out (its rows are cast to
-/// the table's types after).
+/// the table's types after). A time it writes for a TIMESTAMPTZ says it is in UTC, where a DEFAULT is worked out, since
+/// the statement it goes into is read in its session's zone (`zones::default_in`).
 #[cfg(feature = "lake")]
 pub(crate) fn default_sql(meta: &TableMeta, column: &str) -> Option<String> {
-    Some(format!("({})", meta.col(meta.stored(column)?)?.default.as_ref()?))
+    let c = meta.col(meta.stored(column)?)?;
+    let text = c.default.as_ref()?;
+    Some(format!("({})", crate::zones::default_in(text, &c.dtype, "+00:00").as_ref().unwrap_or(text)))
 }
 
 /// The SQL for a value written for `column`: the word DEFAULT is the column's default (NULL with none), as Postgres

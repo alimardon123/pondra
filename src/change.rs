@@ -1027,6 +1027,7 @@ async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)
     let batches = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?.collect().await?;
     let Some(first) = batches.first() else { return Ok((vec![], vec![])) };
     let all = concat_batches(&first.schema(), &batches)?;
+    let all = crate::zones::given(all, crate::write::zone_of(&ctx).as_deref())?; // (a SET's text for a TIMESTAMPTZ, in the session's zone)
     let old = if insert.is_none() { vec![part(&all, meta, "__o_", true)?] } else { vec![] };
     let new = if set.is_some() || insert.is_some() { vec![part(&all, meta, "__n_", insert.is_none())?] } else { vec![] };
     Ok((old, new))
@@ -1425,6 +1426,7 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
         return Err(unsteady(what, "a WHEN"));
     }
     let mut answer = planned.execute_stream().await?;
+    let zone = crate::write::zone_of(&ctx);
     let (mut old, mut new_rows) = (vec![vec![]; writes.len()], vec![vec![]; writes.len()]);
     let mut seen = std::collections::HashSet::new();
     while let Some(b) = answer.next().await {
@@ -1448,7 +1450,8 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
                 old[i].push(part(&rows, meta, "__o_", true)?);
             }
             if !matches!(w, Writes::Delete) {
-                new_rows[i].push(part(&news_of(&rows, &cols, i, marks[i].as_deref(), matches!(w, Writes::Set(_)))?, meta, "__n_", matches!(w, Writes::Set(_)))?);
+                let news = news_of(&rows, &cols, i, marks[i].as_deref(), matches!(w, Writes::Set(_)))?;
+                new_rows[i].push(part(&crate::zones::given(news, zone.as_deref())?, meta, "__n_", matches!(w, Writes::Set(_)))?);
             }
         }
     }
