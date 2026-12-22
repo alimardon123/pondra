@@ -47,12 +47,29 @@ pub(crate) fn joins(region: &Arc<dyn ExecutionPlan>, exchange: &dyn Fn(&Arc<dyn 
     out
 }
 
+/// Whether a filter made of join `j`'s build keys (their least and greatest value, and the keys as a list) keeps every
+/// probe row the join matches: only where each key's type compares as the join matches it. The join takes 0.0 and -0.0
+/// for one value, and the list doesn't, nor do the bounds, whose order puts -0.0 first; a struct or a list with a NULL
+/// inside comes first in a comparison, and is left out of the least and greatest; an interval is compared field by
+/// field. Such a join makes no filter: DataFusion's own (`same_names::Unmixed`) and the shuffled one (`allowed`)
+/// dropped rows by chance, by which side was in first (12-22).
+pub(crate) fn exact(j: &HashJoinExec) -> bool {
+    fn plain(t: &DataType) -> bool {
+        match t {
+            DataType::Dictionary(_, v) => plain(v),
+            t => !(t.is_floating() || t.is_nested() || matches!(t, DataType::Interval(_))),
+        }
+    }
+    let probe = j.right().schema();
+    j.on().iter().all(|(_, key)| key.data_type(&probe).is_ok_and(|t| plain(&t)))
+}
+
 /// Whether join `j` may filter its probe side by its build keys: DataFusion's own rule for its dynamic filter (the ON
 /// clause's: a predicate on the probe side may go below it; a null-aware join with a nullable build key never), and
-/// only where a null key matches nothing (the filter drops nulls).
+/// only where a null key matches nothing (the filter drops nulls) and the keys compare as they match (`exact`).
 pub(crate) fn allowed(j: &HashJoinExec) -> bool {
     let nullable = j.on().iter().any(|(build, _)| build.nullable(&j.left().schema()).unwrap_or(true));
-    j.join_type().on_lr_is_preserved().1 && !(j.null_aware && nullable) && j.null_equality() == NullEquality::NullEqualsNothing
+    j.join_type().on_lr_is_preserved().1 && !(j.null_aware && nullable) && j.null_equality() == NullEquality::NullEqualsNothing && exact(j)
 }
 
 /// The top of a probe side's step: it offers its join's merged filter to the scans below it, in DataFusion's Post phase

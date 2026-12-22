@@ -10,6 +10,10 @@
 //! columns, so a filter that reaches a node reads a column the match finds as meant. A filter kept above a guard loses
 //! only speed: a dynamic filter saves work, and a static one stays in its FilterExec. Every guard is taken out again.
 //!
+//! A hash join offers its probe side a filter of its build side's keys. Where a key's type doesn't compare as the join
+//! matches it (`join_filters::exact`: a DOUBLE's two zeros, a list with a NULL inside), that filter drops rows the join
+//! matches. A guard goes above such a join's probe side too, and passes on every filter but the join's own (`own`).
+//!
 //! Left alone, because they match columns by name too and aren't this rule's to fix: EnsureRequirements'
 //! `reorder_aggregation_keys` and TopKAggregation.
 use datafusion::arrow::datatypes::Schema;
@@ -17,11 +21,12 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, JoinType, Result, Statistics};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation};
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -44,20 +49,30 @@ impl Unmixed {
 
 impl PhysicalOptimizerRule for Unmixed {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        // (no node misled: DataFusion's rule as it is, the common case)
-        if !plan.exists(|p| Ok(misled(p)))? {
+        // (no node misled, and every join's own filter right: DataFusion's rule as it is, the common case)
+        if !plan.exists(|p| Ok(misled(p) || own(p).is_some()))? {
             return self.0.optimize(plan, config);
         }
         let guarded = plan
-            .transform_up(|p| match misled(&p) {
-                true => Ok(Transformed::yes(Arc::new(Guard(p)) as Arc<dyn ExecutionPlan>)),
-                false => Ok(Transformed::no(p)),
+            .transform_up(|p| {
+                let (above, below) = (misled(&p), own(&p));
+                let p = match below {
+                    Some(keys) => {
+                        let [build, probe] = p.children()[..] else { return Err(DataFusionError::Internal("a hash join has two sides".into())) };
+                        let probe = Arc::new(Guard { of: probe.clone(), own: keys }) as Arc<dyn ExecutionPlan>;
+                        let sides = vec![build.clone(), probe];
+                        replace_children_if_necessary(p, sides)?
+                    }
+                    None if !above => return Ok(Transformed::no(p)),
+                    None => p,
+                };
+                Ok(Transformed::yes(if above { Arc::new(Guard { of: p, own: vec![] }) } else { p }))
             })
             .data()?;
         let pushed = self.0.optimize(guarded, config)?;
         pushed
             .transform_up(|p| match p.downcast_ref::<Guard>() {
-                Some(g) => Ok(Transformed::yes(g.0.clone())),
+                Some(g) => Ok(Transformed::yes(g.of.clone())),
                 None => Ok(Transformed::no(p)),
             })
             .data()
@@ -75,6 +90,12 @@ impl PhysicalOptimizerRule for Unmixed {
 /// Whether some output column of `p` is not sound, so a guard goes above it.
 fn misled(p: &Arc<dyn ExecutionPlan>) -> bool {
     sound(p).len() < p.schema().fields().len()
+}
+
+/// The probe keys of a hash join whose own filter could drop rows it matches (`join_filters::exact`).
+fn own(p: &Arc<dyn ExecutionPlan>) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
+    let j = p.downcast_ref::<HashJoinExec>().filter(|j| !crate::join_filters::exact(j))?;
+    Some(j.on().iter().map(|(_, probe)| probe.clone()).collect())
 }
 
 /// How many fields of `s` hold each name, so a plan's every column is judged in one pass over each schema.
@@ -153,9 +174,20 @@ fn semi_key(j: &HashJoinExec, i: usize) -> Option<(bool, HashSet<usize>)> {
 }
 
 /// A node above a misled one, for DataFusion's pushdown only: it passes on to its child only the child's sound columns
-/// (`sound`), by name, which is then the column meant. It is taken out after the pushdown, and never runs.
+/// (`sound`), by name, which is then the column meant. Above a join's probe side it keeps back the join's own filter,
+/// the one made of the keys `own`, too (none: `own` is empty). It is taken out after the pushdown, and never runs.
 #[derive(Debug)]
-struct Guard(Arc<dyn ExecutionPlan>);
+struct Guard {
+    of: Arc<dyn ExecutionPlan>,
+    own: Vec<Arc<dyn PhysicalExpr>>,
+}
+
+impl Guard {
+    /// Whether `f` is the filter a join makes of the keys `own`.
+    fn owns(&self, f: &Arc<dyn PhysicalExpr>) -> bool {
+        !self.own.is_empty() && f.downcast_ref::<DynamicFilterPhysicalExpr>().is_some_and(|d| d.children().into_iter().eq(self.own.iter()))
+    }
+}
 
 impl DisplayAs for Guard {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -170,11 +202,11 @@ impl ExecutionPlan for Guard {
 
     // (the child's own, so a TopK's dynamic filter is the one its scans hold: `Arc` shared, as it was)
     fn properties(&self) -> &Arc<PlanProperties> {
-        self.0.properties()
+        self.of.properties()
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.0]
+        vec![&self.of]
     }
 
     // (it holds no expressions of its own: the child's are its child's)
@@ -184,12 +216,12 @@ impl ExecutionPlan for Guard {
 
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
         let [child]: [Arc<dyn ExecutionPlan>; 1] = children.try_into().map_err(|c: Vec<_>| DataFusionError::Internal(format!("Guard has one child, not {}", c.len())))?;
-        Ok(Arc::new(Guard(child)))
+        Ok(Arc::new(Guard { of: child, own: self.own.clone() }))
     }
 
     // (never run: `Unmixed` takes every guard out after the pushdown)
     fn execute(&self, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        self.0.execute(partition, ctx)
+        self.of.execute(partition, ctx)
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -210,7 +242,10 @@ impl ExecutionPlan for Guard {
     }
 
     fn gather_filters_for_pushdown(&self, _: FilterPushdownPhase, parent_filters: Vec<Arc<dyn PhysicalExpr>>, _: &ConfigOptions) -> Result<FilterDescription> {
-        Ok(FilterDescription::new().with_child(ChildFilterDescription::from_child_with_allowed_indices(&parent_filters, sound(&self.0), &self.0)?))
+        // (a column no schema holds: DataFusion finds it in no child, so the join's own filter stops here)
+        let nowhere: Arc<dyn PhysicalExpr> = Arc::new(Column::new("", usize::MAX));
+        let filters: Vec<_> = parent_filters.into_iter().map(|f| if self.owns(&f) { nowhere.clone() } else { f }).collect();
+        Ok(FilterDescription::new().with_child(ChildFilterDescription::from_child_with_allowed_indices(&filters, sound(&self.of), &self.of)?))
     }
 
     fn handle_child_pushdown_result(&self, _: FilterPushdownPhase, child: ChildPushdownResult, _: &ConfigOptions) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
@@ -294,6 +329,28 @@ mod tests {
         assert!(!text.contains("Guard"), "no guard left in the plan: {text}");
         assert!(text.contains("DynamicFilter"), "the join's filter still reaches a scan or a KeysExec: {text}");
         assert_eq!(n, plain_n);
+    }
+
+    /// A join on a key that doesn't compare as it matches (`join_filters::exact`) makes no filter of its keys, in a plan
+    /// with a misled node and without one; the same join on an INT makes it as before. Both 0.0s are one key.
+    #[tokio::test]
+    async fn a_join_on_zeros_or_lists_filters_nothing() {
+        let ctx = session(false);
+        tables(&ctx).await;
+        let misled = format!("SELECT count(*) n FROM ({FIRST}) x JOIN s ON ");
+        for from in ["SELECT count(*) n FROM (SELECT k AS e, count(*) FROM a GROUP BY k) x JOIN s ON ", misled.as_str()] {
+            let (text, n) = run(&ctx, &format!("{from} x.e = s.k")).await;
+            assert!(text.contains("DynamicFilter"), "{text}");
+            for on in ["x.e::DOUBLE = s.k::DOUBLE", "[x.e] = [s.k]", "x.e::DOUBLE = s.k::DOUBLE AND x.e = s.k"] {
+                let (text, same) = run(&ctx, &format!("{from} {on}")).await;
+                assert!(!text.contains("Guard"), "no guard left in the plan: {text}");
+                assert!(!text.lines().any(|l| l.contains("DynamicFilter") && (l.contains("AS Float64") || l.contains("make_array"))), "{on}: {text}");
+                assert_eq!(same, n, "{on}");
+            }
+        }
+        let (_, n) = run(&ctx, "SELECT count(*) n FROM (SELECT d, count(*) AS c FROM (SELECT CASE k % 2 WHEN 0 THEN 0.0 ELSE -0.0 END::DOUBLE AS d FROM a) GROUP BY d) x \
+            JOIN (SELECT 0.0::DOUBLE AS d) o ON x.d = o.d").await;
+        assert_eq!(n, 1, "both zeros are one group and one key");
     }
 
     /// `sound` on small built plans: a filter's projected output keeps only the names its input holds once, and a
