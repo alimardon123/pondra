@@ -434,10 +434,9 @@ fn string_value(v: &ast::Value) -> Option<String> {
 }
 
 /// `CAST(make_array(…) AS t)` for an array literal's elements: each a string, NULL where the literal has NULL.
-fn array_of(text: &str, data_type: &ast::DataType) -> anyhow::Result<ast::Expr> {
+pub(crate) fn array_of(text: &str, data_type: &ast::DataType) -> anyhow::Result<ast::Expr> {
     let items = array_literal(text)?.into_iter().map(|item| ast::Expr::value(item.map_or(ast::Value::Null, ast::Value::SingleQuotedString))).collect();
-    let made = crate::text::function("make_array", items);
-    Ok(ast::Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(made), data_type: data_type.clone(), array: false, format: None })
+    Ok(crate::text::cast(crate::text::function("make_array", items), data_type.clone()))
 }
 
 #[cfg(test)]
