@@ -509,7 +509,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     if s.auth.on() {
         lake.node.tokens.store(true, std::sync::atomic::Ordering::Relaxed); // (this node's doors take tokens: `auth::tokens_on`)
     }
-    let app = app::App::new(app::Parts { lake: lake.clone(), members: members.clone(), log, seq, lock, retain_ms: s.retain_secs * 1000, results: Default::default(), replica: replica.clone(), auth: s.auth.clone(), tables: Default::default(), log_pass: Default::default(), merging: Default::default() });
+    let app = app::App::new(app::Parts { lake: lake.clone(), members: members.clone(), log, seq, lock, retain_ms: s.retain_secs * 1000, results: Default::default(), replica: replica.clone(), auth: s.auth.clone(), tables: Default::default(), log_pass: Default::default(), merging: Default::default(), folding: Default::default() });
     if let Some(ledger) = lake.ledger() {
         ledger.charge("answers", Arc::downgrade(&app.results) as std::sync::Weak<dyn crate::ledger::Charged>); // (the remembered answers: `/metrics`' `cache_bytes`)
         // (the lake's state its doors use, made as it starts, so `/metrics` names it before its first use: what lookups
@@ -11476,7 +11476,7 @@ mod tests {
                 // (meanwhile, under the lock: the change's fold, as a round's; or a compaction of the files it read, as
                 // CHECKPOINT's)
                 match let_go {
-                    false => drop(crate::tier::tier_table(&lake, "k", *lake.hwm.borrow(), std::slice::from_ref(&me), &me).await.unwrap()),
+                    false => drop(crate::tier::tier_table(&lake, "k", *lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap()),
                     true => assert!(crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, true, None).await.unwrap()),
                 }
                 let before = entry().await;
@@ -12085,6 +12085,115 @@ mod tests {
             assert!(meta("k").await.tiered > k, "its merge over (or not held): tiered");
             assert!(meta("c").await.purged() > purged, "and c's purge goes on");
             drop(names);
+        }
+        .await
+    }
+
+    /// A tier step's folds run outside the lake's lock and take it only to land (`tier::tier_table`): with the lock held
+    /// elsewhere (a commit's) their files are written, and none is the table's yet. Let go, each lands on the entry it read:
+    /// beside a file committed meanwhile; one whose table was changed meanwhile is folded again as the table is then, and one
+    /// whose table was dropped is let go, the files that didn't land deleted. A published table whose purge is due folds
+    /// under the lock, with it: no engine reads a row beside the one it replaced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fold_runs_outside_the_lakes_lock_and_lands_on_the_entry_it_read() {
+        use futures::TryStreamExt;
+        use object_store::ObjectStoreExt;
+        async {
+            let (app, _marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let meta = |t: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap() }
+            };
+            let put = |t: &'static str, m: crate::store::TableMeta| {
+                let lake = lake.clone();
+                async move { lake.cat.commit(vec![(crate::store::table_key(t), crate::store::json(&m))], &[]).await.unwrap() }
+            };
+            let objects = |t: &'static str| {
+                let lake = lake.clone();
+                async move { lake.store.list(Some(&object_store::path::Path::from(format!("data/{t}")))).map_ok(|o| o.location.to_string()).try_collect::<Vec<_>>().await.unwrap().into_iter().filter(|p| p.ends_with(".parquet")).collect::<Vec<_>>() }
+            };
+            for sql in [
+                "CREATE TABLE plain (id BIGINT)",
+                "CREATE TABLE altered (id BIGINT)",
+                "CREATE TABLE dropped (id BIGINT)",
+                "CREATE TABLE keyed (id BIGINT PRIMARY KEY, v BIGINT)",
+                "CREATE TABLE shown (id BIGINT PRIMARY KEY, v BIGINT) WITH (publish = 'delta')",
+                "CREATE TABLE purged (id BIGINT, v BIGINT) WITH (publish = 'delta')",
+                "INSERT INTO plain VALUES (0)",
+                "INSERT INTO keyed VALUES (1, 1), (2, 2)",
+                "INSERT INTO shown VALUES (1, 1), (2, 2)",
+                "INSERT INTO purged VALUES (1, 1), (2, 2)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            app.tier_all(0).await.unwrap();
+            for sql in [
+                "INSERT INTO plain VALUES (1), (2)",
+                "INSERT INTO altered VALUES (1), (2)",
+                "INSERT INTO dropped VALUES (1), (2)",
+                "INSERT INTO keyed VALUES (2, 20), (3, 30)",
+                "INSERT INTO shown VALUES (2, 20), (3, 30)",
+                "UPDATE purged SET v = 20 WHERE id = 2",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let was = (meta("plain").await.unwrap(), meta("purged").await.unwrap());
+            let before = (objects("plain").await.len(), objects("keyed").await.len(), objects("shown").await.len(), objects("purged").await.len());
+            let held = app.lock.lock().await; // (a commit holds the lock)
+            let step = tokio::spawn({
+                let app = app.clone();
+                async move { app.tier(0, false).await }
+            });
+            for i in 0.. {
+                let now = (objects("plain").await.len(), objects("altered").await.len(), objects("dropped").await.len(), objects("keyed").await.len(), objects("shown").await.len());
+                // (a published upsert table's fold writes its file and the positions of the row it replaced)
+                if now.0 > before.0 && now.1 > 0 && now.2 > 0 && now.3 > before.1 && now.4 > before.2 + 1 {
+                    break;
+                }
+                assert!(i < 3000, "no fold ran beside the commit holding the lock: {now:?}");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(meta("plain").await.unwrap().tiered, was.0.tiered, "and none is the table's before the lock is had");
+            assert_eq!(objects("purged").await.len(), before.3, "a published table's fold waits for its purge, under the lock");
+            // (meanwhile, under the lock: another file of one's, one changed, one dropped)
+            let mut plain = meta("plain").await.unwrap();
+            let copy = lake.store.get(&object_store::path::Path::from(plain.files[0].path.clone())).await.unwrap().bytes().await.unwrap();
+            let beside = plain.files[0].path.replace(".parquet", "-beside.parquet");
+            lake.store.put(&object_store::path::Path::from(beside.clone()), copy.into()).await.unwrap();
+            plain.files.push(crate::store::DataFile { path: beside.clone(), ..plain.files[0].clone() });
+            plain.rows_at = lake.visible() + 5; // (a bulk write's, committed after the rows the fold read)
+            let bulk = plain.rows_at;
+            put("plain", plain).await;
+            let mut altered = meta("altered").await.unwrap();
+            altered.cluster = vec!["id".to_string()];
+            put("altered", altered).await;
+            lake.cat.commit(vec![], &[crate::store::table_key("dropped")]).await.unwrap();
+            let folded = objects("altered").await;
+            drop(held);
+            step.await.unwrap().expect("a table dropped meanwhile fails no step");
+            let named = |m: &crate::store::TableMeta| m.files.iter().flat_map(|f| std::iter::once(f.path.clone()).chain(f.delete_files().cloned())).chain(m.garbage.iter().chain(&m.garbage_deletes).map(|(p, _)| p.clone())).collect::<std::collections::BTreeSet<_>>();
+            for (t, want) in [("plain", "0 1 2 0"), ("altered", "1 2"), ("keyed", "1:1 2:20 3:30"), ("shown", "1:1 2:20 3:30"), ("purged", "1:1 2:20")] {
+                let m = meta(t).await.unwrap();
+                let read = match m.key.is_empty() && t != "purged" {
+                    true => format!("SELECT string_agg(id::text, ' ') FROM (SELECT id FROM {t} ORDER BY id) AS s"),
+                    false => format!("SELECT string_agg(id::text || ':' || v::text, ' ') FROM (SELECT id, v FROM {t} ORDER BY id) AS s"),
+                };
+                let mut want: Vec<&str> = want.split(' ').collect();
+                want.sort();
+                let read = run_sql(&app, &node, &read).await.unwrap();
+                let mut read: Vec<&str> = read.split(' ').collect();
+                read.sort();
+                assert_eq!(read, want, "{t}: each row once");
+                assert!(crate::tier::waiting(&lake, m.tiered, None, |n| Some(if n == t { m.tiered } else { u64::MAX })).await.unwrap().is_empty(), "{t}: nothing left in the log");
+                assert_eq!(objects(t).await.into_iter().collect::<std::collections::BTreeSet<_>>(), named(&m), "{t}: every file is the table's");
+            }
+            let now = meta("plain").await.unwrap();
+            assert!(now.files.iter().any(|f| f.path == beside), "landed beside the file committed meanwhile");
+            assert!(now.rows_at > bulk && now.moved.is_empty(), "with rows of its own, no rewrite, and never said to hold none past an older commit: {} after {bulk}, {:?}", now.rows_at, now.moved);
+            assert!(meta("altered").await.unwrap().files.iter().all(|f| !folded.contains(&f.path)), "folded again, as the table is now");
+            assert_eq!(objects("dropped").await, Vec::<String>::new(), "a dropped table's fold is let go");
+            assert!(meta("purged").await.unwrap().purged() > was.1.purged(), "folded and purged");
         }
         .await
     }

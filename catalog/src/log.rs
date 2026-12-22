@@ -873,13 +873,15 @@ pub struct Sequencer {
     pub commit_ms: Arc<Mutex<Vec<f64>>>, // catalog commit latencies, for /stats
     held: Held,
     tiering: Arc<std::sync::atomic::AtomicUsize>, // (tiering rounds holding the lake's lock: `Pace`)
+    backlog: Option<u64>, // (`Pace::rows`: `behind`)
 }
 
 /// Backpressure (`serve --backlog`): while more than `rows` rows wait in the log to be tiered,
-/// commits pause, so writers slow to what tiering sustains instead of memory growing.
+/// commits pause, so writers slow to what tiering sustains instead of memory growing. The pause can't hold back a write that has the lake's lock,
+/// as tiering needs it: past `rows`, tiering takes the lock for its folds, so such a write waits too (`Sequencer::behind`).
 pub struct Pace {
     pub rows: u64,
-    pub lock: Arc<crate::lake_lock::LakeLock>, // the lake's, which tiering takes (`App::tier_all`)
+    pub lock: Arc<crate::lake_lock::LakeLock>, // the lake's, which tiering takes (`App::tier_step`)
 }
 
 /// While kept, a tiering round holds the lake's lock (`Sequencer::tiering`).
@@ -916,6 +918,7 @@ impl Drop for Hold {
 impl Sequencer {
     /// `pace`: backpressure, if any.
     pub async fn start(lake: Arc<Lake>, pace: Option<Pace>) -> Result<Arc<Sequencer>> {
+        let backlog = pace.as_ref().map(|p| p.rows);
         let mut next: u64 = lake.cat.get("n").await?.unwrap_or(1);
         // Row ids' blocks (ADR-029 §11): a counter of their own, which starts above every commit
         // number (the blocks before it had), and moves only as blocks are taken.
@@ -997,7 +1000,7 @@ impl Sequencer {
                 }
             }
         });
-        let seq = Arc::new(Sequencer { tx, commit_ms, held, tiering });
+        let seq = Arc::new(Sequencer { tx, commit_ms, held, tiering, backlog });
         let _ = me.to.set(To::Local(seq.clone())); // (where this process's own sequence values come from)
         Ok(seq)
     }
@@ -1026,6 +1029,9 @@ impl Sequencer {
         }
         Ok(hold)
     }
+
+    /// Do more rows wait in the log to be tiered than `--backlog` allows (`Pace`)?
+    pub fn behind(&self, lake: &Lake) -> bool { self.backlog.is_some_and(|most| lake.backlog.load(Ordering::Relaxed) > most) }
 
     /// Kept by a tiering round while it holds the lake's lock: commits paused by backpressure stay
     /// paused, as it is what lets them go.

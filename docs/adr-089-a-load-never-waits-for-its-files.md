@@ -1,0 +1,50 @@
+# ADR-089: A load never waits for its files
+
+**Date:** 2026-12-22 · **Status:** accepted and built · **Builds on:** ADR-067 (what takes the lake's lock), ADR-076 (joins kept
+from each change), invariant 489 (merges run outside the lock). **Replaces:** nothing.
+
+## Context
+
+Rows arrive in the log and a tiering round moves them into Parquet files. The round held the lake's lock from its first read to
+its last commit, 1.5 to 2.5 s for a million rows, and everything that takes that lock waited: a transaction's COMMIT, an UPDATE, an append
+to a table with a UNIQUE, and an append to a table that a view joins.
+
+The last is what a benchmark met. TPC-H's Q5, kept from each change while a tenth of the data loads at a time: every second append of
+a million rows took 1.6 to 3.4 s where the others took 0.6, and each slow one ended as a round did. The view's own join cost 0.05 s
+an append. We first took the whole loss for the join's, since the only runs without it were the ones without the view, whose
+appends take no lock.
+
+## Decision
+
+1. **A fold writes its files outside the lock and takes it to land them** (`tier::tier_table`), as merges have since invariant 489. It
+   reads the table's entry, writes the files of the log's rows after the table's mark, takes the lock, and commits the entry as it is
+   by then with the files in it and the mark moved.
+2. **It lands only on the entry it read.** Everything in the entry counts but a short list of what others write there beside a fold: a
+   merge's swapped files, a purge's marks, a bulk write's files, a commit's stamps (`tier::folds_as`). A new field counts until somebody
+   adds it to that list. Where anything else changed (an ALTER, a table dropped and made again, another's fold), the files are deleted
+   and the table is folded again at once, under the lock, so a table that changes all the time is still tiered.
+3. **What other engines read stays one step.** A published table whose changed rows are due to leave its files folds under the lock,
+   in one hold with that purge and the publish. Otherwise an engine could read an UPDATE's new row beside the old one.
+4. **A loader can still not run away from tiering.** Past `--backlog` rows in the log the round takes the lock for its folds, as it did.
+   The sequencer's pause can't hold back a write that has the lock, and before this the round's own hold did it by accident.
+
+## Consequences
+
+- A write waits for a fold's landing, a commit of the catalog, and not for its files.
+- A fold runs beside the writes it used to stop, so both share the cores.
+- `rows_at`, by which a REPEATABLE READ snapshot tells that a table's files hold rows newer than it, now only moves forward: a fold may
+  land older rows after a bulk write's newer ones.
+- A purge and the publish still hold the lock while they run.
+
+## Measured
+
+TPC-H at scale 10, ten batches, four cores: MEASURED
+
+## Considered
+
+- **No lock for an append whose rows only add to the views that follow it.** It needs the views' other tables to stand still between the
+  join and the commit, which is what the lock is for.
+- **Owing the view during a load** (work the query out once, when it is read). It keeps no answer behind, but time travel into the owed
+  span, streams of the view's changes and views of views need its rows in each commit. It waits for numbers that ask for it.
+- **Joining once for many appends**, as Feldera's transactions do (dbsp: inputs gather, the join runs at the commit). A client that wants
+  it has it: `BEGIN … COMMIT` around the load.

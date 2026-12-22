@@ -866,9 +866,10 @@ pub struct TableMeta {
     pub tiered: u64, // every segment <= `tiered` is already inside `files` (or sealed)
     #[serde(default)]
     pub garbage: Vec<(String, u64)>, // replaced files + when; deleted after the retention period
-    /// The commit that last put rows into its files (tiered from the log, or a file commit): with
-    /// its purges, what tells a version that changed its rows from one that only rewrote its files
-    /// (`iceberg::publish`: a `replace`, which writers' conflict checks pass over).
+    /// The commit that last put rows into its files (tiered from the log, or a file commit), or one after it: it moves on with
+    /// each, never back, so its files hold no row of a commit past it (a fold lands older rows beside a newer file commit's:
+    /// `tier::Fold::land`). With its purges, what tells a version that changed its rows from one that only rewrote its files
+    /// (`stamps::stamp`; `iceberg::publish`: a `replace`, which writers' conflict checks pass over).
     #[serde(default)]
     pub rows_at: u64,
     /// An upsert table whose older versions are positions (`tier::shadow`): each round since it

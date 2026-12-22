@@ -165,9 +165,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    all of them. Gate: `python3 tools/harness.py compacting` (a commit's median beside a big compaction within 10% of
    its median alone, or 5 ms, and none waits a tenth of it, or 1 s: not the p99, which a shared disk's syncs move;
    key lookups' and a dashboard's p99 within 2x). `cargo test --lib pace merges_wait`
-489. **A merge or compaction never holds the lake's lock while it runs** (`tier::maintain`, R1b, step 11). A tiering
-   round's tier step (`App::tier_step`) holds the lock for its folds, purges and publish; its compaction step (`App::compact_step`,
-   the job kind `compaction`) merges outside it: each table's merge reads its files as its entry
+489. **A merge or compaction never holds the lake's lock while it runs** (`tier::maintain`, R1b, step 11), nor does a fold
+   (519). A tiering round's tier step (`App::tier_step`) holds the lock for its purges and publish; its compaction step
+   (`App::compact_step`, the job kind `compaction`) merges outside it: each table's merge reads its files as its entry
    named them and takes the lock only to swap them (`Swap::onto`): every file it read still there with the same record,
    and the table's key, columns, combining and publishing the same, or it is let go and its files deleted. So no commit
    waits for a big compaction. A keyed table keeping its past merges so too, the versions it let go swapped into its
@@ -177,3 +177,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    its older files or its purge is due); /tier, CHECKPOINT and the `tiering backlog` kind leave none out (a merge they
    let go goes again). CHECKPOINT, and a table with struct ids to check, do it all under the lock.
    `cargo test --lib a_merge_runs_outside`, `a_keyed_tables_merge_beside_the_writes`, `a_tier_step_leaves_a_table_being_merged`
+519. **A fold never holds the lake's lock while it runs** (`tier::tier_table`, ADR-089). The log's rows are written as files
+   outside it, and it is taken to land them: on the entry the fold read (`tier::folds_as`: all of it but what a merge, a purge, a
+   bulk write or a commit's stamps write there meanwhile), else the files are deleted and the table is folded again there, under the
+   lock. Held for a fold, it made every write that takes it wait 1.5 to 2.5 s a million rows: a COMMIT, an UPDATE, an append to a table
+   with a UNIQUE or one that a view joins. Three things follow. A published table whose purge is due folds under the lock still, in one
+   hold with its purge and the publish: another engine would read an UPDATE's row beside the one it replaced. A table's
+   `rows_at` moves on with each fold and never back, though a bulk write's newer rows landed meanwhile: a REPEATABLE READ
+   snapshot tells by it that the files hold rows it must not see. And past `--backlog` the folds take the lock as they did
+   (`Sequencer::behind`): what holds back the writes that take it, whom the sequencer's pause lets by (283). One tier step at a
+   time (`App::folding`). `cargo test --lib a_fold_runs_outside a_fold_lands_beside`, `harness.py backpressure`
