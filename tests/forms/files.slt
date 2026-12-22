@@ -152,3 +152,53 @@ SELECT k, id, v FROM 'kv/**/*.csv' ORDER BY k
 ----
 1 1 x
 2 2 y
+
+# A file of no rows gives no min and no max of its partition's value (a folder's value is no statistic of a row).
+put zero from tests/fixtures/scan/zero
+put dv from tests/fixtures/scan/all_deleted
+
+query III
+SELECT min(k), max(k), count(*) FROM read_parquet('zero/**/*.parquet', hive_partitioning => true)
+----
+1 5 2
+
+query II
+SELECT count(*), min(id) FROM read_parquet('zero/k=0/f.parquet')
+----
+0 NULL
+
+query III
+SELECT min(p), max(p), count(*) FROM delta_scan('dv')
+----
+1 5 3
+
+# A Parquet file's INTERVAL column loses its months in the reader: it is refused by name where it is read, and the
+# file's other columns still read.
+put interval.parquet from tests/fixtures/scan/interval.parquet
+put interval_flat.parquet from tests/fixtures/scan/interval_flat.parquet
+
+query I
+SELECT id FROM read_parquet('interval.parquet') ORDER BY id
+----
+1
+2
+
+statement error 0A000 months
+SELECT iv FROM read_parquet('interval.parquet')
+
+statement error 0A000 months
+SELECT s FROM read_parquet('interval.parquet')
+
+statement error 0A000 months
+CREATE TABLE ivc AS SELECT id, iv FROM read_parquet('interval.parquet')
+
+statement error 0A000 months
+CREATE TABLE ivk AS SELECT * FROM read_parquet('interval_flat.parquet')
+
+# A footer that doesn't count a column's NULLs gives no count for it: `count(s)` reads the column, not the statistic.
+put no_null_count.parquet from tests/fixtures/scan/no_null_count.parquet
+
+query II
+SELECT count(s), count(*) FROM read_parquet('no_null_count.parquet')
+----
+5 6

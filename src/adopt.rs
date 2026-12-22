@@ -144,6 +144,20 @@ pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commi
 mod as_written_tests {
     use super::*;
 
+    /// A file whose footer has no count of a column's NULLs says no partition for it: its reader takes the count for none
+    /// (`no_null_count.parquet`: `s` has NULLs, and its statistics say none of them).
+    #[tokio::test]
+    async fn a_file_that_doesnt_count_its_nulls_says_no_partition() -> Result<()> {
+        use datafusion::parquet::file::metadata::ParquetMetaDataReader;
+        let bytes = bytes::Bytes::from_static(include_bytes!("../tests/fixtures/scan/no_null_count.parquet"));
+        let md = ParquetMetaDataReader::new().parse_and_finish(&bytes)?;
+        let schema = datafusion::parquet::arrow::parquet_to_arrow_schema(md.file_metadata().schema_descr(), md.file_metadata().key_value_metadata())?;
+        let meta = TableMeta::made(crate::store::Made { columns: vec![("s".into(), "Utf8".into())], ..Default::default() });
+        let err = partition(&md, &schema, &meta, "s", "f.parquet", 6).await.unwrap_err();
+        assert!(format!("{err:#}").contains("doesn't count the NULLs"), "{err:#}");
+        Ok(())
+    }
+
     /// A day's or a truncated value's file is taken as written, its part from its footer's range; a bucket's is copied,
     /// since no range says its bucket (audit 11-21 M1: a PyIceberg append to a bucketed table was refused).
     #[test]
@@ -226,7 +240,7 @@ async fn footer(lake: &Lake, ctx: &datafusion::prelude::SessionContext, table: &
             continue;
         };
         ensure!(same(field.data_type(), &want), "{}: its column {name} is {}, {table}'s is {}", f.path, field.data_type(), crate::answer::type_name(&want));
-        let c = StatisticsConverter::try_new(field.name(), &schema, md.file_metadata().schema_descr())?;
+        let c = StatisticsConverter::try_new(field.name(), &schema, md.file_metadata().schema_descr())?.with_missing_null_counts_as_zero(false);
         let counts = c.row_group_null_counts(md.row_groups().iter())?;
         let (known, held) = (counts.null_count() == 0, counts.iter().flatten().sum::<u64>());
         ensure!(!not_null || (known && held == 0), "{}: {name} is NOT NULL in {table}, and the file {}", f.path, if known { "holds a NULL there" } else { "doesn't say it holds none" });
@@ -259,8 +273,10 @@ async fn partition(md: &datafusion::parquet::file::metadata::ParquetMetaData, sc
         let column = list.of_stored(col).context("the partition's column")?;
         let (name, t) = (column.name.as_str(), crate::answer::dtype(&column.dtype)?);
         let field = in_file(schema, column.id as i64, name).with_context(|| format!("{path}: it has no column {name}, which {spec} partitions by"))?;
-        let c = StatisticsConverter::try_new(field.name(), schema, md.file_metadata().schema_descr())?;
-        let nulls: u64 = c.row_group_null_counts(md.row_groups().iter())?.iter().flatten().sum();
+        let c = StatisticsConverter::try_new(field.name(), schema, md.file_metadata().schema_descr())?.with_missing_null_counts_as_zero(false);
+        let counts = c.row_group_null_counts(md.row_groups().iter())?;
+        ensure!(counts.null_count() == 0, "{path}: its footer doesn't count the NULLs of {name}, so it doesn't say which partition ({spec}) it holds");
+        let nulls: u64 = counts.iter().flatten().sum();
         let (lo, hi) = match nulls {
             n if n == rows => (ScalarValue::try_from(&t)?, ScalarValue::try_from(&t)?),
             0 => crate::manifest::from_footer(md, schema, field.name()).with_context(|| format!("{path}: its footer doesn't say which partition ({spec}) it holds"))?,

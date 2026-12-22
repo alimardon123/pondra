@@ -2192,4 +2192,23 @@ mod tests {
             assert!(!type_name(&t).contains("metadata"), "{}", type_name(&t));
         }
     }
+
+    /// A map of intervals is written as text, its values as `storable` writes an interval, and reads back as the map.
+    #[test]
+    fn a_map_of_intervals_is_stored_as_text() {
+        use datafusion::arrow::array::{IntervalMonthDayNanoBuilder, MapBuilder, StringBuilder};
+        use datafusion::arrow::datatypes::IntervalMonthDayNano;
+        let mut m = MapBuilder::new(None, StringBuilder::new(), IntervalMonthDayNanoBuilder::new());
+        m.keys().append_value("a");
+        m.values().append_value(IntervalMonthDayNano::new(14, -2, 3_000_000_004));
+        m.append(true).unwrap();
+        m.append(false).unwrap(); // (a NULL map)
+        let original = m.finish();
+        let original_type = original.data_type().clone();
+        let b = RecordBatch::try_from_iter(vec![("m", std::sync::Arc::new(original) as ArrayRef)]).unwrap();
+        let s = storable(&b).unwrap();
+        assert_eq!(s.column(0).data_type(), &storable_type(&original_type));
+        assert_ne!(s.column(0).data_type(), &original_type);
+        assert_eq!(cast(s.column(0), &original_type).unwrap().to_data(), b.column(0).to_data());
+    }
 }

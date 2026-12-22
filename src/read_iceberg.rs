@@ -355,7 +355,7 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
     for (seq, first, f) in &data {
         let written = f["file_path"].as_str().context("a data file without its path")?; // (as its deletes name it)
         let path = place(written);
-        let mut d = DataFile { path: path.clone(), bytes: f["file_size_in_bytes"].as_u64().unwrap_or(0), rows: f["record_count"].as_u64().unwrap_or(0), ..Default::default() };
+        let mut d = DataFile { path: path.clone(), bytes: f["file_size_in_bytes"].as_u64().unwrap_or(0), rows: f["record_count"].as_u64().with_context(|| format!("{written}: its manifest gives no record_count"))?, ..Default::default() };
         // (a list of longs decodes as its array, or null when unset: kept only where it is strictly increasing and inside the file)
         let offsets: Vec<u64> = f["split_offsets"].as_array().and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>()).unwrap_or_default();
         d.split_offsets = if offsets.windows(2).all(|w| w[0] < w[1]) && offsets.iter().all(|&o| o < d.bytes) { offsets } else { vec![] };

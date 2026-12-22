@@ -170,6 +170,7 @@ measure_query engine
 measure_views engine
 finish engine
 few_groups engine
+nans engine
 fresh engine
 friendly engine
 front engine

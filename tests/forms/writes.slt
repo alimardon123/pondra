@@ -26,3 +26,21 @@ SELECT id, v FROM t ORDER BY id
 1 100
 2 21
 4 400
+
+# A map of intervals is kept as text in the lake's files (a Parquet file has no type for an INTERVAL of months), and reads back.
+statement ok
+CREATE TABLE miv (id INT, m MAP(VARCHAR, INTERVAL))
+
+statement ok
+INSERT INTO miv VALUES (1, MAP {'a': INTERVAL '1 month 2 days'})
+
+statement ok
+CHECKPOINT
+
+query IT
+SELECT id, m['a']::VARCHAR FROM miv
+----
+1 1 mon 2 days
+
+statement ok
+DROP TABLE miv
