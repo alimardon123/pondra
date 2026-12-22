@@ -741,9 +741,10 @@ async fn by_header(state: &SessionState, spec: &Spec, found: &[Found], own: &[Ve
         }
     }
     let mut fields: Vec<Field> = vec![];
-    for (_, files) in &groups {
-        for f in inferred(format.as_ref(), state, &store, &files[..files.len().min(16)]).await.with_context(|| format!("reading {}", spec.urls.join(", ")))?.fields() {
-            let Some(g) = fields.iter_mut().find(|g| g.name() == f.name()) else { fields.push(f.as_ref().clone()); continue };
+    for (header, files) in &groups {
+        let guessed = inferred(format.as_ref(), state, &store, &files[..files.len().min(16)]).await.with_context(|| format!("reading {}", spec.urls.join(", ")))?;
+        for (name, f) in header.iter().zip(guessed.fields()) {
+            let Some(g) = fields.iter_mut().find(|g| g.name() == name) else { fields.push(f.as_ref().clone().with_name(name)); continue };
             let t = match (g.data_type(), f.data_type()) {
                 (a, b) if a == b || *b == DataType::Null => continue,
                 (DataType::Null, b) => b.clone(),

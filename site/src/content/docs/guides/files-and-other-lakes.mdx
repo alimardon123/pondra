@@ -120,7 +120,7 @@ SQL
 
 The columns of CSV and JSON files are guessed from their first 1,000 rows (and first 16 files). A later CSV value that doesn't fit is refused; a JSON key that first comes later is left out, and a fraction in a column of whole numbers is cut. Name such a column: `types => {'note': 'VARCHAR'}`, or every one with `columns`.
 
-Files of one folder may have their columns in another order: they are matched by the names in each file's first line. A file without one of them is refused, or gives NULL there with `union_by_name => true`.
+Files of one folder may have their columns in another order: they are matched by the names in each file's first line, whatever their letters' case. A file without one of them is refused, or gives NULL there with `union_by_name => true`.
 
 ## A name for files
 

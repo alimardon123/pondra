@@ -1057,12 +1057,14 @@ def outside():
         put(f"hive_null/k={k}/data.parquet", parquet(pa.table({"v": list(range(n))})))
     web = tempfile.mkdtemp(prefix="pondra-web-")
     open(os.path.join(web, "small.parquet"), "wb").write(parquet(pa.table({"x": [1, 2, 3, 4]})))
+    for name, text in (("whole1.csv", "id,x\n1,2\n"), ("whole2.csv", "x,id\n20,10\n")):
+        open(os.path.join(web, name), "w").write(text)
 
     class Ranged(http.server.SimpleHTTPRequestHandler):  # (object stores read a file's footer by range)
         def log_message(self, *a): pass
         def send_head(self):
             path = self.translate_path(self.path)
-            if not os.path.isfile(path) or "Range" not in self.headers:
+            if not os.path.isfile(path) or "Range" not in self.headers or "whole" in path:  # (many a small server gives no part of a file)
                 return super().send_head()
             data = open(path, "rb").read()
             lo, hi = self.headers["Range"].split("=")[1].split("-")
@@ -1141,6 +1143,8 @@ def outside():
     eu = [r for r in sales if r["region"] == "eu"]
     checks["CREATE TABLE … AS and INSERT … SELECT from files"] = q("SELECT count(*) AS n FROM eu") == [{"n": len(eu) + sum(1 for r in eu if r["id"] < 100)}]
     checks["a web server's file, with its secret"] = q("SELECT sum(x) AS s FROM 'http://127.0.0.1:%d/small.parquet'" % webp) == [{"s": 10}]
+    checks["CSV files of a web server that gives no part of a file, each by its own header"] = q(
+        "SELECT id, x FROM read_csv(['http://127.0.0.1:%d/whole1.csv', 'http://127.0.0.1:%d/whole2.csv']) ORDER BY id" % (webp, webp)) == [{"id": 1, "x": 2}, {"id": 10, "x": 20}]
     total = "SELECT sum(amount) AS s FROM read_csv('s3://ext/drop/orders.csv', delim => ';')"
     before = q(total)
     put("drop/orders.csv", b"id;who;amount\n1;ann;50\n")

@@ -130,6 +130,8 @@ def pipelines():
     # A negated is_in keeps the rows not found, also over a NULL on the right (SQL's NOT IN would keep none).
     add("negated is_in over a list with a NULL: the rows not found are kept", lambda c, o, u, q: o.filter(~col("qty").is_in([1, None])).select("id", "qty"),
         lambda o, u, q: o.filter(~pl.col("qty").is_in([1, None])).select("id", "qty"))
+    add("is_in and negated is_in over a list with pandas' NA and NaT, which are NULL too", lambda c, o, u, q: o.select("id", (~col("qty").is_in([1, pd.NA])).alias("a"), col("qty").is_in([1, pd.NaT]).alias("b")).filter(col("a") | col("b")),
+        lambda o, u, q: o.select("id", (~pl.col("qty").is_in([1, None])).alias("a"), pl.col("qty").is_in([1, None]).alias("b")).filter(pl.col("a") | pl.col("b")))
     # (the frame holds 5..9 and NULLs: qty 0..4 are not found, and a NULL in the frame must not make them NULL)
     add("negated is_in over a frame whose column holds a NULL: the rows not found are kept",
         lambda c, o, u, q: o.filter(~col("qty").is_in(o.filter(col("id") < 300).select(when(col("qty") > 4).then(col("qty")).otherwise(lit(None)).alias("qty")))).select("id", "qty"),
@@ -486,6 +488,8 @@ def literals(con):
         name = type(v).__name__
         checks[f"{name} as a literal: {want!r}"] = con.sql("SELECT 1 AS one").select(lit(v).alias("v")).item() == want
         checks[f"{name} as a parameter: {want!r}"] = con.sql("SELECT $v AS v", v=v).item() == want
+    from pondra.client import _cell_condition
+    checks["rows_behind's cell: pandas' NA and NaT are IS NULL"] = [_cell_condition("d", v) for v in (pd.NaT, pd.NA, 1)] == [_cell_condition("d", None)] * 2 + [_cell_condition("d", 1)]
     for v in ({"a": 1}, {1}, object()):
         name = type(v).__name__
         msg = f"{name} isn't a SQL value here"
