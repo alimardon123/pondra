@@ -164,6 +164,47 @@ mod tests {
         .await
     }
 
+    /// psql's describe commands over what a lake has, and over kinds it has none of, which list nothing: rights, a view's and a
+    /// function's definitions, languages, comments, operators, text search, operator classes, and an index with its columns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn psqls_describe_commands_answer() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            let calls: [(&str, &[&str]); 11] = [
+                (r"psql \dp", &["public|big_orders|view|||", "public|customers|table|||", "public|customers_id_seq|sequence|||", "public|orders|table|||", "public|tickets|sequence|||"]),
+                (r"psql \sv", &["public|big_orders|v|SELECT id, amount FROM orders WHERE amount > 10||"]),
+                (r"psql \dL", &[]),
+                (r"psql \dd", &[]),
+                (r"psql \do", &[]),
+                (r"psql \dF", &[]),
+                (r"psql \dAc", &[]),
+                (r"psql \d of an index, its columns", &["customer_id|bigint|yes|customer_id", "item|text|yes|item"]),
+                (r"psql \d of an index, its footer", &["false|false|false|true|false|false|false|false|btree|orders|"]),
+                ("SELECT count(*) FROM pg_operator o JOIN pg_namespace n ON n.oid = o.oprnamespace", &["0"]),
+                ("SELECT n.nspname FROM pg_operator o RIGHT JOIN pg_namespace n ON n.oid = o.oprnamespace WHERE n.nspname = 'crm'", &["crm"]),
+            ];
+            for (call, answer) in calls {
+                let sql = if call.starts_with("SELECT") { call.to_string() } else { said(app, call).await };
+                assert_eq!(rows(app, &sql, &[]).await, answer, "{call}");
+            }
+            assert_eq!(answers(app, r"psql \d of an index, by name", &["nspname", "relname"]).await, ["public|orders_by_customer"]);
+            assert_eq!(answers(app, r"psql \d of an index", &["relkind", "amname"]).await, ["i|btree"]);
+            let function = rows(app, "SELECT pg_catalog.pg_get_functiondef('plus1'::pg_catalog.regproc::pg_catalog.oid)", &[]).await.concat();
+            assert!(function.starts_with("CREATE FUNCTION plus1(x BIGINT) RETURNS BIGINT") && function.contains("select x + 1"), "{function}");
+            let class = asked(app, "SELECT tableoid, relname FROM pg_class WHERE relname = 'orders'").await.unwrap();
+            assert_eq!(class[0].schema().field(0).name(), "tableoid");
+            for (sql, answer) in [
+                ("SELECT tableoid::regclass, c.tableoid FROM pg_class c WHERE relname = 'orders' AND c.tableoid = 'pg_class'::regclass", "pg_class|1259"),
+                ("SELECT (SELECT max(d.description) FROM pg_description d WHERE d.objoid = c.oid AND d.classoid = c.tableoid AND d.objsubid = 0) FROM pg_class c WHERE relname = 'orders'", "the orders"),
+                ("SELECT string_agg(c.relname || ':' || coalesce(k.tableoid::text, 'none'), ',' ORDER BY c.relname) FROM pg_class c LEFT JOIN pg_constraint k ON k.conindid = c.oid AND k.contype = 'p' WHERE c.relname IN ('orders', 'orders_pkey')",
+                    "orders:none,orders_pkey:2606"),
+            ] {
+                assert_eq!(rows(app, sql, &[]).await, [answer], "{sql}");
+            }
+        })
+        .await
+    }
+
     /// An int2vector is shown as Postgres prints it, through a derived table too, and is a list inside a query, whose subscripts
     /// count from 0 under any name; an array's count from 1.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

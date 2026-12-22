@@ -511,7 +511,9 @@ const CATALOG: &[(&str, u32)] = &[("pg_class", 1259), ("pg_namespace", 2615), ("
     ("pg_foreign_table", 3118), ("pg_partitioned_table", 3350), ("pg_stat_activity", 12005), ("pg_policy", 3256), ("pg_statistic_ext", 3381), ("pg_publication", 6104),
     ("pg_authid", 1260), ("pg_shdescription", 2396), ("pg_publication_namespace", 6237), ("pg_publication_rel", 6106), ("pg_language", 2612), ("pg_opclass", 2616), ("pg_event_trigger", 3466), ("pg_cast", 2605), ("pg_indexes", 12006),
     ("pg_stat_user_tables", 12007), ("pg_stat_all_tables", 12008), ("pg_sequences", 12009), ("pg_policies", 12010), ("pg_available_extensions", 12011), ("pg_default_acl", 826),
-    ("pg_db_role_setting", 2964), ("pg_aggregate", 2600), ("pg_conversion", 2607), ("pg_foreign_data_wrapper", 2328), ("pg_foreign_server", 1417), ("pg_auth_members", 1261)];
+    ("pg_db_role_setting", 2964), ("pg_aggregate", 2600), ("pg_conversion", 2607), ("pg_foreign_data_wrapper", 2328), ("pg_foreign_server", 1417), ("pg_auth_members", 1261),
+    ("pg_operator", 2617), ("pg_opfamily", 2753), ("pg_amop", 2602), ("pg_amproc", 2603), ("pg_transform", 3576), ("pg_ts_config", 3602), ("pg_ts_dict", 3600), ("pg_ts_parser", 3601), ("pg_ts_template", 3764),
+    ("pg_subscription", 6100), ("pg_init_privs", 3394), ("pg_seclabel", 3596), ("pg_seclabels", 12012), ("pg_largeobject_metadata", 2995), ("pg_user_mappings", 12013)];
 
 /// The rows each table holds in the log and not yet in its files. Tiering takes them within seconds,
 /// but until then a table filled a moment ago would read as empty to a tool that sizes tables by
@@ -1088,7 +1090,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("attcacheoff", INT4), ("atttypmod", INT4), ("attbyval", BOOL), ("attalign", TEXT), ("attstorage", TEXT), ("attcompression", TEXT), ("attnotnull", BOOL), ("atthasdef", BOOL),
         ("atthasmissing", BOOL), ("attidentity", TEXT), ("attgenerated", TEXT), ("attisdropped", BOOL), ("attislocal", BOOL), ("attinhcount", INT4), ("attcollation", OID),
         ("attacl", list(TEXT)), ("attoptions", list(TEXT)), ("attfdwoptions", list(TEXT)), ("attmissingval", TEXT)];
-    let (mut attrs, mut defs) = (Cols::new(&attribute, if want("pg_attribute") { l.rels.iter().map(|r| r.columns.len() + r.key.len()).sum() } else { 0 }), vec![]);
+    let (mut attrs, mut defs) = (Cols::new(&attribute, if want("pg_attribute") { l.rels.iter().map(|r| r.columns.len() + r.key.len()).chain(l.indexes.iter().map(|i| i.at.len())).sum() } else { 0 }), vec![]);
     if want("pg_attribute") || want("pg_attrdef") {
         for r in &l.rels {
             for (i, (name, t, not_null, default)) in r.columns.iter().enumerate() {
@@ -1104,14 +1106,18 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
                 }
             }
         }
-        // A key's index has its columns too (numbered from 1 within it): ODBC's primary keys read them.
-        for r in l.rels.iter().filter(|r| !r.key.is_empty()) {
-            let index = oid("i", &format!("{}.{}", r.schema, r.name));
-            for (i, k) in r.key.iter().enumerate() {
-                let Some((_, t, ..)) = r.columns.iter().find(|(c, ..)| c == k) else { continue };
-                let (typ, typmod, _) = r.column_type(k, t);
-                attrs.oid(index).str(k).oid(typ).int4(Some(-1)).int2(8).int2(i as i16 + 1).int4(Some(0)).int4(Some(-1)).int4(Some(typmod)).flag(true)
-                    .str("i").str("p").str("").flag(true).flag(false).flag(false).str("").str("").flag(false).flag(true)
+        // An index has its keys as its columns (numbered from 1 within it): ODBC's primary keys and psql's `\d` of an index read them.
+        let keys = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), r, at_of(r, &r.key)));
+        let made = l.indexes.iter().filter_map(|i| Some((i.oid, l.rels.iter().find(|r| r.oid == i.table)?, i.at.clone())));
+        for (index, r, at) in keys.chain(made) {
+            for (i, k) in at.iter().enumerate() {
+                // (an expression, no column of the table's: its type is not kept, so none is said)
+                let (name, (typ, typmod, len)) = match usize::try_from(k - 1).ok().and_then(|k| r.columns.get(k)) {
+                    Some((c, t, ..)) => (c.as_str(), r.column_type(c, t)),
+                    None => ("expr", (0, -1, -1)),
+                };
+                attrs.oid(index).str(name).oid(typ).int4(Some(-1)).int2(len).int2(i as i16 + 1).int4(Some(0)).int4(Some(-1)).int4(Some(typmod)).flag(len > 0 && len <= 8)
+                    .str("i").str("p").str("").flag(false).flag(false).flag(false).str("").str("").flag(false).flag(true)
                     .int4(Some(0)).oid(0).no_list().no_list().no_list().text(None);
             }
         }
@@ -1329,6 +1335,24 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("pg_foreign_data_wrapper", vec![("oid", OID), ("fdwname", TEXT), ("fdwowner", OID), ("fdwhandler", OID), ("fdwvalidator", OID), ("fdwacl", list(TEXT)), ("fdwoptions", list(TEXT))]),
         ("pg_foreign_server", vec![("oid", OID), ("srvname", TEXT), ("srvowner", OID), ("srvfdw", OID), ("srvtype", TEXT), ("srvversion", TEXT), ("srvacl", list(TEXT)), ("srvoptions", list(TEXT))]),
         ("pg_available_extensions", vec![("name", TEXT), ("default_version", TEXT), ("installed_version", TEXT), ("comment", TEXT)]),
+        // (the built-in operators and text search configurations of Postgres are not listed: psql's `\do` and `\dF` show none)
+        ("pg_operator", vec![("oid", OID), ("oprname", TEXT), ("oprnamespace", OID), ("oprowner", OID), ("oprkind", TEXT), ("oprcanmerge", BOOL), ("oprcanhash", BOOL), ("oprleft", OID), ("oprright", OID),
+            ("oprresult", OID), ("oprcom", OID), ("oprnegate", OID), ("oprcode", TEXT), ("oprrest", TEXT), ("oprjoin", TEXT)]),
+        ("pg_opfamily", vec![("oid", OID), ("opfmethod", OID), ("opfname", TEXT), ("opfnamespace", OID), ("opfowner", OID)]),
+        ("pg_amop", vec![("oid", OID), ("amopfamily", OID), ("amoplefttype", OID), ("amoprighttype", OID), ("amopstrategy", INT2), ("amoppurpose", TEXT), ("amopopr", OID), ("amopmethod", OID), ("amopsortfamily", OID)]),
+        ("pg_amproc", vec![("oid", OID), ("amprocfamily", OID), ("amproclefttype", OID), ("amprocrighttype", OID), ("amprocnum", INT2), ("amproc", TEXT)]),
+        ("pg_transform", vec![("oid", OID), ("trftype", OID), ("trflang", OID), ("trffromsql", TEXT), ("trftosql", TEXT)]),
+        ("pg_ts_config", vec![("oid", OID), ("cfgname", TEXT), ("cfgnamespace", OID), ("cfgowner", OID), ("cfgparser", OID)]),
+        ("pg_ts_dict", vec![("oid", OID), ("dictname", TEXT), ("dictnamespace", OID), ("dictowner", OID), ("dicttemplate", OID), ("dictinitoption", TEXT)]),
+        ("pg_ts_parser", vec![("oid", OID), ("prsname", TEXT), ("prsnamespace", OID), ("prsstart", TEXT), ("prstoken", TEXT), ("prsend", TEXT), ("prsheadline", TEXT), ("prslextype", TEXT)]),
+        ("pg_ts_template", vec![("oid", OID), ("tmplname", TEXT), ("tmplnamespace", OID), ("tmplinit", TEXT), ("tmpllexize", TEXT)]),
+        ("pg_subscription", vec![("oid", OID), ("subdbid", OID), ("subskiplsn", TEXT), ("subname", TEXT), ("subowner", OID), ("subenabled", BOOL), ("subbinary", BOOL), ("substream", TEXT), ("subtwophasestate", TEXT),
+            ("subdisableonerr", BOOL), ("subpasswordrequired", BOOL), ("subrunasowner", BOOL), ("subconninfo", TEXT), ("subslotname", TEXT), ("subsynccommit", TEXT), ("subpublications", list(TEXT)), ("suborigin", TEXT)]),
+        ("pg_init_privs", vec![("objoid", OID), ("classoid", OID), ("objsubid", INT4), ("privtype", TEXT), ("initprivs", list(TEXT))]),
+        ("pg_seclabel", vec![("objoid", OID), ("classoid", OID), ("objsubid", INT4), ("provider", TEXT), ("label", TEXT)]),
+        ("pg_seclabels", vec![("objoid", OID), ("classoid", OID), ("objsubid", INT4), ("objtype", TEXT), ("objnamespace", OID), ("objname", TEXT), ("provider", TEXT), ("label", TEXT)]),
+        ("pg_largeobject_metadata", vec![("oid", OID), ("lomowner", OID), ("lomacl", list(TEXT))]),
+        ("pg_user_mappings", vec![("umid", OID), ("srvid", OID), ("srvname", TEXT), ("umuser", OID), ("usename", TEXT), ("umoptions", list(TEXT))]),
     ] {
         let cols: Vec<(&str, DataType)> = cols;
         add!(name, &cols, vec![]);
@@ -2001,6 +2025,7 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
     // schema list only those.
     let off_path = |schema: &str| l.off_path(schema);
     let hidden: Arc<std::collections::HashSet<u32>> = Arc::new(l.rels.iter().filter(|r| off_path(&r.schema)).flat_map(|r| [r.oid, oid("i", &format!("{}.{}", r.schema, r.name))])
+        .chain(l.indexes.iter().filter(|i| off_path(&i.schema)).map(|i| i.oid)).chain(l.sequences.iter().filter(|q| off_path(&q.schema)).map(|q| q.oid))
         .chain(l.routines.iter().filter(|(_, schema, ..)| off_path(schema)).map(|(o, ..)| *o)).collect());
     for name in ["pg_table_is_visible", "pg_function_is_visible"] {
         let hidden = hidden.clone();
@@ -2015,6 +2040,11 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
         let oids = int_arg(&a[0])?;
         Ok(Arc::new((0..n).map(|i| oids[i].map(|o| !hidden_types.contains(&(o as u32)))).collect::<datafusion::arrow::array::BooleanArray>()))
     }));
+    // (kinds of which nothing here is off the path: `EMPTY`)
+    for name in ["pg_operator_is_visible", "pg_opclass_is_visible", "pg_opfamily_is_visible", "pg_collation_is_visible", "pg_conversion_is_visible", "pg_statistics_obj_is_visible",
+        "pg_ts_config_is_visible", "pg_ts_dict_is_visible", "pg_ts_parser_is_visible", "pg_ts_template_is_visible"] {
+        ctx.register_udf(udf(name, to_bool, move |_, n| Ok(yes(n))));
+    }
     for name in ["has_table_privilege", "has_schema_privilege", "has_database_privilege",
         "has_column_privilege", "has_any_column_privilege", "has_function_privilege"] {
         ctx.register_udf(udf(name, to_bool, move |_, n| Ok(yes(n))));
@@ -2440,7 +2470,7 @@ pub(crate) fn driver_query(sql: &str) -> Option<String> {
 pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, &plain_any(sql)) else { return sql.to_string() };
-    let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, aliases: Aliases::default() };
+    let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, aliases: Aliases::default(), tableoids: crate::text::contains_ci(sql, "tableoid") };
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit(&*s, &mut r.aliases);
         // (a table a statement makes or writes keeps its name: Postgres makes `CREATE TABLE
@@ -2472,6 +2502,27 @@ struct Rewriter<'a> {
     user: &'a str,
     schema: &'a str, // (the session's current schema: `current_schema()`)
     aliases: Aliases,
+    tableoids: bool, // (does the statement name `tableoid`?)
+}
+
+/// The catalog's tables a FROM reads, by the name each goes by there, with what `tableoid` says of a row of it: its own oid
+/// (`CATALOG`), or NULL where an outer join found it no row.
+fn tableoids(from: &[ast::TableWithJoins]) -> Vec<(String, String)> {
+    use ast::JoinOperator as J;
+    let mut found = vec![];
+    for t in from {
+        let outer = t.joins.iter().any(|j| matches!(j.join_operator, J::Left(_) | J::LeftOuter(_) | J::Right(_) | J::RightOuter(_) | J::FullOuter(_)));
+        for f in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+            let ast::TableFactor::Table { name, alias, args: None, .. } = f else { continue };
+            let table = last_name(name);
+            let Some((_, oid)) = CATALOG.iter().find(|(n, _)| *n == table) else { continue };
+            let by = alias.as_ref().map_or_else(|| ast::Ident::new(table.as_str()), |a| a.name.clone());
+            let keyed = shapes().0.get(table.as_str()).is_some_and(|columns| columns.iter().any(|c| c == "oid"));
+            let own = format!("CAST({oid} AS INT UNSIGNED)");
+            found.push((by.value.clone(), if outer && keyed { format!("CASE WHEN {by}.oid IS NOT NULL THEN {own} END") } else { own }));
+        }
+    }
+    found
 }
 
 /// The names a statement's own queries give the catalog's vectors (`i.indoption AS i_indoption`, whose subscripts count from 0
@@ -2698,7 +2749,8 @@ fn vector_text(e: &ast::Expr) -> Option<ast::Expr> { expr(&format!("array_to_str
 /// Catalog tables that are always empty here: a subquery that joins one gives no row.
 const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_rewrite", "pg_inherits", "pg_collation", "pg_extension", "pg_range", "pg_trigger",
     "pg_foreign_table", "pg_partitioned_table", "pg_policy", "pg_statistic_ext", "pg_publication", "pg_event_trigger", "pg_cast", "pg_opclass", "pg_stat_activity", "pg_policies",
-    "pg_default_acl", "pg_db_role_setting", "pg_aggregate", "pg_conversion", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_available_extensions"];
+    "pg_default_acl", "pg_db_role_setting", "pg_aggregate", "pg_conversion", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_available_extensions", "pg_operator", "pg_opfamily", "pg_amop", "pg_amproc",
+    "pg_transform", "pg_ts_config", "pg_ts_dict", "pg_ts_parser", "pg_ts_template", "pg_subscription", "pg_init_privs", "pg_seclabel", "pg_seclabels", "pg_largeobject_metadata", "pg_user_mappings"];
 
 /// Does a FROM item give no row, whatever the query: an always-empty catalog table, or the elements of a column of options,
 /// privileges or settings, which no object here has (psql's `FROM unnest(c.reloptions) x`)?
@@ -2714,12 +2766,15 @@ fn gives_nothing(f: &ast::TableFactor) -> bool {
     }
 }
 
-/// Does a query read, or join on every row, what gives none (`gives_nothing`)?
+/// Does a query's FROM give no row, whatever the query: it reads, or joins on every row, what gives none (`gives_nothing`)?
 fn reads_nothing(select: &ast::Select) -> bool {
-    select.from.iter().any(|t| {
-        let every = t.joins.iter().filter(|j| matches!(j.join_operator, ast::JoinOperator::Inner(_) | ast::JoinOperator::Join(_)));
-        std::iter::once(&t.relation).chain(every.map(|j| &j.relation)).any(gives_nothing)
-    })
+    use ast::JoinOperator as J;
+    select.from.iter().any(|t| t.joins.iter().fold(gives_nothing(&t.relation), |none, j| match j.join_operator {
+        J::Join(_) | J::Inner(_) | J::CrossJoin(_) => none || gives_nothing(&j.relation),
+        J::Right(_) | J::RightOuter(_) => gives_nothing(&j.relation),
+        J::FullOuter(_) => none && gives_nothing(&j.relation),
+        _ => none, // (a LEFT join keeps the rows before it)
+    }))
 }
 
 /// A scalar subquery DataFusion can't decorrelate as Postgres writes it, said another way: NULL if it reads what gives no row
@@ -2807,18 +2862,15 @@ fn split_and(e: ast::Expr, out: &mut Vec<ast::Expr>) {
     }
 }
 
-/// A query over nothing but always-empty catalog tables (psql's policies, publications…),
-/// whose SQL DataFusion may not plan: its columns' names, for an empty answer.
+/// A query whose FROM gives no row (`reads_nothing`: psql's policies, publications…), whose SQL
+/// DataFusion may not plan: its columns' names, for an empty answer.
 pub fn empty_answer(sql: &str) -> Option<Vec<String>> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
     let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
     let [ast::Statement::Query(q)] = &stmts[..] else { return None };
     fn over_empty(body: &ast::SetExpr) -> Option<&ast::Select> {
         match body {
-            ast::SetExpr::Select(sel) => {
-                let first = sel.from.first()?;
-                (gives_nothing(&first.relation) && first.joins.iter().all(|j| matches!(j.join_operator, ast::JoinOperator::Inner(_) | ast::JoinOperator::Join(_)) || gives_nothing(&j.relation))).then_some(sel.as_ref())
-            }
+            ast::SetExpr::Select(sel) => reads_nothing(sel).then_some(sel.as_ref()),
             ast::SetExpr::SetOperation { left, right, .. } => over_empty(right).and(over_empty(left)),
             ast::SetExpr::Query(q) => over_empty(&q.body),
             _ => None,
@@ -2971,6 +3023,36 @@ impl VisitorMut for Rewriter<'_> {
             }
         }
         ControlFlow::Continue(())
+    }
+
+    /// `tableoid`, a system column no table here holds, as what it says (`tableoids`): psql's `\dL` and `\dd` join comments by it,
+    /// and every query of pg_dump's lists it.
+    fn post_visit_select(&mut self, select: &mut ast::Select) -> ControlFlow<()> {
+        if !self.tableoids {
+            return ControlFlow::Continue(());
+        }
+        let read = tableoids(&select.from);
+        let says = |e: &ast::Expr| {
+            column_name(e).filter(|c| c == "tableoid")?;
+            let (_, oid) = match e {
+                ast::Expr::CompoundIdentifier(p) => read.iter().find(|(name, _)| p.len() > 1 && p[p.len() - 2].value.eq_ignore_ascii_case(name))?,
+                _ => read.first()?,
+            };
+            expr(oid)
+        };
+        for item in select.projection.iter_mut() {
+            if let ast::SelectItem::UnnamedExpr(e) = item {
+                if let Some(oid) = says(e) {
+                    *item = ast::SelectItem::ExprWithAlias { expr: oid, alias: ast::Ident::new("tableoid") };
+                }
+            }
+        }
+        crate::walk::visit_expressions_mut(select, |e| {
+            if let Some(oid) = says(e) {
+                *e = oid;
+            }
+            ControlFlow::Continue(())
+        })
     }
 
     fn pre_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {

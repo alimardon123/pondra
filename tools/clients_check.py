@@ -201,6 +201,8 @@ def psql_check(pg):
     stop = subprocess.run(["timeout", "-s", "INT", "1", "psql", "-h", "127.0.0.1", "-p", str(pg), "-U", "u", "-d", "lake", "-X", "-c",
                            "SELECT count(*) FROM range(1, 40000) a CROSS JOIN range(1, 40000) b WHERE a.value * b.value % 1000003 = 7"],
                           capture_output=True, text=True, env={**os.environ, "PGPASSWORD": PASSWORD}, timeout=120)
+    described = ("\\dp", "\\z users", "\\sv big", "\\sf twice", "\\dL", "\\dd", "\\do", "\\dF", "\\dAc", "\\d users_pkey")
+    out.update({c: psql(pg, c) for c in described})
     explained = out["EXPLAIN"] = psql(pg, "EXPLAIN SELECT id, name FROM users WHERE id < 5")
     verbose = out["EXPLAIN VERBOSE"] = psql(pg, "EXPLAIN VERBOSE SELECT id FROM users")
     checks = {
@@ -219,6 +221,9 @@ def psql_check(pg):
         "\\dv, \\dn, \\df, \\l, \\du": "public|big|view" in out["\\dv"] and "sales|" in out["\\dn"] and "twice|" in out["\\df"] and "lake|" in out["\\l"] and "u|" in out["\\du"],
         "\\d of a table in a schema, and \\d+ of a view with its definition": "tags|text[]" in psql(pg, "\\d events") and "total|double precision" in out["\\d sales.orders"]
             and "SELECT * FROM events WHERE amount > 10" in out["\\d+ big"],
+        "\\dp, \\z, \\sv, \\sf, \\d of an index; \\dL, \\dd, \\do, \\dF, \\dAc over kinds a lake has none of": not any("ERROR" in out[c] for c in described)
+            and all("public|users|table" in out[c] for c in ("\\dp", "\\z users")) and "CREATE OR REPLACE VIEW public.big" in out["\\sv big"] and "FUNCTION twice" in out["\\sf twice"]
+            and "id|bigint|yes|id" in out["\\d users_pkey"] and 'primary key, btree, for table "public.users"' in out["\\d users_pkey"],
         "\\dT+ lists the enum type mood with its labels in order; \\d shows a column's type as mood": re.search(r"public\s*\|\s*mood\s*\|\s*mood\s*\|\s*4\s*\|\s*sad\s*\n\s*ok\s*\n\s*happy\s*\|", out["\\dT+"]) is not None
             and out["\\dT+"].index("sad") < out["\\dT+"].index("ok") < out["\\dT+"].index("happy") and re.search(r"feeling\s*\|\s*mood\s*\|", out["\\d moods"]) is not None,
     }
