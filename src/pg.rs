@@ -3,8 +3,8 @@
 //! writes (CREATE TABLE, INSERT, UPDATE, DELETE) run exactly as `POST /sql` runs them. Results go
 //! out as text or binary, whichever the client asks for, a batch at a time; `$1` parameters are
 //! bound as literals. `COPY … TO STDOUT` sends a table or a query in text, CSV or binary (what the
-//! ADBC Postgres driver reads results with), `COPY … FROM STDIN` loads text or CSV (psql's
-//! `\copy`, psycopg's `cursor.copy`).
+//! ADBC Postgres driver reads results with), `COPY … FROM STDIN` loads the same three (psql's
+//! `\copy`, psycopg's `cursor.copy`, Npgsql's importer).
 //! With tokens set or users made (`users.rs`), a client signs in with SCRAM-SHA-256, as Postgres's
 //! own: a user with its password (or one of its tokens), or `reader`, `writer`, `admin` with that
 //! role's token. A user with no password sends an identity provider's token as its password, or, when
@@ -4003,8 +4003,9 @@ mod tests {
         };
         assert_eq!(read("COPY \"public\".\"Vv\" (\"Id\") FROM STDIN CSV"), ("csv".into(), "\"public\".\"Vv\"".into()));
         assert_eq!(read("COPY (SELECT 1) TO STDOUT (FORMAT \"binary\")").0, "binary");
-        let (code, words) = read("COPY t FROM STDIN BINARY");
-        assert_eq!((code.as_str(), words.contains("binary format isn't taken")), ("0A000", true), "{words}");
+        assert_eq!(read("COPY t FROM STDIN BINARY"), ("binary".into(), "t".into()));
+        let (code, words) = read("COPY t FROM STDIN (DEFAULT 'd')");
+        assert_eq!((code.as_str(), words.contains("DEFAULT option isn't taken")), ("0A000", true), "{words}");
         assert_eq!(read("COPY (SELECT 1) FROM STDIN").0, "42601");
         assert_eq!(read("COPY t FROM STDIN (FORMAT csv").0, "42601");
         assert_eq!(read("COPY t FROM STDIN (FORMAT nope)"), ("22023".into(), "COPY format \"nope\" not recognized".into()));
