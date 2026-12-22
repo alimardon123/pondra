@@ -496,32 +496,27 @@ pub struct LeanBuilds;
 
 impl LeanBuilds {
     /// `node` with what it says done below it, and on it. `gathered`: rows that `node` hands up are gathered above.
-    fn below(node: Arc<dyn ExecutionPlan>, gathered: bool) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    fn below(node: Arc<dyn ExecutionPlan>, gathered: bool) -> Result<Arc<dyn ExecutionPlan>> {
         let join = node.is::<HashJoinExec>() || node.is::<NestedLoopJoinExec>() || node.is::<CrossJoinExec>();
         let own = node.is::<AggregateExec>() || node.downcast_ref::<LeanExec>().is_some_and(|l| l.valued.is_none()); // (what it hands up names its own strings)
-        let mut changed = false;
-        let mut inputs = vec![];
-        for (i, input) in node.children().into_iter().enumerate() {
-            let input = LeanBuilds::below(input.clone(), (gathered && !own) || (join && i == 0) || node.is::<RecursiveQueryExec>())?;
-            changed |= input.transformed;
-            inputs.push(input.data);
-        }
-        let node = if changed { node.with_new_children(inputs)? } else { node };
+        let above = |i: usize| (gathered && !own) || (join && i == 0) || node.is::<RecursiveQueryExec>();
+        let inputs = node.children().into_iter().enumerate().map(|(i, input)| LeanBuilds::below(input.clone(), above(i))).collect::<Result<Vec<_>>>()?;
+        let node = if inputs.is_empty() { node } else { replace_children_if_necessary(node, inputs)? };
         Ok(match join && gathered && has_views(&node) {
-            true => Transformed::yes(Arc::new(LeanExec { input: node, valued: None })),
-            false => Transformed::new_transformed(node, changed),
+            true => Arc::new(LeanExec { input: node, valued: None }),
+            false => node,
         })
     }
 }
 
 impl PhysicalOptimizerRule for LeanBuilds {
-    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> { Ok(LeanBuilds::below(plan, false)?.data) }
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> { LeanBuilds::below(plan, false) }
     fn name(&self) -> &str { "lean_builds" }
     fn schema_check(&self) -> bool { true }
 }
 
 /// Whether `node` hands up a column of views, which name the buffers its strings are in.
-fn has_views(node: &Arc<dyn ExecutionPlan>) -> bool { node.schema().fields().iter().any(|f| matches!(f.data_type(), DataType::Utf8View | DataType::BinaryView)) }
+fn has_views(node: &Arc<dyn ExecutionPlan>) -> bool { node.schema().fields().iter().any(|f| crate::answer::holds_views(f.data_type())) }
 
 /// An aggregate that keeps every value of its group to pick from them (`keeps_every_value`: a median) is
 /// planned in one step: its rows go to their group's partition (`SinglePartitioned`) or, with no GROUP BY,

@@ -756,7 +756,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let scan = |n: i64| -> Arc<dyn ExecutionPlan> {
             let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from((0..n).collect::<Vec<_>>()))]).unwrap();
-            MemorySourceConfig::try_new_exec(&[vec![batch]], schema.clone(), None).unwrap()
+            datafusion::datasource::memory::MemorySourceConfig::try_new_exec(&[vec![batch]], schema.clone(), None).unwrap()
         };
         let over = |p: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
             let k = datafusion::physical_expr::expressions::col("k", &schema).unwrap();
