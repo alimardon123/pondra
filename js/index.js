@@ -14,7 +14,7 @@
 //   for await (const row of db.watch("events")) { … }   // new rows as they commit
 //   const top = db.table("events").filter(col("amount").gt(100)).groupBy("user").agg(col("amount").sum());
 //   for (const row of await top) …                       // a frame: a query, run when awaited (frame.js)
-import { Frame, cellCondition, literal, quote, scan } from "./frame.js";
+import { Frame, cellCondition, fromJson, literal, quote, requestJson, scan } from "./frame.js";
 
 export { Expr, Frame, Merge, all, coalesce, col, concat, concatStr, count, first, fn, last, len, lit, max, mean, median, min, nUnique, sqlExpr, sum, when } from "./frame.js";
 
@@ -171,7 +171,11 @@ const dollar = (body) => {
 
 // Rows as NDJSON. A Date goes as its UTC time without a zone, the text a TIMESTAMP reads (JSON's own
 // form would end in Z, which a TIMESTAMP has no place for).
-const ndjson = (rows) => rows.map((r) => JSON.stringify(r, function (k, v) { return this[k] instanceof Date ? this[k].toISOString().replace("T", " ").replace("Z", "") : v; })).join("\n") + "\n";
+const ndjson = (rows) => rows.map((r) => JSON.stringify(r, function (k, v) {
+  if (typeof v === "bigint") return String(v); // (`/append` reads a number's text exactly into BIGINT and DECIMAL columns: src/json_rows.rs)
+  if (typeof v === "number" && !Number.isFinite(v)) throw new Error(`${k}: ${v} has no JSON form (NaN and the infinities are not sent)`);
+  return this[k] instanceof Date ? this[k].toISOString().replace("T", " ").replace("Z", "") : v;
+})).join("\n") + "\n";
 
 /** The SQL type of a column from its values: whole numbers BIGINT, fractions and mixed numbers DOUBLE,
  * text VARCHAR, true and false BOOLEAN, dates TIMESTAMP. Nulls say nothing; a column of nothing is text. */
@@ -181,7 +185,7 @@ function typeOfColumn(name, values) {
     if (v === null || v === undefined) continue;
     if (typeof v === "number" && !Number.isFinite(v)) throw new Error(`${name}: ${v} has no JSON form (NaN and the infinities are not sent)`);
     const t = typeof v === "boolean" ? "BOOLEAN" : typeof v === "string" ? "VARCHAR" : v instanceof Date ? "TIMESTAMP"
-      : typeof v === "number" ? (Number.isSafeInteger(v) ? "BIGINT" : "DOUBLE") : null;
+      : typeof v === "bigint" ? "BIGINT" : typeof v === "number" ? (Number.isSafeInteger(v) ? "BIGINT" : "DOUBLE") : null;
     if (!t) throw new Error(`${name}: ${typeof v} values have no column type here (write text, numbers, booleans or dates)`);
     types.add(t);
   }
@@ -314,7 +318,7 @@ export class Pondra {
     // (sent again after a node went, a change is applied once. `auto-until<S>-`: S is the last moment this request may be sent again, its first send
     // plus `retrySecs`, so the node keeps its mark until then, and then the retry window: store::kept_ms)
     const path = changes ? `/sql?job=auto-until${Math.floor(Date.now() / 1000 + this.retrySecs)}-${this.producer}-${++this.jobs}` : "/sql";
-    return (await this._post(path, query, params, changes)).json();
+    return fromJson(await (await this._post(path, query, params, changes)).text());
   }
 
   /** A query's answer as the node sends it: JSON rows, or `format` "typed", "arrow" or "table". */
@@ -325,7 +329,7 @@ export class Pondra {
   /** The text of a statement, or with `params` its JSON `{ sql, params }` (`$name`s bound). */
   _post(path, query, params, again) {
     if (params === undefined || params === null) return this.request("POST", path, query, undefined, again);
-    return this.request("POST", path, JSON.stringify({ sql: query, params }), "application/json", again);
+    return this.request("POST", path, requestJson(query, params), "application/json", again);
   }
 
   /** A table (or a view) as a frame: `db.table("orders").filter(col("qty").gt(2))`. */
@@ -527,8 +531,9 @@ export class Pondra {
   /** Append rows exactly once: sent again after a lost answer, on any node, it is recognised and
    * not applied twice (for up to the connection's `retrySecs`). */
   async append(table, rows) {
+    const body = ndjson(rows); // (before the seq: refused rows take no number)
     const seq = ++this.seq;
-    return (await this.request("POST", `/append/${table}?producer=${this.producer}&seq=${seq}`, ndjson(rows), "application/x-ndjson", true)).json();
+    return (await this.request("POST", `/append/${table}?producer=${this.producer}&seq=${seq}`, body, "application/x-ndjson", true)).json();
   }
 
   /** A view others read by name, as SQL's `CREATE VIEW` and Python's `db.view` make one: `query` (SQL, or a
@@ -554,7 +559,7 @@ export class Pondra {
 
   /** The current row of one key of a keyed table, or null. */
   async lookup(table, key) {
-    const rows = await (await this.request("GET", `/lookup/${table}/${encodeURIComponent(key)}`)).json();
+    const rows = fromJson(await (await this.request("GET", `/lookup/${table}/${encodeURIComponent(key)}`)).text());
     return rows[0] ?? null;
   }
 
@@ -593,7 +598,7 @@ export class Pondra {
       rest = lines.pop();
       for (const line of lines) {
         if (!line) continue;
-        const row = JSON.parse(line);
+        const row = fromJson(line);
         if ("_after" in row && Object.keys(row).length === 1) this.position = row._after; // (a mark: where to resume)
         else yield row;
       }
@@ -605,7 +610,7 @@ export class Pondra {
    * `everyMs` (100). Leaving the loop ends it on the node.
    *   for await (const rows of db.live("SELECT region, sum(amount) AS total FROM orders GROUP BY region")) redraw(rows); */
   async *live(sql, { params = {}, everyMs } = {}) {
-    const r = await this.request("POST", "/live" + (everyMs ? `?every_ms=${everyMs}` : ""), JSON.stringify({ sql, params }), "application/json", true);
+    const r = await this.request("POST", "/live" + (everyMs ? `?every_ms=${everyMs}` : ""), requestJson(sql, params), "application/json", true);
     const decoder = new TextDecoder();
     let rest = "";
     try {
@@ -614,7 +619,7 @@ export class Pondra {
         rest = lines.pop();
         for (const line of lines) {
           if (!line.trim()) continue; // (the node's keep-alive)
-          const answer = JSON.parse(line);
+          const answer = fromJson(line);
           if (answer.error) throw new Error(answer.error);
           this.position = answer.at;
           yield answer.rows;

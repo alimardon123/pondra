@@ -54,6 +54,8 @@ function timestampText(d) {
   return `${iso.slice(0, 10)} ${iso.slice(11, 19)}${ms === "000" ? "" : `.${ms}000`}`;
 }
 
+const isBytes = (v) => v instanceof Uint8Array || v instanceof ArrayBuffer;
+
 /** A JavaScript value as a SQL literal. A whole number is an integer (write `.cast("DOUBLE")` for a
  * double); a fraction is a double, as frame.py writes Python floats. */
 export function literal(v) {
@@ -64,7 +66,26 @@ export function literal(v) {
   if (typeof v === "string") return `'${v.replaceAll("'", "''")}'`;
   if (v instanceof Date) return `TIMESTAMP '${timestampText(v)}'`;
   if (Array.isArray(v)) return `[${v.map((x) => literal(x)).join(", ")}]`;
-  throw new TypeError(`${typeof v} isn't a SQL value here: use numbers, text, true or false, Dates, arrays or null`);
+  if (isBytes(v)) return `X'${Array.from(new Uint8Array(v), (b) => b.toString(16).padStart(2, "0")).join("")}'`;
+  throw new TypeError(`${typeof v} isn't a SQL value here: use numbers, text, true or false, Dates, bytes, arrays or null`);
+}
+
+/** A statement and its `$name`s' values as JSON: what JSON has no form for (a BigInt, NaN and the infinities, bytes) as the SQL `literal` writes. */
+export const requestJson = (sql, params) => JSON.stringify({ sql, params }, function (k, v) {
+  const given = this[k]; // (as it was given: a Buffer has a JSON form of its own)
+  return typeof given === "bigint" || (typeof given === "number" && !Number.isFinite(given)) || isBytes(given) ? { sql: literal(given) } : v;
+});
+
+const BIG = /[:,[-]\d{16}/; // (a number of 16 digits or more before any point: a double's fraction, 0.3333333333333333, isn't one)
+const TOKENS = /\\.|"|-?\d[\d.eE+-]{15,400}/g;
+/** An answer's JSON, an integer past 2^53 as its digits' text (a Number would be another integer). An answer with no such number is parsed as it is. */
+export function fromJson(text) {
+  if (!BIG.test(text)) return JSON.parse(text);
+  let inside = false; // (in a string: its digits are left alone)
+  return JSON.parse(text.replace(TOKENS, (t) => {
+    if (t === '"') inside = !inside;
+    return !inside && /^-?\d+$/.test(t) && !Number.isSafeInteger(Number(t)) ? `"${t}"` : t;
+  }));
 }
 
 /** One cell's condition as SQL (`"region" = 'north'`, `"day" IS NULL`); a column's name always quoted, so a word SQL keeps
@@ -832,7 +853,7 @@ export class Frame {
 
   /** Run it: its rows, as the node's JSON gives them (a null is left out). */
   async rows() {
-    return (await this._con._send(await this.sql(), this._params)).json();
+    return fromJson(await (await this._con._send(await this.sql(), this._params)).text());
   }
 
   /** Awaiting a frame is its rows. */
