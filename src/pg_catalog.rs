@@ -455,12 +455,6 @@ struct Member {
     grants: Vec<crate::users::Grant>,
 }
 
-/// The name of the bootstrap role (oid 10, the first row of `pg_roles`); a lake user of this name is that row.
-const BOOTSTRAP: &str = "pondra";
-
-/// A role's oid: a hash of its name, or the bootstrap role's 10.
-fn role_oid(name: &str) -> u32 { if name == BOOTSTRAP { 10 } else { oid("u", name) } }
-
 /// The users and roles of the lake the caller may see. A limited caller sees what `users::principal`
 /// lets it name: itself, the roles it is a member of (and theirs), and public.
 fn members_of(all: &[(String, crate::users::User)], user: &str, whole: bool) -> Vec<Member> {
@@ -480,6 +474,10 @@ fn members_of(all: &[(String, crate::users::User)], user: &str, whole: bool) -> 
 }
 
 impl Lakes {
+    /// A role's oid: a hash of its name; the session's user is 10, Postgres's first role, whose every object is here. So the
+    /// owner pg_dump reads by it (`ALTER TABLE t OWNER TO ann`) is the user `tableowner` and `pg_get_userbyid` name.
+    fn role_oid(&self, name: &str) -> u32 { if name == self.user { 10 } else { oid("u", name) } }
+
     /// Is a schema off the search path? Its objects are shown qualified and hidden from the
     /// `pg_*_is_visible` functions. The search path is the session's (`visible`), and the session's
     /// temporary schema and `pg_catalog` are always on it.
@@ -1119,16 +1117,13 @@ fn storage(typ: u32, len: i16) -> &'static str {
 const ACL_DEFAULTS: &[(&str, &str, &str)] = &[("c", "", ""), ("r", "", "arwdDxt"), ("s", "", "rwU"), ("d", "Tc", "CTc"), ("f", "X", "X"), ("l", "U", "U"), ("L", "", "rw"), ("p", "", "sA"),
     ("n", "", "UC"), ("t", "", "C"), ("F", "", "U"), ("S", "", "U"), ("T", "U", "U")];
 
-/// The roles `pg_roles` lists, as (oid, name, superuser, login): the bootstrap role first, then the
-/// lake's users and roles the caller may see, then the session user when it is none of them (a token's
-/// user, such as `admin`).
+/// The roles `pg_roles` lists, as (oid, name, superuser, login): the session's user first, which may be no user of the
+/// lake's (a token's, such as `admin`), then the lake's other users and roles the caller may see.
 fn role_rows(l: &Lakes) -> Vec<(u32, String, bool, bool)> {
-    let mut rows = vec![(10, BOOTSTRAP.to_string(), true, true)];
-    rows.extend(l.members.iter().filter(|m| m.name != BOOTSTRAP).map(|m| (role_oid(&m.name), m.name.clone(), m.superuser, m.login)));
-    if l.user != BOOTSTRAP && !l.members.iter().any(|m| m.name == l.user) {
-        rows.push((oid("u", &l.user), l.user.clone(), l.user == "admin", true));
-    }
-    rows
+    let row = |m: &Member| (l.role_oid(&m.name), m.name.clone(), m.superuser, m.login);
+    let (own, others): (Vec<&Member>, Vec<&Member>) = l.members.iter().partition(|m| m.name == l.user);
+    let own = own.first().map_or_else(|| (l.role_oid(&l.user), l.user.clone(), l.user == "admin", true), |m| row(m));
+    std::iter::once(own).chain(others.into_iter().map(row)).collect()
 }
 
 fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, Arc<MemTable>)>> {
@@ -1371,7 +1366,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         roles.iter().filter(|r| r.3).map(|(oid, name, sup, _)| vec![s(name.clone()), o(*oid), b(*sup), b(*sup), b(false), b(false), s("********"), n(), n()]).collect());
     // Memberships: one row per role of each member, the role's oid even when the role isn't listed.
     let memberships: Vec<Vec<ScalarValue>> = l.members.iter().flat_map(|m| m.roles.iter().map(move |r| {
-        vec![o(oid("am", &format!("{}/{r}", m.name))), o(role_oid(r)), o(role_oid(&m.name)), o(owner), b(false), b(true), b(true)]
+        vec![o(oid("am", &format!("{}/{r}", m.name))), o(l.role_oid(r)), o(l.role_oid(&m.name)), o(owner), b(false), b(true), b(true)]
     })).collect();
     add!("pg_auth_members", &[("oid", OID), ("roleid", OID), ("member", OID), ("grantor", OID), ("admin_option", BOOL), ("inherit_option", BOOL), ("set_option", BOOL)], memberships);
     // (boot_val and reset_val are the setting: nothing here changes it from its default)
@@ -1867,7 +1862,7 @@ fn reg_objects(l: &Lakes, kind: &str) -> Vec<(u32, String, String, String)> {
         }
         "regnamespace" => l.schemas.iter().map(|(oid, name)| plain(*oid, "", name)).collect(),
         // (10 is the session's user, every object's owner here: `pg_get_userbyid`)
-        "regrole" => role_rows(l).iter().map(|(oid, name, ..)| plain(*oid, "", name)).chain([plain(10, "", &l.user)]).collect(),
+        "regrole" => role_rows(l).iter().map(|(oid, name, ..)| plain(*oid, "", name)).collect(),
         "regproc" | "regprocedure" => {
             use datafusion::arrow::array::AsArray;
             use datafusion::arrow::datatypes::UInt32Type;
@@ -2106,11 +2101,9 @@ fn takes(kind: &str, word: &str) -> Option<Takes> {
     Some(if grants { Takes::Definer } else { takes })
 }
 
-/// Does `scope` hold what `takes` says (None: Postgres's bootstrap superuser, which holds everything)? `granted`: on what, for a
-/// grant's; `taken`: the tables a sequence's values go into.
-fn held(scope: Option<&crate::rights::Scope>, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool, taken: &[String]) -> bool {
+/// Does `scope` hold what `takes` says? `granted`: on what, for a grant's; `taken`: the tables a sequence's values go into.
+fn held(scope: &crate::rights::Scope, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool, taken: &[String]) -> bool {
     use crate::rights::{may_scoped, Action, Object};
-    let Some(scope) = scope else { return true };
     match takes {
         Takes::Anyone => true,
         Takes::Grant(p) => granted(scope, p),
@@ -2151,11 +2144,10 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
             let words = text_arg(&a[a.len() - 1])?;
             let answer = |i: usize| -> datafusion::error::Result<Option<bool>> {
                 let scope = match who.as_ref().map(|who| who[i].as_deref()) {
-                    None => Some(&l.rights.own),
+                    None => &l.rights.own,
                     Some(None) => return Ok(None),
-                    Some(Some(user)) if user == l.user => Some(&l.rights.own),
-                    Some(Some(BOOTSTRAP)) => None,
-                    Some(Some(user)) => Some(l.rights.others.get(user).ok_or_else(|| for_datafusion(coded("42704", format!("role \"{user}\" does not exist"))))?),
+                    Some(Some(user)) if user == l.user => &l.rights.own,
+                    Some(Some(user)) => l.rights.others.get(user).ok_or_else(|| for_datafusion(coded("42704", format!("role \"{user}\" does not exist"))))?,
                 };
                 let Some(words) = words[i].as_deref() else { return Ok(None) };
                 let asked = words.split(',').map(|w| takes(kind, w).ok_or_else(|| for_datafusion(coded("22023", format!("unrecognized privilege type: \"{}\"", w.trim())))))
@@ -2204,17 +2196,13 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
     }
 }
 
-/// The roles an argument names: by name, or by oid (10 is the session's user: `role_rows`; one no role has holds what anyone
-/// does, `public`'s, as in Postgres).
+/// The roles an argument names: by name, or by oid (one no role has holds what anyone does, `public`'s, as in Postgres).
 fn role_names(l: &Lakes, a: &ArrayRef) -> datafusion::error::Result<Vec<Option<String>>> {
     if !a.data_type().is_integer() {
         return text_arg(a);
     }
     let roles = role_rows(l);
-    Ok(int_arg(a)?.into_iter().map(|oid| oid.map(|oid| match oid {
-        10 => l.user.clone(),
-        oid => roles.iter().find(|r| i64::from(r.0) == oid).map_or_else(|| "public".to_string(), |r| r.1.clone()),
-    })).collect())
+    Ok(int_arg(a)?.into_iter().map(|oid| oid.map(|oid| roles.iter().find(|r| i64::from(r.0) == oid).map_or_else(|| "public".to_string(), |r| r.1.clone()))).collect())
 }
 
 /// Shows an answer's columns of a type of `REGS` by their objects' names (`SELECT conrelid::regclass`) and its vectors as
@@ -2361,11 +2349,10 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
     for name in ["shobj_description", "pg_get_function_sqlbody", "pg_get_triggerdef", "pg_get_ruledef", "pg_get_partkeydef", "pg_get_statisticsobjdef"] {
         ctx.register_udf(udf(name, to_text, move |_, n| Ok(nulls(n))));
     }
-    // A role's oid names it. 10 is the session's user (every object's owner here, as before), and any
-    // other oid Postgres's "unknown".
-    let who = l.user.clone();
+    // A role's oid names it (10 the session's user, every object's owner: `Lakes::role_oid`), and one of none is Postgres's
+    // "unknown".
     let names: BTreeMap<u32, String> = role_rows(&l).into_iter().map(|(id, name, ..)| (id, name)).collect();
-    let named = Arc::new(move |id: i64| if id == 10 { Some(who.clone()) } else { names.get(&(id as u32)).cloned() });
+    let named = Arc::new(move |id: i64| names.get(&(id as u32)).cloned());
     let role = named.clone();
     ctx.register_udf(udf("pg_get_userbyid", to_text, move |a, n| {
         let ids = int_arg(&a[0])?;
@@ -2619,7 +2606,7 @@ fn activity(lake: &Lake, l: &Lakes, scope: &crate::rights::Scope) -> Vec<Vec<Sca
     let database = |of: &crate::rights::Scope| crate::path::current(lake, of).map(|p| p.database().to_string());
     backends.activity(scope, database).into_iter().map(|a| {
         let db = a.database.unwrap_or_else(|| crate::ddl::lake_name(lake));
-        let mut row = vec![o(l.database_oid(&db)), s(db), i4(a.pid), n(), o(role_oid(&a.user)), s(a.user), s(a.application)];
+        let mut row = vec![o(l.database_oid(&db)), s(db), i4(a.pid), n(), o(l.role_oid(&a.user)), s(a.user), s(a.application)];
         match a.seen {
             None => row.extend((0..13).map(|_| n()).chain([s("<insufficient privilege>"), n()])),
             Some(a) => {
@@ -4139,11 +4126,13 @@ mod tests {
     #[tokio::test]
     async fn roles_and_memberships() {
         let ctx = catalog().await;
-        // The lake's first user is the bootstrap role's row, and only that.
-        assert_eq!(column(&ctx, "SELECT count(*) FROM pg_roles WHERE rolname = 'pondra'").await, vec!["1"]);
+        // The session's user is role 10, whatever says so, and is listed once; every other is by its name.
+        assert_eq!(column(&ctx, "SELECT concat_ws(' ', CAST(oid AS VARCHAR), rolname, CAST(rolsuper AS VARCHAR)) FROM pg_roles ORDER BY rolname").await,
+            vec![format!("{} analyst false", oid("u", "analyst")), format!("{} pondra true", oid("u", "pondra")), "10 u false".to_string()]);
+        assert_eq!(column(&ctx, "SELECT DISTINCT rolname FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner UNION SELECT tableowner FROM pg_tables UNION SELECT pg_get_userbyid(10)").await, vec!["u"]);
         assert_eq!(column(&ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'analyst'").await, vec!["false"]);
         assert_eq!(column(&ctx, "SELECT usename FROM pg_user ORDER BY usename").await, vec!["pondra", "u"]);
-        let (analyst, u) = (oid("u", "analyst"), oid("u", "u"));
+        let (analyst, u) = (oid("u", "analyst"), 10);
         assert_eq!(column(&ctx, &format!("SELECT count(*) FROM pg_auth_members WHERE roleid = {analyst} AND member = {u}")).await, vec!["1"]);
         assert_eq!(column(&ctx, &format!("SELECT pg_get_userbyid({analyst})")).await, vec!["analyst"]);
         assert_eq!(column(&ctx, "SELECT pg_get_userbyid(999)").await, vec!["unknown (OID=999)"]);
