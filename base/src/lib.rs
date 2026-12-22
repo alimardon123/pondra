@@ -65,6 +65,7 @@ pub mod columnar;
 pub mod pg_numbers;
 // Postgres's regular expression functions over whole columns: regexp_like, regexp_match, regexp_replace and the rest, as Postgres answers.
 pub mod pg_matches;
+pub mod pg_patterns;
 // `ARRAY(SELECT …)` as a list of its query's values in its order, `{}` when it has none (DataFusion answers `[]`): `array_query::rewrite`.
 pub mod array_query;
 // Postgres's array functions that answered wrongly or were missing: remove, replace, append, prepend, length, dims, fill.

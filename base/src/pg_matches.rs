@@ -1,7 +1,7 @@
 //! Postgres's regular expression functions over whole columns (`regexp.c`): `regexp_like`, `regexp_match`, `regexp_count`,
 //! `regexp_instr`, `regexp_substr`, `regexp_replace` and `regexp_split_to_array`, and `pondra_regexp_matches`, the groups of
-//! every match (`regexp_matches` gives them as rows). Patterns are in the `regex` crate's syntax: the engine translates
-//! Postgres's first. Flags are read left to right as `parse_re_flags` reads them: the last of `i` and `c`, and the last of
+//! every match (`regexp_matches` gives them as rows). Patterns are Postgres's, translated to the `regex` crate's syntax by
+//! `pg_patterns` where each is compiled. Flags are read left to right as `parse_re_flags` reads them: the last of `i` and `c`, and the last of
 //! `s`, `n`, `m`, `p` and `w`, wins. Positions count characters from 1. An empty match counts, also right after another, and
 //! after one the search steps a character on, so `regexp_replace('a b', ' *', '-', 'g')` is `-a--b-`. A `start` is where the
 //! search begins: `^` and `\b` still see the whole text. Each (pattern, flags) is compiled once per call.
@@ -16,12 +16,13 @@ use std::sync::Arc;
 
 use crate::codes::coded;
 use crate::columnar;
+use crate::pg_patterns;
 
 /// `regexp_like`, `regexp_match`, `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_replace`, `regexp_split_to_array` and
 /// `pondra_regexp_matches`, as Postgres answers them.
 pub fn functions() -> Vec<ScalarUDF> {
     vec![
-        columnar::function("regexp_like", args(2, 3), returns_bool, like),
+        regexp_like(),
         columnar::function("regexp_match", args(2, 3), returns_list_text, matched),
         columnar::function("pondra_regexp_matches", args(2, 3), returns_list_list_text, all_matches),
         columnar::function("regexp_count", args(2, 4), returns_int, count),
@@ -30,6 +31,11 @@ pub fn functions() -> Vec<ScalarUDF> {
         columnar::function("regexp_replace", args(3, 6), returns_text, replace),
         columnar::function("regexp_split_to_array", args(2, 3), returns_list_text, split),
     ]
+}
+
+/// `regexp_like`, on its own: the analyzer writes `s ~ p` over a pattern that is not a literal as this call (`pg_regex`).
+pub fn regexp_like() -> ScalarUDF {
+    columnar::function("regexp_like", args(2, 3), returns_bool, like)
 }
 
 fn args(lo: usize, hi: usize) -> Signature {
@@ -94,12 +100,18 @@ fn invalid(e: regex::Error) -> DataFusionError {
     refuse("2201B", format!("invalid regular expression: {reason}"))
 }
 
+/// A pattern with no flags, compiled as `compile` does: what `pondra_substring` (`pg_regex`) reads its pattern with.
+pub fn default_regex(pattern: &str) -> Result<Regex> {
+    compile(pattern, parse("")?)
+}
+
+/// A pattern compiled as Postgres reads it: translated by `pg_patterns` unless it is a literal (`q`), which is the crate's.
 fn compile(pattern: &str, f: Flags) -> Result<Regex> {
     // (Postgres's regex refuses a literal text that is also expanded, `q` with `x`)
     if f.literal && f.expanded {
         return Err(refuse("2201B", "invalid regular expression: invalid argument to regex function"));
     }
-    let src = if f.literal { regex::escape(pattern) } else { pattern.to_string() };
+    let src = if f.literal { regex::escape(pattern) } else { pg_patterns::translated(pattern).unwrap_or_else(|| pattern.to_string()) };
     RegexBuilder::new(&src)
         .case_insensitive(f.icase)
         .multi_line(matches!(f.newline, Newline::Lines | Newline::Anchors))
@@ -183,15 +195,16 @@ fn walk(
     }
 }
 
-/// The `n`-th match (from 1) of `re` in `text` from `from`: the span of its group `sub` (0 is the whole match), None when
-/// there is no such match, or the group took no part, or the pattern has no such group.
+/// The `n`-th match (from 1) of `re` in `text` from `from`: the span of its group `sub` (0 is the whole match, and so is 1
+/// where the pattern has no group), None when there is no such match, or the group took no part, or the pattern has no
+/// such group.
 fn nth_span(re: &Regex, locs: &mut CaptureLocations, text: &str, from: usize, n: usize, sub: usize) -> Option<(usize, usize)> {
     let mut seen = 0usize;
     let mut out = None;
     walk(re, locs, text, from, sub > 0, |locs, s, e| {
         seen += 1;
         if seen == n {
-            out = if sub == 0 {
+            out = if sub == 0 || (sub == 1 && locs.len() == 1) {
                 Some((s, e))
             } else if sub < locs.len() {
                 locs.get(sub)
@@ -227,15 +240,16 @@ fn ints(a: &ArrayRef) -> Result<Vec<Option<i32>>> {
     let wide = if matches!(a.data_type(), DataType::Utf8) { None } else { Some(cast(a, &DataType::Int64)?) };
     let mut out = Vec::with_capacity(a.len());
     for i in 0..a.len() {
-        if a.is_null(i) {
-            out.push(None);
-            continue;
-        }
         let v = match &wide {
             Some(w) => {
-                let v = w.as_primitive::<Int64Type>().value(i);
-                Some(i32::try_from(v).map_err(|_| refuse("22003", "integer out of range"))?)
+                let w = w.as_primitive::<Int64Type>();
+                if w.is_null(i) {
+                    None
+                } else {
+                    Some(i32::try_from(w.value(i)).map_err(|_| refuse("22003", "integer out of range"))?)
+                }
             }
+            None if a.is_null(i) => None,
             None => {
                 let t = a.as_string::<i32>().value(i);
                 match t.trim().parse::<i32>() {

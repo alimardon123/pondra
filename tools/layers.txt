@@ -194,6 +194,7 @@ join_using engine
 meant engine
 pg_arrays engine
 pg_matches engine
+pg_patterns engine
 pg_numbers engine
 row_values engine
 shown engine
