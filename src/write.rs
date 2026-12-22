@@ -1897,7 +1897,7 @@ pub(crate) async fn column_added(lake: &Lake, name: &str, m: &mut TableMeta, col
 /// Whether a table holds a row now, as the node reads it.
 pub(crate) async fn holds_rows(lake: &Lake, name: &str) -> Result<bool> {
     let sql = format!("SELECT 1 FROM {} LIMIT 1", sql_name(name));
-    let ctx = crate::query::session_for(lake, &sql, "", Some(lake.visible()), &crate::auth::Principal::node().scope).await?;
+    let ctx = crate::constraints::every_row(lake, &sql, lake.visible()).await?;
     Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?.iter().any(|b| b.num_rows() > 0))
 }
 

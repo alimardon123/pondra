@@ -40,11 +40,19 @@ tokio::task_local! {
     pub static SESSION: Option<Named>;
     /// While a stored view's query is read (`stored`).
     static STORED: bool;
+    /// While the lake's own tables are read (`aside`).
+    static ASIDE: bool;
 }
 
 /// `f` reading a stored view's query (`routines::expand_stored`): its functions are the lake's alone, whatever the
 /// session made (`routines`).
 pub async fn stored<T>(f: impl std::future::Future<Output = T>) -> T { STORED.scope(true, f).await }
+
+/// `f` reading the lake's tables as they are: no temporary table or view of the session is put over one of its name. A check
+/// of a table's rows, or a rewrite's copy of them, would else read the session's rows for the table's (`constraints::every_row`).
+pub async fn aside<T>(f: impl std::future::Future<Output = T>) -> T { ASIDE.scope(true, f).await }
+
+fn put_aside() -> bool { ASIDE.try_with(|s| *s).unwrap_or(false) }
 
 /// The session a request names (`x-pondra-session`), or that of the caller whose procedure sent it. A name
 /// that isn't 8 to 128 letters, digits, - or _ is refused and says so: it is never ignored, which would leave
@@ -552,7 +560,7 @@ pub fn outlives_rollback(name: &str) -> bool { crate::txn::begun() && current().
 /// `_deleted` (`TableMeta::marker`) only if `deleted` (the statement names it), as a lake table's is read (`query::named`):
 /// `SELECT *` shows the table's own columns.
 pub fn register(ctx: &SessionContext, text: &str, sys: bool, deleted: bool) -> Result<()> {
-    let Some(n) = here() else { return Ok(()) };
+    let Some(n) = here().filter(|_| !put_aside()) else { return Ok(()) };
     let mut all = n.at.all.lock().unwrap();
     let Some(x) = all.get_mut(&n.name) else { return Ok(()) };
     x.used = Some(Instant::now());
@@ -584,7 +592,7 @@ pub fn register_as(ctx: &SessionContext, name: &str, as_name: &str) -> Result<()
 /// The session's temporary views `sql` names, and those they name. They are copied out of the sessions and looked for after
 /// it is let go, so one session's query never holds every other session's statements up.
 pub fn views(sql: &str) -> Vec<(String, String)> {
-    let Some(views) = current().and_then(|s| peek(&s, |x| (!x.views.is_empty()).then(|| x.views.clone()))) else { return vec![] };
+    let Some(views) = current().filter(|_| !put_aside()).and_then(|s| peek(&s, |x| (!x.views.is_empty()).then(|| x.views.clone()))) else { return vec![] };
     let (mut text, mut out) = (sql.to_string(), Vec::<(String, String)>::new());
     loop {
         let more: Vec<(String, String)> = views.iter().filter(|(n, _)| !out.iter().any(|(m, _)| m == *n) && mentions(&text, n)).map(|(n, v)| (n.clone(), v.clone())).collect();

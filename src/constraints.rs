@@ -206,9 +206,10 @@ pub async fn held_of(lake: &Lake, table: &str, rows: &RecordBatch, on: &[String]
 }
 
 /// The session a check reads `sql` in, as of commit `at`: every row, granted or not, the node's own scope (a key's or a
-/// constraint's check, the leader's and an ADD's, and `replace::add_key`'s rows), which no caller's grant may narrow.
+/// constraint's check, the leader's and an ADD's, and the rows an ALTER writes again, `replace::copy_rows`), which no caller's
+/// grant may narrow and no temporary table or view of the caller's may stand before (`temp::aside`).
 pub(crate) async fn every_row(lake: &Lake, sql: &str, at: u64) -> Result<datafusion::prelude::SessionContext> {
-    crate::query::session_for(lake, sql, "", Some(at), &crate::auth::Principal::node().scope).await
+    crate::temp::aside(crate::query::session_for(lake, sql, "", Some(at), &crate::auth::Principal::node().scope)).await
 }
 
 /// `sql`'s one count (its first column, a count(*)) as the node reads it as of `at` (`every_row`): 0 with no row.

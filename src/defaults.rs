@@ -326,7 +326,7 @@ async fn set_not_null(lake: &Lake, table: &str, column: &str, stored: &str, mut 
 /// NULL holds for the rows its asker may not read too, as a UNIQUE's check reads them: `constraints.rs`).
 async fn count_nulls(lake: &Lake, table: &str, column: &str) -> Result<i64> {
     let sql = format!("SELECT count(*) AS n FROM {} WHERE \"{}\" IS NULL", crate::write::sql_name(table), column.replace('"', "\"\""));
-    let ctx = crate::query::session_for(lake, &sql, "", Some(lake.visible()), &node_scope()).await?;
+    let ctx = crate::constraints::every_row(lake, &sql, lake.visible()).await?;
     let found = crate::engine::sql(&ctx, &sql).await?.collect().await?;
     Ok(found.first().and_then(|b| b.column(0).as_any().downcast_ref::<Int64Array>()).map_or(0, |a| a.value(0)))
 }
