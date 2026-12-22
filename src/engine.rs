@@ -809,6 +809,15 @@ pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -
 /// `planned_with`'s plan, in `state`.
 async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
     use datafusion::config::Dialect;
+    #[cfg(feature = "lake")]
+    let numbered = crate::seq::calls(sql).then(|| {
+        // (a sequence's numbers are taken in the order of a subquery's ORDER BY, `numbers_in_turn`: DataFusion's planner drops it)
+        let mut state = state.clone();
+        state.config_mut().options_mut().sql_parser.enable_subquery_sort_elimination = false;
+        state
+    });
+    #[cfg(feature = "lake")]
+    let state = numbered.as_ref().unwrap_or(state);
     let generic = matches!(state.config().options().sql_parser.dialect, Dialect::Generic);
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `Rewords`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)

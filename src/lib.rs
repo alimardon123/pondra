@@ -157,6 +157,8 @@ pub mod pg_bytea;
 mod lifted;
 use pondra_base::type_names; // (one name for each type, `base/src/type_names.rs`: its SqlNames lays them over DataFusion's tables of columns)
 mod one_row;
+#[cfg(feature = "lake")] mod numbers_in_turn;
+#[cfg(feature = "lake")] mod numbers_in_order;
 mod set_all;
 mod checked;
 mod optimize;

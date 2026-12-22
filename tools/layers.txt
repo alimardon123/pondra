@@ -221,6 +221,8 @@ morsels engine
 multiply engine
 once engine
 one_row engine
+numbers_in_turn engine
+numbers_in_order engine
 oom engine
 checked engine
 optimize engine
