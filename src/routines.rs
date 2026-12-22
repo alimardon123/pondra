@@ -1371,8 +1371,30 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<A
         (done.status.kind, done.status.txn) = (Some(crate::answer::Kind::new(tag)), crate::txn::word_change(word));
         return Ok(done.answer());
     }
+    if crate::txn::sent_together() && by_itself(app, sql).await? {
+        crate::txn::apart(app).await?;
+    }
     let shows = who.scope.shows_code(); // (a failed transaction's words, as its caller is told them)
     guarded(app, by.as_ref(), shows, sql, Box::pin(one_or_locked(app, sql, who, job))).await // (on the heap: procedures call procedures deep)
+}
+
+/// Does `sql`, sent with other statements and no BEGIN, commit as it goes, or not run in a transaction at all, whatever it writes
+/// (`txn::apart`, ADR-085)? What runs code (a CALL, a DO, a script's block), a statement taken one part at a time (`steps`),
+/// CHECKPOINT, VACUUM, DISCARD ALL, INSTALL and LOAD, and an installed extension's. A write is asked as it is written
+/// (`write::together`), a prepared one as the statement it is.
+async fn by_itself(app: &App, sql: &str) -> Result<bool> {
+    let ran = crate::set::executed(sql);
+    let sql = ran.as_deref().unwrap_or(sql);
+    if crate::cursors::of(sql).is_some() {
+        return Ok(false); // (DECLARE reads as a script does)
+    }
+    let mut words = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).map(str::to_lowercase);
+    let alone = match words.next().as_deref() {
+        Some("vacuum") => true,
+        Some("discard") => words.next().as_deref() == Some("all"),
+        _ => false,
+    };
+    Ok(alone || runs_procedure(sql) || several(sql) || crate::write::checkpoint(sql) || crate::extension::is(sql) || crate::statements::claimed(&app.lake, sql).await?)
 }
 
 /// `f`, a statement `sql`, as a session's transaction takes one, audited as `sql` (`audit::statement`; the gate runs

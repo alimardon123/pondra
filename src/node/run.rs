@@ -2455,4 +2455,213 @@ mod tests {
         ]).await;
         wire.close();
     }
+
+    /// A statement as a driver sends one: its Parse, its Bind and its Execute.
+    #[cfg(unix)]
+    fn step(sql: &str) -> Vec<Message> { vec![parse("", sql, &[]), bind("", ""), execute("", 0)] }
+
+    /// What the tests below write is in these: `t`, which has no key, and `k`, which has one row, 10 under its key 1.
+    #[cfg(unix)]
+    async fn written_to(wire: &mut Wire) {
+        for sql in ["CREATE TABLE t (a INT)", "CREATE TABLE k (id INT PRIMARY KEY, v INT)", "INSERT INTO k VALUES (1, 10)"] {
+            wire.sql(sql).await;
+        }
+    }
+
+    /// The statements of a Query are written together at its end, or not at all where one of them fails: in every line as
+    /// Postgres 16 answers it. A BEGIN among them takes what came before it into its transaction, a COMMIT lands it, a
+    /// ROLLBACK undoes it, and what follows either begins anew. None of them reads as in a transaction (`Z I`), nor does a word that needs one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_querys_statements_are_all_written_or_none() {
+        let mut wire = Wire::open().await;
+        written_to(&mut wire).await;
+        wire.holds([
+            (vec![query("INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); SELECT count(*) FROM t")], "C INSERT 0 1, C INSERT 0 1, T, D 2, C SELECT 1, Z I"),
+            (vec![query("INSERT INTO t VALUES (3); SELECT 1/0")], "C INSERT 0 1, E 22012, Z I"),
+            (vec![query("SELECT count(*) FROM t")], "T, D 2, C SELECT 1, Z I"),
+            (vec![query("UPDATE k SET v = 11 WHERE id = 1; INSERT INTO k VALUES (2, 20); SELECT v FROM k WHERE id = 1; INSERT INTO k VALUES (1, 0)")], "C UPDATE 1, C INSERT 0 1, T, D 11, C SELECT 1, E 23505, Z I"),
+            (vec![query("SELECT v FROM k")], "T, D 10, C SELECT 1, Z I"),
+            (vec![query("DELETE FROM k WHERE id = 1; INSERT INTO k VALUES (1, 12); INSERT INTO k VALUES (1, 13) ON CONFLICT (id) DO UPDATE SET v = excluded.v; SELECT v FROM k")], "C DELETE 1, C INSERT 0 1, C INSERT 0 1, T, D 13, C SELECT 1, Z I"),
+        ]).await;
+        // (a transaction's words among them)
+        wire.holds([
+            (vec![query("INSERT INTO t VALUES (3); BEGIN; INSERT INTO t VALUES (4)")], "C INSERT 0 1, C BEGIN, C INSERT 0 1, Z T"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            (vec![query("INSERT INTO t VALUES (3); BEGIN; SELECT 1/0")], "C INSERT 0 1, C BEGIN, E 22012, Z E"),
+            (vec![query("COMMIT")], "C ROLLBACK, Z I"),
+            (vec![query("SELECT count(*) FROM t")], "T, D 2, C SELECT 1, Z I"),
+            (vec![query("INSERT INTO t VALUES (3); COMMIT; INSERT INTO t VALUES (4); SELECT 1/0")], "C INSERT 0 1, C COMMIT, C INSERT 0 1, E 22012, Z I"),
+            (vec![query("INSERT INTO t VALUES (5); ROLLBACK; INSERT INTO t VALUES (6)")], "C INSERT 0 1, C ROLLBACK, C INSERT 0 1, Z I"),
+            (vec![query("SELECT a FROM t ORDER BY a")], "T, D 1, D 2, D 3, D 6, C SELECT 4, Z I"),
+            (vec![query("BEGIN; INSERT INTO t VALUES (7); COMMIT; INSERT INTO t VALUES (8); SELECT 1/0")], "C BEGIN, C INSERT 0 1, C COMMIT, C INSERT 0 1, E 22012, Z I"),
+            (vec![query("INSERT INTO t VALUES (8); SAVEPOINT s")], "C INSERT 0 1, E 25P01, Z I"),
+            (vec![query("INSERT INTO t VALUES (8); COMMIT AND CHAIN")], "C INSERT 0 1, E 25P01, Z I"),
+            (vec![query("INSERT INTO t VALUES (8); BEGIN ISOLATION LEVEL REPEATABLE READ")], "C INSERT 0 1, E 25001, Z I"),
+            (vec![query("INSERT INTO t VALUES (8); BEGIN READ ONLY; INSERT INTO t VALUES (9)")], "C INSERT 0 1, C BEGIN, E 25006, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            (vec![query("SELECT count(*) FROM t")], "T, D 5, C SELECT 1, Z I"),
+        ]).await;
+        // (DDL among them too)
+        wire.holds([
+            (vec![query("CREATE TABLE u (a INT); INSERT INTO u VALUES (1); CREATE INDEX ui ON u (a); SELECT count(*) FROM u")], "C CREATE TABLE, C INSERT 0 1, C CREATE INDEX, T, D 1, C SELECT 1, Z I"),
+            (vec![query("DROP TABLE u; SELECT 1/0")], "C DROP TABLE, E 22012, Z I"),
+            (vec![query("ALTER TABLE u ADD COLUMN b INT; SELECT 1/0")], "C ALTER TABLE, E 22012, Z I"),
+            (vec![query("SELECT * FROM u")], "T, D 1, C SELECT 1, Z I"),
+            (vec![query("SELECT b FROM u")], "E 42703, Z I"),
+            (vec![query("CREATE TABLE x AS SELECT 1 AS a; SELECT 1/0")], "C SELECT 1, E 22012, Z I"),
+            (vec![query("SELECT a FROM x")], "E 42P01, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// The statements of a pipeline are written together at its Sync, or not at all where one of them fails or its client goes
+    /// before it: in every line as Postgres 16 answers it. Nobody else reads them before it, and a writer of the same row waits
+    /// for it, as for any transaction's. A Query sent with no Sync before it is part of the pipeline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pipelines_statements_are_all_written_at_its_sync_or_none() {
+        let mut wire = Wire::open().await;
+        written_to(&mut wire).await;
+        let mut other = wire.beside("ann").await;
+        let sent = |all: &[&str], then: Message| [all.iter().flat_map(|sql| step(sql)).collect(), vec![then]].concat();
+        let ins = |n: u32| format!("INSERT INTO t VALUES ({n})");
+        let (three, four, again) = (ins(3), ins(4), "INSERT INTO k VALUES (1, 0)");
+        wire.holds([
+            (sent(&[&ins(1), &ins(2)], SYNC), "1, 2, C INSERT 0 1, 1, 2, C INSERT 0 1, Z I"),
+            (sent(&[&three, again, &four], SYNC), "1, 2, C INSERT 0 1, 1, 2, E 23505, Z I"),
+            (sent(&[&three, "BEGIN", &four], SYNC), "1, 2, C INSERT 0 1, 1, 2, C BEGIN, 1, 2, C INSERT 0 1, Z T"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            (vec![query("SELECT count(*) FROM t")], "T, D 2, C SELECT 1, Z I"),
+            (sent(&[&three, "COMMIT", &four, again], SYNC), "1, 2, C INSERT 0 1, 1, 2, C COMMIT, 1, 2, C INSERT 0 1, 1, 2, E 23505, Z I"),
+            (sent(&[&ins(5), "ROLLBACK", &ins(6)], SYNC), "1, 2, C INSERT 0 1, 1, 2, C ROLLBACK, 1, 2, C INSERT 0 1, Z I"),
+            (vec![query("SELECT a FROM t ORDER BY a")], "T, D 1, D 2, D 3, D 6, C SELECT 4, Z I"),
+        ]).await;
+        // (its first, answered before its Sync)
+        wire.send(&sent(&[&ins(7)], FLUSH)).await;
+        assert_eq!(wire.heard('C').await, "1, 2, C INSERT 0 1");
+        assert_eq!(other.sql("SELECT count(*) FROM t").await, ["4"]);
+        wire.holds([(vec![SYNC], "Z I")]).await;
+        assert_eq!(other.sql("SELECT count(*) FROM t").await, ["5"]);
+        for (sql, answered, left) in [("SELECT 1/0", "E 22012, Z I", "5"), ("SELECT count(*) FROM t", "T, D 6, C SELECT 1, Z I", "6")] {
+            wire.send(&sent(&[&ins(8)], FLUSH)).await;
+            assert_eq!(wire.heard('C').await, "1, 2, C INSERT 0 1");
+            wire.holds([(vec![query(sql)], answered)]).await;
+            assert_eq!(other.sql("SELECT count(*) FROM t").await, [left], "after {sql}");
+        }
+        // (a row it changed)
+        let more = "UPDATE k SET v = v + 1 WHERE id = 1";
+        wire.send(&sent(&[more], FLUSH)).await;
+        assert_eq!(wire.heard('C').await, "1, 2, C UPDATE 1");
+        other.send(&[query(more)]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        wire.holds([(vec![SYNC], "Z I")]).await;
+        assert_eq!(other.heard('Z').await, "C UPDATE 1, Z I");
+        assert_eq!(wire.sql("SELECT v FROM k").await, ["12"]);
+        // (one whose client goes: its row is free again)
+        let mut gone = wire.beside("ben").await;
+        gone.send(&sent(&[more], FLUSH)).await;
+        assert_eq!(gone.heard('C').await, "1, 2, C UPDATE 1");
+        drop(gone);
+        wire.holds([(vec![query(more)], "C UPDATE 1, Z I"), (vec![query("SELECT v FROM k")], "T, D 13, C SELECT 1, Z I")]).await;
+        wire.close();
+    }
+
+    /// What the statements sent as one wrote may be refused as it lands: a pipeline's client hears it at its Sync, a Query's
+    /// before its last CommandComplete, and nothing of them is written. (In Postgres the other CREATE waits for the first.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusal_as_they_land_ends_a_pipeline_or_a_query() {
+        let mut wire = Wire::open().await;
+        written_to(&mut wire).await;
+        let mut other = wire.beside("ann").await;
+        for (table, then, answered) in [("a", SYNC, "E 42P07, Z I"), ("b", query("SELECT 1"), "T, D 1, E 42P07, Z I")] {
+            let make = format!("CREATE TABLE {table} (a INT)");
+            wire.send(&[step("INSERT INTO t VALUES (1)"), step(&make), vec![FLUSH]].concat()).await;
+            assert_eq!((wire.heard('C').await.as_str(), wire.heard('C').await.as_str()), ("1, 2, C INSERT 0 1", "1, 2, C CREATE TABLE"));
+            other.sql(&make).await;
+            wire.holds([(vec![then], answered), (vec![query("SELECT count(*) FROM t")], "T, D 0, C SELECT 1, Z I")]).await;
+        }
+        wire.close();
+    }
+
+    /// A statement that no transaction here holds runs among others as it runs alone, never refused for them and with no notice:
+    /// what came before it lands first, and what comes after begins anew. An error after it says what stays written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_no_transaction_holds_runs_by_itself_among_others() {
+        let mut wire = Wire::open().await;
+        written_to(&mut wire).await;
+        for (sql, answered, first) in [
+            ("INSERT INTO t VALUES (1); UPDATE t SET a = 2 WHERE a = 1; INSERT INTO t VALUES (3); SELECT 1/0", "C INSERT 0 1, C UPDATE 1, C INSERT 0 1, E 22012", "2 statements"),
+            ("INSERT INTO t SELECT a + 1 FROM t; INSERT INTO t VALUES (9); SELECT 1/0", "C INSERT 0 1, C INSERT 0 1, E 22012", "statement"),
+            ("TRUNCATE t, k; INSERT INTO k VALUES (1, 10); DO LANGUAGE sql $$ INSERT INTO t VALUES (4) $$; SELECT 1/0", "C TRUNCATE TABLE, C INSERT 0 1, C DO, E 22012", "3 statements"),
+        ] {
+            let said = wire.ask(&[query(sql)]).await;
+            assert_eq!(line(&said), answered, "{sql}");
+            assert!(!said.iter().any(|(kind, _)| *kind == 'N'), "no notice: {sql}");
+            let stays = format!("what the first {first} sent with it wrote stays written: one that a transaction can't hold commits by itself, and what came before it too");
+            assert_eq!(field(&said.last().unwrap().1, "D"), stays, "{sql}");
+        }
+        assert_eq!(wire.sql("SELECT a FROM t").await, ["4"]);
+        // (a COPY's rows land as they come: what came before it does first, and stays when it fails)
+        let copied = |rows: &str| vec![query("INSERT INTO t VALUES (5); COPY t FROM STDIN; SELECT count(*) FROM t"), data(rows), DONE];
+        wire.holds([
+            (copied("6\n"), "C INSERT 0 1, G, C COPY 1, T, D 3, C SELECT 1, Z I"),
+            (copied("x\n"), "C INSERT 0 1, G, E 22P02, Z I"),
+            (vec![query("SELECT count(*) FROM t")], "T, D 4, C SELECT 1, Z I"),
+            (vec![query("CREATE TABLE s (a INT); INSERT INTO s VALUES (1); CREATE TABLE r AS SELECT a FROM s; SELECT count(*) FROM r")], "C CREATE TABLE, C INSERT 0 1, C SELECT 1, T, D 1, C SELECT 1, Z I"),
+            (vec![query("CREATE VIEW v AS SELECT a FROM s; SELECT a FROM v; DROP VIEW v")], "C CREATE VIEW, T, D 1, C SELECT 1, C DROP VIEW, Z I"),
+            (vec![query("CREATE TEMP TABLE w (a INT); INSERT INTO w VALUES (1); SELECT count(*) FROM w")], "C CREATE TABLE, C INSERT 0 1, T, D 1, C SELECT 1, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A statement sent alone pays for no transaction: by either protocol, as the last of a Query with nothing written before
+    /// it, and after reads. (A transaction's commit leaves a mark of its own, `txn:…`, which these leave none of.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_statement_sent_alone_opens_no_transaction() {
+        async fn marks(wire: &Wire) -> usize {
+            let at = crate::store::producer_key;
+            wire.door.lake().cat.scan_raw(&at("txn:"), &at("txn;")).await.unwrap().len()
+        }
+        let mut wire = Wire::open().await;
+        written_to(&mut wire).await;
+        let close = ('C', b"P\0".to_vec());
+        let ins = "INSERT INTO t VALUES (1)";
+        wire.holds([
+            (vec![query(ins)], "C INSERT 0 1, Z I"),
+            ([step(ins), vec![SYNC]].concat(), "1, 2, C INSERT 0 1, Z I"),
+            ([step(ins), vec![close, SYNC]].concat(), "1, 2, C INSERT 0 1, 3, Z I"),
+            ([step("UPDATE k SET v = 11 WHERE id = 1"), vec![SYNC]].concat(), "1, 2, C UPDATE 1, Z I"),
+            (vec![query(&format!("SELECT 1; {ins}"))], "T, D 1, C SELECT 1, C INSERT 0 1, Z I"),
+        ]).await;
+        assert_eq!(marks(&wire).await, 0);
+        wire.holds([(vec![query(&format!("{ins}; {ins}"))], "C INSERT 0 1, C INSERT 0 1, Z I")]).await;
+        assert_eq!(marks(&wire).await, 1, "two sent as one: one commit");
+        wire.close();
+    }
+
+    /// A Query is read whole before its first statement runs: one that no parser takes refuses them all, in every line as Postgres
+    /// 16 answers it, and says where in the Query it is. One that Pondra reads some way of its own is no such statement.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_query_is_read_before_its_first_statement_runs() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        wire.sql("INSERT INTO t VALUES (1)").await;
+        wire.holds([
+            (vec![query("UPDATE t SET a = 2 WHERE a = 1; SELEC 2")], "E 42601, Z I"),
+            (vec![query("CREATE TABLE x (a INT); INSERT INTO t VALUES (8")], "E 42601, Z I"),
+            (vec![query("BEGIN; SELECT 1 +")], "E 42601, Z I"),
+            (vec![query("SELECT a FROM x")], "E 42P01, Z I"),
+            (vec![query("SELECT a FROM t")], "T, D 1, C SELECT 1, Z I"),
+            (vec![query("CHECKPOINT; SELECT a FROM t")], "C CHECKPOINT, T, D 1, C SELECT 1, Z I"),
+            (vec![query("CHECKPOINT; FROM t")], "C CHECKPOINT, T, D 1, C SELECT 1, Z I"),
+        ]).await;
+        let said = wire.ask(&[query("SELECT 1; SELEC 2")]).await;
+        assert_eq!((line(&said).as_str(), field(&said[0].1, "P").as_str()), ("E 42601", "11"));
+        wire.close();
+    }
 }

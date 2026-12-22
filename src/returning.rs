@@ -208,6 +208,10 @@ async fn write(app: &App, r: &Returning, table: &str, stmt: Stmt, job: Option<St
         Stmt::InsertInto(t, ..) => crate::write::changes(&app.lake, &Stmt::Insert(t.clone(), String::new()), &by.scope).await?, // (its columns don't decide it)
         s => crate::write::changes(&app.lake, s, &by.scope).await?,
     };
+    // (sent with others and no BEGIN, whose transaction doesn't hold such a change: `write::together`)
+    if leaders.is_some() {
+        crate::txn::apart(app).await?;
+    }
     if leaders.is_some() && !crate::txn::open() {
         if let Some(j) = &job {
             if crate::txn::committed(&app.lake, j, table).await? {
@@ -231,7 +235,7 @@ async fn target(app: &App, r: &Returning, stmt: &Stmt) -> Result<(String, Schema
     if other.is_some() {
         return Err(refused("another database's table"));
     }
-    let Some(meta) = app.lake.cat.meta(&crate::store::table_key(&name)).await? else {
+    let Some(meta) = crate::write::entry_as_read(&app.lake, None, &name).await? else { // (one its transaction made too)
         return Err(crate::codes::coded("42P01", format!("no table {table} (RETURNING answers for this database's own tables)")));
     };
     let columns: Vec<(String, String)> = meta.sql_columns().into_iter().filter(|(c, _)| c != "_deleted").collect(); // (SQL's order)

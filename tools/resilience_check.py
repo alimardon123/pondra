@@ -748,6 +748,11 @@ def acks(a):
                 t, status, state, body = told(nd, "EXECUTE put(6)", session)
                 took.append(round(t, 3) if status == 200 else body[:300])
                 sent += status == 200
+                # (one that asks for itself alone: a COMMIT or a ROLLBACK where no transaction is open ends that, not the wait)
+                for i, (ask, end) in enumerate((("SET", "ROLLBACK"), ("SET LOCAL", "COMMIT")) if kind == "durable" else ()):
+                    t, status, state, body = told(nd, f"{ask} ack = 'durable'; INSERT INTO acked VALUES ({nd.port}, '{kind}', {7 + i}); {end}; SELECT 1", f"acks-{role}-script")
+                    took.append(round(t, 3) if status == 200 else body[:300])
+                    sent += status == 200
                 times[f"{role}, {kind}"] = took
                 # The same through the Postgres door: a write, a transaction's COMMIT, a COPY.
                 pg = nodes.index(nd)
@@ -784,7 +789,7 @@ def acks(a):
         fast = [t for k, v in times.items() if "default" in k for t in v]
         durable = [t for k, v in times.items() if "durable" in k for t in v]
         check("a write is acknowledged before the bucket has it (replicated: every ack under 0.2 s)", all(isinstance(t, float) and t < 0.2 for t in fast), times)
-        check("a session that asked for durable acks is answered once the bucket has each write, on the leader and a follower, a COMMIT, an EXECUTE and the Postgres door's writes, COMMIT and COPY too", all(isinstance(t, float) and t >= slow * 0.9 for t in durable), times)
+        check("a session that asked for durable acks is answered once the bucket has each write, on the leader and a follower, a COMMIT, an EXECUTE, a script that asked for itself alone and the Postgres door's writes, COMMIT and COPY too", all(isinstance(t, float) and t >= slow * 0.9 for t in durable), times)
         _, status, state, body = told(follower, "SET ack = 'replicated'", "acks-refused")
         check("a session may not ask for another mode (22023, saying what it may ask)", status != 200 and state == "22023" and "a session may ask for durable acks alone" in body, (status, state, body[:300]))
         for p in proxies:

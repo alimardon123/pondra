@@ -481,10 +481,15 @@ impl Reading {
     /// Request `sql`'s, its session's language `name` as it arrives.
     fn of(name: &str, sql: &str) -> Reading {
         let now = other(name);
-        // (in a transaction an earlier request began, its end puts back what was before it)
-        let ends = sql.contains(';').then(crate::set::language_ends).flatten();
-        let (began, kept) = ends.map_or((now, now), |(began, kept)| (other(began), other(kept)));
-        Reading { now, kept, began, points: vec![] }
+        // (in a transaction an earlier request began, its end puts back what was before it, and a savepoint what was then)
+        let several = sql.contains(';');
+        let (began, kept) = several.then(crate::set::language_ends).flatten().map_or((now, now), |(began, kept)| (other(began), other(kept)));
+        let points = if several { crate::set::language_points() } else { vec![] };
+        let points = points.into_iter().map(|(name, then)| {
+            let (now, kept) = then.map_or((began, began), |(now, kept)| (other(now), other(kept)));
+            (name, now, kept)
+        });
+        Reading { now, kept, began, points: points.collect() }
     }
 
     /// `one`, one of Pondra's own statements, is run.
@@ -943,6 +948,21 @@ pub(crate) async fn described_here(app: &App, read: &str, scope: &crate::rights:
     })
 }
 
+/// Can the run of `read`, a statement no parser takes as it was sent, only refuse it as that: a query or a write of rows whose
+/// front, expanded, no parser takes either? The Postgres door asks it of a Query's statements before the first one runs
+/// (`pg::Backend::read_ahead`). False for one that is read some way of its own, which `described_here` tells apart.
+#[cfg(feature = "doors")]
+pub(crate) async fn unreadable(app: &App, read: &str, scope: &crate::rights::Scope) -> bool {
+    let left = match writes_rows(read) {
+        true => front_of(app, read, false, scope).await.map(|one| one.map(|one| one.text).filter(|text| crate::write::parse(text).is_none() && crate::returning::of(text).is_none())),
+        false => described_here(app, read, scope).await.map(|d| if let Described::Query(text) = d { Some(text) } else { None }),
+    };
+    match left {
+        Ok(text) => text.is_some_and(|text| crate::sys::planned(&text).map_or(true, |text| crate::parsed::refuses(&text))),
+        Err(e) => matches!(e.downcast_ref::<datafusion::error::DataFusionError>(), Some(datafusion::error::DataFusionError::SQL(..))),
+    }
+}
+
 /// Changes data, the lake or a transaction (INSERT, CREATE, CALL, EXECUTE TASK, CHECKPOINT, BEGIN…) in any of `sql`'s
 /// statements: anything but a query, or a setting or variable of the session's own, and a query that moves a sequence
 /// (`nextval`, `setval`). A read door (MCP's query tool, a Flight ticket) refuses it by name, as Postgres's read-only
@@ -1262,7 +1282,7 @@ impl Session {
     /// The mark that it is answering its client (`txn::Talking`), for as long as the mark is held: a Flight answer's stream
     /// holds it (`flight::answered`), as an HTTP reply holds `talking`'s.
     #[cfg(feature = "doors")]
-    pub fn talking(&self) -> crate::txn::Talking { crate::txn::talking(self.at.clone().map(|at| temp::Named { name: self.name.clone(), at })) }
+    pub fn talking(&self) -> crate::txn::Talking { crate::txn::talking(self.at.clone().map(|at| temp::Named::new(self.name.clone(), at))) }
 
     /// How many times its temporary tables, views and settings have changed (0 for one that holds none): a query that reads
     /// them may answer otherwise once this moves.
@@ -1280,7 +1300,7 @@ impl Session {
     /// as SQL in it are then refused (`no_sql_transaction`).
     pub async fn begin(&self, app: &App) -> Result<()> { in_session(Some(self.clone()), crate::txn::protocol(app, "BEGIN")).await.map(|_| ()) }
 
-    fn named(&self) -> Option<temp::Named> { Some(temp::Named { name: self.name.clone(), at: self.at.clone()? }) }
+    fn named(&self) -> Option<temp::Named> { Some(temp::Named::new(self.name.clone(), self.at.clone()?)) }
 }
 
 /// Ends the current session's transaction as a protocol's own action (Flight SQL's EndTransaction): `word` is COMMIT or

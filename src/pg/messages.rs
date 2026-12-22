@@ -4,15 +4,18 @@
 //! connection is between two messages is said here, once: not signed in yet (`Socket`), in a transaction or out of one
 //! (`Backend::ready`: a ReadyForQuery's status is the session's own transaction's, `txn::failing`), after an error
 //! (`Pg::refused`: it fails that transaction, whatever message it answers), or in a COPY … FROM STDIN, which its client's rows,
-//! its timeout or a cancel request ends (`Pg::quiet`). What a cancel request says is heard in one place too, across the
-//! messages a COPY takes (`cancel`, in `Pg::messages`).
+//! its timeout or a cancel request ends (`Pg::quiet`). A Query's statements, and a pipeline's to its Sync, are one transaction,
+//! which their first write begins and their end lands (`Backend::landed`, `txn::together`: ADR-085). What a cancel request
+//! says is heard in one place too, across the messages a COPY takes (`cancel`, in `Pg::messages`).
 use super::*;
 use crate::landing::Landing;
 use bytes::BytesMut;
+use datafusion::error::DataFusionError;
 use futures::channel::oneshot::Receiver;
 use pgwire::api::{ConnectionHandle, DefaultClient, PgWireConnectionState as State};
 use pgwire::messages::response::{ReadyForQuery, TransactionStatus};
 use pgwire::tokio::server::{negotiate_tls, MaybeTls, PgWireMessageServerCodec};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -90,6 +93,22 @@ pub(super) struct Rest {
     query: String,
     statements: Vec<String>,
     next: usize,
+    read: VecDeque<Arc<crate::context::Context>>, // (the contexts of the next ones, which keep what they parsed to: `Backend::read_ahead`)
+    last: Option<PgWireBackendMessage>, // (its last statement's CommandComplete, held till what they wrote has landed: `Backend::landed`)
+}
+
+/// Is a Sync right behind an Execute in what came with it (`unread`), so that it was sent alone? What runs nothing (a Describe,
+/// a Close, a Flush) may stand between them. A driver writes both at once, and so a statement sent alone pays for no
+/// transaction; where the Sync isn't there yet, nothing says that no more comes before it.
+fn alone(mut unread: &[u8]) -> bool {
+    while let Some((kind, length)) = unread.split_first().and_then(|(kind, rest)| Some((*kind, i32::from_be_bytes(*rest.first_chunk()?)))) {
+        match kind {
+            b'S' => return true,
+            b'D' | b'C' | b'H' => unread = unread.get(1 + length.max(4) as usize..).unwrap_or_default(),
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// An error that ends the connection, for a client that can't be followed (08P01, protocol_violation).
@@ -250,7 +269,7 @@ impl Pg {
                     break;
                 }
                 Ok(m) => {
-                    let turn = std::pin::pin!(self.message(client, m, &mut cancel)); // (run where it is made: its few KB aren't copied into `caught`)
+                    let turn = std::pin::pin!(self.message(client, m, &unread, &mut cancel)); // (run where it is made: its few KB aren't copied into `caught`)
                     caught(turn).await
                 }
                 // (one that can't be read is dropped with what else comes before the Sync that is waited for)
@@ -310,8 +329,8 @@ impl Pg {
     }
 
     /// One message, answered as what the connection is has it. (Each answer's future is boxed where it is made: a connection
-    /// that waits for its client holds none of them.)
-    async fn message(&self, client: &mut Client, message: PgWireFrontendMessage, cancel: &mut Option<Receiver<()>>) -> PgWireResult<()> {
+    /// that waits for its client holds none of them.) `unread`: what came behind it.
+    async fn message(&self, client: &mut Client, message: PgWireFrontendMessage, unread: &[u8], cancel: &mut Option<Receiver<()>>) -> PgWireResult<()> {
         use PgWireFrontendMessage as M;
         let backend = &self.0;
         match (client.state(), message) {
@@ -325,6 +344,7 @@ impl Pg {
                 M::CopyData(d) => Box::pin(backend.copy_data(d)).await?,
                 M::CopyDone(_) => {
                     Box::pin(backend.copy_done(client)).await?;
+                    backend.ran();
                     client.set_state(State::QueryInProgress);
                     if !extended {
                         Box::pin(backend.go_on(client, cancel)).await?; // (which a cancel that came as its last rows were written stops)
@@ -348,8 +368,14 @@ impl Pg {
                     M::Describe(d) => backend.on_describe(client, d).await?,
                     M::Execute(e) => {
                         *cancel = cancel_of(client).await;
+                        if let Some(b) = &backend.block {
+                            b.begins(!alone(unread)); // (a pipeline's writes land together, at its Sync)
+                        }
                         let gone = backend.gone(client.get_ref().io.clone());
-                        unless(&backend.landing, cancel, gone, backend.on_execute(client, e)).await? // (to its last row: one read in parts too, whose rows go with it)
+                        unless(&backend.landing, cancel, gone, backend.on_execute(client, e)).await?; // (to its last row: one read in parts too, whose rows go with it)
+                        if !matches!(client.state(), State::CopyInProgress(_)) {
+                            backend.ran();
+                        }
                     }
                     M::Close(c) => backend.on_close(client, c).await?,
                     M::Flush(f) => backend.on_flush(client, f).await?,
@@ -369,10 +395,13 @@ impl Pg {
         backend.rest.lock().unwrap().take();
         backend.forgotten(client.portal_store()); // (what was done before it was stopped holds: a COMMIT's portals are gone)
         crate::temp::SESSION.sync_scope(backend.named(), || crate::txn::failed(&said(&e)));
-        if let Some(b) = &backend.block {
-            b.end(false); // (what the statements sent with it SET goes back)
-        }
         let mut info = ErrorInfo::from(e);
+        if let Some(b) = &backend.block {
+            if let Some(written) = b.written() {
+                detailed(&mut info, written);
+            }
+            b.end(false); // (what the statements sent with it wrote and SET goes back)
+        }
         if client.get_ref().left.is_some() {
             info.severity = "FATAL".into();
         }
@@ -394,8 +423,10 @@ impl Backend {
     /// The end of a message's answer: the end of its statements' implicit block (`txn::Opened`), the settings they changed
     /// (`report`), then the ReadyForQuery, whose status is the session's own transaction's (`txn::failing`), never what the
     /// messages before it would have made of it. Out of a transaction every portal ends here, as Postgres's do with theirs:
-    /// one read in part lets go of its query's turn.
+    /// one read in part lets go of its query's turn. What those statements wrote lands first (`landed`: a pipeline's here, at its
+    /// Sync, whose error it then is).
     async fn ready(&self, client: &mut Client) -> PgWireResult<()> {
+        self.landed().await?;
         let _answered = Answered(&self.taken);
         let status = match self.failing() {
             None => TransactionStatus::Idle,
@@ -415,6 +446,33 @@ impl Backend {
         Ok(())
     }
 
+    /// Lands in one commit what the statements sent as one wrote and hold (`txn::land`), before their client is told that they
+    /// are done: a Query's before its last CommandComplete, as Postgres does it, a pipeline's at its Sync. No cancel request
+    /// stops it, as none stops a COMMIT's end in Postgres. A look at a flag where they hold nothing.
+    async fn landed(&self) -> PgWireResult<()> {
+        if !self.block.as_ref().is_some_and(|b| b.open()) {
+            return Ok(());
+        }
+        // (boxed: every message's end asks, and few have any)
+        Box::pin(async {
+            // (the drain counts it, as an answer being written, and its transaction isn't idle meanwhile)
+            let (_busy, _talking) = (self.app.lake.node.drain.busy(), crate::txn::talking(self.named()));
+            let app = self.app.clone();
+            let land = crate::temp::SESSION.scope(self.named(), Box::pin(async move { crate::txn::land(&app).await }));
+            let landed = crate::panics::work(&self.app.lake.node, true, land).await;
+            let landed = landed.unwrap_or_else(|panicked| Err(anyhow::anyhow!(panicked))).map(|_| ()).map_err(self.err());
+            self.noted("COMMIT", landed).await // (refused, it is on the record: each statement there went through)
+        })
+        .await
+    }
+
+    /// The statement that ran went through (`txn::Opened::ran`).
+    fn ran(&self) {
+        if let Some(b) = &self.block {
+            b.ran();
+        }
+    }
+
     /// A simple Query: its statements one after another (`go_on`). It ends the unnamed statement and portal, as Postgres's does.
     async fn query(&self, client: &mut Client, query: String, cancel: &mut Option<Receiver<()>>) -> PgWireResult<()> {
         if self.stored.load(std::sync::atomic::Ordering::Relaxed) {
@@ -426,11 +484,64 @@ impl Backend {
             client.feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new())).await?; // (nothing but comments or blanks)
             return self.ready(client).await;
         }
+        let read = match statements.len() {
+            1 => VecDeque::new(), // (a lone one is read as it runs)
+            _ => Box::pin(self.read_ahead(&self.user_of(client), &query, &statements)).await?,
+        };
         if let Some(b) = &self.block {
             b.several(statements.len() > 1);
         }
-        *self.rest.lock().unwrap() = Some(Rest { query, statements, next: 0 });
+        *self.rest.lock().unwrap() = Some(Rest { query, statements, next: 0, read, last: None });
         self.go_on(client, cancel).await
+    }
+
+    /// Parses `statements` before the first of them runs, as Postgres parses the whole of a Query first: one that can't be read
+    /// refuses them all, and nothing of them is written (`INSERT …; SELEC 2`). What each parsed to is kept for its run, in the
+    /// context it then runs in, so none is parsed twice: for the first `parsed::SHORT` bytes of them, and up to one that may
+    /// change how what follows it is read. The rest are read as they run, as is all in another language or dialect than Pondra's.
+    async fn read_ahead(&self, user: &str, query: &str, statements: &[String]) -> PgWireResult<VecDeque<Arc<crate::context::Context>>> {
+        let (mut read, mut left) = (VecDeque::new(), crate::parsed::SHORT);
+        if self.language().is_some() || crate::temp::SESSION.sync_scope(self.named(), || crate::set::dialect().is_some()) {
+            return Ok(read);
+        }
+        for (i, q) in statements.iter().map(|q| q.trim()).enumerate() {
+            let Some(rest) = left.checked_sub(q.len()) else { break };
+            left = rest;
+            let context = crate::context::Context::new();
+            let unread = crate::temp::SESSION.scope(self.named(), Box::pin(self.unread(user, q)));
+            if let Some(e) = crate::context::carried(context.clone(), unread).await {
+                let at = crate::codes::at(&e);
+                let e = positioned(self.err()(e), |_| Some(at? + stands(query, statements, i)?));
+                return self.noted(q, Err(e)).await;
+            }
+            read.push_back(context);
+            if crate::text::contains_any_ci(q, &["language", "dialect", "install", "load", "extension"]) {
+                break;
+            }
+        }
+        Ok(read)
+    }
+
+    /// The syntax error the run of statement `q` would end in. None: it is read, or may be: a text is refused here only where
+    /// it says that it is a query or a write, or begins no statement at all, and its run would refuse it so (`unreadable`).
+    async fn unread(&self, user: &str, q: &str) -> Option<anyhow::Error> {
+        if crate::text::control(q).is_some() || crate::set::is(q) || !crate::parsed::refuses(q) {
+            return None;
+        }
+        let refused = crate::parsed::pondra(q).err()?;
+        let word = crate::text::first_word(q);
+        let reads = ["select", "with", "values"].iter().any(|w| word.eq_ignore_ascii_case(w)) || crate::statement::writes_rows(q);
+        if !reads && !refused.to_string().contains("Expected: an SQL statement") || session_command(q).is_some() || Copy::of(q).is_some() {
+            return None;
+        }
+        // (in a context of its own: what the front keeps for a run is this look's, not its run's)
+        let look = async {
+            let scope = self.signed().await.ok()?.scope;
+            let (text, ..) = self.read_for_run(q, user).await.ok()?;
+            crate::statement::unreadable(&self.app, &text, &scope).await.then_some(())
+        };
+        crate::context::scope(look).await?;
+        Some(crate::parsed::located(q, DataFusionError::SQL(Box::new(refused), None).into()))
     }
 
     /// The simple Query's statements still to run (`Rest`), to its ReadyForQuery, or to a COPY … FROM STDIN among them, whose
@@ -448,18 +559,26 @@ impl Backend {
                 *self.rest.lock().unwrap() = Some(rest);
                 return Ok(());
             }
+            self.landed().await?;
+            if let Some(last) = rest.last {
+                client.feed(last).await?;
+            }
         }
         self.ready(client).await
     }
 
     /// Runs `rest`'s statements, each answer written as its plan makes it and before the next statement runs, so what came
-    /// before an error reaches the client, as Postgres's does. True at a COPY … FROM STDIN, which waits for its client's rows.
+    /// before an error reaches the client, as Postgres's does; the last one's CommandComplete waits in `rest` (`landed`). True at
+    /// a COPY … FROM STDIN, which waits for its client's rows.
     async fn each(&self, client: &mut Client, rest: &mut Rest) -> PgWireResult<bool> {
         let user = self.user_of(client);
-        let Rest { query, statements, next } = rest;
+        let Rest { query, statements, next, read: ahead, last } = rest;
         while let Some(q) = statements.get(*next).map(|q| q.trim()) {
             let i = *next;
             *next += 1;
+            if let Some(b) = &self.block {
+                b.begins(*next < statements.len()); // (what they write lands together, at their end; a lone one's as it always has)
+            }
             let one = Box::pin(async {
                 let read = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
                 let out = match Copy::of(read) {
@@ -469,18 +588,25 @@ impl Backend {
                 // (a spot in the statement, said in the query as sent; none in a text another language's read made: E1)
                 out.map_err(|e| positioned(e, |at| Some(at? + stands(query, statements, i).filter(|_| read == q)?)))
             });
-            let answer = crate::context::scope(one).await; // (each statement in a context of its own)
+            // (each statement in a context of its own, which has its parse where it was read ahead)
+            let answer = match ahead.pop_front() {
+                Some(context) => crate::context::carried(context, one).await,
+                None => crate::context::scope(one).await,
+            };
             self.forgotten(client.portal_store()); // (before the next one runs, which drops others)
-            if self.answer(client, answer?, false).await? {
-                return Ok(true);
+            let Some(done) = self.answer(client, answer?, false).await? else { return Ok(true) };
+            self.ran();
+            match *next < statements.len() {
+                true => client.feed(done).await?,
+                false => *last = Some(done),
             }
         }
         Ok(false)
     }
 
-    /// Writes one statement's `answer` to a simple Query, or, `extended`, to an Execute (one's rows are `executed`'s to write).
-    /// True for a COPY … FROM STDIN, whose client sends its rows now.
-    pub(super) async fn answer<C>(&self, client: &mut C, answer: Response, extended: bool) -> PgWireResult<bool>
+    /// Writes one statement's `answer` to a simple Query, or, `extended`, to an Execute (one's rows are `executed`'s to write),
+    /// but for the message that ends it, which its caller writes. None for a COPY … FROM STDIN, whose client sends its rows now.
+    pub(super) async fn answer<C>(&self, client: &mut C, answer: Response, extended: bool) -> PgWireResult<Option<PgWireBackendMessage>>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         C::Error: Debug,
@@ -500,13 +626,12 @@ impl Backend {
             Response::CopyIn(asks) => {
                 client.set_state(State::CopyInProgress(extended));
                 pgwire::api::copy::send_copy_in_response(client, asks).await?;
-                return Ok(true);
+                return Ok(None);
             }
             Response::Error(e) => return Err(PgWireError::UserError(e)),
             Response::CopyBoth(_) => return Err(broken("no statement here copies both ways".into())),
         };
-        client.feed(last).await?;
-        Ok(false)
+        Ok(Some(last))
     }
 
     /// Ends once the client whose statement runs went (`io`: its socket), where that statement only reads (a COPY … TO STDOUT
@@ -575,5 +700,23 @@ mod tests {
             Ok(5)
         };
         assert!(matches!(unless(&mark, &mut Some(heard), pending(), run).await, Ok(5)), "its commit was on its way");
+    }
+
+    /// A statement is sent alone where its Sync came right behind its Execute, with nothing that runs between them.
+    #[test]
+    fn a_statement_is_sent_alone_where_its_sync_is_there() {
+        let m = |kind: u8, body: &[u8]| [&[kind][..], &(body.len() as u32 + 4).to_be_bytes(), body].concat();
+        let (sync, close, flush, parse) = (m(b'S', b""), m(b'C', b"P\0"), m(b'H', b""), m(b'P', b"\0SELECT 1\0\0\0"));
+        for (unread, said) in [
+            (vec![], false),
+            (sync.clone(), true),
+            ([&close[..], &flush, &sync].concat(), true),
+            ([&parse[..], &sync].concat(), false),
+            (sync[..4].to_vec(), false), // (its length isn't all there)
+            (close.clone(), false),
+            (close[..6].to_vec(), false),
+        ] {
+            assert_eq!(alone(&unread), said, "{unread:?}");
+        }
     }
 }

@@ -92,7 +92,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::new(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default(), text: Default::default(), fetched: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::watching(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default(), text: Default::default(), fetched: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Pg(backend, startup, self.cancel.clone()), session))
     }
@@ -162,7 +162,7 @@ struct Backend {
     running: std::sync::Mutex<Option<Arc<Found>>>, // (what a Describe found of the prepared statement running, where it told its client its columns: `Told`)
     taken: std::sync::Mutex<Option<crate::node_state::Busy>>, // (a statement taken during a stop holds its count until its message's answer is written: `Answered`, ADR-079)
     sessions: Option<Arc<crate::temp::Sessions>>, // (its node's: `named`)
-    block: Option<crate::txn::Opened>, // (its session's implicit block: what a Query's statements, or a pipeline's, leave to do at their end, `ready` and `refused`)
+    block: Option<crate::txn::Opened>, // (its session's implicit block: what a Query's statements, or a pipeline's, leave to do at their end, `ready` and `refused`, and the transaction of their writes, `landed`)
     sets: std::sync::atomic::AtomicU64, // (how many times its session's settings had changed when its client was last told: `report`)
     told: std::sync::Mutex<[Option<String>; REPORTED.len()]>, // (what it was told each of `REPORTED` is)
     marks: std::sync::atomic::AtomicUsize, // (the savepoints its transaction has, as its last word left them: `after_word`)
@@ -639,9 +639,16 @@ fn written_before(e: PgWireError, rows: u64) -> PgWireError {
         return e;
     }
     let mut info = ErrorInfo::from(e); // (pgwire's own errors have no detail to say it in: a cancel's is one)
-    let written = format!("{rows} rows before it were written: COPY commits each 32 MB of its data as it comes");
-    info.detail = Some(info.detail.take().map_or(written.clone(), |d| format!("{d} {written}")));
+    detailed(&mut info, format!("{rows} rows before it were written: COPY commits each 32 MB of its data as it comes"));
     PgWireError::UserError(Box::new(info))
+}
+
+/// Says `more` in an error's detail, after what it says already: what stays written though the error came.
+fn detailed(info: &mut ErrorInfo, more: String) {
+    info.detail = Some(match info.detail.take() {
+        Some(detail) => format!("{detail} {more}"),
+        None => more,
+    });
 }
 
 /// A COPY's error, with the line of its data that it is about as its CONTEXT, as Postgres gives it (`pg_copy::Refused`).
@@ -708,7 +715,7 @@ fn stands(query: &str, statements: &[String], i: usize) -> Option<usize> {
 
 impl Backend {
     /// This connection's session, with its node's sessions (the scope its statements run in: `temp::SESSION`).
-    fn named(&self) -> Option<crate::temp::Named> { Some(crate::temp::Named { name: self.session.clone(), at: self.sessions.clone()? }) }
+    fn named(&self) -> Option<crate::temp::Named> { Some(self.block.as_ref()?.named()) }
 
     /// Tells the client what the statements since it was last told made of the settings Postgres reports (`REPORTED`), before
     /// the ReadyForQuery that ends their message: a SET, a `set_config`, a transaction's end that put one back. The end of a
@@ -1314,6 +1321,8 @@ impl Backend {
         // transaction refuse the COPY (25006, 25P02).
         crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
         let (other, table) = crate::ddl::resolve(&self.app.lake, &placed).await.map_err(self.err())?;
+        // (sent with others and no BEGIN: its rows go to the log as they come, as they do sent alone, once what those wrote has landed)
+        crate::txn::apart(&self.app).await.map_err(self.err())?;
         if other.is_some() {
             // (another database's table: its rows go to its own leader a chunk at a time, `Writer::open`. A transaction here
             // doesn't keep them yet: into an agent's own branch it runs at once with a notice, `txn::on_branch`, step 6 piece
@@ -3079,7 +3088,12 @@ impl Backend {
         let (mut rows, ended) = match std::mem::replace(&mut *state, PortalExecutionState::Finished) {
             PortalExecutionState::Initial => match self.do_query(client, &portal, most).await? {
                 Response::Query(rows) => (rows, self.ended.lock().unwrap().take()),
-                done => return self.answer(client, done, true).await.map(|_| ()),
+                done => {
+                    if let Some(last) = self.answer(client, done, true).await? {
+                        client.feed(last).await?;
+                    }
+                    return Ok(());
+                }
             },
             PortalExecutionState::Suspended(rows) => (rows, None),
             PortalExecutionState::Finished => return Err(error("55000", format!("portal \"{}\" cannot be run", as_sent(name)))),

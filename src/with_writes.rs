@@ -248,6 +248,7 @@ pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Re
     }
     temps(w)?;
     clash(&w.parts, &reads_with_views(app, w, &who.scope).await?)?;
+    crate::txn::apart(app).await?; // (sent with others and no BEGIN: its parts land together, whatever each of them writes)
     if let (Some(j), false) = (&job, crate::txn::open()) {
         for p in &w.parts {
             if let Some(wr) = &p.write {

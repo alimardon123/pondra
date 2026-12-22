@@ -171,9 +171,9 @@ pub fn user_named(name: &str, door: &str) -> String { if door == "node" || name.
 /// The user the node's own work is (`user_named`), where no principal is at hand to ask.
 pub const NODE_USER: &str = "pondra";
 
-/// `f` as the request that makes it, for work it starts and doesn't wait for (`pondra.start`): in its session, its reads in
-/// its run's record. A spawned task keeps no task-local.
-pub fn carried<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> { caller().wrap(f) }
+/// `f` as the request that makes it, a part of its own work on a task of its own (a plan's, `oom::Tracer`): in its session, its
+/// reads in its run's record. A spawned task keeps no task-local.
+pub fn carried<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> { carrying(crate::temp::here()).wrap(f) }
 
 /// The request being served, as work it starts and doesn't wait for carries it (`spawns::Tasks::spawn_as`): its session, and
 /// its run's recorder where a run is made. Who it asks as goes with the work itself, as everywhere (a `Principal` or a `Scope`).
@@ -182,8 +182,12 @@ pub struct Carried {
     reads: Option<std::sync::Arc<std::sync::Mutex<crate::query::Reads>>>, // (`query::reading`)
 }
 
-/// The caller now, to carry into work it starts ([`Carried`]).
-pub fn caller() -> Carried { Carried { session: crate::temp::here(), reads: crate::query::READS.try_with(std::sync::Arc::clone).ok() } }
+/// The caller now, to carry into work it starts ([`Carried`]). That work is none of the statements the caller was sent with, and
+/// may outlast them: it is in no implicit block of theirs (`txn::Block`).
+pub fn caller() -> Carried { carrying(crate::temp::here().map(|n| crate::temp::Named::new(n.name, n.at))) }
+
+/// `session`, and the run's recorder now ([`Carried`]).
+fn carrying(session: Option<crate::temp::Named>) -> Carried { Carried { session, reads: crate::query::READS.try_with(std::sync::Arc::clone).ok() } }
 
 impl Carried {
     /// `f` in this caller's session, its reads in its run's record. (not an `async` fn: one that awaits the future it is given holds it twice, `spawns::leaving`)

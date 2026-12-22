@@ -1914,7 +1914,7 @@ pub(crate) async fn in_sql_order(lake: &Lake, stmt: Stmt, scope: &crate::rights:
 
 /// Table `name`'s entry as a statement of this session reads it: in `other` (an attached lake) as that lake has it; here, its
 /// transaction's own if it made the table, none if it dropped it (`txn::own_in`), else the lake's.
-async fn entry_as_read(lake: &Lake, other: Option<&Lake>, name: &str) -> Result<Option<Arc<TableMeta>>> {
+pub(crate) async fn entry_as_read(lake: &Lake, other: Option<&Lake>, name: &str) -> Result<Option<Arc<TableMeta>>> {
     if let Some(own) = other.is_none().then(|| crate::txn::own_in(lake, name)).flatten() {
         return Ok(own);
     }
@@ -2017,9 +2017,105 @@ fn undrop(sql: &str) -> Stmt {
 /// them into one per tiering round). Other INSERTs write Parquet, committed through the log as
 /// files (`adopt::file`), which the views and tasks that follow the table take as they take the
 /// log's rows.
-fn through_log(meta: &TableMeta, stmt: &Stmt) -> bool {
-    let values = |q: &str| first_word(q).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("values"));
-    !meta.key.is_empty() || matches!(stmt, Stmt::Insert(_, q) if values(q))
+fn through_log(meta: &TableMeta, stmt: &Stmt) -> bool { !meta.key.is_empty() || matches!(stmt, Stmt::Insert(_, q) if values(q)) }
+
+/// Is an INSERT's query `VALUES …`?
+fn values(query: &str) -> bool { first_word(query).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("values")) }
+
+/// A write sent to the Postgres door with others and no BEGIN (`txn::sent_together`, ADR-085): in the transaction of theirs
+/// (`txn::together`) if that can hold it, else by itself, once what they wrote so far has landed (`txn::apart`). One that is
+/// refused whatever it is sent with does neither, so its error undoes what came before it.
+/// (Boxed where it is made: a write sent alone, or in a transaction, holds none of it.)
+fn together<'a>(app: &'a crate::app::App, stmt: &'a Stmt, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        match held_together(app, stmt, by).await? {
+            Some(true) => crate::txn::together(app).await,
+            Some(false) => crate::txn::apart(app).await,
+            None => Ok(()),
+        }
+    })
+}
+
+/// Can the transaction of the statements sent with `stmt` hold it till their end (`together`), and lose nothing by it: its rows
+/// go through no more memory than they do alone, and no writer that waits for nothing (`locks::passes`) can refuse them all at
+/// their end with a change of theirs? None: it is refused either way.
+///
+/// Held: DDL a transaction keeps (`txn::kept_ddl`), an INSERT that goes through the log, and an UPDATE, DELETE or one-key upsert
+/// of a keyed table, which every such write locks its rows for. Not held: what its leader works out (`changes`: a table with no
+/// key, or an enforced UNIQUE, a MERGE of many rows), what streams as files (an INSERT … SELECT into a table with no key), a
+/// merge table's rows, which others add to with no lock, and what another lake, engine or node writes.
+async fn held_together(app: &crate::app::App, stmt: &Stmt, by: &crate::auth::Principal) -> Result<Option<bool>> {
+    let (lake, open) = (&app.lake, crate::txn::open());
+    if matches!(stmt, Stmt::Invalid(_) | Stmt::Refused(..)) {
+        return Ok(None);
+    }
+    if app.members.by_inbox() || app.members.reader() || !app.members.keeps_records() || crate::backup::frozen(lake) {
+        return Ok(Some(false)); // (as each is written, or refused, alone)
+    }
+    let query = match stmt {
+        Stmt::Insert(_, q) | Stmt::InsertInto(_, _, q) => Some(q),
+        Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) => None,
+        // (a query or a FOREIGN KEY reads the lake as it is, so what it may name lands first)
+        Stmt::Create(c) => return Ok(Some(!c.or_replace && !(open && (c.query.is_some() || crate::rules::create::references(c))) && !made_elsewhere(c, lake).await?)),
+        Stmt::AddColumn(t, ..) => return Ok(Some(alter_held(lake, t).await?)),
+        Stmt::Ddl(ds) => {
+            use crate::ddl::Ddl;
+            return Ok(match &ds[..] {
+                ds if ds.iter().any(|d| matches!(d, Ddl::DropTable { made_by: Some(_), .. })) => None, // (a CREATE TABLE … AS's own, after it failed: `Undo`)
+                [Ddl::AlterColumn { table, .. }] | [Ddl::RenameTable { name: table, .. }] => Some(alter_held(lake, table).await?),
+                [_] => Some(true),
+                ds => Some(ds.iter().all(|d| matches!(d, Ddl::DropTable { .. }))),
+            });
+        }
+        _ => return Ok(Some(false)),
+    };
+    let table = stmt.table();
+    if by.scope.own(&table).is_some() || crate::ext_names::spec(&table).is_some() || crate::ext::outside_target(lake, &table).await?.is_some() {
+        return Ok(Some(false));
+    }
+    let Ok((other, name)) = crate::ddl::resolve(lake, &table).await else { return Ok(None) };
+    if other.is_some() {
+        return Ok(Some(false));
+    }
+    if let Some(view) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await? {
+        return Ok(view.external.then_some(false)); // (a view of a folder takes an INSERT as a new file: `ext::view_write`)
+    }
+    let mut entry = entry_as_read(lake, None, &name).await?;
+    if entry.is_none() {
+        seen_here(app).await; // (a table made through another node a moment ago: as `run_listed` looks again)
+        entry = entry_as_read(lake, None, &name).await?;
+    }
+    let Some(meta) = entry else { return Ok(None) };
+    let streams = query.is_some_and(|q| meta.key.is_empty() && !values(q) && !crate::returning::asked() && by.scope.rows(&crate::rights::Privilege::Insert, &name).is_none());
+    if streams || !meta.ids || meta.kept_by().is_some() || crate::txn::renamed_there(&name) {
+        return Ok(Some(false));
+    }
+    if open && lake.cat.meta(&table_key(&name)).await?.is_none() {
+        return Ok(Some(true)); // (a table made since, which nobody else writes yet)
+    }
+    let insert = query.map(|_| Stmt::Insert(table.clone(), String::new())); // (its columns and its rows don't decide it)
+    Ok(Some(meta.merge.is_empty() && changes(lake, insert.as_ref().unwrap_or(stmt), &by.scope).await?.is_none()))
+}
+
+/// `held_together` of an ALTER of `table`. Not one renamed since, or made with a key and written since: a transaction carries
+/// that out at once. Nor one the Iceberg REST door defines too: its lock is the transaction's that keeps the ALTER (`defining`),
+/// and one that runs by itself holds its own.
+async fn alter_held(lake: &Lake, table: &str) -> Result<bool> {
+    if crate::txn::renamed_here(lake, table).await? {
+        return Ok(false);
+    }
+    let Ok((None, name)) = crate::ddl::resolve(lake, table).await else { return Ok(true) }; // (refused by its name, or another lake's: `listed_in_order`)
+    Ok(!lake.cat.meta(&table_key(&name)).await?.is_some_and(|m| door_defines(&m)))
+}
+
+/// Does another format keep the table `c` makes (`kept_format`)? No transaction makes one (`kept_refused`).
+async fn made_elsewhere(c: &ast::CreateTable, lake: &Lake) -> Result<bool> {
+    let Ok(d) = crate::rules::create::declared(c) else { return Ok(false) }; // (refused as the table is defined)
+    let format = match d.options.get("table_format") {
+        Some(f) => crate::set::table_format_named(f)?,
+        None => crate::set::table_format(lake, crate::text::split(&crate::ddl::resolve(lake, &object(&c.name)).await?.1).0).await?.0,
+    };
+    Ok(format != "pondra")
 }
 
 /// Do views or streaming tasks follow this table?
@@ -3277,6 +3373,9 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
         if let Some(out) = crate::temp::statement(app, &stmt, files, by).await? {
             return Ok(out); // (the session's own tables and views: on this node, in memory; a temporary table has no identity column)
         }
+        if crate::txn::sent_together() {
+            together(app, &stmt, by).await?;
+        }
         // (an ALTER of a table the Iceberg REST door can define: one change of it at a time. Boxed, and asked of ALTERs alone:
         // every other statement's future stays as it was)
         let altered = altered(&stmt);
@@ -3349,7 +3448,7 @@ pub(crate) async fn defining(app: &crate::app::App, tables: Vec<&str>) -> Result
 /// its DELETE of every row, kept, so its COMMIT writes them with the rest; outside one, the same in a transaction of its own
 /// (`txn::as_one`, the job naming its commit), so `TRUNCATE a, nope` empties no table. Each DELETE goes through every door's
 /// checks (`on_node_listed`: a temporary table's, a protected one's), after the caller's rights on every table were asked
-/// (`rights::may_write`).
+/// (`rights::may_write`). Sent with others and no BEGIN, it runs as outside a transaction (`txn::apart`).
 async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let all = || async {
         let mut rows = 0;
@@ -3358,7 +3457,7 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<S
         }
         Ok(j!({"rows": rows}))
     };
-    if crate::txn::open() {
+    if crate::txn::open() && !crate::txn::sent_together() {
         return all().await;
     }
     // (an own table's TRUNCATE is a snapshot of its own, which `txn::as_one` can't hold beside other tables' rows)
@@ -3367,6 +3466,7 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, job: Option<S
             return Err(TableMeta::kept_elsewhere(&o.table, &o.format, "TRUNCATE of it with other tables isn't taken yet: TRUNCATE it alone"));
         }
     }
+    crate::txn::apart(app).await?;
     Ok(crate::txn::as_one(app, job, false, all).await?.unwrap_or_else(|| j!({"duplicate": true})))
 }
 
@@ -3381,6 +3481,7 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
             told(&out); // (CREATE INDEX's, kept or IF NOT EXISTS, as at once)
             return Ok(out);
         }
+        crate::txn::apart(app).await?; // (one no transaction keeps, sent with others and no BEGIN)
     }
     // (and an agent's write to its branch, another database's table: `txn::branch_at_once`, step 6 piece 6d-2 D)
     let note = match Box::pin(crate::txn::ddl_at_once(app, &stmt)).await? {

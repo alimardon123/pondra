@@ -77,6 +77,40 @@ Postgres. The connection's status says when a transaction is open, as drivers ex
 waits and the errors are in [Transactions](/pondra/guides/change-rows/#transactions). `autocommit=True`
 makes every statement its own commit.
 
+### Several statements sent as one
+
+Several statements in one query string, and a pipeline up to its Sync, are written together or not at all, as
+in Postgres, with no `BEGIN`. If one fails, nothing of the others is written:
+
+```python
+import psycopg
+
+with psycopg.connect("host=localhost port=5432 user=admin dbname=lake", autocommit=True) as conn:
+    try:
+        conn.execute("INSERT INTO orders (id, item) VALUES (3, 'jam'); SELECT 1/0")
+    except psycopg.Error as e:
+        print(e.sqlstate)
+    print(conn.execute("SELECT count(*) FROM orders WHERE item = 'jam'").fetchone())
+```
+
+```text
+22012
+(0,)
+```
+
+A `BEGIN` among them makes what came before it part of that transaction. A `COMMIT` lands it, and a
+`ROLLBACK` undoes it. A syntax error anywhere in a query string is found before its first statement runs.
+
+A few statements can't wait for the others: they commit by themselves, and what came before them is
+committed first. An error that follows says in its `DETAIL` what stays written. They are:
+
+- `UPDATE`, `DELETE` and `MERGE` of a table without a `PRIMARY KEY` or with a `UNIQUE`, or of more than 10,000 rows
+- `INSERT … SELECT` into a table without a key
+- `COPY … FROM STDIN`, `CALL` and `DO`
+- `CREATE TABLE … AS` after another write, and views and other DDL that a transaction runs at once
+
+Over HTTP, MCP and Flight SQL each statement of a script is its own commit. Send `BEGIN; …; COMMIT` there.
+
 ## What runs
 
 | You send | Result |
@@ -100,7 +134,7 @@ makes every statement its own commit.
 A connection is a session: `CREATE TEMP TABLE`, temporary views, settings, prepared statements and
 cursors are the connection's own, and end when it closes. Its startup parameters are its settings from the first statement, and what `RESET`
 goes back to; `client_encoding`, `TimeZone`, `DateStyle` and the others Postgres reports are reported to the client as they change. So do its Python variables: `DO LANGUAGE python` blocks on one connection share
-them ([Functions and procedures](/pondra/guides/functions-and-procedures/#cells-that-share-variables)). A request with several statements, separated by `;`, runs them in order.
+them ([Functions and procedures](/pondra/guides/functions-and-procedures/#cells-that-share-variables)). A request with several statements, separated by `;`, runs them in order, as [one transaction](#several-statements-sent-as-one).
 Text is UTF-8: a client that would ask for another encoding, as `psql` does in a LATIN1 or WIN1252 locale, connects with `PGCLIENTENCODING=UTF8`, or `client_encoding=UTF8` in its connection string.
 
 ```bash
