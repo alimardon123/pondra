@@ -277,5 +277,5 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    column adapter keeps a read of a struct's field a plain `get_field` of the file's own column (`scan::Renamed::field`:
    whatever makes it the table's goes around it, never between the two), a map's key inside a struct stays a read of
    its own (`optimize::MapKeys`), which the reader refuses by the schema, and a condition a file could answer a part of
-   and be left with one the reader doesn't take stays above the scan (`TableFileFormat::applies`: a list's element beside an
-   `IS NULL`). `tests/forms/iceberg_rules.slt`, `wide_filters.slt`.
+   and be left with one the reader doesn't take stays above the scan, which reads with it too (`TableFileFormat::applies`:
+   a list's element beside an `IS NULL`). `tests/forms/iceberg_rules.slt`, `wide_filters.slt`.

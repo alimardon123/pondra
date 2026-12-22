@@ -141,6 +141,11 @@ _TRY_AGAIN = {"57P01", "57P03", "58030", "08000", "08001", "08003", "08006"}
 _GONE = "08006"  # (connection_failure: the node holding the session went)
 
 
+def _says_held(headers):
+    """Whether an answer says its node holds the connection's session (`x-pondra-session: held`)."""
+    return headers is not None and headers.get("x-pondra-session") == "held"
+
+
 class _Refused(Exception):
     """A node's answer of 400 or more, as `_call` reads it: its status, headers and body. `_Kept` and the node in
     this process (`inprocess.opener`) raise it; urllib's own HTTPError becomes one in `_send`."""
@@ -305,7 +310,9 @@ class Pondra:
         its bucket) hands the work to the next, for up to `retry_secs` (a request it may have run
         goes again only if that can't apply it twice: a query, an `append`, a single INSERT,
         UPDATE, DELETE or MERGE, sent with a job). While a node holds this connection's session —
-        a transaction, temporary tables, settings, variables — every request goes to it alone."""
+        a transaction, temporary tables, settings, variables — every request goes to it alone, and
+        says so (`x-pondra-held`): a node that no longer holds it refuses with 08006, and the session
+        is lost there, so the next statement opens a new one (its transaction may have gone)."""
         global _last
         urls = [u.strip().rstrip("/") for u in (url.split(",") if isinstance(url, str) else url) if u.strip()]
         if not (token or user or password):  # (signed in with `pondra login`: its token for this server, if it kept one)
@@ -342,26 +349,29 @@ class Pondra:
             self._http_ways = (open_, None if proxied else _Kept(context))  # (one connection a node and thread, kept open)
         return self._http_ways
 
-    def _send(self, req, stream):
+    def _send(self, req, stream, timeout=None):
         """One request, sent once: to the node in this process, or over HTTP. A node's answer of 400 or more is a
-        `_Refused`."""
+        `_Refused`. `timeout`: how long it may take (`self.timeout` if None)."""
         inproc = getattr(self, "_inproc", None)
         if inproc:  # (a node in this process answers through its router, with no socket, answers that stream too)
             return inproc(req, stream=stream)
         import urllib.error, urllib.request
+        timeout = self.timeout if timeout is None else timeout
         open_, kept = self._http()
         if kept and not stream:
-            return kept(req, timeout=self.timeout)
+            return kept(req, timeout=timeout)
         try:
             return open_(urllib.request.Request(req.full_url, data=req.data, headers=req.headers, method=req.method),
-                         timeout=None if stream else self.timeout)
+                         timeout=None if stream else timeout)
         except urllib.error.HTTPError as e:
             raise _Refused(e.code, e.headers, e.read()) from None
 
     def _call(self, method, path, body=b"", headers=None, stream=False, again=None):
         """One request. A node that is gone, or turns it away unrun, hands it to the next of
         `urls`; one that may have run it does so only if `again` (it can't be applied twice: GETs
-        unless said otherwise), until `retry_secs` have passed (see `__init__`)."""
+        unless said otherwise), until `retry_secs` have passed (see `__init__`). The node holding
+        the session gets `x-pondra-held: 1`; a refusal that says it still holds it is raised as it is,
+        and anything else that may be sent again means the session is lost (`_new_session`)."""
         h = {"x-pondra-session": self.session, **self._headers, **(headers or {})}
         if self.token:
             h["Authorization"] = f"Bearer {self.token}"
@@ -371,35 +381,42 @@ class Pondra:
             h["x-pondra-owner"] = self.owner  # (a node `connect()` started: its SQL may read files here)
         again = method == "GET" if again is None else again
         deadline, wait, tried = time.monotonic() + self.retry_secs, 0.1, 0
+        session = self.session  # (the session this request is for: a late answer changes nothing once the connection has another)
         while True:
-            url = self._held or self.url
-            req = _Request(url + path, data=body if method == "POST" else None, headers=h, method=method)
+            held = self._held  # (the node holding the session as this attempt starts)
+            url = held or self.url
+            req = _Request(url + path, data=body if method == "POST" else None, headers={**h, "x-pondra-held": "1"} if held else h, method=method)
             try:
                 r = self._send(req, stream)
                 out = r if stream else r.read()
             except _Refused as e:
                 self._reached = True
                 self._heard(e.headers)
-                self._holds(url, path, e.headers)
                 code = e.headers.get("x-pondra-sqlstate") if e.headers else None
                 at = e.headers.get("x-pondra-position") if e.headers else None
                 error = PondraError(f"{e.code}: {e.body.decode(errors='replace')}", code, e.code, int(at) if at and at.isdigit() else None)
+                self._holds(session, url, path, e.headers, error)
                 unrun = e.code == 503 and e.headers.get("retry-after") or code == "57P03"  # (stopping, or a leader cut off: it ran nothing)
                 if not (unrun or again and (e.code in (502, 504) or code in _TRY_AGAIN)):
                     raise error from None
+                if held and _says_held(e.headers):  # (the node holding it answered: what it ran or didn't is its own error)
+                    raise error from None
+                cut = False  # (it answered, so it isn't cut off)
             except OSError as e:  # (a URLError is one: a connection that failed, or a read that did)
                 unrun = isinstance(getattr(e, "reason", e), ConnectionRefusedError)  # (nobody there: it ran nothing)
                 if not (unrun or again) or not self._reached and len(self.urls) == 1:
                     raise  # (a node never reached is a wrong address or one not started: said at once)
-                error = e
+                error, cut = e, not unrun
             else:
                 self._reached = True
-                self._holds(url, path, r.headers)
+                self._holds(session, url, path, r.headers)
                 if not stream:
                     self._heard(r.headers)
                 return out
-            if self._held:  # (its session's transaction, temporary tables, settings and variables went with it)
-                self._held = None
+            if held:  # (the session's node: its transaction, temporary tables, settings and variables may have gone with it)
+                self._new_session(session)
+                if cut:  # (cut off, not refused: it may still hold the session, and its transaction, so it is told to end it)
+                    self._end_old(url, h, session)
                 raise PondraError(f"the node holding this connection's session ({url}) is gone, and its transaction, temporary tables, settings and "
                                   f"variables with it; what was sent to it last may or may not have been applied ({error})", _GONE) from None
             if time.monotonic() > deadline or getattr(self, "process", None) and self.process.poll() is not None:
@@ -410,10 +427,31 @@ class Pondra:
                 time.sleep(max(0.0, min(wait, deadline - time.monotonic())))
                 wait = min(wait * 2, 2.0)
 
-    def _holds(self, url, path, headers):
-        """Keep to this node while it holds the session (its answers to SQL say so)."""
-        if path.startswith("/sql") and headers is not None:
-            self._held = url if headers.get("x-pondra-session") == "held" else None
+    def _holds(self, session, url, path, headers, error=None):
+        """Keep to the node that holds the session. A `/sql` answer says so (`x-pondra-session: held`); a refusal
+        that doesn't say so, 08006, means it no longer holds it, so the pin goes; any other refusal leaves it. Only
+        while the connection still has `session`: a late answer doesn't undo what the app began since."""
+        if path.partition("?")[0] != "/sql" or headers is None or self.session != session:
+            return
+        if _says_held(headers):
+            self._held = url
+        elif error is None or error.sqlstate == _GONE:
+            self._held = None
+
+    def _new_session(self, session):
+        """The session is lost (its node lost it, or the lake moved): no pin, and the next statement opens a new one,
+        so an old transaction still open on a node that only couldn't be reached is not joined. Only while the
+        connection still has `session`."""
+        if self.session == session:
+            self._held = None
+            self.session = uuid.uuid4().hex
+
+    def _end_old(self, url, headers, session):
+        """Tells the node `url` to end `session`, within 2 seconds: its outcome is not waited for."""
+        try:
+            self._send(_Request(f"{url}/sessions/{session}", headers=headers, method="DELETE"), False, timeout=2)
+        except Exception:
+            pass  # (it can't be reached either: its session ends when it does, or idles)
 
     def _heard(self, headers):
         """What the statement's procedures printed (the node's `x-pondra-notices`): kept in
@@ -882,15 +920,20 @@ class Pondra:
         try:
             yield self
         except BaseException as e:
-            if getattr(e, "sqlstate", None) != _GONE:  # (its node went, and the transaction with it)
-                self._run("ROLLBACK")
+            if getattr(e, "sqlstate", None) != _GONE or self._held:  # (a node that went took the transaction with it; one that still holds it rolls it back)
+                try:
+                    self._run("ROLLBACK")
+                except Exception:
+                    pass  # (a ROLLBACK that fails doesn't hide the block's error)
             raise
         self._run("COMMIT")
 
     def save(self, target):
         """Moves a lake held in memory to `target` (a folder, or a bucket's URL) and goes on over it there:
         its tables, views, tasks and history as they are, the same connection. Statements wait while it
-        moves, and a lake that isn't in memory is refused (`ALTER DATABASE … SET LOCATION`)."""
+        moves, and a lake that isn't in memory is refused (`ALTER DATABASE … SET LOCATION`). The connection's
+        settings, temporary tables and open transaction don't move with the lake: they stay on the node that
+        held them, and the connection's session is a new one from the move on."""
         name = self._run("SELECT current_database() AS d").rows()[0]["d"].replace('"', '""')  # (SQL's quoting)
         target = os.fspath(target).replace("'", "''")
         self._run(f"ALTER DATABASE \"{name}\" SET LOCATION '{target}'")
@@ -898,6 +941,7 @@ class Pondra:
         failed = json.loads(self._call("GET", "/stats")).get("move_failed")  # (a move that failed: the lake stays in memory)
         if failed:
             raise RuntimeError(f"the lake stays in memory: {failed}")
+        self._new_session(self.session)  # (the node that held the session is gone with the move)
 
     def close(self):
         """End this connection's session (its temporary tables and views), and close the node

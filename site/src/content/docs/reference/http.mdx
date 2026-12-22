@@ -165,7 +165,11 @@ temporary tables that only that id sees, `DO LANGUAGE python` blocks that share 
 ([Functions and procedures](/pondra/guides/functions-and-procedures/#cells-that-share-variables)),
 and a transaction: `BEGIN`, then statements, then `COMMIT`, each request with the same id
 ([Transactions](/pondra/guides/change-rows/#transactions)). A node answers `x-pondra-session: held`
-while it keeps that session's state, and a client keeps to that node meanwhile.
+while it keeps that session's state, and a client keeps to that node meanwhile. Told so, send
+`x-pondra-held: 1` with each request that follows: a node that has lost the session since (it was
+started again, or the session sat idle) then refuses the request with `08006` before it runs
+anything, where without the header it would run it in a new, empty session. Start a new session id
+after that. Pondra's own clients do this for you.
 
 ```bash
 curl -s -X POST http://localhost:8080/sql -d "CREATE TABLE events (user VARCHAR, amount BIGINT)"

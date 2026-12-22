@@ -3244,8 +3244,7 @@ struct Undo(Option<(crate::app::App, String, String, crate::auth::Principal)>); 
 impl Drop for Undo {
     fn drop(&mut self) {
         let Some((app, name, job, by)) = self.0.take() else { return };
-        // (carried: the drop runs as the caller that was stopped, with its sign-in and session, which tokio still
-        // holds while a future is dropped)
+        // (as `by`, the caller that was stopped, and in its session, which tokio still holds while a future is dropped)
         let node = app.lake.node.clone();
         node.tasks.spawn_as(crate::auth::caller(), async move {
             if let Err(e) = Box::pin(on_node_as(&app, made_drop(&name, &job), None, false, &by)).await {

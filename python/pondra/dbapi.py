@@ -18,7 +18,7 @@ import json
 import re
 import time
 
-from .client import PondraError, _code, _has_arrow, connect as _connect, _error_kind
+from .client import PondraError, _GONE, _code, _has_arrow, connect as _connect, _error_kind
 
 apilevel = "2.0"
 threadsafety = 1  # threads may share this module, not a connection
@@ -138,6 +138,7 @@ def Binary(value):  # noqa: N802
 
 _BEGIN = {"READ COMMITTED": "BEGIN", "REPEATABLE READ": "BEGIN ISOLATION LEVEL REPEATABLE READ"}  # what Pondra runs
 _STARTS, _ENDS = {"begin", "start"}, {"commit", "end", "rollback", "abort"}
+_LOST = "lost"  # (`Connection._begun`: the node that held the transaction went with it; see `Connection`)
 
 
 def _first_word(sql):
@@ -289,7 +290,9 @@ class Connection:
     """A session on a node. With `autocommit` off (the default), the first statement after a commit or
     rollback is preceded by BEGIN; `commit()` and `rollback()` end the transaction, and send nothing
     when none was begun. With `autocommit` on, each statement goes alone. `isolation_level` is what
-    BEGIN starts: READ COMMITTED (the default) or REPEATABLE READ (the dialect sets it)."""
+    BEGIN starts: READ COMMITTED (the default) or REPEATABLE READ (the dialect sets it). When the node
+    that held the transaction goes, it is lost: every statement and commit() raise 25P02 until
+    rollback(), which sends nothing and ends it."""
 
     def __init__(self, client):
         self._client = client
@@ -345,6 +348,11 @@ class Connection:
         transaction's, so the commit() and rollback() that follow it agree with the node."""
         self._alive()
         word = _first_word(sql)
+        if self._begun == _LOST:
+            if word not in ("rollback", "abort"):
+                raise _error(PondraError("the transaction went with the node that held it; rollback() first", "25P02"))
+            self._begun = False  # (the node has it no more: nothing to send)
+            return {"rows": 0}  # (an outcome, as a write's: what a cursor takes)
         try:
             if word in _ENDS:
                 self._begun = False  # (a COMMIT that fails ended the transaction too)
@@ -359,6 +367,8 @@ class Connection:
             if isinstance(answer, dict) and {"columns", "rows", "total"} <= answer.keys():  # (rows, not a write's outcome)
                 answer = _typed(self._client, answer)
         except (PondraError, OSError) as e:
+            if self._begun and getattr(e, "sqlstate", None) == _GONE and self._client._held is None:
+                self._begun = _LOST  # (its node went, and the session with it, so the transaction too)
             raise _error(e) from e
         if word in _STARTS:
             self._begun = True

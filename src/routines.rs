@@ -945,8 +945,8 @@ pub fn unbound(names: &[String], why: Option<String>) -> anyhow::Error {
     if n.starts_with(|c: char| c.is_ascii_digit()) {
         return crate::codes::coded("42P02", format!("no value for {} (give it one)", names.join(", "))); // (`$1`: the request's own, never declared)
     }
-    let literal = |v: String| if v.parse::<f64>().is_ok() { v } else { quote(&v) };
-    let setting = crate::set::shown(n).map(|v| format!("; SET {n} = … made a setting, not a variable: ${n} = {} makes one", literal(v))).unwrap_or_default();
+    let written = |v: String| if v.parse::<f64>().is_ok() { v } else { quote(&v) };
+    let setting = crate::set::shown(n).map(|v| format!("; SET {n} = … made a setting, not a variable: ${n} = {} makes one", written(v))).unwrap_or_default();
     crate::codes::coded("42P02", format!("no value for {} (give it one, or declare it: DECLARE {first} = …{setting})", names.join(", "))) // (undefined_parameter)
 }
 
@@ -1908,7 +1908,7 @@ async fn run(app: &App, name: String, r: Routine, row: RecordBatch, who: Who, jo
 fn start<'a>(app: &'a App, name: &'a str, args: &'a [FunctionArg], column: &'a str, who: Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Answer>> {
     Box::pin(async move {
         // (an apply's statement can't start one: it would run after the apply ended, with the apply's
-        // admin rights and no record of it; `auth::carried` would keep both. `CALL` waits for it instead)
+        // admin rights and no record of it: its `who` keeps both. `CALL` waits for it instead)
         ensure!(!crate::protect::applying(), "an apply's statements don't start a procedure (pondra.start, START CALL): it would run after the apply ends, outside its record. CALL it, which waits for it");
         let id = crate::runs::new_id();
         let (app2, id2) = (app.clone(), id.clone());

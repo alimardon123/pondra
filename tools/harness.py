@@ -10297,9 +10297,10 @@ def temps():
     idle = _client(A.port)
     idle.sql("CREATE TEMP TABLE soon (a INT)")
     time.sleep(6.5)
-    idled = _raises_text(lambda: idle.sql("SELECT * FROM soon").rows())
-    checks["close() ends a session; so does idleness (PONDRA_SESSION_IDLE_SECS)"] = "picked" in closed and "soon" in idled
+    idled = _raised(lambda: idle.sql("SELECT * FROM soon").rows())  # (the node says the session is gone: 08006, the client's sqlstate)
+    checks["close() ends a session; so does idleness (PONDRA_SESSION_IDLE_SECS)"] = "picked" in closed and getattr(idled, "sqlstate", None) == "08006"
     _temps_typed(checks, A.port)  # (typed columns and checks, temporary views' rewrites, a Postgres connection's uuids: Postgres 16's answers)
+    _temps_held(checks)  # (the clients against a session its node holds: stub nodes, no node of ours)
     [n.kill() for n in nodes]
     ok = all(checks.values())
     print(json.dumps({"temps": checks, "ok": ok}, indent=1))
@@ -10307,6 +10308,274 @@ def temps():
         print(got, before, joined, spread, cached, shadow, unseen, no_session, lake_view, mine, gone, shown, shown_pg, closed, idled, fns)
         sys.exit(1)
     return f"temps: a session's own tables and views, every statement, on its node: all {len(checks)} checks pass"
+
+
+# A session a node holds (`x-pondra-session: held`, and `x-pondra-held: 1` from a client that was told so): the clients' side,
+# against stub nodes that answer what each check says. An answer is (status, headers, JSON text); a fourth item holds it until
+# the stub has got that many requests (so two calls can be in flight, each answered when the other has come).
+HELD = {"x-pondra-session": "held"}
+GONE = {"x-pondra-sqlstate": "08006"}
+BEGIN_HELD = (200, HELD, "{}")
+OK = (200, {}, "{}")
+
+
+class _Stub:
+    """A stub node: its `/sql` answers in order (a path that isn't `/sql` answers 200 at once), and its `log` of what it got:
+    the method, path, body, and the session and held headers. It runs in threads until `stop()`."""
+
+    def __init__(self, answers=()):
+        import http.server
+        self.answers, self.log, self.lock = list(answers), [], threading.Lock()
+        stub = self
+
+        class Door(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def answer(self):
+                body = self.rfile.read(int(self.headers.get("content-length") or 0))
+                with stub.lock:
+                    stub.log.append({"method": self.command, "path": self.path, "body": body.decode(errors="replace"),
+                                     "session": self.headers.get("x-pondra-session"), "held": self.headers.get("x-pondra-held")})
+                    canned = stub.answers.pop(0) if self.path.startswith("/sql") and stub.answers else None
+                status, headers, text, *gate = canned or (200, {}, "{}")
+                for _ in range(1000 if gate else 0):  # (held until the stub has got `gate[0]` requests, 10 s at most)
+                    if len(stub.log) >= gate[0]:
+                        break
+                    time.sleep(0.01)
+                raw = text.encode()
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            do_GET = do_POST = do_DELETE = answer
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Door)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()  # (stop() waits one poll)
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _raised(f):
+    """The exception `f` raises, or None."""
+    try:
+        f()
+    except Exception as e:
+        return e
+    return None
+
+
+JS_HELD = """
+const spec = JSON.parse(process.argv[1]);
+const { Pondra } = await import(spec.module);
+const INS = "INSERT INTO t VALUES (1)";
+const fail = (e) => ({ sqlstate: e.sqlstate ?? null, status: e.status ?? null });
+const block = async (u) => {
+  const db = new Pondra(u);
+  let err = null;
+  try { await db.transaction(async (tx) => { await tx.sql(INS); }); } catch (e) { err = fail(e); }
+  return { err, held: db.held };
+};
+const run = {
+  async "1"(u) {
+    const db = new Pondra(u);
+    await db.sql("BEGIN");
+    const s0 = db.session;
+    let err = null;
+    try { await db.sql(INS); } catch (e) { err = fail(e); }
+    return { err, held: db.held, session: db.session, s0 };
+  },
+  async "2"(u) {
+    const db = new Pondra(u);
+    await db.sql("BEGIN");
+    const s0 = db.session;
+    let err = null;
+    try { await db.sql(INS); } catch (e) { err = fail(e); }
+    const held = db.held, session = db.session;
+    await db.sql(INS);
+    return { err, held, session, s0, after: db.held };
+  },
+  async "3"(u) {
+    const db = new Pondra(u);
+    await db.sql("BEGIN");
+    const s0 = db.session;
+    let err = null;
+    try { await db.sql(INS); } catch (e) { err = fail(e); }
+    const held = db.held;
+    await db.request("GET", "/sql/pages/x");
+    const afterPage = db.held;
+    await db.sql(INS);
+    return { err, held, afterPage, s0, session: db.session };
+  },
+  "4a": block,
+  "4b": block,
+  "4c": block,
+  async "6"(u) {
+    const db = new Pondra(u);
+    await db.sql("BEGIN");
+    const s1 = db.session;
+    const first = db.sql(INS).then(() => null, fail);
+    const second = db.sql(INS).then(() => null, fail);
+    const e1 = await first;
+    await db.sql("BEGIN");
+    const s2 = db.session, held = db.held;
+    const e2 = await second;
+    return { e1, e2, s1, s2, held, now: db.session };
+  },
+};
+const out = {};
+for (const [name, u] of Object.entries(spec.urls)) out[name] = await run[name](u);
+console.log(JSON.stringify(out));
+"""
+
+
+def _temps_held(checks):
+    """The clients (Python's and JavaScript's) against a session its node holds: the pin moves only with the answers to `/sql`;
+    a refusal from the holder (its header says so) is raised once, and a 08006 that doesn't say so ends the session there, so
+    the next statement is a new session that goes nowhere else; a transaction's ROLLBACK goes unless the node lost it; the DB-API's
+    lost transaction answers 25P02 until rollback(); and a late answer for an old session changes nothing of the new one."""
+    import pondra
+    from pondra import dbapi
+    stubs = []
+
+    def pair(a=(), b=()):
+        made = _Stub(a), _Stub(b)
+        stubs.extend(made)
+        return made
+
+    try:
+        # Python, `pondra.connect` over two nodes
+        A, B = pair([BEGIN_HELD, (503, {**HELD, **GONE}, "{}")])
+        con = pondra.connect([A.url, B.url], echo=False)
+        con.sql("BEGIN")
+        s0 = con.session
+        err = _raised(lambda: con.sql("INSERT INTO t VALUES (1)"))
+        checks["Python: a refusal from the node holding the session (08006, held) is raised once, to that node, with x-pondra-held; the pin stays"] = \
+            getattr(err, "sqlstate", None) == "08006" and [x["held"] for x in A.log] == [None, "1"] and B.log == [] and con._held == A.url and con.session == s0
+
+        A, B = pair([BEGIN_HELD, (503, GONE, "{}"), OK])
+        con = pondra.connect([A.url, B.url], echo=False)
+        con.sql("BEGIN")
+        s0 = con.session
+        err = _raised(lambda: con.sql("INSERT INTO t VALUES (1)"))
+        pinned = con._held
+        con.sql("INSERT INTO t VALUES (2)")
+        checks["Python: a 08006 the node doesn't say it holds ends the session: raised, the pin goes, the next statement is a new session without x-pondra-held, and B gets nothing"] = \
+            getattr(err, "sqlstate", None) == "08006" and pinned is None and B.log == [] and con.session != s0 and \
+            A.log[-1]["session"] == con.session and A.log[-1]["held"] is None
+
+        A, B = pair([BEGIN_HELD, (429, {}, "{}"), OK, OK])
+        con = pondra.connect([A.url, B.url], echo=False)
+        con.sql("BEGIN")
+        s0 = con.session
+        err = _raised(lambda: con.sql("INSERT INTO t VALUES (1)"))
+        kept = con._held == A.url and con.session == s0 and getattr(err, "status", None) == 429
+        con._call("GET", "/sql/pages/x")
+        kept = kept and con._held == A.url
+        con.sql("INSERT INTO t VALUES (2)")
+        checks["Python: a 429 from the holder is raised and the pin stays; a page read keeps it; the next statement goes to the holder with x-pondra-held"] = \
+            kept and A.log[-1]["held"] == "1" and A.log[-1]["session"] == s0 and B.log == []
+
+        A, B = pair([BEGIN_HELD, (503, {**HELD, **GONE}, "{}"), OK])
+        con = pondra.connect([A.url, B.url], echo=False)
+
+        def block():
+            with con.transaction():
+                con.sql("INSERT INTO t VALUES (1)")
+        err = _raised(block)
+        checks["Python: a transaction whose statement the holder refuses 08006 rolls back, and the block's error is the one raised"] = \
+            getattr(err, "sqlstate", None) == "08006" and A.log[-1]["body"] == "ROLLBACK" and A.log[-1]["held"] == "1" and B.log == []
+
+        A, B = pair([BEGIN_HELD, (503, {**HELD, **GONE}, "{}"), (500, {}, "{}")])
+        con = pondra.connect([A.url, B.url], echo=False)
+        err = _raised(block)
+        checks["Python: that ROLLBACK refused too: the block's error is still the one raised"] = \
+            getattr(err, "sqlstate", None) == "08006" and A.log[-1]["body"] == "ROLLBACK"
+
+        A, B = pair([BEGIN_HELD, (503, GONE, "{}")])
+        con = pondra.connect([A.url, B.url], echo=False)
+        err = _raised(block)
+        checks["Python: a 08006 the node doesn't say it holds: no ROLLBACK is sent"] = \
+            getattr(err, "sqlstate", None) == "08006" and len(A.log) == 2 and B.log == []
+
+        # DB-API (autocommit off): a lost transaction answers 25P02 until rollback(), which sends nothing
+        A, B = pair([BEGIN_HELD, (503, GONE, "{}"), BEGIN_HELD, OK])
+        con = dbapi.connect([A.url, B.url])
+        cur = con.cursor()
+        _raised(lambda: cur.execute("INSERT INTO t VALUES (1)"))
+        n = len(A.log)
+        refused = [getattr(_raised(lambda: cur.execute("SELECT 1")), "sqlstate", None), getattr(_raised(lambda: con.commit()), "sqlstate", None)]
+        quiet = len(A.log) == n
+        con.rollback()
+        cur.execute("INSERT INTO t VALUES (2)")
+        checks["DB-API: after the transaction is lost, execute and commit raise 25P02 and send nothing; rollback() ends it, and the next statement begins again"] = \
+            refused == ["25P02", "25P02"] and quiet and len(A.log) == n + 2 and A.log[n]["body"].startswith("BEGIN") and A.log[n + 1]["body"] == "INSERT INTO t VALUES (2)"
+
+        # two calls in flight: the first's 08006 makes a new session; the second's late 08006 for the old one changes nothing
+        A, B = pair([BEGIN_HELD, (503, GONE, "{}", 3), (503, GONE, "{}", 4), BEGIN_HELD])
+        con = pondra.connect([A.url, B.url], echo=False)
+        con.sql("BEGIN")
+        s1 = con.session
+        errs = {}
+        threads = [threading.Thread(target=lambda k=k: errs.__setitem__(k, _raised(lambda: con.sql("INSERT INTO t VALUES (1)")))) for k in ("first", "second")]
+        [t.start() for t in threads]
+        threads[0].join(20)
+        con.sql("BEGIN")
+        s2, held = con.session, con._held
+        threads[1].join(20)
+        checks["Python: two calls in flight: the first's 08006 starts a new session; the second's late 08006 for the old one leaves the new BEGIN's pin and session"] = \
+            all(getattr(errs.get(k), "sqlstate", None) == "08006" for k in ("first", "second")) and s2 != s1 and con.session == s2 and held == A.url and con._held == A.url
+
+        # JavaScript, the same cases (one process, each case's own stubs); not run where there is no node
+        if shutil.which("node"):
+            cases = {"1": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}")], "2": [BEGIN_HELD, (503, GONE, "{}"), OK],
+                     "3": [BEGIN_HELD, (429, {}, "{}"), OK, OK], "4a": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}"), OK],
+                     "4b": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}"), (500, {}, "{}")], "4c": [BEGIN_HELD, (503, GONE, "{}")],
+                     "6": [BEGIN_HELD, (503, GONE, "{}", 3), (503, GONE, "{}", 4), BEGIN_HELD]}
+            js_stubs = {name: pair(answers, ()) for name, answers in cases.items()}
+            js = _temps_held_js(js_stubs)
+            o = js
+            _f = lambda x, key: (x or {}).get(key)  # (a case the client ran without raising has no error)
+            ja = {name: js_stubs[name][0] for name in cases}
+            jb = {name: js_stubs[name][1] for name in cases}
+            checks["JavaScript: a refusal from the node holding the session (08006, held) is raised once, to that node, with x-pondra-held; the pin stays"] = \
+                _f(o["1"]["err"], "sqlstate") == "08006" and [x["held"] for x in ja["1"].log] == [None, "1"] and jb["1"].log == [] and o["1"]["held"] == ja["1"].url and o["1"]["session"] == o["1"]["s0"]
+            checks["JavaScript: a 08006 the node doesn't say it holds ends the session: raised, the pin goes, the next statement is a new session without x-pondra-held, and B gets nothing"] = \
+                _f(o["2"]["err"], "sqlstate") == "08006" and o["2"]["held"] is None and o["2"]["session"] != o["2"]["s0"] and jb["2"].log == [] and \
+                ja["2"].log[-1]["session"] == o["2"]["session"] and ja["2"].log[-1]["held"] is None
+            checks["JavaScript: a 429 from the holder is raised and the pin stays; a page read keeps it; the next statement goes to the holder with x-pondra-held"] = \
+                _f(o["3"]["err"], "status") == 429 and o["3"]["held"] == ja["3"].url and o["3"]["afterPage"] == ja["3"].url and ja["3"].log[-1]["held"] == "1" and o["3"]["session"] == o["3"]["s0"]
+            checks["JavaScript: a transaction whose statement the holder refuses 08006 rolls back, and the block's error is the one raised"] = \
+                _f(o["4a"]["err"], "sqlstate") == "08006" and ja["4a"].log[-1]["body"] == "ROLLBACK" and ja["4a"].log[-1]["held"] == "1" and jb["4a"].log == []
+            checks["JavaScript: that ROLLBACK refused too: the block's error is still the one raised"] = \
+                _f(o["4b"]["err"], "sqlstate") == "08006" and ja["4b"].log[-1]["body"] == "ROLLBACK"
+            checks["JavaScript: a 08006 the node doesn't say it holds: no ROLLBACK is sent"] = \
+                _f(o["4c"]["err"], "sqlstate") == "08006" and len(ja["4c"].log) == 2 and jb["4c"].log == []
+            checks["JavaScript: two calls in flight: the first's 08006 starts a new session; the second's late 08006 for the old one leaves the new BEGIN's pin and session"] = \
+                _f(o["6"]["e1"], "sqlstate") == "08006" and _f(o["6"]["e2"], "sqlstate") == "08006" and o["6"]["s2"] != o["6"]["s1"] and o["6"]["now"] == o["6"]["s2"] and o["6"]["held"] == ja["6"].url
+    finally:
+        [s.stop() for s in stubs]
+
+
+def _temps_held_js(stubs):
+    """The JavaScript cases of `_temps_held`, run in one `node` process over the stubs (`stubs`: name -> (A, B)). Its
+    observations come back as one JSON line (a case that hangs ends the run with its timeout)."""
+    import json, subprocess, pathlib
+    spec = {"module": pathlib.Path(os.path.dirname(os.path.abspath(__file__)), "..", "js", "index.js").resolve().as_uri(),
+            "urls": {name: [a.url, b.url] for name, (a, b) in stubs.items()}}
+    r = subprocess.run(["node", "--input-type=module", "-e", JS_HELD, json.dumps(spec)], capture_output=True, text=True, timeout=120)
+    if r.returncode:
+        raise RuntimeError(r.stderr[-2000:])
+    return json.loads(r.stdout.strip().splitlines()[-1])
 
 
 def _temps_functions(checks, port, db, other):
