@@ -7118,7 +7118,7 @@ pub(crate) mod tests {
     /// The files an older build kept among a column's sources go as the entry is read; the tables stay.
     #[test]
     fn a_files_name_is_no_column_source() {
-        let raw = br#"{"columns":[["id","Int64"]],"fed":{"1":[["ext:eyJ1cmxzIjpbXX0","id"]],"2":[["ext:eyJ1cmxzIjpbXX0","mail"],["people","email"]]}}"#;
+        let raw = br#"{"columns":[["id","Int64"]],"files":[],"fed":{"1":[["ext:eyJ1cmxzIjpbXX0","id"]],"2":[["ext:eyJ1cmxzIjpbXX0","mail"],["people","email"]]}}"#;
         let meta: TableMeta = serde_json::from_slice(raw).unwrap();
         assert_eq!(meta.fed, BTreeMap::from([(2, std::collections::BTreeSet::from([("people".to_string(), "email".to_string())]))]));
         assert!(!String::from_utf8(json(&meta)).unwrap().contains("ext:"));
