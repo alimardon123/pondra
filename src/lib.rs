@@ -53,6 +53,7 @@ use pondra_base::grouping;
 use pondra_base::{array_query, balanced, extremes, interval_math, interval_text, order_keys, row_values, united};
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
+mod kept_order;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
 mod refusals;
 pub mod extension;
@@ -188,7 +189,6 @@ mod jsonb_order;
 mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)
-mod wrap_order;
 mod held;
 mod keys_below;
 mod same_names;

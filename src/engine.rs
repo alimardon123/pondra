@@ -281,7 +281,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             passes.add(p);
         }
         let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: `pondra.diff`, inline meaning's place, the expander, DuckDB's forms, a query wrapped whole keeping its order, a subquery AT (…))
-        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::meant::tree_pass(), crate::join_using::tree_pass(), crate::friendly::tree_pass(), crate::wrap_order::tree_pass(), crate::past_names::tree_pass()] {
+        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::meant::tree_pass(), crate::join_using::tree_pass(), crate::friendly::tree_pass(), crate::past_names::tree_pass()] {
             trees.add(p);
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
@@ -879,6 +879,7 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         let rewords = crate::registry::get().find::<Rewords>().map_or(&[][..], |r| &r.0[..]);
         rewords.iter().find_map(|r| r(&e, sql)).unwrap_or_else(|| anyhow::Error::new(e))
     })?;
+    let plan = crate::kept_order::kept(plan)?;
     // (read before the optimizer folds `now()` into the moment it planned at; and only for a run whose answer may be kept:
     // a write's or a transaction's plan isn't walked)
     if crate::query::recording() {
