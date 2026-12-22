@@ -2917,22 +2917,10 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             ctx.register_table(at, row)?;
         }
     }
-    // A listing leaves out a table its user may not read, but a view over it is planned against it: the table is there
-    // for the views' planning and taken out again after, unless the session has a table of that name already.
-    let mut planned_only = vec![];
-    for (name, t) in unlisted {
-        if !ctx.table_exist(table_ref(&name))? {
-            ctx.register_table(table_ref(&name), t)?;
-            planned_only.push(table_ref(&name));
-        }
-    }
     // (a listing shows what it can; and so does a session without `except`, whose caller registers that table after, as a
     // view's new rows: a view over it, only named in the query (a subquery's alias, `views::written_in`), can't be planned
     // yet, and the query fails by itself if it reads one)
-    register_views(&ctx, views, &own, !listing && except.is_empty(), listing).await?;
-    for name in planned_only.into_iter().filter(|n| !own.iter().any(|o| table_ref(o) == *n)) {
-        ctx.deregister_table(name)?;
-    }
+    register_views(&ctx, views, &own, unlisted, !listing && except.is_empty(), listing).await?;
     if listing {
         let direct = crate::ext_names::names(sql);
         for n in crate::ext_names::names(&text).into_iter().filter(|n| !direct.contains(n)) {
@@ -2952,7 +2940,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         r.other |= other;
     });
     if (listing || shows_columns(sql) || crate::friendly::showing()) && !scope.whole() {
-        shown(&ctx).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
+        shown(&ctx, &own).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
     }
     Ok(ctx)
 }
@@ -2969,8 +2957,24 @@ fn shows_columns(sql: &str) -> bool {
 /// `ctx`'s tables as a statement that shows their columns (DESCRIBE, SHOW COLUMNS, `information_schema`) shows them to a
 /// user granted some of them: one granted in part, or one it holds another privilege on, with the columns it may read
 /// (`Guarded::shown`), and so with no name of one it may not. The views over it were planned against all of its columns
-/// first (`register_views`), so a view granted whole reads what it reads.
-async fn shown(ctx: &SessionContext) -> Result<()> {
+/// first (`register_views`), so a view granted whole reads what it reads. The session's own views, `own`, were granted by
+/// nobody: each shows the columns that a query of it may read (`v AS SELECT * FROM t` told every column of `t`).
+async fn shown(ctx: &SessionContext, own: &[String]) -> Result<()> {
+    use datafusion::catalog::view::ViewTable;
+    for name in own {
+        let Ok(view) = ctx.table_provider(table_ref(name)).await else { continue }; // (one that couldn't be planned, in a listing)
+        let Some(plan) = view.downcast_ref::<ViewTable>().map(|v| v.logical_plan().clone()) else { continue };
+        if described(ctx, &plan).is_ok() {
+            continue;
+        }
+        let read = |c: &datafusion::common::Column| {
+            let one = datafusion::logical_expr::LogicalPlanBuilder::from(plan.clone()).project([Expr::Column(c.clone())]).and_then(|b| b.build());
+            one.is_ok_and(|one| described(ctx, &one).is_ok())
+        };
+        let columns = plan.schema().columns().into_iter().filter(read).map(|c| c.name).collect();
+        ctx.deregister_table(table_ref(name))?;
+        ctx.register_table(table_ref(name), Arc::new(Guarded { inner: view, name: name.clone(), columns: Some(Some(columns)), why: None, shown: false, asked: Arc::from(""), rows: None }))?;
+    }
     for c in ctx.catalog_names() {
         let Some(catalog) = ctx.catalog(&c) else { continue };
         for s in catalog.schema_names() {
@@ -3233,16 +3237,25 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
 /// Stored views over the tables `ctx` has now — again, if they are there already: a node's shares
 /// of its tables replace them (`spmd.rs`), and the views must read those. One view may use
 /// another: until none is left. A view its user may not see (`guarded`) is there for the views over it to be planned
-/// against, and taken out after, as a table is (`session`'s `unlisted`). `own`: those that are the session's temporary ones,
+/// against, and taken out after, as a table is (`unlisted`, `session`'s). `own`: those that are the session's temporary ones,
 /// which no grant names, so none is asked for: what each reads is guarded as it is anywhere (a user granted some tables was
-/// told their own view isn't there).
-pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, own: &[String], strict: bool, listing: bool) -> Result<()> {
+/// told their own view isn't there). Their user wrote them, so each is planned as a statement of its user's is, with none of
+/// what they may not see there: `v AS SELECT * FROM t` would tell them that `t` is, and its columns.
+pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, own: &[String], unlisted: Vec<(String, Arc<dyn TableProvider>)>, strict: bool, listing: bool) -> Result<()> {
     if views.is_empty() {
         return Ok(()); // (most statements name no view: the state's copy below and its drop were 0.23M instructions of each)
     }
     let scope = &crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (the session's: none, nothing)
-    let (mut failed, mut planned_only) = (None, vec![]);
+    let mut failed = None;
     let asked: Arc<str> = Arc::from(""); // (a view granted in part: its refusals name no column)
+    // (what is there for the lake's views alone; not where the session has a table of the name already)
+    let mut planned_only: Vec<(datafusion::common::TableReference, Arc<dyn TableProvider>)> = vec![];
+    for (name, t) in unlisted {
+        if !ctx.table_exist(table_ref(&name))? {
+            ctx.register_table(table_ref(&name), t.clone())?;
+            planned_only.push((table_ref(&name), t));
+        }
+    }
     // (one copy of the session's state for every view: its catalog is the session's, so each view registered is seen by
     // those planned after it. `sql` made two copies of all of it for each view: 40% of registering 100 views)
     let mut state = ctx.state();
@@ -3251,18 +3264,26 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
         let before = views.len();
         let mut left = vec![];
         for (name, sql) in views {
-            match crate::engine::view_plan(&state, &crate::sys::planned(&sql)?).await {
+            let own = own.contains(&name);
+            for (at, _) in planned_only.iter().filter(|_| own) {
+                ctx.deregister_table(at.clone())?;
+            }
+            let planned = crate::engine::view_plan(&state, &crate::sys::planned(&sql)?).await;
+            for (at, t) in planned_only.iter().filter(|_| own) {
+                ctx.register_table(at.clone(), t.clone())?;
+            }
+            match planned {
                 Ok(plan) => {
                     ctx.deregister_table(table_ref(&name))?;
+                    planned_only.retain(|(at, _)| *at != table_ref(&name)); // (the session's own view, over what it hides)
                     let view = Arc::new(datafusion::catalog::view::ViewTable::new(plan, Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
-                    let read = if own.contains(&name) { Some(view.clone() as Arc<dyn TableProvider>) } else { guarded(scope, &name, view.clone(), listing, &asked) };
-                    match read {
-                        Some(v) => ctx.register_table(table_ref(&name), v)?,
-                        None => {
-                            planned_only.push(table_ref(&name));
-                            ctx.register_table(table_ref(&name), Arc::new(Guarded { inner: view, name: name.clone(), columns: None, why: None, shown: false, asked: asked.clone(), rows: None }))?
-                        }
-                    };
+                    let read = if own { Some(view.clone() as Arc<dyn TableProvider>) } else { guarded(scope, &name, view.clone(), listing, &asked) };
+                    let read = read.unwrap_or_else(|| {
+                        let unseen: Arc<dyn TableProvider> = Arc::new(Guarded { inner: view, name: name.clone(), columns: None, why: None, shown: false, asked: asked.clone(), rows: None });
+                        planned_only.push((table_ref(&name), unseen.clone()));
+                        unseen
+                    });
+                    ctx.register_table(table_ref(&name), read)?;
                 }
                 Err(e) => {
                     failed = Some(anyhow::anyhow!("view {name}: {e}"));
@@ -3278,8 +3299,8 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
         }
         views = left;
     }
-    for name in planned_only {
-        ctx.deregister_table(name)?;
+    for (at, _) in planned_only {
+        ctx.deregister_table(at)?;
     }
     Ok(())
 }

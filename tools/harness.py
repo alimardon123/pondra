@@ -14511,12 +14511,19 @@ def users():
             if r.status == psycopg.pq.ExecStatus.COMMAND_OK:
                 r = c.pgconn.describe_prepared(b"s1")
             return [r.fname(i).decode() for i in range(r.nfields)] if r.status == psycopg.pq.ExecStatus.COMMAND_OK else f"ERROR {r.error_message.decode(errors='replace')}"
+    def pg_plan(q):  # (Postgres's JSON plan names each step's columns)
+        try:
+            with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=ann password=ann-password-1 dbname=lake", connect_timeout=10, autocommit=True) as c:
+                return json.dumps(c.execute("EXPLAIN (FORMAT JSON) " + q).fetchall())
+        except Exception as e:
+            return f"ERROR {e}"
     described = {"flight *": sql_info("SELECT * FROM sales.orders"), "flight cols": sql_info("SELECT id, item FROM sales.orders"),
+                 "pg plan *": pg_plan("SELECT * FROM sales.orders"), "pg plan cols": pg_plan("SELECT id, item FROM sales.orders"),
                  "pg *": pg_described("SELECT * FROM sales.orders"), "pg cols": pg_described("SELECT id, item FROM sales.orders"),
                  "flights": sorted(f.descriptor.path[0].decode() for f in client.list_flights(options=opts))}
     shown_info["described"] = {k: str(v)[:200] for k, v in described.items()}
-    checks["describing SELECT * of a table granted in part is refused as running it is (Flight's GetFlightInfo, Postgres's Describe), naming no column; ListFlights lists only tables read whole (M6)"] = \
-        all(str(described[k]).startswith("ERROR") and "permission denied" in str(described[k]) and "card" not in str(described[k]) for k in ("flight *", "pg *")) \
+    checks["describing SELECT * of a table granted in part is refused as running it is (Flight's GetFlightInfo, Postgres's Describe and its JSON plan), naming no column; ListFlights lists only tables read whole (M6)"] = \
+        all(str(described[k]).startswith("ERROR") and "permission denied" in str(described[k]) and "card" not in str(described[k]) for k in ("flight *", "pg *", "pg plan *")) and "item" in described["pg plan cols"] \
         and described["flight cols"] == described["pg cols"] == ["id", "item"] and "sales.orders" not in described["flights"] and "notes" in described["flights"] or described
     # Revoked and dropped: at once, on the leader and a follower
     ann_pg = psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=ann password=ann-password-1 dbname=lake", connect_timeout=10, autocommit=True)  # (open across the REVOKE and the DROP)

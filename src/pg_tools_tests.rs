@@ -542,6 +542,46 @@ mod tests {
         .await
     }
 
+    /// A session's own view asks for no grant of its own, and tells its user no more than their own statement does: it is refused
+    /// where it reads a column they may not, shows none of those, and says of a table they hold nothing on what it says of none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_users_own_view_tells_them_what_their_own_query_would() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE USER bob PASSWORD 'long enough'", "GRANT SELECT (id, item) ON orders TO bob"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let bob = crate::users::principal(&app.lake, "bob").await.unwrap();
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("bob's views".into())), async {
+                run_as(app, bob.clone(), "CREATE TEMPORARY VIEW sold AS SELECT * FROM orders").await.unwrap();
+                assert_eq!(texts(&run_as(app, bob.clone(), "SELECT item FROM sold WHERE id = 1").await.unwrap(), &[]), ["apple"]);
+                let e = run_as(app, bob.clone(), "SELECT * FROM sold").await.expect_err("it reads an amount");
+                assert_eq!(crate::codes::of(&e), "42501", "{e:#}");
+                assert_eq!(texts(&run_as(app, bob.clone(), "DESCRIBE sold").await.unwrap(), &["column_name"]), ["id", "item"]);
+                // (a view over a temporary table that is gone reads the lake's of its name: a table, a view, and none)
+                for sql in ["SELECT * FROM seen", "SELECT x FROM seen", "DESCRIBE seen"] {
+                    let mut told = vec![];
+                    for name in ["nope", "customers", "big_orders"] {
+                        for made in [format!("CREATE TEMPORARY TABLE {name} (x INT)"), format!("CREATE OR REPLACE TEMPORARY VIEW seen AS SELECT * FROM {name}"), format!("DROP TABLE {name}")] {
+                            run_as(app, bob.clone(), &made).await.unwrap_or_else(|e| panic!("{made}: {e:#}"));
+                        }
+                        let e = run_as(app, bob.clone(), sql).await.expect_err(sql);
+                        told.push((crate::codes::of(&e), format!("{e:#}").replace(name, "it")));
+                    }
+                    assert!(told.iter().all(|t| *t == told[0]), "{sql}: {told:?}");
+                }
+                // (nor does one named as a table they may not see leave that one listed, where it can't be planned itself)
+                for sql in ["CREATE TEMPORARY TABLE base (x INT)", "CREATE TEMPORARY VIEW customers AS SELECT * FROM base", "DROP TABLE base"] {
+                    run_as(app, bob.clone(), sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+                let listed = "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'customers'";
+                assert_eq!(texts(&run_as(app, bob.clone(), listed).await.unwrap(), &[]), Vec::<String>::new());
+            })
+            .await;
+        })
+        .await
+    }
+
     /// `LOCK TABLE` asks what Postgres asks of each table: that it is there, that it is no sequence, and what its asker holds on
     /// it: SELECT locks it in ACCESS SHARE alone, a write's privilege in the three modes that are taken (Postgres 16's
     /// `LockTableAclCheck`). A table its asker knows nothing of isn't there.

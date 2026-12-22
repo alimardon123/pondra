@@ -1092,6 +1092,9 @@ impl Backend {
         };
         let ctx = self.session(&sql, user).await?;
         let plan = crate::engine::planned(&ctx, &sql).await.map_err(self.err())?;
+        if query.is_some() {
+            crate::query::described(&ctx, &plan).map_err(self.err())?; // (its steps name what they read: refused as its run is, by a column its reader may not read)
+        }
         crate::explain::in_postgres_json(&ctx.state(), query.map(|_| &plan), text).await.map_err(self.err())
     }
 
