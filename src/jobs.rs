@@ -265,8 +265,31 @@ impl crate::lake_state::LakeState for Runner {
 /// to the look after its end (`take` never calls `ready` while a kind runs), and a wake with no one waiting keeps its permit.
 pub(crate) fn ask(lake: &crate::store::Lake, kind: &str) {
     if let Ok(r) = lake.state::<Runner>() {
-        r.turns.with_new(kind, |t| t.own.dirty = true);
+        r.ask(kind);
+    }
+}
+
+/// `ask`, for `at`: `kind` runs again by then (sooner, if it is due or asked sooner).
+pub(crate) fn ask_at(lake: &crate::store::Lake, kind: &str, at: crate::clock::Instant) {
+    if let Ok(r) = lake.state::<Runner>() {
+        r.turns.with_new(kind, |t| t.own.at = Some(t.own.at.map_or(at, |was| was.min(at))));
         r.wake.notify_one();
+    }
+}
+
+/// The records under the catalog's `prefix` changed (a view made or dropped, a task or a feed made): asks each kind whose
+/// run starts from them (`Kind::looks_at`). Their commit is the catalog's alone, and the runner wakes with the log's.
+pub(crate) fn records_changed(lake: &crate::store::Lake, prefix: &str) {
+    for k in crate::registry::get().section::<Kinds>().all().iter().filter(|k| k.looks_at.contains(&prefix)) {
+        ask(lake, k.name);
+    }
+}
+
+impl Runner {
+    /// `ask`, for one that keeps the runner (a turn that asks as it ends).
+    pub(crate) fn ask(&self, kind: &str) {
+        self.turns.with_new(kind, |t| t.own.dirty = true);
+        self.wake.notify_one();
     }
 }
 
@@ -316,7 +339,7 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
                 let ready = |x: &mut Runs<Due>| {
                     let go = due_now(x);
                     if go {
-                        (x.own.dirty, x.own.last, x.own.began, x.own.from) = (false, Some(now), Some(now), *app.lake.hwm.borrow());
+                        (x.own.dirty, x.own.at, x.own.last, x.own.began, x.own.from) = (false, None, Some(now), Some(now), *app.lake.hwm.borrow());
                         if std::mem::replace(&mut x.own.bare, bare) && bare {
                             // (its last turn saw nothing either, and passed: one that found nothing, no run; the times set
                             // above are a look's, `last` putting the next look off by `quiet`)
@@ -344,10 +367,12 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
                     }
                     turn.end(|x| {
                         x.own.last = Some(crate::clock::now()); // (its next time counts from its end, as today's loops slept after each pass)
+                        // (a failed run's commit or ask is still to be done: again, once its backoff is over. An `Every` kind at its own time)
+                        x.own.dirty |= failed && !matches!(k.wakes, Wakes::Every(_));
                         if k.wakes == Wakes::Round {
-                            // (a failed round goes again once its backoff is over, and a commit that came while it ran counts: `Due::from`)
+                            // (a commit that came while it ran counts: `Due::from`)
                             x.own.left = a.lake.cat.version();
-                            x.own.dirty |= failed || *a.lake.hwm.borrow() != x.own.from;
+                            x.own.dirty |= *a.lake.hwm.borrow() != x.own.from;
                         }
                         x.own.bare &= !failed; // (a failed run saw something: the next bare turn runs it again, after its backoff)
                         x.failed.note(k.name, out.err().map(|e| format!("{e:#}")));
@@ -377,11 +402,12 @@ pub(crate) fn start(app: &crate::app::App, leader: bool, reader: bool, paces: Pa
 
 /// A kind's pace in its runs (`Runs::own`): a commit since its last start (`dirty`), when its last run started (`began`,
 /// and `from`: the log's last committed segment then) and ended (`last`, `left`: the catalog's version then), the
-/// backoff, and whether its last turn found nothing under its `looks_at` (`bare`). Set to its start while it runs, so a run
-/// isn't started twice.
+/// backoff, a time it was asked for (`at`: `ask_at`), and whether its last turn found nothing under its `looks_at`
+/// (`bare`). Set to its start while it runs, so a run isn't started twice.
 #[derive(Default)]
 pub(crate) struct Due {
     dirty: bool,
+    at: Option<crate::clock::Instant>,
     last: Option<crate::clock::Instant>,
     after: Option<crate::clock::Instant>,
     began: Option<crate::clock::Instant>,
@@ -414,7 +440,7 @@ fn period(wakes: Wakes, paces: &Paces) -> Duration {
 }
 
 /// Whether a kind woken by `wakes` is due at `now` (`d` its pace): never run; dirty (a commit since its last run, for a
-/// `Commits` or `CommitsOr` kind, or an ask: any kind); else its `period` since its last run ended. A `Round` is due a round
+/// `Commits` or `CommitsOr` kind, or an ask: any kind); the time it was asked for; else its `period` since its last run ended. A `Round` is due a round
 /// after its last run began, and then only when dirty or four rounds after its run ended (`Wakes::Round`).
 fn due(wakes: Wakes, d: &Due, now: crate::clock::Instant, paces: &Paces) -> bool {
     if wakes == Wakes::Round {
@@ -426,19 +452,22 @@ fn due(wakes: Wakes, d: &Due, now: crate::clock::Instant, paces: &Paces) -> bool
     }
     match d.last {
         None => true,
-        Some(last) => d.dirty || now >= last + period(wakes, paces),
+        Some(last) => d.dirty || d.at.is_some_and(|t| now >= t) || now >= last + period(wakes, paces),
     }
 }
 
-/// When a kind woken by `wakes` is next due by time alone (`period`'s, a `Round`'s as `due`'s), or its backoff ends,
-/// whichever is later.
+/// When a kind woken by `wakes` is next due by time alone (`period`'s, a `Round`'s as `due`'s; the time it was asked for,
+/// if sooner; at once, if dirty already), or its backoff ends, whichever is later.
 fn next_due(wakes: Wakes, d: &Due, paces: &Paces) -> Option<crate::clock::Instant> {
     let at = match wakes {
         Wakes::Round => {
             let (b, r) = (d.began?, paces.round?);
             if d.dirty { b + r } else { d.last.map_or(b + r, |end| end.max(b + r)) + 4 * r }
         }
-        _ => d.last.map(|last| last + period(wakes, paces))?,
+        _ => match d.last? {
+            last if d.dirty => last,
+            last => d.at.map_or(last + period(wakes, paces), |t| t.min(last + period(wakes, paces))),
+        },
     };
     Some(d.after.map_or(at, |a| a.max(at)))
 }
@@ -744,7 +773,14 @@ mod tests {
         assert!(!due(Wakes::Commits, &d, now, &paces), "clean since its last run: not due");
         d.dirty = true;
         assert!(due(Wakes::Commits, &d, now, &paces), "a commit since: due");
+        assert_eq!(next_due(Wakes::Commits, &d, &paces), Some(now), "at once, not after its quiet");
         d.dirty = false;
+        d.at = Some(now + Duration::from_millis(30));
+        assert!(!due(Wakes::Commits, &d, now, &paces) && due(Wakes::Commits, &d, now + Duration::from_millis(30), &paces), "asked for a time: due then");
+        assert_eq!(next_due(Wakes::Commits, &d, &paces), d.at, "the time it was asked for");
+        d.at = Some(now + quiet * 2);
+        assert_eq!(next_due(Wakes::Commits, &d, &paces), Some(now + quiet), "its quiet comes first");
+        d.at = None;
         d.last = Some(now - quiet);
         assert!(due(Wakes::Commits, &d, now, &paces), "its time (quiet) since its last run: due");
         let period = Duration::from_millis(500);

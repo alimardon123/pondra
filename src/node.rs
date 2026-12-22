@@ -5318,7 +5318,8 @@ mod tests {
 
     /// What makes a view due without a commit wakes the views' look (`rerun::LOOK`; 12-22: a REFRESH waited for the runner's
     /// next look, up to a second, over a run of 18 ms): with an hour of quiet between looks, a REFRESH runs at once, one asked
-    /// while a run goes at its end, a view that follows a task once the task has ended, and a view let go by RESUME.
+    /// while a run goes at its end, a view that follows a task once the task has ended, a view let go by RESUME, a view just
+    /// made, and one whose tables changed within its spacing or while it ran.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refresh_a_resume_and_a_tasks_end_wake_the_views_look() {
         crate::auth::as_node(async {
@@ -5365,6 +5366,23 @@ mod tests {
             seen("SELECT count(*) FROM held", "3").await;
             ran("EXECUTE TASK load").await;
             seen("SELECT count(*) FROM after_load", "4").await;
+            // (the view made while its task runs is filled before the task's rows are in: it moves for that run all the same)
+            ran("CREATE TASK slow SCHEDULE '1 day' AS INSERT INTO t SELECT 10, 10 WHERE pg_sleep(1) IS NOT NULL").await;
+            ran("EXECUTE TASK slow").await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            ran("CREATE MATERIALIZED VIEW after_slow AFTER slow AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
+            assert_eq!(ran("SELECT count(*) FROM after_slow").await, "4", "filled while its task ran");
+            seen("SELECT count(*) FROM after_slow", "5").await;
+            let began = std::time::Instant::now();
+            ran("CREATE MATERIALIZED VIEW made AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
+            seen("SELECT count(*) FROM made", "5").await;
+            assert!(began.elapsed() < quick, "a view just made runs at once");
+            // (one commit after another, the last one within the spacing of a run or during it: no commit comes after it)
+            for n in 0..20 {
+                crate::write::on_node(&app, crate::write::parse(&format!("INSERT INTO t VALUES ({}, 1)", 100 + n)).unwrap(), None, &node).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(n % 7)).await;
+            }
+            seen("SELECT count(*) FROM made", "25").await;
             marks.abort();
         })
         .await

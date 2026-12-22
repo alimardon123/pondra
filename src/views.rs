@@ -2886,11 +2886,13 @@ pub(crate) async fn unfilled(lake: &Lake, entry: &str, v: &View) -> Result<bool>
     Ok(v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(entry, v)))).await?.is_none())
 }
 
-/// Lets go of the inline views (`inline`): a view was made, dropped or changed, so the next commit reads them again.
+/// Lets go of the inline views (`inline`): a view was made, dropped or changed, so the next commit reads them again, and
+/// the jobs that start from the views look at once (`jobs::records_changed`: a new view waited up to a second for its first run).
 pub fn forget(lake: &Lake) {
     if let Ok(k) = lake.state::<Kept>() {
         k.forget();
     }
+    crate::jobs::records_changed(lake, VIEWS.prefix);
 }
 
 impl Kept {
