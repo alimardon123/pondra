@@ -144,6 +144,35 @@ SELECT id, array_to_string(array_remove(tags, 'y'), ',', 'NULL') FROM au
 2 NULL
 3 NULL
 
+# Each item of an array's text is read as its type reads a text of its own, whether the array is written, a column's, or
+# made of texts.
+query TT
+SELECT encode(('{"\\x00ff",ab}'::bytea[])[1], 'hex'), encode((ARRAY['\x00ff']::bytea[])[1], 'hex')
+----
+00ff 00ff
+
+query TT
+SELECT array_to_string('{A0EEBC999C0B4EF8BB6D6BB9BD380A11,NULL}'::uuid[], ',', 'NULL'), array_to_string(ARRAY['{"b":1,"a":2}']::jsonb[], ',')
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,NULL {"a": 2, "b": 1}
+
+query BB
+SELECT ('{2024-01-02 10:00+02}'::timestamptz[])[1] = '2024-01-02 08:00:00+00'::timestamptz, ('{t,no}'::boolean[])[2]
+----
+true false
+
+query TI rowsort
+SELECT array_to_string(s::int[], ',', 'NULL'), cardinality(s::text[]) FROM (VALUES ('{1,2,NULL}'), ('{}')) AS t(s)
+----
+(empty) 0
+1,2,NULL 3
+
+query error 22P02 nope
+SELECT '{nope}'::uuid[]
+
+query error 22P02 malformed array literal
+SELECT s::int[] FROM (VALUES ('nope')) AS t(s)
+
 statement ok
 DROP TABLE bk
 

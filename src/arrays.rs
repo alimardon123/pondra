@@ -6,23 +6,26 @@
 //!   DataFusion plans the query as any scalar subquery (its names, its outer row's columns), and `Rows`, an analyzer rule,
 //!   makes of it the aggregate that lists its rows. One place, so it is the same in a SELECT, a WHERE, a write, and inside
 //!   another function.
+//! - a text that isn't a literal cast to an array (`t::int[]`): `read`, in `casts::TextCasts`' walk.
 use crate::one_row::beneath;
 use crate::optimize::{expr_up, exprs_mapped, plans_up, settled, wants, Looks};
 use crate::pg_functions::function;
-use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, ListArray, Scalar};
+use crate::zones::{item, worded};
+use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, ListArray, ListBuilder, Scalar, StringBuilder};
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::kernels::zip::zip;
-use datafusion::arrow::compute::is_not_null;
+use datafusion::arrow::compute::{cast, is_not_null};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{exec_err, Column, Result, ScalarValue};
+use datafusion::common::{exec_err, Column, DFSchema, Result, ScalarValue};
 use datafusion::functions_aggregate::expr_fn::array_agg;
 use datafusion::functions_nested::extract::array_slice;
 use datafusion::functions_nested::make_array::make_array_udf;
+use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{FetchType, Limit, SkipType};
-use datafusion::logical_expr::{lit, ColumnarValue, Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
+use datafusion::logical_expr::{lit, ColumnarValue, Expr, ExprFunctionExt, ExprSchemable, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast;
@@ -204,6 +207,40 @@ impl ScalarUDFImpl for OrEmpty {
     }
 }
 
+// ---- A text read as an array ----
+
+/// Whether `e` is a cast to a list: `casts::TextCasts`' look for `read`.
+pub(crate) fn to_list(e: &Expr) -> bool { matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if item(field.data_type()).is_some()) }
+
+/// A cast of a text to a list as a cast of the list of the texts it holds, `t::int[]` as `'{1,2}'::int[]` is
+/// (`pg_text::array_literals`): Arrow's cast made a list of the one text. Each item is then read as a lone text of its type is.
+pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let (Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. })) = &e else { return Ok(Transformed::no(e)) };
+    if !to_list(&e) || !expr.get_type(schema).is_ok_and(|t| worded(&t)) {
+        return Ok(Transformed::no(e));
+    }
+    let (name, lenient) = if matches!(e, Expr::TryCast(_)) { ("pondra_try_list_text", true) } else { ("pondra_list_text", false) };
+    let listed = function(name, Signature::any(1, Volatility::Immutable), |_| DataType::new_list(DataType::Utf8, true), move |a, _| lists_of(&a[0], lenient));
+    Ok(Transformed::yes(crate::casts::recast(e, |v| listed.call(vec![v]))))
+}
+
+/// Each text of `a` as the list `casts::list_literal` reads: a malformed one refused (22P02), or NULL where `lenient`.
+fn lists_of(a: &ArrayRef, lenient: bool) -> Result<ArrayRef> {
+    let texts = cast(a, &DataType::Utf8)?;
+    let mut lists = ListBuilder::new(StringBuilder::new());
+    for text in texts.as_string::<i32>() {
+        let items = match text.map(crate::casts::list_literal) {
+            Some(Err(e)) if !lenient => return Err(crate::codes::for_datafusion(e)),
+            Some(Ok(items)) => Some(items),
+            _ => None,
+        };
+        let some = items.is_some();
+        items.into_iter().flatten().for_each(|i| lists.values().append_option(i));
+        lists.append(some);
+    }
+    Ok(Arc::new(lists.finish()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +357,27 @@ mod tests {
         refused(&ctx, "SELECT w.id FROM w WHERE cardinality(ARRAY(SELECT l.k FROM l WHERE l.u = w.nope)) > 0", "42703", "nope").await;
         refused(&ctx, "SELECT ARRAY(SELECT v FROM nosuch)", "42P01", "nosuch").await;
         refused(&ctx, "SELECT ARRAY(SELECT v, k FROM l)", "42601", "one column").await;
+    }
+
+    /// Postgres 16's answers: a column's text cast to an array is read as an array literal is, each item as its type reads a
+    /// text (it was a list of the one text). TRY_CAST, which Postgres hasn't, is NULL for a malformed one.
+    #[tokio::test]
+    async fn a_text_cast_to_an_array_is_read_as_one() {
+        check(&[
+            ("SELECT array_to_string(t::int[], ',', 'NULL') FROM (VALUES ('{1,2,NULL}'), ('{}'), (NULL)) AS s(t)", "||1,2,NULL"),
+            (r#"SELECT array_to_string(t::text[], '|', 'NULL') FROM (VALUES ('{"a b",c,NULL}')) AS s(t)"#, "a b|c|NULL"),
+            ("SELECT cardinality(CAST(t AS text[])) FROM (VALUES ('{a,b}')) AS s(t)", "2"),
+            (r#"SELECT encode(b[1], 'hex'), encode(b[2], 'escape') FROM (SELECT t::bytea[] AS b FROM (VALUES ('{"\\x00ff",ab}')) AS s(t)) x"#, "00ff,ab"),
+            (r"SELECT encode((ARRAY['\x00ff']::bytea[])[1], 'hex')", "00ff"),
+            ("SELECT array_to_string(t::boolean[], ',') = array_to_string(ARRAY[true, false], ',') FROM (VALUES ('{t,no}')) AS s(t)", "t"),
+            ("SELECT (t::timestamp[])[1] = TIMESTAMP '2024-01-02 10:00:00' FROM (VALUES ('{2024-01-02 10:00}')) AS s(t)", "t"),
+            ("SELECT (t::timestamptz[])[1] = TIMESTAMPTZ '2024-01-02 08:00:00+00' FROM (VALUES ('{2024-01-02 10:00+02}')) AS s(t)", "t"),
+            ("SELECT (t::numeric(6,2)[])[1] FROM (VALUES ('{1.256}')) AS s(t)", "1.26"),
+            ("SELECT TRY_CAST(t AS INT[]) IS NULL FROM (VALUES ('nope'), ('{1}')) AS s(t)", "f|t"),
+        ]).await;
+        let ctx = session().await;
+        refused(&ctx, "SELECT t::int[] FROM (VALUES ('nope')) AS s(t)", "22P02", "malformed array literal: \"nope\"").await;
+        refused(&ctx, "SELECT t::int[] FROM (VALUES ('{1,x}')) AS s(t)", "22P02", "x").await;
     }
 
     /// A stored text says them in Postgres's words again.

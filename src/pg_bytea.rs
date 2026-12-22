@@ -8,6 +8,7 @@ use crate::engine::bytes as is_binary;
 use crate::pg_functions::{function, int_arg, text_arg};
 use crate::pg_json::{is_text, type_word};
 use crate::pg_json_make::refuse;
+use crate::zones::{leaf, leaves, leaves_of, texts_to};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, Int32Array, StringArray};
@@ -327,14 +328,11 @@ pub fn strpos() -> Arc<ScalarUDF> {
 }
 
 /// `pondra_bytea_text(x)` and `pondra_try_bytea_text(x)`: each text as `parse` reads it, what a cast of text to a bytea
-/// a query writes is (`read`); the TRY_CAST's is NULL where `parse` refuses it. Arrow's cast took the text's own bytes,
-/// the six of `\x00ff`.
+/// a query writes is (`read`), or each of a list; the TRY_CAST's is NULL where `parse` refuses it. Arrow's cast took the
+/// text's own bytes, the six of `\x00ff`.
 static BYTEA_TEXT: LazyLock<[Arc<ScalarUDF>; 2]> = LazyLock::new(|| {
-    let one = || Signature::any(1, Volatility::Immutable);
-    [
-        Arc::new(function("pondra_bytea_text", one(), |_| DataType::Binary, |a, _| bytea_texts(&a[0], false))),
-        Arc::new(function("pondra_try_bytea_text", one(), |_| DataType::Binary, |a, _| bytea_texts(&a[0], true))),
-    ]
+    let read = |name, lenient| Arc::new(function(name, Signature::any(1, Volatility::Immutable), |t| leaves_of(&t[0], &DataType::Binary), move |a, _| leaves(&a[0], &|texts| bytea_texts(texts, lenient))));
+    [read("pondra_bytea_text", false), read("pondra_try_bytea_text", true)]
 });
 
 /// Each text of `a` read as `parse` reads it: refused as `parse` refuses it, or NULL there when `lenient`.
@@ -348,30 +346,25 @@ fn bytea_texts(a: &ArrayRef, lenient: bool) -> DfResult<ArrayRef> {
     Ok(binaries(answers.collect::<DfResult<Vec<_>>>()?))
 }
 
-/// Whether `e` is a cast (or TRY_CAST) to a bytea.
+/// Whether `e` is a cast (or TRY_CAST) to a bytea or to a list of them.
 pub(crate) fn to_bytes(e: &Expr) -> bool {
-    matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if matches!(field.data_type(), DataType::Binary | DataType::LargeBinary | DataType::BinaryView))
+    matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if matches!(leaf(field.data_type()), DataType::Binary | DataType::LargeBinary | DataType::BinaryView))
 }
 
-/// A cast (or TRY_CAST) of a text to a bytea as a cast of its `pondra_bytea_text`, so a column's text is read as a
-/// literal's is (`friendly`), Postgres's form and DuckDB's where Postgres refuses it. In `casts::TextCasts`' walk (the
-/// postgres extension's `casts::CastReader`), before type coercion: a cast coercion adds (a text given to a function of
-/// bytes) keeps the text's own bytes, as DuckDB's do there.
+/// A cast (or TRY_CAST) of a text to a bytea as a cast of its `pondra_bytea_text`, and of a list of texts to a list of
+/// byteas alike, so a column's text and an array's item are read as a literal is (`friendly`), Postgres's form and DuckDB's
+/// where Postgres refuses it. In `casts::TextCasts`' walk (the postgres extension's `casts::CastReader`), before type
+/// coercion: a cast coercion adds (a text given to a function of bytes) keeps the text's own bytes, as DuckDB's do there.
 pub(crate) fn read(e: Expr, schema: &DFSchema) -> DfResult<Transformed<Expr>> {
-    let value = match &e {
-        Expr::Cast(c) if to_bytes(&e) => c.expr.as_ref(),
-        Expr::TryCast(c) if to_bytes(&e) => c.expr.as_ref(),
+    let (value, field) = match &e {
+        Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) if to_bytes(&e) => (expr, field),
         _ => return Ok(Transformed::no(e)),
     };
-    if !value.get_type(schema).is_ok_and(|t| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)) {
+    if !value.get_type(schema).is_ok_and(|from| texts_to(&from, field.data_type()).is_some()) {
         return Ok(Transformed::no(e));
     }
-    let [strict, lenient] = &*BYTEA_TEXT;
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(strict.call(vec![*c.expr])), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(lenient.call(vec![*c.expr])), c.field)),
-        e => e,
-    }))
+    let reader = Arc::clone(&BYTEA_TEXT[usize::from(matches!(e, Expr::TryCast(_)))]);
+    Ok(Transformed::yes(crate::casts::recast(e, |v| reader.call(vec![v]))))
 }
 
 /// The functions this module adds to every session: DataFusion's text functions, over bytea too, and Postgres's bytea

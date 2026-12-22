@@ -420,6 +420,9 @@ fn is_array(t: &ast::DataType) -> bool {
     }
 }
 
+/// `TEXT[]`.
+pub(crate) fn text_list() -> ast::DataType { ast::DataType::Array(ast::ArrayElemTypeDef::SquareBracket(Box::new(ast::DataType::Text), None)) }
+
 /// `CAST(make_array(…) AS t)` for an array literal's elements: each a string, NULL where the literal has NULL.
 pub(crate) fn array_of(text: &str, data_type: &ast::DataType) -> anyhow::Result<ast::Expr> {
     let items = array_literal(text)?.into_iter().map(|item| ast::Expr::value(item.map_or(ast::Value::Null, ast::Value::SingleQuotedString))).collect();

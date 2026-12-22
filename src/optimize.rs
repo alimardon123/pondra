@@ -4859,6 +4859,7 @@ mod tests {
         let statements = [
             "SELECT 1e3 AS x",                                                                                     // WholeLiterals
             "SELECT p.id, pondra_rows((SELECT c.price FROM c WHERE c.id = p.id)) AS v FROM p",                     // arrays::Rows
+            "SELECT CAST(s AS INT[]) AS v FROM (VALUES ('{1,2}')) x(s)",                                           // TextCasts, a list
             "SELECT t.id, u.x FROM t CROSS JOIN LATERAL unnest(t.xs) AS u(x)",                                     // Lateral
             "SELECT v FROM (SELECT 1 AS v UNION ALL SELECT 2.5) s",                                                // FloatsWin
             "SELECT p.id, sum((SELECT c.price FROM c WHERE c.id = p.id)) AS s FROM p GROUP BY p.id",               // Lifted

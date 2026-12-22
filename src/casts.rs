@@ -970,17 +970,18 @@ impl crate::registry::Section for CastReaders {
     const NAME: &'static str = "cast readers";
 }
 
-/// A timestamp, a time, a float or an interval cast to text as `pondra_leaf_text` (`leaf_texts`), and the casts the
-/// extensions' readers take as they read them. It runs before type coercion, so only the casts a query writes are
-/// rewritten: a cast coercion adds (`'x' || ts`) is left as Arrow writes it.
+/// A timestamp, a time, a float or an interval cast to text as `pondra_leaf_text` (`leaf_texts`), a text cast to a list as
+/// the list of its items' texts (`arrays::read`), and the casts the extensions' readers take as they read them. It runs
+/// before type coercion, so only the casts a query writes are rewritten: a cast coercion adds (`'x' || ts`) is left as
+/// Arrow writes it.
 #[derive(Debug)]
 pub struct TextCasts(pub Vec<CastReader>);
 
 impl Looks for TextCasts {
-    /// Whether an expression casts to text, or is a cast an extension's reader takes. Its look, and the rule's skip, ask it of
-    /// each expression.
+    /// Whether an expression casts to text or to a list, or is a cast an extension's reader takes. Its look, and the rule's
+    /// skip, ask it of each expression.
     fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
-        to_text(e) || self.0.iter().any(|r| (r.takes)(e))
+        to_text(e) || crate::arrays::to_list(e) || self.0.iter().any(|r| (r.takes)(e))
     }
 }
 
@@ -999,7 +1000,10 @@ impl AnalyzerRule for TextCasts {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| self.0.iter().try_fold(leafed(e, &schema)?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))?;
+                let e = e.transform_up(|e| {
+                    let e = leafed(e, &schema)?.transform_data(|e| crate::arrays::read(e, &schema))?;
+                    self.0.iter().try_fold(e, |e, r| e.transform_data(|e| (r.read)(e, &schema)))
+                })?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })

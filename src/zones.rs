@@ -576,7 +576,7 @@ fn zoned(t: &DataType) -> bool {
 }
 
 /// A list's items' type.
-fn item(t: &DataType) -> Option<&DataType> {
+pub(crate) fn item(t: &DataType) -> Option<&DataType> {
     match t {
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Some(f.data_type()),
         _ => None,
@@ -586,6 +586,17 @@ fn item(t: &DataType) -> Option<&DataType> {
 /// A type's values' type: a list's, at any depth, or its own.
 pub(crate) fn leaf(t: &DataType) -> &DataType {
     item(t).map_or(t, leaf)
+}
+
+/// `t` with its values of type `to`: `to`, or a list of it, at any depth (what `leaves` gives of a function to `to`).
+pub(crate) fn leaves_of(t: &DataType, to: &DataType) -> DataType {
+    let of = |f: &FieldRef| Arc::new(f.as_ref().clone().with_data_type(leaves_of(f.data_type(), to)));
+    match t {
+        DataType::List(f) => DataType::List(of(f)),
+        DataType::LargeList(f) => DataType::LargeList(of(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(of(f), *n),
+        _ => to.clone(),
+    }
 }
 
 /// The type a cast from `from` to `to` reads texts as: `to`, or for a list of them its items' type, at any depth. None where
