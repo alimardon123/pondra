@@ -74,7 +74,7 @@ impl Merge {
         let mine = format!("{} AS {}", crate::text::sql_name(&self.target), crate::text::quoted(&self.alias));
         let sets = |set: &[(String, String)], from: &str| {
             let (into, values): (Vec<String>, Vec<String>) = set.iter().cloned().unzip();
-            Write::of_values(&self.target, &into, &values, from)
+            Write::of_values(&self.target, &into, &values, from, &[&self.alias, "excluded"])
         };
         if let Some(u) = &self.upsert {
             let rows = crate::text::mentions(&u.query, "from").then(|| Write { target: self.target.clone(), query: u.query.clone(), into: u.columns.clone() });
@@ -93,7 +93,7 @@ impl Merge {
         self.clauses.iter().filter_map(|c| match (&c.action, c.kind) {
             (Action::Update(set), Kind::NotMatchedBySource) => sets(set, &mine),
             (Action::Update(set), _) => sets(set, &format!("{mine} CROSS JOIN {}", self.source)),
-            (Action::Insert(columns, values), _) => Write::of_values(&self.target, columns, values, &self.source),
+            (Action::Insert(columns, values), _) => Write::of_values(&self.target, columns, values, &self.source, &[]),
             (Action::Delete, _) => None,
         }).collect()
     }

@@ -252,7 +252,9 @@ pub(crate) struct Write {
 impl Write {
     /// The columns `into` set each to its value over the rows `from` names; None where no value reads a column but the one
     /// it sets, as few writes of one row by its key do (`SET n = n + 1`, `SET total = excluded.total`, `SET at = now()`).
-    pub fn of_values(target: &str, into: &[String], values: &[String], from: &str) -> Option<Write> {
+    /// `mine`: the names a value may read that column by, its table's and `excluded`; none where it reads no row of its
+    /// table (a MERGE's INSERT: `s.email` for `email` is the source's).
+    pub fn of_values(target: &str, into: &[String], values: &[String], from: &str, mine: &[&str]) -> Option<Write> {
         let reads = |i: usize, value: &str| {
             let Some(tokens) = crate::text::tokens(value) else { return false };
             let words = tokens.solid_refs();
@@ -262,7 +264,11 @@ impl Write {
                 // (a function's name, a column's table, a cast's type and the words that are values: none is a column)
                 let named = matches!(words.get(at + 1), Some(Token::LParen | Token::Period)) || (at > 0 && matches!(words[at - 1], Token::DoubleColon));
                 let value = bare && matches!(w.keyword, Keyword::NULL | Keyword::TRUE | Keyword::FALSE | Keyword::INTERVAL | Keyword::CURRENT_DATE | Keyword::CURRENT_TIMESTAMP);
-                let own = into.get(i).is_some_and(|c| if bare { *c == w.value.to_lowercase() } else { *c == w.value });
+                let of_mine = match &words[..at] {
+                    [.., Token::Word(of), Token::Period] => mine.iter().any(|m| m.eq_ignore_ascii_case(&of.value)),
+                    _ => !mine.is_empty(),
+                };
+                let own = of_mine && into.get(i).is_some_and(|c| if bare { *c == w.value.to_lowercase() } else { *c == w.value });
                 !named && !value && !own
             })
         };
@@ -300,7 +306,7 @@ pub(crate) fn writes_of(stmt: &crate::write::Stmt) -> Vec<Write> {
         Stmt::InsertInto(t, cols, q) => filled(t, q, cols).into_iter().collect(),
         Stmt::Update(t, set, _) => {
             let (into, values): (Vec<String>, Vec<String>) = set.iter().cloned().unzip();
-            Write::of_values(t, &into, &values, &crate::text::sql_name(t)).into_iter().collect()
+            Write::of_values(t, &into, &values, &crate::text::sql_name(t), &[t.rsplit('.').next().unwrap_or(t)]).into_iter().collect()
         }
         Stmt::Merge(m) => m.fed_from(),
         Stmt::Create(_) => made_by(stmt).into_iter().collect(),
@@ -534,13 +540,16 @@ mod tests {
     fn a_write_is_traced_where_a_value_reads_another_column() {
         let of = |into: &[&str], values: &[&str]| {
             let (into, values): (Vec<String>, Vec<String>) = (into.iter().map(|s| s.to_string()).collect(), values.iter().map(|s| s.to_string()).collect());
-            Write::of_values("t", &into, &values, "\"t\"").map(|w| w.query)
+            Write::of_values("t", &into, &values, "\"t\"", &["t", "excluded"]).map(|w| w.query)
         };
-        for own in ["n + 1", "excluded.n", "now()", "'x'::text", "NULL", "upper(N)", "INTERVAL '1 day'"] {
+        for own in ["n + 1", "t.n - 1", "excluded.n", "now()", "'x'::text", "NULL", "upper(N)", "INTERVAL '1 day'"] {
             assert_eq!(of(&["n"], &[own]), None, "{own}");
         }
         assert_eq!(of(&["n", "b"], &["1", "email"]).unwrap(), "SELECT 1 AS \"__0\", email AS \"__1\" FROM \"t\"");
         assert!(of(&["n"], &["(SELECT max(email) FROM people)"]).is_some() && of(&["n"], &["\"N\""]).is_some());
+        assert_eq!(of(&["n"], &["s.n"]).unwrap(), "SELECT s.n AS \"__0\" FROM \"t\"", "another table's column of its name");
+        let inserted = |value: &str| Write::of_values("t", &["n".into()], &[value.into()], "s", &[]).is_some();
+        assert!(inserted("n") && inserted("s.n") && !inserted("7"), "a MERGE's INSERT reads its source alone");
         let key = |q: &str| Write { target: "t".into(), query: q.into(), into: vec![] }.key();
         assert_eq!(key("SELECT price * 7, 'a' FROM t"), key("SELECT  price * 19, 'b' FROM t"), "its numbers and strings aside");
         assert_ne!(key("SELECT price FROM t"), key("SELECT cost FROM t"));

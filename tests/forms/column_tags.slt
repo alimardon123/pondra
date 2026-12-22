@@ -128,6 +128,22 @@ INSERT INTO w_from VALUES (1, 'none', 'none')
 statement ok
 UPDATE w_from SET contact = s.email FROM people s WHERE s.id = w_from.id
 
+# (the source's column of the name the target's has is the source's)
+statement ok
+CREATE TABLE w_same (id INT PRIMARY KEY, email TEXT)
+
+statement ok
+MERGE INTO w_same t USING people s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, email) VALUES (s.id, s.email)
+
+statement ok
+CREATE TABLE w_same_from (id INT PRIMARY KEY, email TEXT)
+
+statement ok
+INSERT INTO w_same_from VALUES (1, 'none')
+
+statement ok
+UPDATE w_same_from SET email = s.email FROM people s WHERE s.id = w_same_from.id
+
 statement ok
 CREATE TABLE w_update (id INT PRIMARY KEY, contact TEXT, other TEXT, n INT)
 
@@ -164,6 +180,8 @@ SELECT object, column_name, tag, source FROM pondra.tags WHERE inherited AND obj
 w_from contact pii people.email
 w_merge contact pii people.email
 w_rollup email pii people.email
+w_same email pii people.email
+w_same_from email pii people.email
 w_update contact pii people.email
 w_update other pii people.email
 w_upsert contact pii people.email
