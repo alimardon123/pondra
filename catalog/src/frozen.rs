@@ -23,7 +23,7 @@ pub fn frozen(lake: &Lake) -> bool { lake.cat.frozen.load(std::sync::atomic::Ord
 /// otherwise only what a backup keeps of its own: the pins a clone of it holds, its own keys, its
 /// format and its members.
 pub fn may_write<'a>(mut keys: impl Iterator<Item = &'a String>) -> bool {
-    RUN.try_with(|_| ()).is_ok() || keys.all(|k| k.starts_with("pn/") || matches!(k.as_str(), crate::records::LAKE_KEYS | "format" | "m"))
+    RUN.try_with(|_| ()).is_ok() || keys.all(|k| k.starts_with("pn/") || matches!(k.as_str(), crate::records::LAKE_KEYS | "format" | "m" | "mt"))
 }
 
 /// What every door says to a write to a backup (25006: read-only).

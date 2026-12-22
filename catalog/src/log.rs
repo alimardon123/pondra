@@ -159,6 +159,37 @@ pub struct Src {
     pub by: Option<By>,
 }
 
+/// How a producer's batch stands to its mark, the last of its batches that is in (`Src::stands`).
+#[derive(Debug, PartialEq)]
+pub enum Stands {
+    /// It is in already: sent again.
+    In,
+    /// The batch it says goes before it (`Src::prev`) isn't the last one in.
+    Early,
+    /// It goes in, and the mark is this then.
+    Next(u64),
+}
+
+impl Src {
+    /// How this batch stands to its producer's mark, `last`.
+    ///
+    /// A mark only goes up, and a Kafka producer's numbers go round: 31 bits, 0 again after 2,147,483,647 records. So
+    /// they are read as the ones nearest the mark. (Read as they came, every batch past that was one already in: a producer
+    /// that ran for weeks was told its records were in, and they were not.)
+    pub fn stands(&self, last: u64) -> Stands {
+        let kafka = !self.door && self.producer.starts_with("kafka:"); // (`kafka::queue` names it; a client's own name is a `door`'s)
+        let round = match self.prev {
+            Some(prev) if kafka => (last + (1 << 30)).saturating_sub(prev) >> 31 << 31,
+            _ => 0,
+        };
+        match self.seq + round {
+            mark if mark <= last => Stands::In,
+            _ if self.prev.is_some_and(|prev| prev + round != last) => Stands::Early,
+            mark => Stands::Next(mark),
+        }
+    }
+}
+
 /// The name a producer's mark is kept under (`p/{name}`), on the leader, with the table its batch goes to as the leader has
 /// it. A door's producer (`Src::door`) has one per table it writes, as that table was made (`TableMeta::marks`): its
 /// sequence starts over in another table, and in a table dropped and made again under the name, where its batches were
@@ -411,9 +442,19 @@ pub async fn ask_leader(node: &crate::node_state::NodeState, to: &str, write: ca
         Err(e) => Err(e),
         // (a node's own refusal names its SQLSTATE, or is a 503 made before the write ran; 502 and 504 are a proxy's)
         Ok(r) if matches!(r.status, 502 | 504) && r.sqlstate.is_none() => Err(anyhow!("HTTP status {}", r.status)),
-        Ok(r) => r.whole().await,
+        Ok(r) => led(to, r)?.whole().await,
     };
     answer.map_err(|e| Refusal { why: format!("the answer of the leader at {to} was lost ({e:#})"), lost: true }.told(&producer()))
+}
+
+/// A statement's error, where something it did before stands, as `why` says: refused as never run (57P03: its leader moved, or
+/// its node catches up), a client sends the whole of it again by itself, which would do that part twice, or meet it. So it is
+/// told as one to look into first (40003). Any other error is the client's own to answer.
+pub fn stands(e: anyhow::Error, why: &str) -> anyhow::Error {
+    match crate::codes::of(&e) == "57P03" {
+        true => crate::codes::coded("40003", why.to_string()).context(format!("{e:#}")),
+        false => e,
+    }
 }
 
 /// Whether an append from `producer` sent again lands once: `Some(true)` when its sender sends it again under the same
@@ -495,10 +536,10 @@ impl To {
     }
 }
 
-/// The leader's answer to a flush, or the refusal of one that doesn't lead (421, `peers::commit`): made before any
-/// sequencer took it, so its writes are refused as never run (57P03), and their clients send them again, to this node once
-/// it follows the leader there is, or to another.
-fn led(addr: &str, r: calls::Reply) -> Result<calls::Reply> {
+/// The leader's answer to a write, or the refusal of one that doesn't lead this node's term (421, `peers::commit`,
+/// `server::its_term`): made before anything ran, so the write is refused as never run (57P03), and its client sends it
+/// again, to this node once it follows the leader there is, or to another.
+pub fn led(addr: &str, r: calls::Reply) -> Result<calls::Reply> {
     anyhow::ensure!(r.status != 421, "{addr} no longer leads: this node follows the next leader in a moment, ask again");
     Ok(r)
 }
@@ -674,7 +715,10 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
                     let request = calls::call(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?));
                     drop(done.take()); // (sent in order; over HTTP they may still arrive out of order, rarely)
                     unanswered = true;
-                    let response = request.await.inspect_err(|_| untaken.notify_one())?; // (its follow loop looks now: `cluster.rs`)
+                    let response = request.await.inspect_err(|e| {
+                        unanswered = !calls::unsent(node, e); // (a leader never reached took nothing: `ask_leader`)
+                        untaken.notify_one(); // (its follow loop looks now: `cluster.rs`)
+                    })?;
                     // (a 4xx is the leader's refusal, made before its sequencer took the flush; a 5xx, or a body lost on the
                     // way, may come after it did, so the rows may still commit: lost, as a dropped reply is here)
                     unanswered = !(400..500).contains(&response.status);
@@ -873,6 +917,8 @@ pub struct Sequencer {
     pub commit_ms: Arc<Mutex<Vec<f64>>>, // catalog commit latencies, for /stats
     held: Held,
     tiering: Arc<std::sync::atomic::AtomicUsize>, // (tiering rounds holding the lake's lock: `Pace`)
+    awaited: Arc<std::sync::atomic::AtomicUsize>, // (those who wait for the flushes left: no pause holds them up, `settled`)
+    left: Arc<crate::lake_lock::Left>, // the flushes whose asker went away before they were committed (`settled`)
 }
 
 /// Backpressure (`serve --backlog`): while more than `rows` rows wait in the log to be tiered,
@@ -882,10 +928,18 @@ pub struct Pace {
     pub lock: Arc<crate::lake_lock::LakeLock>, // the lake's, which tiering takes (`App::tier_all`)
 }
 
-/// While kept, a tiering round holds the lake's lock (`Sequencer::tiering`).
-pub struct Tiering(Arc<std::sync::atomic::AtomicUsize>);
+/// One more of what a counter counts, while kept: a tiering round that holds the lake's lock (`Sequencer::tiering`), or one
+/// who waits for the flushes left (`Sequencer::settled`).
+pub struct Counted(Arc<std::sync::atomic::AtomicUsize>);
 
-impl Drop for Tiering {
+impl Counted {
+    fn on(of: &Arc<std::sync::atomic::AtomicUsize>) -> Counted {
+        of.fetch_add(1, Ordering::Relaxed);
+        Counted(of.clone())
+    }
+}
+
+impl Drop for Counted {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
 }
 
@@ -941,7 +995,8 @@ impl Sequencer {
         let commit_ms = Arc::new(Mutex::new(vec![]));
         let ms = commit_ms.clone();
         let (me, held, tiering) = (lake.clone(), Held::default(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
-        let (holds, tiers) = (held.clone(), tiering.clone());
+        let awaited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (holds, tiers, asked) = (held.clone(), tiering.clone(), awaited.clone());
         let mut producers = Producers::start(&lake, now_ms).await?;
         let node = lake.node.clone();
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
@@ -961,9 +1016,12 @@ impl Sequencer {
                 };
                 let Some(first) = first else { break }; // (closed)
                 if producers.due(producers.now(), expiries()) {
-                    if let Err(e) = tend(&lake, &mut producers).await {
-                        eprintln!("sequencer failed: {e:#}");
-                        lake.node.life.restart("the sequencer failed", &[]);
+                    match tend(&lake, &mut producers).await {
+                        Ok(tended) => tended.into_iter().for_each(crate::lake_lock::Answer::unawaited),
+                        Err(e) => {
+                            eprintln!("sequencer failed: {e:#}");
+                            lake.node.life.restart("the sequencer failed", &[]);
+                        }
                     }
                 }
                 let Some(first) = first else { continue };
@@ -972,18 +1030,21 @@ impl Sequencer {
                 lake.cat.stage("slot", waited); // (COMMITS_IN_FLIGHT not yet durable: `PONDRA_TRACE_COMMIT`)
                 // Backpressure: wait while tiering can catch up, the lake's lock free (tiering takes it)
                 // or held by tiering. Whoever else holds it (a change, a file commit, a view's fill, a
-                // rename's hold) may be waiting for this very round, and tiering for them.
-                let tiering_can = |p: &Pace| tiers.load(Ordering::Relaxed) > 0 || p.lock.try_lock().is_ok();
+                // rename's hold) may be waiting for this very round, and tiering for them. So may whoever takes the lock, a
+                // tiering round too, for the flushes left (`settled`).
+                let tiering_can = |p: &Pace| asked.load(Ordering::Relaxed) == 0 && (tiers.load(Ordering::Relaxed) > 0 || p.lock.try_lock().is_ok());
                 while pace.as_ref().is_some_and(|p| lake.backlog.load(Ordering::Relaxed) > p.rows && tiering_can(p)) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                // …and the room the lake's upkeep needs on its disk (`store::short_of_room`).
-                if let Some((free, keep)) = disk.as_deref().and_then(crate::store::short_of_room) {
+                // …and for the room the lake's upkeep needs on its disk (`store::short_of_room`), while it can take the lock
+                // likewise: what waited for this round with the lock held kept the upkeep from ever making room.
+                let short = || disk.as_deref().and_then(crate::store::short_of_room).filter(|_| pace.as_ref().is_none_or(&tiering_can));
+                if let Some((free, keep)) = short() {
                     eprintln!("writes wait: the lake's disk has {} MB free, under the {} MB its upkeep keeps", free >> 20, keep >> 20);
-                    while disk.as_deref().and_then(crate::store::short_of_room).is_some() {
+                    while short().is_some() {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    eprintln!("writes go on: room on the lake's disk again");
+                    eprintln!("writes go on: room on the lake's disk again, or the lake's lock is held for them");
                 }
                 // Everything that queued up during the previous commit goes into this one.
                 let mut batch = vec![first];
@@ -997,7 +1058,7 @@ impl Sequencer {
                 }
             }
         });
-        let seq = Arc::new(Sequencer { tx, commit_ms, held, tiering });
+        let seq = Arc::new(Sequencer { tx, commit_ms, held, tiering, awaited, left: Default::default() });
         let _ = me.to.set(To::Local(seq.clone())); // (where this process's own sequence values come from)
         Ok(seq)
     }
@@ -1020,32 +1081,48 @@ impl Sequencer {
             let mut held = self.held.lock().unwrap();
             tables.iter().for_each(|t| *held.entry(t.clone()).or_default() += 1);
         }
-        // (a barrier: those before it are in. Alone, it writes no commit of its own: a RENAME or DROP made two, 11-30 dbt bench)
-        if let Outcome::Refused(e) = self.submit(Flush::default()).await? {
-            return Err(anyhow!("{e}"));
-        }
+        self.barrier().await?;
         Ok(hold)
     }
 
+    /// Answered once every flush sequenced before it is committed. (Alone, it writes no commit of its own: a RENAME or DROP
+    /// made two, 11-30 dbt bench.)
+    async fn barrier(&self) -> Result<()> {
+        match self.submit(Flush::default()).await? {
+            Outcome::Refused(e) => Err(anyhow!("{e}")),
+            _ => Ok(()),
+        }
+    }
+
+    /// The flushes whose asker went away before they were committed are committed, or made nothing (`lake_lock::Left`). At
+    /// once when there are none, as there nearly always are.
+    pub async fn settled(&self) {
+        let landed = async {
+            let _awaited = Counted::on(&self.awaited);
+            self.barrier().await.is_ok()
+        };
+        self.left.settle(landed).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn left_unseen(&self) -> u64 { self.left.unseen() }
+
     /// Kept by a tiering round while it holds the lake's lock: commits paused by backpressure stay
     /// paused, as it is what lets them go.
-    pub fn tiering(&self) -> Tiering {
-        self.tiering.fetch_add(1, Ordering::Relaxed);
-        Tiering(self.tiering.clone())
-    }
+    pub fn tiering(&self) -> Counted { Counted::on(&self.tiering) }
 
     /// Queue a flush; its outcome comes once it's committed.
     pub async fn enqueue(&self, f: Flush) -> Result<Queued> {
         let (tx, reply) = oneshot::channel();
         let producer = f.producer();
         self.tx.send((f, tx)).await.map_err(|_| anyhow!("sequencer stopped"))?;
-        Ok(Queued { reply, producer })
+        Ok(Queued { reply: self.left.answer(reply), producer })
     }
 }
 
 /// A flush in the sequencer's queue (`Sequencer::enqueue`).
 pub struct Queued {
-    reply: oneshot::Receiver<Outcome>,
+    reply: crate::lake_lock::Answer<Outcome>,
     producer: Option<String>,
 }
 
@@ -1155,7 +1232,7 @@ pub fn auto_job() -> String { format!("auto-{}", uuid::Uuid::new_v4().simple()) 
 /// DDL, `{job}#ddl0`, write.rs). The clients' own `auto-` ids don't start with 32 hex digits (`auto-until<S>-{producer}-{n}`, `auto-{producer}-{n}`); a
 /// client that names its job as this does is answered as one made here, which only means it isn't told a resend is safe
 /// (`lands_once`).
-fn made_here(job: &str) -> bool {
+pub fn made_here(job: &str) -> bool {
     let Some(rest) = job.strip_prefix("auto-") else { return false };
     let Some((hex, after)) = rest.split_at_checked(32) else { return false }; // (a client's own name may have a letter across it)
     hex.bytes().all(|b| b.is_ascii_hexdigit()) && !after.starts_with(|c: char| c.is_alphanumeric())
@@ -1323,7 +1400,7 @@ impl Producers {
 /// carries only its own marks, where it carried other producers' expiries too, up to PER_COMMIT of them (141 reads and
 /// 267 writes in one INSERT's commit after 100,000 tables were made: step 5, piece 10g).
 /// Returns what fires once its commit is (None: nothing to write); the sequencer doesn't wait for it.
-pub async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<oneshot::Receiver<()>>> {
+pub async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<crate::lake_lock::Answer<()>>> {
     if crate::frozen::frozen(lake) {
         producers.rest(); // (a backup takes none of its sequencer's commits: `commit`)
         return Ok(None);
@@ -1418,6 +1495,11 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         }
         return Ok(());
     }
+    // A change of a table's entry whose asker went away, and with it its hold on the table's appends, is in first, so these
+    // read the entry as it left it (invariant 531). The holds as they were before that look count too: one let go since may
+    // have left its change behind it, which the next commit waits for.
+    let was_held = held.lock().unwrap().clone();
+    lake.cat.settled().await;
     written.issued += 1;
     let (this, acked) = (written.issued, written.acked.clone());
     let (mut puts, mut seqs, mut replies) = (vec![], HashMap::<String, u64>::new(), vec![]);
@@ -1498,7 +1580,8 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         // (a table this flush makes is a new one under the name, not the held one: a transaction that dropped and made it again)
         let written = |p: &&Part| p.src.is_some() && p.rows > 0;
         let made_here = |p: &&Part| f.defined.iter().any(|(n, _)| *n == p.table);
-        let others = |t: &str| held.lock().unwrap().get(t).is_some_and(|n| *n > f.hold.as_ref().is_some_and(|h| h.tables.iter().any(|h| h == t)) as usize); // (its own hold lets it through)
+        let holds = |t: &str| was_held.get(t).copied().max(held.lock().unwrap().get(t).copied());
+        let others = |t: &str| holds(t).is_some_and(|n| n > f.hold.as_ref().is_some_and(|h| h.tables.iter().any(|h| h == t)) as usize); // (its own hold lets it through)
         // (a held table's rows go back whether written or derived from another table's, as a plain view's rows derived from its
         // source's flush are: a materialized view's rename holds its tables, `ddl::rename_view`. The source's flush goes back whole,
         // and is packed again with the views as they are then; a row that met the old name would be lost to the renamed view)
@@ -1556,14 +1639,13 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
                 (_, m) => m.cloned(),
             };
             let name = meta.map_or(std::borrow::Cow::Borrowed(src.producer.as_str()), |m| mark_name(src, &m));
-            let last = producers.seq_of(lake, &name, &[&mine, &seqs]).await?;
-            if src.seq <= last {
-                acks[i].duplicate = true;
-            } else if src.prev.is_some_and(|p| p != last) {
-                acks[i].conflict = true;
-            } else {
-                mine.insert(name.into_owned(), src.seq);
-                continue;
+            match src.stands(producers.seq_of(lake, &name, &[&mine, &seqs]).await?) {
+                Stands::In => acks[i].duplicate = true,
+                Stands::Early => acks[i].conflict = true,
+                Stands::Next(mark) => {
+                    mine.insert(name.into_owned(), mark);
+                    continue;
+                }
             }
             bad.push(i);
         }
@@ -1662,11 +1744,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
     let t0 = lake.cat.stage("built", start);
     let durable = match lake.cat.write_with(puts, &dropped, changes).await? {
         Some(durable) => durable,
-        None => {
-            let (done, said) = oneshot::channel(); // (nothing to write: durable already)
-            let _ = done.send(());
-            said
-        }
+        None => lake.cat.left.answered(()), // (nothing to write: durable already)
     };
     // (the job marks this commit deleted: forgotten once the delete is written, so the cache holds
     // them until then; `copy::entries`)

@@ -1990,7 +1990,7 @@ impl CopyHandler for Backend {
         }
         loaded?;
         // (a session that asked for durable acks: answered once its chunks are in the bucket, `statement::durably`)
-        crate::temp::SESSION.scope(self.named(), crate::statement::durably(&self.app)).await.map_err(self.err())?;
+        crate::temp::SESSION.scope(self.named(), crate::statement::durably(&self.app, None)).await.map_err(self.err())?;
         // (written with the ReadyForQuery that follows: pgwire's, or the Sync's in the extended protocol)
         client.feed(PgWireBackendMessage::CommandComplete(tag(&Kind::new("COPY"), Some(p.rows)).into())).await?;
         Ok(())

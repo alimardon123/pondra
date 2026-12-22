@@ -733,6 +733,162 @@ async fn a_new_leader_deletes_no_file_a_followers_old_node_still_reads() {
     }
 }
 
+/// What a follower's old node still writes, once its leader came back at its own address and leads the next term, is refused
+/// before it runs, whichever way it goes there (`server::its_term`, invariant 524): the old node's reads stand where its
+/// own term's stream ended, so a write built on them would be wrong. Each script here had written a row before, so its
+/// client hears that it stands (40003, `script::stands`), not that it may send the whole script again (57P03).
+#[tokio::test(start_paused = true)]
+async fn what_an_old_node_runs_writes_nothing_into_the_next_term() {
+    let last = [
+        "INSERT INTO $t SELECT count(*), 1 FROM $t",
+        "INSERT INTO $t SELECT i, 1 FROM generate_series(10, 10) AS s(i)",
+        "UPDATE $t SET x = x + 1",
+        "UPDATE $t SET x = x + 1 WHERE id = 1 RETURNING id",
+        "DELETE FROM $t",
+        "MERGE INTO $t USING (SELECT 3 AS id) s ON $t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (3, 0)",
+        "CREATE TABLE $t_new AS SELECT count(*) AS n FROM $t",
+    ];
+    for seed in seeds() {
+        let c = three(seed).await;
+        for (i, _) in last.iter().enumerate() {
+            c.sql(0, &format!("CREATE TABLE t{i} (id BIGINT{}, x BIGINT)", if i % 2 == 0 { "" } else { " PRIMARY KEY" })).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        c.until("member 1 sees them", Duration::from_secs(30), || async { count(&c, 1, &format!("t{}", last.len() - 1)).await == Some(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let old = c.node(1).expect("member 1 runs");
+        let scripts = futures::future::join_all(last.iter().enumerate().map(|(i, sql)| {
+            let (text, c) = (format!("INSERT INTO t{i} VALUES (1, 0); SELECT pg_sleep(20); {}", sql.replace("$t", &format!("t{i}"))), &c);
+            async move {
+                let (_, code, said) = c.ask_with(1, "POST", "/sql", &[], text.into_bytes()).await.unwrap_or_else(|e| panic!("seed {seed}: {sql}: {e}"));
+                (code.unwrap_or_else(|| "ok".into()), String::from_utf8_lossy(&said).into_owned())
+            }
+        }));
+        let back = async {
+            for i in 0..last.len() {
+                c.until("each script's first row is in", Duration::from_secs(10), || async { count(&c, 0, &format!("t{i}")).await == Some(1) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            }
+            c.kill(0);
+            c.start(0).await.unwrap();
+            c.until("the leader leads the next term", Duration::from_secs(15), || async { c.role(0).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        };
+        let (answers, ()) = tokio::join!(scripts, back);
+        assert!(c.node(1).is_some_and(|n| n.id != old.id), "seed {seed}: a node of member 1 follows the next term beside the one that ran them");
+        for (i, (sql, (code, said))) in last.iter().zip(answers).enumerate() {
+            assert_eq!(code, "40003", "seed {seed}: {sql}: {said}");
+            let rows = c.sql(0, &format!("SELECT id, x FROM t{i}")).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert_eq!(rows, serde_json::json!([{"id": 1, "x": 0}]), "seed {seed}: {sql}");
+        }
+        assert_eq!(c.sql(0, "SELECT count(*) AS n FROM information_schema.tables WHERE table_name LIKE '%new'").await.unwrap(), serde_json::json!([{"n": 0}]), "seed {seed}");
+        c.until("member 1 writes in the next term", Duration::from_secs(30), || async { c.sql(1, "INSERT INTO t0 SELECT count(*), 1 FROM t0").await.is_ok() }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(count(&c, 0, "t0").await, Some(2), "seed {seed}");
+    }
+}
+
+/// A CREATE TABLE … AS whose leader came back between the table and its rows: its rows are of the term before, and refused;
+/// the table goes too, though its drop is an old node's (`Call::any_term`), so its client may send it again (57P03).
+#[tokio::test(start_paused = true)]
+async fn a_table_made_as_its_leader_restarts_goes_with_its_statement() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        let made = || async { c.sql(0, "SELECT count(*) AS n FROM information_schema.tables WHERE table_name = 'cut'").await.is_ok_and(|n| n == serde_json::json!([{"n": 1}])) };
+        let make = c.ask_with(1, "POST", "/sql", &[], b"CREATE TABLE cut AS SELECT 1 AS id WHERE pg_sleep(20) IS NOT NULL".to_vec());
+        let back = async {
+            c.until("the table is there, its rows on their way", Duration::from_secs(10), made).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            c.kill(0);
+            c.start(0).await.unwrap();
+            c.until("the leader leads the next term", Duration::from_secs(15), || async { c.role(0).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert!(made().await, "seed {seed}: the next term has the table");
+        };
+        let (answer, ()) = tokio::join!(make, back);
+        let (_, code, said) = answer.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(code.as_deref(), Some("57P03"), "seed {seed}: {}", String::from_utf8_lossy(&said));
+        assert!(!made().await, "seed {seed}: the table went with it");
+    }
+}
+
+/// A member told to stop while its old node still runs what it began before its leader came back answers that first, as it
+/// answers what the node that serves runs (`kept::drained`): it was cut as the new node's own requests had answered.
+#[tokio::test(start_paused = true)]
+async fn a_stop_answers_what_the_node_before_still_runs() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        let old = c.node(1).expect("member 1 runs").id.clone();
+        let long = async { (c.sql(1, "SELECT pg_sleep(20), 7 AS n").await, crate::clock::now()) };
+        let stopped = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            c.kill(0);
+            c.start(0).await.unwrap();
+            c.until("a node beside follows the next term", Duration::from_secs(15), || async { c.node(1).is_some_and(|n| n.id != old) && c.role(1).await.as_deref() == Some("follower") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            c.stop(1);
+            c.until("member 1 ends", Duration::from_secs(40), || async { !c.up(1) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            crate::clock::now()
+        };
+        let ((answer, answered), ended) = tokio::join!(long, stopped);
+        assert_eq!(answer.unwrap_or_else(|e| panic!("seed {seed}: {e}"))[0]["n"], 7, "seed {seed}");
+        assert!(answered <= ended, "seed {seed}: the member ended {:?} before it had answered", answered - ended); // (its process ends then, and the statement with it)
+    }
+}
+
+/// A read-only member whose leader comes back at its own address follows the next term's commit stream too, whether or not
+/// that leader answers yet as the node beside starts, and what it showed before stays shown.
+#[tokio::test(start_paused = true)]
+async fn a_reader_beside_its_old_self_follows_the_next_terms_stream() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.start(0).await.unwrap();
+        c.set_start(|s| s.reader = true);
+        c.start(1).await.unwrap();
+        c.set_start(|s| s.reader = false);
+        c.sql(0, "CREATE TABLE t (id BIGINT)").await.unwrap();
+        for n in 0..3 {
+            c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
+            c.until("the reader sees the row", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(n + 1) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            let old = c.node(1).expect("the reader runs").id.clone();
+            // (the last time, the bucket says who leads before that leader answers the reader's next node)
+            c.faults(1).set(super::faults::Op::Call, Odds { fail: if n == 2 { 1.0 } else { 0.0 }, ..Default::default() });
+            c.kill(0);
+            c.start(0).await.unwrap();
+            c.until("the next node starts", Duration::from_secs(60), || async { c.node(1).is_some_and(|n| n.id != old) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            tokio::time::sleep(Duration::from_millis(200)).await; // (it has asked who leads, and whether that node answers)
+            c.faults(1).calm();
+            let beside = c.until("a node beside follows", Duration::from_secs(60), || async {
+                let shown = count(&c, 1, "t").await;
+                assert!(shown.is_none_or(|n1| n1 == n + 1), "seed {seed}: the reader went back to {shown:?}");
+                c.node(1).is_some_and(|n| n.id != old) && shown.is_some()
+            });
+            beside.await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await; // (it asks its leader for the stream again)
+        c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
+        let took = c.until("the stream brings it", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(4) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert!(took < Duration::from_millis(300), "seed {seed}: seen after {took:?}, as a poll of the bucket brings it");
+    }
+}
+
+/// A run its node's old self still runs, beside the node that serves there now, isn't marked stopped (`runs::beside`), so
+/// whoever waits for it hears its own end; one that a killed node left is, as before.
+#[tokio::test(start_paused = true)]
+async fn a_run_the_node_before_still_runs_isnt_marked_stopped() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        c.sql(0, "CREATE PROCEDURE slow() LANGUAGE sql AS $$ SELECT pg_sleep(28) $$").await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.until("member 1 has the procedure", Duration::from_secs(30), || async { c.sql(1, "SELECT 1 AS n FROM pondra.routines WHERE name = 'slow'").await.is_ok_and(|r| r.as_array().is_some_and(|r| r.len() == 1)) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let old = c.node(1).expect("member 1 runs").id.clone();
+        let called = c.sql(1, "CALL slow()");
+        let status = || async { c.sql(0, "SELECT status FROM pondra.runs WHERE routine = 'slow'").await.ok().and_then(|r| Some(r[0]["status"].as_str()?.to_string())) };
+        let restarted = async {
+            c.until("the run is logged", Duration::from_secs(10), || async { status().await.as_deref() == Some("running") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            c.kill(0);
+            c.start(0).await.unwrap();
+            c.until("a node beside follows the next term", Duration::from_secs(15), || async { c.node(1).is_some_and(|n| n.id != old) && c.role(1).await.as_deref() == Some("follower") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(status().await.as_deref(), Some("running"), "seed {seed}");
+        };
+        let (answer, ()) = tokio::join!(called, restarted);
+        answer.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.until("the run ends as itself", Duration::from_secs(30), || async { status().await.as_deref() == Some("ok") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
 /// A write a follower sends its leader, whose answer is lost on its way back, is told as one that may have landed (40003),
 /// never as one to send again (58030, which Postgres's clients take as passing), and it landed once: whichever way it goes
 /// there (audit 12-22 H2). With a job its client named it is 08006, and sent again it lands once.
@@ -788,6 +944,42 @@ async fn a_followers_write_whose_answer_is_lost_isnt_said_to_be_safe_to_send_aga
         assert_eq!((code.as_deref(), c.faults(1).losing()), (Some("08006"), false), "seed {seed}: {}", String::from_utf8_lossy(&said));
         assert_eq!(feed().await.unwrap().0, 200, "seed {seed}: the rows again");
         c.until("they landed once", Duration::from_secs(30), || async { count(&c, 1, "u").await == Some(2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
+/// A caller gone at any moment of its statement (a timeout, a connection closed, a follower that died) loses no other writer's
+/// rows, nor its own, sent again with its job (invariant 531). Its flush may still be on its way as the lake's lock it held is
+/// let go: the next to take the lock read the table's entry as it was before that flush and wrote it over it, and the statement
+/// sent again was told it had landed. A rename's, likewise, let appends to the old name go, into a table no longer there.
+#[tokio::test(start_paused = true)]
+async fn a_caller_gone_mid_commit_loses_nobodys_rows() {
+    for seed in seeds() {
+        let c = &Cluster::new(seed, 1);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (id BIGINT, n BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (0, 0)").await.unwrap();
+        c.faults(0).far(TRIP);
+        let mut landed = 1;
+        for ms in (0..500).step_by(20) {
+            let gone = Duration::from_millis(ms);
+            for (what, sql) in [("files", "INSERT INTO t SELECT i, 0 FROM generate_series(1, 1) AS s(i)"), ("change", "UPDATE t SET n = n + 1 WHERE id = 0")] {
+                let ask = |job: &str| { let path = format!("/sql?job={what}-{job}-{ms}"); async move { c.ask(0, "POST", &path, sql.as_bytes().to_vec()).await } };
+                let _ = tokio::time::timeout(gone, ask("gone")).await;
+                for job in ["other", "gone"] {
+                    let (status, said) = ask(job).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+                    assert_eq!(status, 200, "seed {seed}: {what}, gone after {ms} ms: {}", String::from_utf8_lossy(&said));
+                }
+            }
+            landed += 2;
+            let now = c.sql(0, "SELECT count(*) AS n, sum(n) AS changed FROM t").await.unwrap();
+            assert_eq!((rows(&now)[0]["n"].as_i64(), rows(&now)[0]["changed"].as_i64()), (Some(landed), Some(landed - 1)), "seed {seed}: a caller gone after {ms} ms");
+            let (from, to) = (format!("from_{ms}"), format!("to_{ms}"));
+            c.sql(0, &format!("CREATE TABLE {from} (id BIGINT)")).await.unwrap();
+            let _ = tokio::time::timeout(gone, c.sql(0, &format!("ALTER TABLE {from} RENAME TO {to}"))).await;
+            let took = c.sql(0, &format!("INSERT INTO {from} VALUES (1)")).await.is_ok();
+            let kept = count(c, 0, &from).await.unwrap_or(0) + count(c, 0, &to).await.unwrap_or(0);
+            assert_eq!(kept, i64::from(took), "seed {seed}: a rename's caller gone after {ms} ms");
+        }
     }
 }
 
@@ -1695,9 +1887,9 @@ async fn a_cold_read_opens_from_the_catalogs_snapshot_and_never_from_a_stale_one
 }
 
 /// A statement sent again in its transaction while its first send still waits for a lock: the holder's member is killed,
-/// a waiter's UPDATE through a follower gets no answer in 30 s (its client gives up, and the statement waits on), and the
-/// same UPDATE sent again takes over the wait. The first one's wait fails the transaction, so the second is refused
-/// (25P02) once the row is free, COMMIT rolls back, and the row keeps its value: no write lost or doubled.
+/// a waiter's UPDATE through a follower gets no answer in 30 s and its client gives up, which ends it. It may have kept its
+/// rows by then, so it fails the transaction (`txn::Busy`): the same UPDATE sent again is refused (25P02), COMMIT rolls back,
+/// and the row keeps its value: no write lost or doubled.
 #[tokio::test(start_paused = true)]
 async fn a_statement_sent_again_in_its_transaction_fails_it_and_writes_nothing() {
     for seed in seeds() {
