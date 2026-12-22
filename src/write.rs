@@ -4537,6 +4537,7 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
         return across(dir, &r, req, node).await; // (a lake on another server: ADR-058)
     }
     let store = crate::store::counted(open_store(dir, Some(&node.reaches))?.1, &node.metrics); // (its requests the node's: `Counted`)
+    let mut unled = false; // (the process woken to lead the lake failed once: `inbox::NotLed`)
     loop {
         match holder(&store, Some(node.at(dir))).await? {
             // (another `pondra sql` is recording: wait)
@@ -4562,8 +4563,13 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
             }
             Holder::Free(_) if !one_off => {
                 let Some(r) = &req else { return Ok(j!({"duplicate": true})) };
-                if let Some(v) = crate::inbox::send(&store, r, Some((dir, node)), None, Some(node.at(dir))).await? {
-                    return summary(matches!(r, Request::Flush(_)), v);
+                match crate::inbox::send(&store, r, Some((dir, node)), None, Some(node.at(dir))).await {
+                    Ok(Some(v)) => return summary(matches!(r, Request::Flush(_)), v),
+                    Ok(None) => {}
+                    Err(e) => match e.downcast::<crate::inbox::NotLed>()? {
+                        e if !std::mem::replace(&mut unled, true) => eprintln!("leading {dir} for a write: {e} (once more)"),
+                        e => return Err(crate::log::Refusal { why: e.0, lost: true }.told(&r.producer())),
+                    },
                 }
             }
             Holder::Free(t) => {
