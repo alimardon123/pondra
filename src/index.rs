@@ -49,6 +49,12 @@ pub struct Index {
 impl Index {
     /// The stored columns it names: its keys' expressions', its predicate's and its include.
     pub(crate) fn columns(&self) -> Vec<String> { self.keys.iter().flat_map(|k| columns(&k.expr)).chain(self.predicate.iter().flat_map(|p| columns(p))).chain(self.include.iter().cloned()).collect() }
+
+    /// Does it name a column its reader may not read (`hidden`, asked of each by its name in SQL: `meta` is its table's)? Its
+    /// statement says every column it names, a key's, INCLUDE's and its WHERE's, so no listing shows such a one (invariant 382).
+    pub(crate) fn names_hidden(&self, meta: Option<&TableMeta>, hidden: impl Fn(&str) -> bool) -> bool {
+        self.columns().iter().any(|c| hidden(meta.map_or(c.as_str(), |m| m.name_of(c))))
+    }
 }
 
 /// One of an index's keys: an expression, then its operator class and order as written.

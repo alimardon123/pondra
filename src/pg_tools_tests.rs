@@ -276,7 +276,8 @@ mod tests {
     async fn has_table_privilege_and_its_kin_say_what_a_user_may_do() {
         over_the_lake(|app| async move {
             let app = &app;
-            for sql in ["CREATE USER bob PASSWORD 'long enough'", "CREATE USER carol PASSWORD 'long enough'", "GRANT SELECT ON orders TO bob", "GRANT INSERT ON customers TO bob", "GRANT SELECT (id) ON crm.notes TO bob"] {
+            for sql in ["CREATE USER bob PASSWORD 'long enough'", "CREATE USER carol PASSWORD 'long enough'", "GRANT SELECT ON orders TO bob", "GRANT INSERT ON customers TO bob", "GRANT SELECT (id) ON crm.notes TO bob",
+                "CREATE SEQUENCE seats", "CREATE TABLE queue (n BIGINT DEFAULT nextval('seats'), what TEXT)", "GRANT UPDATE ON queue TO bob"] {
                 run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             let ask = |user: &'static str, sql: String| async move {
@@ -306,13 +307,26 @@ mod tests {
                 ("bob", "has_schema_privilege('public', 'usage')", "true"),
                 ("bob", "has_schema_privilege('public', 'create')", "false"),
                 ("bob", "has_database_privilege(current_database(), 'connect')", "true"),
-                ("bob", "has_sequence_privilege('tickets', 'usage')", "true"), // (whoever may write moves a sequence here)
-                ("carol", "has_sequence_privilege('tickets', 'usage')", "false"),
+                // (a sequence moves for whoever may write a table that takes its values: `nextval` with INSERT or UPDATE, `setval` with UPDATE)
+                ("bob", "has_sequence_privilege('customers_id_seq', 'usage')", "true"),
+                ("bob", "has_sequence_privilege('customers_id_seq', 'update')", "false"),
+                ("bob", "has_sequence_privilege('customers_id_seq', 'update, usage')", "true"),
+                ("bob", "has_sequence_privilege('seats', 'usage')", "true"),
+                ("bob", "has_sequence_privilege('seats', 'update')", "true"),
+                ("bob", "has_sequence_privilege('tickets', 'usage')", "false"),
+                ("bob", "has_sequence_privilege('tickets', 'select')", "true"),
+                ("carol", "has_sequence_privilege('seats', 'usage')", "false"),
+                ("ann", "has_sequence_privilege('tickets', 'usage, update')", "true"),
+                ("ann", "has_sequence_privilege('bob', 'tickets', 'update')", "false"),
+                ("ann", "has_sequence_privilege('bob', 'seats', 'update')", "true"),
                 ("ann", "has_table_privilege('orders', 'delete')", "true"), // (an admin)
                 ("ann", "has_table_privilege('bob', 'orders', 'select')", "true"),
                 ("ann", "has_table_privilege('bob', 'orders', 'delete')", "false"),
                 ("ann", "has_table_privilege('carol', 'orders', 'select')", "false"),
                 ("ann", "has_schema_privilege('public', 'create')", "true"),
+                ("bob", "has_table_privilege ('orders', 'select')", "true"), // (white space before the bracket, as Postgres takes it)
+                ("bob", "has_table_privilege\n  ('orders', 'update')", "false"),
+                ("ann", "has_table_privilege(lower('BOB'), 'orders', 'select')", "true"), // (a role the text doesn't name)
             ] {
                 let sql = format!("SELECT {call}");
                 let said = match user {
@@ -320,6 +334,10 @@ mod tests {
                     user => ask(user, sql).await.unwrap_or_else(|e| panic!("{user}: {call}: {e:#}")),
                 };
                 assert_eq!(said, answer, "{user}: {call}");
+            }
+            // (and the calls themselves say the same)
+            for (user, call, moves) in [("bob", "nextval('customers_id_seq')", true), ("bob", "setval('customers_id_seq', 5)", false), ("bob", "setval('seats', 5)", true), ("bob", "nextval('tickets')", false), ("carol", "nextval('seats')", false)] {
+                assert_eq!(ask(user, format!("SELECT {call}")).await.is_ok(), moves, "{user}: {call}");
             }
             for (user, call, code, said) in [
                 ("carol", "has_table_privilege('orders', 'select')", "42P01", "relation \"orders\" does not exist"), // (hidden: as if it weren't there)
@@ -338,6 +356,64 @@ mod tests {
                 WHERE c.relkind IN ('r', 'v') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND has_schema_privilege(n.nspname, 'usage')";
             assert_eq!(ask("bob", listed.to_string()).await.unwrap(), "notes:false:false orders:true:false");
             assert_eq!(rows(app, "SELECT rolname, has_table_privilege(rolname, 'orders', 'select') FROM pg_roles WHERE rolname IN ('bob', 'carol') ORDER BY 1", &[]).await, ["bob|true", "carol|false"]);
+            // (roles a table of the user's own holds, by name and by oid; one that is no role is refused as Postgres refuses it)
+            run(app, "CREATE TABLE people AS SELECT * FROM (VALUES (1, 'carol'), (2, 'bob')) AS v (id, name)").await.unwrap();
+            assert_eq!(rows(app, "SELECT name, has_table_privilege(name, 'orders', 'select') FROM people ORDER BY id", &[]).await, ["carol|false", "bob|true"]);
+            let oid = rows(app, "SELECT oid FROM pg_roles WHERE rolname = 'bob'", &[]).await.concat();
+            assert_eq!(rows(app, &format!("SELECT has_table_privilege({oid}::oid, 'orders', 'select')"), &[]).await, ["true"]);
+            let e = asked(app, "SELECT has_table_privilege(name || 'x', 'orders', 'select') FROM people").await.expect_err("no role of that name");
+            assert_eq!(crate::codes::of(&e), "42704", "{e:#}");
+        })
+        .await
+    }
+
+    /// Of a table a user may read some columns of, no listing shows an index that names another, as a key, in its INCLUDE or in its
+    /// WHERE, by the column's name now (invariant 382).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_index_that_names_a_column_its_reader_may_not_read_is_shown_nowhere() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TABLE vault (a BIGINT, secret BIGINT)", "CREATE INDEX over_a ON vault (a)", "CREATE INDEX over_key ON vault (secret)",
+                "CREATE INDEX over_include ON vault (a) INCLUDE (secret)", "CREATE INDEX over_where ON vault (a) WHERE secret > 5", "ALTER TABLE vault RENAME COLUMN secret TO hushed",
+                "CREATE USER bob PASSWORD 'long enough'", "GRANT SELECT (a) ON vault TO bob"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let ask = |user: &'static str, sql: &'static str| async move {
+                let by = if user == "bob" { crate::users::principal(&app.lake, user).await.unwrap() } else { crate::auth::Principal::node() };
+                let sql = crate::pg_catalog::rewrite(sql, user, "public");
+                crate::pg_catalog::speaking_as(user, true, run_as(app, by, &sql)).await.map(|b| texts(&b, &[]))
+            };
+            let (one, every) = (vec!["over_a"], vec!["over_a", "over_include", "over_key", "over_where"]);
+            for sql in ["SELECT indexname FROM pg_indexes WHERE tablename = 'vault' ORDER BY 1", "SELECT relname FROM pg_class WHERE relkind = 'i' AND relname LIKE 'over%' ORDER BY 1",
+                "SELECT name FROM pondra.objects WHERE kind = 'index' AND name LIKE 'over%' ORDER BY 1"] {
+                assert_eq!(ask("bob", sql).await.unwrap(), one, "{sql}");
+                assert_eq!(ask("ann", sql).await.unwrap(), every, "{sql}");
+            }
+            let written = "SELECT definition FROM pondra.objects WHERE kind = 'index' AND name = 'over_include'"; // (as SHOW CREATE INDEX says it: one list)
+            assert_eq!(ask("bob", written).await.unwrap(), Vec::<String>::new());
+            assert!(ask("ann", written).await.unwrap().concat().contains("INCLUDE (hushed)"));
+        })
+        .await
+    }
+
+    /// A statement over the user's own tables that says one thing of Postgres's (`current_user`, a name with `pg_` in it) answers
+    /// as Postgres answers it: a list column named as the catalog's are named is read, and a scalar subquery that finds several rows
+    /// is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_users_own_tables_answer_beside_the_catalogs_words() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TABLE products (id BIGINT, owner TEXT, options TEXT[])", "INSERT INTO products VALUES (1, 'ann', ARRAY['abc', 'def']), (2, 'ann', NULL), (3, 'bob', ARRAY['x'])"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let lists = "SELECT p.id, (SELECT count(*) FROM unnest(p.options) o), ARRAY(SELECT upper(o) FROM unnest(p.options) o) FROM products p WHERE p.owner = current_user ORDER BY 1";
+            assert_eq!(rows(app, lists, &[]).await, ["1|2|[ABC, DEF]", "2|0|[]"]);
+            let refused = "SELECT o::int FROM products p, unnest(p.options) o WHERE p.owner = current_user AND p.owner <> 'pg_nobody'";
+            assert!(asked(app, refused).await.is_err(), "a run's error is never an answer of no rows");
+            let of = |owner: &str| format!("SELECT b.id, (SELECT p.id FROM products p WHERE p.owner = b.owner) FROM products b WHERE b.owner {owner} current_user");
+            assert_eq!(rows(app, &of("<>"), &[]).await, ["3|3"]);
+            let e = asked(app, &of("=")).await.expect_err("ann has two");
+            assert_eq!(crate::codes::of(&e), "21000", "{e:#}");
         })
         .await
     }

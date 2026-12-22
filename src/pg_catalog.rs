@@ -191,15 +191,17 @@ pub async fn kept_under(lake: &Lake, sql: &str, scope: &crate::rights::Scope, h:
 /// Does this query read Postgres's catalog, or say something only Postgres says? (One case-blind pass, nothing allocated:
 /// the Postgres door asks it of every statement.)
 pub fn wanted(sql: &str) -> bool {
+    // (a call's or an operator's words only before a bracket, after any white space as in Postgres: a column may have the name)
+    const BEFORE_A_BRACKET: [&str; 3] = ["operator", "format_type", "_privilege"];
     static WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync::LazyLock::new(|| {
         aho_corasick::AhoCorasick::builder()
             .ascii_case_insensitive(true)
-            .build(["pg_", "information_schema", "::reg", "operator(", "format_type(", "current_user", "session_user", "current_role", "current_schemas", "collate", "obj_description", "col_description", "current_setting", "set_config", "_privilege(",
+            .build(BEFORE_A_BRACKET.into_iter().chain(["pg_", "information_schema", "::reg", "current_user", "session_user", "current_role", "current_schemas", "collate", "obj_description", "col_description", "current_setting", "set_config",
                 // (`REGS`: as a cast writes one, by name, and as `rewrite` leaves it, which the run asks again)
-                "as regclass", "as regtype", "as regnamespace", "as regrole", "as regproc", "to_regclass", "to_regtype", "to_regnamespace", "to_regrole", "to_regproc", "pondra_reg", "pondra_oid"])
+                "as regclass", "as regtype", "as regnamespace", "as regrole", "as regproc", "to_regclass", "to_regtype", "to_regnamespace", "to_regrole", "to_regproc", "pondra_reg", "pondra_oid"]))
             .expect("the catalog's words")
     });
-    WORDS.is_match(sql)
+    WORDS.find_iter(sql).any(|m| m.pattern().as_usize() >= BEFORE_A_BRACKET.len() || sql[m.end()..].trim_start().starts_with('('))
 }
 
 // ---------------------------------------------------------------- types
@@ -303,12 +305,13 @@ fn unique_def(index: &str, r: &Rel, columns: &[String]) -> String {
 fn idents(columns: &[String]) -> Vec<String> { columns.iter().map(|c| crate::objects::ident(c)).collect() }
 
 /// A sequence of the lake (`sq/`): its oid, its lake name (what an identity column names), its
-/// schema and name, and its options as Postgres counts them.
+/// schema and name, the table it belongs to, and its options as Postgres counts them.
 struct SeqRel {
     oid: u32,
     lake_name: String,
     schema: String,
     name: String,
+    table: Option<String>,
     shape: crate::seq::Shape,
 }
 
@@ -338,10 +341,11 @@ struct Rights {
     others: BTreeMap<String, crate::rights::Scope>,
     attached: Option<String>,           // (under `USE` of a lake attached here: the name grants on its tables are by)
     unread: Vec<(u32, String, String)>, // (relations its user holds a write on but may not read, by oid, schema and name: no listing shows them)
+    taken: HashMap<u32, Vec<String>>,   // (for `has_sequence_privilege`: the tables each sequence's values go into, by its oid)
 }
 
 impl Rights {
-    fn of(own: crate::rights::Scope) -> Rights { Rights { own, others: BTreeMap::new(), attached: None, unread: vec![] } }
+    fn of(own: crate::rights::Scope) -> Rights { Rights { own, others: BTreeMap::new(), attached: None, unread: vec![], taken: HashMap::new() } }
 }
 
 /// The session's functions that aren't the lake's own (DataFusion's, Pondra's, Spark's, a Flight one), as DataFusion's own
@@ -774,7 +778,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
         let Ok(shape) = crate::seq::shape(&seq.declared) else { continue };
         let name = &k[3..];
         let (schema, short) = crate::text::split(name);
-        sequences.push(SeqRel { oid: oid("sq", name), lake_name: name.into(), schema: schema.into(), name: short.into(), shape });
+        sequences.push(SeqRel { oid: oid("sq", name), lake_name: name.into(), schema: schema.into(), name: short.into(), table: crate::seq::table_of(&seq).map(String::from), shape });
     }
     let routines = lake.cat.scan::<crate::expander::Routine>("r/", "r0").await?.into_iter().map(|(k, r)| {
         let (s, n) = crate::text::split(&k[2..]);
@@ -783,10 +787,10 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
     let mut indexes = vec![];
     for (k, mut i) in lake.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
         let Some(r) = rels.iter().find(|r| r.oid == oid("r", &i.table)) else { continue };
-        if hidden.get(&r.oid).is_some_and(|gone| i.keys.iter().any(|key| names_any(&key.expr, gone))) {
-            continue; // (an index over a column its reader may not read: its definition would name it, 11-09 audit M2)
-        }
         let meta = lake.cat.meta(&crate::store::table_key(&i.table)).await?;
+        if hidden.get(&r.oid).is_some_and(|gone| i.names_hidden(meta.as_deref(), |c| gone.iter().any(|g| g == c))) {
+            continue; // (its definition would name a column its reader may not read, 11-09 audit M2)
+        }
         let name = crate::text::split(&k[3..]).1.to_string();
         let at = i.keys.iter().map(|key| {
             let column = key.expr.strip_prefix('"').and_then(|e| e.strip_suffix('"')).filter(|c| !c.contains('"'));
@@ -1024,12 +1028,17 @@ fn i8(v: i64) -> ScalarValue { ScalarValue::Int64(Some(v)) }
 fn n() -> ScalarValue { ScalarValue::Null }
 /// A timestamp with time zone, as `timestamptz` columns are typed.
 fn timestamptz() -> DataType { DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())) }
-/// Columns' places in a relation, numbered from 1 (0: not one of its columns).
-/// Does SQL text `text` name any of `columns` (by its words, as a CHECK's `conkey` is read)?
+/// Does SQL text `text` name any of `columns` (by its words, as a CHECK's `conkey` is read; one that is no word, `"card number"`,
+/// as it is quoted)?
 fn names_any(text: &str, columns: &[String]) -> bool {
-    text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| columns.iter().any(|c| c.eq_ignore_ascii_case(w)))
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    columns.iter().any(|c| match c.chars().all(word) {
+        true => text.split(|ch: char| !word(ch)).any(|w| c.eq_ignore_ascii_case(w)),
+        false => text.contains(&crate::text::quoted(c)),
+    })
 }
 
+/// Columns' places in a relation, numbered from 1 (0: not one of its columns).
 fn at_of(r: &Rel, columns: &[String]) -> Vec<i16> { columns.iter().map(|c| r.columns.iter().position(|(n, ..)| n == c).map_or(0, |p| p as i16 + 1)).collect() }
 
 /// The oid of a key's own index.
@@ -2034,12 +2043,43 @@ fn register_regs(ctx: &SessionContext, l: &Arc<Lakes>) -> (NamedLater, NamedLate
 
 // ---------------------------------------------------------------- the rights a user holds (`has_table_privilege` and its kin)
 
+/// `has_table_privilege` and its kin: each one's name, the kind of object it asks of, and how many arguments it takes but for the
+/// role, which may come first.
+const PRIVILEGE_CALLS: [(&str, &str, usize); 10] = [("has_table_privilege", "table", 2), ("has_any_column_privilege", "column", 2), ("has_column_privilege", "column", 3),
+    ("has_sequence_privilege", "sequence", 2), ("has_schema_privilege", "schema", 2), ("has_database_privilege", "database", 2), ("has_function_privilege", "function", 2),
+    ("has_type_privilege", "type", 2), ("has_language_privilege", "language", 2), ("has_tablespace_privilege", "tablespace", 2)];
+
+/// The roles `sql` asks of by them, where it writes each as a string; None where one is anything else (a column, an oid, a
+/// parameter), which may be any role.
+fn roles_asked(sql: &str) -> Option<BTreeSet<String>> {
+    use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let mut roles = BTreeSet::new();
+    let all_written = crate::walk::visit_expressions(&stmts, |e| {
+        let ast::Expr::Function(ast::Function { name, args: ast::FunctionArguments::List(given), .. }) = e else { return ControlFlow::Continue(()) };
+        let called = last_name(name);
+        if !PRIVILEGE_CALLS.iter().any(|(call, _, own)| called == *call && given.args.len() > *own) {
+            return ControlFlow::Continue(()); // (another function, or of the session's own user)
+        }
+        let role = match &given.args[0] {
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(ast::Expr::Value(v))) => v.value.clone().into_string(),
+            _ => None,
+        };
+        role.map_or(ControlFlow::Break(()), |role| {
+            roles.insert(role);
+            ControlFlow::Continue(())
+        })
+    });
+    all_written.is_continue().then_some(roles)
+}
+
 /// What a privilege of Postgres's takes here.
 enum Takes {
     Anyone,           // (Pondra asks no right for it)
     Grant(Privilege), // (a grant's on the table)
-    Writer,           // (whoever may write the lake at all)
-    Definer,          // (whoever may define it)
+    Nextval,          // (whoever may move the sequence so: `seq::moved_by`)
+    Setval,
+    Definer,          // (whoever may define the lake)
 }
 
 /// What the privilege `word` names on a `kind` of object takes, `… WITH GRANT OPTION` too: who may define the lake grants. None:
@@ -2051,7 +2091,8 @@ fn takes(kind: &str, word: &str) -> Option<Takes> {
         ("table" | "column", "select" | "insert" | "update") | ("table", "delete") => Takes::Grant(Privilege::of(word)),
         ("table", "truncate") => Takes::Grant(Privilege::Delete), // (as `rights::asks` has it)
         ("table" | "column", "references") | ("table", "trigger") | ("schema" | "database" | "tablespace", "create") => Takes::Definer,
-        ("sequence", "usage" | "update") => Takes::Writer,
+        ("sequence", "usage") => Takes::Nextval,
+        ("sequence", "update") => Takes::Setval,
         ("sequence", "select") | ("schema" | "type" | "language", "usage") | ("database", "connect" | "temporary" | "temp") | ("function", "execute") => Takes::Anyone,
         _ => return None,
     };
@@ -2059,14 +2100,14 @@ fn takes(kind: &str, word: &str) -> Option<Takes> {
 }
 
 /// Does `scope` hold what `takes` says (None: Postgres's bootstrap superuser, which holds everything)? `granted`: on what, for a
-/// grant's.
-fn held(scope: Option<&crate::rights::Scope>, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool) -> bool {
+/// grant's; `taken`: the tables a sequence's values go into.
+fn held(scope: Option<&crate::rights::Scope>, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool, taken: &[String]) -> bool {
     use crate::rights::{may_scoped, Action, Object};
     let Some(scope) = scope else { return true };
     match takes {
         Takes::Anyone => true,
         Takes::Grant(p) => granted(scope, p),
-        Takes::Writer => may_scoped(scope, Action::Write, Object::Lake).is_ok(),
+        Takes::Nextval | Takes::Setval => crate::seq::moved_by(scope, matches!(takes, Takes::Setval), taken.iter().map(String::as_str)),
         Takes::Definer => may_scoped(scope, Action::Define, Object::Lake).is_ok(),
     }
 }
@@ -2087,12 +2128,10 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
         let unread = made.rights.unread.iter().map(|(oid, schema, name)| (*oid, (named(schema, name), None)));
         read.chain(unread).collect::<HashMap<u32, (Option<String>, Option<Vec<String>>)>>()
     }));
-    for (name, kind) in [("has_table_privilege", "table"), ("has_any_column_privilege", "column"), ("has_column_privilege", "column"), ("has_sequence_privilege", "sequence"), ("has_schema_privilege", "schema"),
-        ("has_database_privilege", "database"), ("has_function_privilege", "function"), ("has_type_privilege", "type"), ("has_language_privilege", "language"), ("has_tablespace_privilege", "tablespace")] {
+    for (name, kind, own) in PRIVILEGE_CALLS {
         let (l, relations, schemas, tables) = (l.clone(), relations.clone(), schemas.clone(), tables.clone());
         let one_column = name == "has_column_privilege";
         ctx.register_udf(udf(name, |_| DataType::Boolean, move |a, n| {
-            let own = if one_column { 3 } else { 2 }; // (its arguments, but for the user)
             if a.len() != own && a.len() != own + 1 {
                 return Err(for_datafusion(coded("42883", format!("function {name} of {} arguments does not exist", a.len()))));
             }
@@ -2149,7 +2188,8 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
                     Some((None, _)) => true, // (its session's own)
                     None => *p == Privilege::Select, // (Postgres's catalog, an index or a sequence: read by anyone, written by no one)
                 };
-                Ok(Some(asked.iter().any(|t| held(scope, t, &granted))))
+                let taken = l.rights.taken.get(&object).map_or(&[][..], Vec::as_slice);
+                Ok(Some(asked.iter().any(|t| held(scope, t, &granted, taken))))
             };
             Ok(Arc::new((0..n).map(answer).collect::<datafusion::error::Result<datafusion::arrow::array::BooleanArray>>()?))
         }));
@@ -2528,15 +2568,21 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
     if words.contains("pg_stat_activity") {
         l.activity = activity(lake, &l, &scope);
     }
-    if code.contains("_privilege(") {
-        // (the rights of another role than the session's, of those it may see: each one the statement names, or all where it lists them)
-        let every = ["pg_roles", "pg_user", "pg_authid", "pg_auth_members"].iter().any(|t| words.contains(t));
-        for m in l.members.iter().filter(|m| every || sql.contains(&m.name)) {
+    if PRIVILEGE_CALLS.iter().any(|(call, ..)| words.contains(call)) {
+        // (the rights of another role than the session's, of those it may see: each one the statement writes, or all where it asks
+        // of one by a column, an oid or a parameter)
+        let written = roles_asked(sql);
+        for m in l.members.iter().filter(|m| written.as_ref().is_none_or(|roles| roles.contains(&m.name))) {
             if let Ok(p) = crate::users::principal(lake, &m.name).await {
                 l.rights.others.insert(m.name.clone(), p.scope);
             }
         }
         l.rights.others.entry("public".into()).or_insert_with(crate::rights::Scope::nothing);
+    }
+    if words.contains("has_sequence_privilege") && l.rights.attached.is_none() {
+        // (an attached lake's sequence moves at a node of that lake, by the grants there: from here only a writer of everything has it)
+        let mut takers = crate::seq::all_takers(lake).await?;
+        l.rights.taken = l.sequences.iter().map(|q| (q.oid, q.table.iter().cloned().chain(takers.remove(&q.lake_name).unwrap_or_default()).collect())).collect();
     }
     let l = Arc::new(l);
     let catalog = ctx.catalog(&crate::ddl::lake_name(lake)).expect("the lake's catalog");
@@ -3078,12 +3124,32 @@ const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_s
     "pg_default_acl", "pg_db_role_setting", "pg_aggregate", "pg_conversion", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_available_extensions", "pg_operator", "pg_opfamily", "pg_amop", "pg_amproc",
     "pg_transform", "pg_ts_config", "pg_ts_dict", "pg_ts_parser", "pg_ts_template", "pg_subscription", "pg_init_privs", "pg_seclabel", "pg_seclabels", "pg_largeobject_metadata", "pg_user_mappings"];
 
-/// Does a FROM item give no row, whatever the query: an always-empty catalog table, or the elements of a column of options,
-/// privileges or settings, which no object here has (psql's `FROM unnest(c.reloptions) x`)?
+/// The catalog's columns of options, privileges and settings, lists no object here has, each with the table it is of. Whole
+/// names: a user's own column may end as one of these does (`products.options`).
+const UNSET: &[(&str, &str)] = &[("reloptions", "pg_class"), ("relacl", "pg_class"), ("attoptions", "pg_attribute"), ("attfdwoptions", "pg_attribute"), ("attacl", "pg_attribute"),
+    ("nspacl", "pg_namespace"), ("typacl", "pg_type"), ("proacl", "pg_proc"), ("proconfig", "pg_proc"), ("lanacl", "pg_language"), ("datacl", "pg_database"), ("rolconfig", "pg_roles"),
+    ("useconfig", "pg_user"), ("spcoptions", "pg_tablespace"), ("spcacl", "pg_tablespace"), ("setconfig", "pg_db_role_setting"), ("defaclacl", "pg_default_acl"), ("extconfig", "pg_extension"),
+    ("fdwoptions", "pg_foreign_data_wrapper"), ("fdwacl", "pg_foreign_data_wrapper"), ("srvoptions", "pg_foreign_server"), ("srvacl", "pg_foreign_server"), ("ftoptions", "pg_foreign_table"),
+    ("umoptions", "pg_user_mappings"), ("lomacl", "pg_largeobject_metadata")];
+
+/// The table of the catalog that `name` is, lower-cased: `pg_catalog`'s, by its schema or bare (Postgres reads it before the
+/// search path), or `information_schema`'s, as written or as `Rewriter` names it. None: one of the lake's, whatever it is called.
+fn catalog_table(name: &ast::ObjectName) -> Option<String> {
+    let parts: Vec<String> = name.0.iter().filter_map(|p| p.as_ident().map(|i| i.value.to_lowercase())).collect();
+    let catalogs = match parts.as_slice() {
+        [] => false,
+        [table] => is_pg_table(table),
+        [.., schema, _] => ["pg_catalog", "information_schema", PG_INFO].contains(&schema.as_str()),
+    };
+    parts.last().filter(|_| catalogs).cloned()
+}
+
+/// Does a FROM item give no row, whatever the query: an always-empty catalog table (`EMPTY`), or the elements of a list no
+/// object here has (`UNSET`: psql's `FROM unnest(c.reloptions) x`)?
 fn gives_nothing(f: &ast::TableFactor) -> bool {
-    let unset = |e: &ast::Expr| column_name(e).is_some_and(|c| ["options", "acl", "config"].iter().any(|end| c.ends_with(end)));
+    let unset = |e: &ast::Expr| column_name(e).is_some_and(|c| UNSET.iter().any(|(column, _)| *column == c));
     match f {
-        ast::TableFactor::Table { name, args: None, .. } => EMPTY.contains(&last_name(name).as_str()),
+        ast::TableFactor::Table { name, args: None, .. } => catalog_table(name).is_some_and(|t| EMPTY.contains(&t.as_str())),
         ast::TableFactor::Table { name, args: Some(args), .. } => {
             ["unnest", "pg_options_to_table"].contains(&last_name(name).as_str()) && args.args.iter().all(|a| matches!(a, ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) if unset(e)))
         }
@@ -3103,15 +3169,44 @@ fn reads_nothing(select: &ast::Select) -> bool {
     }))
 }
 
-/// A scalar subquery DataFusion can't decorrelate as Postgres writes it, said another way: NULL if it reads what gives no row
-/// (0 where it counts them); its conditions on the outer row alone taken out of it
-/// (`(SELECT … WHERE d.x = a.x AND a.flag)` → `CASE WHEN a.flag THEN (SELECT … WHERE d.x = a.x) ELSE NULL END`).
+/// Does a subquery read the catalog's tables, and none of the lake's: what its FROM and its derived tables' name?
+fn over_catalog(q: &ast::Query) -> bool {
+    fn within(t: &ast::TableWithJoins, found: &mut Vec<bool>) {
+        for f in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+            match f {
+                ast::TableFactor::Table { name, args: None, .. } => found.push(catalog_table(name).is_some()),
+                ast::TableFactor::Derived { subquery, .. } => read(&subquery.body, found),
+                ast::TableFactor::NestedJoin { table_with_joins, .. } => within(table_with_joins, found),
+                _ => {} // (a function's rows, beside what it is joined to)
+            }
+        }
+    }
+    fn read(body: &ast::SetExpr, found: &mut Vec<bool>) {
+        match body {
+            ast::SetExpr::Select(select) => select.from.iter().for_each(|t| within(t, found)),
+            ast::SetExpr::SetOperation { left, right, .. } => [left, right].into_iter().for_each(|side| read(side, found)),
+            ast::SetExpr::Query(q) => read(&q.body, found),
+            _ => {}
+        }
+    }
+    let mut found = vec![];
+    read(&q.body, &mut found);
+    !found.is_empty() && found.iter().all(|theirs| *theirs)
+}
+
+/// A scalar subquery over the catalog that DataFusion can't decorrelate as Postgres writes it, said another way: its conditions on
+/// the outer row alone taken out of it (`(SELECT … WHERE d.x = a.x AND a.flag)` → `CASE WHEN a.flag THEN (SELECT … WHERE d.x = a.x)
+/// ELSE NULL END`). And one that reads what gives no row (`reads_nothing`), over any table: NULL, or 0 where it counts them.
 fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
+    let theirs = over_catalog(q);
     let ast::SetExpr::Select(sel) = q.body.as_mut() else { return None };
     let counts = matches!(sel.projection.as_slice(), [ast::SelectItem::UnnamedExpr(ast::Expr::Function(f)) | ast::SelectItem::ExprWithAlias { expr: ast::Expr::Function(f), .. }] if last_name(&f.name) == "count");
     let none = if counts { "0" } else { "NULL" };
     if reads_nothing(sel) {
         return expr(none);
+    }
+    if !theirs {
+        return None; // (the user's own, planned as every other is: `one_row`)
     }
     let mut inner: Vec<String> = vec![]; // (the names its own FROM gives)
     for f in sel.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))) {
@@ -3646,7 +3741,8 @@ impl VisitorMut for Rewriter<'_> {
                 }
             }
             // A scalar subquery Postgres takes as one row (psql's, over the catalog): DataFusion takes
-            // it once it's aggregated, and here it holds one row or none.
+            // it once it's aggregated, and here it holds one row or none. One over the user's own tables
+            // may hold several, which Postgres refuses (21000): it is left as written (`over_catalog`).
             ast::Expr::Subquery(q) => {
                 // (its column's type, which `max` and `settle`'s CASE drop: `marked`)
                 let kind = match q.body.as_ref() {
@@ -3660,7 +3756,8 @@ impl VisitorMut for Rewriter<'_> {
                     *e = kind.and_then(|kind| marked(&replacement, kind)).unwrap_or(replacement);
                     return ControlFlow::Continue(());
                 }
-                if let ast::SetExpr::Select(sel) = q.body.as_mut() {
+                let theirs = over_catalog(q);
+                if let (true, ast::SetExpr::Select(sel)) = (theirs, q.body.as_mut()) {
                     let grouped = !matches!(&sel.group_by, ast::GroupByExpr::Expressions(g, _) if g.is_empty());
                     if sel.projection.len() == 1 && !grouped && q.limit_clause.is_none() {
                         if let ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. } = &mut sel.projection[0] {
@@ -3765,6 +3862,70 @@ mod tests {
         }
     }
 
+    /// A CHECK's text names a column by a word of it, or as it is quoted where its name is no word: one a reader may not read is
+    /// hidden either way.
+    #[test]
+    fn a_checks_columns_are_found_by_word_or_as_quoted() {
+        let gone = ["secret".to_string(), "card number".to_string()];
+        for text in ["Secret > 5", "\"secret\" > 5", "a > 0 AND \"card number\" <> 'none'"] {
+            assert!(names_any(text, &gone), "{text}");
+        }
+        assert!(!names_any("secrets > 5 AND card <> 'x'", &gone) && !names_any("secret > 5", &[]));
+    }
+
+    /// A user's own column or table named as the catalog's are is read, never answered as if it held nothing: only a list the
+    /// catalog has, and holds nothing in (`UNSET`), is, by its whole name.
+    #[test]
+    fn a_users_own_column_or_table_is_never_taken_for_an_empty_one() {
+        let r = |s: &str| rewrite(s, "ann", "public");
+        for column in ["options", "p.options", "p.acl", "p.config", "p.my_reloptions"] {
+            for sql in [format!("SELECT (SELECT count(*) FROM unnest({column}) o) FROM products p WHERE p.owner = current_user"),
+                format!("SELECT ARRAY(SELECT upper(o) FROM unnest({column}) o) FROM products p WHERE p.owner = current_user")] {
+                assert!(r(&sql).to_lowercase().contains(&format!("unnest({column})")), "{sql}: {}", r(&sql));
+            }
+            assert_eq!(empty_answer(&format!("SELECT CAST(o AS INT) FROM products p, unnest({column}) o")), None, "{column}: its run's error is the answer");
+        }
+        assert!(r("SELECT (SELECT count(*) FROM crm.pg_policy), current_user").contains("crm.pg_policy"));
+        assert_eq!(empty_answer("SELECT id FROM crm.pg_policy"), None);
+        assert_eq!(r("SELECT (SELECT count(*) FROM unnest(c.reloptions) x), ARRAY(SELECT 'toast.' || x FROM unnest(c.reloptions) x) FROM pg_class c"),
+            "SELECT 0, CAST(make_array() AS VARCHAR[]) FROM pg_catalog.pg_class c");
+        for sql in ["SELECT x FROM pg_class c, unnest(c.reloptions) x", "SELECT polname AS x FROM pg_policy", "SELECT polname AS x FROM pg_catalog.pg_policy"] {
+            assert_eq!(empty_answer(sql), Some(vec!["x".to_string()]), "{sql}");
+        }
+    }
+
+    /// A scalar subquery over the user's own tables is planned as it is written, so one that finds several rows is refused
+    /// (21000) and never gives the largest; the catalog's, one row or none, is aggregated for DataFusion.
+    #[test]
+    fn a_users_own_subquery_is_left_as_written() {
+        let r = |s: &str| rewrite(s, "ann", "public");
+        for subquery in ["(SELECT c.name FROM customers c WHERE c.region = o.region)", "(SELECT c.name FROM customers c WHERE c.region = o.region AND o.open)", "(SELECT name FROM crm.pg_class)",
+            "(SELECT c.name FROM customers c JOIN pg_catalog.pg_roles r ON r.rolname = c.owner)", "(SELECT x.name FROM (SELECT name FROM customers) AS x)", "(SELECT o.id + 1)"] {
+            assert_eq!(r(&format!("SELECT {subquery} FROM orders o WHERE o.owner = current_user")), format!("SELECT {subquery} FROM orders o WHERE o.owner = 'ann'"));
+        }
+        for (subquery, said) in [("(SELECT relname FROM pg_class)", "(SELECT max(relname) FROM pg_catalog.pg_class)"),
+            ("(SELECT t.table_name FROM information_schema.tables t)", "(SELECT max(t.table_name) FROM pg_information_schema.tables t)"),
+            ("(SELECT x.relname FROM (SELECT relname FROM pg_class) AS x)", "(SELECT max(x.relname) FROM (SELECT relname FROM pg_catalog.pg_class) AS x)"),
+            ("(SELECT a.attname FROM unnest(o.keys) k JOIN pg_attribute a ON a.attnum = k)", "(SELECT max(a.attname) FROM UNNEST(o.keys) k JOIN pg_catalog.pg_attribute a ON a.attnum = k)")] {
+            assert_eq!(r(&format!("SELECT {subquery} FROM orders o")), format!("SELECT {said} FROM orders o"));
+        }
+    }
+
+    /// `UNSET` names each of the catalog's own columns of options, privileges and settings, and none of them holds a list.
+    #[tokio::test]
+    async fn the_catalogs_unset_lists_hold_nothing() {
+        let mut listed: Vec<(String, &str)> = UNSET.iter().map(|(column, table)| (column.to_string(), *table)).collect();
+        let named = |c: &String| ["options", "acl", "config"].iter().any(|end| c.ends_with(end));
+        let mut theirs: Vec<(String, &str)> = shapes().0.iter().flat_map(|(table, columns)| columns.iter().filter(|c| named(c)).map(move |c| (c.clone(), *table))).collect();
+        listed.sort();
+        theirs.sort();
+        assert_eq!(listed, theirs);
+        let ctx = catalog().await;
+        for (list, table) in UNSET {
+            assert_eq!(column(&ctx, &format!("SELECT count({list}) FROM pg_catalog.{table}")).await, ["0"], "{table}.{list}");
+        }
+    }
+
     /// A relation of the sample lake, as `lakes()` makes one from the catalog.
     fn rel(name: &str, kind: char, rows: u64) -> Rel {
         let (schema, table) = crate::text::split(name);
@@ -3787,7 +3948,7 @@ mod tests {
             ("u".to_string(), User { login: true, roles: vec!["analyst".into()], grants: vec![grant("insert", On::Table("sales".into()), &[]), grant("select", On::Table("sales".into()), &["region"])], ..Default::default() }),
         ];
         let sequence = SeqRel {
-            oid: oid("sq", "sales_seq"), lake_name: "sales_seq".into(), schema: "public".into(), name: "sales_seq".into(),
+            oid: oid("sq", "sales_seq"), lake_name: "sales_seq".into(), schema: "public".into(), name: "sales_seq".into(), table: None,
             shape: crate::seq::Shape { start: 1, increment: 1, min: 1, max: i64::MAX, cache: 1, cycle: false, as_type: "BIGINT" },
         };
         Lakes {
@@ -4041,6 +4202,24 @@ mod tests {
             assert!(wanted(sql), "{sql}");
         }
         assert!(!wanted("SELECT abalance FROM pgbench_accounts WHERE aid = 7"));
+        // (white space may stand before a call's bracket, and a column of such a name is no call)
+        for sql in ["SELECT has_table_privilege ('t', 'select')", "SELECT HAS_SCHEMA_PRIVILEGE\n  ('public', 'usage')", "SELECT format_type (23, NULL)", "SELECT 1 OPERATOR (public.+) 2", "SELECT format_type, format_type(23, NULL) FROM t"] {
+            assert!(wanted(sql), "{sql}");
+        }
+        assert!(!wanted("SELECT format_type, read_privilege, operator FROM devices WHERE operator IN ('a')"));
+    }
+
+    /// Another role's rights are read where a call writes its name, every role's where it asks of one any other way, and none
+    /// where each call asks of the session's own.
+    #[test]
+    fn the_roles_a_statement_asks_the_rights_of() {
+        let asked = |sql: &str| roles_asked(sql).map(|roles| roles.into_iter().collect::<Vec<_>>().join(" "));
+        assert_eq!(asked("SELECT has_table_privilege('orders', 'select'), has_column_privilege('orders', 'id', 'select'), upper('ann')").as_deref(), Some(""));
+        assert_eq!(asked("SELECT pg_catalog.has_table_privilege('bob', 'orders', 'select') WHERE HAS_COLUMN_PRIVILEGE ('ann', 'orders', 'id', 'select')").as_deref(), Some("ann bob"));
+        for sql in ["SELECT has_table_privilege(u.name, 'orders', 'select') FROM app_users u", "SELECT has_schema_privilege(16384, 'public', 'usage')", "SELECT has_table_privilege($1, 'orders', 'select')",
+            "SELECT has_table_privilege('bob', 'orders', 'select'), has_table_privilege(lower('ANN'), 'orders', 'select')"] {
+            assert_eq!(asked(sql), None, "{sql}");
+        }
     }
 
     /// Who `current_user` is, and whether the text is rewritten again (`over_http`'s `spoken`): HTTP's `?catalog=postgres` its
