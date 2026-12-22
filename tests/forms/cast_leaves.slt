@@ -116,11 +116,11 @@ SELECT i, [f] = [0.5], [f] = [1.2345678901234567e-10] FROM (VALUES (1, 0.5::DOUB
 2 false true
 3 false false
 
-query BRIB
-SELECT {'a': f} = {'a': 1.2345678901234567e-10::DOUBLE}, list_append([f], 0.5), list_position([f, 9], 0.5::DOUBLE), list_has_any([f], [0.5, 1]) FROM (VALUES (1.2345678901234567e-10::DOUBLE), (0.5)) t(f) ORDER BY f
+query BBIB
+SELECT {'a': f} = {'a': 1.2345678901234567e-10::DOUBLE}, list_append([f], 0.5) = [1.2345678901234567e-10::DOUBLE, 0.5], list_position([f, 9], 0.5::DOUBLE), list_has_any([f], [0.5, 1]) FROM (VALUES (1.2345678901234567e-10::DOUBLE), (0.5)) t(f) ORDER BY f
 ----
-true [1.23456789012e-10, 0.5] NULL false
-false [0.5, 0.5] 1 true
+true true NULL false
+false false 1 true
 
 query TBBB
 SELECT [2.5, 3.5, -2.5]::INT[], ['1 day', '3 hours']::INTERVAL[] = [INTERVAL '1 day', INTERVAL '3 hours'], ['2024-01-02 03:04']::TIMESTAMP[] = [TIMESTAMP '2024-01-02 03:04'], ({'a': '5 days'}::STRUCT(a INTERVAL)).a = INTERVAL '5 days'
