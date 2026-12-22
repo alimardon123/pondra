@@ -1,8 +1,9 @@
 //! An operator that runs another way than the one it was made from, and is that one to everything that looks at a plan:
 //! its downcasts (`downcast_delegate`), its name, its text in EXPLAIN, its properties, its children, its estimates. So a
 //! rule that finds a better way to run a filter (`in_turn`), an aggregate (`few_groups`) or a join (`one_report`) says
-//! only how it runs (`Runs`), and what other rules, the spread steps and EXPLAIN read stays DataFusion's own operator.
-//! These rules run last, where the operators are where they will run. What changes one afterwards (new children, a
+//! only how it runs (`Runs`), and what other rules, the spread steps and EXPLAIN read stays DataFusion's own operator. One
+//! that says too much of its own rows says less this way too (`Runs::properties`: `true_keys`).
+//! These rules run last, where the operators are where they will run (that of `true_keys` before the sorts are placed). What changes one afterwards (new children, a
 //! limit, a filter offered from above within a spread step) changes the operator shown, and how it runs is asked again.
 
 use datafusion::common::config::ConfigOptions;
@@ -30,6 +31,11 @@ pub trait Runs: Any + Debug + Send + Sync {
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream>;
 
     fn metrics(&self) -> Option<MetricsSet>;
+
+    /// What is so of the rows it puts out, where the operator's own word isn't.
+    fn properties(&self) -> Option<&Arc<PlanProperties>> {
+        None
+    }
 }
 
 /// Another plan to run in an operator's place, over the same children; None where the operator runs as it is.
@@ -117,7 +123,7 @@ impl ExecutionPlan for ShownExec {
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
-        self.shown.properties()
+        self.runs.properties().unwrap_or_else(|| self.shown.properties())
     }
 
     fn dynamic_expressions_produced(&self) -> Vec<Arc<dyn PhysicalExpr>> {

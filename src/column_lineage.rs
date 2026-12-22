@@ -95,8 +95,9 @@ impl<'a> Around<'a> {
         };
         let table = |name: &str, columns: &DFSchema| columns.fields().iter().map(|f| Sources::from([(name.to_string(), f.name().clone())])).collect();
         let mut out = match plan {
-            // (a table read as the plan that works its rows out: its own columns, not those of the files under it)
-            LogicalPlan::SubqueryAlias(a) if self.worked_out.get(&a.alias).is_some_and(|p| *p == *a.input) => local(&a.alias, self.catalog).map_or_else(Vec::new, |name| table(&name, &a.schema)),
+            // (a table read as the plan that works its rows out: its own columns, not those of the files under it; a query read
+            // as it was, `(SELECT …) AT (…)`, is that query's)
+            LogicalPlan::SubqueryAlias(a) if past(&a.alias).is_none_or(|p| p.query.is_none()) && self.worked_out.get(&a.alias).is_some_and(|p| *p == *a.input) => local(&a.alias, self.catalog).map_or_else(Vec::new, |name| table(&name, &a.schema)),
             LogicalPlan::TableScan(s) => match (self.step(&s.table_name), local(&s.table_name, self.catalog)) {
                 (Some(rows), _) => (0..width).filter_map(|i| rows.get(s.projection.as_ref().map_or(i, |p| p[i])).cloned()).collect(),
                 (None, Some(name)) => table(&name, &s.projected_schema),
@@ -220,10 +221,20 @@ impl<'a> Around<'a> {
     }
 }
 
-/// A plan's table as the lake names it, when it is in the session's own catalog (this lake).
+/// A plan's table as the lake names it, when it is in the session's own catalog (this lake). One read as it was (`t AT (…)`)
+/// is that table, whose columns' tags are today's.
 fn local(r: &TableReference, catalog: &CatalogOptions) -> Option<String> {
+    if let Some(then) = past(r) {
+        return if then.query.is_some() { None } else { local(&TableReference::from(then.table.as_str()), catalog) };
+    }
     let r = r.clone().resolve(&catalog.default_catalog, &catalog.default_schema);
     (r.catalog.as_ref() == catalog.default_catalog.as_str()).then(|| crate::text::join(&r.schema, &r.table))
+}
+
+/// What a plan's table says of the past read it stands for, when it is one.
+fn past(r: &TableReference) -> Option<crate::past_names::Spec> {
+    let name = r.table();
+    if name.starts_with("at:") { crate::past_names::Spec::of(name).ok() } else { None }
 }
 
 /// Each column `sql` (expanded already, as the front leaves it) answers, by name, with the columns its values come from,

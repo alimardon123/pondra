@@ -1,26 +1,39 @@
 //! The keys a plan says its rows have are keys its rows do have. DataFusion carries each table's PRIMARY KEY and each GROUP
 //! BY's columns up through a plan (`FunctionalDependencies`: these columns tell those) and plans by them: a DISTINCT over a
 //! key is dropped, a sort key or a grouping column that an earlier one tells is left out, a join to a table joined by its
-//! key is only a look whether a row is there, and a window ordered by a key takes its rows one by one. Four of its nodes
+//! key is only a look whether a row is there, and a window ordered by a key takes its rows one by one. Three of its nodes
 //! say more than is so (55.1), and each of those then gave a wrong answer without a word (12-22):
 //!
 //! - an unnest says the keys of its input, which it repeats for each value of the list: `SELECT DISTINCT id FROM (SELECT
 //!   id, unnest(tags) …)` gave each id as often as it has tags;
 //! - a GROUP BY says that a key of one joined table tells all it gives: `GROUP BY c.id, o.status ORDER BY c.id, o.status`,
 //!   `c.id` the PRIMARY KEY, came back unordered by `status`;
-//! - a recursive query says the keys of its first rows;
 //! - a table says that a UNIQUE column tells its rows, though many may hold NULL there: `GROUP BY email, name` made one
 //!   group of them.
 //!
-//! `told` is what each of the four does tell, and `kept` a plan with it in the schemas from there up. It is put right where
+//! `told` is what each of the three does tell, and `kept` a plan with it in the schemas from there up. It is put right where
 //! DataFusion reads it: in each relation as it is planned (`Relations`: what a SELECT may name beside its GROUP BY, and a
 //! window's frame), and before each optimizer rule that goes by keys (`ByKeys`), since the rules before make nodes anew.
+//!
+//! A physical plan says of its rows which columns are a key, hold one value, are equal, or in order, by which sorts and sort
+//! keys are left out. GROUPING SETS, ROLLUP and CUBE make several rows of one of their input's and leave columns NULL in
+//! them, but say what their input says: `GROUP BY GROUPING SETS ((id, n, c), (id, c))` over a `GROUP BY id` came back
+//! unordered by `n`, and `GROUP BY ROLLUP (email, 1)` unordered by the `1`. `SetsRepeat` has them say nothing.
 
+use crate::optimize::{any_exec, PhysicalLooks};
+use crate::shown::Runs;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, Dependency, FunctionalDependence, FunctionalDependencies, Result};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning};
 use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, TableScan, Unnest};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
+use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::{ExecutionPlan, PlanProperties};
 use datafusion::sql::sqlparser::ast::TableFactor;
 use std::sync::Arc;
 
@@ -46,7 +59,6 @@ fn told(plan: &LogicalPlan) -> Option<FunctionalDependencies> {
     match plan {
         LogicalPlan::Unnest(u) => Some(unnested(u)),
         LogicalPlan::Aggregate(a) => (!a.group_expr.iter().any(|g| matches!(g, Expr::GroupingSet(_)))).then(|| grouped(a)),
-        LogicalPlan::RecursiveQuery(_) => Some(FunctionalDependencies::empty()),
         LogicalPlan::TableScan(TableScan { projected_schema: s, .. }) => {
             let says = s.functional_dependencies();
             says.iter().any(|d| many_nulls(d, s)).then(|| FunctionalDependencies::new(says.iter().filter(|d| !many_nulls(d, s)).cloned().collect()))
@@ -115,10 +127,6 @@ fn kept(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             a.schema = schema(&a.schema)?;
             LogicalPlan::Aggregate(a)
         }
-        LogicalPlan::RecursiveQuery(mut r) => {
-            r.schema = schema(&r.schema)?;
-            LogicalPlan::RecursiveQuery(r)
-        }
         LogicalPlan::TableScan(mut t) => {
             t.projected_schema = schema(&t.projected_schema)?;
             LogicalPlan::TableScan(t)
@@ -174,6 +182,62 @@ impl OptimizerRule for ByKeys {
     }
 }
 
+/// A physical GROUP BY of GROUPING SETS, ROLLUP or CUBE, as it is but for what it says of its rows: nothing.
+#[derive(Debug)]
+struct Untold {
+    plan: Arc<dyn ExecutionPlan>,
+    says: Arc<PlanProperties>,
+}
+
+/// `plan` saying nothing of its rows, where it makes several of one of its input's.
+fn untold(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+    let several = plan.downcast_ref::<AggregateExec>().is_some_and(|a| a.group_expr().has_grouping_set());
+    let says = || Arc::new(PlanProperties::clone(plan.properties()).with_eq_properties(EquivalenceProperties::new(plan.schema())));
+    Ok(several.then(|| Arc::new(Untold { plan: plan.clone(), says: says() }) as _))
+}
+
+impl Runs for Untold {
+    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+        untold(plan)
+    }
+
+    fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        shown.execute(partition, context)
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        self.plan.metrics()
+    }
+
+    fn properties(&self) -> Option<&Arc<PlanProperties>> {
+        Some(&self.says)
+    }
+}
+
+/// The rule that has each such GROUP BY say nothing of its rows, before the rules that place the sorts read it.
+#[derive(Debug)]
+pub struct SetsRepeat;
+
+impl PhysicalLooks for SetsRepeat {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
+        any_exec(plan, |p| p.downcast_ref::<AggregateExec>().is_some_and(|a| a.group_expr().has_grouping_set()))
+    }
+}
+
+impl PhysicalOptimizerRule for SetsRepeat {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        crate::shown::each(plan, &untold)
+    }
+
+    fn name(&self) -> &str {
+        "sets_repeat"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::util::display::array_value_to_string;
@@ -208,24 +272,47 @@ mod tests {
         ctx.sql(sql).await.unwrap().into_optimized_plan().unwrap().display_indent().to_string()
     }
 
+    async fn steps(ctx: &SessionContext, sql: &str) -> String {
+        let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let shown = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+        shown
+    }
+
     /// One query for each node that said too much, and each thing done with it; Postgres's answers. DataFusion's own
     /// session gives another one to each: the day it gives this one to all of a node's, that node can go from `told`.
     #[tokio::test]
     async fn a_row_is_told_by_a_key_only_where_it_is_one() {
         let (ctx, theirs) = (filled(ours()).await, filled(SessionContext::new()).await);
         const TAGGED: &str = "(SELECT id, unnest(xs) AS x FROM tags)";
-        const AGAIN: &str = "WITH RECURSIVE r AS (SELECT id, 1 AS d FROM c UNION ALL SELECT id, d + 1 FROM r WHERE d < 2)";
         for (sql, want) in [
             ("SELECT c.id, o.status, count(*) AS n FROM c JOIN o ON c.id = o.cid GROUP BY c.id, o.status ORDER BY c.id, o.status".to_string(), &["1,a,2", "1,m,1", "1,z,1", "2,b,1", "2,k,1"][..]),
             (format!("SELECT DISTINCT id FROM {TAGGED} q ORDER BY id"), &["1", "2"]),
             (format!("SELECT id, x FROM {TAGGED} q ORDER BY id, x"), &["1,1", "1,1", "1,3", "2,1", "2,2"]),
             (format!("SELECT c.name FROM c JOIN {TAGGED} q ON c.id = q.id ORDER BY 1"), &["x", "x", "x", "y", "y"]),
             (format!("SELECT id, sum(x) OVER (ORDER BY id) AS s FROM {TAGGED} q ORDER BY 1, 2"), &["1,5", "1,5", "1,5", "2,8", "2,8"]),
-            (format!("{AGAIN} SELECT DISTINCT id FROM r ORDER BY id"), &["1", "2", "3"]),
             ("SELECT count(*) AS n FROM (SELECT email, name FROM u GROUP BY email, name) q".to_string(), &["3"]),
         ] {
             assert_eq!(rows(&ctx, &sql).await, want, "{sql}");
             assert_ne!(rows(&theirs, &sql).await, want, "DataFusion answers this right now: {sql}");
+        }
+    }
+
+    /// GROUPING SETS over a key make several rows of one, and leave a constant or an equal column NULL in some: each sort
+    /// key still counts. (DataFusion's own plan sorts by one column or none.)
+    #[tokio::test]
+    async fn nothing_told_of_the_rows_holds_after_grouping_sets() {
+        let (ctx, theirs) = (filled(ours()).await, filled(SessionContext::new()).await);
+        const KEYED: &str = "(SELECT id, max(name) AS n, count(*) AS c FROM (VALUES (1, 'x'), (2, 'y'), (3, 'x')) AS t(id, name) GROUP BY id) q";
+        for (sql, want) in [
+            (format!("SELECT id, n, c FROM {KEYED} GROUP BY GROUPING SETS ((id, n, c), (id, c)) ORDER BY id, n, c"), &["1,x,1", "1,,1", "2,y,1", "2,,1", "3,x,1", "3,,1"][..]),
+            (format!("SELECT id, c, grouping(n) AS g FROM {KEYED} GROUP BY GROUPING SETS ((id, c), (id, n, c)) ORDER BY id, c, g DESC"), &["1,1,1", "1,1,0", "2,1,1", "2,1,0", "3,1,1", "3,1,0"]),
+            ("SELECT status, one FROM (SELECT status, 1 AS one FROM o WHERE cid = 2) q GROUP BY ROLLUP (status, one) ORDER BY one, status".to_string(), &["b,1", "k,1", "b,", "k,", ","]),
+            ("SELECT x, y FROM (VALUES (3, 3), (1, 1), (4, 5)) AS t(x, y) WHERE x = y GROUP BY ROLLUP (x, y) ORDER BY y, x".to_string(), &["1,1", "3,3", "1,", "3,", ","]),
+        ] {
+            assert_eq!(rows(&ctx, &sql).await, want, "{sql}");
+            let sorts = |plan: String| plan.lines().any(|l| l.contains("SortExec") && l.matches(" ASC").count() + l.matches(" DESC").count() >= 2);
+            assert!(sorts(steps(&ctx, &sql).await), "{sql}");
+            assert!(!sorts(steps(&theirs, &sql).await), "DataFusion sorts by each column now: {sql}");
         }
     }
 

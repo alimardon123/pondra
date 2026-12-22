@@ -187,3 +187,32 @@ w_update other pii people.email
 w_upsert contact pii people.email
 w_upsert kept pii people.email
 w_values contact pii people.email
+
+# A copy of what a table, a view or a query held at a moment has the tags of what it copied.
+statement ok
+CREATE VIEW then_v AS SELECT id AS n, email AS contact FROM people
+
+statement ok
+CREATE TABLE then_table AS SELECT id, email FROM people AT (OFFSET => 0)
+
+statement ok
+CREATE TABLE then_joined AS SELECT p.id, lower(q.email) AS low FROM people p JOIN people AT (OFFSET => 0) q ON p.id = q.id
+
+statement ok
+CREATE TABLE then_view AS SELECT n, contact FROM then_v AT (OFFSET => 0)
+
+statement ok
+CREATE TABLE then_query AS SELECT * FROM (SELECT id, email AS e FROM people) AT (OFFSET => 0) q
+
+statement ok
+CREATE TABLE then_cte AS WITH c AS (SELECT id, email AS e FROM people) SELECT * FROM c AT (OFFSET => 0)
+
+query TTTT
+SELECT object, column_name, tag, source FROM pondra.tags WHERE inherited AND object LIKE 'then\_%' ORDER BY object, column_name, tag
+----
+then_cte e pii people.email
+then_joined low pii people.email
+then_query e pii people.email
+then_table email pii people.email
+then_v contact pii people.email
+then_view contact pii people.email

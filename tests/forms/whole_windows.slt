@@ -145,3 +145,27 @@ SELECT id, s FROM ww_v ORDER BY id
 2 3
 3 4
 
+statement ok
+CREATE TABLE ww_t (id INT, g TEXT, x INT)
+
+statement ok
+INSERT INTO ww_t VALUES (1, 'a', 1), (2, 'a', 2), (3, 'b', 4), (4, NULL, 8), (5, 'b', 16)
+
+query III
+SELECT id, min(x) OVER (ORDER BY g) AS a, sum(x) OVER (PARTITION BY g) AS b FROM ww_t ORDER BY id
+----
+1 1 3
+2 1 3
+3 1 20
+4 1 8
+5 1 20
+
+query III
+SELECT id, min(x) OVER (ORDER BY g) AS a, sum(x) OVER (PARTITION BY g ORDER BY g RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS b FROM ww_t ORDER BY id
+----
+1 1 3
+2 1 3
+3 1 20
+4 1 8
+5 1 20
+
