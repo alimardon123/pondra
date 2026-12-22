@@ -1108,7 +1108,7 @@ pub struct Tokens {
     /// Each token's place as the tokenizer said it: a parse of these tokens (`parsed`) places what it says as a parse of the
     /// text does.
     spans: Vec<Span>,
-    /// Whether one is the word ONLY, so that a text without it is never looked at for the table after it (`dialect::only_table`).
+    /// Whether one is the word ONLY, so that a text without it is never looked at for the table after it (`dialect::only_tables`).
     pub(crate) only: bool,
 }
 
