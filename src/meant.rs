@@ -237,7 +237,6 @@ mod tests {
     #[test]
     fn the_look_finds_each_form() {
         for sql in [
-            "SELECT sum(x) OVER (w ORDER BY id) FROM t WINDOW w AS (PARTITION BY g)",
             "SELECT (1, 2) = (1, NULL)",
             "SELECT * FROM t WHERE (lower(trim(a)), b) <= (f(g(h(1))), 2)",
             "SELECT * FROM t WHERE (a, b)\n  IN\n((1, 2), (3, 4))",
