@@ -119,9 +119,13 @@ pub fn answered(batches: Vec<RecordBatch>) -> anyhow::Result<Vec<RecordBatch>> {
     }).collect()
 }
 
-/// The one column of Postgres's text EXPLAIN, which a plain EXPLAIN answers in on the Postgres door (`in_postgres_shape`).
+/// The one column of Postgres's EXPLAIN: its text's (a plain EXPLAIN on the Postgres door, `in_postgres_shape`), or of type
+/// json (its FORMAT JSON, `in_postgres_json`).
 #[cfg_attr(not(feature = "doors"), allow(dead_code))]
-pub fn postgres_columns() -> SchemaRef { Arc::new(Schema::new(vec![Field::new("QUERY PLAN", DataType::Utf8, false)])) }
+pub fn postgres_columns(json: bool) -> SchemaRef {
+    let marks = json.then(|| (crate::column_types::MARK.to_string(), "json".to_string()));
+    Arc::new(Schema::new(vec![Field::new("QUERY PLAN", DataType::Utf8, false).with_metadata(marks.into_iter().collect())]))
+}
 
 /// A plain EXPLAIN's answer (DataFusion's two text columns, made readable: `answered`) as Postgres's text EXPLAIN is, the
 /// Postgres door's format entry: one `QUERY PLAN` column, a row a line, the physical plan first, its top operator's line
@@ -161,7 +165,7 @@ pub fn in_postgres_shape(batches: Vec<RecordBatch>, columns: &Schema) -> anyhow:
         lines.extend(each.map(str::to_string));
     }
     let column = Arc::new(StringArray::from(lines)) as ArrayRef;
-    Ok(vec![RecordBatch::try_new(postgres_columns(), vec![column])?])
+    Ok(vec![RecordBatch::try_new(postgres_columns(false), vec![column])?])
 }
 
 /// A plan line's operator and the rows it expects, apart: `expected` wrote them `, expected_rows=n` (or `: expected_rows=n`
@@ -173,6 +177,280 @@ fn rows_apart(line: &str) -> (String, Option<u64>) {
     let Ok(rows) = line[at + SAID.len()..][..digits].parse() else { return (line.to_string(), None) };
     let head = line[..at].trim_end_matches([' ', ',', ':']);
     (format!("{head}{}", &line[at + SAID.len() + digits..]), Some(rows))
+}
+
+/// An EXPLAIN as the Postgres door runs and answers it (`of_postgres`).
+#[cfg(feature = "doors")]
+pub struct Asked {
+    /// The EXPLAIN as every door reads it.
+    pub text: String,
+    /// The query it explains, where its answer has Postgres's shape (`plain`).
+    pub query: Option<String>,
+    /// Is that shape FORMAT JSON's?
+    pub json: bool,
+    /// May its `$1`, `$2`… have no value: GENERIC_PLAN's, an EXECUTE's NULLs (`set::explains`)?
+    pub open: bool,
+}
+
+/// `sql`, an EXPLAIN (`asked`), as the Postgres door reads one. The options of a FORMAT that is Postgres's own (text, json)
+/// are read here, each of them one Postgres has: what a plan here has nothing to say of (BUFFERS, SETTINGS) asks nothing. An
+/// `EXECUTE p(…)` is the statement it runs (`executes`). What is left is an EXPLAIN every door takes.
+#[cfg(feature = "doors")]
+pub fn of_postgres(sql: &str, executes: impl FnOnce(&str) -> anyhow::Result<String>) -> anyhow::Result<Asked> {
+    use crate::codes::coded;
+    let mut rest = crate::text::first_word(&crate::text::first_word(sql)[7..]);
+    let (mut head, mut json, mut open) = (None, false, false);
+    if let Some((options, past)) = options(rest) {
+        rest = past;
+        if options.iter().any(|(name, value)| name == "format" && !["indent", "tree", "pgjson", "graphviz"].contains(&value.as_str())) {
+            let mut analyze = false;
+            for (name, value) in &options {
+                let on = !["false", "off", "0"].contains(&value.as_str());
+                match (name.as_str(), value.as_str()) {
+                    ("format", "text") => json = false,
+                    ("format", "json") => json = true,
+                    ("format", "xml" | "yaml") => return Err(coded("0A000", format!("EXPLAIN (FORMAT {value}) isn't given here: FORMAT JSON or TEXT is"))),
+                    ("format", _) => return Err(coded("22023", format!("unrecognized value for EXPLAIN option \"format\": \"{value}\""))),
+                    ("analyze", _) => analyze = on,
+                    ("generic_plan", _) => open = on,
+                    ("verbose" | "costs" | "settings" | "buffers" | "wal" | "timing" | "summary", _) => {}
+                    _ => return Err(coded("42601", format!("unrecognized EXPLAIN option \"{name}\""))),
+                }
+            }
+            if analyze && json {
+                return Err(coded("0A000", "EXPLAIN (ANALYZE, FORMAT JSON) isn't given here: EXPLAIN ANALYZE runs the query and says its numbers as text, FORMAT JSON says its plan"));
+            }
+            head = Some(if analyze { "EXPLAIN ANALYZE " } else { "EXPLAIN " });
+        }
+    } else {
+        for word in ["ANALYZE", "VERBOSE"] {
+            if crate::text::begins(&crate::text::first_words(rest, 1), &[word]) {
+                rest = crate::text::first_word(&rest[word.len()..]);
+            }
+        }
+    }
+    let head = head.unwrap_or(&sql[..sql.len() - rest.len()]); // (its words as they were sent)
+    let text = match crate::text::begins(&crate::text::first_words(rest, 1), &["EXECUTE"]) {
+        true => {
+            open = true;
+            format!("{head}{}", executes(rest)?)
+        }
+        false => format!("{head}{rest}"),
+    };
+    let query = plain(&text, None);
+    if json && query.is_none() && operation(&text).is_none() {
+        return Err(coded("0A000", "EXPLAIN (FORMAT JSON) takes a query, or an INSERT, an UPDATE, a DELETE or a MERGE"));
+    }
+    Ok(Asked { text, query, json, open })
+}
+
+/// The options of an EXPLAIN's `(…)`, `past` its first word, each with its value in lower case (`on` where it has none), and
+/// the text after them. None where it has none.
+#[cfg(feature = "doors")]
+fn options(past: &str) -> Option<(Vec<(String, String)>, &str)> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+    if !past.starts_with('(') {
+        return None;
+    }
+    let mut p = Parser::new(&GenericDialect {}).try_with_sql(past).ok()?;
+    let options = p.parse_utility_options().ok()?; // (`EXPLAIN (SELECT a FROM t)` is none: a query in brackets)
+    let value = |o: Option<datafusion::sql::sqlparser::ast::Expr>| o.map_or("on".to_string(), |v| v.to_string().trim_matches(['\'', '"']).to_lowercase());
+    let options = options.into_iter().map(|o| (o.name.value.to_lowercase(), value(o.arg))).collect();
+    Some((options, &past[crate::runs::offset(past, p.peek_token_ref().span.start)..]))
+}
+
+/// What the write that `text`, an `EXPLAIN …` with no options, explains does, as Postgres's ModifyTable says it.
+#[cfg(feature = "doors")]
+fn operation(text: &str) -> Option<&'static str> {
+    match crate::text::first_words(&crate::text::first_word(text)[7..], 1).first()?.as_str() {
+        "INSERT" => Some("Insert"),
+        "UPDATE" => Some("Update"),
+        "DELETE" => Some("Delete"),
+        "MERGE" => Some("Merge"),
+        _ => None,
+    }
+}
+
+/// Postgres's `EXPLAIN (FORMAT JSON)`: one row, a list of one object whose `Plan` is the plan's top step (`step`). `plan` is
+/// the query's, planned in `state`; none, and `text` is a write's EXPLAIN, whose step says what it does and no columns.
+#[cfg(feature = "doors")]
+pub async fn in_postgres_json(state: &datafusion::execution::SessionState, plan: Option<&datafusion::logical_expr::LogicalPlan>, text: &str) -> anyhow::Result<Vec<RecordBatch>> {
+    let top = match plan {
+        Some(plan) => step(state, &state.optimize(plan)?, None).await,
+        None => serde_json::json!({ "Node Type": "ModifyTable", "Operation": operation(text), "Startup Cost": 0.0, "Total Cost": 0.0, "Plan Rows": 0, "Plan Width": 0 }),
+    };
+    let said = serde_json::to_string_pretty(&serde_json::json!([{ "Plan": top }]))?;
+    Ok(vec![RecordBatch::try_new(postgres_columns(true), vec![Arc::new(StringArray::from(vec![said])) as ArrayRef])?])
+}
+
+/// `plan` as a step of Postgres's JSON plan, `parent` its relationship to the step above: its kind by Postgres's name for it
+/// (what a plan viewer draws it by), the rows it is expected to give (`rows`) as its cost too, as `in_postgres_shape` says
+/// them, and its columns (`origin`). What only names, picks or filters another step's rows is no step of its own in Postgres,
+/// but said on that one, so the first step of a query that joins is its join.
+#[cfg(feature = "doors")]
+fn step<'a>(state: &'a datafusion::execution::SessionState, plan: &'a datafusion::logical_expr::LogicalPlan, parent: Option<&'static str>) -> futures::future::BoxFuture<'a, serde_json::Value> {
+    use datafusion::common::JoinType;
+    use datafusion::logical_expr::LogicalPlan as P;
+    use serde_json::json;
+    Box::pin(async move {
+        let (mut at, mut alias, mut filters) = (plan, None, vec![]);
+        loop {
+            at = match at {
+                P::Projection(p) => p.input.as_ref(),
+                P::SubqueryAlias(a) => {
+                    alias = Some(a.alias.table());
+                    a.input.as_ref()
+                }
+                P::Filter(f) => {
+                    filters.push(expression(&f.predicate));
+                    f.input.as_ref()
+                }
+                _ => break,
+            };
+        }
+        let mut inputs = at.inputs();
+        let mut own = vec![]; // (what a step of its kind says besides)
+        let kind = match at {
+            P::TableScan(s) => {
+                filters.extend(s.filters.iter().map(expression));
+                let table = crate::ext_names::readable(s.table_name.table());
+                own.extend([("Relation Name", json!(table)), ("Alias", json!(alias.unwrap_or(&table)))]);
+                "Seq Scan".to_string()
+            }
+            P::Join(j) => {
+                // (a right join is the left one of its other side: the step whose columns may be NULL is always the Inner one)
+                if matches!(j.join_type, JoinType::Right | JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark) {
+                    inputs.reverse();
+                }
+                own.push(("Join Type", json!(match j.join_type {
+                    JoinType::Inner => "Inner",
+                    JoinType::Left | JoinType::Right => "Left",
+                    JoinType::Full => "Full",
+                    JoinType::LeftAnti | JoinType::RightAnti => "Anti",
+                    JoinType::LeftSemi | JoinType::RightSemi | JoinType::LeftMark | JoinType::RightMark => "Semi",
+                })));
+                if let Some(f) = &j.filter {
+                    own.push(("Join Filter", json!(expression(f))));
+                }
+                let on: Vec<String> = j.on.iter().map(|(l, r)| format!("({} = {})", expression(l), expression(r))).collect();
+                match on.is_empty() {
+                    true => "Nested Loop".into(),
+                    false => {
+                        own.push(("Hash Cond", json!(on.join(" AND "))));
+                        "Hash Join".into()
+                    }
+                }
+            }
+            P::Sort(s) => {
+                own.push(("Sort Key", json!(s.expr.iter().map(|by| expression(&by.expr)).collect::<Vec<_>>())));
+                "Sort".into()
+            }
+            P::Aggregate(a) => {
+                if !a.group_expr.is_empty() {
+                    own.push(("Group Key", json!(a.group_expr.iter().map(expression).collect::<Vec<_>>())));
+                }
+                "Aggregate".into()
+            }
+            P::Limit(_) => "Limit".into(),
+            P::Window(_) => "WindowAgg".into(),
+            P::Union(_) => "Append".into(),
+            P::Distinct(_) => "Unique".into(),
+            P::Values(_) => "Values Scan".into(),
+            P::EmptyRelation(_) => "Result".into(),
+            P::RecursiveQuery(_) => "Recursive Union".into(),
+            other => other.display().to_string().split([':', ' ', '(']).next().unwrap_or_default().to_string(),
+        };
+        let rows = rows(state, plan).await;
+        let mut said = serde_json::Map::new();
+        let mut say = |name: &str, value: serde_json::Value| drop(said.insert(name.into(), value));
+        say("Node Type", json!(kind));
+        if let Some(parent) = parent {
+            say("Parent Relationship", json!(parent));
+        }
+        for (name, value) in own {
+            say(name, value);
+        }
+        say("Startup Cost", json!(0.0));
+        say("Total Cost", json!(rows as f64));
+        say("Plan Rows", json!(rows));
+        say("Plan Width", json!(width(plan.schema().as_arrow())));
+        say("Output", json!((0..plan.schema().fields().len()).map(|i| origin(plan, i)).collect::<Vec<_>>()));
+        if !filters.is_empty() {
+            say("Filter", json!(filters.join(" AND ")));
+        }
+        let mut under = vec![];
+        for (i, input) in inputs.into_iter().enumerate() {
+            let relationship = match at {
+                P::Union(_) => "Member",
+                _ if i == 0 => "Outer",
+                _ => "Inner",
+            };
+            under.push(step(state, input, Some(relationship)).await);
+        }
+        if !under.is_empty() {
+            say("Plans", json!(under));
+        }
+        serde_json::Value::Object(said)
+    })
+}
+
+/// The rows `plan` is expected to give, by the statistics of the plan that would run it; 1000 where nothing is known, as
+/// `in_postgres_shape` says.
+#[cfg(feature = "doors")]
+async fn rows(state: &datafusion::execution::SessionState, plan: &datafusion::logical_expr::LogicalPlan) -> usize {
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    let planned = state.query_planner().create_physical_plan(plan, state).await;
+    planned.ok().and_then(|p| StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok()).and_then(|s| s.num_rows.get_value().copied()).unwrap_or(1000)
+}
+
+/// Column `i` of `plan` as Postgres's plan says it: the table's column it is, by the name its FROM gives the table (`t.a`),
+/// whichever steps passed it on, else the expression that makes it. So a column has one name at every step: sqlx's `query!`
+/// finds the answer's columns among those an outer join may leave NULL by it.
+#[cfg(feature = "doors")]
+fn origin(plan: &datafusion::logical_expr::LogicalPlan, i: usize) -> String {
+    use datafusion::common::JoinType;
+    use datafusion::logical_expr::{Distinct, Expr, LogicalPlan as P};
+    let own = || match plan.schema().qualified_field(i) {
+        (Some(table), field) => format!("{}.{}", crate::ext_names::readable(table.table()), field.name()),
+        (None, field) => field.name().to_string(),
+    };
+    match plan {
+        P::Projection(p) => match p.expr[i].clone().unalias_nested().data {
+            Expr::Column(c) => p.input.schema().maybe_index_of_column(&c).map_or_else(own, |at| origin(&p.input, at)),
+            made => expression(&made),
+        },
+        P::SubqueryAlias(a) => {
+            let mut under = a.input.as_ref();
+            while let P::Filter(f) = under {
+                under = f.input.as_ref();
+            }
+            match under {
+                P::TableScan(_) => own(), // (a table's other name)
+                _ => origin(&a.input, i),
+            }
+        }
+        P::Filter(_) | P::Sort(_) | P::Limit(_) | P::Distinct(Distinct::All(_)) => origin(plan.inputs()[0], i),
+        P::Join(j) => {
+            let (first, second) = match j.join_type {
+                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => (&j.left, None),
+                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => (&j.right, None),
+                _ => (&j.left, Some(&j.right)),
+            };
+            match (i.checked_sub(first.schema().fields().len()), second) {
+                (None, _) => origin(first, i),
+                (Some(i), Some(second)) => origin(second, i),
+                (Some(_), None) => own(), // (a mark join's own column)
+            }
+        }
+        _ => own(),
+    }
+}
+
+/// `e` as SQL (`(t.a > 3)`), or as DataFusion says it where it is no SQL.
+#[cfg(feature = "doors")]
+fn expression(e: &datafusion::logical_expr::Expr) -> String {
+    let said = datafusion::sql::unparser::expr_to_sql(e).map_or_else(|_| e.to_string(), |sql| sql.to_string());
+    crate::ext_names::readable(&said)
 }
 
 /// The bytes Postgres says a row of `schema` takes (its EXPLAIN's `width`): each fixed-width type's own, and 32 for a value of
@@ -302,7 +580,7 @@ mod tests {
         let physical = "ProjectionExec: expr=[region@0 as region], expected_rows=200\n  DataSourceExec: partitions=1, expected_rows=1000\n";
         let out = in_postgres_shape(answer(physical)?, &columns)?;
         assert_eq!(out[0].schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["QUERY PLAN"]);
-        assert_eq!(out[0].schema(), postgres_columns(), "the columns Describe says");
+        assert_eq!(out[0].schema(), postgres_columns(false), "the columns Describe says");
         assert_eq!(lines(&out), [
             "ProjectionExec: expr=[region@0 as region]  (cost=0.00..200.00 rows=200 width=41)", // (32 a text, 8 a BIGINT, 1 a boolean)
             "  DataSourceExec: partitions=1, expected_rows=1000",
@@ -316,9 +594,67 @@ mod tests {
         // (an operator that says nothing else, and one nothing is known about: Postgres's guess)
         assert_eq!(lines(&in_postgres_shape(answer("CoalescePartitionsExec: expected_rows=3\n")?, &columns)?)[0], "CoalescePartitionsExec  (cost=0.00..3.00 rows=3 width=41)");
         assert_eq!(lines(&in_postgres_shape(answer("CoalescePartitionsExec\n")?, &columns)?)[0], "CoalescePartitionsExec  (cost=0.00..1000.00 rows=1000 width=41)");
-        let json = RecordBatch::try_new(postgres_columns(), vec![text(vec!["[]"])])?;
+        let json = RecordBatch::try_new(postgres_columns(false), vec![text(vec!["[]"])])?;
         assert_eq!(lines(&in_postgres_shape(vec![json], &columns)?), ["[]"], "another shape: as it was");
         assert!(in_postgres_shape(vec![], &columns)?.is_empty());
+        Ok(())
+    }
+
+    /// What only Postgres says of an EXPLAIN, as every door reads it: its FORMAT text or json with the options beside it, and
+    /// the statement an EXECUTE runs. Any other EXPLAIN is as it was sent.
+    #[cfg(feature = "doors")]
+    #[test]
+    fn an_explain_of_postgres_is_read_as_every_doors() {
+        let read = |sql: &str| of_postgres(sql, |execute| Ok(format!("SELECT * FROM t WHERE a = $1 /* {execute} */"))).map(|a| (a.text, a.query, a.json, a.open));
+        let is = |sql: &str, text: &str, query: Option<&str>, json: bool, open: bool| assert_eq!(read(sql).unwrap(), (text.to_string(), query.map(str::to_string), json, open), "{sql}");
+        is("explain (format json) SELECT 1", "EXPLAIN SELECT 1", Some("SELECT 1"), true, false);
+        is("EXPLAIN (VERBOSE, COSTS off, FORMAT 'text') SELECT 1", "EXPLAIN SELECT 1", Some("SELECT 1"), false, false);
+        is("EXPLAIN (GENERIC_PLAN, FORMAT JSON) SELECT $1", "EXPLAIN SELECT $1", Some("SELECT $1"), true, true);
+        is("EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) SELECT 1", "EXPLAIN ANALYZE SELECT 1", None, false, false);
+        is("EXPLAIN (FORMAT JSON) DELETE FROM t", "EXPLAIN DELETE FROM t", None, true, false);
+        let run = "SELECT * FROM t WHERE a = $1 /* EXECUTE p(1) */";
+        is("EXPLAIN EXECUTE p(1)", &format!("EXPLAIN {run}"), Some(run), false, true);
+        is("explain analyze  EXECUTE p(1)", &format!("explain analyze  {run}"), None, false, true);
+        is("EXPLAIN (VERBOSE, FORMAT JSON) EXECUTE p(1)", &format!("EXPLAIN {run}"), Some(run), true, true);
+        for sql in ["EXPLAIN VERBOSE SELECT 1", "EXPLAIN (FORMAT pgjson) SELECT 1", "EXPLAIN (COSTS off) SELECT 1", "EXPLAIN (SELECT a FROM t)", "EXPLAIN -- why\n ANALYZE INSERT INTO t VALUES (1)"] {
+            is(sql, sql, plain(sql, None).as_deref(), false, false);
+        }
+        for (sql, code) in [("(FORMAT nosuch) SELECT 1", "22023"), ("(FORMAT yaml) SELECT 1", "0A000"), ("(FORMAT JSON, nosuch) SELECT 1", "42601"), ("(ANALYZE, FORMAT JSON) SELECT 1", "0A000"), ("(FORMAT JSON) CREATE TABLE t (a INT)", "0A000")] {
+            assert_eq!(crate::codes::of(&read(&format!("EXPLAIN {sql}")).unwrap_err()), code, "{sql}");
+        }
+    }
+
+    /// A query's plan in Postgres's JSON: its join is its top step, whatever only names or picks columns above it, and a column
+    /// has one name at every step, so the answer's columns an outer join may leave NULL are found among its Inner step's
+    /// (sqlx's `query!`), a right join's as a left one's, and with a parameter that has no value.
+    #[cfg(feature = "doors")]
+    #[tokio::test]
+    async fn a_plan_in_postgres_json() -> anyhow::Result<()> {
+        let ctx = SessionContext::new();
+        for table in ["a", "b"] {
+            let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false), Field::new("n", DataType::Utf8, false)]));
+            ctx.register_batch(table, RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3])), Arc::new(StringArray::from(vec!["x", "y", "z"]))])?)?;
+        }
+        for sql in [
+            "SELECT a.k, b.n AS x FROM a LEFT JOIN b ON a.k = b.k",
+            "SELECT a.k, b.n FROM b RIGHT JOIN a ON a.k = b.k WHERE a.k = $1",
+            "SELECT q.k, q.x FROM (SELECT a.k, b.n AS x FROM a LEFT JOIN b ON a.k = b.k) AS q",
+        ] {
+            let plan = ctx.state().create_logical_plan(sql).await?;
+            let out = in_postgres_json(&ctx.state(), Some(&plan), "").await?;
+            assert_eq!(out[0].schema(), postgres_columns(true), "the column Describe says");
+            let said: serde_json::Value = serde_json::from_str(out[0].column(0).as_string::<i32>().value(0))?;
+            let (top, under) = (&said[0]["Plan"], &said[0]["Plan"]["Plans"]);
+            assert_eq!((&top["Node Type"], &top["Join Type"], &top["Output"]), (&"Hash Join".into(), &"Left".into(), &serde_json::json!(["a.k", "b.n"])), "{sql}: {said}");
+            assert_eq!((&under[0]["Relation Name"], &under[0]["Parent Relationship"]), (&"a".into(), &"Outer".into()), "{sql}: {said}");
+            assert_eq!((&under[1]["Relation Name"], &under[1]["Parent Relationship"]), (&"b".into(), &"Inner".into()), "{sql}: {said}");
+            assert!(under[1]["Plan Rows"] == 3 || sql.contains("$1"), "{sql}: {said}"); // (a filter on no value: its rows aren't known)
+            assert!(under[1]["Output"].as_array().unwrap().contains(&"b.n".into()), "{sql}: {said}");
+            assert_eq!(said.to_string().contains("$1"), sql.contains("$1"), "{said}");
+        }
+        let write = in_postgres_json(&ctx.state(), None, "EXPLAIN DELETE FROM a").await?;
+        let said: serde_json::Value = serde_json::from_str(write[0].column(0).as_string::<i32>().value(0))?;
+        assert_eq!((&said[0]["Plan"]["Node Type"], &said[0]["Plan"]["Operation"]), (&"ModifyTable".into(), &"Delete".into()));
         Ok(())
     }
 

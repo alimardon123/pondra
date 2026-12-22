@@ -12,8 +12,8 @@ use crate::landing::Landing;
 use bytes::BytesMut;
 use datafusion::error::DataFusionError;
 use futures::channel::oneshot::Receiver;
-use pgwire::api::{ConnectionHandle, DefaultClient, PgWireConnectionState as State};
-use pgwire::messages::response::{ReadyForQuery, TransactionStatus};
+use pgwire::api::{DefaultClient, PgWireConnectionState as State};
+use pgwire::messages::response::ReadyForQuery;
 use pgwire::tokio::server::{negotiate_tls, MaybeTls, PgWireMessageServerCodec};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -114,6 +114,19 @@ fn alone(mut unread: &[u8]) -> bool {
 /// An error that ends the connection, for a client that can't be followed (08P01, protocol_violation).
 fn broken(why: String) -> PgWireError { PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "08P01".into(), why))) }
 
+/// The error of a message pgwire can't read, which ends the connection, in Postgres's words for a kind there is none of.
+fn unreadable(e: PgWireError) -> PgWireError {
+    match e {
+        PgWireError::InvalidMessageType(kind) => no_such_message(kind),
+        e => broken(e.to_string()),
+    }
+}
+
+fn no_such_message(kind: u8) -> PgWireError { broken(format!("invalid frontend message type {kind}")) }
+
+/// What a client is told as its connection is ended for it (`pg_terminate_backend`), in Postgres's words.
+fn terminated() -> PgWireError { PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "57P01".into(), "terminating connection due to administrator command".into()))) }
+
 /// The client's next message, once all of it is in `unread`, where what came after it stays. None: the client went.
 async fn read(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
     use tokio::io::AsyncReadExt;
@@ -146,7 +159,7 @@ fn cut(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
     };
     if unread.len() < whole {
         let unfit = client.codec_mut().decode(unread).err()?; // (it reads no further than the length of one that isn't whole)
-        return Some((kind, Err(broken(unfit.to_string()))));
+        return Some((kind, Err(unreadable(unfit))));
     }
     let mut message = unread.split_to(whole);
     let least = match kind { // (pgwire reads a string that isn't there as an empty one)
@@ -155,16 +168,44 @@ fn cut(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
         _ => 0,
     };
     let short = message.len() < at + 4 + least;
+    let mut unfit = misread(kind, &message[at + 4..]);
+    let version = if first { message.get(4..8).map(|v| (u16::from_be_bytes([v[0], v[1]]), u16::from_be_bytes([v[2], v[3]]))) } else { None };
     let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| client.codec_mut().decode(&mut message))); // (it panics past its end)
     let message = match read {
         Ok(Ok(Some(_))) if short => Err(error("08P01", "insufficient data left in message")),
+        Ok(Ok(Some(_))) if unfit.is_some() => Err(unfit.take().expect("there")),
         Ok(Ok(Some(m))) if message.is_empty() || first || b"cX".contains(&kind) => Ok(m),
         Ok(Ok(Some(_))) => Err(error("08P01", "invalid message format")),
         Ok(Ok(None)) => Err(broken("invalid length of startup packet".into())),
         Err(_) | Ok(Err(PgWireError::InvalidElementCount(..))) => Err(error("08P01", "insufficient data left in message")),
-        Ok(Err(e)) => Err(broken(e.to_string())),
+        Ok(Err(e)) => Err(match version {
+            Some((major, minor)) if major != 3 => PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "0A000".into(), format!("unsupported frontend protocol {major}.{minor}: server supports 3.0 to 3.2")))),
+            _ => unreadable(e),
+        }),
     };
     Some((kind, message))
+}
+
+/// Refuses text that isn't UTF-8 (22021), in Postgres's words, in the messages whose text runs or is kept: a Query's, a Parse's, a
+/// CopyFail's and the names and settings of a startup. pgwire reads on with U+FFFD in place of each byte it can't read, so an
+/// INSERT would store what its client never sent. (An `application_name` is only a label, which Postgres takes too.)
+fn misread(kind: u8, body: &[u8]) -> Option<PgWireError> {
+    let strings = match kind {
+        b'Q' | b'f' => 1,
+        b'P' => 2, // (its name and its text: the numbers of its types come after)
+        0 if body.starts_with(&[0, 3]) => usize::MAX, // (a startup's, not a request for TLS's or a cancel's)
+        _ => return None,
+    };
+    std::str::from_utf8(body).err()?; // (all that is looked at where the text is as it should be)
+    let mut before: &[u8] = b"";
+    for string in body.split(|b| *b == 0).take(strings) {
+        let label = std::mem::replace(&mut before, string) == b"application_name";
+        match crate::pg_bytea::checked_utf8(string) {
+            Err(bad) if !label => return Some(error(bad.code, bad.message)),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// An error pgwire gives by its kind alone, with the code and the words Postgres gives it.
@@ -265,7 +306,7 @@ impl Pg {
             let answered = match message {
                 Ok(PgWireFrontendMessage::Terminate(_)) => break,
                 Ok(PgWireFrontendMessage::CancelRequest(asked)) => {
-                    self.2.on_cancel_request(asked).await; // (all its connection is for)
+                    self.2.cancel(asked.pid, &asked.secret_key.to_bytes()); // (all its connection is for)
                     break;
                 }
                 Ok(m) => {
@@ -284,7 +325,7 @@ impl Pg {
                     Err(e) => {
                         let mut info = ErrorInfo::from(e);
                         info.severity = "FATAL".into();
-                        client.send(PgWireBackendMessage::ErrorResponse(info.into())).await?;
+                        client.send(PgWireBackendMessage::ErrorResponse(graded(info))).await?;
                         break;
                     }
                 }
@@ -299,11 +340,16 @@ impl Pg {
     /// The client's next message (`read`), or what its wait ends with instead (`quiet`). None: the client went, or never
     /// signed in.
     async fn next(&self, client: &mut Client, unread: &mut BytesMut, by: Instant, cancel: &mut Option<Receiver<()>>) -> Option<Read> {
+        let connection = self.0.connection.get();
+        if connection.is_some_and(|c| c.is_ending()) {
+            return Some((0, Err(terminated())));
+        }
         let quiet = self.quiet(client.state(), by, cancel);
         tokio::select! {
             biased; // (a client that never stops sending is stopped too)
             why = quiet => why.map(|e| (0, Err(e))),
             message = read(client, unread) => message,
+            () = async { connection.expect("signed in").ended().await }, if connection.is_some() => Some((0, Err(terminated()))), // (heard only while it waits for its client)
         }
     }
 
@@ -354,6 +400,7 @@ impl Pg {
                 M::Sync(_) | M::Flush(_) => {} // (libpq sends one after its Execute, before the rows)
                 _ => return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "08P01".into(), "unexpected message during COPY from stdin".into())))),
             },
+            (_, M::PasswordMessageFamily(_)) => return Err(no_such_message(b'p')), // (it has signed in)
             (_, M::Sync(_)) => backend.ready(client).await?,
             (State::AwaitingSync, _) => {} // (what came after an error in the extended protocol, dropped until its Sync)
             (_, m) => {
@@ -395,18 +442,27 @@ impl Pg {
         backend.rest.lock().unwrap().take();
         backend.forgotten(client.portal_store()); // (what was done before it was stopped holds: a COMMIT's portals are gone)
         crate::temp::SESSION.sync_scope(backend.named(), || crate::txn::failed(&said(&e)));
+        // (what the statements sent with it wrote and SET goes back, but for what committed by itself, which the error says)
+        let written = backend.block.as_ref().and_then(|b| {
+            let written = b.written();
+            b.end(false);
+            written
+        });
+        if backend.connection.get().is_some_and(|c| c.is_ending()) {
+            // (what it ran was stopped for that. A client that reads nothing any more isn't waited for: it is what this is for)
+            let told = client.send(PgWireBackendMessage::ErrorResponse(graded(ErrorInfo::from(terminated()))));
+            let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
+            return Ok(false);
+        }
         let mut info = ErrorInfo::from(e);
-        if let Some(b) = &backend.block {
-            if let Some(written) = b.written() {
-                detailed(&mut info, written);
-            }
-            b.end(false); // (what the statements sent with it wrote and SET goes back)
+        if let Some(written) = written {
+            detailed(&mut info, written);
         }
         if client.get_ref().left.is_some() {
             info.severity = "FATAL".into();
         }
         let ends = info.is_fatal();
-        client.feed(PgWireBackendMessage::ErrorResponse(info.into())).await?;
+        client.feed(PgWireBackendMessage::ErrorResponse(graded(info))).await?;
         if ends {
             client.flush().await?;
         } else if extended {
@@ -441,6 +497,7 @@ impl Backend {
         }
         self.report(client).await?;
         *self.text.lock().unwrap() = Arc::default(); // (a long one isn't kept while its client thinks of the next)
+        client.set_transaction_status(status); // (what a Parse and a Bind ask before they look in the book: `takes_more`)
         client.set_state(State::ReadyForQuery);
         client.send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(status))).await?;
         Ok(())
@@ -619,7 +676,7 @@ impl Backend {
                 let fields = rows.row_schema();
                 client.feed(PgWireBackendMessage::RowDescription(RowDescription::new(fields.iter().map(Into::into).collect()))).await?;
                 let n = rows_out(client, &mut rows, ended, 0).await?.unwrap_or_default();
-                PgWireBackendMessage::CommandComplete(Tag::new(rows.command_tag()).with_rows(n).into())
+                rows_end(rows.command_tag(), n)
             }
             Response::Execution(tag) | Response::TransactionStart(tag) | Response::TransactionEnd(tag) => PgWireBackendMessage::CommandComplete(tag.into()),
             Response::CopyOut(rows) => PgWireBackendMessage::CommandComplete(copied_out(client, rows, ended).await?.into()),

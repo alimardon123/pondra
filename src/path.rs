@@ -461,7 +461,8 @@ async fn schema_in(lake: &Lake, db: &str, s: &str) -> Result<()> {
 /// `sql` parsed as the path reads it, after the text pass that writes a form sqlparser can't read (DuckDB's, `friendly::text`;
 /// `t AT (…)` is a hook's): with `Sent` where it left it as it came, so the tree's places are `sql`'s, else `Lost`.
 fn parse_text(sql: &str) -> Option<(Vec<Statement>, Places)> {
-    let passed = crate::friendly::text(sql).ok()?.into_owned();
+    let logged = (crate::text::head(sql) == "create").then(|| crate::write::logged(sql)).flatten(); // (its query's names are placed too)
+    let passed = crate::friendly::text(logged.as_deref().unwrap_or(sql)).ok()?.into_owned();
     let places = Places::of(&passed, sql);
     crate::parsed::read(&passed).ok().map(|stmts| (stmts, places))
 }

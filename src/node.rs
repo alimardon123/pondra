@@ -35,12 +35,13 @@ pub struct Start {
     pub(crate) backlog: u64,
     pub(crate) python: Option<String>,
     pub(crate) auth: std::sync::Arc<crate::auth::Auth>,
+    pub(crate) clients: std::sync::Arc<crate::backends::Places>, // (its Postgres clients', shared by the databases of a folder: each is started with a copy of this)
 }
 
 impl Default for Start {
     /// `pondra serve`'s defaults: its flags read them (`cli.rs`).
     fn default() -> Start {
-        Start { reader: false, flush_ms: 0, tier_secs: 10.0, task_ms: 1000, retain_secs: 60, backlog: 10_000_000, python: None, auth: Arc::new(crate::auth::Auth::new(None, None, None)) }
+        Start { reader: false, flush_ms: 0, tier_secs: 10.0, task_ms: 1000, retain_secs: 60, backlog: 10_000_000, python: None, auth: Arc::new(crate::auth::Auth::new(None, None, None)), clients: Default::default() }
     }
 }
 

@@ -328,7 +328,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
                 }
                 let t = &columns.iter().find(|(n, _)| n == c).expect("a column").1;
                 let as_type = match t.as_str() { "Int16" => "smallint", "Int32" => "integer", _ => "bigint" };
-                i.sequence = crate::seq::owned(lake, owner, c, [vec![crate::seq::Opt::As(as_type.into())], i.declared.clone()].concat()).await?;
+                i.sequence = crate::seq::owned(lake, owner, c, None, [vec![crate::seq::Opt::As(as_type.into())], i.declared.clone()].concat()).await?;
                 defaults.insert(c.clone(), crate::rules::create::identity_default(&i.sequence));
             }
             { let mut entry = TableMeta::made(crate::store::Made { columns, not_null, defaults, identity, enums, sql_types, ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = publish.unwrap_or_else(default_publish); entry.cluster = cluster.unwrap_or_default(); entry.ttl = ttl; entry.partition = partition.filter(|p| !p.is_empty()).map(|p| crate::partition::renamed(&p, |c| c.to_string())); entry.order = order; entry.checks = checks; entry.expect = expect; entry.constraints = constraints; entry.folder = folder; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.made_by = made_by; entry.ids = true; entry.struct_ids = true; entry.properties = properties.unwrap_or_default(); entry.retention_secs = retention; entry.file_format = file_format.unwrap_or_default(); entry.past_from = crate::tier::past_from_making(lake, &entry).await; entry }
@@ -663,7 +663,7 @@ impl Stmt {
             Stmt::Create(c) if c.query.is_some() => return Kind::new("SELECT"),
             _ => {}
         }
-        let skip = ["OR", "REPLACE", "TEMP", "TEMPORARY", "UNLOGGED", "GLOBAL", "LOCAL", "IF", "NOT", "EXISTS"];
+        let skip = ["OR", "REPLACE", "TEMP", "TEMPORARY", "UNLOGGED", "GLOBAL", "LOCAL", "UNIQUE", "IF", "NOT", "EXISTS"];
         match words.first().map(String::as_str) {
             Some(verb @ ("CREATE" | "DROP" | "ALTER")) => {
                 let mut rest = words[1..].iter().filter(|w| !skip.contains(&w.as_str()));
@@ -827,6 +827,14 @@ fn printed(text: String) -> String {
     text
 }
 
+/// Postgres's `CREATE UNLOGGED TABLE …`, which the parser doesn't take, as the CREATE TABLE it is here: a table as any other,
+/// its rows as safe. None: another CREATE.
+pub(crate) fn logged(create: &str) -> Option<String> {
+    static UNLOGGED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^(CREATE\s+)UNLOGGED\s+(TABLE\b)").expect("a regex"));
+    let create = first_word(create);
+    UNLOGGED.is_match(create).then(|| UNLOGGED.replace(create, "$1$2").into_owned())
+}
+
 /// A write statement, or None for a query.
 pub fn parse(sql: &str) -> Option<Stmt> {
     use datafusion::sql::sqlparser::parser::Parser;
@@ -864,6 +872,12 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     }
     if let Some(s) = grant.then(|| crate::users::statement(sql)).flatten() {
         return Some(s);
+    }
+    if let Some(s) = (head == "alter").then(|| crate::seq::added(sql)).flatten() {
+        return Some(s);
+    }
+    if let Some(sql) = (head == "create").then(|| logged(sql)).flatten() {
+        return parse(&sql);
     }
     if let Some(sql) = matches!(head.as_str(), "create" | "alter").then(|| crate::seq::in_order(sql)).flatten() {
         return parse(&sql); // (an identity's options as the parser takes them)
@@ -1598,11 +1612,21 @@ pub async fn define(app: &crate::app::App, name: &str, spec: &str) -> Result<Val
     Ok(out)
 }
 
-/// A DDL answer's notice, told through the door the statement came in by (`define`, `ddl`, a transaction's kept DDL).
+/// A DDL answer's notice, told through the door the statement came in by (`define`, `ddl`, a transaction's kept DDL): the one
+/// it says, or that its `DROP … IF EXISTS` found nothing to drop.
 fn told(out: &Value) {
-    if let Some(n) = out["notice"].as_str() {
+    if let Some(n) = out["notice"].as_str().map(str::to_string).or_else(|| skipped(out)) {
         crate::routines::heard(crate::answer::Notice::notice(n));
     }
+}
+
+/// The notice of a DROP that dropped nothing. (`kept`: a table under the name that another statement made, `ddl::drop_table`)
+fn skipped(out: &Value) -> Option<String> {
+    if out["dropped"] != false || out["kept"] == true {
+        return None;
+    }
+    let what = ["table", "view", "schema"].into_iter().find(|w| out[*w].is_string())?;
+    Some(crate::ddl::skipping(what, &[out[what].as_str()?.to_string()]))
 }
 
 /// sqlparser's `FIRST | AFTER b` (its MySQL's, which Databricks shares) as ours.
@@ -5370,6 +5394,20 @@ mod tests {
         assert_eq!(said("UNDROP FILE photos/a.png").0, "42601", "a path is quoted");
         assert_eq!(said("UNDROP TABLE").0, "42601");
         assert_eq!(said("UNDROP everything").0, "42601");
+        // (and a type of a kind that isn't kept, from an enum written wrong)
+        for (sql, code) in [("CREATE TYPE pair AS (a INT, b INT)", "0A000"), ("CREATE TYPE r AS RANGE (subtype = date)", "0A000"), ("CREATE TYPE mood AS ENUM (sad)", "42601"), ("CREATE TYPE IF NOT EXISTS mood AS ENUM (sad)", "42601"), ("CREATE TYPE", "42601")] {
+            assert_eq!(said(sql).0, code, "{sql}");
+        }
+    }
+
+    /// Postgres's CREATE UNLOGGED TABLE is the CREATE TABLE of the rest of it.
+    #[test]
+    fn an_unlogged_table_is_a_table() {
+        for sql in ["CREATE UNLOGGED TABLE t (a INT)", "-- pgbench\ncreate  unlogged\ttable t (a INT)"] {
+            assert!(matches!(parse(sql), Some(Stmt::Create(c)) if c.name.to_string() == "t"), "{sql}");
+            assert_eq!(parse(sql).unwrap().kind(sql), crate::answer::Kind::new("CREATE TABLE"), "{sql}");
+        }
+        assert_eq!(logged("CREATE TABLE unlogged (a INT)"), None);
     }
 
     #[test]

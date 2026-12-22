@@ -1470,6 +1470,16 @@ impl TableMeta {
         found
     }
 
+    /// ADD GENERATED … AS IDENTITY: the column is `identity`, its DEFAULT its sequence's next value.
+    pub fn set_identity(&mut self, stored: &str, identity: Identity) {
+        self.edit(|l| {
+            if let Some(c) = l.at(stored) {
+                c.default = Some(identity_default(&identity.sequence));
+                c.identity = Some(identity);
+            }
+        })
+    }
+
     /// SET or DROP NOT NULL.
     pub fn set_not_null(&mut self, stored: &str, not_null: bool) { self.edit(|f| f.set_not_null(stored, not_null)) }
 

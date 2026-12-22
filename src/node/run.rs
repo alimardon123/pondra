@@ -59,8 +59,8 @@ pub(crate) struct Ports {
     /// though its supervisor keeps a copy of the options for a restart (audit 12-20 L6).
     bound: std::sync::Mutex<Option<Bound>>,
     /// The Postgres cancel registry every start's Postgres door shares. Postgres sends a cancel on a new connection to the
-    /// same port, and the node that takes it after a handover must find a session still running on the old one. Pids and
-    /// keys are random, so two doors share one registry.
+    /// same port, and the node that takes it after a handover must find a session still running on the old one, whose pid is
+    /// no other's there.
     pg_cancels: pg::Cancels,
 }
 
@@ -587,8 +587,8 @@ impl Node {
             }),
             false => None,
         };
-        // (a folder's server drops a cancel, its node unknown there: dbserver.rs; so a start's own registry is enough)
-        let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone(), crate::tls::pg(), crate::tls::listening(), pg::cancels()))); // (its host hands it the connections: `Node::pg`)
+        // (a folder's server asks each of its nodes for a cancel's connection, `dbserver.rs`: a start's own registry is enough)
+        let pg_door = routed.then(|| Arc::new(pg::Door::new(app.clone(), crate::tls::pg(), crate::tls::listening(), pg::cancels_among(&start.clients)))); // (its host hands it the connections: `Node::pg`)
         let flight_door = routed.then(|| flight::door(app.clone())); // (and the Flight calls naming it: `Node::flight`)
         // (likewise its Kafka door, when its server serves Kafka: `Options::database`; a Kafka door's address is the server's)
         let kafka_door = match (routed, &kafka_advertise) {
@@ -849,11 +849,11 @@ pub(crate) async fn lead_once(dir: &str, values: &crate::settings::Values, reach
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pgwire::messages::startup::SecretKey;
 
     /// Two Postgres doors made with one registry share it: a cancel that comes to the second finds the connection the first
     /// registered. After a handover the old node's session is still running, and the new node must find it. A door made with
     /// a registry of its own doesn't.
+    #[cfg(unix)]
     #[tokio::test]
     async fn doors_sharing_a_registry_find_each_others_connections() {
         let url = format!("memory://pg-cancels-{}", uuid::Uuid::new_v4().simple());
@@ -865,11 +865,12 @@ mod tests {
         let a = pg::Door::new(app.clone(), None, crate::tls::listening(), shared.clone());
         let b = pg::Door::new(app.clone(), None, crate::tls::listening(), shared.clone());
         assert!(Arc::ptr_eq(&a.cancels, &b.cancels), "one registry");
-        let _held = a.cancels.register(7, SecretKey::I32(42));
-        assert!(b.cancels.cancel(7, &SecretKey::I32(42)).await, "the second door finds the first's connection");
         let apart = pg::Door::new(app.clone(), None, crate::tls::listening(), pg::cancels());
-        assert!(!apart.cancels.cancel(7, &SecretKey::I32(42)).await, "a registry of its own finds nothing");
-        marks.abort();
+        let one = Wire::enter(Arc::new(a), Arc::new(marks), "u").await;
+        assert!(b.cancels.cancel(one.pid(), &one.key[4..]), "the second door finds the first's connection");
+        assert!(!b.cancels.cancel(one.pid(), b"not its key"), "by its own key alone");
+        assert!(!apart.cancels.cancel(one.pid(), &one.key[4..]), "a registry of its own finds nothing");
+        one.close();
     }
 
     /// A connection to the Postgres door of a lake of its own, spoken to in the protocol's own messages, as a driver sends them.
@@ -932,6 +933,9 @@ mod tests {
 
         /// Another connection to the same door.
         async fn beside(&self, user: &str) -> Wire { Wire::enter(self.door.clone(), self.marks.clone(), user).await }
+
+        /// Its number, as its BackendKeyData said it.
+        fn pid(&self) -> i32 { i32::from_be_bytes(self.key[..4].try_into().unwrap()) }
 
         /// Asks the door to stop what this connection runs, as psql's Ctrl-C does: on a connection of its own, by this one's
         /// key. The door has passed it on once that connection ends.
@@ -2068,6 +2072,67 @@ mod tests {
         wire.close();
     }
 
+    /// Each connection has a number of its own: the one its client is told, `pg_backend_pid()` says, and `pg_stat_activity`
+    /// lists it by, with whose it is and what it does, until it ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn each_connection_is_listed_by_its_own_number() {
+        let mut one = Wire::open().await;
+        let mut two = one.beside("ann").await;
+        let (own, other) = (one.pid(), two.pid());
+        assert_ne!(own, other);
+        for (wire, pid) in [(&mut one, own), (&mut two, other)] {
+            assert_eq!(wire.sql("SELECT pg_backend_pid()").await, [pid.to_string()]);
+        }
+        for sql in ["SET application_name = 'till'", "BEGIN", "SELECT 7"] {
+            two.sql(sql).await;
+        }
+        let of = |what: &str| format!("SELECT {what} FROM pg_stat_activity WHERE pid = {other}");
+        assert_eq!(one.sql(&of("usename || '|' || application_name || '|' || client_addr || '|' || state || '|' || query")).await, ["ann|till|127.0.0.1|idle in transaction|SELECT 7"]);
+        assert_eq!(one.sql(&of("datname = current_database() AND backend_start <= query_start AND query_start <= state_change")).await, ["t"]);
+        two.ask(&[query("SELECT 1/0")]).await;
+        assert_eq!(one.sql(&of("state")).await, ["idle in transaction (aborted)"]);
+        two.sql("ROLLBACK").await;
+        assert_eq!(one.sql(&of("state")).await, ["idle"]);
+        assert_eq!(one.sql("SELECT state || '|' || query FROM pg_stat_activity WHERE pid = pg_backend_pid()").await, ["active|SELECT state || '|' || query FROM pg_stat_activity WHERE pid = pg_backend_pid()"]);
+        two.send(&[('X', vec![])]).await;
+        while !one.sql(&of("pid")).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        one.close();
+    }
+
+    /// `pg_cancel_backend` stops what the connection of that number runs, and `pg_terminate_backend` ends the connection, at
+    /// work or idle, its client told so, and its transaction with it. A number no connection has is warned of.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connection_is_stopped_and_ended_by_its_number() {
+        let mut one = Wire::open().await;
+        one.sql("CREATE TABLE t (id INT PRIMARY KEY)").await;
+        one.sql("INSERT INTO t VALUES (1)").await;
+        for (stops, end, said) in [("pg_cancel_backend", 'Z', "E 57014, Z I"), ("pg_terminate_backend", END, "FATAL 57P01, end")] {
+            let mut two = one.beside("u").await;
+            two.send(&[query("SELECT pg_sleep(60)")]).await;
+            let state = format!("SELECT state FROM pg_stat_activity WHERE pid = {}", two.pid());
+            while one.sql(&state).await != ["active"] {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(one.sql(&format!("SELECT {stops}({})", two.pid())).await, ["t"]);
+            assert_eq!(two.heard(end).await, said, "{stops}");
+        }
+        let mut idle = one.beside("u").await;
+        for sql in ["BEGIN", "DELETE FROM t"] {
+            idle.sql(sql).await;
+        }
+        assert_eq!(one.sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state LIKE 'idle in%'").await, ["t"]);
+        assert_eq!(idle.heard(END).await, "FATAL 57P01, end");
+        assert_eq!(one.sql("DELETE FROM t WHERE id = 1 RETURNING id").await, ["1"], "the row its transaction held is another's to write");
+        let said = one.ask(&[query("SELECT pg_terminate_backend(0)")]).await;
+        assert_eq!(line(&said), "T, D f, C SELECT 1");
+        assert!(said.iter().any(|(kind, body)| *kind == 'N' && field(body, "M") == "PID 0 is not a PostgreSQL backend process"));
+        one.close();
+    }
+
     /// A cancel request stops a portal that is read on (JDBC's fetchSize, then `Statement.cancel()`), not only the Execute that
     /// ran its query.
     #[cfg(unix)]
@@ -2424,6 +2489,418 @@ mod tests {
             (vec![query("BEGIN")], "C BEGIN, Z T"),
             (vec![('E', vec![0]), SYNC], "E 08P01, Z E"),
             (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A client past `max_connections` is told so and let go before it is asked who it is, and the next is served once one has
+    /// gone; a cancel request takes no place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_past_the_most_is_refused() {
+        let first = Wire::open().await;
+        let registry = pg::cancels_among(&Arc::new(crate::backends::Places::of(2)));
+        let door = Arc::new(pg::Door::new(first.door.app(), None, crate::tls::listening(), registry));
+        let (mut one, two) = (Wire::enter(door.clone(), first.marks.clone(), "a").await, Wire::enter(door.clone(), first.marks.clone(), "b").await);
+        let hello = b"\0\x03\0\0user\0c\0\0";
+        let said = Wire::knock(door.clone(), first.marks.clone(), hello).await.until(END).await;
+        let [('E', error), (END, _)] = &said[..] else { panic!("{said:?}") };
+        assert_eq!((field(error, "S"), field(error, "C"), field(error, "M")), ("FATAL".into(), "53300".into(), "sorry, too many clients already".into()));
+        two.cancel().await;
+        assert_eq!(one.sql("SELECT 1").await, ["1"], "those who are in go on");
+        drop(two);
+        while !Wire::knock(door.clone(), first.marks.clone(), hello).await.heard('Z').await.ends_with("Z I") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let most = crate::env::text("PONDRA_MAX_CONNECTIONS");
+        for sql in ["SHOW max_connections", "SELECT current_setting('max_connections')", "SELECT setting FROM pg_settings WHERE name = 'max_connections'"] {
+            assert_eq!(one.sql(sql).await, [most.as_str()], "{sql}");
+        }
+        assert_eq!(refused(&one.ask(&[query("SET max_connections = 10")]).await).as_deref(), Some("55P02"));
+        first.close();
+    }
+
+    /// A `SELECT … FOR UPDATE` outside a transaction meets a row another one holds as one inside a transaction does: refused with
+    /// NOWAIT or past `lock_timeout` (55P03), else answered once that one ends, as it left the row, with its own locks let go.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_locking_read_alone_waits_for_the_rows_holder() {
+        let mut holder = Wire::open().await;
+        let mut wire = holder.beside("w").await;
+        holder.sql("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)").await;
+        holder.sql("INSERT INTO t VALUES (1, 10), (2, 20)").await;
+        holder.holds([(vec![query("SELECT v FROM t WHERE id = 1 FOR UPDATE")], "T, D 10, C SELECT 1, Z I")]).await;
+        holder.sql("BEGIN").await;
+        assert_eq!(holder.sql("SELECT v FROM t WHERE id = 1 FOR UPDATE").await, ["10"]);
+        wire.sql("SET lock_timeout = '50ms'").await;
+        let sent = |sql: &str| vec![parse("", sql, &[]), bound("", 0, &[Some(b"1")], 0), execute("", 0), SYNC];
+        wire.holds([
+            (vec![query("SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT")], "E 55P03, Z I"),
+            (vec![query("SELECT v FROM t WHERE id = 1 FOR SHARE")], "E 55P03, Z I"),
+            (sent("SELECT v FROM t WHERE id = $1 FOR UPDATE"), "1, 2, E 55P03, Z I"),
+            (vec![query("SELECT v FROM t WHERE id = 2 FOR UPDATE NOWAIT")], "T, D 20, C SELECT 1, Z I"),
+            (vec![query("SELECT v FROM t WHERE id = 1")], "T, D 10, C SELECT 1, Z I"),
+            (vec![query("SELECT 'for update'")], "T, D for update, C SELECT 1, Z I"),
+        ]).await;
+        wire.sql("SET lock_timeout = 0").await;
+        wire.send(&[query("SELECT v FROM t WHERE id = 1 FOR UPDATE")]).await;
+        holder.sql("UPDATE t SET v = 11 WHERE id = 1").await;
+        holder.sql("COMMIT").await;
+        assert_eq!(wire.heard('Z').await, "T, D 11, C SELECT 1, Z I");
+        holder.holds([(vec![query("SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT")], "T, D 11, C SELECT 1, Z I")]).await;
+        wire.sql("SET default_transaction_read_only = on").await;
+        assert_eq!(refused(&wire.ask(&[query("SELECT v FROM t WHERE id = 1 FOR UPDATE")]).await).as_deref(), Some("25006"));
+        holder.close();
+    }
+
+    /// A RowDescription says of each column that is a table's own what `pg_attribute` does: the table's oid, the column's number,
+    /// its type, that type's length and its typmod, in a Describe and in a Query alike; of an expression, none of its table.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_column_goes_with_its_table_and_its_number() {
+        let numbers = |said: &[Message]| -> Vec<String> {
+            let Some((_, body)) = said.iter().find(|(kind, _)| *kind == 'T') else { panic!("{}", line(said)) };
+            let (mut rest, mut out) = (&body[2..], vec![]);
+            while !rest.is_empty() {
+                let (_, after) = rest.split_at(rest.iter().position(|b| *b == 0).unwrap() + 1);
+                let small = |at: usize| i16::from_be_bytes([after[at], after[at + 1]]);
+                let large = |at: usize| i32::from_be_bytes(after[at..at + 4].try_into().unwrap());
+                out.push(format!("{} {} {} {} {}", large(0), small(4), large(6), small(10), large(12)));
+                rest = &after[18..];
+            }
+            out
+        };
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TYPE mood AS ENUM ('sad', 'ok')").await;
+        wire.sql("CREATE TABLE t (id BIGINT PRIMARY KEY, n NUMERIC(10,2), v VARCHAR(5), d DATE, ok BOOLEAN, u UUID, ts TIMESTAMP, m mood, i INT[], s TEXT)").await;
+        wire.sql("CREATE VIEW w AS SELECT v AS name, n FROM t").await;
+        let listed = "SELECT attrelid, attnum, atttypid, attlen, atttypmod FROM pg_attribute WHERE attnum > 0 AND attrelid = (SELECT oid FROM pg_class WHERE relname = 't') ORDER BY attnum";
+        let text = |c: Option<Vec<u8>>| String::from_utf8(c.unwrap_or_default()).unwrap();
+        let all: Vec<String> = wire.ask(&[query(listed)]).await.iter().filter(|(kind, _)| *kind == 'D').map(|(_, row)| cells(row).into_iter().map(text).collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(all.len(), 10);
+        for sql in ["SELECT * FROM t", "SELECT * FROM t WHERE id = 1", "SELECT x.* FROM (SELECT * FROM t) AS x"] {
+            assert_eq!(numbers(&wire.ask(&[query(sql)]).await), all, "{sql}");
+            assert_eq!(numbers(&wire.ask(&[parse("", sql, &[]), bind("", ""), ('D', b"S\0".to_vec()), ('D', b"P\0".to_vec()), execute("", 0), SYNC]).await), all, "{sql}, described");
+        }
+        let said = numbers(&wire.ask(&[query("SELECT n, n + 1, upper(v), id AS x FROM t")]).await);
+        assert_eq!((&said[0], &said[3]), (&all[1], &all[0]));
+        assert!(said[1].starts_with("0 0 1700 -1 -1") && said[2] == "0 0 25 -1 -1", "{said:?}");
+        let view = numbers(&wire.ask(&[query("SELECT n FROM w")]).await);
+        assert!(view[0].ends_with(" 2 1700 -1 655366") && !all.contains(&view[0]), "the view's own: {view:?}");
+        wire.close();
+    }
+
+    /// `EXPLAIN (FORMAT JSON)` is one row of type json, the plan as Postgres's JSON has it, and `EXPLAIN EXECUTE` explains what a
+    /// PREPARE or a Parse gave the name: together what sqlx's `query!` asks of the statement it parsed, its values all NULL,
+    /// to learn which of its columns an outer join may leave NULL.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_explain_answers_json_and_explains_an_execute() {
+        let mut wire = Wire::open().await;
+        for sql in ["CREATE TABLE a (k BIGINT PRIMARY KEY, n TEXT NOT NULL)", "CREATE TABLE b (k BIGINT PRIMARY KEY, n TEXT NOT NULL)", "INSERT INTO a VALUES (1, 'x'), (2, 'y')"] {
+            wire.sql(sql).await;
+        }
+        wire.described("sqlx_s_1", "SELECT a.k, b.n AS x FROM a LEFT JOIN b ON a.k = b.k WHERE a.k = $1", &[]).await;
+        let explain = "EXPLAIN (VERBOSE, FORMAT JSON) EXECUTE sqlx_s_1(NULL)";
+        assert_eq!(wire.described("sqlx_s_2", explain, &[]).await, (vec![], vec!["json".to_string()]));
+        let rows = wire.run("sqlx_s_2", 0, &[], 1).await.unwrap();
+        let said: serde_json::Value = serde_json::from_slice(rows[0][0].as_deref().unwrap()).unwrap();
+        let top = &said[0]["Plan"];
+        assert_eq!((rows.len(), &top["Join Type"], &top["Output"]), (1, &"Left".into(), &serde_json::json!(["a.k", "b.n"])), "{said}");
+        assert_eq!(top["Plans"][1]["Parent Relationship"], "Inner", "{said}");
+        assert!(top["Plans"][1]["Output"].as_array().unwrap().contains(&"b.n".into()), "{said}");
+        let plain = wire.sql("EXPLAIN (FORMAT JSON) SELECT n FROM a").await;
+        let said: serde_json::Value = serde_json::from_str(&plain.join("\n")).unwrap();
+        assert_eq!((&said[0]["Plan"]["Node Type"], &said[0]["Plan"]["Relation Name"]), (&"Seq Scan".into(), &"a".into()), "{said}");
+
+        wire.sql("PREPARE p AS SELECT n FROM a WHERE k = $1").await;
+        for explain in ["EXPLAIN EXECUTE p(1)", "EXPLAIN EXECUTE sqlx_s_1(1)", "EXPLAIN (COSTS on, FORMAT TEXT) SELECT n FROM a"] {
+            let lines = wire.sql(explain).await;
+            assert!(lines[0].contains("(cost=0.00.."), "{explain}: {lines:?}");
+        }
+        wire.holds([
+            (vec![query("EXPLAIN EXECUTE nosuch")], "E 26000, Z I"),
+            (vec![query("EXPLAIN (FORMAT nosuch) SELECT 1")], "E 22023, Z I"),
+            (vec![query("EXPLAIN (FORMAT JSON, nosuch) SELECT 1")], "E 42601, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A SHOW's and an EXPLAIN's rows end in their word alone, as Postgres's, by either protocol; and an error and a notice say
+    /// how grave they are in the field no server translates too (`V`), which postgres.js reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_ends_and_an_error_is_graded_as_postgress() {
+        let mut wire = Wire::open().await;
+        for (sql, tag) in [("SHOW standard_conforming_strings", "SHOW"), ("show search_path;", "SHOW"), ("EXPLAIN SELECT 1", "EXPLAIN"), ("SELECT 1", "SELECT 1")] {
+            for sent in [vec![query(sql)], vec![parse("", sql, &[]), bind("", ""), execute("", 0), SYNC]] {
+                let said = line(&wire.ask(&sent).await);
+                assert!(said.ends_with(&format!(", C {tag}")), "{sql}: {said}");
+            }
+        }
+        let said = wire.ask(&[query("SELECT 1/0")]).await;
+        let error = &said.iter().find(|(kind, _)| *kind == 'E').expect("an error").1;
+        assert_eq!((field(error, "S"), field(error, "V")), ("ERROR".to_string(), "ERROR".to_string()));
+        let said = wire.ask(&[query("COMMIT")]).await;
+        let notice = &said.iter().find(|(kind, _)| *kind == 'N').expect("a warning").1;
+        assert_eq!(field(notice, "V"), "WARNING");
+        wire.close();
+    }
+
+    /// VACUUM and DISCARD ALL, which Postgres runs in no transaction block, are refused among several statements sent as one
+    /// Query, wherever they stand; alone they run, a comment around them or not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_runs_in_no_block_is_refused_among_several_statements() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![query("SELECT 1; DISCARD ALL")], "T, D 1, C SELECT 1, E 25001, Z I"),
+            (vec![query("/* a */ vacuum; SELECT 1")], "E 25001, Z I"),
+            (vec![query("DISCARD ALL;")], "C DISCARD ALL, Z I"),
+            (vec![query("/* a */ VACUUM; -- b")], "C VACUUM, Z I"),
+            (vec![query("DISCARD PLANS; SELECT 1")], "C DISCARD PLANS, T, D 1, C SELECT 1, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A first message of a protocol there is none of, and a password from a client that has signed in, are each told so before
+    /// their connection ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_message_out_of_its_place_is_told_why_it_ends_its_connection() {
+        let mut wire = Wire::open().await;
+        let mut newer = Wire::knock(wire.door.clone(), wire.marks.clone(), b"\0\x04\0\0user\0u\0\0").await;
+        let said = newer.until('Z').await;
+        assert_eq!((line(&said).as_str(), field(&said[0].1, "M").as_str()), ("FATAL 0A000, end", "unsupported frontend protocol 4.0: server supports 3.0 to 3.2"));
+        for kind in ['p', 'F'] {
+            let mut late = wire.beside("u").await;
+            late.send(&[(kind, b"password\0".to_vec())]).await;
+            let said = late.until('Z').await;
+            assert_eq!((line(&said).as_str(), field(&said[0].1, "M")), ("FATAL 08P01, end", format!("invalid frontend message type {}", kind as u8)));
+        }
+        wire.sql("SELECT 1").await;
+        wire.close();
+    }
+
+    /// The door has the system ask whether a client on TCP that went quiet is still there (SO_KEEPALIVE): one whose machine went
+    /// without a word would hold its transaction's locks, and its place, for good.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_gone_without_a_word_is_asked_after() {
+        let wire = Wire::open().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let handle = std::os::fd::AsFd::as_fd(&socket).try_clone_to_owned().unwrap();
+        wire.door.take(socket);
+        assert!(tokio::net::TcpSocket::from_std_stream(handle.into()).keepalive().unwrap());
+        wire.close();
+    }
+
+    /// A transaction its idle time ended ends its connection in Postgres's words, with what was dropped as the detail: it says
+    /// nothing of a ROLLBACK, which this connection takes no more.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_idle_transactions_end_is_said_as_the_connections() {
+        let mut wire = Wire::open().await;
+        let mut idle = wire.beside("u").await;
+        idle.sql("BEGIN; SET idle_in_transaction_session_timeout = '100ms'").await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        idle.send(&[query("SELECT 1")]).await;
+        let said = idle.until('Z').await;
+        assert_eq!(line(&said), "FATAL 25P03, end");
+        assert_eq!(field(&said[0].1, "M"), "terminating connection due to idle-in-transaction timeout");
+        let detail = field(&said[0].1, "D");
+        assert!(detail.contains("its writes were dropped") && !detail.contains("ROLLBACK"), "{detail}");
+        wire.sql("SELECT 1").await;
+        wire.close();
+    }
+
+    /// The small statements Postgres's tools send answer as Postgres's: the code of an index, a table or a kind of type that isn't
+    /// there, a unique index's tag, an unlogged table (made, and its query read, where the session's path says), a DEFERRABLE
+    /// transaction, and the notice of a DROP … IF EXISTS that found nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn small_statements_answer_as_postgress() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![query("CREATE UNLOGGED TABLE t (a INT)")], "C CREATE TABLE, Z I"),
+            (vec![query("CREATE UNIQUE INDEX t_a ON t (a)")], "C CREATE INDEX, Z I"),
+            (vec![query("DROP INDEX nosuch")], "E 42704, Z I"),
+            (vec![query("ALTER INDEX nosuch RENAME TO other")], "E 42P01, Z I"),
+            (vec![query("ANALYZE t")], "C ANALYZE, Z I"),
+            (vec![query("ANALYZE nosuch")], "E 42P01, Z I"),
+            (vec![query("CREATE TYPE pair AS (a INT, b INT)")], "E 0A000, Z I"),
+            (vec![query("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY, DEFERRABLE")], "C BEGIN, Z T"),
+            (vec![query("PREPARE TRANSACTION 'x'")], "E 0A000, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![query("SAVEPOINT")], "E 42601, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        for (sql, said) in [
+            ("DROP TABLE IF EXISTS nosuch", "table \"nosuch\" does not exist, skipping"),
+            ("DROP VIEW IF EXISTS nosuch", "view \"nosuch\" does not exist, skipping"),
+            ("DROP SCHEMA IF EXISTS nosuch", "schema \"nosuch\" does not exist, skipping"),
+            ("DROP SEQUENCE IF EXISTS nosuch", "sequence \"nosuch\" does not exist, skipping"),
+            ("DROP INDEX IF EXISTS nosuch, t_a", "index \"nosuch\" does not exist, skipping"),
+        ] {
+            let answer = wire.ask(&[query(sql)]).await;
+            let notices: Vec<String> = answer.iter().filter(|(kind, _)| *kind == 'N').map(|(_, notice)| field(notice, "M")).collect();
+            assert_eq!((refused(&answer), notices), (None, vec![said.to_string()]), "{sql}");
+        }
+        assert!(!wire.ask(&[query("DROP TABLE IF EXISTS t")]).await.iter().any(|(kind, _)| *kind == 'N'));
+        for sql in ["CREATE SCHEMA s", "SET search_path = s", "CREATE TABLE u (a INT)", "INSERT INTO u VALUES (7)", "CREATE UNLOGGED TABLE w AS SELECT a FROM u"] {
+            wire.sql(sql).await;
+        }
+        assert_eq!(wire.sql("SELECT a FROM s.w").await, ["7"]);
+        wire.close();
+    }
+
+    /// A binary COPY of a query that casts to uuid sends the 16 bytes that a binary answer does, not the text's 36.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_binary_copy_sends_a_cast_uuid_as_its_bytes() {
+        let mut wire = Wire::open().await;
+        let said = wire.ask(&[query("COPY (SELECT '00112233-4455-6677-8899-aabbccddeeff'::uuid AS u) TO STDOUT (FORMAT binary)")]).await;
+        assert_eq!(refused(&said), None);
+        let sent: Vec<u8> = said.iter().filter(|(kind, _)| *kind == 'd').flat_map(|(_, body)| body.clone()).collect();
+        let row: Vec<u8> = [0, 1, 0, 0, 0, 16].into_iter().chain((0..16).map(|i| i * 0x11)).collect(); // (one column, 16 bytes long)
+        assert!(sent.windows(row.len()).any(|at| at == row), "{sent:x?}");
+        wire.close();
+    }
+
+    /// What pg_dump writes of a serial column and of an identity (its sequence made alone and given to the column, the DEFAULT set
+    /// from `nextval('…'::regclass)`, ADD GENERATED with its SEQUENCE NAME) makes columns that number on from its `setval`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dumps_columns_number_on() {
+        let mut wire = Wire::open().await;
+        for sql in [
+            "CREATE TABLE public.a (id integer NOT NULL, v text)",
+            "CREATE SEQUENCE public.a_id_seq AS integer START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1",
+            "ALTER SEQUENCE public.a_id_seq OWNED BY public.a.id",
+            "ALTER TABLE ONLY public.a ALTER COLUMN id SET DEFAULT nextval('public.a_id_seq'::regclass)",
+            "INSERT INTO public.a VALUES (1, 'x'), (3, 'y')",
+            "SELECT pg_catalog.setval('public.a_id_seq', 3, true)",
+            "CREATE TABLE public.b (id bigint NOT NULL, v text)",
+            "ALTER TABLE public.b ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (\n    SEQUENCE NAME public.b_ids\n    START WITH 1\n    INCREMENT BY 1\n    NO MINVALUE\n    NO MAXVALUE\n    CACHE 1\n)",
+            "SELECT pg_catalog.setval('public.b_ids', 7, true)",
+            "INSERT INTO a (v) VALUES ('z')",
+            "INSERT INTO b (v) VALUES ('z')",
+        ] {
+            wire.sql(sql).await;
+        }
+        assert_eq!(wire.sql("SELECT max(id) FROM a").await, ["4"]);
+        assert_eq!(wire.sql("SELECT id FROM b").await, ["8"]);
+        assert_eq!(wire.sql("SELECT nextval('a_id_seq'::regclass)").await, ["5"]);
+        wire.sql("CREATE TABLE c (n TEXT NOT NULL, i INT, d INT NOT NULL DEFAULT 1, k INT NOT NULL)").await;
+        wire.holds([
+            (vec![query("INSERT INTO b VALUES (1, 'given')")], "E 428C9, Z I"),
+            (vec![query("ALTER TABLE b ALTER id ADD GENERATED BY DEFAULT AS IDENTITY")], "E 55000, Z I"),
+            (vec![query("ALTER TABLE c ALTER i ADD GENERATED BY DEFAULT AS IDENTITY")], "E 55000, Z I"),
+            (vec![query("ALTER TABLE c ALTER d ADD GENERATED BY DEFAULT AS IDENTITY")], "E 55000, Z I"),
+            (vec![query("ALTER TABLE c ALTER n ADD GENERATED BY DEFAULT AS IDENTITY")], "E 22023, Z I"),
+            (vec![query("ALTER TABLE c ALTER k ADD GENERATED BY DEFAULT AS IDENTITY (SEQUENCE NAME a_id_seq)")], "E 42P07, Z I"),
+            (vec![query("ALTER SEQUENCE a_id_seq OWNED BY nosuch.id")], "E 42P01, Z I"),
+            (vec![query("ALTER SEQUENCE a_id_seq OWNED BY a.nosuch")], "E 42703, Z I"),
+            (vec![query("ALTER SEQUENCE a_id_seq OWNED BY a")], "E 42601, Z I"),
+            (vec![query("ALTER SEQUENCE b_ids OWNED BY a.id")], "E 0A000, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A Parse of two statements is refused, and neither runs: what is put behind a `;` in a text runs nothing. A lone one's own
+    /// `;`, one in a string, and a block's are no second statement.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_parse_takes_one_statement() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        let run = |sql: &str| vec![parse("", sql, &[]), bind("", ""), execute("", 0), SYNC];
+        wire.holds([
+            (run("INSERT INTO t VALUES (1); DROP TABLE t"), "E 42601, Z I"),
+            (run("SELECT 1; ; SELECT 2;"), "E 42601, Z I"),
+            (run("INSERT INTO t VALUES (2);"), "1, 2, C INSERT 0 1, Z I"),
+            (run("SELECT a FROM t; ; -- all of it"), "1, 2, D 2, C SELECT 1, Z I"),
+            (run("SELECT 'a;b' ;"), "1, 2, D a;b, C SELECT 1, Z I"),
+            (run("BEGIN PRINT 'one'; PRINT 'two'; END"), "1, 2, C CALL, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// Text that isn't UTF-8 is refused (22021) and never read as U+FFFD: a Query's, a Parse's and its name's, a CopyFail's, and
+    /// the names a client starts with. The numbers of a Parse's types aren't text.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_that_isnt_utf8_is_refused() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (s TEXT)").await;
+        let said = wire.ask(&[('Q', b"INSERT INTO t VALUES ('caf\xe9')\0".to_vec())]).await;
+        let [('E', error)] = &said[..] else { panic!("{said:?}") };
+        assert_eq!((field(error, "C").as_str(), field(error, "M").as_str()), ("22021", "invalid byte sequence for encoding \"UTF8\": 0xe9 0x27 0x29"));
+        wire.holds([
+            (vec![('P', b"\0SELECT '\xff'\0\0\0".to_vec()), bind("", ""), SYNC], "E 22021, Z I"),
+            (vec![('P', b"\xff\0SELECT 1\0\0\0".to_vec()), SYNC], "E 22021, Z I"),
+            (vec![parse("", "SELECT $1", &[1700]), SYNC], "1, Z I"),
+            (vec![query("COPY t FROM STDIN"), ('f', b"\xff\0".to_vec())], "G, E 22021, Z I"),
+            (vec![query("SELECT count(*) FROM t WHERE s <> 'caf\u{e9}'")], "T, D 0, C SELECT 1, Z I"),
+        ]).await;
+        for (first, answered) in [
+            (&b"\0\x03\0\0user\0\xe9\0\0"[..], "FATAL 22021, end"),
+            (b"\0\x03\0\0user\0u\0search_path\0\xe9\0\0", "FATAL 22021, end"),
+            (b"\0\x03\0\0user\0u\0application_name\0\xe9\0\0", "R, K, Z I"),
+        ] {
+            assert_eq!(Wire::knock(wire.door.clone(), wire.marks.clone(), first).await.heard('Z').await, answered);
+        }
+        wire.close();
+    }
+
+    /// A Bind brings as many values as its statement takes, or is refused (08P01) with both counts; `$2` in a string is none of
+    /// them, nor is one a PREPARE keeps for its EXECUTE, and a Describe counts them alike.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bind_brings_as_many_values_as_its_statement_takes() {
+        let mut wire = Wire::open().await;
+        let one = Some(&b"1"[..]);
+        wire.ask(&[parse("s", "SELECT $1::int + $2::int", &[]), SYNC]).await;
+        for (values, words) in [(vec![one], "supplies 1"), (vec![one; 3], "supplies 3")] {
+            let said = wire.ask(&[bound("s", 0, &values, 0), execute("", 0), SYNC]).await;
+            let [('E', error)] = &said[..] else { panic!("{said:?}") };
+            let words = format!("bind message {words} parameters, but prepared statement \"s\" requires 2");
+            assert_eq!((field(error, "C"), field(error, "M")), ("08P01".to_string(), words));
+        }
+        wire.holds([
+            (vec![bound("s", 0, &[one, one], 0), execute("", 0), SYNC], "2, D 2, C SELECT 1, Z I"),
+            (vec![parse("", "SELECT 1", &[]), bound("", 0, &[one], 0), SYNC], "1, E 08P01, Z I"),
+            (vec![parse("", "SELECT 1", &[23]), bind("", ""), SYNC], "1, E 08P01, Z I"),
+            (vec![parse("", "", &[]), bound("", 0, &[one], 0), SYNC], "1, E 08P01, Z I"),
+            (vec![parse("", "SELECT $1 || ' $2'", &[]), bound("", 0, &[one], 0), execute("", 0), SYNC], "1, 2, D 1 $2, C SELECT 1, Z I"),
+            (vec![parse("", "PREPARE p AS SELECT $1::int + 1", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, C PREPARE, Z I"),
+        ]).await;
+        assert_eq!(wire.sql("EXECUTE p(4)").await, ["5"]);
+        assert_eq!(wire.described("", "SELECT ' $1'", &[]).await.0, Vec::<String>::new());
+        wire.close();
+    }
+
+    /// A named statement and a named portal are made once (42P05, 42P03) until they are let go, the unnamed ones again each
+    /// time. A failed transaction takes a Parse and a Bind of its end alone (25P02).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_name_in_use_and_a_failed_transaction_are_refused_as_postgres_refuses_them() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![parse("s", "SELECT 1", &[]), parse("s", "SELECT 2", &[]), SYNC], "1, E 42P05, Z I"),
+            (vec![parse("", "SELECT 1", &[]), parse("", "SELECT 2", &[]), SYNC], "1, 1, Z I"),
+            (vec![bind("p", "s"), bind("p", "s"), SYNC], "2, E 42P03, Z I"),
+            (vec![bind("p", "s"), ('C', b"Pp\0".to_vec()), bind("p", "s"), bind("", "s"), bind("", "s"), SYNC], "2, 3, 2, 2, 2, Z I"),
+            (vec![('C', b"Ss\0".to_vec()), parse("s", "SELECT 3", &[]), parse("end", "ROLLBACK", &[]), SYNC], "3, 1, 1, Z I"),
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![query("SELECT 1/0")], "E 22012, Z E"),
+            (vec![bind("", "s"), SYNC], "E 25P02, Z E"),
+            (vec![parse("", "SELECT 1", &[]), SYNC], "E 25P02, Z E"),
+            (vec![parse("", "COMMIT", &[]), parse("", "", &[]), SYNC], "1, 1, Z E"),
+            (vec![bind("", "end"), execute("", 0), bind("", "s"), execute("", 0), SYNC], "2, C ROLLBACK, 2, D 3, C SELECT 1, Z I"),
         ]).await;
         wire.close();
     }

@@ -1415,10 +1415,10 @@ pub(crate) async fn guarded<T>(app: &App, by: Option<&crate::auth::Principal>, s
     out
 }
 
-/// One statement's outcome, a locking read in a transaction (`txn::locked_read`) first: its rows, locked.
+/// One statement's outcome, a locking read (`txn::locked_read`) first: its rows, locked.
 async fn one_or_locked(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     match crate::txn::locked_read(app, sql, &who).await? {
-        Some(rows) => Ok(Answer::rows(crate::app::cut(rows, who.scope.max_rows())?.0)), // (SELECT … FOR UPDATE in a transaction: a door's answer, cut as a query's is)
+        Some(rows) => Ok(Answer::rows(crate::app::cut(rows, who.scope.max_rows())?.0)), // (SELECT … FOR UPDATE: a door's answer, cut as a query's is)
         None => one_of(app, sql, who, job, true).await,
     }
 }

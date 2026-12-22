@@ -476,6 +476,10 @@ impl Opened {
     /// Whether what runs next was sent as several statements, or as one, whose SET LOCAL is warned of (`lone`).
     pub fn several(&self, yes: bool) { self.block.several.store(yes, Ordering::Relaxed); }
 
+    /// Was it said to be several (`several`)?
+    #[cfg(feature = "doors")]
+    pub fn is_of_several(&self) -> bool { self.block.several.load(Ordering::Relaxed) }
+
     /// The next statement runs in it now. `more`: others were sent behind it, so if it writes it begins their transaction
     /// (`together`); a statement sent alone, or the last with none begun before it, runs as it does outside a block.
     #[cfg(feature = "doors")]
@@ -696,14 +700,15 @@ impl Alter {
         Box::pin(crate::ddl::column_changed(lake, name, &mut base.clone(), self.column(), change, true)).await.is_ok()
     }
 
-    /// A column's ALTER as a transaction keeps it, for the kinds it keeps (not SET NOT NULL: T3c).
+    /// A column's ALTER as a transaction keeps it, for the kinds it keeps (not SET NOT NULL: T3c; nor ADD GENERATED … AS IDENTITY,
+    /// whose sequence is made at once, as CREATE SEQUENCE's).
     fn of(column: &str, change: &crate::ddl::Change) -> Option<Alter> {
         use crate::ddl::Change;
         let column = column.to_string();
         Some(match change {
             Change::Default(expr) => Alter::Default { column, expr: expr.clone() },
             Change::NotNull(false) => Alter::Nullable { column },
-            Change::NotNull(true) => return None,
+            Change::NotNull(true) | Change::Identity { .. } => return None,
             Change::Rename(to) => Alter::Rename { column, to: to.clone() },
             Change::Drop { if_exists } => Alter::Drop { column, if_exists: *if_exists },
             Change::Type(sql_type) => Alter::Type { column, sql_type: sql_type.clone() },
@@ -895,6 +900,8 @@ pub const KEY_SEP: &str = "\u{1}";
 /// A statement that may take row locks (`FOR UPDATE`, `FOR SHARE`, and the weaker `FOR NO KEY UPDATE` and `FOR KEY SHARE`,
 /// which take the same locks here): checked before anything is parsed, so a statement without one costs nothing.
 static LOCKING: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bfor\s+(?:no\s+key\s+update|key\s+share|update|share)\b").expect("a regex"));
+/// May `sql` take row locks (`locked_read`)? Its words alone are read: a string that holds them says yes too.
+pub(crate) fn may_lock(sql: &str) -> bool { LOCKING.is_match(sql) }
 const NESTED_LOCK: &str = "a row lock in a subquery, a union or a write's query isn't taken here: lock one table's rows, in a SELECT of its own";
 const ONE_TABLE: &str = "FOR UPDATE over a join, GROUP BY, DISTINCT or WITH isn't taken here: lock one table's rows, in a SELECT of its own";
 const MERGE_TABLE: &str = "is a merge table: its rows add up as they're read, so UPDATE and DELETE aren't taken; insert rows that add up to the change";
@@ -2577,6 +2584,18 @@ pub fn failing(at: &crate::temp::Sessions, s: &str) -> Option<bool> {
     at.book.lock().unwrap().txns.get(s).filter(|t| t.implicit.is_none()).map(|t| t.failed.is_some() || t.state != State::Open)
 }
 
+/// What session `s` is doing, as `pg_stat_activity` says it, and since when, where it waits in its transaction.
+pub fn state_of(at: &crate::temp::Sessions, s: &str) -> (&'static str, Option<Instant>) {
+    let book = at.book.lock().unwrap();
+    match book.txns.get(s) {
+        _ if book.talking.contains_key(s) => ("active", None),
+        Some(t) if t.implicit.is_some() => ("active", None), // (a pipeline's, till its Sync: `together`)
+        None => ("idle", None),
+        Some(t) if t.failed.is_some() || t.state != State::Open => ("idle in transaction (aborted)", Some(t.used)),
+        Some(t) => ("idle in transaction", Some(t.used)),
+    }
+}
+
 /// How many savepoints session `s`'s transaction has: none out of one.
 #[cfg(feature = "doors")]
 pub fn marks(at: &crate::temp::Sessions, s: &str) -> usize { at.book.lock().unwrap().txns.get(s).map_or(0, |t| t.marks.len()) }
@@ -3882,12 +3901,12 @@ impl Visitor for Locking {
     }
 }
 
-/// A locking read in a transaction (ADR-067 §3): a single table's `SELECT … FOR UPDATE` (or `FOR SHARE`, the same locks
-/// here) locks the rows it returns. It runs with their keys appended to its columns, so `ORDER BY 1` means what it says.
-/// Outside a transaction, and for any other statement, None: a plain read. `who` asks it: its scope reads the rows, and
-/// it may lock them (`lock_select`).
+/// A locking read (ADR-067 §3): a single table's `SELECT … FOR UPDATE` (or `FOR SHARE`, the same locks here) locks the rows
+/// it returns. It runs with their keys appended to its columns, so `ORDER BY 1` means what it says. Outside a transaction it
+/// is one of its own, as Postgres's is: it waits for whoever holds its rows, or is refused, and lets its locks go as it ends.
+/// Any other statement: None. `who` asks it: its scope reads the rows, and it may lock them (`lock_select`).
 pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines::Who) -> Result<Option<Vec<RecordBatch>>> {
-    if !LOCKING.is_match(sql) {
+    if !may_lock(sql) {
         return Ok(None);
     }
     let scope = &who.scope;
@@ -3897,8 +3916,14 @@ pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines
     for stmt in &stmts {
         // (SKIP LOCKED: refused here, and outside a transaction at the front, `dialect_stmts::skip_locked`)
         if let Some((q, lock)) = lock_clause(stmt)? {
-            let Some(open) = with_txn(|t| (t.level, t.read_only, t.snapshot)) else { return Ok(None) }; // (outside one, a locking read is a plain read)
-            return Ok(Some(lock_select(app, open, q, lock, who).await?));
+            let rows = match with_txn(|t| (t.level, t.read_only, t.snapshot)) {
+                Some(open) => lock_select(app, open, q, lock, who).await?,
+                None => {
+                    let alone = || lock_select(app, (Level::Committed, default_read_only(), app.lake.visible()), q, lock, who);
+                    Box::pin(as_one(app, None, false, alone)).await?.unwrap_or_default() // (no job names it, so it is no duplicate)
+                }
+            };
+            return Ok(Some(rows));
         }
     }
     Ok(None)
@@ -5635,6 +5660,7 @@ mod tests {
     fn begin_takes_its_modes_and_refuses_what_is_not_built() {
         assert_eq!(crate::text::control("BEGIN ISOLATION LEVEL REPEATABLE READ"), Some("BEGIN"));
         assert_eq!(crate::text::control("START TRANSACTION READ ONLY"), Some("BEGIN"));
+        assert_eq!(crate::text::control("BEGIN READ ONLY, NOT DEFERRABLE"), Some("BEGIN"));
         assert_eq!(crate::text::control("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"), None, "SET TRANSACTION is set.rs's");
         let modes = begin_modes("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").expect("parses");
         assert_eq!(plan(&modes).expect("plans"), (Some(Level::Repeatable), Some(true)));

@@ -462,6 +462,11 @@ pub async fn new_name(lake: &Lake, name: &str) -> Result<String> {
     Ok(join(s, t))
 }
 
+/// What a `DROP … IF EXISTS` says of each of `names` that isn't there, in the words of Postgres's notice.
+pub(crate) fn skipping(what: &str, names: &[String]) -> String {
+    names.iter().map(|n| format!("{what} \"{n}\" does not exist, skipping")).collect::<Vec<_>>().join("; ")
+}
+
 /// Sequences and indexes share names with tables and views (as in Postgres's `pg_class`): a table
 /// or view can't take a name one of them has.
 pub async fn unclaimed(lake: &Lake, name: &str) -> Result<()> {
@@ -586,6 +591,7 @@ pub enum Change {
     Default(Option<String>), // SET DEFAULT expr (Some), DROP DEFAULT (None): `defaults::alter`
     NotNull(bool),           // SET NOT NULL (true), DROP NOT NULL (false): `defaults::alter`
     Place(Place),            // FIRST, AFTER b: where SQL lists it (`TableMeta::set_order`)
+    Identity { always: bool, declared: Vec<crate::seq::Opt>, sequence: Option<String> }, // ADD GENERATED … AS IDENTITY (SEQUENCE NAME …): `defaults::alter`
 }
 
 /// Where a column goes among a table's columns as SQL lists them: `ALTER COLUMN c FIRST | AFTER b`, `ADD COLUMN … FIRST |
@@ -1534,6 +1540,7 @@ pub async fn settle(lake: &Lake, d: &Ddl) -> Result<()> {
                 Change::Type(_) => true, // (the same names either way)
                 Change::Default(d) => m.stored(column).is_none_or(|s| m.col(s).and_then(|c| c.default.as_ref()) == d.as_ref()),
                 Change::NotNull(on) => m.stored(column).is_none_or(|s| m.col(s).is_some_and(|c| c.not_null) == *on),
+                Change::Identity { .. } => m.stored(column).is_none_or(|s| m.col(s).is_some_and(|c| c.identity.is_some())),
                 Change::Place(p) => {
                     let order: Vec<String> = m.sql_names();
                     m.stored(column).is_none() || p.put(&order, column).is_ok_and(|o| o == order) // (put again, nothing moves)
@@ -3541,7 +3548,7 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
         return Err(TableMeta::kept_elsewhere(&name, f, "its columns are Iceberg's: ALTER COLUMN would change only Pondra's record"));
     }
     column_alterable(lake, &name, column).await?;
-    if let c @ (Change::Default(_) | Change::NotNull(_)) = change {
+    if let c @ (Change::Default(_) | Change::NotNull(_) | Change::Identity { .. }) = change {
         return crate::defaults::alter(lake, &name, column, c).await; // (no name or type changes: a view that reads the table doesn't stop it)
     }
     if let Change::Place(place) = change {
@@ -3693,7 +3700,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 j!({"column": column, "type": m.col(&stored).map(|c| c.dtype.as_str())})
             }
         }
-        Change::Default(_) | Change::NotNull(_) | Change::Place(_) => unreachable!("defaults::alter and place_column take them"),
+        Change::Default(_) | Change::NotNull(_) | Change::Identity { .. } | Change::Place(_) => unreachable!("defaults::alter and place_column take them"),
     };
     Ok(Some((what, puts)))
 }

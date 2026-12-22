@@ -492,7 +492,7 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
     if let Some(cols) = crate::temp::columns_of(name) {
         // (a session's temporary table shadows a lake table of its name, and the catalog's, as Postgres searches pg_temp
         // first: so its own columns and types come first)
-        return Some(Relation::Columns(cols.into_iter().map(|(c, t)| (c, t.as_deref().and_then(Ty::of))).collect()));
+        return Some(Relation::Columns(cols.into_iter().map(|(c, t)| (c, t.as_deref().and_then(Ty::of), None)).collect()));
     }
     // (a session's temporary view: its query, traced as a stored view's is)
     if let Some((_, sql)) = crate::temp::views(name).into_iter().find(|(n, _)| n == name) {
@@ -501,7 +501,7 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
     // (then the catalog's own tables, as Postgres reads `pg_catalog` before the search path: a whole row of one, as
     // `to_jsonb(a)` of `pg_attribute a`, is made of its columns)
     if let Some(cols) = crate::pg_catalog::columns_of(name) {
-        return Some(Relation::Columns(cols.into_iter().map(|c| (c, None)).collect()));
+        return Some(Relation::Columns(cols.into_iter().map(|c| (c, None, None)).collect()));
     }
     let (other, local) = crate::ddl::resolve(lake, name).await.ok()?;
     let lake = other.as_deref().unwrap_or(lake);
@@ -509,7 +509,7 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
         if m.finish.is_some() {
             // (a view that finishes its answers shows the columns it answers, SQL's names as `SELECT *` shows them, not its partial ones)
             let l = m.described();
-            return Some(Relation::Columns(l.list().columns.iter().filter(|c| !l.marker(&c.name)).map(|c| (c.name.clone(), held(c))).collect()));
+            return Some(Relation::Columns(l.list().columns.iter().filter(|c| !l.marker(&c.name)).map(|c| (c.name.clone(), held(c), None)).collect()));
         }
         return Some(Relation::Columns(typed_columns(&m)));
     }
@@ -519,8 +519,8 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
 
 /// A table's columns as SQL sees them, in order, without an upsert table's delete markers, each with the type the port names it
 /// by: from its column list, each column's facts by its stored name.
-fn typed_columns(m: &Arc<TableMeta>) -> Vec<(String, Option<Ty>)> {
-    m.cols().sql().filter(|c| !m.marker(&c.stored)).map(|c| (c.name.clone(), m.col(&c.stored).and_then(held))).collect()
+fn typed_columns(m: &Arc<TableMeta>) -> crate::pg_trace::Cols {
+    m.cols().sql().filter(|c| !m.marker(&c.stored)).map(|c| (c.name.clone(), m.col(&c.stored).and_then(held), None)).collect()
 }
 
 /// The type the port names a table's column by: the type it is held as (`Col::held`: uuid, json, jsonb, varchar(n)), or

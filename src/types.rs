@@ -51,8 +51,13 @@ pub use crate::table_record::Enum;
 /// step 8 PR 8c2).
 pub(crate) fn read(w: &mut crate::words::Words) -> Result<Stmt> {
     let verb = w.next().map(|v| v.word()).unwrap_or_default();
+    // (a composite, a range or a type of C's is a kind that isn't kept, and no mistake as an enum written wrong is)
+    let mut form = w.clone();
+    let as_enum = w.0.windows(2).any(|two| two[1].word() == "as" && two[0].word() == "enum"); // (the next word is the last)
+    let unkept = !as_enum && form.is("type") && form.name().is_ok();
     Ok(match crate::rules::types::read(&verb, w) {
         Ok(c) => Stmt::Ddl(vec![crate::ddl::Ddl::Type(c)]),
+        Err(why) if verb == "create" => Stmt::Refused(if unkept { "0A000" } else { "42601" }, why),
         Err(why) => Stmt::Invalid(why),
     })
 }

@@ -222,6 +222,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod follow; // (one follow reader for /watch, Flight and MCP: step 13-3)
 #[cfg(feature = "lake")] mod copy;
 #[cfg(feature = "lake")] pub use pondra_platform::crypto;
+#[cfg(feature = "lake")] mod backends;
 #[cfg(feature = "lake")] mod cursors;
 #[cfg(feature = "lake")] mod guard;
 #[cfg(feature = "lake")] use pondra_catalog::hilbert;

@@ -45,7 +45,11 @@ impl Level {
 /// the `BEGIN TRANSACTION` it is here (its name labels nothing: sqlparser reads only the TRANSACTION form).
 pub fn begin_modes(sql: &str) -> Result<Vec<TransactionMode>> {
     static TRAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^((?:\s*(?:--[^\n]*\n|/\*.*?\*/))*\s*)begin\s+tran(?:saction)?(?:\s+[a-z_][a-z0-9_]*)?\s*;?\s*$").expect("a regex"));
-    let sql = TRAN.replace(sql, "${1}BEGIN TRANSACTION");
+    // (Postgres's DEFERRABLE, which psycopg and asyncpg send where they are asked to, means something only to a SERIALIZABLE
+    // transaction, and so nothing here; sqlparser doesn't know it)
+    static DEFERRABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i),\s*(?:not\s+)?deferrable\b|\b(?:not\s+)?deferrable\b\s*,?").expect("a regex"));
+    let sql = DEFERRABLE.replace_all(sql, "");
+    let sql = TRAN.replace(&sql, "${1}BEGIN TRANSACTION");
     Ok(match Parser::parse_sql(&GenericDialect {}, &sql)?.pop() {
         Some(Statement::StartTransaction { modes, .. }) => modes,
         _ => vec![],
@@ -183,6 +187,10 @@ mod tests {
         let twice = plan(&begin_modes("BEGIN ISOLATION LEVEL READ COMMITTED, ISOLATION LEVEL REPEATABLE READ")?).unwrap_err();
         assert_eq!(crate::codes::of(&twice), "42601");
         assert_eq!(plan(&begin_modes("BEGIN READ ONLY")?)?, (None, Some(true)));
+        for sql in ["BEGIN READ ONLY DEFERRABLE", "BEGIN NOT DEFERRABLE, READ ONLY", "START TRANSACTION READ ONLY, deferrable"] {
+            assert_eq!(plan(&begin_modes(sql)?)?, (None, Some(true)), "{sql}");
+        }
+        assert_eq!(plan(&begin_modes("BEGIN DEFERRABLE;")?)?, (None, None));
         assert_eq!(plan(&begin_modes("START TRANSACTION ISOLATION LEVEL REPEATABLE READ")?)?, (Some(Level::Repeatable), None));
         Ok(())
     }

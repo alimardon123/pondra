@@ -569,7 +569,8 @@ ends. A plain `INSERT` into an append table locks nothing: new rows can't meet a
 table with a `UNIQUE` constraint takes no row locks either: its `COMMIT` refuses a row another commit
 changed with `40001` instead.
 `SELECT … FOR UPDATE` locks the rows it returns. With `NOWAIT` it refuses at once with `55P03` instead
-of waiting. `SKIP LOCKED` is refused by name (`0A000`).
+of waiting. `SKIP LOCKED` is refused by name (`0A000`). Outside a transaction it waits, or is refused, the
+same way, and lets its locks go as it ends.
 
 A wait can end in three ways besides a commit:
 
@@ -738,7 +739,8 @@ to, and any DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `
 
 A transaction with no statement for `PONDRA_TXN_IDLE_SECS` (600 seconds) ends. Its writes are dropped
 and its row locks let go, so other writers aren't kept waiting. The session's next statement is refused
-with `25P03`, and so is its `COMMIT`, which says that nothing was committed. `ROLLBACK` ends the refusal.
+with `25P03`, and so is its `COMMIT`, which says that nothing was committed. `ROLLBACK` ends the refusal; on the Postgres port the
+connection ends instead, as Postgres's does.
 A statement that is still running is not idle, and a wait for a row counts as running.
 
 <Aside type="note">

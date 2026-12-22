@@ -32,7 +32,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::logical_expr::{LogicalPlan, SetVariable, Statement as Plan};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, Expr, Reset, Set, Statement, Value, VisitorMut};
-use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
 use std::ops::ControlFlow;
 
 pub const NO_SESSION: &str = "a setting or a prepared statement is a session's: a Postgres connection's, the Python or JavaScript client's (over HTTP, send x-pondra-session: <id>, 8 to 128 letters, digits, - or _), or a script's (send it with the statements that use it)";
@@ -48,13 +48,14 @@ pub fn is(sql: &str) -> bool {
 /// What Postgres's tools send that has nothing to do here (dbt and BI tools send it, and `pgbench -i` its `v` step): `ANALYZE
 /// [t]`, since statistics are kept with every write; `VACUUM` in Postgres's forms (`vacuum`), since each table's upkeep
 /// (compaction, tiering) runs on its own, which a notice says, with CHECKPOINT to do it now for the whole lake. As in
-/// Postgres, VACUUM refuses a transaction block (25001), and then a table it names that isn't there (42P01: `there`).
+/// Postgres, VACUUM refuses a transaction block (25001), and then either refuses a table it names that isn't there (42P01:
+/// `there`). Another engine's ANALYZE (Spark's `ANALYZE TABLE t COMPUTE STATISTICS`) is taken as one that names none.
 /// (`REFRESH MATERIALIZED VIEW v` is the leader's: `rerun::refresh`.)
 fn upkeep(sql: &str) -> Result<Option<Upkeep>> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
     let word = |p: &mut Parser, w: &str| crate::routines::word(p, w);
     if word(&mut p, "analyze") || word(&mut p, "analyse") {
-        return Ok(Some(Upkeep::Analyze));
+        return Ok(Some(Upkeep::Analyze(analyzed(&mut p).unwrap_or_default())));
     }
     if !word(&mut p, "vacuum") {
         return Ok(None);
@@ -66,15 +67,15 @@ fn upkeep(sql: &str) -> Result<Option<Upkeep>> {
     Ok(Some(Upkeep::Vacuum(tables)))
 }
 
-/// What `upkeep` read: an ANALYZE, or a VACUUM and the tables it names (none: every table).
+/// What `upkeep` read: an ANALYZE or a VACUUM, and the tables it names (none: every table).
 enum Upkeep {
-    Analyze,
+    Analyze(Vec<ast::ObjectName>),
     Vacuum(Vec<ast::ObjectName>),
 }
 
-/// Each of a VACUUM's tables, as its asker would read it (its search path, its session's temporary tables, attached lakes,
-/// its rights: `query::session_for`, as PREPARE plans its statement): one that isn't there is refused as Postgres refuses
-/// it, by its name as written (42P01; 12-20 audit L9). A view or one whose plan fails otherwise is there.
+/// Each of a VACUUM's or an ANALYZE's tables, as its asker would read it (its search path, its session's temporary tables,
+/// attached lakes, its rights: `query::session_for`, as PREPARE plans its statement): one that isn't there is refused as
+/// Postgres refuses it, by its name as written (42P01; 12-20 audit L9). A view or one whose plan fails otherwise is there.
 async fn there(lake: &Lake, tables: &[ast::ObjectName], scope: &crate::rights::Scope) -> Result<()> {
     for name in tables {
         let probe = format!("SELECT 1 FROM {} WHERE false", crate::text::print(name));
@@ -97,10 +98,8 @@ const VACUUM_OPTIONS: [&str; 14] = ["full", "freeze", "verbose", "analyze", "dis
 
 /// The rest of a VACUUM after its first word, in either of Postgres's forms: `VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE]
 /// [t [(c, …)], …]` and `VACUUM (option [value], …) [t [(c, …)], …]`. An option Postgres doesn't know is refused, as
-/// Postgres refuses it (42601). Its tables, for `there` to look up (ANALYZE's aren't: statistics are every table's).
+/// Postgres refuses it (42601). Its tables, for `there` to look up.
 fn vacuum(p: &mut Parser) -> Result<Vec<ast::ObjectName>> {
-    use datafusion::sql::sqlparser::tokenizer::Token;
-    let end = |p: &Parser| matches!(p.peek_token().token, Token::SemiColon | Token::EOF);
     if p.consume_token(&Token::LParen) {
         loop {
             let option = p.parse_identifier()?.value.to_lowercase();
@@ -121,7 +120,22 @@ fn vacuum(p: &mut Parser) -> Result<Vec<ast::ObjectName>> {
         }
         let _ = crate::routines::word(p, "analyze") || crate::routines::word(p, "analyse");
     }
-    let tables = match end(p) {
+    listed(p)
+}
+
+/// The rest of an ANALYZE after its first word, in Postgres's form: `[VERBOSE | (option [value], …)] [t [(c, …)], …]`.
+fn analyzed(p: &mut Parser) -> Result<Vec<ast::ObjectName>> {
+    if p.consume_token(&Token::LParen) {
+        while !matches!(p.next_token().token, Token::RParen | Token::EOF) {}
+    } else {
+        crate::routines::word(p, "verbose");
+    }
+    listed(p)
+}
+
+/// The tables a VACUUM or an ANALYZE names, to its end: `[t [(c, …)], …]`.
+fn listed(p: &mut Parser) -> Result<Vec<ast::ObjectName>> {
+    let tables = match matches!(p.peek_token().token, Token::SemiColon | Token::EOF) {
         true => vec![],
         false => p.parse_comma_separated(|p| {
             let name = p.parse_object_name(false)?;
@@ -152,7 +166,10 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         return Ok(Done::Said(Kind::new(said.tag)));
     }
     match upkeep(sql)? {
-        Some(Upkeep::Analyze) => return Ok(Done::Said(Kind::new("ANALYZE"))),
+        Some(Upkeep::Analyze(tables)) => {
+            there(lake, &tables, scope).await?;
+            return Ok(Done::Said(Kind::new("ANALYZE")));
+        }
         Some(Upkeep::Vacuum(tables)) => {
             there(lake, &tables, scope).await?;
             crate::routines::heard(crate::answer::Notice::notice(VACUUMED));
@@ -178,6 +195,10 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
     if crate::text::head(sql) == "unlisten" {
         Parser::parse_sql(&datafusion::sql::sqlparser::dialect::PostgreSqlDialect {}, sql)?;
         return Ok(Done::Said(Kind::new("UNLISTEN")));
+    }
+    // (sqlparser reads it as the PREPARE of a statement named so; what would end one, COMMIT PREPARED, is refused by name too)
+    if crate::text::head(sql) == "prepare" && matches!(&crate::text::first_words(sql, 3)[..], [_, transaction, id] if transaction == "TRANSACTION" && id.starts_with('\'')) {
+        return Err(crate::codes::coded("0A000", "PREPARE TRANSACTION, which keeps a transaction for a COMMIT PREPARED, isn't built here: write COMMIT in the session that began it"));
     }
     let mut parsed = Parser::parse_sql(&GenericDialect {}, sql)?;
     ensure!(parsed.len() == 1, "one statement at a time");
@@ -263,14 +284,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             let name = name.to_string().to_lowercase();
             let kept = crate::temp::with(&session()?, false, |s| Ok(s.prepared.get(&name).cloned()))?;
             let kept = kept.ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist")))?;
-            let Some(Statement::Prepare { data_types, statement, .. }) = Parser::parse_sql(&GenericDialect {}, &kept)?.pop() else { bail!("{name}: not a prepared statement (PREPARE {name} AS … makes one)") };
-            let mut statement = *statement;
-            let mut args = Arguments { values: parameters, types: data_types, wrong: None };
-            let _ = crate::walk::visit_mut(&mut statement, &mut args);
-            if let Some(e) = args.wrong {
-                bail!(e);
-            }
-            let run = crate::text::sql(&statement); // (`text::sql`: a value's `''` and `\'` read back as written)
+            let run = filled(&name, &kept, parameters, false)?;
             written_as_read(&run)?; // (its PREPARE was asked in the dialect the session had then)
             Done::Run(run)
         }
@@ -860,8 +874,9 @@ fn defaults_kept(n: String, value: String) -> Result<(String, String)> {
 
 /// What setting `n` is now in the current session, as `SHOW n` says it and `pondra.settings`' `value`: the open
 /// transaction's level and mode (`txn::shown`), what the session set, else the node's for a node setting a session may
-/// set over it, else the setting's default. (No lake here: the node's as the process was given it, `env::get`.) None: a
-/// node's own setting, or a name no setting has that the session didn't set.
+/// set over it, else the setting's default. (No lake here: the node's as the process was given it, `env::get`.) One of the
+/// node's that Postgres has by the same name (`max_connections`) is said too, as Postgres says it to anyone. None: another of
+/// the node's own, or a name no setting has that the session didn't set.
 pub fn now(n: &str) -> Option<String> {
     let n = n.to_lowercase();
     if n == "language" {
@@ -873,7 +888,7 @@ pub fn now(n: &str) -> Option<String> {
     if let Some(d) = named(&n) {
         return resolved(d, None, None, None, crate::env::get(d.var).as_deref()).ok().map(|(v, _)| v); // (Pondra's own, for a node's bad one: SHOW isn't CREATE)
     }
-    let s = crate::settings::named(&n).filter(|s| s.session)?;
+    let s = crate::settings::named(&n).filter(|s| s.session || listed(POSTGRES_SERVERS, &n))?;
     (s.scope != Scope::Session).then(|| crate::env::get(s.var)).flatten().or_else(|| s.default())
 }
 
@@ -1143,7 +1158,7 @@ fn may_write(sql: &str) -> bool {
 /// with `$`, so `$1` and `$day` are names to them. Pondra's reader finds a placeholder and writes its value in
 /// (`routines::bind_given`) before the session's dialect reads the text, a query's and a write's alike.
 fn read_in(theirs: &dyn datafusion::sql::sqlparser::dialect::Dialect, sql: &str) -> Result<Vec<Statement>> {
-    use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+    use datafusion::sql::sqlparser::tokenizer::Tokenizer;
     let mut tokens = Tokenizer::new(theirs, sql).tokenize_with_location()?;
     for t in &mut tokens {
         let name = match &t.token {
@@ -1339,6 +1354,35 @@ pub fn executed(sql: &str) -> Option<String> {
     }
 }
 
+/// The statement an `EXECUTE p(…)` runs, for an EXPLAIN of it on the Postgres door: one this session prepared, or the one a
+/// Parse gave the name (`parsed`; to Postgres the two are one: sqlx's `query!` explains what it parsed). A value that is NULL
+/// leaves its `$n`, as Postgres's generic plan does: a filter on NULL would be planned away with all it filters, and a
+/// driver that wants only the plan fills every parameter with it.
+#[cfg(feature = "doors")]
+pub fn explains(sql: &str, parsed: impl FnOnce(&str) -> Option<String>) -> Result<String> {
+    let Some(Statement::Execute { name: Some(name), parameters, .. }) = Parser::parse_sql(&GenericDialect {}, sql)?.pop() else {
+        return Err(crate::codes::coded("42601", "EXPLAIN EXECUTE takes a prepared statement's name, and its values: EXPLAIN EXECUTE p(1)"));
+    };
+    let name = name.to_string();
+    let name = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')).map_or_else(|| name.to_lowercase(), str::to_string);
+    let kept = crate::temp::current().and_then(|s| crate::temp::peek(&s, |s| s.prepared.get(&name).cloned()));
+    let kept = kept.or_else(|| parsed(&name).map(|text| format!("PREPARE p AS {text}")));
+    filled(&name, &kept.ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist")))?, parameters, true)
+}
+
+/// The statement `EXECUTE name(values)` runs: that of `kept`, its PREPARE, each `$1`, `$2`… the value given it (`open`: but
+/// a NULL).
+fn filled(name: &str, kept: &str, values: Vec<Expr>, open: bool) -> Result<String> {
+    let Some(Statement::Prepare { data_types, statement, .. }) = Parser::parse_sql(&GenericDialect {}, kept)?.pop() else { bail!("{name}: not a prepared statement (PREPARE {name} AS … makes one)") };
+    let mut statement = *statement;
+    let mut args = Arguments { values, types: data_types, open, wrong: None };
+    let _ = crate::walk::visit_mut(&mut statement, &mut args);
+    if let Some(e) = args.wrong {
+        bail!(e);
+    }
+    Ok(crate::text::sql(&statement)) // (`text::sql`: a value's `''` and `\'` read back as written)
+}
+
 /// Did this session PREPARE a statement `name` (lower case, as PREPARE keeps one)? The Postgres door asks it of a
 /// DEALLOCATE whose name one of its Parses gave (`pg::Backend::protocols_only`).
 pub fn prepared(name: &str) -> bool {
@@ -1395,6 +1439,7 @@ pub fn shown_by(at: &crate::temp::Sessions, s: &str, n: &str) -> Option<String> 
 struct Arguments {
     values: Vec<Expr>,
     types: Vec<ast::DataType>,
+    open: bool, // (a NULL leaves its placeholder: `explains`)
     wrong: Option<String>,
 }
 
@@ -1411,6 +1456,8 @@ impl VisitorMut for Arguments {
             self.wrong = Some(format!("No value found for placeholder with name {p} (EXECUTE name(1, 'a') gives one value per placeholder, in order)"));
             return ControlFlow::Break(());
         };
+        let stays = self.open && matches!(&value, Expr::Value(v) if v.value == Value::Null);
+        let value = if stays { e.clone() } else { value };
         *e = match self.types.get(i - 1) {
             Some(t) => Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(value), data_type: t.clone(), array: false, format: None },
             None => Expr::Nested(Box::new(value)),
@@ -1460,7 +1507,7 @@ mod tests {
     fn vacuum_is_taken_in_postgres_forms_and_its_mistakes_refused() {
         let tag = |sql: &str| match upkeep(sql) {
             Ok(Some(Upkeep::Vacuum(_))) => "VACUUM".to_string(),
-            Ok(Some(Upkeep::Analyze)) => "ANALYZE".into(),
+            Ok(Some(Upkeep::Analyze(tables))) => format!("ANALYZE {}", tables.len()),
             Ok(None) => "none".into(),
             Err(e) => format!("{}: {}", crate::codes::of(&e), crate::codes::words(&e)),
         };
@@ -1469,25 +1516,28 @@ mod tests {
             assert!(is(sql), "{sql}");
             assert_eq!(tag(sql), "VACUUM", "{sql}");
         }
-        assert_eq!(tag("ANALYZE t"), "ANALYZE");
+        for (sql, tables) in [("ANALYZE t", 1), ("analyze;", 0), ("ANALYZE VERBOSE t (a, b), s.u;", 2), ("ANALYZE (VERBOSE, SKIP_LOCKED) t", 1), ("ANALYZE TABLE t COMPUTE STATISTICS", 0)] {
+            assert_eq!(tag(sql), format!("ANALYZE {tables}"), "{sql}");
+        }
         assert_eq!(tag("VACUUM (nosuch) t"), "42601: unrecognized \"vacuum\" option \"nosuch\"");
         for sql in ["VACUUM t u", "VACUUM ANALYZE FULL t", "VACUUM (FULL t", "VACUUM t (", "VACUUM t, "] {
             assert!(tag(sql).starts_with("42601"), "{sql}: {}", tag(sql));
         }
     }
 
-    /// A VACUUM's tables are looked up as its asker reads them: one that isn't there is refused as Postgres refuses it
-    /// (42P01), alone or in a list; the lake's own, a bare VACUUM and a quoted name that is there pass (12-20 audit L9).
+    /// A VACUUM's and an ANALYZE's tables are looked up as their asker reads them: one that isn't there is refused as
+    /// Postgres refuses it (42P01), alone or in a list; the lake's own, none named and a quoted name that is there pass
+    /// (12-20 audit L9).
     #[tokio::test]
     async fn a_vacuum_of_a_table_that_isnt_there_is_refused() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-vacuum-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         crate::write::create_table(&lake, "t", r#"{"columns": [["id", "Int64"]]}"#).await?;
         let scope = crate::rights::Scope::everything();
-        for sql in ["VACUUM", "VACUUM t", "vacuum analyze \"t\" (id)", "VACUUM (VERBOSE) t"] {
+        for sql in ["VACUUM", "VACUUM t", "vacuum analyze \"t\" (id)", "VACUUM (VERBOSE) t", "ANALYZE", "ANALYZE t", "ANALYZE TABLE nosuch COMPUTE STATISTICS"] {
             statement(&lake, sql, &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
         }
-        for sql in ["VACUUM nosuch", "VACUUM FULL t, nosuch", "VACUUM \"T\""] {
+        for sql in ["VACUUM nosuch", "VACUUM FULL t, nosuch", "VACUUM \"T\"", "ANALYZE nosuch", "ANALYZE t, nosuch"] {
             let e = statement(&lake, sql, &scope).await.err().unwrap_or_else(|| panic!("{sql}: refused"));
             assert_eq!(crate::codes::of(&e), "42P01", "{sql}: {e:#}");
             assert!(crate::codes::words(&e).starts_with("relation \""), "{sql}: {e:#}");
@@ -1825,6 +1875,14 @@ mod tests {
             assert_eq!(executed("  execute PUT (6);").as_deref(), Some("INSERT INTO t VALUES ($1)"), "its name in any case");
             assert_eq!(executed("EXECUTE other(6)"), None, "not prepared");
             assert_eq!(executed("SELECT 1"), None);
+        });
+        #[cfg(feature = "doors")]
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+            // (an EXPLAIN's, on the Postgres door: a NULL leaves its placeholder, and a name may be a Parse's)
+            let parsed = |name: &str| (name == "sqlx_s_1").then(|| "SELECT a FROM t WHERE a = $1 AND b < $2".to_string());
+            assert_eq!(explains("EXECUTE put(6)", parsed).unwrap(), "INSERT INTO t VALUES ((6))");
+            assert_eq!(explains("EXECUTE sqlx_s_1(NULL, 5);", parsed).unwrap(), "SELECT a FROM t WHERE a = ($1) AND b < (5)");
+            assert_eq!(crate::codes::of(&explains("EXECUTE other(6)", parsed).unwrap_err()), "26000");
         });
         at.end(&s);
         assert_eq!(executed("EXECUTE put(6)"), None, "no session");
