@@ -24,8 +24,22 @@ impl crate::lake_state::LakeState for Retention {
     fn make() -> Self { Retention::default() }
 }
 
+/// The node, as its doors, its jobs and its loops hold it: one handle over its parts, so a clone is one count. A request clones
+/// it once for each layer it passes, and a count for each part made that a fifth of a key lookup's CPU under full load (12-21).
 #[derive(Clone)]
-pub struct App {
+pub struct App(Arc<Parts>);
+
+impl App {
+    pub fn new(parts: Parts) -> Self { App(Arc::new(parts)) }
+}
+
+impl std::ops::Deref for App {
+    type Target = Parts;
+    fn deref(&self) -> &Parts { &self.0 }
+}
+
+/// What a node is made of (`App`).
+pub struct Parts {
     pub lake: Arc<Lake>,
     pub members: Arc<dyn crate::members::Members>,
     pub log: Option<Arc<Log>>,       // this node's batcher; None on read-only nodes

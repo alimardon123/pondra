@@ -44,7 +44,8 @@ fn parse(sql: &str) -> Result<Parsed> {
     Ok(Parsed { object: "template".to_string(), tree: json!({"text": text}) })
 }
 
-/// The statement carried out by the leader: it changes nothing, and answers the text.
-fn run<'a>(_: &'a Lake, tree: Value) -> BoxFuture<'a, Result<Value>> {
+/// The statement carried out by the leader: it changes nothing, and answers the text. (Its last argument, unused here: who
+/// asks, which a DROP's kept copy says, `connect::remove`.)
+fn run<'a>(_: &'a Lake, tree: Value, _: &'a str) -> BoxFuture<'a, Result<Value>> {
     Box::pin(async move { Ok(json!({"noted": tree["text"].clone()})) })
 }

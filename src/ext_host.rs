@@ -1074,7 +1074,7 @@ mod tests {
         assert_eq!(token(part(&lake, "keyed", &r).await?)?.as_deref(), Some("abc"), "the lake's secret, as it is now");
         crate::ext::create(&lake, "maps_key", made("xyz"), true, false).await?;
         assert_eq!(token(part(&lake, "keyed", &r).await?)?.as_deref(), Some("xyz"), "made again: the next query reads it so");
-        crate::ext::drop(&lake, "maps_key", false, true).await?;
+        crate::ext::drop(&lake, "maps_key", false, true, "pondra").await?;
         assert!(token(part(&lake, "keyed", &r).await?).is_err(), "dropped: none");
         // Files (`pondra:files`, step 15-4): a part that names a place is installed only when its INSTALL grants a prefix of
         // it; its record keeps the places granted; and a call reads a file as its caller may: never the node's own disk, and
