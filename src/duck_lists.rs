@@ -45,7 +45,9 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(named(intersect.clone(), Kind::Shared, "list_intersect", vec![]));
     ctx.register_udf(alone(intersect, "array_intersect"));
     ctx.register_udf(named(datafusion::functions_nested::resize::array_resize_udf(), Kind::Resized, "array_resize", vec!["list_resize".into()]));
-    ctx.register_udf(wrapped(datafusion::functions_nested::position::array_position_udf().as_ref().clone(), Kind::Int));
+    let ints = [datafusion::functions_nested::position::array_position_udf(), datafusion::functions_nested::cardinality::cardinality_udf(), datafusion::functions_nested::dimension::array_ndims_udf()];
+    ints.into_iter().for_each(|f| { ctx.register_udf(wrapped(f.as_ref().clone(), Kind::Int)); });
+    ctx.register_udf(wrapped(datafusion::functions_nested::position::array_positions_udf().as_ref().clone(), Kind::Ints));
     ctx.register_udf(wrapped(datafusion::functions_nested::length::array_length_udf().as_ref().clone(), Kind::Big));
     ctx.register_udf(wrapped(datafusion::functions_nested::extract::array_element_udf().as_ref().clone(), Kind::Element));
     ctx.register_udf(named(datafusion::functions::string::contains(), Kind::Contains, "contains", vec![]));
@@ -102,8 +104,10 @@ enum Kind {
     Shared,
     /// The first list resized to the size given, a NULL size as 0.
     Resized,
-    /// `inner`'s answer as an INTEGER (a list's item's position, from 1).
+    /// `inner`'s answer as an INTEGER (a list's item's position, from 1; how many items it has, how many dimensions).
     Int,
+    /// `inner`'s answer as a list of INTEGERs (each position of an item).
+    Ints,
     /// `inner`'s answer as a BIGINT (a list's length).
     Big,
     /// A text's n-th character, from 1 (-1 the last), '' at 0 or past its end; a list's item otherwise.
@@ -156,7 +160,7 @@ impl Lists {
     fn ours(&self, types: &[DataType]) -> bool {
         match self.kind {
             Kind::Items | Kind::Joined => types.iter().any(listed),
-            Kind::HasAll | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Int | Kind::Big => true,
+            Kind::HasAll | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Int | Kind::Ints | Kind::Big => true,
             Kind::Element => types.first().is_some_and(texted),
             Kind::Contains => types.first().is_some_and(listed),
             Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
@@ -555,7 +559,7 @@ impl ScalarUDFImpl for Lists {
         }
         match self.kind {
             Kind::Items | Kind::Joined => Ok(types.to_vec()),
-            Kind::Int | Kind::Big => self.inner_types(types),
+            Kind::Int | Kind::Ints | Kind::Big => self.inner_types(types),
             Kind::Element => Ok(vec![DataType::Utf8, DataType::Int64]),
             Kind::Hex => Ok(vec![DataType::Binary]),
             Kind::Contains => coerced(datafusion::functions_nested::array_has::array_has_udf().as_ref(), types),
@@ -598,6 +602,7 @@ impl ScalarUDFImpl for Lists {
             Kind::Items if self.ours(types) => Ok(DataType::Int64),
             Kind::Joined if self.ours(types) => Ok(DataType::Utf8),
             Kind::Int => Ok(DataType::Int32),
+            Kind::Ints => Ok(DataType::new_list(DataType::Int32, true)),
             Kind::Big => Ok(DataType::Int64),
             Kind::Element if self.ours(types) => Ok(DataType::Utf8),
             Kind::Hex if self.ours(types) => Ok(DataType::Utf8),
@@ -632,6 +637,7 @@ impl ScalarUDFImpl for Lists {
             Kind::Shared => self.shared(args)?,
             Kind::Resized => self.resized(args)?,
             Kind::Int => self.narrowed(args, DataType::Int32)?,
+            Kind::Ints => self.narrowed(args, DataType::new_list(DataType::Int32, true))?,
             // (Postgres's array_length(a, n): NULL for a dimension the array hasn't, and an empty one has none. DuckDB's, of the
             // list alone, is 0)
             Kind::Big if types.len() == 2 && self.name == "array_length" => {

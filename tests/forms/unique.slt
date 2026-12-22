@@ -14,3 +14,171 @@ SELECT id, email FROM u
 1 a@x
 2 NULL
 3 NULL
+
+# In a transaction the statement that gives a value is refused, not its COMMIT: a program that takes the refusal goes back to its
+# savepoint and on, and its transaction commits the rest. What Postgres answers, but for the values' DETAIL.
+statement ok
+CREATE TABLE ut (id INT, email TEXT UNIQUE)
+
+statement ok
+INSERT INTO ut VALUES (1, 'a'), (2, 'b'), (3, NULL)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ut VALUES (4, 'd')
+
+statement ok
+SAVEPOINT s
+
+# a value the table holds
+statement error 23505
+INSERT INTO ut VALUES (5, 'a')
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+# one of the transaction's own rows'
+statement error 23505
+INSERT INTO ut VALUES (5, 'd')
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+# two of one statement
+statement error 23505
+INSERT INTO ut VALUES (5, 'e'), (6, 'e')
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+# NULLs are distinct, and a value whose row was deleted or given another is free
+statement ok
+INSERT INTO ut VALUES (7, NULL), (8, NULL)
+
+statement ok
+DELETE FROM ut WHERE id = 1
+
+statement ok
+INSERT INTO ut VALUES (9, 'a')
+
+statement ok
+UPDATE ut SET email = 'b2' WHERE id = 2
+
+statement ok
+UPDATE ut SET email = 'd2' WHERE id = 4
+
+statement ok
+INSERT INTO ut VALUES (10, 'b'), (11, 'd')
+
+query IT
+SELECT id, email FROM ut ORDER BY id
+----
+2 b2
+3 NULL
+4 d2
+7 NULL
+8 NULL
+9 a
+10 b
+11 d
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+# the rows ROLLBACK TO put back hold theirs again
+statement error 23505
+INSERT INTO ut VALUES (9, 'a')
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement error 23505
+INSERT INTO ut VALUES (9, 'd')
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+# an UPDATE that sets the column
+statement error 23505
+UPDATE ut SET email = 'a' WHERE id = 2
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement error 23505
+UPDATE ut SET email = 'z' WHERE id < 3
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement ok
+UPDATE ut SET email = email, id = id + 10 WHERE id = 2
+
+statement ok
+INSERT INTO ut VALUES (13, 'a'), (14, 'n') ON CONFLICT (email) DO UPDATE SET id = excluded.id
+
+statement ok
+INSERT INTO ut VALUES (15, 'n') ON CONFLICT DO NOTHING
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, email FROM ut ORDER BY id
+----
+3 NULL
+4 d
+12 b
+13 a
+14 n
+
+statement ok
+DROP TABLE ut
+
+# An upsert on one UNIQUE, and a MERGE, meet the table's other
+statement ok
+CREATE TABLE uv (a INT UNIQUE, b INT, c INT, UNIQUE (b, c))
+
+statement ok
+INSERT INTO uv VALUES (1, 1, 1), (2, 2, NULL)
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement error 23505
+INSERT INTO uv VALUES (3, 1, 1) ON CONFLICT (a) DO NOTHING
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement ok
+INSERT INTO uv VALUES (3, 2, NULL), (4, 1, 2)
+
+statement error 23505
+INSERT INTO uv VALUES (1, 5, 5) ON CONFLICT (a) DO UPDATE SET c = 2
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement error 23505
+MERGE INTO uv USING (VALUES (9, 1, 1)) AS s(a, b, c) ON uv.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b, s.c)
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement ok
+COMMIT
+
+query III
+SELECT a, b, c FROM uv ORDER BY a
+----
+1 1 1
+2 2 NULL
+
+statement ok
+DROP TABLE uv

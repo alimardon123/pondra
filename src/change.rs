@@ -106,6 +106,16 @@ impl Merge {
         self.clauses.iter().any(|c| matches!(&c.action, Action::Update(s) if set(s))) || self.upsert.as_ref().and_then(|u| u.update.as_ref()).is_some_and(|(s, _)| set(s))
     }
 
+    /// May a row it inserts give `columns` (a UNIQUE's) a value that a row holds? Not an upsert whose conflict they are, nor a DO
+    /// NOTHING on any conflict: those looked for who holds it (`txn::gives`).
+    pub fn may_meet(&self, columns: &[String]) -> bool {
+        match &self.upsert {
+            Some(u) if u.on.is_empty() => u.update.is_some(),
+            Some(u) => u.on.len() != columns.len() || !columns.iter().all(|c| u.on.contains(c)),
+            None => self.clauses.iter().any(|c| matches!(c.action, Action::Insert(..))),
+        }
+    }
+
     /// Does it put values by the table's columns' order: an `INSERT … ON CONFLICT` (or `INSERT OR …`) without a column list, or
     /// a `WHEN NOT MATCHED THEN INSERT VALUES` without one? Then the order its node had is checked on the leader, as a plain
     /// INSERT's is (`write::in_sql_order`).
@@ -439,7 +449,7 @@ impl Merge {
     /// its row gives (`given`) and its SET (`update`). `name` is the table as its lake names it (`ddl::resolve`), `stored` its
     /// stored meta; the statement's database being this one is the caller's to say. None: the planned MERGE answers it, as
     /// it always has. Its conditions: a table `txn::point_table` takes, no ttl (a table with a TTL takes no key fast path: SQL
-    /// answers its upsert), with the ids a change keeps, no enforced UNIQUE, and no sign-in with limited access (a
+    /// answers its upsert), with the ids a change keeps, no enforced UNIQUE, no bytea in its key, and no sign-in with limited access (a
     /// point read gives up for those too); a conflict target that is the key; one row of values that read no table
     /// (`Upsert::row`, from `rules::rows::constant_width`: the row is worked out before the key's lock); a row the table's columns and no system
     /// name, with the key in it, as wide as the statement's columns; and a SET of columns the table has, but not the key,
@@ -456,7 +466,9 @@ impl Merge {
             return None;
         }
         let width = u.row?;
-        if !self.on_key(stored) {
+        // (a bytea key's row is looked up by a text a lookup reads as the text's own bytes: SQL finds it)
+        let bytes = |k: &String| stored.columns().any(|(n, t)| n == k && crate::answer::dtype(t).is_ok_and(|t| crate::engine::bytes(&t)));
+        if !self.on_key(stored) || stored.key.iter().any(bytes) {
             return None;
         }
         let given: Vec<String> = match u.columns.is_empty() {
@@ -1007,9 +1019,15 @@ fn from(table: &str) -> String { format!("{} AS {}", crate::write::sql_name(tabl
 
 fn filter(cond: &Option<String>) -> String { cond.as_ref().map(|w| format!("WHERE {w}")).unwrap_or_default() }
 
-async fn update(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], cond: &Option<String>, upto: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    ensure!(set.iter().all(|(c, _)| meta.columns().any(|(n, _)| n == c) && c != "_deleted"), "UPDATE sets the table's own columns");
+/// Refuses a SET of a column that `columns`, `table`'s, haven't (42703), and one of its delete marker or a system column.
+pub(crate) fn set_there(table: &str, columns: &[String], set: &[(String, String)], scope: &crate::rights::Scope) -> Result<()> {
     ensure!(set.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), "system columns can't be set");
+    ensure!(set.iter().all(|(c, _)| c != "_deleted"), "UPDATE sets the table's own columns");
+    set.iter().try_for_each(|(c, _)| crate::rules::rows::named(table, columns, std::slice::from_ref(c), scope))
+}
+
+async fn update(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], cond: &Option<String>, upto: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    set_there(table, &crate::rules::rows::row_columns(meta.columns().map(|(n, _)| n.to_string()), &[]), set, scope)?;
     select(lake, table, meta, set, &format!("FROM {} {}", from(table), filter(cond)), upto, scope).await
 }
 
@@ -1324,7 +1342,10 @@ fn writes<'c>(meta: &TableMeta, what: &str, c: &'c Clause) -> Result<Writes<'c>>
         (Action::Insert(..), Kind::Matched | Kind::NotMatchedBySource) => bail!("MERGE: INSERT goes with WHEN NOT MATCHED"),
         (Action::Update(_) | Action::Delete, Kind::NotMatched) => bail!("MERGE: WHEN NOT MATCHED takes an INSERT"),
         (Action::Update(set), _) => {
-            ensure!(set.iter().all(|(c, _)| meta.columns().any(|(n, _)| n == c) && !crate::text::NAMES.contains(&c.as_str())), "{}: UPDATE sets the table's own columns", what);
+            if let Some((c, _)) = set.iter().find(|(c, _)| !meta.columns().any(|(n, _)| n == c)) {
+                return Err(crate::codes::coded("42703", format!("{what}: column \"{c}\" of its table does not exist")));
+            }
+            ensure!(set.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), "{}: UPDATE sets the table's own columns", what);
             Ok(Writes::Set(set))
         }
         (Action::Delete, _) => Ok(Writes::Delete),

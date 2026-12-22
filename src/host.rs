@@ -306,7 +306,7 @@ async fn rollup(lake: &Lake, scope: &Scope, inline: &crate::views::Inline, table
 }
 
 /// A table's rows as its entry counts them: its recent files' and its sealed ones' (the log's newest rows aren't counted).
-fn rows_of(m: &TableMeta) -> u64 { m.files.iter().map(|f| f.rows).sum::<u64>() + m.sealed.as_ref().map_or(0, |s| s.rows) }
+pub(crate) fn rows_of(m: &TableMeta) -> u64 { m.files.iter().map(|f| f.rows).sum::<u64>() + m.sealed.as_ref().map_or(0, |s| s.rows) }
 
 /// What the front's passes ask, planned as the node plans a query: expanded, ASOF JOIN's marker, for the statement's asker.
 async fn ask_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<datafusion::prelude::DataFrame> {

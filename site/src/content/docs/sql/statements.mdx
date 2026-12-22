@@ -667,7 +667,8 @@ SELECT * FROM visits ORDER BY id;
 `INSERT`, `UPDATE` and `DELETE` take `RETURNING`, which answers with the rows the statement wrote: an
 `INSERT`'s and an `UPDATE`'s new rows, a `DELETE`'s old ones. The items are columns, expressions or `*`, as in a
 `SELECT`. An item that fails for a row, such as `CAST(name AS INT)`, refuses the write: nothing is changed. It needs `SELECT` on the table, as Postgres asks (`42501` without it). An `ON CONFLICT … DO NOTHING`
-answers no row for a row it skips.
+answers no row for a row it skips. With a `FROM` or a `USING`, the items are the changed table's columns:
+name them, or write `users.*`. A bare `*`, which is both tables' columns in Postgres, is refused (`0A000`).
 
 ```sql
 INSERT INTO users VALUES (5, 'ed', 'free') RETURNING id, name;

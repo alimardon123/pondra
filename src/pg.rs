@@ -92,13 +92,17 @@ pub struct Door {
 }
 
 impl Door {
+    /// How many texts its Parses looked at (`Backend::analysed`).
+    #[cfg(test)]
+    pub(crate) fn looked(&self) -> usize { self.parser.took.lock().unwrap().len() }
+
     /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by. Its
     /// connections are kept in `cancels`, which the node's other doors may share (`Cancels`), and its SQL lists them there.
     pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, cancels: Cancels) -> Door {
         if let Some(at) = crate::temp::sessions(&app.lake) {
             let _ = at.backends.set(cancels.clone()); // (its lake's first door's: a node's doors share one)
         }
-        Door { app, tls, listening, parser: Arc::new(Parser), cancels }
+        Door { app, tls, listening, parser: Default::default(), cancels }
     }
 
     /// A new connection's handlers, and its session: a connection is a session, whose temporary tables end with it
@@ -108,7 +112,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::watching(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default(), text: Default::default(), fetched: Default::default(), connection: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::watching(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default(), text: Default::default(), fetched: Default::default(), bound: Default::default(), connection: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Pg(backend, startup, self.cancels.clone()), session))
     }
@@ -183,6 +187,7 @@ struct Backend {
     landing: std::sync::Mutex<Arc<crate::landing::Landing>>, // (its running statement's commits on their way, which a cancel request waits for: `messages::unless`)
     text: std::sync::Mutex<Arc<str>>, // (the statement it runs, asked whether it only reads once its client went, `gone`; none once it is answered, `ready`)
     fetched: std::sync::atomic::AtomicBool, // (the statement about to run is one whose client asks for its rows a few at a time: `audit::fetched`)
+    bound: std::sync::atomic::AtomicBool, // (a Bind came right behind the Parse about to be taken: `analysed`)
     connection: std::sync::OnceLock<Arc<crate::backends::Connection>>, // (it in the node's registry, once signed in: `Startup::finish`)
     stored: std::sync::atomic::AtomicBool, // (pgwire's store ever held a statement or a portal of its: a client that sends only Queries takes none of the store's locks)
 }
@@ -715,8 +720,7 @@ fn error(code: &str, why: impl Into<String>) -> PgWireError { PgWireError::UserE
 fn plain(e: anyhow::Error) -> PgWireError { worded(e, false) }
 
 /// Refuses text that begins with a number, a string or a sign no statement begins with, as Postgres's Parse does (42601): what
-/// can be told from its first character. A Parse reads no more of it, as its Describe or its run does, so a wrong word is refused
-/// there: read here, a statement would be parsed twice.
+/// can be told from its first character, whatever language the session reads the rest in (`Backend::analysed`).
 fn begins_a_statement(sql: &str) -> PgWireResult<()> {
     let text = crate::text::first_word(sql);
     if !text.starts_with(|c: char| c.is_ascii_digit() || "'+-*/%=<>,.)".contains(c)) {
@@ -1725,8 +1729,8 @@ fn misfit(values: usize, name: &str, takes: usize) -> PgWireError {
 /// `sql` with each `$i` as NULL, as Describe plans a statement it hasn't the values of (each `$i` once: `$1` is not the
 /// start of `$10`): Describe's probes and `planned_columns`.
 fn nulled(sql: &str) -> String {
-    let n = (1..).take_while(|i| sql.contains(&format!("${i}"))).count();
-    crate::pg_values::substitute(sql, &vec!["NULL".to_string(); n])
+    let edits = crate::text::numbered(sql).into_iter().filter(|(_, i)| *i > 0).map(|(r, _)| (r.start, r.end, "NULL".to_string())).collect();
+    crate::text::spliced(sql, edits).unwrap_or_else(|| sql.to_string())
 }
 
 /// Postgres's command tag for a statement of `kind` that changed or sent `rows` (`INSERT 0 3`, `UPDATE 2`, `CREATE TABLE`).
@@ -2684,6 +2688,8 @@ struct Found {
     /// A row write's as a Bind of texts takes them before any Describe, unplanned (`Backend::types`).
     unplanned: tokio::sync::OnceCell<Params>,
     columns: std::sync::Mutex<Columns>,
+    /// What its Parse found of it (`Backend::analysed`), for the first Describe behind it.
+    said: std::sync::Mutex<Option<Said>>,
     /// The columns its run answered, where they aren't those its client was told (`Backend::as_told`, `Backend::answered`).
     sent: std::sync::Mutex<Option<Arc<Schema>>>,
     /// Those of them that its values made so, not a change under it: the next run that answers them is not described again.
@@ -2741,6 +2747,9 @@ struct Params {
     /// Is one a list of int4s or int2s that an answer is made of (`unnest($1)`, `$1[1]`)? A run's items are bigints.
     lists: bool,
 }
+
+/// What a Describe says of a statement (`Backend::said_of`): its parameters' types, its columns, and what of them is kept.
+type Said = (Vec<Type>, Vec<FieldInfo>, Columns);
 
 /// What a statement's Describe found, for the next one.
 #[derive(Default)]
@@ -2827,7 +2836,14 @@ fn whole(f: &Field) -> u8 {
 }
 
 /// Parse keeps the statement's text; what it takes and answers is found when first asked (`Prepared`).
-struct Parser;
+#[derive(Default)]
+struct Parser {
+    /// The texts the door's Parses took, each user's by hash: one is looked at once (`Backend::analysed`).
+    took: std::sync::Mutex<std::collections::HashSet<u64>>,
+}
+
+/// The most texts `Parser::took` holds: past it, it begins again.
+const TOOK: usize = 10_000;
 
 #[async_trait]
 impl QueryParser for Parser {
@@ -2874,7 +2890,7 @@ fn values_of(portal: &Portal<Prepared>, params: &Params, described: bool) -> PgW
 /// text that reads its literals, and in a write that answers no rows.
 fn samples(statement: &StoredStatement<Prepared>, params: &Params) -> PgWireResult<Values> {
     let sql = &statement.statement.sql;
-    if reads_literals(sql) || crate::statement::writes_rows(sql) && !crate::text::contains_ci(sql, "returning") {
+    if reads_literals(sql) || writes_alone(sql) {
         return Ok(Values::new());
     }
     let mut values = Values::with_capacity(params.types.len());
@@ -2931,6 +2947,10 @@ fn read_as(given: Option<Type>, inferred: Option<&Type>, binary: bool) -> (Type,
 /// Does `sql` read its literals in its text before any run binds a value: a COPY's query (`Copy::of`), a read of Postgres's
 /// catalog, whose rewrite reads them (`pg_said`)? A Bind's values go into such a text by their places (`bound`).
 fn reads_literals(sql: &str) -> bool { Copy::of(sql).is_some() || crate::pg_catalog::wanted(sql) }
+
+/// Is `sql` a write of rows with no RETURNING, which answers no columns whatever its values are? Its Describe says so from
+/// this alone: an INSERT of 30,000 rows had its 60,000 values written into its text and was parsed again for it.
+fn writes_alone(sql: &str) -> bool { crate::statement::writes_rows(sql) && !crate::text::contains_ci(sql, "returning") }
 
 /// `sql` with `$1`, `$2`… replaced by `values` (`values_of`), for what plans or reads a text with no values beside it (a
 /// Describe's plan, an empty answer's columns, a COPY's query, a read of Postgres's catalog): by its tree, as its Execute's
@@ -3127,6 +3147,11 @@ impl ExtendedQueryHandler for Backend {
             Some(mut stmt) => {
                 stmt.statement.translated = translated;
                 crate::pg_values::types(&mut stmt.parameter_types, &message.type_oids); // (pgvector's `vector` too)
+                let looked = Box::pin(self.analysed(&self.user_of(client), &stmt)).await;
+                if looked.is_err() && message.name.is_none() {
+                    self.forget_statement(client.portal_store(), &name);
+                }
+                looked?;
                 let kept = Arc::new(stmt);
                 client.portal_store().put_statement(kept.clone());
                 Some(kept)
@@ -3251,7 +3276,7 @@ impl ExtendedQueryHandler for Backend {
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
     {
-        let out = Box::pin(self.said_of(stmt)).await;
+        let out = self.said_first(stmt).await;
         let (types, fields, columns) = self.noted(&stmt.statement.sql, out).await?;
         stmt.statement.keep(columns); // (its runs keep to what it told: `as_told`, `answers_none`)
         Ok(DescribeStatementResponse::new(types, fields))
@@ -3262,6 +3287,10 @@ impl ExtendedQueryHandler for Backend {
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
     {
         let statement = &portal.statement.statement;
+        let said = statement.found.said.lock().unwrap().take();
+        if let Some((.., columns)) = said.filter(|(types, ..)| types.is_empty()) {
+            statement.keep(columns); // (what its Parse found, of a statement no value changes)
+        }
         if let Some(fields) = statement.kept(&portal.result_column_format) {
             return Ok(DescribePortalResponse::new(fields));
         }
@@ -3376,6 +3405,62 @@ impl Backend {
         }
     }
 
+    /// Refuses at its Parse a statement Postgres refuses there, before any value of it comes: one that can't be read, or that names
+    /// a table or a column there is none of (`settled`). Its transaction then fails, as any statement's error fails it, and a
+    /// driver that only prepares it is told. What this finds is kept for what comes behind (its tree, in its context; its columns,
+    /// for its Describe: `Found::said`), and a text the door took once isn't looked at again: what is wrong with it since is its
+    /// Describe's or its run's to say, as is all of a text past the length whose tree is always kept. So is all of one whose Bind
+    /// came right behind it (`bound`: libpq's PQexecParams, pgjdbc, psycopg3): they answer it in the same turn, and plan it anyway.
+    async fn analysed(&self, user: &str, stmt: &StoredStatement<Prepared>) -> PgWireResult<()> {
+        let (statement, sql) = (&stmt.statement, &stmt.statement.sql);
+        if sql.len() > crate::parsed::SHORT || self.bound.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let text = std::hash::BuildHasher::hash_one(&datafusion::common::hash_utils::RandomState::with_seed(0), (user, sql));
+        if self.parser.took.lock().unwrap().contains(&text) {
+            return Ok(());
+        }
+        let alone = writes_alone(sql);
+        let named = Box::pin(async {
+            // (another language's text was read as it was said (`in_language`), and a dialect's is its run's to read)
+            if !statement.translated && crate::set::dialect().is_none() {
+                if let Some(e) = self.unread(user, sql).await {
+                    let at = crate::codes::at(&e);
+                    return Err(positioned(self.err()(e), |_| at));
+                }
+            }
+            match alone {
+                true => crate::write::names_there(&self.app, &self.placed(sql.clone()).await?, &self.signed().await?).await.map_err(self.err()),
+                false => Ok(()),
+            }
+        });
+        let mut looked = crate::context::carried(statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), named)).await;
+        if looked.is_ok() && !alone && (is_query(sql) || crate::statement::writes_rows(sql)) {
+            match Box::pin(self.said_of(stmt)).await {
+                Ok(said) => *statement.found.said.lock().unwrap() = Some(said),
+                Err(e) if settled(&e, statement.takes(0)) => looked = Err(e),
+                Err(_) => {} // (a value may make it right: its Describe or its run says)
+            }
+        }
+        if looked.is_ok() {
+            let mut took = self.parser.took.lock().unwrap();
+            if took.len() >= TOOK {
+                took.clear();
+            }
+            took.insert(text);
+        }
+        self.noted(sql, looked).await
+    }
+
+    /// `said_of`, or what its Parse found just before.
+    async fn said_first(&self, stmt: &StoredStatement<Prepared>) -> PgWireResult<Said> {
+        let said = stmt.statement.found.said.lock().unwrap().take();
+        match said {
+            Some(said) => Ok(said),
+            None => Box::pin(self.said_of(stmt)).await,
+        }
+    }
+
     /// Refuses a Parse or a Bind of `sql` in a transaction that takes nothing more but its end (25P02), as Postgres does, so an
     /// error is told where the client looks for it; its Execute would be refused in any case. `told`: the status its client was
     /// last told, which is all that is looked at out of a failed one.
@@ -3407,7 +3492,7 @@ impl Backend {
             Some(told) => told.fields().len(),
             None if statement.answers_none() => 0,
             None => {
-                let said = Box::pin(self.said_of(stmt)).await;
+                let said = self.said_first(stmt).await;
                 let (_, fields, columns) = self.noted(&statement.sql, said).await?;
                 if !fields.is_empty() {
                     statement.keep(columns); // (one said to answer none is held to that only by a Describe its client sent: `unsent`)
@@ -3427,7 +3512,7 @@ impl Backend {
 
     /// What a Describe says of a statement: the types of its parameters, those the client gave at its Parse as it gave them and
     /// the rest as the statement implies them; its columns; and what of them its runs keep to.
-    async fn said_of(&self, stmt: &StoredStatement<Prepared>) -> PgWireResult<(Vec<Type>, Vec<FieldInfo>, Columns)> {
+    async fn said_of(&self, stmt: &StoredStatement<Prepared>) -> PgWireResult<Said> {
         let statement = &stmt.statement;
         let sql = pg_dialect(&self.app.lake, &statement.sql, "", &self.scope());
         self.signed().await?; // (as whoever signed in, as the statement will run: its grants decide what it is told, 11-08 audit M6)
@@ -3600,6 +3685,9 @@ impl Backend {
     /// `run` reads it (`statement::described_here`), and a query is planned here, with Postgres's catalog where it reads it.
     async fn describe(&self, sql: &str, written: &str, values: &Values, format: &Format, spots: bool) -> PgWireResult<(Vec<FieldInfo>, Columns)> {
         use crate::statement::Described;
+        if writes_alone(written) {
+            return Ok((vec![], Columns::None));
+        }
         let client = written;
         let explained = self.explained(sql, values)?;
         let sql = explained.as_ref().map_or(sql, |e| e.text.as_str());
@@ -3665,6 +3753,19 @@ impl Backend {
 async fn planned_parameters(ctx: &datafusion::prelude::SessionContext, sql: &str, worked: &[(usize, BinaryOperator)]) -> Option<std::collections::HashMap<usize, FieldRef>> {
     let sql = crate::sys::planned(sql).ok()?;
     Some(crate::pg_params::implied(&crate::engine::planned(ctx, &sql).await.ok()?, worked))
+}
+
+/// Does `sql` begin as a query does?
+fn is_query(sql: &str) -> bool {
+    let word = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    ["select", "with", "values", "table"].iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+
+/// Is `e`, which a look at a statement of `values` parameters ended in, the statement's own whatever values come? A name there is
+/// none of is, and of one that takes no values, all but a missing right, which Postgres's run asks, not its Parse.
+fn settled(e: &PgWireError, values: Option<usize>) -> bool {
+    let PgWireError::UserError(info) = e else { return false };
+    matches!(info.code.as_str(), "42P01" | "42703" | "42702" | "3F000") || values == Some(0) && info.code != "42501"
 }
 
 /// Does `sql` start with a WITH, which may write (`with_writes::of`)?
@@ -3770,7 +3871,8 @@ fn number_type(n: &str) -> Type {
 /// of the type it is cast to there: a client sends a value for each it wrote.
 fn unplanned(said: &str, sql: &str, n: usize) -> Vec<Type> {
     let mut types = vec![Type::TEXT; n];
-    if (1..=n).any(|i| !sql.contains(&format!("${i}"))) {
+    let kept: std::collections::HashSet<usize> = crate::text::numbered(sql).into_iter().map(|(_, i)| i).collect(); // (read once: an INSERT's rows bring 60,000)
+    if (1..=n).any(|i| !kept.contains(&i)) {
         cast_types(said, &mut types, |_| false);
     }
     types
@@ -4419,7 +4521,26 @@ mod tests {
     fn each_parameter_is_null_where_describe_plans_it() {
         assert_eq!(nulled("SELECT * FROM t WHERE a = $1 AND b = $2"), "SELECT * FROM t WHERE a = NULL AND b = NULL");
         assert_eq!(nulled("SELECT 1"), "SELECT 1");
-        assert_eq!(nulled("SELECT $1 || $10"), "SELECT NULL || $10");
+        assert_eq!(nulled("SELECT $1 || $10, '$2', $0"), "SELECT NULL || NULL, '$2', $0");
+    }
+
+    /// What a statement's Describe and Bind read of its parameters is read once for them all: with 60,000 (an INSERT's of two
+    /// columns, an `IN`'s) each was looked for from the text's start, seconds in all. A write with no RETURNING is described
+    /// from its text alone.
+    #[test]
+    fn many_parameters_are_read_once() {
+        let list = (1..=60_000).map(|i| format!("${i}")).collect::<Vec<_>>().join(", ");
+        let query = format!("SELECT a IN ({list}) FROM t WHERE a IN ({list})");
+        let read = crate::pg_types::one(&query).expect("a query");
+        let t = std::time::Instant::now();
+        assert!(!nulled(&query).contains('$'));
+        assert_eq!(unplanned(&query, &query, 60_000).len(), 60_000);
+        assert_eq!(takes(&query), Some(60_000));
+        assert!(crate::pg_params::stands(&read).iter().all(|s| !s.shown), "each beside what it is compared with");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+        for (sql, alone) in [("INSERT INTO t VALUES ($1)", true), ("/* a */ delete from t", true), ("UPDATE t SET a = 1 RETURNING a", false), ("SELECT 1", false), ("EXPLAIN INSERT INTO t VALUES (1)", false)] {
+            assert_eq!(writes_alone(sql), alone, "{sql}");
+        }
     }
 
     #[test]

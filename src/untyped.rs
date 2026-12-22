@@ -246,7 +246,7 @@ pub async fn values(state: &SessionState, mut stmt: Statement, refused: DataFusi
 }
 
 /// The SQL statement of `s`, under any EXPLAIN.
-fn tree(s: &mut Statement) -> Option<&mut ast::Statement> {
+pub(crate) fn tree(s: &mut Statement) -> Option<&mut ast::Statement> {
     match s {
         Statement::Statement(s) => Some(s.as_mut()),
         Statement::Explain(e) => tree(&mut e.statement),

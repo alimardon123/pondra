@@ -777,6 +777,7 @@ async fn insert(app: &App, s: &str, name: &str, names: Option<&[String]>, query:
     let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
     let rows = crate::write::rows(&app.lake, &ctx, &rules, name, &query, crate::rules::How::Load, scope).await?; // (Load: its key is checked over all its rows, `check_key`: R6)
     let n = rows.rows().num_rows();
+    crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?; // (before they are kept: an item that fails on a row refuses them whole)
     apply(s, name, HashSet::new(), vec![rows])?;
     Ok(j!({"rows": n}))
 }
@@ -805,6 +806,7 @@ async fn change(app: &App, s: &str, name: &str, stmt: &Stmt, scope: &crate::righ
     for b in new {
         shaped.push(crate::rules::shape(&rules, name, crate::rules::Rows::Whole(b), crate::rules::How::Change, &host).await?);
     }
+    crate::returning::wrote(&old, &shaped.iter().map(|s| s.rows().clone()).collect::<Vec<_>>()).await?;
     apply(s, name, gone, shaped)?;
     Ok(j!({"rows": replaced + inserted, "updated": added - inserted, "deleted": replaced + inserted - added, "inserted": inserted}))
 }

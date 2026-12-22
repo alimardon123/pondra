@@ -22,3 +22,31 @@ a 3 1
 b 2 3
 b 4 2
 b 6 4
+
+# A rank is a bigint and an ntile an integer, as Postgres types them: a division by one is a whole number's
+# (12-22: DataFusion's unsigned counts were numerics here, and the first row's row_number() / 2 was 0.5)
+query IIIIII
+SELECT x, row_number() OVER w / 2, 7 / rank() OVER w, dense_rank() OVER w / 2, ntile(2) OVER w / 2, ntile(2) OVER w FROM s WINDOW w AS (ORDER BY x) ORDER BY x
+----
+1 0 7 0 0 1
+2 1 3 1 0 1
+3 1 2 1 0 1
+4 2 1 2 1 2
+6 2 1 2 1 2
+
+query TTTT
+SELECT typeof(a), typeof(b), typeof(c), typeof(d) FROM (SELECT row_number() OVER (), rank() OVER (ORDER BY x), dense_rank() OVER (ORDER BY x), ntile(2) OVER (ORDER BY x) FROM s LIMIT 1) AS t(a, b, c, d)
+----
+BIGINT BIGINT BIGINT INTEGER
+
+# (a rank that a filter reads, and ranks that an aggregate does)
+query TI
+SELECT g, x FROM (SELECT g, x, rank() OVER (PARTITION BY g ORDER BY x DESC) AS r FROM s) AS t WHERE r <= 1 ORDER BY g
+----
+a 3
+b 6
+
+query III
+SELECT max(r), max(r) / 2, sum(n) / 2 FROM (SELECT row_number() OVER (ORDER BY x, g) AS r, ntile(3) OVER (ORDER BY x) AS n FROM s) AS t
+----
+5 2 4

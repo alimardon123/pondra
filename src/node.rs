@@ -17137,6 +17137,15 @@ mod tests {
             out.iter().find_map(|m| m.strip_prefix("D ").map(str::to_string)).unwrap_or_else(|| panic!("{sql}: {out:?}"))
         }
 
+        /// The answer of `messages`, each its kind and its body, written at once as a driver writes a statement's, and a Sync.
+        async fn together(&mut self, messages: &[(u8, Vec<u8>)]) -> Vec<String> {
+            use tokio::io::AsyncWriteExt;
+            let sent = |(kind, body): &(u8, Vec<u8>)| [&[*kind][..], &(body.len() as i32 + 4).to_be_bytes(), body].concat();
+            let whole: Vec<u8> = messages.iter().chain(&[(b'S', vec![])]).flat_map(sent).collect();
+            self.0.write_all(&whole).await.unwrap();
+            self.answered().await
+        }
+
         /// The answer of a statement the extended protocol prepares, binds and runs in one Sync.
         async fn prepared(&mut self, sql: &str) -> Vec<String> {
             self.write(Some(b'P'), &[&[0u8][..], sql.as_bytes(), &[0, 0, 0]].concat()).await;
@@ -17149,6 +17158,166 @@ mod tests {
 
     #[cfg(unix)]
     fn door(app: &crate::app::App) -> crate::pg::Door { crate::pg::Door::new(app.clone(), None, crate::tls::listening(), crate::pg::cancels()) }
+
+    /// A statement that can't be read, or that names a table, a column or a function there is none of, is refused at its Parse, as
+    /// Postgres's analysis refuses it: a client that only prepares it is told, and its transaction has failed. A right one is
+    /// taken as before, its answer its run's, and a table its own transaction or session made is there.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_with_a_wrong_name_is_refused_at_its_parse() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        for sql in ["CREATE TABLE t(a INT PRIMARY KEY, b INT)", "CREATE VIEW v AS SELECT a FROM t", "CREATE TEMP TABLE w(a INT)"] {
+            let told = c.ask(sql).await;
+            assert!(!told.iter().any(|m| m.starts_with("E ")), "{sql}: {told:?}");
+        }
+        let wrong = [
+            ("SELEC 1", "42601"), ("SELECT 1 +", "42601"), ("INSERT INTO t VALUES (1", "42601"),
+            ("SELECT * FROM nope WHERE a = $1", "42P01"), ("SELECT nope FROM t", "42703"), ("SELECT a FROM t WHERE nope = $1", "42703"), ("SELECT nope(1)", "42883"),
+            ("INSERT INTO nope VALUES ($1)", "42P01"), ("UPDATE nope SET a = $1", "42P01"), ("DELETE FROM nope", "42P01"),
+            ("INSERT INTO t(a, nope) VALUES ($1, $2)", "42703"), ("INSERT INTO t(a, a) VALUES (1, 2)", "42701"), ("UPDATE t SET nope = $1 WHERE a = $2", "42703"),
+            ("INSERT INTO t VALUES (1, 2) RETURNING nope", "42703"),
+        ];
+        for (sql, code) in wrong {
+            for (begun, status) in [(false, "Z I"), (true, "Z E")] {
+                if begun {
+                    c.ask("BEGIN").await;
+                }
+                c.write(Some(b'P'), &[&[0u8][..], sql.as_bytes(), &[0, 0, 0]].concat()).await;
+                c.write(Some(b'S'), &[]).await;
+                let told = c.answered().await;
+                assert!(told.len() == 2 && told[0].starts_with(&format!("E {code} ")) && told[1] == status, "{sql}: {told:?}");
+                if begun {
+                    let told = c.ask("SELECT 1").await;
+                    assert!(told[0].starts_with("E 25P02 "), "{sql}, then a SELECT: {told:?}");
+                    c.ask("ROLLBACK").await;
+                }
+            }
+        }
+        for _ in 0..2 { // (the second Parse of a text is taken unread)
+            assert_eq!(c.prepared("SELECT 1 + 1").await, ["D 2", "C SELECT 1", "Z I"]);
+            assert_eq!(c.prepared("INSERT INTO w VALUES (1)").await, ["C INSERT 0 1", "Z I"]);
+        }
+        assert_eq!(c.prepared("SELECT 1 a, 2 a").await, ["D 1|2", "C SELECT 1", "Z I"], "two columns of one name");
+        c.ask("BEGIN").await;
+        c.ask("CREATE TABLE m(a INT)").await;
+        assert_eq!(c.prepared("INSERT INTO m(a) VALUES (1)").await, ["C INSERT 0 1", "Z T"]);
+        assert_eq!(c.prepared("SELECT a FROM m").await, ["D 1", "C SELECT 1", "Z T"]);
+        c.ask("ROLLBACK").await;
+        let told = c.prepared("INSERT INTO v VALUES (1)").await;
+        assert!(told[0].starts_with("E ") && told[0].contains("v is a view"), "{told:?}"); // (its run's words)
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// A statement whose Bind came right behind its Parse (libpq's PQexecParams, pgjdbc) isn't looked at at its Parse, which would
+    /// plan it once more: its Describe or its Execute says what is wrong with it, once. One of a pipeline finds the table an
+    /// earlier one made, looked at at its Parse or not.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_sent_whole_is_not_looked_at_at_its_parse() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        c.ask("CREATE TABLE t(a INT PRIMARY KEY, b INT)").await;
+        let parse = |sql: &str| (b'P', [&[0u8][..], sql.as_bytes(), &[0, 0, 0]].concat());
+        let (bind, execute) = ((b'B', vec![0; 8]), (b'E', vec![0; 5]));
+        let (statement, portal) = ((b'D', b"S\0".to_vec()), (b'D', b"P\0".to_vec()));
+        let looked = door.looked();
+        for (sql, code) in [("SELEC 1", "42601"), ("SELECT nope FROM t", "42703"), ("SELECT * FROM nope", "42P01"), ("INSERT INTO nope VALUES (1)", "42P01")] {
+            let told = c.together(&[parse(sql), bind.clone(), portal.clone(), execute.clone()]).await;
+            assert!(told.len() == 2 && told[0].starts_with(&format!("E {code} ")) && told[1] == "Z I", "{sql}: {told:?}");
+        }
+        for whole in [[&bind, &portal, &execute], [&statement, &bind, &execute]] {
+            let pipeline: Vec<(u8, Vec<u8>)> =
+                ["CREATE TABLE m(a INT)", "INSERT INTO m VALUES (1)", "SELECT a FROM m"].into_iter().flat_map(|sql| [parse(sql)].into_iter().chain(whole.iter().map(|m| (*m).clone()))).collect();
+            assert_eq!(c.together(&pipeline).await, ["C CREATE TABLE", "C INSERT 0 1", "D 1", "C SELECT 1", "Z I"]);
+            if whole[0].0 == b'B' {
+                assert_eq!(door.looked(), looked, "none of them was planned at its Parse");
+            }
+            c.ask("DROP TABLE m").await;
+        }
+        assert!(door.looked() > looked, "a Describe of the statement takes what its Parse found");
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// A MOVE and a CLOSE take a portal a Bind named as they take a cursor, which Postgres holds as one (asyncpg's
+    /// `Cursor.forward`): the rows moved past aren't sent, and the portal's next Execute goes on after them.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_passes_the_rows_of_a_bound_portal() {
+        async fn bound(c: &mut Client, portal: &str) {
+            let query = "SELECT x FROM generate_series(1, 8) t(x) ORDER BY x";
+            c.write(Some(b'P'), &[&[0u8][..], query.as_bytes(), &[0, 0, 0]].concat()).await;
+            c.write(Some(b'B'), &[portal.as_bytes(), &[0; 8]].concat()).await;
+        }
+        async fn read(c: &mut Client, portal: &str, most: i32) -> Vec<String> {
+            c.write(Some(b'E'), &[portal.as_bytes(), &[0], &most.to_be_bytes()].concat()).await;
+            c.write(Some(b'S'), &[]).await;
+            c.answered().await
+        }
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        c.ask("BEGIN").await;
+        bound(&mut c, "p").await;
+        assert_eq!(read(&mut c, "p", 2).await, ["D 1", "D 2", "Z T"]);
+        assert_eq!(c.ask("MOVE FORWARD 2 \"p\"").await, ["C MOVE 2", "Z T"]);
+        assert_eq!(read(&mut c, "p", 1).await, ["D 5", "Z T"]);
+        assert_eq!(c.ask("MOVE ALL IN p").await, ["C MOVE 3", "Z T"]);
+        assert_eq!(c.ask("MOVE p").await, ["C MOVE 0", "Z T"]);
+        assert_eq!(read(&mut c, "p", 1).await, ["C SELECT 0", "Z T"]);
+        bound(&mut c, "q").await;
+        c.write(Some(b'S'), &[]).await;
+        assert_eq!(c.answered().await, ["Z T"]);
+        assert_eq!(c.ask("MOVE 3 FROM q").await, ["C MOVE 3", "Z T"], "one not read yet");
+        assert_eq!(read(&mut c, "q", 0).await, ["D 4", "D 5", "D 6", "D 7", "D 8", "C SELECT 5", "Z T"]);
+        assert_eq!(c.ask("CLOSE q").await, ["C CLOSE CURSOR", "Z T"]);
+        assert_eq!(c.ask("MOVE q").await, ["E 34000 cursor \"q\" does not exist", "Z E"]);
+        assert!(c.ask("MOVE p").await[0].starts_with("E 25P02 "), "a failed transaction moves none");
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// A write into a session's own temporary table answers its RETURNING as a lake table's does, whatever table of the lake has
+    /// its name, and one refused by an item or a key keeps nothing. `RETURNING *` beside a FROM, both tables' columns in
+    /// Postgres, is refused, never answered with one's (Postgres 16's answers).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_temporary_tables_write_answers_its_returning() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        c.ask("CREATE TABLE w(other TEXT)").await;
+        c.ask("CREATE TEMP TABLE w(id INT PRIMARY KEY, v TEXT DEFAULT 'd', n INT)").await;
+        let answers: [(&str, &[&str]); 12] = [
+            ("INSERT INTO w(id, n) VALUES (1, 10), (2, 20) RETURNING id, v, n + 1", &["D 1|d|11", "D 2|d|21", "C INSERT 0 2"]),
+            ("INSERT INTO w VALUES (3, 'c', 30) RETURNING *", &["D 3|c|30", "C INSERT 0 1"]),
+            ("UPDATE w SET n = n * 2 WHERE id < 3 RETURNING id, n, w.v", &["D 1|20|d", "D 2|40|d", "C UPDATE 2"]),
+            ("UPDATE w SET v = 'x' WHERE id = 9 RETURNING id", &["C UPDATE 0"]),
+            ("INSERT INTO w VALUES (3, 'z', 1), (4, 'e', 40) ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING *", &["D 3|z|30", "D 4|e|40", "C INSERT 0 2"]),
+            ("INSERT INTO w VALUES (3, 'q', 1) ON CONFLICT (id) DO NOTHING RETURNING *", &["C INSERT 0 0"]),
+            ("INSERT INTO w VALUES (5, 'abc', 1) RETURNING CAST(v AS INT)", &["E 22P02"]),
+            ("INSERT INTO w VALUES (1, 'abc', 1) RETURNING id", &["E 23505"]),
+            ("DELETE FROM w x WHERE id IN (1, 4) RETURNING x.*", &["D 1|d|20", "D 4|e|40", "C DELETE 2"]),
+            ("UPDATE w SET n = s.y FROM (VALUES (2, 7)) s(x, y) WHERE id = s.x RETURNING id, n", &["D 2|7", "C UPDATE 1"]),
+            ("UPDATE w SET n = s.y FROM (VALUES (2, 8)) s(x, y) WHERE id = s.x RETURNING *", &["E 0A000"]),
+            ("SELECT * FROM w ORDER BY id", &["D 2|d|7", "D 3|z|30", "C SELECT 2"]),
+        ];
+        for (sql, answer) in answers {
+            let mut told: Vec<String> = c.ask(sql).await.iter().map(|m| if m.starts_with("E ") { m[..7].to_string() } else { m.clone() }).collect();
+            assert_eq!(told.pop().as_deref(), Some("Z I"), "{sql}");
+            told.sort_by_key(|m| (!m.starts_with("D "), m.clone())); // (an upsert's rows come in no order said)
+            assert_eq!(told, answer, "{sql}");
+        }
+        c.ask("BEGIN").await;
+        assert_eq!(c.prepared("INSERT INTO w VALUES (7, 'p', 1) RETURNING id").await, ["D 7", "C INSERT 0 1", "Z T"]);
+        c.ask("COMMIT").await;
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
 
     /// Each parameter a Postgres client sends as it connects is its session's setting from its first statement, said back to it
     /// as the connection opens by the one spelling Postgres has, and what a RESET goes back to; one that is no setting, or has
@@ -20896,6 +21065,49 @@ mod tests {
             let e = run("ALTER TABLE k ADD CONSTRAINT k_c FOREIGN KEY (c) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL").await.unwrap_err();
             assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
             assert!(format!("{e:#}").contains("1 row already there has a key"), "{e:#}");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A UNIQUE's value is looked for at the statement that gives it among the rows other sessions committed meanwhile too, in a
+    /// small table, whose values a transaction reads once and brings up to date, and in one of more rows than its first look reads
+    /// (`txn::Unique`). A value two transactions give at once is refused at the second's COMMIT, which leaves nothing of it: the
+    /// column its ALTER dropped and its values stay.
+    #[tokio::test]
+    async fn a_unique_is_checked_at_its_statement_against_the_newest_rows() {
+        async {
+            let (app, marks) = lake_app().await;
+            let app = &app;
+            let run = |session: &'static str, sql: String| async move { Box::pin(in_session_rows(app, session, &sql)).await.map_err(|e| crate::codes::of(&e).to_string()) };
+            for sql in ["CREATE TABLE small (id BIGINT, u BIGINT UNIQUE)", "INSERT INTO small VALUES (1, 1)", "CREATE TABLE big (id BIGINT, u BIGINT UNIQUE)",
+                "INSERT INTO big SELECT value, value FROM range(0, 30000)", "CREATE TABLE ra (id INT, v INT)", "INSERT INTO ra VALUES (1, 10)"] {
+                assert!(run("s1", sql.into()).await.is_ok(), "{sql}");
+            }
+            for t in ["small", "big"] {
+                let steps = [
+                    ("s1", "BEGIN", true),
+                    ("s1", "INSERT INTO t VALUES (2, 100001)", true),
+                    ("s2", "INSERT INTO t VALUES (3, 100002)", true),
+                    ("s1", "SAVEPOINT s", true),
+                    ("s1", "INSERT INTO t VALUES (4, 100002)", false),
+                    ("s1", "ROLLBACK TO SAVEPOINT s", true),
+                    ("s1", "INSERT INTO t VALUES (4, 1)", false),
+                    ("s1", "ROLLBACK TO SAVEPOINT s", true),
+                    ("s1", "INSERT INTO t VALUES (4, 100003)", true),
+                    ("s1", "COMMIT", true),
+                ];
+                for (session, sql, taken) in steps {
+                    let out = run(session, sql.replace(" t ", &format!(" {t} "))).await.map(drop);
+                    assert_eq!(out, if taken { Ok(()) } else { Err("23505".to_string()) }, "{t}: {session}: {sql}");
+                }
+                assert_eq!(run("s2", format!("SELECT id FROM {t} WHERE u > 100000 ORDER BY id")).await.unwrap(), "2\n3\n4");
+            }
+            for (session, sql) in [("s1", "BEGIN"), ("s1", "ALTER TABLE ra DROP COLUMN v"), ("s1", "DELETE FROM ra WHERE id = 1"), ("s1", "INSERT INTO small VALUES (7, 7)"), ("s2", "INSERT INTO small VALUES (8, 7)")] {
+                assert!(run(session, sql.into()).await.is_ok(), "{sql}");
+            }
+            assert_eq!(run("s1", "COMMIT".into()).await.map(drop), Err("23505".to_string()));
+            assert_eq!(run("s1", "SELECT * FROM ra".into()).await.unwrap(), "1 10");
             marks.abort();
         }
         .await
