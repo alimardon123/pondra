@@ -3,7 +3,7 @@
 //! gives another value that name. (A name alone, `ORDER BY v`, is the list's.) DataFusion looks in the list first, so such a
 //! key sorted by the wrong value, and a key it had to carry beside the list's `v` was refused as a second column of that name.
 //!
-//! Such an ORDER BY is said again over the list (`wrap_order::keys`): a key the list has is its column there, by name, and
+//! Such an ORDER BY is said again over the list (`keys`): a key the list has is its column there, by name, and
 //! any other is an item of the list with a name of its own, which the answer leaves out: `SELECT * EXCLUDE (k) FROM (SELECT
 //! -v AS v, v + 1 AS k FROM t) ORDER BY k`. In the list a name is the FROM's column where it has one, else an alias before it
 //! (`friendly.rewrite`), which is just what a key reads. So the FROM's columns are asked for only to tell whether anything
@@ -131,7 +131,7 @@ fn read_twice(q: &Query) -> Twice {
         return Twice::No;
     }
     let mut alone = Vec::new();
-    for key in keys.iter().map(|k| crate::wrap_order::bare_key(&k.expr)).filter(|k| !matches!(k, Expr::Identifier(_))) {
+    for key in keys.iter().map(|k| bare_key(&k.expr)).filter(|k| !matches!(k, Expr::Identifier(_))) {
         let of_a_table = crate::walk::visit_expressions(key, |e: &Expr| {
             match e {
                 Expr::Identifier(i) if given.contains(&ident(i)) => alone.push(ident(i)),
@@ -150,16 +150,111 @@ fn read_twice(q: &Query) -> Twice {
     }
 }
 
+/// The name a key a query doesn't select is selected under, numbered.
+const HIDDEN: &str = "__pondra_order";
+
+/// A key without the parentheses around it: `ORDER BY (x)` is `ORDER BY x`.
+pub(crate) fn bare_key(mut e: &Expr) -> &Expr {
+    while let Expr::Nested(x) = e {
+        e = x;
+    }
+    e
+}
+
+/// `hidden` (`keys`) selected by q too, each under its name: what a `*` over q leaves out.
+pub(crate) fn hide(q: &mut Query, hidden: Vec<(String, Expr)>) -> Option<ExcludeSelectItem> {
+    let SetExpr::Select(s) = q.body.as_mut() else { return None };
+    let names = hidden.iter().map(|(name, _)| ObjectName::from(vec![Ident::new(name)])).collect();
+    s.projection.extend(hidden.into_iter().map(|(name, expr)| SelectItem::ExprWithAlias { expr, alias: Ident::new(name) }));
+    Some(ExcludeSelectItem::Multiple(names))
+}
+
+/// q's ORDER BY said over its columns (each key qualified by the derived table's `alias`, if it has one), and the keys to
+/// select under a name of their own. None: it has none, or one can't be said outside (`wrap_order`'s doc). `list_reads_aliases`:
+/// an item of q's list may still read the alias of one before it (`friendly.rewrite` is yet to come), so a key may too.
+pub(crate) fn keys(q: &Query, alias: Option<&Ident>, list_reads_aliases: bool) -> Option<(OrderByKind, Vec<(String, Expr)>)> {
+    let order = q.order_by.as_ref()?;
+    if order.interpolate.is_some() {
+        return None;
+    }
+    let items = match &order.kind {
+        OrderByKind::All(options) => return Some((OrderByKind::All(options.clone()), vec![])), // (every column, in order: the same outside)
+        OrderByKind::Expressions(items) => items,
+    };
+    if items.is_empty() || items.iter().any(|i| i.with_fill.is_some()) {
+        return None;
+    }
+    // (the columns q's own SELECT names for sure: an alias, or a column's own name; a set operation's or a parenthesized
+    // query's, none: only a position is said for them)
+    let select = match q.body.as_ref() {
+        SetExpr::Select(s) => Some(s.as_ref()),
+        _ => None,
+    };
+    let named: Vec<(Ident, Option<&Expr>)> = select.map_or(vec![], |s| s.projection.iter().filter_map(|p| match p {
+        SelectItem::ExprWithAlias { expr, alias } => Some((alias.clone(), Some(expr))),
+        SelectItem::UnnamedExpr(e @ Expr::Identifier(i)) => Some((i.clone(), Some(e))),
+        SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(parts)) => parts.last().map(|i| (i.clone(), Some(e))),
+        _ => None,
+    }).collect());
+    let aliases: Vec<&Ident> = select.map_or(vec![], |s| s.projection.iter().filter_map(|p| match p {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias),
+        _ => None,
+    }).collect());
+    // (a hidden key may be selected only beside the rows as q makes them: no DISTINCT, no set operation, no GROUP BY ALL,
+    // which would group by it)
+    let can_hide = select.is_some_and(|s| s.distinct.is_none() && !matches!(s.group_by, GroupByExpr::All(_)));
+    let same = |a: &Ident, b: &Ident| ident(a) == ident(b);
+    let column = |name: &Ident| match alias {
+        Some(alias) => Expr::CompoundIdentifier(vec![alias.clone(), name.clone()]),
+        None => Expr::Identifier(name.clone()),
+    };
+    let (mut said, mut hidden) = (vec![], vec![]);
+    for item in items {
+        let expr = match bare_key(&item.expr) {
+            // (a position: the same column outside, since the hidden keys come after q's own)
+            e @ Expr::Value(v) if matches!(v.value, Value::Number(..)) => e.clone(),
+            // (DuckDB's `#2`, which `friendly.rewrite` makes one)
+            e if crate::friendly::position(e).is_some() => crate::friendly::number(crate::friendly::position(e)?),
+            Expr::Identifier(i) if named.iter().any(|(n, _)| same(n, i)) => column(i),
+            // (DuckDB's `ORDER BY ALL`, as GenericDialect reads it: a word, which a pass of its own may take; left as it is)
+            Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("all") => return None,
+            e => match named.iter().find(|(_, x)| *x == Some(e)) {
+                Some((n, _)) => column(n),
+                None => {
+                    let shadows = |e: &Expr| {
+                        let mut found = false;
+                        let _ = crate::walk::visit_expressions(e, |x: &Expr| {
+                            if let Expr::Identifier(i) = x {
+                                found |= aliases.iter().any(|a| same(a, i));
+                            }
+                            ControlFlow::<()>::Continue(())
+                        });
+                        found
+                    };
+                    if !can_hide || !list_reads_aliases && shadows(e) {
+                        return None;
+                    }
+                    let name = format!("{HIDDEN}_{}", hidden.len());
+                    hidden.push((name.clone(), e.clone()));
+                    column(&Ident::new(name))
+                }
+            },
+        };
+        said.push(OrderByExpr { expr, options: item.options.clone(), with_fill: None });
+    }
+    Some((OrderByKind::Expressions(said), hidden))
+}
+
 /// `q`'s ORDER BY said over its select list, as the module says; whether it could be.
 fn over_the_list(q: &mut Query) -> bool {
-    let Some((keys, hidden)) = crate::wrap_order::keys(q, None, true) else { return false };
+    let Some((keys, hidden)) = keys(q, None, true) else { return false };
     let order = Some(OrderBy { kind: keys, interpolate: None });
     if hidden.is_empty() {
         q.order_by = order;
         return true;
     }
     let mut list = crate::text::query_of(*std::mem::replace(&mut q.body, Box::new(crate::text::select_of(vec![], vec![], None))));
-    let exclude = crate::wrap_order::hide(&mut list, hidden);
+    let exclude = hide(&mut list, hidden);
     let over = |q: Query, opt_exclude| {
         let from = TableWithJoins { relation: TableFactor::Derived { lateral: false, subquery: Box::new(q), alias: None, sample: None }, joins: vec![] };
         crate::text::select_of(vec![SelectItem::Wildcard(WildcardAdditionalOptions { opt_exclude, ..Default::default() })], vec![from], None)

@@ -12,10 +12,8 @@
 //! set operation (UNION …) that isn't one of its columns, a key that names one of q's own aliases inside an expression, an
 //! ORDER BY with WITH FILL or INTERPOLATE, a derived table that renames its columns.
 
+use crate::sort_names::{hide, keys};
 use datafusion::sql::sqlparser::ast;
-
-/// The name a key q doesn't select is selected under, numbered.
-const HIDDEN: &str = "__pondra_order";
 
 /// The front's tree pass of this module (`front::Trees`): after the expander (a view named alone is its query by then),
 /// before `past_names.queries` names a subquery read at a moment by its text, which then holds the hidden keys.
@@ -81,98 +79,6 @@ fn bare(s: &ast::Select) -> bool {
         && s.lateral_views.is_empty() && s.prewhere.is_none() && s.selection.is_none() && s.connect_by.is_empty() && s.cluster_by.is_empty()
         && s.distribute_by.is_empty() && s.sort_by.is_empty() && s.having.is_none() && s.named_window.is_empty() && s.qualify.is_none()
         && s.value_table_mode.is_none()
-}
-
-/// A key without the parentheses around it: `ORDER BY (x)` is `ORDER BY x`.
-pub(crate) fn bare_key(mut e: &ast::Expr) -> &ast::Expr {
-    while let ast::Expr::Nested(x) = e {
-        e = x;
-    }
-    e
-}
-
-/// `hidden` (`keys`) selected by q too, each under its name: what a `*` over q leaves out.
-pub(crate) fn hide(q: &mut ast::Query, hidden: Vec<(String, ast::Expr)>) -> Option<ast::ExcludeSelectItem> {
-    let ast::SetExpr::Select(s) = q.body.as_mut() else { return None };
-    let names = hidden.iter().map(|(name, _)| ast::ObjectName::from(vec![ast::Ident::new(name)])).collect();
-    s.projection.extend(hidden.into_iter().map(|(name, expr)| ast::SelectItem::ExprWithAlias { expr, alias: ast::Ident::new(name) }));
-    Some(ast::ExcludeSelectItem::Multiple(names))
-}
-
-/// q's ORDER BY said over its columns (each key qualified by the derived table's `alias`, if it has one), and the keys to
-/// select under a name of their own. None: it has none, or one can't be said outside (the module's doc). `list_reads_aliases`:
-/// an item of q's list may still read the alias of one before it (`friendly.rewrite` is yet to come), so a key may too.
-pub(crate) fn keys(q: &ast::Query, alias: Option<&ast::Ident>, list_reads_aliases: bool) -> Option<(ast::OrderByKind, Vec<(String, ast::Expr)>)> {
-    let order = q.order_by.as_ref()?;
-    if order.interpolate.is_some() {
-        return None;
-    }
-    let items = match &order.kind {
-        ast::OrderByKind::All(options) => return Some((ast::OrderByKind::All(options.clone()), vec![])), // (every column, in order: the same outside)
-        ast::OrderByKind::Expressions(items) => items,
-    };
-    if items.is_empty() || items.iter().any(|i| i.with_fill.is_some()) {
-        return None;
-    }
-    // (the columns q's own SELECT names for sure: an alias, or a column's own name; a set operation's or a parenthesized
-    // query's, none: only a position is said for them)
-    let select = match q.body.as_ref() {
-        ast::SetExpr::Select(s) => Some(s.as_ref()),
-        _ => None,
-    };
-    let named: Vec<(ast::Ident, Option<&ast::Expr>)> = select.map_or(vec![], |s| s.projection.iter().filter_map(|p| match p {
-        ast::SelectItem::ExprWithAlias { expr, alias } => Some((alias.clone(), Some(expr))),
-        ast::SelectItem::UnnamedExpr(e @ ast::Expr::Identifier(i)) => Some((i.clone(), Some(e))),
-        ast::SelectItem::UnnamedExpr(e @ ast::Expr::CompoundIdentifier(parts)) => parts.last().map(|i| (i.clone(), Some(e))),
-        _ => None,
-    }).collect());
-    let aliases: Vec<&ast::Ident> = select.map_or(vec![], |s| s.projection.iter().filter_map(|p| match p {
-        ast::SelectItem::ExprWithAlias { alias, .. } => Some(alias),
-        _ => None,
-    }).collect());
-    // (a hidden key may be selected only beside the rows as q makes them: no DISTINCT, no set operation, no GROUP BY ALL,
-    // which would group by it)
-    let can_hide = select.is_some_and(|s| s.distinct.is_none() && !matches!(s.group_by, ast::GroupByExpr::All(_)));
-    let same = |a: &ast::Ident, b: &ast::Ident| crate::text::ident(a) == crate::text::ident(b);
-    let column = |name: &ast::Ident| match alias {
-        Some(alias) => ast::Expr::CompoundIdentifier(vec![alias.clone(), name.clone()]),
-        None => ast::Expr::Identifier(name.clone()),
-    };
-    let (mut said, mut hidden) = (vec![], vec![]);
-    for item in items {
-        let expr = match bare_key(&item.expr) {
-            // (a position: the same column outside, since the hidden keys come after q's own)
-            e @ ast::Expr::Value(v) if matches!(v.value, ast::Value::Number(..)) => e.clone(),
-            // (DuckDB's `#2`, which `friendly.rewrite` makes one)
-            e if crate::friendly::position(e).is_some() => crate::friendly::number(crate::friendly::position(e)?),
-            ast::Expr::Identifier(i) if named.iter().any(|(n, _)| same(n, i)) => column(i),
-            // (DuckDB's `ORDER BY ALL`, as GenericDialect reads it: a word, which a pass of its own may take; left as it is)
-            ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("all") => return None,
-            e => match named.iter().find(|(_, x)| *x == Some(e)) {
-                Some((n, _)) => column(n),
-                None => {
-                    let shadows = |e: &ast::Expr| {
-                        let mut found = false;
-                        let _ = crate::walk::visit_expressions(e, |x: &ast::Expr| {
-                            if let ast::Expr::Identifier(i) = x {
-                                found |= aliases.iter().any(|a| same(a, i));
-                            }
-                            std::ops::ControlFlow::<()>::Continue(())
-                        });
-                        found
-                    };
-                    if !can_hide || !list_reads_aliases && shadows(e) {
-                        return None;
-                    }
-                    let name = format!("{HIDDEN}_{}", hidden.len());
-                    hidden.push((name.clone(), e.clone()));
-                    column(&ast::Ident::new(name))
-                }
-            },
-        };
-        said.push(ast::OrderByExpr { expr, options: item.options.clone(), with_fill: None });
-    }
-    Some((ast::OrderByKind::Expressions(said), hidden))
 }
 
 #[cfg(test)]
