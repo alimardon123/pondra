@@ -410,6 +410,7 @@ def environments_check(bin, work, port, root):
         kept and kept_pins and out_of_reach and rows(prod, "SELECT count(*) FROM sales_only.sales.orders") == rows(prod, "SELECT count(*) FROM sales.orders")
 
     # DROP DATABASE … PURGE lets go: prod's replaced files go once nothing pins them.
+    q("DROP SHARE acme")  # (nor a share: a link given to its recipient reads a replaced file for its fifteen minutes)
     for name in ["dev2", "dev", "sales_only", "fixtures"]:
         q(f"DROP DATABASE {name} PURGE")
     held = set(parquet(prod_dir))

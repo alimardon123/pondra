@@ -1142,7 +1142,7 @@ def outside():
     folders = sorted({k.split("/")[2] for k in keys("out/by_region/")})
     checks["…a folder of files by PARTITION_BY, read back as one table"] = (folders == [f"region={g}" for g in per(sales)]
         and q("SELECT region, count(*) AS n, sum(amount) AS s FROM read_parquet('s3://ext/out/by_region/', hive_partitioning => true) GROUP BY region ORDER BY region", 1) == want)
-    names = lambda prefix: {k.rsplit("/", 1)[1].split("_")[0] for k in keys(prefix)}  # (one write's files share the first part of their names)
+    names = lambda prefix: {k.rsplit("/", 1)[1].split(".")[0].split("_")[1] for k in keys(prefix)}  # (`{the statement's tag}_{a node's write}…`: a name a node that wrote)
     checks["…written by every node at once, each its own share's files"] = len(names("out/by_region/")) == 3
     q("CREATE TABLE spread_me (id BIGINT, amount BIGINT)")
     for i in range(3):
@@ -17101,7 +17101,7 @@ def safety():
     here = tempfile.mkdtemp(prefix="pondra-tls-")
     ca_key, ca, key, csr, crt, ext = [os.path.join(here, n) for n in ("ca.key", "ca.pem", "node.key", "node.csr", "node.pem", "ext.cnf")]
     sh = lambda *a: subprocess.run(a, check=True, capture_output=True)
-    sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca, "-days", "2", "-subj", "/CN=pondra test authority")
+    sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca, "-days", "2", "-subj", "/CN=pondra test authority", "-addext", "keyUsage=critical,keyCertSign")
     sh("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", csr, "-subj", "/CN=pondra node")
     open(ext, "w").write("subjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth,clientAuth\n")
     sh("openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-out", crt, "-days", "2", "-extfile", ext)
