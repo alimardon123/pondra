@@ -148,6 +148,10 @@ pub trait Dial: Send + Sync {
 
     /// Is `e` a call that got no answer (no connection, or none in time)?
     fn unreached(&self, e: &anyhow::Error) -> bool;
+
+    /// Is `e` a call that surely reached nobody, so nothing it asked for was done? One whose answer was lost, or didn't come
+    /// in time, isn't: a write may be in (`log::ask_leader`).
+    fn unsent(&self, e: &anyhow::Error) -> bool;
 }
 
 /// The platform's dial, as the hosts register it (`hosted`, in every form): the one a node has unless its host gives it
@@ -194,6 +198,9 @@ pub async fn call(node: &crate::node_state::NodeState, to: &str, c: Call) -> Res
 
 /// Is `e` a call of node `node`'s that got no answer?
 pub fn unreached(node: &crate::node_state::NodeState, e: &anyhow::Error) -> bool { node.dial.unreached(e) }
+
+/// Is `e` a call of node `node`'s that surely reached nobody (`Dial::unsent`)?
+pub fn unsent(node: &crate::node_state::NodeState, e: &anyhow::Error) -> bool { node.dial.unsent(e) }
 
 /// The error of a call that got no answer (`Dial::unreached` says so of it): the sim's (`sim::net`).
 #[cfg(all(feature = "doors", any(test, feature = "testing", feature = "sim")))]

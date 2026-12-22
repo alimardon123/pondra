@@ -257,6 +257,8 @@ impl Dial for Dialer {
     fn call<'a>(&'a self, node: &'a crate::node_state::NodeState, to: &'a str, c: Call) -> BoxFuture<'a, Result<Reply>> { Box::pin(self.net.call(&self.me, node, to, c)) }
 
     fn unreached(&self, e: &anyhow::Error) -> bool { crate::calls::is_no_answer(e) }
+
+    fn unsent(&self, e: &anyhow::Error) -> bool { self.unreached(e) }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(PoisonError::into_inner) }

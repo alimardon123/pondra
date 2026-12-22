@@ -745,11 +745,11 @@ async fn a_followers_write_whose_answer_is_lost_isnt_said_to_be_safe_to_send_aga
         let mut wrong = vec![];
         for (path, sql, landed) in [
             ("/cluster/txn", "COMMIT", "SELECT count(*) AS n FROM a WHERE id = 2"),
-            ("/cluster/txn", "INSERT INTO a VALUES (3, 0) RETURNING id", "SELECT count(*) AS n FROM a WHERE id = 3"),
+            ("/cluster/txn", "UPDATE a SET x = x + 1 WHERE id = 2 RETURNING id", "SELECT x AS n FROM a WHERE id = 2"),
             ("/cluster/change", "UPDATE a SET x = x + 1 WHERE id = 1", "SELECT x AS n FROM a WHERE id = 1"),
-            ("/cluster/change", "MERGE INTO a USING (SELECT 2 AS id) s ON a.id = s.id WHEN MATCHED THEN UPDATE SET x = a.x + 1", "SELECT x AS n FROM a WHERE id = 2"),
+            ("/cluster/change", "MERGE INTO a USING (SELECT 3 AS id) s ON a.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (3, 0)", "SELECT count(*) AS n FROM a WHERE id = 3"),
             ("/cluster/files", "INSERT INTO a SELECT i, 0 FROM generate_series(10, 10) AS s(i)", "SELECT count(*) AS n FROM a WHERE id = 10"),
-            ("/cluster/checked", "INSERT INTO u VALUES (1)", "SELECT count(*) AS n FROM u"),
+            ("/cluster/change", "INSERT INTO u VALUES (1)", "SELECT count(*) AS n FROM u"),
             ("/cluster/ddl/once", "CREATE SCHEMA s", "SELECT count(*) AS n FROM information_schema.schemata WHERE schema_name = 's'"),
         ] {
             c.faults(1).lose_answer(path);
@@ -772,6 +772,13 @@ async fn a_followers_write_whose_answer_is_lost_isnt_said_to_be_safe_to_send_aga
             assert_eq!(c.ask(1, "POST", &named, sql.as_bytes().to_vec()).await.unwrap().0, 200, "seed {seed}: {sql} again");
             c.until(&format!("{sql} landed once"), Duration::from_secs(30), || async { c.sql(1, n).await.is_ok_and(|a| rows(&a)[0]["n"] == 2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         }
+        // (a loading door's rows for a table with a UNIQUE have a way of their own, under the producer their client named)
+        c.faults(1).lose_answer("/cluster/checked");
+        let feed = || c.ask_with(1, "POST", "/append/u?producer=feed&seq=1", &[], b"{\"id\": 7}".to_vec());
+        let (_, code, said) = feed().await.unwrap();
+        assert_eq!((code.as_deref(), c.faults(1).losing()), (Some("08006"), false), "seed {seed}: {}", String::from_utf8_lossy(&said));
+        assert_eq!(feed().await.unwrap().0, 200, "seed {seed}: the rows again");
+        c.until("they landed once", Duration::from_secs(30), || async { count(&c, 1, "u").await == Some(2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
 }
 
