@@ -5409,7 +5409,8 @@ mod tests {
         assert!(!listed(&ctx, "SELECT g, array_agg(x) FROM t GROUP BY g").await?, "an array");
         assert!(!listed(&ctx, "SELECT g, any_value(x) FROM t GROUP BY g").await?, "any value");
         assert!(!listed(&ctx, "SELECT g, first_value(x) FROM t GROUP BY g").await?, "a first value");
-        assert!(!listed(&ctx, "SELECT g, sum(DISTINCT x) FROM t GROUP BY g").await?, "a sum of DISTINCT rows");
+        // (one DISTINCT alone becomes a grouping of its own, whose sum is a plain one)
+        assert!(!listed(&ctx, "SELECT g, sum(DISTINCT x), sum(DISTINCT x % 7) FROM t GROUP BY g").await?, "sums of DISTINCT rows");
         assert!(!listed(&ctx, "SELECT x FROM t LIMIT 5").await?, "a LIMIT");
         assert!(!listed(&ctx, "SELECT x FROM t ORDER BY x LIMIT 5").await?, "an ORDER BY with a LIMIT");
         Ok(())
@@ -5493,7 +5494,7 @@ mod tests {
         let (lake, dir, job) = job_over_t(groups).await?;
         assert_eq!(job.shareable(), vec![0], "groups over groups: its first step alone");
         drop((lake, job));
-        let window = "SELECT n, sum(c) AS s FROM (SELECT n, c, row_number() OVER (ORDER BY c) AS r FROM (SELECT k % 10 AS n, count(*) AS c FROM t GROUP BY k % 10)) GROUP BY n";
+        let window = "SELECT n, sum(c) AS s FROM (SELECT n, c, row_number() OVER (ORDER BY c) AS r FROM (SELECT k % 10 AS n, count(*) AS c FROM t GROUP BY k % 10)) WHERE r <= 3 GROUP BY n";
         let (lake, _, job) = job_over_t(window).await?;
         assert!(job.shareable().is_empty(), "a window between the groups: none");
         drop((lake, job));

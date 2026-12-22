@@ -15,7 +15,7 @@ ranges) is nearly all of the time, its second 10 ms. The loss of the leader adds
 
 ## Decision
 
-Only the steps that read tables and no other exchange (`Exchange::deals`, which is `Job::shareable`) are split. Such a step's
+Only the steps that read tables and no other exchange (`Job::shareable`) are split. Such a step's
 rows are the union of its scans' rows run through row-by-row work, joins with whole tables and groupings, for any dealing of
 the files. So the lost member's slice is dealt again, in `k` shares, one for each live member. Every other step of the lost
 member is played whole by its one stand-in, as before, and none of the rules of an exchange changes.
@@ -40,7 +40,7 @@ Three parts:
    share its own from its own buckets (`from.key == sh.key()`).
 
 **What stays with one stand-in:** pieces in the store (only the failed step runs again there), the job's last step (its rows
-come sorted, or in one partition), a write (the last step), any step that isn't `deals`, and a shuffle of two members (`k = 1`:
+come sorted, or in one partition), a write (the last step), any step `Job::shareable` leaves out, and a shuffle of two members (`k = 1`:
 one left to stand in).
 
 **A filter in a share** (a join's build keys, `join_filters`) is from its own step's joins and its own rows. Across steps only
