@@ -140,16 +140,28 @@ pub fn depth(piece: &str) -> i32 {
     d
 }
 
-/// Is the `IF` at `i` the function (`ELSE if(a, b, c) END`), not the statement (`THEN IF (a) THEN`)?
+/// Is the `IF` at `i` the function (`ELSE if(a, b, c) END`), not the statement (`THEN IF (a) THEN`, `IF (n) > 0 THEN`)?
+/// The statement is the one whose condition is followed by its own `THEN`: read on from the condition's
+/// `(` at its own depth of parentheses, past whole `CASE … END`s, and the first of `then`, `when`, `else`,
+/// `end` (or a `)` that closes more than was opened, or the piece's end) decides. (`CASE` in the condition
+/// has its `WHEN`s and `THEN`s, which decide nothing.)
 fn called(text: &str, t: &[Tok], i: usize) -> bool {
     if t.get(i + 1).is_none_or(|x| x.k != K::Open) {
         return false;
     }
-    let mut depth = 0;
-    for j in i + 1..t.len() {
-        depth += (t[j].k == K::Open) as i32 - (t[j].k == K::Close) as i32;
-        if depth == 0 {
-            return t.get(j + 1).is_none_or(|x| !text[x.at..x.end].eq_ignore_ascii_case("then"));
+    let (mut depth, mut cases) = (0, 0);
+    for x in &t[i + 1..] {
+        match x.k {
+            K::Open => depth += 1,
+            K::Close if depth == 0 => return true,
+            K::Close => depth -= 1,
+            K::Word => match text[x.at..x.end].to_ascii_lowercase().as_str() {
+                "case" => cases += 1,
+                "end" if cases > 0 => cases -= 1,
+                w @ ("then" | "when" | "else" | "end") if depth == 0 && cases == 0 => return w != "then",
+                _ => {}
+            },
+            _ => {}
         }
     }
     true
@@ -1554,6 +1566,19 @@ END;
         assert_eq!(depth("SELECT x#end FROM t"), 0); // (`x#end` is one name)
         let vars: Vec<_> = tokens("SELECT a$b, $c FROM t").iter().filter(|t| t.k == K::Var).map(|t| t.at).collect();
         assert_eq!(vars, [12], "a$b is a name, not a's $b");
+    }
+
+    #[test]
+    fn an_if_whose_condition_starts_with_parentheses_is_a_statement_when_its_then_follows() {
+        // (`IF (…) …` after BEGIN: a statement, or `if(…)` the function inside a CASE or an ELSE)
+        assert_eq!(depth("IF (SELECT count(*) FROM h) > 0 THEN"), 1);
+        assert_eq!(depth("IF (a) AND (b) THEN"), 1);
+        assert_eq!(depth("IF (a) = CASE WHEN x THEN 1 END THEN"), 1);
+        assert_eq!(depth("IF (a = b) THEN"), 1);
+        assert_eq!(depth("SELECT CASE WHEN x THEN if(a,b,c) WHEN y THEN 2 END"), 0);
+        assert_eq!(depth("SELECT CASE WHEN x THEN 1 ELSE if(a, b, c) END"), 0);
+        assert_eq!(split("BEGIN IF (SELECT count(*) FROM h) > 0 THEN DELETE FROM o; END IF; DELETE FROM p; END").len(), 1);
+        assert_eq!(split("IF (a) AND (b) THEN SELECT 1; END IF; SELECT 2").len(), 2);
     }
 
     #[test]
