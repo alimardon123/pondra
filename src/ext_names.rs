@@ -770,8 +770,10 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str)], schema: &S
     let fields: Vec<FieldRef> = schema.fields().iter().filter(|f| !folder_keys.contains(f.name())).cloned().collect();
     let stored = crate::answer::schema(&fields.iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect::<Vec<_>>())?; // (as the files hold it)
     let in_files = if spec.format == "parquet" { Arc::new(datafusion::arrow::datatypes::Schema::new(fields)) } else { stored };
-    let declared = spec.format == "csv" && ["columns", "types"].iter().any(|o| spec.options.contains_key(*o));
-    let written = |f: &FieldRef| declared && matches!(f.data_type(), DataType::Timestamp(_, None) | DataType::Date32); // (read as the texts the file writes)
+    // (`columns` declares them all, `types` those it names, `"at" TIMESTAMP`: COPY INTO names its texts and integers there, and
+    // its files' times stay Arrow's reader's)
+    let declared = |f: &FieldRef| spec.options.contains_key("columns") || spec.options.get("types").is_some_and(|t| t.contains(&format!("{} ", crate::text::quoted(f.name()))));
+    let written = |f: &FieldRef| spec.format == "csv" && matches!(f.data_type(), DataType::Timestamp(_, None) | DataType::Date32) && declared(f); // (read as the texts the file writes)
     let in_files: SchemaRef = match in_files.fields().iter().any(written) {
         true => Arc::new(Schema::new(in_files.fields().iter().map(|f| if written(f) { Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8)) } else { f.clone() }).collect::<Vec<FieldRef>>())),
         false => in_files,
