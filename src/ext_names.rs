@@ -648,6 +648,48 @@ pub fn retyped(schema: &SchemaRef, types: &[(String, DataType)], later: bool) ->
     Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
 }
 
+/// Each CSV file's column names, from its first line, 32 files at once: a request a file, as Parquet's footers are read. An empty file has none.
+async fn headers(state: &SessionState, spec: &Spec, found: &[Found]) -> Result<Vec<Vec<String>>> {
+    let mut plain = spec.clone();
+    plain.options.insert("all_varchar".into(), "true".into()); // (the names alone: no row is read for a type)
+    let format = file_format(&plain, state)?;
+    let each: Vec<_> = found.iter().map(|f| {
+        let (format, state, store, object) = (format.clone(), state.clone(), f.store.clone(), f.object.clone());
+        async move {
+            let s = format.infer_schema(&state, &store, std::slice::from_ref(&object)).await?;
+            anyhow::Ok(s.fields().iter().map(|f| f.name().clone()).collect::<Vec<String>>())
+        }
+    }).collect();
+    futures::stream::iter(each).buffered(32).try_collect().await
+}
+
+/// The columns of CSV files whose headers differ, by name: each header's files (their first 16) guessed on their own. A column guessed
+/// as whole numbers here and as numbers there is a DOUBLE, as other types that differ it is text.
+async fn by_header(state: &SessionState, spec: &Spec, found: &[Found], own: &[Vec<String>]) -> Result<SchemaRef> {
+    let (format, store) = (file_format(spec, state)?, found.first().context("no files")?.store.clone());
+    let mut groups: Vec<(&[String], Vec<ObjectMeta>)> = vec![]; // (in the files' order)
+    for (f, h) in found.iter().zip(own).filter(|(_, h)| !h.is_empty()) {
+        match groups.iter_mut().find(|(g, _)| *g == h.as_slice()) {
+            Some((_, files)) => files.push(f.object.clone()),
+            None => groups.push((h.as_slice(), vec![f.object.clone()])),
+        }
+    }
+    let mut fields: Vec<Field> = vec![];
+    for (_, files) in &groups {
+        for f in inferred(format.as_ref(), state, &store, &files[..files.len().min(16)]).await.with_context(|| format!("reading {}", spec.urls.join(", ")))?.fields() {
+            let Some(g) = fields.iter_mut().find(|g| g.name() == f.name()) else { fields.push(f.as_ref().clone()); continue };
+            let t = match (g.data_type(), f.data_type()) {
+                (a, b) if a == b || *b == DataType::Null => continue,
+                (DataType::Null, b) => b.clone(),
+                (DataType::Int64 | DataType::Float64, DataType::Int64 | DataType::Float64) => DataType::Float64,
+                _ => DataType::Utf8,
+            };
+            *g = g.clone().with_data_type(t);
+        }
+    }
+    Ok(blanks_as_text(Arc::new(Schema::new(fields))))
+}
+
 /// An Arrow IPC file's schema, from its footer (two small reads), or None for a stream. DataFusion reads a file
 /// fetched as a stream as if it were one, taking the 64-byte padding arrow-rs writes after the magic for the
 /// schema's length ("Unable to read IPC message schema"), on a page and on a bucket alike.
@@ -736,46 +778,65 @@ pub fn keys(found: &[Found], spec: &Spec, hive_types: &[FieldRef], columns: &[(S
     Ok(out)
 }
 
-/// The rows of these files (each its full URL and its folders, `k=v/…`, as `DataFile::part` writes them) as
-/// `schema`, read by DataFusion's listing tables a folder at a time, each folder's keys as its value, cast to the
-/// schema's types.
-pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str)], schema: &SchemaRef, spec: &Spec) -> Result<DataFrame> {
+/// The rows of these files (each its full URL, its folders, `k=v/…`, as `DataFile::part` writes them, and its columns in
+/// its own order when they aren't the table's, `[]` when they are) as `schema`, read by DataFusion's listing tables a folder
+/// at a time, each folder's keys as its value, cast to the schema's types. Files that hold the same columns in the same
+/// order are read together; a CSV file's columns are its header's, a column it lacks NULL under `union_by_name`.
+pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])], schema: &SchemaRef, spec: &Spec) -> Result<DataFrame> {
     use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTableConfig};
     use datafusion::prelude::{cast, ident, lit};
     let part_keys = |part: &str| -> Vec<(String, String)> { part.split('/').filter_map(|s| s.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect() };
-    let folder_keys: Vec<String> = files.first().map(|&(_, part)| part_keys(part).into_iter().map(|(k, _)| k).collect()).unwrap_or_default();
+    let folder_keys: Vec<String> = files.first().map(|&(_, part, _)| part_keys(part).into_iter().map(|(k, _)| k).collect()).unwrap_or_default();
     let fields: Vec<FieldRef> = schema.fields().iter().filter(|f| !folder_keys.contains(f.name())).cloned().collect();
     let stored = crate::answer::schema(&fields.iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect::<Vec<_>>())?; // (as the files hold it)
     let in_files = if spec.format == "parquet" { Arc::new(datafusion::arrow::datatypes::Schema::new(fields)) } else { stored };
-    let mut by_folder: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    files.iter().for_each(|&(path, part)| by_folder.entry(part).or_default().push(path));
+    let mut by_folder: BTreeMap<(&str, &[String]), Vec<&str>> = BTreeMap::new();
+    files.iter().for_each(|&(path, part, own)| by_folder.entry((part, own)).or_default().push(path));
     let state = ctx.state();
     let format = file_format(spec, &state)?;
-    let mut out: Option<DataFrame> = None;
-    for (part, paths) in by_folder {
+    let mut reads: Vec<(&str, SchemaRef, Vec<ListingTableUrl>)> = vec![]; // (files read together: their folder, their columns as they hold them, in their order)
+    for ((part, own), paths) in by_folder {
         let urls = paths.iter().map(|p| ListingTableUrl::parse(as_url(p))).collect::<datafusion::error::Result<Vec<_>>>()?;
-        let held = match spec.format.as_str() {
-            "arrow" => {
-                // (as each file holds its columns: Arrow's reader doesn't cast them, the select below
-                // does; the files' notes left out, as the table's columns have none)
-                use datafusion::object_store::ObjectStoreExt;
-                let store = state.runtime_env().object_store(&urls[0])?;
-                let mut metas = Vec::with_capacity(urls.len());
-                for u in &urls {
-                    metas.push(store.head(u.prefix()).await?);
-                }
-                Arc::new(inferred(format.as_ref(), &state, &store, &metas).await?.as_ref().clone().with_metadata(Default::default()))
+        if spec.format != "arrow" {
+            let field = |c: &String| in_files.field_with_name(c).cloned().unwrap_or_else(|_| Field::new(c, DataType::Utf8, true));
+            let held = if own.is_empty() { in_files.clone() } else { Arc::new(Schema::new(own.iter().map(field).collect::<Vec<_>>())) };
+            reads.push((part, held, urls));
+            continue;
+        }
+        // (an Arrow file says its columns itself: files that hold the same ones are read together. Arrow's reader doesn't cast them,
+        // the select below does; the files' notes left out, as the table's columns have none)
+        use datafusion::object_store::ObjectStoreExt;
+        let store = state.runtime_env().object_store(&urls[0])?;
+        for u in urls {
+            let meta = store.head(u.prefix()).await?;
+            let held: SchemaRef = Arc::new(inferred(format.as_ref(), &state, &store, &[meta]).await?.as_ref().clone().with_metadata(Default::default()));
+            match reads.iter_mut().find(|(p, h, _)| *p == part && *h == held) {
+                Some((_, _, same)) => same.push(u),
+                None => reads.push((part, held, vec![u])),
             }
-            _ => in_files.clone(),
-        };
+        }
+    }
+    let union = spec.options.get("union_by_name").is_some_and(|v| v != "false");
+    let mut out: Option<DataFrame> = None;
+    for (part, held, urls) in reads {
+        let file = urls[0].prefix().filename().unwrap_or_default().to_string(); // (its name alone: a client isn't told the server's folders)
         let options = ListingOptions::new(format.clone()).with_file_extension("");
-        let config = ListingTableConfig::new_with_multi_paths(urls).with_listing_options(options).with_schema(held);
+        let config = ListingTableConfig::new_with_multi_paths(urls).with_listing_options(options).with_schema(held.clone());
         let table = ListingTable::try_new(config)?;
         let mut df = ctx.read_table(Arc::new(table))?;
         for (k, v) in part_keys(part) {
             df = df.with_column(&k, lit(datafusion::common::ScalarValue::Utf8(hive_value(&v))))?; // (a folder's value, for each of its rows)
         }
-        let typed = schema.fields().iter().map(|f| cast(ident(f.name()), f.data_type().clone()).alias(f.name())).collect::<Vec<_>>();
+        // (a column the file lacks is NULL under `union_by_name`, else refused by name: the reader takes columns by their place)
+        let typed = schema.fields().iter().map(|f| {
+            let there = held.field_with_name(f.name()).is_ok() || part_keys(part).iter().any(|(k, _)| k == f.name());
+            let value = match (there, union) {
+                (true, _) => ident(f.name()),
+                (false, true) => lit(datafusion::common::ScalarValue::Null),
+                (false, false) => return Err(crate::codes::coded("42703", format!("{file} has no column {}, which the files beside it have: union_by_name => true gives NULL there", f.name()))),
+            };
+            Ok(cast(value, f.data_type().clone()).alias(f.name()))
+        }).collect::<Result<Vec<_>>>()?;
         let df = df.select(typed)?;
         out = Some(match out {
             Some(o) => o.union(df)?,
@@ -866,17 +927,23 @@ pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec
     if found.is_empty() {
         return Ok(([named(declared.as_deref().unwrap_or_default()), named(hive_types)].concat(), vec![]));
     }
+    // (several CSV files with headers: each file's columns are where its own header puts them)
+    let named_columns = declared.is_none() && found.len() > 1 && spec.format == "csv" && spec.options.get("header").is_none_or(|h| h != "false");
+    let own = if named_columns { headers(state, spec, &found).await? } else { vec![] };
+    let differ = own.iter().filter(|h| !h.is_empty()).collect::<std::collections::BTreeSet<_>>().len() > 1;
     // CSV's declared columns are its columns by position, JSON's by name: the readers take them as
     // they are. Parquet's files say their own (for their statistics), read by name as declared.
     let schema = match (&declared, spec.format.as_str()) {
         (Some(d), "csv" | "json") => Arc::new(Schema::new(d.clone())),
+        _ if differ => by_header(state, spec, &found, &own).await?,
         _ => schema_of(state, spec, &found).await?,
     };
-    // `types => {'zip': 'VARCHAR'}` (`read_csv`, DuckDB's): the named columns are read as those types, the rest as inferred.
+    // `types => {'zip': 'VARCHAR'}` (`read_csv`, `read_json`, DuckDB's): the named columns are read as those types, the rest as inferred.
     let schema = match types {
         Some(types) => retyped(&schema, types, spec.format == "json")?,
         None => schema,
     };
+    let whole: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
     let mut columns = named(declared.as_deref().unwrap_or(&schema.fields()[..]));
     // (a column read as another type than the file's: its ranges are the file's type's, so none is kept)
     let as_stored: Vec<String> = match &declared {
@@ -889,7 +956,12 @@ pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec
     columns.extend(keys.iter().cloned());
     let hived = !keys.is_empty();
     let format = file_format(spec, state)?;
-    let files = data_files(state, &format, &schema, found, hived, &as_stored, missing).await?; // (the listing's files, as a page reads them too)
+    let mut files = data_files(state, &format, &schema, found, hived, &as_stored, missing).await?; // (the listing's files, as a page reads them too)
+    if differ {
+        for (f, own) in files.iter_mut().zip(own).filter(|(_, own)| !own.is_empty() && *own != whole) {
+            f.outside.get_or_insert_with(Default::default).columns = own;
+        }
+    }
     Ok((columns, files))
 }
 
@@ -899,7 +971,7 @@ pub async fn read(ctx: &SessionContext, files: &[&DataFile], schema: &SchemaRef,
     if spec.format == "parquet" {
         return crate::scan::read(ctx, files, schema, None).await; // (as listed: no second look at each file before it is read)
     }
-    let files: Vec<(&str, &str)> = files.iter().map(|f| (f.path.as_str(), f.part.as_str())).collect();
+    let files: Vec<(&str, &str, &[String])> = files.iter().map(|f| (f.path.as_str(), f.part.as_str(), f.outside.as_ref().map_or(&[][..], |o| o.columns.as_slice()))).collect();
     read_files(ctx, &files, schema, spec).await
 }
 
@@ -909,6 +981,7 @@ mod tests {
     use datafusion::arrow::array::{Array, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::object_store::{memory::InMemory, path::Path, ObjectStoreExt, PutPayload};
+    const WHOLE: &[String] = &[]; // (a file whose columns are the table's: no own order)
 
     /// `d/day=1/a.csv` and `d/day=2/b.csv` in a memory store, registered as `mem://` on a plain session.
     async fn daily() -> (SessionContext, Spec) {
@@ -1019,7 +1092,7 @@ mod tests {
         assert_eq!(keys(&found, &spec, &[], &columns).unwrap(), [("day".to_string(), "Int64".to_string())]);
 
         let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("day", DataType::Int64, true), Field::new("id", DataType::Int64, true), Field::new("name", DataType::Utf8, true)]));
-        let files = [("mem:///d/day=1/a.csv", "day=1"), ("mem:///d/day=2/b.csv", "day=2")];
+        let files = [("mem:///d/day=1/a.csv", "day=1", WHOLE), ("mem:///d/day=2/b.csv", "day=2", WHOLE)];
         let batches = read_files(&ctx, &files, &schema, &spec).await.unwrap().collect().await.unwrap();
         let mut rows: Vec<(i64, i64)> = vec![];
         for b in &batches {
@@ -1127,6 +1200,35 @@ mod tests {
         assert!(schema.metadata().is_empty());
     }
 
+    /// Arrow files of one folder with their columns in another order are read by name, as CSV's are: `(1, 2)` and `(10, 20)`.
+    #[tokio::test]
+    async fn arrow_files_with_their_columns_in_another_order() {
+        use datafusion::arrow::ipc::writer::FileWriter;
+        use datafusion::arrow::record_batch::RecordBatch;
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for (i, (names, values)) in [(vec!["id", "x"], vec![1i64, 2]), (vec!["x", "id"], vec![20, 10])].into_iter().enumerate() {
+            let schema = Arc::new(Schema::new(names.iter().map(|n| Field::new(*n, DataType::Int64, false)).collect::<Vec<_>>()));
+            let columns: Vec<Arc<dyn Array>> = values.iter().map(|v| Arc::new(Int64Array::from(vec![*v])) as Arc<dyn Array>).collect();
+            let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+            let mut body = Vec::new();
+            let mut w = FileWriter::try_new(&mut body, &schema).unwrap();
+            w.write(&batch).unwrap();
+            w.finish().unwrap();
+            store.put(&Path::from(format!("p/{i}.arrow")), PutPayload::from(bytes::Bytes::from(body))).await.unwrap();
+        }
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
+        let spec = Spec { urls: vec!["mem:///p/*.arrow".to_string()], format: "arrow".to_string(), options: BTreeMap::new() };
+        let mut rows: Vec<(i64, i64)> = vec![];
+        for b in read_all(&ctx, &spec).await.unwrap() {
+            let id = b.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+            let x = b.column_by_name("x").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+            rows.extend((0..b.num_rows()).map(|i| (id.value(i), x.value(i))));
+        }
+        rows.sort();
+        assert_eq!(rows, [(1, 2), (10, 20)]);
+    }
+
     /// The table factor of `FROM <sql>`, as the expander takes it.
     fn table_of(sql: &str) -> TableFactor {
         use datafusion::sql::sqlparser::{ast::{SetExpr, Statement}, dialect::GenericDialect, parser::Parser};
@@ -1180,10 +1282,10 @@ mod tests {
         ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
         let spec = Spec { urls: vec!["mem:///c/a.csv".to_string()], format: "csv".to_string(), options: BTreeMap::new() };
         let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("zip", DataType::Utf8, true), Field::new("n", DataType::Int32, true)]));
-        let batches = read_files(&ctx, &[("mem:///c/a.csv", "")], &schema, &spec).await.unwrap().collect().await.unwrap();
+        let batches = read_files(&ctx, &[("mem:///c/a.csv", "", WHOLE)], &schema, &spec).await.unwrap().collect().await.unwrap();
         let zip = batches[0].column_by_name("zip").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
         assert_eq!(zip.value(0), "007");
-        let err = read_files(&ctx, &[("mem:///c/b.csv", "")], &schema, &spec).await.unwrap().collect().await.unwrap_err();
+        let err = read_files(&ctx, &[("mem:///c/b.csv", "", WHOLE)], &schema, &spec).await.unwrap().collect().await.unwrap_err();
         let refusal = crate::casts::parse_refusal(&err.to_string()).expect("the reader's refusal, in its words");
         assert_eq!(crate::codes::words(&anyhow::Error::from(refusal)), r#"invalid input syntax for type integer: "2.5""#);
     }
@@ -1259,7 +1361,7 @@ mod tests {
         assert_eq!(found.iter().map(|f| f.full()).collect::<Vec<_>>(), ["mem:///g/a.csv.gz"]);
         let schema = schema_of(&state, &spec, &found).await.unwrap();
         assert_eq!(schema.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["id", "name"]);
-        let batches = read_files(&ctx, &[("mem:///g/a.csv.gz", "")], &schema, &spec).await.unwrap().collect().await.unwrap();
+        let batches = read_files(&ctx, &[("mem:///g/a.csv.gz", "", WHOLE)], &schema, &spec).await.unwrap().collect().await.unwrap();
         assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
     }
 

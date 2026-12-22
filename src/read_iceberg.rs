@@ -392,7 +392,7 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
         // Rows deleted by position: its count is no longer exact, just an upper bound.
         // (with equality deletes about, every file's sequence number: a newer row isn't deleted; a v3 table's, and its first
         // row id, for its rows' lineage)
-        d.outside = (lineage || !deletes.is_empty() || !equality.is_empty()).then(|| Box::new(Outside { values: vec![], deletes, rows: Some(d.rows), seq: Some(*seq), first_row: *first, guessed: false }));
+        d.outside = (lineage || !deletes.is_empty() || !equality.is_empty()).then(|| Box::new(Outside { values: vec![], deletes, rows: Some(d.rows), seq: Some(*seq), first_row: *first, guessed: false, columns: vec![] }));
         files.push(d);
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));

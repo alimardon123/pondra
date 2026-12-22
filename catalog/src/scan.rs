@@ -39,6 +39,10 @@ pub struct Outside {
     /// Its rows are a guess from its size (its table's log doesn't count them): an estimate for the planner, never an answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guessed: bool,
+    /// A CSV file's own columns, in its order, when they aren't the table's (files of one folder with other headers): what its
+    /// reader is given (`ext_names::read_files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<String>,
 }
 
 /// How another engine's table matches its files' columns to its own (Iceberg: by field id).

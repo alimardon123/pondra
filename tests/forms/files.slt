@@ -94,3 +94,61 @@ query I
 SELECT id FROM 'g/k=*/a.csv'
 ----
 3
+
+# The files of one folder with their columns in another order: each is read by its own header's names (a CSV's), so the
+# values land under the right names; a file that lacks one of the columns is refused by name, or NULL under union_by_name.
+put order/1.csv
+id,a,b
+1,x,2
+
+put order/2.csv
+b,a,id
+5,y,3
+
+query ITI
+SELECT id, a, b FROM 'order/*.csv' ORDER BY id
+----
+1 x 2
+3 y 5
+
+query ITI
+SELECT id, a, b FROM read_csv('order/*.csv', union_by_name => true) ORDER BY id
+----
+1 x 2
+3 y 5
+
+put part/1.csv
+id,a
+1,2
+
+put part/2.csv
+b,id
+z,3
+
+put part/3.csv
+a,id
+1.5,4
+
+statement error 42703 has no column
+SELECT count(*) FROM 'part/*.csv'
+
+query IRT
+SELECT id, a, b FROM read_csv('part/*.csv', union_by_name => true) ORDER BY id
+----
+1 2.0 NULL
+3 NULL z
+4 1.5 NULL
+
+put kv/k=1/a.csv
+id,v
+1,x
+
+put kv/k=2/a.csv
+v,id
+y,2
+
+query IIT
+SELECT k, id, v FROM 'kv/**/*.csv' ORDER BY k
+----
+1 1 x
+2 2 y
