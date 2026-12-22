@@ -129,14 +129,10 @@ impl Door {
 
     fn serve_one(&self, session: String, served: impl std::future::Future<Output = ()> + Send + 'static) {
         let used = self.app.lake.node.idle.begin(); // (an open connection is a use of the node: `idle.rs`)
-        let home = crate::temp::sessions(&self.app.lake); // (the node's sessions, which this connection's ends in)
+        // (its session ends with it: dropped when it has been served, and when a panic in its handlers ends its task)
+        let owned = crate::temp::Owned::connection(&self.app.lake, session);
         // (a map, not an `async` block that awaits `served`, which would hold the connection's future twice: `spawns::leaving`)
-        self.app.lake.node.tasks.spawn_as(crate::auth::Door, futures::FutureExt::map(served, move |()| {
-            if let Some(at) = &home {
-                at.end(&session);
-            }
-            drop(used);
-        }));
+        self.app.lake.node.tasks.spawn_as(crate::auth::Door, futures::FutureExt::map(served, move |()| drop((owned, used))));
     }
 }
 

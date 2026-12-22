@@ -37,12 +37,17 @@ pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::aut
     // A request that names a session must name one this node holds (made by initialize, used within
     // the idle time, not ended): otherwise 404, and the client initializes again (the Streamable HTTP
     // spec). A request with no session header is stateless, as before.
-    if let (Some(s), false) = (&session, method == "initialize") {
-        if !s.live() {
-            return gone(&id);
+    // (the session answers its client until the result is made: not idle meanwhile, `txn::Talking`)
+    let _talking = match (&session, method == "initialize") {
+        (Some(s), false) => {
+            if !s.live() {
+                return gone(&id);
+            }
+            s.touch();
+            Some(s.talking())
         }
-        s.touch();
-    }
+        _ => None,
+    };
     let mut minted = None; // (`initialize` gives the client its session)
     let result = match method {
         "initialize" => {
