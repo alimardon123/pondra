@@ -2781,7 +2781,7 @@ impl Folder {
     /// How many files it holds.
     async fn files(&self) -> usize {
         use futures::StreamExt;
-        let (_, store) = crate::store::open_store(&self.0, None).unwrap();
+        let store = crate::store::open_store(&self.0, None).unwrap().1;
         store.list(None).filter(|o| futures::future::ready(o.is_ok())).count().await
     }
 }
