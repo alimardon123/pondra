@@ -263,14 +263,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             let name = name.to_string().to_lowercase();
             let kept = crate::temp::with(&session()?, false, |s| Ok(s.prepared.get(&name).cloned()))?;
             let kept = kept.ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist")))?;
-            let Some(Statement::Prepare { data_types, statement, .. }) = Parser::parse_sql(&GenericDialect {}, &kept)?.pop() else { bail!("{name}: not a prepared statement (PREPARE {name} AS … makes one)") };
-            let mut statement = *statement;
-            let mut args = Arguments { values: parameters, types: data_types, wrong: None };
-            let _ = crate::walk::visit_mut(&mut statement, &mut args);
-            if let Some(e) = args.wrong {
-                bail!(e);
-            }
-            let run = crate::text::sql(&statement); // (`text::sql`: a value's `''` and `\'` read back as written)
+            let run = filled(&name, &kept, parameters, false)?;
             written_as_read(&run)?; // (its PREPARE was asked in the dialect the session had then)
             Done::Run(run)
         }
@@ -1293,6 +1286,35 @@ pub fn executed(sql: &str) -> Option<String> {
     }
 }
 
+/// The statement an `EXECUTE p(…)` runs, for an EXPLAIN of it on the Postgres door: one this session prepared, or the one a
+/// Parse gave the name (`parsed`; to Postgres the two are one: sqlx's `query!` explains what it parsed). A value that is NULL
+/// leaves its `$n`, as Postgres's generic plan does: a filter on NULL would be planned away with all it filters, and a
+/// driver that wants only the plan fills every parameter with it.
+#[cfg(feature = "doors")]
+pub fn explains(sql: &str, parsed: impl FnOnce(&str) -> Option<String>) -> Result<String> {
+    let Some(Statement::Execute { name: Some(name), parameters, .. }) = Parser::parse_sql(&GenericDialect {}, sql)?.pop() else {
+        return Err(crate::codes::coded("42601", "EXPLAIN EXECUTE takes a prepared statement's name, and its values: EXPLAIN EXECUTE p(1)"));
+    };
+    let name = name.to_string();
+    let name = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')).map_or_else(|| name.to_lowercase(), str::to_string);
+    let kept = crate::temp::current().and_then(|s| crate::temp::peek(&s, |s| s.prepared.get(&name).cloned()));
+    let kept = kept.or_else(|| parsed(&name).map(|text| format!("PREPARE p AS {text}")));
+    filled(&name, &kept.ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist")))?, parameters, true)
+}
+
+/// The statement `EXECUTE name(values)` runs: that of `kept`, its PREPARE, each `$1`, `$2`… the value given it (`open`: but
+/// a NULL).
+fn filled(name: &str, kept: &str, values: Vec<Expr>, open: bool) -> Result<String> {
+    let Some(Statement::Prepare { data_types, statement, .. }) = Parser::parse_sql(&GenericDialect {}, kept)?.pop() else { bail!("{name}: not a prepared statement (PREPARE {name} AS … makes one)") };
+    let mut statement = *statement;
+    let mut args = Arguments { values, types: data_types, open, wrong: None };
+    let _ = crate::walk::visit_mut(&mut statement, &mut args);
+    if let Some(e) = args.wrong {
+        bail!(e);
+    }
+    Ok(crate::text::sql(&statement)) // (`text::sql`: a value's `''` and `\'` read back as written)
+}
+
 /// Did this session PREPARE a statement `name` (lower case, as PREPARE keeps one)? The Postgres door asks it of a
 /// DEALLOCATE whose name one of its Parses gave (`pg::Backend::protocols_only`).
 pub fn prepared(name: &str) -> bool {
@@ -1349,6 +1371,7 @@ pub fn shown_by(at: &crate::temp::Sessions, s: &str, n: &str) -> Option<String> 
 struct Arguments {
     values: Vec<Expr>,
     types: Vec<ast::DataType>,
+    open: bool, // (a NULL leaves its placeholder: `explains`)
     wrong: Option<String>,
 }
 
@@ -1365,6 +1388,8 @@ impl VisitorMut for Arguments {
             self.wrong = Some(format!("No value found for placeholder with name {p} (EXECUTE name(1, 'a') gives one value per placeholder, in order)"));
             return ControlFlow::Break(());
         };
+        let stays = self.open && matches!(&value, Expr::Value(v) if v.value == Value::Null);
+        let value = if stays { e.clone() } else { value };
         *e = match self.types.get(i - 1) {
             Some(t) => Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(value), data_type: t.clone(), array: false, format: None },
             None => Expr::Nested(Box::new(value)),
@@ -1752,6 +1777,14 @@ mod tests {
             assert_eq!(executed("  execute PUT (6);").as_deref(), Some("INSERT INTO t VALUES ($1)"), "its name in any case");
             assert_eq!(executed("EXECUTE other(6)"), None, "not prepared");
             assert_eq!(executed("SELECT 1"), None);
+        });
+        #[cfg(feature = "doors")]
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+            // (an EXPLAIN's, on the Postgres door: a NULL leaves its placeholder, and a name may be a Parse's)
+            let parsed = |name: &str| (name == "sqlx_s_1").then(|| "SELECT a FROM t WHERE a = $1 AND b < $2".to_string());
+            assert_eq!(explains("EXECUTE put(6)", parsed).unwrap(), "INSERT INTO t VALUES ((6))");
+            assert_eq!(explains("EXECUTE sqlx_s_1(NULL, 5);", parsed).unwrap(), "SELECT a FROM t WHERE a = ($1) AND b < (5)");
+            assert_eq!(crate::codes::of(&explains("EXECUTE other(6)", parsed).unwrap_err()), "26000");
         });
         at.end(&s);
         assert_eq!(executed("EXECUTE put(6)"), None, "no session");

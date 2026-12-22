@@ -160,7 +160,7 @@ struct Backend {
     rest: std::sync::Mutex<Option<messages::Rest>>, // (a simple Query's statements after a COPY … FROM STDIN that waits for its rows)
     idle: std::sync::atomic::AtomicU64, // (the session's `idle_session_timeout`, in ms, read as its settings change (`untold`): 0 for none)
     me: std::sync::Weak<Backend>,                          // (a statement runs on the queries' runtime: `told`)
-    parsed: std::sync::Mutex<std::collections::HashSet<String>>, // (the names its Parses gave, which pgwire's store can't list: `forgotten`)
+    parsed: std::sync::Mutex<std::collections::HashMap<String, Option<Arc<StoredStatement<Prepared>>>>>, // (what its Parses gave each name, as pgwire's store has it, which can't list them: `forgotten`; None: an empty text)
     forget: std::sync::Mutex<Option<Forget>>,              // (what the statement just run dropped of them: `forgets`)
     ended: std::sync::Mutex<Option<crate::answer::Ended>>, // (the End of the answer `told` just gave as it is made: what its statement said after its rows, `rows_out`)
     late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers written a few rows an Execute: written once their rows are, `on_execute`)
@@ -780,7 +780,7 @@ impl Backend {
         let Some(f) = self.forget.lock().unwrap().take() else { return };
         match &f {
             Forget::One(name) => self.forget_statement(store, name),
-            Forget::All | Forget::Everything => self.parsed.lock().unwrap().drain().for_each(|n| store.rm_statement(&n)),
+            Forget::All | Forget::Everything => self.parsed.lock().unwrap().drain().for_each(|(n, _)| store.rm_statement(&n)),
             Forget::Portals(0) => {}
             Forget::Portals(marks) => self.under.lock().unwrap().retain(|portal, at| {
                 let stays = *at < *marks;
@@ -883,7 +883,7 @@ impl Backend {
     /// another name (26000); a name both gave goes there, and `forgotten` drops the Parse's too.
     fn protocols_only(&self, forget: Option<&Forget>) -> bool {
         let Some(Forget::One(name)) = forget else { return false };
-        self.parsed.lock().unwrap().contains(name) && !crate::set::prepared(&name.to_lowercase())
+        self.parsed.lock().unwrap().contains_key(name) && !crate::set::prepared(&name.to_lowercase())
     }
 
     /// A statement, in a transaction or out of one, through the statement path every door takes (`statement::run`): read in the
@@ -893,7 +893,8 @@ impl Backend {
     /// Bind's (`values_of`), the request's, which the run binds typed in its plan or into its text by its tree.
     async fn piped(&self, user: &str, sql: &str, values: &Values, format: &Format) -> PgWireResult<Response> {
         let err = self.err(); // (once: S3)
-        let (text, placed, rewritten) = self.read_for_run(sql, user).await?;
+        let read = self.explained(sql, values)?.map_or(std::borrow::Cow::Borrowed(sql), |e| e.text.into()); // (its first word looked at, for any other)
+        let (text, placed, rewritten) = self.read_for_run(&read, user).await?;
         if debug() {
             eprintln!("pg {user}: {text}");
         }
@@ -922,6 +923,20 @@ impl Backend {
             Some(answer) => self.response(answer.whole().await.map_err(&err)?, sql, values, user, format).await,
             None => Ok(Response::EmptyQuery), // (its rows went to `told` as its plan made them, typed there: only the statement's end is left)
         }
+    }
+
+    /// `sql`, when it is an EXPLAIN, as this door reads it (`explain::of_postgres`): with the statement its EXECUTE runs, the
+    /// session's or a Parse's, and each `$i` that has no value as NULL.
+    fn explained(&self, sql: &str, values: &Values) -> PgWireResult<Option<crate::explain::Asked>> {
+        if !crate::explain::asked(sql) {
+            return Ok(None);
+        }
+        let parsed = |name: &str| self.parsed.lock().unwrap().get(name)?.as_ref().map(|kept| kept.statement.sql.clone());
+        let mut asked = crate::explain::of_postgres(sql, |execute| crate::set::explains(execute, parsed)).map_err(self.err())?;
+        if asked.open && values.is_empty() {
+            asked.text = nulled(&asked.text);
+        }
+        Ok(Some(asked))
     }
 
     /// `sql` as the door sends it to the statement path: placed by the session's search path first where a key lookup or
@@ -957,13 +972,14 @@ impl Backend {
         }
         let crate::answer::Whole { schema, rows: batches, status } = whole;
         // (a plain EXPLAIN in Postgres's text shape, this door's format entry, its width from its query's columns:
-        // `explain::in_postgres_shape`)
-        let batches = match crate::explain::plain(sql, None) {
-            Some(query) => {
+        // `explain::in_postgres_shape`; or in its JSON's, from its query's plan: `explain::in_postgres_json`)
+        let batches = match self.explained(sql, values)? {
+            Some(crate::explain::Asked { json: true, query, text, .. }) => Box::pin(self.plan_as_json(query.as_deref(), &text, values, user)).await?,
+            Some(crate::explain::Asked { query: Some(query), .. }) => {
                 let columns = Box::pin(self.planned_columns(&query, values, user)).await?;
                 crate::explain::in_postgres_shape(batches, &columns).map_err(self.err())?
             }
-            None => batches,
+            _ => batches,
         };
         let schema = match batches.first() {
             Some(b) => b.schema(),
@@ -1027,12 +1043,28 @@ impl Backend {
     /// The columns of a query that answered no rows and no schema, planned and not run, as the run read it (the door's text,
     /// its `$name`s bound, its macros expanded); an EXECUTE's statement with each `$i` as NULL, as Describe plans one.
     async fn planned_columns(&self, sql: &str, values: &Values, user: &str) -> PgWireResult<Arc<Schema>> {
+        self.schema(&self.to_plan(sql, values, user).await?, user).await
+    }
+
+    /// The JSON plan of `query` (`explain::in_postgres_json`), planned as `planned_columns` plans one, or, with none, of the
+    /// write that `text`, its EXPLAIN, explains.
+    async fn plan_as_json(&self, query: Option<&str>, text: &str, values: &Values, user: &str) -> PgWireResult<Vec<RecordBatch>> {
+        let sql = match query {
+            Some(query) => crate::sys::planned(&self.to_plan(query, values, user).await?).map_err(self.err())?.to_string(),
+            None => "SELECT 1".into(), // (a write's says no step below it)
+        };
+        let ctx = self.session(&sql, user).await?;
+        let plan = crate::engine::planned(&ctx, &sql).await.map_err(self.err())?;
+        crate::explain::in_postgres_json(&ctx.state(), query.map(|_| &plan), text).await.map_err(self.err())
+    }
+
+    /// `sql`, a query, as its run reads it, to be planned and not run (`planned_columns`).
+    async fn to_plan(&self, sql: &str, values: &Values, user: &str) -> PgWireResult<String> {
         let executed = crate::set::executed(sql).map(|s| nulled(&s));
         let given = (!values.is_empty()).then(|| bound(sql, values)).transpose().map_err(self.err())?; // (a Bind's values written in, as its Describe plans them)
         let (text, _, _) = self.read_for_run(executed.as_deref().or(given.as_deref()).unwrap_or(sql), user).await?;
         let bound = crate::vars::bound(&text).map_err(self.err())?;
-        let expanded = crate::routines::expand(&self.app.lake, &bound, &self.scope()).await.map_err(self.err())?;
-        self.schema(&expanded, user).await
+        crate::routines::expand(&self.app.lake, &bound, &self.scope()).await.map_err(self.err())
     }
 
     /// `run`, the notices its procedures send (what they print) sent first: psql shows NOTICE. They wait in the client's
@@ -2937,15 +2969,20 @@ impl ExtendedQueryHandler for Backend {
         let translated = read != message.query;
         self.noted(&message.query, self.takes_statement(client, message.name.as_deref(), &read)).await?;
         message.query = read;
-        match StoredStatement::parse(client, &message, self.query_parser()).await? {
+        let kept = match StoredStatement::parse(client, &message, self.query_parser()).await? {
             Some(mut stmt) => {
                 stmt.statement.translated = translated;
                 crate::pg_values::types(&mut stmt.parameter_types, &message.type_oids); // (pgvector's `vector` too)
-                client.portal_store().put_statement(Arc::new(stmt))
+                let kept = Arc::new(stmt);
+                client.portal_store().put_statement(kept.clone());
+                Some(kept)
             }
-            None => client.portal_store().put_empty_statement(&name),
-        }
-        self.parsed.lock().unwrap().insert(name);
+            None => {
+                client.portal_store().put_empty_statement(&name);
+                None
+            }
+        };
+        self.parsed.lock().unwrap().insert(name, kept);
         client.feed(PgWireBackendMessage::ParseComplete(ParseComplete::new())).await?;
         Ok(())
     }
@@ -3382,6 +3419,8 @@ impl Backend {
     async fn describe(&self, sql: &str, written: &str, values: &Values, format: &Format, spots: bool) -> PgWireResult<(Vec<FieldInfo>, Columns)> {
         use crate::statement::Described;
         let client = written;
+        let explained = self.explained(sql, values)?;
+        let sql = explained.as_ref().map_or(sql, |e| e.text.as_str());
         let sql = &self.placed(sql.to_string()).await?; // (the session's search path, as `run` has it)
         let written = self.placed(written.to_string()).await?;
         if let Some((_, column)) = show_column(sql) {
@@ -3428,10 +3467,10 @@ impl Backend {
                 }
             }
         };
-        // (a plain EXPLAIN answers Postgres's one text column here (`response`): planned above, so a wrong one is refused)
-        let schema = match crate::explain::plain(sql, None).is_some() {
-            true => crate::explain::postgres_columns(),
-            false => schema,
+        // (a plain EXPLAIN answers Postgres's one column here (`response`): planned above, so a wrong one is refused)
+        let schema = match explained {
+            Some(e) if e.json || e.query.is_some() => crate::explain::postgres_columns(e.json),
+            _ => schema,
         };
         let shape = crate::pg_types::columns_kept(&self.app.lake, &written, &self.scope()).await; // (its uuids, from the statement as written, as `run` has them)
         let schema = crate::pg_types::typed(&schema, &shape);

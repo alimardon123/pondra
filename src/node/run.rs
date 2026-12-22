@@ -2283,6 +2283,42 @@ mod tests {
         wire.close();
     }
 
+    /// `EXPLAIN (FORMAT JSON)` is one row of type json, the plan as Postgres's JSON has it, and `EXPLAIN EXECUTE` explains what a
+    /// PREPARE or a Parse gave the name: together what sqlx's `query!` asks of the statement it parsed, its values all NULL,
+    /// to learn which of its columns an outer join may leave NULL.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_explain_answers_json_and_explains_an_execute() {
+        let mut wire = Wire::open().await;
+        for sql in ["CREATE TABLE a (k BIGINT PRIMARY KEY, n TEXT NOT NULL)", "CREATE TABLE b (k BIGINT PRIMARY KEY, n TEXT NOT NULL)", "INSERT INTO a VALUES (1, 'x'), (2, 'y')"] {
+            wire.sql(sql).await;
+        }
+        wire.described("sqlx_s_1", "SELECT a.k, b.n AS x FROM a LEFT JOIN b ON a.k = b.k WHERE a.k = $1", &[]).await;
+        let explain = "EXPLAIN (VERBOSE, FORMAT JSON) EXECUTE sqlx_s_1(NULL)";
+        assert_eq!(wire.described("sqlx_s_2", explain, &[]).await, (vec![], vec!["json".to_string()]));
+        let rows = wire.run("sqlx_s_2", 0, &[], 1).await.unwrap();
+        let said: serde_json::Value = serde_json::from_slice(rows[0][0].as_deref().unwrap()).unwrap();
+        let top = &said[0]["Plan"];
+        assert_eq!((rows.len(), &top["Join Type"], &top["Output"]), (1, &"Left".into(), &serde_json::json!(["a.k", "b.n"])), "{said}");
+        assert_eq!(top["Plans"][1]["Parent Relationship"], "Inner", "{said}");
+        assert!(top["Plans"][1]["Output"].as_array().unwrap().contains(&"b.n".into()), "{said}");
+        let plain = wire.sql("EXPLAIN (FORMAT JSON) SELECT n FROM a").await;
+        let said: serde_json::Value = serde_json::from_str(&plain.join("\n")).unwrap();
+        assert_eq!((&said[0]["Plan"]["Node Type"], &said[0]["Plan"]["Relation Name"]), (&"Seq Scan".into(), &"a".into()), "{said}");
+
+        wire.sql("PREPARE p AS SELECT n FROM a WHERE k = $1").await;
+        for explain in ["EXPLAIN EXECUTE p(1)", "EXPLAIN EXECUTE sqlx_s_1(1)", "EXPLAIN (COSTS on, FORMAT TEXT) SELECT n FROM a"] {
+            let lines = wire.sql(explain).await;
+            assert!(lines[0].contains("(cost=0.00.."), "{explain}: {lines:?}");
+        }
+        wire.holds([
+            (vec![query("EXPLAIN EXECUTE nosuch")], "E 26000, Z I"),
+            (vec![query("EXPLAIN (FORMAT nosuch) SELECT 1")], "E 22023, Z I"),
+            (vec![query("EXPLAIN (FORMAT JSON, nosuch) SELECT 1")], "E 42601, Z I"),
+        ]).await;
+        wire.close();
+    }
+
     /// A Parse of two statements is refused, and neither runs: what is put behind a `;` in a text runs nothing. A lone one's own
     /// `;`, one in a string, and a block's are no second statement.
     #[cfg(unix)]
