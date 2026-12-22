@@ -4342,6 +4342,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         }
     }
     let (mut pending, mut flown) = (vec![], crate::lake_lock::Flown::new());
+    let (mut read, mut read_as) = (BTreeMap::new(), BTreeMap::new()); // (the tables a loading door may write a row of its own into: `log::Flush::read`, and each as its checks read it)
     for (i, (name, ..)) in c.tables.iter().enumerate() {
         let (new, old) = std::mem::take(&mut rows[i]);
         let stored = match defined.iter().chain(&altered).find(|(n, _)| n == name) {
@@ -4421,13 +4422,16 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         if let Some(turn) = turn.as_deref() {
             turn.wait_rows(name, &mine).await; // (a row a commit in flight writes: checked once it has landed)
         }
+        let at = lake.visible(); // (what these checks read: a door's rows may come in from here on, `read`)
         conflicts(lake, name, &meta, &reads, &mine).await?;
         if !defined.iter().any(|(n, _)| n == name) {
             forgotten(lake, name, &meta, &reads, &mine, &old[..old_rows], &new).await?;
         }
-        if turn.is_some() {
-            flown.insert(name.clone(), mine);
+        if !mine.is_empty() && (!append || mine.iter().any(|k| is_on(k))) {
+            read.insert(name.clone(), at);
+            read_as.insert(name.clone(), stored.clone());
         }
+        flown.insert(name.clone(), mine);
         let producer = format!("{}{name}", c.producer());
         // (a plain INSERT's key is new at COMMIT too: `constraints.rs`; the rows' CHECKs met them as each statement wrote them,
         // and the rest of the table's rules too while they are the ones the rows were shaped for: IPC rows, and rows shaped for
@@ -4506,22 +4510,38 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     let deletes: Vec<String> = gone.into_iter().filter(|k| !puts.contains_key(k) && !defined.iter().any(|(n, _)| table_key(n) == *k)).collect();
     let puts: Vec<(String, Vec<u8>)> = puts.into_iter().collect();
     // (an altered table's entry goes in as a made one's does: written in the commit, and its rows packed for it)
-    let entries: Vec<(String, Arc<TableMeta>)> = defined.iter().chain(&altered).cloned().collect();
-    let outcome = match turn {
+    let defined: Vec<(String, Arc<TableMeta>)> = defined.into_iter().chain(altered.iter().cloned()).collect();
+    let mut with = crate::change::With { defined, puts, deletes, read };
+    let flown = Arc::new(flown);
+    let mut flight = None;
+    let mut outcome = match turn {
         // (its flush queued in its turn, the next transaction's checks start, and its own flush is waited for outside them, in
         // flight meanwhile: what a turn checks after this reads it once it lands, `Turn::wait_rows`. Rows alone: no entries,
         // puts or deletes, `Commit::rows_alone`)
         Some(turn) => {
-            let queued = crate::change::queue_defining(lake, seq, &pending, &entries, &puts, &deletes).await?;
-            let _flight = turn.fly(flown);
+            let queued = crate::change::queue_with(lake, seq, &pending, &with).await?;
+            flight = Some(turn.fly(flown.clone()));
             turn.checked();
             match queued.outcome().await? {
-                crate::log::Outcome::Retry(r) if r.is_empty() => crate::change::submit_defining(lake, seq, &pending, &entries, &puts, &deletes).await?, // (views changed: packed again)
+                crate::log::Outcome::Retry(r) if r.is_empty() => crate::change::submit_with(lake, seq, &pending, &with).await?, // (views changed: packed again)
                 o => o,
             }
         }
-        None => crate::change::submit_defining(lake, seq, &pending, &entries, &puts, &deletes).await?,
+        None => crate::change::submit_with(lake, seq, &pending, &with).await?,
     };
+    // A loading door, which waits for no lock and no gate, wrote into a table as this commit was checked, and nothing of it went
+    // in (`log::Ack::behind`, invariant 558). The doors' rows for its tables are held, those before it are in, and it is
+    // checked against them: 40001 where one is a row of its own, and in next where none is. Still in flight, so the turns
+    // after it that write a row of its own wait for it.
+    if crate::change::overtaken(&outcome) {
+        let tables: Vec<String> = std::mem::take(&mut with.read).into_keys().collect();
+        let _held = seq.hold(&tables).await?;
+        for (name, stored) in &read_as {
+            conflicts(lake, name, &stored.logical_ref(), &c.reads.get(name).cloned().unwrap_or_default(), &flown[name]).await?;
+        }
+        outcome = crate::change::submit_with(lake, seq, &pending, &with).await?;
+    }
+    drop(flight);
     let duplicate = crate::change::landed(outcome, || "could not serialize the transaction's commit: a table it writes changed as it committed. Run it again".into())?;
     done.landed = true;
     for d in drops {

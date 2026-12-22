@@ -489,7 +489,7 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
             };
             filings.push(Filing { table: c.table.clone(), meta, added: files, removed: gone, deleted: hit, also: record, gone: lost, by: c.by.clone() });
         }
-        let hold = crate::views::holding(lake, seq, &marks).await?; // (before it is packed: `change::queue_defining`)
+        let hold = crate::views::holding(lake, seq, &marks).await?; // (before it is packed: `change::queue_with`)
         let mut flush = crate::log::pack_with(lake, &marks, followed, followed_by).await?;
         flush.filed = filings;
         flush.hold = hold;

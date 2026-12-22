@@ -18,7 +18,7 @@ pub struct LakeLock {
     lake: Weak<Lake>, // (whose it is: the lake's sequencer and catalog say which writes were left)
     whole: tokio::sync::RwLock<()>,
     checks: tokio::sync::Mutex<()>,
-    flying: std::sync::Mutex<(u64, Vec<(u64, Flown)>)>, // (the last commit's number, and the commits in flight)
+    flying: std::sync::Mutex<(u64, Vec<(u64, Arc<Flown>)>)>, // (the last commit's number, and the commits in flight)
     landed: tokio::sync::Notify,
 }
 
@@ -171,7 +171,7 @@ impl<'a> Turn<'a> {
     pub async fn wait_table(&self, table: &str) { self.lock.wait_until(|f| f.contains_key(table)).await }
 
     /// Its flush is queued: in flight until the `Flight` is dropped, once it has landed (or failed).
-    pub fn fly(&self, flown: Flown) -> Flight<'a> {
+    pub fn fly(&self, flown: Arc<Flown>) -> Flight<'a> {
         let mut flying = self.lock.flying.lock().unwrap();
         flying.0 += 1;
         let n = flying.0;
@@ -230,7 +230,7 @@ mod tests {
         // (a turn already checking its rows, as another's flush that writes them is left)
         let mut a = lock.turn().await;
         let queued = seq.enqueue(Flush { puts: put("x/flown"), ..Default::default() }).await?;
-        let flight = a.fly(flown("t", &["1"]));
+        let flight = a.fly(flown("t", &["1"]).into());
         a.checked();
         let b = lock.turn().await;
         let rows: HashSet<Vec<String>> = [vec!["1".to_string()]].into();
@@ -275,7 +275,7 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!second.is_finished(), "a second turn waits while the first checks");
-        let flight = a.fly(flown("t", &["1"]));
+        let flight = a.fly(flown("t", &["1"]).into());
         a.checked();
         tokio::time::timeout(Duration::from_secs(5), second).await.expect("checked: the next turn goes, the first in flight").unwrap();
         drop(flight);
@@ -285,7 +285,7 @@ mod tests {
     async fn a_turn_waits_for_the_flights_that_write_its_rows_or_its_table() {
         let lock = Arc::new(LakeLock::on(Weak::new()));
         let mut a = lock.turn().await;
-        let flight = a.fly(flown("t", &["1", "2"]));
+        let flight = a.fly(flown("t", &["1", "2"]).into());
         a.checked();
         drop(a); // (its turn's end: the flight is the lock's)
         let b = lock.turn().await;
@@ -309,7 +309,7 @@ mod tests {
     async fn the_whole_lock_waits_for_the_flights_and_no_turn_passes_it() {
         let lock = Arc::new(LakeLock::on(Weak::new()));
         let mut a = lock.turn().await;
-        let flight = a.fly(flown("t", &["1"]));
+        let flight = a.fly(flown("t", &["1"]).into());
         a.checked();
         let whole = tokio::spawn({
             let lock = lock.clone();

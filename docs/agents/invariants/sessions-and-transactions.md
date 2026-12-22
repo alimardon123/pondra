@@ -69,3 +69,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    rows' move into files, a transaction may be open for ten. Where it no longer reaches back to a row's read point, the table's rows
    say what changed: `_version`, and a row read that is gone. An autocommitted write whose locks waited that long works its rows
    out again. `cargo test --lib a_commit_sees_the_changes_the_log_forgot`, `a_write_reads_again_what_the_log_forgot`.
+558. **What was read under the lake's lock holds until its rows are in** (`log::Flush::read`, `log::Ack::behind`, `change::Overtaken`,
+   ADR-092): a loading door waits for no lock and no gate, so its rows may be sequenced between a COMMIT's checks, or a change's
+   reading of a keyed table, and its own flush. The sequencer, which alone knows, sends such a flush back: the doors' rows for its
+   tables are held while a COMMIT's rows are checked again (40001 where a door wrote one) and a change is worked out again, and it goes
+   in next. An autocommitted write of up to `LOCK_MAX` rows isn't held to this (ADR-067's departures).
+   `cargo test --lib a_row_loaded_as_a_commit_is_checked`.

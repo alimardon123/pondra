@@ -14147,6 +14147,61 @@ mod tests {
         .await
     }
 
+    /// A loading door's row that comes in as a COMMIT is checked is never lost under it (invariant 558): the door waits for no
+    /// lock, and COMMIT's checks read what is visible, its flush going in after the door's. One of the COMMIT's own rows: 40001,
+    /// or the COMMIT went first. Any other: both are in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_loaded_as_a_commit_is_checked_is_not_lost() {
+        use datafusion::arrow::array::{Int64Array, RecordBatch};
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT PRIMARY KEY, loaded BIGINT, changed BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1, 0, 0), (2, 0, 0)").await.unwrap();
+            let load = async |id: i64, n: i64| {
+                let columns = [("id", id), ("loaded", n), ("changed", 0)].map(|(c, v)| (c, std::sync::Arc::new(Int64Array::from(vec![v])) as _));
+                let src = crate::log::Src { producer: "loader".into(), seq: n as u64, prev: None, door: true, for_table: None, by: None };
+                app.log().unwrap().append("t".into(), src, RecordBatch::try_from_iter(columns).unwrap()).await.unwrap();
+            };
+            let (mut refused, mut passed) = (0, 0);
+            for n in 1..=30 {
+                let row = 1 + n % 2; // (the COMMIT's own row, and another, by turns)
+                in_session(&app, "txn-1", "BEGIN").await.unwrap();
+                in_session(&app, "txn-1", "UPDATE t SET changed = changed + 1 WHERE id = 1").await.unwrap();
+                // (commits wait, as they do for tiering, until a COMMIT has its turn of the lake's lock: the door's row is queued
+                // before the COMMIT's checks begin, and goes in while they run)
+                app.lake.backlog.fetch_add(1 << 40, std::sync::atomic::Ordering::Relaxed);
+                let (_, ended) = tokio::join!(load(row, n), async {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    let ended = in_session(&app, "txn-1", "COMMIT").await;
+                    app.lake.backlog.fetch_sub(1 << 40, std::sync::atomic::Ordering::Relaxed);
+                    ended
+                });
+                let rows = run_sql(&app, &node, &format!("SELECT loaded FROM t WHERE id = {row}")).await.unwrap();
+                assert_eq!(rows, n.to_string(), "row {row}'s load {n}, answered as in, beside a COMMIT of row 1 that ended {ended:?}");
+                match ended {
+                    Ok(()) => passed += 1,
+                    Err(e) if row == 1 && crate::codes::of(&e) == "40001" => refused += 1,
+                    Err(e) => panic!("a COMMIT of row 1 beside a load of row {row}: {e:#}"),
+                }
+            }
+            assert!(passed >= 15, "{passed} commits passed, {refused} were refused: every one whose rows no load wrote passes");
+            // (a change its table's leader carries out, a MERGE here, is worked out again from the row as it was loaded, and both are in)
+            for n in 31..=45 {
+                app.lake.backlog.fetch_add(1 << 40, std::sync::atomic::Ordering::Relaxed);
+                tokio::join!(load(1, n), async {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    run_sql(&app, &node, "MERGE INTO t USING (VALUES (1), (2)) s(k) ON t.id = s.k WHEN MATCHED THEN UPDATE SET changed = t.changed + 1").await.unwrap();
+                    app.lake.backlog.fetch_sub(1 << 40, std::sync::atomic::Ordering::Relaxed);
+                });
+                let rows = run_sql(&app, &node, "SELECT loaded FROM t WHERE id = 1").await.unwrap();
+                assert_eq!(rows, n.to_string(), "load {n}, answered as in, beside a MERGE of its row");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// Two changes of one row at once each count (invariant 551), whoever works their rows out: an UPDATE of more rows than a
     /// write locks, and one of another database's table. Each was written from the rows its node had read, over the other's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

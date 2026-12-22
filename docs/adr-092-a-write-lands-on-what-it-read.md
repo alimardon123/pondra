@@ -43,13 +43,22 @@ What a write was worked out from is said with its rows, and what can't be said i
    the rows themselves say: each carries the commit that wrote it (`_version`), and one that was read and is gone was deleted. How
    far the log's rows moved is `TableMeta::rows_at`, in the log's own numbers, which a branch and a restored lake carry on. The
    log isn't held for an open transaction: one left open would keep the whole lake's.
+6. **What was read under the lake's lock holds until its rows are in** (`log::Flush::read`, invariant 558). A loading door (Kafka,
+   Flight, HTTP, COPY) waits for no row lock and no gate, so its row could be sequenced after a COMMIT's checks, or after an UPDATE or
+   MERGE the leader carries out had read the table, and before the flush, which went over it. The flush says which commit each keyed
+   table was read at, and the sequencer sends it back where a door's rows came in since. The doors' rows for those tables are then
+   held (`Sequencer::hold`, as for a RENAME) while a COMMIT checks its rows once more, or the change is worked out once more, so one
+   more try is enough however fast a door writes. A hold holds up the doors alone: whatever is made under the lake's lock goes through.
+   This amends ADR-067's departure for the changes a leader carries out; an autocommitted write of up to 10,000 rows, worked out on any
+   node and ordered by row locks no door takes, may still go over a row loaded as it ran.
 
 ## What it costs
 
 A write that meets no other pays a comparison of two numbers a part, and COMMIT one look at whether the log's first commit is older
 than its read point, both in memory. An UPDATE of over 10,000 rows of a keyed table takes the lake's lock for as long as it takes,
 where it took none: it is slower beside other writers of the lake, and right. Inside a transaction it takes none, as before, and
-COMMIT checks its rows.
+COMMIT checks its rows. A COMMIT that a door's rows overtook waits for two more commits of the log, and a change is worked out
+twice; the door's next rows for that table wait meanwhile. Neither pays anything where no door writes its table.
 
 ## What an older node does
 
@@ -59,8 +68,6 @@ say nothing of them and are taken as they were.
 
 ## What is left
 
-- COMMIT's check reads up to the newest commit this node sees. A loading door's rows (Kafka, Flight, HTTP) sequenced after it and
-  before the COMMIT's own flush aren't looked at.
 - Another engine's Iceberg commit without `assert-ref-snapshot-id` is held to the NOT NULLs its node read, not to one added since.
 - `TRUNCATE … RESTART IDENTITY` is two commits: an INSERT between them keeps an id that is given again.
 - An INSERT of over 10,000 rows takes no locks, and two INSERTs of one new key into another database's keyed table can both pass its

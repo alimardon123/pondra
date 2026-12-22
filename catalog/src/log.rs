@@ -307,9 +307,14 @@ pub struct Flush {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub packed: u64,
     /// The appends to these tables held while it is sequenced (`views::holding`: the sources of the GROUP BY views that join
-    /// a table it writes, M18b2), it alone let through. Never sent.
+    /// a table it writes, M18b2). Never sent.
     #[serde(skip)]
     pub hold: Option<Hold>,
+    /// The tables whose rows it was worked out from, or its checks read, each with the commit they were read at (a change's keyed
+    /// table, `change::commit`; a transaction's COMMIT, `txn::write_changes`): rows a loading door sequenced since, which waits for
+    /// no lock and no gate, send it back (`Ack::behind`, invariant 558). Never sent.
+    #[serde(skip)]
+    pub read: BTreeMap<String, u64>,
 }
 
 impl Flush {
@@ -367,6 +372,8 @@ pub struct Ack {
     pub stale: bool, // rows a node packed before the table's rules changed or views joined it (`Part::rules`, `TableMeta::looked_up`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept: bool, // rows for a table another format keeps (I9d's net: its rows never go through Pondra's log); `refused` is set too
+    #[serde(skip)]
+    pub behind: bool, // a table it read took a door's rows since (`Flush::read`): its leader, who alone asks, reads it again
     #[serde(default)]
     pub row: u64, // where the rows start among the table's rows in `seg` (their `_ord`: `ord(seg, row)`)
     #[serde(default)]
@@ -993,7 +1000,8 @@ impl Drop for Counted {
 /// holds name it.
 pub type Held = Arc<Mutex<HashMap<String, usize>>>;
 
-/// While kept, a flush with rows for these tables goes back to its node, which sends it again.
+/// While kept, a flush with rows for these tables goes back to its node, which sends it again. Taken by whoever holds the
+/// lake's lock, or a turn of it: a flush made under it too (`Flush::checked`) goes through.
 pub struct Hold {
     held: Held,
     tables: Vec<String>,
@@ -1470,6 +1478,9 @@ pub struct Written {
     /// Each table's last commit with rows or files for it, since `since` (this leader's first): what a flush whose views
     /// read a table it doesn't carry was packed before (`Owes::joins`, M18b2).
     tables: HashMap<String, u64>,
+    /// Each table's last commit with rows no lock of the leader's ordered (a loading door's: `Flush::checked` is false), since
+    /// `since`: what a change or a COMMIT's checks may have missed (`Flush::read`).
+    loaded: HashMap<String, u64>,
     since: u64,
 }
 
@@ -1573,6 +1584,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         changes.extend(change);
     }
     let mut touched = std::collections::HashSet::new(); // (the tables this commit writes: `Written::tables`)
+    let mut loaded = std::collections::HashSet::new(); // (those it writes rows into that no lock ordered: `Written::loaded`)
     let mut takes = None; // (only numbers taken, sequences' blocks, row ids' blocks, a bulk write's commit: a commit no read sees)
     for (mut f, reply) in batch {
         if let Some(op) = f.sequence.take() {
@@ -1623,15 +1635,14 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         }
         // 1. Rows for a table whose entry is moving (a rename, a swap, a drop: `Sequencer::hold`)
         // go back to be sent again once it has moved, to whichever table has the name then.
-        // (a table this flush makes is a new one under the name, not the held one: a transaction that dropped and made it again)
-        let written = |p: &&Part| p.src.is_some() && p.rows > 0;
-        let made_here = |p: &&Part| f.defined.iter().any(|(n, _)| *n == p.table);
-        let holds = |t: &str| was_held.get(t).copied().max(held.lock().unwrap().get(t).copied());
-        let others = |t: &str| holds(t).is_some_and(|n| n > f.hold.as_ref().is_some_and(|h| h.tables.iter().any(|h| h == t)) as usize); // (its own hold lets it through)
+        let carries = |p: &&Part| p.src.is_some() && p.rows > 0; // (a writer's own rows)
+        let holds = |t: &str| was_held.contains_key(t) || held.lock().unwrap().contains_key(t);
         // (a held table's rows go back whether written or derived from another table's, as a plain view's rows derived from its
         // source's flush are: a materialized view's rename holds its tables, `ddl::rename_view`. The source's flush goes back whole,
         // and is packed again with the views as they are then; a row that met the old name would be lost to the renamed view)
-        if f.parts.iter().filter(|p| p.rows > 0).filter(|p| !made_here(p)).any(|p| others(&p.table)) {
+        // (never a flush made under the lake's lock, as every hold is: the hold is its maker's own, or a COMMIT's in another turn
+        // of the lock, which holds up the loading doors alone while it reads their rows, `Flush::read`)
+        if !f.checked && f.parts.iter().any(|p| p.rows > 0 && holds(&p.table)) {
             replies.push((reply, Outcome::Retry(vec![])));
             continue;
         }
@@ -1649,7 +1660,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         let mut metas = HashMap::new(); // (each written part's table, for its producer's mark: `mark_name`)
         // (a table this flush makes is its own entry: `defined`)
         let entry = |t: &str| f.defined.iter().find(|(n, _)| n == t).map(|(_, m)| m.clone());
-        for (i, p) in f.parts.iter().enumerate().filter(|(_, p)| written(p)) {
+        for (i, p) in f.parts.iter().enumerate().filter(|(_, p)| carries(p)) {
             let meta = match entry(&p.table) {
                 Some(m) => Some(m),
                 None => lake.cat.meta(&table_key(&p.table)).await?,
@@ -1704,8 +1715,17 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             replies.push((reply, Outcome::Retry(bad.iter().map(|&i| (i, acks[i])).collect())));
             continue;
         }
+        // A change or a COMMIT that read a table which took a door's rows since goes back, to read it again: they may be of a row
+        // it writes, which its own would go over as if never written (`Flush::read`).
+        if f.read.iter().any(|(t, at)| at + 1 < written.since || loaded.contains(t) || written.loaded.get(t).is_some_and(|n| n > at)) {
+            replies.push((reply, Outcome::Acks(vec![Ack { behind: true, ..Default::default() }])));
+            continue;
+        }
         seqs.extend(mine);
         touched.extend(f.parts.iter().enumerate().filter(|(i, p)| p.rows > 0 && !bad.contains(i)).map(|(_, p)| p.table.clone()));
+        if !f.checked {
+            loaded.extend(f.parts.iter().enumerate().filter(|(i, p)| carries(p) && !bad.contains(i)).map(|(_, p)| p.table.clone()));
+        }
         touched.extend(f.filed.iter().filter(|x| !x.added.is_empty() || !x.removed.is_empty() || !x.deleted.is_empty()).map(|x| x.table.clone()));
         // (new tables' entries, in the commit that appends their first rows: `txn::write_changes`)
         for (table, meta) in std::mem::take(&mut f.defined) {
@@ -1774,6 +1794,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         }
     }
     written.tables.extend(touched.into_iter().map(|t| (t, *next - 1))); // (this commit's last number: `since`)
+    written.loaded.extend(loaded.into_iter().map(|t| (t, *next - 1)));
     // 5. One catalog write for everything; acks once it's committed (see `Lake::commits`).
     puts.extend(producers.keyed(&seqs)); // (the marks' expiries: those due go in an upkeep commit, `tend`)
     puts.extend(seqs.iter().map(|(p, s)| (producer_key(p), json(s))));
