@@ -2039,12 +2039,9 @@ pub async fn any(lake: &Lake) -> bool {
 pub async fn provided(lake: &Lake) -> Result<bool> { providers(lake).await.map(|p| !p.is_empty()) }
 
 /// Whom a credential signs in (`auth::Credential`, read alike at every door): a token's role, a user's token or session,
-/// or a user's name and password. None: nobody (refused where a sign-in is needed). For a request from this machine or
-/// with the nodes' authority's certificate (`vouched`) or from anyone else: the nodes' key counts as `nodes_key` says.
-pub async fn who_at(lake: &Lake, auth: &crate::auth::Auth, credential: &crate::auth::Credential, vouched: bool) -> Option<Principal> { who_or_why(lake, auth, credential, vouched).await.ok() }
-
-/// `who_at`, or why it signs nobody in when there is something to say: an identity provider's token says why (expired,
-/// another audience, no such user here). Err(None): nobody, with nothing to say.
+/// or a user's name and password. For a request from this machine or with the nodes' authority's certificate (`vouched`)
+/// or from anyone else: the nodes' key counts as `nodes_key` says. Err: nobody (refused where a sign-in is needed), and
+/// why when there is something to say: an identity provider's token says why (expired, another audience, no such user here).
 pub async fn who_or_why(lake: &Lake, auth: &crate::auth::Auth, credential: &crate::auth::Credential, vouched: bool) -> Result<Principal, Option<String>> {
     who_and_how(lake, auth, credential, vouched).await.map(|(p, _)| p)
 }
@@ -2443,7 +2440,7 @@ mod tests {
             assert_eq!(said(bad), "22023: MAX_MEMORY is a size: '2 GB' (or KB, MB, TB; 0: no limit)", "{bad}");
         }
         assert!(said("ALTER USER bot READ MOSTLY").contains("READ ONLY (it reads, and writes nothing to the lake, whatever it is granted) or READ WRITE"));
-        crate::auth::as_node(async move {
+        async move {
             let dir = std::env::temp_dir().join(format!("pondra-role-options-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
@@ -2473,7 +2470,7 @@ mod tests {
             assert_eq!(bot.scope.limits(), Some(Limits { max_queries: Some(5), timeout_secs: Some(10), read_only: None, max_rows: Some(500), max_memory: Some(2 << 30), ..Default::default() }), "READ WRITE and 0 take the role's back: its own 5, 500 rows and 2 GB");
             assert!(bot.role == Role::Write && crate::rights::may(&bot, crate::rights::Action::Insert, t).is_ok());
             anyhow::Ok(())
-        })
+        }
         .await
     }
 
@@ -2517,7 +2514,7 @@ mod tests {
         for bad in ["ALTER USER bot WRITES TO BRANCH EXPIRING 5", "ALTER USER bot WRITES TO BRANCH EXPIRING 'soon'"] {
             assert_eq!(said(bad), "22023: EXPIRING is a span: '1 day' (or hours, minutes)", "{bad}");
         }
-        crate::auth::as_node(async move {
+        async move {
             let dir = std::env::temp_dir().join(format!("pondra-writes-to-branch-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
@@ -2565,7 +2562,7 @@ mod tests {
             assert!(on.value(0));
             assert_eq!(expiring.value(0), span(86400));
             anyhow::Ok(())
-        })
+        }
         .await
     }
 
@@ -2574,7 +2571,7 @@ mod tests {
     /// gives back what it held.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_users_statements_are_held_to_its_max_memory() -> Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             let dir = std::env::temp_dir().join(format!("pondra-max-memory-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             for sql in ["CREATE ROLE small MAX_MEMORY '1 MB'", "CREATE USER bot PASSWORD 'long enough'", "GRANT small TO bot"] {
@@ -2606,13 +2603,13 @@ mod tests {
             }
             assert_eq!(held()?, Some(0), "what its refused statement held, given back");
             anyhow::Ok(())
-        })
+        }
         .await
     }
 
     #[tokio::test]
     async fn a_grant_checks_its_filter_on_rows_and_revoke_takes_back_that_one() -> Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             let dir = std::env::temp_dir().join(format!("pondra-grant-rows-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"], ["dept", "Utf8"], ["owner", "Utf8"]]}"#).await?;
@@ -2667,7 +2664,7 @@ mod tests {
             run("REVOKE SELECT ON t FROM ann").await?;
             assert!(held().await?.is_empty());
             anyhow::Ok(())
-        })
+        }
         .await
     }
 

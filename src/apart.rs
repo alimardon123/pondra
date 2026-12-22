@@ -19,6 +19,7 @@
 //! wrote. After the rule, each side gives its columns in the first one's order again. A union whose sides name their
 //! columns otherwise, where a name can't say which column is which, is set aside. And where the step below gives two
 //! columns of one name, the rule fails; it only saves work, so the plan goes on without it there.
+use crate::optimize::{any_in, any_step, plans_down, plans_told};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, JoinType, NullEquality, Result};
 use datafusion::logical_expr::{EmptyRelation, Expr, ExpressionPlacement, ExprSchemable, LogicalPlan, Projection};
@@ -29,11 +30,11 @@ use std::sync::Arc;
 /// `run` over `plan` without the steps `picks` names (`Picks`), each left an empty step of its own schema in its place, by
 /// which it is found again (a schema made for it alone). It runs on each of their sides by itself.
 fn around(plan: LogicalPlan, picks: Picks, run: Run<'_>) -> Result<Transformed<LogicalPlan>> {
-    if !crate::optimize::any_step(&plan, &mut |p| picks(p)) {
+    if !any_step(&plan, &mut |p| picks(p)) {
         return run(plan);
     }
     let mut held: Vec<(DFSchemaRef, LogicalPlan)> = vec![];
-    let rest = plan.transform_down_with_subqueries(|p| {
+    let rest = plans_down(plan, &mut |p| {
         if !picks(&p) {
             return Ok(Transformed::no(p));
         }
@@ -47,7 +48,7 @@ fn around(plan: LogicalPlan, picks: Picks, run: Run<'_>) -> Result<Transformed<L
         out.transformed |= sides.transformed;
         *step = sides.data;
     }
-    let back = out.data.transform_down_with_subqueries(|p| {
+    let back = plans_down(out.data, &mut |p| {
         let at = match &p {
             LogicalPlan::EmptyRelation(e) => held.iter().position(|(s, _)| Arc::ptr_eq(s, &e.schema)),
             _ => None,
@@ -76,8 +77,8 @@ impl OptimizerRule for CrossJoins {
     fn supports_rewrite(&self) -> bool { true }
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         // (one with no key: its word is of nothing, and the rule would give it to the keys of the joins under it)
-        let plan = match crate::optimize::any_step(&plan, &mut |p| nulls_match(p) == Some(false)) {
-            true => plan.transform_down_with_subqueries(|p| Ok(match p {
+        let plan = match any_step(&plan, &mut |p| nulls_match(p) == Some(false)) {
+            true => plans_down(plan, &mut |p| Ok(match p {
                 LogicalPlan::Join(mut j) if j.on.is_empty() && j.null_equality == NullEquality::NullEqualsNull => {
                     j.null_equality = NullEquality::NullEqualsNothing;
                     Transformed::yes(LogicalPlan::Join(j))
@@ -140,15 +141,15 @@ impl OptimizerRule for Leaves {
     fn supports_rewrite(&self) -> bool { true }
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         around(plan, named_apart, &|p| {
-            let before = crate::optimize::any_step(&p, &mut |p| matches!(p, LogicalPlan::Union(_))).then(|| p.clone());
-            let out = p.transform_down_with_subqueries(|p| match &p {
+            let before = any_step(&p, &mut |p| matches!(p, LogicalPlan::Union(_))).then(|| p.clone());
+            let out = plans_down(p, &mut |p| match &p {
                 // (it only saves work: where it fails, over two columns of one name in the step below, the step stays as it was)
                 LogicalPlan::Projection(x) if moves(x) => Ok(self.0.rewrite(p.clone(), config).unwrap_or_else(|_| Transformed::no(p))),
                 _ => Ok(Transformed::no(p)),
             })?;
             match before {
                 // (a union whose sides can't be put in one order: the plan as it was, as above)
-                Some(before) if out.transformed => Ok(out.data.transform_up_with_subqueries(in_one_order).map_or_else(|_| Transformed::no(before), |p| Transformed::yes(p.data))),
+                Some(before) if out.transformed => Ok(plans_told(out.data, &mut in_one_order).map_or_else(|_| Transformed::no(before), |p| Transformed::yes(p.data))),
                 _ => Ok(out),
             }
         })
@@ -158,7 +159,7 @@ impl OptimizerRule for Leaves {
 /// Whether the rule finds something to move in `p`: a field, key or path read, or one it moved here before (its own look).
 fn moves(p: &Projection) -> bool {
     p.expr.iter().any(|e| {
-        matches!(e, Expr::Alias(a) if a.name.starts_with("__datafusion_extracted")) || e.exists(|x| Ok(x.placement() == ExpressionPlacement::MoveTowardsLeafNodes)).unwrap_or(true)
+        matches!(e, Expr::Alias(a) if a.name.starts_with("__datafusion_extracted")) || any_in(e, &mut |x| x.placement() == ExpressionPlacement::MoveTowardsLeafNodes)
     })
 }
 
