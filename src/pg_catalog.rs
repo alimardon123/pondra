@@ -182,6 +182,7 @@ pub async fn kept_under(lake: &Lake, sql: &str, scope: &crate::rights::Scope, h:
     s.and_then(|s| s.user).map_or_else(|| scope.user(), |u| u.to_string()).hash(h);
     scope.holder().hash(h); // (and as what: two tokens signed in under one name hold different rights, which `has_table_privilege` says)
     crate::path::current(lake, scope).map(|p| (p.here, p.entries)).hash(h);
+    crate::path::schemas_here(lake, scope).is_empty().hash(h); // (a path set to nothing reads as public's, and shows every name with its schema)
     for (name, other) in lake.attached.read().unwrap().iter() {
         (name, other.cat.version()?).hash(h);
     }
@@ -812,7 +813,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
         let (schema, short) = crate::text::split(name);
         sequences.push(SeqRel { oid: oid("sq", name), lake_name: name.into(), schema: schema.into(), name: short.into(), table: crate::seq::table_of(&seq).map(String::from), shape, last: seq.called.then_some(seq.last) });
     }
-    let routines = lake.cat.scan::<crate::expander::Routine>("r/", "r0").await?.into_iter().map(|(k, r)| {
+    let routines: Vec<(u32, String, String, crate::expander::Routine)> = lake.cat.scan::<crate::expander::Routine>("r/", "r0").await?.into_iter().map(|(k, r)| {
         let (s, n) = crate::text::split(&k[2..]);
         (oid("p", &k[2..]), s.to_string(), n.to_string(), r)
     }).collect();
@@ -842,13 +843,27 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, scope:
                 keys: idents(&c.columns), options: vec![0; c.columns.len()], def: unique_def(&c.name, r, &c.columns), unique: true });
         }
     }
+    // (as the session's path reads them: a DEFAULT's sequence, and what a view reads)
+    let visible = crate::path::schemas_here(lake, scope);
+    for default in rels.iter_mut().flat_map(|r| r.columns.iter_mut()).filter_map(|c| c.3.as_mut()) {
+        if let Some(said) = crate::seq::shown(default, &visible) {
+            *default = said;
+        }
+    }
+    if !visible.iter().any(|v| v == crate::text::PUBLIC) {
+        let public = |s: &str| s == crate::text::PUBLIC;
+        let whole = crate::path::Whole::new(lake, routines.iter().filter(|r| public(&r.1)).map(|r| r.2.clone()), types.iter().filter(|t| public(&t.schema)).map(|t| t.name.clone()), scope);
+        for sql in rels.iter_mut().filter_map(|r| r.sql.as_mut()) {
+            *sql = whole.said(sql);
+        }
+    }
     let database = crate::ddl::lake_name(lake);
     let mut databases = vec![database.clone()];
     databases.extend(lake.attached.read().unwrap().iter().map(|(n, _)| n.clone()));
     let mut all_schemas: Vec<(u32, String)> = vec![(11, "pg_catalog".into()), (13_000, "information_schema".into())];
     all_schemas.extend(schemas.iter().map(|s| (schema_oid(s), s.clone())));
     all_schemas.push((schema_oid(TEMP), TEMP.into()));
-    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible: crate::path::schemas_here(lake, scope), members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![], rights })
+    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible, members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![], rights })
 }
 
 /// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
@@ -2450,10 +2465,12 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
         let out = crate::temp::SESSION.sync_scope(here.clone(), || (0..n).map(set).collect::<anyhow::Result<Vec<_>>>());
         Ok(texts_out(out.map_err(crate::codes::for_datafusion)?))
     }));
+    // (`current_schemas(false)` is without the ones Postgres searches unasked: what pg_dump writes its dump's own path from)
     let on_path: Vec<ScalarValue> = std::iter::once(s("pg_catalog")).chain(l.visible.iter().map(|v| s(v.as_str()))).collect();
-    ctx.register_udf(udf("current_schemas", |_| list(DataType::Utf8), move |_, n| {
-        let one = ScalarValue::List(ScalarValue::new_list_nullable(&on_path, &DataType::Utf8));
-        Ok(ScalarValue::iter_to_array(std::iter::repeat_n(one, n.max(1)))?)
+    ctx.register_udf(udf("current_schemas", |_| list(DataType::Utf8), move |a, n| {
+        let implicit = a.first().map(yes_arg).transpose()?.unwrap_or_default();
+        let one = |i: usize| ScalarValue::List(ScalarValue::new_list_nullable(&on_path[usize::from(implicit.get(i) == Some(&false))..], &DataType::Utf8));
+        Ok(ScalarValue::iter_to_array((0..n.max(1)).map(one))?)
     }));
     ctx.register_udf(udf("pg_size_pretty", to_text, |a, n| {
         let v = int_arg(&a[0])?;

@@ -506,6 +506,19 @@ static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| re
 /// `nextval('s')` in a default: the names it takes values from.
 fn named(expr: &str) -> Vec<String> { NAMED.captures_iter(expr).map(|c| object_of(&c[1].replace("''", "'"))).collect() }
 
+/// A default that takes a sequence's value as Postgres shows one, `nextval('s'::regclass)`, the sequence with its schema where that
+/// is none of `visible`, the schemas on the path. None: it takes none.
+pub(crate) fn shown(expr: &str, visible: &[String]) -> Option<String> {
+    let said = NAMED.replace_all(expr, |c: &regex::Captures| {
+        let name = object_of(&c[1].replace("''", "'"));
+        let (schema, short) = crate::text::split(&name);
+        let own = crate::objects::ident(short);
+        let own = if visible.iter().any(|v| v == schema) { own } else { format!("{}.{own}", crate::objects::ident(schema)) };
+        format!("nextval('{}'::regclass)", own.replace('\'', "''"))
+    });
+    matches!(said, std::borrow::Cow::Owned(_)).then(|| said.into_owned())
+}
+
 /// `INSERT … VALUES` whose defaults take sequences' values: `defaults` are the defaults its rows
 /// take, in order. DataFusion plans a `VALUES` with a call in it as one-row projections run at
 /// once, so the values are taken here, in the rows' order, and written in as numbers (`put`).

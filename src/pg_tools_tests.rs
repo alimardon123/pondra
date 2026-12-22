@@ -278,6 +278,43 @@ mod tests {
         .await
     }
 
+    /// pg_dump empties the search path, and what restores its dump has none: every name the catalog says then has its schema, in a
+    /// type, a definition, a view's query and a DEFAULT, and `current_schemas(false)` says there is none. On the path, as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dump_s_empty_path_says_every_name_with_its_schema() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TABLE queue (n BIGINT DEFAULT nextval('tickets'), what TEXT)",
+                "CREATE VIEW noted AS WITH big AS (SELECT * FROM orders WHERE amount > 10) SELECT plus1(big.id) AS id, n.body FROM big JOIN crm.notes AS n ON n.id = big.id"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let asks = [
+                "SELECT array_to_string(current_schemas(false), ','), array_to_string(current_schemas(true), ',')",
+                "SELECT pg_get_viewdef('public.big_orders'::regclass::oid)",
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f'",
+                "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'public.queue'::regclass",
+                "SELECT oid::regclass FROM pg_class WHERE relname IN ('orders', 'notes') ORDER BY relname",
+            ];
+            let noted = "SELECT definition FROM pg_views WHERE viewname = 'noted'";
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("a dump".into())), async {
+                let ask = |i: usize| async move { rows(app, asks[i], &[]).await.join(" ") };
+                assert_eq!([ask(0).await, ask(1).await, ask(2).await, ask(3).await, ask(4).await], ["public|pg_catalog,public", "SELECT id, amount FROM orders WHERE amount > 10;",
+                    "FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID", "nextval('tickets'::regclass)", "crm.notes orders"]);
+                asked(app, "SELECT pg_catalog.set_config('search_path', '', false)").await.unwrap();
+                assert_eq!([ask(0).await, ask(1).await, ask(2).await, ask(3).await, ask(4).await], ["|pg_catalog", "SELECT id, amount FROM public.orders WHERE amount > 10;",
+                    "FOREIGN KEY (customer_id) REFERENCES public.customers(id) NOT VALID", "nextval('public.tickets'::regclass)", "crm.notes public.orders"]);
+                // (a WITH's name is no table's, and a function the lake made is public's)
+                let noted = rows(app, noted, &[]).await.concat();
+                assert!(noted.contains("FROM public.orders") && noted.contains("FROM big JOIN crm.notes"), "{noted}");
+                assert_eq!(noted.matches("plus1(").count(), noted.matches("public.plus1(").count(), "{noted}");
+                // (what it reads by a bare name is there still, as pg_dump's own never are)
+                assert_eq!(rows(app, "SELECT count(*) FROM orders", &[]).await, ["2"]);
+            })
+            .await;
+        })
+        .await
+    }
+
     /// A sequence is read as Postgres's one row, which pg_dump writes a `setval` from: before its first value, after one, in its
     /// schema, and an identity column's; `pg_sequences` says its last value once it gave one. One that isn't there is refused, one that
     /// went with its table too, and a table is never taken for one.

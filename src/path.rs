@@ -109,8 +109,12 @@ fn unattached(db: &str, scope: &Scope) -> anyhow::Error {
 }
 
 /// This lake's schemas on the current session's path (`public` when none is set): what Postgres's
-/// catalog calls visible (`pg_catalog.rs`).
+/// catalog calls visible (`pg_catalog.rs`). None on one set to nothing, as pg_dump sets it, so that the catalog says every name
+/// with its schema (a statement still reads public's tables by a bare name: `parse`).
 pub fn schemas_here(lake: &Lake, scope: &Scope) -> Vec<String> {
+    if crate::set::shown("search_path").is_some_and(|text| text.trim().is_empty()) {
+        return vec![];
+    }
     match current(lake, scope) {
         Some(p) => p.entries.iter().filter(|(d, _)| *d == p.here).map(|(_, s)| s.clone()).collect(),
         None => vec![PUBLIC.into()],
@@ -262,6 +266,37 @@ fn printed(text: &str, was: &str, places: Places) -> Places {
         true => places,
         false if crate::context::already(text).is_some() => places.and(Places::Tree),
         false => Places::Lost,
+    }
+}
+
+/// Stored views' queries as Postgres shows them to a session whose path hasn't public: what they name of public, which they are
+/// stored without, said `public.t`. pg_dump reads them so, and what restores its dump has no path either. `made`: the
+/// routines and types public has, by which one's name is told from a function of the engine's.
+pub(crate) struct Whole<'a> {
+    path: Path,
+    skip: HashSet<String>,
+    world: World,
+    scope: &'a Scope,
+}
+
+impl<'a> Whole<'a> {
+    pub(crate) fn new(lake: &Lake, routines: impl Iterator<Item = String>, types: impl Iterator<Item = String>, scope: &'a Scope) -> Whole<'a> {
+        let path = Path::plain(&lake_name(lake));
+        let names = routines.map(|n| (Fam::Routine, n)).chain(types.map(|n| (Fam::Type, n))).map(|(fam, n)| (fam, path.here.clone(), n)).collect();
+        Whole { skip: HashSet::new(), world: World { names, ..World::default() }, path, scope }
+    }
+
+    /// `sql` said so; as it is where nothing in it is public's, or where it isn't read.
+    pub(crate) fn said(&self, sql: &str) -> String {
+        let Some((mut stmts, _)) = parse_text(sql) else { return sql.to_string() };
+        let mut walk = Walk { whole: true, view: true, ..Walk::new(&self.path, &self.skip, Some(&self.world), self.scope) };
+        for s in stmts.iter_mut() {
+            let _ = crate::walk::visit_mut(s, &mut walk);
+        }
+        match &stmts[..] {
+            [one] if walk.changed => crate::text::sql(one),
+            _ => sql.to_string(),
+        }
     }
 }
 
@@ -698,6 +733,7 @@ struct Walk<'a> {
     wanted: Vec<(Fam, String)>,
     changed: bool,
     view: bool,               // inside a stored view's query: its current_* stay, worked out as each reader reads it (`currents`)
+    whole: bool,              // this lake's public is written too, which a name is otherwise without (`Whole`)
 }
 
 impl<'a> Walk<'a> {
@@ -705,7 +741,17 @@ impl<'a> Walk<'a> {
         let (tables, views) = crate::temp::listed();
         let sent = crate::query::SENT.try_with(|t| t.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()).unwrap_or_default();
         let temp = tables.into_iter().map(|(n, _)| n).chain(views.into_iter().map(|(n, _)| n)).chain(sent).collect();
-        Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, view: false }
+        Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, view: false, whole: false }
+    }
+
+    /// The parts to write in front of a name (`resolve`), if any.
+    fn prefix(&self, w: &World, fam: Fam, parts: &[String], creating: bool) -> Option<Vec<String>> {
+        let prefix = resolve(self.path, w, fam, parts, creating)?;
+        match (prefix.is_empty(), self.whole) {
+            (true, true) => Some(vec![PUBLIC.to_string()]),
+            (true, false) => None,
+            _ => Some(prefix),
+        }
     }
 
     /// Names a name the path never changes: a CTE, a temporary table, a table sent with the request
@@ -732,7 +778,7 @@ impl<'a> Walk<'a> {
             self.wanted.extend(one_name(fam, &parts));
             return false;
         };
-        let Some(prefix) = resolve(self.path, w, fam, &parts, creating).filter(|p| !p.is_empty()) else { return false };
+        let Some(prefix) = self.prefix(w, fam, &parts, creating) else { return false };
         name.0.splice(0..0, prefix.iter().map(|p| part(p)));
         self.changed = true;
         true
@@ -801,7 +847,7 @@ impl<'a> Walk<'a> {
         match self.world {
             None => self.wanted.extend(one_name(Fam::Relation, &parts)),
             Some(w) => {
-                if let Some(prefix) = resolve(self.path, w, Fam::Relation, &parts, false).filter(|p| !p.is_empty()) {
+                if let Some(prefix) = self.prefix(w, Fam::Relation, &parts, false) {
                     let full = format!("{}.{s}", qualified(&prefix));
                     *s = full;
                     self.changed = true;
