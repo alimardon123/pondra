@@ -116,6 +116,8 @@ GROUP BY region, day ORDER BY region, day
 SQL
 ```
 
+The columns of CSV and JSON files are guessed from their first 1,000 rows (and first 16 files). A later CSV value that doesn't fit is refused; a JSON key that first comes later is left out, and a fraction in a column of whole numbers is cut. Name such a column: `types => {'note': 'VARCHAR'}`, or every one with `columns`.
+
 <Aside type="caution">
 A `*` in the middle of a path (`export/orders/*/*.parquet`) matches nothing yet. Use `**`:
 `export/orders/**/*.parquet`.

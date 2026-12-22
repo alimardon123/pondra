@@ -512,7 +512,7 @@ async fn retyped_meta(spec: &Spec) -> Result<Option<TableMeta>> {
         return Ok(None);
     }
     let Ok(schema) = listed.schema() else { return Ok(None) };
-    let schema = crate::ext_names::retyped(&schema, &types)?;
+    let schema = crate::ext_names::retyped(&schema, &types, spec.format == "json")?;
     Ok(Some({ let mut entry = TableMeta::with_columns(crate::ext_names::named(schema.fields())); entry.files = listed.files; entry.ext = Some(spec.clone()); entry }))
 }
 

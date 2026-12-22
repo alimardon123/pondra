@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use datafusion::common::{parsers::CompressionTypeVariant, GetExt};
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
 use datafusion::datasource::file_format::{csv::CsvFormat, json::JsonFormat, parquet::ParquetFormat, FileFormat};
-use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::SessionState;
 use datafusion::object_store::{ObjectMeta, ObjectStore};
@@ -88,7 +88,7 @@ pub fn table(t: &TableFactor, formats: &[FormatAdded]) -> Result<Option<String>>
     }
     let known: Vec<&str> = match (format, added) {
         ("csv", _) => [CSV_OPTIONS, LISTING_OPTIONS, &["types", "compression"][..]].concat(),
-        ("json", _) => [LISTING_OPTIONS, &["compression"][..]].concat(),
+        ("json", _) => [LISTING_OPTIONS, &["types", "compression"][..]].concat(),
         (_, Some(a)) => LISTING_OPTIONS.iter().copied().chain(a.options.iter().map(String::as_str)).collect(),
         (f, None) => crate::table_formats::named(f).map_or_else(|| LISTING_OPTIONS.to_vec(), |t| t.options.to_vec()),
     };
@@ -621,16 +621,21 @@ fn merged(each: Vec<Schema>) -> Result<SchemaRef> {
     }
 }
 
-/// The schema with the types `types` names replaced (`read_csv`'s `types`): the other columns stay as inferred. A name
-/// the files don't have is refused, naming it and the columns they have.
-pub fn retyped(schema: &SchemaRef, types: &[(String, DataType)]) -> Result<SchemaRef> {
+/// The schema with the types `types` names replaced (`read_csv`'s and `read_json`'s `types`): the other columns stay as
+/// inferred. A name the files don't have is refused, naming it and the columns they have, unless `later`: a JSON key may
+/// first come after the sample, so it is added with its type.
+pub fn retyped(schema: &SchemaRef, types: &[(String, DataType)], later: bool) -> Result<SchemaRef> {
     let mut fields: Vec<FieldRef> = schema.fields().iter().cloned().collect();
     for (name, t) in types {
-        let Some(field) = fields.iter_mut().find(|f| f.name() == name) else {
+        let Some(at) = fields.iter().position(|f| f.name() == name) else {
+            if later {
+                fields.push(Arc::new(Field::new(name, t.clone(), true)));
+                continue;
+            }
             let columns: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
             return Err(crate::codes::coded("42703", format!("types names {name}, which the files don't have: their columns are {}", columns.join(", "))));
         };
-        *field = Arc::new(field.as_ref().clone().with_data_type(t.clone()));
+        fields[at] = Arc::new(fields[at].as_ref().clone().with_data_type(t.clone()));
     }
     Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
 }
@@ -861,7 +866,7 @@ pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec
     };
     // `types => {'zip': 'VARCHAR'}` (`read_csv`, DuckDB's): the named columns are read as those types, the rest as inferred.
     let schema = match types {
-        Some(types) => retyped(&schema, types)?,
+        Some(types) => retyped(&schema, types, spec.format == "json")?,
         None => schema,
     };
     let mut columns = named(declared.as_deref().unwrap_or(&schema.fields()[..]));
@@ -940,6 +945,30 @@ mod tests {
             }
             assert_eq!(seen, ["zz"], "{name}");
         }
+    }
+
+    /// A JSON key `types` names, which the sample doesn't show (it first comes after the first 1,000 rows), is a column of its
+    /// own with that type, and its value is read.
+    #[tokio::test]
+    async fn a_json_key_named_in_types_is_read_though_the_sample_lacks_it() {
+        use datafusion::arrow::array::StringArray;
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut json: String = (1..=1500).map(|i| format!("{{\"id\": {i}}}\n")).collect();
+        json.push_str("{\"id\": 1500, \"late\": \"zz\"}\n");
+        store.put(&Path::from("l/key.json"), PutPayload::from(bytes::Bytes::from(json))).await.unwrap();
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
+        let spec = Spec { urls: vec!["mem:///l/key.json".to_string()], format: "json".to_string(), options: BTreeMap::new() };
+        let types = [("late".to_string(), DataType::Utf8)];
+        let (columns, files) = files_table(&ctx.state(), &spec, None, &[], Some(&types[..]), |_| None).await.unwrap();
+        let schema = crate::answer::schema(&columns).unwrap();
+        let batches = read(&ctx, &files.iter().collect::<Vec<_>>(), &schema, &spec).await.unwrap().collect().await.unwrap();
+        let mut seen: Vec<String> = vec![];
+        for b in &batches {
+            let late = b.column_by_name("late").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+            seen.extend((0..late.len()).filter(|&i| late.is_valid(i)).map(|i| late.value(i).to_string()));
+        }
+        assert_eq!(seen, ["zz"]);
     }
 
     /// A file whose name holds `%`, `#`, `?`, `[` or `*` is read by that name: a listed file's URL is read as the file, not
@@ -1121,12 +1150,14 @@ mod tests {
     #[test]
     fn types_replace_the_named_columns_and_refuse_a_name_the_files_lack() {
         let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("zip", DataType::Int64, true), Field::new("n", DataType::Int64, true)]));
-        let typed = retyped(&schema, &[("zip".to_string(), DataType::Utf8)]).unwrap();
+        let typed = retyped(&schema, &[("zip".to_string(), DataType::Utf8)], false).unwrap();
         let kinds: Vec<(&str, DataType)> = typed.fields().iter().map(|f| (f.name().as_str(), f.data_type().clone())).collect();
         assert_eq!(kinds, [("zip", DataType::Utf8), ("n", DataType::Int64)]);
         assert_eq!(schema.field(0).data_type(), &DataType::Int64, "the schema it was given is as it was");
-        let err = retyped(&schema, &[("nope".to_string(), DataType::Utf8)]).unwrap_err();
+        let err = retyped(&schema, &[("nope".to_string(), DataType::Utf8)], false).unwrap_err();
         assert_eq!(err.to_string(), "types names nope, which the files don't have: their columns are zip, n");
+        let later = retyped(&schema, &[("nope".to_string(), DataType::Utf8)], true).unwrap();
+        assert_eq!(later.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["zip", "n", "nope"]);
     }
 
     /// A CSV read with its text column as text and its integer column as an integer keeps `007`, and a value the integer
@@ -1275,6 +1306,6 @@ mod tests {
         assert_eq!(crate::codes::of(&format_of("x.txt", &[]).unwrap_err()), "22023");
         assert_eq!(crate::codes::of(&name_options("parquet", "x.parquet.gz").unwrap_err()), "22023");
         let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
-        assert_eq!(crate::codes::of(&retyped(&schema, &[("zip".into(), DataType::Utf8)]).unwrap_err()), "42703");
+        assert_eq!(crate::codes::of(&retyped(&schema, &[("zip".into(), DataType::Utf8)], false).unwrap_err()), "42703");
     }
 }
