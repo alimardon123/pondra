@@ -253,6 +253,9 @@ impl Lists {
         let size = cast(&size.to_array(n)?, &DataType::Int64)?;
         let size = size.as_primitive::<Int64Type>();
         let sizes: Int64Array = (0..n).map(|i| Some(if size.is_valid(i) { size.value(i) } else { 0 })).collect();
+        if sizes.values().iter().any(|&s| s < 0) {
+            return Err(refused("22003", format!("{}: a size must not be negative", self.name)));
+        }
         args.args[1] = ColumnarValue::Array(Arc::new(sizes));
         fits(&self.name, &args.args, n)?;
         self.inner.invoke_with_args(args)?.into_array(n)

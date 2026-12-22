@@ -170,8 +170,19 @@ fn coerce_remove(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
     Ok(vec![DataType::new_list(u.clone(), true), u])
 }
 
+/// A count or a bound must be a whole number: an integer, or an untyped NULL or text (which reads as one). Anything else
+/// is refused as Postgres refuses a call with no such function (42883), so `1.5` is not rounded to 2.
+fn whole(t: &DataType, name: &str, all: &[DataType]) -> anyhow::Result<()> {
+    if t.is_null() || t == &DataType::Utf8 || t.is_integer() {
+        return Ok(());
+    }
+    let names: Vec<String> = all.iter().map(|t| t.to_string()).collect();
+    Err(coded("42883", format!("function {name}({}) does not exist", names.join(", "))))
+}
+
 fn coerce_trim(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
-    let [a, _] = arity::<2>(t, "trim_array")?;
+    let [a, n] = arity::<2>(t, "trim_array")?;
+    whole(&n, "trim_array", t)?;
     Ok(vec![list_type(&a, "trim_array", t)?, DataType::Int64])
 }
 
@@ -209,7 +220,10 @@ fn coerce_prepend(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
 fn coerce_length(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
     match t {
         [a] => Ok(vec![list_type(a, "array_length", t)?]),
-        [a, _] => Ok(vec![list_type(a, "array_length", t)?, DataType::Int64]),
+        [a, n] => {
+            whole(n, "array_length", t)?;
+            Ok(vec![list_type(a, "array_length", t)?, DataType::Int64])
+        }
         _ => Err(coded("42883", format!("function array_length takes 1 or 2 arguments, not {}", t.len()))),
     }
 }
@@ -230,21 +244,7 @@ fn coerce_fill(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
     }
     let mut out = vec![v];
     for d in &t[1..] {
-        let integer = matches!(
-            d,
-            DataType::Null
-                | DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-        );
-        if !integer {
-            return Err(coded("42883", format!("function array_fill({}) does not exist", d)));
-        }
+        whole(d, "array_fill", t)?;
         out.push(DataType::Int64);
     }
     Ok(out)
@@ -427,6 +427,10 @@ fn dim(l: &ListArray, row: usize, d: usize) -> Option<usize> {
 /// The deepest dimension a row has, of the list's type.
 fn depth_of(l: &ListArray) -> usize { list_ndims(l.data_type()) as usize }
 
+/// Whether row `row` has a dimension at every depth up to `depth`. An array with an empty item at some depth has none
+/// (Postgres's zero-dimensional array), so its length, dimensions and count are NULL.
+fn complete(l: &ListArray, row: usize, depth: usize) -> bool { (1..=depth).all(|d| dim(l, row, d).is_some()) }
+
 fn body_length(args: &[ArrayRef], n: usize) -> anyhow::Result<ArrayRef> {
     let l = list_arg(&args[0])?;
     if args.len() == 1 {
@@ -434,13 +438,14 @@ fn body_length(args: &[ArrayRef], n: usize) -> anyhow::Result<ArrayRef> {
         return Ok(Arc::new((0..n).map(|i| (!l.is_null(i)).then(|| l.value_length(i) as i64)).collect::<Int64Array>()));
     }
     let d = args[1].as_primitive::<Int64Type>();
+    let depth = depth_of(l);
     let out: Int32Array = (0..n)
         .map(|i| {
             if l.is_null(i) || d.is_null(i) || d.value(i) < 1 {
                 return None;
             }
             let dv = usize::try_from(d.value(i)).ok()?;
-            dim(l, i, dv).and_then(|v| i32::try_from(v).ok())
+            dim(l, i, dv).filter(|_| complete(l, i, depth)).and_then(|v| i32::try_from(v).ok())
         })
         .collect();
     Ok(Arc::new(out))
@@ -466,18 +471,7 @@ fn body_trim(args: &[ArrayRef]) -> anyhow::Result<ArrayRef> {
 fn body_ndims(a: &ArrayRef, n: usize) -> anyhow::Result<ArrayRef> {
     let l = list_arg(a)?;
     let depth = depth_of(l);
-    let out: Int32Array = (0..n)
-        .map(|i| {
-            let mut best = None;
-            for d in 1..=depth {
-                if dim(l, i, d).is_none() {
-                    break;
-                }
-                best = Some(d as i32);
-            }
-            best
-        })
-        .collect();
+    let out: Int32Array = (0..n).map(|i| complete(l, i, depth).then_some(depth as i32)).collect();
     Ok(Arc::new(out))
 }
 
@@ -487,20 +481,17 @@ fn body_dims(a: &ArrayRef, n: usize) -> anyhow::Result<ArrayRef> {
     let mut out = StringBuilder::new();
     let mut s = String::new();
     for i in 0..n {
+        if !complete(l, i, depth) {
+            out.append_null();
+            continue;
+        }
         s.clear();
         for d in 1..=depth {
-            match dim(l, i, d) {
-                Some(len) => {
-                    let _ = write!(s, "[1:{len}]");
-                }
-                None => break,
+            if let Some(len) = dim(l, i, d) {
+                let _ = write!(s, "[1:{len}]");
             }
         }
-        if s.is_empty() {
-            out.append_null();
-        } else {
-            out.append_value(&s);
-        }
+        out.append_value(&s);
     }
     Ok(Arc::new(out.finish()))
 }

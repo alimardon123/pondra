@@ -277,3 +277,25 @@ SELECT year((SELECT max(d) FROM some_lists)) AS y FROM some_lists s JOIN some_li
 
 statement ok
 DROP TABLE some_lists;
+
+# An array with an empty item at some depth has no dimensions, so its ndims, dims and length are NULL
+query TTT
+SELECT array_ndims(ARRAY[ARRAY[]::int[]])::text, array_dims(ARRAY[ARRAY[]::int[]])::text, array_length(ARRAY[ARRAY[]::int[]], 1)::text
+----
+NULL NULL NULL
+
+# A count or a bound is a whole number: a fraction is refused, not rounded, and a text literal reads as a number
+statement error 42883 does not exist
+SELECT trim_array(ARRAY[1, 2, 3], 1.5)
+
+statement error 42883 does not exist
+SELECT array_length(ARRAY[1, 2], 1.5)
+
+query T
+SELECT trim_array(ARRAY[1, 2, 3], '1')::text
+----
+{1,2}
+
+# A list resize to a negative size is refused
+statement error 22003 must not be negative
+SELECT list_resize([1, 2, 3], -1)
