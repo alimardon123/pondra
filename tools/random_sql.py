@@ -248,7 +248,7 @@ def pondra(port, sql, spread=False):
 def main():
     rnd = random.Random(A.seed)
     g = Gen(rnd, random.Random(f"extra {A.seed}"))
-    nested = Nested(random.Random(f"nested {A.seed}"), None)  # (its own draws, as `Sets`' below)
+    nested = Nested(random.Random(f"nested {A.seed}"), random.Random(f"extra nested {A.seed}"))  # (its own draws, as `Sets`' below)
     if A.texts:  # (the queries' texts alone, a JSON string a line: `parsed::tests::random_queries_print_as_they_mean`)
         made = 0
         while made < A.texts:
