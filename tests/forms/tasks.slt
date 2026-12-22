@@ -1,0 +1,10 @@
+# A task's own records: a schedule Pondra can't read or that never comes is 22023 at CREATE (not a server error), and
+# the schedule's words say what it takes (runs.rs `task`).
+statement error 22023 SCHEDULE
+CREATE TASK tk_bad SCHEDULE 'every now' AS SELECT 1
+
+statement error 22023 SCHEDULE
+CREATE TASK tk_day SCHEDULE 'cron 0 0 99 * * UTC' AS SELECT 1
+
+statement error 22023 never comes
+CREATE TASK tk_never SCHEDULE 'cron 0 0 30 2 * UTC' AS SELECT 1

@@ -824,8 +824,11 @@ pub fn task(p: &mut Parser, sql: &str) -> Result<(String, Task)> {
     if crate::routines::word(p, "schedule") {
         let _ = p.consume_token(&Token::Eq);
         task.schedule = crate::routines::text_of(p)?.context("the schedule is a string: SCHEDULE '5 minutes'")?;
-        let e = every(&task.schedule)?;
-        ensure!(next_after(&e, now_ms()) != u64::MAX, "{:?} never comes: no day in the next 25 years has it", task.schedule);
+        // (a schedule the user wrote wrong is 22023, not a server error: what it takes is in the message)
+        let e = every(&task.schedule).map_err(|e| crate::codes::coded("22023", format!("SCHEDULE: {e:#}")))?;
+        if next_after(&e, now_ms()) == u64::MAX {
+            return Err(crate::codes::coded("22023", format!("SCHEDULE {:?} never comes: no day in the next 25 years has it", task.schedule)));
+        }
     } else if crate::routines::word(p, "after") {
         loop {
             task.after.push(crate::text::object(&p.parse_object_name(false)?));
@@ -1008,7 +1011,7 @@ pub async fn execute_task(lake: &Lake, name: &str, params: HashMap<String, serde
     ensure!(lake.cat.get::<Task>(&task_key(&name)).await?.is_some(), "no task {name}");
     let last = lake.cat.get::<Tick>(&tick_key(&name)).await?;
     if let Some(t) = last.as_ref().filter(|t| !t.done) {
-        bail!("task {name} is running (run task-{name}-{}): EXECUTE TASK once it ends", t.at);
+        return Err(crate::codes::coded("55006", format!("task {name} is running (run task-{name}-{}): EXECUTE TASK once it ends", t.at)));
     }
     let at = now_ms().max(last.map_or(0, |t| t.at + 1));
     // (the leader's own context, as `create_task`'s: a forwarded EXECUTE is none of the owner's)
