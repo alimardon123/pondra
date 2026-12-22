@@ -1692,8 +1692,8 @@ mod tests {
         wire.close();
     }
 
-    /// A Bind that says some of its values' formats, or some of its columns', and not all is refused (08P01): one says none,
-    /// one for them all, or each.
+    /// A Bind that says some of its values' formats, or some of its columns', and not all is refused (08P01), with a Describe
+    /// before it or not: one says none, one for them all, or each. A statement that answers no rows takes any number.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_bind_with_too_few_formats_is_refused() {
@@ -1705,7 +1705,10 @@ mod tests {
             (vec![query("BEGIN")], "C BEGIN, Z T"),
             (vec![parse("", "SELECT $1::int, $2::int, $3::int", &[]), ('B', values), execute("", 0), SYNC], "1, E 08P01, Z E"),
             (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
-            (vec![parse("", "SELECT 1, 2, 3", &[]), ('B', columns), execute("", 0), SYNC], "1, E 08P01, Z I"),
+            (vec![parse("", "SELECT 1, 2, 3", &[]), ('B', columns.clone()), execute("", 0), SYNC], "1, E 08P01, Z I"),
+            (vec![parse("", "SELECT 1, 2, 3", &[]), ('D', b"S\0".to_vec()), ('B', columns.clone()), SYNC], "1, t, T, E 08P01, Z I"),
+            (vec![parse("", "SELECT 1, 2", &[]), ('B', columns.clone()), execute("", 0), SYNC], "1, 2, D 1, C SELECT 1, Z I"),
+            (vec![parse("", "SET statement_timeout = 0", &[]), ('B', columns), execute("", 0), SYNC], "1, 2, C SET, Z I"),
         ]).await;
         wire.close();
     }

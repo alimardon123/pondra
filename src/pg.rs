@@ -1039,7 +1039,7 @@ impl Backend {
     /// error, an ErrorResponse after them, never as if whole; a suspended portal holds it between Executes.
     fn streamed(&self, answer: crate::answer::Answer, shape: &crate::pg_types::Shape, format: &Format) -> (QueryResponse, crate::answer::Ended) {
         let schema = self.as_told(crate::pg_types::typed(&answer.schema, shape));
-        let (info, types) = fields(&schema, &|i| format.format_for(i));
+        let (info, types) = fields(&schema, &|i| format_of(format, i));
         let (each, marked, failed) = (info.clone(), schema.fields().clone(), self.err());
         let ended = crate::answer::Ended::default();
         let rows = futures::StreamExt::flat_map(answer.batches_then(ended.clone()), move |b| {
@@ -1569,7 +1569,7 @@ fn show_column(sql: &str) -> Option<(String, String)> {
 /// Result rows, each column as the Postgres type closest to its Arrow type — encoded a batch at a
 /// time, as the client takes them.
 fn rows(schema: &Schema, batches: Vec<RecordBatch>, format: &Format) -> PgWireResult<QueryResponse> {
-    let (info, types) = fields(schema, &|i| format.format_for(i));
+    let (info, types) = fields(schema, &|i| format_of(format, i));
     let (each, marked) = (info.clone(), schema.fields().clone());
     let rows = batches.into_iter().flat_map(move |b| each_row(&b, &marked, &types, |cols, i| {
         let mut row = DataRowEncoder::new(each.clone());
@@ -2687,6 +2687,7 @@ impl ExtendedQueryHandler for Backend {
         let portal_name = message.portal_name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
         match client.portal_store().get_statement(statement_name) {
             Some(Entry::Value(statement)) => {
+                self.formats_fit(&statement, &message).await?;
                 let bound = StoredStatement::new(statement.id.clone(), statement.statement.portal(), statement.parameter_types.clone());
                 client.portal_store().put_portal(Arc::new(Portal::try_new(&message, Arc::new(bound))?))
             }
@@ -2845,6 +2846,33 @@ impl Backend {
         };
         client.feed(last).await?;
         Ok(())
+    }
+
+    /// Refuses a Bind of `stmt` that says two or more formats of its values, or of its columns, and not each one's (08P01), as
+    /// Postgres does: none, and one for them all, fit any number. Its columns are those its client was told; a Bind that says
+    /// several with no Describe before it is rare, and they are worked out for it. A statement that answers no rows takes any.
+    async fn formats_fit(&self, stmt: &StoredStatement<Prepared>, bind: &Bind) -> PgWireResult<()> {
+        let (formats, values) = (bind.parameter_format_codes.len(), bind.parameters.len());
+        if formats > 1 && formats != values {
+            return Err(error("08P01", format!("bind message has {formats} parameter formats but {values} parameters")));
+        }
+        let formats = bind.result_column_format_codes.len();
+        if formats < 2 {
+            return Ok(());
+        }
+        let statement = &stmt.statement;
+        let columns = match statement.found.told() {
+            Some(told) => told.fields().len(),
+            None if statement.answers_none() => 0,
+            None => {
+                let said = Box::pin(self.said_of(stmt)).await;
+                self.noted(&statement.sql, said).await?.1.len()
+            }
+        };
+        match columns == 0 || columns == formats {
+            true => Ok(()),
+            false => Err(error("08P01", format!("bind message has {formats} result formats but query has {columns} columns"))),
+        }
     }
 
     /// Is `sql` a key lookup this connection's user may read (`serve::point`)? Its plan is worked out once for its text,
@@ -3278,9 +3306,18 @@ where
     client.portal_store().put_portal(Arc::new(Portal::new_cursor(cursor, statement)));
 }
 
+/// The format a client asked for column `i` in: a text where it said some columns' formats and not this one's. (A Bind that says
+/// too few is refused, `formats_fit`; a run may answer more columns than were counted there, and pgwire's own look panics.)
+fn format_of(format: &Format, i: usize) -> FieldFormat {
+    match format {
+        Format::Individual(codes) => codes.get(i).map_or(FieldFormat::Text, |code| FieldFormat::from(*code)),
+        all => all.format_for(i),
+    }
+}
+
 /// A result's columns as Postgres describes them: each one's type, in the format the client asked for.
 fn described(schema: &Schema, format: &Format) -> Vec<FieldInfo> {
-    schema.fields().iter().enumerate().map(|(i, f)| info(f, field_type(f, format.format_for(i)).0, format.format_for(i))).collect()
+    schema.fields().iter().enumerate().map(|(i, f)| info(f, field_type(f, format_of(format, i)).0, format_of(format, i))).collect()
 }
 
 /// `PONDRA_DEBUG_PG=1`: each statement as it runs, on stderr. Read once, as `trace`.
