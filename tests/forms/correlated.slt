@@ -1587,3 +1587,93 @@ SELECT x FROM ct t WHERE x::smallint IN (SELECT u.y FROM cu u WHERE u.y > 0 AND 
 1
 2
 2
+
+# ANY and ALL over a subquery whose column has the outer column's own name: `x` inside is the subquery's
+statement ok
+CREATE TABLE qt (x BIGINT, g BIGINT)
+
+statement ok
+INSERT INTO qt VALUES (1, 1), (2, 1), (3, 2), (NULL, 3)
+
+query I
+SELECT x FROM qt WHERE x = ANY (SELECT x FROM qt WHERE g = 2) ORDER BY 1
+----
+3
+
+query I
+SELECT x FROM qt WHERE qt.x = ANY (SELECT qt.x FROM qt WHERE qt.g = 1) ORDER BY 1
+----
+1
+2
+
+query I
+SELECT x FROM qt WHERE x <> ALL (SELECT x FROM qt WHERE g = 1) ORDER BY 1
+----
+3
+
+query I
+SELECT x FROM qt WHERE x <> ALL (SELECT x FROM qt WHERE g <> 1) ORDER BY 1
+----
+
+query I
+SELECT x FROM qt WHERE x > ALL (SELECT x FROM qt WHERE g = 1) ORDER BY 1
+----
+3
+
+query I
+SELECT x FROM qt WHERE x >= ANY (SELECT x FROM qt WHERE g = 2) ORDER BY 1
+----
+3
+
+query I
+SELECT x FROM qt WHERE x + 1 = ANY (SELECT x FROM qt) ORDER BY 1
+----
+1
+2
+
+query I
+SELECT x FROM qt WHERE x < ANY (SELECT x FROM qt WHERE g = 2) AND x > ALL (SELECT 0) ORDER BY 1
+----
+1
+2
+
+query IBBBBB
+SELECT x, x = ANY (SELECT x FROM qt WHERE g = 2) AS e, x > ALL (SELECT x FROM qt WHERE g = 1) AS a, x < ANY (SELECT x FROM qt) AS l, x <> ALL (SELECT x FROM qt WHERE g = 3) AS n, x <> ANY (SELECT x FROM qt WHERE g = 1) AS d FROM qt ORDER BY 1
+----
+1 false false true NULL true
+2 false false true NULL true
+3 true true NULL NULL true
+NULL NULL NULL NULL NULL NULL
+
+query II
+SELECT g, max(x) AS m FROM qt GROUP BY g HAVING max(x) = ANY (SELECT x FROM qt WHERE g = 2) OR max(x) < ALL (SELECT x FROM qt WHERE g = 2) ORDER BY 1
+----
+1 2
+2 3
+
+# NULL where no row says otherwise, and the answers over no rows
+query IBBBB
+SELECT x, x = ANY (SELECT x FROM qt WHERE g > 9) AS e, x <> ALL (SELECT x FROM qt WHERE g > 9) AS n, x > ANY (SELECT x FROM qt WHERE g > 9) AS a, x > ALL (SELECT x FROM qt WHERE g > 9) AS l FROM qt ORDER BY 1
+----
+1 false true false true
+2 false true false true
+3 false true false true
+NULL false true false true
+
+# One inside another, and one of the outer row's
+query I
+SELECT x FROM qt WHERE x > ANY (SELECT x FROM qt WHERE x > ALL (SELECT x FROM qt WHERE x < 2)) ORDER BY 1
+----
+3
+
+query I
+SELECT x FROM qt a WHERE x >= ALL (SELECT x FROM qt WHERE qt.g = a.g) ORDER BY 1
+----
+2
+3
+
+query I
+SELECT x FROM qt a WHERE x < ANY (SELECT x FROM qt WHERE qt.g = a.g) ORDER BY 1
+----
+1
+
