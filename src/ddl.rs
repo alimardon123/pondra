@@ -1230,7 +1230,7 @@ pub(crate) const TAKEN: &str = "42P04";
 /// A new lake at `dir` (a clone's, a restore's) that failed with `e`: what was half made there goes, and true. False, and it
 /// all stays, where it may be a whole one: another was made there first (`TAKEN`), or only the answer was lost, and what makes
 /// it may have finished or be at it still (deleted under it, a lake would stand with files missing). 12-22 hunt G5.
-pub(crate) async fn unmade(dir: &str, reaches: Option<&crate::reaches::Reaches>, e: anyhow::Error) -> (anyhow::Error, bool) {
+pub(crate) async fn never_was(dir: &str, reaches: Option<&crate::reaches::Reaches>, e: anyhow::Error) -> (anyhow::Error, bool) {
     if crate::codes::of(&e) == TAKEN {
         return (e, false);
     }
@@ -1262,6 +1262,7 @@ pub async fn delete_lake(dir: &str, reaches: Option<&crate::reaches::Reaches>) -
         }
         true => {
             use futures::{StreamExt, TryStreamExt};
+            use object_store::ObjectStoreExt;
             let mark = object_store::path::Path::from(crate::undrop::LAKE_MARK);
             let listed = store.list(None).map_ok(|o| o.location).try_filter(|p| std::future::ready(*p != mark)).boxed();
             store.delete_stream(listed).try_collect::<Vec<_>>().await.with_context(|| format!("deleting {dir}"))?;
@@ -5427,11 +5428,11 @@ mod tests {
         let lost = |producer: &str| crate::log::Refusal { why: "leading it: killed".into(), lost: true }.told(producer).context("restoring");
         for stays in [crate::codes::coded(TAKEN, "a lake is there already"), lost("txn:"), lost("")] {
             let words = format!("{stays:#}");
-            let (e, gone) = unmade(&dir, None, stays).await;
+            let (e, gone) = never_was(&dir, None, stays).await;
             assert!(!gone && has_catalog(&dir, None).await.unwrap(), "{words}");
             assert!(format!("{e:#}").ends_with(&words), "{e:#}");
         }
-        let (e, gone) = unmade(&dir, None, crate::codes::coded("08006", "the backup's bucket went away").context("restoring")).await;
+        let (e, gone) = never_was(&dir, None, crate::codes::coded("08006", "the backup's bucket went away").context("restoring")).await;
         assert!(gone && !folder.exists(), "{e:#}: half made");
     }
 

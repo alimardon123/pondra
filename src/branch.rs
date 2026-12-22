@@ -342,7 +342,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
         Ok(v) => v,
         Err(e) => {
             // (nothing half made stays, neither the lake nor its pins; of one that may stand, both do)
-            let (e, gone) = crate::ddl::unmade(&dir, Some(&lake.node.reaches), e).await;
+            let (e, gone) = crate::ddl::never_was(&dir, Some(&lake.node.reaches), e).await;
             for (b, key) in pinned.into_iter().filter(|_| gone) {
                 let _ = unpin_in(lake, &b, &dir, key.as_deref()).await;
             }

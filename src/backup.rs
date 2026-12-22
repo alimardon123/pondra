@@ -302,7 +302,7 @@ pub async fn restore(from: &str, to: &str, at: Option<u64>, node: &std::sync::Ar
     let take = Take { source: from, pin: String::new(), retention_days: None, restore: true, at, fresh: true }; // (checked empty above)
     let out = Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take), None), node)).await;
     match out {
-        Err(e) => Err(crate::ddl::unmade(&to, reaches, e).await.0),
+        Err(e) => Err(crate::ddl::never_was(&to, reaches, e).await.0),
         made => made,
     }
 }
