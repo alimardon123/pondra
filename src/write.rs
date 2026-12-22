@@ -1055,7 +1055,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             }
             [ast::AlterTableOperation::SwapWith { table_name }] => Stmt::Ddl(vec![Ddl::Swap { name: object(&a.name), with: object(table_name) }]),
             // Snowflake's and Databricks' `ALTER TABLE t CLUSTER BY (a, b)`: `SET (cluster_by = 'a, b')`.
-            [ast::AlterTableOperation::ClusterBy { exprs }] => Stmt::SetOptions(object(&a.name), vec![("cluster_by".into(), exprs.iter().flat_map(cluster_names).collect::<Vec<_>>().join(", "))], false),
+            [ast::AlterTableOperation::ClusterBy { exprs }] => Stmt::SetOptions(object(&a.name), vec![("cluster_by".into(), crate::text::list_of(&exprs.iter().flat_map(cluster_names).collect::<Vec<_>>()))], false),
             // (an enforced PRIMARY KEY is how a table keeps its rows: the table is made again under it, `replace::add_key`)
             [ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }] if !crate::constraints::informational(&p.characteristics) => {
                 match p.columns.iter().map(|i| match &i.column.expr { ast::Expr::Identifier(c) => Some(ident(c)), _ => None }).collect::<Option<Vec<_>>>() {
@@ -1690,7 +1690,6 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
             if options.iter().any(|(k, _)| k == "table_format") {
                 return Err(crate::codes::coded("0A000", format!("ALTER TABLE {table} SET USING …: a table is given to another format by its own database's leader: run it from a node of that database that reaches its leader")));
             }
-            let list = |v: &str| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>();
             let mut taken = vec![];
             let mut off: Vec<String> = vec![];
             for (k, v) in options {
@@ -1700,7 +1699,7 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
                     continue; // (Postgres's own, for its heap: kept nowhere, as CREATE TABLE … WITH takes them)
                 }
                 match k.as_str() {
-                    "publish" | "cluster_by" => spec[k] = j!(list(v)),
+                    "publish" | "cluster_by" => spec[k] = j!(crate::text::names(v)),
                     "ttl" | "order_by" | "retention" | "file_format" if v.is_empty() => off.push(k.clone()), // (taken off: `create_table`; `RESET (ttl)` too, `about::read`)
                     "ttl" | "order_by" | "retention" | "file_format" => spec[k.as_str()] = j!(v),
                     "partition_by" => spec[k.as_str()] = j!(v), // ('' for none: `create_table`)
@@ -3042,7 +3041,10 @@ pub async fn seen_here(app: &crate::app::App) {
         }
         _ => {
             if let Ok(c) = async { r.checked()?.json::<u64>().await }.await {
-                holds(&app.lake, c, cap).await;
+                let behind = !holds(&app.lake, c, cap).await;
+                if !app.lake.node.behind.swap(behind, std::sync::atomic::Ordering::Relaxed) && behind {
+                    eprintln!("a write is in, and this node's reads don't have it after {} s: they wait for the leader's next flush past commits its stream missed", cap.as_secs());
+                }
             }
         }
     }
@@ -4015,6 +4017,21 @@ impl Request {
 }
 
 impl Request {
+    /// The producer its leader records it under, by which an answer lost is told (`log::ask_leader`): sent again under a job
+    /// its client named it lands once. Another engine's commit, a table made, or a DDL whose resend its leader wouldn't know
+    /// (`once_mark`) is one of its own.
+    fn producer(&self) -> String {
+        let job = match self {
+            Request::Files(f) => Some(f.job.clone()),
+            Request::Change(_, job, ..) => Some(job.clone()),
+            Request::Ddl(d, job) => job.clone().filter(|_| once_mark(job.as_deref(), d).is_some()),
+            Request::Txn(c) => return c.producer(),
+            Request::Flush(b) => return decode_flush(b.clone()).ok().and_then(|f| f.producer()).unwrap_or_default(),
+            Request::Table(..) | Request::Iceberg(_) | Request::Pointer(_) => None,
+        };
+        job.map_or_else(|| "txn:".into(), |job| format!("sql:{job}"))
+    }
+
     /// The request an older leader takes, when this one can't be carried out whole there: a DDL sent with its job goes
     /// without it (the older leader doesn't know the job, so it runs the DDL as it always did, with no mark). None: nothing older.
     pub(crate) fn older(&self) -> Option<Request> {
@@ -4544,13 +4561,13 @@ async fn across(dir: &str, r: &crate::reaches::Reach, req: Option<Request>, node
 
 pub async fn post(node: &NodeState, addr: &str, r: &Request) -> Result<Value> { post_as(node, addr, r, None).await }
 
-/// What a follower's request tells its leader of who made its rows (W1, `log::By`): `by` once the lake is at
-/// `format::AUTHORS`, whose every node's leader reads it; None before (or when the format can't be read), where a leader
-/// from before refuses whole a transaction's commit or a change that names one (`txn::Commit::sent`'s unknown field, a
-/// change's fourth part).
-pub(crate) async fn to_leader(lake: &Lake, by: Option<crate::log::By>) -> Option<crate::log::By> {
-    let at = by.is_some() && crate::format::of(&lake.cat).await.is_ok_and(|s| s.format >= crate::format::AUTHORS);
-    by.filter(|_| at)
+/// What a follower's request tells its leader beside its rows (who made them, W1, `log::By`; the table a transaction read
+/// them of, `txn::Reads::of`): `told` once the lake is at `format::AUTHORS`, whose every node's leader reads it; None before
+/// (or when the format can't be read), where a leader from before refuses whole a transaction's commit or a change that
+/// carries it (`txn::Commit::sent`'s unknown field, a change's fourth part).
+pub(crate) async fn to_leader<T>(lake: &Lake, told: Option<T>) -> Option<T> {
+    let at = told.is_some() && crate::format::of(&lake.cat).await.is_ok_and(|s| s.format >= crate::format::AUTHORS);
+    told.filter(|_| at)
 }
 
 /// `post`, naming the user a change is for to this lake's own leader, which runs it as them
@@ -4565,7 +4582,7 @@ async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>
     if let Some(user) = user {
         call = call.as_user(user);
     }
-    let res = crate::calls::call(node, addr, call).await?;
+    let res = crate::log::ask_leader(node, addr, call, || r.producer()).await?;
     if res.status == 401 {
         bail!("the leader at {addr} asks for a sign-in: set PONDRA_TOKEN to one of the lake's tokens ({})", res.text().await?);
     }

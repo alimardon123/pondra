@@ -245,7 +245,7 @@ pub async fn view_write(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::r
         }
     }
     match spec.options.get("hive_types") {
-        Some(h) => _ = options.insert("partition_by".into(), crate::write::declared(h).await?.iter().map(|f| f.name().clone()).collect::<Vec<_>>().join(",")), // (its folders' keys: a folder a value)
+        Some(h) => _ = options.insert("partition_by".into(), crate::text::list_of(&crate::write::declared(h).await?.iter().map(|f| f.name().clone()).collect::<Vec<_>>())), // (its folders' keys: a folder a value)
         None => ensure!(spec.options.get("hive_partitioning").is_none_or(|v| v == "false"), "INSERT INTO {name}: its folders' keys aren't declared (CREATE EXTERNAL TABLE {name} (…, day DATE) … PARTITIONED BY (day))"),
     }
     Ok(Some((rows, folder, options)))
@@ -1595,7 +1595,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
             options.insert("format".to_string(), f.value.to_lowercase());
         } else if p.parse_keywords(&[Keyword::PARTITIONED, Keyword::BY]) {
             match p.expect_token(&Token::LParen).and_then(|_| p.parse_comma_separated(|p| p.parse_identifier())).and_then(|l| p.expect_token(&Token::RParen).map(|_| l)) {
-                Ok(l) => _ = options.insert("partition_by".to_string(), l.iter().map(crate::text::ident).collect::<Vec<_>>().join(",")),
+                Ok(l) => _ = options.insert("partition_by".to_string(), crate::text::list_of(&l.iter().map(crate::text::ident).collect::<Vec<_>>())),
                 Err(e) => return invalid(e.to_string()),
             }
         } else if p.parse_keyword(Keyword::OPTIONS) {
@@ -1624,7 +1624,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
             let v = match p.peek_token().token {
                 Token::Comma | Token::RParen => "true".to_string(),
                 Token::LParen => match p.expect_token(&Token::LParen).and_then(|_| p.parse_comma_separated(|p| p.parse_identifier())).and_then(|l| p.expect_token(&Token::RParen).map(|_| l)) {
-                    Ok(l) => l.iter().map(|i| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() }).collect::<Vec<_>>().join(","), // (as SQL reads names)
+                    Ok(l) => crate::text::list_of(&l.iter().map(crate::text::ident).collect::<Vec<_>>()), // (as SQL reads names)
                     Err(e) => return invalid(e.to_string()),
                 },
                 _ => match p.next_token().token {
@@ -2264,6 +2264,17 @@ mod tests {
         assert_eq!(b.get_config_value(&key("aws_sse_kms_key_id")).as_deref(), Some(lakes));
         let none = crate::store::with_kms(AmazonS3Builder::new(), None);
         assert_eq!(none.get_config_value(&key("aws_sse_kms_key_id")), None);
+    }
+
+    /// COPY's folders, as either wording lists them, keep a column's name that holds a comma (12-22: cut in two).
+    #[test]
+    fn a_copys_partition_columns_are_the_names_written() {
+        for by in [r#"(FORMAT parquet, PARTITION_BY ("Reg,ion (EU)", Day))"#, r#"STORED AS parquet PARTITIONED BY ("Reg,ion (EU)", Day)"#] {
+            match crate::write::parse(&format!("COPY t TO 's3://b/out/' {by}")) {
+                Some(crate::write::Stmt::CopyTo(_, _, options)) => assert_eq!(crate::text::names(&options["partition_by"]), ["Reg,ion (EU)", "day"], "{by}"),
+                _ => panic!("{by}: not a COPY to a file"),
+            }
+        }
     }
 
     #[test]

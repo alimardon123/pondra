@@ -140,7 +140,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
             options.insert("compression".into(), c);
         }
     }
-    let partition: Vec<String> = options.get("partition_by").map(|p| p.split(',').map(|c| c.trim().to_string()).collect()).unwrap_or_default();
+    let partition: Vec<String> = options.get("partition_by").map(|p| crate::text::names(p)).unwrap_or_default();
     let target = Target { to: to.into(), format, partition, options };
     let mut kept = HashSet::new(); // (what the folder held before, and holds on)
     if target.folder() {

@@ -66,6 +66,8 @@ pub struct Faults {
     freezes: Mutex<Vec<String>>,
     /// What it met, in order.
     met: Mutex<Vec<String>>,
+    /// The next call to this path goes, and its answer is lost (`lose_answer`).
+    lost_path: Mutex<Option<String>>,
     /// How far away its bucket is: each call to it waits this long before it goes (`far`).
     far: Mutex<Duration>,
     /// Each call to the far bucket, with when it went: what a chain is made of (`trips`).
@@ -97,6 +99,7 @@ impl Faults {
             points: Default::default(),
             freezes: Default::default(),
             met: Default::default(),
+            lost_path: Default::default(),
             far: Default::default(),
             trips: Default::default(),
             clock_off_ms: Default::default(),
@@ -109,6 +112,12 @@ impl Faults {
 
     /// Calls of kind `op` meet `odds` from now on.
     pub fn set(&self, op: Op, odds: Odds) { lock(&self.odds).insert(op, odds); }
+
+    /// The answer of its next call to a member at `path` is lost: the call does what it asks there.
+    pub fn lose_answer(&self, path: &str) { *lock(&self.lost_path) = Some(path.to_string()); }
+
+    /// Is the answer `lose_answer` named still to be lost: no call has gone to its path since?
+    pub fn losing(&self) -> bool { lock(&self.lost_path).is_some() }
 
     /// Every kind of call meets `odds` from now on.
     pub fn everywhere(&self, odds: Odds) { Op::ALL.iter().for_each(|op| self.set(*op, odds)); }
@@ -219,6 +228,10 @@ impl Faults {
         if op != Op::Call && !far.is_zero() {
             lock(&self.trips).push((crate::clock::now(), format!("{op:?} {what}")));
             tokio::time::sleep(far).await; // (its round trip to the bucket: `far`)
+        }
+        if op == Op::Call && lock(&self.lost_path).take_if(|path| what.to_string().ends_with(path.as_str())).is_some() {
+            self.note(format!("{op:?} {what}: {:?}", Verdict::Lose));
+            return Verdict::Lose;
         }
         let Some(odds) = lock(&self.odds).get(&op).copied() else { return Verdict::Go };
         let (wait, verdict) = {
