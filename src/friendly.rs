@@ -659,18 +659,19 @@ fn glob_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
     }))
 }
 
-/// Whether the token ahead is Postgres's `#`, bitwise XOR, which binds as sqlparser binds `^`, `<<` and `>>`
-/// (`Precedence::Caret`, as it gives `#` in Postgres's dialect).
+/// Whether the token ahead is Postgres's `#`, bitwise XOR, which binds here as generic binds the word `XOR` it is written as
+/// (`xor_read`), just below `+` and `-`; `grouping.rs` then groups it among the other bit operators as Postgres does.
 fn xor_next(p: &Parser) -> Option<u8> {
     use datafusion::sql::sqlparser::dialect::Precedence;
-    matches!(p.peek_token_ref().token, Token::Sharp).then(|| GenericDialect {}.prec_value(Precedence::Caret))
+    matches!(p.peek_token_ref().token, Token::Sharp).then(|| GenericDialect {}.prec_value(Precedence::Xor))
 }
 
-/// `a # b` as the XOR DataFusion plans (`PGBitwiseXor`, its `BitwiseXor`).
+/// `a # b` as `a XOR b`, the bitwise XOR DataFusion plans and generic reads: a tree with `PGBitwiseXor` prints `#`, which
+/// generic refuses, so a view, a write or another node that read the statement's text refused it.
 fn xor_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
     let at = xor_next(p)?;
     p.next_token(); // (the `#`)
-    Some(p.parse_subexpr(at).map(|right| Expr::BinaryOp { left: Box::new(left.clone()), op: BinaryOperator::PGBitwiseXor, right: Box::new(right) }))
+    Some(p.parse_subexpr(at).map(|right| Expr::BinaryOp { left: Box::new(left.clone()), op: BinaryOperator::Xor, right: Box::new(right) }))
 }
 
 /// The regex a GLOB pattern means, against the whole text (`^(?s:` … `)$`, case counts): `*` any run, `?` one character,
@@ -5483,14 +5484,14 @@ mod tests {
 
     #[test]
     fn a_hash_is_a_bitwise_xor_and_a_tilde_a_bitwise_not() {
-        // (Postgres's `a # b`, which GenericDialect doesn't read, binding as `<<` does; and Postgres's and DuckDB's `~x`,
+        // (Postgres's `a # b`, which GenericDialect doesn't read, as `a XOR b`, which it does; and Postgres's and DuckDB's `~x`,
         // which DataFusion doesn't plan, as `pondra_bit_not(x)`)
         let read = |sql| crate::parsed::read(sql).unwrap();
         let stmts = read("SELECT 1 + 2 # 4 << 1");
         let Statement::Query(q) = &stmts[0] else { panic!("a query") };
         let SetExpr::Select(s) = &*q.body else { panic!("a select") };
         let SelectItem::UnnamedExpr(Expr::BinaryOp { left, op: BinaryOperator::PGBitwiseShiftLeft, .. }) = &s.projection[0] else { panic!("a shift: {s}") };
-        assert!(matches!(&**left, Expr::BinaryOp { op: BinaryOperator::PGBitwiseXor, left, .. } if matches!(&**left, Expr::BinaryOp { op: BinaryOperator::Plus, .. })), "{left}");
+        assert!(matches!(&**left, Expr::BinaryOp { op: BinaryOperator::Xor, left, .. } if matches!(&**left, Expr::BinaryOp { op: BinaryOperator::Plus, .. })), "{left}");
         let mut e = Parser::new(&GenericDialect {}).try_with_sql("~x + ~(y - 1)").unwrap().parse_expr().unwrap();
         let _ = crate::walk::visit_expressions_mut(&mut e, |e| {
             expression(e).unwrap();

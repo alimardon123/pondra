@@ -2931,7 +2931,7 @@ def serverless():
     def done(p):
         out, err = p.communicate(timeout=300)
         if p.returncode:
-            raise RuntimeError(err[-800:])
+            raise RuntimeError(f"pondra sql ended with {p.returncode}: {err[-800:] or 'it said nothing'}")
         return out.strip()
 
     def timed(q, job=None):

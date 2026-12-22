@@ -477,7 +477,9 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
             }
         }
     }
-    let Some(on) = on.into_iter().reduce(|a, b| ast::Expr::BinaryOp { left: Box::new(a), op: ast::BinaryOperator::And, right: Box::new(b) }) else { return Ok(false) };
+    if on.is_empty() {
+        return Ok(false);
+    }
     let _ = crate::walk::visit_mut(&mut *s, &mut Own { names: vec![], read: vec![], carry: &carry });
     for (i, j, rows) in made {
         match j {
@@ -485,10 +487,9 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
             Some(j) => s.from[i].joins[j].relation = rows,
         }
     }
-    s.selection = Some(match s.selection.take() {
-        Some(w) => ast::Expr::BinaryOp { left: Box::new(ast::Expr::Nested(Box::new(w))), op: ast::BinaryOperator::And, right: Box::new(on) },
-        None => on,
-    });
+    // (joined left to right, as the text of it reads: the tree is kept as its text's parse, `text::text_kept`)
+    let own = s.selection.take().map(|w| ast::Expr::Nested(Box::new(w)));
+    s.selection = own.into_iter().chain(on).reduce(|a, b| ast::Expr::BinaryOp { left: Box::new(a), op: ast::BinaryOperator::And, right: Box::new(b) });
     Ok(true)
 }
 

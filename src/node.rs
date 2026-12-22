@@ -216,7 +216,7 @@ pub struct Native {
     settings: crate::settings::Values, // (the node's, which the processes it starts are handed: `lead_elsewhere`)
     host: Option<Host>, // (who is told of its failures and restarts, and takes its lake's moves: `Options::host`)
     claims: Arc<crate::node_state::Claims>, // (the node's: its restart says in them that it is coming back, `restart_with`)
-    node: std::sync::OnceLock<std::sync::Weak<crate::node_state::NodeState>>, // (the node it is the lifecycle of: its restart lets its requests answer first)
+    node: std::sync::OnceLock<(std::sync::Weak<crate::node_state::NodeState>, crate::spawns::End)>, // (the node it is the lifecycle of: its restart lets its requests answer first; and that node's end, which outlives it: `retired`)
     handed: AtomicBool, // (a node beside it leads or follows now: its own trouble ends it alone, never the node its host runs now)
 }
 
@@ -229,18 +229,17 @@ pub(crate) fn native_with(guest: bool, settings: crate::settings::Values, host: 
     let claims = Arc::<crate::node_state::Claims>::default();
     let native = Arc::new(Native { guest, settings: settings.clone(), host, claims: claims.clone(), node: Default::default(), handed: Default::default() });
     let node = crate::node_state::NodeState::claiming(native.clone(), settings, claims, given);
-    let _ = native.node.set(Arc::downgrade(&node));
+    let _ = native.node.set((Arc::downgrade(&node), node.tasks.end()));
     node
 }
 
 impl Native {
     /// Is this node no longer the one its host runs? A node beside it leads or follows now (`handed`), or it was halted (its work ended:
     /// `Tasks::ended`; a connection's task of a door can outlive the halt, and meet a fenced catalog after the next start).
-    /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now.
-    fn retired(&self) -> bool {
-        // (a lifecycle whose node was never set is not retired: a test's Native; a node dropped or halted is)
-        self.handed.load(SeqCst) || self.node.get().is_some_and(|w| w.upgrade().is_none_or(|n| n.tasks.ended()))
-    }
+    /// Then its trouble ends it alone: its host is told nothing, which would stop or restart the node it runs now. A node let
+    /// go of and never halted is not retired: `pondra sql` keeps only its guest's lifecycle to run again by, and a server of
+    /// many lakes the one its own loops stop the process by.
+    fn retired(&self) -> bool { self.handed.load(SeqCst) || self.node.get().is_some_and(|(_, end)| end.came()) }
 }
 
 impl crate::lifecycle::Lifecycle for Native {
@@ -257,7 +256,7 @@ impl crate::lifecycle::Lifecycle for Native {
             // was: nothing starts again here)
             std::panic::resume_unwind(Box::new(Restarting(why.to_string())))
         }
-        let node = self.node.get().and_then(std::sync::Weak::upgrade);
+        let node = self.node.get().and_then(|(node, _)| node.upgrade());
         restart_with(self.guest, &self.claims, why, carried, self.host.as_ref(), node.as_deref())
     }
     fn hand_over(&self, why: &str, beside: crate::lifecycle::Beside) -> bool {
@@ -12637,6 +12636,28 @@ mod tests {
         assert!(elsewhere.to_string().contains("s3://b/l"), "{elsewhere}");
     }
 
+    /// A lifecycle may be kept past its node: `pondra sql` runs a fenced statement again by one, and a server of many lakes
+    /// stops by one. A node only let go of still restarts and stops through it (each was silent from 12-20 to 12-22: the
+    /// fenced `pondra sql` ended with 101, nothing written and nothing said). A node that was halted first tells its host
+    /// nothing, gone or not.
+    #[test]
+    fn a_lifecycle_kept_past_its_node_still_restarts_unless_it_was_halted() {
+        for halted in [false, true] {
+            let (host, mut told) = super::Host::beside();
+            let node = super::native_with(false, crate::settings::Values::now(), Some(host), &Default::default());
+            let life = node.life.clone();
+            if halted {
+                node.tasks.abort_all();
+            }
+            drop(node);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> () { life.restart("a test's restart", &[]) })).expect_err("a restart doesn't return");
+            assert!(unwound.downcast_ref::<super::Restarting>().is_some(), "it unwinds with Restarting");
+            assert_eq!(matches!(told.events.try_recv(), Ok(super::Event::Restart(_))), !halted, "halted {halted}: is its host told of the restart?");
+            life.stop("a test's stop".into());
+            assert_eq!(matches!(told.events.try_recv(), Ok(super::Event::Failed(_))), !halted, "halted {halted}: is its host told of the stop?");
+        }
+    }
+
     /// A table's checks that don't fail a write (`TableMeta::expect`): `small` keeps a row it fails and counts it, `positive`
     /// leaves it out and keeps it in `pondra$rejects`. Given by hand, as no SQL words say them yet: the table's entry, the
     /// expectations' table, and the rejects' table, committed together.
@@ -16471,13 +16492,13 @@ mod tests {
                     std::fs::copy(f.path(), to.join(sub).join(f.file_name())).unwrap();
                 }
             }
-            // (location's lat (id 5) renamed latitude, its lon (6) lng, and a new lon added (11))
+            // (location's lat (id 5) renamed latitude and made optional, its lon (6) lng, and a new lon added (11))
             let at = to.join("metadata/v2.metadata.json");
             let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
             let current = meta["current-schema-id"].clone();
             let schema = meta["schemas"].as_array_mut().unwrap().iter_mut().find(|s| s["schema-id"] == current).unwrap();
             let location = schema["fields"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "location").unwrap();
-            location["type"]["fields"] = serde_json::json!([{"id": 5, "name": "latitude", "required": true, "type": "double"},
+            location["type"]["fields"] = serde_json::json!([{"id": 5, "name": "latitude", "required": false, "type": "double"},
                 {"id": 6, "name": "lng", "required": true, "type": "double"}, {"id": 11, "name": "lon", "required": false, "type": "double"}]);
             meta["last-column-id"] = serde_json::json!(11);
             std::fs::write(&at, serde_json::to_vec(&meta).unwrap()).unwrap();
@@ -16490,6 +16511,8 @@ mod tests {
                 let again = run_sql(app, node, &scan(&renamed, "location['lon'] IS NULL")).await.unwrap();
                 assert_eq!(again, "1 true\n2 true\n3 true\n4 true", "added again under an old name: none of the old one's values");
                 assert_eq!(run_sql(app, node, &scan(&renamed, "location['latitude']")).await.unwrap().lines().count(), 4, "a field read alone");
+                let nulls = run_sql(app, node, &scan(&renamed, "location['latitude'] IS NULL, location['lng'] IS NULL")).await.unwrap();
+                assert_eq!(nulls, "1 false false\n2 true true\n3 false false\n4 true true", "NULL where location is: one made optional since, one still required");
             })
             .await;
             marks.abort();

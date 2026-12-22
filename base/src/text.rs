@@ -281,13 +281,15 @@ pub fn print_name(i: &ast::Ident) -> String { own_ident(i).unwrap_or_else(|| i.t
 /// another tree, though to the same values.
 fn print_own<N: ast::Visit + ast::VisitMut + Clone + Display>(node: &N) -> (String, bool) {
     let text = node.to_string();
-    // (a literal or a quoted name sqlparser writes wrongly holds a quote, which its print shows: a print with none has none)
-    if !text.contains(['\'', '"', '$', '`']) {
+    // (a literal or a quoted name sqlparser writes wrongly holds a quote, which its print shows: a print with none has none;
+    // a set `own_sets` writes shows its word)
+    let sets = text.contains("ROLLUP (") || text.contains("CUBE (");
+    if !sets && !text.contains(['\'', '"', '$', '`']) {
         return (text, false);
     }
     // (a read-only look first: a node with no value to write its own way, and no doubled or backslashed quote in its
     // print (`held_quote`, where a quoted name shows), is not cloned)
-    if !held_quote(&text) && !crate::walk::visit(node, &mut Wrong).is_break() {
+    if !sets && !held_quote(&text) && !crate::walk::visit(node, &mut Wrong).is_break() {
         return (text, false);
     }
     let mut owned = node.clone();
@@ -366,6 +368,21 @@ fn own_ident(i: &ast::Ident) -> Option<String> {
 fn fix_ident(i: &mut ast::Ident) {
     if let Some(text) = own_ident(i) {
         *i = ast::Ident { value: text, quote_style: None, span: i.span };
+    }
+}
+
+/// A ROLLUP's or CUBE's set of one expression whose text starts with a parenthesis, in parentheses of its own: sqlparser
+/// writes it bare, and reads that first parenthesis as the set's, so `ROLLUP ((a) || 'x')` is refused and `ROLLUP ((a))` reads
+/// back as `a`.
+fn own_sets(e: &mut Expr) {
+    if let Expr::Rollup(sets) | Expr::Cube(sets) = e {
+        for set in sets {
+            if let [one] = &mut set[..] {
+                if one.to_string().starts_with('(') {
+                    *one = Expr::Nested(Box::new(std::mem::replace(one, Expr::Value(Value::Null.into()))));
+                }
+            }
+        }
     }
 }
 
@@ -588,6 +605,7 @@ impl ast::VisitorMut for Literals {
         if let Expr::Function(f) = e {
             object_name_idents_mut(&mut f.name).for_each(fix_ident);
         }
+        own_sets(e);
         ControlFlow::Continue(())
     }
 
@@ -2055,6 +2073,17 @@ mod tests {
             } else {
                 assert!(itself && back[0] == stmt, "{text}");
             }
+        }
+    }
+
+    #[test]
+    fn print_of_a_set_of_one_that_starts_with_a_parenthesis_reads_back() {
+        // (what a rewrite makes of `ROLLUP (r)` where `r` stands for an expression, `measures.rs`)
+        for sql in ["SELECT 1 FROM t GROUP BY ROLLUP (((a)), b)", "SELECT 1 FROM t GROUP BY CUBE (((a) || 'x'), (b, c))", "SELECT 1 FROM t GROUP BY ROLLUP (a, (b, c))"] {
+            let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
+            let text = print(&stmts[0]);
+            assert_eq!(text, sql);
+            assert_eq!(Parser::parse_sql(&GenericDialect {}, &text).unwrap(), stmts, "{sql}");
         }
     }
 
