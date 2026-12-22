@@ -124,7 +124,7 @@ pub const NAMES: &[&str] = &[
     "days_in_month", "make_timestamptz", "current_localtime", "get_current_time", "current_localtimestamp",
     "get_current_timestamp", "transaction_timestamp", "statement_timestamp", "ago", "add", "subtract", "multiply", "fdiv",
     "fmod", "hive_partition_component", "from_hex", "bin", "encode", "decode", "generate_subscripts",
-    "regexp_split_to_table", "string_to_table", "map_contains_value", "map_contains_entry", "array_construct", "array_fill", "array_size",
+    "regexp_split_to_table", "string_to_table", "regexp_matches", "map_contains_value", "map_contains_entry", "array_construct", "array_fill", "array_size",
     "object_construct", "isnull", "ifnull", "nvl", "nvl2", "charindex", "try_convert", "getdate", "sysdatetime", "eomonth", "date_part",
     "datepart", "date_trunc", "datetrunc", "date_diff", "datediff", "date_sub", "datesub", "curdate",
     "unix_timestamp", "unix_seconds", "timestamp_seconds", "str_to_date", "date_format", "format", "timestampdiff",
@@ -257,6 +257,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (in a select's list; one in a FROM is `pg_functions::from_calls`')
         ("regexp_split_to_table", 2 | 3) => format!("unnest(regexp_split_to_array({}))", list(a)),
         ("string_to_table", 2 | 3) => format!("unnest(string_to_array({}))", list(a)),
+        ("regexp_matches", 2 | 3) => format!("unnest(pondra_regexp_matches({}))", list(a)),
         // (a NULL map is NULL; a key's value is compared as IS NOT DISTINCT FROM, so a NULL value matches a NULL one)
         ("map_contains_value", 2) => format!("array_has(map_values({}), {})", t[0], t[1]),
         ("map_contains_entry", 3) => format!(

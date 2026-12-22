@@ -544,7 +544,7 @@ impl TableFunctionImpl for PartitionTree {
 }
 
 /// The set functions of Postgres's that `from_calls` writes (JSON's are `pg_json_sets`'): the one list of them.
-pub(crate) const FROM_CALLS: &[&str] = &["generate_series", "unnest", "generate_subscripts", "pg_options_to_table", "pg_partition_tree", "string_to_table", "regexp_split_to_table"];
+pub(crate) const FROM_CALLS: &[&str] = &["generate_series", "unnest", "generate_subscripts", "pg_options_to_table", "pg_partition_tree", "string_to_table", "regexp_split_to_table", "regexp_matches"];
 
 /// Whether a function of Postgres's set (a JSON set function, or one of the FROM calls `from_calls` writes) is named `n`.
 fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_CALLS.iter().any(|f| f.eq_ignore_ascii_case(n)) }
@@ -560,8 +560,8 @@ fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_C
 ///    columns side by side (named `option_name` and `option_value` unless the alias names its columns); `WITH ORDINALITY`
 ///    numbers its rows as it numbers unnest's lists (`lateral::functions`), in a column named `ordinality`.
 /// 5. `generate_subscripts(x, 1)` is the places of `x`'s elements (`subscripts`).
-/// 6. `string_to_table(…)` and `regexp_split_to_table(…)` are an `UNNEST` of the list each is the items of (one in a select's
-///    list: `dialect_fns::call`).
+/// 6. `string_to_table(…)`, `regexp_split_to_table(…)` and `regexp_matches(…)` are an `UNNEST` of the list each is the items of
+///    (one in a select's list: `dialect_fns::call`).
 ///
 /// Another argument count stays as written. Whether anything changed.
 pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
@@ -679,10 +679,11 @@ fn rewritten(f: &ast::TableFactor) -> Option<ast::TableFactor> {
             return Some(ast::TableFactor::UNNEST { alias: Some(alias), array_exprs: vec![option("name"), option("value")], with_offset: false, with_offset_alias: None, with_ordinality });
         }
     }
-    // (6. a text's parts, as UNNEST of their list)
+    // (6. a text's parts, or a pattern's matches, as UNNEST of their list)
     let list = match called.as_str() {
         "string_to_table" => Some("string_to_array"),
         "regexp_split_to_table" => Some("regexp_split_to_array"),
+        "regexp_matches" => Some("pondra_regexp_matches"),
         _ => None,
     };
     if let (Some(list), Some(args)) = (list, &plain) {
@@ -821,6 +822,8 @@ mod tests {
         assert!(changed && s.contains("FROM UNNEST(string_to_array('a,b', ',')) AS string_to_table (string_to_table)"), "{s}");
         let (s, changed) = from_sql("SELECT * FROM t, LATERAL regexp_split_to_table(t.s, 'x', 'i') WITH ORDINALITY AS m(x, n)");
         assert!(changed && s.contains("UNNEST(regexp_split_to_array(t.s, 'x', 'i')) WITH ORDINALITY AS m (x, n)"), "{s}");
+        let (s, changed) = from_sql("SELECT m[1] FROM t, pg_catalog.regexp_matches(t.s, '(a)', 'g') AS m");
+        assert!(changed && s.contains("UNNEST(pondra_regexp_matches(t.s, '(a)', 'g')) AS m (m)"), "{s}");
     }
 
     #[tokio::test]

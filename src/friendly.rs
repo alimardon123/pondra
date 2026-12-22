@@ -4101,6 +4101,9 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
             Expr::Function(f) if f.over.is_none() && f.filter.is_none() && f.name.0.len() == 1 => {
                 let a = args(f);
                 let n = function_name(f);
+                if let ("unnest", [Expr::Function(_)]) = (n.as_str(), a.as_slice()) {
+                    return ev(a[0]); // (`regexp_matches(c, p)`, DuckDB's true or false here, comes as the rows `dialect_fns::call` made of it)
+                }
                 let vals = a.iter().map(|x| ev(x)).collect::<Result<Vec<_>>>()?;
                 if vals.contains(&Held::Null) {
                     return Ok(Held::Null);
@@ -4114,7 +4117,8 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
                     ("starts_with" | "prefix" | "startswith", 2) => Held::Bool(t(0)?.starts_with(&t(1)?)),
                     ("ends_with" | "suffix" | "endswith", 2) => Held::Bool(t(0)?.ends_with(&t(1)?)),
                     ("contains", 2) => Held::Bool(t(0)?.contains(&t(1)?)),
-                    ("regexp_matches", 2) => matched(a[0], t(1)?, false)?,
+                    // (as written, or as `dialect_fns::call` has written it, regexp_full_match as a regexp_like, by the time it is read)
+                    ("regexp_matches" | "pondra_regexp_matches" | "regexp_like", 2) => matched(a[0], t(1)?, false)?,
                     ("regexp_full_match", 2) => matched(a[0], full_match(&t(1)?), false)?,
                     _ => bail!(refused_body(e)),
                 }
@@ -5025,6 +5029,8 @@ mod tests {
         assert_eq!(held("c -> NOT c IN ('id', 'y')"), ["idx", "Name"]);
         assert_eq!(held("c -> length(c) > 2 AND lower(c) <> 'name'"), ["idx"]);
         assert_eq!(held("c -> regexp_matches(c, 'd')"), ["id", "idx"]);
+        assert_eq!(held("c -> (unnest(pondra_regexp_matches(c, 'd')))"), ["id", "idx"]); // (as `expression` has written it by then)
+        assert_eq!(held(r"c -> (regexp_like(c, '\A(?:id|y)\z'))"), ["id", "y"]); // (`regexp_full_match(c, 'id|y')`, written so too)
         // (a lambda's SIMILAR TO matches the whole name, as DuckDB 2.0 answers it: `'i'` takes none of these, 12-06 audit M2)
         assert_eq!(held("c -> c SIMILAR TO 'id|y'"), ["id", "y"]);
         assert_eq!(held("c -> c SIMILAR TO 'i'"), Vec::<&str>::new());
