@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -109,6 +110,7 @@ class FakeGitHub(GitHub):
         self.refuse_workflows = False   # a move of main whose new commits differ from a parent in a workflow fails
         self.later = 0        # train.yml runs started (a wait's hand-over)
         self.merges = []      # PRs merged through the API (a release branch's)
+        self.refuse_cancel = False  # stopping a run answers 502
         self.refuse_merge = False   # the merge endpoint answers 405, as for a PR GitHub finds not mergeable
 
     def git(self, *args):
@@ -164,10 +166,14 @@ class FakeGitHub(GitHub):
             return {}
         if (m := re.fullmatch(rf"{base}/actions/runs/(\d+)/jobs", route)) and method == "GET":
             return {"jobs": self.jobs.get(int(m[1]), [])}
+        if (m := re.fullmatch(rf"{base}/actions/runs/(\d+)/attempts/(\d+)/jobs", route)) and method == "GET":
+            return {"jobs": self.jobs.get((int(m[1]), int(m[2])), [])}
         if (m := re.fullmatch(rf"{base}/actions/runs/(\d+)/rerun-failed-jobs", route)) and method == "POST":
             self.reruns.append(int(m[1]))
             return {}
         if (m := re.fullmatch(rf"{base}/actions/runs/(\d+)/cancel", route)) and method == "POST":
+            if self.refuse_cancel:
+                raise GitHubError(502, "", "gh: HTTP 502")
             self.cancels.append(int(m[1]))
             run = next(r for r in self.runs if r["id"] == int(m[1]))
             run.update(status="completed", conclusion="cancelled")
@@ -607,16 +613,15 @@ def stacked(sc):
 
 @case
 def joins_a_young_run(path):
-    """A PR labelled in the first minutes of the train's run joins it: the run is stopped, the train cut again with
-    it after the riders. Later it rides a car stacked on the train."""
+    """A PR labelled in the first minutes of the train's run joins it: its merge goes after the riders' and
+    the old run stops. Later it rides a car stacked on the train."""
     with Scenario(path) as sc:
         sc.riders()
         sc.add_run(9, sc.tip(), status="in_progress", conclusion=None)
         sc.open_pr(3, "third", {"c.txt": "three\n"})
-        time.sleep(1.1)   # (a train cut again in the same second is the same commit: git dates to the second)
         out = sc.step()
         expect(sc.gh.cancels == [9] and sc.train_heads() == [1, 2, 3], f"cancels {sc.gh.cancels}, {sc.train_heads()}")
-        expect("#3 joined the train: cutting it again" in out and "cut #1 #2 #3" in out, out)
+        expect("#3 joined the train's last car" in out and sc.gh.dispatches[-1] == ("train", "train"), out)
         sc.add_run(10, sc.tip(), status="in_progress", conclusion=None)
         sc.open_pr(4, "fourth", {"d.txt": "four\n"})
         with old_train():
@@ -704,14 +709,18 @@ def cars_at_most_two(path):
         expect("waiting: run going" in out and sc.train_heads() == [1, 2], out)
 
 
+WAITING = {"id": 1, "name": "plan", "status": "queued", "conclusion": None, "steps": []}
+
+
 @case
 def joins_a_run_waiting_for_runners(path):
     """Past JOIN, a train whose builds have no runner yet takes a joiner; with one building, it is stacked instead."""
-    for started, line in ((False, "#2 joined the train: cutting it again"), (True, "stacked #2 on the train's run")):
+    for started, line in ((False, "#2 joined the train's last car"), (True, "stacked #2 on the train's run")):
         with Scenario(os.path.join(path, str(started))) as sc:
             sc.open_pr(1, "first", {"a.txt": "one\n"})
             sc.step()
-            sc.add_run(9, sc.tip(), status="in_progress" if started else "queued", conclusion=None)
+            alone = sc.tip()
+            sc.add_run(9, alone, status="in_progress" if started else "queued", conclusion=None)
             sc.gh.jobs[9] += [{"id": 1, "name": "plan", "status": "completed", "conclusion": "success", "steps": []},
                               {"id": 2, "name": "site", "status": "completed", "conclusion": "skipped", "steps": []},
                               {"id": 3, "name": "web", "status": "queued", "conclusion": None, "steps": []}]
@@ -720,6 +729,17 @@ def joins_a_run_waiting_for_runners(path):
                 out = sc.step()
             expect(line in out and sc.train_heads() == [1, 2], out)
             expect(sc.gh.cancels == ([] if started else [9]), f"cancels {sc.gh.cancels}")
+            if started:
+                continue
+            sc.add_run(10, sc.tip(), status="queued", conclusion=None)
+            sc.gh.jobs[10] = [WAITING]
+            sc.open_pr(3, "third", {"c.txt": "three\n"})
+            with old_train():
+                out = sc.step()   # (stopped once for a joiner, it keeps its place in the runners' queue)
+            expect("stacked #3 on the train's run" in out and sc.gh.cancels == [9], out)
+            sc.gh.runs[0].update(status="completed", conclusion="success")
+            out = sc.step()
+            expect("landed #1 #2 " in out and sc.main_sha() != alone, out)
 
 
 @case
@@ -728,12 +748,12 @@ def joins_the_stacked_car(path):
     on and lands its own, and one run lands the joined car. Nobody joins once it builds."""
     with Scenario(path) as sc:
         front = stacked(sc)
-        sc.gh.runs[0]["status"], sc.gh.jobs[10] = "queued", []
+        sc.gh.runs[0]["status"], sc.gh.jobs[10] = "queued", [WAITING]
         sc.open_pr(4, "fourth", {"d.txt": "four\n"})
         sc.open_pr(5, "fifth", {"shared.txt": "five\n"})
         with old_train():
             out = sc.step()
-            expect("#4 #5 joined the car behind the train's: starting its run again" in out, out)
+            expect("#4 #5 joined the train's last car: starting its run again" in out, out)
             expect(sc.gh.cancels == [10] and sc.train_heads() == [1, 2, 3, 4, 5], f"{sc.gh.cancels} {sc.train_heads()}")
         expect("run not listed yet" in sc.step(), "the joined car's run isn't waited for")
         sc.add_run(11, sc.tip(), status="in_progress", conclusion=None)
@@ -777,17 +797,51 @@ def no_joiner_to_a_failed_or_full_car(path):
 
 
 @case
-def a_pr_s_flaky_run_is_retried_once(path):
-    """A PR's own run red only in jobs that can flake is rerun once. Not one with a final failure, of an older head, on
-    its second attempt, or while the slots are taken."""
+def a_join_whose_stop_fails(path):
+    """GitHub refuses to stop the joined car's run: the join stands, the front's run goes on and nothing is cut again."""
     with Scenario(path) as sc:
-        for n in range(1, 6):
+        stacked(sc)
+        sc.open_pr(4, "fourth", {"d.txt": "four\n"})
+        sc.gh.refuse_cancel = True
+        out = sc.step()
+        expect("joined the train's last car" in out and "didn't stop" in out and sc.labels(4) == ["riding", "train"], out)
+        sc.add_run(11, sc.tip(), status="in_progress", conclusion=None)
+        out = sc.step()
+        expect("waiting: run going" in out and sc.train_heads() == [1, 2, 3, 4] and sc.gh.cancels == [], out)
+
+
+@case
+def a_red_front_is_judged_though_the_cut_waited(path):
+    """The front car's final failure stops both cars, but the slots are taken, so nothing is cut: the next step still
+    judges the front's failure and halves, not cutting the whole queue again."""
+    with Scenario(path) as sc:
+        stacked(sc)
+        sc.gh.jobs[9] = [{"id": 900, "name": "unit tests", "status": "completed", "conclusion": "failure",
+                          "steps": [{"name": "a", "conclusion": "failure"}]}]
+        os.environ["SLOTS"] = "0"
+        try:
+            expect("waiting: runs going" in sc.step() and sorted(sc.gh.cancels) == [9, 10], f"{sc.gh.cancels}")
+        finally:
+            os.environ.pop("SLOTS")
+        time.sleep(1.1)   # (a train cut again in the same second is the same commit: git dates to the second)
+        out = sc.step()
+        expect("halved the train: 2 to 1" in out and sc.train_heads() == [1], out)
+
+
+@case
+def a_pr_s_flaky_run_is_retried_once(path):
+    """A PR's own run red only in jobs that can flake is rerun once, also when its first attempt only waited for a slot.
+    Not one with a final failure, of an older head, on a second attempt that ran its checks, or with the slots taken."""
+    with Scenario(path) as sc:
+        for n in range(1, 7):
             sc.open_pr(n, f"pr {n}", {f"f{n}.txt": f"{n}\n"}, labels=("ci",))
         head = lambda n: sc.gh.bare_rev(f"refs/pull/{n}/head")
         flaky = ("suite (harness, 3 of 6)",)
         for n, sha, failed, attempt in ((1, head(1), flaky, 1), (2, head(2), flaky + ("unit tests",), 1),
-                                        (3, "0" * 40, flaky, 1), (4, head(4), flaky, 2), (5, head(5), ("resilience / a",), 1)):
+                                        (3, "0" * 40, flaky, 1), (4, head(4), flaky, 2), (5, head(5), ("resilience / a",), 1),
+                                        (6, head(6), flaky, 2)):
             sc.add_run(20 + n, sha, event="pull_request", branch=f"pr{n}", attempt=attempt, failed=failed)
+        sc.gh.jobs[(26, 1)] = [{"id": 1, "name": "waiting for a CI slot", "status": "completed", "conclusion": "failure", "steps": []}]
         os.environ["SLOTS"] = "0"
         try:
             sc.step()
@@ -795,9 +849,9 @@ def a_pr_s_flaky_run_is_retried_once(path):
         finally:
             os.environ.pop("SLOTS")
         out = sc.step()
-        expect(sorted(sc.gh.reruns) == [21, 25] and "rerun the failed jobs of pr1's run: suite (harness, 3 of 6)" in out, out)
+        expect(sorted(sc.gh.reruns) == [21, 25, 26] and "rerun the failed jobs of pr1's run: suite (harness, 3 of 6)" in out, out)
         sc.step()
-        expect(sorted(sc.gh.reruns) == [21, 25], f"reruns {sc.gh.reruns}")
+        expect(sorted(sc.gh.reruns) == [21, 25, 26], f"reruns {sc.gh.reruns}")
 
 
 @case
@@ -1524,7 +1578,7 @@ def run_case(at):
     name = fn.__doc__.strip()
     try:
         fn(os.path.join(root, f"case{i}"))
-    except Exception as e:
+    except BaseException as e:   # (a case that exits fails, too)
         detail = getattr(e, "stderr", "") or ""
         return True, f"FAIL {i}: {name}\n  {type(e).__name__}: {e}\n{detail}".rstrip()
     return False, f"ok {i}: {name}"
@@ -1545,8 +1599,8 @@ def main():
         os.chmod(gh, 0o755)
         os.environ["PATH"] = stub + os.pathsep + os.environ.get("PATH", "")
         # (each case has its own folder and patches its own process's `train`, so they run side by side)
-        with multiprocessing.get_context("fork").Pool(os.cpu_count()) as pool:
-            for failed, line in pool.imap(run_case, [(i, root) for i in range(1, len(CASES) + 1)]):
+        with ProcessPoolExecutor(os.cpu_count(), multiprocessing.get_context("fork")) as pool:
+            for failed, line in pool.map(run_case, [(i, root) for i in range(1, len(CASES) + 1)]):
                 print(line)
                 if failed:
                     return 1
