@@ -2526,7 +2526,7 @@ pub fn gc(lake: &Lake) {
 }
 
 /// Is a kept job that `held` hold, `done` or not, and left alone for `left`, let go (`Job::stale`)?
-fn let_go(held: usize, left: Duration, done: bool) -> bool { held == 1 && left >= Duration::from_secs(if done { 30 } else { 3600 }) }
+fn left_alone(held: usize, left: Duration, done: bool) -> bool { held == 1 && left >= Duration::from_secs(if done { 30 } else { 3600 }) }
 
 impl Job {
     /// Plan the slice's query; None if it can't be split into shuffle stages.
@@ -2651,7 +2651,7 @@ impl Job {
     /// longer shuffle lost the pieces of the steps behind it, on every member at once.)
     fn stale(job: &Arc<Job>) -> bool {
         let left = job.touched.lock().unwrap_or_else(std::sync::PoisonError::into_inner).elapsed();
-        let_go(Arc::strong_count(job), left, job.done.load(std::sync::atomic::Ordering::Relaxed))
+        left_alone(Arc::strong_count(job), left, job.done.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// What step `step` runs on each member, over what the steps below it sent: below its exchange (or the exchange's own plan,
@@ -4325,9 +4325,9 @@ mod tests {
     #[test]
     fn a_kept_job_goes_once_it_is_left_alone() {
         let after = |secs| Duration::from_secs(secs);
-        assert!(!let_go(1, after(29), true) && let_go(1, after(30), true), "done: the others have what they need");
-        assert!(!let_go(1, after(3599), false) && let_go(1, after(3600), false), "not done: its coordinator is gone");
-        assert!(!let_go(2, after(9999), true) && !let_go(2, after(9999), false), "a step or a take holds it");
+        assert!(!left_alone(1, after(29), true) && left_alone(1, after(30), true), "done: the others have what they need");
+        assert!(!left_alone(1, after(3599), false) && left_alone(1, after(3600), false), "not done: its coordinator is gone");
+        assert!(!left_alone(2, after(9999), true) && !left_alone(2, after(9999), false), "a step or a take holds it");
     }
     use datafusion::prelude::SessionConfig;
 
