@@ -3056,6 +3056,19 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     Ok(Some(out))
 }
 
+/// An autocommitted statement's job, and whether it may have been sent before: its client `named` it. (One made here for a
+/// statement sent with none is new, and no catalog read is spent looking for its mark.)
+#[derive(Clone, Copy)]
+pub struct Job<'a> {
+    pub id: &'a str,
+    pub named: bool,
+}
+
+impl Job<'_> {
+    /// Is its append in already (`write::sent`)?
+    async fn sent(self, lake: &Lake) -> Result<bool> { Ok(self.named && crate::write::sent(lake, self.id).await?) }
+}
+
 /// A keyed table's UPDATE or DELETE, or a plain INSERT into a table whose key is checked, outside a transaction (ADR-067 §7):
 /// a transaction of its own that is this one statement, READ COMMITTED. Its rows are worked out and their keys locked under an
 /// owner of its own (`auto-…`, never a session's transaction), and worked out again if they moved; then its change is appended
@@ -3064,7 +3077,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
 /// takes no lake lock and no session state. The producer is the job's (`sql:{job}`), so a retried one is a duplicate. MERGE and
 /// a MERGE comes here only as a one-row upsert of one key (`change::Merge::point_upsert`), and tables with an enforced UNIQUE
 /// don't (`write::changes`, `write::run_listed`).
-pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: &str, by: &crate::auth::Principal) -> Result<Value> {
+pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, by: &crate::auth::Principal) -> Result<Value> {
     let owner = format!("auto-{}", uuid::Uuid::new_v4().simple());
     let taken = AtomicBool::new(false);
     let mut hold = Hold::new((Arc::downgrade(&app.lake), leader_of(app), owner.clone()));
@@ -3074,11 +3087,11 @@ pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: &str, by: &crat
     out
 }
 
-async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Value> {
+async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Value> {
     let (lake, scope) = (&app.lake, &by.scope);
     // (a job whose append is in is a duplicate, found before anything is worked out: an INSERT would meet its own keys, a
     // DELETE find no row and say 0, and a table changed since refuse what is done: `change::run`)
-    if crate::write::sent(lake, job).await? {
+    if job.sent(lake).await? {
         return Ok(j!({"duplicate": true}));
     }
     if matches!(stmt, Stmt::Insert(..)) {
@@ -3116,7 +3129,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
             }
         }
         // (the lock's grant brought the job's own append in, if it landed while this waited: as `insert_as` checks it)
-        if crate::write::sent(lake, job).await? {
+        if job.sent(lake).await? {
             return Ok(j!({"duplicate": true}));
         }
     }
@@ -3125,14 +3138,14 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
     // (the new rows `change` shaped for the table's rules, which these are: the markers go through them too, `rules::with_markers`)
     let rules = stored.rules()?;
     let Some(rows) = crate::change::upserts_shaped(&stored, &rules, &old, &new, found)? else {
-        if crate::write::sent(lake, job).await? {
+        if job.sent(lake).await? {
             return Ok(j!({"duplicate": true})); // (it landed while this waited for its locks: that is why no row matches)
         }
         // (no row matched: a MERGE's answer is `change::run`'s, which has no counts; an UPDATE or DELETE's has them)
         return Ok(if upsert { j!({"rows": 0}) } else { j!({"rows": 0, "updated": 0, "deleted": 0, "inserted": 0}) });
     };
     pause_for_tests().await;
-    let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None, by: None };
+    let src = crate::log::Src { producer: format!("sql:{}", job.id), seq: 1, prev: None, door: false, for_table: None, by: None };
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
     let sent = async { writer.queue(rows, src).await?.ack.await };
     let ack = match sent.await {
@@ -3152,7 +3165,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &st
 /// INSERT takes rows back from no one, so none of an UPDATE's or DELETE's checks apply (`refuse_change`,
 /// `views::can_follow`, `views::filling`). `key_check` runs under the locks; over `LOCK_MAX` keys no lock is taken, and the check
 /// still runs (the documented limit).
-async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Value> {
+async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Value> {
     let (lake, scope) = (&app.lake, &by.scope);
     let name = stmt.table();
     let stored = stored_table(lake, &name).await?;
@@ -3164,14 +3177,14 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: &str, owner: &str, t
     let (rows, _, _) = insert_rows(&l, &writer, &sql, lake.visible(), files).await?;
     // (the lock's grant brought this node up to its leader's commit, so a retry whose append landed while it waited is seen
     // here: the check before the locks can't see it, and the key check would meet the job's own rows)
-    if crate::write::sent(lake, job).await? {
+    if job.sent(lake).await? {
         return Ok(j!({"duplicate": true}));
     }
     crate::constraints::key_check(lake, &name, &stored, None, rows.rows(), false).await?; // (under the locks: the rows the other writer committed are here)
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?;
     let n = rows.rows().num_rows();
     pause_for_tests().await;
-    let src = crate::log::Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None, by: None };
+    let src = crate::log::Src { producer: format!("sql:{}", job.id), seq: 1, prev: None, door: false, for_table: None, by: None };
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
     let sent = async { writer.queue(rows, src).await?.ack.await };
     let ack = match sent.await {

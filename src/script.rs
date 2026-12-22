@@ -21,7 +21,7 @@ use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::task::Poll;
 
@@ -456,8 +456,8 @@ pub struct Runner<'a> {
     /// `ASYNC` statements going on beside the script, and how those ended went (`AWAIT` says): shared
     /// with what waits beside a step (`beside`), so an `AWAIT` in a block sees them too.
     started: Arc<std::sync::Mutex<Started<'a>>>,
-    /// A statement of the script's that writes has run (`stands`), whichever of its runners ran it.
-    wrote: Arc<AtomicBool>,
+    /// The statements of the script's that wrote, or may have (`stands`), whichever of its runners ran them.
+    wrote: Arc<AtomicUsize>,
 }
 
 /// `ASYNC` statements going on, and what those ended said.
@@ -500,7 +500,7 @@ impl Started<'_> {
 pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>, sent: bool) -> Result<Answer> {
     let steps = parse(sql)?;
     let one = steps.len() == 1;
-    let (wrote, again) = (Arc::new(AtomicBool::new(false)), job.as_deref().is_some_and(|j| !crate::log::made_here(j)));
+    let (wrote, again) = (Arc::new(AtomicUsize::new(0)), job.as_deref().is_some_and(|j| !crate::log::made_here(j)));
     let go = async {
         let mut r = Runner { app, who, job, views, sent, blocks: vec![], nested: 0, sole: one, whole: false, rows: vec![], caught: vec![], at: 0, text: sql, last: crate::answer::Whole::done(serde_json::json!({})), started: Default::default(), wrote: wrote.clone() };
         for (i, (at, s)) in steps.iter().enumerate() {
@@ -526,18 +526,13 @@ pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who
         true => go.await, // (a lone DECLARE with no session is refused: nothing would read it)
         false => crate::vars::local(go).await, // (no session: the script's variables are its own)
     };
-    ran.map_err(|e| stands(e, wrote.load(Relaxed), again))
+    ran.map_err(|e| if wrote.load(Relaxed) > 0 && !again { stands(e) } else { e })
 }
 
-/// A script's error, as its caller hears it. Refused as never run (57P03: its leader moved, or its node catches up), a
-/// client sends the whole text again by itself, and what the statements before that one wrote would be written twice. So
-/// once one of them has written, the error is one a client looks into first (40003), unless the client named its job
-/// (`again`), whose part each statement has: sent again under it, each lands once.
-fn stands(e: anyhow::Error, wrote: bool, again: bool) -> anyhow::Error {
-    match wrote && !again && crate::codes::of(&e) == "57P03" {
-        true => crate::codes::coded("40003", "what the statements before it wrote stands: look before sending the whole text again (sent with a job of its own, as `?job=` or the clients' `job=`, it lands once however often it is sent)").context(format!("{e:#}")),
-        false => e,
-    }
+/// A script's error once one of its statements has written, or may have (`log::stands`). Not when the client named its job,
+/// whose part each statement has: sent again under it, each lands once.
+fn stands(e: anyhow::Error) -> anyhow::Error {
+    crate::log::stands(e, "what the statements before it wrote stands: look before sending the whole text again (sent with a job of its own, as `?job=` or the clients' `job=`, it lands once however often it is sent)")
 }
 
 /// A one-row column's value as text (NULL: None), as SQL casts it.
@@ -819,15 +814,18 @@ impl<'a> Runner<'a> {
         };
         // (a place in its plan is one in the script's text where nothing changed it from the text as written there, or
         // only its tree did and the text there names what the error does: E1)
+        let writes = crate::statement::is_write(&s);
+        self.wrote.fetch_add(usize::from(writes), Relaxed); // (from its start: one an ASYNC still runs may land as well)
         let ran = Box::pin(crate::routines::one(self.app, &s, self.who.clone(), job)).await.map_err(|e| match ready.and(sent) {
             crate::codes::Places::Sent => crate::codes::lifted(e, written, self.text, at),
             crate::codes::Places::Tree => crate::codes::lifted_checked(e, written, self.text, at),
             crate::codes::Places::Lost => e,
         });
-        self.last = ran?.whole().await?;
-        if !self.wrote.load(Relaxed) && crate::statement::is_write(&s) {
-            self.wrote.store(true, Relaxed);
+        // (it wrote nothing: refused as never run, or kept by a transaction that is open still, which its COMMIT writes)
+        if writes && (crate::txn::open() || ran.as_ref().is_err_and(|e| crate::codes::of(e) == "57P03")) {
+            self.wrote.fetch_sub(1, Relaxed);
         }
+        self.last = ran?.whole().await?;
         Ok(())
     }
 

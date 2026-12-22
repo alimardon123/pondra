@@ -180,6 +180,7 @@ impl Cluster {
                 Holder::Led(t) => {
                     let follower = made("", t.clone(), false, false, false, (false, false), node.clone());
                     if (!writes || !crate::env::is_set("PONDRA_NO_DIRECT")) && follower.leader_alive().await {
+                        crate::calls::follow(&node, &t.addr, t.n); // (a script's later statement, its leader started again meanwhile: `calls::TERM`)
                         return Ok(follower);
                     }
                     return match (writes, may_lead) {

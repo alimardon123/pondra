@@ -52,12 +52,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    next leader may answer at the old one's address: an UPDATE of the old node, sent there, would be worked out again or
    committed over rows it never saw, and an INSERT's key checked against a catalog that lacks the newest. So each call to the
    leader a node follows names that term, and a leader of another refuses it (421) before anything runs, which the client
-   hears as never run (57P03, `log::led`). A call that names none (an older release's, another lake's) is taken as it comes.
-   `cargo test --lib what_an_old_node_runs`.
+   hears as never run (57P03, `log::led`). A guest (`pondra sql`) names its leader's too. A call that names none (an older
+   release's, another lake's) is taken as it comes, and one asks for any term's leader (`Call::any_term`): the drop of the
+   table a failed CREATE TABLE … AS made, which the term that refused its rows holds. `cargo test --lib what_an_old_node_runs`,
+   `cargo test --lib a_table_made_as_its_leader_restarts`.
 525. **A write's failure says "it never ran" only when that is sure** (`log::Refusal::told`, `log::ask_leader`,
    `calls::unsent`). Sent and not answered, it is told as an answer lost: 08006 when sent again it lands once (its client
    named the job or the producer), 40003 when it may land twice. A script's later statement refused as never run is 40003
-   too once an earlier one wrote (`script::stands`), a write whose durable wait broke off (`statement::durably`), and a
+   too once an earlier one wrote, or may have (`log::stands`), a write whose durable wait broke off (`statement::durably`), and a
    request left in the bucket (`inbox::send`). And once a commit is in, what fails after it is a warning beside its answer
    (`write::landed`), never the statement's error. Sent again under its job, a write is answered from the job's mark before
    anything is read: a DELETE's rows are gone, a TRUNCATE's other tables may hold new ones, a CREATE TABLE … AS's table may

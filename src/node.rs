@@ -1487,6 +1487,22 @@ mod tests {
         }
     }
 
+    /// Sent again by a node that doesn't hold the table its first try made yet, a CREATE TABLE … AS is a duplicate, and the table
+    /// stays, one with no rows too: its INSERT is a duplicate there as well, and the table was taken for one made again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ctas_sent_again_keeps_the_table_its_first_try_made() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for (t, query, rows) in [("a", "SELECT 1 AS id WHERE 1 = 0", 0), ("b", "SELECT 1 AS id", 1)] {
+            let Some(crate::write::Stmt::Create(c)) = crate::write::parse(&format!("CREATE TABLE {t} AS {query}")) else { panic!("{t}") };
+            let first = crate::write::create_on_node(&app, &c, &format!("{t}1"), false, &node).await.unwrap();
+            assert_ne!(first["duplicate"], true, "{t}: {first}");
+            let again = crate::write::create_on_node(&app, &c, &format!("{t}1"), false, &node).await.unwrap();
+            assert_eq!(again["duplicate"], true, "{t}: {again}");
+            assert!(run_sql(&app, &node, &format!("SELECT 'rows: ' || count(*) AS n FROM {t}")).await.unwrap().contains(&format!("rows: {rows}")), "{t}");
+        }
+    }
+
     /// `TRUNCATE a, b` sent again under its job is a duplicate whole, though its first try found rows in `a` alone: `b`'s,
     /// written since, stay.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

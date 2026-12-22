@@ -38,11 +38,13 @@ pub struct Call {
     pub user: Option<String>,
     /// Headers of its own (a follower's beat says what it holds: `cluster::said`).
     pub headers: Vec<(String, String)>,
+    /// Asked of whoever leads, whatever term its node follows (`TERM`): what it asks reads nothing its term could have changed.
+    pub any_term: bool,
 }
 
 impl Call {
     fn new(verb: Verb, path: impl Into<String>, body: Option<Bytes>) -> Call {
-        Call { verb, path: path.into(), body, json: false, timeout: None, bearer: None, user: None, headers: vec![] }
+        Call { verb, path: path.into(), body, json: false, timeout: None, bearer: None, user: None, headers: vec![], any_term: false }
     }
 
     /// `GET path`; a query string goes in `path`.
@@ -63,6 +65,9 @@ impl Call {
     pub fn as_json(self) -> Call { Call { json: true, ..self } }
 
     pub fn timeout(self, d: Duration) -> Call { Call { timeout: Some(d), ..self } }
+
+    /// Asked of any term's leader (`any_term`), when `any`.
+    pub fn any_term(self, any: bool) -> Call { Call { any_term: any, ..self } }
 
     pub fn bearer(self, key: String) -> Call { Call { bearer: Some(key), ..self } }
 
@@ -196,7 +201,7 @@ pub fn url(node: &crate::node_state::NodeState, to: &str) -> String { node.dial.
 /// Sends `c` to `to` from node `node`, by its dial (see `Dial::call`). To the leader this node follows it says that leader's
 /// term (`TERM`).
 pub async fn call(node: &crate::node_state::NodeState, to: &str, c: Call) -> Result<Reply> {
-    let term = node.calls.follows.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(leader, _)| leader == to).map(|(_, n)| *n);
+    let term = node.calls.follows.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(leader, _)| leader == to && !c.any_term).map(|(_, n)| *n);
     node.dial.call(node, to, term.into_iter().fold(c, |c, n| c.header(TERM, n.to_string()))).await
 }
 

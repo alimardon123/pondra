@@ -194,6 +194,8 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
     ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(name)).await?.is_none(), "{name} is a view");
     let mut kept: (Vec<(String, Vec<u8>)>, Vec<String>) = Default::default(); // (what reads it by position, kept reading it as it did: `shown_as_stored`)
     let parsed: TableSpec = serde_json::from_str(spec)?;
+    // (a CREATE sent again, whose first try made the table: its answer says so, `ctas`)
+    let made_before = |m: &TableMeta| Def::Made(j!({"table": name, "publish": m.publish, "duplicate": true}));
     if let TableSpec::Full { table_format: Some(f), .. } = &parsed {
         if f != "pondra" {
             kept_refusal(name, f, &parsed, lake).await?; // (every door's spec: SQL's CREATE asked it already, the HTTP door's hasn't)
@@ -203,6 +205,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
         TableSpec::Columns(c) => (c, vec![], BTreeMap::new(), None, None, None, None, None, vec![], BTreeMap::new(), None, vec![], vec![], None, BTreeMap::new(), vec![], BTreeMap::new(), BTreeMap::new(), None, None, None, vec![], None, None),
         TableSpec::Full { columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off, table_format, registered } => (columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off, table_format, registered),
     };
+    let by_job = made_by.is_some();
     let table_format = table_format.filter(|f| f != "pondra"); // (I9c: the format another than Pondra's that keeps the table; the spec is parsed once)
     // (C2: a table made on another engine's metadata file, checked where its statement was planned: its file read once more here and
     // found the same, before anything is made)
@@ -210,7 +213,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
         Some(r) => match (dropped, lake.cat.get::<TableMeta>(&table_key(name)).await?) {
             (false, Some(m)) => {
                 return match made_by.is_some() && m.made_by == made_by {
-                    true => Ok(Def::Made(j!({"table": name, "publish": m.publish}))), // (its CREATE sent again: made, no file read again)
+                    true => Ok(made_before(&m)), // (no file read again)
                     false => Err(already(name)),
                 };
             }
@@ -336,7 +339,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
         Some(mut m) => {
             if let Some(f) = m.kept_by() {
                 if made_by.is_some() && m.made_by == made_by {
-                    return Ok(Def::Made(j!({"table": name, "publish": m.publish}))); // (its CREATE sent again: made)
+                    return Ok(made_before(&m));
                 }
                 return Err(TableMeta::kept_elsewhere(name, f, "its definition is Iceberg's: ALTER, SET and a CREATE sent again would change only Pondra's record"));
             }
@@ -376,7 +379,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             let off = |k: &str| off.iter().any(|o| o == k);
             let (ttl_off, order_off, retention_off, format_off) = (off("ttl") && m.ttl.is_some(), off("order_by") && m.order.is_some(), off("retention") && m.retention_secs.is_some(), off("file_format") && !m.file_format.is_empty());
             if new <= old && !republish && !recluster && !rettl && !reorder && !reprop && !reretain && !respec && !reformat && !(ttl_off || order_off || retention_off || format_off) && shown.is_none() {
-                return Ok(Def::Made(j!({"table": name, "publish": m.publish})));
+                return Ok(if by_job { made_before(&m) } else { Def::Made(j!({"table": name, "publish": m.publish})) });
             }
             if (reorder || order_off) && holds_rows(lake, name).await? {
                 // (a keyed table's SEQUENCE BY says which of a key's rows is current: changed, rows written before would change)
@@ -460,6 +463,9 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
     }
     meta.publish = meta.publish.iter().filter(|f| crate::outside::refused(&meta, f).is_none()).cloned().collect();
     let mut out = j!({"table": name, "publish": meta.publish});
+    if by_job && !fresh {
+        out["duplicate"] = true.into(); // (`made_before`: the node's `--publish` alone is new)
+    }
     if let Some(n) = notice {
         out["notice"] = n.into();
     }
@@ -2862,15 +2868,16 @@ where
     }
     armed(name);
     let Some(q) = &c.query else { return defined };
+    let made = defined.is_ok_and(|d| d["duplicate"] != true); // (by this try, not one before it)
     let out = match run(Stmt::Insert(name.to_string(), crate::text::print(&**q))).await {
         // (its rows went into a table an earlier try made and dropped: that try's answer was lost, `undo_made`)
-        Ok(v) if v["duplicate"] == true && !holds_rows(lake, name).await? => Err(rows_let_go(name)),
+        Ok(v) if made && v["duplicate"] == true => Err(rows_let_go(name)),
         out => out,
     };
-    if out.is_err() {
-        undo_made(run, name, job).await;
+    match out {
+        Err(e) if !undo_made(run, name, job).await => Err(crate::log::stands(e, &format!("the table {name} it made may be there still, without its rows: DROP TABLE {name} before running it again"))),
+        out => out,
     }
-    out
 }
 
 /// Does a CREATE TABLE … AS of `query` write its rows here, on the lake's leader alone (`in_one_commit`)? Not in a cluster,
@@ -2965,19 +2972,17 @@ pub(crate) fn rows_let_go(name: &str) -> anyhow::Error {
 }
 
 /// Drops the table a statement made under `name` after it failed or stopped: purged, as `made_drop` says (never another
-/// statement's table). The statement's own error stays its answer.
-pub(crate) async fn undo_made<F>(run: &F, name: &str, job: &str)
+/// statement's table). The statement's own error stays its answer. False: the drop didn't answer.
+pub(crate) async fn undo_made<F>(run: &F, name: &str, job: &str) -> bool
 where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
-    if let Err(e) = run(made_drop(name, job)).await {
-        eprintln!("left {name} as it is: the drop after its CREATE TABLE … AS failed didn't answer: {e:#}");
-    }
+    run(made_drop(name, job)).await.inspect_err(|e| eprintln!("left {name} as it is: the drop after its CREATE TABLE … AS failed didn't answer: {e:#}")).is_ok()
 }
 
 /// `create_as` on a node: each of its statements runs here, as the caller (`on_node_as`). A request stopped before its steps
 /// answer drops the table it made (`Undo`: the memory watch stops a request by dropping its future, `oom.rs`).
-async fn create_on_node(app: &crate::app::App, c: &ast::CreateTable, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+pub(crate) async fn create_on_node(app: &crate::app::App, c: &ast::CreateTable, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let (app_run, job_run, by_run) = (app.clone(), job.to_string(), by.clone());
     let run = move |s: Stmt| -> futures::future::BoxFuture<'static, Result<Value>> {
         let (app, job, by) = (app_run.clone(), job_run.clone(), by_run.clone());
@@ -3738,7 +3743,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let keyed = meta.as_ref().is_some_and(|m| !m.key.is_empty());
     let key_insert = matches!(stmt, Stmt::Insert(..)) && stored.as_ref().is_some_and(|m| m.key_checked());
     if (keyed && matches!(stmt, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))) || key_insert {
-        return Box::pin(crate::change::FILES.scope(files, crate::txn::autocommit(app, &stmt, &job, by))).await;
+        return Box::pin(crate::change::FILES.scope(files, crate::txn::autocommit(app, &stmt, crate::txn::Job { id: &job, named }, by))).await;
     }
     // (an INSERT a filter on the rows its writer may insert holds: its rows are worked out here, so each is checked, `rows_of`:
     // never written as files, kept as a file's row groups, or spread over the nodes unread)
@@ -4171,7 +4176,7 @@ impl Request {
     /// The producer its leader records it under, by which an answer lost is told (`log::ask_leader`): sent again under a job
     /// its client named it lands once. Another engine's commit, a table made, or a DDL whose resend its leader wouldn't know
     /// (`once_mark`) is one of its own.
-    fn producer(&self) -> String {
+    pub(crate) fn producer(&self) -> String {
         let job = match self {
             Request::Files(f) => Some(f.job.clone()),
             Request::Change(_, job, ..) => Some(job.clone()),
@@ -4745,7 +4750,10 @@ pub(crate) async fn to_leader<T>(lake: &Lake, told: Option<T>) -> Option<T> {
 /// (`auth::AS_USER`). Never to another lake's: it has users of its own.
 async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>) -> Result<Value> {
     let (path, body) = r.http()?;
-    let mut call = crate::calls::Call::post(path.clone(), body).as_json();
+    // (a statement's drop of the table it made, `undo_made`, whose name and job the leader finds or doesn't: a leader started
+    // again since the table was made is the one that has it, and refused the rows)
+    let undo = matches!(r, Request::Ddl(crate::ddl::Ddl::DropTable { made_by: Some(_), .. }, _));
+    let mut call = crate::calls::Call::post(path.clone(), body).as_json().any_term(undo);
     if let Ok(k) = BEARER.try_with(|k| k.clone()) {
         call = call.bearer(k); // (a branch's key, sent as this request's own Authorization)
     }

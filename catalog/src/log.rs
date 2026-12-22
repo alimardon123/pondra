@@ -447,6 +447,16 @@ pub async fn ask_leader(node: &crate::node_state::NodeState, to: &str, write: ca
     answer.map_err(|e| Refusal { why: format!("the answer of the leader at {to} was lost ({e:#})"), lost: true }.told(&producer()))
 }
 
+/// A statement's error, where something it did before stands, as `why` says: refused as never run (57P03: its leader moved, or
+/// its node catches up), a client sends the whole of it again by itself, which would do that part twice, or meet it. So it is
+/// told as one to look into first (40003). Any other error is the client's own to answer.
+pub fn stands(e: anyhow::Error, why: &str) -> anyhow::Error {
+    match crate::codes::of(&e) == "57P03" {
+        true => crate::codes::coded("40003", why.to_string()).context(format!("{e:#}")),
+        false => e,
+    }
+}
+
 /// Whether an append from `producer` sent again lands once: `Some(true)` when its sender sends it again under the same
 /// producer and sequence (a door's producer, Kafka's idempotent one, a task's, a job its client named), `Some(false)` when
 /// the resend is another producer (a statement's job made here, `auto_job`; a transaction's own id, not its client's job;

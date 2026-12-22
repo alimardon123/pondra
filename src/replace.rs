@@ -164,7 +164,6 @@ where
     }
     replaceable(lake, name).await?; // (refused before any query runs)
     let staged = crate::sys::staged(name, job);
-    let existed = lake.cat.get::<TableMeta>(&table_key(&staged)).await?.is_some(); // (a node left this job's staged table: its rows are in it)
     let (spec, rewrite) = match new {
         New::Create(c, itself) => (create_spec(c, lake, files, scope).await?, itself),
         New::Rewrite(spec, rewrite) => (spec, Some(rewrite)),
@@ -172,6 +171,7 @@ where
     let spec = made_by_job(spec, job)?;
     let mut out = run(Stmt::Define(staged.clone(), spec)).await.map_err(|e| named(e, &staged, name))?;
     armed(&staged);
+    let existed = out["duplicate"] == true; // (a try before this one made it, and its rows are in it)
     if let Some(inserted) = fill(staged.clone()).await {
         let inserted = inserted.map_err(|e| named(e, &staged, name));
         let rows = match inserted {

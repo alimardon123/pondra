@@ -783,6 +783,28 @@ async fn what_an_old_node_runs_writes_nothing_into_the_next_term() {
     }
 }
 
+/// A CREATE TABLE … AS whose leader came back between the table and its rows: its rows are of the term before, and refused;
+/// the table goes too, though its drop is an old node's (`Call::any_term`), so its client may send it again (57P03).
+#[tokio::test(start_paused = true)]
+async fn a_table_made_as_its_leader_restarts_goes_with_its_statement() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        let made = || async { c.sql(0, "SELECT count(*) AS n FROM information_schema.tables WHERE table_name = 'cut'").await.is_ok_and(|n| n == serde_json::json!([{"n": 1}])) };
+        let make = c.ask_with(1, "POST", "/sql", &[], b"CREATE TABLE cut AS SELECT 1 AS id WHERE pg_sleep(20) IS NOT NULL".to_vec());
+        let back = async {
+            c.until("the table is there, its rows on their way", Duration::from_secs(10), made).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            c.kill(0);
+            c.start(0).await.unwrap();
+            c.until("the leader leads the next term", Duration::from_secs(15), || async { c.role(0).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert!(made().await, "seed {seed}: the next term has the table");
+        };
+        let (answer, ()) = tokio::join!(make, back);
+        let (_, code, said) = answer.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(code.as_deref(), Some("57P03"), "seed {seed}: {}", String::from_utf8_lossy(&said));
+        assert!(!made().await, "seed {seed}: the table went with it");
+    }
+}
+
 /// A member told to stop while its old node still runs what it began before its leader came back answers that first, as it
 /// answers what the node that serves runs (`kept::drained`): it was cut as the new node's own requests had answered.
 #[tokio::test(start_paused = true)]

@@ -325,7 +325,8 @@ class Pondra:
         self._basic = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode() if user else None
         self.notices, self.echo = [], echo  # what the last statement's procedures printed; printed here too, unless echo=False
         self.producer = producer or f"py-{uuid.uuid4().hex[:12]}"  # exactly-once: one name, increasing seq, one append at a time (`_own`)
-        self._auto, self._named, self._free, self._pid = itertools.count(1), itertools.count(1), [], os.getpid()
+        self.seq, self._auto = 0, itertools.count(1)
+        self._names = (os.getpid(), self.producer, itertools.count(1), [])
         self.session = uuid.uuid4().hex  # (this connection's temporary tables and views: the node's, until close())
         self._headers, self._job, self._jobs, self._temp = dict(headers or {}), job, itertools.count(1), {}
         self._ca, self._http_ways = ca, None  # (`_http_ways`: made by the first request over HTTP, see `_http`)
@@ -474,8 +475,7 @@ class Pondra:
         if changes and not job:
             # (sent again after a node went, it is applied once. `auto-until<S>-`: S is the last moment this request may be sent again, its first send
             # plus `retry_secs`, so the node keeps its mark until then, and then the retry window: store::kept_ms)
-            self._after_a_fork()
-            job = f"auto-until{int(time.time() + self.retry_secs)}-{self.producer}-{next(self._auto)}"
+            job = f"auto-until{int(time.time() + self.retry_secs)}-{self._mine()[1]}-{next(self._auto)}"
         again = bool(changes) or _is_query(sql) and not re.search(r"(?i)\bstart\s*\(", _code(sql))  # (pondra.start runs something)
         path = f"/sql?format={format}" + (f"&job={urllib.parse.quote(job)}" if job else "") + (f"&catalog={catalog}" if catalog else "")
         if not params and not sent and not views:
@@ -837,30 +837,31 @@ class Pondra:
         again after a lost answer, on any node, it is recognised and not applied twice (for up to
         the connection's `retry_secs`)."""
         body, ctype = _encode(data)
-        own = self._own()
+        _, name, made, free = self._mine()
+        # (a producer's batch numbered below its last one is taken for one sent again, so appends at once (from several
+        # threads), which may reach the lake in any order, each have a producer of their own: its name, and its last number)
+        try:
+            own = free.pop()
+        except IndexError:
+            n = next(made)
+            own = [name if n == 1 else f"{name}~{n}", 0]
         own[1] += 1
+        self.seq = own[1]
         try:
             return json.loads(self._call("POST", f"/append/{table}?producer={own[0]}&seq={own[1]}", body, {"content-type": ctype}, again=True))
         finally:
-            self._free.append(own)
+            free.append(own)
 
-    def _own(self):
-        """A producer no other append is using now, and its last batch's number. A producer's batch numbered below its last
-        one is taken for one sent again, so appends at once (from several threads), which may reach the lake in any order,
-        each have a producer of their own: the connection's, then `~2`, `~3`, …"""
-        self._after_a_fork()
-        try:
-            return self._free.pop()
-        except IndexError:
-            n = next(self._named)
-            return [self.producer if n == 1 else f"{self.producer}~{n}", 0]
-
-    def _after_a_fork(self):
-        """In a process forked from the one that connected, its writes go under a name of their own: under its parent's, their
-        numbers would be its parent's too, and the lake would take them for writes it has."""
-        if self._pid != os.getpid():
-            self._pid, self._free, self._named = os.getpid(), [], itertools.count(1)
-            self.producer = f"{self.producer}-{self._pid}"
+    def _mine(self):
+        """This process's producers: its id, the name they share (the first has it, then `~2`, `~3`, …), how many it
+        made, and those no append is using now. A process forked from the one that connected gets a name of its own: under its
+        parent's, its numbers would be its parent's too, and the lake would take its writes for ones it has."""
+        mine = self._names
+        if mine[0] != os.getpid():
+            name = f"{mine[1]}-{uuid.uuid4().hex[:8]}"
+            mine = self._names = (os.getpid(), name, itertools.count(1), [])
+            self.producer = name
+        return mine
 
     def view(self, name, query, materialized=None, temporary=False, replace=None, **options):
         """A view others read by name, as SQL's `CREATE VIEW` and a frame's `to_view` make one:

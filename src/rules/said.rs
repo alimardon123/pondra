@@ -8,7 +8,7 @@ use datafusion::sql::sqlparser::ast::{self, Assignment, AssignmentTarget, Expr, 
 
 /// Several tables or a join where a write takes one, and how it is written instead.
 fn joined<'a>(tables: &'a [ast::TableWithJoins], named: &[ast::ObjectName], what: &str, clause: &str) -> Result<&'a ast::TableFactor> {
-    let [one] = tables else { return Err(no(format!("{what} takes one table: {}", tables.iter().map(|t| t.relation.to_string()).collect::<Vec<_>>().join(", ")))) };
+    let [one] = tables else { return Err(no(format!("{what} takes one table: {}", tables.iter().map(|t| crate::text::print(&t.relation)).collect::<Vec<_>>().join(", ")))) };
     ensure!(one.joins.is_empty() && named.is_empty(), no(format!("{what} … JOIN is MySQL's: write {what}{} {} {clause} other WHERE … (the join's condition in the WHERE)", if what == "DELETE" { " FROM" } else { "" }, one.relation)));
     Ok(&one.relation)
 }

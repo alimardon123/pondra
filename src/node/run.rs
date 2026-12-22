@@ -521,7 +521,7 @@ impl Node {
             let _ = held.replica.set(r.clone()); // (what a handover hands: `Node::handing_over`)
         }
         if let Some(h) = &handover {
-            runs::beside(&lake, h.from.clone());
+            runs::beside(&lake, h.from.clone(), cluster::follow_bound(&here));
         }
         let app = node::start_app(lake.clone(), cluster.clone(), replica.clone(), &start).await?;
         if let Some(from) = handover.as_ref().and_then(|h| h.from.upgrade()) {

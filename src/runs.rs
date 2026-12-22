@@ -307,14 +307,15 @@ pub struct Kept {
     writer: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Sent>>,
     tasks: crate::lake_state::ByVersion<Arc<Vec<(String, Task)>>>,
     ticking: crate::jobs::Turns<()>, // (by task, `task:{name}`: a tick running on this leader; a dropped task's goes at a look after its tick, `ticks`)
-    before: std::sync::OnceLock<std::sync::Weak<crate::store::Lake>>, // (the lake of the node this one started beside: `beside`)
+    before: std::sync::OnceLock<(std::sync::Weak<crate::store::Lake>, Duration)>, // (the lake of the node this one started beside, and how long that one goes on at most: `beside`)
 }
 
-/// `lake`'s node starts beside the node whose lake is `old`, at its address, which goes on running what it has begun
-/// (ADR-077 part 2): `mark_stopped` waits for that one's end.
-pub(crate) fn beside(lake: &crate::store::Lake, old: std::sync::Weak<crate::store::Lake>) {
+/// `lake`'s node starts beside the node whose lake is `old`, at its address, which goes on running what it has begun for at
+/// most `most` (ADR-077 part 2): `mark_stopped` waits for that one's end.
+#[cfg(feature = "doors")]
+pub(crate) fn beside(lake: &crate::store::Lake, old: std::sync::Weak<crate::store::Lake>, most: Duration) {
     if let Ok(kept) = lake.state::<Kept>() {
-        let _ = kept.before.set(old);
+        let _ = kept.before.set((old, most));
     }
 }
 
@@ -589,52 +590,59 @@ pub fn mark_stopped(app: App) {
         if crate::backup::frozen(&app.lake) {
             return; // (a backup runs nothing, and writes no run log: ADR-070)
         }
-        // (a node beside this one still runs what it began, at this address: told apart by nothing a row says, its runs were
-        // marked stopped as they ran, and whoever waited for one was told so. It halts within `follow_bound`)
-        if let Some(old) = app.lake.state::<Kept>().ok().and_then(|k| k.before.get().cloned()) {
-            let (from, most) = (crate::clock::Instant::now(), crate::cluster::follow_bound(&node));
-            while old.strong_count() > 0 && from.elapsed() < most {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-        if let Err(e) = stopped(&app, since, Some(app.members.me())).await {
-            eprintln!("runs whose node stopped: {e:#}");
-        }
-        // (`left`: nodes gone, and since when; each is asked about once it's been gone a minute, and
-        // again while it has runs too new to tell from one just begun)
-        let (mut led, mut seen, mut left) = (false, HashSet::new(), HashMap::<String, u64>::new());
-        loop {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            if !app.members.is_leader() {
-                (led, seen, left) = (false, HashSet::new(), HashMap::new());
-                continue;
-            }
-            let live: HashSet<String> = app.members.nodes().into_iter().collect();
-            for n in seen.difference(&live) {
-                left.entry(n.clone()).or_insert_with(now_ms);
-            }
-            left.retain(|n, _| !live.contains(n));
-            seen = live;
-            let asked: Vec<Option<String>> = match led {
-                false => vec![None],
-                true => left.iter().filter(|(_, at)| now_ms().saturating_sub(**at) >= 60_000).map(|(n, _)| Some(n.clone())).collect(),
-            };
-            for whose in asked {
-                match stopped(&app, since, whose.as_deref()).await {
-                    Ok(newer) => {
-                        led = true;
-                        if let Some(n) = &whose {
-                            left.remove(n);
-                        }
-                        for n in newer {
-                            left.entry(n).or_insert_with(now_ms);
-                        }
-                    }
-                    Err(e) => eprintln!("runs whose node stopped: {e:#}"),
+        let own = async {
+            // (a node beside this one still runs what it began, at this address: told apart by nothing a row says, its runs
+            // were marked stopped as they ran, and whoever waited for one was told so)
+            if let Some((old, most)) = app.lake.state::<Kept>().ok().and_then(|k| k.before.get().cloned()) {
+                let from = crate::clock::Instant::now();
+                while old.strong_count() > 0 && from.elapsed() < most {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
-        }
+            if let Err(e) = stopped(&app, since, Some(app.members.me())).await {
+                eprintln!("runs whose node stopped: {e:#}");
+            }
+        };
+        futures::future::join(own, others_stopped(&app, since)).await;
     });
+}
+
+/// `mark_stopped`'s look at the other nodes' runs, which a leader keeps up.
+async fn others_stopped(app: &App, since: u64) {
+    // (`left`: nodes gone, and since when; each is asked about once it's been gone a minute, and
+    // again while it has runs too new to tell from one just begun)
+    let (mut led, mut seen, mut left) = (false, HashSet::new(), HashMap::<String, u64>::new());
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        if !app.members.is_leader() {
+            (led, seen, left) = (false, HashSet::new(), HashMap::new());
+            continue;
+        }
+        let live: HashSet<String> = app.members.nodes().into_iter().collect();
+        for n in seen.difference(&live) {
+            left.entry(n.clone()).or_insert_with(now_ms);
+        }
+        left.retain(|n, _| !live.contains(n));
+        seen = live;
+        let asked: Vec<Option<String>> = match led {
+            false => vec![None],
+            true => left.iter().filter(|(_, at)| now_ms().saturating_sub(**at) >= 60_000).map(|(n, _)| Some(n.clone())).collect(),
+        };
+        for whose in asked {
+            match stopped(app, since, whose.as_deref()).await {
+                Ok(newer) => {
+                    led = true;
+                    if let Some(n) = &whose {
+                        left.remove(n);
+                    }
+                    for n in newer {
+                        left.entry(n).or_insert_with(now_ms);
+                    }
+                }
+                Err(e) => eprintln!("runs whose node stopped: {e:#}"),
+            }
+        }
+    }
 }
 
 /// Mark the runs still `running` of `whose` (this node's own: those from before it started), or of
