@@ -1859,10 +1859,19 @@ pub fn decode(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
 }
 
 /// The batches of one part of a segment (`pack_with`: one batch, `sys::compact`ed, maybe in row slices), as they were
-/// appended: each slice's `_row_id`s run on from the slices before it (`sys::expand`).
-pub fn decode_part(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
+/// appended: each slice's `_row_id`s run on from the slices before it (`sys::expand`). With `only`, its columns alone: the
+/// others' bytes are passed over, not unpacked (one is read where the part has none of them, for its rows' count).
+pub fn decode_part(ipc: &[u8], only: Option<&Schema>) -> Result<Vec<RecordBatch>> {
+    let mut stream = StreamReader::try_new(ipc, None)?;
+    if let Some(only) = only {
+        let held = stream.schema();
+        let asked: Vec<usize> = (0..held.fields().len()).filter(|&i| only.index_of(held.field(i).name()).is_ok()).collect();
+        let asked = if asked.is_empty() { (0..held.fields().len().min(1)).collect() } else { asked };
+        stream = StreamReader::try_new(ipc, Some(asked))?;
+    }
     let mut at = 0i64;
-    decode(ipc)?.into_iter().map(|b| {
+    stream.map(|b| {
+        let b = b?;
         let n = b.num_rows() as i64;
         let b = crate::row_stamps::expand(b, at);
         at += n;
@@ -2036,7 +2045,7 @@ mod tests {
         let logged = crate::row_stamps::compact(&b).unwrap();
         assert!(logged.column_by_name(crate::text::ROW_ID).is_none(), "fresh ids are one number in the log");
         for k in [1usize, 2, 4] {
-            let parts = decode_part(&encode_sliced(std::slice::from_ref(&logged), |_| k).unwrap()).unwrap();
+            let parts = decode_part(&encode_sliced(std::slice::from_ref(&logged), |_| k).unwrap(), None).unwrap();
             assert_eq!(parts.len(), k, "{k} slices");
             let ids: Vec<i64> = parts.iter().flat_map(|p| p.column_by_name(crate::text::ROW_ID).unwrap().as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
             assert_eq!(ids, ((7 << 32)..(7 << 32) + n).collect::<Vec<_>>(), "{k} slices: each row its own id, in order");

@@ -3440,7 +3440,11 @@ impl Lake {
         segs.into_iter().map(|(k, s)| Ok((k[2..].parse::<u64>()?, s))).collect()
     }
 
-    pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> {
+    pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> { self.segment_columns(n, seg, table, None).await }
+
+    /// `segment_rows`, of `only`'s columns when given: the others' bytes are passed over. This node keeps a segment's rows
+    /// whole or not at all: rows it keeps answer whichever columns are asked, and rows read in part aren't kept here.
+    pub async fn segment_columns(&self, n: u64, seg: &Segment, table: &str, only: Option<&Schema>) -> Result<Rows> {
         if let Some(rows) = self.tail.lock().unwrap().rows.get(table).and_then(|t| t.get(&n)) {
             return Ok(rows.clone());
         }
@@ -3451,9 +3455,12 @@ impl Lake {
         };
         let mut rows = vec![];
         for &(off, len, _) in parts {
-            rows.extend(crate::log::decode_part(&bytes[off as usize..(off + len) as usize])?); // (fresh row ids: one number in the log)
+            rows.extend(crate::log::decode_part(&bytes[off as usize..(off + len) as usize], only)?); // (fresh row ids: one number in the log)
         }
         let rows: Rows = Arc::new(rows);
+        if only.is_some() {
+            return Ok(rows);
+        }
         let tiered = self.cat.meta(&table_key(table)).await?.map_or(0, |t| t.tiered);
         let mut c = self.tail.lock().unwrap();
         c.forget(table, tiered);
