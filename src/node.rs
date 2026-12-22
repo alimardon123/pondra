@@ -1609,7 +1609,7 @@ mod tests {
             let taken = taken.expect("rows taken away").collect().await.unwrap();
             assert_eq!(rows(&taken), gone);
             // (a row's own id and first moment, on both sides: what a view groups or cuts by)
-            let own = |b: &[RecordBatch]| -> Vec<(i64, i64, i64)> {
+            let own = |b: &[datafusion::arrow::array::RecordBatch]| -> Vec<(i64, i64, i64)> {
                 let mut all: Vec<_> = b.iter().flat_map(|b| {
                     let c = |n: &str| cast(b.column_by_name(n).expect(n), &DataType::Int64).unwrap();
                     let (id, row, made) = (c("id"), c(crate::text::ROW_ID), c(crate::text::CREATED));
