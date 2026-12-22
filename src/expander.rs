@@ -315,9 +315,12 @@ fn output_names(q: &mut ast::Query) -> bool {
 }
 
 /// A call's text as DataFusion names it, near enough to compare: without its casts (`CAST(c AS
-/// DOUBLE) * 2` is named as `c * 2` is), lower-cased, unquoted.
+/// DOUBLE) * 2` is named as `c * 2` is) and the brackets around it, lower-cased, unquoted.
 fn said(e: &Expr) -> String {
     let mut e = e.clone();
+    while let Expr::Nested(inner) = e {
+        e = *inner;
+    }
     let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
         if let Expr::Cast { expr, .. } = x {
             *x = (**expr).clone();
@@ -512,9 +515,13 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
                 (UnnamedExpr(e), None) => Some((false, said(e))),
                 _ => n.clone().map(|n| (false, n)),
             }).collect();
-            let same = |a: &(bool, String), b: &(bool, String)| match a.0 || b.0 {
-                true => QUALIFIER.replace_all(&a.1, "") == QUALIFIER.replace_all(&b.1, ""),
-                false => a.1 == b.1,
+            // (and `upper(q)` beside `upper(t.q)`, where one of the two leaves a qualifier out; `upper(t.q)` and `upper(u.q)` are two names)
+            let same = |a: &(bool, String), b: &(bool, String)| {
+                let qualifiers = |s: &str| QUALIFIER.find_iter(s).count();
+                match a.0 || b.0 || qualifiers(&a.1) != qualifiers(&b.1) {
+                    true => QUALIFIER.replace_all(&a.1, "") == QUALIFIER.replace_all(&b.1, ""),
+                    false => a.1 == b.1,
+                }
             };
             let first = keys.clone();
             for k in 0..s.projection.len() {
