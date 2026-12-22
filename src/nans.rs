@@ -8,14 +8,15 @@ use crate::optimize::{any_exec, PhysicalLooks};
 use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::logical_expr::ColumnarValue;
-use datafusion::physical_expr::expressions::{lit, Column, DynamicFilterPhysicalExpr};
-use datafusion::physical_expr::utils::{collect_columns, split_conjunction};
+use datafusion::physical_expr::expressions::{lit, Column};
+use datafusion::physical_expr_common::physical_expr::is_dynamic_physical_expr;
+use datafusion::physical_expr::utils::{collect_columns, conjunction, split_conjunction};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use std::{collections::HashMap, sync::Arc};
@@ -101,12 +102,19 @@ fn holds(e: &Arc<dyn PhysicalExpr>) -> Result<bool> {
 /// `predicate` with the float `columns` (each with its type's NaN) marked, but where it leaves a NaN out (`bared`). A scan with a limit keeps
 /// every mark: DataFusion stops at the row groups all of whose rows match, found by the inverse of the predicate, where a NaN hides again.
 fn marked(predicate: &Arc<dyn PhysicalExpr>, columns: &HashMap<String, ScalarValue>, limited: bool) -> Result<Arc<dyn PhysicalExpr>> {
-    // (up, not down: down would go into the mark it just made and mark its column again)
-    let all = predicate.clone().transform_up(|e| Ok(match e.downcast_ref::<Column>().map(|c| columns.get(c.name())) {
-        Some(Some(nan)) => Transformed::yes(Arc::new(Unsure { of: e, nan: Some(nan.clone()) }) as Arc<dyn PhysicalExpr>),
-        None if !limited && e.is::<DynamicFilterPhysicalExpr>() => Transformed::yes(Arc::new(Unsure { of: e, nan: None }) as Arc<dyn PhysicalExpr>),
-        _ => Transformed::no(e),
-    })).data()?;
+    // (from the top, stopping at a mark: a filter that came down since the scan was first marked is marked beside the marks there are)
+    let each = split_conjunction(predicate).into_iter().map(|c| {
+        let c = c.clone().transform_down(|e| Ok(match e.downcast_ref::<Column>().and_then(|c| columns.get(c.name())) {
+            Some(nan) => Transformed::new(Arc::new(Unsure { nan: Some(nan.clone()), of: e }) as Arc<dyn PhysicalExpr>, true, TreeNodeRecursion::Jump),
+            None if e.is::<Unsure>() => Transformed::new(e, false, TreeNodeRecursion::Jump),
+            None => Transformed::no(e),
+        })).data()?;
+        Ok(match !limited && is_dynamic_physical_expr(&c) && !c.is::<Unsure>() {
+            true => Arc::new(Unsure { of: c, nan: None }) as Arc<dyn PhysicalExpr>,
+            false => c,
+        })
+    }).collect::<Result<Vec<_>>>()?;
+    let all = conjunction(each);
     if limited { Ok(all) } else { bared(all) }
 }
 
@@ -125,13 +133,13 @@ fn parquet(p: &Arc<dyn ExecutionPlan>) -> Option<(&FileScanConfig, &ParquetSourc
     p.downcast_ref::<DataSourceExec>()?.downcast_to_file_source::<ParquetSource>()
 }
 
-/// The float columns of `p`'s parquet scan that may hold a NaN no footer shows, each with its NaN; None where there are none (or the
-/// filter holds a mark already). A column is left out where every file of the scan gives its range (`sure`).
+/// The float columns of `p`'s parquet scan that may hold a NaN no footer shows, each with its NaN; None where there are
+/// none. A column is left out where every file of the scan gives its range (`sure`).
 fn unsure(p: &Arc<dyn ExecutionPlan>) -> Option<HashMap<String, ScalarValue>> {
     let (config, source) = parquet(p)?;
     let predicate = source.filter()?;
     let schema = config.file_schema();
-    if !schema.fields().iter().any(|f| f.data_type().is_floating()) || predicate.exists(|e| Ok(e.is::<Unsure>())).unwrap_or(true) {
+    if !schema.fields().iter().any(|f| f.data_type().is_floating()) {
         return None;
     }
     let mut columns = HashMap::new();
@@ -261,5 +269,13 @@ mod tests {
         assert!(!prunes_marked(&m));
         dynamic.update(cmp("d", Operator::Lt, f(7.0))).unwrap();
         assert!(prunes_marked(&m));
+
+        // one that comes down to a scan whose filter is marked already is marked too, its marks as they were (a spread query's step)
+        let late = Arc::new(DynamicFilterPhysicalExpr::new(vec![col("d", &schema_).unwrap()], cmp("d", Operator::Eq, f(100.0))));
+        let m = marked(&and(marked(&cmp("d", Operator::Gt, f(5.0)), &columns(), false).unwrap(), late.clone()), &columns(), false).unwrap();
+        assert!(prunes_marked(&m));
+        late.update(cmp("d", Operator::GtEq, f(100.0))).unwrap();
+        assert!(!prunes_marked(&m));
+        assert_eq!(marked(&m, &columns(), false).unwrap().to_string(), m.to_string(), "marked once");
     }
 }
