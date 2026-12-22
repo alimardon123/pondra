@@ -843,10 +843,13 @@ async fn a_reader_beside_its_old_self_follows_the_next_terms_stream() {
             c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
             c.until("the reader sees the row", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(n + 1) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
             let old = c.node(1).expect("the reader runs").id.clone();
-            // (the last time, the bucket says who leads before that leader answers the reader)
+            // (the last time, the bucket says who leads before that leader answers the reader's next node)
             c.faults(1).set(super::faults::Op::Call, Odds { fail: if n == 2 { 1.0 } else { 0.0 }, ..Default::default() });
             c.kill(0);
             c.start(0).await.unwrap();
+            c.until("the next node starts", Duration::from_secs(60), || async { c.node(1).is_some_and(|n| n.id != old) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            tokio::time::sleep(Duration::from_millis(200)).await; // (it has asked who leads, and whether that node answers)
+            c.faults(1).calm();
             let beside = c.until("a node beside follows", Duration::from_secs(60), || async {
                 let shown = count(&c, 1, "t").await;
                 assert!(shown.is_none_or(|n1| n1 == n + 1), "seed {seed}: the reader went back to {shown:?}");
@@ -854,7 +857,6 @@ async fn a_reader_beside_its_old_self_follows_the_next_terms_stream() {
             });
             beside.await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         }
-        c.faults(1).calm();
         tokio::time::sleep(Duration::from_secs(10)).await; // (it asks its leader for the stream again)
         c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
         let took = c.until("the stream brings it", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(4) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
