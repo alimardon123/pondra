@@ -570,6 +570,11 @@ A `DEFAULT nextval('s')` needs `s` to be there, and `s` can't be dropped or rena
 names it. A materialized view can't call `nextval`: its rows are worked out again as its tables
 change, and would be numbered again.
 
+A table of an attached database takes its numbers from that database's sequences, so `INSERT INTO
+crm.tickets (title) …` counts on where `crm` is, and `lastval()` then gives that number. By name, its
+sequences go by the database's: `nextval('crm.invoice_no')`, `currval('crm.tickets_id_seq')`. Whoever
+may write the table may take them. A default of a table here can't name one (`0A000`).
+
 ```sql
 CREATE SEQUENCE invoice_no START 1000 INCREMENT 10;
 CREATE TABLE tickets (id BIGINT GENERATED ALWAYS AS IDENTITY, title VARCHAR);

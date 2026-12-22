@@ -287,3 +287,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 498. **A change in the feed names the user whose statement made it (`_changed_by`), or NULL where its writer said none; never
    another user's** (`query::tail_by`, `change::feed`, ADR-080). The test that fails without it is
    `the_change_feed_names_who_made_each_change` (`cargo test --lib the_change_feed_names`).
+
+510. **A sequence is moved by the lake it is in, and a table of an attached database takes that database's numbers**
+   (`seq::Meant`, `seq::attached`). A row filled here for `b.t` has its DEFAULTs and identities by the names their sequences
+   have here (`nextval('b.t_id_seq')`), so `seq::next` alone finds the lake: its record, its leader (or whoever leads it for
+   the moment, `write::sequence_there`), its block, and the caller's grants on `b.t`. What fills such a row reads its DEFAULTs
+   off `seq::attached`'s entry, or through `defaults::Node::of_database`: off the plain entry, they would move this lake's
+   sequence of the name, silently. A change sent to that database's leader names its sequences as it knows them, and one of
+   this lake's in it is refused (`seq::for_its_leader`). `cargo test --lib node::tests::an_attached_databases_table_takes`,
+   `seq::tests::another_databases_sequences`; `harness.py schemas`, "an INSERT into an attached database nobody leads…".
