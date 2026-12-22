@@ -292,7 +292,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    write as left when it is dropped unheard, and the next holder waits for those first; nobody waits where every asker heard.
    The next holder read the entry as it was, and wrote it over the first's: files said to be recorded went. For the same reason
    a step that is neither done nor undone when left halfway runs to its end (`Tasks::to_its_end`: `Catalog::ordered`).
-   Test: `sim::tests::a_caller_gone_mid_commit_loses_nobodys_rows`, `lake_lock`'s, `a_write_left_halfway_is_whole_or_nothing`.
+   A statement left before its end in a session's transaction fails that transaction (`txn::Busy`, 25P02 until it is rolled
+   back, as a cancelled one's does): it may have kept its rows there, and its client sends it again.
+   Test: `sim::tests::a_caller_gone_mid_commit_loses_nobodys_rows`, `lake_lock`'s, `a_write_left_halfway_is_whole_or_nothing`,
+   `a_statement_sent_again_in_its_transaction_fails_it_and_writes_nothing`.
 532. **A new leader recovers no follower's copy from before the term that last listed the members** (`mt`, written with `m`;
    `replica::recover`), its own folder's neither, and none at all where no member is listed: that leader took over whatever
    such a copy could be needed for. A node that was away for a term, then led, committed what it held of the one before over it.

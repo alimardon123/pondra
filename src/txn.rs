@@ -1719,7 +1719,9 @@ fn take(at: &crate::temp::Sessions, s: &str) -> Option<Txn> { at.book.lock().unw
 /// running when its rows come to be kept: `keep`).
 pub fn failed(message: &str) {
     with_txn(|t| {
-        t.failed.get_or_insert_with(|| message.to_string());
+        if t.failed.as_deref().is_none_or(|why| why == LEFT) {
+            t.failed = Some(message.to_string());
+        }
     });
 }
 
@@ -2068,21 +2070,35 @@ fn default_read_only() -> bool {
 
 /// A statement in progress in a session's transaction (`next`): while it lives, the transaction isn't idle, and when it
 /// ends the idle time starts again. It names the transaction it began in, so a statement that outlived its transaction
-/// doesn't count against the next one.
-pub struct Busy(Option<(Arc<crate::temp::Sessions>, String, String)>);
+/// doesn't count against the next one. One dropped before its statement ended (`done`) fails the transaction, as an error does
+/// and as Postgres's cancel: its client went away (a timeout, Ctrl-C), or the node stopped it. It may have kept its rows, and
+/// its client, which heard no answer, sends it again: an UPDATE counted twice.
+pub struct Busy {
+    of: Option<(Arc<crate::temp::Sessions>, String, String)>,
+    left: bool,
+}
+
+/// Why a transaction failed that a statement was left in (`Busy`), until who stopped it says more (`failed`).
+const LEFT: &str = "a statement in it was stopped before its end: its client went away, or cancelled it";
 
 impl Busy {
     /// The transaction this statement began in, if one was open (`began`).
-    pub fn id(&self) -> Option<String> { self.0.as_ref().map(|(_, _, id)| id.clone()) }
+    pub fn id(&self) -> Option<String> { self.of.as_ref().map(|(_, _, id)| id.clone()) }
+
+    /// Its statement ended, whatever it answered.
+    pub fn done(mut self) { self.left = false }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        let Some((at, s, id)) = self.0.take() else { return };
+        let Some((at, s, id)) = self.of.take() else { return };
         let idle = Idle::of(&at, &s); // (as the statement left it: a SET of the session's idle limit holds from now)
         let mut book = at.book.lock().unwrap();
         let Some(t) = book.txns.get_mut(&s).filter(|t| t.id == id) else { return };
         t.busy -= 1; // (given back whatever ended the transaction meanwhile: `next` took it)
+        if self.left {
+            t.failed.get_or_insert_with(|| LEFT.to_string());
+        }
         idle_from_now(&mut book, &s, idle);
     }
 }
@@ -2222,7 +2238,7 @@ fn at_work(t: &Txn, talking: bool) -> bool { t.state == State::Open && quiet_for
 /// Before each statement, at each door (ADR-067 §1, §2): the gate (`gate`). The statement runs while the guard it returns
 /// lives: a transaction with a statement in progress isn't idle, even while that statement waits for a lock.
 pub async fn next(app: &crate::app::App, sql: &str) -> Result<Busy> {
-    let busy = Busy(crate::temp::here().and_then(|n| {
+    let of = crate::temp::here().and_then(|n| {
         let leader = leader_of(app);
         let id = at_in(&n.at, &n.name, |t| {
             t.busy += 1;
@@ -2230,8 +2246,10 @@ pub async fn next(app: &crate::app::App, sql: &str) -> Result<Busy> {
             t.id.clone()
         })?;
         Some((n.at, n.name, id))
-    }));
+    });
+    let mut busy = Busy { of, left: false };
     gate(&app.lake, sql)?;
+    busy.left = true; // (from here until it is `done`)
     Ok(busy)
 }
 
@@ -3997,13 +4015,14 @@ where
             let _ends = start(app, &s, Level::Committed, false, job.clone(), false).then(|| crate::temp::named(&app.lake, Some(s.clone())).and_then(Ends::of)).flatten();
             let out = {
                 // (a busy mark while the body runs: the idle upkeep must not end the transaction mid-statement)
-                let _busy = Busy(crate::temp::sessions(&app.lake).and_then(|at| {
+                let of = crate::temp::sessions(&app.lake).and_then(|at| {
                     let id = at_in(&at, &s, |t| {
                         t.busy += 1;
                         t.id.clone()
                     })?;
                     Some((at, s.clone(), id))
-                }));
+                });
+                let _busy = Busy { of, left: false }; // (left halfway, the transaction begun here is rolled back: `Ends`)
                 body().await?
             };
             let sent = match commit(app, &s).await {

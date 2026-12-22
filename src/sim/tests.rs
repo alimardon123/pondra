@@ -1887,9 +1887,9 @@ async fn a_cold_read_opens_from_the_catalogs_snapshot_and_never_from_a_stale_one
 }
 
 /// A statement sent again in its transaction while its first send still waits for a lock: the holder's member is killed,
-/// a waiter's UPDATE through a follower gets no answer in 30 s (its client gives up, and the statement waits on), and the
-/// same UPDATE sent again takes over the wait. The first one's wait fails the transaction, so the second is refused
-/// (25P02) once the row is free, COMMIT rolls back, and the row keeps its value: no write lost or doubled.
+/// a waiter's UPDATE through a follower gets no answer in 30 s and its client gives up, which ends it. It may have kept its
+/// rows by then, so it fails the transaction (`txn::Busy`): the same UPDATE sent again is refused (25P02), COMMIT rolls back,
+/// and the row keeps its value: no write lost or doubled.
 #[tokio::test(start_paused = true)]
 async fn a_statement_sent_again_in_its_transaction_fails_it_and_writes_nothing() {
     for seed in seeds() {
