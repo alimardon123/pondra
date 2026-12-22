@@ -398,7 +398,8 @@ pub fn config(n: &str, value: Option<String>, local: bool) -> Result<bool> {
 /// reset), and is Postgres's CLOSE ALL, SET SESSION AUTHORIZATION DEFAULT, RESET ALL, DEALLOCATE ALL, UNLISTEN *,
 /// pg_advisory_unlock_all(), DISCARD PLANS, TEMP and SEQUENCES. A session here has of those its cursors, settings (the
 /// language among them), prepared statements, temporary objects and sequences' currval, and its `$variables` beside:
-/// all go, as `Sessions::end` ends a session, but for the settings its client's startup gave, which it begins again with. It
+/// all go, as `Sessions::end` ends a session, but for the settings its client's startup gave, which it begins again with (an
+/// extension's among them: `tuned`). It
 /// has no role but its sign-in's (SET ROLE and SET SESSION AUTHORIZATION are refused), no LISTEN and no advisory lock yet:
 /// each, once there is one, goes here too. The statements the protocol
 /// prepared (a Parse's) are pgwire's, and the Postgres port drops them after DISCARD ALL and DEALLOCATE (`pg::forgets`).
@@ -409,13 +410,13 @@ fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
             bail!(crate::codes::coded("25001", "DISCARD ALL cannot run inside a transaction block (COMMIT or ROLLBACK first)"))
         }
         ast::DiscardObject::ALL => {
-            let start = at.peek(session, |x| Some(x.start.clone())).unwrap_or_default();
+            let (start, tuned) = at.peek(session, |x| Some((x.start.clone(), x.tuned))).unwrap_or_default();
             at.end(session);
             crate::txn::forgotten(&at, session); // (nothing set before it in its Query or pipeline comes back at their end)
             if !start.is_empty() {
                 at.with(session, false, |_| Ok(()))?;
             }
-            at.set(session, |x| (x.settings, x.start) = (start.clone(), start)); // (told to its client even where it has none: `pg::Backend::report`)
+            at.set(session, |x| (x.settings, x.start, x.tuned) = (start.clone(), start, tuned)); // (told to its client even where it has none: `pg::Backend::report`)
         }
         ast::DiscardObject::TEMP => crate::temp::discard_temporary(session)?,
         ast::DiscardObject::SEQUENCES => crate::temp::with(session, false, |s| Ok(s.currval.clear()))?,
@@ -1736,6 +1737,11 @@ mod tests {
             set(&s, "lock_timeout", "2s".into(), false).unwrap();
             sent.end(false);
             assert_eq!((own_language(), now("lock_timeout").as_deref()), (None, Some("0")));
+            // (an extension's setting its client's startup gave counts on: the session's queries keep to its node)
+            config("h3.resolution", Some("9".into()), false).unwrap();
+            at.set(&s, |x| x.start = x.settings.clone());
+            discard(&s, ast::DiscardObject::ALL).unwrap();
+            assert_eq!((now("h3.resolution").as_deref(), any()), (Some("9"), true));
         });
         at.end(&s);
         for form in ["DISCARD ALL", "discard temp;", "/* a pooler's */ DISCARD  ALL"] {
