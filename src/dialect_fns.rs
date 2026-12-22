@@ -1976,7 +1976,6 @@ mod tests {
     /// DuckDB's functions that are other functions' text: one call of each, written as Pondra's own names write it.
     #[test]
     fn duckdbs_names_written_as_pondras() {
-        let us = |x: &str| format!("(CAST(date_part('epoch', date_trunc('minute', {x})) AS BIGINT) * 1000000 + CAST(date_part('microsecond', {x}) AS BIGINT))");
         assert_eq!(said("sign(x)"), None, "sign is its own function, Postgres's (duck_math)");
         assert_eq!(said("strlen(s)").unwrap(), "CAST(octet_length(s) AS BIGINT)");
         assert_eq!(said("even(x)").unwrap(), "CASE WHEN CAST(x AS DOUBLE) >= 0 THEN ceil(CAST(x AS DOUBLE) / 2) * 2 ELSE floor(CAST(x AS DOUBLE) / 2) * 2 END");
