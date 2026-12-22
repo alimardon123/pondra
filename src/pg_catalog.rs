@@ -332,6 +332,46 @@ fn linked(l: &Lakes) -> BTreeSet<u32> {
     on
 }
 
+/// The oid of a column's default (`pg_attrdef`), and of the rule that is a view's query (`pg_rewrite`).
+fn default_oid(r: &Rel, column: &str) -> u32 { oid("d", &format!("{}.{}.{column}", r.schema, r.name)) }
+fn rule_oid(r: &Rel) -> u32 { oid("rw", &format!("{}.{}", r.schema, r.name)) }
+
+/// What goes with what (`pg_depend`): an identity column's sequence with its column (Django's `get_sequences`, DBeaver's columns), a
+/// relation with its schema, a default with the sequence it takes, and a view's rule with the view and with each relation its
+/// query reads. pg_dump makes by them what a view or a default reads before it, and else goes by the names.
+fn depends(l: &Lakes) -> Vec<Vec<ScalarValue>> {
+    const CLASS: u32 = 1259;
+    let row = |class: u32, id: u32, on_class: u32, on: u32, column: i32, how: &str| vec![o(class), o(id), i4(0), o(on_class), o(on), i4(column), s(how)];
+    let known: HashMap<(&str, &str), u32> = l.rels.iter().map(|r| ((r.schema.as_str(), r.name.as_str()), r.oid)).collect();
+    let mut rows = vec![];
+    for r in &l.rels {
+        rows.push(row(CLASS, r.oid, 2615, schema_oid(&r.schema), 0, "n"));
+        for (column, id) in &r.identity {
+            if let (Some(q), Some(at)) = (l.sequences.iter().find(|q| q.lake_name == id.sequence), r.columns.iter().position(|(c, ..)| c == column)) {
+                rows.push(row(CLASS, q.oid, CLASS, r.oid, at as i32 + 1, "i"));
+            }
+        }
+        for (column, default) in r.columns.iter().filter(|c| !r.identity.contains_key(&c.0)).filter_map(|(c, _, _, d)| Some((c, d.as_ref()?))) {
+            for name in crate::seq::named(default) {
+                let (schema, short) = crate::text::split(&name);
+                rows.extend(l.sequences.iter().find(|q| q.schema == schema && q.name == short).map(|q| row(2604, default_oid(r, column), CLASS, q.oid, 0, "n")));
+            }
+        }
+        if r.kind == 'r' {
+            continue;
+        }
+        rows.push(row(2618, rule_oid(r), CLASS, r.oid, 0, "i"));
+        for name in r.sql.as_deref().and_then(crate::spmd::relations).unwrap_or_default() {
+            let Some(local) = crate::text::local_in(&l.database, &name) else { continue }; // (another lake's)
+            let (schema, short) = crate::text::split(&local);
+            // (a temporary view's table may be the session's own, whose name comes first)
+            let own = known.get(&(TEMP, short)).filter(|_| r.schema == TEMP && !name.contains('.'));
+            rows.extend(own.or_else(|| known.get(&(schema, short))).map(|on| row(2618, rule_oid(r), CLASS, *on, 0, "n")));
+        }
+    }
+    rows
+}
+
 /// Columns' names as SQL writes them.
 fn idents(columns: &[String]) -> Vec<String> { columns.iter().map(|c| crate::objects::ident(c)).collect() }
 
@@ -1236,7 +1276,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
                     .str("i").str(storage(typ, len)).str("").flag(not_null).flag(default.is_some()).flag(false).str(identity).str("").flag(false).flag(true)
                     .int4(Some(0)).oid(if matches!(typ, 25 | 1043) { 100 } else { 0 }).no_list().no_list().no_list().text(None);
                 if let Some(d) = default {
-                    defs.push(vec![o(oid("d", &format!("{}.{}.{name}", r.schema, r.name))), o(r.oid), i2(i as i16 + 1), s(d.clone())]);
+                    defs.push(vec![o(default_oid(r, name)), o(r.oid), i2(i as i16 + 1), s(d.clone())]);
                 }
             }
         }
@@ -1347,12 +1387,10 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             ScalarValue::Int64(Some(q.shape.min)), ScalarValue::Int64(Some(q.shape.cache)), b(q.shape.cycle)]
     }).collect();
     add!("pg_sequence", &[("seqrelid", OID), ("seqtypid", OID), ("seqstart", INT8), ("seqincrement", INT8), ("seqmax", INT8), ("seqmin", INT8), ("seqcache", INT8), ("seqcycle", BOOL)], sequence_rows);
-    // What goes with what: an identity column's sequence with its column (Django's `get_sequences`, DBeaver's columns).
-    add!("pg_depend", &[("classid", OID), ("objid", OID), ("objsubid", INT4), ("refclassid", OID), ("refobjid", OID), ("refobjsubid", INT4), ("deptype", TEXT)],
-        l.rels.iter().flat_map(|r| r.identity.iter().filter_map(move |(column, id)| {
-            let (sequence, at) = (l.sequences.iter().find(|q| q.lake_name == id.sequence)?, r.columns.iter().position(|(c, ..)| c == column)?);
-            Some(vec![o(1259), o(sequence.oid), i4(0), o(1259), o(r.oid), i4(at as i32 + 1), s("i")])
-        })).collect());
+    add!("pg_depend", &[("classid", OID), ("objid", OID), ("objsubid", INT4), ("refclassid", OID), ("refobjid", OID), ("refobjsubid", INT4), ("deptype", TEXT)], depends(l));
+    // (a view is its rule in Postgres, one named `_RETURN`: its query is `pg_get_viewdef`'s to say)
+    add!("pg_rewrite", &[("oid", OID), ("rulename", TEXT), ("ev_class", OID), ("ev_type", TEXT), ("ev_enabled", TEXT), ("is_instead", BOOL), ("ev_qual", TEXT), ("ev_action", TEXT)],
+        l.rels.iter().filter(|r| r.kind != 'r').map(|r| vec![o(rule_oid(r)), s("_RETURN"), o(r.oid), s("1"), s("O"), b(true), s("<>"), n()]).collect());
     // Statistics of each table and materialized view. Pondra keeps no counts but its rows, and BI tools
     // size a table by `n_live_tup`; both views list the same rows. (A temporary table is no one's.)
     let mut stats: Vec<Vec<ScalarValue>> = vec![];
@@ -1447,7 +1485,6 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     // Present, and empty: nothing in Pondra is one of these.
     for (name, cols) in [
         ("pg_shdescription", vec![("objoid", OID), ("classoid", OID), ("description", TEXT)]),
-        ("pg_rewrite", vec![("oid", OID), ("rulename", TEXT), ("ev_class", OID), ("ev_type", TEXT), ("ev_enabled", TEXT), ("is_instead", BOOL), ("ev_qual", TEXT), ("ev_action", TEXT)]),
         ("pg_inherits", vec![("inhrelid", OID), ("inhparent", OID), ("inhseqno", INT4), ("inhdetachpending", BOOL)]),
         ("pg_collation", vec![("oid", OID), ("collname", TEXT), ("collnamespace", OID), ("collowner", OID), ("collprovider", TEXT), ("collisdeterministic", BOOL), ("collencoding", INT4), ("collcollate", TEXT), ("collctype", TEXT),
             ("colliculocale", TEXT), ("collicurules", TEXT), ("collversion", TEXT)]),
@@ -3168,7 +3205,7 @@ fn column_name(e: &ast::Expr) -> Option<String> {
 fn vector_text(e: &ast::Expr) -> Option<ast::Expr> { expr(&format!("array_to_string({}, ' ')", crate::text::print(e))) }
 
 /// Catalog tables that are always empty here: a subquery that joins one gives no row.
-const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_rewrite", "pg_inherits", "pg_collation", "pg_extension", "pg_range", "pg_trigger",
+const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_inherits", "pg_collation", "pg_extension", "pg_range", "pg_trigger",
     "pg_foreign_table", "pg_partitioned_table", "pg_policy", "pg_statistic_ext", "pg_publication", "pg_event_trigger", "pg_cast", "pg_opclass", "pg_policies",
     "pg_default_acl", "pg_db_role_setting", "pg_aggregate", "pg_conversion", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_available_extensions", "pg_operator", "pg_opfamily", "pg_amop", "pg_amproc",
     "pg_transform", "pg_ts_config", "pg_ts_dict", "pg_ts_parser", "pg_ts_template", "pg_subscription", "pg_init_privs", "pg_seclabel", "pg_seclabels", "pg_largeobject_metadata", "pg_user_mappings"];

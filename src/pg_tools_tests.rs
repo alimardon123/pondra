@@ -253,7 +253,10 @@ mod tests {
                 assert!(said.iter().all(|row| all.iter().any(|r| r == row)), "{call}: {all:?}");
             }
             assert_eq!(answers(app, "pg_dump languages", &["tableoid"]).await, ["2612"]);
-            assert_eq!(answers(app, "pg_dump dependencies", &["classid", "deptype"]).await, ["1259|i"]); // (a union's first side types it: an oid, not a regclass)
+            // (each of the four relations with its schema, a sequence with its column, a view's rule with it and its table: a union's
+            // first side types a class, an oid and not a regclass)
+            assert_eq!(answers(app, "pg_dump dependencies", &["classid", "refclassid", "deptype"]).await.into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>(),
+                ["1259|1259|i", "1259|2615|n", "2618|1259|i", "2618|1259|n"]);
             // (a column's storage is its type's, so no SET STORAGE is written)
             assert_eq!(rows(app, "SELECT count(*) FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attstorage <> t.typstorage", &[]).await, ["0"]);
             // (it takes the `;` off a view's query)
@@ -272,6 +275,39 @@ mod tests {
                     let batches = crate::pg_catalog::speaking_as("ann", false, run(app, &sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                     assert_eq!(texts(&batches, &columns).concat(), answer, "{sql}");
                 }
+            })
+            .await;
+        })
+        .await
+    }
+
+    /// pg_dump makes what a view, a materialized view and a DEFAULT read before each: it reads that of `pg_rewrite` and `pg_depend`,
+    /// and with nothing there it goes by the names, `big_orders` before `orders`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dump_makes_first_what_a_view_or_a_default_reads() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TABLE feel (n BIGINT DEFAULT nextval('tickets'), what TEXT)",
+                "CREATE VIEW best AS WITH big AS (SELECT id FROM big_orders) SELECT big.id, n.body FROM big JOIN crm.notes AS n ON n.id = big.id",
+                "CREATE MATERIALIZED VIEW sold AS SELECT customer_id, item, sum(amount) AS total FROM orders GROUP BY customer_id, item",
+                "CREATE MATERIALIZED VIEW by_customer AS SELECT customer_id, sum(total) AS total FROM sold GROUP BY customer_id"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert_eq!(answers(app, "pg_dump rules", &["tableoid", "rulename", "ev_type", "is_instead", "ev_enabled"]).await, ["2618|_RETURN|1|true|O"; 4]);
+            let reads = "SELECT v.relname, t.relname, d.deptype FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v ON v.oid = w.ev_class
+                JOIN pg_class t ON t.oid = d.refobjid WHERE d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n' ORDER BY 1, 2";
+            let read = ["best|big_orders|n", "best|notes|n", "big_orders|orders|n", "by_customer|sold|n", "sold|orders|n"];
+            assert_eq!(rows(app, reads, &[]).await, read);
+            let takes = "SELECT a.adrelid::regclass, d.refobjid::regclass, d.deptype FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid WHERE d.classid = 'pg_attrdef'::regclass";
+            assert_eq!(rows(app, takes, &[]).await, ["feel|tickets|n"]);
+            let pair = rows(app, "SELECT 'by_customer'::regclass::oid, 'sold'::regclass::oid", &[]).await;
+            assert_eq!(answers(app, "pg_dump materialized views' order", &["objid", "refobjid"]).await, pair);
+            assert_eq!(answers(app, r"psql \d+ of a view, its rules", &[]).await, Vec::<String>::new());
+            // (and with no search path, as pg_dump has it: the same)
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("a dump's order".into())), async {
+                asked(app, "SELECT pg_catalog.set_config('search_path', '', false)").await.unwrap();
+                assert_eq!(rows(app, reads, &[]).await, read);
+                assert_eq!(rows(app, takes, &[]).await, ["public.feel|public.tickets|n"]);
             })
             .await;
         })

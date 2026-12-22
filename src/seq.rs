@@ -501,10 +501,10 @@ pub fn calls(sql: &str) -> bool {
     WORDS.is_match(sql)
 }
 
-static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bnextval\s*\(\s*'((?:[^']|'')*)'\s*\)").expect("a regex"));
+static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bnextval\s*\(\s*'((?:[^']|'')*)'\s*(?:::\s*regclass\s*)?\)").expect("a regex"));
 
-/// `nextval('s')` in a default: the names it takes values from.
-fn named(expr: &str) -> Vec<String> { NAMED.captures_iter(expr).map(|c| object_of(&c[1].replace("''", "'"))).collect() }
+/// `nextval('s')` in a default, or Postgres's `nextval('s'::regclass)`: the names it takes values from.
+pub(crate) fn named(expr: &str) -> Vec<String> { NAMED.captures_iter(expr).map(|c| object_of(&c[1].replace("''", "'"))).collect() }
 
 /// A default that takes a sequence's value as Postgres shows one, `nextval('s'::regclass)`, the sequence with its schema where that
 /// is none of `visible`, the schemas on the path. None: it takes none.
