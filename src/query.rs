@@ -2215,12 +2215,12 @@ pub fn table_ref(name: &str) -> datafusion::common::TableReference {
 /// `parse`: a door's query's parse, handed down as a value (`session_parsed`): the first text, the statement's own, is
 /// read from it (`engine::handed_query`), every other text from its own parse (`engine::kept_query`).
 pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], parse: Option<&std::sync::OnceLock<crate::context::Parsed>>, scope: &crate::rights::Scope) -> Result<Option<Named>> {
-    // (a read guard on the session's state, not a clone of it: a clone costs a statement about 0.3M instructions, and these read three settings)
-    let (dialect, catalog, normalize) = {
+    // (a read guard on the session's state, not a clone of it: a clone costs a statement about 0.3M instructions, and these read two settings)
+    let (catalog, normalize) = {
         let shared = ctx.state_ref();
         let state = shared.read();
         let options = state.config().options();
-        (options.sql_parser.dialect.clone(), options.catalog.clone(), options.sql_parser.enable_ident_normalization)
+        (options.catalog.clone(), options.sql_parser.enable_ident_normalization)
     };
     // (what a text names, `mentioned.rs`: each table as the planner asks for it, and as written, not lower-cased, so a caller
     // that names a table unquoted and then looks it up by its own name, as `views::join` does, finds it, as it did when every
@@ -2232,7 +2232,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
             Some(parse) => crate::engine::handed_query(&state, sql, parse), // (a door's query: its parse, handed down)
             None => crate::engine::kept_query(&state, sql), // (the statement's own parse, or a view's: `engine::kept_query`)
         };
-        let stmt = stmt.map_or_else(|| state.sql_to_statement(sql, &dialect), Ok).ok()?;
+        let stmt = stmt.map_or_else(|| crate::engine::statement_of(&state, sql), Ok).ok()?;
         crate::mentioned::Mentioned::of(sql, &stmt, normalize)
     };
     // (the tables this session's transaction made: its own entries, `txn::made_in`; and the ones it dropped: none to it)

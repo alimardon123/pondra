@@ -400,14 +400,14 @@ RESTORE TABLE prices TO TIMESTAMP AS OF $before;
 | Drop a column | `ALTER TABLE t DROP COLUMN [IF EXISTS] c`. It is refused (`2BP01`) while a view that names `c` stands, or a materialized view or streaming task over `t` does, or a grant's row filter reads `c` (revoke it first); a view that doesn't name it doesn't stop it. In a protected database it is also refused while the history holds statements that read `c`, as is a rename ([Protected production](/pondra/guides/projects/#columns-people-still-read)). A grant's column list loses `c`, and a grant left with none goes; in a transaction, a drop of a column a grant names is refused (`2BP01`) |
 | Widen a column | `ALTER TABLE t ALTER COLUMN c TYPE BIGINT`. Refused (`0A000`) while a view that names `c` stands, or a materialized view or streaming task over `t` does; a view that doesn't name it doesn't stop it |
 | Set or drop a default, or NOT NULL | `ALTER TABLE t ALTER COLUMN c SET DEFAULT 'free'`, `DROP DEFAULT`, `SET NOT NULL`, `DROP NOT NULL`. A default is worked out for the rows written from now on, not for the rows there |
-| Several actions in one statement | `ALTER TABLE t ADD COLUMN a INT, DROP COLUMN b` |
+| Several actions in one statement | `ALTER TABLE t ADD COLUMN a INT, DROP COLUMN b`: all of them or none, in one commit. With `SET NOT NULL`, a constraint, or a rename of a column that a view or a grant names among them, they run one after another, and those before a refused one stay |
 | Add a constraint | `ALTER TABLE t ADD [CONSTRAINT name] UNIQUE (column, …) \| CHECK (condition) \| FOREIGN KEY (…) REFERENCES u (…) [MATCH FULL] NOT ENFORCED [ON VIOLATION DROP ROW \| FAIL]` |
 | Add a key | `ALTER TABLE t ADD [CONSTRAINT name] PRIMARY KEY (column, …)`: `t` becomes a [keyed table](/pondra/concepts/keyed-tables/#add-a-key-to-a-table-with-rows), its rows written again under the key in one commit, as `pg_dump` and `pgbench -i` send it. A key column with a NULL is refused (`23502`), and so is a key two rows give (`23505`), as in Postgres; nothing changes then. A write to `t` while its rows are written again refuses the `ALTER` (`40001`: run it again) |
 | Drop a constraint | `ALTER TABLE t DROP CONSTRAINT [IF EXISTS] name` |
 | Change the layout | `ALTER TABLE t CLUSTER BY (user)`, `ALTER TABLE t TTL ts + INTERVAL '2 hours'`, `ALTER TABLE t SEQUENCE BY ts` |
 | Change options | `ALTER TABLE t SET (publish = delta, retention = '7 days')` |
-| Empty | `TRUNCATE [TABLE] t [, t2 …]` (several: all of them or none, in one commit) |
-| Drop | `DROP TABLE [IF EXISTS] t [, t2 …] [PURGE]` |
+| Empty | `TRUNCATE [TABLE [IF EXISTS]] t [, t2 …] [RESTART IDENTITY] [CASCADE]` (several: all of them or none, in one commit). `CASCADE` empties the tables that reference one of them by a `FOREIGN KEY` too; without it, or with `RESTRICT`, those keep their rows (Postgres refuses). `RESTART IDENTITY` starts the ids again in a commit after the rows' |
+| Drop | `DROP TABLE [IF EXISTS] t [, t2 …] [PURGE]` (several: all of them or none, in one commit) |
 | Bring back what was dropped | `UNDROP TABLE t`, `UNDROP VIEW v`, `UNDROP FUNCTION f`, … (`pondra.dropped` lists each) |
 | Bring back a deleted file | `UNDROP FILE 'notes/a.txt'` |
 | Copy a table without copying files | `CREATE TABLE [IF NOT EXISTS] c [SHALLOW] CLONE t` |
@@ -617,7 +617,7 @@ SELECT name, definition FROM pondra.objects WHERE kind = 'index';
 | Insert | `INSERT INTO t [(column, …)] VALUES (…), …` or `INSERT INTO t [(column, …)] SELECT …`; without a column list, a row gives the table's first columns in order and the rest take their `DEFAULT` (NULL if they have none); on a keyed table, a key the table holds (or two rows of one key) is refused with `23505`, the whole statement |
 | Insert, on a key that exists | `INSERT … ON CONFLICT (key) DO NOTHING`, or `… ON CONFLICT (key) DO UPDATE SET column = t.column + excluded.column` (Postgres's) |
 | The same, shorter | `INSERT OR IGNORE INTO t …` (`ON CONFLICT DO NOTHING`), `INSERT OR REPLACE INTO t …` (every column the rows give replaces the row's), as DuckDB and SQLite write them; MySQL's `INSERT IGNORE` too |
-| Update | `UPDATE t SET column = expression [, …] [FROM other o] [WHERE condition]` |
+| Update | `UPDATE t SET column = expression [, …] [FROM other o] [WHERE condition]`; several at once, `SET (a, b) = (x, y)`, `= ROW (x, y)` or `= (SELECT x, y …)`, here, in `DO UPDATE SET` and in a `MERGE` |
 | Delete | `DELETE FROM t [USING other o] [WHERE condition]` |
 | Merge | `MERGE INTO t [AS x] USING source [AS s] ON condition WHEN [NOT] MATCHED [BY SOURCE] [AND condition] THEN UPDATE SET … \| DELETE \| INSERT (…) VALUES (…)` |
 
@@ -654,7 +654,7 @@ SELECT * FROM visits ORDER BY id;
 
 `INSERT`, `UPDATE` and `DELETE` take `RETURNING`, which answers with the rows the statement wrote: an
 `INSERT`'s and an `UPDATE`'s new rows, a `DELETE`'s old ones. The items are columns, expressions or `*`, as in a
-`SELECT`. It needs `SELECT` on the table, as Postgres asks (`42501` without it). An `ON CONFLICT … DO NOTHING`
+`SELECT`. An item that fails for a row, such as `CAST(name AS INT)`, refuses the write: nothing is changed. It needs `SELECT` on the table, as Postgres asks (`42501` without it). An `ON CONFLICT … DO NOTHING`
 answers no row for a row it skips.
 
 ```sql
@@ -1514,6 +1514,9 @@ follow this table, as the node lists them.
 | a `NOT NULL` column given no value, or a `DEFAULT` that doesn't cast | refused, naming the column |
 | a value that doesn't cast to its column's type (`'abc'` into a `BIGINT`) | refused, naming the value; never stored as `NULL` |
 | `INSERT … ON DUPLICATE KEY UPDATE` | refused: it is MySQL's; write `ON CONFLICT (…) DO UPDATE SET …` or `MERGE` |
+| `DELETE … LIMIT n`, `UPDATE … ORDER BY … LIMIT n` | refused (`0A000`): name the rows in the `WHERE`, `DELETE FROM t WHERE id IN (SELECT id FROM t WHERE … ORDER BY … LIMIT n)` |
+| `UPDATE t SET u.c = …`, or a struct's field, `SET s.a = …` | refused (`0A000`): only `t`'s own columns are set, each whole |
+| `INSERT … PARTITION (day = …)`, `TRUNCATE … PARTITION`, `INSERT ALL`, `UPDATE OR IGNORE` | Hive's, Snowflake's and SQLite's, refused (`0A000`), each naming what to write instead |
 | `INSERT OVERWRITE` | refused: `write BEGIN; DELETE FROM t; INSERT INTO t …; COMMIT (one commit), or CREATE OR REPLACE TABLE t AS …` |
 | a table that a write in a `WITH` changes, named by another part of that statement (another CTE, or the main statement, its target included), directly or through a view | refused (`0A000`) before anything runs: each part sees the data as it was before the statement. Change or read the table in a statement after this one |
 | two write CTEs in one `WITH` that change the same table | refused (`0A000`), before anything runs |

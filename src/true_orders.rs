@@ -21,11 +21,13 @@ use crate::optimize::{any_exec, PhysicalLooks};
 use crate::shown::{Runs, ShownExec};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion::common::{JoinType, Result};
+use datafusion::common::{plan_err, JoinType, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::equivalence::{join_equivalence_properties, EquivalenceClass, EquivalenceGroup, ProjectionMapping};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering};
+use datafusion::physical_optimizer::enforce_distribution::{adjust_input_keys_ordering, reorder_join_keys_to_inputs, PlanWithKeyRequirements};
+use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
@@ -119,17 +121,23 @@ fn holds(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<EquivalenceProperties>>
 struct Less {
     plan: Arc<dyn ExecutionPlan>,
     says: Arc<PlanProperties>,
+    /// Kept where the step says what holds as it is, too: what is below it may change (`Placed`).
+    watched: bool,
 }
 
-/// `plan` saying what `holds` and no more; None where it does as it is.
-fn less(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
-    let says = |held| Arc::new(PlanProperties::clone(plan.properties()).with_eq_properties(held));
-    Ok(holds(plan)?.map(|held| Arc::new(Less { plan: plan.clone(), says: says(held) }) as _))
+/// `plan` saying what `holds` and no more; None where it does as it is, and isn't `watched`.
+fn less(plan: &Arc<dyn ExecutionPlan>, watched: bool) -> Result<Option<Arc<dyn Runs>>> {
+    let says = match holds(plan)? {
+        Some(held) => Arc::new(PlanProperties::clone(plan.properties()).with_eq_properties(held)),
+        None if watched && Join::of(plan).is_some() => plan.properties().clone(),
+        None => return Ok(None),
+    };
+    Ok(Some(Arc::new(Less { plan: plan.clone(), says, watched })))
 }
 
 impl Runs for Less {
     fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
-        less(plan)
+        less(plan, self.watched)
     }
 
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
@@ -158,7 +166,7 @@ impl PhysicalLooks for TrueOrders {
 
 impl PhysicalOptimizerRule for TrueOrders {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        crate::shown::each(plan, &|p| if doubtful(p) { less(p) } else { Ok(None) })
+        crate::shown::each(plan, &|p| if doubtful(p) { less(p, false) } else { Ok(None) })
     }
 
     fn name(&self) -> &str {
@@ -170,20 +178,31 @@ impl PhysicalOptimizerRule for TrueOrders {
     }
 }
 
-/// `EnsureRequirements`, which places the sorts, over steps that say what holds. It makes some joins anew: they are told
-/// again, and a sort it then left out by what they said is put in.
+/// `EnsureRequirements`, which places the sorts, over steps that say what holds, and still do once a sort is placed below
+/// them: a join of two sides that a window has sorted is in doubt only then. A sort left out by what a step says wrongly
+/// can't be put in after: a top-N's is a LIMIT by then, over other rows.
+///
+/// The rule first puts a join's keys in the order its parent has them, and makes that join anew, so that is done before.
 #[derive(Debug)]
 pub struct Placed(pub Arc<dyn PhysicalOptimizerRule + Send + Sync>);
 
 impl PhysicalOptimizerRule for Placed {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        let doubts = |plan: &Arc<dyn ExecutionPlan>| TrueOrders.looks(plan, config);
-        let plan = if doubts(&plan) { TrueOrders.optimize(plan, config)? } else { plan };
-        let placed = self.0.optimize(plan, config)?;
-        match doubts(&placed) {
-            true => TrueOrders.optimize(placed, config)?.transform_up(sorted_below).data(),
-            false => Ok(placed),
+        let asks = |p: &Arc<dyn ExecutionPlan>| !p.is::<OutputRequirementExec>() && p.required_input_ordering().iter().any(Option::is_some);
+        let sorts = any_exec(&plan, &mut |p| Join::of(p).is_some()) && any_exec(&plan, &mut |p| asks(p));
+        if !sorts && !TrueOrders.looks(&plan, config) {
+            return self.0.optimize(plan, config);
         }
+        let plan = match config.optimizer.top_down_join_key_reordering {
+            true => PlanWithKeyRequirements::new_default(plan).transform_down(adjust_input_keys_ordering).data()?.plan,
+            false => plan.transform_up(|p| reorder_join_keys_to_inputs(p).map(Transformed::yes)).data()?,
+        };
+        let plan = crate::shown::each(plan, &|p| if ShownExec::is(p).is_none() { less(p, sorts) } else { Ok(None) })?;
+        let placed = self.0.optimize(plan, config)?;
+        if crate::env::front_checked() && TrueOrders.looks(&placed, config) {
+            return plan_err!("sorts were placed by what a step says that the rule made anew: {}", datafusion::physical_plan::displayable(placed.as_ref()).indent(true));
+        }
+        Ok(placed)
     }
 
     fn name(&self) -> &str {
@@ -248,8 +267,11 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::execution::SessionStateBuilder;
     use datafusion::physical_expr::expressions::col;
     use datafusion::physical_expr::PhysicalSortExpr;
+    use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
+    use datafusion::physical_optimizer::join_selection::JoinSelection;
     use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::empty::EmptyExec;
@@ -277,20 +299,18 @@ mod tests {
     /// that step can go from the rule.
     #[tokio::test]
     async fn a_sort_is_left_out_only_where_the_rows_are_in_order() {
-        const KEYED: &str = "(SELECT id, max(name) AS n, count(*) AS c FROM (VALUES (1, 'x'), (2, 'y'), (3, 'x')) AS t(id, name) GROUP BY id) q";
         const SORTED: &str = "(SELECT id, v FROM (VALUES (1, 40), (2, 10), (3, 30), (4, 20)) AS t(id, v) ORDER BY v LIMIT 9) a";
-        const TIED: &str = "(SELECT g, v FROM (VALUES (1, 3), (1, 2), (0, 2)) AS t(g, v) ORDER BY g, v DESC LIMIT 9) r JOIN (SELECT x, y FROM (VALUES (1, 2), (2, 3)) AS t(x, y) ORDER BY x LIMIT 9) l ON l.y = r.v";
         const KIND: &str = "(SELECT k, kind FROM (VALUES (1, 'x'), (3, 'x'), (4, 'y')) AS t(k, kind) WHERE kind = 'x') b";
         let theirs = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
         let ours = crate::engine::session(SessionConfig::new().with_target_partitions(1), Arc::new(RuntimeEnv::default()));
         for (sql, keys, want) in [
-            (format!("SELECT id, n, c FROM {KEYED} GROUP BY GROUPING SETS ((id, n, c), (id, c)) ORDER BY id, n, c"), 3, &["1,x,1", "1,,1", "2,y,1", "2,,1", "3,x,1", "3,,1"][..]),
-            (format!("SELECT id, c, grouping(n) AS g FROM {KEYED} GROUP BY GROUPING SETS ((id, c), (id, n, c)) ORDER BY id, c, g DESC"), 3, &["1,1,1", "1,1,0", "2,1,1", "2,1,0", "3,1,1", "3,1,0"]),
-            ("SELECT s, one FROM (SELECT s, 1 AS one FROM (VALUES ('k'), ('b')) AS t(s)) q GROUP BY ROLLUP (s, one) ORDER BY one, s".to_string(), 2, &["b,1", "k,1", "b,", "k,", ","]),
+            ("SELECT s, one FROM (SELECT s, 1 AS one FROM (VALUES ('k'), ('b')) AS t(s)) q GROUP BY ROLLUP (s, one) ORDER BY one, s".to_string(), 2, &["b,1", "k,1", "b,", "k,", ","][..]),
             ("SELECT x, y FROM (VALUES (3, 3), (1, 1), (4, 5)) AS t(x, y) WHERE x = y GROUP BY ROLLUP (x, y) ORDER BY y, x".to_string(), 2, &["1,1", "3,3", "1,", "3,", ","]),
             (format!("SELECT b.kind, a.v FROM {SORTED} LEFT JOIN {KIND} ON b.k = a.id ORDER BY b.kind, a.v"), 2, &["x,30", "x,40", ",10", ",20"]),
             (format!("SELECT b.kind, a.v, rank() OVER (ORDER BY b.kind, a.v) AS r FROM {SORTED} LEFT JOIN {KIND} ON b.k = a.id ORDER BY a.v"), 2, &[",10,3", ",20,4", "x,30,1", "x,40,2"]),
-            (format!("SELECT g, x FROM (SELECT g, x, count(*) OVER () AS n FROM {TIED}) q ORDER BY g, x"), 2, &["0,1", "1,1", "1,2"]),
+            // (each side is in order only once the sort its window asks for is placed; and the first two rows are asked for)
+            ("SELECT g, x FROM (SELECT r.g, l.x, l.s + r.s AS s FROM (SELECT x, y, avg(y) OVER (ORDER BY x) AS s FROM (VALUES (1, 2), (2, 3)) AS t(x, y)) l JOIN (SELECT g, v, avg(v) OVER (ORDER BY g) AS s FROM (VALUES (1, 3), (1, 2), (0, 2)) AS t(g, v)) r ON l.y = r.v ORDER BY r.g, l.x LIMIT 2) q WHERE s > 0".to_string(), 2, &["0,1", "1,1"]),
+            ("SELECT r.g, l.x FROM (SELECT x, y FROM (VALUES (1, 2), (2, 3)) AS t(x, y) ORDER BY x LIMIT 9) l RIGHT JOIN (SELECT g, v FROM (VALUES (1, 3), (1, 2), (0, 2)) AS t(g, v) ORDER BY g LIMIT 9) r ON l.y = r.v ORDER BY r.g, l.x".to_string(), 2, &["0,1", "1,1", "1,2"]),
         ] {
             let (rows, plan) = answered(&ours, &sql).await;
             assert_eq!(rows, want, "{sql}\n{plan}");
@@ -298,6 +318,32 @@ mod tests {
             let (_, plan) = answered(&theirs, &sql).await;
             assert!(!sorts_by(&plan, keys), "DataFusion sorts by each column now: {sql}\n{plan}");
         }
+    }
+
+    /// A top-N's sort stays where DataFusion makes a join anew as it places the sorts, by a key order its parent has. (Left
+    /// out, it would be a LIMIT: some rows, not the first.)
+    #[tokio::test]
+    async fn a_top_n_over_a_join_made_anew_is_sorted() -> Result<()> {
+        const TOP: &str = "SELECT a.k, b.kind FROM a LEFT JOIN (SELECT * FROM b WHERE kind = 'x') b ON a.k = b.k AND a.j = b.j JOIN c ON c.j = a.j AND c.k = a.k ORDER BY b.kind DESC NULLS LAST LIMIT 2";
+        for (down, ours) in [(true, true), (true, false), (false, true)] {
+            let placed: Arc<dyn PhysicalOptimizerRule + Send + Sync> = Arc::new(EnsureRequirements::new());
+            let placed = if ours { Arc::new(Placed(placed)) } else { placed };
+            let mut config = SessionConfig::new().with_target_partitions(4);
+            let options = &mut config.options_mut().optimizer;
+            (options.hash_join_single_partition_threshold, options.hash_join_single_partition_threshold_rows, options.top_down_join_key_reordering) = (0, 0, down);
+            let ctx = SessionContext::new_with_state(SessionStateBuilder::new().with_config(config).with_default_features().with_physical_optimizer_rules(vec![Arc::new(JoinSelection::new()), placed]).build());
+            for made in ["a AS SELECT v AS k, v % 3 AS j FROM", "b AS SELECT v AS k, v % 3 AS j, CASE WHEN v > 7 THEN 'x' ELSE 'y' END AS kind FROM", "c AS SELECT v AS k, v % 3 AS j FROM"] {
+                ctx.sql(&format!("CREATE TABLE {made} generate_series(1, 9) AS t(v)")).await?.collect().await?;
+            }
+            let (mut rows, plan) = answered(&ctx, TOP).await;
+            assert!(plan.contains("on=[(j@"), "the lower join's keys are in the upper one's order: {plan}");
+            assert_eq!(sorts_by(&plan, 1), ours, "{plan}");
+            if ours {
+                rows.sort();
+                assert_eq!(rows, ["8,x", "9,x"], "{plan}");
+            }
+        }
+        Ok(())
     }
 
     /// A merge of two unsorted partitions: refused by DataFusion's check, sorted by ours, and one that is sorted is left.

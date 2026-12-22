@@ -194,6 +194,74 @@ SELECT (SELECT count(*) FROM at2), (SELECT count(*) FROM at3)
 ----
 0 0
 
+# IF EXISTS passes over a table that isn't there
+statement ok
+INSERT INTO at2 (key, name) VALUES (3, 'c')
+
+statement ok
+TRUNCATE TABLE IF EXISTS nope, at2
+
+query I
+SELECT count(*) FROM at2
+----
+0
+
+statement ok
+TRUNCATE TABLE IF EXISTS nope
+
+# CASCADE: the tables that reference one by a FOREIGN KEY too, and those that reference them; without it, only the table named
+statement ok
+CREATE TABLE trunk (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE branch (id INT PRIMARY KEY, trunk INT REFERENCES trunk (id) NOT ENFORCED)
+
+statement ok
+CREATE TABLE leaf (id INT, branch INT REFERENCES branch (id) NOT ENFORCED)
+
+statement ok
+CREATE TABLE stone (id INT)
+
+statement ok
+INSERT INTO trunk VALUES (1)
+
+statement ok
+INSERT INTO branch VALUES (1, 1), (2, 1)
+
+statement ok
+INSERT INTO leaf VALUES (1, 1)
+
+statement ok
+INSERT INTO stone VALUES (1)
+
+statement ok
+TRUNCATE trunk RESTRICT
+
+query IIII
+SELECT (SELECT count(*) FROM trunk), (SELECT count(*) FROM branch), (SELECT count(*) FROM leaf), (SELECT count(*) FROM stone)
+----
+0 2 1 1
+
+statement ok
+TRUNCATE trunk CASCADE
+
+query IIII
+SELECT (SELECT count(*) FROM trunk), (SELECT count(*) FROM branch), (SELECT count(*) FROM leaf), (SELECT count(*) FROM stone)
+----
+0 0 0 1
+
+statement ok
+DROP TABLE leaf
+
+statement ok
+DROP TABLE branch
+
+statement ok
+DROP TABLE trunk
+
+statement ok
+DROP TABLE stone
+
 statement ok
 DROP TABLE at2
 
@@ -287,3 +355,70 @@ id
 
 statement ok
 DROP TABLE gt
+
+# A statement of several changes is done whole or not at all: an ALTER's actions, a DROP's tables.
+statement ok
+CREATE TABLE whole (id INT, c0 INT, c1 INT)
+
+statement ok
+CREATE TABLE whole2 (id INT)
+
+statement ok
+INSERT INTO whole VALUES (1, 2, 3)
+
+statement error has no column nope
+ALTER TABLE whole DROP COLUMN c1, DROP COLUMN nope
+
+statement error
+ALTER TABLE whole RENAME COLUMN id TO idd, DROP COLUMN nope
+
+statement error
+ALTER TABLE whole ADD COLUMN z INT, DROP COLUMN nope
+
+statement error
+ALTER TABLE whole DROP COLUMN c0, nope
+
+statement error no table nope
+DROP TABLE whole2, whole, nope
+
+query III
+SELECT * FROM whole
+----
+1 2 3
+
+statement ok
+SELECT * FROM whole2
+
+statement ok
+ALTER TABLE whole ADD COLUMN z INT, RENAME COLUMN c0 TO first, DROP COLUMN c1
+
+statement ok
+INSERT INTO whole (id, z) VALUES (2, 7)
+
+query III
+SELECT id, first, z FROM whole ORDER BY id
+----
+1 2 NULL
+2 NULL 7
+
+# (a view that names a renamed column moves with it, as with the RENAME alone)
+statement ok
+CREATE VIEW over_whole AS SELECT first FROM whole
+
+statement ok
+ALTER TABLE whole RENAME COLUMN first TO second, ALTER COLUMN z SET DEFAULT 8
+
+query I
+SELECT * FROM over_whole ORDER BY 1 NULLS LAST
+----
+2
+NULL
+
+statement ok
+DROP VIEW over_whole
+
+statement ok
+DROP TABLE whole2, whole
+
+statement error
+SELECT * FROM whole

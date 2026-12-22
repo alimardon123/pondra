@@ -567,13 +567,15 @@ pub enum Ddl {
 }
 
 /// One step of a staged replace (`Ddl::Staged`, audit 12-10 M1): `Make` holds the statement's `Ddl::Replacing` as sent; `Swap` takes
-/// the staged view's place in one commit; `Drop` lets the staged view go.
+/// the staged view's place in one commit; `Drop` lets the staged view go. `Unmake` lets go of the view of this id that a plain CREATE made and
+/// its fill refused (`unmade`), and of the mark that CREATE left, so the same statement sent again makes it or is refused again.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
     Make(Box<Ddl>),
     Swap,
     Drop,
+    Unmake { id: String, #[serde(default, skip_serializing_if = "Option::is_none")] mark: Option<String> },
 }
 
 /// What `ALTER TABLE` does to a column: rename it, drop it, or widen its type (a SQL type).
@@ -1437,6 +1439,39 @@ pub async fn sync(lake: &Lake, follow: bool) -> Result<()> {
     Ok(())
 }
 
+/// Why a view's fill or first run fails, with the code its words give: known here by what the run that failed said.
+fn unready(said: String) -> anyhow::Error {
+    let e = anyhow::anyhow!(said);
+    crate::codes::coded(crate::codes::of(&e), format!("{e:#}"))
+}
+
+/// `e`, a view's fill that fails (`filled`), as the statement that made `name` answers it: the view goes, as a refused CREATE
+/// makes nothing (`Step::Unmake`), when what fails is a row's value or the query, which a try after it would meet again. It
+/// stays for any other failure (a lost node, no memory left), and is filled by the leader's next try. `of`: the job it was sent with.
+pub(crate) async fn unmade<F, Fut>(lake: &Lake, d: &Ddl, answer: &Value, job: &str, of: &str, e: anyhow::Error, send: F) -> anyhow::Error
+where
+    F: Fn(Ddl) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let name = match d {
+        Ddl::CreateMaterialized { name, .. } => name,
+        Ddl::Unless { then, .. } => match &**then {
+            Ddl::CreateMaterialized { name, .. } if answer["exists"] != true => name, // (one there already isn't this statement's to drop)
+            _ => return e,
+        },
+        _ => return e,
+    };
+    let code = crate::codes::of(&e);
+    let here = local(lake, name).unwrap_or_default();
+    if let (true, Ok(Some((_, view)))) = (["22", "23", "42", "0A", "38"].iter().any(|c| code.starts_with(c)), materialized_entry(lake, &here).await) {
+        let undo = Ddl::Staged { name: name.clone(), job: job.to_string(), step: Step::Unmake { id: crate::views::identity(&view).to_string(), mark: crate::write::once_mark(Some(of), d) } };
+        if send(undo).await.is_ok_and(|v| v["dropped"].is_string()) {
+            return crate::codes::coded(code, format!("{e:#}. {here} isn't made"));
+        }
+    }
+    crate::codes::coded(code, format!("{e:#}. {here} is made, and this is tried again: changes of the rows it reads wait until it is filled, or dropped"))
+}
+
 /// Once materialized view `name` is filled from the rows already there, or its first run (kept by
 /// key) has worked every group out: refused, saying why, while that fails.
 async fn filled(lake: &Lake, name: &str) -> Result<()> {
@@ -1458,11 +1493,10 @@ async fn filled(lake: &Lake, name: &str) -> Result<()> {
             break;
         }
         if let Some(e) = view.rerun.as_ref().and_then(|_| crate::rerun::failing(lake, &name, crate::views::identity(&view))) {
-            bail!("{name} is made, but its first run fails: {e}");
+            return Err(unready(format!("{name}: its first run fails: {e}")));
         }
         if let Some(e) = view.fill.as_ref().and_then(|_| crate::views::failing(lake, &name, crate::views::identity(&view))) {
-            // (its filling is tried again, and changes of its source's rows wait for it: DROP it, or fix what it reads)
-            bail!("{name} is made, but filling it from {}'s rows fails: {e}; changes of those rows wait until it is filled, or dropped", view.source);
+            return Err(unready(format!("{name}: filling it from {}'s rows fails: {e}", view.source)));
         }
         if began.elapsed().as_secs() >= told {
             let end = match view.fill.as_ref().map(|f| f.upto) {
@@ -5101,6 +5135,17 @@ async fn staged(lake: &Lake, name: &str, job: &str, step: Step, by: &crate::auth
                 drop_view(lake, &staged, true, Removal::Replaced).await?; // (never kept for UNDROP)
             }
             Ok(j!({"view": here, "dropped": there.then_some(staged)}))
+        }
+        Step::Unmake { id, mark } => {
+            let there = materialized_entry(lake, &here).await?.is_some_and(|(_, v)| crate::views::identity(&v) == id);
+            if let (true, Some(mut d)) = (there, view_dropping(lake, &here, Removal::Replaced).await?) {
+                // (its CREATE's mark in the same commit: kept, it would answer the statement sent again as done, with no view there)
+                d.gone.extend(mark.iter().map(|m| crate::store::producer_key(m)));
+                d.producers.extend(mark);
+                lake.cat.commit(std::mem::take(&mut d.puts), &std::mem::take(&mut d.gone)).await?;
+                d.dropped(lake).await;
+            }
+            Ok(j!({"view": here, "dropped": there.then(|| here.clone())}))
         }
     }
 }

@@ -72,27 +72,23 @@ impl Merge {
     pub(crate) fn fed_from(&self) -> Vec<crate::column_lineage::Write> {
         use crate::column_lineage::Write;
         let mine = format!("{} AS {}", crate::text::sql_name(&self.target), crate::text::quoted(&self.alias));
-        let sets = |set: &[(String, String)], from: &str| {
+        let sets = |set: &[(String, String)], from: &str, also: &[&str]| {
             let (into, values): (Vec<String>, Vec<String>) = set.iter().cloned().unzip();
-            Write::of_values(&self.target, &into, &values, from, &[&self.alias, "excluded"])
+            Write::of_values(&self.target, &into, &values, from, &[&[self.alias.as_str()], also].concat())
         };
         if let Some(u) = &self.upsert {
-            let rows = crate::text::mentions(&u.query, "from").then(|| Write { target: self.target.clone(), query: u.query.clone(), into: u.columns.clone() });
-            let named = match u.columns.is_empty() {
-                true => String::new(),
-                false => format!("({})", u.columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", ")),
-            };
+            let rows = crate::text::mentions(&u.query, "from").then(|| Write { target: self.target.clone(), query: u.query.clone(), into: u.columns.clone(), excluded: None });
             // (rows of VALUES come from no column: one says their types, and the statement is known by it, however many it has)
             let one = match (&rows, crate::rules::rows::values_of(&u.parsed).and_then(|v| v.rows.first())) {
                 (None, Some(row)) => format!("VALUES ({})", row.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
                 _ => u.query.clone(),
             };
-            let updated = u.update.as_ref().and_then(|(set, _)| sets(set, &format!("{mine} CROSS JOIN ({one}) AS excluded{named}")));
-            return rows.into_iter().chain(updated).collect();
+            let updated = u.update.as_ref().and_then(|(set, _)| sets(set, &mine, &["excluded"]));
+            return rows.into_iter().chain(updated.map(|w| Write { excluded: Some((one, u.columns.clone())), ..w })).collect();
         }
         self.clauses.iter().filter_map(|c| match (&c.action, c.kind) {
-            (Action::Update(set), Kind::NotMatchedBySource) => sets(set, &mine),
-            (Action::Update(set), _) => sets(set, &format!("{mine} CROSS JOIN {}", self.source)),
+            (Action::Update(set), Kind::NotMatchedBySource) => sets(set, &mine, &[]),
+            (Action::Update(set), _) => sets(set, &format!("{mine} CROSS JOIN {}", self.source), &[]),
             (Action::Insert(columns, values), _) => Write::of_values(&self.target, columns, values, &self.source, &[]),
             (Action::Delete, _) => None,
         }).collect()
@@ -984,7 +980,9 @@ async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)
     }
     let sql = format!("SELECT {} {rest}", items.join(", "));
     let ctx = session(lake, &sql, upto, scope).await?;
-    let batches = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?.collect().await?;
+    let planned = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?;
+    draws_apart(planned.logical_plan())?;
+    let batches = planned.collect().await?;
     let Some(first) = batches.first() else { return Ok((vec![], vec![])) };
     let all = concat_batches(&first.schema(), &batches)?;
     let old = if insert.is_none() { vec![part(&all, meta, "__o_", true)?] } else { vec![] };
@@ -1110,7 +1108,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
             let check = ctx.sql(&twice).await?;
             // (this check reads the source too, so its plan tells whether the source draws: no session of its own; ON and the
             // WHENs draw nothing by now, `steady`)
-            if drawn(check.logical_plan())? {
+            if drawn(check.logical_plan()) {
                 return Err(drawn_here());
             }
             if check.count().await? > 0 {
@@ -1119,7 +1117,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         } else if m.clauses.len() > 1 && !upsert && !once {
             // (an upsert's source is its proposed rows, worked out once: `proposed_rows`)
             let sql = format!("SELECT * FROM {s}");
-            if drawn(crate::engine::sql(&session(lake, &sql, upto, scope).await?, &crate::asof::as_of(&sql)?).await?.logical_plan())? {
+            if drawn(crate::engine::sql(&session(lake, &sql, upto, scope).await?, &crate::asof::as_of(&sql)?).await?.logical_plan()) {
                 return Err(drawn_here());
             }
         }
@@ -1194,14 +1192,27 @@ fn read_as(source: &str) -> Option<String> {
 
 /// Does a plan draw a volatile function anywhere, its subqueries' and its views' included (a view's query is inlined as
 /// the statement is planned: `LogicalPlanBuilder::scan`)? For a MERGE's source (`merge`).
-fn drawn(plan: &datafusion::logical_expr::LogicalPlan) -> Result<bool> {
-    use datafusion::common::tree_node::TreeNodeRecursion;
-    let mut found = false;
-    plan.apply_with_subqueries(|p| {
-        found = p.expressions().iter().any(|e| e.is_volatile());
-        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-    })?;
-    Ok(found)
+fn drawn(plan: &datafusion::logical_expr::LogicalPlan) -> bool {
+    crate::optimize::any_step(plan, &mut |p| p.expressions().iter().any(|e| e.is_volatile()))
+}
+
+/// The query of a `SET (a, b) = (SELECT x, y …)` is read once a column (`said::ONE_OF`), so a value drawn under its items
+/// (`random()` in a subquery, a view, a function's body) would be another one in each: refused. One that an item draws itself
+/// is that column's alone.
+fn draws_apart(plan: &datafusion::logical_expr::LogicalPlan) -> Result<()> {
+    use crate::optimize::{any_expr, any_step};
+    use datafusion::logical_expr::{Expr, LogicalPlan};
+    let one_of = |p: &LogicalPlan| matches!(&p.schema().fields()[..], [f] if f.name() == crate::rules::said::ONE_OF);
+    let apart = |e: &Expr| match e {
+        Expr::ScalarSubquery(q) if one_of(&q.subquery) => match q.subquery.as_ref() {
+            LogicalPlan::Projection(p) => drawn(&p.input),
+            p => drawn(p),
+        },
+        _ => false,
+    };
+    let found = any_step(plan, &mut |p| any_expr(p, &mut |e| apart(e)));
+    ensure!(!found, crate::codes::coded("0A000", "SET (a, b) = (SELECT …): the query is read once a column, and draws a value (random()) under them that would be another in each: write UPDATE t SET a = s.a, b = s.b FROM (SELECT …) AS s"));
+    Ok(())
 }
 
 /// A MERGE's ON and WHENs, refused when one may answer differently each time it is worked out (`random() < 0.5`): each
@@ -1380,6 +1391,7 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     if drawn_again {
         return Err(unsteady(what, "a WHEN"));
     }
+    draws_apart(planned.logical_plan())?;
     let mut answer = planned.execute_stream().await?;
     let (mut old, mut new_rows) = (vec![vec![]; writes.len()], vec![vec![]; writes.len()]);
     let mut seen = std::collections::HashSet::new();
