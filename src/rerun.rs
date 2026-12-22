@@ -1663,6 +1663,11 @@ pub fn why(lake: &Lake, view: &str, of: &str) -> Option<String> {
     lake.state::<Kept>().ok()?.pace.with(view, |runs| (runs.of() == of).then(|| runs.own.why.clone()).flatten()).flatten()
 }
 
+/// The job kind that looks which views are due a run (`run_all`): woken by commits, and asked for by what makes a view due
+/// without one: a REFRESH, a RESUME, the end of a task that views follow. (Unasked, each waited for the next commit, or up
+/// to the node's `task_ms`: a REFRESH took 0.9 s over a run of 18 ms, 12-22.)
+pub(crate) const LOOK: &str = "views kept by key";
+
 /// Leader: start a run of every view that runs its query again whose turn it is, each in a task of
 /// its own on the queries' runtime (a run that reads many rows never holds up the others, the
 /// leader's other work, or appends and commits), or on a member of the cluster (`run`). A run is no
@@ -1728,6 +1733,11 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
             };
             let r = crate::runs::recorded_why(&app, how, &name, &producer(&job), ran).await;
             turn.ended(&r);
+            drop(turn);
+            // (a REFRESH asked while it ran: its look found the turn taken)
+            if app.lake.state::<Kept>().is_ok_and(|k| k.pace.with(&name, |runs| !runs.own.asked.is_empty()) == Some(true)) {
+                crate::jobs::ask(&app.lake, LOOK);
+            }
         });
     }
     Ok(())
@@ -1810,6 +1820,7 @@ pub async fn suspend(lake: &Lake, name: &str, suspended: bool) -> Result<serde_j
         r.suspended = suspended;
         Ok(Some(json(&w)))
     }).await?;
+    crate::jobs::ask(lake, LOOK); // (one let go catches up now)
     Ok(serde_json::json!({"view": name, "suspended": suspended}))
 }
 
@@ -1823,6 +1834,7 @@ pub async fn refresh_here(lake: &Lake, name: &str) -> Result<serde_json::Value> 
     }
     let (tx, rx) = tokio::sync::oneshot::channel();
     lake.state::<Kept>()?.pace.with_new(&name, |runs| runs.own.asked.push(tx));
+    crate::jobs::ask(lake, LOOK);
     match rx.await {
         Ok(Ok(())) => Ok(serde_json::json!({"view": name})),
         Ok(Err(why)) => bail!("REFRESH MATERIALIZED VIEW {name}: its run failed: {why}"),

@@ -5317,6 +5317,60 @@ mod tests {
         .await
     }
 
+    /// What makes a view due without a commit wakes the views' look (`rerun::LOOK`; 12-22: a REFRESH waited for the runner's
+    /// next look, up to a second, over a run of 18 ms): with an hour of quiet between looks, a REFRESH runs at once, one asked
+    /// while a run goes at its end, a view that follows a task once the task has ended, and a view let go by RESUME.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_a_resume_and_a_tasks_end_wake_the_views_look() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let node = crate::auth::Principal::node();
+            let ran = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let quick = std::time::Duration::from_secs(20);
+            let seen = |sql: &'static str, want: &'static str| async move {
+                let until = std::time::Instant::now() + quick;
+                while ran(sql).await != want {
+                    assert!(std::time::Instant::now() < until, "{sql}: {} and not {want}: nothing woke the look", ran(sql).await);
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            ran("CREATE TABLE t (k BIGINT, v BIGINT)").await;
+            ran("INSERT INTO t VALUES (1, 1), (2, 2)").await;
+            ran("CREATE MATERIALIZED VIEW daily SCHEDULE '1 day' AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
+            ran("CREATE MATERIALIZED VIEW held AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
+            ran("CREATE TASK load SCHEDULE '1 day' AS INSERT INTO t VALUES (9, 9)").await;
+            ran("CREATE MATERIALIZED VIEW after_load AFTER load AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
+            crate::jobs::start(&app, true, false, crate::jobs::Paces { quiet: std::time::Duration::from_secs(3600), round: None, every: None });
+            // (the runner's first look, over: a REFRESH then is alone)
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            for _ in 0..20 {
+                let asked = |after| {
+                    let lake = &lake;
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(after)).await;
+                        crate::rerun::refresh_here(lake, "daily").await.unwrap();
+                    }
+                };
+                let all = futures::future::join3(asked(0), asked(1), asked(3));
+                tokio::time::timeout(quick, all).await.expect("a REFRESH wakes the look, and one asked during a run its next");
+            }
+            ran("ALTER MATERIALIZED VIEW held SUSPEND").await;
+            ran("INSERT INTO t VALUES (3, 3)").await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(ran("SELECT count(*) FROM held").await, "2", "held still");
+            ran("ALTER MATERIALIZED VIEW held RESUME").await;
+            seen("SELECT count(*) FROM held", "3").await;
+            ran("EXECUTE TASK load").await;
+            seen("SELECT count(*) FROM after_load", "4").await;
+            marks.abort();
+        })
+        .await
+    }
+
     /// A string literal with `''` or `\'` in it, in what the lake stores as text (a view, a materialized view, a macro, a table
     /// made from a query, a row written from one), answers its value as it was written: the text stored is read back as it
     /// means (`text::print`), not as sqlparser's own print of the quote.
