@@ -919,8 +919,8 @@ pub fn unbound(names: &[String], why: Option<String>) -> anyhow::Error {
     if n.starts_with(|c: char| c.is_ascii_digit()) {
         return crate::codes::coded("42P02", format!("no value for {} (give it one)", names.join(", "))); // (`$1`: the request's own, never declared)
     }
-    let literal = |v: String| if v.parse::<f64>().is_ok() { v } else { quote(&v) };
-    let setting = crate::set::shown(n).map(|v| format!("; SET {n} = … made a setting, not a variable: ${n} = {} makes one", literal(v))).unwrap_or_default();
+    let written = |v: String| if v.parse::<f64>().is_ok() { v } else { quote(&v) };
+    let setting = crate::set::shown(n).map(|v| format!("; SET {n} = … made a setting, not a variable: ${n} = {} makes one", written(v))).unwrap_or_default();
     crate::codes::coded("42P02", format!("no value for {} (give it one, or declare it: DECLARE {first} = …{setting})", names.join(", "))) // (undefined_parameter)
 }
 
@@ -1278,6 +1278,13 @@ impl Who {
         let by = self.by.clone().unwrap_or_else(|| crate::auth::Principal { name: String::new(), ..crate::auth::Principal::token(self.role) });
         crate::auth::Principal { role: self.role, scope: self.scope.clone(), ..by }
     }
+
+    /// The token the Python code it runs calls back with (`auth::lend`): its sign-in's, with this call's role and scope, as
+    /// `asker` says it. So what a migration's procedure writes is by whoever applies, who holds APPLY and not Admin, as the
+    /// apply's own statements are (`apply::raised`), never by the node. The node's own work's (no sign-in): its role's.
+    pub fn lend(&self, home: &Lake) -> crate::auth::Lease {
+        crate::auth::lend(home, self.by.as_ref().map(|_| self.asker()), self.role, self.files)
+    }
 }
 
 
@@ -1411,7 +1418,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
         });
     }
     if crate::script::is(sql) {
-        return Ok(called(Box::pin(crate::script::run(app, sql, &HashMap::new(), who, job)).await?)); // (a block, a branch, a loop, PRINT…: ADR-045)
+        return Ok(called(Box::pin(crate::script::run(app, sql, &HashMap::new(), who, job, false)).await?)); // (a block, a branch, a loop, PRINT…: ADR-045)
     }
     if let Some(c) = crate::vars::change(sql) {
         let kind = c.kind();
@@ -1516,9 +1523,8 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
 }
 
 /// A statement Postgres does in one go that is taken one part at a time, each part a statement of its
-/// own, with its notice: `ALTER TABLE t a1, a2` (Postgres applies the actions as one; here each is
-/// its own commit) and `DROP TABLE t CASCADE` (the views that read it, deepest first, then it). Every
-/// part is checked before the first runs, so a refusal changes nothing. None: `sql` is neither.
+/// own, with its notice: `ALTER TABLE t a1, a2` and `DROP TABLE t CASCADE` (the views that read it, deepest
+/// first, then it). The parts run as one where they can (`run_steps`). None: `sql` is neither.
 async fn steps(app: &App, sql: &str, who: Who) -> Result<Option<Vec<(String, Option<String>)>>> {
     let parts = match verb(sql) {
         v if v.eq_ignore_ascii_case("alter") => alter_steps(sql),
@@ -1724,9 +1730,25 @@ async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str,
     Ok(())
 }
 
-/// Runs the steps one after another, each with its notice and its own job part (`{job}:{i}`).
+/// Runs the steps as one, all of them or none (`txn::kept_whole`). Where one of them can't be kept until a COMMIT (SET NOT NULL,
+/// a constraint, a view's DROP), one after another, each with its own job part (`{job}:{i}`). Each has its notice.
 async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, job: Option<String>) -> Result<Answer> {
     let mut last = None;
+    let all = || async {
+        let mut last = None;
+        for (step, _) in &steps {
+            last = Some(one_of(app, step, who.clone(), None, true).await?);
+        }
+        last.context("no statement to run")
+    };
+    let done = match steps.len() {
+        1 => None,
+        _ => Box::pin(crate::txn::kept_whole(app, job.clone(), all)).await?,
+    };
+    if let Some(done) = done {
+        steps.iter().filter_map(|(_, n)| n.as_deref()).for_each(|n| heard(crate::answer::Notice::notice(n)));
+        return Ok(done.unwrap_or_else(|| Answer::done(j!({"duplicate": true}))));
+    }
     for (i, (step, notice)) in steps.iter().enumerate() {
         if let Some(n) = notice {
             heard(crate::answer::Notice::notice(n.as_str()));
@@ -1740,17 +1762,17 @@ async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, jo
 /// (`{job}:{i}`): the script run again with the same job applies each write once.
 /// `params` are the values it was given (`vars.rs`): `$name` is one until something sets it, and a
 /// `DECLARE` takes one in place of its default.
-pub async fn script(app: &App, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Answer> {
+pub async fn script(app: &App, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>, who: Who, job: Option<String>, sent: bool) -> Result<Answer> {
     crate::dialect_stmts::refused(sql)?; // (another database's statement anywhere in it: refused by name before any of it runs, at every door that runs a script, `dialect_stmts.rs`)
-    let go = script_of(app, sql, views, who, job);
+    let go = script_of(app, sql, views, who, job, sent);
     match crate::vars::in_run() && params.is_empty() {
         true => go.await, // (a file run's cell, a lent connection's request: the run's values)
         false => crate::vars::run(params.clone(), go).await, // (with no session, a DECLARE says it needs one)
     }
 }
 
-async fn script_of(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Answer> {
-    crate::script::run(app, sql, views, who, job).await // (each statement prepared and run by `one`, blocks as they say)
+async fn script_of(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>, sent: bool) -> Result<Answer> {
+    crate::script::run(app, sql, views, who, job, sent).await // (each statement prepared and run by `one`, blocks as they say)
 }
 
 /// `CALL name(…)`: the procedure's name and arguments, if `sql` is one.
@@ -1862,7 +1884,7 @@ async fn run(app: &App, name: String, r: Routine, row: RecordBatch, who: Who, jo
                 values.insert((i + 1).to_string(), values[&p.name].clone()); // ($1: the first)
             }
             let (given, views) = (HashMap::new(), HashMap::new());
-            let go = crate::vars::own(values, script(app, &r.body, &given, &views, inner, job)); // (a procedure's variables are its own)
+            let go = crate::vars::own(values, script(app, &r.body, &given, &views, inner, job, false)); // (a procedure's variables are its own)
             match name == "do" || shows {
                 true => Box::pin(go).await,
                 false => Box::pin(crate::script::unshown(go)).await, // (its errors don't quote its code to this caller: S27)
@@ -2097,7 +2119,7 @@ async fn python(app: &App, name: &str, r: &Routine, args: RecordBatch, who: Who,
         "do" => "DO LANGUAGE python (a console's Python cell)".to_string(),
         _ => format!("the Python procedure {name}"),
     })?;
-    let lease = crate::auth::lend(&app.lake, who.by.as_ref(), who.role, who.files); // (ends when this does)
+    let lease = who.lend(&app.lake); // (ends when this does)
     let url = format!("http://{}", app.members.me().replace("0.0.0.0", "127.0.0.1"));
     let json: Vec<bool> = r.params.iter().map(|p| crate::text::is_json_type(p.ty.as_deref())).collect();
     let head = j!({"op": "call", "name": name, "body": r.body, "entry": r.with.entry, "params": names(r), "json": json, "url": url, "token": lease.0, "depth": who.depth, "job": job});

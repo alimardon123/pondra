@@ -136,18 +136,16 @@ fn plain(t: &DataType) -> Option<DataType> {
     }
 }
 
-/// The names of the columns the windows of `plan` read as partition keys. A key stays a view: a projection that casts it
+/// The names of the columns the windows of `plan`, streaming or not, read as partition keys. A key stays a view: a projection that casts it
 /// hides the ordering the window finds its partitions by (`get_partition_by_sort_exprs`), and the window fails. The other
 /// columns of an ordering pass through a projection as they are, so an expression of them keeps its order.
 fn key_columns(plan: &Arc<dyn ExecutionPlan>) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
     plan.apply(|node| {
-        if let Some(w) = node.downcast_ref::<BoundedWindowAggExec>() {
-            for window in w.window_expr() {
-                for key in window.partition_by() {
-                    names.extend(collect_columns(key).into_iter().map(|c| c.name().to_string()));
-                }
-            }
+        let streams = node.downcast_ref::<BoundedWindowAggExec>().map(|w| w.window_expr());
+        let windows = streams.or_else(|| node.downcast_ref::<WindowAggExec>().map(|w| w.window_expr()));
+        for key in windows.unwrap_or_default().iter().flat_map(|w| w.partition_by()) {
+            names.extend(collect_columns(key).into_iter().map(|c| c.name().to_string()));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -364,14 +362,29 @@ impl ExecutionPlan for HeldInExec {
 /// 8,192 rows then points into every batch of the runs it merges. The merge above counts each batch's buffers whole,
 /// so 4 partitions of a 10 M-row sort of md5 strings counted 66 MB for about 2 MB of rows, and a 256 MB pool refused
 /// it (`SortPreservingMergeExec`). Passing the batches through `compact` costs a copy only where they are wasteful.
+///
+/// Or (`with_values`) hands up each batch as it is, but none that holds no value of one column: a look at its count of
+/// NULLs (why: `optimize::MinMaxBounds`).
 #[derive(Debug)]
 pub struct LeanExec {
     input: Arc<dyn ExecutionPlan>,
+    valued: Option<usize>, // (the column each batch handed up holds a value of)
+}
+
+impl LeanExec {
+    /// `input` without its batches of no rows, and those whose every row is NULL in `column`.
+    pub(crate) fn with_values(input: Arc<dyn ExecutionPlan>, column: usize) -> LeanExec {
+        LeanExec { input, valued: Some(column) }
+    }
 }
 
 impl DisplayAs for LeanExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "LeanExec")
+        write!(f, "LeanExec")?;
+        match self.valued {
+            Some(c) => write!(f, ": batches with a value of {}", self.input.schema().field(c).name()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -394,7 +407,7 @@ impl ExecutionPlan for LeanExec {
     }
 
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(LeanExec { input: one_input(children)? }))
+        Ok(Arc::new(LeanExec { input: one_input(children)?, valued: self.valued }))
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -415,12 +428,19 @@ impl ExecutionPlan for LeanExec {
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
-        CardinalityEffect::Equal
+        match self.valued {
+            Some(_) => CardinalityEffect::LowerEqual,
+            None => CardinalityEffect::Equal,
+        }
     }
 
     fn execute(&self, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let s = self.input.execute(p, ctx)?;
         let schema = s.schema();
+        if let Some(c) = self.valued {
+            let out = s.filter(move |item| std::future::ready(item.as_ref().map_or(true, |b| b.column(c).logical_null_count() < b.num_rows())));
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out)));
+        }
         let out = s.map(|item| item.map(crate::answer::compact));
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out)))
     }
@@ -435,7 +455,7 @@ impl PhysicalOptimizerRule for LeanSorts {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_up(|node| {
             if let Some(lean) = node.downcast_ref::<LeanExec>() {
-                if lean.input.is::<LeanExec>() {
+                if lean.valued.is_none() && lean.input.is::<LeanExec>() {
                     return Ok(Transformed::yes(lean.input.clone()));
                 }
                 return Ok(Transformed::no(node));
@@ -443,7 +463,7 @@ impl PhysicalOptimizerRule for LeanSorts {
             let all_rows = node.downcast_ref::<SortExec>().is_some_and(|s| s.fetch().is_none());
             let strings = node.schema().fields().iter().any(|f| matches!(f.data_type(), DataType::Utf8View | DataType::BinaryView));
             if all_rows && strings {
-                let lean: Arc<dyn ExecutionPlan> = Arc::new(LeanExec { input: node });
+                let lean: Arc<dyn ExecutionPlan> = Arc::new(LeanExec { input: node, valued: None });
                 return Ok(Transformed::yes(lean));
             }
             Ok(Transformed::no(node))
@@ -766,12 +786,12 @@ mod tests {
         Ok(())
     }
 
-    /// Nothing after it moves a window: only `few_groups::FewGroups`, which wraps a partial aggregate where it is.
+    /// Nothing after it moves a window: `few_groups::FewGroups` and `one_report::OneReport` each wrap a step where it is.
     #[test]
     fn the_window_rule_is_the_last_physical_rule() {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
-        assert_eq!(names[at + 1..], ["few_groups"], "{names:?}");
+        assert_eq!(names[at + 1..], ["few_groups", "one_report"], "{names:?}");
     }
 
     /// DataFusion's own physical rules, plus `LeanSorts` when `lean`, and `Windows` last as `physical_rules` ends
@@ -977,13 +997,19 @@ mod tests {
 
     #[tokio::test]
     async fn stacked_windows_keep_the_keys_the_lower_one_orders() -> AnyResult<()> {
-        // (the upper window partitions by `s`, which the lower one orders: `s` must stay a view, or the upper one fails)
-        let sql = "SELECT id, count(*) OVER (PARTITION BY k, s) AS c FROM (SELECT id, k, s, rank() OVER (PARTITION BY k ORDER BY s) AS r FROM t) ORDER BY id";
-        let (on, off) = (session(1, false), session_plain(1));
-        for ctx in [&on, &off] {
-            ctx.register_table("t", Arc::new(wide(1, 4000)?))?;
+        // (the upper window partitions by `s`, which the lower one orders: `s` must stay a view, or the upper one fails.
+        // The second's upper window reads whole partitions, so it is a `WindowAggExec`)
+        let two = "SELECT id, CAST(r AS BIGINT) + count(*) OVER (PARTITION BY k, s) AS c FROM (SELECT id, k, s, rank() OVER (PARTITION BY k ORDER BY s) AS r FROM t) ORDER BY id";
+        let whole = "SELECT id, CAST(r AS BIGINT) + count(*) OVER (PARTITION BY s) AS c FROM (SELECT id, s, rank() OVER (ORDER BY s) AS r FROM t) ORDER BY id";
+        for sql in [two, whole] {
+            let (on, off) = (session(1, false), session_plain(1));
+            for ctx in [&on, &off] {
+                ctx.register_table("t", Arc::new(wide(1, 4000)?))?;
+            }
+            let plan = planned(&on, sql).await?;
+            assert!(plan.contains(" BoundedWindowAggExec") && plan.contains(" WindowAggExec"), "{plan}");
+            assert_eq!(pairs(&answer(&on, sql).await?)?, pairs(&answer(&off, sql).await?)?, "{sql}");
         }
-        assert_eq!(pairs(&answer(&on, sql).await?)?, pairs(&answer(&off, sql).await?)?);
         Ok(())
     }
 

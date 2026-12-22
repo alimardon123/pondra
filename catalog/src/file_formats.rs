@@ -14,6 +14,7 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::future::BoxFuture;
 use std::sync::Arc;
@@ -47,6 +48,8 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     /// `scan`, if it is this format's, filtering its rows as it decodes them (a filter's columns first, the others only
     /// for the rows it keeps), when it doesn't already: what a wide scan is read with (`optimize::late`). None: as it is.
     fn filtering(&self, _scan: &DataSourceExec) -> Option<Arc<dyn ExecutionPlan>> { None }
+    /// Is `filter`, over a scan's rows, one that `filtering` applies in every file, or leaves whole to the plan?
+    fn applies(&self, _filter: &Arc<dyn PhysicalExpr>, _schema: &Schema) -> bool { true }
     /// Its files read a block at a time by their own index, if it can (`Blocks`): what a key lookup reads. None: a lookup
     /// can't read its files (`serve.rs`).
     fn blocks(&self) -> Option<&dyn Blocks> { None }

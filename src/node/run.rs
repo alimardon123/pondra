@@ -409,8 +409,9 @@ impl Node {
         // (a guest that reads begins its lake's open here, beside the term look: the look and the open are each requests to
         // the bucket, and the start waits for the later of them, not for both in turn)
         let mut beside = Beside::start(&dir, guest, &here);
+        let found = handover.as_ref().is_some_and(|h| h.beside == crate::lifecycle::Beside::Follow);
         let cluster = match guest {
-            None => cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, here.clone()).await?,
+            None => cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, found, here.clone()).await?,
             Some(g) => cluster::Cluster::guest(&store, &dir, g, !store::served(&dir), here.clone()).await.map_err(|e| e.context(dir.clone()))?,
         };
         // (a guest that reads is a reader from here on: no log, whose history and audit lines would go to a leader it doesn't have)
@@ -518,6 +519,9 @@ impl Node {
             let _ = held.replica.set(r.clone()); // (what a handover hands: `Node::handing_over`)
         }
         let app = node::start_app(lake.clone(), cluster.clone(), replica.clone(), &start).await?;
+        if let Some(from) = handover.as_ref().and_then(|h| h.from.upgrade()) {
+            history::hand(&from, &app);
+        }
         tr("the app");
         if leader && !lives {
             // (a guest that leads its lake runs no leader's loop to raise it, `format::raise`: it moves on as it opens)
@@ -562,7 +566,7 @@ impl Node {
                 }
             }
             if streamed {
-                cluster.mirroring(cluster::mirror(lake.clone(), cluster.leader.addr.clone(), addr.clone(), replica, down.clone()));
+                cluster.mirroring(cluster::mirror(lake.clone(), cluster.leader.addr.clone(), Some(cluster.leader.n), addr.clone(), replica, down.clone()));
                 if !lives {
                     // (a guest synced the lakes attached in SQL once, in `start_app`, from a view that skips the WAL, and
                     // syncs no more: an ATTACH its leader made in the last few seconds wasn't there yet, and `pondra sql`
@@ -643,8 +647,13 @@ impl Node {
     }
 
     /// The node that claimed, once the node beside it leads (`kept::retire`): until its requests and spread parts answered
-    /// (`cluster::retire`).
-    pub(crate) async fn retire(&self) { crate::cluster::retire(self.here()).await }
+    /// (`cluster::retire`), and what they left for the history and the audit log is written (`history::hand`).
+    pub(crate) async fn retire(&self) {
+        crate::cluster::retire(self.here()).await;
+        if let Some(lake) = self.held.lake.get() {
+            history::end_writers(lake).await;
+        }
+    }
 
     /// Drains the node before its stop (`drain::drain`): it stops being ready, turns new requests away, and waits for the
     /// ones in flight and the transactions at work, rolling back the others (ADR-079).
@@ -792,7 +801,7 @@ pub(crate) async fn attach(home: &store::Lake, spec: &str, me: &str, follow: boo
     };
     let other = ddl::attach(home, name, dir, follow, live).await?;
     if let (true, Some(a)) = (live, leader) {
-        cluster::mirror(other, a, me.to_string(), None, Default::default()); // (its own flag: an attached lake's stream says nothing of the home lake's leader)
+        cluster::mirror(other, a, None, me.to_string(), None, Default::default()); // (its own flag: an attached lake's stream says nothing of the home lake's leader)
     }
     Ok(())
 }

@@ -188,7 +188,7 @@ static CORE: &[Metric] = &[
         let m = &l.node.metrics;
         by("reason", [("failed", get(&m.streamed_failed)), ("out_of_room", get(&m.streamed_out_of_room))])
     }),
-    counter("shuffle_steps_rerun_total", 2, "shuffle steps run again: `lost`, a member gone's part, on the member that stands in for it; `failed`, a live member's, after it failed (a second try, or it read from one gone)", |l| {
+    counter("shuffle_steps_rerun_total", 2, "shuffle steps run again: `lost`, a member gone's part, on the member or members that play it for it; a step counts once; `failed`, a live member's, after it failed (a second try, or it read from one gone)", |l| {
         let m = &l.node.metrics;
         by("reason", [("lost", get(&m.steps_rerun_lost)), ("failed", get(&m.steps_rerun_failed))])
     }),

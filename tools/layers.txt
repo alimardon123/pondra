@@ -103,6 +103,7 @@ row_stamps catalog
 adopt engine
 agent engine
 applies engine # (an apply's record, as the lake keeps it: the project extension makes them)
+apart engine
 app engine
 asof engine
 audit engine
@@ -221,6 +222,9 @@ morsels engine
 multiply engine
 once engine
 one_row engine
+true_keys engine
+true_orders engine
+whole_windows engine
 numbers_in_turn engine
 numbers_in_order engine
 oom engine

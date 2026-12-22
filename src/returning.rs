@@ -3,8 +3,9 @@
 //! MCP, Flight SQL). ORMs write this way to learn a new row's key: Django, Rails, Prisma and SQLAlchemy all send
 //! `INSERT … RETURNING id`.
 //!
-//! The rows are the ones the write worked out, kept as it wrote them (`wrote`), never read back after it: other writes may
-//! have changed the table by then. Each path that works its rows out on this node keeps them: an INSERT through the log
+//! The rows are the ones the write worked out, answered from before it lands (`wrote`), never read back after it: other writes
+//! may have changed the table by then, and an item that fails on a row (`RETURNING CAST(s AS INT)`) refuses the write whole,
+//! as Postgres refuses it. Each path that works its rows out on this node hands them over: an INSERT through the log
 //! (`write::run_listed`), a keyed table's write on its own (`txn::autocommit`) and a statement in a transaction
 //! (`txn::statement`). A change the leader would work out (an append table's UPDATE or DELETE, a MERGE or ON CONFLICT that
 //! isn't a one-row upsert of one key, a table with a UNIQUE: `write::changes`) runs as a transaction of its own instead
@@ -14,7 +15,7 @@
 
 use crate::app::App;
 use crate::write::Stmt;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -43,24 +44,37 @@ enum Kind {
     Delete,
 }
 
-/// The rows a write kept for its RETURNING: those it replaced and those it added.
-struct Kept {
-    old: Vec<RecordBatch>,
-    new: Vec<RecordBatch>,
+/// A RETURNING whose write is being run: what it asks of the written rows, and its answer once they are known (`wrote`).
+struct Waiting {
+    app: App,
+    items: Vec<SelectItem>,
+    shown: SchemaRef,
+    scope: crate::rights::Scope,
+    kind: Kind,
+    answer: Mutex<Option<RecordBatch>>,
 }
 
 tokio::task_local! {
-    /// Where the write being run keeps its rows (`wrote`), while a RETURNING waits for them.
-    static KEPT: Arc<Mutex<Option<Kept>>>;
+    /// The RETURNING that waits for the rows of the write being run.
+    static WAITING: Arc<Waiting>;
 }
 
 /// Does a RETURNING wait for the rows of the write being run? (An INSERT then goes through the log: `write::run_listed`.)
-pub fn asked() -> bool { KEPT.try_with(|_| ()).is_ok() }
+pub fn asked() -> bool { WAITING.try_with(|_| ()).is_ok() }
 
-/// The rows a write worked out here, kept for its RETURNING if one asks: those it replaces (`old`) and adds (`new`). Every
-/// path that writes rows it worked out on this node calls it; a statement worked out again keeps its last rows.
-pub fn wrote(old: &[RecordBatch], new: &[RecordBatch]) {
-    let _ = KEPT.try_with(|k| *k.lock().unwrap() = Some(Kept { old: old.to_vec(), new: new.to_vec() }));
+/// The rows a write worked out here, answered as its RETURNING asks, if one waits: those it replaces (`old`) and adds (`new`).
+/// Every path that writes rows it worked out on this node calls it before they land, so an item that fails on one of them
+/// refuses the write; a statement worked out again answers its last rows.
+pub async fn wrote(old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
+    let Ok(w) = WAITING.try_with(Arc::clone) else { return Ok(()) };
+    let rows = match w.kind {
+        Kind::Delete => old,
+        Kind::Insert | Kind::Update => new,
+    };
+    let rows = rows.iter().map(|b| crate::query::conform(b, &w.shown)).collect::<Result<Vec<_>>>()?;
+    let answered = Box::pin(answer(&w.app, &w.items, concat_batches(&w.shown, &rows)?, &w.scope)).await?;
+    *w.answer.lock().unwrap() = Some(answered);
+    Ok(())
 }
 
 /// `sql` as a write with RETURNING, if it is one.
@@ -141,7 +155,8 @@ impl Returning {
 }
 
 /// Runs the write and answers its rows as its RETURNING asks. Everything that can refuse it is checked before anything is
-/// written: the write itself, the table, the items, and that the caller may read the table's rows.
+/// written: the write itself, the table, the items, that the caller may read the table's rows, and the items over the rows
+/// themselves (`wrote`).
 pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Principal, job: Option<String>) -> Result<RecordBatch> {
     let stmt = parsed(r)?;
     crate::rights::may_write(by, &stmt)?;
@@ -149,21 +164,14 @@ pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Princi
     let items = r.items();
     answer(app, &items, RecordBatch::new_empty(shown.clone()), &by.scope).await?; // (a wrong item refuses the write, as Postgres refuses it)
     crate::rights::may_via(by, crate::rights::Action::SelectAll, crate::rights::Object::Table(&table), crate::rights::Via::Sql)?; // (RETURNING reads the rows it wrote: SELECT on every column, as Postgres asks; as SQL's own write, which MAX_ROWS doesn't refuse as a stream: `rights::uncut`)
-    let kept = Arc::new(Mutex::new(None));
-    let out = KEPT.scope(kept.clone(), write(app, r, &table, stmt, job.clone(), files, by)).await?;
+    let waiting = Arc::new(Waiting { app: app.clone(), items, shown, scope: by.scope.clone(), kind: r.kind, answer: Mutex::new(None) });
+    let out = WAITING.scope(waiting.clone(), write(app, r, &table, stmt, job.clone(), files, by)).await?;
     if out["duplicate"] == true {
         // A job sent again writes nothing, and its first answer's rows aren't kept: no rows would read as nothing written.
         return Err(crate::codes::coded("55000", format!("{} … RETURNING with job {} was applied already, by an earlier send of it: its rows went with that answer and aren't kept, so read them with a SELECT", r.word(), job.unwrap_or_default())));
     }
-    let Some(kept) = kept.lock().unwrap().take() else {
-        bail!("{} into {table} landed, but its rows weren't kept for RETURNING: read them with a SELECT", r.word());
-    };
-    let rows = match r.kind {
-        Kind::Delete => kept.old,
-        Kind::Insert | Kind::Update => kept.new,
-    };
-    let rows = rows.iter().map(|b| crate::query::conform(b, &shown)).collect::<Result<Vec<_>>>()?;
-    answer(app, &items, concat_batches(&shown, &rows)?, &by.scope).await
+    let answered = waiting.answer.lock().unwrap().take();
+    answered.with_context(|| format!("{} into {table} landed, but its rows weren't handed to its RETURNING: read them with a SELECT", r.word()))
 }
 
 /// The columns the answer will have, worked out without writing (a Postgres Describe).

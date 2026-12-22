@@ -506,7 +506,7 @@ async fn write(app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Sent>) {
 async fn flush(app: &App, producer: &str, seq: &mut u64, made: &mut bool, lines: &[Line], dones: Vec<Option<tokio::sync::oneshot::Sender<()>>>) {
     *seq += 1;
     for attempt in 0.. {
-        match append(app, producer, *seq, lines, made).await {
+        match append(&crate::history::through(app), producer, *seq, lines, made).await {
             Ok(()) => {
                 dones.into_iter().flatten().for_each(|d| { let _ = d.send(()); });
                 WRITTEN.notify_waiters();
@@ -1185,14 +1185,16 @@ pub(crate) async fn ticks(app: App) -> Result<()> {
     Ok(())
 }
 
-/// A task's tick running on this leader: when it ends, however it ends, the task may run again and what follows it is
-/// looked at (`jobs::ask`, once its turn is given back).
+/// A task's tick running on this leader: when it ends, however it ends, the task may run again and what follows it, tasks
+/// and views, is looked at (`jobs::ask`, once its turn is given back).
 struct Ran(crate::jobs::Turn<()>, Arc<Lake>);
 
 impl Drop for Ran {
     fn drop(&mut self) {
         self.0.end(|_| ());
-        crate::jobs::ask(&self.1, TICKS); // (the look it causes sees the task free)
+        for kind in [TICKS, crate::rerun::LOOK] {
+            crate::jobs::ask(&self.1, kind); // (the look it causes sees the task free)
+        }
     }
 }
 

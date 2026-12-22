@@ -270,9 +270,29 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    one part of such a join within: the others waited for ever, with nothing running (12-22: `a JOIN (SELECT … FROM small
    JOIN big …)` with both sides of the outer join hashed in parts). All parts share one table, so the first says all
    there is. `OneReport`, last of the physical rules and of a spread step's (`spmd::filtered`), has such a join run over
-   an other side that says it is one part, so DataFusion waits for one report. LEFT, FULL, LEFT SEMI, LEFT ANTI and LEFT
-   MARK joins count their parts for the rows without a match too and stay as they are: an exchange that reads all their
-   parts always stands above them. `cargo test --lib one_report::`, tests/forms/joins_in_parts.slt
+   an other side that says it is one part, so DataFusion waits for one report. LEFT, LEFT SEMI, LEFT ANTI and LEFT MARK
+   joins count their parts to put their first side's rows out too and stay as they are: an exchange that reads all their
+   parts always stands above them. The other kinds tell no keys. `cargo test --lib one_report::`,
+   tests/forms/joins_in_parts.slt
+521. **A key a plan says its rows have is one they have** (`true_keys.rs`). DataFusion drops a DISTINCT, a sort key and a
+   grouping column that a key tells, and makes a join to a table by its key a look whether a row is there. Its nodes
+   carry the keys up (`FunctionalDependencies`), and three of them say too much: an unnest (a row for each value of a
+   list), a GROUP BY over a join (`GROUP BY c.id, o.status`, `c.id` a PRIMARY KEY, came back unsorted by status), and a
+   table with NULLs in a UNIQUE column. `kept` puts their keys right, from the lowest node up: in
+   each relation of a FROM as it is planned (`Relations`: the columns allowed beside a GROUP BY, a window's frame), and
+   before each optimizer rule that reads keys (`ByKeys`), since the rules between make nodes anew. A new DataFusion rule
+   that reads `functional_dependencies()` goes in `BY_KEYS`; a rule of ours that does (`one_row.rs`, by `max_rows`) runs
+   where they were just put right. `cargo test --lib true_keys::`, tests/forms/true_keys.slt
+522. **Rows are in the order their plan says** (`true_orders.rs`). A physical step says which of its columns hold one
+   value, are equal or in order, and `EnsureRequirements` leaves out the sorts that makes needless. Three steps say too
+   much: a GROUP BY of several GROUPING SETS (its input's word, though it leaves columns NULL), an outer join (of the
+   side it fills with NULLs: `LEFT JOIN b ON b.k = a.id AND b.kind = 'x' ORDER BY b.kind, a.v` came back by `a.v`), and
+   a join of two sides in order (tied rows of the one repeat the other's order). `holds` is what each may say: `Placed`
+   orders the joins' keys first, a pass of `EnsureRequirements` that makes joins anew, and has the steps say that while
+   the sorts are placed (after is too late: a top-N whose sort looked needless is a LIMIT by then). `TrueOrders` has
+   them say it once more before the check, since a rule that makes such a step anew takes it back. A plan that misses a
+   sort gets it at the check (`Met`), where it was refused. An operator of ours that puts out NULLs or repeats rows says
+   so in its own properties. `cargo test --lib true_orders::`, tests/forms/true_orders.slt
 486. **A query wrapped whole answers in its own order** (`wrap_order.rs`, L2's doors' `AT` wrap). `SELECT * FROM (q) AS s`
    or `SELECT * FROM (q) AT (…) AS s`, with nothing else around it, says q's ORDER BY again outside (a selected key by its
    column, a position as it is, another key selected under `__pondra_order_N` and left out by `* EXCLUDE`), because
@@ -280,3 +300,18 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    it is where that can't be said outside (DISTINCT or a set operation with a key it doesn't select, a key naming one of
    q's aliases inside an expression, WITH FILL, renamed columns). A front tree pass after the expander (a view named
    alone), before `past_names`. `cargo test --lib wrap_order`
+502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
+   and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
+   widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN
+   out); a list, a struct or an interval makes none. Both filters ask it, DataFusion's own (`same_names::Unmixed`) and the shuffled
+   one (`Keys::filter`). DataFusion isn't patched: a rule of its that goes wrong on such a join, or on `IS NOT DISTINCT FROM`
+   beside `=`, runs with those joins set aside (`apart.rs`). `cargo test --lib a_filter_of_floats`,
+   `cargo test --lib a_join_on_floats`, `cargo test --lib apart::`, `tests/forms/join_keys.slt`
+509. **A filter the Parquet reader takes for its own is one it can apply in every file.** It says yes from the table's
+   schema alone, and the plan then filters nowhere else; at a file, a condition it can't read a column for is left out
+   without a word (DataFusion's `build_row_filter`). It is asked where a wide top-N filters as it reads (`WideTopN`). So a
+   column adapter keeps a read of a struct's field a plain `get_field` of the file's own column (`scan::Renamed::field`:
+   whatever makes it the table's goes around it, never between the two), a map's key inside a struct stays a read of
+   its own (`optimize::MapKeys`), which the reader refuses by the schema, and a condition a file could answer a part of
+   and be left with one the reader doesn't take stays above the scan, which reads with it too (`TableFileFormat::applies`:
+   a list's element beside an `IS NULL`). `tests/forms/iceberg_rules.slt`, `wide_filters.slt`.

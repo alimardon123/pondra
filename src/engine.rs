@@ -53,7 +53,7 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
 pub fn typed(config: SessionConfig) -> SessionStateBuilder {
     let config = crate::optimize::config(config);
     let types = Arc::new(crate::column_sql::Named(config.options().clone()));
-    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types)
+    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types).with_relation_planners(vec![Arc::new(crate::true_keys::Relations)])
 }
 
 /// The session every query starts from: DataFusion's, with Pondra's rules and planners, and every function set of the
@@ -832,9 +832,13 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     if let (Some(stmt), true) = (&stmt, kept && crate::parsed::checked()) {
         datafusions_parse(state, sql, stmt)?;
     }
+    let mut stmt = stmt.map_or_else(|| statement_of(state, sql), Ok);
+    if let (Ok(stmt), true) = (&mut stmt, crate::whole_windows::wanted(sql)) {
+        crate::whole_windows::made(stmt)?;
+    }
     let plan = match stmt {
-        Some(stmt) => state.statement_to_plan(stmt).await,
-        None => state.create_logical_plan(sql).await,
+        Ok(stmt) => state.statement_to_plan(stmt).await,
+        Err(e) => Err(e),
     }
     .map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
@@ -892,6 +896,14 @@ pub(crate) fn moving_in(plan: &LogicalPlan) -> std::collections::BTreeSet<String
 pub fn spot(e: &anyhow::Error) -> Option<(u64, u64)> {
     let said = e.chain().find_map(|c| c.downcast_ref::<datafusion::error::DataFusionError>())?.diagnostic()?;
     said.span.map(|s| (s.start.line, s.start.column)).filter(|&(line, column)| line > 0 && column > 0)
+}
+
+/// `sql` as `state`'s parser reads it, held as each parse of the front's is (`balanced`), for a text whose parse nothing
+/// handed on: another dialect's, an EXPLAIN, one the front keeps no parse of. A tree too deep to plan is refused here.
+pub(crate) fn statement_of(state: &datafusion::execution::SessionState, sql: &str) -> Result<datafusion::sql::parser::Statement> {
+    let mut stmt = state.sql_to_statement(sql, &state.config().options().sql_parser.dialect)?;
+    crate::balanced::settle_theirs(&mut stmt)?;
+    Ok(stmt)
 }
 
 /// `kept`, the front's parse of `sql`, is the statement DataFusion parses `sql` to with the session's settings: an error

@@ -8,6 +8,7 @@ pub mod fit;
 pub mod keys;
 pub mod links;
 pub mod rows;
+pub mod said;
 pub mod txn;
 pub mod typed;
 pub mod types;

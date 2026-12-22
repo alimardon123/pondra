@@ -501,7 +501,13 @@ async fn when(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Result<
     // (as the rest of its query is read: other databases' functions, `DATEADD(hour, -1, GETDATE())`, `friendly.rs`. Its
     // routines were written in where it was written, `expander.rs`)
     let sql = crate::front::expand(&crate::host::Asking::of(lake, scope), &sql, &std::collections::HashMap::new()).await.with_context(what)?;
-    let b = lake.session().sql(&sql).await.with_context(what)?.collect().await.with_context(what)?;
+    // (worked out in a session with no table: a moment that read one would move with it, unseen by what keeps an answer or a view)
+    let planned = lake.session().sql(&sql).await.map_err(anyhow::Error::from);
+    let planned = planned.map_err(|e| match crate::codes::of(&e) {
+        "42P01" => crate::codes::coded("0A000", format!("{}: its value reads a table, which AT doesn't: make it a variable first, SET VARIABLE v = (SELECT …), then AT ({} => $v)", what(), spec.at.to_uppercase())),
+        _ => e.context(what()),
+    });
+    let b = planned?.collect().await.with_context(what)?;
     let v = b.first().filter(|b| b.num_rows() == 1).map(|b| datafusion::arrow::compute::cast(b.column(0), &ty)).transpose()?.filter(|c| c.is_valid(0));
     let v = v.ok_or_else(|| anyhow!("{}: one value, not null", what()))?;
     Ok(match spec.at.as_str() {

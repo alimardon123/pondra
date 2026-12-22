@@ -197,7 +197,7 @@ pub struct Turns;
 /// It turns a filter of two or more terms and nothing else (`turned`).
 impl crate::optimize::PhysicalLooks for Turns {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
-        crate::optimize::any_exec(plan, &mut |p| ShownExec::is(p).is_none() && p.downcast_ref::<FilterExec>().is_some_and(|f| split_conjunction(f.predicate()).len() > 1))
+        crate::optimize::any_exec(plan, &mut |p| ShownExec::as_is(p) && p.downcast_ref::<FilterExec>().is_some_and(|f| split_conjunction(f.predicate()).len() > 1))
     }
 }
 

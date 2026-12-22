@@ -383,7 +383,7 @@ fn may_in(name: &str, role: Role, scope: &Scope, action: Action, object: Object,
 /// May `who` run this write? Every action the write asks of its table, as `asks` lists them. `who` asks with its
 /// statement's role: a door's, a statement's `Who` (`routines::Who::asker`), given by its caller, never read off the task.
 pub fn may_write(who: &Principal, stmt: &Stmt) -> anyhow::Result<()> {
-    if let Stmt::Truncate(tables) = stmt {
+    if let Stmt::Truncate(tables, _) = stmt {
         return tables.iter().try_for_each(|t| may_write(who, &Stmt::Delete(t.clone(), None))); // (every table's, before any is written)
     }
     if crate::temp::own(stmt) {
@@ -736,7 +736,7 @@ pub fn asks(stmt: &Stmt) -> (String, Vec<Action>) {
         Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::CopyInto(t, ..) => (catalog_name(t), vec![Action::Insert]), // (COPY INTO's rows are an INSERT's)
         Stmt::Update(t, ..) => (catalog_name(t), vec![Action::Update]),
         Stmt::Delete(t, _) => (catalog_name(t), vec![Action::Delete]),
-        Stmt::Truncate(ts) => (ts.first().map(|t| catalog_name(t)).unwrap_or_default(), vec![Action::Delete]), // (each one's: `may_write`)
+        Stmt::Truncate(ts, _) => (ts.first().map(|t| catalog_name(t)).unwrap_or_default(), vec![Action::Delete]), // (each one's: `may_write`)
         Stmt::Merge(m) => (catalog_name(&m.target), m.privileges().iter().filter_map(Action::of).collect()),
         // (a `$` table is Pondra's: a superuser's CREATE or definition of one is refused as a row write to it is. A replace's
         // staged table is defined by the leader's own steps, which no door checks: `write::create_as`)
@@ -1211,7 +1211,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn what_a_scope_costs() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             let dir = std::env::temp_dir().join(format!("pondra-scope-costs-{}", uuid::Uuid::new_v4()));
             let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             const N: u32 = 4000;
@@ -1225,7 +1225,7 @@ mod tests {
             println!("onto, a lake.session()'s sequences told: {ns:.0} ns each");
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 }

@@ -20,8 +20,8 @@ import os, re, sys
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from scope_check import code, load, notes  # noqa: E402
-from layers import SOURCES, SRC, CATALOG_SRC  # noqa: E402  (the crates' source folders, once)
+from scope_check import code, load, rose, rust_files, write_baseline  # noqa: E402
+from layers import CATALOG_SRC  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASELINE = os.path.join(ROOT, "tools", "scans-baseline.txt")
@@ -31,28 +31,19 @@ OWN = os.path.join(CATALOG_SRC, "records.rs")  # (the one way: its own scans are
 
 def counts():
     out = Counter()
-    for top in SOURCES:
-        for dirpath, _, names in os.walk(top):
-            for name in names:
-                path = os.path.join(dirpath, name)
-                if not name.endswith(".rs") or path == OWN or (top != SRC and name == "lib.rs"):
-                    continue
-                n = len(SCAN.findall(code(path)))
-                if n:
-                    out[os.path.relpath(path, ROOT).replace(os.sep, "/")] += n
+    for rel, path in rust_files():
+        if path == OWN:
+            continue
+        n = len(SCAN.findall(code(path)))
+        if n:
+            out[rel] += n
     return out
 
 
 def main():
     now = counts()
     if "--write-baseline" in sys.argv:
-        _, of = notes(BASELINE)
-        with open(BASELINE, "w") as f:
-            f.write("# tools/scans_check.py's counts on main: each may only fall (`--write-baseline` after one does).\n")
-            f.write("# (a count's note says why it stays. records.rs is not counted: `Of` is the one way to a kind's records)\n")
-            for rel, n in sorted(now.items()):
-                note = f"  # {of[('scans', rel)]}" if ("scans", rel) in of else ""
-                f.write(f"scans {rel} {n}{note}\n")
+        write_baseline(BASELINE, "scans", now, "# tools/scans_check.py's counts on main: each may only fall (`--write-baseline` after one does).")
         print(f"wrote {len(now)} files ({sum(now.values())} scans) to {os.path.relpath(BASELINE, ROOT)}")
         return
     print(f"scans {sum(now.values())}, in {len(now)} files")
@@ -60,15 +51,13 @@ def main():
         for rel, n in sorted(now.items()):
             print(f"  scans {rel} {n}")
         return
-    base = {rel: n for (kind, rel), n in load(BASELINE).items() if kind == "scans"}
-    rose = [(rel, n, base.get(rel)) for rel, n in sorted(now.items()) if rel not in base or n > base[rel]]
-    for rel, n, was in rose:
+    up, fell = rose(now, BASELINE, "scans")
+    for rel, n, was in up:
         had = "no baseline line" if was is None else f"the baseline has {was}"
         print(f"{rel}: {n} hand-written catalog scans, {had}: a scan moves onto records::Of, and none is added (tools/scans_check.py)")
-    fell = sum(1 for rel, n in base.items() if now.get(rel, 0) < n)
     if fell:
         print(f"({fell} files fell below the baseline: --write-baseline records them)")
-    sys.exit(1 if rose else 0)
+    sys.exit(1 if up else 0)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use std::sync::Arc;
 
 fn is_zero(n: &u64) -> bool { *n == 0 }
@@ -39,6 +39,10 @@ pub struct Outside {
     /// Its rows are a guess from its size (its table's log doesn't count them): an estimate for the planner, never an answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guessed: bool,
+    /// The values of its partition for columns it may not hold (Iceberg's, partitioned by the column itself: a file brought
+    /// from a Hive table lacks it): the column's field id -> every row's value, in Iceberg's single-value form.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constants: Vec<(i64, crate::bounds::Bound)>,
 }
 
 /// How another engine's table matches its files' columns to its own (Iceberg: by field id).
@@ -79,8 +83,9 @@ pub fn nested_fields<'a>(t: &'a DataType, out: &mut Vec<&'a Field>) {
 /// `table`'s type with each field nested in it named as `file`'s field of the same id (`ids`, `nested_fields`' order) names
 /// it, and one `file` lacks named as none of `file`'s is (read as NULL): DataFusion's cast takes a struct's fields by name,
 /// so a nested field renamed since a file was written read as NULL, and one dropped and added again under its old name
-/// read the old one's values (12-21 audit L9). A field with no id, or a file's of another kind, keeps the table's name.
-fn as_file(table: &DataType, ids: &mut std::slice::Iter<'_, i64>, file: &DataType) -> DataType {
+/// read the old one's values (12-21 audit L9). A file's field without an id is named as the name mapping (`names`, by id)
+/// says, or as the table names it where there is none. A list of any kind is matched as a list (pyiceberg writes a `LargeList`).
+fn as_file(table: &DataType, ids: &mut std::slice::Iter<'_, i64>, file: &DataType, names: &std::collections::HashMap<i64, Vec<String>>) -> DataType {
     let skip = |t: &DataType, ids: &mut std::slice::Iter<'_, i64>| {
         let mut all = vec![];
         nested_fields(t, &mut all);
@@ -89,20 +94,23 @@ fn as_file(table: &DataType, ids: &mut std::slice::Iter<'_, i64>, file: &DataTyp
     let field = |t: &Field, name: &str, of: DataType| Arc::new(Field::new(name, of, t.is_nullable()).with_metadata(t.metadata().clone()));
     match (table, file) {
         (DataType::Struct(ts), DataType::Struct(fs)) => DataType::Struct(ts.iter().map(|t| {
-            let theirs = ids.next().and_then(|id| fs.iter().find(|f| field_id(f) == Some(*id)));
+            let theirs = ids.next().and_then(|id| fs.iter().find(|f| match field_id(f) {
+                Some(i) => i == *id,
+                None if names.is_empty() => f.name() == t.name(),
+                None => names.get(id).is_some_and(|n| n.contains(f.name())), // (a field no mapping names is in no file without ids, as a column is: `ById`)
+            }));
             match theirs {
-                Some(f) => field(t, f.name(), as_file(t.data_type(), ids, f.data_type())),
+                Some(f) => field(t, f.name(), as_file(t.data_type(), ids, f.data_type(), names)),
                 None => {
                     skip(t.data_type(), ids);
                     field(t, &format!("\u{1}missing:{}", t.name()), t.data_type().clone())
                 }
             }
         }).collect()),
-        (DataType::List(t), DataType::List(f)) => DataType::List({ ids.next(); field(t, t.name(), as_file(t.data_type(), ids, f.data_type())) }),
-        (DataType::LargeList(t), DataType::LargeList(f)) => DataType::LargeList({ ids.next(); field(t, t.name(), as_file(t.data_type(), ids, f.data_type())) }),
+        (DataType::List(t), f) if item(f).is_some() => DataType::List({ ids.next(); field(t, t.name(), as_file(t.data_type(), ids, item(f).map_or(f, |i| i.data_type()), names)) }),
         (DataType::Map(t, sorted), DataType::Map(f, _)) => match (t.data_type(), f.data_type()) {
             (DataType::Struct(tkv), DataType::Struct(fkv)) if tkv.len() == 2 && fkv.len() == 2 => {
-                let kv = tkv.iter().zip(fkv.iter()).map(|(t, f)| { ids.next(); field(t, t.name(), as_file(t.data_type(), ids, f.data_type())) }).collect();
+                let kv = tkv.iter().zip(fkv.iter()).map(|(t, f)| { ids.next(); field(t, t.name(), as_file(t.data_type(), ids, f.data_type(), names)) }).collect();
                 DataType::Map(field(t, t.name(), DataType::Struct(kv)), *sorted)
             }
             _ => {
@@ -117,10 +125,48 @@ fn as_file(table: &DataType, ids: &mut std::slice::Iter<'_, i64>, file: &DataTyp
     }
 }
 
-/// `a` as `to`, a type of the same shape whose nested fields have other names (`as_file`'s, back to the table's): its
-/// values as they are, under the table's names.
-fn renamed_to(a: &ArrayRef, to: &DataType) -> datafusion::error::Result<ArrayRef> {
-    pondra_base::nested::rebuilt(a, to, &renamed_to)
+/// A list's item, of any kind of list a file may hold (pyiceberg writes a `LargeList`).
+fn item(t: &DataType) -> Option<&FieldRef> {
+    match t { DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) | DataType::LargeListView(f) => Some(f), _ => None }
+}
+
+/// Whether DataFusion's cast of a file's `file` to `table`, whose names it has, would still take a struct's fields by their
+/// places: one in a map, or in a list of another kind.
+fn by_place(file: &DataType, table: &DataType) -> bool {
+    match (file, table) {
+        (DataType::Struct(fs), DataType::Struct(ts)) => ts.iter().any(|t| fs.iter().any(|f| f.name() == t.name() && by_place(f.data_type(), t.data_type()))),
+        (DataType::List(f), DataType::List(t)) => by_place(f.data_type(), t.data_type()),
+        _ => pondra_base::nested::holds_struct(table),
+    }
+}
+
+/// `a`, a column as its file holds it, as `to`, the table's type: each struct's fields by the names `named` (`as_file`'s type) says
+/// the file gives them, NULL where it has none; a map's key and value by their places; any kind of list as the table's.
+fn conformed(a: &ArrayRef, named: &DataType, to: &DataType) -> datafusion::error::Result<ArrayRef> {
+    use datafusion::arrow::{array::{new_null_array, Array, AsArray, StructArray}, compute::cast_with_options};
+    use datafusion::common::format::DEFAULT_CAST_OPTIONS;
+    if let (Some(own), DataType::List(n), DataType::List(_)) = (item(a.data_type()), named, to) {
+        let a = cast_with_options(a, &DataType::List(own.clone()), &DEFAULT_CAST_OPTIONS)?; // (its items as they are)
+        return pondra_base::nested::rebuilt(&a, to, &|c, t| conformed(c, n.data_type(), t));
+    }
+    match (a.data_type(), named, to) {
+        (DataType::Struct(_), DataType::Struct(names), DataType::Struct(fields)) => {
+            let s = a.as_struct();
+            let columns = names.iter().zip(fields).map(|(n, f)| match s.column_by_name(n.name()) {
+                Some(c) => conformed(c, n.data_type(), f.data_type()),
+                None => Ok(new_null_array(f.data_type(), s.len())),
+            }).collect::<datafusion::error::Result<Vec<_>>>()?;
+            Ok(Arc::new(StructArray::try_new_with_length(fields.clone(), columns, s.nulls().cloned(), s.len())?))
+        }
+        (DataType::Map(..), DataType::Map(n, _), DataType::Map(..)) => pondra_base::nested::rebuilt(a, to, &|entries, to| {
+            let (DataType::Struct(names), DataType::Struct(fields)) = (n.data_type(), to) else { return Ok(entries.clone()) };
+            let e = entries.as_struct();
+            let columns = e.columns().iter().zip(names.iter().zip(fields)).map(|(c, (n, f))| conformed(c, n.data_type(), f.data_type())).collect::<datafusion::error::Result<Vec<_>>>()?;
+            Ok(Arc::new(StructArray::try_new_with_length(fields.clone(), columns, e.nulls().cloned(), e.len())?) as ArrayRef)
+        }),
+        (own, ..) if own == to => Ok(a.clone()),
+        _ => Ok(cast_with_options(a, to, &DEFAULT_CAST_OPTIONS)?),
+    }
 }
 
 /// The field ids of Iceberg v3's row lineage columns (`text::LINEAGE`'s, in its order), which the spec reserves: a column
@@ -164,8 +210,14 @@ pub enum Delete {
         bytes: u64,
     },
     /// An Iceberg equality-delete file (data sequence number `seq`): a row equal to one of its
-    /// rows in these columns is deleted (NULL equal to NULL).
-    Equality { path: String, columns: Vec<String>, seq: i64 },
+    /// rows in these columns is deleted (NULL equal to NULL), in the files of its partition `part`, or of every one.
+    Equality {
+        path: String,
+        columns: Vec<String>,
+        seq: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part: Option<String>, // the partition it is for (its spec and values, as text: only compared); None: every one
+    },
 }
 
 /// A file's place as a URL: a path on this machine first, as `ListingTableUrl::parse` does
@@ -233,7 +285,7 @@ pub fn read<'a>(ctx: &'a datafusion::prelude::SessionContext, files: &'a [&'a cr
 
 /// `read`'s body, as its box polls it.
 async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::data_file::DataFile], schema: &SchemaRef, table: Option<&Table>) -> Result<datafusion::prelude::DataFrame> {
-    use datafusion::prelude::{cast, coalesce, ident};
+    use datafusion::prelude::{cast, coalesce, ident, when};
     let first = files.first().context("no files")?;
     let url = url_of(&first.path)?;
     let store = ObjectStoreUrl::parse(&url[..url::Position::BeforePath])?;
@@ -247,8 +299,10 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
     let file_schema = Arc::new(Schema::new(schema.fields().iter().filter(|f| !partition.contains(f.name())).map(with_id).collect::<Vec<_>>()));
     let mut partition_fields = partition.iter().map(|p| field(p)).collect::<Result<Vec<_>>>()?;
     let equality = files.iter().any(|f| f.outside.iter().flat_map(|o| o.deletes.iter()).any(|d| matches!(d, Delete::Equality { .. })));
+    let parted = equality && files.iter().any(|f| part_of(f).is_some());
     // Iceberg v3's row lineage, where `schema` has its columns (`LINEAGE_IDS`): a row's `_row_id` as stored, or where it
-    // stores none its file's first id plus its place there; its last update's sequence number as stored, or its file's.
+    // stores none its file's first id plus its place there; its last update's sequence number as stored, or its file's. A
+    // file with no first id (from before the table was v3) has neither.
     let lineage = |f: &FieldRef| ids.get(f.name()).and_then(|id| LINEAGE_IDS.iter().position(|l| l == id));
     let lineaged = schema.fields().iter().any(|f| lineage(f).is_some());
     if equality || lineaged {
@@ -256,6 +310,9 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
     }
     if lineaged {
         partition_fields.push(crate::scan::field(FIRST, DataType::Int64));
+    }
+    if parted {
+        partition_fields.push(crate::scan::field(PART, DataType::Utf8));
     }
     let lists: Vec<Vec<Delete>> = files.iter().map(|f| f.outside.as_ref().map(|o| o.deletes.clone()).unwrap_or_default()).collect();
     let gone = gone(ctx, &lists).await?;
@@ -271,16 +328,27 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
         if lineaged {
             partition.push(ScalarValue::Int64(f.outside.as_ref().and_then(|o| o.first_row)));
         }
+        if parted {
+            partition.push(ScalarValue::Utf8(Some(part_of(f).cloned().unwrap_or_default()))); // ("" never NULL: see `Files::plan`)
+        }
         let (rows, counted) = match (&gone, f.outside.as_ref().and_then(|o| o.rows)) {
             (Some(_), None) => (footer_rows(ctx, &store, &key, f.bytes).await?, true),
             (_, Some(n)) => (n, true),
             (_, None) => (f.rows, !f.outside.as_ref().is_some_and(|o| o.guessed)),
         };
-        let stats = Arc::new(statistics(f, rows, counted, gone.as_ref().map_or(0, |g| g.len()), table.is_none(), &file_schema));
+        // (a column its partition gives and it may not hold: that value in every row, `Outside::constants`)
+        let constants = f.outside.iter().flat_map(|o| &o.constants).filter_map(|(id, v)| Some((file_schema.fields().iter().position(|c| ids.get(c.name()) == Some(id))?, v))).map(|(i, v)| {
+            let c = file_schema.field(i);
+            Ok::<_, anyhow::Error>((i, constant(&v.0, c.data_type()).with_context(|| format!("{}: its partition's value of {} isn't a {}", f.path, c.name(), c.data_type()))?))
+        }).collect::<Result<Vec<_>>>()?;
+        if lineaged && !constants.is_empty() && f.outside.as_ref().is_some_and(|o| o.first_row.is_none()) {
+            return Err(crate::codes::coded("0A000", format!("{}: its rows have no row ids yet, and a column only its partition gives: read it without _row_id", f.path)));
+        }
+        let stats = Arc::new(with_constants(statistics(f, rows, counted, gone.as_ref().map_or(0, |g| g.len()), table.is_none(), &file_schema), &constants));
         let whole = File { key, size: f.bytes, rows, partition, deleted: gone, range: None, only: None, bytes: None, stats, modified: f.modified, format: crate::file_formats::parquet() };
         match cuts.as_ref().and_then(|c| c.by.get(&f.path)) {
             // (a split of it: its share of the rows, and no count of them a statistic could answer for the whole file)
-            Some(cut) => out.extend(cut.iter().map(|&(from, to)| File { bytes: Some((from, to)), stats: Arc::new(share(&whole.stats, to - from, f.bytes)), ..whole.clone() })),
+            Some(cut) => out.extend(cut.iter().map(|&(from, to)| File { bytes: Some((from, to)), stats: Arc::new(with_constants(share(&whole.stats, to - from, f.bytes), &constants)), ..whole.clone() })),
             None => out.push(whole),
         }
     }
@@ -291,21 +359,28 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
     let adapter = (!ids.is_empty()).then(|| Arc::new(ById { ids: ids.clone(), mapping: table.and_then(|t| t.name_mapping.as_deref()).map(name_mapping).unwrap_or_default(), nested }) as _);
     let row = lineaged.then(|| crate::file_formats::place(ROW));
     let df = ctx.read_table(Arc::new(Files { store, file_schema, partition: partition_fields, files: out, adapter, row }))?;
-    let df = if equality { without_equal(ctx, df, files).await? } else { df };
-    Ok(df.select(schema.fields().iter().map(|f| {
+    let df = if equality { without_equal(ctx, df, files, table).await? } else { df };
+    let columns = schema.fields().iter().map(|f| {
         let read = match lineage(f) {
-            Some(0) => coalesce(vec![ident(f.name()), ident(FIRST) + ident(ROW)]),
-            Some(_) => coalesce(vec![ident(f.name()), ident(SEQ)]),
+            // (NULL in a file whose table gave its rows no ids, whatever its columns say)
+            Some(i) => when(ident(FIRST).is_not_null(), coalesce(vec![ident(f.name()), if i == 0 { ident(FIRST) + ident(ROW) } else { ident(SEQ) }])).end()?,
             None => ident(f.name()),
         };
-        cast(read, f.data_type().clone()).alias(f.name())
-    }).collect::<Vec<_>>())?)
+        Ok(cast(read, f.data_type().clone()).alias(f.name()))
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(df.select(columns)?)
 }
 
 const SEQ: &str = "__pondra_seq";
 // (Iceberg v3's row lineage: each file's first row id, each row's place in its file)
 const FIRST: &str = "__pondra_first_row";
 const ROW: &str = "__pondra_row";
+const PART: &str = "__pondra_part"; // (an equality delete's partition, and each file's)
+
+/// The partition the equality deletes of `f` that are for one partition name (`Delete::Equality::part`): `f`'s own.
+fn part_of(f: &crate::data_file::DataFile) -> Option<&String> {
+    f.outside.iter().flat_map(|o| o.deletes.iter()).find_map(|d| match d { Delete::Equality { part, .. } => part.as_ref(), _ => None })
+}
 
 /// `files` as `own` lists them from `of` (in its order), each file `cuts` names read by its byte ranges there instead of
 /// whole (a spread query's share of a big file of the lake's own: `spmd::deal`), each range with its share of the file's
@@ -339,6 +414,27 @@ fn share(s: &datafusion::common::Statistics, part: u64, of: u64) -> datafusion::
     s
 }
 
+/// `s` with each of `constants` (a column's place, its value) the one value of every row: DataFusion's Parquet reader then puts
+/// it in the column's place, in what is read and in the filters, and never asks the file for it (`constant_columns_from_stats`).
+fn with_constants(mut s: datafusion::common::Statistics, constants: &[(usize, ScalarValue)]) -> datafusion::common::Statistics {
+    use datafusion::common::stats::Precision::Exact;
+    for (i, v) in constants {
+        s.column_statistics[*i] = datafusion::common::ColumnStatistics { null_count: Exact(0), min_value: Exact(v.clone()), max_value: Exact(v.clone()), ..datafusion::common::ColumnStatistics::new_unknown() };
+    }
+    s
+}
+
+/// `Outside::constants`' value for a column of type `t`: as a bound's, and the types that have none.
+fn constant(b: &[u8], t: &DataType) -> Option<ScalarValue> {
+    Some(match t {
+        DataType::Binary => ScalarValue::Binary(Some(b.to_vec())),
+        DataType::BinaryView => ScalarValue::BinaryView(Some(b.to_vec())),
+        DataType::FixedSizeBinary(n) if b.len() == *n as usize => ScalarValue::FixedSizeBinary(*n, Some(b.to_vec())),
+        DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Microsecond) => ScalarValue::Time64Microsecond(Some(i64::from_le_bytes(b.try_into().ok()?))),
+        _ => crate::bounds::decode(b, t)?,
+    })
+}
+
 /// What the planner knows of a file before reading it (the join order rests on it): its rows
 /// and bytes and, for plain Parquet files, its columns' ranges from their footers, as the
 /// statement listed them (bounds for pruning, never read as answers). Another engine's counts
@@ -362,33 +458,55 @@ pub(crate) fn statistics(f: &crate::data_file::DataFile, rows: u64, counted: boo
 }
 
 /// Rows left by Iceberg's equality deletes: a delete file's row removes the equal rows (NULL
-/// equal to NULL) of the files older than it (a smaller data sequence number).
-async fn without_equal(ctx: &datafusion::prelude::SessionContext, mut df: datafusion::prelude::DataFrame, files: &[&crate::data_file::DataFile]) -> Result<datafusion::prelude::DataFrame> {
+/// equal to NULL) of the files older than it (a smaller data sequence number), and of its partition's (`Delete::Equality::part`).
+async fn without_equal(ctx: &datafusion::prelude::SessionContext, mut df: datafusion::prelude::DataFrame, files: &[&crate::data_file::DataFile], table: Option<&Table>) -> Result<datafusion::prelude::DataFrame> {
     use datafusion::prelude::{col, lit};
-    let mut by_columns: std::collections::BTreeMap<Vec<String>, Vec<(String, i64)>> = Default::default();
+    let mut by_columns: std::collections::BTreeMap<Vec<String>, Vec<(String, i64, String)>> = Default::default();
     for d in files.iter().flat_map(|f| f.outside.iter().flat_map(|o| o.deletes.iter())) {
-        if let Delete::Equality { path, columns, seq } = d {
+        if let Delete::Equality { path, columns, seq, part } = d {
             let list = by_columns.entry(columns.clone()).or_default();
-            if !list.iter().any(|(p, _)| p == path) {
-                list.push((path.clone(), *seq));
+            if !list.iter().any(|(p, ..)| p == path) {
+                list.push((path.clone(), *seq, part.clone().unwrap_or_default()));
             }
         }
     }
+    let partitioned = by_columns.values().flatten().any(|(.., part)| !part.is_empty()); // (then each file has its partition's column)
     for (i, (columns, deletes)) in by_columns.into_iter().enumerate() {
         let mut gone: Option<datafusion::prelude::DataFrame> = None;
-        for (path, seq) in deletes {
-            let rows = ctx.read_parquet(path, Default::default()).await?.select(columns.iter().map(|c| col(crate::text::quoted(c))).chain([lit(seq).alias("__pondra_dseq")]).collect::<Vec<_>>())?;
+        let parted = deletes.iter().any(|(.., part)| !part.is_empty()); // (only a set with a partitioned delete asks the partition)
+        for (path, seq, part) in deletes {
+            let rows = ctx.read_parquet(path.as_str(), datafusion::prelude::ParquetReadOptions::default().skip_metadata(false)).await?; // (with its fields' ids)
+            let mut wanted = vec![lit(seq).alias("__pondra_dseq")];
+            if partitioned {
+                wanted.push(lit(part).alias(PART));
+            }
+            for c in &columns {
+                let theirs = named_in(rows.schema().as_arrow(), c, table).ok_or_else(|| crate::codes::coded("0A000", format!("{path}: an equality-delete file without its column {c}")))?;
+                wanted.push(col(crate::text::quoted(&theirs)).alias(c.as_str()));
+            }
+            let rows = rows.select(wanted)?;
             gone = Some(match gone { Some(g) => g.union(rows)?, None => rows });
         }
         let (data, dels) = (format!("__pondra_d{i}"), format!("__pondra_e{i}"));
+        let part = if parted { format!(" AND (e.{PART} = '' OR e.{PART} = d.{PART})") } else { String::new() }; // (a delete of no partition is every one's)
         let aux = datafusion::prelude::SessionContext::new_with_state(ctx.state());
         aux.register_table(data.as_str(), df.into_view())?;
         aux.register_table(dels.as_str(), gone.context("no deletes")?.into_view())?;
         let q = |c: &String| format!("\"{}\"", c.replace('"', "\"\""));
         let on = columns.iter().map(|c| format!("(e.{0} IS NOT DISTINCT FROM d.{0})", q(c))).collect::<Vec<_>>().join(" AND ");
-        df = aux.sql(&format!("SELECT d.* FROM \"{data}\" d WHERE NOT EXISTS (SELECT 1 FROM \"{dels}\" e WHERE {on} AND d.{SEQ} < e.__pondra_dseq)")).await?;
+        df = aux.sql(&format!("SELECT d.* FROM \"{data}\" d WHERE NOT EXISTS (SELECT 1 FROM \"{dels}\" e WHERE {on} AND d.{SEQ} < e.__pondra_dseq{part})")).await?;
     }
     Ok(df)
+}
+
+/// What a file of `file`'s fields names the table's column `c`: the field of its id, as `ById` finds it; its own name in a file
+/// without ids. None: a file with ids, none of them its.
+fn named_in(file: &Schema, c: &str, table: Option<&Table>) -> Option<String> {
+    let Some((t, id)) = table.and_then(|t| Some((t, t.field_ids.get(c)?))) else { return Some(c.to_string()) };
+    let mapping = t.name_mapping.as_deref().map(name_mapping).unwrap_or_default();
+    let id_of = |f: &Field| field_id(f).or_else(|| mapping.columns.get(f.name()).copied());
+    let theirs = file.fields().iter().find(|f| id_of(f) == Some(*id)).map(|f| f.name().clone());
+    theirs.or_else(|| file.fields().iter().all(|f| id_of(f).is_none()).then(|| c.to_string()))
 }
 
 /// Columns matched by field id (Iceberg's rule: a renamed column is still itself; a column
@@ -398,25 +516,21 @@ async fn without_equal(ctx: &datafusion::prelude::SessionContext, mut df: datafu
 #[derive(Debug)]
 pub(crate) struct ById {
     pub(crate) ids: std::collections::BTreeMap<String, i64>, // table column -> id
-    pub(crate) mapping: std::collections::HashMap<String, i64>, // a name files may use -> id
+    pub(crate) mapping: Mapping, // what names the files without ids go by (`name_mapping`)
     pub(crate) nested: std::collections::BTreeMap<String, Vec<i64>>, // table column -> its nested fields' ids (`Table::nested_ids`)
 }
 
 impl datafusion::physical_expr_adapter::PhysicalExprAdapterFactory for ById {
     fn create(&self, logical: SchemaRef, physical: SchemaRef) -> datafusion::error::Result<Arc<dyn datafusion::physical_expr_adapter::PhysicalExprAdapter>> {
         use datafusion::physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
-        let id_of = |f: &Field| field_id(f).or_else(|| self.mapping.get(f.name()).copied());
-        let in_file: std::collections::HashMap<i64, &str> = physical.fields().iter().filter_map(|f| Some((id_of(f)?, f.name().as_str()))).collect();
-        if in_file.is_empty() {
-            let push = loosened_in(logical.fields().iter().map(|f| f.as_ref()), &physical);
-            let inner = DefaultPhysicalExprAdapterFactory.create(logical, physical)?; // (no ids at all: by name)
-            return Ok(Renamed::over(Default::default(), Default::default(), push, inner));
-        }
-        // The table's columns under the names this file gives their ids; one it lacks, under a
-        // name the file can't have (read as NULL).
-        let (mut renames, mut renest) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        use std::collections::HashMap;
+        let id_of = |f: &Field| field_id(f).or_else(|| self.mapping.columns.get(f.name()).copied());
+        let in_file: HashMap<i64, &str> = physical.fields().iter().filter_map(|f| Some((id_of(f)?, f.name().as_str()))).collect();
+        // The table's columns under the names this file gives their ids (a file with no ids at all: their own); one it
+        // lacks, under a name the file can't have (read as NULL).
+        let (mut renames, mut nested) = (HashMap::new(), HashMap::new());
         let fields: Vec<Field> = logical.fields().iter().map(|f| {
-            let name = match self.ids.get(f.name()).map(|id| in_file.get(id)) {
+            let name = match self.ids.get(f.name()).filter(|_| !in_file.is_empty()).map(|id| in_file.get(id)) {
                 Some(Some(n)) => n.to_string(),
                 Some(None) if physical.field_with_name(f.name()).is_ok() => format!("\u{1}missing:{}", f.name()),
                 _ => f.name().clone(), // (or not a column of the table's: a partition value, the row number)
@@ -424,34 +538,34 @@ impl datafusion::physical_expr_adapter::PhysicalExprAdapterFactory for ById {
             if &name != f.name() {
                 renames.insert(f.name().clone(), name.clone());
             }
-            // (its nested fields as the file names them, read under the table's names: `Renested`)
-            let mut nested = vec![];
-            nested_fields(f.data_type(), &mut nested);
-            let ids = self.nested.get(f.name()).filter(|ids| !ids.is_empty() && ids.len() == nested.len());
-            let theirs = ids.zip(physical.field_with_name(&name).ok()).map(|(ids, p)| as_file(f.data_type(), &mut ids.iter(), p.data_type()));
-            match theirs.filter(|t| t != f.data_type()) {
-                Some(t) => {
-                    renest.insert(name.clone(), f.clone());
-                    f.as_ref().clone().with_name(name).with_data_type(t)
-                }
-                None => f.as_ref().clone().with_name(name),
+            let of_table = f.as_ref().clone().with_name(&name);
+            let Some(file) = f.data_type().is_nested().then(|| physical.field_with_name(&name).ok()).flatten() else { return of_table };
+            // (its nested fields as the file names them, read under the table's names: `Nested`)
+            let mut fields = vec![];
+            nested_fields(f.data_type(), &mut fields);
+            let named = match self.nested.get(f.name()).filter(|ids| ids.len() == fields.len()) {
+                Some(ids) => as_file(f.data_type(), &mut ids.iter(), file.data_type(), &self.mapping.names),
+                None => f.data_type().clone(),
+            };
+            let push = loosened(file.data_type(), file.is_nullable(), &named);
+            if !push && &named == f.data_type() && (file.data_type() == &named || !by_place(file.data_type(), &named)) {
+                return of_table;
             }
+            nested.insert(name, Under { named, to: f.clone(), push });
+            file.clone() // (`Nested` makes it the table's type: the inner adapter casts nothing of its own)
         }).collect();
-        let push = loosened_in(fields.iter(), &physical);
-        let inner = DefaultPhysicalExprAdapterFactory.create(Arc::new(Schema::new(fields)), physical)?;
-        Ok(Renamed::over(renames, renest, push, inner))
+        let inner = DefaultPhysicalExprAdapterFactory.create(Arc::new(Schema::new(fields)), physical.clone())?;
+        Ok(match renames.is_empty() && nested.is_empty() {
+            true => inner,
+            false => Arc::new(Renamed { renames, nested, physical, inner }),
+        })
     }
-}
-
-/// The columns of `fields` (the table's, under the file's names) whose `physical` field `loosened` makes optional.
-fn loosened_in<'a>(fields: impl Iterator<Item = &'a Field>, physical: &Schema) -> std::collections::HashSet<String> {
-    fields.filter(|f| physical.field_with_name(f.name()).is_ok_and(|p| loosened(p.data_type(), p.is_nullable(), f.data_type()))).map(|f| f.name().clone()).collect()
 }
 
 /// Whether a file's value of type `file` (NULL-able when `nullable`) has a struct that can be NULL with a field the file
 /// requires and `table` (the table's type, under the file's names) makes optional, as Iceberg lets a table do: the
 /// cast to the table's type keeps the values the file's reader left under the NULL structs, and nothing above can tell
-/// (the table's type says they would be NULL), so the scan pushes the NULLs (`Pushed`). A field the table still
+/// (the table's type says they would be NULL), so the scan pushes the NULLs (`Nested`). A field the table still
 /// requires is the engine's to clear (`struct_nulls`).
 fn loosened(file: &DataType, nullable: bool, table: &DataType) -> bool {
     match (file, table) {
@@ -469,135 +583,161 @@ fn loosened(file: &DataType, nullable: bool, table: &DataType) -> bool {
 #[derive(Debug)]
 struct Renamed {
     renames: std::collections::HashMap<String, String>, // table column -> the file's name of it
-    renest: std::collections::HashMap<String, FieldRef>, // the file's name of a column -> the table's field, whose nested fields it names otherwise
-    push: std::collections::HashSet<String>, // the file's names of the columns whose structs' NULLs are pushed (`loosened`)
+    nested: std::collections::HashMap<String, Under>, // the file's name of a nested column it holds otherwise than the table -> the table's
+    physical: SchemaRef, // the file's columns
     inner: Arc<dyn datafusion::physical_expr_adapter::PhysicalExprAdapter>,
 }
 
-impl Renamed {
-    /// `inner`, with what of these it has to do: `inner` alone where it has nothing.
-    fn over(renames: std::collections::HashMap<String, String>, renest: std::collections::HashMap<String, FieldRef>, push: std::collections::HashSet<String>, inner: Arc<dyn datafusion::physical_expr_adapter::PhysicalExprAdapter>) -> Arc<dyn datafusion::physical_expr_adapter::PhysicalExprAdapter> {
-        match renames.is_empty() && renest.is_empty() && push.is_empty() {
-            true => inner,
-            false => Arc::new(Renamed { renames, renest, push, inner }),
-        }
-    }
-}
-
 impl datafusion::physical_expr_adapter::PhysicalExprAdapter for Renamed {
-    fn rewrite(&self, expr: Arc<dyn datafusion::physical_plan::PhysicalExpr>) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
-        use datafusion::common::tree_node::{Transformed, TreeNode};
+    fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> datafusion::error::Result<Arc<dyn PhysicalExpr>> {
+        use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion::Jump};
         use datafusion::physical_expr::expressions::Column;
-        let renamed = expr.transform(|e| Ok(match e.downcast_ref::<Column>() {
-            Some(c) => {
-                let name = self.renames.get(c.name()).map_or(c.name(), |n| n.as_str());
-                let column = match name == c.name() {
-                    true => e.clone(),
-                    false => Arc::new(Column::new(name, c.index())) as _,
-                };
-                // (pushed over the inner adapter's cast to the table's type, so each field read sees the NULLs)
-                let column = match self.push.contains(name) {
-                    true => Arc::new(Pushed { of: column }) as _,
-                    false => column,
-                };
-                match self.renest.get(name) {
-                    Some(to) => Transformed::yes(Arc::new(Renested { of: column, to: to.clone() }) as _),
-                    None if !Arc::ptr_eq(&column, &e) => Transformed::yes(column),
-                    None => Transformed::no(e),
-                }
+        // (from the top: a field read of a nested column as a whole, then a column by itself, and nothing below either)
+        let renamed = expr.transform_down(|e| {
+            if let Some(field) = self.field(&e)? {
+                return Ok(Transformed::new(field, true, Jump));
             }
-            None => Transformed::no(e),
-        }))?.data;
+            let Some(c) = e.downcast_ref::<Column>() else { return Ok(Transformed::no(e)) };
+            let name = self.in_file(c.name());
+            let renamed = name != c.name();
+            let column = if renamed { Arc::new(Column::new(name, c.index())) } else { e.clone() };
+            Ok(match self.nested.get(name) {
+                Some(under) => Transformed::new(Arc::new(Nested { of: column, under: under.clone() }), true, Jump),
+                None if renamed => Transformed::yes(column),
+                None => Transformed::no(e),
+            })
+        })?.data;
         self.inner.rewrite(renamed)
     }
 }
 
-/// A column read as a file's names of its nested fields (`as_file`), under the table's names: the same values.
+impl Renamed {
+    /// The file's name of the table's column `name`.
+    fn in_file<'a>(&'a self, name: &'a str) -> &'a str { self.renames.get(name).map_or(name, |n| n.as_str()) }
+
+    /// `e`, a read of one field of a nested column (`s['a']['b']`, in the table's names), as a read of the file's own field,
+    /// made the table's (`Nested`); NULL where the file lacks it. The field is still read by name from the column itself:
+    /// DataFusion's Parquet reader takes a filter on such a field for its own from the table's schema alone (the plan then
+    /// filters nowhere else), and drops it without a word where it then finds anything between the two (12-22 audit H1).
+    fn field(&self, e: &Arc<dyn PhysicalExpr>) -> datafusion::error::Result<Option<Arc<dyn PhysicalExpr>>> {
+        use datafusion::physical_expr::{expressions::{Column, Literal}, ScalarFunctionExpr};
+        let (mut of, mut keys) = (e, vec![]);
+        while let Some(read) = field_read(of) {
+            keys.extend(read.args()[1..].iter().rev());
+            of = &read.args()[0];
+        }
+        let (Some(read), Some(c)) = (field_read(e), of.downcast_ref::<Column>()) else { return Ok(None) };
+        let name = self.in_file(c.name());
+        let Some(under) = self.nested.get(name) else { return Ok(None) };
+        let (mut named, mut to, mut file) = (&under.named, under.to.data_type(), self.physical.field_with_name(name)?.data_type());
+        let mut args = vec![Arc::new(Column::new_with_schema(name, &self.physical)?) as Arc<dyn PhysicalExpr>];
+        for key in keys.into_iter().rev() {
+            let (DataType::Struct(ns), DataType::Struct(ts), DataType::Struct(fs)) = (named, to, file) else { return Ok(None) }; // (a map's key)
+            let Some((n, t)) = ns.iter().zip(ts).find(|(_, t)| Some(t.name().as_str()) == key_of_field(key)) else { return Ok(None) };
+            let Some(f) = fs.iter().find(|f| f.name() == n.name()) else {
+                return Ok(Some(Arc::new(Literal::new(ScalarValue::try_from(read.return_type())?))));
+            };
+            args.push(Arc::new(Literal::new(ScalarValue::Utf8(Some(n.name().clone())))));
+            (named, to, file) = (n.data_type(), t.data_type(), f.data_type());
+        }
+        let of = ScalarFunctionExpr::try_new(Arc::new(read.fun().clone()), args, &self.physical, Arc::new(read.config_options().clone()))?;
+        let under = Under { named: named.clone(), to: read.return_field(&self.physical)?, push: under.push };
+        Ok(Some(Arc::new(Nested { of: Arc::new(of), under })))
+    }
+}
+
+/// `e` where it reads a struct's field or a map's key (`get_field`).
+fn field_read(e: &Arc<dyn PhysicalExpr>) -> Option<&datafusion::physical_expr::ScalarFunctionExpr> {
+    datafusion::physical_expr::ScalarFunctionExpr::try_downcast_func::<datafusion::functions::core::getfield::GetFieldFunc>(e.as_ref())
+}
+
+/// The name a `field_read`'s argument `key` gives, where it is a text.
+fn key_of_field(key: &Arc<dyn PhysicalExpr>) -> Option<&str> {
+    key.downcast_ref::<datafusion::physical_expr::expressions::Literal>()?.value().try_as_str().flatten()
+}
+
+/// How a nested column of a file, or a field of one, is read as the table's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Under {
+    named: DataType, // the table's type, its nested fields as the file names them (`as_file`)
+    to: FieldRef, // the table's field
+    push: bool, // whether a struct's NULLs are pushed into its fields (`loosened`)
+}
+
+/// A file's nested column, or a field of one (`field_read` of a column), read as the table's (`under`).
 #[derive(Debug, Eq)]
-struct Renested {
-    of: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
-    to: FieldRef,
+struct Nested {
+    of: Arc<dyn PhysicalExpr>,
+    under: Under,
 }
 
-impl PartialEq for Renested {
-    fn eq(&self, other: &Self) -> bool { self.of.eq(&other.of) && self.to == other.to }
+impl PartialEq for Nested {
+    fn eq(&self, other: &Self) -> bool { self.of.eq(&other.of) && self.under == other.under }
 }
 
-impl std::hash::Hash for Renested {
+impl std::hash::Hash for Nested {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.of.hash(state);
-        self.to.hash(state);
+        self.under.hash(state);
     }
 }
 
-impl std::fmt::Display for Renested {
+impl std::fmt::Display for Nested {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.of.fmt(f) }
 }
 
-impl datafusion::physical_plan::PhysicalExpr for Renested {
-    fn data_type(&self, _: &Schema) -> datafusion::error::Result<DataType> { Ok(self.to.data_type().clone()) }
+impl PhysicalExpr for Nested {
+    fn data_type(&self, _: &Schema) -> datafusion::error::Result<DataType> { Ok(self.under.to.data_type().clone()) }
     fn nullable(&self, schema: &Schema) -> datafusion::error::Result<bool> { self.of.nullable(schema) }
-    fn return_field(&self, schema: &Schema) -> datafusion::error::Result<FieldRef> { Ok(Arc::new(self.to.as_ref().clone().with_nullable(self.of.nullable(schema)?))) }
+    fn return_field(&self, schema: &Schema) -> datafusion::error::Result<FieldRef> { Ok(Arc::new(self.under.to.as_ref().clone().with_nullable(self.of.nullable(schema)?))) }
     fn evaluate(&self, batch: &datafusion::arrow::array::RecordBatch) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
-        use datafusion::logical_expr::ColumnarValue;
-        Ok(match self.of.evaluate(batch)? {
-            ColumnarValue::Array(a) => ColumnarValue::Array(renamed_to(&a, self.to.data_type())?),
-            ColumnarValue::Scalar(s) => ColumnarValue::Scalar(ScalarValue::try_from_array(renamed_to(&s.to_array()?, self.to.data_type())?.as_ref(), 0)?),
-        })
+        use datafusion::arrow::array::AsArray;
+        let read = |e: &Arc<dyn PhysicalExpr>| e.evaluate(batch)?.into_array(batch.num_rows());
+        let value = match field_read(&self.of).filter(|_| self.under.push) {
+            // (a field's NULLs are those of the structs it is in too: pushed from the column down)
+            Some(field) => field.args()[1..].iter().try_fold(pondra_base::nested::nulls_pushed(&read(&field.args()[0])?)?, |s, key| {
+                let field = key_of_field(key).and_then(|k| s.as_struct_opt()?.column_by_name(k));
+                field.cloned().ok_or_else(|| datafusion::error::DataFusionError::Internal(format!("no {key} in {}", s.data_type())))
+            })?,
+            None if self.under.push => pondra_base::nested::nulls_pushed(&read(&self.of)?)?,
+            None => read(&self.of)?,
+        };
+        Ok(datafusion::logical_expr::ColumnarValue::Array(conformed(&value, &self.under.named, self.under.to.data_type())?))
     }
-    fn children(&self) -> Vec<&Arc<dyn datafusion::physical_plan::PhysicalExpr>> { vec![&self.of] }
-    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
-        let [of]: [Arc<dyn datafusion::physical_plan::PhysicalExpr>; 1] = children.try_into().map_err(|_| datafusion::error::DataFusionError::Internal("a renested column has one child".into()))?;
-        Ok(Arc::new(Renested { of, to: self.to.clone() }))
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> { vec![&self.of] }
+    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn PhysicalExpr>>) -> datafusion::error::Result<Arc<dyn PhysicalExpr>> {
+        let [of]: [Arc<dyn PhysicalExpr>; 1] = children.try_into().map_err(|_| datafusion::error::DataFusionError::Internal("a nested column has one child".into()))?;
+        Ok(Arc::new(Nested { of, under: self.under.clone() }))
     }
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.of.fmt_sql(f) }
 }
 
-/// A column whose structs' NULLs are pushed into their fields (`pondra_base::nested::nulls_pushed`): its type and values as they
-/// are, but NULL under a NULL struct (`loosened`).
-#[derive(Debug, Eq)]
-struct Pushed {
-    of: Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+/// What names the fields of files written without ids go by (`name_mapping`): a name a file may use for a column -> its id, and
+/// each field's id, at any depth -> the names it goes by (a nested one's name says nothing without its struct).
+#[derive(Debug, Default)]
+pub(crate) struct Mapping {
+    pub(crate) columns: std::collections::HashMap<String, i64>,
+    pub(crate) names: std::collections::HashMap<i64, Vec<String>>,
 }
 
-impl PartialEq for Pushed {
-    fn eq(&self, other: &Self) -> bool { self.of.eq(&other.of) }
-}
-
-impl std::hash::Hash for Pushed {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.of.hash(state) }
-}
-
-impl std::fmt::Display for Pushed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.of.fmt(f) }
-}
-
-impl datafusion::physical_plan::PhysicalExpr for Pushed {
-    fn data_type(&self, schema: &Schema) -> datafusion::error::Result<DataType> { self.of.data_type(schema) }
-    fn nullable(&self, schema: &Schema) -> datafusion::error::Result<bool> { self.of.nullable(schema) }
-    fn return_field(&self, schema: &Schema) -> datafusion::error::Result<FieldRef> { self.of.return_field(schema) }
-    fn evaluate(&self, batch: &datafusion::arrow::array::RecordBatch) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
-        use datafusion::logical_expr::ColumnarValue;
-        Ok(match self.of.evaluate(batch)? {
-            ColumnarValue::Array(a) => ColumnarValue::Array(pondra_base::nested::nulls_pushed(&a)?),
-            ColumnarValue::Scalar(s) => ColumnarValue::Scalar(ScalarValue::try_from_array(pondra_base::nested::nulls_pushed(&s.to_array()?)?.as_ref(), 0)?),
-        })
+/// Iceberg's name mapping (`schema.name-mapping.default`), as `Mapping`.
+fn name_mapping(json: &str) -> Mapping {
+    fn walk(v: &serde_json::Value, out: &mut std::collections::HashMap<i64, Vec<String>>) {
+        for m in v.as_array().into_iter().flatten() {
+            if let Some(id) = m["field-id"].as_i64() {
+                out.insert(id, m["names"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect());
+            }
+            walk(&m["fields"], out);
+        }
     }
-    fn children(&self) -> Vec<&Arc<dyn datafusion::physical_plan::PhysicalExpr>> { vec![&self.of] }
-    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
-        let [of]: [Arc<dyn datafusion::physical_plan::PhysicalExpr>; 1] = children.try_into().map_err(|_| datafusion::error::DataFusionError::Internal("a pushed column has one child".into()))?;
-        Ok(Arc::new(Pushed { of }))
-    }
-    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.of.fmt_sql(f) }
-}
-
-/// Iceberg's name mapping (`schema.name-mapping.default`): each name a field went by -> its id.
-fn name_mapping(json: &str) -> std::collections::HashMap<String, i64> {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
-    v.as_array().into_iter().flatten().flat_map(|m| {
+    let mut names = std::collections::HashMap::new();
+    walk(&v, &mut names);
+    let columns = v.as_array().into_iter().flatten().flat_map(|m| {
         let id = m["field-id"].as_i64();
         m["names"].as_array().into_iter().flatten().filter_map(move |n| Some((n.as_str()?.to_string(), id?)))
-    }).collect()
+    }).collect();
+    Mapping { columns, names }
 }
 
 /// A file's URL in one spelling: `file:/abs/path`, one slash (as Iceberg Java and Hadoop name a local file), as the
@@ -1109,6 +1249,53 @@ mod tests {
         Ok(())
     }
 
+    /// A column its partition gives, which the file doesn't hold, reads that value in every row, whole and in each of a
+    /// file's two ranges (`Outside::constants`), and a filter on another value leaves the file's rows out.
+    #[tokio::test]
+    async fn a_partitions_value_is_in_every_row_of_every_range() -> Result<()> {
+        use datafusion::arrow::datatypes::Int32Type;
+        use datafusion::prelude::{col, lit};
+        let dir = std::env::temp_dir().join(format!("pondra-constants-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("t.parquet");
+        let file_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true).with_metadata([("PARQUET:field_id".to_string(), "1".to_string())].into())]));
+        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_row_count(Some(1000)).build();
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path)?, file_schema.clone(), Some(props))?;
+        w.write(&RecordBatch::try_new(file_schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..10_000))])?)?;
+        w.close()?;
+        let bytes = std::fs::metadata(&path)?.len();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("p", DataType::Int32, true)]));
+        let table = Table { field_ids: [("id".to_string(), 1), ("p".to_string(), 2)].into(), ..Default::default() };
+        let outside = Outside { rows: Some(10_000), constants: vec![(2, crate::bounds::Bound(7i32.to_le_bytes().to_vec()))], ..Default::default() };
+        let file = crate::data_file::DataFile { path: format!("file://{}", path.display()), bytes, rows: 10_000, outside: Some(Box::new(outside)), ..Default::default() };
+        let read = |cut: Option<(u64, u64)>| {
+            let (file, schema, table) = (file.clone(), schema.clone(), table.clone());
+            async move {
+                let ctx = datafusion::prelude::SessionContext::new();
+                if let Some(r) = cut {
+                    let by = [(file.path.clone(), vec![r])].into_iter().collect();
+                    ctx.state_ref().write().config_mut().set_extension(Arc::new(Ranges { by, read: Default::default() }));
+                }
+                let df = read(&ctx, &[&file], &schema, Some(&table)).await?;
+                let n = df.clone().count().await?;
+                let ps: Vec<Option<i32>> = df.collect().await?.iter().flat_map(|b| b.column(1).as_primitive::<Int32Type>().iter().collect::<Vec<_>>()).collect();
+                anyhow::Ok((n, ps))
+            }
+        };
+        let (n, ps) = read(None).await?;
+        assert_eq!(n, 10_000);
+        assert!(ps.iter().all(|p| *p == Some(7)), "every row holds its partition's value");
+        let half = bytes / 2;
+        let (a, b) = (read(Some((0, half))).await?, read(Some((half, bytes))).await?);
+        assert!(a.1.iter().chain(&b.1).all(|p| *p == Some(7)), "every row of every range holds it");
+        assert_eq!(a.0 + b.0, 10_000, "the two ranges have every row once");
+        let ctx = datafusion::prelude::SessionContext::new();
+        let filtered = super::read(&ctx, &[&file], &schema, Some(&table)).await?.filter(col("p").eq(lit(8i32)))?.count().await?;
+        assert_eq!(filtered, 0, "a filter on another value leaves the file's rows out");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// A split of a file with deleted rows keeps the whole file's deletes and adds its range (12-01 audit L4): each range
     /// read alone leaves out exactly the deleted rows in it, so across 3 and 7 ranges every row not deleted is read once.
     /// The file's deletes are an Iceberg position-delete file naming every seventh row, and a run of rows across a cut.
@@ -1160,6 +1347,38 @@ mod tests {
             assert_eq!(all, kept, "{k} ranges: every row not deleted, once");
         }
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A list of structs whose fields the file names under each other's ids (the table's `a` is id 2, the file's `b`): `as_file`
+    /// names the file's fields as it has them, and `conformed` reads each of the table's by its id, whatever the item's kind.
+    #[test]
+    fn a_list_of_structs_is_matched_by_the_ids_of_its_fields() -> Result<()> {
+        use datafusion::arrow::array::{AsArray, FixedSizeListArray, Int32Array};
+        use datafusion::arrow::datatypes::{Fields, Int32Type};
+        let id = |n: &str, i: i32| Field::new(n, DataType::Int32, true).with_metadata([("PARQUET:field_id".to_string(), i.to_string())].into());
+        let table = DataType::List(Arc::new(Field::new("element", DataType::Struct(vec![id("a", 2), id("b", 1)].into()), true)));
+        let file_item = Arc::new(Field::new("element", DataType::Struct(vec![id("a", 1), id("b", 2)].into()), true));
+        let file = DataType::FixedSizeList(file_item.clone(), 2);
+        let names: std::collections::HashMap<i64, Vec<String>> = Default::default();
+        let ids = [100i64, 2, 1]; // (the element's, then a's and b's)
+        let named = as_file(&table, &mut ids.iter(), &file, &names);
+        assert_eq!(named, DataType::List(Arc::new(Field::new("element", DataType::Struct(vec![id("b", 2), id("a", 1)].into()), true))), "each field named as the file has its id");
+        let values = datafusion::arrow::array::StructArray::try_new(Fields::from(vec![id("a", 1), id("b", 2)]), vec![Arc::new(Int32Array::from(vec![1, 1])) as ArrayRef, Arc::new(Int32Array::from(vec![2, 2]))], None)?;
+        // (a file without ids goes by the mapping, where there is one: a field it doesn't name is in no such file, whatever its name)
+        let plain = DataType::Struct(vec![Field::new("a", DataType::Int32, true), Field::new("b", DataType::Int32, true)].into());
+        let by = |names: &[(i64, &str)]| {
+            let names = names.iter().map(|(i, n)| (*i, vec![n.to_string()])).collect();
+            let DataType::Struct(fields) = as_file(&DataType::Struct(vec![id("a", 2), id("b", 1)].into()), &mut [2i64, 1].iter(), &plain, &names) else { panic!("a struct") };
+            fields.iter().map(|f| f.name().clone()).collect::<Vec<_>>()
+        };
+        assert_eq!((by(&[]), by(&[(2, "b")])), (vec!["a".into(), "b".into()], vec!["b".to_string(), "\u{1}missing:b".into()]), "by name with no mapping, by it alone with one");
+        let column = Arc::new(FixedSizeListArray::try_new(file_item, 2, Arc::new(values), None)?) as ArrayRef;
+        let out = conformed(&column, &named, &table)?;
+        assert_eq!(out.data_type(), &table, "the table's type");
+        let items = out.as_list::<i32>().values().as_struct().clone();
+        let ints = |n: &str| items.column_by_name(n).expect("a field").as_primitive::<Int32Type>().values().to_vec();
+        assert_eq!((ints("a"), ints("b")), (vec![2, 2], vec![1, 1]), "a is the file's id-2 field, b its id-1 one");
         Ok(())
     }
 

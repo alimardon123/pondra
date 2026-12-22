@@ -1,0 +1,265 @@
+# Joins whose keys don't compare as they match, and three more places where a plan mixed up its steps (12-22, a hunt
+# with DuckDB 2.0 beside; every answer below is its). `join_filters::fit`, `apart.rs`, `optimize::MinMaxBounds`.
+
+# A hash join filters its other side by its keys. 0.0 and -0.0 are one key to the join and two values to such a filter,
+# so the row with the other zero was dropped or not by which side was read first: each question is asked several times.
+statement ok
+CREATE TABLE z (id INT, d DOUBLE)
+
+statement ok
+INSERT INTO z VALUES (1, 0.0), (2, '-0.0'), (3, 1.5)
+
+statement ok
+CREATE TABLE k (id INT, d DOUBLE)
+
+statement ok
+INSERT INTO k VALUES (1, 0.0), (2, 5), (3, 8)
+
+statement ok
+CREATE TABLE many AS SELECT i AS id, CASE i % 3 WHEN 0 THEN 0.0::DOUBLE WHEN 1 THEN '-0.0'::DOUBLE ELSE 1.5 END AS d FROM generate_series(1, 60000) g(i)
+
+query I
+SELECT z.id FROM z JOIN k ON z.d = k.d WHERE k.id = 1 AND z.id > -1 ORDER BY 1
+----
+1
+2
+
+query I
+SELECT z.id FROM z JOIN k ON z.d = k.d WHERE k.id = 1 AND z.id > -2 ORDER BY 1
+----
+1
+2
+
+query I
+SELECT id FROM z WHERE d IN (SELECT 0.0::DOUBLE) ORDER BY id
+----
+1
+2
+
+query I
+SELECT q.n FROM (SELECT d, count(*) AS n FROM many GROUP BY d) q JOIN k ON q.d = k.d WHERE k.id = 1 AND q.n > -1
+----
+40000
+
+query I
+SELECT q.n FROM (SELECT d, count(*) AS n FROM many GROUP BY d) q JOIN k ON q.d = k.d WHERE k.id = 1 AND q.n > -2
+----
+40000
+
+query I
+SELECT q.n FROM (SELECT d, count(*) AS n FROM many GROUP BY d) q JOIN k ON q.d = k.d WHERE k.id = 1 AND q.n > -3
+----
+40000
+
+# a NaN is a key like any other, and a file's footer says nothing of it: no row of it may be skipped by one
+statement ok
+CREATE TABLE nans AS SELECT i AS id, CASE WHEN i % 1000 = 7 THEN 'NaN'::DOUBLE ELSE i * 0.5 END AS d FROM generate_series(1, 60000) g(i)
+
+statement ok
+CREATE TABLE few AS SELECT unnest(['NaN'::DOUBLE, 5, 70000]) AS d
+
+query IR
+SELECT count(*), min(nans.d) FROM nans JOIN few ON nans.d = few.d
+----
+61 5
+
+query I
+SELECT count(*) FROM nans JOIN few ON nans.d = few.d WHERE few.d < 100
+----
+1
+
+# a list and a struct with a NULL inside, and a view grouped by such a key
+statement ok
+CREATE TABLE l (id INT, k INT[], v INT)
+
+statement ok
+CREATE MATERIALIZED VIEW lv AS SELECT k, sum(v) AS s, count(*) AS n FROM l GROUP BY k
+
+statement ok
+INSERT INTO l SELECT i, CASE WHEN i % 2 = 0 THEN [i, 1] ELSE [NULL, i] END, 1 FROM generate_series(1, 5000) AS g(i)
+
+statement ok
+DELETE FROM l WHERE id <= 2000
+
+statement ok
+UPDATE l SET v = 3 WHERE id > 2000
+
+statement ok
+REFRESH MATERIALIZED VIEW lv
+
+query III
+SELECT count(*), sum(s), sum(n) FROM lv
+----
+3000 9000 3000
+
+query II
+SELECT count(*), sum(q.n) FROM (SELECT k, count(*) AS n FROM l GROUP BY k) q JOIN (SELECT k FROM l WHERE id IN (3001, 3002, 3003)) x ON q.k = x.k
+----
+3 3
+
+statement ok
+CREATE TABLE st AS SELECT i AS id, {'a': CASE WHEN i % 2 = 0 THEN i END, 'b': i} AS k FROM generate_series(1, 5000) AS g(i)
+
+query II
+SELECT count(*), sum(q.n) FROM (SELECT k, count(*) AS n FROM st GROUP BY k) q JOIN (SELECT k FROM st WHERE id IN (3001, 3002, 3003)) x ON q.k = x.k
+----
+3 3
+
+# IS NOT DISTINCT FROM in one join, and a plain `=` in the WHERE or in another
+statement ok
+CREATE TABLE t (id INT, k INT, v INT)
+
+statement ok
+INSERT INTO t VALUES (1, 1, NULL), (2, 1, 5), (3, NULL, NULL), (4, NULL, 7)
+
+query II
+SELECT x.id AS a, y.id AS b FROM t x JOIN t y ON x.k IS NOT DISTINCT FROM y.k WHERE x.v = y.v ORDER BY 1, 2
+----
+2 2
+4 4
+
+query III
+SELECT x.id AS a, y.id AS b, z.id AS c FROM t x JOIN t y ON x.k IS NOT DISTINCT FROM y.k JOIN t z ON z.v = x.v AND z.id = y.id ORDER BY 1, 2, 3
+----
+2 2 2
+4 4 4
+
+query II
+SELECT x.id AS a, y.id AS b FROM t x, t y, t z WHERE x.k = y.k AND z.id = x.id AND x.v IS NOT DISTINCT FROM y.v ORDER BY 1, 2
+----
+1 1
+2 2
+
+# the `=` comes to a join that keeps the rows without a match, and to one of two keys
+query II
+SELECT x.id AS a, y.id AS b FROM t x LEFT JOIN (SELECT * FROM t) y ON x.k IS NOT DISTINCT FROM y.k AND x.v = y.v ORDER BY 1, 2
+----
+1 NULL
+2 2
+3 NULL
+4 4
+
+query II
+SELECT x.id AS a, y.id AS b FROM t x JOIN t y ON x.k IS NOT DISTINCT FROM y.k AND x.id IS NOT DISTINCT FROM y.id WHERE x.v + 1 = y.v + 1 ORDER BY 1, 2
+----
+2 2
+4 4
+
+query I
+SELECT x.id FROM t x WHERE EXISTS (SELECT 1 FROM t y WHERE y.k IS NOT DISTINCT FROM x.k AND y.v = x.v) ORDER BY 1
+----
+2
+4
+
+statement ok
+DELETE FROM t WHERE EXISTS (SELECT 1 FROM t x JOIN t y ON x.k IS NOT DISTINCT FROM y.k WHERE x.v = y.v AND x.id = t.id AND x.id <> 2)
+
+query I
+SELECT id FROM t ORDER BY id
+----
+1
+2
+3
+
+# the least and the greatest of one column, of which a part holds only NULLs
+statement ok
+CREATE TABLE own AS SELECT g AS id, CASE WHEN g > 160000 THEN 1 WHEN g > 120000 THEN 9 WHEN g > 80000 THEN 5 END AS a FROM generate_series(1, 200000) t(g)
+
+query II
+SELECT min(a), max(a) FROM own WHERE id > 5
+----
+1 9
+
+query II
+SELECT min(a), max(a) FROM own
+----
+1 9
+
+query II
+SELECT min(a), max(a) FROM own WHERE id < 80000
+----
+NULL NULL
+
+query III
+SELECT max(a), min(a), max(a) - min(a) FROM own WHERE id > 100000
+----
+9 1 8
+
+# a struct's field, a map's key and a JSON path over a union whose sides end otherwise, a transaction's table among them
+statement ok
+CREATE TABLE n (x INT, y INT, s STRUCT(a INT), m MAP(VARCHAR, INT))
+
+statement ok
+INSERT INTO n VALUES (1, 10, {'a': 1000}, MAP {'k': 7}), (2, 20, {'a': 2000}, MAP {'k': 8})
+
+query II
+SELECT s['a'] AS a, x FROM (SELECT * FROM n WHERE x = 1 UNION ALL SELECT * FROM n) AS q ORDER BY 1, 2
+----
+1000 1
+1000 1
+2000 2
+
+query I
+SELECT sum((s).a) AS a FROM (SELECT * FROM n WHERE x = 1 UNION ALL SELECT * FROM n) AS q
+----
+4000
+
+query II
+SELECT m['k'] AS a, y FROM (SELECT * FROM n WHERE x = 1 UNION ALL SELECT * FROM n) AS q WHERE x > 0 ORDER BY 1, 2
+----
+7 10
+7 10
+8 20
+
+query II
+SELECT q.t['a'] AS a, x FROM (SELECT s AS t, x FROM n WHERE x = 1 UNION ALL SELECT s, y FROM n) AS q ORDER BY 1, 2
+----
+1000 1
+1000 10
+2000 20
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE n SET y = 7 WHERE x = 1
+
+query III
+SELECT x, y, s['a'] AS a FROM n ORDER BY a
+----
+1 7 1000
+2 20 2000
+
+statement ok
+ROLLBACK
+
+# two columns of one expression below a field read
+statement ok
+CREATE TABLE t10 (id INT, c1 STRUCT(a INT))
+
+statement ok
+INSERT INTO t10 VALUES (1, {'a': 5})
+
+query III
+SELECT (s.v0).a AS x, v2, v3 FROM (SELECT c1 AS v0, id + 1 AS v2, id + 1 AS v3 FROM t10) AS s
+----
+5 2 2
+
+# a keyed table's past, read once its rows are in files
+statement ok
+CREATE TABLE past (id INT PRIMARY KEY, a INT, s STRUCT(x INT))
+
+statement ok
+INSERT INTO past VALUES (1, 1, {'x': 7}), (2, 2, {'x': 8})
+
+statement ok
+UPDATE past SET a = 3 WHERE id = 1
+
+statement ok
+CHECKPOINT
+
+query II
+SELECT a, (s).x AS k FROM past WHERE a > 0 ORDER BY 1
+----
+2 8
+3 7

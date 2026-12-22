@@ -32,6 +32,8 @@ impl Dial for Paged {
     }
 
     fn unreached(&self, e: &anyhow::Error) -> bool { e.downcast_ref::<NoAnswer>().is_some() }
+
+    fn unsent(&self, _: &anyhow::Error) -> bool { true }
 }
 
 /// A joined page's dial: its node over `fetch`, with the page's own sign-in, and no other member. A page dials its node with it
@@ -50,6 +52,9 @@ impl Dial for Joined {
     fn call<'a>(&'a self, _: &'a crate::node_state::NodeState, to: &'a str, c: Call) -> BoxFuture<'a, Result<Reply>> { Box::pin(page_call(&self.node, &self.auth, to, c)) }
 
     fn unreached(&self, e: &anyhow::Error) -> bool { e.downcast_ref::<NoAnswer>().is_some() }
+
+    // (its own refusals are made before the send; a fetch that failed doesn't say whether the node had the request)
+    fn unsent(&self, e: &anyhow::Error) -> bool { !self.unreached(e) }
 }
 
 /// A joined page's dial to its node `node`, with its sign-in `auth` (`calls::Dials::joined`, which the hosts register).
@@ -153,6 +158,10 @@ impl crate::calls::Dial for Http {
     fn unreached(&self, e: &anyhow::Error) -> bool {
         e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect() || e.is_timeout())
     }
+
+    fn unsent(&self, e: &anyhow::Error) -> bool {
+        e.downcast_ref::<reqwest::Error>().is_none_or(|e| e.is_connect() || e.is_builder())
+    }
 }
 
 /// One call over `http(node)`: the request as the node's own calls have always sent it, and the answer as a `Reply`.
@@ -200,7 +209,8 @@ mod tests {
     use std::sync::Mutex;
 
     /// The form's dial reaches no member, and says so by name; a joined page's reaches its node alone and only with the page's
-    /// own sign-in, and a call of it that gets no answer is `unreached`. No request is sent: each refusal is made before the send.
+    /// own sign-in, and a call of it that gets no answer is `unreached`, which doesn't say that it was never sent (`unsent`). No
+    /// request is sent: each refusal is made before the send.
     #[test]
     fn a_page_reaches_its_joined_node_alone_and_refuses_every_other_call_by_name() {
         // (a Tokio runtime, as the program's: a call's time limit is a Tokio timer)
@@ -208,7 +218,7 @@ mod tests {
         let node = crate::node_state::NodeState::unhosted();
         let e = rt.block_on(Paged.call(&node, "node-2:7000", Call::get("/cluster/visible"))).err().expect("the form's dial reaches no member");
         assert_eq!(e.to_string(), "node-2:7000: this form reaches no other member");
-        assert!(!Paged.unreached(&e));
+        assert!(!Paged.unreached(&e) && Paged.unsent(&e));
 
         let page = Joined { node: "https://n:7000".into(), auth: "Bearer ps_test".into() };
         let call = |to: &str, c: Call| rt.block_on(page.call(&node, to, c));
@@ -223,7 +233,33 @@ mod tests {
         // (a send to a port nothing listens on is no answer: `unreached`, which a member's retry relies on)
         let gone_page = Joined { node: "http://127.0.0.1:1".into(), auth: "Bearer ps_test".into() };
         let gone = rt.block_on(gone_page.call(&node, "http://127.0.0.1:1", Call::get("/cluster/visible").timeout(Duration::from_secs(5)))).err().expect("no node answers");
-        assert!(gone_page.unreached(&gone), "{gone:#}");
+        assert!(gone_page.unreached(&gone) && !gone_page.unsent(&gone), "{gone:#}");
+        assert!([&other, &bare, &keyed, &as_user].iter().all(|e| page.unsent(e)), "refused before the send");
+    }
+
+    /// A node's call is `unsent` only when it never connected: a request the other side had and never answered, or not in the
+    /// call's time, may be done (`log::ask_leader` tells a write's client so).
+    #[cfg(feature = "doors")]
+    #[tokio::test]
+    async fn a_request_that_went_out_is_never_unsent() {
+        use tokio::io::AsyncReadExt;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let node = crate::node_state::NodeState::unhosted();
+        let write = |d: Duration| Call::post("/cluster/txn", bytes::Bytes::from_static(b"{}")).timeout(d);
+        let hung_up = tokio::spawn(async move {
+            let (mut asked, _) = l.accept().await.unwrap();
+            asked.read(&mut [0; 1024]).await.unwrap();
+            l // (the connection closed with no answer; the listener kept, and its next connection never read)
+        });
+        let cut = Http.call(&node, &addr, write(Duration::from_secs(10))).await.err().expect("no answer");
+        assert!(!Http.unsent(&cut), "{cut:#}");
+        let kept = hung_up.await.unwrap();
+        let late = Http.call(&node, &addr, write(Duration::from_millis(300))).await.err().expect("none in time");
+        assert!(Http.unreached(&late) && !Http.unsent(&late), "{late:#}");
+        drop(kept);
+        let refused = Http.call(&node, "127.0.0.1:1", write(Duration::from_secs(10))).await.err().expect("nobody listens there");
+        assert!(Http.unreached(&refused) && Http.unsent(&refused), "{refused:#}");
     }
 
     /// A member whose host doesn't answer a connect (blackholed: here a listener whose queue is full, so the system drops

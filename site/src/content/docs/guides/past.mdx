@@ -41,7 +41,8 @@ The three forms:
 `AT` works wherever a table does: in a join (the same table at two moments, too), in a view, in
 `CREATE TABLE … AS`, in `INSERT … SELECT`, and with a `$parameter`. Delta's and Spark's words work as
 well, `FROM prices VERSION AS OF 3` and `FROM prices TIMESTAMP AS OF '…'`, and so does SQL:2011's
-`FOR SYSTEM_TIME AS OF`.
+`FOR SYSTEM_TIME AS OF`. The value reads no table itself: one kept in a table is a variable first,
+`SET VARIABLE v = (SELECT max(v) FROM marks)`, then `AT (VERSION => $v)`.
 
 To read a table as it was a moment ago, that moment has to be in the past. This example waits two
 seconds, changes a row, and reads the table as it was one second before now:

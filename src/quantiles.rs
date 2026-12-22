@@ -307,6 +307,7 @@ struct Counts {
 
 impl Counts {
     fn add(&mut self, values: &ArrayRef, times: impl Fn(usize) -> i64) -> Result<()> {
+        let values = &crate::zeros_in::zeroed(values); // (-0.0 and 0.0 are one value, as `=` has them)
         for r in (0..values.len()).filter(|&r| !values.is_null(r)) {
             *self.counts.entry(ScalarValue::try_from_array(values, r)?).or_insert(0) += times(r);
         }

@@ -8,7 +8,7 @@
 //! The wait has no use. The parts share one table, so each says the same, and the first says all there is. DataFusion
 //! counts the parts it waits for by those its other side says it has: `OneReport` has such a join run over an other side
 //! that says it has one (`OnePart`), where each part still reads its own. So the first part to come has the filter made,
-//! and none waits for another. A join that puts out its build side's rows without a match (LEFT, FULL, LEFT SEMI and the
+//! and none waits for another. A join that puts out its build side's rows at the end (LEFT, LEFT SEMI, LEFT ANTI and the
 //! like) counts its parts to tell the last one too, so it stays as it is; no part of one is dropped alone, since nothing
 //! knows how its rows are spread over its parts, and an exchange that reads them all stands above it.
 //!
@@ -27,7 +27,7 @@ use std::sync::Arc;
 fn waits(j: &HashJoinExec) -> bool {
     *j.partition_mode() == PartitionMode::CollectLeft
         && !j.dynamic_expressions_produced().is_empty()
-        && matches!(j.join_type(), JoinType::Inner | JoinType::Right | JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark)
+        && matches!(j.join_type(), JoinType::Inner | JoinType::RightSemi) // (of those that tell their keys: `on_lr_is_preserved`)
         && j.right().output_partitioning().partition_count() > 1
 }
 
@@ -96,7 +96,7 @@ pub struct OneReport;
 /// It changes a join whose parts wait and nothing else (`told_once`).
 impl crate::optimize::PhysicalLooks for OneReport {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
-        crate::optimize::any_exec(plan, &mut |p| crate::shown::ShownExec::is(p).is_none() && p.downcast_ref::<HashJoinExec>().is_some_and(waits))
+        crate::optimize::any_exec(plan, &mut |p| crate::shown::ShownExec::as_is(p) && p.downcast_ref::<HashJoinExec>().is_some_and(waits))
     }
 }
 
@@ -167,7 +167,7 @@ mod tests {
     /// wait for it. DataFusion's own join does wait: the day the first assertion fails, this rule can go.
     #[tokio::test]
     async fn no_part_waits_for_one_nobody_reads() {
-        for kind in [JoinType::Inner, JoinType::Right] {
+        for kind in [JoinType::Inner, JoinType::RightSemi] {
             let before = plan(kind);
             assert_eq!(rows(&before, Duration::from_millis(300)).await, None, "DataFusion's join waits no more ({kind})");
             let after = OneReport.optimize(plan(kind), &ConfigOptions::default()).unwrap();
@@ -176,7 +176,7 @@ mod tests {
         }
     }
 
-    /// A join that counts its parts for its build side's rows without a match, one with no filter to tell, and one over a
+    /// A join that counts its parts for its build side's rows, one that tells no keys, and one over a
     /// single part are left as they are; a join is changed once; and a fresh run's join (a recursive query's next round)
     /// starts with no table of the last one's.
     #[tokio::test]
@@ -187,7 +187,7 @@ mod tests {
             let keys = Arc::new(DynamicFilterPhysicalExpr::new(vec![Arc::new(Column::new("b", 0))], lit(true)));
             Arc::new(joined(numbers("s", &[&[1]]), numbers("b", parts), PartitionMode::CollectLeft, kind).with_dynamic_filter_expr(keys).unwrap()) as Arc<dyn ExecutionPlan>
         };
-        for kind in [JoinType::Left, JoinType::Full, JoinType::LeftSemi, JoinType::LeftAnti, JoinType::LeftMark] {
+        for kind in [JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti, JoinType::LeftMark, JoinType::Right, JoinType::RightAnti] {
             assert!(same(told(&[&[1], &[2]], kind)), "{kind}");
         }
         assert!(same(told(&[&[1]], JoinType::Inner)));
@@ -196,6 +196,28 @@ mod tests {
         assert!(crate::shown::ShownExec::is(&changed).is_some() && same(changed.clone()));
         assert_eq!(changed.properties().output_partitioning().partition_count(), 2);
         assert_eq!(rows(&changed, Duration::from_secs(30)).await, Some(1));
+        // (a join that already says less of its rows runs as it is, so it is changed too, and the look sees it)
+        #[derive(Debug)]
+        struct Less(Arc<PlanProperties>);
+        impl crate::shown::Runs for Less {
+            fn again(&self, _: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn crate::shown::Runs>>> {
+                Ok(Some(Arc::new(Less(self.0.clone()))))
+            }
+            fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+                shown.execute(partition, context)
+            }
+            fn metrics(&self) -> Option<datafusion::physical_plan::metrics::MetricsSet> {
+                None
+            }
+            fn properties(&self) -> Option<&Arc<PlanProperties>> {
+                Some(&self.0)
+            }
+        }
+        let bare = told(&[&[1], &[2]], JoinType::Inner);
+        let less = crate::shown::ShownExec::over(bare.clone(), Some(Arc::new(Less(bare.properties().clone()))));
+        let rule = crate::optimize::PhysicalLooked(Arc::new(OneReport));
+        let changed_too = rule.optimize(less.clone(), &config).unwrap();
+        assert!(!Arc::ptr_eq(&changed_too, &less) && Arc::ptr_eq(&rule.optimize(changed_too.clone(), &config).unwrap(), &changed_too));
         let again = changed.reset_state().unwrap();
         assert_eq!(rows(&again, Duration::from_secs(30)).await, Some(1));
     }

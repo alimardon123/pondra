@@ -1,6 +1,5 @@
 # Statements as long as programs write them: a chain of ORs, ANDs or UNION ALLs parses to a tree as deep as it is long, and a
-# few thousand terms ended the process. A long chain is held balanced. (One that stays too deep, `x + x + …`, is refused with
-# 54001: `balanced.rs`'s tests, since a debug build's stack holds fewer.)
+# few thousand terms ended the process. A long chain of ORs or of UNIONs is held balanced; one that stays too deep is refused.
 
 statement ok
 CREATE TABLE long_t (a INT, b INT)
@@ -14,9 +13,28 @@ EXECUTE IMMEDIATE (SELECT 'SELECT count(*) FROM long_t WHERE ' || string_agg('(a
 2
 
 query I
-EXECUTE IMMEDIATE (SELECT 'SELECT count(*) FROM long_t WHERE ' || string_agg('a <> ' || g.value, ' AND ') FROM generate_series(4, 1500) AS g)
+EXECUTE IMMEDIATE (SELECT 'SELECT count(*) FROM long_t WHERE ' || string_agg('a <> ' || g.value, ' AND ') FROM generate_series(4, 390) AS g)
 ----
 2
+
+# (a page's stack holds an eighth of a node's, so it takes 400 of these and a node 2,000)
+statement error 54001 stack depth limit exceeded
+EXECUTE IMMEDIATE (SELECT 'SELECT count(*) FROM long_t WHERE ' || string_agg('a <> ' || g.value, ' AND ') FROM generate_series(4, 2500) AS g)
+
+statement error 54001 stack depth limit exceeded
+EXECUTE IMMEDIATE (SELECT 'SELECT ' || string_agg('a', ' + ') || ' FROM long_t' FROM generate_series(1, 3000) AS g)
+
+statement error 54001 stack depth limit exceeded
+EXECUTE IMMEDIATE (SELECT 'EXPLAIN SELECT ' || string_agg('a', ' + ') || ' FROM long_t' FROM generate_series(1, 3000) AS g)
+
+statement error 54001 stack depth limit exceeded
+EXECUTE IMMEDIATE (SELECT 'SELECT a' || string_agg('::int', '') || ' FROM long_t' FROM generate_series(1, 1500) AS g)
+
+statement error 54001 stack depth limit exceeded
+EXECUTE IMMEDIATE (SELECT string_agg('SELECT ' || g.value || ' AS n', ' EXCEPT ') FROM generate_series(1, 1200) AS g)
+
+statement ok
+EXECUTE IMMEDIATE (SELECT 'EXPLAIN SELECT count(*) FROM long_t WHERE ' || string_agg('(a = ' || g.value || ' AND b = 2)', ' OR ') FROM generate_series(1, 5000) AS g)
 
 query II
 EXECUTE IMMEDIATE (SELECT 'SELECT count(*), sum(n) FROM (' || string_agg('SELECT ' || g.value || ' AS n', ' UNION ALL ') || ') AS q' FROM generate_series(1, 300) AS g)

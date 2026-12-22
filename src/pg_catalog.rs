@@ -2162,7 +2162,7 @@ pub(crate) fn driver_query(sql: &str) -> Option<String> {
 /// dropped, `current_user` as the user. Unchanged if it doesn't parse as Postgres's.
 pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else { return sql.to_string() };
+    let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled) else { return sql.to_string() };
     let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, expanded: vec![] };
     for s in stmts.iter_mut() {
         // (a table a statement makes or writes keeps its name: Postgres makes `CREATE TABLE
@@ -2391,7 +2391,7 @@ fn split_and(e: ast::Expr, out: &mut Vec<ast::Expr>) {
 /// whose SQL DataFusion may not plan: its columns' names, for an empty answer.
 pub fn empty_answer(sql: &str) -> Option<Vec<String>> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled).ok()?;
     let [ast::Statement::Query(q)] = &stmts[..] else { return None };
     fn over_empty(body: &ast::SetExpr) -> Option<&ast::Select> {
         let empty = |f: &ast::TableFactor| matches!(f, ast::TableFactor::Table { name, .. } if name.0.last().and_then(|p| p.as_ident()).is_some_and(|i| EMPTY.contains(&i.value.to_lowercase().as_str())));
@@ -2930,7 +2930,7 @@ mod tests {
     /// one (M8 piece 3), and the same lake's in a session given the node's scope names it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_catalog_in_a_session_without_a_scope_names_no_table() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             let dir = std::env::temp_dir().join(format!("pondra-pgscope-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             crate::write::create_table(&lake, "a", r#"{"columns": [["x", "Int64"]]}"#).await?;
@@ -2945,7 +2945,7 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 
@@ -2953,7 +2953,7 @@ mod tests {
     /// size are the hidden rows' too. One the grant gives whole is counted as before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_a_grant_filters_the_rows_of_is_counted_unknown() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             use crate::users::{Access, Grant, On};
             let dir = std::env::temp_dir().join(format!("pondra-pgrows-{}", uuid::Uuid::new_v4()));
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
@@ -2977,7 +2977,7 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 

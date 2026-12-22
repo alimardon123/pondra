@@ -66,8 +66,8 @@ function ddl(t) {
   const lines = cols(t).map(c => `  ${ident(c.n)} ${sqlType(c.d)}${nn.has(c.n) && !key.includes(c.n) ? ' NOT NULL' : ''}${o.defaults?.[c.n] ? ` DEFAULT ${o.defaults[c.n]}` : ''}`);
   if (key.length) lines.push(`  PRIMARY KEY (${key.map(ident).join(', ')})`);
   // (each a string, its quotes doubled: a column's name in it is as the catalog keeps it, `it's` too)
-  const opts = [o.partition && `partition_by = ${quote(o.partition)}`, o.cluster?.length && `cluster_by = ${quote(o.cluster.join(', '))}`, o.publish?.length && `publish = ${quote(o.publish.join(','))}`,
-    o.ttl_secs && `ttl = ${quote(`${o.ttl_secs[0]}:${o.ttl_secs[1]}`)}`, o.order_by && `order_by = ${quote(o.order_by)}`, Object.keys(o.merge || {}).length && `merge = ${quote(Object.entries(o.merge).map(([c, f]) => `${c}:${f}`).join(', '))}`].filter(Boolean);
+  const opts = [o.partition && `partition_by = ${quote(o.partition)}`, o.cluster?.length && `cluster_by = ${quote(o.cluster.map(ident).join(', '))}`, o.publish?.length && `publish = ${quote(o.publish.join(','))}`,
+    o.ttl_secs && `ttl = ${quote(`${o.ttl_secs[0]}:${o.ttl_secs[1]}`)}`, o.order_by && `order_by = ${quote(o.order_by)}`, Object.keys(o.merge || {}).length && `merge = ${quote(Object.entries(o.merge).map(([c, f]) => `${ident(c)}:${f}`).join(', '))}`].filter(Boolean);
   return `CREATE TABLE ${t.q} (\n${lines.join(',\n')}\n)${opts.length ? ` WITH (${opts.join(', ')})` : ''};`;
 }
 /** Every script of a table or view, in SQL and in Python: `[label, sql, python]`. */

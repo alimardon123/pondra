@@ -51,6 +51,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &s
     let meta = { let mut entry = TableMeta::with_columns(columns); entry.publish = crate::store::default_publish(); entry.ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (feed_key(name), json(&feed))], &offsets).await?;
     crate::log::forget_producers(lake, offsets.into_iter().map(|k| k[2..].to_string())); // (the log forgets the old seqs, or the new feed's first append is refused)
+    crate::jobs::records_changed(lake, PREFIXES[0].prefix); // (its consumers start now)
     Ok(())
 }
 
@@ -194,7 +195,7 @@ mod tests {
     /// dropped feed leaves none.
     #[tokio::test]
     async fn a_new_feed_starts_without_the_offsets_another_left() {
-        crate::auth::as_node(async {
+        async {
             let lake = Lake::open(&format!("memory://feeds-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
             // (the topic by its table's name, as the front names it before the catalog sees the statement)
             let topic = crate::ext_names::name(&crate::ext_names::Spec { urls: vec!["kafka://127.0.0.1:9/clicks".into()], format: "kafka".into(), options: Default::default() });
@@ -217,7 +218,7 @@ mod tests {
             assert_eq!(crate::ddl::feed_offsets(&lake, "clicks").await.unwrap(), [producer_key("feed:clicks:1")]);
             run("DROP MATERIALIZED VIEW clicks".into()).await;
             assert!(crate::ddl::feed_offsets(&lake, "clicks").await.unwrap().is_empty(), "a dropped feed leaves no offsets");
-        })
+        }
         .await;
     }
 }

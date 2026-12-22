@@ -61,7 +61,7 @@ pub fn nulls_pushed(a: &ArrayRef) -> Result<ArrayRef> {
 }
 
 /// Whether a value of type `t` is a struct or holds one (a map's entries are none of its own).
-fn holds_struct(t: &DataType) -> bool {
+pub fn holds_struct(t: &DataType) -> bool {
     match t {
         DataType::Struct(_) => true,
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => holds_struct(f.data_type()),

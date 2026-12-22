@@ -1,8 +1,9 @@
 //! An operator that runs another way than the one it was made from, and is that one to everything that looks at a plan:
 //! its downcasts (`downcast_delegate`), its name, its text in EXPLAIN, its properties, its children, its estimates. So a
 //! rule that finds a better way to run a filter (`in_turn`), an aggregate (`few_groups`) or a join (`one_report`) says
-//! only how it runs (`Runs`), and what other rules, the spread steps and EXPLAIN read stays DataFusion's own operator.
-//! These rules run last, where the operators are where they will run. What changes one afterwards (new children, a
+//! only how it runs (`Runs`), and what other rules, the spread steps and EXPLAIN read stays DataFusion's own operator. One
+//! that says too much of its own rows says less this way too (`Runs::properties`: `true_orders`).
+//! These rules run last, where the operators are where they will run (that of `true_orders` before the sorts are placed). What changes one afterwards (new children, a
 //! limit, a filter offered from above within a spread step) changes the operator shown, and how it runs is asked again.
 
 use datafusion::common::config::ConfigOptions;
@@ -13,6 +14,7 @@ use datafusion::physical_expr::OrderingRequirements;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::filter_pushdown::{ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation};
 use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{
     ChildStats, ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, InputDistributionRequirements, PhysicalExpr, PlanProperties,
     ReplaceChildrenOptions, SendableRecordBatchStream, Statistics, StatisticsArgs,
@@ -30,6 +32,11 @@ pub trait Runs: Any + Debug + Send + Sync {
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream>;
 
     fn metrics(&self) -> Option<MetricsSet>;
+
+    /// What is so of the rows it puts out, where the operator's own word isn't.
+    fn properties(&self) -> Option<&Arc<PlanProperties>> {
+        None
+    }
 }
 
 /// Another plan to run in an operator's place, over the same children; None where the operator runs as it is.
@@ -82,6 +89,10 @@ impl ShownExec {
         (plan.as_ref() as &dyn Any).downcast_ref()
     }
 
+    /// Whether `plan` runs as it is, so another way may be found for it: it is none of these, or one that only says less of
+    /// its rows.
+    pub fn as_is(plan: &Arc<dyn ExecutionPlan>) -> bool { ShownExec::is(plan).is_none_or(|s| s.runs.properties().is_some()) }
+
     /// The operator changed to `shown`, run this way again where it can.
     fn again(&self, shown: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
         let runs = self.runs.again(&shown)?;
@@ -92,7 +103,7 @@ impl ShownExec {
 /// `plan` with each operator `how` finds another way for run that way; one that already runs another way stays.
 pub fn each(plan: Arc<dyn ExecutionPlan>, how: &dyn Fn(&Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>>) -> Result<Arc<dyn ExecutionPlan>> {
     plan.transform_up(|p| {
-        let runs = if ShownExec::is(&p).is_some() { None } else { how(&p)? };
+        let runs = if ShownExec::as_is(&p) { how(&p)? } else { None };
         Ok(match runs {
             Some(_) => Transformed::yes(ShownExec::over(p, runs)),
             None => Transformed::no(p),
@@ -117,7 +128,7 @@ impl ExecutionPlan for ShownExec {
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
-        self.shown.properties()
+        self.runs.properties().unwrap_or_else(|| self.shown.properties())
     }
 
     fn dynamic_expressions_produced(&self) -> Vec<Arc<dyn PhysicalExpr>> {
@@ -193,6 +204,14 @@ impl ExecutionPlan for ShownExec {
 
     fn cardinality_effect(&self) -> CardinalityEffect {
         self.shown.cardinality_effect()
+    }
+
+    fn repartitioned(&self, target_partitions: usize, config: &ConfigOptions) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        self.shown.repartitioned(target_partitions, config)?.map(|p| self.again(p)).transpose()
+    }
+
+    fn try_swapping_with_projection(&self, projection: &ProjectionExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        self.shown.try_swapping_with_projection(projection)?.map(|p| self.again(p)).transpose()
     }
 
     /// A filter offered from above goes on to the scans below as through the operator shown (a join's filter within a

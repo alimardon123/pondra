@@ -686,7 +686,7 @@ where
         }
         l.taken.store(true, Ordering::SeqCst);
         let granted = take_on(l.app, &l.owner, &resources(l.name, &keys), l.wait, l.flight()).await?;
-        let read = Reads { floor: Some(at), keys: HashMap::new() };
+        let read = Reads { floor: Some(at), keys: HashMap::new(), of: None };
         match crate::txn::conflicts(lake, l.name, l.meta, &read, &keys.iter().cloned().collect()).await {
             Ok(()) => return Ok((value, granted, Some(keys))),
             Err(e) if l.committed && crate::codes::of(&e) == "40001" => at = granted,

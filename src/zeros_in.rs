@@ -247,8 +247,9 @@ impl ScalarUDFImpl for ZeroKey {
 /// key wherever rows are keyed by their bytes or a float's total order. `ZeroKey`'s sorts and partitions use it, and so do
 /// the rows `set_all` counts, the duplicates a key or UNIQUE refuses (`rules::keys::twice`, `absent`), the rows ON CONFLICT
 /// DO NOTHING keeps (`change::first_of_each`), a kept view's top-N keys and order (`top`), MATCH_RECOGNIZE's
-/// partitions (`matches::Keys`), an as-of join's keys (`asof::keys_of`), a view's versions by key (`versions::Fold`) and
-/// a run's rows against its view's (`rerun::diff`). A NaN keeps its bits, as DataFusion's hashes and groups keep them.
+/// partitions (`matches::Keys`), an as-of join's keys (`asof::keys_of`), a view's versions by key (`versions::Fold`), a run's
+/// rows against its view's (`rerun::diff`), the groups a merge marks (`views::rework`) and the values the aggregates that
+/// count by value keep (`quantiles::Counts`, `histogram`, `duck_aggs`). A NaN keeps its bits, as DataFusion's hashes and groups keep them.
 pub(crate) fn zeroed(a: &ArrayRef) -> ArrayRef {
     match a.data_type() {
         DataType::Float64 => Arc::new(a.as_primitive::<Float64Type>().unary::<_, Float64Type>(|x| x + 0.0)),

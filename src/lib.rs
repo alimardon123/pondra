@@ -157,6 +157,8 @@ pub mod pg_bytea;
 mod lifted;
 use pondra_base::type_names; // (one name for each type, `base/src/type_names.rs`: its SqlNames lays them over DataFusion's tables of columns)
 mod one_row;
+mod true_keys;
+mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
 #[cfg(feature = "lake")] mod numbers_in_turn;
 #[cfg(feature = "lake")] mod numbers_in_order;
 mod set_all;
@@ -167,6 +169,7 @@ mod shown;
 mod in_turn;
 mod few_groups;
 mod one_report;
+mod true_orders;
 mod struct_nulls;
 mod zeros_in;
 mod zones;
@@ -176,6 +179,7 @@ mod wrap_order;
 mod held;
 mod keys_below;
 mod same_names;
+mod apart;
 mod late_rows;
 mod eager;
 mod morsels;

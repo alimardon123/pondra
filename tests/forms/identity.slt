@@ -232,3 +232,32 @@ SELECT id, s FROM ki ORDER BY id
 1 1
 2 2
 3 4
+
+# TRUNCATE … RESTART IDENTITY: the ids start again; without the words they go on.
+statement ok
+CREATE TABLE again (id INT GENERATED ALWAYS AS IDENTITY, v INT)
+
+statement ok
+INSERT INTO again (v) VALUES (1), (2)
+
+statement ok
+TRUNCATE again
+
+statement ok
+INSERT INTO again (v) VALUES (3)
+
+query II
+SELECT id, v FROM again
+----
+3 3
+
+statement ok
+TRUNCATE TABLE again RESTART IDENTITY CASCADE
+
+statement ok
+INSERT INTO again (v) VALUES (4)
+
+query II
+SELECT id, v FROM again
+----
+1 4

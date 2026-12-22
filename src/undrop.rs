@@ -400,7 +400,7 @@ mod tests {
 
     #[tokio::test]
     async fn each_definition_comes_back_as_it_was() {
-        crate::auth::as_node(each_definition()).await
+        each_definition().await
     }
 
     async fn each_definition() {
@@ -439,7 +439,7 @@ mod tests {
     async fn each_kept_copy_names_who_dropped_it() {
         let ann = crate::auth::Principal { name: "ann".into(), ..crate::auth::Principal::node() }.at("http", None);
         for (by, name) in [(ann, "ann"), (crate::auth::Principal::node(), "pondra")] {
-            crate::auth::as_node(each_dropped_by(&by, name)).await
+            each_dropped_by(&by, name).await
         }
     }
 
@@ -473,7 +473,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_secret_dropped_with_purge_is_kept_nowhere() {
-        crate::auth::as_node(purged()).await
+        purged().await
     }
 
     async fn purged() {
