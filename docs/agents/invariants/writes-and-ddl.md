@@ -303,7 +303,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    flush keeps its good parts. `cargo test --lib a_change_the_sequencer_refused`.
 551. **A write's rows are worked out under locks that hold them, or by the table's leader** (`locks::Wide`, `write::by_leader`): an
    autocommitted UPDATE, DELETE or MERGE of over `LOCK_MAX` rows, and every one of another database's table, is sent as the
-   statement (`Request::Change`), never as rows made from a read point. `cargo test --lib two_changes_of_one_row_at_once`.
+   statement (`Request::Change`), never as rows made from a read point. With it go its session's settings that say how it is planned
+   and the order its values were put in the columns by (`change::Asked`), so the leader works out what its node would have.
+   `cargo test --lib two_changes_of_one_row_at_once`, `a_change_sent_to_its_leader_is_its_sessions`.
 552. **Rows made for one table go into no other that took its name** (`Src::for_table`, `Src::takes`): every autocommitted write says
    its table's `marks`, and runs again when the sequencer has another there. `cargo test --lib a_changes_rows_go_into`.
 553. **Rows say every check they passed, and a check that says it holds, holds** (`TableMeta::against`, `Part::held`,

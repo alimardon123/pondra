@@ -1879,8 +1879,8 @@ pub(crate) async fn whole_of<'q>(lake: &Lake, table: &str, meta: &TableMeta, nam
 /// A plain INSERT (no column list) into a table that moved a column (`TableMeta::set_order`), as the INSERT that names the
 /// columns its rows fill: SQL's first ones, as `SELECT *` lists them. Below the doors, a query without a column list
 /// fills the columns as stored (`rows_sql`, `write_rows`), so this is the one place SQL's order is put in. Every other
-/// statement, and every INSERT into a table that never moved a column, as it is. With it, for a plain INSERT into this
-/// lake's table: the table and the order its values go by (`TableMeta::placed`), which the leader checks
+/// statement, and every INSERT into a table that never moved a column, as it is. With it, for a plain INSERT into a
+/// table: the table, by its name in its lake, and the order its values go by (`TableMeta::placed`), which the leader checks
 /// (`log::placed_for`). A MERGE that puts values by position (`Merge::by_position`: an `INSERT … ON CONFLICT` or `INSERT OR …`
 /// without a column list) puts SQL's order in itself, and is checked the same way: its node may not have seen a move either
 /// (11-07 audit M1).
@@ -1892,7 +1892,7 @@ pub(crate) async fn in_sql_order(lake: &Lake, stmt: Stmt, scope: &crate::rights:
     };
     let Ok((other, name)) = crate::ddl::resolve(lake, &t).await else { return Ok((stmt, None)) }; // (refused by name further on)
     let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok((stmt, None)) };
-    let placed = other.is_none().then(|| (name, meta.placed())); // (another lake's leader records its own: not checked)
+    let placed = Some((name, meta.placed()));
     let Stmt::Insert(t, q) = &stmt else { return Ok((stmt, placed)) };
     if !meta.moved() {
         return Ok((stmt, placed));
@@ -2245,6 +2245,7 @@ impl Checked {
         let Some(mut first) = all.next() else { return Ok(Checked::default()) };
         for c in all {
             ensure!(!first.differs(c.applied.iter().map(String::as_str), c.held), "nodes wrote with different checks: the table's changed while they wrote; run it again");
+            first.held = first.held.or(c.held); // (a node from before says none)
             if let Some(f) = c.found {
                 first.add(f.expected()?)?;
             }
@@ -3843,9 +3844,9 @@ async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: Str
     let (sql, sent) = crate::change::for_leader(lake, &target, &stmt.table(), &local, &sql, files, &by.scope).await?;
     let Some(o) = other else {
         crate::users::node_key_in_hand(lake).await; // (the nodes' key, before a user's change goes to the leader)
-        return post_as(&lake.node, &app.members.leader().addr, &Request::Change(sql, job, sent, to_leader(lake, Some(by.author())).await), by.as_user()).await;
+        return post_as(&lake.node, &app.members.leader().addr, &Request::Change(ChangeBody::of(lake, sql, job, sent, Some(by.author())).await), by.as_user()).await;
     };
-    let out = deliver(&o.url, Some(Request::Change(sql, job.clone(), sent, to_leader(&o, Some(by.author())).await)), &job, false, &lake.node).await?; // (named once that database is at AUTHORS)
+    let out = deliver(&o.url, Some(Request::Change(ChangeBody::of(&o, sql, job.clone(), sent, Some(by.author())).await)), &job, false, &lake.node).await?;
     seen_there(&o, Some(producer_key(&format!("sql:{job}")))).await;
     Ok(out)
 }
@@ -4133,15 +4134,33 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
 
 // ---------------------------------------------------------------- what the leader records
 
-/// A change's body as a leader reads it (`/cluster/change`, the inbox's "change"): `[sql, job, sent]`, or with who made its
-/// rows fourth (W1), which serde reads into `by` or leaves None. A leader from before reads three and refuses a fourth.
-#[derive(Deserialize)]
+/// An UPDATE, DELETE or MERGE a leader carries out for another node (`change::run_sent`), as it is sent (`/cluster/change`, the
+/// inbox's "change"): `[sql, job, sent]`, or with what its node says of it fourth, which serde reads into `asked` or leaves
+/// None. A leader from before W1 reads three and refuses a fourth.
+#[derive(Serialize, Deserialize, Clone)]
 pub struct ChangeBody {
     pub sql: String,
     pub job: String,
+    /// The rows it reads that the leader can't.
     pub sent: crate::change::Sent,
-    #[serde(default)]
-    pub by: Option<crate::log::By>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<crate::change::Asked>,
+}
+
+impl ChangeBody {
+    /// The statement running here, `sql`, for the leader of `to`, whose table it changes: said whole once that lake is at
+    /// `format::AUTHORS` (`to_leader`).
+    pub(crate) async fn of(to: &Lake, sql: String, job: String, sent: crate::change::Sent, by: Option<crate::log::By>) -> ChangeBody {
+        ChangeBody { sql, job, sent, asked: to_leader(to, Some(crate::change::Asked::here(by))).await }
+    }
+
+    /// As it is sent: an array.
+    fn body(&self) -> serde_json::Result<Vec<u8>> {
+        match &self.asked {
+            None => serde_json::to_vec(&(&self.sql, &self.job, &self.sent)),
+            Some(asked) => serde_json::to_vec(&(&self.sql, &self.job, &self.sent, asked)),
+        }
+    }
 }
 
 /// What a writer asks the leader to record: new files, a log flush, or a table.
@@ -4150,7 +4169,7 @@ pub enum Request {
     Flush(Bytes), // the body of POST /cluster/commit
     Table(String, String),
     Ddl(crate::ddl::Ddl, Option<String>), // (the job it was sent with, if any: `once_mark`; None: sent without one)
-    Change(String, String, crate::change::Sent, Option<crate::log::By>), // an UPDATE, DELETE or MERGE the leader carries out (`change.rs`): SQL, job, the rows it reads that the leader can't, and who made its rows (W1)
+    Change(ChangeBody), // an UPDATE, DELETE or MERGE the leader carries out (`change.rs`)
     Iceberg(Vec<crate::adopt::Commit>), // another engine's commit (ADR-028), or its transaction over several tables
     Pointer(Vec<crate::adopt::Pointer>), // own tables' metadata pointers moved (I9d; several: a REST transaction's): checked and committed by the leader
     Txn(crate::txn::Commit),              // a transaction's writes, one commit (ADR-036 §5)
@@ -4165,8 +4184,7 @@ impl Request {
             Request::Table(name, spec) => (format!("/tables/{name}"), spec.clone().into_bytes()),
             Request::Ddl(d, None) => ("/cluster/ddl".into(), serde_json::to_vec(d)?),
             Request::Ddl(d, Some(job)) => ("/cluster/ddl/once".into(), serde_json::to_vec(&(job, d))?),
-            Request::Change(sql, job, sent, None) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent))?), // (as before W1: an older leader reads it)
-            Request::Change(sql, job, sent, Some(by)) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent, by))?),
+            Request::Change(c) => ("/cluster/change".into(), c.body()?),
             Request::Iceberg(c) => ("/cluster/iceberg".into(), serde_json::to_vec(c)?),
             Request::Pointer(p) => ("/cluster/pointer".into(), serde_json::to_vec(p)?),
             Request::Txn(c) => {
@@ -4205,10 +4223,7 @@ impl Request {
                 Request::Ddl(d, Some(job))
             }
             "txn" | "txn-kept" => Request::Txn(crate::txn::Commit::sent(&body)?),
-            "change" => {
-                let b: ChangeBody = serde_json::from_slice(&body)?;
-                Request::Change(b.sql, b.job, b.sent, b.by)
-            }
+            "change" => Request::Change(serde_json::from_slice(&body)?),
             "table" => {
                 let (name, spec): (String, String) = serde_json::from_slice(&body)?;
                 Request::Table(name, spec)
@@ -4225,7 +4240,7 @@ impl Request {
     pub(crate) fn producer(&self) -> String {
         let job = match self {
             Request::Files(f) => Some(f.job.clone()),
-            Request::Change(_, job, ..) => Some(job.clone()),
+            Request::Change(c) => Some(c.job.clone()),
             Request::Ddl(d, job) => job.clone().filter(|_| once_mark(job.as_deref(), d).is_some()),
             Request::Txn(c) => return c.producer(),
             Request::Flush(b) => return decode_flush(b.clone()).ok().and_then(|f| f.producer()).unwrap_or_default(),
@@ -4268,9 +4283,9 @@ async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::Lake
             create_table(lake, &name, &spec).await
         }
         Request::Ddl(d, job) => ddl_here(lake, seq, lock, d, by, job.as_deref()).await,
-        Request::Change(sql, job, sent, author) => {
+        Request::Change(c) => {
             let _guard = lock.lock().await;
-            crate::query::SENT.scope(Arc::new(crate::change::unpack(&sent)?), crate::change::run(lake, seq, &sql, None, &job, &by.scope, author.as_ref())).await
+            crate::change::run_sent(lake, seq, c, &by.scope).await
         }
         Request::Txn(c) => crate::txn::commit_here(lake, seq, lock, c).await, // (it takes the lock)
         Request::Iceberg(c) => {
@@ -4610,7 +4625,7 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
 /// Do the work of a write here: the query runs over `query`'s tables (and attached lakes'), the
 /// result goes into `target`'s `table`. What its leader has to record (None: a retried job).
 /// `files`: the query may read local files (`FROM 'jan.parquet'`) — on the author's own machine.
-/// `author`: who made its rows (W1), which its request names: a change's only once `target` is at `format::AUTHORS` (`to_leader`).
+/// `author`: who made its rows (W1), which its request names: a change's only once `target` is at `format::AUTHORS` (`ChangeBody::of`).
 #[allow(clippy::too_many_arguments)]
 async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&str>, stmt: &Stmt, job: &str, files: bool, scope: &crate::rights::Scope, author: Option<&crate::log::By>) -> Result<Option<Request>> {
     if crate::backup::frozen(target) && !crate::backup::reads_only(stmt) {
@@ -4644,7 +4659,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
         let name = named.map_or_else(|| crate::auth::catalog_name(table), str::to_string);
         unfiltered_there(stmt, &name, named.is_some(), true, scope)?; // (its leader reads the rows it changes as the node does)
         let (sql, sent) = crate::change::for_leader(query, target, &stmt.table(), table, &sql, files, scope).await?; // (files here: this machine's)
-        return Ok(Some(Request::Change(sql, job.into(), sent, to_leader(target, author.cloned()).await)));
+        return Ok(Some(Request::Change(ChangeBody::of(target, sql, job.into(), sent, author.cloned()).await)));
     }
     let meta = stored.as_ref().map(|m| m.logical_ref());
     let held_here = own_insert(stmt, named, scope); // (never written as files, kept as a file's row groups, or spread unread)
@@ -4666,13 +4681,14 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 crate::constraints::key_check(target, table, s, None, rows.rows(), false).await?; // (the keys are new: checked here, where the rows are)
             }
             let (ack, _) = tokio::sync::oneshot::channel();
-            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None, by: author.cloned() };
+            let entry = stored.as_ref().expect("a table");
+            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: entry.marks.clone(), by: author.cloned() }; // (its keys were looked for in this table: into no other that takes its name)
             let (batch, found) = rows.into_parts();
             let also = match (&stored, found.is_empty()) {
                 (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)
                 _ => found.unreached(table).map(|_| vec![])?,
             };
-            let rules = Some(stored.as_ref().expect("a table").against()); // (those its rows were checked against: `Part::rules`)
+            let rules = Some(entry.against()); // (those its rows were checked against: `Part::rules`)
             let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules, also, followed: None };
             Ok(Some(Request::Flush(encode_flush(&pack(target, &[append]).await?)?.into())))
         }
@@ -4847,7 +4863,9 @@ fn summary(flush: bool, v: Value) -> Result<Value> {
     };
     ensure!(!acks.iter().any(|a| a.kept), "{}", crate::log::kept("its table"));
     ensure!(!acks.iter().any(|a| a.refused), "the table has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader");
-    ensure!(!acks.iter().any(|a| a.gone), "the table isn't there any more (renamed or dropped as this was sent)");
+    if acks.iter().any(|a| a.gone) {
+        return Err(crate::codes::coded("40001", crate::log::gone("its table"))); // (renamed, dropped or replaced as this was sent)
+    }
     ensure!(!acks.iter().any(|a| a.moved), crate::log::moved("its table")); // (`log::placed_for`)
     if acks.iter().any(|a| a.stale) {
         return Err(crate::codes::coded("40001", crate::log::stale("its table"))); // (`Part::rules`: its rows' checks are the table's no more)
@@ -5067,23 +5085,32 @@ mod tests {
     fn a_request_names_who_made_its_rows_only_when_it_has_one() -> Result<()> {
         let by = crate::log::By { user: "ann".into(), door: "pg".into(), statement: None };
         let sent: crate::change::Sent = vec![("t".into(), "x".into())];
-        let plain = Request::Change("UPDATE t SET x = 1".into(), "j".into(), sent.clone(), None);
+        let asks = |asked| Request::Change(ChangeBody { sql: "UPDATE t SET x = 1".into(), job: "j".into(), sent: sent.clone(), asked });
+        let of = |by: &crate::log::By| crate::change::Asked { by: Some(by.clone()), ..Default::default() };
+        let plain = asks(None);
         let (_, body) = plain.http()?;
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&body)?.as_array().map(Vec::len), Some(3), "as before W1");
-        let named = Request::Change("UPDATE t SET x = 1".into(), "j".into(), sent, Some(by.clone()));
+        let named = asks(Some(of(&by)));
         let (_, body) = named.http()?;
         let four: serde_json::Value = serde_json::from_slice(&body)?;
         assert_eq!(four.as_array().map(Vec::len), Some(4));
         assert_eq!(serde_json::from_value::<crate::log::By>(four[3].clone())?, by);
         assert!(serde_json::from_slice::<(String, String, crate::change::Sent)>(&body).is_err(), "a leader from before refuses a fourth part");
-        assert_eq!(serde_json::from_slice::<ChangeBody>(&plain.http()?.1)?.by, None);
-        assert_eq!(serde_json::from_slice::<ChangeBody>(&body)?.by, Some(by.clone()));
+        assert_eq!(serde_json::from_slice::<ChangeBody>(&plain.http()?.1)?.asked, None);
+        assert_eq!(serde_json::from_slice::<ChangeBody>(&body)?.asked, Some(of(&by)));
+        // (its session's settings and its columns' order beside the author: a leader from before reads the author alone)
+        let whole = crate::change::Asked { settings: [("datafusion.execution.time_zone".to_string(), "Asia/Tokyo".to_string())].into(), placed: Some(("t".into(), 7)), ..of(&by) };
+        let four: (String, String, crate::change::Sent, serde_json::Value) = serde_json::from_slice(&asks(Some(whole.clone())).http()?.1)?;
+        assert_eq!(serde_json::from_value::<crate::log::By>(four.3.clone())?, by);
+        assert_eq!(serde_json::from_value::<crate::change::Asked>(four.3)?, whole);
+        let unnamed = crate::change::Asked { by: None, ..whole };
+        assert_eq!(serde_json::from_value::<crate::change::Asked>(serde_json::to_value(&unnamed)?)?, unnamed);
         let (kind, body) = named.inbox()?;
-        let Request::Change(_, _, _, got) = Request::from_inbox(&kind, body.into())? else { panic!("a change") };
-        assert_eq!(got, Some(by.clone()), "the inbox keeps it");
+        let Request::Change(got) = Request::from_inbox(&kind, body.into())? else { panic!("a change") };
+        assert_eq!(got.asked, Some(of(&by)), "the inbox keeps it");
         let (kind, body) = plain.inbox()?;
-        let Request::Change(_, _, _, got) = Request::from_inbox(&kind, body.into())? else { panic!("a change") };
-        assert_eq!(got, None);
+        let Request::Change(got) = Request::from_inbox(&kind, body.into())? else { panic!("a change") };
+        assert_eq!(got.asked, None);
         let f = Files::of("t", "j", 0, Written::default());
         assert!(serde_json::to_value(&f)?.get("by").is_none(), "no author, no key: as every file before W1");
         let mut named_files = Files::of("t", "j", 0, Written::default());

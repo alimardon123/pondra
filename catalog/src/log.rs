@@ -105,6 +105,17 @@ fn refused(e: &anyhow::Error) -> bool {
     hooks().iter().any(|h| (h.refused)(e))
 }
 
+/// What a write's node worked its rows out by, which the table's leader holds against the table as it is then (`routed`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct WorkedBy {
+    /// The ids of the rules it checked them against (`TableMeta::rule_ids`), None from a node from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<String>>,
+    /// An INSERT without a column list: the order it put their values by (`placed_for`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed: Option<u64>,
+}
+
 /// What the engine does to a door's rows on their way into the log, whichever door they came by (redesign step 16): the
 /// engine registers both (`engine::ENGINE`), and the log calls them without knowing the rules.
 #[derive(Default)]
@@ -112,7 +123,7 @@ pub struct Checks {
     /// Rows as the table (its rules, its name) holds them, checked: NOT NULL, CHECK, a held type in its own form (`rules::logged`).
     pub rows: Option<fn(&crate::table_record::Table, &str, RecordBatch) -> Result<RecordBatch>>,
     /// A write the leader checks (`routed`), queued there (`constraints::routed`), with the table's entry the log read for it.
-    pub routed: Option<fn(Arc<Lake>, Arc<TableMeta>, String, Src, RecordBatch, Vec<(String, RecordBatch)>, Option<Vec<String>>) -> Result<futures::future::BoxFuture<'static, Result<Ack>>>>,
+    pub routed: Option<fn(Arc<Lake>, Arc<TableMeta>, String, Src, RecordBatch, Vec<(String, RecordBatch)>, WorkedBy) -> Result<futures::future::BoxFuture<'static, Result<Ack>>>>,
 }
 
 impl crate::registry::Section for Checks {
@@ -687,10 +698,11 @@ impl Log {
                 };
                 let against = m.against();
                 if routed(&m) {
+                    let by = WorkedBy { rules: Some(against.ids), placed: placed_for(&table) };
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2; a keyed table views kept from each
                     // change follow: the rows its batch replaces handed back to them there, B3)
-                    return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), m, table, src, batch, also, Some(against.ids))?));
+                    return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), m, table, src, batch, also, by)?));
                 }
                 (batch, against)
             }
@@ -835,9 +847,10 @@ tokio::task_local! {
 /// (`write::in_sql_order`): what its rows (`Part::placed`) and files (`write::Files`) take to the leader, which refuses
 /// them as 40001 when the table's columns moved since (`moved`). A node that hadn't seen a move yet filled the old order
 /// (11-03 audit M9).
-pub fn placed_for(table: &str) -> Option<u64> {
-    PLACED.try_with(|(t, placed)| (t == table).then_some(*placed)).ok().flatten()
-}
+pub fn placed_for(table: &str) -> Option<u64> { placed().filter(|(t, _)| t == table).map(|(_, placed)| placed) }
+
+/// The running statement's table and that order, for the leader a statement is sent to whole (`placed_for`).
+pub fn placed() -> Option<(String, u64)> { PLACED.try_with(Clone::clone).ok() }
 
 /// `run` with the statement's `placed` (`write::in_sql_order`): an INSERT without a column list, or one a page put by its
 /// own order (`writer::insert_staged`), whose order is kept. A plain fn, so `run` is held once: an async fn would keep it as

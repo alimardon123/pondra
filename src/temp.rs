@@ -155,7 +155,7 @@ pub struct Session {
     views: HashMap<String, String>,
     routines: HashMap<String, crate::expander::Routine>, // CREATE TEMP MACRO | FUNCTION: SQL's, expanded where called (`routines` below)
     secrets: std::collections::BTreeMap<String, crate::ext::Secret>, // (CREATE TEMPORARY SECRET: in memory only)
-    pub settings: std::collections::BTreeMap<String, String>,       // SET name = value (`set.rs`)
+    pub settings: crate::set::Settings,       // SET name = value (`set.rs`)
     pub prepared: HashMap<String, String>,                          // PREPARE name AS …: its text
     pub variables: std::collections::BTreeMap<String, crate::vars::Var>, // DECLARE $name …, $name = … (`vars.rs`)
     pub currval: HashMap<String, i64>,                              // each sequence's last value its nextval gave (`seq.rs`)

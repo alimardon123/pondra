@@ -29,7 +29,9 @@ What a write was worked out from is said with its rows, and what can't be said i
 2. **A change that can't be locked is its leader's** (`write::by_leader`, `change::run`, invariant 551): an UPDATE, DELETE or
    MERGE outside a transaction of more than 10,000 rows (`locks::Wide`), and every one of another database's table. The leader
    works its rows out under the lake's lock, as it does an append table's. The node stops reading at the 10,001st row, so what it
-   had read is all that is done twice.
+   had read is all that is done twice. With the statement go its session's settings (its time zone, its language) and the order an
+   INSERT's values were put in the columns by (`change::Asked`): an append table's change from another node was worked out in the
+   leader's own time zone, and answered.
 3. **Rows name the table they were made for** (`Src::for_table`, as a task's do since 12-09, invariant 552): the sequencer puts
    them into no other that took its name. An autocommitted write runs again, three times at most, then says 40001.
 4. **Rows name every check they passed** (`log::Against`, `Part::held`, `write::Checked`, invariant 553). They named EXPECT's and
@@ -38,7 +40,8 @@ What a write was worked out from is said with its rows, and what can't be said i
    NULL and UNIQUE were (`constraints::held_from_now`).
 5. **Where the log has forgotten, the rows are asked** (`txn::log_since`, `txn::forgotten`, invariant 554). COMMIT finds what
    changed since its read point in the log, which is kept a minute past the rows' move into files. When it no longer reaches back,
-   the rows themselves say: each carries the commit that wrote it (`_version`), and one that was read and is gone was deleted. The
+   the rows themselves say: each carries the commit that wrote it (`_version`), and one that was read and is gone was deleted. How
+   far the log's rows moved is `TableMeta::rows_at`, in the log's own numbers, which a branch and a restored lake carry on. The
    log isn't held for an open transaction: one left open would keep the whole lake's.
 
 ## What it costs
@@ -50,13 +53,15 @@ COMMIT checks its rows.
 
 ## What an older node does
 
-Every new field is one an older leader reads past (`Part::held`, `Checked::held`): it checks what it did. Rows from an older node
+Every new field is one an older leader reads past (`Part::held`, `Checked::held`, `change::Asked`'s, `log::WorkedBy::placed`): it
+checks what it did, and plans a change sent to it in its own time zone. Rows from an older node
 say nothing of them and are taken as they were.
 
 ## What is left
 
 - COMMIT's check reads up to the newest commit this node sees. A loading door's rows (Kafka, Flight, HTTP) sequenced after it and
   before the COMMIT's own flush aren't looked at.
+- Another engine's Iceberg commit without `assert-ref-snapshot-id` is held to the NOT NULLs its node read, not to one added since.
 - `TRUNCATE … RESTART IDENTITY` is two commits: an INSERT between them keeps an id that is given again.
 - An INSERT of over 10,000 rows takes no locks, and two INSERTs of one new key into another database's keyed table can both pass its
   check: the later row stands, as a door's does.

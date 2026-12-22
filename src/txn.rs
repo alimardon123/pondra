@@ -4620,13 +4620,14 @@ fn targets(mine: &HashSet<Vec<String>>) -> HashSet<Vec<String>> { mine.iter().fi
 /// Does the log still hold every change of `table` after commit `from`? It is kept a minute past its rows' move into files
 /// (`tier::expire`), and a transaction may stay open for longer. Asked once the log was read, so what it held then was all.
 pub(crate) async fn log_since(lake: &Lake, table: &str, from: u64) -> Result<bool> {
-    // (nothing since; or a commit from before it is still there: the oldest go first)
+    // (nothing since; or a commit from before it is still there: the oldest go first, by their leaders' clocks)
     if lake.visible() <= from || !lake.cat.scan_page(&seg_key(0), &seg_key(from + 1), 1, |_| true).await?.0.is_empty() {
         return Ok(true);
     }
-    // (rows leave the log for the table's files, or its changed rows' files, and that writes the entry)
+    // (rows leave the log for the table's files, or its changed rows' files: `rows_at` says up to which commit. Never `at`, the
+    // catalog's own number: a branch's or a restored lake's starts again while its log's goes on)
     for t in [table.to_string(), crate::sys::deleted(table)] {
-        if lake.cat.meta(&table_key(&t)).await?.is_some_and(|m| m.at > from) {
+        if lake.cat.meta(&table_key(&t)).await?.is_some_and(|m| m.rows_at > from) {
             return Ok(false);
         }
     }

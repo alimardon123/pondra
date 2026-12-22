@@ -22,6 +22,7 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast;
+use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::sync::Arc;
 
@@ -1928,6 +1929,35 @@ fn relation_key(t: &ast::TableFactor) -> String {
 
 /// Tables a change reads that its leader can't: their names, and their rows (Arrow IPC, base64).
 pub type Sent = Vec<(String, String)>;
+
+/// What a change's node tells its leader beside the statement and the rows it reads: with it the leader carries it out as
+/// that node would have. (One object, whose fields a leader from before skips past those it knows.)
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Asked {
+    /// Who makes its rows (W1).
+    #[serde(flatten)]
+    pub by: Option<crate::log::By>,
+    /// Its session's settings that say how it is planned: its time zone, its language (`set::planning`).
+    #[serde(default, skip_serializing_if = "crate::set::Settings::is_empty")]
+    pub settings: crate::set::Settings,
+    /// An INSERT without a column list: the table, and the order its node puts the values by, which the leader checks
+    /// (`log::placed_for`): the node may not have seen a column move yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed: Option<(String, u64)>,
+}
+
+impl Asked {
+    /// Of the statement running here, whose rows are `by`'s.
+    pub fn here(by: Option<crate::log::By>) -> Asked { Asked { by, settings: crate::set::planning(), placed: crate::log::placed() } }
+}
+
+/// A change another node sent (`write::ChangeBody`), carried out here on its table's leader (`run`), the lake's lock held by
+/// the caller: over the rows sent with it, and as its node said (`Asked`).
+pub async fn run_sent(lake: &Lake, seq: &Sequencer, b: crate::write::ChangeBody, scope: &crate::rights::Scope) -> Result<Value> {
+    let (sent, asked) = (Arc::new(unpack(&b.sent)?), b.asked.unwrap_or_default());
+    let run = crate::query::SENT.scope(sent, run(lake, seq, &b.sql, None, &b.job, scope, asked.by.as_ref()));
+    crate::log::placed_as(asked.placed, crate::set::planned_as(asked.settings, run)).await
+}
 
 /// `sql`, a change of `target`'s table written `written` (`local` in that lake), for that lake's
 /// leader: the target as that lake names it, and each other relation it reads that the leader

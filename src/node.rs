@@ -1057,11 +1057,18 @@ mod tests {
     /// A lake of its own, with its own node, led alone and run as a guest's (`pondra sql`'s) is: its statements go through
     /// `on_node`, as the leader's doors send them, and no loop of the leader's runs beside them (a tiering round's minute
     /// sweep would read every table inside a statement's count). The returned mark is aborted by the caller.
-    async fn lake_app() -> (crate::app::App, tokio::task::JoinHandle<()>) {
+    async fn lake_app() -> (crate::app::App, tokio::task::JoinHandle<()>) { lake_app_from(0).await }
+
+    /// `lake_app`, its log's next number `n` (0: as a new lake's): as a branch's and a restored lake's log goes on from its
+    /// base's, whose numbers the catalog's own (`TableMeta::at`) are far behind.
+    async fn lake_app_from(n: u64) -> (crate::app::App, tokio::task::JoinHandle<()>) {
         let url = format!("memory://catalog-counts-{}", uuid::Uuid::new_v4().simple());
         let node = super::native(true); // (a guest's: `node::start_app` starts no loops)
         let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
         let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+        if n > 0 {
+            lake.cat.commit(vec![("n".into(), serde_json::to_vec(&n).unwrap())], &[]).await.unwrap();
+        }
         let app = super::start_app(lake, alone, None, &super::Start::default()).await.unwrap();
         (app, marks)
     }
@@ -13885,12 +13892,12 @@ mod tests {
                 ])
                 .unwrap()
             };
-            let leader = |batch: RecordBatch, producer: &str, rules: Option<Vec<String>>| {
+            let leader = |batch: RecordBatch, producer: &str, rules: Option<Vec<String>>, placed: Option<u64>| {
                 let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None };
-                crate::constraints::leader(app.lake.clone(), app.seq.clone().expect("the leader's sequencer"), "c".into(), src, batch, vec![], rules)
+                crate::constraints::leader(app.lake.clone(), app.seq.clone().expect("the leader's sequencer"), "c".into(), src, batch, vec![], crate::log::WorkedBy { rules, placed })
             };
             // (a node that hadn't seen the ALTER: its orphan row checked against no rules)
-            let e = match leader(rows(1, 9), "old-node", Some(vec![])).await {
+            let e = match leader(rows(1, 9), "old-node", Some(vec![]), None).await {
                 Ok(_) => panic!("refused: checked before the link"),
                 Err(e) => e,
             };
@@ -13898,8 +13905,13 @@ mod tests {
             assert!(format!("{e:#}").contains("its checks or the views that join it changed while its rows were written"), "{e:#}");
             assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 0}]), "no orphan landed");
             // (the same node, sent again checked against the table as it is now)
-            let ids: Vec<String> = app.lake.cat.meta(&crate::store::table_key("c")).await.unwrap().unwrap().rule_ids().map(str::to_string).collect();
-            leader(rows(2, 1), "new-node", Some(ids)).await.expect("a row checked against the table's rules commits");
+            let c = app.lake.cat.meta(&crate::store::table_key("c")).await.unwrap().unwrap();
+            let ids: Vec<String> = c.rule_ids().map(str::to_string).collect();
+            leader(rows(2, 1), "new-node", Some(ids.clone()), Some(c.placed())).await.expect("a row checked against the table's rules commits");
+            // (nor values put in the columns by an order that is gone: an INSERT without a column list at a node that hadn't seen the move)
+            run("ALTER TABLE c ALTER COLUMN pid FIRST").await.unwrap();
+            let e = leader(rows(1, 1), "old-order", Some(ids), Some(c.placed())).await.err().expect("refused: put in the columns before they moved");
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
             assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 1}]));
             marks.abort();
         }
@@ -14014,13 +14026,51 @@ mod tests {
         }
     }
 
+    /// A change its table's leader carries out for another node is worked out as that node would have: in its session's time zone
+    /// and with its other settings (`set::planning`), and refused (40001) where it puts an INSERT's values in the columns by an
+    /// order that is gone (`change::Asked`, invariant 551). It was the leader's UTC, answered as written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_sent_to_its_leader_is_its_sessions() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            run("CREATE TABLE t (id BIGINT PRIMARY KEY, at TIMESTAMPTZ, local TIMESTAMP)").await;
+            run("INSERT INTO t VALUES (1, '2026-12-22 12:00:00+00', NULL)").await;
+            run("CREATE MATERIALIZED VIEW w AS SELECT id, at::TIMESTAMP AS utc, local FROM t").await;
+            in_session(&app, "zone-1", "SET TIME ZONE 'Asia/Tokyo'").await.unwrap();
+            // (as `write::by_leader` sends it from the session's node; its leader's request has no session)
+            let sent = |sql: &'static str, job: &'static str, placed: Option<u64>| {
+                let of = crate::write::ChangeBody::of(&app.lake, sql.into(), job.into(), vec![], Some(node.author()));
+                crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("zone-1".into())), crate::log::placed_as(placed.map(|p| ("t".to_string(), p)), of))
+            };
+            let lead = |b: crate::write::ChangeBody| crate::change::run_sent(&app.lake, app.seq.as_ref().expect("the leader's sequencer"), b, &node.scope);
+            let b = sent("UPDATE t SET local = at::TIMESTAMP", "zone-job", None).await;
+            assert!(crate::temp::current().is_none(), "the leader's request has no session");
+            lead(b).await.unwrap();
+            assert_eq!(run("SELECT local FROM t").await, "2026-12-22T21:00:00", "Tokyo's noon UTC");
+            assert_eq!(run("SELECT utc, local FROM w").await, "2026-12-22T12:00:00 2026-12-22T21:00:00", "a view's own rows are nobody's session's");
+            let was = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap().placed();
+            run("ALTER TABLE t ALTER COLUMN local FIRST").await;
+            let b = sent("INSERT INTO t VALUES (2, '2026-12-22 12:00:00+00', NULL)", "moved-job", Some(was)).await;
+            let e = lead(b).await.err().expect("its values were put by the order before the move");
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert_eq!(run("SELECT count(*) FROM t").await, "1");
+            marks.abort();
+        }
+        .await
+    }
+
     /// COMMIT refuses (40001) a change of a row another write changed or deleted since the transaction read it, though the log
     /// that said so has gone (invariant 554): a transaction open for longer than the log is kept took the other write's answered
     /// change away with it. A row nobody changed, and a new one, commit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_commit_sees_the_changes_the_log_forgot() {
         async {
-            let (app, marks) = lake_app().await;
+            let (app, marks) = lake_app_from(1_000_000).await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| {
                 let (app, node) = (&app, &node);
@@ -14067,7 +14117,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_reads_again_what_the_log_forgot_while_it_waited() {
         async {
-            let (app, marks) = lake_app().await;
+            let (app, marks) = lake_app_from(1_000_000).await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
             run_sql(&app, &node, "INSERT INTO t VALUES (1, 1)").await.unwrap();
@@ -14143,10 +14193,13 @@ mod tests {
             }
             let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
             let looped = |sql: &'static str| {
-                let run = &run;
+                let (app, node) = (&app, &node);
                 async move {
                     while std::time::Instant::now() < end {
-                        run(sql).await;
+                        match run_sql(app, node, sql).await {
+                            Err(e) if crate::codes::of(&e) == "40001" => {} // (swapped away under each of its tries: nothing written)
+                            done => drop(done.unwrap_or_else(|e| panic!("{sql}: {e:#}"))),
+                        }
                     }
                 }
             };
