@@ -35,6 +35,11 @@ async fn three_of(seed: u64, owned: bool) -> Cluster {
     if owned {
         c.owned();
     }
+    up(c, seed).await
+}
+
+/// `c`'s three members, started and known to each other.
+async fn up(c: Cluster, seed: u64) -> Cluster {
     for m in 0..3 {
         c.start(m).await.unwrap();
     }
@@ -2852,7 +2857,9 @@ async fn a_spread_copy_ends_unsure_when_a_member_stops_answering() {
 async fn a_spread_query_that_fails_leaves_nothing_on_a_members_disk() {
     use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
     for seed in seeds() {
-        let c = three(seed).await;
+        let c = Cluster::new(seed, 3);
+        c.set_setting("PONDRA_MEMORY_GB", "0.25"); // (their own budgets: the machine's taken would empty the caches of every node in the process)
+        let c = up(c, seed).await;
         dealt_t(&c, seed).await;
         // (each member's memory is taken but for a little: the rows a share hands on go to its disk, a file's at a time)
         let _taken: Vec<MemoryReservation> = (0..3).map(|m| {
