@@ -332,8 +332,9 @@ pub(crate) const SET_FUNCTIONS: &[&str] = &["generate_series", "range", "unnest"
 /// `FROM t, generate_series(1, t.n) AS g` becomes `LATERAL (SELECT unnest(generate_series(1, t.n)) AS
 /// "g") AS "g"`, and `unnest(t.xs) AS u(x)` becomes `LATERAL (SELECT unnest(t.xs) AS "x") AS "u"`. The
 /// name of the column is as Postgres names it: the alias's column, else the alias's name, else the
-/// function's. Whether anything changed. (A function with constant arguments stays DataFusion's, unless it is
-/// `WITH ORDINALITY`: then it is a derived table of its own, with the positions beside its elements.)
+/// function's. Whether anything changed. (A function with constant arguments stays DataFusion's, its column named the same
+/// way (`named`), unless it is `WITH ORDINALITY`: then it is a derived table of its own, with the positions beside its
+/// elements.)
 pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
     struct Functions {
         changed: bool,
@@ -394,7 +395,7 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
                     *f = lateral;
                     self.changed = true;
                 }
-                Ok(None) => {}
+                Ok(None) => self.changed |= named(f),
                 Err(e) => {
                     self.failed = Some(e);
                     return ControlFlow::Break(());
@@ -861,6 +862,26 @@ struct Call {
     ordinality: bool,
 }
 
+impl Call {
+    /// The name of the call's column `i`, as Postgres gives it: the alias's column, else for one list the alias's name or
+    /// the function's, for several the function's, the others after the first with their place (`unnest_2`), where Postgres
+    /// would name them alike.
+    fn column(&self, i: usize, lists: usize) -> ast::Ident {
+        let base = match &self.alias {
+            Some(a) if lists == 1 => &a.name,
+            _ => &self.name,
+        };
+        match self.given(i) {
+            Some(given) => given,
+            None if i == 0 => base.clone(),
+            None => ast::Ident::new(format!("{}_{}", base.value, i + 1)),
+        }
+    }
+
+    /// The alias's column `i`, if it names one.
+    fn given(&self, i: usize) -> Option<ast::Ident> { self.alias.as_ref()?.columns.get(i).map(|c| c.name.clone()) }
+}
+
 fn call_of(f: &ast::TableFactor) -> Option<Call> {
     let (name, args, alias, ordinality) = match f {
         ast::TableFactor::Table { name, args: Some(args), alias, with_ordinality, .. } => (last(name)?, plain(&args.args)?, alias, *with_ordinality),
@@ -899,16 +920,8 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
         }
         return Ok(None);
     }
-    // Each list's column is named as Postgres names it: the alias's column, else for one list the alias's name or the
-    // function's, for several the function's, the others after the first with their place (`unnest_2`), where Postgres
-    // would name them alike.
     let n = lists.len();
-    let named = |i: usize| call.alias.as_ref().and_then(|a| a.columns.get(i)).map(|c| c.name.clone());
-    let base = match &call.alias {
-        Some(a) if n == 1 => a.name.clone(),
-        _ => call.name.clone(),
-    };
-    let col = |i: usize| named(i).unwrap_or_else(|| if i == 0 { base.clone() } else { ast::Ident::new(format!("{}_{}", base.value, i + 1)) });
+    let col = |i: usize| call.column(i, n);
     let body = if n == 1 && !call.ordinality {
         format!("SELECT unnest({}) AS {}", lists[0], col(0))
     } else {
@@ -917,7 +930,7 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
         let l = |i: usize| if n == 1 { "l".to_string() } else { format!("l{}", i + 1) };
         let mut items: Vec<String> = (0..n).map(|i| format!("unnest({}) AS {}", l(i), col(i))).collect();
         if call.ordinality {
-            let ord = named(n).unwrap_or_else(|| ast::Ident::new("ordinality"));
+            let ord = call.given(n).unwrap_or_else(|| ast::Ident::new("ordinality"));
             let at = match n {
                 1 => positions(&l(0)),
                 _ => numbered(&format!("greatest({})", (0..n).map(|i| format!("cardinality({})", l(i))).collect::<Vec<_>>().join(", "))),
@@ -933,6 +946,23 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
     let mut stmts = Parser::parse_sql(&GenericDialect {}, &body)?;
     let Some(Statement::Query(subquery)) = stmts.pop() else { return Ok(None) };
     Ok(Some(ast::TableFactor::Derived { lateral: reads, subquery, alias: Some(alias), sample: None }))
+}
+
+/// The columns of an `unnest` that stays DataFusion's, named as `written` names a call's (`unnest(ARRAY[1, 2]) AS x` has a
+/// column `x`): DataFusion names each by its list's text, which no query reads. Whether one had no name.
+fn named(f: &mut ast::TableFactor) -> bool {
+    let lists = match &*f {
+        ast::TableFactor::UNNEST { array_exprs, alias, .. } if alias.as_ref().is_none_or(|a| a.columns.len() < array_exprs.len()) => array_exprs.len(),
+        _ => return false,
+    };
+    let Some(call) = call_of(f) else { return false };
+    let mut named = call.alias.clone().unwrap_or(ast::TableAlias { explicit: true, name: call.name.clone(), columns: vec![], at: None });
+    let given = named.columns.len();
+    named.columns.extend((given..lists).map(|i| ast::TableAliasColumnDef { name: call.column(i, lists), data_type: None }));
+    if let ast::TableFactor::UNNEST { alias, .. } = f {
+        *alias = Some(named);
+    }
+    true
 }
 
 fn last(name: &ast::ObjectName) -> Option<ast::Ident> { name.0.last().and_then(|p| p.as_ident()).cloned() }
@@ -1299,6 +1329,25 @@ mod tests {
         assert_eq!(got, rows(&["8,2", "9,1"]));
         let got = run(&ctx, "SELECT t.id, u.x, u.o FROM t, unnest(t.xs) WITH ORDINALITY AS u(x, o)").await.expect("NULL and empty lists");
         assert_eq!(got, rows(&["1,1,1", "1,2,2", "1,3,3"]));
+    }
+
+    /// An `unnest` of no column stays DataFusion's, each of its columns named as Postgres names it.
+    #[tokio::test]
+    async fn an_unnest_of_constants_names_its_columns() {
+        let ctx = session().await.expect("a session");
+        for (sql, want) in [
+            ("SELECT x FROM unnest(make_array(1, 2)) AS x", &["1", "2"][..]),
+            ("SELECT x.x FROM unnest(make_array(1, 2)) AS x WHERE x > 1", &["2"]),
+            ("SELECT unnest FROM unnest(make_array(1, 2))", &["1", "2"]),
+            ("SELECT x.y FROM unnest(make_array(1, 2)) AS x(y)", &["1", "2"]),
+            ("SELECT u.unnest, u.unnest_2 FROM unnest(make_array(1, 2), make_array('a')) AS u", &["1,a", "2,"]),
+            ("SELECT u.y, u.unnest_2 FROM unnest(make_array(1), make_array('a')) AS u(y)", &["1,a"]),
+            ("SELECT t.id, u.unnest_2 FROM t, unnest(t.xs, make_array(t.n)) AS u WHERE u.unnest_2 IS NOT NULL", &["1,2", "2,1", "3,3"]),
+        ] {
+            assert_eq!(run(&ctx, sql).await.expect(sql), rows(want), "{sql}");
+        }
+        let err = run(&ctx, "SELECT unnest FROM unnest(make_array(1, 2)) AS x").await.expect_err("the alias names it");
+        assert!(err.to_string().contains("No field named unnest"), "{err}");
     }
 
     /// What this rewrite doesn't take under `WITH ORDINALITY` is refused by name, since DataFusion would drop the flag.
