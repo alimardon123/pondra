@@ -809,8 +809,9 @@ impl Backend {
         let how = crate::statement::How { read: Some(!as_sent), placed, ..crate::statement::How::NONE };
         let req = crate::routines::Request { sql: text, params: values.clone(), ..Default::default() };
         let run = crate::statement::run(&self.app, req, how, who, crate::answer::Takes::KeptRows);
-        // (a prepared write's RETURNING answers the columns its client was told, or writes nothing: `returning::promised`)
-        let promise = self.running.lock().unwrap().clone().filter(|_| crate::statement::writes_rows(sql));
+        // (a prepared write's RETURNING, and a writing WITH, answers the columns its client was told, or writes nothing:
+        // `returning::promised`)
+        let promise = self.running.lock().unwrap().clone().filter(|_| crate::statement::writes_rows(sql) || is_with(sql));
         let run = match promise {
             Some(found) => futures::future::Either::Left(crate::returning::promised(Arc::new(move |now| found.answers(now)), run)),
             None => futures::future::Either::Right(run),
@@ -2829,7 +2830,7 @@ impl Backend {
         if let Some(params) = found.params.get().or_else(|| found.unplanned.get().filter(|_| !described)) {
             return params;
         }
-        let writes = || crate::statement::writes_rows(sql) || crate::text::first_word(sql).get(..4).is_some_and(|w| w.eq_ignore_ascii_case("with")) && crate::write::parse(sql).is_some();
+        let writes = || crate::statement::writes_rows(sql) || is_with(sql) && crate::write::parse(sql).is_some();
         let planned = described || !writes();
         let params = if planned { &found.params } else { &found.unplanned };
         params.get_or_init(|| async { self.param_types(&pg_dialect(&self.app.lake, sql, "", &self.scope()), planned).await }).await
@@ -2991,6 +2992,9 @@ async fn planned_parameters(ctx: &datafusion::prelude::SessionContext, sql: &str
     let sql = crate::sys::planned(sql).ok()?;
     Some(crate::pg_params::implied(&crate::engine::planned(ctx, &sql).await.ok()?))
 }
+
+/// Does `sql` start with a WITH, which may write (`with_writes::of`)?
+fn is_with(sql: &str) -> bool { crate::text::first_word(sql).get(..4).is_some_and(|w| w.eq_ignore_ascii_case("with")) }
 
 /// Where an unknown parameter is an operand of `+ - * / %` (`$1 * 1000000000000000 + $2`), its type as Postgres gives it: the
 /// other operand's. A client that sends text (pgbench, node-postgres, psycopg's str) then lands as that number, not as text.

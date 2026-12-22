@@ -224,7 +224,9 @@ impl WithWrites {
 }
 
 /// Runs a WITH that writes: the checks that need the node, then its steps and rest in one transaction (the caller's, or one of
-/// its own: `txn::as_one`). A statement with no step to run first is a lone write, and runs as one.
+/// its own: `txn::as_one`). A statement with no step to run first is a lone write, and runs as one. Where its client was told
+/// its columns (`returning::promise`), one that would answer others now is refused before a step writes; its parts are then
+/// asked nothing, as a step's RETURNING answers the next part, not the client.
 pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Result<Answer> {
     names(app, w, &who.scope).await?;
     if w.steps.is_empty() {
@@ -242,10 +244,16 @@ pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Re
             }
         }
     }
-    if crate::txn::open() {
-        return steps(app, w, who).await;
+    if let Some(told) = returning::promise() {
+        if columns(app, w, &who.scope).await?.is_some_and(|now| !told(&now)) {
+            return Err(returning::changed());
+        }
     }
-    let out = crate::txn::as_one(app, job.clone(), move || steps(app, w, who.clone())).await?;
+    let go = |who: Who| returning::promised(Arc::new(|_: &Schema| true), steps(app, w, who));
+    if crate::txn::open() {
+        return go(who).await;
+    }
+    let out = crate::txn::as_one(app, job.clone(), move || go(who.clone())).await?;
     out.ok_or_else(|| applied(job.as_deref().unwrap_or_default()))
 }
 

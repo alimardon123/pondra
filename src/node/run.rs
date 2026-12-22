@@ -1241,6 +1241,26 @@ mod tests {
         wire.close();
     }
 
+    /// A WITH that writes and answers other columns than its client was told is refused before it writes, and the parts whose
+    /// rows only its next part reads are asked nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_writing_with_is_refused_before_it_writes() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE w (a INT)").await;
+        let int4 = vec!["int4".to_string()];
+        assert_eq!(wire.described("all", "WITH n AS (INSERT INTO w (a) VALUES ($1) RETURNING *) SELECT * FROM n", &[]).await, (int4.clone(), int4));
+        assert_eq!(wire.described("count", "WITH n AS (INSERT INTO w (a) VALUES ($1) RETURNING a, a * 2 AS twice) SELECT count(*) FROM n", &[]).await.1, ["int8"]);
+        for name in ["all", "count"] {
+            assert!(wire.run(name, 0, &[Some(b"1")], 0).await.is_ok(), "{name}");
+        }
+        wire.sql("ALTER TABLE w ADD COLUMN z INT").await;
+        assert_eq!(wire.run("all", 0, &[Some(b"2")], 0).await, Err("0A000".to_string()));
+        assert_eq!(wire.sql("SELECT count(*) FROM w").await, ["2"], "the refused one wrote nothing");
+        assert_eq!(wire.run("count", 0, &[Some(b"3")], 0).await, Ok(vec![vec![Some(b"1".to_vec())]]));
+        wire.close();
+    }
+
     /// Each ReadyForQuery says what the session's own transaction is: none (`I`), open (`T`), or failed (`E`), by whichever
     /// message of either protocol it failed at, and whatever the statements before it in its Query did.
     #[cfg(unix)]
