@@ -2698,6 +2698,135 @@ async fn a_spread_insert_of_a_group_by_is_written_by_every_member_and_each_group
     }
 }
 
+/// `q` answers over three members (`spread=1`) as on one node (`spread=0`), which answers some rows.
+async fn alike(c: &Cluster, seed: u64, q: &str) {
+    let (one, spread) = (answered(c, "/sql?spread=0", q).await, answered(c, "/sql?spread=1", q).await);
+    assert!(!rows(&one).is_empty(), "seed {seed}: {q} answers rows");
+    assert_eq!(spread, one, "seed {seed}: {q}");
+}
+
+/// 12-22 hunt D1: each group of a ROLLUP, a CUBE or GROUPING SETS once over a join whose tables are read by ranges of its key:
+/// a set without the key (the total among them) has rows on every member, which answered it one partial row each. And D2: an
+/// EXCEPT ALL or INTERSECT ALL right above a join that goes broadcast after all counts a row's copies where they all are.
+#[tokio::test(start_paused = true)]
+async fn a_spread_grouping_set_or_count_of_copies_is_one_nodes() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        three_tables(&c, seed).await;
+        for q in [
+            "SELECT total, count(*) AS groups, sum(n) AS n FROM (SELECT grouping(t.k) AS total, t.k, count(*) AS n FROM t JOIN w USING (k) GROUP BY ROLLUP (t.k)) g GROUP BY total ORDER BY total",
+            "SELECT t.k, t.v, count(*) AS n FROM t JOIN w USING (k) WHERE t.k % 500 = 3 GROUP BY CUBE (t.k, t.v) ORDER BY 1, 2, 3",
+            "SELECT t.k, t.v, sum(w.v) AS n FROM t JOIN w USING (k) WHERE t.k % 500 = 3 GROUP BY GROUPING SETS ((t.k), (t.v), ()) ORDER BY 1, 2, 3",
+            "SELECT v, count(*) AS n FROM (SELECT t.v FROM t JOIN (SELECT k FROM u WHERE k + v < 6) x ON t.v = x.k EXCEPT ALL SELECT v FROM w WHERE k < 1400) e GROUP BY v ORDER BY v",
+            "SELECT v, count(*) AS n FROM (SELECT t.v FROM t JOIN (SELECT k FROM u WHERE k + v < 6) x ON t.v = x.k INTERSECT ALL SELECT v FROM w WHERE k < 1400) e GROUP BY v ORDER BY v",
+        ] {
+            alike(&c, seed, q).await;
+        }
+    }
+}
+
+/// 12-22 hunt D5: every member's part of a statement has the coordinator's `now()`: an INSERT … SELECT, written by every member as
+/// it reads or once it grouped, stored a time per member.
+#[tokio::test(start_paused = true)]
+async fn a_spread_statement_has_one_now() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        dealt_t(&c, seed).await;
+        c.sql(0, "CREATE TABLE made (k BIGINT, at TIMESTAMPTZ)").await.unwrap();
+        for (i, q) in ["SELECT k, now() FROM t", "SELECT k % 500, now() FROM t GROUP BY 1"].into_iter().enumerate() {
+            answered(&c, "/sql?spread=1", &format!("INSERT INTO made {q}")).await;
+            let times = c.sql(0, "SELECT count(DISTINCT at) AS n FROM made").await.unwrap();
+            assert_eq!(rows(&times)[0]["n"], i + 1, "seed {seed}: {q}");
+        }
+    }
+}
+
+/// A folder on the members' machine for a test's COPY … TO, and how many rows its CSV files hold, and of how many keys.
+struct Folder(std::path::PathBuf);
+
+impl Folder {
+    fn new() -> Folder { Folder(std::env::temp_dir().join(format!("pondra-copy-to-{}", uuid::Uuid::new_v4().simple()))) }
+
+    async fn holds(&self, c: &Cluster) -> (i64, i64) {
+        let a = c.sql(0, &format!("SELECT count(*) AS n, count(DISTINCT k) AS keys FROM '{}/*.csv'", self.0.display())).await.unwrap();
+        (rows(&a)[0]["n"].as_i64().unwrap(), rows(&a)[0]["keys"].as_i64().unwrap())
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+/// 12-22 hunt D3: a session's COPY … TO a folder writes what the session reads, however many members there are: its temporary
+/// table, not the lake's of that name, and each value as its settings have it. The members read the lake, by their own.
+#[tokio::test(start_paused = true)]
+async fn a_spread_copy_writes_what_its_session_reads() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        c.owned();
+        for m in 0..3 {
+            c.restart(m).await.unwrap(); // (each with the owner's key: it may write on its own disk)
+        }
+        dealt_t(&c, seed).await;
+        let session = [("x-pondra-session".to_string(), "s1".to_string())];
+        let run = async |sql: String| {
+            let (status, _, body) = c.ask_with(0, "POST", "/sql?spread=1", &session, sql.clone().into_bytes()).await.unwrap();
+            assert_eq!(status, 200, "seed {seed}: {sql}: {}", String::from_utf8_lossy(&body));
+        };
+        run("SET TimeZone = 'Asia/Tokyo'".into()).await;
+        let (zoned, temp) = (Folder::new(), Folder::new());
+        run(format!("COPY (SELECT k, CAST(to_timestamp(k) AS VARCHAR) AS at FROM t) TO '{}/' (FORMAT csv, HEADER true)", zoned.0.display())).await;
+        assert_eq!(zoned.holds(&c).await, (4000, 4000), "seed {seed}");
+        let zones = c.sql(0, &format!("SELECT DISTINCT right(at, 3) AS zone FROM '{}/*.csv'", zoned.0.display())).await.unwrap();
+        assert_eq!(zones, serde_json::json!([{"zone": "+09"}]), "seed {seed}");
+        run("CREATE TEMP TABLE t AS SELECT 1 AS k, 1 AS v".into()).await;
+        run(format!("COPY t TO '{}/' (FORMAT csv, HEADER true)", temp.0.display())).await;
+        assert_eq!(temp.holds(&c).await, (1, 1), "seed {seed}");
+    }
+}
+
+/// 12-22 hunt D4: two spread COPYs into one folder at once, a member's answer to one of them lost: that one takes away what it
+/// wrote and writes it again, and no file of the other's. It took every file that wasn't there as it began.
+#[tokio::test(start_paused = true)]
+async fn a_spread_copy_that_starts_over_leaves_anothers_files() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        c.owned();
+        for m in 0..3 {
+            c.restart(m).await.unwrap(); // (each with the owner's key: it may write on its own disk)
+        }
+        dealt_t(&c, seed).await;
+        let folder = Folder::new();
+        let copy = format!("COPY t TO '{}/' (FORMAT csv, HEADER true, APPEND true)", folder.0.display());
+        c.faults(0).lose_answer("/cluster/copy");
+        let (a, b) = futures::join!(answered(&c, "/sql?spread=1", &copy), answered(&c, "/sql?spread=1", &copy));
+        assert!(!c.faults(0).losing(), "seed {seed}: a member's answer was lost: {a}, {b}");
+        assert_eq!(folder.holds(&c).await, (8000, 4000), "seed {seed}: each row twice, once by each");
+    }
+}
+
+/// 12-22 hunt D7: a member that stops mid-shuffle and is back at its address before the shuffle runs again holds nothing of the
+/// run before, and says so at once: a take of that run's pieces waited there ten minutes for a step nobody runs.
+#[tokio::test(start_paused = true)]
+async fn a_member_back_mid_shuffle_holds_no_query_up() {
+    for seed in seeds() {
+        for point in ["after_shuffle_put", "after_shuffle_step_1_put"] {
+            let c = three(seed).await;
+            dealt_t(&c, seed).await;
+            let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) x GROUP BY 1 ORDER BY 1";
+            let one = answered(&c, "/sql?spread=0", q).await;
+            c.faults(2).stop_at(point, 1.0);
+            let back = async {
+                c.until("member 2 stops", Duration::from_secs(20), || async { !c.up(2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+                c.faults(2).calm();
+                c.start(2).await.unwrap();
+            };
+            let (spread, ()) = futures::join!(answered(&c, "/sql?spread=1", q), back); // (no answer in 30 s fails it)
+            assert_eq!(spread, one, "seed {seed}: {point}");
+        }
+    }
+}
+
 /// A member gone mid-shuffle is stood in for by a live member, which plays its part from its slice of the tables and the
 /// live members' kept pieces (`spmd::stand_in`, step 11.5). Only that part's steps run again, counted in
 /// `pondra_shuffle_steps_rerun_total` and in the query's trace. With pieces in the store, the pieces of its earlier steps

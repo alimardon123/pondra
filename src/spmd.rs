@@ -741,7 +741,8 @@ pub async fn copy(lake: &Lake, over: &Over, me: &str, sql: &str, target: &crate:
     let wrote = futures::future::join_all(runs).await;
     // (a member that can't be asked may be writing its share still, and nobody can tell it to stop: written again from here,
     // its rows were there twice once its files came)
-    for (node, _) in shares.iter().zip(&wrote).filter(|((node, _), out)| *node != me && out.is_err()).map(|(s, _)| s) {
+    let cut = |out: &Result<u64>| out.as_ref().is_err_and(|e| !crate::calls::unsent(&lake.node, e)); // (one that never reached it wrote nothing)
+    for (node, _) in shares.iter().zip(&wrote).filter(|((node, _), out)| *node != me && cut(out)).map(|(s, _)| s) {
         if may_run(&lake.node, node).await {
             return Err(crate::codes::coded("40003", format!("COPY … TO {}: {node} stopped answering while it wrote its share, which may still come: look at the folder once {node} is back or gone for good, then run it again (OVERWRITE replaces what is there)", target.to)));
         }
@@ -2524,6 +2525,9 @@ pub fn gc(lake: &Lake) {
     });
 }
 
+/// Is a kept job that `held` hold, `done` or not, and left alone for `left`, let go (`Job::stale`)?
+fn let_go(held: usize, left: Duration, done: bool) -> bool { held == 1 && left >= Duration::from_secs(if done { 30 } else { 3600 }) }
+
 impl Job {
     /// Plan the slice's query; None if it can't be split into shuffle stages.
     async fn open(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<Option<Arc<Job>>> {
@@ -2646,8 +2650,8 @@ impl Job {
     /// (`forget`). Never one that something here still works with, which holds `job` too. (Ten minutes from its opening, a
     /// longer shuffle lost the pieces of the steps behind it, on every member at once.)
     fn stale(job: &Arc<Job>) -> bool {
-        let left = job.touched.lock().unwrap_or_else(std::sync::PoisonError::into_inner).elapsed().as_secs();
-        Arc::strong_count(job) == 1 && left >= if job.done.load(std::sync::atomic::Ordering::Relaxed) { 30 } else { 3600 }
+        let left = job.touched.lock().unwrap_or_else(std::sync::PoisonError::into_inner).elapsed();
+        let_go(Arc::strong_count(job), left, job.done.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// What step `step` runs on each member, over what the steps below it sent: below its exchange (or the exchange's own plan,
@@ -4315,6 +4319,16 @@ impl ShareExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 12-22 hunt D6: a kept shuffle job goes half a minute after its last step or take here, or an hour when it isn't done, and
+    /// never while something here works with it: from its opening it was, so one that ran over ten minutes lost its pieces.
+    #[test]
+    fn a_kept_job_goes_once_it_is_left_alone() {
+        let after = |secs| Duration::from_secs(secs);
+        assert!(!let_go(1, after(29), true) && let_go(1, after(30), true), "done: the others have what they need");
+        assert!(!let_go(1, after(3599), false) && let_go(1, after(3600), false), "not done: its coordinator is gone");
+        assert!(!let_go(2, after(9999), true) && !let_go(2, after(9999), false), "a step or a take holds it");
+    }
     use datafusion::prelude::SessionConfig;
 
     /// A placed shuffle (`Shuffle::placed`, step 11 J8) sends each row to the member that owns its key in the job's key
