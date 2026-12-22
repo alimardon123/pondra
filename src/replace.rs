@@ -138,7 +138,7 @@ where
         }
     }
     if !named.is_empty() && crate::constraints::taken(name, &m, named) {
-        return Err(crate::codes::coded("42P07", format!("relation \"{named}\" already exists")));
+        return Err(crate::rules::create::name_taken(short, named, crate::constraints::index_named(name, &m, named)));
     }
     if m.live().any(|(_, n, _)| n == "_deleted") {
         return Err(crate::codes::coded("42701", format!("{name} has a column _deleted, which a keyed table keeps its deletes in: rename it (ALTER TABLE {name} RENAME COLUMN _deleted TO …), then add the key")));
@@ -328,8 +328,7 @@ async fn keyable(lake: &Lake, name: &str, key: &[String], called: &str, at: u64)
     let found = rows(format!("SELECT {cols} FROM {} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1", crate::write::sql_name(name))).await?;
     if let Some(b) = found.iter().find(|b| b.num_rows() > 0) {
         let twice = crate::rules::keys::shown(b.columns(), 0);
-        let e = crate::codes::coded("23505", format!("could not create unique index \"{called}\": Key ({})=({twice}) is duplicated", key.join(", ")));
-        return Err(crate::codes::About::constraint(name, called).on(e));
+        return Err(crate::rules::keys::duplicated(name, called, key, twice));
     }
     Ok(())
 }

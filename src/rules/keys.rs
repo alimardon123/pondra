@@ -15,11 +15,21 @@ pub fn once(table: &str, named: &str, key: &[String], new: &RecordBatch) -> Resu
     }
 }
 
-/// The 23505 a duplicate gives, with Postgres's words: `name` the key's, or the UNIQUE's, of `table`.
+/// The 23505 a duplicate gives, with Postgres's words: `name` the key's, or the UNIQUE's, of `table`; `key` its values (`shown`).
 pub fn violated(table: &str, name: &str, columns: &[String], key: String) -> anyhow::Error {
-    let e = crate::codes::coded("23505", format!("duplicate key value violates unique constraint \"{name}\": Key ({})=({key}) already exists", columns.join(", ")));
-    crate::codes::About::constraint(table, name).on(e)
+    refused(table, name, format!("duplicate key value violates unique constraint \"{name}\": {} already exists", said(columns, &key)))
 }
+
+/// The 23505 of a key or a UNIQUE given to a table whose rows hold one twice already (ALTER TABLE … ADD), as `violated`'s.
+pub fn duplicated(table: &str, name: &str, columns: &[String], key: String) -> anyhow::Error {
+    refused(table, name, format!("could not create unique index \"{name}\": {} is duplicated", said(columns, &key)))
+}
+
+fn refused(table: &str, name: &str, why: String) -> anyhow::Error { crate::codes::About::constraint(table, name).on(crate::codes::coded("23505", why)) }
+
+/// A key's columns and its values as Postgres's DETAIL names them: `Key (id, "Bin")=(1, \xfe)`, each column quoted where SQL
+/// would need it. (A FOREIGN KEY's DETAIL quotes none, in Postgres too: `links::not_present`.)
+fn said(columns: &[String], key: &str) -> String { format!("Key ({})=({key})", columns.iter().map(|c| crate::pg_text::quote_ident(c)).collect::<Vec<_>>().join(", ")) }
 
 /// A value of `columns` two new rows give (of two keys, in a keyed table: one key's rows are its
 /// versions), as Postgres's DETAIL writes it; None if there's none. The rows are hashed a column at a
@@ -101,9 +111,10 @@ pub fn absent(of: &RecordBatch, among: &RecordBatch, key: &[String]) -> Result<d
     Ok(datafusion::arrow::array::BooleanArray::from(converter.convert_columns(&mine)?.iter().map(|r| Some(!held.contains(r.as_ref()))).collect::<Vec<_>>()))
 }
 
-/// Row `i` of these columns, as Postgres's DETAIL writes a key: `a@b.c, 2`.
+/// Row `i` of these columns, as Postgres's DETAIL writes a key's values, each by its type's output function: `a@b.c, 2, \xfe, {1,2}`.
+/// (An instant is written in UTC, `2024-01-02 03:04:05+00`: a write is checked on the leader, which knows no session's zone.)
 pub fn shown(columns: &[datafusion::arrow::array::ArrayRef], i: usize) -> String {
-    columns.iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, i).unwrap_or_default()).collect::<Vec<_>>().join(", ")
+    columns.iter().map(|c| crate::casts::postgres_text(c, i).unwrap_or_default()).collect::<Vec<_>>().join(", ")
 }
 
 /// Which way an INSERT gives its columns: by name, or by position (`INSERT INTO t query`).
@@ -191,6 +202,46 @@ mod tests {
             assert_eq!(by_hash, exactly(&values, &keys).expect("decided"), "{values:?} {keys:?}");
             assert_eq!(by_hash.as_deref(), want, "{values:?} {keys:?}");
         }
+    }
+
+    /// Each type's value as Postgres 16's DETAIL has it (its answers, from two rows of one value under a UNIQUE).
+    #[test]
+    fn a_keys_values_are_written_as_postgres_writes_them() {
+        use datafusion::arrow::array::{Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, ListArray, Time64MicrosecondArray, TimestampMicrosecondArray};
+        use datafusion::arrow::datatypes::{Float64Type, Int32Type};
+        let stamp = 1_704_164_645_500_000; // (2024-01-02 03:04:05.5)
+        let cases: Vec<(ArrayRef, &str)> = vec![
+            (Arc::new(BinaryArray::from(vec![&[0xfe_u8, 0][..]])), "\\xfe00"),
+            (Arc::new(BooleanArray::from(vec![true])), "t"),
+            (Arc::new(Float64Array::from(vec![1.0])), "1"),
+            (Arc::new(Float64Array::from(vec![1e20])), "1e+20"),
+            (Arc::new(Float64Array::from(vec![f64::INFINITY])), "Infinity"),
+            (Arc::new(Float64Array::from(vec![f64::NAN])), "NaN"),
+            (Arc::new(Float32Array::from(vec![0.1])), "0.1"),
+            (Arc::new(Float32Array::from(vec![1e6])), "1e+06"),
+            (Arc::new(Decimal128Array::from(vec![150]).with_precision_and_scale(10, 2).unwrap()), "1.50"),
+            (Arc::new(Date32Array::from(vec![19724])), "2024-01-02"),
+            (Arc::new(Time64MicrosecondArray::from(vec![11_045_120_000])), "03:04:05.12"),
+            (Arc::new(TimestampMicrosecondArray::from(vec![stamp])), "2024-01-02 03:04:05.5"),
+            (Arc::new(TimestampMicrosecondArray::from(vec![stamp]).with_timezone("UTC")), "2024-01-02 03:04:05.5+00"),
+            (Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([Some(vec![Some(1), None])])), "{1,NULL}"),
+            (Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(vec![Some(1.0), Some(1e20)])])), "{1,1e+20}"),
+            (Arc::new(StringArray::from(vec!["a, \"b\""])), "a, \"b\""),
+            (Arc::new(StringArray::from(vec![None::<&str>])), "null"),
+        ];
+        for (column, want) in cases {
+            assert_eq!(shown(&[column.clone()], 0), want, "{:?}", column.data_type());
+        }
+        assert_eq!(shown(&[ints(&[Some(1)]), Arc::new(BinaryArray::from(vec![&[0xfe_u8][..]]))], 0), "1, \\xfe");
+    }
+
+    #[test]
+    fn a_keys_columns_are_quoted_where_postgres_quotes_them() {
+        let columns: Vec<String> = ["id", "Bin", "my col", "order", "a\"b"].map(String::from).to_vec();
+        let e = violated("s.t", "t_pkey", &columns, "1".into());
+        assert_eq!(e.to_string(), r#"duplicate key value violates unique constraint "t_pkey": Key (id, "Bin", "my col", "order", "a""b")=(1) already exists"#);
+        let e = duplicated("s.t", "t_pkey", &columns[1..2], "1".into());
+        assert_eq!((crate::codes::of(&e), e.to_string()), ("23505", r#"could not create unique index "t_pkey": Key ("Bin")=(1) is duplicated"#.to_string()));
     }
 
     #[test]

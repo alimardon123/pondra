@@ -444,6 +444,101 @@ fn mysql_index(r: &Rest, i: usize) -> bool {
     kind || listed || *r.token(n) == Token::LParen || r.is(n, Keyword::USING) || r.is(n + 1, Keyword::USING)
 }
 
+/// Postgres's words about the tables that inherit from one, `ONLY t` and `ONLY (t)` wherever it reads a table, and the `*` of
+/// `UPDATE t *` and `DELETE FROM t *`: no table inherits here, so each says the table itself, and the statement is read without
+/// it. A statement hook (`friendly.only`); `parsed::generic` refuses a text with the first (`names_only`), which it would read
+/// as a table named `only`.
+pub fn only(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
+    let r = Rest::of(p);
+    let t: Vec<&Token> = (0..r.len()).map(|i| r.token(i)).collect();
+    let mut gone: Vec<usize> = (0..t.len()).filter_map(|i| only_table(&t, i)).flatten().collect();
+    let written = match word(&t, 0) {
+        Keyword::UPDATE => Some(1),
+        Keyword::DELETE if word(&t, 1) == Keyword::FROM => Some(2),
+        _ => None,
+    };
+    gone.extend(written.and_then(|at| table_end(&t, at)).filter(|&end| t.get(end) == Some(&&Token::Mul)));
+    let edits = gone.into_iter().map(|i| r.splice(i, i + 1, vec![])).collect();
+    spliced(d, p, edits)
+}
+
+/// Whether a text's tokens (those that are no whitespace or comment) have an ONLY before a table.
+pub(crate) fn names_only(t: &[&Token]) -> bool { (0..t.len()).any(|i| only_table(t, i).is_some()) }
+
+/// Where the word at `i` is Postgres's ONLY before a table's name, the places of the tokens that say no more than the name does:
+/// its own, and the brackets of `ONLY (t)`. It is one where a statement reads a table: after FROM, JOIN, USING, UPDATE and
+/// MERGE INTO, or a comma of such a list. (`TRUNCATE ONLY t` and `LOCK TABLE ONLY t` sqlparser reads itself, but for the
+/// brackets.) Elsewhere it is a name like another: a column's, an alias, a function's.
+fn only_table(t: &[&Token], i: usize) -> Option<Vec<usize>> {
+    if word(t, i) != Keyword::ONLY {
+        return None;
+    }
+    let before = i.checked_sub(1)?;
+    let bracket = t.get(i + 1) == Some(&&Token::LParen);
+    let end = table_end(t, i + 1 + usize::from(bracket))?;
+    let next = t.get(end).copied();
+    if (bracket && next != Some(&Token::RParen)) || matches!(next, Some(Token::LParen | Token::Mul)) {
+        return None; // (`only(a, b)`, and `ONLY f(x)` and `ONLY t *`, which Postgres refuses)
+    }
+    let after = |j: usize, k: Keyword| j > 0 && word(t, j - 1) == k;
+    let reads_a_table = |j: usize| match word(t, j) {
+        Keyword::FROM => !after(j, Keyword::DISTINCT), // (`a IS DISTINCT FROM only`: a column)
+        Keyword::JOIN | Keyword::USING | Keyword::UPDATE => true,
+        Keyword::INTO => after(j, Keyword::MERGE),
+        Keyword::TRUNCATE | Keyword::LOCK => bracket,
+        Keyword::TABLE => bracket && (after(j, Keyword::TRUNCATE) || after(j, Keyword::LOCK)),
+        _ => false,
+    };
+    let taken = match t[before] {
+        Token::Comma => list_of(t, before).any(reads_a_table),
+        _ => reads_a_table(before),
+    };
+    taken.then(|| if bracket { vec![i, i + 1, end] } else { vec![i] })
+}
+
+/// The places before a comma at its own bracket depth, back to the clause whose list it is in where that reads no table.
+fn list_of<'t>(t: &'t [&'t Token], comma: usize) -> impl Iterator<Item = usize> + 't {
+    const OTHERS: [Keyword; 8] = [Keyword::SELECT, Keyword::WHERE, Keyword::BY, Keyword::HAVING, Keyword::WINDOW, Keyword::SET, Keyword::VALUES, Keyword::RETURNING];
+    let mut depth = 0usize;
+    (0..comma).rev().map_while(move |j| {
+        match t[j] {
+            Token::RParen => depth += 1,
+            Token::LParen => depth = depth.checked_sub(1)?,
+            Token::SemiColon => return None,
+            _ if depth == 0 && OTHERS.contains(&word(t, j)) => return None,
+            _ => {}
+        }
+        Some((depth == 0).then_some(j))
+    }).flatten()
+}
+
+/// Where a table's name that starts at `at` ends (`s.t`, `"T"`): None where none does, at a word Postgres keeps, one that
+/// goes on with the statement (`FROM only WHERE …` reads a table named `only`).
+fn table_end(t: &[&Token], at: usize) -> Option<usize> {
+    const KEPT: [Keyword; 28] = [
+        Keyword::AS, Keyword::CROSS, Keyword::EXCEPT, Keyword::FETCH, Keyword::FOR, Keyword::FROM, Keyword::FULL, Keyword::GROUP, Keyword::HAVING, Keyword::INNER,
+        Keyword::INTERSECT, Keyword::JOIN, Keyword::LATERAL, Keyword::LEFT, Keyword::LIMIT, Keyword::NATURAL, Keyword::OFFSET, Keyword::ON, Keyword::ONLY, Keyword::ORDER,
+        Keyword::RETURNING, Keyword::RIGHT, Keyword::SET, Keyword::TABLESAMPLE, Keyword::UNION, Keyword::USING, Keyword::WHERE, Keyword::WINDOW,
+    ];
+    let named = |i: usize| matches!(t.get(i), Some(Token::Word(_)));
+    if !named(at) || KEPT.contains(&word(t, at)) {
+        return None;
+    }
+    let mut end = at + 1;
+    while t.get(end) == Some(&&Token::Period) && named(end + 1) {
+        end += 2;
+    }
+    Some(end)
+}
+
+/// The keyword at `i`, unquoted: none for any other token.
+fn word(t: &[&Token], i: usize) -> Keyword {
+    match t.get(i) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => w.keyword,
+        _ => Keyword::NoKeyword,
+    }
+}
+
 /// sqlparser 0.62's `Parser::parse_prefix` reads an expression's first token as a type before anything else, for a typed
 /// string (`DATE '…'`), and only when that fails takes the token's own arm: for a literal, `self.prev_token();
 /// Ok(Expr::Value(self.parse_value()?))`. The try fails at once on any token but a word (`parse_data_type_helper` matches
@@ -560,6 +655,58 @@ mod tests {
             let want = Parser::parse_sql(&GenericDialect {}, sql);
             assert_eq!(Parser::parse_sql(&Generic, sql), want, "{sql}");
             assert_eq!(Parser::parse_sql(&fallback, sql), want, "{sql}");
+        }
+    }
+
+    /// Postgres's `ONLY t` and `t *` read as the table wherever a statement reads one (`only`), and the front's parse refuses each
+    /// text, rather than read a table named `only`. Where the word is a name, or where Postgres takes no ONLY, a text reads as
+    /// GenericDialect reads it.
+    #[test]
+    fn only_before_a_table_is_the_table() {
+        use super::*;
+        let hook = Parse { claims: "only", reads: &[], hook: Hook::Statement(only) };
+        let read = |sql: &str| Parser::parse_sql(&Fallback { hooks: vec![("only", hook)], used: RefCell::new(vec![]) }, sql);
+        let generic = |sql: &str| Parser::parse_sql(&GenericDialect {}, sql);
+        for (sql, says) in [
+            ("SELECT * FROM ONLY t", "SELECT * FROM t"),
+            ("select a.x from only s.t a, only (\"U\") as b left join only c on a.x = c.x", "select a.x from s.t a, \"U\" as b left join c on a.x = c.x"),
+            ("SELECT * FROM a JOIN b ON f(a.x, b.x) = 1, ONLY /* its rows */ c", "SELECT * FROM a JOIN b ON f(a.x, b.x) = 1, c"),
+            ("SELECT (SELECT max(x) FROM ONLY (t)) FROM u; DELETE FROM ONLY (t); SELECT 1", "SELECT (SELECT max(x) FROM t) FROM u; DELETE FROM t; SELECT 1"),
+            ("CREATE VIEW v AS SELECT * FROM ONLY t WHERE a IS DISTINCT FROM 1", "CREATE VIEW v AS SELECT * FROM t WHERE a IS DISTINCT FROM 1"),
+            ("INSERT INTO t SELECT * FROM ONLY settings", "INSERT INTO t SELECT * FROM settings"),
+            ("UPDATE ONLY t SET v = 1", "UPDATE t SET v = 1"),
+            ("UPDATE ONLY (t) AS a SET v = s.v FROM x, ONLY s WHERE a.id = s.id", "UPDATE t AS a SET v = s.v FROM x, s WHERE a.id = s.id"),
+            ("DELETE FROM ONLY t USING ONLY s WHERE t.id = s.id", "DELETE FROM t USING s WHERE t.id = s.id"),
+            ("MERGE INTO ONLY t USING ONLY s ON t.id = s.id WHEN MATCHED THEN DELETE", "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE"),
+            ("TRUNCATE ONLY (a), b, ONLY (s.c)", "TRUNCATE a, b, s.c"),
+            ("LOCK TABLE a, ONLY (s.b) IN ACCESS SHARE MODE", "LOCK TABLE a, s.b IN ACCESS SHARE MODE"),
+            ("UPDATE t * SET v = 1", "UPDATE t SET v = 1"),
+            ("DELETE FROM s.t * AS a WHERE a.v = 1", "DELETE FROM s.t AS a WHERE a.v = 1"),
+            ("DELETE FROM t *", "DELETE FROM t"),
+        ] {
+            assert!(generic(says).is_ok(), "{says}");
+            assert_eq!(read(sql), generic(says), "{sql}");
+            assert!(crate::parsed::refuses(sql), "the front's parse reads no table named only: {sql}");
+        }
+        for sql in [
+            "SELECT only, a, only b, only (a), a IS DISTINCT FROM only c FROM t ORDER BY a, only",
+            "SELECT * FROM only",
+            "SELECT * FROM only WHERE x = 1",
+            "SELECT * FROM only AS o JOIN u ON o.a = u.a",
+            "SELECT * FROM \"only\" t, a.only u",
+            "SELECT * FROM t FETCH FIRST 5 ROWS ONLY",
+            "UPDATE only SET v = 1, only = 2",
+            "CREATE TABLE only (a INT)",
+            "TRUNCATE ONLY t, ONLY s.u",
+            "LOCK TABLE t, ONLY s.u",
+            "ALTER TABLE ONLY t DROP COLUMN a",
+            // (refused in Postgres, and by generic)
+            "INSERT INTO ONLY t VALUES (1)",
+            "SELECT * FROM ONLY generate_series(1, 3)",
+            "UPDATE ONLY t * SET v = 1",
+        ] {
+            assert_eq!(read(sql), generic(sql), "{sql}");
+            assert_eq!(crate::parsed::refuses(sql), generic(sql).is_err(), "{sql}");
         }
     }
 }

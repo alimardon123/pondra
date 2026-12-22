@@ -299,9 +299,9 @@ pub fn checks(t: &Table, name: &str, rows: &RecordBatch, sql_names: bool, base: 
     Ok(())
 }
 
-/// The 23514 a row of the table `name` that breaks `check` gives, in Postgres's words, and why.
+/// The 23514 a row of the table `name` that breaks `check` gives, in Postgres's words (the table with no schema), and why.
 fn refused(name: &str, check: &str, why: &str) -> anyhow::Error {
-    let e = crate::codes::Violation(format!("new row for relation \"{name}\" violates check constraint \"{check}\": {why}"), "23514");
+    let e = crate::codes::Violation(format!("new row for relation \"{}\" violates check constraint \"{check}\": {why}", crate::text::split(name).1), "23514");
     crate::codes::About::constraint(name, check).on(e.into())
 }
 
@@ -963,7 +963,7 @@ mod tests {
         assert_eq!(crate::codes::of(&err), "23503");
         assert_eq!(
             crate::codes::words(&err),
-            "insert or update on table \"s.t\" violates foreign key constraint \"ab_fk\": MATCH FULL does not allow mixing of null and nonnull key values."
+            "insert or update on table \"t\" violates foreign key constraint \"ab_fk\": MATCH FULL does not allow mixing of null and nonnull key values."
         );
         assert!(host.asked.lock().unwrap().is_empty(), "refused before any probe");
 
@@ -1162,7 +1162,7 @@ mod tests {
         };
         let err = shape(&t, "s.t", Rows::Whole(rows(Some(-1), Some(5), false)), How::Change, &host()).await.err().expect("a CHECK");
         assert_eq!(crate::codes::of(&err), "23514");
-        assert_eq!(crate::codes::words(&err), "new row for relation \"s.t\" violates check constraint \"n_nonneg\": CHECK (n >= 0)");
+        assert_eq!(crate::codes::words(&err), "new row for relation \"t\" violates check constraint \"n_nonneg\": CHECK (n >= 0)");
         let err = shape(&t, "s.t", Rows::Whole(rows(Some(1), None, false)), How::Change, &host()).await.err().expect("NOT NULL");
         assert_eq!(crate::codes::of(&err), "23502");
         assert_eq!(crate::codes::words(&err), "s.t.m is NOT NULL, and a row gives it no value");
@@ -1184,7 +1184,7 @@ mod tests {
         let rows = batch(vec![("a", ints(&[Some(-1)])), ("b", ints(&[Some(-1)]))]);
         let err = checks(&t, "s.t", &rows, true, &SessionContext::new()).err().expect("two CHECKs");
         assert_eq!(crate::codes::of(&err), "23514");
-        assert_eq!(crate::codes::words(&err), "new row for relation \"s.t\" violates check constraint \"aa\": CHECK (b > 0)");
+        assert_eq!(crate::codes::words(&err), "new row for relation \"t\" violates check constraint \"aa\": CHECK (b > 0)");
     }
 
     #[test]
@@ -1197,7 +1197,7 @@ mod tests {
         assert!(made[0].is_some(), "a > 0 holds for every later row");
         assert!(made[1].is_none(), "random() changes: planned at each write");
         let err = checks(&t, "s.t", &row(-1, 1), true, &base).err().expect("the kept plan refuses");
-        assert_eq!(crate::codes::words(&err), "new row for relation \"s.t\" violates check constraint \"a_pos\": CHECK (a > 0)");
+        assert_eq!(crate::codes::words(&err), "new row for relation \"t\" violates check constraint \"a_pos\": CHECK (a > 0)");
         let err = checks(&t, "s.t", &row(1, i64::MAX), true, &SessionContext::new()).err().expect("another session plans its own");
         assert!(crate::codes::words(&err).contains("\"b_small\""), "{}", crate::codes::words(&err));
         assert!(t.clone().planned.0.get().is_none(), "a clone plans its own: its checks may change");
@@ -1251,7 +1251,7 @@ mod tests {
         let base = SessionContext::new();
         let stored = |v: Vec<Option<i64>>| batch(vec![("c1", ints(&v))]);
         let err = checks(&t, "s.t", &stored(vec![Some(-1)]), false, &base).err().expect("the CHECK");
-        assert_eq!(crate::codes::words(&err), "new row for relation \"s.t\" violates check constraint \"n_nonneg\": CHECK (n >= 0)");
+        assert_eq!(crate::codes::words(&err), "new row for relation \"t\" violates check constraint \"n_nonneg\": CHECK (n >= 0)");
         let err = checks(&t, "s.t", &stored(vec![None]), false, &base).err().expect("NOT NULL");
         assert_eq!(crate::codes::of(&err), "23502");
         assert_eq!(crate::codes::words(&err), "s.t.n is NOT NULL, and a row gives it no value");

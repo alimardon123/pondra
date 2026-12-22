@@ -14523,6 +14523,8 @@ mod tests {
             assert_eq!(counts, j!([{"expectation": "big", "n": 1}, {"expectation": "t_a_check1", "n": 1}, {"expectation": "t_a_expect", "n": 1}]));
             let e = in_session(&app, "s", "CREATE TEMP TABLE tt (a INT, EXPECT (a > 0))").await.expect_err("a temporary table's");
             assert!(format!("{e:#}").contains("temporary table"), "{e:#}");
+            let e = in_session(&app, "s", "CREATE TEMP TABLE tt (a INT, CONSTRAINT x CHECK (a > 0), CONSTRAINT x CHECK (a > 1))").await.expect_err("one name for two");
+            assert_eq!(crate::codes::of(&e), "42710", "{e:#}");
             marks.abort();
         }
         .await
@@ -17597,13 +17599,15 @@ mod tests {
         let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
         c.ask("CREATE TABLE w(other TEXT)").await;
         c.ask("CREATE TEMP TABLE w(id INT PRIMARY KEY, v TEXT DEFAULT 'd', n INT)").await;
-        let answers: [(&str, &[&str]); 12] = [
+        let answers: [(&str, &[&str]); 14] = [
             ("INSERT INTO w(id, n) VALUES (1, 10), (2, 20) RETURNING id, v, n + 1", &["D 1|d|11", "D 2|d|21", "C INSERT 0 2"]),
             ("INSERT INTO w VALUES (3, 'c', 30) RETURNING *", &["D 3|c|30", "C INSERT 0 1"]),
             ("UPDATE w SET n = n * 2 WHERE id < 3 RETURNING id, n, w.v", &["D 1|20|d", "D 2|40|d", "C UPDATE 2"]),
             ("UPDATE w SET v = 'x' WHERE id = 9 RETURNING id", &["C UPDATE 0"]),
             ("INSERT INTO w VALUES (3, 'z', 1), (4, 'e', 40) ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING *", &["D 3|z|30", "D 4|e|40", "C INSERT 0 2"]),
             ("INSERT INTO w VALUES (3, 'q', 1) ON CONFLICT (id) DO NOTHING RETURNING *", &["C INSERT 0 0"]),
+            ("INSERT INTO w VALUES (3, 'q', 1) ON CONFLICT ON CONSTRAINT w_pkey DO UPDATE SET n = w.n RETURNING *", &["D 3|z|30", "C INSERT 0 1"]),
+            ("INSERT INTO w VALUES (3, 'q', 1) ON CONFLICT ON CONSTRAINT w_key DO NOTHING", &["E 42704"]),
             ("INSERT INTO w VALUES (5, 'abc', 1) RETURNING CAST(v AS INT)", &["E 22P02"]),
             ("INSERT INTO w VALUES (1, 'abc', 1) RETURNING id", &["E 23505"]),
             ("DELETE FROM w x WHERE id IN (1, 4) RETURNING x.*", &["D 1|d|20", "D 4|e|40", "C DELETE 2"]),
@@ -17619,6 +17623,7 @@ mod tests {
         }
         c.ask("BEGIN").await;
         assert_eq!(c.prepared("INSERT INTO w VALUES (7, 'p', 1) RETURNING id").await, ["D 7", "C INSERT 0 1", "Z T"]);
+        assert_eq!(c.prepared("INSERT INTO w VALUES (7, 'q', 1) ON CONFLICT ON CONSTRAINT w_pkey DO UPDATE SET v = excluded.v RETURNING v").await, ["D q", "C INSERT 0 1", "Z T"]);
         c.ask("COMMIT").await;
         marks.abort();
         crate::memory_lake::forget_memory(&app.lake.url);

@@ -182,3 +182,70 @@ SELECT a, b, c FROM uv ORDER BY a
 
 statement ok
 DROP TABLE uv
+
+# ON CONFLICT ON CONSTRAINT names the key or a UNIQUE, and is its columns written out (Postgres 16's answers and codes).
+statement ok
+CREATE TABLE oc (id INT, "Bin" TEXT, n INT, CONSTRAINT oc_key PRIMARY KEY (id), CONSTRAINT "Its bin" UNIQUE ("Bin"), CONSTRAINT small CHECK (n < 100))
+
+statement ok
+INSERT INTO oc VALUES (1, 'a', 1)
+
+statement ok
+INSERT INTO oc VALUES (1, 'b', 2) ON CONFLICT ON CONSTRAINT oc_key DO NOTHING
+
+statement ok
+INSERT INTO oc VALUES (1, 'b', 2), (2, 'c', 2) ON CONFLICT ON CONSTRAINT oc_key DO UPDATE SET n = oc.n + excluded.n
+
+statement ok
+INSERT INTO oc VALUES (5, 'a', 7), (6, 'd', 7) ON CONFLICT ON CONSTRAINT "Its bin" DO UPDATE SET n = excluded.n WHERE oc.n < 7
+
+query ITI rowsort
+SELECT id, "Bin", n FROM oc
+----
+1 a 7
+2 c 2
+6 d 7
+
+# only a conflict on the one it names is skipped
+statement error 23505 "Its bin"
+INSERT INTO oc VALUES (9, 'a', 1) ON CONFLICT ON CONSTRAINT oc_key DO NOTHING
+
+statement error 23505 "oc_key"
+INSERT INTO oc VALUES (1, 'z', 1) ON CONFLICT ON CONSTRAINT "Its bin" DO NOTHING
+
+statement error 42704 constraint "nope" for table "oc" does not exist
+INSERT INTO oc VALUES (1, 'z', 1) ON CONFLICT ON CONSTRAINT nope DO NOTHING
+
+statement error 42704 constraint "oc_pkey" for table "oc" does not exist
+INSERT INTO oc VALUES (1, 'z', 1) ON CONFLICT ON CONSTRAINT oc_pkey DO UPDATE SET n = 1
+
+statement error 42809 constraint in ON CONFLICT clause has no associated index
+INSERT INTO oc VALUES (1, 'z', 1) ON CONFLICT ON CONSTRAINT small DO NOTHING
+
+# a table made in the same transaction, and its key's name given by Postgres
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE ocn (id INT PRIMARY KEY, n INT)
+
+statement ok
+INSERT INTO ocn VALUES (1, 1)
+
+statement ok
+INSERT INTO ocn VALUES (1, 2), (2, 2) ON CONFLICT ON CONSTRAINT ocn_pkey DO UPDATE SET n = excluded.n
+
+statement ok
+COMMIT
+
+query II rowsort
+SELECT id, n FROM ocn
+----
+1 2
+2 2
+
+statement ok
+DROP TABLE oc
+
+statement ok
+DROP TABLE ocn

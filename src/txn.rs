@@ -2150,7 +2150,7 @@ async fn links_sent(lake: &Lake) -> Result<()> {
 async fn link_kept(lake: &Lake, name: &str, at: Option<usize>, mut link: Constraint) -> Result<Constraint> {
     use crate::codes::coded;
     let mut m = (*made_in(lake, name).context(NO_SESSION)?).clone();
-    ensure!(!crate::constraints::taken(name, &m, &link.name), coded("42710", format!("constraint \"{}\" for relation \"{name}\" already exists", link.name)));
+    ensure!(!crate::constraints::taken(name, &m, &link.name), crate::rules::create::name_taken(name, &link.name, false));
     let columns = link.columns.iter().map(|c| m.stored(c).map(str::to_string).ok_or_else(|| coded("42703", format!("column \"{c}\" of relation \"{name}\" does not exist")))).collect::<Result<Vec<_>>>()?;
     crate::constraints::link_to(lake, name, &m, &mut link).await?;
     let at = at.unwrap_or(usize::MAX).min(m.constraints.len());
@@ -3670,7 +3670,7 @@ async fn changing(l: &Locks<'_>, rules: &Arc<crate::rules::Table>, stmt: &Stmt, 
         if let (true, Stmt::Merge(m)) = (meta.key.is_empty(), stmt) {
             // (an INSERT … ON CONFLICT on an append table locks the values of its conflict target it writes: a second one for
             // the same value waits for the first, and then reads its row)
-            if let Some(on) = m.on_columns() {
+            if let Some(on) = m.on_columns(meta) {
                 keys.extend(conflict_keys(meta, on, &new)?);
                 keys.sort();
                 keys.dedup();
@@ -3873,11 +3873,11 @@ fn sets_one(stmt: &Stmt, columns: &[String]) -> bool {
     }
 }
 
-/// May the statement give `columns`, a UNIQUE's, a value that a row holds already?
-fn gives(stmt: &Stmt, columns: &[String]) -> bool {
+/// May the statement give `columns`, a UNIQUE's of its table `meta`, a value that a row holds already?
+fn gives(meta: &TableMeta, stmt: &Stmt, columns: &[String]) -> bool {
     match stmt {
         Stmt::Insert(..) | Stmt::InsertInto(..) => true,
-        Stmt::Merge(m) => m.may_meet(columns) || sets_one(stmt, columns),
+        Stmt::Merge(m) => m.may_meet(meta, columns) || sets_one(stmt, columns),
         _ => sets_one(stmt, columns),
     }
 }
@@ -4047,7 +4047,7 @@ impl Unique {
 /// (`constraints::check`): what another transaction gave at the same time is seen there alone.
 async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: &Stmt, old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
     let meta = stored.logical_ref();
-    for c in meta.constraints.iter().filter(|c| c.enforced && c.kind == crate::constraints::Kind::Unique && gives(stmt, &c.columns)) {
+    for c in meta.constraints.iter().filter(|c| c.enforced && c.kind == crate::constraints::Kind::Unique && gives(&meta, stmt, &c.columns)) {
         let values = |b: &RecordBatch| picked(b, &c.columns).and_then(|b| valued(&b));
         let parts = new.iter().map(values).collect::<Result<Vec<_>>>()?;
         let Some(schema) = parts.iter().find(|b| b.num_rows() > 0).map(|b| b.schema()) else { continue }; // (NULL in each)

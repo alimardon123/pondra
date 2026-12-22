@@ -913,8 +913,9 @@ fn check_key(name: &str, meta: &TableMeta, rows: &[RecordBatch]) -> Result<()> {
                 }
                 values.push(datafusion::arrow::util::display::array_value_to_string(c, r)?);
             }
-            if !seen.insert(values.clone()) {
-                return Err(crate::rules::keys::violated(&crate::text::join("pg_temp", name), &meta.key_called(name), key, values.join(", ")));
+            if !seen.insert(values) {
+                let columns: Vec<ArrayRef> = at.iter().map(|&i| b.column(i).clone()).collect();
+                return Err(crate::rules::keys::violated(&crate::text::join("pg_temp", name), &meta.key_called(name), key, crate::rules::keys::shown(&columns, r)));
             }
         }
     }

@@ -747,11 +747,16 @@ mod tests {
         assert_eq!(array_out(&flags).unwrap(), "{t,f}");
         let reals: ArrayRef = Arc::new(Float64Array::from(vec![1.5]));
         assert_eq!(array_out(&reals).unwrap(), "{1.5}");
+        // (psql: a whole float has no point, a bytea its \x, which array_out quotes: {1,-2} and {"\\xfe"})
+        let whole: ArrayRef = Arc::new(Float64Array::from(vec![1.0, -2.0]));
+        assert_eq!(array_out(&whole).unwrap(), "{1,-2}");
+        let bytes: ArrayRef = Arc::new(datafusion::arrow::array::BinaryArray::from(vec![&[0xfe_u8][..]]));
+        assert_eq!(array_out(&bytes).unwrap(), r#"{"\\xfe"}"#);
         let ints: ArrayRef = Arc::new(Int32Array::from(vec![1, -2]));
         assert_eq!(array_out(&ints).unwrap(), "{1,-2}");
         let empty: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
         assert_eq!(array_out(&empty).unwrap(), "{}");
-        // (12-08 audit M7: a leaf as a cast to text writes it, the one writer's, quoted as array_out quotes; psql 16:
+        // (12-08 audit M7: a leaf as Postgres writes it, quoted as array_out quotes; psql 16:
         // {1.5e+20,NaN,Infinity} and {"2024-01-02 03:04:05.5"}, where Arrow's text was 150000000000000000000, inf and a T)
         let floats: ArrayRef = Arc::new(Float64Array::from(vec![1.5e20, f64::NAN, f64::INFINITY]));
         assert_eq!(array_out(&floats).unwrap(), "{1.5e+20,NaN,Infinity}");

@@ -44,3 +44,20 @@ query IITI
 SELECT * FROM nk_added
 ----
 1 2 x 4
+
+# MySQL's index in a table's list is refused by name (a syntax error in Postgres): the table was made and the index dropped,
+# with no word. An index is a statement of its own.
+statement error 0A000 write CREATE INDEX nk_a ON nk_listed \(a\)
+CREATE TABLE nk_listed (a INT, KEY nk_a (a))
+
+statement error 0A000 write CREATE INDEX ON nk_listed \(a, b\)
+CREATE TABLE nk_listed (a INT, b INT, INDEX (a, b))
+
+statement error 0A000 FULLTEXT KEY nk_b \(b\) is MySQL's
+CREATE TABLE nk_listed (a INT, b TEXT, FULLTEXT KEY nk_b (b))
+
+statement ok
+CREATE TABLE nk_listed (a INT, "key" INT, UNIQUE (a))
+
+statement ok
+CREATE INDEX nk_a ON nk_listed (a)
