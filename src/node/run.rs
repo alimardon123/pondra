@@ -1409,6 +1409,37 @@ mod tests {
         wire.close();
     }
 
+    /// A list's column is one type wherever it is named: a Describe, `pg_typeof` and the catalog say the array that is sent, its
+    /// NULLs in it. A struct, and a list of lists of any length, go as text. A row of a COPY … TO STDOUT that can't be sent (a
+    /// NULL has no place in an array of two dimensions) ends it in an error, as any other statement's does, and the
+    /// connection goes on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_list_is_the_array_its_column_is_said_to_be() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (i INT, d DATE, n NUMERIC(10, 2), v VECTOR(2), ds DATE[])").await;
+        for row in ["(i, d, n, v, ds) VALUES (1, '2024-01-01', 1.5, '[1,2]', ARRAY[DATE '2024-01-01', NULL])", "(i, v) VALUES (2, '[3,4]')", "(i) VALUES (3)"] {
+            wire.sql(&format!("INSERT INTO t {row}")).await;
+        }
+        let lists = "SELECT array_agg(d ORDER BY i) AS a, array_agg(n ORDER BY i) AS b, array_agg(v ORDER BY i) AS c, named_struct('a', 1) AS e, array_agg(ds ORDER BY i) AS f FROM t WHERE i < 3";
+        let types = ["_date", "_numeric", "_float4", "varchar", "varchar"].map(String::from).to_vec();
+        assert_eq!(wire.described("lists", lists, &[]).await.1, types);
+        let texts = ["{2024-01-01,NULL}", "{1.50,NULL}", "{{1,2},{3,4}}", "{'a': 1}", "[[2024-01-01, NULL], NULL]"].map(|t| Some(t.as_bytes().to_vec())).to_vec();
+        assert_eq!(wire.run("lists", 0, &[], 0).await, Ok(vec![texts]));
+        let dates = [1, 1, 1082, 2, 1, 4, 8766, -1].map(i32::to_be_bytes).concat(); // (as Postgres's `array_send` has it)
+        assert_eq!(wire.run("lists", 0, &[], 1).await.unwrap()[0][0], Some(dates));
+        assert_eq!(wire.sql("SELECT pg_typeof(ds) FROM t WHERE i = 1").await, ["date[]"]);
+        assert_eq!(wire.sql("SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class k ON k.oid = a.attrelid WHERE k.relname = 't' AND a.attname IN ('v', 'ds') ORDER BY a.attnum").await, ["real[]", "date[]"]);
+        assert_eq!(wire.sql("SELECT udt_name FROM information_schema.columns WHERE table_name = 't' AND column_name = 'ds'").await, ["_date"]);
+        wire.holds([
+            (vec![query("COPY (SELECT named_struct('a', i) FROM t) TO STDOUT")], "H, d, c, C COPY 3, Z I"),
+            (vec![query("COPY (SELECT array_agg(v ORDER BY i) FROM t WHERE i < 3) TO STDOUT (FORMAT binary)")], "H, d, c, C COPY 1, Z I"),
+            (vec![query("COPY (SELECT array_agg(v ORDER BY i) FROM t) TO STDOUT")], "H, E 2202E, Z I"),
+            (vec![parse("", "COPY (SELECT array_agg(v ORDER BY i) FROM t) TO STDOUT", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, H, E 2202E, Z I"),
+        ]).await;
+        wire.close();
+    }
+
     /// A COPY … FROM STDIN that waits for a client gone quiet ends at a cancel request, and at its `statement_timeout`: at once,
     /// where Postgres 16 looks only when that client's next message comes.
     #[cfg(unix)]

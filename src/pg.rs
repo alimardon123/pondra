@@ -992,7 +992,7 @@ impl Backend {
                 Ok(b) => each_row(&b, &marked, &types, |cols, i| {
                     let mut row = DataRowEncoder::new(each.clone());
                     for (c, f) in cols.iter().zip(each.iter()) {
-                        field!(&mut row, c, i, f.datatype())?;
+                        encode(&mut row, c, i..i + 1, f.datatype())?;
                     }
                     Ok(row.take_row())
                 }),
@@ -1152,7 +1152,7 @@ impl Backend {
         *self.ended.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(Some(crate::answer::Status { rows: Some(count), ..Default::default() })))); // (its tag's: `copied_out`)
         let mut rows = batches.into_iter().flat_map(move |b| each_row(&b, &marked, &types, |cols, i| {
             for (col, t) in cols.iter().zip(&pg_types) {
-                field!(&mut out, col, i, t)?;
+                encode(&mut out, col, i..i + 1, t)?;
             }
             Ok(out.take())
         }));
@@ -1539,7 +1539,7 @@ fn rows(schema: &Schema, batches: Vec<RecordBatch>, format: &Format) -> PgWireRe
     let rows = batches.into_iter().flat_map(move |b| each_row(&b, &marked, &types, |cols, i| {
         let mut row = DataRowEncoder::new(each.clone());
         for (c, f) in cols.iter().zip(each.iter()) {
-            field!(&mut row, c, i, f.datatype())?;
+            encode(&mut row, c, i..i + 1, f.datatype())?;
         }
         Ok(row.take_row())
     }));
@@ -1578,6 +1578,9 @@ fn info(f: &datafusion::arrow::datatypes::Field, t: Type, format: FieldFormat) -
 fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: impl FnMut(&[ArrayRef], usize) -> PgWireResult<T>) -> Vec<PgWireResult<T>> {
     let sent = |(c, (f, t)): (&ArrayRef, (&FieldRef, &DataType))| match crate::column_types::show_of(f) {
         Some(show) if *t == DataType::Utf8 => show(c),
+        // (a struct, a map, and a list Postgres has no array for, as `::text` writes them: `type_names::pg_of`)
+        _ if *t == DataType::Utf8 && crate::casts::nested(c.data_type()) => crate::casts::nested_text(c).map_err(Into::into),
+        _ if matches!(c.data_type(), DataType::Duration(_)) && matches!(t, DataType::Interval(_)) => days_apart(c).map_err(Into::into),
         // (a value as kept, as every door sends it: a `varchar(n)` row written before writes cut trailing spaces to `n` is sent
         // as written, not cut here alone. 12-11 audit L6)
         // (a value past the type its Describe told is refused, never sent as NULL: `as_told`)
@@ -1587,6 +1590,20 @@ fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: im
         Ok(cols) => (0..b.num_rows()).map(|i| row(&cols, i)).collect(),
         Err(e) => vec![Err(plain(e))],
     }
+}
+
+/// The time between two instants as Postgres's `-` answers it: an interval, its whole days counted as days (`1 day 02:00:00`).
+fn days_apart(c: &ArrayRef) -> Result<ArrayRef, datafusion::arrow::error::ArrowError> {
+    let second: i64 = match c.data_type() {
+        DataType::Duration(TimeUnit::Second) => 1,
+        DataType::Duration(TimeUnit::Millisecond) => 1_000,
+        DataType::Duration(TimeUnit::Microsecond) => 1_000_000,
+        _ => 1_000_000_000,
+    };
+    let (day, nanos) = (86_400 * second, 1_000_000_000 / second);
+    let apart = datafusion::arrow::compute::cast(c, &DataType::Int64)?;
+    let split = |v: i64| datafusion::arrow::datatypes::IntervalMonthDayNano::new(0, (v / day) as i32, v % day * nanos);
+    Ok(Arc::new(apart.as_primitive::<Int64Type>().unary::<_, IntervalMonthDayNanoType>(split)))
 }
 
 /// A column's Postgres type and the Arrow type its values are sent as: a uuid's, json's, jsonb's, a `varchar(n)`'s or a
@@ -1624,112 +1641,211 @@ fn typmod(f: &datafusion::arrow::datatypes::Field) -> i32 {
     }
 }
 
-/// The Postgres type for an Arrow type, and the Arrow type its values are sent as. The type is as Arrow's answer sends it
-/// (`answer::sent_type`: a dictionary as its values), so a column of an answer the results cache kept keeps its type.
+/// The Postgres type for an Arrow type, as the catalog and `pg_typeof` say it (`type_names::pg_of`), and the Arrow type its
+/// values are sent from. The type is as Arrow's answer sends it (`answer::sent_type`: a dictionary as its values), so a
+/// column of an answer the results cache kept keeps its type.
 pub(crate) fn pg_type(t: &DataType, format: FieldFormat) -> (Type, DataType) {
     let t = &crate::answer::sent_type(t); // (as Arrow's answer sends it: a dictionary as its values, a view as its string, at any depth)
+    let from = match t {
+        DataType::Decimal256(..) if format == FieldFormat::Text => DataType::Utf8, // (its text as it is; a Describe, which knows no format yet, says the same type)
+        t => sent_from(t),
+    };
+    (Type::from_oid(crate::type_names::pg_of(t).0).unwrap_or(Type::VARCHAR), from)
+}
+
+/// The Arrow type a column of `t` is cast to (`each_row`) for `encode` to read its values, in a list as in a column.
+fn sent_from(t: &DataType) -> DataType {
     match t {
-        DataType::Boolean => (Type::BOOL, DataType::Boolean),
-        DataType::Int8 | DataType::Int16 | DataType::UInt8 => (Type::INT2, DataType::Int16),
-        DataType::Int32 | DataType::UInt16 => (Type::INT4, DataType::Int32),
-        DataType::UInt32 => (Type::OID, DataType::UInt32), // (the catalog's oids: `pg_catalog.rs`)
-        DataType::Int64 => (Type::INT8, DataType::Int64),
-        DataType::UInt64 => (Type::NUMERIC, DataType::Decimal128(20, 0)), // (UBIGINT: every value, 2^63 and above too; INT8 sent those as NULL)
-        DataType::Float32 => (Type::FLOAT4, DataType::Float32),
-        DataType::Float64 => (Type::FLOAT8, DataType::Float64),
-        DataType::Decimal128(..) => (Type::NUMERIC, t.clone()), // (`Numeric`: text or binary)
-        DataType::Decimal256(..) if format == FieldFormat::Text => (Type::NUMERIC, DataType::Utf8),
-        DataType::Decimal256(..) => (Type::NUMERIC, t.clone()), // (as a Describe, which knows no format yet, says it)
-        DataType::Date32 | DataType::Date64 => (Type::DATE, DataType::Date32),
-        DataType::Time32(_) | DataType::Time64(_) => (Type::TIME, DataType::Time64(TimeUnit::Microsecond)), // (`time`, as `micros_time` gives it)
-        DataType::Interval(_) => (Type::INTERVAL, DataType::Interval(IntervalUnit::MonthDayNano)), // (`PgInterval`: Postgres's text and binary)
-        DataType::Timestamp(_, Some(_)) => (Type::TIMESTAMPTZ, DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))), // (an instant: sent in UTC)
-        DataType::Timestamp(..) => (Type::TIMESTAMP, DataType::Timestamp(TimeUnit::Microsecond, None)),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => (Type::BYTEA, DataType::Binary),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => (Type::TEXT, DataType::Utf8), // (text, as Postgres names a string expression's type)
-        // Lists as Postgres's arrays (drivers give them as lists); of other things, as text.
-        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
-            let of = |t: DataType| DataType::List(Arc::new(datafusion::arrow::datatypes::Field::new("item", t, true)));
-            match f.data_type() {
-                // (text[], as the catalog's pg_attribute and pg_type give a list of strings: pg_catalog.rs)
-                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => (Type::TEXT_ARRAY, of(DataType::Utf8)),
-                DataType::Int8 | DataType::Int16 | DataType::UInt8 => (Type::INT2_ARRAY, of(DataType::Int16)),
-                DataType::Int32 | DataType::UInt16 => (Type::INT4_ARRAY, of(DataType::Int32)),
-                DataType::Int64 => (Type::INT8_ARRAY, of(DataType::Int64)), // (a UBIGINT[] as text, below: INT8 can't hold its values)
-                DataType::UInt32 => (Type::OID_ARRAY, of(DataType::UInt32)),
-                DataType::Float16 | DataType::Float32 => (Type::FLOAT4_ARRAY, of(DataType::Float32)),
-                DataType::Float64 => (Type::FLOAT8_ARRAY, of(DataType::Float64)),
-                DataType::Boolean => (Type::BOOL_ARRAY, of(DataType::Boolean)),
-                _ => (Type::VARCHAR, DataType::Utf8),
-            }
+        DataType::Int8 | DataType::UInt8 => DataType::Int16,
+        DataType::UInt16 => DataType::Int32,
+        DataType::UInt64 => DataType::Decimal128(20, 0), // (UBIGINT: every value, 2^63 and above too; INT8 sent those as NULL)
+        DataType::Float16 => DataType::Float32,
+        DataType::Decimal32(p, s) | DataType::Decimal64(p, s) => DataType::Decimal128(*p, *s),
+        // (`Numeric`: text or binary. UInt32: the catalog's oids, `pg_catalog.rs`)
+        DataType::Boolean | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt32 | DataType::Float32 | DataType::Float64 | DataType::Decimal128(..) | DataType::Decimal256(..) => t.clone(),
+        DataType::Date32 | DataType::Date64 => DataType::Date32,
+        DataType::Time32(_) | DataType::Time64(_) => DataType::Time64(TimeUnit::Microsecond), // (`time`, as `micros_time` gives it)
+        DataType::Interval(_) | DataType::Duration(_) => DataType::Interval(IntervalUnit::MonthDayNano), // (`PgInterval`: Postgres's text and binary)
+        DataType::Timestamp(_, Some(_)) => DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())), // (an instant: sent in UTC)
+        DataType::Timestamp(..) => DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => DataType::Binary,
+        // Lists as Postgres's arrays (drivers give them as lists), of what has one; the rest, and all else, as text.
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) | DataType::LargeListView(f) if crate::type_names::pg_of(t).0 != Type::VARCHAR.oid() => {
+            DataType::List(Arc::new(Field::new("item", sent_from(f.data_type()), true)))
         }
-        DataType::Null => (Type::TEXT, DataType::Utf8), // (`SELECT NULL`, or a parameter nothing types: text, as Postgres has it)
-        _ => (Type::VARCHAR, DataType::Utf8),
+        _ => DataType::Utf8,
     }
 }
 
-/// Item `i` of a list column, as a Vec of its element type (an array's value).
-fn items<T: datafusion::arrow::datatypes::ArrowPrimitiveType>(c: &ArrayRef, i: usize) -> Vec<Option<T::Native>> {
-    let v = c.as_list::<i32>().value(i);
-    v.as_primitive::<T>().iter().collect()
+/// What takes values one at a time, each written as its Postgres type sends it: a result's row, a COPY's, an array.
+trait Encoder {
+    fn encode_field<T: postgres_types::ToSql + pgwire::types::ToSqlText>(&mut self, value: &T) -> PgWireResult<()>;
 }
 
-/// Value `i` of column `c` into a row being encoded (a result row, or a COPY row).
-macro_rules! encode {
-    ($row:expr, $c:expr, $i:expr) => {{
-        let (row, c, i) = ($row, $c, $i);
-        match c.data_type() {
-            _ if c.is_null(i) => row.encode_field(&None::<i32>),
-            DataType::Boolean => row.encode_field(&c.as_boolean().value(i)),
-            DataType::Int16 => row.encode_field(&c.as_primitive::<Int16Type>().value(i)),
-            DataType::Int32 => row.encode_field(&c.as_primitive::<Int32Type>().value(i)),
-            DataType::Int64 => row.encode_field(&c.as_primitive::<Int64Type>().value(i)),
-            DataType::UInt32 => row.encode_field(&c.as_primitive::<datafusion::arrow::datatypes::UInt32Type>().value(i)),
-            DataType::Float32 => row.encode_field(&c.as_primitive::<Float32Type>().value(i)),
-            DataType::Float64 => row.encode_field(&c.as_primitive::<Float64Type>().value(i)),
-            DataType::Date32 => row.encode_field(&c.as_primitive::<Date32Type>().value_as_date(i)),
-            DataType::Time64(_) => row.encode_field(&PgTime(c.as_primitive::<Time64MicrosecondType>().value(i))),
-            DataType::Interval(_) => row.encode_field(&PgInterval::of(c.as_primitive::<IntervalMonthDayNanoType>().value(i))),
-            DataType::Timestamp(_, zone) => row.encode_field(&c.as_primitive::<TimestampMicrosecondType>().value_as_datetime(i).map(|at| PgStamp { at, zoned: zone.is_some() })),
-            DataType::Binary => row.encode_field(&c.as_binary::<i32>().value(i)),
-            DataType::List(f) => match f.data_type() {
-                DataType::Utf8 => row.encode_field(&c.as_list::<i32>().value(i).as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect::<Vec<_>>()),
-                DataType::Int16 => row.encode_field(&items::<Int16Type>(c, i)),
-                DataType::Int32 => row.encode_field(&items::<Int32Type>(c, i)),
-                DataType::Int64 => row.encode_field(&items::<Int64Type>(c, i)),
-                DataType::UInt32 => row.encode_field(&items::<datafusion::arrow::datatypes::UInt32Type>(c, i)),
-                DataType::Float32 => row.encode_field(&items::<Float32Type>(c, i)),
-                DataType::Float64 => row.encode_field(&items::<Float64Type>(c, i)),
-                DataType::Boolean => row.encode_field(&c.as_list::<i32>().value(i).as_boolean().iter().collect::<Vec<_>>()),
-                _ => row.encode_field(&None::<i32>),
-            },
-            DataType::Decimal128(..) => row.encode_field(&Numeric(c.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>().value_as_string(i))),
-            DataType::Decimal256(..) => row.encode_field(&Numeric(c.as_primitive::<datafusion::arrow::datatypes::Decimal256Type>().value_as_string(i))),
-            _ => row.encode_field(&c.as_string::<i32>().value(i)),
-        }
-    }};
+impl Encoder for DataRowEncoder {
+    fn encode_field<T: postgres_types::ToSql + pgwire::types::ToSqlText>(&mut self, value: &T) -> PgWireResult<()> { DataRowEncoder::encode_field(self, value) }
 }
-use encode;
 
-/// One column's value in a row or a COPY's line, as its Postgres type sends it: a uuid, json or jsonb as its
-/// own type (`PgUuid`, `PgJson`), anything else as its Arrow type says (`encode!`). `t` is the column's type.
-macro_rules! field {
-    ($row:expr, $c:expr, $i:expr, $t:expr) => {{
-        let (c, i, t): (&datafusion::arrow::array::ArrayRef, usize, &Type) = ($c, $i, $t);
-        if c.is_null(i) {
-            encode!($row, c, i)
-        } else if *t == Type::UUID {
-            $row.encode_field(&PgUuid(c.as_string::<i32>().value(i).to_string()))
-        } else if *t == Type::JSON || *t == Type::JSONB {
-            $row.encode_field(&PgJson(c.as_string::<i32>().value(i).to_string()))
-        } else if *t == Type::INET {
-            $row.encode_field(&PgInet(c.as_fixed_size_binary().value(i).to_vec()))
-        } else {
-            encode!($row, c, i)
-        }
-    }};
+/// Values `at` of column `c` into what is being written, `row`: a row's one value, or an array's items. `t` is their type: a
+/// uuid, json or jsonb goes as its own (`PgUuid`, `PgJson`), anything else as its Arrow type says (`sent_from`), which is
+/// matched once for all of `at` (an embedding is 1,536 items).
+fn encode<E: Encoder>(row: &mut E, c: &ArrayRef, at: std::ops::Range<usize>, t: &Type) -> PgWireResult<()> {
+    macro_rules! each {
+        ($column:expr, |$a:ident, $i:ident| $value:expr) => {{
+            let $a = $column;
+            for $i in at {
+                match $a.is_null($i) {
+                    true => row.encode_field(&None::<i32>)?,
+                    false => row.encode_field(&$value)?,
+                }
+            }
+        }};
+    }
+    match c.data_type() {
+        DataType::Boolean => each!(c.as_boolean(), |a, i| a.value(i)),
+        DataType::Int16 => each!(c.as_primitive::<Int16Type>(), |a, i| a.value(i)),
+        DataType::Int32 => each!(c.as_primitive::<Int32Type>(), |a, i| a.value(i)),
+        DataType::Int64 => each!(c.as_primitive::<Int64Type>(), |a, i| a.value(i)),
+        DataType::UInt32 => each!(c.as_primitive::<datafusion::arrow::datatypes::UInt32Type>(), |a, i| a.value(i)),
+        DataType::Float32 => each!(c.as_primitive::<Float32Type>(), |a, i| a.value(i)),
+        DataType::Float64 => each!(c.as_primitive::<Float64Type>(), |a, i| a.value(i)),
+        DataType::Date32 => each!(c.as_primitive::<Date32Type>(), |a, i| a.value_as_date(i)),
+        DataType::Time64(_) => each!(c.as_primitive::<Time64MicrosecondType>(), |a, i| PgTime(a.value(i))),
+        DataType::Interval(_) => each!(c.as_primitive::<IntervalMonthDayNanoType>(), |a, i| PgInterval::of(a.value(i))),
+        DataType::Timestamp(_, zone) => each!(c.as_primitive::<TimestampMicrosecondType>(), |a, i| a.value_as_datetime(i).map(|at| PgStamp { at, zoned: zone.is_some() })),
+        DataType::Binary => each!(c.as_binary::<i32>(), |a, i| a.value(i)),
+        DataType::FixedSizeBinary(_) => each!(c.as_fixed_size_binary(), |a, i| PgInet(a.value(i).to_vec())), // (an INET's: every other goes as Binary)
+        DataType::Decimal128(..) => each!(c.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>(), |a, i| Numeric(a.value_as_string(i))),
+        DataType::Decimal256(..) => each!(c.as_primitive::<datafusion::arrow::datatypes::Decimal256Type>(), |a, i| Numeric(a.value_as_string(i))),
+        DataType::List(_) => each!(c.as_list::<i32>(), |a, i| PgArray::of(a.value(i))?),
+        _ if *t == Type::UUID => each!(c.as_string::<i32>(), |a, i| PgUuid(a.value(i).to_string())),
+        _ if *t == Type::JSON || *t == Type::JSONB => each!(c.as_string::<i32>(), |a, i| PgJson(a.value(i).to_string())),
+        _ => each!(c.as_string::<i32>(), |a, i| a.value(i)),
+    }
+    Ok(())
 }
-use field;
+
+/// A list as Postgres sends an array: `{1,NULL,3}`, or `array_send`'s bytes. Its items go as a column's values of their type
+/// do (`encode`).
+#[derive(Debug)]
+struct PgArray {
+    items: ArrayRef,  // (the innermost lists', one after another)
+    dims: Vec<usize>, // (how many each dimension has; no dimension for an array of nothing, as Postgres has it)
+}
+
+impl PgArray {
+    /// `items`, a list's. Lists among them, of one length by their type (`type_names::array_of`), are its second dimension.
+    fn of(mut items: ArrayRef) -> PgWireResult<Self> {
+        let mut dims = vec![items.len()];
+        while let Some(lists) = items.as_list_opt::<i32>() {
+            let n = lists.offsets().lengths().next().unwrap_or(0);
+            // (a NULL among them has no place in an array of two dimensions: Postgres refuses to make one, in these words)
+            if lists.null_count() > 0 || lists.offsets().lengths().any(|len| len != n) {
+                return Err(plain(crate::codes::coded("2202E", "multidimensional arrays must have array expressions with matching dimensions")));
+            }
+            let within = lists.values().slice(lists.value_offsets()[0] as usize, n * lists.len());
+            dims.push(n);
+            items = within;
+        }
+        if items.is_empty() {
+            dims.clear();
+        }
+        Ok(PgArray { items, dims })
+    }
+
+    /// Its items after what `out` holds: in binary, or in text as `text` says.
+    fn write(&self, t: &Type, out: &mut bytes::BytesMut, text: Option<&pgwire::types::format::FormatOptions>) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let lists: Vec<usize> = (0..self.dims.len()).map(|d| self.dims[d..].iter().product::<usize>()).collect();
+        encode(&mut Items { of: item_of(t), out, text, lists: &lists, at: 0 }, &self.items, 0..self.items.len(), item_of(t))?;
+        Ok(postgres_types::IsNull::No)
+    }
+}
+
+/// The type of an array type's items.
+fn item_of(array: &Type) -> &Type {
+    match array.kind() {
+        postgres_types::Kind::Array(item) => item,
+        _ => array,
+    }
+}
+
+impl postgres_types::ToSql for PgArray {
+    fn to_sql(&self, t: &Type, out: &mut bytes::BytesMut) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        use bytes::BufMut;
+        out.put_i32(self.dims.len() as i32);
+        out.put_i32((self.items.null_count() > 0).into());
+        out.put_u32(item_of(t).oid());
+        for n in &self.dims {
+            out.put_i32(*n as i32);
+            out.put_i32(1); // (the number of its first item)
+        }
+        self.write(t, out, None)
+    }
+    fn accepts(t: &Type) -> bool { matches!(t.kind(), postgres_types::Kind::Array(_)) }
+    postgres_types::to_sql_checked!();
+}
+
+impl pgwire::types::ToSqlText for PgArray {
+    fn to_sql_text(&self, t: &Type, out: &mut bytes::BytesMut, o: &pgwire::types::format::FormatOptions) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        if self.dims.is_empty() {
+            out.extend_from_slice(b"{}");
+        }
+        self.write(t, out, Some(o))
+    }
+}
+
+/// An array being written, an item at a time: in binary each item's length and bytes, in text its text, in quotes where
+/// Postgres puts them, and the braces around each dimension.
+struct Items<'a> {
+    of: &'a Type,
+    out: &'a mut bytes::BytesMut,
+    text: Option<&'a pgwire::types::format::FormatOptions>, // (None: binary)
+    lists: &'a [usize], // (how many items a list of each dimension holds, the outermost first)
+    at: usize,
+}
+
+impl Items<'_> {
+    /// A brace for each list that begins, or ends, before the item it is at.
+    fn braces(&mut self, brace: &[u8]) {
+        for n in self.lists {
+            if self.at % n == 0 {
+                self.out.extend_from_slice(brace);
+            }
+        }
+    }
+}
+
+impl Encoder for Items<'_> {
+    fn encode_field<T: postgres_types::ToSql + pgwire::types::ToSqlText>(&mut self, value: &T) -> PgWireResult<()> {
+        let Some(options) = self.text else {
+            let start = self.out.len();
+            self.out.extend_from_slice(&(-1i32).to_be_bytes()); // (a NULL's length, unless its bytes follow)
+            if matches!(value.to_sql(self.of, self.out)?, postgres_types::IsNull::No) {
+                let len = (self.out.len() - start - 4) as i32;
+                self.out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+            }
+            return Ok(());
+        };
+        if self.at > 0 {
+            self.out.extend_from_slice(b",");
+        }
+        self.braces(b"{");
+        let start = self.out.len();
+        match value.to_sql_text(self.of, self.out, options)? {
+            postgres_types::IsNull::Yes => self.out.extend_from_slice(b"NULL"),
+            postgres_types::IsNull::No if crate::casts::array_bare(&self.out[start..]) => {}
+            postgres_types::IsNull::No => {
+                let (text, mut quoted) = (String::from_utf8_lossy(&self.out[start..]).into_owned(), String::new());
+                crate::casts::array_quoted(&text, &mut quoted);
+                self.out.truncate(start);
+                self.out.extend_from_slice(quoted.as_bytes());
+            }
+        }
+        self.at += 1;
+        self.braces(b"}");
+        Ok(())
+    }
+}
 
 /// A DECIMAL as Postgres's NUMERIC: its text as it is, or the binary form (base-10000 digits
 /// around the point) that binary results and `COPY … (FORMAT binary)` carry.
@@ -1924,7 +2040,7 @@ impl pgwire::types::ToSqlText for PgUuid {
     }
 }
 
-/// A COPY TO's rows, a field at a time (`field!`): in binary by pgwire's encoder, in text and CSV each value's text, as its
+/// A COPY TO's rows, a field at a time (`encode`): in binary by pgwire's encoder, in text and CSV each value's text, as its
 /// type writes it in a DataRow, by `pg_copy::Lines::write`.
 struct CopyRows {
     binary: Option<CopyEncoder>,
@@ -1935,7 +2051,7 @@ struct CopyRows {
     line: bytes::BytesMut,
 }
 
-impl CopyRows {
+impl Encoder for CopyRows {
     fn encode_field<T: postgres_types::ToSql + pgwire::types::ToSqlText>(&mut self, value: &T) -> PgWireResult<()> {
         if let Some(binary) = &mut self.binary {
             return binary.encode_field(value);
@@ -1948,7 +2064,9 @@ impl CopyRows {
         self.at += 1;
         Ok(())
     }
+}
 
+impl CopyRows {
     /// The row whose fields were given, as its COPY message.
     fn take(&mut self) -> CopyData {
         self.at = 0;
@@ -3323,6 +3441,95 @@ mod tests {
         assert_eq!(pg_type(&dict, FieldFormat::Text), (Type::TEXT, DataType::Utf8));
         let list = DataType::List(Arc::new(Field::new("item", dict, true)));
         assert_eq!(pg_type(&list, FieldFormat::Text).0, Type::TEXT_ARRAY);
+    }
+
+    /// A column's first value as a row sends it: its Postgres type's name, its text, and its binary form in hex.
+    fn sent(c: ArrayRef) -> (String, String, String) {
+        let schema = Schema::new(vec![Field::new("c", c.data_type().clone(), true)]);
+        let b = RecordBatch::try_new(Arc::new(schema.clone()), vec![c]).unwrap();
+        let cell = |format: FieldFormat| {
+            let (info, types) = fields(&schema, &|_| format);
+            let rows = each_row(&b, schema.fields(), &types, |cols, i| {
+                let mut row = DataRowEncoder::new(info.clone());
+                encode(&mut row, &cols[0], i..i + 1, info[0].datatype())?;
+                Ok(row.take_row().data[4..].to_vec()) // (after its length)
+            });
+            (info[0].datatype().name().to_string(), rows.into_iter().next().unwrap().unwrap())
+        };
+        let ((name, text), (_, binary)) = (cell(FieldFormat::Text), cell(FieldFormat::Binary));
+        (name, String::from_utf8(text).unwrap(), binary.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// A list goes as the Postgres array of its items' type, its NULLs among them, each item as a column of its type goes:
+    /// each text and each binary form here is what Postgres 16 answers for the same array (`encode(array_send(…), 'hex')`).
+    #[test]
+    fn a_list_goes_as_a_postgres_array() {
+        use datafusion::arrow::array::{BinaryArray, Date32Array, Decimal128Array, FixedSizeListArray, Float32Array, Int32Array, IntervalMonthDayNanoArray, ListArray, StringArray, Time64MicrosecondArray, TimestampMicrosecondArray};
+        use datafusion::arrow::{buffer::OffsetBuffer, datatypes::IntervalMonthDayNano};
+        // (its second row, so that its items don't start at its column's first)
+        let list = |items: ArrayRef, before: usize| -> ArrayRef {
+            let offsets = OffsetBuffer::from_lengths([before, items.len() - before]);
+            Arc::new(ListArray::new(Arc::new(Field::new("item", items.data_type().clone(), true)), offsets, items, None).slice(1, 1))
+        };
+        let ten: i64 = 1_704_103_200_000_000; // (2024-01-01 10:00)
+        let pairs = FixedSizeListArray::new(Arc::new(Field::new("item", DataType::Float32, true)), 2, Arc::new(Float32Array::from(vec![9.0, 9.0, 1.0, 2.0, 3.0, 4.0])), None);
+        for (c, name, text, binary) in [
+            (list(Arc::new(Int32Array::from(vec![Some(9), Some(1), None])), 1), "_int4", "{1,NULL}", "00000001 00000001 00000017 00000002 00000001 00000004 00000001 ffffffff"),
+            (list(Arc::new(Date32Array::from(vec![Some(19_723), None])), 0), "_date", "{2024-01-01,NULL}", "00000001 00000001 0000043a 00000002 00000001 00000004 0000223e ffffffff"),
+            (list(Arc::new(Date32Array::from(vec![19_723])), 1), "_date", "{}", "00000000 00000000 0000043a"),
+            (list(Arc::new(Decimal128Array::from(vec![Some(150), None]).with_precision_and_scale(10, 2).unwrap()), 0), "_numeric", "{1.50,NULL}",
+                "00000001 00000001 000006a4 00000002 00000001 0000000c 0002 0000 0000 0002 0001 1388 ffffffff"),
+            (list(Arc::new(Time64MicrosecondArray::from(vec![36_000_500_000])), 0), "_time", "{10:00:00.5}", "00000001 00000000 0000043b 00000001 00000001 00000008 0000000861cc0920"),
+            (list(Arc::new(TimestampMicrosecondArray::from(vec![ten])), 0), "_timestamp", "{\"2024-01-01 10:00:00\"}", "00000001 00000000 0000045a 00000001 00000001 00000008 0002b0de36ada800"),
+            (list(Arc::new(TimestampMicrosecondArray::from(vec![ten]).with_timezone("Europe/Paris")), 0), "_timestamptz", "{\"2024-01-01 10:00:00+00\"}",
+                "00000001 00000000 000004a0 00000001 00000001 00000008 0002b0de36ada800"),
+            (list(Arc::new(IntervalMonthDayNanoArray::from(vec![IntervalMonthDayNano::new(0, 1, 7_200_000_000_000)])), 0), "_interval", "{\"1 day 02:00:00\"}",
+                "00000001 00000000 000004a2 00000001 00000001 00000010 00000001ad274800 00000001 00000000"),
+            (list(Arc::new(BinaryArray::from_iter([Some(vec![1u8, 255]), Some(vec![]), None])), 0), "_bytea", r#"{"\\x01ff","\\x",NULL}"#,
+                "00000001 00000001 00000011 00000003 00000001 00000002 01ff 00000000 ffffffff"),
+            (list(Arc::new(StringArray::from(vec![Some("a b"), Some(""), None, Some("NULL"), Some("q\"x")])), 0), "_text", r#"{"a b","",NULL,"NULL","q\"x"}"#,
+                "00000001 00000001 00000019 00000005 00000001 00000003 612062 00000000 ffffffff 00000004 4e554c4c 00000003 712278"),
+            // (lists of one length, by their type: two dimensions)
+            (list(Arc::new(pairs), 1), "_float4", "{{1,2},{3,4}}",
+                "00000002 00000000 000002bc 00000002 00000001 00000002 00000001 00000004 3f800000 00000004 40000000 00000004 40400000 00000004 40800000"),
+        ] {
+            assert_eq!(sent(c), (name.to_string(), text.to_string(), binary.replace(' ', "")));
+        }
+    }
+
+    /// What Postgres has no type for goes as its text, as `::text` writes it, its NULLs too: a struct, a list of structs, and
+    /// a list of lists of any length.
+    #[test]
+    fn a_struct_and_an_uneven_list_go_as_their_text() {
+        use datafusion::arrow::{array::{Int32Array, ListArray, StructArray}, buffer::OffsetBuffer};
+        let numbers: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None, Some(2)]));
+        let list = |items: ArrayRef, lengths: &[usize]| -> ArrayRef {
+            Arc::new(ListArray::new(Arc::new(Field::new("item", items.data_type().clone(), true)), OffsetBuffer::from_lengths(lengths.iter().copied()), items, None))
+        };
+        let row: ArrayRef = Arc::new(StructArray::from(vec![(Arc::new(Field::new("a", DataType::Int32, true)), numbers.clone())]));
+        for (c, text) in [(row.clone(), "{'a': 1}"), (row.slice(1, 1), "{'a': NULL}"), (list(row, &[2, 1]), "[{'a': 1}, {'a': NULL}]"), (list(list(numbers, &[2, 1]), &[2]), "[[1, NULL], [2]]")] {
+            let (name, said, binary) = sent(c);
+            assert_eq!((name.as_str(), said.as_str()), ("varchar", text));
+            assert_eq!(binary, text.bytes().map(|b| format!("{b:02x}")).collect::<String>());
+        }
+    }
+
+    /// The time between two timestamps is an interval, its whole days counted as days, as Postgres's `-` answers it, however
+    /// long; and a decimal past 38 digits a numeric, in binary too.
+    #[test]
+    fn a_span_goes_as_an_interval_and_a_long_decimal_as_a_numeric() {
+        use datafusion::arrow::{array::{Decimal256Array, DurationMicrosecondArray, DurationSecondArray}, datatypes::i256};
+        for (c, text) in [
+            (Arc::new(DurationMicrosecondArray::from(vec![180_000_000_000])) as ArrayRef, "2 days 02:00:00"),
+            (Arc::new(DurationMicrosecondArray::from(vec![-90_000_000_000])), "-1 days -01:00:00"),
+            (Arc::new(DurationSecondArray::from(vec![146_097 * 86_400])), "146097 days"), // (400 years: past what nanoseconds hold)
+        ] {
+            let (name, said, _) = sent(c);
+            assert_eq!((name.as_str(), said.as_str()), ("interval", text));
+        }
+        let digits = format!("1{}", "0".repeat(39));
+        let long = Decimal256Array::from(vec![i256::from_string(&digits)]).with_precision_and_scale(40, 0).unwrap();
+        assert_eq!(sent(Arc::new(long)), ("numeric".to_string(), digits, "000100090000000003e8".to_string()));
     }
 
     #[test]
