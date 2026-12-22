@@ -553,7 +553,7 @@ pub enum Ddl {
     Replacing { name: String, then: Box<Ddl> },              // CREATE OR REPLACE MATERIALIZED VIEW: the old one dropped first (refused while another follows it)
     // `pondra apply`: views changed and those that follow them, made again together, all of them or none (`remade`). `were`: what the
     // answer of one done said they were, to put them back (`unmade`)
-    Remade { views: Vec<Ddl>, were: Option<Were> },
+    Remade { views: Vec<Ddl>, #[serde(default, skip_serializing_if = "Option::is_none")] were: Option<Were> },
     Staged { name: String, job: String, step: Step }, // CREATE OR REPLACE MATERIALIZED VIEW in steps: the new one made under `sys::next(name, job)`, then swapped in (`write::ddl_listed`)
     DetachView { name: String },                             // ALTER MATERIALIZED VIEW v DETACH: its rows stop following, and stay a table
     SuspendView { name: String, suspended: bool },            // ALTER MATERIALIZED VIEW v SUSPEND | RESUME: one that runs its query again holds still (M17)
@@ -1660,7 +1660,7 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
         made_from(lake, &name, "replace", &[]).await?;
     }
     crate::facts::measures_checked(lake, &sql).await?; // (a view with measures: its shape, and each join onto a key: ADR-065 §3)
-    let df = view_planned(lake, &sql, scope).await.context(if external { "reading its files" } else { "the view's query" })?;
+    let df = view_planned(lake, &sql, if external { "reading its files" } else { "the view's query" }, scope).await?;
     crate::friendly::planned_twice(df.schema().fields().iter().map(|f| f.name().as_str()))?; // (its columns: one of each name)
     let facts = crate::facts::settled(lake, &name, &sql, df.schema(), facts, replace).await?; // (its key facts: `facts.rs`)
     let (authored, unkept) = match text {
@@ -1702,11 +1702,12 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
     })
 }
 
-/// A view's query, planned: refused where it can't be. (Kept as written: macros are read when it is used.)
-async fn view_planned(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<datafusion::prelude::DataFrame> {
+/// A view's query, planned: refused, saying what was being done, where it can't be. (Kept as written: macros are read when it is
+/// used.)
+async fn view_planned(lake: &Lake, sql: &str, doing: &'static str, scope: &crate::rights::Scope) -> Result<datafusion::prelude::DataFrame> {
     let expanded = crate::routines::expand(lake, sql, scope).await?;
     let planned = crate::sys::planned(&expanded)?;
-    crate::engine::sql(&crate::query::session_for(lake, &planned, "", None, scope).await?, &planned).await
+    Ok(crate::engine::sql(&crate::query::session_for(lake, &planned, "", None, scope).await?, &planned).await.context(doing)?)
 }
 
 /// `DROP TABLE`: the table leaves the catalog at once. Refused while a view or task reads it or it
@@ -4864,7 +4865,7 @@ async fn remakes(lake: &Lake, d: &Ddl, name: &str, names: &[String], by: &crate:
                 then => replace_checks(lake, name, then, &said, by).await,
             }
         }
-        Ddl::CreateView { sql, .. } if !waits(sql) => view_planned(lake, sql, &by.scope).await.map(drop),
+        Ddl::CreateView { sql, .. } if !waits(sql) => view_planned(lake, sql, "the view's query", &by.scope).await.map(drop),
         _ => Ok(()),
     }
 }
