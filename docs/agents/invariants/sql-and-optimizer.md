@@ -162,7 +162,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    20 queries with one 0.99x in all, none slower past the A/A band; of TPC-H only q20's plan changes, and TPC-DS's 99
    answers are the same (`logs/round36/keys-below-2026-11-02.txt`). Not on a spread query's slices as they are
    planned; `KeysBelow::in_step` takes a shuffled query's step's own plan, whose exchanges are its leaves.
-   `cargo test --lib keys_below::`
+   A join built in parts from a whole table, with no `KeysExec` on its probe side, is given a filter that holds nothing
+   (`idle_keys.rs`, the next rule): its own would be a `CASE` over the partitions, which no scan can skip by, and every
+   partition would wait for the others to make it (TPC-H q9: 157 ms with it, 124 without, from memory). A build side with
+   a filter, or one collected whole, keeps its own.
+   `cargo test --lib keys_below::`, `cargo test --lib idle_keys::`
 438. **An OR of ranges of one column that meet is one range** (`or_ranges.rs`): `(q >= 1 AND q <= 11) OR (q >= 10 AND
    q <= 20) OR (q >= 20 AND q <= 30)` is `q >= 1 AND q <= 30`, two comparisons a row instead of six and no ORs.
    DataFusion derives such ORs for a scan from a query's ORed conditions (TPC-H q19, TPC-DS q13, q48, q85) and works
