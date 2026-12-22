@@ -407,7 +407,7 @@ impl Refusal {
 /// again (audit 12-22 H2). A leader that was never reached wrote nothing, and the call's own error says so.
 pub async fn ask_leader(node: &crate::node_state::NodeState, to: &str, write: calls::Call, producer: impl FnOnce() -> String) -> Result<calls::Reply> {
     let answer = match calls::call(node, to, write).await {
-        Err(e) if calls::unreached(node, &e) => return Err(e),
+        Err(e) if calls::unsent(node, &e) => return Err(e),
         Err(e) => Err(e),
         // (a node's own refusal names its SQLSTATE, or is a 503 made before the write ran; 502 and 504 are a proxy's)
         Ok(r) if matches!(r.status, 502 | 504) && r.sqlstate.is_none() => Err(anyhow!("HTTP status {}", r.status)),
