@@ -23,6 +23,23 @@ def newest_image(dumps):
     return dumps
 
 
+def live_bytes(path):
+    """A dump's live bytes as sampled: the total line under its header."""
+    with open(path, errors="replace") as f:
+        m = re.search(r"t\*: \d+: (\d+)", f.readline() + f.readline())
+    return int(m[1]) if m else 0
+
+
+def under_load(folder, dumps):
+    """`dumps` without those of the node's stop, at the end: its caches are gone by then, so a diff against one shows
+    a heap that shrank, whatever grew. (Such a dump's live bytes are far under the run's: half the median.)"""
+    sizes = [live_bytes(os.path.join(folder, d[1])) for d in dumps]
+    end = len(dumps)
+    while end > 2 and sizes[end - 1] < sorted(sizes)[len(sizes) // 2] / 2:
+        end -= 1
+    return dumps[:end]
+
+
 def dumps_by_pid(folder):
     """{pid: (interval dumps sorted by seq, final dump or None)}, each dump as (seq, name, mtime)."""
     intervals, finals = {}, {}
@@ -98,8 +115,9 @@ def main():
     shutil.copy2(a.bin, Path(a.out, "pondra"))
     jeprof = a.jeprof or make_jeprof(a.out)
     for pid, (intervals, final) in pids.items():
-        kept = newest_image(intervals)
-        left = len(intervals) - len(kept)
+        image = newest_image(intervals)
+        left = len(intervals) - len(image)
+        kept = under_load(a.dumps, image)
         note = f"; restarted in place: {left} older dumps left out" if left else ""
         # The copies: evenly spaced over the newest run, with its base (a fifth in) and its last.
         picks = ({round(i * (len(kept) - 1) / max(a.keep - 1, 1)) for i in range(a.keep)}
