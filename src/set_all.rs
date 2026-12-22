@@ -58,7 +58,7 @@ impl AnalyzerRule for SetsAll {
     fn name(&self) -> &str { "pondra_sets_all" }
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up_with_subqueries(|plan| match plan {
+        crate::optimize::plans_told(plan, &mut |plan| match plan {
             LogicalPlan::Join(j) if counted(&j) => numbered(j).map(Transformed::yes),
             plan => Ok(Transformed::no(plan)),
         })

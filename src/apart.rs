@@ -53,7 +53,7 @@ fn around(plan: LogicalPlan, picks: Picks, run: Run<'_>) -> Result<Transformed<L
     })?;
     let mut out = run(rest.data)?;
     for (_, step) in &mut held {
-        let sides = std::mem::take(step).map_children(|side| around(side, picks, run))?;
+        let sides = crate::optimize::inputs_mapped(std::mem::take(step), &mut |side| around(side, picks, run))?;
         out.transformed |= sides.transformed;
         *step = sides.data;
     }
