@@ -72,9 +72,15 @@ pub(crate) struct OfferExec {
 /// `top` with `filter` offered to its scans (pushed down once, by DataFusion's own rule, under `config`), read once
 /// it is complete when `wait` is given (at most that long).
 pub(crate) fn offered(top: Arc<dyn ExecutionPlan>, filter: Arc<DynamicFilterPhysicalExpr>, wait: Option<std::time::Duration>, config: &datafusion::common::config::ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-    use datafusion::physical_optimizer::PhysicalOptimizerRule;
     let offer: Arc<dyn ExecutionPlan> = Arc::new(OfferExec { input: top, filter, wait });
-    Ok(crate::same_names::Unmixed::post().optimize(offer, config)?)
+    pushed(offer, config)
+}
+
+/// A step's plan with its joins' filters pushed down to its scans, once its rules have run: by DataFusion's own rule, as
+/// one node's rules push its joins' (`optimize::physical_rules`), and what they do to the filters that came down.
+pub(crate) fn pushed(top: Arc<dyn ExecutionPlan>, config: &datafusion::common::config::ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    Ok(crate::nans::NanBounds.optimize(crate::same_names::Unmixed::post().optimize(top, config)?, config)?)
 }
 
 impl DisplayAs for OfferExec {
