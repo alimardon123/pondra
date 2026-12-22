@@ -574,7 +574,18 @@ pub async fn schema_of(state: &SessionState, spec: &Spec, found: &[Found]) -> Re
     let format = file_format(spec, state)?;
     let store = found.first().context("no files")?.store.clone();
     let first: Vec<ObjectMeta> = found.iter().take(if spec.format == "parquet" { usize::MAX } else { 16 }).map(|f| f.object.clone()).collect();
-    inferred(format.as_ref(), state, &store, &first).await.with_context(|| format!("reading {}", spec.urls.join(", ")))
+    let schema = inferred(format.as_ref(), state, &store, &first).await.with_context(|| format!("reading {}", spec.urls.join(", ")))?;
+    Ok(if matches!(spec.format.as_str(), "csv" | "json") { blanks_as_text(schema) } else { schema })
+}
+
+/// A column the sample found only blanks or nulls in, as text: Arrow's CSV reader gives NULL for every value of a `Null` column,
+/// whatever it holds, and its JSON reader refuses the first one that isn't null.
+fn blanks_as_text(s: SchemaRef) -> SchemaRef {
+    if !s.fields().iter().any(|f| *f.data_type() == DataType::Null) {
+        return s;
+    }
+    let text = |f: &FieldRef| if *f.data_type() == DataType::Null { Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8)) } else { f.clone() };
+    Arc::new(Schema::new_with_metadata(s.fields().iter().map(text).collect::<Vec<_>>(), s.metadata().clone()))
 }
 
 /// The files' columns; files whose notes differ (pandas' metadata, each file's own) merged without them.
@@ -902,6 +913,33 @@ mod tests {
         let (columns, files) = files_table(&ctx.state(), spec, None, &[], None, |_| None).await?;
         let schema = crate::answer::schema(&columns)?;
         Ok(read(ctx, &files.iter().collect::<Vec<_>>(), &schema, spec).await?.collect().await?)
+    }
+
+    /// A column the sample found only blanks (CSV) or nulls (JSON) in is text, so a value after the sample is read, not NULL.
+    #[tokio::test]
+    async fn what_comes_after_the_sample_is_read() {
+        use datafusion::arrow::array::StringArray;
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (mut csv, mut json) = (String::from("id,late\n"), String::new());
+        for i in 1..=1500 {
+            csv.push_str(&format!("{i},\n"));
+            json.push_str(&format!("{{\"id\": {i}, \"late\": null}}\n"));
+        }
+        csv.push_str("1500,zz\n");
+        json.push_str("{\"id\": 1500, \"late\": \"zz\"}\n");
+        store.put(&Path::from("l/late.csv"), PutPayload::from(bytes::Bytes::from(csv))).await.unwrap();
+        store.put(&Path::from("l/late.json"), PutPayload::from(bytes::Bytes::from(json))).await.unwrap();
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
+        for (name, format) in [("late.csv", "csv"), ("late.json", "json")] {
+            let spec = Spec { urls: vec![format!("mem:///l/{name}")], format: format.to_string(), options: BTreeMap::new() };
+            let mut seen: Vec<String> = vec![];
+            for b in read_all(&ctx, &spec).await.unwrap() {
+                let late = b.column_by_name("late").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
+                seen.extend((0..late.len()).filter(|&i| late.is_valid(i)).map(|i| late.value(i).to_string()));
+            }
+            assert_eq!(seen, ["zz"], "{name}");
+        }
     }
 
     /// A file whose name holds `%`, `#`, `?`, `[` or `*` is read by that name: a listed file's URL is read as the file, not
