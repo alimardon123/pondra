@@ -256,6 +256,7 @@ set engine
 set_all engine
 shares engine # (a share's and a recipient's records, their statements and their upkeep: the lake's, as users' providers; the door and the client are the sharing extension's)
 join_filters engine
+idle_keys engine
 place engine
 skew engine
 spill engine
