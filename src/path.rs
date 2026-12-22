@@ -269,34 +269,91 @@ fn printed(text: &str, was: &str, places: Places) -> Places {
     }
 }
 
-/// Stored views' queries as Postgres shows them to a session whose path hasn't public: what they name of public, which they are
-/// stored without, said `public.t`. pg_dump reads them so, and what restores its dump has no path either. `routines`
-/// and `types`: public's, by which one's name is told from a function of the engine's.
+/// The schemas a session's bare names are looked for in, in order, as Postgres's catalog reads a path: its temporary tables' and
+/// `pg_catalog`, which it searches unasked, then the path's own (`schemas_here`). By it alone the catalog shows a name with its
+/// schema or without (`hidden`), whatever the name is of: a relation, a sequence in `nextval`, a function, a type.
+pub(crate) struct Visible {
+    pub(crate) schemas: Vec<String>,
+    behind: HashSet<(Fam, String, String)>, // (by schema and name, what an earlier schema has another of the name of)
+}
+
+impl Visible {
+    /// `all`: what the lake has, each of its family, by schema and name.
+    pub(crate) fn new<'a>(schemas: Vec<String>, all: impl Iterator<Item = (Fam, &'a str, &'a str)>) -> Visible {
+        let on: Vec<(Fam, &str, &str)> = all.filter(|(_, schema, _)| schemas.iter().any(|s| s == schema)).collect();
+        if on.windows(2).all(|two| two[0].1 == two[1].1) {
+            return Visible { schemas, behind: HashSet::new() }; // (all in one schema, as most lakes have it: nothing comes before)
+        }
+        let there: HashSet<(Fam, &str, &str)> = on.iter().copied().collect();
+        let hides = |fam: Fam, schema: &str, name: &str| schemas.iter().take_while(|s| *s != schema).any(|s| there.contains(&(fam, s.as_str(), name)));
+        let behind = on.iter().filter(|(fam, schema, name)| hides(*fam, schema, name)).map(|(fam, schema, name)| (*fam, schema.to_string(), name.to_string())).collect();
+        Visible { schemas, behind }
+    }
+
+    /// Does the name alone not read as `schema`'s: that is off the path, or an earlier one has one of the name?
+    pub(crate) fn hidden(&self, fam: Fam, schema: &str, name: &str) -> bool {
+        self.off(schema) || !self.behind.is_empty() && self.behind.contains(&(fam, schema.to_string(), name.to_string()))
+    }
+
+    /// The name as SQL says it: with its schema where it alone doesn't read as it.
+    pub(crate) fn said(&self, fam: Fam, schema: &str, name: &str) -> String {
+        match self.hidden(fam, schema, name) {
+            true => crate::objects::name_sql(&format!("{schema}.{name}")),
+            false => crate::objects::ident(name),
+        }
+    }
+
+    fn off(&self, schema: &str) -> bool { !self.schemas.iter().any(|s| s == schema) }
+}
+
+/// Stored texts (a view's query, a DEFAULT, a CHECK, an index's key, a function's RETURN) as Postgres shows them to a session some
+/// of public's names are hidden from (`Visible`): what they name of public, which they are stored without, said `public.t` where it is
+/// hidden. pg_dump reads them so, and what restores its dump has no path either: so they are in Postgres's words too
+/// (`pg_casts::in_postgres`). `routines` and `types`: public's, by which one's name is told from a function of the engine's.
 pub(crate) struct Whole<'a> {
     path: Path,
     skip: HashSet<String>,
     world: World,
+    visible: &'a Visible,
     scope: &'a Scope,
 }
 
 impl<'a> Whole<'a> {
-    pub(crate) fn new(lake: &Lake, routines: impl Iterator<Item = String>, types: impl Iterator<Item = String>, scope: &'a Scope) -> Whole<'a> {
+    /// None: every name of public's reads as it alone, so each text is shown as it is stored.
+    pub(crate) fn new(lake: &Lake, visible: &'a Visible, routines: impl Iterator<Item = String>, types: impl Iterator<Item = String>, scope: &'a Scope) -> Option<Whole<'a>> {
+        if !visible.off(PUBLIC) && !visible.behind.iter().any(|(_, schema, _)| schema == PUBLIC) {
+            return None;
+        }
         let path = Path::plain(&lake_name(lake));
         let names = routines.map(|n| (Fam::Routine, n)).chain(types.map(|n| (Fam::Type, n))).map(|(fam, n)| (fam, path.here.clone(), n)).collect();
-        Whole { skip: HashSet::new(), world: World { names, ..World::default() }, path, scope }
+        Some(Whole { skip: HashSet::new(), world: World { names, ..World::default() }, path, visible, scope })
     }
 
-    /// `sql` said so; as it is where nothing in it is public's, or where it isn't read.
-    pub(crate) fn said(&self, sql: &str) -> String {
+    /// The query `sql` said so; as it is where nothing in it changes, or where it isn't read. `own`: the session's own, which reads
+    /// its temporary tables before public's, as no stored one does.
+    pub(crate) fn said(&self, sql: &str, own: bool) -> String {
         let Some((mut stmts, _)) = parse_text(sql) else { return sql.to_string() };
-        let mut walk = Walk { whole: true, view: true, ..Walk::new(&self.path, &self.skip, Some(&self.world), self.scope) };
+        let mut walk = Walk { whole: Some(self.visible), view: true, ..Walk::new(&self.path, &self.skip, Some(&self.world), self.scope) };
+        if !own {
+            walk.no_session();
+        }
+        let mut reworded = false;
         for s in stmts.iter_mut() {
             let _ = crate::walk::visit_mut(s, &mut walk);
+            reworded |= crate::pg_casts::in_postgres(s);
         }
         match &stmts[..] {
-            [one] if walk.changed => crate::text::sql(one),
+            [one] if walk.changed || reworded => crate::text::sql(one),
             _ => sql.to_string(),
         }
+    }
+
+    /// The expression `e` said so. One with no call, no cast and no subquery names nothing, and isn't read.
+    pub(crate) fn expr(&self, e: &str) -> String {
+        if !e.contains('(') && !e.contains("::") {
+            return e.to_string();
+        }
+        self.said(&format!("SELECT {e}"), false).strip_prefix("SELECT ").unwrap_or(e).to_string()
     }
 }
 
@@ -746,7 +803,7 @@ struct Walk<'a> {
     wanted: Vec<(Fam, Vec<String>)>, // (each name met, in its parts)
     changed: bool,
     view: bool,               // inside a stored view's query: its current_* stay, worked out as each reader reads it (`currents`)
-    whole: bool,              // this lake's public is written too, which a name is otherwise without (`Whole`)
+    whole: Option<&'a Visible>, // this lake's public is written too where it is hidden, which a name is otherwise without (`Whole`)
 }
 
 /// A query's WITH, as the walk goes through it: its names, and how many of its queries are behind. A name is a table's still in its own
@@ -771,7 +828,7 @@ impl<'a> Walk<'a> {
         let (tables, views) = crate::temp::listed();
         let sent = crate::query::SENT.try_with(|t| t.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()).unwrap_or_default();
         let temp = tables.into_iter().map(|(n, _)| n).chain(views.into_iter().map(|(n, _)| n)).chain(sent).collect();
-        Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, view: false, whole: false }
+        Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, view: false, whole: None }
     }
 
     /// For what a session didn't write, which reads nothing of the session's own.
@@ -783,10 +840,10 @@ impl<'a> Walk<'a> {
     /// The parts to write in front of a name (`resolve`), if any.
     fn prefix(&self, w: &World, fam: Fam, parts: &[String], creating: bool) -> Option<Vec<String>> {
         let prefix = resolve(self.path, w, fam, parts, creating)?;
-        match (prefix.is_empty(), self.whole) {
-            (true, true) => Some(vec![PUBLIC.to_string()]),
-            (true, false) => None,
-            _ => Some(prefix),
+        let hidden = |visible: &Visible| parts.last().is_some_and(|n| visible.hidden(fam, PUBLIC, n));
+        match prefix.is_empty() {
+            true => self.whole.is_some_and(hidden).then(|| vec![PUBLIC.to_string()]),
+            false => Some(prefix),
         }
     }
 
@@ -806,7 +863,7 @@ impl<'a> Walk<'a> {
         if name.0.iter().any(|p| p.as_ident().is_some_and(|i| i.quote_style == Some('\''))) {
             return false; // ('data/x.csv': a file, as DuckDB reads it: `ext.rs`)
         }
-        let Some(parts) = name.0.iter().map(|p| p.as_ident().map(crate::text::ident)).collect::<Option<Vec<String>>>() else { return false };
+        let Some(mut parts) = name.0.iter().map(|p| p.as_ident().map(crate::text::ident)).collect::<Option<Vec<String>>>() else { return false };
         if self.free(&parts, fam) {
             return false;
         }
@@ -814,6 +871,12 @@ impl<'a> Walk<'a> {
             self.wanted.push((fam, parts));
             return false;
         };
+        if self.whole.is_some() && parts.len() == 3 && parts[0] == self.path.here {
+            // (`lake.public.t`: the lake's own name goes, which no other database has)
+            name.0.remove(0);
+            parts.remove(0);
+            self.changed = true;
+        }
         let Some(prefix) = self.prefix(w, fam, &parts, creating) else { return false };
         name.0.splice(0..0, prefix.iter().map(|p| part(p)));
         self.changed = true;
@@ -1334,6 +1397,57 @@ mod tests {
             ("SELECT nextval('s'::regclass), currval('s')", "SELECT nextval('crm.s'::REGCLASS), currval('crm.s')"),
         ] {
             assert_eq!(rewrite(&crm, &has, sql), said);
+        }
+    }
+
+    /// What a stored text names of public is said in full to a session it is hidden from, and only that: with no path, all of it, and with
+    /// crm first, what crm has one of the name of. As Postgres 16 says the same views (which takes `crm.` off too, where crm is first).
+    #[test]
+    fn a_stored_text_says_in_full_what_the_path_hides() {
+        let scope = Scope::nothing();
+        let has = [(Fam::Relation, "public", "t"), (Fam::Relation, "crm", "t"), (Fam::Relation, "public", "u"), (Fam::Routine, "public", "twice"), (Fam::Routine, "crm", "twice"),
+            (Fam::Routine, "public", "bigs"), (Fam::Type, "public", "t")];
+        let said = |schemas: &[&str], sql: &str| {
+            let visible = Visible::new(schemas.iter().map(|s| s.to_string()).collect(), has.iter().copied());
+            let world = world(&[(Fam::Routine, "lake", "twice"), (Fam::Routine, "lake", "bigs")], &[]);
+            Whole { path: Path::plain("lake"), skip: HashSet::new(), world, visible: &visible, scope: &scope }.said(sql, false)
+        };
+        for (sql, none, crm_first) in [
+            ("SELECT twice(id) FROM t", "SELECT public.twice(id) FROM public.t", "SELECT public.twice(id) FROM public.t"),
+            ("SELECT id FROM bigs(3), u", "SELECT id FROM public.bigs(3), public.u", "SELECT id FROM bigs(3), u"),
+            ("SELECT id FROM u WHERE id IN (SELECT max(id) FROM t)", "SELECT id FROM public.u WHERE id IN (SELECT max(id) FROM public.t)", "SELECT id FROM u WHERE id IN (SELECT max(id) FROM public.t)"),
+            ("WITH t AS (SELECT * FROM t) SELECT id FROM t", "WITH t AS (SELECT * FROM public.t) SELECT id FROM t", "WITH t AS (SELECT * FROM public.t) SELECT id FROM t"),
+            ("SELECT crm.twice(id) FROM crm.t", "SELECT crm.twice(id) FROM crm.t", "SELECT crm.twice(id) FROM crm.t"),
+            ("SELECT id FROM lake.public.u, lake.crm.t", "SELECT id FROM public.u, crm.t", "SELECT id FROM public.u, crm.t"),
+            ("SELECT nextval('u')", "SELECT nextval('public.u')", "SELECT nextval('u')"),
+            ("SELECT id FROM u WHERE m <> 'sad'::VARCHAR", "SELECT id FROM public.u WHERE m <> 'sad'", "SELECT id FROM u WHERE m <> 'sad'"),
+        ] {
+            assert_eq!([said(&[], sql), said(&["crm", "public"], sql)], [none, crm_first], "{sql}");
+        }
+        // (one with no call, no cast and no subquery is an expression that names nothing)
+        let visible = Visible::new(vec![], has.iter().copied());
+        let whole = Whole { path: Path::plain("lake"), skip: HashSet::new(), world: world(&[(Fam::Routine, "lake", "twice")], &[]), visible: &visible, scope: &scope };
+        for (e, said) in [("twice(3) + a", "public.twice(3) + a"), ("'it''s (twice)'", "'it''s (twice)'"), ("a > 0", "a > 0"), ("(SELECT max(a) FROM u)", "(SELECT max(a) FROM public.u)")] {
+            assert_eq!(whole.expr(e), said);
+        }
+    }
+
+    /// A name is its schema's alone unless an earlier schema has one of its own family by the name, and is said quoted where SQL
+    /// needs it.
+    #[test]
+    fn a_name_is_hidden_behind_its_own_familys() {
+        let has = [(Fam::Relation, "crm", "mood"), (Fam::Type, "public", "mood"), (Fam::Routine, "crm", "f"), (Fam::Routine, "public", "f"), (Fam::Type, "public", "Feel"), (Fam::Relation, "pg_temp_1", "t"), (Fam::Relation, "public", "t")];
+        let visible = |schemas: &[&str]| Visible::new(schemas.iter().map(|s| s.to_string()).collect(), has.iter().copied());
+        let (crm_first, none) = (visible(&["pg_temp_1", "crm", "public"]), visible(&["pg_temp_1"]));
+        for (fam, schema, name, first, alone) in [
+            (Fam::Type, "public", "mood", "mood", "public.mood"),
+            (Fam::Routine, "public", "f", "public.f", "public.f"),
+            (Fam::Routine, "crm", "f", "f", "crm.f"),
+            (Fam::Type, "public", "Feel", "\"Feel\"", "public.\"Feel\""),
+            (Fam::Relation, "public", "t", "public.t", "public.t"), // (a session's temporary table comes before every schema's)
+            (Fam::Relation, "pg_temp_1", "t", "t", "t"),
+        ] {
+            assert_eq!([crm_first.said(fam, schema, name), none.said(fam, schema, name)], [first, alone], "{fam:?} {schema}.{name}");
         }
     }
 

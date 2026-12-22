@@ -411,6 +411,24 @@ mod tests {
         .await
     }
 
+    /// A session's temporary table comes before public's of its name, as in Postgres: the lake's is said with its schema where that
+    /// session reads the catalog, in a view's query and by its own name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_temporary_table_hides_publics_of_its_name() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("its own orders".into())), async {
+                run(app, "CREATE TEMP TABLE orders (id BIGINT)").await.unwrap();
+                for (sql, answer) in [("SELECT pg_get_viewdef('big_orders'::regclass::oid)", &["SELECT id, amount FROM public.orders WHERE amount > 10;"][..]),
+                    ("SELECT oid::regclass, pg_table_is_visible(oid) FROM pg_class WHERE relname = 'orders' ORDER BY relnamespace = 2200", &["orders|true", "public.orders|false"][..])] {
+                    assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+                }
+            })
+            .await;
+        })
+        .await
+    }
+
     /// A sequence is read as Postgres's one row, which pg_dump writes a `setval` from: before its first value, after one, in its
     /// schema, and an identity column's; `pg_sequences` says its last value once it gave one. One that isn't there is refused, one that
     /// went with its table too, and a table is never taken for one.
