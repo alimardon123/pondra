@@ -69,7 +69,6 @@ mod asof;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
-mod null_keys;
 mod divide;
 mod div;
 mod interval_text;
