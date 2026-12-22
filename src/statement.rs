@@ -1279,10 +1279,11 @@ pub async fn routines_shown(app: &App, scope: &crate::rights::Scope) -> Result<s
 
 /// The CALL of procedure `name` (as `procedures` names it) with `args`, a JSON object of its arguments by parameter name,
 /// each written as SQL (`routines::literal`: JSON's strings, numbers, booleans, null and lists as literals, `{"sql": "…"}`
-/// as the expression it is): Pondra's SQL, which a door runs with `run_rows` (MCP's procedure tools).
+/// as the expression it is): Pondra's SQL, which a door runs with `run_rows` (MCP's procedure tools). A name and a string are
+/// an agent's words, whatever they hold: each is written so that it reads back as itself, never as more of the CALL.
 #[cfg(feature = "doors")]
 pub fn call_sql(name: &str, args: &serde_json::Value) -> Result<String> {
-    let given = args.as_object().into_iter().flatten().map(|(k, v)| Ok(format!("{k} => {}", routines::literal(v)?))).collect::<Result<Vec<_>>>()?;
+    let given = args.as_object().into_iter().flatten().map(|(k, v)| Ok(format!("{} => {}", crate::measure_query::ident(k), crate::text::print(&routines::literal(v)?)))).collect::<Result<Vec<_>>>()?;
     Ok(format!("CALL {name}({})", given.join(", ")))
 }
 
@@ -1709,6 +1710,27 @@ pub(crate) fn big(batches: &[RecordBatch]) -> bool {
 mod tests {
     use super::{in_its_language, in_language, spanned, spoken};
     use crate::codes::Places::{Lost, Sent, Tree};
+
+    /// An MCP tool's arguments are values and names of its CALL, whatever they hold: a quote after a backslash, which
+    /// sqlparser prints as it is held, ended the string, and the rest was read as SQL.
+    #[cfg(feature = "doors")]
+    #[test]
+    fn a_tools_arguments_are_only_values_of_its_call() -> anyhow::Result<()> {
+        use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
+        for held in [r"\'); DROP TABLE t; --", "a''b", "it's", "'", ""] {
+            let args = serde_json::json!({"note": held, "tags": [held], "n": -3, "To Do": 1, "x => 1); DROP TABLE t; --": null});
+            let sql = super::call_sql("shop.note_it", &args)?;
+            let stmts = Parser::parse_sql(&GenericDialect {}, &sql)?;
+            let [ast::Statement::Call(ast::Function { args: ast::FunctionArguments::List(given), .. })] = &stmts[..] else { panic!("one CALL: {sql}") };
+            let given = crate::text::args("shop.note_it", &given.args)?;
+            let mut names: Vec<&str> = given.named.iter().map(|(n, _)| n.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["To Do", "n", "note", "tags", "x => 1); DROP TABLE t; --"], "{sql}");
+            let note = given.named.iter().find(|(n, _)| n == "note").map(|(_, e)| crate::text::print(*e));
+            assert_eq!(note, Some(format!("'{}'", held.replace('\'', "''"))), "{sql}");
+        }
+        Ok(())
+    }
 
     /// A remembered answer's key holds its values exactly (`bound_key`): by name in any order, each with its type, a string
     /// that spells another set's key its own; a list, whose Debug cuts its middle, none (not remembered), nor values past

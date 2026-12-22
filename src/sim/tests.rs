@@ -36,17 +36,75 @@ async fn three(seed: u64) -> Cluster {
     c
 }
 
-/// Table `t` on `c`'s three members: 4,000 rows in four files (a file each: something to deal out), every member
-/// seeing them.
-async fn dealt_t(c: &Cluster, seed: u64) {
-    c.sql(0, "CREATE TABLE t (k BIGINT, v BIGINT)").await.unwrap();
-    for i in 0..4 {
-        c.sql(0, &format!("INSERT INTO t SELECT i, i % 7 FROM generate_series({}, {}) AS s(i)", i * 1000, i * 1000 + 999)).await.unwrap();
+/// Table `table` (`k`, `v`) on `c`'s `members`: `files` files of `rows` rows, a file each (something to deal out). The row `i` of
+/// the whole (0 up) gives `exprs` (its two columns). Every member sees all of them.
+async fn filled(c: &Cluster, seed: u64, table: &str, files: usize, rows: usize, exprs: &str, members: usize) {
+    c.sql(0, &format!("CREATE TABLE {table} (k BIGINT, v BIGINT)")).await.unwrap();
+    for f in 0..files {
+        let (from, to) = (f * rows, f * rows + rows - 1);
+        c.sql(0, &format!("INSERT INTO {table} SELECT {exprs} FROM generate_series({from}, {to}) AS s(i)")).await.unwrap();
         c.ask(0, "POST", "/tier", vec![]).await.unwrap();
     }
-    for m in 1..3 {
-        c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    for m in 0..members {
+        c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(c, m, table).await == Some((files * rows) as i64) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
+}
+
+/// Table `t` on `c`'s three members: 4,000 rows in four files (a file each: something to deal out), every member
+/// seeing them.
+async fn dealt_t(c: &Cluster, seed: u64) { filled(c, seed, "t", 4, 1000, "i, i % 7", 3).await }
+
+/// Tables `w` and `u` as well as `t` (`dealt_t`) on `c`'s three members. `w` has 5 files of 800 rows with `k` in file order over
+/// the same 0 to 3,999 as `t`, so its files' bounds are not `t`'s: `t JOIN w USING (k)` slices both by ranges of `k`, cut at the
+/// same keys (q9's shape). `u` has 9 files of 400 rows with `k` = `(i * 7919) % 3600`, so every file spans all keys: dealt by size.
+/// Its `v` is `i % 7`, never `i`, or a query naming `v` would slice it by ranges of `v`.
+async fn three_tables(c: &Cluster, seed: u64) {
+    dealt_t(c, seed).await;
+    filled(c, seed, "w", 5, 800, "i, i % 7", 3).await;
+    filled(c, seed, "u", 9, 400, "(i * 7919) % 3600, i % 7", 3).await;
+}
+
+/// The answer to `sql` from member 0 by `path` (`/sql`, with its options), which must answer 200.
+async fn answered(c: &Cluster, path: &str, sql: &str) -> serde_json::Value {
+    let (status, body) = c.ask(0, "POST", path, sql.as_bytes().to_vec()).await.unwrap();
+    assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// The `column` of the query history row whose statement ends in `-- mark`, from member 0, or none while there is none.
+async fn history(c: &Cluster, mark: &str, column: &str) -> Option<serde_json::Value> {
+    let sql = format!("SELECT {column} FROM pondra.history WHERE statement LIKE '%-- {mark}' AND statement NOT LIKE '%pondra.history%' AND nodes IS NOT NULL");
+    let a = c.sql(0, &sql).await.ok()?;
+    rows(&a).first().map(|r| r[column].clone())
+}
+
+/// The value of member 0's metric `name` (a `/metrics` line) whose reason is `reason`.
+async fn metric(c: &Cluster, name: &str, reason: &str) -> Option<f64> {
+    let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
+    let metrics = String::from_utf8_lossy(&metrics).to_string();
+    metrics.lines().find(|l| l.starts_with(name) && l.contains(&format!("reason=\"{reason}\""))).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+}
+
+/// Member 0's `pondra_shuffle_steps_rerun_total` for `reason` `lost`: the steps of a member gone that ran again.
+async fn steps_rerun(c: &Cluster) -> Option<f64> { metric(c, "pondra_shuffle_steps_rerun_total", "lost").await }
+
+/// Member 0's `pondra_shuffle_reruns_total` for `reason` `failed`: the shuffles run again whole.
+async fn reruns(c: &Cluster) -> Option<f64> { metric(c, "pondra_shuffle_reruns_total", "failed").await }
+
+/// The spans of a query's trace (`history`'s `trace`), parsed.
+fn spans(trace: &serde_json::Value) -> Vec<serde_json::Value> { serde_json::from_str(trace.as_str().unwrap()).unwrap() }
+
+/// The nodes that played member `role`'s step `step` again, as the trace says (`rerun` spans), each once.
+fn reran_on(spans: &[serde_json::Value], role: u64, step: u64) -> std::collections::BTreeSet<String> {
+    spans.iter().filter(|s| s["what"] == "rerun" && s["role"] == role && s["rerun"]["step"] == step).filter_map(|s| s["node"].as_str().map(str::to_string)).collect()
+}
+
+/// The steps of member `role`'s part that ran again, as the trace says (`rerun` spans), in order, each once.
+fn reran_steps(spans: &[serde_json::Value], role: u64) -> Vec<u64> {
+    let mut steps: Vec<u64> = spans.iter().filter(|s| s["what"] == "rerun" && s["role"] == role).filter_map(|s| s["rerun"]["step"].as_u64()).collect();
+    steps.sort_unstable();
+    steps.dedup();
+    steps
 }
 
 /// Two members: the first leads, the second follows it, and a write sent to the follower is the leader's.
@@ -663,6 +721,93 @@ async fn a_new_leader_deletes_no_file_a_followers_old_node_still_reads() {
         })
         .await
         .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
+/// A write a follower sends its leader, whose answer is lost on its way back, is told as one that may have landed (40003),
+/// never as one to send again (58030, which Postgres's clients take as passing), and it landed once: whichever way it goes
+/// there (audit 12-22 H2). With a job its client named it is 08006, and sent again it lands once.
+#[tokio::test(start_paused = true)]
+async fn a_followers_write_whose_answer_is_lost_isnt_said_to_be_safe_to_send_again() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        for m in 0..2 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears its follower", Duration::from_secs(30), || async { c.known(0).await == 2 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE a (id BIGINT, x BIGINT)").await.unwrap();
+        c.sql(0, "CREATE TABLE u (id BIGINT UNIQUE)").await.unwrap();
+        c.sql(0, "INSERT INTO a VALUES (1, 0)").await.unwrap();
+        c.until("the follower sees them", Duration::from_secs(30), || async { count(&c, 1, "a").await == Some(1) && count(&c, 1, "u").await == Some(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        for sql in ["BEGIN", "INSERT INTO a VALUES (2, 0)"] {
+            assert_eq!(c.code_in(1, "follower-01", sql).await, "ok", "seed {seed}: {sql}");
+        }
+        let mut wrong = vec![];
+        for (path, sql, landed) in [
+            ("/cluster/txn", "COMMIT", "SELECT count(*) AS n FROM a WHERE id = 2"),
+            ("/cluster/txn", "UPDATE a SET x = x + 1 WHERE id = 2 RETURNING id", "SELECT x AS n FROM a WHERE id = 2"),
+            ("/cluster/change", "UPDATE a SET x = x + 1 WHERE id = 1", "SELECT x AS n FROM a WHERE id = 1"),
+            ("/cluster/change", "MERGE INTO a USING (SELECT 3 AS id) s ON a.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (3, 0)", "SELECT count(*) AS n FROM a WHERE id = 3"),
+            ("/cluster/files", "INSERT INTO a SELECT i, 0 FROM generate_series(10, 10) AS s(i)", "SELECT count(*) AS n FROM a WHERE id = 10"),
+            ("/cluster/change", "INSERT INTO u VALUES (1)", "SELECT count(*) AS n FROM u"),
+            ("/cluster/ddl/once", "CREATE SCHEMA s", "SELECT count(*) AS n FROM information_schema.schemata WHERE schema_name = 's'"),
+        ] {
+            c.faults(1).lose_answer(path);
+            let told = c.code_in(1, "follower-01", sql).await;
+            let went = !c.faults(1).losing();
+            let once = c.until("it landed", Duration::from_secs(30), || async { c.sql(1, landed).await.is_ok_and(|a| rows(&a)[0]["n"] == 1) }).await.is_ok();
+            if (told.as_str(), went, once) != ("40003", true, true) {
+                wrong.push(format!("{sql}: told {told}, went to {path}: {went}, landed once: {once}"));
+            }
+        }
+        assert!(wrong.is_empty(), "seed {seed}: {wrong:#?}");
+        for (path, sql, n) in [
+            ("/cluster/change", "UPDATE a SET x = x + 1 WHERE id = 1", "SELECT x AS n FROM a WHERE id = 1"),
+            ("/cluster/files", "INSERT INTO a SELECT i, 2 FROM generate_series(20, 20) AS s(i)", "SELECT count(*) + 1 AS n FROM a WHERE id = 20"),
+        ] {
+            c.faults(1).lose_answer(path);
+            let named = format!("/sql?job=nightly{path}");
+            let (_, code, said) = c.ask_with(1, "POST", &named, &[], sql.as_bytes().to_vec()).await.unwrap();
+            assert_eq!((code.as_deref(), c.faults(1).losing()), (Some("08006"), false), "seed {seed}: {sql}: {}", String::from_utf8_lossy(&said));
+            assert_eq!(c.ask(1, "POST", &named, sql.as_bytes().to_vec()).await.unwrap().0, 200, "seed {seed}: {sql} again");
+            c.until(&format!("{sql} landed once"), Duration::from_secs(30), || async { c.sql(1, n).await.is_ok_and(|a| rows(&a)[0]["n"] == 2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        // (a loading door's rows for a table with a UNIQUE have a way of their own, under the producer their client named)
+        c.faults(1).lose_answer("/cluster/checked");
+        let feed = || c.ask_with(1, "POST", "/append/u?producer=feed&seq=1", &[], b"{\"id\": 7}".to_vec());
+        let (_, code, said) = feed().await.unwrap();
+        assert_eq!((code.as_deref(), c.faults(1).losing()), (Some("08006"), false), "seed {seed}: {}", String::from_utf8_lossy(&said));
+        assert_eq!(feed().await.unwrap().0, 200, "seed {seed}: the rows again");
+        c.until("they landed once", Duration::from_secs(30), || async { count(&c, 1, "u").await == Some(2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
+/// A statement that ends while no node leads is in the history once one does, whichever its node becomes: the one that
+/// claims the term or one that follows it. Each starts a node beside itself and halts, and its history went to the leader
+/// that was gone, then went with it (`history::hand`).
+#[tokio::test(start_paused = true)]
+async fn a_statement_between_two_leaders_is_in_the_history() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears all three", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "CREATE TABLE t (k BIGINT)").await.unwrap();
+        c.until("the others see it", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(0) && count(&c, 2, "t").await == Some(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(0, "SELECT 'led'").await.unwrap();
+        c.kill(0);
+        for m in [1, 2] {
+            c.sql(m, &format!("SELECT 'between leaders on {m}'")).await.unwrap_or_else(|e| panic!("seed {seed}: member {m} reads with no leader: {e}"));
+        }
+        assert!(c.role(1).await.as_deref() != Some("leader") && c.role(2).await.as_deref() != Some("leader"), "seed {seed}: no node leads yet");
+        c.until("another leads", Duration::from_secs(60), || async { c.role(1).await.as_deref() == Some("leader") || c.role(2).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let kept = "SELECT count(*) AS n, count(DISTINCT statement) AS each FROM pondra.history WHERE statement LIKE 'SELECT ''between leaders%'";
+        c.until("both statements are in the history, once each", Duration::from_secs(60), || async {
+            c.sql(1, kept).await.is_ok_and(|a| a[0]["n"] == 2 && a[0]["each"] == 2)
+        })
+        .await
+        .unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
     }
 }
 
@@ -2428,26 +2573,6 @@ async fn a_member_gone_mid_shuffle_is_stood_in_for_and_only_its_part_runs_again(
             for m in 1..3 {
                 c.until(&format!("member {m} sees the rows"), Duration::from_secs(30), || async { count(&c, m, "t").await == Some(4000) }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
             }
-            let steps_rerun = || async {
-                let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
-                let metrics = String::from_utf8_lossy(&metrics).to_string();
-                let of = |r: &str| metrics.lines().find(|l| l.starts_with("pondra_shuffle_steps_rerun_total") && l.contains(&format!("reason=\"{r}\""))).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok());
-                (of("lost"), of("failed"))
-            };
-            let reruns = || async {
-                let (_, metrics) = c.ask(0, "GET", "/metrics", vec![]).await.unwrap();
-                let metrics = String::from_utf8_lossy(&metrics).to_string();
-                let of = |r: &str| metrics.lines().find(|l| l.starts_with("pondra_shuffle_reruns_total") && l.contains(&format!("reason=\"{r}\""))).and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok());
-                (of("failed"), of("out_of_room"))
-            };
-            let history = |mark: String, column: &'static str| {
-                let c = &c;
-                async move {
-                    let sql = format!("SELECT {column} FROM pondra.history WHERE statement LIKE '%-- {mark}' AND statement NOT LIKE '%pondra.history%' AND nodes IS NOT NULL");
-                    let a = c.sql(0, &sql).await.ok()?;
-                    rows(&a).first().map(|r| r[column].clone())
-                }
-            };
             let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1";
             let here = c.sql(0, q).await.unwrap();
             // Member 2 stops as it puts the pieces of its step 1 (its second step), so its step 0's pieces went with it unless they are in the store.
@@ -2463,17 +2588,145 @@ async fn a_member_gone_mid_shuffle_is_stood_in_for_and_only_its_part_runs_again(
                 (true, true) => 1.0,
                 (false, _) => 3.0,
             };
-            assert_eq!(steps_rerun().await.0, Some(expected), "seed {seed}, {way}: the steps of the gone member that ran again on its stand-in");
-            assert_eq!(reruns().await.0, Some(0.0), "seed {seed}, {way}: the run was never given up whole");
-            c.until("the spread query's history", Duration::from_secs(30), || async { history("gone".to_string(), "trace").await.is_some_and(|t| t.is_string()) }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
-            let trace = history("gone".to_string(), "trace").await.unwrap();
-            let spans: Vec<serde_json::Value> = serde_json::from_str(trace.as_str().unwrap()).unwrap();
-            let mut reran: Vec<u64> = spans.iter().filter(|s| s["what"] == "rerun" && s["role"] == 2).filter_map(|s| s["rerun"]["step"].as_u64()).collect();
-            reran.sort();
-            reran.dedup();
+            assert_eq!(steps_rerun(&c).await, Some(expected), "seed {seed}, {way}: the steps of the gone member that ran again on its stand-in");
+            assert_eq!(reruns(&c).await, Some(0.0), "seed {seed}, {way}: the run was never given up whole");
+            c.until("the spread query's history", Duration::from_secs(30), || async { history(&c, "gone", "trace").await.is_some_and(|t| t.is_string()) }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+            let trace = history(&c, "gone", "trace").await.unwrap();
+            let spans = spans(&trace);
+            let reran = reran_steps(&spans, 2);
             assert_eq!(reran, match (stepped, in_store) { (true, false) => vec![0, 1], (true, true) => vec![1], (false, _) => vec![0, 1, 2] }, "seed {seed}, {way}: the steps of member 2's part that ran again: {trace}");
+            // Step 0 (table-only) is played in shares of the two live members with pieces on the members, so it names both; a step
+            // that reads a shuffle names one node, as does every step with pieces in the store (no shares there).
+            for &step in &reran {
+                let nodes = reran_on(&spans, 2, step);
+                let want = if step == 0 && !in_store { 2 } else { 1 };
+                assert_eq!(nodes.len(), want, "seed {seed}, {way}: step {step} of member 2's part ran again on {nodes:?}");
+            }
             println!("seed {seed}, {way}: member 2 gone mid-shuffle and stood in for by a live member; steps {reran:?} of its part ran again");
         }
+    }
+}
+
+/// A member gone mid-shuffle while the live members play its scans in shares (step 11a, `Coordinator::stand_in`): for each query
+/// below, all steps at once and one after another, member 2 stopped as it puts its first step's pieces, and on a fresh cluster as
+/// it puts its second's (each query here has two exchanges or more, so both points are reached). The answer is the one a spread
+/// query without a kill gives (`/sql?spread=0`), no shuffle runs again whole, and member 2's step 0 (table-only, so shared) runs
+/// again on both live members that play its shares. The join's two tables are read by ranges (EXPLAIN ANALYZE), or the test is
+/// worth nothing. Two virtual minutes after the first query, the live members hold no job: a share's job that nobody told to
+/// forget would stay ten minutes (`Job::stale`).
+#[tokio::test(start_paused = true)]
+async fn a_lost_members_scans_are_shared_and_every_row_counts_once() {
+    let queries = [
+        ("groups over groups", "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1"),
+        ("groups over groups of u", "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM u GROUP BY 1) GROUP BY 1 ORDER BY 1"),
+        ("a join of two ranged tables", "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM (SELECT t.k AS k, t.v + w.v AS v FROM t JOIN w USING (k)) GROUP BY 1) GROUP BY 1 ORDER BY 1"),
+        ("a union", "SELECT g % 7 AS h, sum(n) AS n, sum(s) AS t FROM (SELECT k % 1000 AS g, count(*) AS n, sum(v) AS s FROM t GROUP BY 1 UNION ALL SELECT k % 1000 AS g, count(*) AS n, sum(v) AS s FROM u GROUP BY 1) GROUP BY 1 ORDER BY 1"),
+        ("an answer every member needs", "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t WHERE v > (SELECT avg(v) FROM t) GROUP BY 1) GROUP BY 1 ORDER BY 1"),
+    ];
+    let mut first = true;
+    for seed in seeds() {
+        for (name, q) in queries {
+            for stepped in [false, true] {
+                for point in ["after_shuffle_put", "after_shuffle_step_1_put"] {
+                    let way = format!("{name}, {}, member 2 stopped at {point}", if stepped { "one step after another" } else { "all steps at once" });
+                    let c = Cluster::new(seed, 3);
+                    for m in 0..3 {
+                        if stepped {
+                            c.faults(m).step_shuffles();
+                        }
+                        c.start(m).await.unwrap();
+                    }
+                    c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+                    three_tables(&c, seed).await;
+                    let here = answered(&c, "/sql?spread=0", q).await;
+                    if name.starts_with("a join") && !stepped && point == "after_shuffle_put" {
+                        let plan = answered(&c, "/sql?spread=1", &format!("EXPLAIN ANALYZE {q}")).await.to_string();
+                        assert!(plan.contains("table=t, range=") && plan.contains("table=w, range="), "seed {seed}, {way}: both tables of the join read by ranges: {plan}");
+                    }
+                    c.faults(2).stop_at(point, 1.0);
+                    let spread = answered(&c, "/sql?spread=1", &format!("{q} -- gone")).await;
+                    assert_eq!(spread, here, "seed {seed}, {way}: the answer through the gone member, as without one");
+                    assert!(!c.up(2), "seed {seed}, {way}: member 2 was stopped at its point");
+                    assert_eq!(reruns(&c).await, Some(0.0), "seed {seed}, {way}: the run was never given up whole");
+                    c.until("the spread query's history", Duration::from_secs(30), || async { history(&c, "gone", "trace").await.is_some_and(|t| t.is_string()) }).await.unwrap_or_else(|e| panic!("seed {seed}, {way}: {e}"));
+                    let trace = history(&c, "gone", "trace").await.unwrap();
+                    let spans = spans(&trace);
+                    let step0 = reran_on(&spans, 2, 0);
+                    assert_eq!(step0, std::collections::BTreeSet::from([c.name(0).to_string(), c.name(1).to_string()]), "seed {seed}, {way}: step 0 of member 2's part ran again on the two members that play its shares: {trace}");
+                    if std::mem::take(&mut first) {
+                        tokio::time::sleep(Duration::from_secs(120)).await;
+                        for m in 0..2 {
+                            let held = crate::spmd::jobs_here(&c.lake(m).expect("a live member's lake"));
+                            assert!(held.is_empty(), "seed {seed}, {way}: member {m} holds jobs two minutes on: {held:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A ranking below a shuffle keeps one stand-in: its rows are kept by their order, which a dealing of the scans over several members
+/// would change, so none of the lost member's steps is played in shares (`Job::shareable`). Every step of its part names one node.
+#[tokio::test(start_paused = true)]
+async fn a_ranking_below_a_shuffle_keeps_one_stand_in() {
+    let q = "SELECT k, count(*) AS n FROM (SELECT k, row_number() OVER (PARTITION BY k % 10 ORDER BY v) AS r FROM u) WHERE r <= 3 GROUP BY k ORDER BY k";
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        for m in 0..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears both its members", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        filled(&c, seed, "u", 9, 400, "(i * 7919) % 3600, i % 7", 3).await;
+        c.faults(2).stop_at("after_shuffle_step_1_put", 1.0);
+        let got = answered(&c, "/sql?spread=1", &format!("{q} -- ranked")).await;
+        let counted: i64 = rows(&got).iter().filter_map(|r| r["n"].as_i64()).sum();
+        assert_eq!(counted, 30, "seed {seed}: 30 rows counted in all: {got}");
+        assert!(!c.up(2), "seed {seed}: member 2 was stopped at its point");
+        c.until("the ranked query's history", Duration::from_secs(30), || async { history(&c, "ranked", "trace").await.is_some_and(|t| t.is_string()) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let trace = history(&c, "ranked", "trace").await.unwrap();
+        let spans = spans(&trace);
+        let steps = reran_steps(&spans, 2);
+        assert!(!steps.is_empty(), "seed {seed}: member 2's steps ran again: {trace}");
+        for step in steps {
+            assert_eq!(reran_on(&spans, 2, step).len(), 1, "seed {seed}: step {step} of member 2's part names one node: {trace}");
+        }
+    }
+}
+
+/// One of four members gone mid-shuffle, its scans shared by the three live ones: groups over groups of eight files gives the answer
+/// a spread query without a kill gives, and its step 0 runs again on the three live members. In a run of its own, a second member is
+/// gone at its second step's pieces as well: the answer is still the same (the run may be given up and run again).
+#[tokio::test(start_paused = true)]
+async fn one_of_four_lost_and_every_row_counts_once() {
+    let q = "SELECT s % 7 AS g, count(*) AS n, sum(s) AS t FROM (SELECT k % 1000 AS k, sum(v) AS s FROM t GROUP BY 1) GROUP BY 1 ORDER BY 1";
+    for seed in seeds() {
+        let c = Cluster::new(seed, 4);
+        for m in 0..4 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears its members", Duration::from_secs(30), || async { c.known(0).await == 4 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        filled(&c, seed, "t", 8, 500, "i, i % 7", 4).await;
+        let here = answered(&c, "/sql?spread=0", q).await;
+        c.faults(2).stop_at("after_shuffle_put", 1.0);
+        let got = answered(&c, "/sql?spread=1", &format!("{q} -- one")).await;
+        assert_eq!(got, here, "seed {seed}: one of four gone, the answer as without one");
+        assert!(!c.up(2), "seed {seed}: member 2 was stopped at its point");
+        c.until("the spread query's history", Duration::from_secs(30), || async { history(&c, "one", "trace").await.is_some_and(|t| t.is_string()) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let trace = history(&c, "one", "trace").await.unwrap();
+        let step0 = reran_on(&spans(&trace), 2, 0);
+        assert_eq!(step0, std::collections::BTreeSet::from([c.name(0).to_string(), c.name(1).to_string(), c.name(3).to_string()]), "seed {seed}: step 0 of member 2's part ran again on the three live members: {trace}");
+        let c = Cluster::new(seed, 4);
+        for m in 0..4 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader hears its members", Duration::from_secs(30), || async { c.known(0).await == 4 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        filled(&c, seed, "t", 8, 500, "i, i % 7", 4).await;
+        let here = answered(&c, "/sql?spread=0", q).await;
+        c.faults(2).stop_at("after_shuffle_put", 1.0);
+        c.faults(1).stop_at("after_shuffle_step_1_put", 1.0);
+        let got = answered(&c, "/sql?spread=1", &format!("{q} -- two")).await;
+        assert_eq!(got, here, "seed {seed}: two of four gone, the answer still the same");
     }
 }
 

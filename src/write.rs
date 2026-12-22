@@ -3049,7 +3049,10 @@ pub async fn seen_here(app: &crate::app::App) {
         }
         _ => {
             if let Ok(c) = async { r.checked()?.json::<u64>().await }.await {
-                holds(&app.lake, c, cap).await;
+                let behind = !holds(&app.lake, c, cap).await;
+                if !app.lake.node.behind.swap(behind, std::sync::atomic::Ordering::Relaxed) && behind {
+                    eprintln!("a write is in, and this node's reads don't have it after {} s: they wait for the leader's next flush past commits its stream missed", cap.as_secs());
+                }
             }
         }
     }
@@ -4134,6 +4137,21 @@ impl Request {
 }
 
 impl Request {
+    /// The producer its leader records it under, by which an answer lost is told (`log::ask_leader`): sent again under a job
+    /// its client named it lands once. Another engine's commit, a table made, or a DDL whose resend its leader wouldn't know
+    /// (`once_mark`) is one of its own.
+    fn producer(&self) -> String {
+        let job = match self {
+            Request::Files(f) => Some(f.job.clone()),
+            Request::Change(_, job, ..) => Some(job.clone()),
+            Request::Ddl(d, job) => job.clone().filter(|_| once_mark(job.as_deref(), d).is_some()),
+            Request::Txn(c) => return c.producer(),
+            Request::Flush(b) => return decode_flush(b.clone()).ok().and_then(|f| f.producer()).unwrap_or_default(),
+            Request::Table(..) | Request::Iceberg(_) | Request::Pointer(_) => None,
+        };
+        job.map_or_else(|| "txn:".into(), |job| format!("sql:{job}"))
+    }
+
     /// The request an older leader takes, when this one can't be carried out whole there: a DDL sent with its job goes
     /// without it (the older leader doesn't know the job, so it runs the DDL as it always did, with no mark). None: nothing older.
     pub(crate) fn older(&self) -> Option<Request> {
@@ -4698,7 +4716,7 @@ async fn post_as(node: &NodeState, addr: &str, r: &Request, user: Option<String>
     if let Some(user) = user {
         call = call.as_user(user);
     }
-    let res = crate::calls::call(node, addr, call).await?;
+    let res = crate::log::ask_leader(node, addr, call, || r.producer()).await?;
     if res.status == 401 {
         bail!("the leader at {addr} asks for a sign-in: set PONDRA_TOKEN to one of the lake's tokens ({})", res.text().await?);
     }

@@ -85,14 +85,17 @@ def environment():
 
 def pondra(bin, *args, timeout=1200):
     """`pondra …` with no node running: (exit code, standard output, standard error). One still running after
-    `timeout` seconds is stopped, and answers exit code -1 with what it had said by then: the check that ran it
+    `timeout` seconds is stopped, with the `pondra lead` it may have started (which holds its pipes, so waiting for the
+    first alone could wait for good), and answers exit code -1 with what it had said by then: the check that ran it
     fails with those words, and the checks after it run."""
+    p = subprocess.Popen([bin, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment(), start_new_session=True)
     try:
-        r = subprocess.run([bin, *args], capture_output=True, text=True, timeout=timeout, env=environment())
-    except subprocess.TimeoutExpired as e:
-        said = lambda b: (b or b"").decode(errors="replace") if isinstance(b, bytes) else (b or "")  # (bytes, whatever `text` says)
-        return -1, said(e.stdout), said(e.stderr) + f"\n(still running after {timeout} s: stopped)"
-    return r.returncode, r.stdout, r.stderr
+        out, err = p.communicate(timeout=timeout)
+        return p.returncode, out, err
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, err = p.communicate()
+        return -1, out, err + f"\n(still running after {timeout} s: stopped)"
 
 
 def printed(out):

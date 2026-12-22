@@ -214,7 +214,7 @@ statement ok
 CREATE TABLE trunk (id INT PRIMARY KEY)
 
 statement ok
-CREATE TABLE branch (id INT PRIMARY KEY, trunk INT REFERENCES trunk (id))
+CREATE TABLE branch (id INT PRIMARY KEY, trunk INT REFERENCES trunk (id) NOT ENFORCED)
 
 statement ok
 CREATE TABLE leaf (id INT, branch INT REFERENCES branch (id) NOT ENFORCED)
