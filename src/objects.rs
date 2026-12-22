@@ -641,7 +641,7 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     }
     if let Some(jn) = &v.join {
         with.push("join = 'streams'".into());
-        with.extend((!jn.time.is_empty()).then(|| format!("time = {}", literal(&jn.time.join(", ")))));
+        with.extend((!jn.time.is_empty()).then(|| format!("time = {}", literal(&crate::text::list_of(&jn.time)))));
         with.extend(jn.within_secs.map(|w| format!("within_secs = {w}")));
     }
     // (a history view: its key in its list and SCD type 2 (M10), its deletes' condition taken back out of its query)

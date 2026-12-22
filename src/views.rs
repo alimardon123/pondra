@@ -613,7 +613,7 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
     ensure!(history.is_some() || newest.is_some() || (!kv.contains_key("sequence_by") && !kv.contains_key("delete_when")), "sequence_by and delete_when go with a key: CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …");
     let mut lag_secs = time("lag")?.filter(|&s| s > 0); // (retired, `retired`: a view's DDL from another node may still say it, as it may say refresh, which is read past: the way is chosen, M17)
     // (`SCHEDULE '…'` and `AFTER …`, read before AS: `view_clauses.rs`)
-    let mut moves = crate::rerun::Moves { cron: None, after: kv.get("after").map(|a| a.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()).unwrap_or_default() };
+    let mut moves = crate::rerun::Moves { cron: None, after: kv.get("after").map(|a| crate::text::names(a)).unwrap_or_default() };
     if let Some(text) = kv.get("schedule") {
         ensure!(lag_secs.is_none(), "SCHEDULE and lag say the same: give SCHEDULE '…' alone");
         match crate::runs::every(text).map_err(|e| coded("22023", format!("SCHEDULE {}: {e:#}", crate::text::literal(text))))? {

@@ -59,12 +59,13 @@ pub fn parts(name: &str) -> Vec<String> {
 pub fn database(name: &str) -> String { name.trim_matches('"').to_lowercase() }
 
 /// A list's items as written, `text` cut at its commas: not at one in a quoted name (`"Reg,ion"`) or in parentheses
-/// (`bucket(16, id)`). Trimmed, the empty ones left out. A quote inside a name (`5" pipe`) opens none.
+/// (`bucket(16, id)`). Trimmed, the empty ones left out. A quote inside a name (`5" pipe`) opens none, nor does one that
+/// nothing closes (`"5in, id`).
 pub fn items(text: &str) -> Vec<&str> {
     let (mut out, mut from, mut depth, mut quoted, mut starts) = (vec![], 0, 0i32, false, true);
     for (i, c) in text.char_indices() {
         match c {
-            '"' if quoted || starts => quoted = !quoted, // (a doubled one closes and opens again: `starts` is kept)
+            '"' if quoted || (starts && text[i + 1..].contains('"')) => quoted = !quoted, // (a doubled one closes and opens again: `starts` is kept)
             _ if quoted || c.is_whitespace() => {}
             ',' if depth <= 0 => {
                 out.push(&text[from..i]);
@@ -1585,6 +1586,7 @@ mod tests {
     #[test]
     fn a_list_of_names_is_cut_between_them() {
         assert_eq!(items("a, \"Reg,ion\", bucket(4, \"Id, x\"),, 5\" pipe, \"x\"\",y\":max"), ["a", "\"Reg,ion\"", "bucket(4, \"Id, x\")", "5\" pipe", "\"x\"\",y\":max"]);
+        assert_eq!(items("\"5in, id"), ["\"5in", "id"], "a quote nothing closes opens none");
         assert!(items(" , ").is_empty() && names("").is_empty());
         assert_eq!(names("Order Date, \"a\"\"b\", x\""), ["Order Date", "a\"b", "x\""]);
         let odd: Vec<String> = ["day", "Order Date", "Reg,ion", "a\"b", " x", "f(y", "it's"].map(String::from).to_vec();

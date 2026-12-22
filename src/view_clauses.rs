@@ -83,7 +83,7 @@ pub(crate) fn placed(v: &mut ast::CreateView, mut place: impl FnMut(Named, &str)
     let Some(option) = options.iter_mut().find(|o| is_carried(o)) else { return };
     let Ok(mut clauses) = decoded(option) else { return };
     if let Some(after) = clauses.get_mut("after") {
-        *after = after.split(", ").map(|t| place(Named::Task, t)).collect::<Vec<_>>().join(", ");
+        *after = crate::text::list_of(&crate::text::names(after).iter().map(|t| place(Named::Task, t)).collect::<Vec<_>>());
     }
     if let Some(Ok(mut facts)) = clauses.get("facts").map(|f| serde_json::from_str::<Vec<crate::constraints::Constraint>>(f)) {
         for (table, _) in facts.iter_mut().filter_map(|f| f.references.as_mut()) {
@@ -311,7 +311,7 @@ fn moves(r: &Rest, from: usize, query: usize, clauses: &mut BTreeMap<String, Str
         return Ok(Some(at));
     }
     let tasks = items(r, at, query).into_iter().map(|(a, b)| task(&r.text(a, b))).collect::<Option<Vec<_>>>().filter(|t| !t.is_empty());
-    clauses.insert("after".into(), tasks.ok_or_else(|| wrong("AFTER names the tasks it follows"))?.join(", "));
+    clauses.insert("after".into(), crate::text::list_of(&tasks.ok_or_else(|| wrong("AFTER names the tasks it follows"))?));
     Ok(Some(at))
 }
 

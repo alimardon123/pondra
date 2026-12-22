@@ -1032,7 +1032,7 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
     }
     let cluster = list(&opts["cluster_by"]);
     if cluster != m.cluster {
-        set.push(format!("cluster_by = {}", text(&cluster.join(", "))));
+        set.push(format!("cluster_by = {}", text(&crate::text::list_of(&cluster))));
     }
     if let Some(t) = opts["ttl"].as_str().filter(|t| Some(t.to_string()) != m.ttl.as_ref().map(|(c, s)| format!("{c}:{s}"))) {
         set.push(format!("ttl = {}", text(t)));
