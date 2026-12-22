@@ -742,17 +742,20 @@ fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBat
 }
 
 /// arrow-json's writer as every answer's JSON is written: a NULL as `null` (`nulls`) or left out, and a map's every entry
-/// (`Entries`).
-fn json_writer(nulls: bool) -> arrow_json::WriterBuilder {
-    arrow_json::WriterBuilder::new().with_explicit_nulls(nulls).with_encoder_factory(Arc::new(MapEntries))
+/// (`Encoders`). A file (`file`) also writes its bytes and floats as a reader reads them back (`Encoders`).
+fn json_writer(nulls: bool, file: bool) -> arrow_json::WriterBuilder {
+    arrow_json::WriterBuilder::new().with_explicit_nulls(nulls).with_encoder_factory(Arc::new(Encoders { file }))
 }
 
-/// A map written as a JSON object of its every entry (`Entries`); arrow-json's own leaves out an entry whose value is
-/// NULL, and refuses a map whose keys aren't text.
+/// The encoders of every answer's JSON: a map written as a JSON object of its every entry (`Entries`), arrow-json's own
+/// leaving out an entry whose value is NULL and refusing a map whose keys aren't text; and, for a file, bytes and floats
+/// as `Hex` and `Floats`.
 #[derive(Debug)]
-struct MapEntries;
+struct Encoders {
+    file: bool,
+}
 
-impl arrow_json::writer::EncoderFactory for MapEntries {
+impl arrow_json::writer::EncoderFactory for Encoders {
     fn make_default_encoder<'a>(
         &self,
         field: &'a datafusion::arrow::datatypes::FieldRef,
@@ -760,9 +763,56 @@ impl arrow_json::writer::EncoderFactory for MapEntries {
         options: &'a arrow_json::writer::EncoderOptions,
     ) -> std::result::Result<Option<arrow_json::writer::NullableEncoder<'a>>, datafusion::arrow::error::ArrowError> {
         use datafusion::arrow::array::{Array, AsArray};
+        // (a file's bytes and non-finite floats: the text a reader gets back. A batch with none keeps arrow-json's encoder.)
+        if self.file && (is_bytes(array.data_type()) || !finite(array)) {
+            let shown = ArrayFormatter::try_new(array, &FormatOptions::default())?;
+            let encoder: Box<dyn arrow_json::writer::Encoder + 'a> = if is_bytes(array.data_type()) { Box::new(Hex(shown)) } else { Box::new(Floats(shown, String::new())) };
+            return Ok(Some(arrow_json::writer::NullableEncoder::new(encoder, array.nulls().cloned())));
+        }
         let Some(map) = array.as_map_opt().filter(|m| m.keys().null_count() == 0 && m.entries().null_count() == 0) else { return Ok(None) }; // (a NULL key or entry: arrow-json's refusal)
         let (keys, values) = (arrow_json::writer::make_encoder(field, map.keys().as_ref(), options)?, arrow_json::writer::make_encoder(field, map.values().as_ref(), options)?);
         Ok(Some(arrow_json::writer::NullableEncoder::new(Box::new(Entries { offsets: map.offsets().clone(), keys, values, key: vec![] }), map.nulls().cloned())))
+    }
+}
+
+/// Whether a float column has no NaN or infinity, which JSON has no number for.
+fn finite(a: &dyn datafusion::arrow::array::Array) -> bool {
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::{Float16Type, Float32Type, Float64Type};
+    match a.data_type() {
+        DataType::Float64 => a.as_primitive::<Float64Type>().values().iter().all(|v| v.is_finite()),
+        DataType::Float32 => a.as_primitive::<Float32Type>().values().iter().all(|v| v.is_finite()),
+        DataType::Float16 => a.as_primitive::<Float16Type>().values().iter().all(|v| v.is_finite()),
+        _ => true,
+    }
+}
+
+/// A file's bytes as `"\x00ff"`, the text a reader reads back as the bytes (a JSON answer keeps Arrow's bare hex).
+struct Hex<'a>(ArrayFormatter<'a>);
+
+impl arrow_json::writer::Encoder for Hex<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        use std::io::Write;
+        write!(out, "\"\\\\x{}\"", self.0.value(idx)).expect("bytes written to a Vec");
+    }
+}
+
+/// A file's float as its text, NaN, infinities as `"NaN"`, `"Infinity"` and `"-Infinity"` (Postgres's words, and `to_json`'s),
+/// else a JSON number. (`text` is kept between values, as `Entries`' key is.)
+struct Floats<'a>(ArrayFormatter<'a>, String);
+
+impl arrow_json::writer::Encoder for Floats<'_> {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        use std::fmt::Write;
+        self.1.clear();
+        write!(self.1, "{}", self.0.value(idx)).expect("a float written to a String");
+        let text = match self.1.as_str() {
+            "NaN" => "\"NaN\"",
+            "inf" => "\"Infinity\"",
+            "-inf" => "\"-Infinity\"",
+            t => t,
+        };
+        out.extend_from_slice(text.as_bytes());
     }
 }
 
@@ -801,7 +851,7 @@ impl arrow_json::writer::Encoder for Entries<'_> {
 
 /// Rows as a JSON array of objects, a NULL as `null` (`nulls`) or left out.
 fn json_array<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>, nulls: bool) -> Result<Vec<u8>> {
-    let mut w = json_writer(nulls).build::<_, arrow_json::writer::JsonArray>(Vec::new());
+    let mut w = json_writer(nulls, false).build::<_, arrow_json::writer::JsonArray>(Vec::new());
     for b in batches {
         w.write(as_text(b, true)?.as_ref())?;
     }
@@ -810,8 +860,13 @@ fn json_array<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>, nulls: boo
 }
 
 /// Rows as newline-delimited JSON, one object a line.
-pub fn json_lines<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<Vec<u8>> {
-    let mut w = json_writer(false).build::<_, arrow_json::writer::LineDelimited>(Vec::new());
+pub fn json_lines<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<Vec<u8>> { lines_of(batches, false) }
+
+/// A file's rows as newline-delimited JSON: as `json_lines`, but bytes and floats as a reader reads them back (`Encoders`).
+pub fn json_file(b: &RecordBatch) -> Result<Vec<u8>> { lines_of([b], true) }
+
+fn lines_of<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>, file: bool) -> Result<Vec<u8>> {
+    let mut w = json_writer(false, file).build::<_, arrow_json::writer::LineDelimited>(Vec::new());
     for b in batches {
         w.write(as_text(b, true)?.as_ref())?;
     }
@@ -1687,6 +1742,20 @@ mod tests {
         m.append(true).unwrap();
         let b = RecordBatch::try_from_iter([("m", Arc::new(m.finish()) as ArrayRef)]).unwrap();
         assert_eq!(text(json_lines([&b]).unwrap()), "{\"m\":{\"1\":\"x\\\"y\",\"-2\":null}}\n");
+        assert_eq!(json_file(&b).unwrap(), json_lines([&b]).unwrap());
+    }
+
+    /// A file's JSON writes bytes as `\x` text and a NaN or an infinity as its text, which a reader gets back; `json_lines`
+    /// keeps Arrow's own (bare hex, and a NaN as null).
+    #[test]
+    fn a_json_files_bytes_and_floats_read_back() {
+        use datafusion::arrow::array::BinaryArray;
+        let d = Float64Array::from(vec![Some(f64::NAN), Some(f64::NEG_INFINITY), Some(1.5), None]);
+        let bytes = BinaryArray::from(vec![Some(&[0u8, 255][..]), Some(&[][..]), None, None]);
+        let b = RecordBatch::try_from_iter([("d", Arc::new(d) as ArrayRef), ("b", Arc::new(bytes) as ArrayRef)]).unwrap();
+        let file = String::from_utf8(json_file(&b).unwrap()).unwrap();
+        assert_eq!(file, "{\"d\":\"NaN\",\"b\":\"\\\\x00ff\"}\n{\"d\":\"-Infinity\",\"b\":\"\\\\x\"}\n{\"d\":1.5}\n{}\n");
+        assert!(!String::from_utf8(json_lines([&b]).unwrap()).unwrap().contains("NaN"));
     }
 
     /// An answer's parts come back whole as they went in: rows with their schema and no `said`, or a statement's `said`
