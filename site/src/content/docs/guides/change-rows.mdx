@@ -764,7 +764,11 @@ a table here. So, unlike in Postgres, another session can still change the table
 | `ALTER TABLE` | the columns as they are now, with the snapshot's rows | the columns and rows as they are now |
 | `DROP TABLE` | nothing: refused (`42P01`). One made again under the name reads as empty, or is refused with `40001` | the same `42P01`, or the new table's rows |
 
-Run `pg_dump` while nothing drops or alters a table it reads. A stronger mode, or none, which means `ACCESS EXCLUSIVE`, is refused
+Run `pg_dump` while nothing drops or alters a table it reads. Postgres doesn't restore what it hasn't: a view or a function in SQL
+that only Pondra reads, a Python function, one with an untyped parameter or no `RETURNS`, and a foreign key to columns with no
+`PRIMARY KEY` or `UNIQUE`. Take those out of the dump.
+
+A stronger mode, or none, which means `ACCESS EXCLUSIVE`, is refused
 (`0A000`): lock the rows with `SELECT … FOR UPDATE`.
 
 Two kinds of DDL are refused (`0A000`): DDL that runs at once on a table the transaction has already written
