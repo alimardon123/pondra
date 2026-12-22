@@ -3575,10 +3575,39 @@ fn over_catalog(q: &ast::Query) -> bool {
     !found.is_empty() && found.iter().all(|theirs| *theirs)
 }
 
+/// Puts each outer column of a subquery's list that `same` pairs with one of the subquery's own as that one (`settle`), but in no
+/// query within the list: one there may name a table of its own as the outer row's is named.
+struct Same<'a> {
+    same: Vec<(&'a ast::Expr, &'a ast::Expr)>,
+    within: usize,
+}
+
+impl VisitorMut for Same<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+        self.within += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+        self.within -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+        if let Some((_, own)) = self.same.iter().filter(|_| self.within == 0).find(|(outer, _)| **outer == *e) {
+            *e = (*own).clone();
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// A scalar subquery over the catalog that DataFusion can't decorrelate as Postgres writes it, said another way: its conditions on
 /// the outer row alone taken out of it (`(SELECT … WHERE d.x = a.x AND a.flag)` → `CASE WHEN a.flag THEN (SELECT … WHERE d.x = a.x)
 /// ELSE NULL END`), and an outer column in what it lists, which DataFusion takes in the conditions alone, as the column of its own an
-/// `=` there holds to be the same (`(SELECT f(d.y, a.x) … WHERE d.x = a.x)` → `f(d.y, d.x)`). And one that reads what gives no row (`reads_nothing`), over any table: NULL, or 0 where it counts them.
+/// `=` there holds to be the same (`(SELECT f(d.y, a.x) … WHERE d.x = a.x)` → `f(d.y, d.x)`: `Same`). And one that reads what gives
+/// no row (`reads_nothing`), over any table: NULL, or 0 where it counts them.
 fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
     let theirs = over_catalog(q);
     let ast::SetExpr::Select(sel) = q.body.as_mut() else { return None };
@@ -3611,17 +3640,14 @@ fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
         ast::Expr::Identifier(i) => columns.iter().any(|c| i.value.eq_ignore_ascii_case(c)),
         _ => false,
     };
+    // (a column alone, never a value: `coalesce(max(d.x), 0) … WHERE d.n = 0` keeps its 0, which stands outside the `max`)
+    let theirs = |e: &ast::Expr| matches!(e, ast::Expr::CompoundIdentifier(_) | ast::Expr::Identifier(_)) && !own(e);
     let same: Vec<(&ast::Expr, &ast::Expr)> = conds.iter().filter_map(|c| match c {
-        ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } if own(left) && !own(right) => Some((&**right, &**left)),
-        ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } if own(right) && !own(left) => Some((&**left, &**right)),
+        ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } if own(left) && theirs(right) => Some((&**right, &**left)),
+        ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } if own(right) && theirs(left) => Some((&**left, &**right)),
         _ => None,
     }).collect();
-    let _ = crate::walk::visit_expressions_mut(&mut sel.projection, |e| {
-        if let Some((_, mine)) = same.iter().find(|(outer, _)| **outer == *e) {
-            *e = (*mine).clone();
-        }
-        ControlFlow::<()>::Continue(())
-    });
+    let _ = crate::walk::visit_mut(&mut sel.projection, &mut Same { same, within: 0 });
     let outer_only = |c: &ast::Expr| {
         let (mut qualifiers, mut bare) = (vec![], false);
         let _ = crate::walk::visit_expressions(c, |x| {

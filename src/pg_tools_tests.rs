@@ -969,6 +969,10 @@ mod tests {
             assert_eq!(indexes, ["customers_email_key|true|1|true|btree|", "orders_by_customer|false|2|true|btree|"]);
             for (sql, answer) in [
                 ("SELECT relname, (SELECT c.oid::regclass || ': ' || d.description FROM pg_description d WHERE c.oid = d.objoid AND d.objsubid = 0) FROM pg_class c WHERE relkind = 'r' ORDER BY 1", &["customers|", "notes|", "orders|orders: the orders"][..]),
+                // (a value a condition says stays that value, no column of the subquery's, and a query in the list reads its own table of
+                // the outer row's name: it gave customers.region's own number, 4)
+                ("SELECT relname, (SELECT coalesce(max(length(d.description)), 0) FROM pg_description d WHERE d.objoid = c.oid AND d.objsubid = 0) FROM pg_class c WHERE relkind = 'r' ORDER BY 1", &["customers|0", "notes|0", "orders|10"]),
+                ("SELECT (SELECT (SELECT max(a.attnum) FROM pg_attribute a WHERE a.attrelid = 'crm.notes'::regclass) FROM pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum) FROM pg_attribute a WHERE a.attrelid = 'customers'::regclass AND a.attname = 'region'", &["2"]),
                 ("SELECT pg_indexam_has_property(403, 'CAN_ORDER'), pg_indexam_has_property(403, 'can_include'), pg_indexam_has_property(403, 'asc'), pg_indexam_has_property(2, 'can_order')", &["true|true||"]),
                 ("SELECT pg_index_has_property('orders_by_customer'::regclass, 'clusterable'), pg_index_has_property('orders_pkey', 'backward_scan'), pg_index_has_property('orders'::regclass, 'clusterable'), pg_index_has_property('orders_pkey'::regclass, 'asc')", &["true|true||"]),
                 ("SELECT n, pg_index_column_has_property('orders_by_customer'::regclass, n, 'asc'), pg_index_column_has_property('orders_by_customer'::regclass, n, 'nulls_first'), pg_index_column_has_property('orders_by_customer'::regclass, n, 'distance_orderable'),
