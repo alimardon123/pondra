@@ -36,14 +36,18 @@ impl std::error::Error for Bad {}
 
 /// A bytea from Postgres's text for it: the hex form `\x…` or the escape form. Where Postgres refuses the text and
 /// DuckDB reads it (`'\xAA\xBB'`, `'a\xAAb'`: each `\xHH` a byte), it is DuckDB's bytes; refused as Postgres refuses it
-/// where neither reads it. Where both read it, it is Postgres's: `'\xAABB'` is two bytes, where DuckDB's are four.
+/// where neither reads it. Where both read it, it is Postgres's: `'\xAABB'` is two bytes, where DuckDB's are four; and so is
+/// the refusal of hex digits alone, an odd number of them (`'\xabc'`, to DuckDB the byte ab and a c).
 pub fn parse(text: &str) -> Result<Vec<u8>, Bad> {
     match text.strip_prefix("\\x") {
         Some(hex) => unhex(hex),
         None => unescape(text),
     }
-    .or_else(|e| duck(text).ok_or(e))
+    .or_else(|e| if e.message == ODD { Err(e) } else { duck(text).ok_or(e) })
 }
+
+/// Why hex digits alone are no bytea.
+const ODD: &str = "invalid hexadecimal data: odd number of digits";
 
 /// DuckDB 2.0's text for a BLOB: each `\xHH` (a lower-case x, two hex digits of either case) one byte, every other
 /// character an ASCII byte as it is. None where DuckDB refuses it: any other backslash, or a character past ASCII.
@@ -110,7 +114,7 @@ pub fn unhex(hex: &str) -> Result<Vec<u8>, Bad> {
         }
         let high = digit(c)?;
         let Some(low) = chars.next() else {
-            return Err(bad("22023", "invalid hexadecimal data: odd number of digits"));
+            return Err(bad("22023", ODD));
         };
         out.push((high << 4) | digit(low)?);
     }
@@ -764,6 +768,7 @@ mod tests {
         assert_eq!(text(&parse(r"a\xAab").unwrap()), r"\x61aa62");
         assert_eq!(text(&parse(r"\x01 f f").unwrap()), r"\x0120662066");
         assert_eq!(text(&parse(r"\xAABB").unwrap()), r"\xaabb");
+        assert_eq!(refused(r"\xabc"), ("22023", "invalid hexadecimal data: odd number of digits".to_string())); // (hex digits cut short: Postgres's refusal, where DuckDB reads ab and a c)
         assert_eq!(refused(r"\XAA"), ("22P02", "invalid input syntax for type bytea".to_string()));
         assert_eq!(refused(r"\xAA\xA"), ("22023", "invalid hexadecimal digit: \"\\\"".to_string()));
         assert_eq!(refused("é\\xAA"), ("22P02", "invalid input syntax for type bytea".to_string()));

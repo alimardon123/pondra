@@ -108,6 +108,13 @@ SELECT octet_length('\xAA\xBB'::BLOB), TRY_CAST(x AS BLOB) IS NULL FROM (VALUES 
 statement error 22023 invalid hexadecimal digit: "Z"
 SELECT CAST(x AS BYTEA) FROM (VALUES ('\xZZ')) v(x)
 
+# (hex digits cut short: DuckDB reads the last as a letter)
+statement error 22023 invalid hexadecimal data: odd number of digits
+SELECT '\xabc'::bytea
+
+statement error 22023 invalid hexadecimal data: odd number of digits
+SELECT CAST(x AS BYTEA) FROM (VALUES ('\xabc')) v(x)
+
 # string_agg over bytes answers bytes, as Postgres 16 answers it (psql: \x0142014202, \x012c02, bytea); it was text
 query TTT
 SELECT encode(string_agg(col, '\x42'::bytea ORDER BY col), 'hex'), encode(string_agg(DISTINCT col, ','::bytea ORDER BY col), 'hex'), pg_typeof(string_agg(col, ''::bytea))::text

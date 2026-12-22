@@ -736,7 +736,8 @@ hello  5
 ```
 
 `CAST(x AS BYTEA)` (or `BLOB`) reads text as Postgres does: `'\x00ff'` is the two bytes 00 ff, and
-other text is its own bytes, with `\\` a backslash and `\377` a byte in octal. Text Postgres refuses
+other text is its own bytes, with `\\` a backslash and `\377` a byte in octal. An odd number of hex
+digits (`'\xabc'`) is refused, as Postgres refuses it (`22023`). Other text Postgres refuses
 and DuckDB reads is DuckDB's: `'\xAA\xBB'` and `'a\xAAb'`, each `\xHH` one byte. Where both read it,
 Postgres's answer stands: `'\xAABB'` is two bytes, where DuckDB's are four.
 
