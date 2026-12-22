@@ -9,6 +9,8 @@ mod fields;
 mod parse;
 mod render;
 
+pub use render::Span;
+
 use chrono::{NaiveDate, NaiveDateTime};
 
 /// Pattern keywords, spelled as the server reads them: exact spellings, so `MONTH`, `Month` and
@@ -67,17 +69,27 @@ pub fn is_template(f: &str) -> bool {
 }
 
 /// to_char(timestamp, template), as Postgres 16 formats it.
-pub fn to_char(t: NaiveDateTime, template: &str) -> Result<String, String> {
-    let tpl = tokenize(template);
+pub fn to_char(t: NaiveDateTime, template: &str) -> Result<String, String> { written(template, |p| render::pattern(&t, p)) }
+
+/// to_char(interval, template), and a time of day's: the length's own fields (a hundred hours are HH24's `100`), each with its
+/// own sign. A pattern that needs a calendar (a month's or a day's name, a zone, an era, an ISO week) is refused.
+pub fn span_to_char(s: Span, template: &str) -> Result<String, String> { written(template, |p| render::span(s, p)) }
+
+/// A template with each of its patterns as `pattern` writes it.
+fn written(template: &str, pattern: impl Fn(&Pat) -> Result<String, String>) -> Result<String, String> {
     let mut out = String::new();
-    for piece in &tpl.pieces {
+    for piece in &tokenize(template).pieces {
         match piece {
             Piece::Text(c) => out.push(*c),
-            Piece::Pat(p) => out.push_str(&render::pattern(&t, p)?),
+            Piece::Pat(p) => out.push_str(&pattern(p)?),
         }
     }
     Ok(out)
 }
+
+/// The SQLSTATE Postgres gives a refusal of this module's: 22008 for a field past its range, 22007 for the rest (a text or a
+/// template that doesn't read).
+pub fn code(refusal: &str) -> &'static str { if refusal.contains("out of range") { "22008" } else { "22007" } }
 
 /// to_timestamp(text, template): the timestamp Postgres 16 reads. Fields missing
 /// default as the server does: year 1 BC, month 1, day 1, time 00:00:00.

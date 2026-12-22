@@ -27,6 +27,7 @@ use datafusion::logical_expr::{
     lit, ColumnarValue, Documentation, Expr, GetFieldAccess, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress,
     ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, ValueOrLambda,
 };
+use crate::codes::refused;
 use pondra_base::columnar;
 use pondra_base::pg_arrays::normal;
 use std::sync::Arc;
@@ -368,7 +369,7 @@ impl Lists {
 pub(crate) const MOST: u64 = 1 << 30;
 
 fn too_large(name: &str) -> datafusion::error::DataFusionError {
-    crate::codes::for_datafusion(crate::codes::coded("54000", format!("{name}: the answer would take more than 1 GB (Postgres's limit for one value): ask for less, or fewer rows at once")))
+    refused("54000", format!("{name}: the answer would take more than 1 GB (Postgres's limit for one value): ask for less, or fewer rows at once"))
 }
 
 /// Refused (54000) where what `name` would build for these arguments comes to more than `MOST` bytes, all its rows
@@ -725,8 +726,6 @@ fn without_nulls(a: &ArrayRef, field: Option<FieldRef>) -> Result<ArrayRef> {
     let field = field.unwrap_or_else(|| item(l.data_type()).expect("a list"));
     Ok(Arc::new(ListArray::try_new(field, offsets, filter(&held, &keep)?, l.nulls().cloned())?))
 }
-
-fn refused(code: &'static str, why: String) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }
 
 // ---- Arrays out: a list row's items, which `casts::array_out` writes as Postgres's array_out does (`concat`; `duck_json`'s `json_object` reads lists so too) ----
 

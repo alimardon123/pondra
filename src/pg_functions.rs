@@ -6,11 +6,12 @@
 //! (`pg_text.rs`, `pg_formats.rs`); this file is only how they meet DataFusion.
 
 use crate::pg_json::is_text;
+use crate::codes::refused;
 use crate::{pg_formats, pg_text};
 use datafusion::arrow::array::builder::{ListBuilder, StringBuilder};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, IntervalMonthDayNanoType, IntervalUnit, Schema, TimeUnit};
 use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
 use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::config::ConfigOptions;
@@ -196,7 +197,7 @@ fn format(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
     let rows = (0..n).map(|i| {
         let Some(f) = &template[i] else { return Ok(None) };
         let row: Vec<Option<&str>> = args.iter().map(|c| c[i].as_deref()).collect();
-        pg_text::format(f, &row).map(Some).or_else(|e| exec_err!("format: {e}"))
+        pg_text::format(f, &row).map(Some).map_err(|e| refused(if e.starts_with("null values") { "22004" } else { "22023" }, format!("format: {e}")))
     });
     Ok(texts_out(rows.collect::<Result<Vec<_>>>()?))
 }
@@ -214,7 +215,7 @@ fn parse_ident(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
     };
     let rows = (0..n).map(|i| match (&names[i], strict[i]) {
         (Some(name), Some(strict)) => {
-            let parts = pg_text::parse_ident(name, strict).or_else(|e| exec_err!("parse_ident: {e}"))?;
+            let parts = pg_text::parse_ident(name, strict).map_err(|e| refused("22023", format!("parse_ident: {e}")))?;
             let parts: Vec<ScalarValue> = parts.into_iter().map(|p| ScalarValue::Utf8(Some(p))).collect();
             Ok(ScalarValue::List(ScalarValue::new_list_nullable(&parts, &DataType::Utf8)))
         }
@@ -300,6 +301,16 @@ impl ScalarUDFImpl for Templated {
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         match types {
             [t, _] if self.kind == Kind::Char && t.is_numeric() => Ok(vec![t.clone(), DataType::Utf8]),
+            [t, f] if self.kind == Kind::Char && is_span(t) && (is_text(f) || f.is_null()) => {
+                let whole = match t {
+                    DataType::Interval(_) => DataType::Interval(IntervalUnit::MonthDayNano),
+                    DataType::Duration(_) => DataType::Duration(TimeUnit::Microsecond),
+                    _ => DataType::Time64(TimeUnit::Microsecond),
+                };
+                Ok(vec![whole, DataType::Utf8])
+            }
+            // (a NULL template reads as a text, whose answer is NULL)
+            [t, DataType::Null] => crate::duck_lists::coerced(&self.inner, &[t.clone(), DataType::Utf8]),
             _ => crate::duck_lists::coerced(&self.inner, types),
         }
     }
@@ -316,13 +327,18 @@ impl ScalarUDFImpl for Templated {
         // a number, or a format that isn't text, is DataFusion's call: `to_timestamp(123.5, name)` ignores
         // its format there, and `to_date(x, 12345)` is refused)
         let templates = match args.args.as_slice() {
-            [value, f] if is_text(&f.data_type()) && if self.kind == Kind::Char { is_moment(&value.data_type()) } else { is_text(&value.data_type()) } => templates(f, args.number_rows)?,
+            [value, f] if is_text(&f.data_type()) && if self.kind == Kind::Char { is_moment(&value.data_type()) || is_span(&value.data_type()) } else { is_text(&value.data_type()) } => templates(f, args.number_rows)?,
+            [value] | [value, _] if self.kind == Kind::Timestamp => {
+                seconds_fit(value, args.number_rows)?;
+                None
+            }
             _ => None,
         };
         let Some(templates) = templates else { return self.inner.invoke_with_args(args) };
         let want = args.return_field.data_type().clone();
         let values = args.args[0].to_array(args.number_rows)?;
         let out = match self.kind {
+            Kind::Char if is_span(values.data_type()) => span_to_char(&values, &templates)?,
             Kind::Char => to_char(&values, &templates)?,
             Kind::Date => read(&values, &templates, |s, t| Ok(pg_formats::to_date(s, t)?.signed_duration_since(epoch()).num_days()), DataType::Date32)?,
             Kind::Timestamp => read(&values, &templates, |s, t| stamp(pg_formats::to_timestamp(s, t)?, &want), want.clone())?,
@@ -357,11 +373,45 @@ fn to_char(values: &ArrayRef, templates: &[Option<String>]) -> Result<ArrayRef> 
     Ok(texts_out(rows.collect::<Result<Vec<_>>>()?))
 }
 
+/// An interval, the time between two timestamps, or a time of day, which Postgres's `to_char` reads as an interval.
+fn is_span(t: &DataType) -> bool { matches!(t, DataType::Interval(_) | DataType::Duration(_) | DataType::Time32(_) | DataType::Time64(_)) }
+
+/// `to_char` over intervals and times (`is_span`'s types as `coerce_types` leaves them).
+fn span_to_char(values: &ArrayRef, templates: &[Option<String>]) -> Result<ArrayRef> {
+    const DAY: i64 = 86_400_000_000;
+    let spans: Vec<Option<pg_formats::Span>> = match values.data_type() {
+        DataType::Interval(_) => values.as_primitive::<IntervalMonthDayNanoType>().iter().map(|v| v.map(|v| pg_formats::Span { months: v.months, days: v.days, micros: v.nanoseconds / 1000 })).collect(),
+        // (the time between two timestamps is whole days and the time left, as Postgres's `-` makes it)
+        DataType::Duration(_) => cast(values, &DataType::Int64)?.as_primitive::<Int64Type>().iter().map(|v| v.map(|v| pg_formats::Span { months: 0, days: (v / DAY) as i32, micros: v % DAY })).collect(),
+        _ => cast(values, &DataType::Int64)?.as_primitive::<Int64Type>().iter().map(|v| v.map(|micros| pg_formats::Span { micros, ..Default::default() })).collect(),
+    };
+    let rows = spans.into_iter().zip(templates).map(|(span, template)| match (span, template) {
+        (Some(s), Some(t)) => pg_formats::span_to_char(s, t).map(Some).map_err(|e| refused(pg_formats::code(&e), format!("to_char: {e}"))),
+        _ => Ok(None),
+    });
+    Ok(texts_out(rows.collect::<Result<Vec<_>>>()?))
+}
+
+/// `to_timestamp(n)` over DOUBLEs: DataFusion took a NaN as 1970 and a count past the year 2262 as that year's last moment, a
+/// wrong answer without a word. Refused, as Postgres refuses a NaN and DataFusion every other type's count.
+fn seconds_fit(value: &ColumnarValue, rows: usize) -> Result<()> {
+    if !matches!(value.data_type(), DataType::Float16 | DataType::Float32 | DataType::Float64) {
+        return Ok(());
+    }
+    const LAST: f64 = i64::MAX as f64 / 1e9;
+    let seconds = cast(&value.to_array(if matches!(value, ColumnarValue::Scalar(_)) { 1 } else { rows })?, &DataType::Float64)?;
+    match seconds.as_primitive::<datafusion::arrow::datatypes::Float64Type>().iter().flatten().find(|s| !(s.abs() < LAST)) {
+        Some(s) if s.is_nan() => Err(refused("22008", "timestamp cannot be NaN")),
+        Some(s) => Err(refused("22008", format!("timestamp out of range: {s} seconds after 1970 are outside the years to_timestamp holds here (1677 to 2262)"))),
+        None => Ok(()),
+    }
+}
+
 /// `to_date` and `to_timestamp`: each text read by its template into a number of `unit`s, then that type.
 fn read(values: &ArrayRef, templates: &[Option<String>], f: impl Fn(&str, &str) -> Result<i64, String>, unit: DataType) -> Result<ArrayRef> {
     let texts = text_arg(values)?;
     let rows = (0..values.len()).map(|i| match (&texts[i], &templates[i]) {
-        (Some(s), Some(t)) => f(s, t).map(Some).or_else(|e| exec_err!("{e}")),
+        (Some(s), Some(t)) => f(s, t).map(Some).map_err(|e| refused(pg_formats::code(&e), e)),
         _ => Ok(None),
     });
     let numbers: ArrayRef = Arc::new(Int64Array::from(rows.collect::<Result<Vec<_>>>()?));
@@ -379,7 +429,7 @@ fn stamp(t: chrono::NaiveDateTime, want: &DataType) -> Result<i64, String> {
         DataType::Timestamp(TimeUnit::Microsecond, _) => Some(t.timestamp_micros()),
         _ => t.timestamp_nanos_opt(),
     };
-    n.ok_or_else(|| format!("to_timestamp: {} is outside the years a timestamp holds here (1677 to 2262)", t.naive_utc()))
+    n.ok_or_else(|| format!("timestamp out of range: {} is outside the years to_timestamp holds here (1677 to 2262)", t.naive_utc()))
 }
 
 /// `pondra_options(opts, 'name')` and `pondra_options(opts, 'value')`: the two columns of `pg_options_to_table(opts)` (a `text[]`

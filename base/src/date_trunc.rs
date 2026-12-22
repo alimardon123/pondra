@@ -5,7 +5,7 @@
 //! smaller than the part go, each field for itself (a week is 7 of its days, as DuckDB has it: Postgres refuses it). A time
 //! of day, and a part that isn't one of these, stay DataFusion's.
 
-use crate::codes::{coded, for_datafusion};
+use crate::codes::refused;
 use crate::columnar;
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, ArrowPrimitiveType, AsArray, PrimitiveArray};
@@ -145,7 +145,7 @@ fn moments<T: ArrowPrimitiveType<Native = i64>>(x: &ArrayRef, part: Part, each: 
         // (an hour, and anything longer, is the zone's own; what is shorter is alike in every zone)
         Some(zone) if !matches!(part, Part::Even(n) if n < 3_600 * NANOS) => {
             let zone: Tz = zone.parse()?;
-            a.try_unary(|at| cut_in_zone(part, at, each, zone).ok_or_else(|| for_datafusion(coded("22008", "timestamp out of range"))))?
+            a.try_unary(|at| cut_in_zone(part, at, each, zone).ok_or_else(|| refused("22008", "timestamp out of range")))?
         }
         _ => a.unary(|at| part.cut(at, each)),
     };

@@ -100,14 +100,15 @@ fn translated_literal(e: &Expr, pattern: fn(&str) -> Option<String>) -> Option<E
 }
 
 /// The pattern of an operator in the crate's syntax: translated, and `(?s)` in front where it has a `.` (Postgres's `.`
-/// matches a newline). None when there is nothing to change.
+/// matches a newline). None when there is nothing to change, and for `.*` alone, which DataFusion reads as "is not NULL".
 fn operator_pattern(p: &str) -> Option<String> {
     let t = pg_patterns::translated(p);
-    if t.is_none() && !pg_patterns::has_dot(p) {
+    let dot = p != ".*" && !p.starts_with("(?s)") && pg_patterns::has_dot(p);
+    if t.is_none() && !dot {
         return None;
     }
     let body = t.unwrap_or_else(|| p.to_string());
-    Some(if pg_patterns::has_dot(&body) { format!("(?s){body}") } else { body })
+    Some(if dot { format!("(?s){body}") } else { body })
 }
 
 /// What `PgRegex` rewrites in `e`: an operator whose literal pattern `operator_pattern` changes, an operator with a pattern

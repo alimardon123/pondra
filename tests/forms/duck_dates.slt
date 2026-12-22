@@ -277,3 +277,91 @@ NULL NULL NULL
 # to_quarters of a count whose months don't fit an interval is out of range, as in DuckDB
 statement error 22008 out of range
 SELECT to_quarters(1000000000)
+
+# date_trunc reaches every moment a TIMESTAMP holds, and a decade, a century and a millennium start where Postgres starts them.
+query TTTTT
+SELECT date_trunc('month', TIMESTAMP '9999-12-31 10:20:30')::text, date_trunc('hour', TIMESTAMP '1500-02-03 04:05:06')::text, date_trunc('decade', TIMESTAMP '1605-02-03 04:05:06')::text, date_trunc('century', TIMESTAMP '2500-02-03')::text, date_trunc('millennium', TIMESTAMP '2500-02-03')::text
+----
+9999-12-01 00:00:00 1500-02-03 04:00:00 1600-01-01 00:00:00 2401-01-01 00:00:00 2001-01-01 00:00:00
+
+query TTT
+SELECT date_trunc('week', TIMESTAMP '1600-01-01 05:00')::text, date_trunc('quarter', TIMESTAMP '2999-11-30')::text, date_trunc('year', DATE '2990-05-06')::timestamp::text
+----
+1599-12-27 00:00:00 2999-10-01 00:00:00 2990-01-01 00:00:00
+
+query TTTTT
+SELECT date_trunc('hour', INTERVAL '3 days 04:05:06.789')::text, date_trunc('month', INTERVAL '14 months 20 days')::text, date_trunc('year', INTERVAL '14 months')::text, date_trunc('decade', INTERVAL '25 years 3 months')::text, date_trunc('second', INTERVAL '-1.75 seconds')::text
+----
+3 days 04:00:00 1 year 2 mons 1 year 20 years -00:00:01
+
+# to_char writes an interval's own fields, a time of day's and the time between two timestamps.
+query TTTTTT
+SELECT to_char(INTERVAL '15 hours 2 minutes 12 seconds', 'HH24:MI:SS'), to_char(INTERVAL '100 hours', 'HH24 HH12 AM'), to_char(TIME '15:02:12.345678', 'HH12:MI:SS.US AM'), to_char(TIMESTAMP '2024-01-05 08:30' - TIMESTAMP '2024-01-02 06:00', 'DD HH24:MI'), to_char(NULL::interval, 'HH24'), to_char(INTERVAL '1 day', NULL)
+----
+15:02:12 100 04 AM 03:02:12.345678 PM 03 02:30 NULL NULL
+
+query T
+SELECT to_char(v::interval, 'YYYY,YYY,YY,Y|Y,YYY|MM DD DDD|WW W Q CC|RM|FMRM|') FROM (VALUES (1, '-14 mon -3 days'), (2, '27 mon 40 days'), (3, '-1 mon'), (4, '0'), (5, '-2000 years'), (6, '1 year')) t(i, v) ORDER BY i
+----
+-0001,-001,-01,-1|0,-01|-02 -3 -423|-59 1 0 00|XI  |XI|
+0002,002,02,2|0,002|03 40 850|122 6 1 00|III |III|
+0000,000,00,0|0,000|-01 00 -30|-3 1 1 00|XII |XII|
+0000,000,00,0|0,000|00 00 000|01 1  00|||
+-2000,0000,000,0|-2,000|00 00 -720000|-102856 1  -20|I   |I|
+0001,001,01,1|0,001|00 00 360|52 1  00|XII |XII|
+
+query T
+SELECT to_char(v::interval, 'HH HH24 MI SS|SSSS MS US FF1 FF2 FF6|AM p.m.|FMHH24:FMMI:FMSS|HH24th') FROM (VALUES (1, '-5:06:07.089'), (2, '30:06:07.089'), (3, '0')) t(i, v) ORDER BY i
+----
+-05 -05 -06 -07|-18367 -89 -89000 0 -8 -89000|AM a.m.|-5:-6:-7|-05th
+06 30 06 07|108367 089 089000 0 08 089000|AM a.m.|30:6:7|30th
+12 00 00 00|0 000 000000 0 00 000000|AM a.m.|0:0:0|00th
+
+statement error 22007 invalid format specification for an interval value
+SELECT to_char(INTERVAL '3 days', 'Day')
+
+statement error 22008 cannot be NaN
+SELECT to_timestamp('NaN'::float8)
+
+statement error 22008 out of range
+SELECT to_timestamp(1e20::float8)
+
+statement error 22008 out of range
+SELECT make_time(24, 0, 1)
+
+statement error 22008 out of range
+SELECT make_date(2024, 2, 30)
+
+statement error 22008 out of range
+SELECT to_date('2024-02-30', 'YYYY-MM-DD')
+
+statement error 22007 invalid value
+SELECT to_date('abc', 'YYYY')
+
+query TT
+SELECT to_date('2024', NULL), to_char(1.5, NULL)
+----
+NULL NULL
+
+# A time of day and an interval that passes midnight ends in the morning, as Postgres adds them.
+query BBB
+SELECT (TIME '23:00', INTERVAL '2 hours') OVERLAPS (TIME '00:30', TIME '02:00'), (TIME '23:00', INTERVAL '2 hours') OVERLAPS (TIME '23:30', INTERVAL '1 day'), (TIME '10:00', INTERVAL '2 hours') OVERLAPS (TIME '11:00', TIME '13:00')
+----
+true false true
+
+query TTTTT
+SELECT INTERVAL '1 day' * NULL, NULL * INTERVAL '1 day', INTERVAL '1 day' / NULL, TIMESTAMP '2024-01-01' + NULL, NULL + TIMESTAMP '2024-01-01'
+----
+NULL NULL NULL NULL NULL
+
+# An interval's sum past what one holds is refused, not wrapped.
+statement error 22008 interval out of range
+SELECT sum(i) FROM (VALUES (INTERVAL '2000000000 months'), (INTERVAL '2000000000 months')) t(i)
+
+query TTT
+SELECT sum(i)::text, sum(DISTINCT i)::text, avg(i)::text FROM (VALUES (INTERVAL '1 month 2 days'), (INTERVAL '3 hours'), (INTERVAL '3 hours'), (NULL)) t(i)
+----
+1 mon 2 days 06:00:00 1 mon 2 days 03:00:00 10 days 18:00:00
+
+statement error 42883 avg
+SELECT avg('1'::text)

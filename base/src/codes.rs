@@ -251,6 +251,9 @@ pub const IN_THE_STANDARD_BUILD: &str = "use the standard pondra program, which 
 /// `code`: an error with that SQLSTATE.
 pub fn coded(code: &'static str, message: impl Into<String>) -> anyhow::Error { anyhow::Error::new(Coded(code, message.into())) }
 
+/// `coded`, as a function of the engine's says it.
+pub fn refused(code: &'static str, message: impl Into<String>) -> datafusion::error::DataFusionError { for_datafusion(coded(code, message)) }
+
 /// A row an expectation or a table's CHECK refuses (Postgres's `check_violation`, 23514), or a value
 /// its column's enum doesn't list (22P02): its words, and its SQLSTATE.
 #[derive(Debug)]

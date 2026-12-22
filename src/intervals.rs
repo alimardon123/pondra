@@ -29,10 +29,10 @@ struct Arithmetic;
 impl ExprPlanner for Arithmetic {
     fn plan_binary_op(&self, e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
         let interval = |x: &Expr| x.get_type(schema).is_ok_and(|t| matches!(t, DataType::Interval(_)));
-        let number = |x: &Expr| x.get_type(schema).is_ok_and(|t| t.is_numeric());
+        let number = |x: &Expr| x.get_type(schema).is_ok_and(|t| t.is_numeric() || t.is_null()); // (an untyped NULL beside an interval's `*` or `/` is a number's)
         let elapsed = |x: &Expr| x.get_type(schema).is_ok_and(|t| matches!(t, DataType::Duration(_)));
         let span = |x: &Expr| interval(x) || elapsed(x);
-        let e = on_a_date(e, schema, &interval);
+        let e = on_a_date(null_interval(e, schema), schema, &interval);
         let (i, n, divide) = match e.op {
             BinaryOperator::Multiply if span(&e.left) && number(&e.right) => (&e.left, &e.right, false),
             BinaryOperator::Multiply if number(&e.left) && span(&e.right) => (&e.right, &e.left, false),
@@ -48,6 +48,19 @@ impl ExprPlanner for Arithmetic {
         let udf = if divide { DIVIDE.clone() } else { SCALE.clone() }; // (`/` is `divided`, not `* (1 / n)`)
         Ok(PlannerResult::Planned(Expr::ScalarFunction(ScalarFunction::new_udf(udf, vec![i, factor]))))
     }
+}
+
+/// An untyped NULL added to or taken from a TIMESTAMP, or a TIMESTAMP added to one, is a NULL interval, as Postgres reads it
+/// (`+` adds nothing else to a TIMESTAMP): DataFusion read it as another TIMESTAMP and refused the sum.
+fn null_interval(mut e: RawBinaryExpr, schema: &DFSchema) -> RawBinaryExpr {
+    let is = |x: &Expr, stamp: bool| x.get_type(schema).is_ok_and(|t| if stamp { matches!(t, DataType::Timestamp(..)) } else { t.is_null() });
+    let interval = |x: Expr| cast(x, DataType::Interval(IntervalUnit::MonthDayNano));
+    match e.op {
+        BinaryOperator::Plus if is(&e.left, true) && is(&e.right, false) => e.right = interval(e.right),
+        BinaryOperator::Plus if is(&e.left, false) && is(&e.right, true) => e.left = interval(e.left),
+        _ => {}
+    }
+    e
 }
 
 /// A DATE plus or minus an interval that may hold hours, minutes or seconds (a literal of them, a column of intervals, a

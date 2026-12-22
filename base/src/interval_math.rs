@@ -23,7 +23,7 @@ const DAY: i64 = 86_400_000_000_000;
 fn interval_type() -> DataType { DataType::Interval(IntervalUnit::MonthDayNano) }
 
 /// 22008, the words Postgres says when a field of an interval doesn't hold the value.
-fn out_of_range() -> datafusion::common::DataFusionError { codes::for_datafusion(codes::coded("22008", "interval out of range")) }
+fn out_of_range() -> datafusion::common::DataFusionError { codes::refused("22008", "interval out of range") }
 
 /// An i64 as a field of an interval (`22008` past the field).
 fn int32(x: i64) -> Result<i32> { i32::try_from(x).map_err(|_| out_of_range()) }
@@ -131,9 +131,9 @@ fn unit(name: &str) -> Result<Unit> {
         "epoch" => Epoch,
         // (the units of a date or a time: Postgres names them as no part of an interval)
         "week" | "dow" | "doy" | "isodow" | "isoyear" | "julian" | "timezone" | "timezone_hour" | "timezone_minute" => {
-            return Err(codes::for_datafusion(codes::coded("0A000", format!("unit \"{lower}\" not supported for type interval"))));
+            return Err(codes::refused("0A000", format!("unit \"{lower}\" not supported for type interval")));
         }
-        _ => return Err(codes::for_datafusion(codes::coded("22023", format!("unit \"{lower}\" not recognized for type interval")))),
+        _ => return Err(codes::refused("22023", format!("unit \"{lower}\" not recognized for type interval"))),
     })
 }
 
@@ -233,7 +233,7 @@ pub fn scale(i: IntervalMonthDayNano, f: f64) -> Result<IntervalMonthDayNano> { 
 /// `22012` for a divisor of 0.
 pub fn divided(i: IntervalMonthDayNano, n: f64) -> Result<IntervalMonthDayNano> {
     if n == 0.0 {
-        return Err(codes::for_datafusion(codes::coded("22012", "division by zero")));
+        return Err(codes::refused("22012", "division by zero"));
     }
     fields(i, Op::Over(n))
 }

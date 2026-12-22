@@ -14,7 +14,7 @@ use regex::{CaptureLocations, Regex, RegexBuilder};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::codes::coded;
+use crate::codes::refused;
 use crate::columnar;
 use crate::pg_patterns;
 
@@ -47,10 +47,7 @@ fn returns_text(_: &[DataType]) -> DataType { DataType::Utf8 }
 fn returns_list_text(_: &[DataType]) -> DataType { DataType::new_list(DataType::Utf8, true) }
 fn returns_list_list_text(_: &[DataType]) -> DataType { DataType::new_list(DataType::new_list(DataType::Utf8, true), true) }
 
-/// An error with its SQLSTATE, as the function returns it.
-fn refuse(code: &'static str, message: impl Into<String>) -> DataFusionError { crate::codes::for_datafusion(coded(code, message)) }
-
-fn no_global(name: &str) -> DataFusionError { refuse("22023", format!("{name}() does not support the \"global\" option")) }
+fn no_global(name: &str) -> DataFusionError { refused("22023", format!("{name}() does not support the \"global\" option")) }
 
 /// The flags of a call, as `parse_re_flags` reads them. `b` and `e` (Postgres's BRE and ERE) are read as nothing here.
 #[derive(Clone, Copy)]
@@ -87,7 +84,7 @@ fn parse(flags: &str) -> Result<Flags> {
             'q' => f.literal = true,
             'g' => f.glob = true,
             'b' | 'e' => {}
-            _ => return Err(refuse("22023", format!("invalid regular expression option: \"{c}\""))),
+            _ => return Err(refused("22023", format!("invalid regular expression option: \"{c}\""))),
         }
     }
     Ok(f)
@@ -97,7 +94,7 @@ fn parse(flags: &str) -> Result<Flags> {
 fn invalid(e: regex::Error) -> DataFusionError {
     let said = e.to_string();
     let reason = said.lines().rev().find_map(|l| l.strip_prefix("error: ")).unwrap_or("syntax error").to_string();
-    refuse("2201B", format!("invalid regular expression: {reason}"))
+    refused("2201B", format!("invalid regular expression: {reason}"))
 }
 
 /// A pattern with no flags, compiled as `compile` does: what `pondra_substring` (`pg_regex`) reads its pattern with.
@@ -109,7 +106,7 @@ pub fn default_regex(pattern: &str) -> Result<Regex> {
 fn compile(pattern: &str, f: Flags) -> Result<Regex> {
     // (Postgres's regex refuses a literal text that is also expanded, `q` with `x`)
     if f.literal && f.expanded {
-        return Err(refuse("2201B", "invalid regular expression: invalid argument to regex function"));
+        return Err(refused("2201B", "invalid regular expression: invalid argument to regex function"));
     }
     let src = if f.literal { regex::escape(pattern) } else { pg_patterns::translated(pattern).unwrap_or_else(|| pattern.to_string()) };
     RegexBuilder::new(&src)
@@ -246,7 +243,7 @@ fn ints(a: &ArrayRef) -> Result<Vec<Option<i32>>> {
                 if w.is_null(i) {
                     None
                 } else {
-                    Some(i32::try_from(w.value(i)).map_err(|_| refuse("22003", "integer out of range"))?)
+                    Some(i32::try_from(w.value(i)).map_err(|_| refused("22003", "integer out of range"))?)
                 }
             }
             None if a.is_null(i) => None,
@@ -256,9 +253,9 @@ fn ints(a: &ArrayRef) -> Result<Vec<Option<i32>>> {
                     Ok(v) => Some(v),
                     Err(e) => match e.kind() {
                         std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
-                            return Err(refuse("22003", "integer out of range"));
+                            return Err(refused("22003", "integer out of range"));
                         }
-                        _ => return Err(refuse("22P02", format!("invalid input syntax for type integer: \"{t}\""))),
+                        _ => return Err(refused("22P02", format!("invalid input syntax for type integer: \"{t}\""))),
                     },
                 }
             }
@@ -343,7 +340,7 @@ fn matched(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
         };
         let e = pats.get(pat, fl)?;
         if e.glob {
-            return Err(refuse("22023", "regexp_match() does not support the \"global\" option\nHINT:  Use the regexp_matches function instead."));
+            return Err(refused("22023", "regexp_match() does not support the \"global\" option\nHINT:  Use the regexp_matches function instead."));
         }
         if e.re.captures_read_at(&mut e.locs, t, 0).is_some() {
             push_groups(out.values(), t, &e.locs);
@@ -397,7 +394,7 @@ fn count(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
             continue;
         };
         if st < 1 {
-            return Err(refuse("22023", format!("invalid value for parameter \"start\": {st}")));
+            return Err(refused("22023", format!("invalid value for parameter \"start\": {st}")));
         }
         let e = pats.get(pat, fl)?;
         if e.glob {
@@ -445,16 +442,16 @@ fn instr(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
             continue;
         };
         if st < 1 {
-            return Err(refuse("22023", format!("invalid value for parameter \"start\": {st}")));
+            return Err(refused("22023", format!("invalid value for parameter \"start\": {st}")));
         }
         if k < 1 {
-            return Err(refuse("22023", format!("invalid value for parameter \"n\": {k}")));
+            return Err(refused("22023", format!("invalid value for parameter \"n\": {k}")));
         }
         if en != 0 && en != 1 {
-            return Err(refuse("22023", format!("invalid value for parameter \"endoption\": {en}")));
+            return Err(refused("22023", format!("invalid value for parameter \"endoption\": {en}")));
         }
         if sb < 0 {
-            return Err(refuse("22023", format!("invalid value for parameter \"subexpr\": {sb}")));
+            return Err(refused("22023", format!("invalid value for parameter \"subexpr\": {sb}")));
         }
         let e = pats.get(pat, fl)?;
         if e.glob {
@@ -498,13 +495,13 @@ fn substr(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
             continue;
         };
         if st < 1 {
-            return Err(refuse("22023", format!("invalid value for parameter \"start\": {st}")));
+            return Err(refused("22023", format!("invalid value for parameter \"start\": {st}")));
         }
         if k < 1 {
-            return Err(refuse("22023", format!("invalid value for parameter \"n\": {k}")));
+            return Err(refused("22023", format!("invalid value for parameter \"n\": {k}")));
         }
         if sb < 0 {
-            return Err(refuse("22023", format!("invalid value for parameter \"subexpr\": {sb}")));
+            return Err(refused("22023", format!("invalid value for parameter \"subexpr\": {sb}")));
         }
         let e = pats.get(pat, fl)?;
         if e.glob {
@@ -601,7 +598,7 @@ fn replace(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
         };
         if four_text {
             if let Some(c) = flags.and_then(|f| at(f, i)).and_then(|f| f.chars().next()).filter(char::is_ascii_digit) {
-                return Err(refuse(
+                return Err(refused(
                     "22023",
                     format!(
                         "invalid regular expression option: \"{c}\"\nHINT:  If you meant to use regexp_replace() with a start parameter, \
@@ -636,11 +633,11 @@ fn replace(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
         };
         if let Some(x) = st {
             if x < 1 {
-                return Err(refuse("22023", format!("invalid value for parameter \"start\": {x}")));
+                return Err(refused("22023", format!("invalid value for parameter \"start\": {x}")));
             }
         }
         if let Some(v) = k.filter(|v| *v < 0) {
-            return Err(refuse("22023", format!("invalid value for parameter \"n\": {v}")));
+            return Err(refused("22023", format!("invalid value for parameter \"n\": {v}")));
         }
         let e = pats.get(pat, fl)?;
         let mode = match st {

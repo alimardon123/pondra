@@ -296,7 +296,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `split_part(s, ',', 0)` | refused | `''` | refused (`22023`), Postgres's |
 | `CAST('abcdef' AS VARCHAR(3))` | `'abc'`: cut to its length | `'abcdef'` | `'abc'`, Postgres's. `CHAR(n)` is cut too, with no blanks added; a `CHAR` with no length isn't cut |
 | `x SIMILAR TO 'a%'` | the whole text against SQL's pattern (`%`, `_`, `.` literal) | a regular expression | Postgres's |
-| `'x' ~ '\bx'`, `'a b' ~ '\yb'` | `\b` is a backspace, so `'x' ~ '\bx'` is false; `\y` is a word boundary, so `'a b' ~ '\yb'` is true | `\b` is a word boundary, so `'x' ~ '\bx'` is true; `\y` is refused | `\b` is a backspace, Postgres's; `\y` is a word boundary in both, so `'a b' ~ '\yb'` is true |
+| `'x' ~ '\bx'`, `'a b' ~ '\yb'` | `\b` is a backspace, so `'x' ~ '\bx'` is false; `\y` is a word boundary, so `'a b' ~ '\yb'` is true | `\b` is a word boundary, so `'x' ~ '\bx'` is true; `\y` is refused | `\b` is a word boundary, DuckDB's, so `'x' ~ '\bx'` is true; `\y` is one too, Postgres's |
 | `CAST(0.1 AS REAL) = 0.1` | false: compared as `DOUBLE`s | true: compared as `FLOAT`s | false, Postgres's. Where a `REAL` and a `DECIMAL` become one value (`coalesce`, `CASE`, `UNION`, a list, `VALUES`) it is a `REAL` in all three |
 | `CAST(INTERVAL '1 year 2 months' AS VARCHAR)`, `CAST(INTERVAL '-1 day' AS VARCHAR)` | `'1 year 2 mons'`, `'-1 days'` | `'1 year 2 months'`, `'-1 day'` | Postgres's |
 | `CAST(CAST('inf' AS DOUBLE) AS VARCHAR)`, of `'nan'` | `'Infinity'`, `'NaN'` | `'inf'`, `'nan'` | Postgres's; inside a list, whose text is DuckDB's, `[inf, nan]` |

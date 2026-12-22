@@ -8,7 +8,7 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, Date32Array, Int64Array
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::compute::kernels::temporal::{date_part, DatePart};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Float64Type, Int32Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType};
-use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
+use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use pondra_base::columnar;
@@ -96,7 +96,7 @@ impl ScalarUDFImpl for Part {
             (true, false) => "a date, a timestamp or an interval",
             _ => "a date or a timestamp",
         };
-        Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("{} takes {takes}, not {t}", self.name))))
+        Err(crate::codes::refused("42883", format!("{} takes {takes}, not {t}", self.name)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         columnar::answered(args, |args| {
@@ -183,7 +183,7 @@ impl ScalarUDFImpl for Quarters {
             // A count of quarters whose months don't fit an interval is out of range (22008), as DuckDB refuses it.
             let out: IntervalMonthDayNanoArray = quarters.as_primitive::<Int64Type>().try_unary(|n: i64| -> Result<IntervalMonthDayNano> {
                 let months = n.checked_mul(3).and_then(|m| i32::try_from(m).ok());
-                let Some(months) = months else { return Err(crate::codes::for_datafusion(crate::codes::coded("22008", format!("to_quarters: {n} quarters are out of range")))) };
+                let Some(months) = months else { return Err(crate::codes::refused("22008", format!("to_quarters: {n} quarters are out of range"))) };
                 Ok(IntervalMonthDayNano { months, days: 0, nanoseconds: 0 })
             })?;
             Ok(Arc::new(out))
@@ -202,7 +202,7 @@ impl ScalarUDFImpl for Julian {
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         match args {
             [t] if t.is_null() || t.is_string() || matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)) => Ok(DataType::Float64),
-            [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("julian takes a date or a timestamp, not {t}")))),
+            [t] => Err(crate::codes::refused("42883", format!("julian takes a date or a timestamp, not {t}"))),
             _ => plan_err!("julian takes one value"),
         }
     }
@@ -221,6 +221,14 @@ impl ScalarUDFImpl for Julian {
 struct Overlaps(Signature);
 
 impl Overlaps {
+    /// Times of day with an interval's hours, minutes and seconds added, past midnight from 00:00 again, as Postgres adds them
+    /// (its days and months say nothing of a time of day).
+    fn later(start: &ArrayRef, length: &ArrayRef) -> ArrayRef {
+        const DAY: i64 = 86_400_000_000;
+        let (start, length) = (start.as_primitive::<Time64MicrosecondType>(), length.as_primitive::<IntervalMonthDayNanoType>());
+        Arc::new(start.iter().zip(length).map(|(s, l)| Some((s? + l?.nanoseconds / 1000 % DAY).rem_euclid(DAY))).collect::<Time64MicrosecondArray>())
+    }
+
     /// Whether the spans overlap, None where that isn't known.
     fn overlap(a: [Option<i64>; 2], b: [Option<i64>; 2]) -> Option<bool> {
         // (a span's start, the end it has where the other is NULL, and its end)
@@ -246,7 +254,7 @@ impl ScalarUDFImpl for Overlaps {
         let one = match datafusion::logical_expr::type_coercion::binary::type_union_resolution(&ends) {
             Some(DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Null) => DataType::Timestamp(TimeUnit::Microsecond, None),
             Some(DataType::Time32(_) | DataType::Time64(_)) => DataType::Time64(TimeUnit::Microsecond),
-            _ => return Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("(start, end) OVERLAPS (start, end) takes dates, times or timestamps, or a start and an interval, not {}", types.iter().map(crate::answer::type_name).collect::<Vec<_>>().join(", "))))),
+            _ => return Err(crate::codes::refused("42883", format!("(start, end) OVERLAPS (start, end) takes dates, times or timestamps, or a start and an interval, not {}", types.iter().map(crate::answer::type_name).collect::<Vec<_>>().join(", ")))),
         };
         let end = |t: &DataType| if length(t) { DataType::Interval(IntervalUnit::MonthDayNano) } else { one.clone() };
         Ok(vec![one.clone(), end(b), one.clone(), end(d)])
@@ -254,11 +262,12 @@ impl ScalarUDFImpl for Overlaps {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         columnar::answered(args, |args| {
             let [a, b, c, d]: [ArrayRef; 4] = args.args.iter().map(|x| x.to_array(args.number_rows)).collect::<Result<Vec<_>>>()?.try_into().map_err(|_| datafusion::common::internal_datafusion_err!("pondra_overlaps takes four values"))?;
-            let end = |start: &ArrayRef, end: ArrayRef| match end.data_type() {
-                DataType::Interval(_) => datafusion::arrow::compute::kernels::numeric::add(start, &end),
+            let end = |start: &ArrayRef, end: ArrayRef| match (start.data_type(), end.data_type()) {
+                (DataType::Time64(_), DataType::Interval(_)) => Ok(Self::later(start, &end)),
+                (_, DataType::Interval(_)) => datafusion::arrow::compute::kernels::numeric::add(start, &end),
                 _ => Ok(end),
             };
-            let whole = |x: &ArrayRef| Ok::<_, datafusion::error::DataFusionError>(cast(x, &DataType::Int64)?.as_primitive::<Int64Type>().clone());
+            let whole = |x: &ArrayRef| Ok::<_, DataFusionError>(cast(x, &DataType::Int64)?.as_primitive::<Int64Type>().clone());
             let (b, d) = (end(&a, b)?, end(&c, d)?);
             let [a, b, c, d] = [whole(&a)?, whole(&b)?, whole(&c)?, whole(&d)?];
             let at = |x: &Int64Array, i: usize| x.is_valid(i).then(|| x.value(i));
@@ -296,7 +305,7 @@ impl ScalarUDFImpl for Zone {
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         match args {
             [DataType::Timestamp(..) | DataType::Time64(_) | DataType::Null] => Ok(DataType::Int64),
-            [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("{} takes a timestamp, not {t}", self.name)))),
+            [t] => Err(crate::codes::refused("42883", format!("{} takes a timestamp, not {t}", self.name))),
             _ => plan_err!("{} takes one value", self.name),
         }
     }
@@ -337,7 +346,7 @@ impl ScalarUDFImpl for MakeDate {
     fn return_type(&self, _args: &[DataType]) -> Result<DataType> { Ok(DataType::Date32) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         if args.args.len() == 3 {
-            return delegate(&datafusion::functions::datetime::make_date(), args, DataType::Date32);
+            return a_date(args);
         }
         columnar::answered(args, |args| {
             let [n] = &args.args[..] else { return exec_err!("make_date takes one or three values") };
@@ -346,11 +355,11 @@ impl ScalarUDFImpl for MakeDate {
                 let whole = n.to_array(rows)?;
                 let gone = datafusion::arrow::compute::is_null(&whole)?;
                 let parts = ["year", "month", "day"].map(|name| {
-                    let part = whole.as_struct().column_by_name(name).ok_or_else(|| datafusion::common::DataFusionError::Execution(format!("make_date's struct has the fields year, month and day, not {}", n.data_type())))?;
+                    let part = whole.as_struct().column_by_name(name).ok_or_else(|| DataFusionError::Execution(format!("make_date's struct has the fields year, month and day, not {}", n.data_type())))?;
                     Ok(ColumnarValue::Array(datafusion::arrow::compute::nullif(&cast(part, &DataType::Int64)?, &gone)?))
                 });
                 let args = ScalarFunctionArgs { args: parts.into_iter().collect::<Result<Vec<_>>>()?, ..args };
-                let out = delegate(&datafusion::functions::datetime::make_date(), args, DataType::Date32)?;
+                let out = a_date(args)?;
                 return Ok(out.into_array(rows)?);
             }
             Ok(n.cast_to(&DataType::Int32, None)?.cast_to(&DataType::Date32, None)?.into_array(args.number_rows)?)
@@ -378,17 +387,18 @@ impl ScalarUDFImpl for MakeTime {
             let [h, m, s] = &args.args[..] else { return exec_err!("make_time takes three values") };
             let (hs, ms, ss) = (cast(&h.to_array(n)?, &DataType::Int64)?, cast(&m.to_array(n)?, &DataType::Int64)?, cast(&s.to_array(n)?, &DataType::Float64)?);
             let (hours, minutes, seconds) = (hs.as_primitive::<Int64Type>(), ms.as_primitive::<Int64Type>(), ss.as_primitive::<Float64Type>());
+            let past = |h, m, s| crate::codes::refused("22008", format!("time field value out of range: {h}:{m}:{s}"));
             let mut out = Vec::with_capacity(n);
             for ((h, m), s) in hours.iter().zip(minutes.iter()).zip(seconds.iter()) {
                 out.push(match (h, m, s) {
                     (Some(h), Some(m), Some(s)) => {
                         if !(0..=24).contains(&h) || !(0..60).contains(&m) || !(0.0..61.0).contains(&s) {
-                            return exec_err!("Time out of range: {h}:{m}:{s}");
+                            return Err(past(h, m, s));
                         }
                         let micros = (h * 3600 + m * 60) * 1_000_000 + (s * 1e6).round() as i64;
-                        // (no time past the next midnight, which DuckDB refuses too)
-                        if micros > 86_400_000_000 {
-                            return exec_err!("Time out of range: {h}:{m}:{s}");
+                        // (nor the next midnight, which DuckDB refuses too and a TIME here can't show)
+                        if micros >= 86_400_000_000 {
+                            return Err(past(h, m, s));
                         }
                         Some(micros)
                     }
@@ -398,6 +408,14 @@ impl ScalarUDFImpl for MakeTime {
             Ok(Arc::new(Time64MicrosecondArray::from(out)))
         })
     }
+}
+
+/// DataFusion's `make_date` of three whole numbers. All it refuses is a part past its range (22008).
+fn a_date(args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    delegate(&datafusion::functions::datetime::make_date(), args, DataType::Date32).map_err(|e| match e {
+        DataFusionError::Execution(why) => crate::codes::refused("22008", format!("date field value out of range: {why}")),
+        e => e,
+    })
 }
 
 /// Calls DataFusion's `inner` on `args` with each as an Int32 (the whole numbers its forms take), answering in `returns`.
@@ -465,7 +483,7 @@ impl ScalarUDFImpl for Epoch {
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         match args {
             [DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Time64(_) | DataType::Interval(_) | DataType::Null] => Ok(DataType::Int64),
-            [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("{} takes a date, a timestamp, a time or an interval, not {t}", self.name)))),
+            [t] => Err(crate::codes::refused("42883", format!("{} takes a date, a timestamp, a time or an interval, not {t}", self.name))),
             _ => plan_err!("{} takes one value", self.name),
         }
     }
@@ -503,7 +521,7 @@ impl ScalarUDFImpl for Finite {
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         match args {
             [t] if t.is_numeric() || t.is_null() || matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)) => Ok(DataType::Boolean),
-            [t] => Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("{} takes a number, a date or a timestamp, not {t}", self.name)))),
+            [t] => Err(crate::codes::refused("42883", format!("{} takes a number, a date or a timestamp, not {t}", self.name))),
             _ => plan_err!("{} takes one value", self.name),
         }
     }

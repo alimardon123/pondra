@@ -13,7 +13,7 @@ use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArg
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use crate::codes::{coded, for_datafusion};
+use crate::codes::{coded, for_datafusion, refused};
 
 type Res<T> = std::result::Result<T, anyhow::Error>;
 
@@ -1040,16 +1040,16 @@ impl ScalarUDFImpl for ToNumber {
             // A NULL template makes every answer NULL, so the scale is the default.
             Some(t) if t.is_null() => return Ok(Arc::new(Field::new("to_number", DataType::Decimal128(38, 0), true))),
             Some(ScalarValue::Utf8(Some(s))) | Some(ScalarValue::LargeUtf8(Some(s))) | Some(ScalarValue::Utf8View(Some(s))) => s.clone(),
-            _ => return Err(for_datafusion(coded("0A000", "to_number's template must be written in the call as a literal: its scale is the template's"))),
+            _ => return Err(refused("0A000", "to_number's template must be written in the call as a literal: its scale is the template's")),
         };
-        let scale = i8::try_from(number_scale(&parse(&template).map_err(for_datafusion)?)).map_err(|_| for_datafusion(coded("22003", "numeric field overflow")))?;
+        let scale = i8::try_from(number_scale(&parse(&template).map_err(for_datafusion)?)).map_err(|_| refused("22003", "numeric field overflow"))?;
         Ok(Arc::new(Field::new("to_number", DataType::Decimal128(38, scale), true)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         crate::columnar::answered(args, |args| {
-            let DataType::Decimal128(_, scale) = args.return_field.data_type() else { return Err(for_datafusion(coded("42883", "to_number answers a numeric"))) };
+            let DataType::Decimal128(_, scale) = args.return_field.data_type() else { return Err(refused("42883", "to_number answers a numeric")) };
             let arrays = crate::columnar::arrays(&args)?;
-            let [text, template] = arrays.as_slice() else { return Err(for_datafusion(coded("42883", "to_number takes a text and a template"))) };
+            let [text, template] = arrays.as_slice() else { return Err(refused("42883", "to_number takes a text and a template")) };
             to_number_rows(text, template, usize::try_from(*scale).unwrap_or(0)).map_err(for_datafusion)
         })
     }
