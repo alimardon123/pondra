@@ -818,7 +818,8 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     // The base's log after the oldest table's files, copied with its segment numbers: rows not
     // yet in any file (seconds of them), with their ids and versions. First: a pin doesn't keep the log, which lets a segment
     // go once its rows are in files. One with none of these tables' rows left (`log::holds_rows`) may be gone already: then
-    // the branch's log starts after it, but for the segments that do hold some.
+    // the branch's log starts after it. (One before it that does hold some was put in files as this ran, and goes next: kept
+    // alone, it would leave a hole that whoever reads the log from there passes over without a word.)
     let (mut segments, mut log) = (vec![], vec![]);
     if m.data {
         for (k, v) in snap.range(crate::store::seg_key(tiered + 1)..crate::store::seg_key(next)) {
@@ -851,7 +852,8 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         }).buffer_unordered(16).try_fold(0, |gone: u64, n| async move { Ok(gone.max(n)) })
     };
     let from = copy_all(log).await?;
-    puts.extend(segments.into_iter().filter(|(n, needed, _, _)| *needed || *n > from).map(|(_, _, k, v)| (k, v)));
+    ensure!(!segments.iter().any(|(n, needed, _, _)| *needed && *n <= from), "log segment {from} of {} went as its log was copied: make the branch again", base.url);
+    puts.extend(segments.into_iter().filter(|(n, _, _, _)| *n > from).map(|(_, _, k, v)| (k, v)));
     // The workspace's files (their current versions): a project's code, as the base has it. One deleted since is left out.
     let files = workspace(&base).await?.into_iter().map(|p| (p, 0, false));
     copy_all(files.chain(crate::extension::files(&snap).into_iter().map(|p| (p, 0, true))).collect()).await?; // (and each installed extension's file, as its record names it)

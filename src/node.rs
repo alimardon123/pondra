@@ -15386,13 +15386,13 @@ mod tests {
             run_sql(&app, &node, "DROP TABLE t").await.unwrap();
             crate::write::create_table(&app.lake, "t", r#"{"columns": [["a", "Int64"], ["s", "Utf8"]]}"#).await.unwrap();
             // (two segments with their rows in objects: past what one holds inline, 64 KB packed)
-            let wide = |n: i64| format!("INSERT INTO t VALUES {}", (0..n).map(|i| format!("({i}, '{}')", (0..12).map(|_| uuid::Uuid::new_v4().simple().to_string()).collect::<String>())).collect::<Vec<_>>().join(", "));
-            run_sql(&app, &node, &wide(500)).await.unwrap();
+            let wide = |t: &str, n: i64| format!("INSERT INTO {t} VALUES {}", (0..n).map(|i| format!("({i}, '{}')", (0..12).map(|_| uuid::Uuid::new_v4().simple().to_string()).collect::<String>())).collect::<Vec<_>>().join(", "));
+            run_sql(&app, &node, &wide("t", 500)).await.unwrap();
             app.tier_all(0).await.unwrap();
-            run_sql(&app, &node, &wide(400)).await.unwrap();
+            run_sql(&app, &node, &wide("t", 400)).await.unwrap();
             let log = app.lake.cat.segments(&crate::store::seg_key(1), "s0").await.unwrap();
-            let of_t: Vec<String> = log.iter().filter(|(_, s)| s.parts.contains_key("t") && !s.path.is_empty()).map(|(_, s)| s.path.clone()).collect();
-            let [tiered, waiting] = of_t.try_into().unwrap();
+            let of = |log: &[(String, std::sync::Arc<crate::store::Segment>)], t: &str| log.iter().filter(|(_, s)| s.parts.contains_key(t) && !s.path.is_empty()).map(|(_, s)| s.path.clone()).collect::<Vec<String>>();
+            let [tiered, waiting] = of(&log, "t").try_into().unwrap();
             assert!(!tiered.is_empty() && !waiting.is_empty(), "their rows are in objects");
             let gone = async |path: &str| object_store::ObjectStoreExt::delete(&app.lake.store, &object_store::path::Path::from(path)).await.unwrap();
             let branch = async || {
@@ -15413,6 +15413,17 @@ mod tests {
             let dir = backup().await.unwrap();
             assert!(dir.join(&waiting).exists() && !dir.join(&tiered).exists());
             std::fs::remove_dir_all(dir).unwrap();
+            // (a round of upkeep ran as the log was copied, and the segment after the rows that waited went: kept with a hole
+            // there, the branch's log would be read past it without a word)
+            crate::write::create_table(&app.lake, "late", r#"{"columns": [["a", "Int64"], ["s", "Utf8"]]}"#).await.unwrap();
+            run_sql(&app, &node, &wide("late", 500)).await.unwrap();
+            let me = app.members.me().to_string();
+            crate::tier::tier_table(&app.lake, "late", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me).await.unwrap();
+            let log = app.lake.cat.segments(&crate::store::seg_key(1), "s0").await.unwrap();
+            let [after] = of(&log, "late").try_into().unwrap();
+            gone(&after).await;
+            let holed = format!("{:#}", branch().await.err().expect("a hole in its log"));
+            assert!(holed.contains("went as its log was copied"), "{holed}");
             gone(&waiting).await;
             for failed in [branch().await.err(), backup().await.err()] {
                 let failed = format!("{:#}", failed.expect("rows that are nowhere else"));
