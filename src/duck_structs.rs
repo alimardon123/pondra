@@ -11,7 +11,7 @@ use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValu
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// The functions of this module, in a session.
@@ -83,11 +83,11 @@ impl ScalarUDFImpl for Extract {
         Ok(Arc::new(Field::new(self.name(), fields[at].data_type().clone(), true)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let DataType::Struct(fields) = args.arg_fields[0].data_type() else { return exec_err!("{} takes a STRUCT", self.name()) };
             let ColumnarValue::Scalar(key) = &args.args[1] else { return exec_err!("{}'s field is written in the call", self.name()) };
             let at = field_at(fields, Some(key), self.by_name)?;
-            let s = udf::arrays(&args)?;
+            let s = columnar::arrays(&args)?;
             let s = s[0].as_struct();
             Ok(masked(s.column(at), s.nulls())?)
         })
@@ -108,8 +108,8 @@ impl ScalarUDFImpl for Keys {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
-            let columns = udf::arrays(&args)?;
+        columnar::answered(args, |args| {
+            let columns = columnar::arrays(&args)?;
             let s = columns[0].as_struct();
             let mut out = ListBuilder::new(StringBuilder::new());
             for row in 0..s.len() {
@@ -137,8 +137,8 @@ impl ScalarUDFImpl for Values {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
-            let columns = udf::arrays(&args)?;
+        columnar::answered(args, |args| {
+            let columns = columnar::arrays(&args)?;
             let s = columns[0].as_struct();
             let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_values's answer is a STRUCT") };
             Ok(Arc::new(StructArray::try_new(fields.clone(), s.columns().to_vec(), s.nulls().cloned())?))
@@ -167,10 +167,10 @@ impl ScalarUDFImpl for Concat {
         Ok(DataType::Struct(fields.into()))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_concat's answer is a STRUCT") };
             let mut children = Vec::new();
-            for a in udf::arrays(&args)? {
+            for a in columnar::arrays(&args)? {
                 let s = a.as_struct();
                 for c in s.columns() {
                     children.push(masked(c, s.nulls())?);
@@ -211,9 +211,9 @@ impl ScalarUDFImpl for Update {
         Ok(Arc::new(Field::new(self.name(), DataType::Struct(fields.into()), true)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_update's answer is a STRUCT") };
-            let columns = udf::arrays(&args)?;
+            let columns = columnar::arrays(&args)?;
             let s = columns[0].as_struct();
             let updates = (1..columns.len())
                 .step_by(2)
@@ -251,8 +251,8 @@ impl ScalarUDFImpl for Find {
         Ok(if self.position { DataType::Int64 } else { DataType::Boolean })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
-            let columns = udf::arrays(&args)?;
+        columnar::answered(args, |args| {
+            let columns = columnar::arrays(&args)?;
             let (s, v) = (columns[0].as_struct(), &columns[1]);
             let typed: Vec<Option<ArrayRef>> = s.columns().iter().map(|c| cast(v, c.data_type()).ok()).collect();
             let mut found: Vec<Option<Option<usize>>> = Vec::with_capacity(s.len());
@@ -305,8 +305,8 @@ impl ScalarUDFImpl for MapGet {
         Ok(if self.value { kv[1].data_type().clone() } else { DataType::Boolean })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
-            let columns = udf::arrays(&args)?;
+        columnar::answered(args, |args| {
+            let columns = columnar::arrays(&args)?;
             let m = columns[0].as_map();
             let key = cast(&columns[1], m.keys().data_type())?;
             let mut found: Vec<Option<Option<u32>>> = Vec::with_capacity(m.len());
@@ -336,9 +336,9 @@ impl ScalarUDFImpl for Cross {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)))) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let floats = DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)));
-            let columns = udf::arrays(&args)?;
+            let columns = columnar::arrays(&args)?;
             let (a, b) = (cast(&columns[0], &floats)?, cast(&columns[1], &floats)?);
             let (a, b) = (a.as_list::<i32>(), b.as_list::<i32>());
             let mut out = ListBuilder::new(Float64Builder::new());
@@ -438,7 +438,7 @@ impl ScalarUDFImpl for ListZip {
         datafusion::functions_nested::arrays_zip::arrays_zip_udf().return_type(&inner)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let types: Vec<DataType> = args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
             let (lists, flagged) = zip_lists(&types);
             let truncate = match (flagged, args.args.last()) {

@@ -13,7 +13,7 @@ use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{lit, ColumnarValue, Expr, Like, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// `similar_to_escape(pattern[, escape])`: the regular expression a SIMILAR TO pattern means, as Postgres makes it (its
@@ -30,7 +30,7 @@ impl ScalarUDFImpl for Escape {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let n = args.number_rows; // (a pattern written in the query: one row, one answer)
             let text = |a: &ColumnarValue| -> Result<Vec<Option<String>>> {
                 let c = datafusion::arrow::compute::cast(&a.to_array(n)?, &DataType::Utf8)?;

@@ -56,7 +56,7 @@ pub mod walk;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its text's readers are the lake's doors; the front's regroup is every form's)
 pub mod grouping;
 // How a function over whole columns answers DataFusion: one value where every argument is one.
-pub mod udf;
+pub mod columnar;
 pub mod ext_spec;
 pub mod parsed;
 pub mod context;

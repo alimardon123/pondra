@@ -7,7 +7,7 @@ use datafusion::arrow::compute::{cast, kernels::aggregate};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, Float64Type, Int64Type};
 use datafusion::common::{exec_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// The functions of this module, in a session (`list_sum` in place of DataFusion's).
@@ -36,7 +36,7 @@ impl ScalarUDFImpl for ListSum {
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let to = args.return_field.data_type().clone();
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let [l] = &args.args[..] else { return exec_err!("list_sum takes one list") };
             let lists = l.to_array(args.number_rows)?;
             let item = item_of(lists.data_type()).unwrap_or(DataType::Null);
@@ -96,7 +96,7 @@ impl ScalarUDFImpl for Url {
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let [s] = &args.args[..] else { return exec_err!("{} takes one string", self.name()) };
             let texts = s.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?;
             let out: StringArray = texts.as_string::<i32>().iter().map(|t| t.map(|t| if self.decode { decoded(t) } else { Ok(encoded(t)) }).transpose()).collect::<Result<_>>()?;

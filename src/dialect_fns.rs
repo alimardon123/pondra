@@ -123,7 +123,7 @@ pub const NAMES: &[&str] = &[
     "get_current_timestamp", "transaction_timestamp", "statement_timestamp", "ago", "add", "subtract", "multiply", "fdiv",
     "fmod", "hive_partition_component", "from_hex", "bin", "encode", "decode", "generate_subscripts",
     "regexp_split_to_table", "map_contains_value", "map_contains_entry", "array_construct", "array_size",
-    "object_construct", "isnull", "charindex", "try_convert", "getdate", "sysdatetime", "eomonth", "date_part",
+    "object_construct", "isnull", "ifnull", "nvl", "nvl2", "charindex", "try_convert", "getdate", "sysdatetime", "eomonth", "date_part",
     "datepart", "date_trunc", "datetrunc", "date_diff", "datediff", "date_sub", "datesub", "curdate",
     "unix_timestamp", "unix_seconds", "timestamp_seconds", "str_to_date", "date_format", "format", "timestampdiff",
     "countif", "count_if", "isodow", "regexp_full_match", "make_timestamp", "time_bucket", "list_aggregate",
@@ -236,7 +236,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("encode", 1) => format!("convert_to(CAST({} AS VARCHAR), 'UTF8')", t[0]),
         ("decode", 1) => format!("convert_from({}, 'UTF8')", t[0]),
         // (a set of rows, as unnest: the positions of a list from 1, dimension 1; the pieces of a split, an empty text one row)
-        ("generate_subscripts", 2) if a[1].to_string() == "1" => format!("unnest(generate_series(1, cardinality({})))", t[0]),
+        ("generate_subscripts", 2) if a[1].to_string() == "1" => format!("unnest(generate_series(1, array_length({})))", t[0]),
         ("regexp_split_to_table", 2) => format!("unnest(regexp_split_to_array({}, {}))", t[0], t[1]),
         // (a NULL map is NULL; a key's value is compared as IS NOT DISTINCT FROM, so a NULL value matches a NULL one)
         ("map_contains_value", 2) => format!("array_has(map_values({}), {})", t[0], t[1]),
@@ -251,10 +251,12 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             format!("CASE {}{other} END", pairs.join(" "))
         }
         ("array_construct", _) => format!("make_array({})", list(a)),
-        ("array_size", 1) => format!("cardinality({})", t[0]),
+        ("array_size", 1) => format!("array_length({})", t[0]),
         // (a pair whose value is NULL is left out, as Snowflake leaves it)
         ("object_construct", n) if n % 2 == 0 => format!("json_strip_nulls(json_build_object({}))", list(a)),
-        ("isnull", 2) => format!("coalesce({}, {})", t[0], t[1]),
+        // (DataFusion's nvl and ifnull answer text for a date, an interval or a list, and its nvl2 takes the tested value's type)
+        ("isnull" | "ifnull" | "nvl", 2) => format!("coalesce({}, {})", t[0], t[1]),
+        ("nvl2", 3) => format!("CASE WHEN {} IS NOT NULL THEN {} ELSE {} END", t[0], t[1], t[2]),
         ("charindex", 2) => format!("strpos({}, {})", t[1], t[0]),
         ("try_convert", 2) => format!("TRY_CAST({} AS {})", t[1], t[0]), // (a literal's: `TRY_CONVERT(INT, x)` is `friendly`'s refusal)
         ("getdate" | "sysdatetime", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
@@ -389,7 +391,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (DuckDB's json_group_structure(x), its macro: the structure of the group's values, as one JSON array's item)
         ("json_group_structure", 1) => format!("(json_structure(json_group_array({})) -> 0)", t[0]),
         // (DuckDB's distinct values of a list that aren't NULL, a BIGINT; its values sorted descending, NULLs last)
-        ("list_unique" | "array_unique", 1) => format!("CAST(cardinality(array_filter(array_distinct({}), __v -> __v IS NOT NULL)) AS BIGINT UNSIGNED)", t[0]), // (a UBIGINT, as DuckDB's)
+        ("list_unique" | "array_unique", 1) => format!("CAST(array_length(array_filter(array_distinct({}), __v -> __v IS NOT NULL)) AS BIGINT UNSIGNED)", t[0]), // (a UBIGINT, as DuckDB's)
         ("list_reverse_sort" | "array_reverse_sort", 1) => format!("array_sort({}, 'DESC', 'NULLS LAST')", t[0]),
         // (DuckDB's LIKE, ILIKE and their negations with an escape character: `s LIKE p ESCAPE e`. DataFusion's LIKE
         // escapes with a backslash only, so a literal pattern's own escape is written as one, its backslashes doubled)
@@ -441,7 +443,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("list_string_agg", 1) => joined(t[0].as_str(), "','"),
         // (DuckDB's list_select(list, indices): the list's items at the indices, a NULL where an index is outside the list
         // (0, or a negative one, which `[i]` would count from the end) and NULL where the list is NULL; a NULL index is NULL)
-        ("list_select" | "array_select", 2) => format!("CASE WHEN ({0}) IS NULL THEN NULL ELSE array_transform({1}, __i -> CASE WHEN __i BETWEEN 1 AND cardinality({0}) THEN array_element({0}, __i) END) END", t[0], t[1]),
+        ("list_select" | "array_select", 2) => format!("CASE WHEN ({0}) IS NULL THEN NULL ELSE array_transform({1}, __i -> CASE WHEN __i BETWEEN 1 AND array_length({0}) THEN array_element({0}, __i) END) END", t[0], t[1]),
         // (DuckDB's list_where(list, mask): the items whose mask item is true, in order. A NULL in the mask is read as false,
         // where DuckDB refuses it; a mask longer than the list gives NULL items past its end, as DuckDB does)
         ("list_where" | "array_where", 2) => format!("CASE WHEN ({0}) IS NULL OR ({1}) IS NULL THEN NULL ELSE array_transform(array_filter(arrays_zip({0}, {1}), __p -> __p['2']), __p -> __p['1']) END", t[0], t[1]),
@@ -564,7 +566,7 @@ pub(crate) fn grouping_id(columns: &str) -> String {
 fn list(a: &[&Expr]) -> String { a.iter().map(|e| crate::text::print(*e)).collect::<Vec<_>>().join(", ") }
 
 /// A list's values that aren't NULL, counted, as DuckDB's list_count counts them.
-fn count_of(l: &str) -> String { format!("cardinality(array_filter({l}, __v -> __v IS NOT NULL))") }
+fn count_of(l: &str) -> String { format!("array_length(array_filter({l}, __v -> __v IS NOT NULL))") }
 
 /// The whole months from `lo` to `hi` (no later), as DuckDB counts them: the month boundaries crossed, less one when `hi`'s
 /// day and time come before `lo`'s, where `lo`'s day is held to the last day of `hi`'s month (31 January to 30 April is 3).
@@ -584,9 +586,9 @@ fn joined(l: &str, sep: &str) -> String { format!("CASE WHEN {} > 0 THEN array_t
 fn grade_up(l: &str, desc: bool, nulls_first: bool) -> String {
     let key = if desc == nulls_first { "__v IS NULL" } else { "__v IS NOT NULL" };
     let (dir, position, out) = if desc {
-        ("DESC", format!("array_transform(range(1, CAST(cardinality({l}) AS BIGINT) + 1), __i -> -__i)"), "-__s['3']")
+        ("DESC", format!("array_transform(range(1, array_length({l}) + 1), __i -> -__i)"), "-__s['3']")
     } else {
-        ("ASC", format!("range(1, CAST(cardinality({l}) AS BIGINT) + 1)"), "__s['3']")
+        ("ASC", format!("range(1, array_length({l}) + 1)"), "__s['3']")
     };
     format!("array_transform(array_sort(arrays_zip(array_transform({l}, __v -> {key}), {l}, {position}), '{dir}'), __s -> {out})")
 }
@@ -843,7 +845,7 @@ mod duck {
     use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
     use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
     use std::sync::Arc;
-    use pondra_base::udf;
+    use pondra_base::columnar;
 
     pub(super) fn len() -> ScalarUDF { ScalarUDF::new_from_impl(Len(Signature::any(1, Volatility::Immutable))) }
 
@@ -915,7 +917,7 @@ mod duck {
             }
         }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            udf::answered(args, |args| {
+            columnar::answered(args, |args| {
                 let [x] = &args.args[..] else { return exec_err!("epoch_ms takes one value") };
                 let ms = |zone| DataType::Timestamp(TimeUnit::Millisecond, zone);
                 match x.data_type() {
@@ -945,7 +947,7 @@ mod duck {
         fn signature(&self) -> &Signature { &self.signature }
         fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))) }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            udf::answered(args, |args| {
+            columnar::answered(args, |args| {
                 let [s, p] = &args.args[..] else { return exec_err!("{} takes a string and a pattern", self.name()) };
                 let (s, p) = (s.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?, p.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?);
                 let (s, p) = (s.as_string::<i32>(), p.as_string::<i32>());
@@ -1051,7 +1053,7 @@ mod duck {
             }
         }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            udf::answered(args, |args| {
+            columnar::answered(args, |args| {
                 let [a, b] = &args.args[..] else { return exec_err!("age takes two moments") };
                 let us = DataType::Timestamp(TimeUnit::Microsecond, None);
                 let (a, b) = (a.cast_to(&us, None)?.into_array(args.number_rows)?, b.cast_to(&us, None)?.into_array(args.number_rows)?);
@@ -1415,7 +1417,7 @@ mod duck {
             Ok(Arc::new(Field::new(self.name(), DataType::Struct(fields.into()), true)))
         }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            udf::answered(args, |args| {
+            columnar::answered(args, |args| {
                 let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_insert's answer is a STRUCT") };
                 let arrays = args.args.iter().map(|a| a.to_array(args.number_rows)).collect::<Result<Vec<_>>>()?;
                 let s = arrays[0].as_struct();
@@ -1477,7 +1479,7 @@ mod duck {
             }
         }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            udf::answered(args, |args| {
+            columnar::answered(args, |args| {
                 use datafusion::arrow::compute::kernels::bitwise::bitwise_not;
                 use datafusion::arrow::datatypes::{Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type, UInt8Type};
                 let [x] = &args.args[..] else { return exec_err!("~ takes one value") };
@@ -1509,7 +1511,7 @@ mod duck {
         fn signature(&self) -> &Signature { &self.0 }
         fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            udf::answered(args, |args| {
+            columnar::answered(args, |args| {
                 let [p, ColumnarValue::Scalar(e)] = &args.args[..] else { return exec_err!("pondra_like_pattern takes a pattern and its escape, written out") };
                 let esc = match e.cast_to(&DataType::Utf8)? {
                     ScalarValue::Utf8(Some(e)) => e.chars().next(),
@@ -1545,7 +1547,7 @@ mod duck {
             }
         }
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-            udf::answered(args, |args| {
+            columnar::answered(args, |args| {
                 let [x] = &args.args[..] else { return exec_err!("len takes one value") };
                 let a = x.to_array(args.number_rows)?;
                 let n: Int64Array = match a.data_type() {
@@ -1566,7 +1568,7 @@ mod duck {
 
 mod divide {
     use datafusion::arrow::array::{new_null_array, ArrayRef, AsArray};
-    use pondra_base::udf;
+    use pondra_base::columnar;
     use datafusion::arrow::compute::{cast_with_options, concat, kernels::numeric::div, nullif, CastOptions};
     use datafusion::arrow::datatypes::DataType;
     use datafusion::arrow::error::ArrowError;
@@ -1605,7 +1607,7 @@ mod divide {
                 let (a, b) = (a.cast_to(&to_a, None)?, b.cast_to(&to_b, None)?);
                 return crate::divide::divided(&a, &b, args.number_rows, args.return_field.data_type(), true); // (NULL for a zero divisor and for an overflow, row by row)
             }
-            udf::answered(args, |args| {
+            columnar::answered(args, |args| {
                 let [a, b] = &args.args[..] else { return exec_err!("safe_divide takes two values") };
                 let (to_a, to_b) = halves(&a.data_type(), &b.data_type())?;
                 let (a, b) = (a.cast_to(&to_a, None)?, b.cast_to(&to_b, None)?);
@@ -1648,6 +1650,65 @@ mod divide {
 mod tests {
     use super::*;
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+
+    /// Every function answers a batch of no rows whose arguments are each one value, as a scalar subquery's value is: a batch
+    /// a join or a CASE left empty. An error is an answer; a panic ends the page's engine.
+    #[test]
+    fn no_function_panics_over_no_rows() {
+        use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalMonthDayNano};
+        use datafusion::common::{config::ConfigOptions, scalar::ScalarStructBuilder, ScalarValue};
+        use datafusion::logical_expr::{type_coercion::functions::fields_with_udf, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs};
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::sync::Arc;
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let entry = ScalarStructBuilder::new().with_scalar(Field::new("key", DataType::Utf8, false), ScalarValue::from("a")).with_scalar(Field::new("value", DataType::Int64, true), ScalarValue::from(1i64)).build().unwrap();
+        let entries = entry.to_array().unwrap();
+        let field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        let map = datafusion::arrow::array::MapArray::new(field, datafusion::arrow::buffer::OffsetBuffer::from_lengths([1]), datafusion::arrow::array::AsArray::as_struct(&entries).clone(), None, false);
+        let values = [
+            ScalarValue::from("a"),
+            ScalarValue::from(2i64),
+            ScalarValue::from(1.5f64),
+            ScalarValue::Decimal128(Some(150), 10, 2),
+            ScalarValue::from(true),
+            ScalarValue::Date32(Some(20_000)),
+            ScalarValue::TimestampMicrosecond(Some(1_704_164_645_500_000), None),
+            ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(1, 2, 3))),
+            ScalarValue::Binary(Some(vec![1, 2])),
+            ScalarValue::List(ScalarValue::new_list_nullable(&[ScalarValue::from(1i64), ScalarValue::Int64(None)], &DataType::Int64)),
+            ScalarValue::try_from(DataType::Struct(Fields::from(vec![Field::new("p", DataType::Int64, true)]))).unwrap(),
+            ScalarValue::Map(Arc::new(map)),
+            ScalarValue::Null,
+        ];
+        let mut calls: Vec<Vec<&ScalarValue>> = vec![vec![]];
+        for a in &values {
+            calls.push(vec![a]);
+            for b in &values {
+                calls.extend([vec![a, b], vec![a, b, b], vec![a, b, &values[1]], vec![a, b, &values[0]]]);
+            }
+        }
+        let (mut answered, mut panicked) = (0, std::collections::BTreeMap::new());
+        for (name, f) in ctx.state().scalar_functions() {
+            if name != f.name() || name.starts_with("pg_sleep") {
+                continue;
+            }
+            for call in &calls {
+                let fields: Vec<_> = call.iter().map(|v| Arc::new(Field::new("a", v.data_type(), true))).collect();
+                let Ok(Ok(arg_fields)) = catch_unwind(AssertUnwindSafe(|| fields_with_udf(&fields, f.as_ref()))) else { continue };
+                let Ok(args) = call.iter().zip(&arg_fields).map(|(v, f)| v.cast_to(f.data_type())).collect::<datafusion::common::Result<Vec<_>>>() else { continue };
+                let given: Vec<_> = args.iter().map(Some).collect();
+                let Ok(return_field) = f.return_field_from_args(ReturnFieldArgs { arg_fields: &arg_fields, scalar_arguments: &given }) else { continue };
+                let args = args.iter().cloned().map(ColumnarValue::Scalar).collect();
+                let given = ScalarFunctionArgs { args, arg_fields, number_rows: 0, return_field, config_options: Arc::new(ConfigOptions::default()) };
+                match catch_unwind(AssertUnwindSafe(|| f.invoke_with_args(given))) {
+                    Ok(_) => answered += 1,
+                    Err(_) => { panicked.entry(name.clone()).or_insert_with(|| format!("{call:?}")); }
+                }
+            }
+        }
+        assert!(panicked.is_empty(), "{} functions panic over no rows: {panicked:#?}", panicked.len());
+        assert!(answered > 5_000, "only {answered} calls were tried");
+    }
 
     /// An unknown function's hint is `text::nearest`'s among the session's names, or none, and where it stood stays; a
     /// column named alone is hinted as a query writes it.
@@ -1804,13 +1865,13 @@ mod tests {
 
     #[test]
     fn duckdbs_list_functions_written_as_pondras() {
-        assert_eq!(said("list_select(l, i)").unwrap(), "CASE WHEN (l) IS NULL THEN NULL ELSE array_transform(i, __i -> CASE WHEN __i BETWEEN 1 AND cardinality(l) THEN array_element(l, __i) END) END");
+        assert_eq!(said("list_select(l, i)").unwrap(), "CASE WHEN (l) IS NULL THEN NULL ELSE array_transform(i, __i -> CASE WHEN __i BETWEEN 1 AND array_length(l) THEN array_element(l, __i) END) END");
         assert_eq!(said("array_slice('DuckDB', 0, -3)").unwrap(), "('DuckDB')[0:-3]");
         assert_eq!(said("list_slice(l, 1, 5, 2)").unwrap(), "(l)[1:5:2]");
         assert_eq!(said("list_where(l, m)").unwrap(), "CASE WHEN (l) IS NULL OR (m) IS NULL THEN NULL ELSE array_transform(array_filter(arrays_zip(l, m), __p -> __p['2']), __p -> __p['1']) END");
-        assert_eq!(said("list_grade_up(l)").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NULL), l, range(1, CAST(cardinality(l) AS BIGINT) + 1)), 'ASC'), __s -> __s['3'])");
-        assert_eq!(said("grade_up(l, 'desc', 'nulls first')").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NULL), l, array_transform(range(1, CAST(cardinality(l) AS BIGINT) + 1), __i -> -__i)), 'DESC'), __s -> -__s['3'])");
-        assert_eq!(said("array_grade_up(l, 'ASC', 'NULLS FIRST')").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NOT NULL), l, range(1, CAST(cardinality(l) AS BIGINT) + 1)), 'ASC'), __s -> __s['3'])");
+        assert_eq!(said("list_grade_up(l)").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NULL), l, range(1, array_length(l) + 1)), 'ASC'), __s -> __s['3'])");
+        assert_eq!(said("grade_up(l, 'desc', 'nulls first')").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NULL), l, array_transform(range(1, array_length(l) + 1), __i -> -__i)), 'DESC'), __s -> -__s['3'])");
+        assert_eq!(said("array_grade_up(l, 'ASC', 'NULLS FIRST')").unwrap(), "array_transform(array_sort(arrays_zip(array_transform(l, __v -> __v IS NOT NULL), l, range(1, array_length(l) + 1)), 'ASC'), __s -> __s['3'])");
         assert!(try_said("list_grade_up(l, d)").is_err(), "a direction is a literal");
         assert!(try_said("list_grade_up(l, 'SIDEWAYS')").is_err(), "a direction DuckDB doesn't take");
         assert_eq!(said("list_select_all(l, i)"), None); // (not a DuckDB name: left as it is)

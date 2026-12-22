@@ -9,7 +9,7 @@ use datafusion::arrow::datatypes::{DataType, Date32Type, Field, Float64Type, Int
 use datafusion::common::{plan_err, DataFusionError, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -42,7 +42,7 @@ impl ScalarUDFImpl for Binom {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Int64) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let cols = columns(&args, &DataType::Int64)?;
             let (n, k) = (cols[0].as_primitive::<Int64Type>(), cols[1].as_primitive::<Int64Type>());
             let rows = n.iter().zip(k.iter()).map(|(n, k)| match (n, k) {
@@ -115,10 +115,10 @@ impl ScalarUDFImpl for Bins {
         if let DataType::List(item) = args.return_field.data_type() {
             if moment(item.data_type()) {
                 let dates = item.data_type() == &DataType::Date32;
-                return udf::answered(args, |args| moment_bins(&args, dates));
+                return columnar::answered(args, |args| moment_bins(&args, dates));
             }
         }
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let cols = columns(&args, &DataType::Float64)?;
             let (lo, hi, n, nice) = (cols[0].as_primitive::<Float64Type>(), cols[1].as_primitive::<Float64Type>(), cols[2].as_primitive::<Float64Type>(), cols[3].as_primitive::<Float64Type>());
             let rows = lo.iter().zip(hi.iter()).zip(n.iter()).zip(nice.iter()).map(|(((lo, hi), n), nice)| match (lo, hi, n, nice) {
@@ -253,7 +253,7 @@ impl ScalarUDFImpl for Strptime {
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Timestamp(TimeUnit::Microsecond, None)) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let cols = columns(&args, &DataType::Utf8)?;
             let (text, format) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
             let rows = (0..text.len())
@@ -327,7 +327,7 @@ impl ScalarUDFImpl for Grapheme {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let n = args.number_rows;
             let text = args.args[0].cast_to(&DataType::Utf8, None)?.into_array(n)?;
             let text = text.as_string::<i32>();

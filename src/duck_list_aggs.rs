@@ -11,7 +11,7 @@ use datafusion::logical_expr::{AggregateUDF, ColumnarValue, ScalarFunctionArgs, 
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// DuckDB's list aggregates by DuckDB's name, and the session's aggregate that answers each. `mad` and `sem` are on other
@@ -67,7 +67,7 @@ impl ScalarUDFImpl for ListAgg {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let item = self.items(args.arg_fields[0].data_type())?;
         let answer = self.agg.return_type(std::slice::from_ref(&item))?;
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let lists = cast(&args.args[0].to_array(args.number_rows)?, &DataType::List(Arc::new(Field::new_list_field(item.clone(), true))))?;
             let lists = lists.as_list::<i32>();
             let field = Arc::new(Field::new("item", item.clone(), true));

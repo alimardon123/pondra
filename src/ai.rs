@@ -20,7 +20,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
 use serde_json::{json, Value};
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::collections::HashMap;
 use std::sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, OnceLock};
 use std::time::Duration;
@@ -442,7 +442,7 @@ impl ScalarUDFImpl for Distance {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let sides = args.args.iter().map(|a| match a {
                 ColumnarValue::Array(a) => Ok((a.clone(), false)),
                 ColumnarValue::Scalar(s) => Ok((s.to_array_of_size(1)?, true)),

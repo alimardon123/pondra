@@ -11,7 +11,7 @@ use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use md5::{Digest, Md5};
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// The functions of this module, in a session (and the other names of DataFusion's `lcm` and `gcd`, and its `ceil` and `floor`
@@ -60,7 +60,7 @@ pub fn register(ctx: &SessionContext) {
 /// One row at a time: each argument cast to its type in `types` (one per argument), `f` of the row's values, and NULL where
 /// any of the first `nulls` arguments is NULL.
 fn per_row(args: ScalarFunctionArgs, types: &[DataType], ret: &DataType, nulls: usize, f: impl Fn(&[ScalarValue]) -> Result<ScalarValue>) -> Result<ColumnarValue> {
-    udf::answered(args, |args| {
+    columnar::answered(args, |args| {
         let cols = args.args.iter().zip(types).map(|(a, t)| a.cast_to(t, None)?.into_array(args.number_rows)).collect::<Result<Vec<ArrayRef>>>()?;
         let mut out = Vec::with_capacity(args.number_rows);
         for i in 0..args.number_rows {
@@ -171,7 +171,7 @@ impl ScalarUDFImpl for Whole {
         if s <= 0 {
             return self.inner.invoke_with_args(args);
         }
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let (f, up) = (10i128.pow(s as u32), self.up);
             let whole = |v: i128| v / f + match v % f { r if up && r > 0 => 1, r if !up && r < 0 => -1, _ => 0 };
             let a = args.args[0].to_array(args.number_rows)?;
@@ -196,7 +196,7 @@ impl ScalarUDFImpl for Sqrt {
         self.inner.output_ordering(inputs)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             use datafusion::arrow::array::Array;
             use datafusion::arrow::datatypes::{Float32Type, Float64Type};
             let a = args.args[0].to_array(args.number_rows)?;
@@ -269,7 +269,7 @@ impl ScalarUDFImpl for Trunc {
         let (DataType::Decimal128(_, s), DataType::Decimal128(p, to)) = (args.args[0].data_type(), args.return_field.data_type().clone()) else {
             return self.inner.invoke_with_args(args);
         };
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let n = match args.args.get(1) {
                 None => 0,
                 Some(ColumnarValue::Scalar(v)) => places(v)?,
@@ -330,7 +330,7 @@ impl ScalarUDFImpl for Sign {
         Ok(if types.first().is_some_and(decimal) { DataType::Decimal128(1, 0) } else { DataType::Float64 })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             use datafusion::arrow::datatypes::Float64Type;
             let [x] = &args.args[..] else { return exec_err!("sign takes one number") };
             let of = |v: f64| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }; // (NaN and -0.0: 0)

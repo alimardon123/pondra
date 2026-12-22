@@ -16,7 +16,7 @@ use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// The functions whose second argument (index 1) is a pattern.
@@ -47,7 +47,7 @@ impl ScalarUDFImpl for Substring {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let cols = crate::duck_text::columns(&args, &[DataType::Utf8, DataType::Utf8])?;
             let (s, p) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
             let mut out = StringBuilder::with_capacity(s.len(), 0);

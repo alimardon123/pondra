@@ -37,7 +37,7 @@ use datafusion::common::DFSchemaRef;
 use datafusion::logical_expr::{lit, when, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{wants, Looks};
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -318,7 +318,7 @@ impl ScalarUDFImpl for Pick {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let a = args.args[0].to_array(args.number_rows)?;
             let s = a.as_struct();
             let n = s.column(0).as_primitive::<Int64Type>();

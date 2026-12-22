@@ -6,7 +6,7 @@ use datafusion::arrow::array::{AsArray, StringArray};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::sync::Arc;
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
@@ -29,7 +29,7 @@ impl ScalarUDFImpl for TypeOf {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let [x] = &args.args[..] else { return exec_err!("typeof takes one value") };
         let name = Some(duck_name(&x.data_type()));
-        udf::answered(args, |args| Ok(ScalarValue::Utf8(name).to_array_of_size(args.number_rows)?))
+        columnar::answered(args, |args| Ok(ScalarValue::Utf8(name).to_array_of_size(args.number_rows)?))
     }
 }
 
@@ -57,7 +57,7 @@ impl ScalarUDFImpl for NfcNormalize {
 
 /// `f` of each text of the one argument, NULL where the text is; a scalar where the argument is one.
 fn each_text(args: ScalarFunctionArgs, f: fn(&str) -> String) -> Result<ColumnarValue> {
-    udf::answered(args, |args| {
+    columnar::answered(args, |args| {
         let [s] = &args.args[..] else { return exec_err!("this function takes one string") };
         let array = s.cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?;
         let out: StringArray = array.as_string::<i32>().iter().map(|text| text.map(f)).collect();

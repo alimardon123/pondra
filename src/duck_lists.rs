@@ -22,8 +22,11 @@ use datafusion::common::{exec_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
-use datafusion::logical_expr::{ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature};
-use pondra_base::udf;
+use datafusion::logical_expr::{
+    ColumnarValue, Documentation, Expr, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress,
+    ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, ValueOrLambda,
+};
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// The functions of this module, in a session. `pg_bytea` makes `length` again (Postgres's, over bytea too) after this
@@ -41,6 +44,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     let has_any = datafusion::functions_nested::array_has::array_has_any_udf();
     ctx.register_udf(named(has_any.clone(), Kind::HasAny, "array_has_any", vec!["list_has_any".into()]));
     ctx.register_udf(alone(has_any, "arrays_overlap"));
+    ctx.register_udf(wrapped(datafusion::functions_nested::array_has::array_has_udf().as_ref().clone(), Kind::Has));
     let intersect = datafusion::functions_nested::set_ops::array_intersect_udf();
     ctx.register_udf(named(intersect.clone(), Kind::Shared, "list_intersect", vec![]));
     ctx.register_udf(alone(intersect, "array_intersect"));
@@ -54,6 +58,31 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     let unicode = [datafusion::functions::unicode::lpad(), datafusion::functions::unicode::rpad()];
     let nested = [datafusion::functions_nested::repeat::array_repeat_udf(), datafusion::functions_nested::range::range_udf(), datafusion::functions_nested::range::gen_series_udf()];
     unicode.into_iter().chain(nested).for_each(|f| { ctx.register_udf(wrapped(f.as_ref().clone(), Kind::Sized)); });
+    ctx.register_higher_order_function(Arc::new(HigherOrderUDF::new_from_impl(Transformed(datafusion::functions_nested::array_transform::array_transform_higher_order_function()))));
+}
+
+/// `array_transform` with items that can be NULL whatever its lambda answers. DataFusion's marks them as its lambda is
+/// (`x -> 7`: never NULL), and a CASE or a UNION of that list with one that holds NULLs then took the mark for both: `IS NOT
+/// NULL` over its items was true, and building the list failed.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Transformed(Arc<HigherOrderUDF>);
+
+impl HigherOrderUDFImpl for Transformed {
+    fn name(&self) -> &str { self.0.name() }
+    fn aliases(&self) -> &[String] { self.0.aliases() }
+    fn signature(&self) -> &HigherOrderSignature { self.0.signature() }
+    fn documentation(&self) -> Option<&Documentation> { self.0.documentation() }
+    fn coerce_value_types(&self, types: &[DataType]) -> Result<Vec<DataType>> { self.0.coerce_value_types(types) }
+    fn lambda_parameters(&self, step: usize, fields: &[ValueOrLambda<FieldRef, Option<FieldRef>>]) -> Result<LambdaParametersProgress> { self.0.lambda_parameters(step, fields) }
+    fn invoke_with_args(&self, args: HigherOrderFunctionArgs) -> Result<ColumnarValue> { self.0.invoke_with_args(args) } // (it builds the list with the field below)
+    fn return_field_from_args(&self, args: HigherOrderReturnFieldArgs) -> Result<FieldRef> {
+        let field = self.0.return_field_from_args(args)?;
+        let list = match field.data_type() {
+            DataType::LargeList(_) => DataType::LargeList(item(field.data_type()).expect("a list")),
+            t => item(t).map_or_else(|| t.clone(), DataType::List),
+        };
+        Ok(Arc::new(field.as_ref().clone().with_data_type(list)))
+    }
 }
 
 /// `inner` under `name` alone, answering as it does.
@@ -95,6 +124,8 @@ enum Kind {
     Same,
     /// Whether the first list holds every item of the second, NULL where either list is NULL.
     HasAll,
+    /// Whether the list holds the item, its NULL items passed over (`inner`'s); a constant list answers as a column's does.
+    Has,
     /// Whether the two lists share an item, NULL where either list is NULL; a NULL item never matches.
     HasAny,
     /// The items both lists hold, each once and without NULL items; NULL for a NULL first list, empty for a NULL second.
@@ -157,7 +188,7 @@ impl Lists {
             Kind::Contains => types.first().is_some_and(listed),
             Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
             Kind::Hex => types.first().is_some_and(|t| texted(t) || matches!(t, DataType::Binary)),
-            Kind::NoNulls | Kind::Same | Kind::Sized => false,
+            Kind::NoNulls | Kind::Same | Kind::Sized | Kind::Has => false,
         }
     }
     /// `inner`'s argument types for these types.
@@ -182,7 +213,7 @@ impl Lists {
         if a.data_type().is_null() || b.data_type().is_null() {
             return Ok(new_null_array(&DataType::Boolean, n));
         }
-        let b = without_nulls(&b)?;
+        let b = without_nulls(&b, None)?;
         let fields = vec![Arc::new(Field::new("a", a.data_type().clone(), true)), Arc::new(Field::new("b", b.data_type().clone(), true))];
         let inner_args = ScalarFunctionArgs { args: vec![ColumnarValue::Array(a.clone()), ColumnarValue::Array(b.clone())], arg_fields: fields, ..args };
         let res = self.inner.invoke_with_args(inner_args)?.into_array(n)?;
@@ -195,7 +226,7 @@ impl Lists {
     fn shared(&self, args: ScalarFunctionArgs) -> Result<ArrayRef> {
         let n = args.number_rows;
         let [a, b] = &args.args[..] else { return exec_err!("{} takes two lists", self.name) };
-        let (a, b) = (without_nulls(&a.to_array(n)?)?, without_nulls(&b.to_array(n)?)?);
+        let (a, b) = (without_nulls(&a.to_array(n)?, None)?, without_nulls(&b.to_array(n)?, None)?);
         let fields = vec![Arc::new(Field::new("a", a.data_type().clone(), true)), Arc::new(Field::new("b", b.data_type().clone(), true))];
         let inner_args = ScalarFunctionArgs { args: vec![ColumnarValue::Array(a.clone()), ColumnarValue::Array(b.clone())], arg_fields: fields, ..args };
         let res = self.inner.invoke_with_args(inner_args)?.into_array(n)?;
@@ -503,14 +534,28 @@ impl ScalarUDFImpl for Lists {
         let Ok(types) = args.iter().map(|a| info.get_data_type(a)).collect::<Result<Vec<_>>>() else { return Ok(ExprSimplifyResult::Original(args)) };
         match self.ours(&types) || self.kind == Kind::NoNulls {
             true => Ok(ExprSimplifyResult::Original(args)),
+            // (`inner` writes a constant list as `x IN (…)`, where a NULL item makes the answer NULL: DuckDB's is false)
+            false if self.kind == Kind::Has => match &args[..] {
+                [Expr::Literal(ScalarValue::List(l), _), _] if !l.is_empty() && l.is_valid(0) => {
+                    let l: ArrayRef = l.clone();
+                    let list = Expr::Literal(ScalarValue::try_from_array(&without_nulls(&l, None)?, 0)?, None);
+                    self.inner.simplify(vec![list, args[1].clone()], info)
+                }
+                [Expr::ScalarFunction(_), _] => Ok(ExprSimplifyResult::Original(args)), // (`make_array(a, b)` of columns, which can be NULL)
+                _ => self.inner.simplify(args, info),
+            },
             false => self.inner.simplify(args, info),
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let types: Vec<DataType> = args.args.iter().map(|a| a.data_type()).collect();
             let out: ArrayRef = match self.kind {
-                Kind::NoNulls => without_nulls(&self.inner.invoke_with_args(args)?.into_array(1)?)?,
+                Kind::NoNulls => {
+                    // (its items' field as the argument's, which `return_type` promised: a DuckDB file calls it `element`)
+                    let (n, field) = (args.number_rows, match args.return_field.data_type() { DataType::List(f) => Some(f.clone()), _ => None });
+                    without_nulls(&self.inner.invoke_with_args(args)?.into_array(n)?, field)?
+                }
                 Kind::HasAll | Kind::HasAny => self.has(args)?,
                 Kind::Shared => self.shared(args)?,
                 Kind::Resized => self.resized(args)?,
@@ -577,18 +622,21 @@ fn joined(args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
     Ok(Arc::new(StringArray::from(rows)))
 }
 
-/// A list array without its NULL items (a NULL list stays NULL).
-fn without_nulls(a: &ArrayRef) -> Result<ArrayRef> {
-    let l = cast(a, &DataType::List(item(a.data_type()).ok_or_else(|| DataFusionError::Execution(format!("list_distinct answered {}", a.data_type())))?))?;
+/// A list array without its NULL items (a NULL list stays NULL), its items' field `field`, or a nullable `item`. The rows of
+/// a sliced array hold a part of its values: only that part is read.
+fn without_nulls(a: &ArrayRef, field: Option<FieldRef>) -> Result<ArrayRef> {
+    let l = cast(a, &DataType::List(item(a.data_type()).ok_or_else(|| DataFusionError::Execution(format!("a list, not {}", a.data_type())))?))?;
     let l = l.as_list::<i32>();
-    let keep = is_not_null(l.values())?;
-    let mut offsets = vec![0i32];
-    for i in 0..l.len() {
-        let (s, e) = (l.value_offsets()[i] as usize, l.value_offsets()[i + 1] as usize);
-        offsets.push(offsets[i] + keep.slice(s, e - s).true_count() as i32);
-    }
-    let values = filter(l.values(), &keep)?;
-    Ok(Arc::new(ListArray::try_new(item(l.data_type()).expect("a list"), OffsetBuffer::new(offsets.into()), values, l.nulls().cloned())?))
+    let first = l.value_offsets()[0];
+    let held = l.values().slice(first as usize, (l.value_offsets()[l.len()] - first) as usize);
+    let keep = is_not_null(&held)?;
+    let kept = l.offsets().lengths().scan(0, |at, n| {
+        *at += n;
+        Some(keep.slice(*at - n, n).true_count())
+    });
+    let offsets = OffsetBuffer::from_lengths(kept);
+    let field = field.unwrap_or_else(|| item(l.data_type()).expect("a list"));
+    Ok(Arc::new(ListArray::try_new(field, offsets, filter(&held, &keep)?, l.nulls().cloned())?))
 }
 
 fn refused(code: &'static str, why: String) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }
@@ -607,7 +655,7 @@ pub(crate) fn items_of(list: &ArrayRef, row: usize) -> ArrayRef {
 #[cfg(test)]
 mod tests {
     use crate::casts::array_out;
-    use datafusion::arrow::array::{ArrayRef, BooleanArray, Float64Array, Int32Array, ListArray, StringArray};
+    use datafusion::arrow::array::{ArrayRef, AsArray, BooleanArray, Float64Array, Int32Array, ListArray, StringArray};
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::{Field, Int32Type};
 
@@ -668,6 +716,23 @@ mod tests {
         // (psql: {1,2}{3}, '' for two NULL lists, {1}{2.5}, {1}a, a{1,2}3, t{1} for a boolean, ab1 for text only)
         let sql = "SELECT concat(make_array(1, 2), NULL, make_array(3)), concat(CAST(NULL AS INT[]), CAST(NULL AS INT[])), concat(make_array(1), make_array(2.5)), concat(make_array(1), 'a'), concat('a', make_array(1, 2), 3), concat(true, make_array(1)), concat('a', NULL, 'b', 1)";
         assert_eq!(row(sql).await.unwrap(), ok(&["{1,2}{3}", "", "{1}{2.5}", "{1}a", "a{1,2}3", "t{1}", "ab1"]));
+    }
+
+    /// A sliced array's rows hold a part of its values, from the middle of them: each list keeps its own items.
+    #[test]
+    fn a_sliced_list_loses_its_own_nulls_only() {
+        let lists = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+            Some(vec![Some(1), None]), Some(vec![None, Some(2), Some(3)]), None, Some(vec![Some(4)]), Some(vec![Some(5), None, Some(6)]),
+        ]);
+        let of = |a: ListArray| -> Vec<Option<Vec<Option<i32>>>> {
+            let out = super::without_nulls(&(Arc::new(a) as ArrayRef), None).unwrap();
+            out.as_list::<i32>().iter().map(|l| l.map(|l| l.as_primitive::<Int32Type>().iter().collect())).collect()
+        };
+        let whole = vec![Some(vec![Some(1)]), Some(vec![Some(2), Some(3)]), None, Some(vec![Some(4)]), Some(vec![Some(5), Some(6)])];
+        assert_eq!(of(lists.clone()), whole);
+        for (from, n) in [(1, 4), (1, 2), (3, 2), (4, 1), (2, 0)] {
+            assert_eq!(of(lists.slice(from, n)), whole[from..from + n], "{n} rows from {from}");
+        }
     }
 
     #[tokio::test]

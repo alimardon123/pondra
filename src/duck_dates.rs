@@ -10,7 +10,7 @@ use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Float6
 use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -92,7 +92,7 @@ impl ScalarUDFImpl for Part {
         Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("{} takes {takes}, not {t}", self.name))))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
             let array = x.to_array(args.number_rows)?;
             let kernel = |p: DatePart| -> Result<Int64Array> { Ok(date_part(&array, p)?.as_primitive::<Int32Type>().unary::<_, Int64Type>(i64::from)) };
@@ -148,7 +148,7 @@ impl ScalarUDFImpl for Make {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let [n] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
             let unit = if self.ns { TimeUnit::Nanosecond } else { TimeUnit::Millisecond };
             Ok(n.cast_to(&DataType::Int64, None)?.cast_to(&DataType::Timestamp(unit, None), None)?.cast_to(args.return_field.data_type(), None)?.into_array(args.number_rows)?)
@@ -170,7 +170,7 @@ impl ScalarUDFImpl for Quarters {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let [n] = &args.args[..] else { return exec_err!("to_quarters takes one value") };
             let quarters = n.cast_to(&DataType::Int64, None)?.to_array(args.number_rows)?;
             let out: IntervalMonthDayNanoArray = quarters
@@ -215,7 +215,7 @@ impl ScalarUDFImpl for Zone {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
             let array = x.to_array(args.number_rows)?;
             // (a TIME has no zone: its offset is 0, as a TIMESTAMP without one is)
@@ -253,7 +253,7 @@ impl ScalarUDFImpl for MakeDate {
         if args.args.len() == 3 {
             return delegate(&datafusion::functions::datetime::make_date(), args, DataType::Date32);
         }
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let [n] = &args.args[..] else { return exec_err!("make_date takes one or three values") };
             if let DataType::Struct(_) = n.data_type() {
                 let rows = args.number_rows;
@@ -287,7 +287,7 @@ impl ScalarUDFImpl for MakeTime {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let n = args.number_rows;
             let [h, m, s] = &args.args[..] else { return exec_err!("make_time takes three values") };
             let (hs, ms, ss) = (cast(&h.to_array(n)?, &DataType::Int64)?, cast(&m.to_array(n)?, &DataType::Int64)?, cast(&s.to_array(n)?, &DataType::Float64)?);
@@ -343,7 +343,7 @@ impl ScalarUDFImpl for LastDay {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let [x] = &args.args[..] else { return exec_err!("last_day takes one value") };
             let days = cast(&x.to_array(args.number_rows)?, &DataType::Date32)?;
             let out: Date32Array = days.as_primitive::<Date32Type>().unary_opt::<_, Date32Type>(last_of_month);
@@ -384,7 +384,7 @@ impl ScalarUDFImpl for Epoch {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
             match x.data_type() {
                 DataType::Time64(_) | DataType::Interval(_) => epoch_of(x, args.number_rows, self.unit_ns as i128),
@@ -422,7 +422,7 @@ impl ScalarUDFImpl for Finite {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
             let array = x.to_array(args.number_rows)?;
             let out: datafusion::arrow::array::BooleanArray = match array.data_type() {
@@ -505,7 +505,7 @@ impl ScalarUDFImpl for Seconds {
         if !Self::of(part.as_ref()) {
             return self.0.invoke_with_args(args);
         }
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let x = &args.args[1];
             let a = x.to_array(args.number_rows)?;
             let out: datafusion::arrow::array::Float64Array = match a.data_type() {

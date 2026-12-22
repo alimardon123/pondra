@@ -10,7 +10,7 @@ use datafusion::common::Result;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -55,7 +55,7 @@ impl ScalarUDFImpl for RegexpExtractAll {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let cols = columns(&args, &[DataType::Utf8, DataType::Utf8, DataType::Int64, DataType::Utf8])?;
             let (s, p) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
             let groups = cols.get(2).map(|c| c.as_primitive::<Int64Type>());
@@ -151,7 +151,7 @@ impl ScalarUDFImpl for Pair {
         })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let cols = columns(&args, &[DataType::Utf8, DataType::Utf8, DataType::Float64])?;
             let (a, b) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
             let cutoff = cols.get(2).map(|c| c.as_primitive::<Float64Type>());
@@ -233,7 +233,7 @@ impl ScalarUDFImpl for FormatBytes {
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let cols = columns(&args, &[DataType::Int64])?;
             let n = cols[0].as_primitive::<Int64Type>();
             let array = StringArray::from(rows(&cols, n.len(), |i| Ok(readable(n.value(i), self.decimal)))?);
@@ -273,7 +273,7 @@ impl ScalarUDFImpl for ToBase {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let cols = columns(&args, &[DataType::Int64, DataType::Int64, DataType::Int64])?;
             let (n, radix) = (cols[0].as_primitive::<Int64Type>(), cols[1].as_primitive::<Int64Type>());
             let min_length = cols.get(2).map(|c| c.as_primitive::<Int64Type>());

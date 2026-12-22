@@ -4,7 +4,7 @@ use datafusion::arrow::array::{AsArray, PrimitiveArray};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type};
 use datafusion::common::{exec_err, plan_err, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// The function `div(y, x)`, ready to register in a session.
@@ -75,7 +75,7 @@ impl ScalarUDFImpl for Div {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
+        columnar::answered(args, |args| {
             let [y, x] = args.args.as_slice() else {
                 return exec_err!("div takes two numbers: div(y, x)");
             };

@@ -5373,7 +5373,7 @@ mod tests {
         assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
         // (DuckDB's names: their answers are in `tests/forms/duck_names.slt`)
         assert_eq!(call("editdist3(a, b)").unwrap(), "levenshtein(a, b)");
-        assert_eq!(call("list_unique(l)").unwrap(), "CAST(cardinality(array_filter(array_distinct(l), __v -> __v IS NOT NULL)) AS BIGINT UNSIGNED)");
+        assert_eq!(call("list_unique(l)").unwrap(), "CAST(array_length(array_filter(array_distinct(l), __v -> __v IS NOT NULL)) AS BIGINT UNSIGNED)");
         assert_eq!(call("list_reverse_sort(l)").unwrap(), "array_sort(l, 'DESC', 'NULLS LAST')");
         assert_eq!(call("not_like_escape(s, 'a$%c', '$')").unwrap(), "(s NOT LIKE 'a\\%c')");
         assert_eq!(call("like_escape(s, 'a$$\\b', '$')").unwrap(), "(s LIKE 'a\\$\\\\b')"); // (the escape escaped, a backslash doubled)
@@ -5423,7 +5423,7 @@ mod tests {
         assert_eq!(call("list_aggregate(l, 'max')").unwrap(), "array_max(l)");
         assert_eq!(call("list_aggregate(l, 'median')").unwrap(), "list_median(l)");
         assert_eq!(call("list_last(l)").unwrap(), "array_element(l, -1)");
-        assert_eq!(call("list_string_agg(l)").unwrap(), "CASE WHEN cardinality(array_filter(l, __v -> __v IS NOT NULL)) > 0 THEN array_to_string(l, ',') END");
+        assert_eq!(call("list_string_agg(l)").unwrap(), "CASE WHEN array_length(array_filter(l, __v -> __v IS NOT NULL)) > 0 THEN array_to_string(l, ',') END");
         assert_eq!(crate::codes::of(&call("list_aggregate(l, 'nosuch')").unwrap_err()), "42883");
         assert!(wanted("SELECT l[:2] FROM t") && wanted("SELECT l[2:] FROM t") && wanted("SELECT time_bucket(i, ts) FROM t") && wanted("SELECT fsum(x) FROM t"));
         // (`s.*` of a STRUCT column: a qualifier that names no table of the FROM)

@@ -9,7 +9,7 @@ use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Float32Type, Fl
 use datafusion::common::{plan_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
-use pondra_base::udf;
+use pondra_base::columnar;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -76,8 +76,8 @@ impl ScalarUDFImpl for Misc {
         })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        udf::answered(args, |args| {
-            let columns = udf::arrays(&args)?;
+        columnar::answered(args, |args| {
+            let columns = columnar::arrays(&args)?;
             Ok(match self.kind {
                 Kind::Divide => divide(&columns, args.return_field.data_type())?,
                 Kind::FromBinary => from_binary(&columns[0])?,
