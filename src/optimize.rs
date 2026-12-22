@@ -680,6 +680,11 @@ pub(crate) fn named_exprs(plan: LogicalPlan, f: &mut ExprStep) -> Result<Transfo
 #[derive(Debug)]
 struct SetMembers;
 
+impl AnalyzerRule for SetMembers {
+    fn name(&self) -> &str { "pondra_set_members" }
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> { Ok(self.analyze_told(plan, config)?.data) }
+}
+
 impl Looks for SetMembers {
     fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
         let made = |e: &Expr| matches!(e, Expr::GroupingSet(set) if set.distinct_expr().into_iter().any(|m| !matches!(m, Expr::Column(_))));
