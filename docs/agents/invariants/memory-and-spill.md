@@ -120,9 +120,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    spills. One that has spilled still merges its runs a few batches at a time, with nothing left to spill: refused that too,
    it failed its query (TPC-H q10 on small full nodes: 168 bytes refused to an aggregate that held 4 KB, or "a single record
    batch of 24 bytes exceeds the available merge memory"). So what the pool refuses such a small holder is lent it, counted
-   by consumer and paid back first. Its first batch, with nothing to spill either, has what nobody holds, past its part.
+   by consumer and paid back first; a loan is at most half of what is left to lend, so operators that still gather never
+   leave nothing for one that merges. A cap (`MAX_MEMORY`, a retry's half) lends a 64th of itself the same way. A first
+   batch, with nothing to spill either, has what nobody holds, past the operator's part.
    `cargo test -p pondra-base ledger::` (`a_spiller_has_what_it_works_in_beside_caches_that_keep_the_line`,
-   `a_spillers_working_room_stands_whatever_the_others_hold`, `a_spillers_first_batch_has_what_nobody_holds`).
+   `a_spillers_working_room_stands_whatever_the_others_hold`, `a_cap_lends_a_merge_its_room_as_the_line_does`,
+   `a_spillers_first_batch_has_what_nobody_holds`).
 424. **A GROUP BY over medians that ran out of memory is answered from a sort's middle rows, and only then**
    (`frugal::MiddleRows`, retry-only as invariant 422's rule). DataFusion's median holds every value of its group and
    can't spill; on the frugal retry each `median(x)` with no DISTINCT, FILTER, ORDER BY or null handling (none over
