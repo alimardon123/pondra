@@ -29829,9 +29829,10 @@ def registry():
     checks["pondra.settings lists the node's settings and an extension's, a test's hooks left out"] = \
         settings.get("PONDRA_MEMORY_GB", {}).get("type") == "gb" and settings.get("PONDRA_AI_MODEL", {}).get("default_value") == "llama3.2" \
         and settings["PONDRA_AI_KEY"]["type"] == "secret" and not any(v.startswith("PONDRA_TEST_") for v in settings)
-    checks["pondra.settings and SHOW ALL list a session's own settings too, with what each is now (a node's own shows none)"] = \
+    checks["pondra.settings and SHOW ALL list a session's own settings too, with what each is now (a node's own as the node was given it, a secret never)"] = \
         own.get("search_path", {}).get("value") == "public" and own.get("lock_timeout", {}).get("type") == "time" \
-        and settings["PONDRA_STATEMENT_TIMEOUT"]["session"] is True and settings["PONDRA_MEMORY_GB"].get("value") is None \
+        and settings["PONDRA_STATEMENT_TIMEOUT"]["session"] is True and settings["PONDRA_ADMIN_TOKEN"].get("value") is None \
+        and settings["PONDRA_BROADCAST_MB"].get("value") == os.environ.get("PONDRA_BROADCAST_MB", "64") \
         and shown_all.get("search_path", {}).get("value") == "public" and "memory_gb" in shown_all
     missing = [http(s)[0] for s in ("SHOW CREATE TABLE nothing_here", "COMMENT ON TABLE nothing_here IS 'x'", "COMMENT ON COLUMN events.nothing IS 'x'", "COMMENT ON COLUMN eu_orders.region IS 'x'")]
     quiet = q("COMMENT IF EXISTS ON TABLE nothing_here IS 'x'")

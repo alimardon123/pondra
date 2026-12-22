@@ -30,9 +30,13 @@ mod tests {
 
     /// `f` over that lake, held in memory by a node of its own.
     async fn over_the_lake<F: Future<Output = ()>>(f: impl FnOnce(App) -> F) {
+        over_the_lake_of(crate::node::native(true), f).await // (a guest's: no loops run beside the statements)
+    }
+
+    /// `over_the_lake`, held by `node`.
+    async fn over_the_lake_of<F: Future<Output = ()>>(node: std::sync::Arc<crate::node_state::NodeState>, f: impl FnOnce(App) -> F) {
         async {
             let url = format!("memory://pg-tools-{}", uuid::Uuid::new_v4().simple());
-            let node = crate::node::native(true); // (a guest's: no loops run beside the statements)
             let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
             let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
             let app = crate::node::start_app(lake, alone, None, &Default::default()).await.unwrap();
@@ -363,6 +367,39 @@ mod tests {
             assert_eq!(rows(app, &format!("SELECT has_table_privilege({oid}::oid, 'orders', 'select')"), &[]).await, ["true"]);
             let e = asked(app, "SELECT has_table_privilege(name || 'x', 'orders', 'select') FROM people").await.expect_err("no role of that name");
             assert_eq!(crate::codes::of(&e), "42704", "{e:#}");
+        })
+        .await
+    }
+
+    /// A node's own setting is said as the node was given it, by SHOW, `current_setting` and `pondra.settings`, each reader its
+    /// own answer: one that names a place on its machine to whoever runs the node alone, as Postgres's `data_directory`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_nodes_setting_is_shown_as_the_node_was_given_it() {
+        let given = crate::settings::Values::of(&[("PONDRA_AUDIT_DAYS", "7"), ("PONDRA_CONFIG_DIR", "/etc/lake")]);
+        over_the_lake_of(crate::node::native_with(true, given, None, &Default::default()), |app| async move {
+            let app = &app;
+            run(app, "CREATE USER bob PASSWORD 'long enough'").await.unwrap();
+            let ask = |user: &'static str, sql: String| async move {
+                let by = if user == "bob" { crate::users::principal(&app.lake, user).await.unwrap() } else { crate::auth::Principal::token(crate::auth::Role::Admin) };
+                let sql = crate::pg_catalog::rewrite(&sql, user, "public");
+                crate::pg_catalog::speaking_as(user, true, run_as(app, by, &sql)).await.map(|b| texts(&b, &[]).concat())
+            };
+            for user in ["ann", "bob"] {
+                for (name, value) in [("audit_days", "7"), ("broadcast_mb", "64")] {
+                    for sql in [format!("SHOW {name}"), format!("SELECT current_setting('{name}')"), format!("SELECT value FROM pondra.settings WHERE name = '{name}'")] {
+                        assert_eq!(ask(user, sql.clone()).await.unwrap(), value, "{user}: {sql}");
+                    }
+                }
+            }
+            let row = "SELECT coalesce(value, 'none told') FROM pondra.settings WHERE name = 'config_dir'".to_string();
+            for (user, told) in [("ann", "/etc/lake"), ("bob", "none told"), ("ann", "/etc/lake")] {
+                assert_eq!(ask(user, row.clone()).await.unwrap(), told, "{user}");
+            }
+            for sql in ["SHOW config_dir", "SELECT current_setting('config_dir')"] {
+                assert_eq!(ask("ann", sql.to_string()).await.unwrap(), "/etc/lake", "{sql}");
+                let e = ask("bob", sql.to_string()).await.unwrap_err();
+                assert_eq!((crate::codes::of(&e), crate::codes::words(&e)), ("42501", "permission denied to examine \"config_dir\"".to_string()), "{sql}");
+            }
         })
         .await
     }

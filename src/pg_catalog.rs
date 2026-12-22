@@ -2301,7 +2301,8 @@ fn identity_options(l: &Lakes, relid: u32, column: &str, kind: &str) -> Option<S
         "maxvalue": shape.max, "cache": shape.cache, "cycle": shape.cycle}).to_string())
 }
 
-fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
+/// `node`: the lake's, whose own settings `current_setting` says (`process`: to one who may examine them all, `set::on_node`).
+fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node_state::NodeState>, process: bool) {
     let to_text = |_: &[DataType]| DataType::Utf8;
     let to_bool = |_: &[DataType]| DataType::Boolean;
     let yes = |n: usize| -> ArrayRef { Arc::new(datafusion::arrow::array::BooleanArray::from(vec![true; n])) };
@@ -2417,7 +2418,10 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
         let (names, missing_ok) = (text_arg(&a[0])?, a.get(1).map(yes_arg).transpose()?);
         let read = |i: usize| -> anyhow::Result<Option<String>> {
             let Some(name) = names[i].as_deref() else { return Ok(None) };
-            let value = setting(name);
+            let value = match crate::settings::named(name).filter(|s| !s.session) {
+                Some(s) => Some(crate::set::on_node(&node.settings, s, process)?.unwrap_or_default()), // (the node's own)
+                None => setting(name),
+            };
             if value.is_none() && !missing_ok.as_ref().is_some_and(|m| m[i]) {
                 return Err(crate::codes::coded("42704", format!("unrecognized configuration parameter \"{name}\"")));
             }
@@ -2616,7 +2620,8 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         info.register_table(name.to_string(), t)?;
     }
     catalog.register_schema(PG_INFO, info)?;
-    register_functions(ctx, l);
+    let process = words.contains("current_setting") && crate::node_metrics::sees_process(lake, &scope).await; // (a node's own settings that only whoever runs it may examine)
+    register_functions(ctx, l, lake.node.clone(), process);
     register_signals(ctx, lake, scope);
     Ok(())
 }
@@ -3991,7 +3996,7 @@ mod tests {
         for (name, t) in information_schema(&l, &|_| true).unwrap() {
             ctx.register_table(name, t).unwrap();
         }
-        register_functions(&ctx, l);
+        register_functions(&ctx, l, crate::node::native(true), true);
         ctx
     }
 

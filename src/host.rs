@@ -362,6 +362,7 @@ async fn own_body(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
     }
     let sql = &*sql;
     if let Some(q) = crate::routines::show(sql) {
+        crate::set::may_show(lake, sql, scope).await?;
         return Ok(Own::Answer(q));
     }
     if let Some(q) = crate::explain_view::answer(lake, sql, scope).await? {

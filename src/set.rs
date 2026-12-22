@@ -563,6 +563,48 @@ pub fn register(r: &mut crate::registry::Registry) {
     let settings = r.section_mut::<crate::settings::Settings>();
     settings.add(SESSION);
     settings.now_by(|s| now(&s.name()));
+    r.section_mut::<crate::lists::Mores>().tell(crate::lists::Told { list: "settings", tell: own_told });
+}
+
+/// A row of `pondra.settings` with what a setting no session sets is on `lake`'s node, where its reader may examine it
+/// (`on_node`; `process`: `node_metrics::sees_process`).
+fn own_told(lake: &dyn std::any::Any, process: bool, row: &mut serde_json::Value) {
+    let Some(lake) = lake.downcast_ref::<Lake>() else { return };
+    let Some(s) = row["variable"].as_str().and_then(crate::settings::find).filter(|s| !s.session) else { return };
+    row["value"] = on_node(&lake.node.settings, s, process).ok().flatten().into();
+}
+
+/// What `s`, a setting no session sets, is on a node whose own are `own`: what the node was given (its process, for one every
+/// node in it reads: `Scope::Process`), else its default. None for one with neither, for the command line's own, and for a
+/// secret, which nobody is told. As Postgres says its server's settings to anyone, but those that name a place on its machine
+/// or a command to its superusers alone, one that names a folder, a file, an address or a command is said only to whoever runs
+/// the node (`process`), and refused to anyone else in Postgres's words (42501).
+pub(crate) fn on_node(own: &crate::settings::Values, s: &Setting, process: bool) -> Result<Option<String>> {
+    use crate::settings::Kind::{Path, Paths, Secret, Url};
+    if s.kind == Secret || !matches!(s.who, Who::Node | Who::Starter | Who::Standard) {
+        return Ok(None);
+    }
+    // (a list's are the hosts, origins and proxies a node knows)
+    if !process && (matches!(s.kind, Path | Paths | Url | List) || s.var == "PONDRA_KMS_COMMAND") {
+        return Err(crate::codes::coded("42501", format!("permission denied to examine \"{}\"", s.name())));
+    }
+    let given = match s.scope {
+        Scope::Node => own.get(s.var).map(str::to_string),
+        Scope::Process => crate::env::get(s.var),
+        Scope::Session | Scope::Lake => None,
+    };
+    Ok(given.filter(|v| !v.is_empty()).or_else(|| s.default()))
+}
+
+/// Refuses a `SHOW name` of a setting of the node's own that `scope` may not examine (`on_node`): its row of `pondra.settings`
+/// holds no value for it, and `show`'s query would say its default.
+pub(crate) async fn may_show(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<()> {
+    let mut words = crate::text::first_word(sql).trim_end_matches(|c: char| c == ';' || c.is_whitespace()).split_whitespace().skip(1);
+    let (Some(name), None) = (words.next(), words.next()) else { return Ok(()) };
+    match crate::settings::named(name).filter(|s| !s.session) {
+        Some(s) => on_node(&lake.node.settings, s, crate::node_metrics::sees_process(lake, scope).await).map(|_| ()),
+        None => Ok(()),
+    }
 }
 
 /// Why a session takes no other role (`SET ROLE`, or the setting `role`): who it is is its sign-in's.
@@ -1306,7 +1348,8 @@ pub fn type_name(t: &DataType) -> String {
 
 /// `SHOW name` of a setting a session may set, or a Postgres one the session keeps: one row, its column named as the
 /// setting, as Postgres answers it (`now`: `search_path` is `public` until set). `SHOW ALL` is every setting, with what
-/// each is now (`pondra.settings`), and `SHOW name` of a node's own is its row's value there (`SHOW cores`). `SHOW threads`
+/// each is now (`pondra.settings`), and `SHOW name` of a node's own is its row's value there (`SHOW cores`), which its door
+/// refuses first to who may not examine it (`may_show`). `SHOW threads`
 /// is the threads a query runs on (DuckDB's name; DataFusion's `target_partitions`, which a session's `SET threads` sets).
 /// DataFusion's own (`datafusion.*`, `TIME ZONE`) and a name never set that no setting has are left to DataFusion's `SHOW`.
 pub fn show(sql: &str) -> Option<String> {
@@ -1755,8 +1798,23 @@ mod tests {
         let rows = crate::lists::rows(list);
         let row = |n: &str| rows.iter().find(|r| r["name"] == n).unwrap_or_else(|| panic!("{n} is listed")).clone();
         assert_eq!((row("search_path")["value"].as_str(), row("search_path")["variable"].is_null(), row("search_path")["who"].as_str()), (Some("public"), true, Some("session")));
-        assert!(row("memory_gb")["value"].is_null() && row("admin_token")["value"].is_null(), "a node's own shows no value");
+        assert!(row("memory_gb")["value"].is_null() && row("admin_token")["value"].is_null(), "a node's own shows no value where no node says it");
         assert_eq!(row("statement_timeout")["variable"].as_str(), Some("PONDRA_STATEMENT_TIMEOUT"));
+    }
+
+    /// What a node's own setting is on it: what that node was given, else its default, said to anyone; one that names a place, a
+    /// host or a command only to whoever runs the node, given or not; and a secret to nobody.
+    #[test]
+    fn a_nodes_own_setting_is_what_it_was_given() {
+        let own = crate::settings::Values::of(&[("PONDRA_AUDIT_DAYS", "7"), ("PONDRA_CONFIG_DIR", "/etc/lake"), ("PONDRA_KMS_COMMAND", "unwrap --key k"), ("PONDRA_ADMIN_TOKEN", "hush")]);
+        let on = |n: &str, process| on_node(&own, crate::settings::named(n).unwrap(), process).map_err(|e| (crate::codes::of(&e), e.to_string()));
+        for process in [false, true] {
+            assert_eq!((on("audit_days", process), on("broadcast_mb", process), on("admin_token", process)), (Ok(Some("7".into())), Ok(Some("64".into())), Ok(None)));
+        }
+        assert_eq!((on("config_dir", true), on("kms_command", true), on("audit", true)), (Ok(Some("/etc/lake".into())), Ok(Some("unwrap --key k".into())), Ok(Some("role,ddl,function".into()))));
+        for n in ["config_dir", "kms_command", "audit", "spill_dir"] {
+            assert_eq!(on(n, false), Err(("42501", format!("permission denied to examine \"{n}\""))));
+        }
     }
 
     /// A table's default formats (I11): SET keeps a format this build has, refuses one that comes later by name and any
