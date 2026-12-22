@@ -2707,9 +2707,10 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     }
     let past_read = !past.is_empty();
     let feed_read = !feed.is_empty();
-    for name in past {
-        if let Some(t) = at_read(lake, &ctx, &name, upto, named_sys, scope, &asked, false).await? {
-            ctx.register_table(datafusion::common::TableReference::bare(name), t)?;
+    let written = if past_read { crate::past_names::names(&seen) } else { vec![] }; // (its asker's; the rest are stored views' it reads)
+    for name in &past {
+        if let Some(t) = at_read(lake, &ctx, name, upto, named_sys, scope, &asked, !written.contains(name)).await? {
+            ctx.register_table(datafusion::common::TableReference::bare(name.clone()), t)?;
         }
     }
     for name in feed {
@@ -2988,7 +2989,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         r.other |= other;
     });
     if (listing || shows_columns(sql) || crate::friendly::showing()) && !scope.whole() {
-        shown(&ctx, &own).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
+        shown(&ctx, &[own, past].concat()).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
     }
     Ok(ctx)
 }
@@ -3005,8 +3006,9 @@ fn shows_columns(sql: &str) -> bool {
 /// `ctx`'s tables as a statement that shows their columns (DESCRIBE, SHOW COLUMNS, `information_schema`) shows them to a
 /// user granted some of them: one granted in part, or one it holds another privilege on, with the columns it may read
 /// (`Guarded::shown`), and so with no name of one it may not. The views over it were planned against all of its columns
-/// first (`register_views`), so a view granted whole reads what it reads. The session's own views, `own`, were granted by
-/// nobody: each shows the columns that a query of it may read (`v AS SELECT * FROM t` told every column of `t`).
+/// first (`register_views`), so a view granted whole reads what it reads. The session's own views and the statement's queries
+/// read at a moment (`(SELECT …) AT (…)`), `own`, were granted by nobody: each shows the columns that a query of it may read
+/// (`v AS SELECT * FROM t` told every column of `t`).
 async fn shown(ctx: &SessionContext, own: &[String]) -> Result<()> {
     use datafusion::catalog::view::ViewTable;
     for name in own {
@@ -3181,8 +3183,8 @@ fn merging_a_sort(e: &anyhow::Error) -> bool {
 
 /// A table (`t AT (…)`: ADR-043), a view or a query (`v AT (…)`, `(SELECT …) AT (…)`: V4) as it was, by its name
 /// `"at:…"`, guarded as a plain read of it is: an attached lake's by the grants naming it; None when its reader may not
-/// see it at all. `inside`: one a view or a query read at a moment reads, which is there for it however its reader is
-/// granted, and refused when read (`session_reading`'s `unlisted`). A query's is guarded table by table (`view_at`).
+/// see it at all. `inside`: one a stored view, or a view or a query read at a moment, reads, which is there for it however its
+/// reader is granted, and refused when read (`beneath`). A query's is guarded table by table (`view_at`).
 #[allow(clippy::too_many_arguments)]
 fn at_read<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, upto: Option<u64>, sys: bool, scope: &'a crate::rights::Scope, asked: &'a Arc<str>, inside: bool) -> futures::future::BoxFuture<'a, Result<Option<Arc<dyn TableProvider>>>> {
     Box::pin(async move {
