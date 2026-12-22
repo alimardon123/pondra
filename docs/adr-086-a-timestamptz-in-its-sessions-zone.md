@@ -28,7 +28,13 @@ missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`
    `TIMESTAMP` column beside an instant is turned round to the bare column, but within two days of a clock change.
 4. **What is kept doesn't say who made it.** A table's types are `+00:00`. A `CHECK`, a `DEFAULT`, a generated column, a
    grant's filter and a materialized view's rows are worked out in the node's zone. The time a `DEFAULT` writes is its maker's
-   instant, as Postgres keeps it. A rollup answers no query of a zoned session that reads a clock.
+   instant, as Postgres keeps it, and so is a time that a view's query, a `CHECK`, a grant's filter or a partial index's
+   condition compares or casts to a `TIMESTAMPTZ`: made in a zoned session, it is written `'2024-02-29T19:00:00Z'` in the
+   text that is kept, and in the author's own text of a view beside it. Which constants those are only a plan knows, so the
+   text is planned with a stand-in for each (`zones::Constants`); a `DATE`'s and a text's stay as written. A view made in a
+   session in UTC keeps its text as it is, so its reader's zone reads a time in it that names none; `…Z` says it there. A
+   function's, a task's and a verified question's text is a program, read in the zone of whoever runs it, as Postgres reads
+   a function's body. A rollup answers no query of a zoned session that reads a clock.
 5. **`to_timestamp` and its kind answer a `TIMESTAMPTZ` in a zoned session**, as Postgres's does. A `TIMESTAMP` on UTC's
    clock would be another instant as soon as it met a `TIMESTAMPTZ` there. In a session in UTC they answer a `TIMESTAMP`,
    as they did.

@@ -19,8 +19,8 @@
 //! they were made from. A session in UTC has none of this: its plans and its writes are what they were.
 //!
 //! What is kept never depends on who writes or reads it: a CHECK, a DEFAULT, a generated column, a grant's filter on rows
-//! and a view's rows are worked out in sessions of the node's own, in UTC. A time a DEFAULT writes is its maker's, as
-//! Postgres keeps it: the table keeps the instant (`default_in`).
+//! and a view's rows are worked out in sessions of the node's own, in UTC. A time one of them writes is its maker's, as
+//! Postgres keeps it: a DEFAULT's (`default_in`), and a condition's or a view's query's (`Constants`), kept as the instant.
 use crate::optimize::{wants, Looks};
 use chrono::{DateTime, FixedOffset, LocalResult, Months, Offset, TimeDelta, TimeZone, Utc};
 use datafusion::arrow::array::timezone::Tz;
@@ -927,6 +927,108 @@ pub(crate) fn default_in(text: &str, sql_type: &str, zone: &str) -> Option<Strin
     Some(format!("'{}'", instant_text(s, session(zone).ok()?)?))
 }
 
+/// The times a text writes as constants with no zone (`WHERE tz >= '2024-03-01'`), found in it as written. A view's query, a
+/// CHECK and a grant's filter are kept and run for others, in the node's zone or their reader's, so there each that its
+/// maker's session reads as a TIMESTAMPTZ is written as the instant it reads (`…Z`), as Postgres keeps such a constant. Which
+/// are read so only a plan knows (a DATE's `'2024-03-01'` and a text's stay as they are), and a plan doesn't say where in the
+/// text its constants stood: so the text is planned with a time of its own in the place of each (`stood_in`), and those the
+/// plan holds as instants (`read`) are the ones (`told`). The rest of the text, its comments too, is kept to the letter.
+#[cfg(feature = "lake")]
+pub(crate) struct Constants<'a> {
+    sql: &'a str,
+    zone: Zone,
+    all: Vec<Constant>,
+}
+
+/// One of a text's `Constants`: where it stands (its quotes too), the instant it is in the zone, and what stands in for it.
+#[cfg(feature = "lake")]
+struct Constant {
+    at: std::ops::Range<usize>,
+    instant: String,
+    stand_in: String,
+}
+
+#[cfg(feature = "lake")]
+impl<'a> Constants<'a> {
+    /// `sql`'s, as a session in `zone` would read them. None: it writes none.
+    pub fn of(sql: &'a str, zone: &str) -> Option<Constants<'a>> {
+        use datafusion::sql::sqlparser::tokenizer::Token;
+        if !sql.contains('\'') {
+            return None;
+        }
+        let (zone, tokens) = (session(zone).ok()?, crate::text::tokens(sql)?);
+        let mut all = vec![];
+        for (i, token) in tokens.toks.iter().enumerate() {
+            let Token::SingleQuotedString(s) = token else { continue };
+            let Some(instant) = instant_text(s, zone) else { continue };
+            // (a day no other has, far from any a text writes; with a time where this one has one, so it reads where it read)
+            let day = chrono::NaiveDate::from_ymd_opt(3001, 1, 1)?.checked_add_days(chrono::Days::new(all.len() as u64))?;
+            let stand_in = if s.trim().len() == 10 { day.to_string() } else { format!("{day} 00:00:00") };
+            all.push(Constant { at: tokens.start[i]..tokens.end[i], instant, stand_in });
+        }
+        (!all.is_empty()).then_some(Constants { sql, zone, all })
+    }
+
+    /// The same time in two places standing as one, as a `GROUP BY tz >= '2024-03-01'` needs its select list's to.
+    pub fn alike(mut self) -> Constants<'a> {
+        let mut first: HashMap<String, String> = HashMap::new();
+        for c in self.all.iter_mut() {
+            c.stand_in = first.entry(self.sql[c.at.clone()].to_string()).or_insert_with(|| c.stand_in.clone()).clone();
+        }
+        self
+    }
+
+    /// The text to plan in the zone.
+    pub fn stood_in(&self) -> String { self.with(|_, c| Some(&c.stand_in)) }
+
+    /// Which of them are read as a TIMESTAMPTZ, from the `texts` that a plan of `stood_in` holds once it is analyzed (one of
+    /// `alike`'s that is a text or a DATE elsewhere isn't: which is which can't be told).
+    pub fn read(&self, texts: &std::collections::HashSet<String>) -> Vec<bool> {
+        let instant = |c: &Constant| instant_text(&c.stand_in, self.zone).is_some_and(|t| texts.contains(&t));
+        self.all.iter().map(|c| instant(c) && !texts.contains(&c.stand_in)).collect()
+    }
+
+    /// The text with those that are `read` as their instants. None: as it is.
+    pub fn told(&self, read: &[bool]) -> Option<String> {
+        read.contains(&true).then(|| self.with(|i, c| read[i].then_some(&c.instant)))
+    }
+
+    /// Does `other`, the same query written another way (its author's), write the same times in the same order?
+    pub fn same_as(&self, other: &Constants) -> bool { self.all.iter().map(|c| &c.instant).eq(other.all.iter().map(|c| &c.instant)) }
+
+    fn with<'b>(&'b self, of: impl Fn(usize, &'b Constant) -> Option<&'b String>) -> String {
+        let (mut out, mut from) = (String::with_capacity(self.sql.len() + 16), 0);
+        for (i, c) in self.all.iter().enumerate() {
+            if let Some(text) = of(i, c) {
+                out.push_str(&self.sql[from..c.at.start]);
+                out.push_str(&format!("'{text}'"));
+                from = c.at.end;
+            }
+        }
+        out.push_str(&self.sql[from..]);
+        out
+    }
+}
+
+/// The texts `e` holds as constants, put in `out` (`Constants::read`).
+#[cfg(feature = "lake")]
+pub(crate) fn constants_in(e: &Expr, out: &mut std::collections::HashSet<String>) -> Result<datafusion::common::tree_node::TreeNodeRecursion> {
+    e.apply(|e| {
+        if let Expr::Literal(v, _) = e {
+            out.extend(v.try_as_str().flatten().map(str::to_string));
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    })
+}
+
+/// The texts an analyzed plan holds as constants, its subqueries' too (`constants_in`).
+#[cfg(feature = "lake")]
+pub(crate) fn constants_of(plan: &LogicalPlan) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let _ = plan.apply_with_subqueries(|p| p.apply_expressions(|e| constants_in(e, &mut out)));
+    out
+}
+
 /// Whether `e`, a value over `schema`'s columns worked out in a session in UTC (a point UPDATE's SET), is what it is in any
 /// zone: a column, or an expression no part of which is a TIMESTAMPTZ. (`to_timestamp` is one only in a session elsewhere.)
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
@@ -1300,6 +1402,37 @@ mod tests {
         let made = |z: &str| vec![Arc::new(Field::new("a", zoned(z), true)), Arc::new(Field::new_list("b", Field::new("item", zoned(z), true), true))];
         assert_eq!(kept(made("Asia/Karachi"), Some("Asia/Karachi")), made("+00:00"));
         assert_eq!(kept(made("Europe/Rome"), Some("Asia/Karachi")), made("Europe/Rome"), "another's label is the query's own");
+    }
+
+    /// The times a kept text writes are its maker's instants where the maker's session reads a TIMESTAMPTZ, as Postgres 16.15
+    /// keeps them, and as they are written anywhere else: a DATE's, a TIMESTAMP's, a text's, one that names its zone.
+    #[cfg(feature = "lake")]
+    #[tokio::test]
+    async fn a_kept_texts_times_are_its_makers_instants() {
+        let ctx = session_in("Asia/Karachi").await;
+        for (sql, kept) in [
+            ("SELECT d FROM t WHERE tz >= '2024-03-01' -- since March", Some("SELECT d FROM t WHERE tz >= '2024-02-29T19:00:00Z' -- since March")),
+            (
+                "SELECT d FROM t WHERE d = '2024-03-01' AND tz < TIMESTAMPTZ '2024-03-01 10:00' AND s = '2024-03-01' AND ts > '2024-03-01'",
+                Some("SELECT d FROM t WHERE d = '2024-03-01' AND tz < TIMESTAMPTZ '2024-03-01T05:00:00Z' AND s = '2024-03-01' AND ts > '2024-03-01'"),
+            ),
+            (
+                "SELECT '2024-03-02'::timestamptz AS at FROM t WHERE d IN (SELECT d FROM t WHERE tz IN ('2024-03-01', '2024-03-02 00:00+05'))",
+                Some("SELECT '2024-03-01T19:00:00Z'::timestamptz AS at FROM t WHERE d IN (SELECT d FROM t WHERE tz IN ('2024-02-29T19:00:00Z', '2024-03-02 00:00+05'))"),
+            ),
+            ("SELECT d FROM t WHERE tz >= DATE '2024-03-01' AND tz < TIMESTAMP '2024-03-02 00:00:00'", None),
+            ("SELECT d FROM t WHERE ts >= '2024-03-01'", None),
+        ] {
+            let constants = Constants::of(sql, "Asia/Karachi").expect(sql);
+            let plan = ctx.sql(&constants.stood_in()).await.unwrap_or_else(|e| panic!("{sql}: {e}")).into_unoptimized_plan();
+            let state = ctx.state();
+            let plan = state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {}).unwrap();
+            assert_eq!(constants.told(&constants.read(&constants_of(&plan))).as_deref(), kept, "{sql}: {}", plan.display_indent());
+        }
+        assert!(Constants::of("SELECT d FROM t WHERE tz > '2024-03-01 00:00Z' OR s = 'soon'", "Asia/Karachi").is_none(), "nothing to tell");
+        let grouped = Constants::of("SELECT tz > '2024-03-01', count(*) FROM t GROUP BY tz > '2024-03-01'", "Asia/Karachi").unwrap();
+        assert!(ctx.sql(&grouped.stood_in()).await.is_err(), "two times, where the text writes one");
+        assert!(ctx.sql(&grouped.alike().stood_in()).await.is_ok());
     }
 
     /// The time a DEFAULT writes for a TIMESTAMPTZ is its maker's instant, as Postgres 16.15 keeps it; any other DEFAULT, and

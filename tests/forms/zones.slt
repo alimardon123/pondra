@@ -527,3 +527,45 @@ SELECT k, CAST(extract(epoch FROM at) AS BIGINT), CAST(extract(epoch FROM plain)
 
 statement ok
 SET TIME ZONE 'UTC'
+
+# a time in a view's query is its maker's: the same rows whatever zone it is read in (Postgres 16.15 keeps the instant)
+statement ok
+CREATE TABLE zk (k INT, at TIMESTAMPTZ, d DATE)
+
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+statement ok
+INSERT INTO zk VALUES (1, '2024-03-01 02:00', '2024-03-01'), (2, '2024-02-29 22:00', '2024-02-29')
+
+statement ok
+CREATE VIEW zkv AS SELECT k FROM zk WHERE at >= '2024-03-01' AND d = '2024-03-01'
+
+statement ok
+CREATE TEMP VIEW zkt AS SELECT k FROM zk WHERE at >= '2024-03-01'
+
+statement ok
+SET TIME ZONE 'America/New_York'
+
+query I
+SELECT k FROM zkv
+----
+1
+
+query I
+SELECT k FROM zkt
+----
+1
+
+statement ok
+SET TIME ZONE 'UTC'
+
+query I
+SELECT k FROM zkv
+----
+1
+
+query I
+SELECT k FROM zkt
+----
+1

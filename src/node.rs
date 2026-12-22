@@ -1751,6 +1751,53 @@ mod tests {
         .await;
     }
 
+    /// The time a view's query, a CHECK or a grant's filter writes is the instant its maker's session reads, whoever reads it
+    /// after, as Postgres keeps such a constant: not UTC's reading of it, nor each reader's (`write::constants_told`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_conditions_time_is_its_makers_whoever_reads_it() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "SET TIME ZONE 'Asia/Karachi'",
+                "CREATE TABLE ev (id BIGINT PRIMARY KEY, tz TIMESTAMPTZ, d DATE)",
+                "INSERT INTO ev VALUES (1, '2024-03-01 02:00', '2024-03-01'), (2, '2024-02-29 22:00', '2024-02-29')", // (21:00 and 17:00 on the 29th, in UTC)
+                "CREATE VIEW since AS SELECT id FROM ev WHERE tz >= '2024-03-01' AND d >= '2024-03-01'",
+                "CREATE VIEW by_half AS SELECT tz >= '2024-03-01' AS late, count(*) AS n FROM ev GROUP BY tz >= '2024-03-01'",
+                "CREATE MATERIALIZED VIEW kept AS SELECT id FROM ev WHERE tz >= '2024-03-01'",
+                "CREATE MATERIALIZED VIEW held (CONSTRAINT late CHECK (tz >= '2024-03-01') ON VIOLATION DROP ROW) AS SELECT id, tz FROM ev",
+                "CREATE TABLE made (id BIGINT, tz TIMESTAMPTZ, CONSTRAINT late CHECK (tz >= '2024-03-01'))",
+                "CREATE TABLE altered (id BIGINT, tz TIMESTAMPTZ)",
+                "ALTER TABLE altered ADD CONSTRAINT late CHECK (tz >= '2024-03-01')",
+                "CREATE USER ann PASSWORD 'ann-password-1'",
+                "GRANT SELECT ON ev TO ann WHERE tz >= '2024-03-01'",
+            ] {
+                in_session(&app, "in-karachi", sql).await.unwrap();
+            }
+            while crate::views::filling(&app.lake, "ev").await.unwrap().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            for sql in ["SELECT id FROM since", "SELECT id FROM kept", "SELECT id FROM held", "SELECT n FROM by_half WHERE late"] {
+                assert_eq!(run_sql(&app, &node, sql).await.unwrap(), "1", "{sql}, in UTC");
+                assert_eq!(in_session_rows(&app, "in-karachi", sql).await.unwrap(), "1", "{sql}, in its maker's session");
+            }
+            let shown = run_sql(&app, &node, "SHOW CREATE VIEW since").await.unwrap();
+            assert!(shown.contains("tz >= '2024-02-29T19:00:00Z' AND d >= '2024-03-01'"), "a DATE's stays as it is: {shown}");
+            for table in ["made", "altered"] {
+                run_sql(&app, &node, &format!("INSERT INTO {table} VALUES (1, '2024-02-29 19:00')")).await.unwrap();
+                let refused = run_sql(&app, &node, &format!("INSERT INTO {table} VALUES (2, '2024-02-29 18:59')")).await.expect_err("before the 1st in Karachi");
+                assert!(format!("{refused:#}").contains("late"), "{table}: {refused:#}");
+            }
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            assert_eq!(run_sql(&app, &ann, "SELECT id FROM ev").await.unwrap(), "1", "the rows its granter's own query shows");
+            in_session(&app, "in-karachi", "REVOKE SELECT ON ev FROM ann WHERE tz >= '2024-03-01'").await.unwrap();
+            let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+            assert!(run_sql(&app, &ann, "SELECT id FROM ev").await.is_err(), "the same words take the grant");
+            marks.abort();
+        }
+        .await;
+    }
+
     /// A file's times that name their zone are the same instants whichever way a session elsewhere loads them, and one that names
     /// none is that session's (ADR-086). COPY INTO writes a time into a TIMESTAMP as the file has it, as Postgres's COPY does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

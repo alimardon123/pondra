@@ -299,5 +299,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `fit::strict_from`). `fit::strict` and `conform` know no zone: rows no session wrote are in UTC. A new path that casts
    a statement's values outside a plan marks them, or their texts are read in UTC. A constant is an instant before the
    query runs, so files are pruned and a key is looked up; a session in UTC has no step of either. What is kept (a
-   column's type, a CHECK, a DEFAULT's value, a grant's filter, a view's rows) never says who wrote it.
+   column's type, a CHECK, a DEFAULT's value, a grant's filter, a view's rows) never says who wrote it: a time its text
+   writes is kept as its maker's instant (`write::constants_told`, `zones::Constants`), and a new kind that keeps a
+   condition or a query joins it there.
    `tests/forms/zones.slt`, `cargo test --lib zones::`, `cargo test --lib time_zone`.
