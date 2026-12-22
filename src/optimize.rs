@@ -365,6 +365,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::ordered_aggs::DistinctSorted), // (a DISTINCT list that says no order, from its least to its greatest)
         Arc::new(crate::divide::Quotients), // (just before: what reads a quotient is typed from its type)
         Arc::new(crate::correlated::Correlated), // (after OneRow, and after the rules that read a step's marks: a subquery that reads the outer row, one DataFusion makes no join of)
+        Arc::new(crate::correlated::OuterTypes), // (last: type coercion reads the types it says of the outer row's columns, of a quotient too)
     ];
     let added: Vec<Arc<dyn Looks>> = crate::registry::get().find::<Analyzers>().map_or(vec![], |a| a.0.clone()); // (none in a build without Spark SQL, the one that adds them)
     #[cfg_attr(not(feature = "lake"), allow(unused_mut))]
@@ -4922,6 +4923,7 @@ mod tests {
             "SELECT CAST(7 AS DECIMAL(10, 2)) / CAST(2 AS DECIMAL(10, 2)) AS q",                                   // Quotients
             "SELECT p.id, (SELECT max(c.price) FROM c WHERE c.id < p.id) AS v FROM p",                             // Correlated
             "SELECT p.id, l.n FROM p CROSS JOIN LATERAL (SELECT count(*) AS n FROM c WHERE c.id < p.id) l",         // Correlated, a LATERAL
+            "SELECT v FROM (SELECT CASE WHEN id > 1 THEN price ELSE 0.5 END AS v FROM p) q WHERE EXISTS (SELECT 1 FROM c WHERE c.price > q.v)", // OuterTypes
             "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // SqlOrder
             "SELECT x FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) v(x) ORDER BY x",                     // SqlOrder, a sort
             "SELECT x FROM (VALUES (1.5), (-0.0), (0.0)) v(x) ORDER BY x",                                         // SqlOrder

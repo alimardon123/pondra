@@ -2181,3 +2181,87 @@ SELECT count(*) AS n FROM cin WHERE k > 1 AND 1 NOT IN (SELECT f FROM cin)
 
 statement ok
 DROP TABLE cin
+
+# a column of the outer row whose type its step settles: a whole number beside a decimal, read by a subquery
+statement ok
+CREATE TABLE ot (id INT, g INT)
+
+statement ok
+INSERT INTO ot VALUES (1, 2), (6, NULL)
+
+statement ok
+CREATE TABLE oc (a BIGINT, b INT)
+
+statement ok
+INSERT INTO oc VALUES (0, 1), (-1, 2)
+
+query R
+SELECT v FROM (SELECT CASE WHEN 5 > id THEN g ELSE -0.5 END AS v FROM ot) q WHERE EXISTS (SELECT 1 FROM oc WHERE a > q.v) ORDER BY v
+----
+-0.5
+
+query R
+SELECT v FROM (SELECT CASE WHEN 5 > id THEN g ELSE -0.5 END AS v FROM ot) q WHERE NOT EXISTS (SELECT 1 FROM oc WHERE a > q.v) ORDER BY v
+----
+2
+
+query R
+SELECT v FROM (SELECT g AS v FROM ot UNION ALL SELECT -0.5) q WHERE NOT EXISTS (SELECT 1 FROM oc WHERE a > q.v) ORDER BY v
+----
+2
+NULL
+
+query R
+SELECT v FROM (SELECT CASE WHEN 5 > id THEN g ELSE -0.5 END AS v FROM ot) q WHERE v IN (SELECT a - 0.5 FROM oc WHERE a > q.v) ORDER BY v
+----
+-0.5
+
+query R
+SELECT v FROM (SELECT CASE WHEN 5 > id THEN g ELSE 0.5 END AS v FROM ot) q WHERE EXISTS (SELECT 1 FROM oc WHERE a = q.v) ORDER BY v
+----
+
+query I
+SELECT v FROM (SELECT CASE WHEN 5 > id THEN g ELSE 0 END AS v FROM ot) q WHERE EXISTS (SELECT 1 FROM oc WHERE b > q.v) ORDER BY v
+----
+0
+
+query II
+SELECT q.v, l.b FROM (SELECT CASE WHEN 5 > id THEN g ELSE 0 END AS v FROM ot) q CROSS JOIN LATERAL (SELECT b FROM oc WHERE 2 > q.v) l ORDER BY 1, 2
+----
+0 1
+0 2
+
+query RR
+SELECT q.v, l.x FROM (SELECT CASE WHEN 5 > id THEN g ELSE 0.5 END AS v FROM ot) q CROSS JOIN LATERAL (SELECT a + q.v AS x FROM oc) l ORDER BY 1, 2
+----
+0.5 -0.5
+0.5 0.5
+2 1
+2 2
+
+query RI
+SELECT v, (SELECT count(*) FROM oc WHERE a >= q.v) AS n FROM (SELECT CASE WHEN 5 > id THEN g ELSE -0.5 END AS v FROM ot) q ORDER BY v
+----
+-0.5 1
+2 0
+
+query R
+SELECT v FROM (SELECT id / 4.0 AS v FROM ot) q WHERE EXISTS (SELECT 1 FROM oc WHERE b < q.v) ORDER BY v
+----
+1.5
+
+query R
+SELECT v FROM (SELECT CASE WHEN 5 > id THEN g ELSE -0.5 END AS v FROM ot) q WHERE EXISTS (SELECT 1 FROM oc c WHERE EXISTS (SELECT 1 FROM oc d WHERE d.a > q.v AND d.b = c.b)) ORDER BY v
+----
+-0.5
+
+query RI
+SELECT v, count(*) AS n FROM (SELECT coalesce(g, -0.5) AS v FROM ot) q GROUP BY v HAVING EXISTS (SELECT 1 FROM oc WHERE a > q.v) ORDER BY v
+----
+-0.5 1
+
+statement ok
+DROP TABLE ot
+
+statement ok
+DROP TABLE oc
