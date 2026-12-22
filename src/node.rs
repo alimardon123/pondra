@@ -6426,13 +6426,13 @@ mod tests {
             assert_eq!(csv, std::fs::read(format!("{at}/a.csv")).unwrap(), "the CSV answer and a.csv");
             // (an INTERVAL and an INET are Parquet's text, and read back as their types; the parquet answer's bytes read back too)
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip, iv FROM c ORDER BY k) TO '{at}/a.parquet'"))).await.unwrap();
-            assert_eq!(run_sql(&app, &node, &format!("SELECT k, ip, iv FROM read_parquet('{at}/a.parquet') WHERE k = 1")).await.unwrap(), "1 10.0.0.1 1 mon 2 days 00:00:03");
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT k, ip, iv FROM read_parquet('{at}/a.parquet') WHERE k = 1"))).await.unwrap(), "1 10.0.0.1 1 mon 2 days 00:00:03");
             let req = crate::routines::Request { sql: "SELECT ip FROM c WHERE k = 1".into(), ..Default::default() };
             let who = crate::routines::Who::signed(node.clone(), node.role, false);
             let takes = crate::answer::Takes::Format { format: Some("parquet"), rows: None };
             let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
             std::fs::write(format!("{at}/b.parquet"), answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap();
-            assert_eq!(run_sql(&app, &node, &format!("SELECT ip FROM read_parquet('{at}/b.parquet')")).await.unwrap(), "10.0.0.1");
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT ip FROM read_parquet('{at}/b.parquet')"))).await.unwrap(), "10.0.0.1");
             // (a name ending .tsv is written with tabs, unless the statement names another delimiter or a format; the bare name reads tabs)
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/t.tsv'"))).await.unwrap();
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/u.csv' (DELIMITER E'\\t')"))).await.unwrap();
@@ -6440,22 +6440,22 @@ mod tests {
             assert_eq!(std::fs::read_to_string(format!("{at}/t.tsv")).unwrap(), "k\ts\n1\ta,b\n", "t.tsv");
             assert_eq!(std::fs::read_to_string(format!("{at}/u.csv")).unwrap(), "k\ts\n1\ta,b\n", "u.csv");
             assert_eq!(std::fs::read_to_string(format!("{at}/v.tsv")).unwrap(), "k,s\n1,\"a,b\"\n", "v.tsv");
-            assert_eq!(run_sql(&app, &node, &format!("SELECT s FROM '{at}/t.tsv'")).await.unwrap(), "a,b");
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT s FROM '{at}/t.tsv'"))).await.unwrap(), "a,b");
             // (a folder of partitions by k reads back as the rows)
             // (a folder of partitions by k reads back as the rows)
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip FROM c WHERE k < 3) TO '{at}/p/' (FORMAT csv, PARTITION_BY (k))")))
                 .await
                 .unwrap();
-            assert_eq!(run_sql(&app, &node, &format!("SELECT k, ip FROM read_csv('{at}/p/', hive_partitioning => true) ORDER BY k")).await.unwrap(), "1 10.0.0.1\n2 ::3");
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT k, ip FROM read_csv('{at}/p/', hive_partitioning => true) ORDER BY k"))).await.unwrap(), "1 10.0.0.1\n2 ::3");
             // (a file written as the bytes it shows reads back as them: the same bytes, the same row's key and address)
             for (f, table) in [("csv", "back_csv"), ("json", "back_json")] {
                 run_sql(&app, &node, &format!("CREATE TABLE {table} (k INT, s TEXT, b BYTEA, ip INET)")).await.unwrap();
                 let sql = format!("COPY (SELECT k, s, b, ip FROM c ORDER BY k) TO '{at}/back.{f}'");
                 crate::ext::scope(true, run_sql(&app, &node, &sql)).await.unwrap();
-                run_sql(&app, &node, &format!("COPY INTO {table} FROM '{at}/back.{f}'")).await.unwrap();
+                crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO {table} FROM '{at}/back.{f}'"))).await.unwrap();
                 assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM {table} x JOIN c ON x.k = c.k WHERE x.b = c.b AND x.ip = c.ip")).await.unwrap(), "2", "{f}");
             }
-            assert_eq!(run_sql(&app, &node, &format!("SELECT d FROM read_json('{at}/a.json', columns => {{'k': 'INT', 'd': 'DOUBLE'}}) ORDER BY k")).await.unwrap(), "NaN\n-inf\n1.5");
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT d FROM read_json('{at}/a.json', columns => {{'k': 'INT', 'd': 'DOUBLE'}}) ORDER BY k"))).await.unwrap(), "NaN\n-inf\n1.5");
             std::fs::remove_dir_all(&at).ok();
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
