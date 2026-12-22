@@ -281,5 +281,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    part in it (`shared`, `set::in_zone`), and an answer is kept and found under it (`App::remembered`); so a zone, which
    pgjdbc sends on every connection, keeps no query on its node (`set::pins`) and no session is given another zone's
    answer. A lake not yet at `format::AUTHORS` may have a member that would plan in UTC: there a zoned session's queries
-   stay on their node (`spmd::keeps_session`). A view's rows are planned in the node's zone, whoever writes (`derive_hook`).
-   `cargo test --lib time_zone` (the sim's spread queries and INSERT, the answers of three zones, a view's rows).
+   stay on their node (`spmd::keeps_session`), and a change for the leader that may read the zone is refused. A change says it
+   to its leader (`write::change_for`, `ChangeBody::zone`). A view's rows are planned in the node's zone, whoever writes
+   (`derive_hook`). `cargo test --lib time_zone` (the sim's spread queries and INSERT, a follower's changes, the answers of
+   three zones, a view's rows).

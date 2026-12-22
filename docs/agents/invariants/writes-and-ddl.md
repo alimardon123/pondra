@@ -279,7 +279,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `UNDROP DATABASE` takes the mark off (the server's `POST /databases/{name}/undrop`). A new database of its name lets it
    go (that CREATE's notice says so); the server's ten-minute sweep, and a branch's base's hourly one, delete it once its
    time is up, and a branch's pins keep its bases' files until then. `DROP DATABASE d PURGE` deletes it at once.
-   `cargo test --lib undrop::`
+   `dropped_by` is the statement's user from a follower too, which tells its leader who asked (`write::ddl_for`); a leader
+   takes that name from a node alone (`Principal::a_node`), never from a caller's own request.
+   `cargo test --lib undrop::`, and the sim's `what_a_followers_statement_drops_is_kept_as_its_users`
 
 498. **A change in the feed names the user whose statement made it (`_changed_by`), or NULL where its writer said none; never
    another user's** (`query::tail_by`, `change::feed`, ADR-080). The test that fails without it is

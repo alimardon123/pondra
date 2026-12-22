@@ -485,31 +485,40 @@ async fn txn(State(app): State<App>, body: Bytes) -> Result<Json<Value>, E> {
     Ok(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, crate::txn::Commit::sent(&body)?).await?))
 }
 
-/// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`): `[sql, job, sent]`, with who made its rows fourth (W1).
+/// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`), as `write::ChangeBody` reads it: planned in the time
+/// zone of the session it was asked in.
 async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(b): Json<crate::write::ChangeBody>) -> Result<Json<Value>, E> {
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
     let _guard = app.lock.lock().await;
     let sent = Arc::new(crate::change::unpack(&b.sent)?); // (what it reads that this node can't: `change::for_leader`)
-    let who = scope_of(who);
-    let change = crate::query::SENT.scope(sent, crate::change::run(&app.lake, seq, &b.sql, None, &b.job, &who, b.by.as_ref()));
-    Ok(Json(crate::seq::telling(&app.lake, change).await?))
+    let scope = scope_of(who);
+    let run = crate::query::SENT.scope(sent, crate::change::run(&app.lake, seq, &b.sql, None, &b.job, &scope, b.by.as_ref()));
+    Ok(Json(crate::seq::telling(&app.lake, crate::set::in_zone(b.zone, run)).await?))
 }
 
 /// A `CREATE`/`DROP` of a schema, view or table that a follower's SQL asked for (`ddl.rs`), and a
 /// branch's pin (ADR-058). A follower sends it to the leader, asked with the caller's own token.
 async fn ddl(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Json(d): Json<crate::ddl::Ddl>) -> Result<Json<Value>, E> {
-    ddl_as(app, headers, role, who, d, None).await
+    ddl_as(app, headers, role, who, d, None, None).await
 }
 
-/// `ddl`, for a statement's DDL that was sent with its job (`/cluster/ddl/once`): carried out once for that job.
-async fn ddl_once(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Json((job, d)): Json<(String, crate::ddl::Ddl)>) -> Result<Json<Value>, E> {
-    ddl_as(app, headers, role, who, d, Some(job)).await
+/// `ddl`, for a statement's DDL that was sent with its job (`/cluster/ddl/once`), or with who asked for it: carried out once for
+/// that job, as that user's (`write::DdlBody`).
+async fn ddl_once(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Json(b): Json<crate::write::DdlBody>) -> Result<Json<Value>, E> {
+    ddl_as(app, headers, role, who, b.ddl, b.job, b.by).await
 }
 
-/// `ddl`'s body, with the job the DDL was sent with (`job`: None, for `/cluster/ddl`).
-async fn ddl_as(app: App, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, mut d: crate::ddl::Ddl, job: Option<String>) -> Result<Json<Value>, E> {
+/// `ddl`'s body, with the job the DDL was sent with and who asked for it (`job`, `asked`: None, for `/cluster/ddl`).
+async fn ddl_as(app: App, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, mut d: crate::ddl::Ddl, job: Option<String>, asked: Option<String>) -> Result<Json<Value>, E> {
     crate::backup::sent(&d)?;
-    let by = &signed_of(who);
+    // (whose statement it is, taken from the nodes alone, whose own rights carry it out: the user's were checked at the node
+    // they asked, where the statement came in: `rights::may_write`, then `protect::door` and `branch::door`)
+    let who = signed_of(who);
+    let asked = asked.filter(|_| who.a_node());
+    let by = &match &asked {
+        Some(name) => who.for_user(name.clone()),
+        None => who,
+    };
     let credential = crate::auth::Credential::of_headers(&headers);
     let key = credential.token().filter(|k| k.starts_with("pb_"));
     if let Some(key) = key {
@@ -524,7 +533,7 @@ async fn ddl_as(app: App, headers: HeaderMap, role: Option<axum::Extension<crate
     crate::branch::said_release(&mut d, crate::format::said(&headers).0); // (who pins: the release its server runs, N1)
     let out = match &app.seq {
         Some(seq) => crate::write::ddl_here(&app.lake, seq, &app.lock, d.clone(), by, job.as_deref()).await?,
-        None if !app.members.is_leader() => Box::pin(crate::write::send_as(&app.lake.url, crate::write::Request::Ddl(d.clone(), job.clone()), credential.token(), &app.lake.node)).await?, // (the leader makes it)
+        None if !app.members.is_leader() => Box::pin(crate::write::send_as(&app.lake.url, crate::write::Request::Ddl(d.clone(), job.clone(), asked), credential.token(), &app.lake.node)).await?, // (the leader makes it)
         None => crate::write::apply_once(&app.lake, &app.lock, d.clone(), by, job.as_deref()).await?,
     };
     app.settle(&d).await?; // (ATTACH, CREATE DATABASE: the leader too at once, not in a second)

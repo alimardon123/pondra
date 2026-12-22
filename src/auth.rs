@@ -97,6 +97,18 @@ impl Principal {
     /// its name, unless its scope is whole (the node's own, a token's), which needs none.
     pub fn as_user(&self) -> Option<String> { (!self.scope.whole()).then(|| self.name.clone()) }
 
+    /// Is it one of the nodes (their admin token, their key, the program that started this one)? Their word alone is taken on
+    /// whom a request they send is for (`calls::AS_USER`, `write::DdlBody`): never a user's, a superuser's or an open node's caller's.
+    #[cfg(feature = "doors")]
+    pub fn a_node(&self) -> bool { self.operator && self.role == Role::Admin }
+
+    /// The same, carrying out what `name` asked another node for (`write::DdlBody`): its own rights, and `name` as who asked, so
+    /// what it drops and makes says whose statement it was (`user`), as where the user's own node leads.
+    pub fn for_user(self, name: String) -> Principal {
+        let door = if self.door == "node" { "cluster" } else { self.door }; // (what came in by "node" is `pondra`'s, whatever its name)
+        Principal { name, door, ..self }.asking()
+    }
+
     /// Must a session that holds it make it again before its next statement? Who may do what changed since it was made
     /// (a REVOKE, a DROP USER, a new password, a token revoked: `Catalog::rights_version`), or its credential ended.
     /// Never an operator's (a token of the node's own, or the program that started it): the catalog's rights don't move

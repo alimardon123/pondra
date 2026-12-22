@@ -293,6 +293,10 @@ pub struct Stamp {
 /// The lake's format (0: made before there was one).
 pub async fn of(cat: &Catalog) -> Result<Stamp> { Ok(cat.get::<Stamp>(KEY).await?.unwrap_or_default()) }
 
+/// Is the lake at `AUTHORS`, whose every node reads what a request or a slice says from there on: who asked for it, and its
+/// session's time zone? No when its format can't be read.
+pub async fn at_authors(cat: &Catalog) -> bool { of(cat).await.is_ok_and(|s| s.format >= AUTHORS) }
+
 /// A lake written by a newer Pondra than this one.
 #[derive(Debug)]
 pub struct Newer {

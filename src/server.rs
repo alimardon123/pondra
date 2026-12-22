@@ -326,7 +326,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     // admin token, the program that started this one) and only to `/cluster/*`; any other caller is itself, so a token
     // never acts or is recorded as a user. It only narrows: the user's rights within the caller's role. The audit names
     // the node it came through: door `node`, from the node's address)
-    let by_node = who.operator && who.role == crate::auth::Role::Admin && req.uri().path().starts_with("/cluster/");
+    let by_node = who.a_node() && req.uri().path().starts_with("/cluster/");
     let who = match req.headers().get(crate::auth::AS_USER).and_then(|v| v.to_str().ok()) {
         Some(user) if by_node => match crate::signin::principal(&app.lake, user).await {
             Ok(p) if p.role > who.role => crate::auth::Principal { role: who.role, ..p.at("node", from) },

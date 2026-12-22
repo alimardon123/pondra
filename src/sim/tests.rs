@@ -2441,6 +2441,107 @@ async fn a_sessions_time_zone_goes_with_its_spread_queries_and_writes() {
     }
 }
 
+/// A change a follower sends its leader is planned in its session's time zone (`write::change_for`): a DELETE, an UPDATE, a
+/// MERGE and an upsert of a session in Karachi leave the same rows from the follower as from the leader, and what Postgres
+/// 16.15 leaves. Planned in UTC, the follower's DELETE kept a row of the zone's day, and each time it set was five hours late.
+#[tokio::test(start_paused = true)]
+async fn a_followers_changes_are_planned_in_its_sessions_time_zone() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        for m in 0..2 {
+            c.start(m).await.unwrap();
+        }
+        for m in 0..2 {
+            c.sql(0, &format!("CREATE TABLE e{m} (k BIGINT, tz TIMESTAMPTZ)")).await.unwrap();
+            c.sql(0, &format!("CREATE TABLE u{m} (k BIGINT PRIMARY KEY, tz TIMESTAMPTZ)")).await.unwrap();
+            c.sql(0, &format!("INSERT INTO e{m} VALUES (1, '2024-01-01 18:00:00Z'), (2, '2024-01-01 19:30:00Z'), (3, '2024-01-02 00:30:00Z'), (4, '2024-01-01 12:00:00Z')")).await.unwrap();
+            c.sql(0, &format!("INSERT INTO u{m} VALUES (1, '2024-01-01 00:00:00Z')")).await.unwrap();
+        }
+        crate::format::set(&c.lake(0).unwrap(), crate::format::AUTHORS).await.unwrap(); // (whose every leader reads the zone)
+        let ready = || async { c.known(0).await == 2 && count(&c, 1, "u1").await == Some(1) && crate::format::at_authors(&c.lake(1).unwrap().cat).await };
+        c.until("the follower sees the rows and the format", Duration::from_secs(30), ready).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        for m in 0..2 {
+            for sql in [
+                "SET TIME ZONE 'Asia/Karachi'".to_string(),
+                format!("DELETE FROM e{m} WHERE tz >= TIMESTAMPTZ '2024-01-02 00:00:00'"),
+                format!("UPDATE e{m} SET tz = TIMESTAMPTZ '2024-03-01 00:00:00' WHERE k = 1"),
+                format!("MERGE INTO e{m} USING (VALUES (4, '2024-05-01 00:00:00'), (6, '2024-06-01 00:00:00')) AS s (k, at) ON e{m}.k = s.k WHEN MATCHED THEN UPDATE SET tz = CAST(s.at AS TIMESTAMPTZ) WHEN NOT MATCHED THEN INSERT (k, tz) VALUES (s.k, CAST(s.at AS TIMESTAMPTZ))"),
+                format!("INSERT INTO u{m} VALUES (1, TIMESTAMPTZ '2024-07-01 00:00:00'), (2, TIMESTAMPTZ '2024-08-01 00:00:00') ON CONFLICT (k) DO UPDATE SET tz = excluded.tz"),
+            ] {
+                assert_eq!(c.code_in(m, &format!("a-session-in-a-zone-{m}"), &sql).await, "ok", "seed {seed}, member {m}: {sql}");
+            }
+            let held = |t: &str| format!("SELECT k, CAST(extract(epoch FROM tz) AS BIGINT) AS s FROM {t}{m} ORDER BY k");
+            assert_eq!(c.sql(0, &held("e")).await.unwrap(), serde_json::json!([{"k": 1, "s": 1709233200}, {"k": 4, "s": 1714503600}, {"k": 6, "s": 1717182000}]), "seed {seed}, member {m}: as Postgres");
+            assert_eq!(c.sql(0, &held("u")).await.unwrap(), serde_json::json!([{"k": 1, "s": 1719774000}, {"k": 2, "s": 1722452400}]), "seed {seed}, member {m}: as Postgres");
+        }
+    }
+}
+
+/// What a user's statement on a follower drops is kept as theirs, as on the leader (`pondra.dropped`'s `dropped_by`): a table, a
+/// view, what a CREATE OR REPLACE set aside, what SET USING gave out, and a transaction's DROP made at once before DDL it doesn't
+/// keep (`txn::made_at_once`). The follower tells its leader who asked (`write::DdlBody`); each said `admin` before, the nodes'
+/// own sign-in. The nodes alone are believed: a caller of an open node's route names nobody else, and a user's never reaches it.
+#[tokio::test(start_paused = true)]
+async fn what_a_followers_statement_drops_is_kept_as_its_users() {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let json = ("content-type".to_string(), "application/json".to_string());
+    let boss = vec![("authorization".to_string(), format!("Basic {}", B64.encode("boss:boss-password-1")))];
+    // (a DROP TABLE that says it is ann's, sent by hand)
+    let as_anns = |table: &str| serde_json::to_vec(&("a-job-by-hand", crate::ddl::Ddl::DropTable { name: table.into(), if_exists: false, purge: false, made_by: None }, "ann")).unwrap();
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.start(0).await.unwrap();
+        for t in ["by_hand", "not_theirs"] {
+            c.sql(0, &format!("CREATE TABLE {t} (a INT)")).await.unwrap();
+        }
+        let (status, _, said) = c.ask_with(0, "POST", "/cluster/ddl/once", std::slice::from_ref(&json), as_anns("by_hand")).await.unwrap();
+        assert_eq!(status, 200, "seed {seed}: an open node takes it: {}", String::from_utf8_lossy(&said));
+        c.sql(0, "CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER").await.unwrap(); // (the lake signs its users in from now on)
+        let run = |m: usize, sql: String| {
+            let (c, boss) = (&c, &boss);
+            async move {
+                let (status, _, said) = c.ask_with(m, "POST", "/sql", boss, sql.clone().into_bytes()).await.unwrap();
+                assert_eq!(status, 200, "seed {seed}, member {m}: {sql}: {}", String::from_utf8_lossy(&said));
+            }
+        };
+        for m in 0..2 {
+            for t in ["dropped", "replaced", "given", "at_once"] {
+                run(0, format!("CREATE TABLE {t}{m} (a INT)")).await;
+            }
+            run(0, format!("CREATE VIEW seen{m} AS SELECT 1 AS one")).await;
+        }
+        crate::format::set(&c.lake(0).unwrap(), crate::format::AUTHORS).await.unwrap(); // (whose every leader reads who asked)
+        c.start(1).await.unwrap();
+        let ready = || async {
+            let reads = c.ask_with(1, "POST", "/sql", &boss, b"SELECT one FROM seen1".to_vec()).await.is_ok_and(|(s, ..)| s == 200);
+            reads && crate::format::at_authors(&c.lake(1).unwrap().cat).await
+        };
+        c.until("the follower signs boss in, with the tables and the format", Duration::from_secs(30), ready).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        for m in 0..2 {
+            for sql in [
+                format!("DROP TABLE dropped{m}"),
+                format!("DROP VIEW seen{m}"),
+                format!("CREATE OR REPLACE TABLE replaced{m} (b INT)"),
+                format!("ALTER TABLE given{m} SET USING iceberg"),
+                format!("BEGIN; DROP TABLE at_once{m}; CREATE VIEW v{m} AS SELECT 1 AS one; COMMIT"),
+            ] {
+                run(m, sql).await;
+            }
+        }
+        let signed = [boss[0].clone(), json.clone()];
+        let (status, ..) = c.ask_with(0, "POST", "/cluster/ddl/once", &signed, as_anns("not_theirs")).await.unwrap();
+        assert_eq!(status, 403, "seed {seed}: a superuser's sign-in is no node's");
+        let lake = c.lake(0).unwrap();
+        let tables = crate::ddl::dropped(&lake).await.unwrap().into_iter().map(|(n, d)| (n, d.by));
+        let mut kept: Vec<(String, String)> = crate::undrop::all(&lake).await.unwrap().into_iter().map(|(n, k)| (n, k.by)).chain(tables).collect();
+        kept.sort();
+        let theirs = (0..2).flat_map(|m| ["dropped", "seen", "replaced", "given", "at_once"].map(|n| (format!("{n}{m}"), "boss".to_string())));
+        let mut want: Vec<(String, String)> = theirs.chain([("by_hand".to_string(), "admin".to_string())]).collect();
+        want.sort();
+        assert_eq!(kept, want, "seed {seed}: each its user's, from either member, and the one sent by hand nobody's but the caller's");
+    }
+}
+
 /// An `INSERT … SELECT … GROUP BY` spread over three members (`/sql?spread=1`) is shuffled, and each member writes its
 /// last step's rows into the table's folder itself (`spmd::shuffled_insert`, B1c): the leader records every member's files
 /// in one commit, each row with an id of its own. A member stopped once its files are written, before it answers, is
