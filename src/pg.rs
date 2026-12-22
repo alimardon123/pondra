@@ -1276,7 +1276,9 @@ impl Backend {
             p.ended = true;
             p.data.clear(); // (what comes after the marker is not read)
         }
-        if chunk.is_empty() {
+        // (data that ends without its header line matches no HEADER MATCH: read below, and refused there)
+        let unmatched = p.lines == 0 && (all || p.ended) && p.copy.lines.header == crate::pg_copy::Header::Match;
+        if chunk.is_empty() && !unmatched {
             return Ok(()); // (no whole line yet, or the marker comes first)
         }
         // (both formats read Postgres's UTF-8 only: a chunk that isn't is refused before any line is read)

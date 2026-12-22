@@ -1397,11 +1397,18 @@ mod tests {
             ("COPY t (a, b) FROM STDIN CSV", "1,a\n2,\"x\ny\",z\n", "22P04", "COPY t, line 3: \"2,\"x\ny\",z\""),
             ("COPY t (a, b) FROM STDIN", "1\ta\\\nb\nz\tb\n", "22P02", "COPY t, line 2, column a: \"z\""),
             ("COPY t (a, u) FROM STDIN CSV HEADER", "a,u\n1,\n2,abc\nz,\n", "22P02", "COPY t, line 3, column u: \"abc\""),
+            ("COPY t FROM STDIN (HEADER match)", "", "22P04", "COPY t, line 1: \"\""),
+            ("COPY t FROM STDIN (FORMAT csv, HEADER match)", "\\.\n", "22P04", "COPY t, line 1: \"\""),
         ] {
             let said = wire.ask(&[query(copy), data(rows), DONE]).await;
             let error = &said.last().unwrap().1;
             assert_eq!((field(error, "C").as_str(), field(error, "W").as_str()), (code, context), "{copy}");
         }
+        // (a header that needn't match is read past, whatever it holds)
+        wire.holds([
+            (vec![query("COPY t FROM STDIN CSV HEADER"), data("a,\"b\n1,2\n"), DONE], "G, C COPY 0, Z I"),
+            (vec![query("COPY t FROM STDIN CSV HEADER"), DONE], "G, C COPY 0, Z I"),
+        ]).await;
         wire.close();
     }
 

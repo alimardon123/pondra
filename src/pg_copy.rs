@@ -457,13 +457,13 @@ impl<'a> Reader<'a> {
         Refused { error, line, column: None, text: shown(&self.chunk[start..end]) }
     }
 
-    /// The header line, read past: under HEADER MATCH it must name `names`, the COPY's columns, in order.
+    /// The header line, read past whatever it holds; under HEADER MATCH it must name `names`, the COPY's columns, in order.
     fn header(&mut self, names: &[String]) -> anyhow::Result<()> {
+        if self.how.header != Header::Match {
+            return self.skip();
+        }
         let mut fields: Vec<Option<String>> = vec![];
         self.line(|f| Ok(fields.push(f.map(str::to_string))))?;
-        if self.how.header != Header::Match {
-            return Ok(());
-        }
         if fields.len() != names.len() {
             return Err(coded("22P04", format!("wrong number of fields in header line: got {}, expected {}", fields.len(), names.len())));
         }
@@ -1070,6 +1070,9 @@ b
         assert_eq!(header("(HEADER match)", "id\ts\n1\ta\n"), Ok(sv(&[Some("1")])));
         let wrong = |text: &str| header("(FORMAT csv, HEADER match)", text).expect_err("refused");
         assert_eq!(wrong("id\n"), ("22P04", "wrong number of fields in header line: got 1, expected 2".to_string()));
+        assert_eq!(wrong(""), ("22P04", "wrong number of fields in header line: got 1, expected 2".to_string())); // (no data has no header)
+        assert_eq!(wrong("id,\"s\n1,a\n"), ("22P04", "unterminated CSV quoted field".to_string()));
+        assert_eq!(header("CSV HEADER", "id,\"s\n1,a\n"), Ok(vec![])); // (one that needn't match isn't read: its open quote holds the rest)
         assert_eq!(wrong("id,S\n"), ("22P04", "column name mismatch in header line field 2: got \"S\", expected \"s\"".to_string()));
         assert_eq!(wrong("id,\n"), ("22P04", "column name mismatch in header line field 2: got null value (\"\"), expected \"s\"".to_string()));
         // (only the data's first line is one)
