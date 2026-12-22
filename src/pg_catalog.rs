@@ -1231,6 +1231,29 @@ fn operator_class(l: &Lakes, typ: u32) -> u32 {
     }
 }
 
+/// What `pg_indexam_has_property` says yes to of btree, and `pg_index_has_property` of a btree index.
+const METHOD_HAS: &[&str] = &["can_order", "can_unique", "can_multi_col", "can_exclude", "can_include"];
+const INDEX_HAS: &[&str] = &["clusterable", "index_scan", "bitmap_scan", "backward_scan"];
+
+/// Yes to a property of `these`, in either case, and NULL to a word that is none, as Postgres answers.
+fn has(these: &[&str], property: &str) -> Option<bool> { these.iter().any(|p| p.eq_ignore_ascii_case(property)).then_some(true) }
+
+/// What `pg_index_column_has_property` says of a btree index's key whose order `option` is (`key_option`).
+fn key_has(option: i16, property: &str) -> Option<bool> {
+    let (descending, nulls_first) = (option & 1 != 0, option & 2 != 0);
+    Some(match property.to_lowercase().as_str() {
+        "asc" => !descending,
+        "desc" => descending,
+        "nulls_first" => nulls_first,
+        "nulls_last" => !nulls_first,
+        "orderable" | "returnable" | "search_array" | "search_nulls" => true,
+        "distance_orderable" => false,
+        _ => return None,
+    })
+}
+
+fn yes_or_no(rows: impl Iterator<Item = Option<bool>>) -> ArrayRef { Arc::new(rows.collect::<datafusion::arrow::array::BooleanArray>()) }
+
 /// The oid of a relation's row type: Postgres makes one with each table and view (`pg_class.reltype`, a `pg_type` of kind 'c'),
 /// and none with an index or a sequence. Prisma takes no relation without one for a table.
 fn row_type(r: &Rel) -> u32 { oid("rt", &format!("{}.{}", r.schema, r.name)) }
@@ -2725,6 +2748,41 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
             })
         })))
     }));
+    // What an index can do, each a btree as Postgres describes one: EF Core asks whether its keys have an order.
+    let options: BTreeMap<u32, Vec<i16>> = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), vec![0; r.key.len()])).chain(l.indexes.iter().map(|i| (i.oid, i.options.clone()))).collect();
+    let (options, by_name) = (Arc::new(options), rels.clone());
+    let object = move |a: &ArrayRef| -> datafusion::error::Result<Vec<Option<u32>>> { // (said by its oid, or by its name)
+        Ok(match a.data_type().is_integer() {
+            true => int_arg(a)?.into_iter().map(|o| o.map(|o| o as u32)).collect(),
+            false => text_arg(a)?.iter().map(|x| x.as_deref().and_then(|x| by_name.oid(x))).collect(),
+        })
+    };
+    ctx.register_udf(udf("pg_indexam_has_property", to_bool, |a, n| {
+        let (methods, asked) = (int_arg(&a[0])?, text_arg(&a[1])?);
+        Ok(yes_or_no((0..n).map(|i| methods[i].filter(|m| *m == 403).and(has(METHOD_HAS, asked[i].as_deref()?)))))
+    }));
+    let (of, indexes) = (object.clone(), options.clone());
+    ctx.register_udf(udf("pg_index_has_property", to_bool, move |a, n| {
+        let (oids, asked) = (of(&a[0])?, text_arg(&a[1])?);
+        Ok(yes_or_no((0..n).map(|i| indexes.get(&oids[i]?).and(has(INDEX_HAS, asked[i].as_deref()?)))))
+    }));
+    let of = object.clone();
+    ctx.register_udf(udf("pg_index_column_has_property", to_bool, move |a, n| {
+        let (oids, places, asked) = (of(&a[0])?, int_arg(&a[1])?, text_arg(&a[2])?);
+        Ok(yes_or_no((0..n).map(|i| key_has(*options.get(&oids[i]?)?.get(usize::try_from(places[i]? - 1).ok()?)?, asked[i].as_deref()?))))
+    }));
+    // (a table's columns can be written, a view's can't: Npgsql asks it of each column of an answer)
+    let written: Arc<std::collections::HashSet<u32>> = Arc::new(l.rels.iter().filter(|r| r.kind == 'r').map(|r| r.oid).collect());
+    let (of, tables) = (object.clone(), written.clone());
+    ctx.register_udf(udf("pg_column_is_updatable", to_bool, move |a, n| {
+        let (oids, places) = (of(&a[0])?, int_arg(&a[1])?);
+        Ok(yes_or_no((0..n).map(|i| Some(tables.contains(&oids[i]?) && places[i]? > 0))))
+    }));
+    ctx.register_udf(udf("pg_relation_is_updatable", |_| DataType::Int32, move |a, n| {
+        let oids = object(&a[0])?;
+        // (which of them can be: 4 an UPDATE, 8 an INSERT, 16 a DELETE)
+        Ok(Arc::new((0..n).map(|i| oids[i].map(|o| if written.contains(&o) { 28 } else { 0 })).collect::<datafusion::arrow::array::Int32Array>()))
+    }));
     // Functions and procedures: what they take and give, as `\df` shows them (and a built-in's, as `functions` said them: `\dfS`).
     // Made at the first call, as each body is parsed for it: a catalog query that asks for none pays nothing.
     let made = l.clone();
@@ -3460,7 +3518,8 @@ fn over_catalog(q: &ast::Query) -> bool {
 
 /// A scalar subquery over the catalog that DataFusion can't decorrelate as Postgres writes it, said another way: its conditions on
 /// the outer row alone taken out of it (`(SELECT … WHERE d.x = a.x AND a.flag)` → `CASE WHEN a.flag THEN (SELECT … WHERE d.x = a.x)
-/// ELSE NULL END`). And one that reads what gives no row (`reads_nothing`), over any table: NULL, or 0 where it counts them.
+/// ELSE NULL END`), and an outer column in what it lists, which DataFusion takes in the conditions alone, as the column of its own an
+/// `=` there holds to be the same (`(SELECT f(d.y, a.x) … WHERE d.x = a.x)` → `f(d.y, d.x)`). And one that reads what gives no row (`reads_nothing`), over any table: NULL, or 0 where it counts them.
 fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
     let theirs = over_catalog(q);
     let ast::SetExpr::Select(sel) = q.body.as_mut() else { return None };
@@ -3473,8 +3532,12 @@ fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
         return None; // (the user's own, planned as every other is: `one_row`)
     }
     let mut inner: Vec<String> = vec![]; // (the names its own FROM gives)
+    let mut columns: Vec<&String> = vec![]; // (and the columns of the catalog's tables there)
     for f in sel.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))) {
         use ast::TableFactor as F;
+        if let F::Table { name, .. } = f {
+            columns.extend(shapes().0.get(last_name(name).as_str()).into_iter().flatten());
+        }
         match f {
             F::Table { name, alias: None, .. } => inner.push(last_name(name)),
             F::Table { alias: Some(a), .. } | F::Derived { alias: Some(a), .. } | F::UNNEST { alias: Some(a), .. } | F::Function { alias: Some(a), .. } => inner.push(a.name.value.to_lowercase()),
@@ -3484,6 +3547,22 @@ fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
     let selection = sel.selection.take()?;
     let mut conds = vec![];
     split_and(selection, &mut conds);
+    let own = |e: &ast::Expr| match e {
+        ast::Expr::CompoundIdentifier(p) => inner.contains(&p[p.len().saturating_sub(2)].value.to_lowercase()),
+        ast::Expr::Identifier(i) => columns.iter().any(|c| i.value.eq_ignore_ascii_case(c)),
+        _ => false,
+    };
+    let same: Vec<(&ast::Expr, &ast::Expr)> = conds.iter().filter_map(|c| match c {
+        ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } if own(left) && !own(right) => Some((&**right, &**left)),
+        ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } if own(right) && !own(left) => Some((&**left, &**right)),
+        _ => None,
+    }).collect();
+    let _ = crate::walk::visit_expressions_mut(&mut sel.projection, |e| {
+        if let Some((_, mine)) = same.iter().find(|(outer, _)| **outer == *e) {
+            *e = (*mine).clone();
+        }
+        ControlFlow::<()>::Continue(())
+    });
     let outer_only = |c: &ast::Expr| {
         let (mut qualifiers, mut bare) = (vec![], false);
         let _ = crate::walk::visit_expressions(c, |x| {

@@ -959,3 +959,146 @@ WHERE c.contype = 'f'
   AND t1.relname = 'orders'
   AND n.nspname = ANY (current_schemas(false))
 ORDER BY c.conname
+
+-- @ Npgsql GetSchemaTable
+SELECT
+     typ.oid AS typoid, nspname, relname, attname, attrelid, attnum, attnotnull,
+     attidentity != '' AS isidentity,
+     CASE WHEN typ.typtype = 'd' THEN typ.typtypmod ELSE atttypmod END AS typmod,
+     CASE WHEN atthasdef THEN (SELECT pg_get_expr(adbin, cls.oid) FROM pg_attrdef WHERE adrelid = cls.oid AND adnum = attr.attnum) ELSE NULL END AS default,
+     CASE WHEN ((cls.relkind = ANY (ARRAY['r'::"char", 'p'::"char"]))
+               OR ((cls.relkind = ANY (ARRAY['v'::"char", 'f'::"char"]))
+               AND pg_column_is_updatable((cls.oid)::regclass, attr.attnum, false)))
+  	           AND attr.attidentity NOT IN ('a') THEN 'true'::boolean
+               ELSE 'false'::boolean
+               END AS is_updatable,
+     EXISTS (
+       SELECT * FROM pg_index
+       WHERE pg_index.indrelid = cls.oid AND
+             pg_index.indisprimary AND
+             attnum = ANY (indkey)
+     ) AS isprimarykey,
+     EXISTS (
+       SELECT * FROM pg_index
+       WHERE pg_index.indrelid = cls.oid AND
+             pg_index.indisunique AND
+             pg_index.indnkeyatts = 1 AND
+             attnum = pg_index.indkey[0]
+     ) AS isunique
+FROM pg_attribute AS attr
+JOIN pg_type AS typ ON attr.atttypid = typ.oid
+JOIN pg_class AS cls ON cls.oid = attr.attrelid
+JOIN pg_namespace AS ns ON ns.oid = cls.relnamespace
+WHERE
+     atttypid <> 0 AND
+     relkind IN ('r', 'v', 'm') AND
+     NOT attisdropped AND
+     nspname NOT IN ('pg_catalog', 'information_schema') AND
+     attnum > 0 AND
+     ((attr.attrelid={customers} AND attr.attnum=1) OR (attr.attrelid={customers} AND attr.attnum=3) OR (attr.attrelid={customers} AND attr.attnum=4) OR (attr.attrelid={big_orders} AND attr.attnum=2))
+ORDER BY attnum
+
+-- @ EF Core columns
+SELECT
+  nspname,
+  cls.relname,
+  typ.typname,
+  basetyp.typname AS basetypname,
+  attname,
+  description,
+  collname,
+  attisdropped,
+  attidentity::text,
+  attgenerated::text,
+  attcompression::text,
+  format_type(typ.oid, atttypmod) AS formatted_typname,
+  format_type(basetyp.oid, typ.typtypmod) AS formatted_basetypname,
+  CASE
+    WHEN pg_proc.proname = 'array_recv' THEN 'a'
+    ELSE typ.typtype
+  END AS typtype,
+  CASE WHEN pg_proc.proname='array_recv' THEN elemtyp.typname END AS elemtypname,
+  NOT (attnotnull OR typ.typnotnull) AS nullable,
+  CASE
+    WHEN atthasdef THEN (SELECT pg_get_expr(adbin, cls.oid) FROM pg_attrdef WHERE adrelid = cls.oid AND adnum = attr.attnum)
+  END AS default,
+  -- Sequence options for identity columns
+  format_type(seqtypid, 0) AS seqtype, seqstart, seqmin, seqmax, seqincrement, seqcycle, seqcache
+FROM pg_class AS cls
+JOIN pg_namespace AS ns ON ns.oid = cls.relnamespace
+LEFT JOIN pg_attribute AS attr ON attrelid = cls.oid
+LEFT JOIN pg_type AS typ ON attr.atttypid = typ.oid
+LEFT JOIN pg_proc ON pg_proc.oid = typ.typreceive
+LEFT JOIN pg_type AS elemtyp ON (elemtyp.oid = typ.typelem)
+LEFT JOIN pg_type AS basetyp ON (basetyp.oid = typ.typbasetype)
+LEFT JOIN pg_description AS des ON des.objoid = cls.oid AND des.objsubid = attnum
+LEFT JOIN pg_collation as coll ON coll.oid = attr.attcollation
+-- Bring in identity sequences the depend on this column
+LEFT JOIN pg_depend AS dep ON dep.refobjid = cls.oid AND dep.refobjsubid = attr.attnum AND dep.deptype = 'i'
+LEFT JOIN pg_sequence AS seq ON seq.seqrelid = dep.objid
+WHERE
+  cls.relkind IN ('r', 'v', 'm', 'f') AND
+  nspname NOT IN ('pg_catalog', 'information_schema') AND
+  attnum > 0 AND
+  cls.relname <> '__EFMigrationsHistory' AND
+  -- Exclude tables which are members of PG extensions
+  NOT EXISTS (
+    SELECT 1 FROM pg_depend WHERE
+      classid=(
+        SELECT cls.oid
+        FROM pg_class AS cls
+        JOIN pg_namespace AS ns ON ns.oid = cls.relnamespace
+        WHERE relname='pg_class' AND ns.nspname='pg_catalog'
+      ) AND
+      objid=cls.oid AND
+      deptype IN ('e', 'x')
+  )
+ORDER BY attnum
+
+-- @ EF Core indexes
+SELECT
+  idxcls.oid AS idx_oid,
+  nspname,
+  cls.relname AS cls_relname,
+  idxcls.relname AS idx_relname,
+  indisunique,
+  indnullsnotdistinct,
+  indnkeyatts,
+  pg_indexam_has_property(am.oid, 'can_order') as amcanorder,
+  indkey,
+  amname,
+  indclass,
+  indoption,
+  indcollation,
+  idxcls.reloptions AS idx_reloptions,
+  CASE
+    WHEN indexprs IS NULL THEN NULL
+    ELSE pg_get_expr(indexprs, cls.oid)
+  END AS exprs,
+  CASE
+    WHEN indpred IS NULL THEN NULL
+    ELSE pg_get_expr(indpred, cls.oid)
+  END AS pred
+FROM pg_class AS cls
+JOIN pg_namespace AS ns ON ns.oid = cls.relnamespace
+JOIN pg_index AS idx ON indrelid = cls.oid
+JOIN pg_class AS idxcls ON idxcls.oid = indexrelid
+JOIN pg_am AS am ON am.oid = idxcls.relam
+WHERE
+  cls.relkind = 'r' AND
+  nspname NOT IN ('pg_catalog', 'information_schema') AND
+  NOT indisprimary AND
+  cls.relname <> '__EFMigrationsHistory' AND
+  -- Exclude tables which are members of PG extensions
+  NOT EXISTS (
+    SELECT 1 FROM pg_depend WHERE
+      classid=(
+        SELECT cls.oid
+        FROM pg_class AS cls
+        JOIN pg_namespace AS ns ON ns.oid = cls.relnamespace
+        WHERE relname='pg_class' AND ns.nspname='pg_catalog'
+      ) AND
+      objid=cls.oid AND
+      deptype IN ('e', 'x')
+  )
+  

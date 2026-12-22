@@ -932,4 +932,36 @@ mod tests {
         })
         .await
     }
+
+    /// EF Core's scaffold and Npgsql's `GetSchemaTable` read a column's default by a subquery that lists an outer column, and ask what
+    /// an index and a column can do, as Postgres 16 answers it (a view's columns can't be written here).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ef_core_and_npgsql_read_defaults_and_what_an_index_can_do() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            let mut columns = answers(app, "Npgsql GetSchemaTable", &["relname", "attname", "typoid", "attnotnull", "isidentity", "default", "is_updatable", "isprimarykey", "isunique"]).await;
+            columns.sort();
+            assert_eq!(columns, ["big_orders|amount|701|false|false||false|false|false", "customers|email|25|false|false||true|false|true", "customers|id|20|true|true||true|true|true",
+                "customers|region|25|false|false|'north'::text|true|false|false"]);
+            let columns = answers(app, "EF Core columns", &["relname", "attname", "formatted_typname", "nullable", "default", "attidentity", "seqstart"]).await;
+            for row in ["customers|id|bigint|false||d|1", "customers|name|character varying(40)|false|||", "customers|region|text|true|'north'::text||", "notes|body|text|true|||"] {
+                assert!(columns.iter().any(|c| c == row), "{row}: {columns:?}");
+            }
+            let mut indexes = answers(app, "EF Core indexes", &["idx_relname", "indisunique", "indnkeyatts", "amcanorder", "amname", "exprs"]).await;
+            indexes.sort();
+            assert_eq!(indexes, ["customers_email_key|true|1|true|btree|", "orders_by_customer|false|2|true|btree|"]);
+            for (sql, answer) in [
+                ("SELECT relname, (SELECT c.oid::regclass || ': ' || d.description FROM pg_description d WHERE c.oid = d.objoid AND d.objsubid = 0) FROM pg_class c WHERE relkind = 'r' ORDER BY 1", &["customers|", "notes|", "orders|orders: the orders"][..]),
+                ("SELECT pg_indexam_has_property(403, 'CAN_ORDER'), pg_indexam_has_property(403, 'can_include'), pg_indexam_has_property(403, 'asc'), pg_indexam_has_property(2, 'can_order')", &["true|true||"]),
+                ("SELECT pg_index_has_property('orders_by_customer'::regclass, 'clusterable'), pg_index_has_property('orders_pkey', 'backward_scan'), pg_index_has_property('orders'::regclass, 'clusterable'), pg_index_has_property('orders_pkey'::regclass, 'asc')", &["true|true||"]),
+                ("SELECT n, pg_index_column_has_property('orders_by_customer'::regclass, n, 'asc'), pg_index_column_has_property('orders_by_customer'::regclass, n, 'nulls_first'), pg_index_column_has_property('orders_by_customer'::regclass, n, 'distance_orderable'),
+                    pg_index_column_has_property('orders_by_customer'::regclass, n, 'returnable') FROM generate_series(0, 3) AS s(n) ORDER BY 1", &["0||||", "1|true|false|false|true", "2|false|true|false|true", "3||||"]),
+                ("SELECT pg_column_is_updatable('orders'::regclass, 1::int2, false), pg_column_is_updatable('orders'::regclass, 0::int2, true), pg_column_is_updatable('big_orders'::regclass, 1::int2, false), pg_column_is_updatable(NULL, 1::int2, false)", &["true|false|false|"]),
+                ("SELECT pg_relation_is_updatable('orders'::regclass, false), pg_relation_is_updatable('big_orders'::regclass, true)", &["28|0"]),
+            ] {
+                assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+            }
+        })
+        .await
+    }
 }
