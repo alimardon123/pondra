@@ -91,7 +91,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), sets: Default::default(), told: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::new(&at, &session)), sets: Default::default(), told: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Pg(backend, startup, self.cancel.clone()), session))
     }
@@ -157,6 +157,7 @@ struct Backend {
     running: std::sync::Mutex<Option<Arc<Found>>>, // (what a Describe found of the prepared statement running, where it told its client its columns: `Told`)
     taken: std::sync::Mutex<Option<crate::node_state::Busy>>, // (a statement taken during a stop holds its count until its message's answer is written: `Answered`, ADR-079)
     sessions: Option<Arc<crate::temp::Sessions>>, // (its node's, whose count of settings changed says when to look: `report`)
+    block: Option<crate::txn::Opened>, // (its session's implicit block: what a Query's statements, or a pipeline's, leave to do at their end, `ready` and `refused`)
     sets: std::sync::atomic::AtomicU64,           // (that count, when its client was last told)
     told: std::sync::Mutex<[Option<String>; REPORTED.len()]>, // (what it was told each of `REPORTED` is)
 }

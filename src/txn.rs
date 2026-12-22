@@ -13,6 +13,9 @@
 //! one key (`change::Merge::point_upsert`) is a transaction of its own (`autocommit`, §7), appended through the log under the
 //! job's producer.
 //!
+//! Statements sent as one with no `BEGIN` (a Query of several, a script) are in their session's implicit block (`Block`), which
+//! keeps their settings and a temporary table's ON COMMIT to their end, and no rows: each still commits as it ends.
+//!
 //! A failed statement fails the transaction: until `ROLLBACK` (or `COMMIT`), every statement is refused with 25P02. A plain
 //! CREATE TABLE is the transaction's until COMMIT (`kept_ddl`, `Made`), the rest of DDL runs at once (`ddl_at_once`);
 //! savepoints are `Mark`s; a READ ONLY transaction refuses its writes (25006). An idle
@@ -322,13 +325,20 @@ struct Txn {
     busy: usize,            // statements in progress (`Busy`): a statement that waits for a lock keeps it alive
     next: i64,              // the next new row's temporary id (-1, -2, …)
     by: Option<crate::log::By>, // who made its rows: its first write's that went through (`first_author`), sent with its COMMIT (`Commit::by`, W1)
-    sets: Option<Sets>,     // its session's settings around its SETs (`Sets`): None until it has one
-    tidies: bool,           // it made or wrote a temporary table with an ON COMMIT (`tidies`)
+    owed: Owed,             // what its end leaves to do in its session
+    alone: bool,            // one write's own (`as_one`): its session's implicit block, where it has one, keeps what it owes (`owing`)
 }
 
-/// A session's settings around the SETs of its open transaction (`set`), copied as the first one comes, so a transaction
-/// without one copies nothing: as they were before it, which a ROLLBACK puts back; as its COMMIT leaves them, without what
-/// SET LOCAL set; and as they are now, which a savepoint after goes back to.
+/// What an end leaves to do in its session (`After`): an open transaction's, or an implicit block's (`Block`).
+#[derive(Default)]
+struct Owed {
+    sets: Option<Sets>, // its session's settings around its SETs (`Sets`): None until it has one
+    tidies: bool,       // it made or wrote a temporary table with an ON COMMIT (`tidies`)
+}
+
+/// A session's settings around the SETs of its open transaction or its implicit block (`sets`), copied as the first one
+/// comes, so one without a SET copies nothing: as they were before it, which a ROLLBACK puts back; as its COMMIT leaves them,
+/// without what SET LOCAL set; and as they are now, which a savepoint after goes back to.
 #[derive(Clone)]
 struct Sets {
     began: Settings,
@@ -336,33 +346,98 @@ struct Sets {
     now: Settings,
 }
 
-/// What the end of a transaction of session `s` leaves to do there, done as this drops, so a COMMIT that is cancelled while
-/// it is sent does it too: the session's settings are as the COMMIT leaves them (`committed`) or as they were before the
-/// transaction (`Sets`), and its temporary tables' ON COMMIT is done (`Sessions::at_end`). Dropped outside the book's lock:
-/// it takes the sessions', and the two are never held together.
+/// What the end of a transaction (or of an implicit block) of session `s` leaves to do there, done as this drops, so a COMMIT
+/// that is cancelled while it is sent does it too: the session's settings are as the COMMIT leaves them (`committed`) or as
+/// they were before the transaction (`Sets`), and its temporary tables' ON COMMIT is done (`Sessions::at_end`). Dropped
+/// outside the book's lock: it takes the sessions', and the two are never held together.
 struct After<'a> {
     at: &'a crate::temp::Sessions,
     s: &'a str,
-    sets: Option<Sets>,
-    tidies: bool,
+    owed: Owed,
     committed: bool,
 }
 
 impl<'a> After<'a> {
     /// What transaction `t` leaves, taken out of it: rolled back, until its COMMIT says otherwise.
     fn of(at: &'a crate::temp::Sessions, s: &'a str, t: &mut Txn) -> After<'a> {
-        After { at, s, sets: t.sets.take(), tidies: std::mem::take(&mut t.tidies), committed: false }
+        After { at, s, owed: std::mem::take(&mut t.owed), committed: false }
     }
 }
 
 impl Drop for After<'_> {
     fn drop(&mut self) {
-        if let Some(sets) = self.sets.take() {
+        if let Some(sets) = self.owed.sets.take() {
             self.at.set(self.s, |x| x.settings = if self.committed { sets.kept } else { sets.began });
         }
-        if self.tidies {
+        if self.owed.tidies {
             self.at.at_end(self.s);
         }
+    }
+}
+
+/// A session's implicit block: what statements that run as one leave to do in their session at their end, where no BEGIN is
+/// open, as Postgres's implicit transaction block has it. They are a simple Query's, a pipeline's up to its Sync, a script's,
+/// a DO's or a procedure's. At its end what SET LOCAL set goes back, an error's undoes the plain SETs too, and a temporary
+/// table's ON COMMIT is done (`After`); a BEGIN in it takes what it owes (`begin`), as the transaction it then is. It holds
+/// no rows: each statement in it still commits as it ends. The book has it while it is open (`Opened`), by its session's name,
+/// so whatever runs in the session finds it.
+#[derive(Default)]
+struct Block {
+    owed: std::sync::Mutex<Owed>,
+    owes: AtomicBool,    // `owed` has something: an end that leaves nothing to do reads this alone
+    several: AtomicBool, // several statements run in it: a SET LOCAL among them is no mistake (`lone`)
+}
+
+impl Block {
+    fn owe<R>(&self, f: impl FnOnce(&mut Owed) -> R) -> R {
+        let mut owed = self.owed.lock().unwrap();
+        let out = f(&mut owed);
+        self.owes.store(owed.sets.is_some() || owed.tidies, Ordering::Release);
+        out
+    }
+
+    /// What it owes, which it owes no more: its end does it, or the transaction a BEGIN makes of it.
+    fn take(&self) -> Owed { self.owe(std::mem::take) }
+
+    /// Ends the block of session `s`, `done` or failed. What comes after is in it afresh: a connection's has many ends.
+    fn end(&self, at: &crate::temp::Sessions, s: &str, done: bool) {
+        if self.owes.load(Ordering::Acquire) {
+            drop(After { at, s, owed: self.take(), committed: done });
+        }
+    }
+}
+
+/// A session's implicit block (`Block`), as whoever opened it holds it: the Postgres door for a connection's life, ended at
+/// each of its messages' ends, or a script for its run (`in_block`). Dropped, by a client gone or a run cancelled, it ends as a
+/// failed one does, and is no longer in the book.
+pub struct Opened {
+    at: Arc<crate::temp::Sessions>,
+    s: String,
+    block: Arc<Block>,
+}
+
+impl Opened {
+    pub fn new(at: &Arc<crate::temp::Sessions>, s: &str) -> Opened {
+        let block = Arc::<Block>::default();
+        at.book.lock().unwrap().blocks.insert(s.to_string(), block.clone());
+        Opened { at: at.clone(), s: s.to_string(), block }
+    }
+
+    /// Whether what runs next was sent as several statements, or as one, whose SET LOCAL is warned of (`lone`).
+    pub fn several(&self, yes: bool) { self.block.several.store(yes, Ordering::Relaxed); }
+
+    /// Its statements are over, `done` or ended by an error: what they left is done (`Block::end`). One that left nothing pays
+    /// a load and a compare.
+    pub fn end(&self, done: bool) {
+        self.several(false);
+        self.block.end(&self.at, &self.s, done);
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        self.end(false);
+        self.at.book.lock().unwrap().blocks.remove(&self.s);
     }
 }
 
@@ -679,6 +754,7 @@ pub(crate) struct Book {
     txns: HashMap<String, Txn>,
     upkeep: bool,
     talking: HashMap<String, usize>, // (the sessions with a door's message in progress, by name: `talking`)
+    blocks: HashMap<String, Arc<Block>>, // (the sessions' open implicit blocks, by name: `Opened`)
     wake: Arc<tokio::sync::Notify>, // (a transaction's idle limit got shorter: the upkeep loop looks again now, `upkeep`)
 }
 
@@ -1788,7 +1864,10 @@ async fn word_in(app: &crate::app::App, s: &str, word: &str, sql: &str) -> Resul
             end(&at, s);
             Ok(("ROLLBACK", None))
         }
-        "ROLLBACK" => Ok(("ROLLBACK", Some(crate::rules::txn::NONE_OPEN.into()))),
+        "ROLLBACK" => {
+            settled(&at, s, false);
+            Ok(("ROLLBACK", Some(crate::rules::txn::NONE_OPEN.into())))
+        }
         _ => commit(app, s).await.map(|(tag, warning, _)| (tag, warning)),
     }
 }
@@ -1803,7 +1882,7 @@ fn savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
     on_open(s, "SAVEPOINT", "SAVEPOINT", |t| {
         refused(t, || None)?;
-        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t), sets: t.sets.clone() });
+        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t), sets: t.owed.sets.clone() });
         Ok(())
     })
 }
@@ -1837,7 +1916,7 @@ fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
         t.marks.truncate(i + 1);
         t.failed = None;
         // (its settings where it SET any since: the savepoint's, or those before the transaction where no SET came before it)
-        then = std::mem::replace(&mut t.sets, sets.clone()).map(|now| sets.map_or(now.began, |at| at.now));
+        then = std::mem::replace(&mut t.owed.sets, sets.clone()).map(|now| sets.map_or(now.began, |at| at.now));
         Ok(())
     })?;
     if let (Some(n), Some(then)) = (crate::temp::here(), then) {
@@ -1944,6 +2023,15 @@ fn begin(app: &crate::app::App, s: &str, sql: &str, protocol: bool) -> Result<(&
     if !start(app, s, level, read_only, None, protocol) {
         return Ok(("BEGIN", Some(crate::rules::txn::ALREADY.into())));
     }
+    // (what the statements sent before it in the same Query or script SET is the transaction's from here, as Postgres's BEGIN
+    // makes its implicit block the client's: a ROLLBACK undoes it, and a SET LOCAL holds until the COMMIT)
+    if let Some(at) = crate::temp::sessions(&app.lake) {
+        let mut book = at.book.lock().unwrap();
+        let Book { txns, blocks, .. } = &mut *book;
+        if let (Some(t), Some(b)) = (txns.get_mut(s), blocks.get(s)) {
+            t.owed = b.take();
+        }
+    }
     Ok(("BEGIN", None))
 }
 
@@ -1962,7 +2050,7 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let txn = Txn {
         id, job, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: false, leader: leader_of(app), protocol,
         locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
-        used: Instant::now(), idle, busy: 0, next: -1, by: None, sets: None, tidies: false,
+        used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false,
     };
     book.txns.insert(s.to_string(), txn);
     if idle.after < idle_limit() {
@@ -2006,13 +2094,26 @@ pub fn modes(modes: &[TransactionMode], for_session: bool) -> Result<Option<Stri
     }
 }
 
-/// Keeps a change `f` of session `s`'s settings with its open transaction (`Sets`), if it has one (false: none is open):
-/// `local`, one its end undoes whatever it is (SET LOCAL's); else one its COMMIT keeps.
+/// What session `s` owes at the end of what it is in, for `f` to add to: its open transaction's, or its implicit block's. None:
+/// it is in neither. (A write run as a transaction of its own, `as_one`, is one statement of the block it stands in, so what it
+/// SET is the block's.)
+fn owing<R>(at: &crate::temp::Sessions, s: &str, f: impl FnOnce(&mut Owed) -> R) -> Option<R> {
+    let mut book = at.book.lock().unwrap();
+    let Book { txns, blocks, .. } = &mut *book;
+    let block = blocks.get(s);
+    match txns.get_mut(s).filter(|t| t.state == State::Open && !(t.alone && block.is_some())) {
+        Some(t) => Some(f(&mut t.owed)),
+        None => block.map(|b| b.owe(f)),
+    }
+}
+
+/// Keeps a change `f` of session `s`'s settings with its open transaction, or its implicit block (`Sets`), if it is in one
+/// (false: in neither): `local`, one its end undoes whatever it is (SET LOCAL's); else one its COMMIT keeps.
 pub fn sets(at: &crate::temp::Sessions, s: &str, local: bool, f: &dyn Fn(&mut Settings)) -> bool {
-    let Some(first) = at_in(at, s, |t| t.sets.is_none()) else { return false };
+    let Some(first) = owing(at, s, |o| o.sets.is_none()) else { return false };
     let now = first.then(|| at.peek(s, |x| Some(x.settings.clone())).unwrap_or_default()); // (read before the book is locked again: `After`)
-    at_in(at, s, |t| {
-        let sets = t.sets.get_or_insert_with(|| {
+    owing(at, s, |o| {
+        let sets = o.sets.get_or_insert_with(|| {
             let now = now.unwrap_or_default();
             Sets { began: now.clone(), kept: now.clone(), now }
         });
@@ -2024,8 +2125,59 @@ pub fn sets(at: &crate::temp::Sessions, s: &str, local: bool, f: &dyn Fn(&mut Se
     .is_some()
 }
 
-/// The open transaction's end does what a temporary table it made or wrote says ON COMMIT (`temp::ends`). False: none is open.
-pub fn tidies() -> bool { with_txn(|t| t.tidies = true).is_some() }
+/// The end of the open transaction, or of the implicit block, does what a temporary table it made or wrote says ON COMMIT
+/// (`temp::ends`). False: the session is in neither.
+pub fn tidies() -> bool { crate::temp::here().is_some_and(|n| owing(&n.at, &n.name, |o| o.tidies = true).is_some()) }
+
+/// Is session `s` in no transaction, and in no block of several statements? Its SET LOCAL is then over with itself, which
+/// Postgres warns of (25P01).
+pub fn lone(at: &crate::temp::Sessions, s: &str) -> bool {
+    let book = at.book.lock().unwrap();
+    !book.txns.contains_key(s) && !book.blocks.get(s).is_some_and(|b| b.several.load(Ordering::Relaxed))
+}
+
+/// Session `s`'s implicit block, if one is open.
+fn block(at: &crate::temp::Sessions, s: &str) -> Option<Arc<Block>> { at.book.lock().unwrap().blocks.get(s).cloned() }
+
+/// Ends what session `s`'s implicit block holds so far, `done` or undone, and the block goes on: a COMMIT or a ROLLBACK where
+/// no transaction is open, which warns of it, or settings changed that no error undoes (`set::at_start`).
+pub fn settled(at: &crate::temp::Sessions, s: &str, done: bool) {
+    if let Some(b) = block(at, s) {
+        b.end(at, s, done);
+    }
+}
+
+/// Session `s`'s implicit block owes nothing more: what it kept went with all the session held (DISCARD ALL).
+pub fn forgotten(at: &crate::temp::Sessions, s: &str) {
+    if let Some(b) = block(at, s) {
+        drop(b.take());
+    }
+}
+
+/// Runs `work`, several statements or a routine's body, as one implicit block of its session (`Block`): its own, ended as
+/// `work` ends, or part of the one the session is in already (its Postgres connection's, a script's around it), whose end is
+/// that one's. Outside a session `work` just runs, since nothing it sets is kept.
+pub fn in_block<'a, T: 'a>(app: &'a crate::app::App, work: impl Future<Output = Result<T>> + 'a) -> impl Future<Output = Result<T>> + 'a {
+    let work = Box::pin(work); // (one future held once, not at each layer that takes it)
+    async move {
+        let Some(n) = crate::temp::here() else { return work.await };
+        if let Some(b) = block(&n.at, &n.name) {
+            let was = b.several.swap(true, Ordering::Relaxed);
+            let out = work.await;
+            b.several.store(was, Ordering::Relaxed);
+            return out;
+        }
+        let mine = Opened::new(&n.at, &n.name);
+        mine.several(true);
+        let out = match work.await {
+            // (as its own SET LOCAL ack = 'durable' asks, which goes with it: `commit`)
+            Ok(out) if mine.block.owes.load(Ordering::Acquire) => crate::statement::durably(app).await.map(|()| out),
+            out => out,
+        };
+        mine.end(out.is_ok());
+        out
+    }
+}
 
 fn on_off(b: bool) -> &'static str {
     if b {
@@ -2372,7 +2524,7 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
             let (txns, talking) = (&mut book.txns, &book.talking);
             let mut gone = vec![];
             for (s, t) in txns.iter_mut().filter(|(s, t)| t.state == State::Open && quiet_for(t, talking.contains_key(*s)).is_some_and(|q| q >= t.idle.after)) {
-                undone.push((s.clone(), t.sets.take(), std::mem::take(&mut t.tidies)));
+                undone.push((s.clone(), std::mem::take(&mut t.owed)));
                 gone.extend(ended_now(t));
             }
             book.txns.retain(|_, t| !matches!(t.state, State::Ended(at) if at.elapsed() >= ENDED_FOR));
@@ -2383,7 +2535,7 @@ async fn upkeep(sessions: std::sync::Weak<crate::temp::Sessions>) {
             }
             (gone, holding, done)
         };
-        undone.into_iter().for_each(|(s, sets, tidies)| drop(After { at: &at, s: &s, sets, tidies, committed: false }));
+        undone.into_iter().for_each(|(s, owed)| drop(After { at: &at, s: &s, owed, committed: false }));
         drop(at);
         gone.into_iter().for_each(crate::locks::release_place);
         crate::locks::renew_places(holding);
@@ -3853,11 +4005,14 @@ fn loaded(c: &Changes, by: &ByKey) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>
 async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<String>, Value)> {
     let none = || Ok(("COMMIT", Some(crate::rules::txn::NONE_OPEN.into()), j!({})));
     let Some(at) = crate::temp::sessions(&app.lake) else { return none() };
-    let Some(mut t) = take(&at, s) else { return none() };
+    let Some(mut t) = take(&at, s) else {
+        settled(&at, s, true);
+        return none();
+    };
     let mut after = After::of(&at, s, &mut t);
     let out = send(app, t).await?;
     after.committed = out.0 == "COMMIT"; // (a failed transaction's is a ROLLBACK)
-    if after.committed && after.sets.is_some() {
+    if after.committed && after.owed.sets.is_some() {
         crate::statement::durably(app).await?; // (as its own SET LOCAL ack = 'durable' asks, which goes with it)
     }
     Ok(out)
@@ -3978,6 +4133,7 @@ where
                 let _busy = Busy(crate::temp::sessions(&app.lake).and_then(|at| {
                     let id = at_in(&at, &s, |t| {
                         t.busy += 1;
+                        t.alone = true;
                         t.id.clone()
                     })?;
                     Some((at, s.clone(), id))
@@ -5038,7 +5194,7 @@ mod tests {
         let txn = || Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None, sets: None, tidies: false,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false,
         };
         assert_eq!((any_at_work(&a), works(&a, "ann~t")), (false, false), "no transaction");
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
@@ -5065,7 +5221,7 @@ mod tests {
         let txn = |state: State, used: Instant, busy: usize| Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, sets: None, tidies: false,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false,
         };
         a.book.lock().unwrap().txns.insert("ann~b".into(), txn(State::Open, Instant::now(), 0));
         // (d and e are old too: a statement of d runs, and e's client is answered, so neither is quiet)
@@ -5091,7 +5247,7 @@ mod tests {
         let txn = || Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None, sets: None, tidies: false,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&a, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false,
         };
         a.book.lock().unwrap().txns.insert("ann~t".into(), txn());
         assert!(held(&a, "ann~t") && !held(&b, "ann~t"), "in a's book alone");
@@ -5139,7 +5295,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, sets: None, tidies: false,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named { name: "ann~t".into(), at: at.clone() });

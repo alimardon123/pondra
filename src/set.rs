@@ -17,8 +17,9 @@
 //! - Any other setting of Postgres 16's (`extra_float_digits`, `DateStyle`, …: `POSTGRES`) is kept and shown by `SHOW`, as
 //!   clients set many on connect; most do nothing here. A name neither has is refused (42704), and one with a dot is a
 //!   setting of the client's own (`my.tenant`), kept as given: `current_setting('my.tenant')` reads it.
-//! - Each change comes in by `change`, which keeps it with the open transaction: a ROLLBACK undoes it, and `SET LOCAL` lasts
-//!   until the transaction ends (`txn::Sets`). RESET goes back to what the session began with (`Session::start`).
+//! - Each change comes in by `change`, which keeps it with the open transaction, or with the statements it was sent with
+//!   (a Query of several, a pipeline, a script: `txn::Block`): a ROLLBACK or an error undoes it, and `SET LOCAL` lasts until
+//!   they end (`txn::Sets`). RESET goes back to what the session began with (`Session::start`).
 //! - A prepared statement is kept as its text. `EXECUTE` puts its arguments where `$1`, `$2`, …
 //!   were (cast to the types `PREPARE` gave) and runs it as if it were sent: a query or a write.
 use crate::answer::Kind;
@@ -299,7 +300,7 @@ fn is_local(scope: &Option<ast::ContextModifier>) -> bool { *scope == Some(ast::
 
 /// `SET variable = value` in `session`: one of an installed extension's settings (`h3.resolution`, step 15-4) checked
 /// against its record (the extension host's `settings::Installed`), and `DEFAULT` unsetting it; any other as `set` takes it.
-/// A `SET LOCAL` outside a transaction is checked and changes nothing, with Postgres's warning.
+/// A `SET LOCAL` sent alone outside a transaction is checked, and over with its statement, with Postgres's warning.
 async fn assign(lake: &Lake, session: &str, variable: &str, value: String, local: bool) -> Result<()> {
     let n = variable.to_lowercase();
     let check = crate::settings::Installed::check(crate::registry::get()).filter(|_| custom(&n));
@@ -307,7 +308,7 @@ async fn assign(lake: &Lake, session: &str, variable: &str, value: String, local
         Some(check) => check(lake, &n, &value).await,
         None => None,
     };
-    let done = match taken {
+    match taken {
         Some(_) if is_default(&value) => reset(session, Some(&n), local)?,
         Some(taken) => {
             let taken = taken?;
@@ -316,7 +317,7 @@ async fn assign(lake: &Lake, session: &str, variable: &str, value: String, local
         }
         None => set(session, variable, value, local)?,
     };
-    if !done {
+    if local && crate::temp::here().is_some_and(|n| crate::txn::lone(&n.at, session)) {
         crate::routines::heard(crate::answer::Notice { code: "25P01", ..crate::answer::Notice::warning("SET LOCAL can only be used in transaction blocks") });
     }
     Ok(())
@@ -329,8 +330,8 @@ fn custom(n: &str) -> bool { n.contains('.') && !n.starts_with("datafusion.") }
 fn is_default(value: &str) -> bool { value.trim().eq_ignore_ascii_case("default") }
 
 /// Changes `session`'s settings by `f`: the one way in of every SET, RESET and `set_config`, so that each is undone with its
-/// transaction (`txn::sets`), `local` ones whatever its end. Outside a transaction a local one changes nothing, as in
-/// Postgres: false.
+/// transaction, or the statements it was sent with (`txn::sets`), `local` ones whatever its end. A statement in neither is
+/// its own transaction, so a local one changes nothing: false.
 fn change(session: &str, local: bool, f: impl Fn(&mut Settings)) -> Result<bool> {
     let at = crate::temp::here().context("no session here")?.at;
     at.with(session, false, |_| Ok(()))?; // (the session, made by its first setting)
@@ -379,8 +380,8 @@ fn reset(session: &str, variable: Option<&str>, local: bool) -> Result<bool> {
 
 /// Postgres's `set_config(name, value, is_local)` in the current session: `SET name = value`, or `RESET name` for a NULL
 /// value (asyncpg turns `jit` off so while it reads the catalog, and back after); `local`, SET LOCAL's. The caller answers with
-/// the value the setting then has (`current_setting`'s); outside a transaction a local one is over with its statement
-/// (false: nothing kept). A name with a dot may be an installed extension's, which this can't ask the lake about: its calls
+/// the value the setting then has (`current_setting`'s); a local one sent alone outside a transaction is over with its
+/// statement (false: nothing kept). A name with a dot may be an installed extension's, which this can't ask the lake about: its calls
 /// check the value as they read it (`ext_host::functions`).
 pub fn config(n: &str, value: Option<String>, local: bool) -> Result<bool> {
     let session = crate::temp::current().context(NO_SESSION)?;
@@ -410,6 +411,7 @@ fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
         ast::DiscardObject::ALL => {
             let start = at.peek(session, |x| Some(x.start.clone())).unwrap_or_default();
             at.end(session);
+            crate::txn::forgotten(&at, session); // (nothing set before it in its Query or pipeline comes back at their end)
             if !start.is_empty() {
                 at.with(session, false, |_| Ok(()))?;
             }
@@ -860,6 +862,7 @@ pub async fn at_start(lake: &Lake, settings: &[(String, String)]) -> Result<()> 
         assign(lake, &here.name, n, v.clone(), false).await?;
     }
     here.at.set(&here.name, |x| x.start = x.settings.clone());
+    crate::txn::settled(&here.at, &here.name, true); // (a first message that fails undoes none of them)
     Ok(())
 }
 
@@ -1720,6 +1723,13 @@ mod tests {
             fill();
             discard(&s, ast::DiscardObject::ALL).unwrap();
             assert_eq!((own_language(), kept(|x| !x.currval.is_empty())), (None, false), "ALL: the session starts again");
+            // (among statements sent as one: an error after it undoes what they set since, and brings back nothing it let go)
+            let sent = crate::txn::Opened::new(&at, &s);
+            fill();
+            discard(&s, ast::DiscardObject::ALL).unwrap();
+            set(&s, "lock_timeout", "2s".into(), false).unwrap();
+            sent.end(false);
+            assert_eq!((own_language(), now("lock_timeout").as_deref()), (None, Some("0")));
         });
         at.end(&s);
         for form in ["DISCARD ALL", "discard temp;", "/* a pooler's */ DISCARD  ALL"] {

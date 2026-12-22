@@ -1275,6 +1275,113 @@ mod tests {
         wire.close();
     }
 
+    /// A Query of the setting the tests below change, as the session has it now.
+    #[cfg(unix)]
+    const NOW: &str = "SELECT current_setting('lock_timeout')";
+
+    /// What a SET LOCAL sets holds to the end of the Query it was sent in, then goes back, and an error in the Query undoes
+    /// its plain SETs too: in every line as Postgres 16 answers it. A BEGIN in it takes them into its transaction, and a COMMIT
+    /// or a ROLLBACK keeps or undoes them where none is open. A COPY's rows are waited for in between.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_querys_set_local_holds_to_its_end_and_its_error_undoes_its_sets() {
+        let mut wire = Wire::open().await;
+        for sql in ["CREATE SCHEMA crm", "CREATE TABLE o (a TEXT)", "CREATE TABLE crm.o (a TEXT)", "INSERT INTO o VALUES ('public')", "INSERT INTO crm.o VALUES ('crm')", "CREATE TABLE t (a INT)"] {
+            wire.sql(sql).await;
+        }
+        let then = |sql: &str| vec![query(&format!("{sql}; {NOW}"))];
+        wire.holds([
+            (vec![query("SET LOCAL search_path TO crm; SELECT a FROM o")], "C SET, T, D crm, C SELECT 1, Z I"),
+            (vec![query("SELECT a FROM o")], "T, D public, C SELECT 1, Z I"),
+            (vec![query("SELECT set_config('search_path', 'crm', true); SELECT a FROM o")], "T, D crm, C SELECT 1, T, D crm, C SELECT 1, Z I"),
+            (vec![query("SELECT a FROM o")], "T, D public, C SELECT 1, Z I"),
+            (vec![query("SET LOCAL app.tenant = 'a'; SELECT current_setting('app.tenant')")], "C SET, T, D a, C SELECT 1, Z I"),
+            (vec![query("SET lock_timeout = '3s'; SELECT 1/0")], "C SET, E 22012, Z I"),
+            (vec![query(NOW)], "T, D 0, C SELECT 1, Z I"),
+            (vec![query("SET lock_timeout = '3s'; SELECT 1")], "C SET, T, D 1, C SELECT 1, Z I"),
+            (then("SET lock_timeout = '4s'; ROLLBACK"), "C SET, C ROLLBACK, T, D 3s, C SELECT 1, Z I"),
+            (vec![query("SET lock_timeout = '5s'; COMMIT; SET lock_timeout = '6s'; SELECT 1/0")], "C SET, C COMMIT, C SET, E 22012, Z I"),
+            (vec![query(NOW)], "T, D 5s, C SELECT 1, Z I"),
+            (then("SET lock_timeout = '7s'; BEGIN; SET lock_timeout = '8s'; ROLLBACK"), "C SET, C BEGIN, C SET, C ROLLBACK, T, D 5s, C SELECT 1, Z I"),
+            (then("SET LOCAL lock_timeout = '9s'; BEGIN"), "C SET, C BEGIN, T, D 9s, C SELECT 1, Z T"),
+            (vec![query(NOW)], "T, D 9s, C SELECT 1, Z T"),
+            (vec![query("COMMIT")], "C COMMIT, Z I"),
+            (vec![query(NOW)], "T, D 5s, C SELECT 1, Z I"),
+            (vec![query("SET lock_timeout = '7s'; BEGIN; SELECT 1/0")], "C SET, C BEGIN, E 22012, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            (then("BEGIN; COMMIT; SET LOCAL lock_timeout = '1s'"), "C BEGIN, C COMMIT, C SET, T, D 1s, C SELECT 1, Z I"),
+            ([then("SET LOCAL lock_timeout = '1s'; COPY t FROM STDIN"), vec![data("1\n"), DONE]].concat(), "C SET, G, C COPY 1, T, D 1s, C SELECT 1, Z I"),
+            (vec![query("SET lock_timeout = '1s'; COPY t FROM STDIN"), data("x\n"), DONE], "C SET, G, E 22P02, Z I"),
+            (vec![query(NOW)], "T, D 5s, C SELECT 1, Z I"),
+            (then("DO LANGUAGE sql $$ SET LOCAL lock_timeout = '1s' $$"), "C DO, T, D 1s, C SELECT 1, Z I"),
+            (vec![query("DO LANGUAGE sql $$ SET lock_timeout = '1s'; SELECT 1/0 $$")], "E 22012, Z I"),
+            (vec![query(NOW)], "T, D 5s, C SELECT 1, Z I"),
+        ]).await;
+        // (a cancel is an error of the Query too)
+        wire.send(&[query("SET lock_timeout = '1s'; COPY t FROM STDIN")]).await;
+        assert_eq!(wire.heard('G').await, "C SET, G");
+        wire.cancel().await;
+        assert_eq!(wire.heard('Z').await, "E 57014, Z I");
+        assert_eq!(wire.sql(NOW).await, ["5s"]);
+        // (one sent alone holds for nothing, and is warned of; so is the word that ends no transaction)
+        let warned = |said: &[Message]| said.iter().filter(|(kind, body)| *kind == 'N' && field(body, "C") == "25P01").count();
+        assert_eq!(warned(&wire.ask(&[query("SET LOCAL lock_timeout = '1s'")]).await), 1);
+        assert_eq!(wire.sql(NOW).await, ["5s"]);
+        assert_eq!(warned(&wire.ask(&then("SET LOCAL lock_timeout = '1s'")).await), 0);
+        assert_eq!(warned(&wire.ask(&then("SET LOCAL lock_timeout = '1s'; COMMIT; SET LOCAL lock_timeout = '1s'")).await), 1, "the COMMIT's");
+        wire.close();
+    }
+
+    /// A pipeline's statements are one up to its Sync, whatever its client flushes in between, and up to the end of a Query
+    /// that comes with no Sync before it: what they SET LOCAL holds to there, and an error, a Parse's too, undoes their SETs,
+    /// as in Postgres 16, which warns of each SET LOCAL in one all the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pipelines_set_local_holds_to_its_sync() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE z (a INT)").await;
+        wire.sql("INSERT INTO z VALUES (0)").await;
+        wire.sql("SET lock_timeout = '5s'").await;
+        let each = |sqls: &[&str]| sqls.iter().flat_map(|sql| [parse("", sql, &[]), bind("", ""), execute("", 0)]).collect::<Vec<Message>>();
+        let local = "SET LOCAL lock_timeout = '1s'";
+        let now = || (vec![query(NOW)], "T, D 5s, C SELECT 1, Z I");
+        wire.holds([
+            ([each(&[local, NOW]), vec![SYNC]].concat(), "1, 2, C SET, 1, 2, D 1s, C SELECT 1, Z I"),
+            now(),
+            ([each(&[local]), vec![FLUSH], each(&[NOW]), vec![SYNC]].concat(), "1, 2, C SET, 1, 2, D 1s, C SELECT 1, Z I"),
+            now(),
+            ([each(&[local]), vec![query(NOW)]].concat(), "1, 2, C SET, T, D 1s, C SELECT 1, Z I"),
+            now(),
+            ([each(&["SET lock_timeout = '1s'", "SELECT 10 / a FROM z"]), vec![SYNC]].concat(), "1, 2, C SET, 1, 2, E 22012, Z I"),
+            now(),
+            ([each(&["SET lock_timeout = '1s'"]), vec![bind("", "nope"), SYNC]].concat(), "1, 2, C SET, E 26000, Z I"),
+            now(),
+            ([each(&["SET lock_timeout = '1s'", "BEGIN", "ROLLBACK", NOW]), vec![SYNC]].concat(), "1, 2, C SET, 1, 2, C BEGIN, 1, 2, C ROLLBACK, 1, 2, D 5s, C SELECT 1, Z I"),
+        ]).await;
+        let warned = |said: &[Message]| said.iter().filter(|(kind, body)| *kind == 'N' && field(body, "C") == "25P01").count();
+        assert_eq!(warned(&wire.ask(&[each(&[NOW, local, NOW]), vec![SYNC]].concat()).await), 1);
+        wire.close();
+    }
+
+    /// A temporary table's ON COMMIT is done at the end of the Query or the pipeline that made or wrote it, not at each
+    /// statement's: what follows in it reads the rows, as in Postgres.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_temporary_tables_on_commit_waits_for_the_end_of_its_query() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE kept (a INT)").await;
+        assert_eq!(wire.sql("CREATE TEMP TABLE d (a INT) ON COMMIT DROP; INSERT INTO d VALUES (1); SELECT a FROM d").await, ["1"]);
+        assert_eq!(refused(&wire.ask(&[query("SELECT a FROM d")]).await).as_deref(), Some("42P01"), "gone with its Query");
+        assert_eq!(wire.sql("CREATE TEMP TABLE e (a INT) ON COMMIT DELETE ROWS; INSERT INTO e VALUES (1); SELECT a FROM e").await, ["1"]);
+        assert_eq!(wire.sql("SELECT count(*) FROM e").await, ["0"], "emptied, and there");
+        // (a write run as a transaction of its own, for its RETURNING, is one statement of the Query)
+        assert_eq!(wire.sql("INSERT INTO e VALUES (2); INSERT INTO kept VALUES (3) RETURNING a; SELECT a FROM e").await, ["3", "2"]);
+        let sent = [parse("", "INSERT INTO e VALUES (4)", &[]), bind("", ""), execute("", 0), parse("", "SELECT a FROM e", &[]), bind("", ""), execute("", 0), SYNC];
+        assert_eq!(line(&wire.ask(&sent).await), "1, 2, C INSERT 0 1, 1, 2, D 4, C SELECT 1");
+        assert_eq!(wire.sql("SELECT count(*) FROM e").await, ["0"]);
+        wire.close();
+    }
+
     /// A Query's statements are answered one by one, up to the first that fails: what came before it, its error, and one
     /// ReadyForQuery. None after it runs. One with no statement at all is answered as empty.
     #[cfg(unix)]

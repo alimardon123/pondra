@@ -214,6 +214,9 @@ impl Pg {
         let e = backend.copy_ended(e);
         backend.rest.lock().unwrap().take();
         crate::temp::SESSION.sync_scope(backend.named(), || crate::txn::failed(&said(&e)));
+        if let Some(b) = &backend.block {
+            b.end(false); // (what the statements sent with it SET goes back)
+        }
         let mut info = ErrorInfo::from(e);
         if client.get_ref().left.is_some() {
             info.severity = "FATAL".into();
@@ -233,9 +236,10 @@ impl Pg {
 }
 
 impl Backend {
-    /// The end of a message's answer: the settings its statements changed (`report`), then the ReadyForQuery, whose status is
-    /// the session's own transaction's (`txn::failing`), never what the messages before it would have made of it. Out of a
-    /// transaction every portal ends here, as Postgres's do with theirs: one read in part lets go of its query's turn.
+    /// The end of a message's answer: the end of its statements' implicit block (`txn::Opened`), the settings they changed
+    /// (`report`), then the ReadyForQuery, whose status is the session's own transaction's (`txn::failing`), never what the
+    /// messages before it would have made of it. Out of a transaction every portal ends here, as Postgres's do with theirs:
+    /// one read in part lets go of its query's turn.
     async fn ready(&self, client: &mut Client) -> PgWireResult<()> {
         let _answered = Answered(&self.taken);
         let status = match crate::txn::failing(&self.named()) {
@@ -245,6 +249,9 @@ impl Backend {
         };
         if status == TransactionStatus::Idle {
             client.portal_store().clear_portals();
+        }
+        if let Some(b) = &self.block {
+            b.end(true); // (before the client is told: a SET LOCAL that goes back here is no change to it)
         }
         self.report(client).await?;
         client.set_state(State::ReadyForQuery);
@@ -260,6 +267,9 @@ impl Backend {
         if statements.is_empty() {
             client.feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new())).await?; // (nothing but comments or blanks)
             return self.ready(client).await;
+        }
+        if let Some(b) = &self.block {
+            b.several(statements.len() > 1);
         }
         *self.rest.lock().unwrap() = Some(Rest { query, statements, next: 0 });
         self.go_on(client).await

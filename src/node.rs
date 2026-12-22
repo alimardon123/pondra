@@ -15746,8 +15746,9 @@ mod tests {
         }
         assert_eq!((client.value("SHOW lock_timeout").await.as_str(), client.value("SHOW extra_float_digits").await.as_str(), client.value("SHOW geqo").await.as_str()), ("2s", "2", "off"));
         client.ask("SET lock_timeout = '9s'").await;
-        assert_eq!(client.ask("SET TimeZone = 'UTC'").await, ["S TimeZone=UTC", "C SET", "Z I"]);
-        assert_eq!(client.ask("RESET ALL").await, ["S TimeZone=Europe/Rome", "C RESET", "Z I"], "what it began with");
+        assert_eq!(client.ask("SET TimeZone = 'UTC'; SELECT 1/0").await[2..], ["Z I"], "an error undoes its own Query's, and tells nothing");
+        assert_eq!(client.ask("SET TimeZone = 'UTC'").await, ["C SET", "S TimeZone=UTC", "Z I"]);
+        assert_eq!(client.ask("RESET ALL").await, ["C RESET", "S TimeZone=Europe/Rome", "Z I"], "what it began with");
         assert_eq!(client.value("SHOW lock_timeout").await, "2s");
         client.ask("SET lock_timeout = '9s'").await;
         client.ask("DISCARD ALL").await;
@@ -15764,15 +15765,16 @@ mod tests {
     }
 
     /// A client is told of each setting Postgres reports as a statement changes it, before the ReadyForQuery that ends its
-    /// message, whichever protocol and statement changed it: a SET, `set_config`, a transaction's end that puts one back; a
-    /// message whose later statement fails says it too. The rest are told nothing.
+    /// message, whichever protocol and statement changed it: a SET, `set_config`, a transaction's end that puts one back. It is
+    /// told what holds then: nothing of a SET LOCAL sent outside a transaction, or of a SET an error undid. The rest are told
+    /// nothing.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_postgres_client_is_told_of_a_setting_that_changes() {
         let (app, marks) = lake_app().await;
         let door = door(&app);
         let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
-        assert_eq!(client.ask("SET TIME ZONE 'Europe/Rome'").await, ["S TimeZone=Europe/Rome", "C SET", "Z I"]);
+        assert_eq!(client.ask("SET TIME ZONE 'Europe/Rome'").await, ["C SET", "S TimeZone=Europe/Rome", "Z I"]);
         assert_eq!(client.ask("SET TIME ZONE 'Europe/Rome'").await, ["C SET", "Z I"], "the same value");
         assert_eq!(client.ask("SET extra_float_digits = 1").await, ["C SET", "Z I"], "one Postgres doesn't report");
         assert_eq!(client.prepared("SET application_name = 'one'").await, ["C SET", "S application_name=one", "Z I"]);
@@ -15780,10 +15782,11 @@ mod tests {
         set.sort(); // (told before its rows or after them, as they were collected or not: before the ReadyForQuery either way)
         assert_eq!(set, ["C SELECT 1", "D two", "S application_name=two", "Z I"]);
         assert_eq!(client.ask("BEGIN").await, ["C BEGIN", "Z T"]);
-        assert_eq!(client.ask("SET LOCAL default_transaction_read_only = on").await, ["S default_transaction_read_only=on", "C SET", "Z T"]);
-        assert_eq!(client.ask("COMMIT").await, ["S default_transaction_read_only=off", "C COMMIT", "Z I"]);
+        assert_eq!(client.ask("SET LOCAL default_transaction_read_only = on").await, ["C SET", "S default_transaction_read_only=on", "Z T"]);
+        assert_eq!(client.ask("COMMIT").await, ["C COMMIT", "S default_transaction_read_only=off", "Z I"]);
         let failed = client.ask("SET application_name = 'three'; SELECT * FROM nosuch").await;
-        assert!(failed[0] == "S application_name=three" && failed[1].starts_with("E 42P01 ") && failed[2] == "Z I", "{failed:?}");
+        assert!(failed[0] == "C SET" && failed[1].starts_with("E 42P01 ") && failed[2] == "Z I", "{failed:?}");
+        assert_eq!(client.ask("SET LOCAL application_name = 'four'; SELECT current_setting('application_name')").await, ["C SET", "D four", "C SELECT 1", "Z I"]);
         // (another connection's settings are its own: what one sets, the other isn't told)
         let (mut other, _) = Client::open(&door, &[("user", "bob")]).await;
         other.ask("SET application_name = 'other'").await;
@@ -15798,8 +15801,8 @@ mod tests {
     }
 
     /// A SET in a transaction is undone with it, to a savepoint too, and SET LOCAL (`set_config(…, true)`) lasts until the
-    /// transaction ends whatever its end; a COMMIT keeps the last plain SET. Outside a transaction SET LOCAL changes
-    /// nothing, with Postgres's warning.
+    /// transaction ends whatever its end; a COMMIT keeps the last plain SET. Sent alone outside a transaction, SET LOCAL
+    /// changes nothing for what follows, with Postgres's warning.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_setting_goes_back_as_its_transaction_ends() {
@@ -15885,6 +15888,41 @@ mod tests {
         assert!(client.ask("SELECT * FROM d").await[0].starts_with("E 42P01 "), "gone at once");
         marks.abort();
         crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// A script's statements, and a DO's or a procedure's body's, are one, as a Query's are (the wire's: `node/run.rs`): what
+    /// they SET LOCAL holds to their end and goes back, their error undoes their plain SETs, a temporary table's ON COMMIT
+    /// waits for them, and a BEGIN among them takes what came before it. A script sent with no session is so too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scripts_set_local_holds_to_its_end() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            in_session(&app, "a", "CREATE PROCEDURE p() AS BEGIN SET LOCAL lock_timeout = '6s'; SHOW lock_timeout; END").await.unwrap();
+            for (sql, said, then) in [
+                ("SET LOCAL lock_timeout = '1s'; SHOW lock_timeout", "1s", "0"),
+                ("SET lock_timeout = '2s'; SHOW lock_timeout", "2s", "2s"),
+                ("SET lock_timeout = '3s'; ROLLBACK; SHOW lock_timeout", "2s", "2s"),
+                ("SET LOCAL lock_timeout = '4s'; BEGIN; SHOW lock_timeout", "4s", "4s"),
+                ("COMMIT; SHOW lock_timeout", "2s", "2s"),
+                ("DO LANGUAGE sql $$ SET LOCAL lock_timeout = '5s'; SHOW lock_timeout $$", "5s", "2s"),
+                ("CALL p()", "6s", "2s"),
+                ("CALL p(); SHOW lock_timeout", "6s", "2s"),
+                ("CREATE TEMP TABLE d (a INT) ON COMMIT DROP; INSERT INTO d VALUES (7); SELECT a FROM d", "7", "2s"),
+            ] {
+                assert_eq!(in_session_rows(&app, "a", sql).await.unwrap(), said, "{sql}");
+                assert_eq!(in_session_rows(&app, "a", "SHOW lock_timeout").await.unwrap(), then, "after {sql}");
+            }
+            for sql in ["SET LOCAL lock_timeout = '8s'", "SET lock_timeout = '8s'; SELECT * FROM d", "DO LANGUAGE sql $$ SET lock_timeout = '8s'; SELECT * FROM d $$"] {
+                let out = in_session(&app, "a", sql).await;
+                assert_eq!(out.err().map(|e| crate::codes::of(&e)), sql.contains("FROM d").then_some("42P01"), "{sql}");
+                assert_eq!(in_session_rows(&app, "a", "SHOW lock_timeout").await.unwrap(), "2s", "after {sql}");
+            }
+            assert_eq!(run_sql(&app, &node, "SET LOCAL lock_timeout = '1s'; SHOW lock_timeout").await.unwrap(), "1s", "no session");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
     }
 
     /// A session answering its client (`txn::talking`) isn't idle in its transaction, however long it answers: the idle time

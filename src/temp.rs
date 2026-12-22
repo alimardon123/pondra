@@ -653,7 +653,8 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
 }
 
 /// A statement made or wrote one of the session's tables with an ON COMMIT: what that says is done as the open transaction
-/// ends (`txn::tidies`), or now where none is open, since the statement was its own transaction (`Sessions::at_end`).
+/// ends, or the statements sent with it do (`txn::tidies`), or now for one sent alone, which was its own transaction
+/// (`Sessions::at_end`).
 fn ends(s: &str) -> Result<()> {
     if !crate::txn::tidies() {
         here().context("no session here")?.at.at_end(s);
