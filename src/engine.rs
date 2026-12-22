@@ -784,12 +784,27 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
     Ok(planned_with(ctx, sql, tree).await?.0)
 }
 
+/// When a statement began, in the settings of a session that runs a part of it: another node's, whose own start is later.
+/// Every part's `now()` is this one, as one node's is: each member's own gave an INSERT … SELECT now() a time per node, a
+/// `WHERE day = current_date` at midnight two days' halves, and a stand-in's rows other partitions than the first try's.
+pub struct Began(pub chrono::DateTime<chrono::Utc>);
+
+/// A copy of `ctx`'s state to plan a statement with: its `now()` is this moment, or the statement's start where the session
+/// says one (`Began`).
+pub(crate) fn state_of(ctx: &SessionContext) -> datafusion::execution::SessionState {
+    let mut state = ctx.state();
+    if let Some(at) = state.config().get_extension::<Began>() {
+        state.execution_props_mut().query_execution_start_time = Some(at.0);
+    }
+    state
+}
+
 /// `planned_from`'s plan with the state it was planned with: the one copy of the session's state this statement takes
 /// (a clone of all of it, about 0.3M instructions with its drop), so `run_planned` runs a query on it rather than copy
 /// it again. The copy is taken here, so a query's `now()` is the statement's start.
 async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
     #[cfg_attr(not(feature = "lake"), allow(unused_mut))]
-    let mut state = ctx.state();
+    let mut state = state_of(ctx);
     #[cfg(feature = "lake")]
     crate::telemetry::carry(&mut state); // (the statement's open span, if it has one, for the plan's tasks: a model call's child span)
     Ok((planned_in(&state, sql, tree).await?, state))

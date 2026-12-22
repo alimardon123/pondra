@@ -214,7 +214,9 @@ impl Pieces for Members {
         }
         let (asks, (node, key)) = (here.clone(), (from.host.clone(), from.key.clone())); // (member `from.member`'s part, or its stand-in's: `Shuffle::sources`)
         let only = part.map(|q| format!("&part={q}")).unwrap_or_default();
-        let wait = if sh.streamed { "&wait=true" } else { "" }; // (its step may not have put them yet: `spmd::bucket`)
+        // (its step may not have put them yet: `spmd::bucket`. One of an earlier run of steps has, before this step was sent: a
+        // member without them started again since, and waiting for them held the query the whole `WAITED`. A stand-in puts them now)
+        let wait = if sh.streamed && (from.key != sh.id || job.at_once(sh.step, k)) { "&wait=true" } else { "" };
         let path = format!("/cluster/shuffle?id={key}&exchange={k}&to={to}{only}{wait}");
         let label = format!("{node}{}", key.strip_prefix(sh.id.as_str()).unwrap_or_default()); // (a stand-in's part, apart from its host's own: `node~2`)
         filled(job, here, sh, k, to, &label, part, parts, None, Some(node.clone()), async move {
