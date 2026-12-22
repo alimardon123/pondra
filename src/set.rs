@@ -321,7 +321,7 @@ async fn assign(lake: &Lake, session: &str, variable: &str, value: String, local
         }
         None => given(session, variable, value, local)?,
     };
-    if local && crate::temp::here().is_some_and(|n| crate::txn::lone(&n.at, session)) {
+    if local && crate::temp::here().is_some_and(|n| crate::txn::lone(&n)) {
         crate::routines::heard(crate::answer::Notice { code: "25P01", ..crate::answer::Notice::warning("SET LOCAL can only be used in transaction blocks") });
     }
     Ok(())
@@ -357,12 +357,12 @@ fn is_default(value: &str) -> bool { value.trim().eq_ignore_ascii_case("default"
 /// transaction, or the statements it was sent with (`txn::sets`), `local` ones whatever its end. A statement in neither is
 /// its own transaction, so a local one changes nothing: false.
 fn change(session: &str, local: bool, f: impl Fn(&mut Settings)) -> Result<bool> {
-    let at = crate::temp::here().context("no session here")?.at;
-    at.with(session, false, |_| Ok(()))?; // (the session, made by its first setting)
-    if !crate::txn::sets(&at, session, local, &f) && local {
+    let here = crate::temp::here().context("no session here")?;
+    here.at.with(session, false, |_| Ok(()))?; // (the session, made by its first setting)
+    if !crate::txn::sets(&here, local, &f) && local {
         return Ok(false);
     }
-    at.set(session, |x| f(&mut x.settings));
+    here.at.set(session, |x| f(&mut x.settings));
     Ok(true)
 }
 
@@ -433,7 +433,7 @@ fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
         ast::DiscardObject::ALL => {
             let (start, tuned, names) = at.peek(session, |x| Some((x.start.clone(), x.tuned, x.placeholders.clone()))).unwrap_or_default();
             at.end(session);
-            crate::txn::forgotten(&at, session); // (nothing set before it in its Query or pipeline comes back at their end)
+            crate::txn::forgotten(); // (nothing set before it in its Query or pipeline comes back at their end)
             if !(start.is_empty() && names.is_empty()) {
                 at.with(session, false, |_| Ok(()))?;
             }
@@ -890,7 +890,7 @@ pub async fn at_start(lake: &Lake, settings: &[(String, String)]) -> Result<()> 
         })?;
     }
     here.at.set(&here.name, |x| x.start = x.settings.clone());
-    crate::txn::settled(&here.at, &here.name, true); // (a first message that fails undoes none of them)
+    crate::txn::settled(true); // (a first message that fails undoes none of them)
     Ok(())
 }
 
@@ -1538,7 +1538,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_setting_that_changes_a_plan_keeps_queries_to_their_node() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             for (n, v) in [("TimeZone", "UTC"), ("timezone", "Etc/UTC"), ("extra_float_digits", "2"), ("search_path", "crm"), ("my.tenant", "7")] {
                 set(&s, n, v.into(), false).unwrap();
                 assert_eq!((any(), zone()), (false, None), "{n} = {v}");
@@ -1572,7 +1572,7 @@ mod tests {
         let (utc, karachi) = (("2024-01-01 22:30:00".to_string(), "2024-01-01 00:00:00+00".to_string()), ("2024-01-02 03:30:00".to_string(), "2024-01-02 00:00:00+05".to_string()));
         assert_eq!(day().await, utc, "no session");
         assert_eq!(in_zone(Some("Asia/Karachi".into()), day()).await, karachi, "a part sent to a member");
-        let here = Some(crate::temp::Named { name: s.clone(), at: at.clone() });
+        let here = Some(crate::temp::Named::new(s.clone(), at.clone()));
         crate::temp::SESSION.sync_scope(here.clone(), || set(&s, "TimeZone", "Asia/Karachi".into(), false)).unwrap();
         assert_eq!(crate::temp::SESSION.scope(here.clone(), day()).await, karachi, "the session's own");
         assert_eq!(crate::temp::SESSION.scope(here, in_zone(None, day())).await, utc, "a view's rows its write brings");
@@ -1584,7 +1584,7 @@ mod tests {
     #[tokio::test]
     async fn a_setting_is_now_the_sessions_else_the_nodes_else_its_default() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             for (n, v) in [("search_path", "public"), ("lock_timeout", "0"), ("statement_timeout", "0"), ("default_transaction_read_only", "off"), ("timezone", "UTC"), ("client_encoding", "UTF8")] {
                 assert_eq!(now(n).as_deref(), Some(v), "{n} unset");
             }
@@ -1675,7 +1675,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_s_language_is_its_own_or_pondra_s_sql() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             assert_eq!((language(), own_language()), ("pondra", None));
             set(&s, "language", " Spark".into(), false).unwrap();
             assert_eq!((language(), own_language()), ("spark", Some("spark")));
@@ -1698,7 +1698,7 @@ mod tests {
     #[tokio::test]
     async fn a_write_s_placeholders_are_placeholders_in_every_dialect() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             for d in ["mysql", "hive", "postgresql"] {
                 set(&s, DIALECT, d.into(), false).unwrap();
                 for sql in ["DELETE FROM t WHERE name = $1", "UPDATE t SET name = $1 WHERE name IN ($2, 'a')", "INSERT INTO t VALUES ($1, 'a')", "DELETE FROM t WHERE name < $top"] {
@@ -1719,7 +1719,7 @@ mod tests {
     #[tokio::test]
     async fn only_a_text_with_a_write_is_parsed_for_the_sessions_dialect() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             set(&s, DIALECT, "mysql".into(), false).unwrap();
             for sql in ["SELECT name FROM t WHERE name = 'a'", "SET ack = 'durable'", "CREATE TABLE u (a INT);", "SELECT 1; SELECT 2", "SELECT 'a; DELETE FROM t'", "SELECT 1; -- b; DELETE FROM t\nSELECT 2"] {
                 crate::context::sync_scope(|| {
@@ -1745,7 +1745,7 @@ mod tests {
     #[tokio::test]
     async fn an_execute_runs_what_its_session_prepared() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             crate::temp::with(&s, false, |x| Ok(x.prepared.insert("put".into(), "PREPARE put AS INSERT INTO t VALUES ($1)".into()))).unwrap();
             assert_eq!(executed("EXECUTE put(6)").as_deref(), Some("INSERT INTO t VALUES ($1)"));
             assert_eq!(executed("  execute PUT (6);").as_deref(), Some("INSERT INTO t VALUES ($1)"), "its name in any case");
@@ -1762,7 +1762,7 @@ mod tests {
     async fn an_executes_values_stay_in_their_strings() {
         let lake = Lake::open(&format!("memory://execute-values-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), async {
+        crate::temp::SESSION.scope(Some(crate::temp::Named::new(s.clone(), at.clone())), async {
             crate::temp::with(&s, false, |x| Ok(x.prepared.insert("del".into(), "PREPARE del AS DELETE FROM t WHERE name = $1".into()))).unwrap();
             for value in ["'x\\'' OR true --'", "'a''''b'"] {
                 let done = statement(&lake, &format!("EXECUTE del({value})"), &crate::auth::Principal::node().scope).await.unwrap();
@@ -1776,7 +1776,7 @@ mod tests {
     #[tokio::test]
     async fn discard_is_a_sessions() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             let kept = |f: fn(&crate::temp::Session) -> bool| crate::temp::peek(&s, |x| Some(f(x))).unwrap_or(false);
             let fill = || {
                 set(&s, "language", "spark".into(), false).unwrap();
@@ -1793,9 +1793,11 @@ mod tests {
             assert_eq!((own_language(), kept(|x| !x.moved.is_empty())), (None, false), "ALL: the session starts again");
             // (among statements sent as one: an error after it undoes what they set since, and brings back nothing it let go)
             let sent = crate::txn::Opened::new(&at, &s);
-            fill();
-            discard(&s, ast::DiscardObject::ALL).unwrap();
-            set(&s, "lock_timeout", "2s".into(), false).unwrap();
+            crate::temp::SESSION.sync_scope(Some(sent.named()), || {
+                fill();
+                discard(&s, ast::DiscardObject::ALL).unwrap();
+                set(&s, "lock_timeout", "2s".into(), false).unwrap();
+            });
             sent.end(false);
             assert_eq!((own_language(), now("lock_timeout").as_deref()), (None, Some("0")));
             // (an extension's setting its client's startup gave counts on: the session's queries keep to its node)
@@ -1817,8 +1819,8 @@ mod tests {
     #[tokio::test]
     async fn a_door_looks_again_for_its_own_sessions_settings_alone() {
         let at = std::sync::Arc::new(crate::temp::Sessions::default());
-        let (a, b) = (crate::txn::Opened::new(&at, "ann~a"), crate::txn::Opened::new(&at, "ann~b"));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: "ann~a".into(), at: at.clone() }), || set("ann~a", "lock_timeout", "2s".into(), false)).unwrap();
+        let (a, b) = (crate::txn::Opened::watching(&at, "ann~a"), crate::txn::Opened::watching(&at, "ann~b"));
+        crate::temp::SESSION.sync_scope(Some(a.named()), || set("ann~a", "lock_timeout", "2s".into(), false)).unwrap();
         let set = a.changes();
         a.end(false);
         assert_eq!((set > 0, a.changes() > set, b.changes()), (true, true, 0));
@@ -1831,7 +1833,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_may_ask_for_durable_acks_alone() {
         let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             let node_s = show("SHOW ack").expect("SHOW ack");
             assert!(!durable() && node_s.contains("FROM pondra.metrics WHERE name = 'ack_copies'"), "the node's: {node_s}");
             for v in ["replicated", "auto", "Fast"] {

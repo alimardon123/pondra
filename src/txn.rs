@@ -338,12 +338,23 @@ struct Owed {
 
 /// A session's settings around the SETs of its open transaction or its implicit block (`sets`), copied as the first one
 /// comes, so one without a SET copies nothing: as they were before it, which a ROLLBACK puts back; as its COMMIT leaves them,
-/// without what SET LOCAL set; and as they are now, which a savepoint after goes back to.
+/// without what SET LOCAL set; and as these SETs have left them now, which a savepoint after goes back to. Going back is by
+/// name (`back`): what another request of the session SET meanwhile is no part of these, and stays.
 #[derive(Clone)]
 struct Sets {
     began: Settings,
     kept: Settings,
     now: Settings,
+}
+
+/// Puts back in a session's settings `x` what `then` says of each name that has another value `now` (`Sets`).
+fn back(x: &mut Settings, now: &Settings, then: &Settings) {
+    for n in now.keys().chain(then.keys()).filter(|n| now.get(*n) != then.get(*n)) {
+        match then.get(n) {
+            Some(v) => x.insert(n.clone(), v.clone()),
+            None => x.remove(n),
+        };
+    }
 }
 
 /// What the end of a transaction (or of an implicit block) of session `s` leaves to do there, done as this drops, so a COMMIT
@@ -367,7 +378,7 @@ impl<'a> After<'a> {
 impl Drop for After<'_> {
     fn drop(&mut self) {
         if let Some(sets) = self.owed.sets.take() {
-            self.at.set(self.s, |x| x.settings = if self.committed { sets.kept } else { sets.began });
+            self.at.set(self.s, |x| back(&mut x.settings, &sets.now, if self.committed { &sets.kept } else { &sets.began }));
         }
         if self.owed.tidies {
             self.at.at_end(self.s);
@@ -379,14 +390,13 @@ impl Drop for After<'_> {
 /// open, as Postgres's implicit transaction block has it. They are a simple Query's, a pipeline's up to its Sync, a script's,
 /// a DO's or a procedure's. At its end what SET LOCAL set goes back, an error's undoes the plain SETs too, and a temporary
 /// table's ON COMMIT is done (`After`); a BEGIN in it takes what it owes (`begin`), as the transaction it then is. It holds
-/// no rows: each statement in it still commits as it ends. The book has it while it is open (`Opened`), by its session's name,
-/// so whatever runs in the session finds it.
+/// no rows: each statement in it still commits as it ends. It is the request's, which carries it as it runs
+/// (`temp::Named::block`), not the session's: another request of the session at the same time has its own.
 #[derive(Default)]
-struct Block {
+pub struct Block {
     owed: std::sync::Mutex<Owed>,
     owes: AtomicBool,    // `owed` has something: an end that leaves nothing to do reads this alone
     several: AtomicBool, // several statements run in it: a SET LOCAL among them is no mistake (`lone`)
-    changes: AtomicU64,  // how many times its session's settings changed (`changed`)
 }
 
 impl Block {
@@ -408,29 +418,38 @@ impl Block {
     }
 }
 
-/// A session's implicit block (`Block`), as whoever opened it holds it: the Postgres door for a connection's life, ended at
-/// each of its messages' ends, or a script for its run (`in_block`). Dropped, by a client gone or a run cancelled, it ends as a
-/// failed one does, and is no longer in the book.
+/// An implicit block (`Block`), as whoever opened it holds it: the Postgres door for a connection's life, ended at each of its
+/// messages' ends, or a script for its run (`in_block`). Dropped, by a client gone or a run cancelled, it ends as a failed one
+/// does.
 pub struct Opened {
     at: Arc<crate::temp::Sessions>,
     s: String,
     block: Arc<Block>,
+    changes: Option<Arc<AtomicU64>>, // (a door's: how many times its session's settings changed, whoever changed them: `watching`)
 }
 
 impl Opened {
-    pub fn new(at: &Arc<crate::temp::Sessions>, s: &str) -> Opened {
-        let block = Arc::<Block>::default();
-        at.book.lock().unwrap().blocks.insert(s.to_string(), block.clone());
-        Opened { at: at.clone(), s: s.to_string(), block }
+    pub fn new(at: &Arc<crate::temp::Sessions>, s: &str) -> Opened { Opened { at: at.clone(), s: s.to_string(), block: Default::default(), changes: None } }
+
+    /// `new`, for a door that tells its client what changed in the session: the book counts it while this is held (`changes`).
+    #[cfg(feature = "doors")]
+    pub fn watching(at: &Arc<crate::temp::Sessions>, s: &str) -> Opened {
+        let (mut opened, changes) = (Opened::new(at, s), Arc::<AtomicU64>::default());
+        at.book.lock().unwrap().watched.insert(s.to_string(), changes.clone());
+        opened.changes = Some(changes);
+        opened
     }
+
+    /// The session, for what runs in this block (`temp::SESSION`).
+    pub fn named(&self) -> crate::temp::Named { crate::temp::Named { block: Some(self.block.clone()), ..crate::temp::Named::new(self.s.clone(), self.at.clone()) } }
 
     /// Whether what runs next was sent as several statements, or as one, whose SET LOCAL is warned of (`lone`).
     pub fn several(&self, yes: bool) { self.block.several.store(yes, Ordering::Relaxed); }
 
-    /// How many times the session's settings have changed since it was opened: a door that tells its client what changed looks
-    /// no further while it stands (`pg::Backend::report`), whatever other sessions set.
+    /// How many times the session's settings have changed since it was opened (`watching`): a door that tells its client what
+    /// changed looks no further while it stands (`pg::Backend::report`), whatever other sessions set.
     #[cfg(feature = "doors")]
-    pub fn changes(&self) -> u64 { self.block.changes.load(Ordering::Acquire) }
+    pub fn changes(&self) -> u64 { self.changes.as_ref().map_or(0, |c| c.load(Ordering::Acquire)) }
 
     /// Its statements are over, `done` or ended by an error: what they left is done (`Block::end`). One that left nothing pays
     /// a load and a compare.
@@ -443,7 +462,9 @@ impl Opened {
 impl Drop for Opened {
     fn drop(&mut self) {
         self.end(false);
-        self.at.book.lock().unwrap().blocks.remove(&self.s);
+        if self.changes.is_some() {
+            self.at.book.lock().unwrap().watched.remove(&self.s);
+        }
     }
 }
 
@@ -760,7 +781,7 @@ pub(crate) struct Book {
     txns: HashMap<String, Txn>,
     upkeep: bool,
     talking: HashMap<String, usize>, // (the sessions with a door's message in progress, by name: `talking`)
-    blocks: HashMap<String, Arc<Block>>, // (the sessions' open implicit blocks, by name: `Opened`)
+    watched: HashMap<String, Arc<AtomicU64>>, // (how many times the settings of each session a door tells its client of changed, by name: `changed`)
     wake: Arc<tokio::sync::Notify>, // (a transaction's idle limit got shorter: the upkeep loop looks again now, `upkeep`)
 }
 
@@ -1887,7 +1908,7 @@ async fn word_in(app: &crate::app::App, s: &str, word: &str, sql: &str) -> Resul
             Ok(("ROLLBACK", None))
         }
         "ROLLBACK" => {
-            settled(&at, s, false);
+            settled(false);
             Ok(("ROLLBACK", Some(crate::rules::txn::NONE_OPEN.into())))
         }
         _ => commit(app, s).await.map(|(tag, warning, _)| (tag, warning)),
@@ -1938,11 +1959,11 @@ fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
         t.marks.truncate(i + 1);
         t.failed = None;
         // (its settings where it SET any since: the savepoint's, or those before the transaction where no SET came before it)
-        then = std::mem::replace(&mut t.owed.sets, sets.clone()).map(|now| sets.map_or(now.began, |at| at.now));
+        then = std::mem::replace(&mut t.owed.sets, sets.clone()).map(|o| (o.now, sets.map_or(o.began, |at| at.now)));
         Ok(())
     })?;
-    if let (Some(n), Some(then)) = (crate::temp::here(), then) {
-        n.at.set(s, |x| x.settings = then); // (past the book's lock: `After`)
+    if let (Some(n), Some((now, then))) = (crate::temp::here(), then) {
+        n.at.set(s, |x| back(&mut x.settings, &now, &then)); // (past the book's lock: `After`)
     }
     Ok(out)
 }
@@ -2047,12 +2068,8 @@ fn begin(app: &crate::app::App, s: &str, sql: &str, protocol: bool) -> Result<(&
     }
     // (what the statements sent before it in the same Query or script SET is the transaction's from here, as Postgres's BEGIN
     // makes its implicit block the client's: a ROLLBACK undoes it, and a SET LOCAL holds until the COMMIT)
-    if let Some(at) = crate::temp::sessions(&app.lake) {
-        let mut book = at.book.lock().unwrap();
-        let Book { txns, blocks, .. } = &mut *book;
-        if let (Some(t), Some(b)) = (txns.get_mut(s), blocks.get(s)) {
-            t.owed = b.take();
-        }
+    if let Some(b) = block() {
+        at(s, |t| t.owed = b.take());
     }
     Ok(("BEGIN", None))
 }
@@ -2116,32 +2133,30 @@ pub fn modes(modes: &[TransactionMode], for_session: bool) -> Result<Option<Stri
     }
 }
 
-/// What session `s` owes at the end of what it is in, for `f` to add to: its open transaction's, or its implicit block's. None:
-/// it is in neither. (A write run as a transaction of its own, `as_one`, is one statement of the block it stands in, so what it
-/// SET is the block's.)
-fn owing<R>(at: &crate::temp::Sessions, s: &str, f: impl FnOnce(&mut Owed) -> R) -> Option<R> {
-    let mut book = at.book.lock().unwrap();
-    let Book { txns, blocks, .. } = &mut *book;
-    let block = blocks.get(s);
-    match txns.get_mut(s).filter(|t| t.state == State::Open && !(t.alone && block.is_some())) {
+/// What request `n` owes at the end of what it is in, for `f` to add to: its session's open transaction's, or its own implicit
+/// block's. None: it is in neither. (A write run as a transaction of its own, `as_one`, is one statement of the block it stands
+/// in, so what it SET is the block's.)
+fn owing<R>(n: &crate::temp::Named, f: impl FnOnce(&mut Owed) -> R) -> Option<R> {
+    let mut book = n.at.book.lock().unwrap();
+    match book.txns.get_mut(&n.name).filter(|t| t.state == State::Open && !(t.alone && n.block.is_some())) {
         Some(t) => Some(f(&mut t.owed)),
-        None => block.map(|b| b.owe(f)),
+        None => n.block.as_ref().map(|b| b.owe(f)),
     }
 }
 
 /// What `f` finds in the current session's settings as a ROLLBACK and as a COMMIT of its open transaction would leave them
 /// (`Sets`). None: neither would change any.
 pub fn leaves<T>(f: impl Fn(&Settings) -> T) -> Option<(T, T)> {
-    let here = crate::temp::here()?;
-    owing(&here.at, &here.name, |o| o.sets.as_ref().map(|s| (f(&s.began), f(&s.kept)))).flatten()
+    owing(&crate::temp::here()?, |o| o.sets.as_ref().map(|s| (f(&s.began), f(&s.kept)))).flatten()
 }
 
-/// Keeps a change `f` of session `s`'s settings with its open transaction, or its implicit block (`Sets`), if it is in one
-/// (false: in neither): `local`, one its end undoes whatever it is (SET LOCAL's); else one its COMMIT keeps.
-pub fn sets(at: &crate::temp::Sessions, s: &str, local: bool, f: &dyn Fn(&mut Settings)) -> bool {
-    let Some(first) = owing(at, s, |o| o.sets.is_none()) else { return false };
-    let now = first.then(|| at.peek(s, |x| Some(x.settings.clone())).unwrap_or_default()); // (read before the book is locked again: `After`)
-    owing(at, s, |o| {
+/// Keeps a change `f` of the settings of request `n`'s session with its open transaction, or the request's implicit block
+/// (`Sets`), if it is in one (false: in neither): `local`, one its end undoes whatever it is (SET LOCAL's); else one its COMMIT
+/// keeps.
+pub fn sets(n: &crate::temp::Named, local: bool, f: &dyn Fn(&mut Settings)) -> bool {
+    let Some(first) = owing(n, |o| o.sets.is_none()) else { return false };
+    let now = first.then(|| n.at.peek(&n.name, |x| Some(x.settings.clone())).unwrap_or_default()); // (read before the book is locked again: `After`)
+    owing(n, |o| {
         let sets = o.sets.get_or_insert_with(|| {
             let now = now.unwrap_or_default();
             Sets { began: now.clone(), kept: now.clone(), now }
@@ -2156,48 +2171,45 @@ pub fn sets(at: &crate::temp::Sessions, s: &str, local: bool, f: &dyn Fn(&mut Se
 
 /// The end of the open transaction, or of the implicit block, does what a temporary table it made or wrote says ON COMMIT
 /// (`temp::ends`). False: the session is in neither.
-pub fn tidies() -> bool { crate::temp::here().is_some_and(|n| owing(&n.at, &n.name, |o| o.tidies = true).is_some()) }
+pub fn tidies() -> bool { crate::temp::here().is_some_and(|n| owing(&n, |o| o.tidies = true).is_some()) }
 
-/// Is session `s` in no transaction, and in no block of several statements? Its SET LOCAL is then over with itself, which
+/// Is request `n` in no transaction, and in no block of several statements? Its SET LOCAL is then over with itself, which
 /// Postgres warns of (25P01).
-pub fn lone(at: &crate::temp::Sessions, s: &str) -> bool {
-    let book = at.book.lock().unwrap();
-    !book.txns.contains_key(s) && !book.blocks.get(s).is_some_and(|b| b.several.load(Ordering::Relaxed))
-}
+pub fn lone(n: &crate::temp::Named) -> bool { !n.block.as_ref().is_some_and(|b| b.several.load(Ordering::Relaxed)) && !held(&n.at, &n.name) }
 
-/// Session `s`'s implicit block, if one is open.
-fn block(at: &crate::temp::Sessions, s: &str) -> Option<Arc<Block>> { at.book.lock().unwrap().blocks.get(s).cloned() }
+/// The implicit block the current request's statements are in, if they are in one.
+fn block() -> Option<Arc<Block>> { crate::temp::here()?.block }
 
-/// Ends what session `s`'s implicit block holds so far, `done` or undone, and the block goes on: a COMMIT or a ROLLBACK where
-/// no transaction is open, which warns of it, or settings changed that no error undoes (`set::at_start`).
-pub fn settled(at: &crate::temp::Sessions, s: &str, done: bool) {
-    if let Some(b) = block(at, s) {
-        b.end(at, s, done);
+/// Ends what the current request's implicit block holds so far, `done` or undone, and the block goes on: a COMMIT or a ROLLBACK
+/// where no transaction is open, which warns of it, or settings changed that no error undoes (`set::at_start`).
+pub fn settled(done: bool) {
+    if let Some(crate::temp::Named { name, at, block: Some(b) }) = crate::temp::here() {
+        b.end(&at, &name, done);
     }
 }
 
 /// Session `s`'s settings changed (`Sessions::set`): counted where its door, if it has one, looks (`Opened::changes`).
 pub fn changed(at: &crate::temp::Sessions, s: &str) {
-    if let Some(b) = block(at, s) {
-        b.changes.fetch_add(1, Ordering::Release);
+    if let Some(changes) = at.book.lock().unwrap().watched.get(s) {
+        changes.fetch_add(1, Ordering::Release);
     }
 }
 
-/// Session `s`'s implicit block owes nothing more: what it kept went with all the session held (DISCARD ALL).
-pub fn forgotten(at: &crate::temp::Sessions, s: &str) {
-    if let Some(b) = block(at, s) {
+/// The current request's implicit block owes nothing more: what it kept went with all its session held (DISCARD ALL).
+pub fn forgotten() {
+    if let Some(b) = block() {
         drop(b.take());
     }
 }
 
 /// Runs `work`, several statements or a routine's body, as one implicit block of its session (`Block`): its own, ended as
-/// `work` ends, or part of the one the session is in already (its Postgres connection's, a script's around it), whose end is
+/// `work` ends, or part of the one the request is in already (its Postgres connection's, a script's around it), whose end is
 /// that one's. Outside a session `work` just runs, since nothing it sets is kept.
 pub fn in_block<'a, T: 'a>(app: &'a crate::app::App, work: impl Future<Output = Result<T>> + 'a) -> impl Future<Output = Result<T>> + 'a {
     let work = Box::pin(work); // (one future held once, not at each layer that takes it)
     async move {
         let Some(n) = crate::temp::here() else { return work.await };
-        if let Some(b) = block(&n.at, &n.name) {
+        if let Some(b) = &n.block {
             let was = b.several.swap(true, Ordering::Relaxed);
             let out = work.await;
             b.several.store(was, Ordering::Relaxed);
@@ -2205,7 +2217,7 @@ pub fn in_block<'a, T: 'a>(app: &'a crate::app::App, work: impl Future<Output = 
         }
         let mine = Opened::new(&n.at, &n.name);
         mine.several(true);
-        let out = match work.await {
+        let out = match crate::temp::SESSION.scope(Some(mine.named()), work).await {
             // (as its own SET LOCAL ack = 'durable' asks, which goes with it: `commit`)
             Ok(out) if mine.block.owes.load(Ordering::Acquire) => crate::statement::durably(app).await.map(|()| out),
             out => out,
@@ -4050,7 +4062,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     let none = || Ok(("COMMIT", Some(crate::rules::txn::NONE_OPEN.into()), j!({})));
     let Some(at) = crate::temp::sessions(&app.lake) else { return none() };
     let Some(mut t) = take(&at, s) else {
-        settled(&at, s, true);
+        settled(true);
         return none();
     };
     let mut after = After::of(&at, s, &mut t);
@@ -4202,7 +4214,8 @@ where
             }
         }
     };
-    let out = crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(s.clone())), run).await;
+    let here = crate::temp::here().or_else(|| crate::temp::named(&app.lake, Some(s.clone()))); // (the caller's, in its block)
+    let out = crate::temp::SESSION.scope(here, run).await;
     if let Some(at) = crate::temp::sessions(&app.lake) {
         match caller {
             Some(_) => end(&at, &s), // (refused before its COMMIT: rolled back, the session kept)
@@ -5353,7 +5366,7 @@ mod tests {
             marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
-        let here = Some(crate::temp::Named { name: "ann~t".into(), at: at.clone() });
+        let here = Some(crate::temp::Named::new("ann~t".into(), at.clone()));
         let rules = Arc::new(TableMeta::with_columns(vec![("a".into(), "Int64".into())])).rules().expect("rules");
         let kept = || crate::temp::SESSION.sync_scope(here.clone(), || keep("held", &[], vec![], vec![], &rules, 0, None, "t"));
         assert!(kept().is_ok(), "an open transaction keeps a statement's rows");

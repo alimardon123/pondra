@@ -1262,7 +1262,7 @@ impl Session {
     /// The mark that it is answering its client (`txn::Talking`), for as long as the mark is held: a Flight answer's stream
     /// holds it (`flight::answered`), as an HTTP reply holds `talking`'s.
     #[cfg(feature = "doors")]
-    pub fn talking(&self) -> crate::txn::Talking { crate::txn::talking(self.at.clone().map(|at| temp::Named { name: self.name.clone(), at })) }
+    pub fn talking(&self) -> crate::txn::Talking { crate::txn::talking(self.at.clone().map(|at| temp::Named::new(self.name.clone(), at))) }
 
     /// How many times its temporary tables, views and settings have changed (0 for one that holds none): a query that reads
     /// them may answer otherwise once this moves.
@@ -1280,7 +1280,7 @@ impl Session {
     /// as SQL in it are then refused (`no_sql_transaction`).
     pub async fn begin(&self, app: &App) -> Result<()> { in_session(Some(self.clone()), crate::txn::protocol(app, "BEGIN")).await.map(|_| ()) }
 
-    fn named(&self) -> Option<temp::Named> { Some(temp::Named { name: self.name.clone(), at: self.at.clone()? }) }
+    fn named(&self) -> Option<temp::Named> { Some(temp::Named::new(self.name.clone(), self.at.clone()?)) }
 }
 
 /// Ends the current session's transaction as a protocol's own action (Flight SQL's EndTransaction): `word` is COMMIT or

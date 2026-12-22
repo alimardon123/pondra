@@ -180,11 +180,18 @@ impl crate::lake_state::LakeState for Sessions {
     fn make() -> Self { Sessions::default() }
 }
 
-/// The session a request belongs to: its name, and the sessions of the node it talks to.
+/// The session a request belongs to: its name, and the sessions of the node it talks to. With the implicit block the request's
+/// statements are in, if they are in one (`txn::Opened`): the request's own, since two requests of one session may run at once.
 #[derive(Clone)]
 pub struct Named {
     pub name: String,
     pub at: Arc<Sessions>,
+    pub block: Option<Arc<crate::txn::Block>>,
+}
+
+impl Named {
+    /// Session `name` in `at`, for a request that is in no implicit block (yet).
+    pub fn new(name: String, at: Arc<Sessions>) -> Named { Named { name, at, block: None } }
 }
 
 impl std::fmt::Debug for Named {
@@ -195,7 +202,7 @@ impl std::fmt::Debug for Named {
 pub fn sessions(home: &crate::store::Lake) -> Option<Arc<Sessions>> { home.state::<Sessions>().ok() }
 
 /// The session `name` of the node whose home lake is `home`, for a request's task-local (`SESSION`).
-pub fn named(home: &crate::store::Lake, name: Option<String>) -> Option<Named> { Some(Named { name: name?, at: sessions(home)? }) }
+pub fn named(home: &crate::store::Lake, name: Option<String>) -> Option<Named> { Some(Named::new(name?, sessions(home)?)) }
 
 /// The current request's session and its node's sessions (`SESSION`).
 pub fn here() -> Option<Named> { SESSION.try_with(Clone::clone).ok().flatten() }
@@ -816,7 +823,7 @@ mod tests {
     use super::*;
 
     /// The session `s` of the node `at`, for a request's task-local.
-    fn named(at: &Arc<Sessions>, s: &str) -> Option<Named> { Some(Named { name: s.into(), at: at.clone() }) }
+    fn named(at: &Arc<Sessions>, s: &str) -> Option<Named> { Some(Named::new(s.into(), at.clone())) }
 
     /// Two nodes in one process keep their sessions apart: a session of one name made at one is not the other's, its
     /// changes are counted there alone, and ending it at one leaves the other's.

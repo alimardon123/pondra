@@ -16082,6 +16082,34 @@ mod tests {
         .await
     }
 
+    /// Two requests of one session at the same time are a block each: what one SETs stands though the other fails or ends
+    /// first, and a SET LOCAL holds to its own request's end, whatever the other's end puts back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_requests_of_a_session_keep_a_block_each() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let here = &app;
+            // (the second comes while the first sleeps)
+            let both = |first: &'static str, second: &'static str| async move {
+                let later = async { tokio::time::sleep(std::time::Duration::from_millis(500)).await; in_session_rows(here, "a", second).await };
+                tokio::join!(in_session_rows(here, "a", first), later)
+            };
+            let now = |sql: &'static str| async move { in_session_rows(here, "a", sql).await.unwrap() };
+            let (failed, set) = both("SELECT pg_sleep(1); SELECT 1/0", "SET lock_timeout = '3s'").await;
+            assert!(failed.is_err() && set.is_ok(), "{failed:?}, {set:?}");
+            assert_eq!(now("SHOW lock_timeout").await, "3s", "the other request's error undoes none of it");
+            let (_, tenant) = both("SET LOCAL lock_timeout = '1s'; SELECT pg_sleep(1)", "SELECT pg_sleep(1); SET LOCAL app.tenant = 'b'; SELECT current_setting('app.tenant')").await;
+            assert_eq!(tenant.unwrap(), "b", "its own block outlasts the other's");
+            let (_, set) = both("SET LOCAL lock_timeout = '1s'; SELECT pg_sleep(1)", "SET timezone = 'Europe/Amsterdam'").await;
+            set.unwrap();
+            assert_eq!((now("SHOW lock_timeout").await.as_str(), now("SHOW timezone").await.as_str()), ("3s", "Europe/Amsterdam"), "an end puts back what its own request SET");
+            assert_eq!(now("SELECT current_setting('app.tenant')").await, "");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     /// A script's statements are read in the language its session has as each runs: a SET LOCAL's until its transaction or the
     /// script ends, and past a COMMIT or a ROLLBACK the one it puts back, though another request began the transaction.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

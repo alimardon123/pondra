@@ -3051,7 +3051,7 @@ mod tests {
     #[tokio::test]
     async fn set_config_sets_the_sessions_setting() {
         let (s, at) = (crate::temp::of_script(""), Arc::new(crate::temp::Sessions::default()));
-        let here = Some(crate::temp::Named { name: s.clone(), at: at.clone() });
+        let here = Some(crate::temp::Named::new(s.clone(), at.clone()));
         let ctx = crate::temp::SESSION.scope(here.clone(), catalog()).await;
         assert_eq!(column(&ctx, "SELECT current_setting('jit'), set_config('jit', 'off', false)").await, vec!["off"]);
         assert_eq!(column(&ctx, "SELECT set_config('jit', 'on', false)").await, vec!["on"]);
