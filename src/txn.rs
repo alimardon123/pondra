@@ -4512,6 +4512,10 @@ pub struct Commit {
     /// lake is at `format::AUTHORS` (`write::to_leader`): a leader from step 10 until then refuses a field it doesn't know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<crate::log::By>,
+    /// The name each table its CREATE TABLEs made under a hidden name has once committed, by the hidden one (`made_rows`): what its
+    /// checks' findings are kept under (`pondra.rejects` shows a table's by its name).
+    #[serde(skip)]
+    pub shown: BTreeMap<String, String>,
 }
 
 /// The fields of a `Commit` a leader before step 10 reads (`Commit::kept`).
@@ -4584,6 +4588,7 @@ impl Commit {
             load_rows: BTreeMap::new(),
             found: BTreeMap::new(),
             by: self.by.clone(),
+            shown: hidden.iter().map(|(to, from)| (from.clone(), to.clone())).collect(),
         };
         for i in (0..self.tables.len()).rev() {
             let Some(from) = hidden.get(&self.tables[i].0) else { continue };
@@ -4753,7 +4758,7 @@ async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option
     let found = t.tables.iter().filter(|(_, c)| !c.found.is_empty()).map(|(n, c)| (n.clone(), c.found.clone())).collect();
     let met = t.tables.iter().filter_map(|(n, c)| Some((n.clone(), c.made_for.met()?))).collect();
     let made = t.kept.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let mut c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()) };
+    let mut c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()), shown: BTreeMap::new() };
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
         None => {
@@ -5291,7 +5296,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         // producer as its rows' would, when the checks left every row out)
         let mut also = vec![];
         for f in c.found.get(name).into_iter().flatten() {
-            also.extend(crate::views::table_checked(&stored, name, &producer, &f.expected()?)?);
+            also.extend(crate::views::table_checked(&stored, c.shown.get(name).unwrap_or(name), &producer, &f.expected()?)?);
         }
         crate::change::carry(&mut p, name, &stored, &producer, also, c.by.as_ref())?;
         pending.extend(p);
@@ -5775,6 +5780,10 @@ mod tests {
             (r#"{"id": "a", "tables": [], "indexes": [{"name": "i", "index": {"table": "t", "keys": [{"expr": "x", "later": "y"}]}}]}"#, "indexes[0].index.keys[0].later"),
             (r#"{"id": "a", "tables": [], "indexes": [{"name": "i", "index": {"table": "t", "keys": [], "later": 2}}]}"#, "indexes[0].index.later"),
             (r#"{"id": "a", "tables": [], "found": {"t": [{"counts": [], "later": [1]}]}}"#, "found.t[0].later"),
+            (
+                r#"{"id": "a", "tables": [], "renamed": [{"from": "c$new-1", "to": "c", "read": {"folder": "c", "order": 1}, "made": true, "links": [{"at": 0, "link": {"name": "k", "kind": "foreign_key", "columns": ["p"], "later": 1}}]}]}"#,
+                "renamed[0].links[0].link.later",
+            ),
         ];
         for (sent, field) in deeper {
             let e = Commit::sent(sent.as_bytes()).err().unwrap_or_else(|| panic!("taken: {sent}"));
@@ -5785,10 +5794,14 @@ mod tests {
         // (a commit this release writes, every part's fields set, reads back whole: nothing it writes is taken for a newer field)
         let whole = r#"{"id": "a", "job": "j", "tables": [["t", "s", "u"]], "placed": {"t": [1, 2]}, "named": {"t": [["a", "b"]]}, "met": {"t": ["e1"]},
             "made": [["m", "{}"]], "indexes": [{"name": "i", "index": {"table": "t", "keys": [{"expr": "x", "rest": "DESC"}], "using": "btree", "include": ["y"], "predicate": "x > 1", "with": ["fillfactor=70"]}}],
+            "renamed": [{"from": "c$new-1", "to": "c", "read": {"folder": "c", "order": 1}, "made": true, "links": [{"at": 0, "link": {"name": "k", "kind": "foreign_key", "columns": ["p"], "references": ["p$new-2", ["id"]], "on": "fail", "id": "x"}}]}],
             "own": [{"table": "t", "job": "j", "from": "f", "to": "g"}]}"#;
-        let read: Commit = serde_json::from_str(whole)?;
+        let mut read: Commit = serde_json::from_str(whole)?;
         let again = Commit::sent(&serde_json::to_vec(&read)?)?;
         assert_eq!(serde_json::to_value(&again)?, serde_json::to_value(&read)?);
+        assert_eq!(again.renamed[0].links[0].link.references, Some(("p$new-2".to_string(), vec!["id".to_string()])));
+        read.renamed[0].links.clear();
+        assert!(!serde_json::to_string(&read)?.contains("links"), "none said where the transaction made no FOREIGN KEY: a leader from before reads the commit");
         Ok(())
     }
 
