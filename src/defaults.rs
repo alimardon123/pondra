@@ -161,6 +161,10 @@ pub async fn alter(lake: &Lake, table: &str, column: &str, change: Change) -> Re
         let stored = column_of(table, &m, column)?;
         return set_not_null(lake, table, column, &stored, m).await;
     }
+    if let Change::Identity { always, declared, sequence } = change {
+        let identity = crate::seq::Identity { always, declared, sequence: String::new() };
+        return numbered(lake, table, column, m, identity, sequence).await;
+    }
     let with = changed(lake, table, &mut m, column, change).await?;
     lake.cat.commit(std::iter::once((key, crate::store::json(&m))).chain(with).collect(), &[]).await?;
     Ok(json!({"table": table, "column": column}))
@@ -196,6 +200,34 @@ pub async fn changed(lake: &Lake, table: &str, m: &mut TableMeta, column: &str, 
         _ => unreachable!("alter_column sends only defaults and NOT NULL here (ddl.rs), and SET NOT NULL to `alter`"),
     }
     Ok(vec![])
+}
+
+/// ADD GENERATED … AS IDENTITY (how pg_dump makes a column an identity), of a column Postgres takes it of: a whole number, NOT
+/// NULL already, and with no DEFAULT. Its sequence is made as a CREATE TABLE's is (`seq::owned`), under the name given, if one
+/// is, and counts from its own start, whatever the rows there hold (a dump's `setval` follows).
+async fn numbered(lake: &Lake, table: &str, column: &str, mut m: TableMeta, mut identity: crate::seq::Identity, sequence: Option<String>) -> Result<Value> {
+    use crate::codes::coded;
+    let stored = m.stored(column).map(str::to_string).with_context(|| format!("column \"{column}\" of relation \"{table}\" does not exist"))?;
+    let refused = |why: &str| Err(coded("55000", format!("column \"{column}\" of relation \"{table}\" {why}")));
+    let c = m.col(&stored).cloned().unwrap_or_default();
+    match () {
+        _ if c.identity.is_some() => return refused("is already an identity column"),
+        _ if c.default.is_some() => return refused("already has a default value"),
+        _ if !c.not_null && !m.key.contains(&stored) => return refused("must be declared NOT NULL before identity can be added"),
+        _ => {}
+    }
+    let as_type = match c.dtype.as_str() {
+        "Int16" => "smallint",
+        "Int32" => "integer",
+        "Int64" => "bigint",
+        _ => return Err(coded("22023", "identity column type must be smallint, integer, or bigint")),
+    };
+    let options = [vec![crate::seq::Opt::As(as_type.into())], identity.declared.clone()].concat();
+    identity.sequence = crate::seq::owned(lake, table, &stored, sequence.as_deref(), options).await?;
+    let counts = identity.sequence.clone();
+    m.set_identity(&stored, identity);
+    lake.cat.commit(vec![(crate::store::table_key(table), crate::store::json(&m))], &[]).await?;
+    Ok(json!({"table": table, "column": column, "sequence": counts}))
 }
 
 /// SET NOT NULL, as `constraints.rs` adds an enforced UNIQUE: the column is NOT NULL from now on,

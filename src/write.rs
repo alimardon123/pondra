@@ -328,7 +328,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
                 }
                 let t = &columns.iter().find(|(n, _)| n == c).expect("a column").1;
                 let as_type = match t.as_str() { "Int16" => "smallint", "Int32" => "integer", _ => "bigint" };
-                i.sequence = crate::seq::owned(lake, owner, c, [vec![crate::seq::Opt::As(as_type.into())], i.declared.clone()].concat()).await?;
+                i.sequence = crate::seq::owned(lake, owner, c, None, [vec![crate::seq::Opt::As(as_type.into())], i.declared.clone()].concat()).await?;
                 defaults.insert(c.clone(), crate::rules::create::identity_default(&i.sequence));
             }
             { let mut entry = TableMeta::made(crate::store::Made { columns, not_null, defaults, identity, enums, sql_types, ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = publish.unwrap_or_else(default_publish); entry.cluster = cluster.unwrap_or_default(); entry.ttl = ttl; entry.partition = partition.filter(|p| !p.is_empty()).map(|p| crate::partition::renamed(&p, |c| c.to_string())); entry.order = order; entry.checks = checks; entry.expect = expect; entry.constraints = constraints; entry.folder = folder; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.made_by = made_by; entry.ids = true; entry.struct_ids = true; entry.properties = properties.unwrap_or_default(); entry.retention_secs = retention; entry.file_format = file_format.unwrap_or_default(); entry.past_from = crate::tier::past_from_making(lake, &entry).await; entry }
@@ -863,6 +863,9 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         return Some(s);
     }
     if let Some(s) = grant.then(|| crate::users::statement(sql)).flatten() {
+        return Some(s);
+    }
+    if let Some(s) = (head == "alter").then(|| crate::seq::added(sql)).flatten() {
         return Some(s);
     }
     if let Some(sql) = matches!(head.as_str(), "create" | "alter").then(|| crate::seq::in_order(sql)).flatten() {

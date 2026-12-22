@@ -60,6 +60,8 @@ pub enum Change {
     Create { name: String, declared: Vec<Opt>, replace: bool, if_not_exists: bool },
     Alter { name: String, declared: Vec<Opt>, restart: Option<Option<i64>>, rename: Option<String>, if_exists: bool },
     Drop { names: Vec<String>, if_exists: bool },
+    /// OWNED BY: the table and the column, or none (NONE).
+    Own { name: String, by: Option<(String, String)>, if_exists: bool },
 }
 
 /// `CREATE [OR REPLACE] SEQUENCE`, `ALTER SEQUENCE` and `DROP SEQUENCE`, by their words: the statements section's
@@ -100,6 +102,19 @@ pub(crate) fn read(w: &mut crate::words::Words) -> anyhow::Result<Stmt> {
                 }
             }
         }
+        let mut owned = w.clone();
+        if owned.is("owned") && owned.is("by") {
+            let by = match owned.is("none") {
+                true => None,
+                false => match owned.name().ok().and_then(|c| c.rsplit_once('.').map(|(t, c)| (t.to_string(), c.to_string()))) {
+                    Some(by) => Some(by),
+                    None => return Ok(Stmt::Refused("42601", "invalid OWNED BY option: OWNED BY table.column, or OWNED BY NONE".into())),
+                },
+            };
+            if owned.done().is_ok() {
+                return Ok(Stmt::Ddl(vec![Ddl::Sequence(Change::Own { name, by, if_exists })]));
+            }
+        }
         return Ok(match crate::rules::create::options_in(w.rest_upper(), true) {
             Ok((declared, None)) if declared.is_empty() => {
                 Stmt::Invalid(format!("ALTER SEQUENCE {name}: what to change (RESTART [WITH n], INCREMENT BY n, MINVALUE n, MAXVALUE n, START WITH n, CACHE n, [NO] CYCLE, AS type, RENAME TO name)"))
@@ -122,6 +137,38 @@ pub(crate) fn read(w: &mut crate::words::Words) -> anyhow::Result<Stmt> {
         _ if replace && if_not_exists => Stmt::Invalid("CREATE OR REPLACE SEQUENCE … IF NOT EXISTS: one or the other".into()),
         Ok((declared, _)) => Stmt::Ddl(vec![Ddl::Sequence(Change::Create { name, declared, replace, if_not_exists })]),
         Err(e) => invalid(e),
+    })
+}
+
+/// `ALTER TABLE t ALTER [COLUMN] c ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [([SEQUENCE NAME s] START WITH 1 …)]`, as
+/// pg_dump writes an identity column: sqlparser has no SEQUENCE NAME. None: not this statement.
+pub(crate) fn added(sql: &str) -> Option<Stmt> {
+    let mut w = crate::words::Words::of(sql)?;
+    w.expect_all(&["alter", "table"]).ok()?;
+    let _ = w.is("only"); // (no table has children here)
+    let table = w.name().ok()?;
+    w.expect("alter").ok()?;
+    let _ = w.is("column");
+    let column = w.part().ok()?;
+    w.expect_all(&["add", "generated"]).ok()?;
+    let always = w.is("always");
+    if !always {
+        w.expect_all(&["by", "default"]).ok()?;
+    }
+    w.expect_all(&["as", "identity"]).ok()?;
+    let (mut sequence, mut options) = (None, vec![]);
+    if w.sym('(') {
+        if w.is("sequence") {
+            w.expect("name").ok()?;
+            sequence = Some(w.name().ok()?);
+        }
+        options = w.rest_upper();
+        options.pop().filter(|last| last == ")")?;
+    }
+    w.done().ok()?;
+    Some(match crate::rules::create::options_in(options, false) {
+        Ok((declared, _)) => Stmt::Ddl(vec![crate::ddl::Ddl::AlterColumn { table, column, change: crate::ddl::Change::Identity { always, declared, sequence } }]),
+        Err(e) => Stmt::Invalid(format!("{e:#}")),
     })
 }
 
@@ -184,6 +231,27 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 }
             }
             Ok(j!({"sequence": dropped.join(", "), "dropped": !dropped.is_empty()}))
+        }
+        Change::Own { name, by, if_exists } => {
+            let Some((name, s)) = there(lake, &name).await? else {
+                ensure!(if_exists, "relation \"{name}\" does not exist");
+                return Ok(j!({"sequence": name, "exists": false}));
+            };
+            if s.owned.is_some() {
+                return Err(crate::codes::coded("0A000", format!("cannot change ownership of identity sequence: {name} numbers {}", s.owned.unwrap_or_default())));
+            }
+            let Some((table, column)) = by else { return Ok(j!({"sequence": name})) }; // (no column's already)
+            let m = match crate::ddl::local(lake, &table) {
+                Some(t) => read_as(lake, &t).await?,
+                None => None,
+            };
+            let Some(m) = m else { return Err(crate::codes::coded("42P01", format!("relation \"{table}\" does not exist"))) };
+            if m.stored(&column).is_none() {
+                return Err(crate::codes::coded("42703", format!("column \"{column}\" of relation \"{table}\" does not exist")));
+            }
+            // (all it changes in Postgres is what a DROP TABLE drops. A sequence that goes with its table is an identity's here,
+            // told by the table that counts in it (`gone_with`), so this one stays, and says so)
+            Ok(j!({"sequence": name, "notice": format!("sequence {name} is kept when {table} is dropped: DROP SEQUENCE {name} drops it")}))
         }
     }
 }
@@ -373,12 +441,19 @@ async fn free(lake: &Lake, base: &str, from: usize) -> Result<String> {
     unreachable!("a free name")
 }
 
-/// An identity column's sequence, made with its table (leader): `{table}_{column}_seq`, or the
-/// first `…_seq1`, `…_seq2` no relation or live table's sequence has. Its name, for the column's default.
-pub async fn owned(lake: &Lake, table: &str, column: &str, declared: Vec<Opt>) -> Result<String> {
-    let base = crate::rules::create::identity_sequence(table, column);
+/// An identity column's sequence, made with its table, or as its column becomes one (leader): `{table}_{column}_seq`, or the
+/// first `…_seq1`, `…_seq2` no relation or live table's sequence has; or the one the statement names (`named`), which none may
+/// have. Its name, for the column's default.
+pub async fn owned(lake: &Lake, table: &str, column: &str, named: Option<&str>, declared: Vec<Opt>) -> Result<String> {
+    let base = match named {
+        Some(named) => crate::ddl::new_name(lake, named).await?,
+        None => crate::rules::create::identity_sequence(table, column),
+    };
     make_way(lake, &base).await?;
     let name = free(lake, &base, 0).await?;
+    if named.is_some() && name != base {
+        return Err(crate::codes::coded("42P07", format!("relation \"{base}\" already exists")));
+    }
     submit(lake, Op::Make { name: name.clone(), declared, owned: Some(format!("{table}.{column}")) }).await?;
     Ok(name)
 }
@@ -854,6 +929,25 @@ mod tests {
     use super::Sequence;
     use datafusion::prelude::SessionContext;
     use std::sync::Arc;
+
+    /// ADD GENERATED … AS IDENTITY as pg_dump writes it (sqlparser has no SEQUENCE NAME) and as one writes it by hand; any other
+    /// ALTER TABLE is the parser's.
+    #[test]
+    fn a_dumps_identity_is_read() {
+        let read = |sql: &str| match super::added(sql) {
+            Some(crate::write::Stmt::Ddl(d)) => serde_json::to_string(&d).unwrap(),
+            Some(_) => "refused".into(),
+            None => "none".into(),
+        };
+        let said = read("ALTER TABLE public.t ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (\n    SEQUENCE NAME public.t_id_seq\n    START WITH 1\n    INCREMENT BY 2\n    NO MINVALUE\n    CACHE 1\n)");
+        for part in ["\"always\":true", "\"sequence\":\"public.t_id_seq\"", "{\"start\":1}", "{\"increment\":2}", "{\"cache\":1}", "\"column\":\"id\""] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        let said = read("alter table only t alter id add generated by default as identity");
+        assert!(said.contains("\"always\":false") && said.contains("\"sequence\":null") && said.contains("\"declared\":[]"), "{said}");
+        assert_eq!(read("ALTER TABLE t ALTER id ADD GENERATED ALWAYS AS IDENTITY (START WITH nope)"), "refused");
+        assert_eq!(read("ALTER TABLE t ALTER id SET NOT NULL"), "none");
+    }
 
     /// The words `may_move` says for `r`, or "ok".
     fn said(r: anyhow::Result<()>) -> String { r.map_or_else(|e| format!("{e:#}"), |_| "ok".into()) }

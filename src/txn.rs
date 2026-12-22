@@ -594,14 +594,15 @@ impl Alter {
         Ok(crate::ddl::column_changed(lake, name, m, self.column(), change, false).await?.map(|_| Default::default()))
     }
 
-    /// A column's ALTER as a transaction keeps it, for the kinds it keeps (not SET NOT NULL: T3c).
+    /// A column's ALTER as a transaction keeps it, for the kinds it keeps (not SET NOT NULL: T3c; nor ADD GENERATED … AS IDENTITY,
+    /// whose sequence is made at once, as CREATE SEQUENCE's).
     fn of(column: &str, change: &crate::ddl::Change) -> Option<Alter> {
         use crate::ddl::Change;
         let column = column.to_string();
         Some(match change {
             Change::Default(expr) => Alter::Default { column, expr: expr.clone() },
             Change::NotNull(false) => Alter::Nullable { column },
-            Change::NotNull(true) => return None,
+            Change::NotNull(true) | Change::Identity { .. } => return None,
             Change::Rename(to) => Alter::Rename { column, to: to.clone() },
             Change::Drop { if_exists } => Alter::Drop { column, if_exists: *if_exists },
             Change::Type(sql_type) => Alter::Type { column, sql_type: sql_type.clone() },

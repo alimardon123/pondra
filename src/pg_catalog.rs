@@ -2508,6 +2508,20 @@ pub fn empty_answer(sql: &str) -> Option<Vec<String>> {
     }).collect())
 }
 
+/// A sequence function's name for its sequence, cast to regclass (`nextval('s'::regclass)`, as a dump and Rails write it, and
+/// `pondra_regclass('s')` by now), as the text it is: Pondra's own take a sequence by its name.
+fn named_as_text(args: &mut ast::FunctionArguments) {
+    let ast::FunctionArguments::List(l) = args else { return };
+    let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(name))) = l.args.first_mut() else { return };
+    let ast::Expr::Function(cast) = &*name else { return };
+    let ast::FunctionArguments::List(said) = &cast.args else { return };
+    let text = match said.args.first() {
+        Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(text))) if cast.name.to_string() == "pondra_regclass" => text.clone(),
+        _ => return,
+    };
+    *name = text;
+}
+
 /// Does the expression aggregate (`count(*)`, `max(x)`, …)?
 fn aggregated(e: &ast::Expr) -> bool {
     const AGGREGATES: &[&str] = &["count", "max", "min", "sum", "avg", "array_agg", "string_agg", "bool_or", "bool_and", "every", "first_value", "last_value"];
@@ -2832,6 +2846,9 @@ impl VisitorMut for Rewriter<'_> {
                 if parts.len() == 2 && parts[0] == "pg_catalog" {
                     f.name = ast::ObjectName::from(vec![ast::Ident::new(parts[1].clone())]);
                 }
+                if matches!(parts.last().map(String::as_str), Some("nextval" | "currval" | "setval")) {
+                    named_as_text(&mut f.args);
+                }
                 let bare = matches!(f.args, ast::FunctionArguments::None);
                 let first = match &f.args {
                     ast::FunctionArguments::List(l) => l.args.first(),
@@ -2916,6 +2933,9 @@ mod tests {
         let r = |s: &str| rewrite(s, "ann", "public");
         assert_eq!(r("SELECT user, current_user"), "SELECT 'ann' AS user, 'ann' AS current_user");
         assert_eq!(r("SELECT session_user, current_role AS r"), "SELECT 'ann' AS session_user, 'ann' AS r");
+        // a sequence's name cast to regclass is its name
+        assert_eq!(r("SELECT nextval('s'::regclass), pg_catalog.setval('public.s'::regclass, 3, true)"), "SELECT nextval('s'), setval('public.s', 3, true)");
+        assert_eq!(r("ALTER TABLE t ALTER COLUMN id SET DEFAULT nextval('t_id_seq'::regclass)"), "ALTER TABLE t ALTER COLUMN id SET DEFAULT nextval('t_id_seq')");
         // a table made or written under a catalog table's name is the current schema's, as in Postgres
         assert_eq!(r("CREATE TABLE pg_stat_user_tables (relid BIGINT)"), "CREATE TABLE pg_stat_user_tables (relid BIGINT)");
         let i = r("INSERT INTO pg_stat_user_tables SELECT oid FROM pg_class");
