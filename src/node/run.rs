@@ -1625,7 +1625,9 @@ mod tests {
         wire.close();
     }
 
-    /// COMMIT AND CHAIN commits and ROLLBACK AND CHAIN rolls back, each beginning the next transaction at once.
+    /// COMMIT AND CHAIN commits and ROLLBACK AND CHAIN rolls back, each beginning the next transaction at once, with the
+    /// access mode of the one it ends. An end that isn't built is refused, and a comment is none of its words: neither is
+    /// answered as done with nothing done.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_chained_commit_commits_and_a_chained_rollback_rolls_back() {
@@ -1638,6 +1640,15 @@ mod tests {
             (vec![query("ROLLBACK AND CHAIN")], "C ROLLBACK, Z T"),
             (vec![query("COMMIT")], "C COMMIT, Z I"),
             (vec![query("SELECT a FROM t")], "T, D 1, C SELECT 1, Z I"),
+            (vec![query("BEGIN READ ONLY; COMMIT AND CHAIN")], "C BEGIN, C COMMIT, Z T"),
+            (vec![query("INSERT INTO t VALUES (3)")], "E 25006, Z E"),
+            (vec![query("COMMIT AND CHAIN")], "C ROLLBACK, Z T"),
+            (vec![query("ROLLBACK AND NO CHAIN")], "C ROLLBACK, Z I"),
+            (vec![query("COMMIT AND CHAIN")], "E 25P01, Z I"),
+            (vec![query("ROLLBACK AND CHAIN")], "E 25P01, Z I"),
+            (vec![query("BEGIN -- the start")], "C BEGIN, Z T"),
+            (vec![query("COMMIT PREPARED 'x'")], "E 0A000, Z E"),
+            (vec![query("ROLLBACK -- the end")], "C ROLLBACK, Z I"),
         ]).await;
         wire.close();
     }

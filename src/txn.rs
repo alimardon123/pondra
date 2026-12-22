@@ -1730,8 +1730,8 @@ fn writable(word: &str) -> Result<()> {
 /// protocol's: `command` refuses the transaction words in it.
 fn protocol_owned(s: &str) -> bool { crate::temp::here().is_some_and(|n| n.at.book.lock().unwrap().txns.get(s).is_some_and(|t| t.protocol)) }
 
-/// `BEGIN`, `COMMIT` or `ROLLBACK` (`control`), or a savepoint word, for the current session. Its answer: the command's
-/// tag (a failed transaction's COMMIT is a ROLLBACK, as in Postgres), and a warning, if any. A transaction Flight SQL began
+/// `BEGIN`, `COMMIT` or `ROLLBACK` (`control`), an end AND CHAIN (`chained`), or a savepoint word, for the current session.
+/// Its answer: the command's tag (a failed transaction's COMMIT is a ROLLBACK, as in Postgres), and a warning, if any. A transaction Flight SQL began
 /// is ended by the protocol (`protocol`), so its words are refused here, whether they come from a script, a block or a
 /// procedure (each runs its statements through `routines::one`, which calls this).
 pub async fn command(app: &crate::app::App, word: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
@@ -1739,14 +1739,30 @@ pub async fn command(app: &crate::app::App, word: &str, sql: &str) -> Result<(&'
     if protocol_owned(&s) {
         return Err(crate::codes::coded("0A000", PROTOCOL_OWN));
     }
-    word_in(app, &s, word, sql).await
+    match word.strip_suffix(" AND CHAIN") {
+        Some(end) => chained(app, &s, word, end).await,
+        None => word_in(app, &s, word, sql).await,
+    }
 }
 
-/// How the transaction word `word` (`control`'s) changes its session's transaction: BEGIN and ROLLBACK TO start one, every
-/// other end (COMMIT, ROLLBACK) ends one, and a savepoint word (SAVEPOINT, RELEASE) leaves it as it is.
+/// `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN` (`word`): session `s`'s transaction ended as `end` ends it, whose tag it
+/// answers, and the next begun at once at the same level and access mode, as Postgres does it. A COMMIT that is refused
+/// begins none. Outside a transaction it is refused (25P01).
+async fn chained(app: &crate::app::App, s: &str, word: &str, end: &str) -> Result<(&'static str, Option<String>)> {
+    let at = crate::temp::here().context(NO_SESSION)?.at;
+    let modes = at.book.lock().unwrap().txns.get(s).map(|t| (t.level, t.read_only));
+    let Some((level, read_only)) = modes else { return Err(crate::rules::txn::outside(word)) };
+    leader_needed(app)?; // (asked before the end: what can't begin the next leaves this one as it is)
+    let ended = word_in(app, s, end, "").await?;
+    start(app, s, level, read_only, None, false);
+    Ok(ended)
+}
+
+/// How the transaction word `word` (`control`'s) changes its session's transaction: BEGIN, ROLLBACK TO and an end AND CHAIN
+/// leave one open, every other end (COMMIT, ROLLBACK) none, and a savepoint word (SAVEPOINT, RELEASE) leaves it as it is.
 pub fn word_change(word: &str) -> Option<crate::answer::Txn> {
     match word {
-        "BEGIN" | "ROLLBACK TO" => Some(crate::answer::Txn::Started),
+        "BEGIN" | "ROLLBACK TO" | "COMMIT AND CHAIN" | "ROLLBACK AND CHAIN" => Some(crate::answer::Txn::Started),
         "SAVEPOINT" | "RELEASE" => None,
         _ => Some(crate::answer::Txn::Ended),
     }
@@ -5195,6 +5211,26 @@ mod tests {
         assert_eq!(crate::text::control("/* c */ START TRANSACTION READ ONLY"), Some("BEGIN"));
         assert_eq!(crate::text::control("-- c\nROLLBACK"), Some("ROLLBACK"));
         assert_eq!(crate::text::control("/* c */ SELECT 1"), None);
+        // (one between its words or after them is none of them either: `COMMIT -- done` commits)
+        assert_eq!(crate::text::control("COMMIT -- done"), Some("COMMIT"));
+        assert_eq!(crate::text::control("BEGIN /* a load */ READ ONLY"), Some("BEGIN"));
+        assert_eq!(crate::text::control("ROLLBACK --c\nTO a"), Some("ROLLBACK TO"));
+        assert_eq!(crate::text::control("BEGIN -- a block\nINSERT INTO t VALUES (1); END"), None);
+    }
+
+    #[test]
+    fn an_end_may_begin_the_next_transaction() {
+        for sql in ["COMMIT AND CHAIN", "end and chain;", "COMMIT WORK AND CHAIN", "/* c */ COMMIT TRANSACTION AND /* on */ CHAIN"] {
+            assert_eq!(crate::text::control(sql), Some("COMMIT AND CHAIN"), "{sql}");
+        }
+        for sql in ["ROLLBACK AND CHAIN", "ABORT AND CHAIN", "rollback transaction and chain"] {
+            assert_eq!(crate::text::control(sql), Some("ROLLBACK AND CHAIN"), "{sql}");
+        }
+        assert_eq!(crate::text::control("COMMIT AND NO CHAIN"), Some("COMMIT"));
+        assert_eq!(crate::text::control("ROLLBACK WORK AND NO CHAIN"), Some("ROLLBACK"));
+        for sql in ["COMMIT AND", "COMMIT AND CHAIN NOW", "COMMIT PREPARED 'x'", "ROLLBACK PREPARED 'x'", "COMMIT now"] {
+            assert_eq!(crate::text::control(sql), None, "{sql}: refused, never answered as done");
+        }
     }
 
     #[test]

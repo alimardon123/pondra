@@ -737,7 +737,7 @@ impl Backend {
     /// out of one, a transaction's own words too (BEGIN, COMMIT…: `routines::one`'s, their tag and status byte said by
     /// `done`), through the statement path every door takes (`piped`: `statement::run`, which acks what it runs as its
     /// session asked, once). The door answers only what is the wire's, each as a transaction takes a statement
-    /// (`Backend::guarded`, M2): a session's SHOW and a word that does nothing here (`session_command`), `COPY … TO STDOUT`
+    /// (`Backend::guarded`, M2): a session's SHOW (`session_command`), `COPY … TO STDOUT`
     /// (`copy_out`), a DEALLOCATE of a statement only the protocol prepared (`protocols_only`); none writes anything to
     /// wait for. What it drops of pgwire's store, once it ran (`forgets`). (Its future is copied as `caught` boxes it, so
     /// each branch here is kept a few KB: a heavy, rare one is boxed where it is made.)
@@ -1465,48 +1465,28 @@ fn tag(kind: &Kind, rows: Option<u64>) -> Tag {
     }
 }
 
-/// Postgres's session commands: `SHOW` of a Postgres setting (what the session set, or what
-/// clients expect; a name no setting has is refused by the front), and a transaction's word `text::control` declines (COMMIT PREPARED) accepted. A transaction's own words
-/// (`text::control`'s) are the statement path's (`routines::one`). (`SET`, `CLOSE`, `DISCARD`
-/// and the rest: `set.rs`, `cursors.rs`.)
+/// Postgres's `SHOW` of a setting: what the session set, or what clients expect (a name no setting has is refused by the
+/// front). Every other statement is the statement path's: a transaction's word answered here would begin or end nothing.
 fn session_command(sql: &str) -> Option<Response> {
     let word = crate::text::first_word(sql).split_whitespace().next()?;
-    if !["SHOW", "BEGIN", "START", "COMMIT", "END", "ROLLBACK"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
-        return None; // (any other statement: no word upper-cased, no script read, L3)
+    if !word.eq_ignore_ascii_case("SHOW") {
+        return None; // (no word upper-cased, L3)
     }
-    if crate::text::control(sql).is_some() || crate::script::is(sql) {
-        // (a transaction's word is `txn::command`'s, through the statement path: answered here it would begin or end
-        // nothing; `BEGIN … END` that opens a block is a script's. Only these six words get here: L3)
+    let (name, column) = show_column(sql)?;
+    // (a SHOW the registry refuses, 1.1's SHOW PIPELINES, is the front's to refuse: `refusals.rs`)
+    if crate::routines::show(sql).is_some() || shows_create(sql) || crate::refusals::refusal_in(crate::registry::get(), sql).is_some() {
         return None;
     }
-    // (past a comment: dbt's. A word that is only a no-op here is refused when a comment came before it,
-    // as it was before this: a `BEGIN` answered as if it began a transaction would autocommit what follows.)
-    let commented = crate::text::first_word(sql) != sql.trim_start();
-    let first = word.to_uppercase();
-    let setting = |column: &str, v: &str| {
-        let field = Arc::new(vec![FieldInfo::new(column.into(), None, None, Type::VARCHAR, FieldFormat::Text)]);
-        let mut row = DataRowEncoder::new(field.clone());
-        row.encode_field(&v).ok()?;
-        Some(Response::Query(QueryResponse::new(field, stream::iter([Ok(row.take_row())]))))
+    // (a setting a session may set, as SHOW says it everywhere: `set::now`; but the language, which a session here
+    // reads as Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
+    let now = match name.as_str() {
+        "language" => crate::set::shown(&name).or(Some("pondra".into())),
+        _ => crate::set::now(&column).or_else(|| crate::pg_catalog::setting(&column)),
     };
-    match first.as_str() {
-        "START" if crate::routines::start_of(sql).is_some() => None, // (`START CALL p(…)`: a run started)
-        "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" if !commented => {
-            Some(Response::Execution(tag(&Kind::new(first.clone()), None)))
-        }
-        // (a SHOW the registry refuses, 1.1's SHOW PIPELINES, is the front's to refuse: `refusals.rs`)
-        "SHOW" if show_column(sql).is_some() && crate::routines::show(sql).is_none() && !shows_create(sql) && crate::refusals::refusal_in(crate::registry::get(), sql).is_none() => {
-            let (name, column) = show_column(sql)?;
-            // (a setting a session may set, as SHOW says it everywhere: `set::now`; but the language, which a session here
-            // reads as Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
-            let now = match name.as_str() {
-                "language" => crate::set::shown(&name).or(Some("pondra".into())),
-                _ => crate::set::now(&column).or_else(|| crate::pg_catalog::setting(&column)),
-            };
-            setting(&column, &now.unwrap_or_default())
-        }
-        _ => None,
-    }
+    let field = Arc::new(vec![FieldInfo::new(column, None, None, Type::VARCHAR, FieldFormat::Text)]);
+    let mut row = DataRowEncoder::new(field.clone());
+    row.encode_field(&now.unwrap_or_default()).ok()?;
+    Some(Response::Query(QueryResponse::new(field, stream::iter([Ok(row.take_row())]))))
 }
 
 /// Is `sql` a `SHOW CREATE …` (`objects::show_create`'s, which the front answers)? Two words read, nothing allocated.
@@ -2925,7 +2905,7 @@ impl Backend {
     /// a portal's Bind's (`values_of`), or for a Describe of the statement one of each parameter's type (`samples`); none, and
     /// its plans read each `$i` as NULL. `spots`:
     /// `written` is the client's own text, so a plan's error says where it stood in it (`spot_of`, E1). What the door answers
-    /// by its wire comes first (SHOW, a session's command, COPY) and a key lookup's columns, unplanned; the rest is read as
+    /// by its wire comes first (SHOW, COPY) and a key lookup's columns, unplanned; the rest is read as
     /// `run` reads it (`statement::described_here`), and a query is planned here, with Postgres's catalog where it reads it.
     async fn describe(&self, sql: &str, written: &str, values: &Values, format: &Format, spots: bool) -> PgWireResult<(Vec<FieldInfo>, Columns)> {
         use crate::statement::Described;
@@ -2937,7 +2917,7 @@ impl Backend {
             // prepared psycopg statements fail on a row with no column description.
             return Ok((vec![FieldInfo::new(column, None, None, Type::VARCHAR, FieldFormat::Text)], Columns::Each));
         }
-        if session_command(sql).is_some() || Copy::of(sql).is_some() {
+        if Copy::of(sql).is_some() {
             return Ok((vec![], Columns::None)); // (a COPY's columns come with its data)
         }
         // (a key lookup's columns, unplanned, typed by its table: its plan is kept by its text, whatever values it is sent
@@ -3514,7 +3494,8 @@ mod tests {
 
     /// A transaction's word, answered as `routines::one_in` says it (`txn::command`'s tag its kind, `txn::word_change` its
     /// status), goes out under that tag as Postgres answers it: BEGIN starts a transaction, COMMIT and ROLLBACK end one,
-    /// ROLLBACK TO reopens one, a savepoint's words leave it as it is, a failed transaction's COMMIT says ROLLBACK.
+    /// ROLLBACK TO reopens one, an end AND CHAIN begins the next, a savepoint's words leave it as it is, a failed
+    /// transaction's COMMIT says ROLLBACK.
     /// (START TRANSACTION's tag is BEGIN here, where Postgres says START TRANSACTION: `txn::begin`'s, from before 3c-2, L6.)
     #[test]
     fn a_transactions_word_says_its_tag_and_status() {
@@ -3529,6 +3510,10 @@ mod tests {
             ("ROLLBACK", "ROLLBACK", "TransactionEnd"),
             ("ABORT", "ROLLBACK", "TransactionEnd"),
             ("ROLLBACK TO SAVEPOINT a", "ROLLBACK", "TransactionStart"),
+            ("COMMIT AND CHAIN", "COMMIT", "TransactionStart"),
+            ("COMMIT AND CHAIN", "ROLLBACK", "TransactionStart"),
+            ("ROLLBACK AND CHAIN", "ROLLBACK", "TransactionStart"),
+            ("COMMIT AND NO CHAIN", "COMMIT", "TransactionEnd"),
             ("SAVEPOINT a", "SAVEPOINT", "Execution"),
             ("RELEASE a", "RELEASE", "Execution"),
         ];
@@ -3595,22 +3580,20 @@ mod tests {
         assert_eq!(counted(&Default::default(), 3), 3);
     }
 
-    /// The door answers a SHOW of a Postgres setting no session keeps and a word that does nothing here (COMMIT PREPARED,
-    /// ROLLBACK PREPARED). A transaction's own words are the statement path's (`routines::one`, 3c-2), and so are SET,
-    /// RESET, CLOSE and DEALLOCATE (`set.rs`, `cursors.rs`); a commented COMMIT, a block, a run started and a SHOW the
-    /// registry refuses (1.1's SHOW PIPELINES: `refusals.rs`) are no session command.
+    /// The door answers a SHOW of a Postgres setting no session keeps, and nothing else: a transaction's words are the
+    /// statement path's (`routines::one`, 3c-2), those it hasn't built too, which are refused there and never answered as
+    /// done (COMMIT PREPARED); and so are SET, RESET, CLOSE and DEALLOCATE (`set.rs`, `cursors.rs`), a block, a run started
+    /// and a SHOW the registry refuses (1.1's SHOW PIPELINES: `refusals.rs`).
     #[test]
-    fn the_door_answers_only_a_show_and_a_word_that_does_nothing() {
+    fn the_door_answers_only_a_show() {
         for sql in ["SET x = 1", "RESET x", "CLOSE c", "DEALLOCATE p", "SELECT 1", "/* dbt */ COMMIT", "BEGIN IF 1 = 1 THEN SELECT 1; END IF; END", "START CALL p()",
                     "SHOW USERS", "SHOW CREATE TABLE t", "SHOW search_path", "SHOW ack", "SHOW TABLES", "SHOW PIPELINES",
                     "BEGIN", "begin;", "/* dbt */ commit;", "START TRANSACTION", "BEGIN ISOLATION LEVEL SERIALIZABLE", "COMMIT", "END", "ABORT",
-                    "ROLLBACK", "rollback", "ROLLBACK TO SAVEPOINT a", "SAVEPOINT a", "RELEASE a"] {
+                    "ROLLBACK", "rollback", "ROLLBACK TO SAVEPOINT a", "SAVEPOINT a", "RELEASE a",
+                    "COMMIT PREPARED 'x'", "ROLLBACK PREPARED 'x'", "COMMIT AND CHAIN", "COMMIT now", "BEGIN -- start"] {
             assert!(session_command(sql).is_none(), "{sql}"); // (the front's SHOWs: `routines::show`, `set::show`, `objects::show_create`)
         }
         assert!(matches!(session_command("SHOW TRANSACTION ISOLATION LEVEL"), Some(Response::Query(_))));
-        for sql in ["COMMIT PREPARED 'x'", "ROLLBACK PREPARED 'x'"] {
-            assert!(matches!(session_command(sql), Some(Response::Execution(_))), "{sql}"); // (`text::control` declines them)
-        }
     }
 
     /// What only Postgres says, said Pondra's way before the statement path reads it (`pg_said`): a plain statement borrowed and

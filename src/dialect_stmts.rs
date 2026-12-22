@@ -19,6 +19,7 @@
 //! - Snowflake's `CREATE STREAM … ON TABLE` and `FLATTEN(INPUT => …)`;
 //! - DuckDB's and SQLite's `PRAGMA …`, CockroachDB's `UPSERT INTO`, and Postgres's `CREATE EXTENSION` (Pondra's
 //!   INSTALL and LOAD);
+//! - Postgres's `COMMIT PREPARED` and `ROLLBACK PREPARED`, whose `PREPARE TRANSACTION` isn't built here;
 //! - MySQL's executable comment `/*! … */` anywhere outside a string or another comment (`text::hint`): the parser reads
 //!   its words as code and Postgres and DuckDB as a comment, so `SELECT /*! 1 + */ 2` would be 3, and the `DROP` of
 //!   `SELECT 1 /*! ; DROP TABLE t */` a statement of its own.
@@ -45,6 +46,8 @@ pub(crate) fn user_variable(v: &str) -> String { format!("SET @{v} is MySQL's fo
 static REFUSED: &[Refused] = &[
     theirs(&["PRAGMA"], "PRAGMA table_info('orders')"),
     theirs(&["UPSERT"], "UPSERT INTO orders VALUES (1, 'new')"),
+    theirs(&["COMMIT", "PREPARED"], "COMMIT PREPARED 'order-5'"),
+    theirs(&["ROLLBACK", "PREPARED"], "ROLLBACK PREPARED 'order-5'"),
     theirs(&["CREATE", "EXTENSION"], "CREATE EXTENSION IF NOT EXISTS pg_trgm"),
     theirs(&["CREATE", "STREAM"], "CREATE STREAM orders_stream ON TABLE orders"),
     theirs(&["CREATE", "OR", "REPLACE", "STREAM"], "CREATE OR REPLACE STREAM orders_stream ON TABLE orders"),
@@ -469,6 +472,7 @@ fn headed(s: &[Token]) -> Option<String> {
                     .then(|| format!("SET {option} is SQL Server's, and nothing here reads it: a setting is SET name = value, and SHOW ALL lists them"))
             }
         },
+        "COMMIT" | "ROLLBACK" if is(1, "PREPARED") => Some(format!("{first} PREPARED ends a transaction that PREPARE TRANSACTION kept, which isn't built here: write {first} in the session that began it")),
         "PREPARE" if is(2, "FROM") => Some(format!("PREPARE … FROM is MySQL's: write PREPARE {} AS statement, with $1, $2 … for its ? marks", w(1).map_or("name".into(), |n| n.to_lowercase()))),
         "DECLARE" => match s.get(1) {
             Some(Token::Word(v)) if v.value.starts_with('@') => {
@@ -542,6 +546,9 @@ mod tests {
         assert_eq!(said("SELECT VERSION(), DATABASE(), CURRENT_USER()"), "DATABASE() is MySQL's: write current_database()");
         assert_eq!(said("select user()"), "USER() is MySQL's: write current_user (no parentheses)");
         assert!(said("CREATE OR REPLACE STREAM orders_stream ON TABLE orders").contains("GET /watch/orders?changes=true"));
+        assert_eq!(said("commit prepared 'order-5'"), "COMMIT PREPARED ends a transaction that PREPARE TRANSACTION kept, which isn't built here: write COMMIT in the session that began it");
+        assert!(said("ROLLBACK /* now */ PREPARED 'order-5'").starts_with("ROLLBACK PREPARED ends a transaction"));
+        assert!(refusal("COMMIT").is_none() && refusal("ROLLBACK AND CHAIN").is_none());
     }
 
     #[test]
