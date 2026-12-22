@@ -333,8 +333,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
     let added: Vec<Arc<dyn Looks>> = crate::registry::get().find::<Analyzers>().map_or(vec![], |a| a.0.clone()); // (none in a build without Spark SQL, the one that adds them)
     let rest: Vec<Arc<dyn Looks>> = vec![
         Arc::new(crate::casts::Rounds), // (after type coercion: the casts it adds round too)
-        Arc::new(crate::intervals::IntervalSpans), // (after type coercion: both sides of an interval comparison are one interval type)
-        Arc::new(crate::zeros_in::ZeroSorts), // (after type coercion: a float sort key's -0.0 is 0.0)
+        Arc::new(crate::sql_order::SqlOrder), // (after type coercion: what is compared is of one type, and is compared, sorted and grouped as SQL does)
         Arc::new(Runnable), // (after type coercion: a function's simplifier reads its arguments' types)
         Arc::new(FoldedCasts), // (after type coercion, whose casts it folds)
         Arc::new(crate::struct_nulls::StructNulls), // (after type coercion and the casts it folds: a struct's NULLs pushed into its fields before one is read)
@@ -4685,10 +4684,10 @@ mod tests {
             r"SELECT substring('foo bar' FROM '\m(b..)') AS s",                                                     // PgRegex, a pattern substring plans
             "SELECT CAST('10.0.0.1' AS INET) AS ip",                                                               // column_types Casts
             "SELECT CAST(7 AS DECIMAL(10, 2)) / CAST(2 AS DECIMAL(10, 2)) AS q",                                   // Quotients
-            "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // IntervalSpans
-            "SELECT x FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) v(x) ORDER BY x",                     // IntervalSpans, a sort
-            "SELECT x FROM (VALUES (1.5), (-0.0), (0.0)) v(x) ORDER BY x",                                         // ZeroSorts
-            "SELECT x, row_number() OVER (ORDER BY x) AS r FROM (VALUES (1.5), (-0.0)) v(x)",                      // ZeroSorts, a window
+            "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // SqlOrder
+            "SELECT x FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) v(x) ORDER BY x",                     // SqlOrder, a sort
+            "SELECT x FROM (VALUES (1.5), (-0.0), (0.0)) v(x) ORDER BY x",                                         // SqlOrder
+            "SELECT x, row_number() OVER (ORDER BY x) AS r FROM (VALUES (1.5), (-0.0)) v(x)",                      // SqlOrder, a window
             "SELECT CAST(CAST(2.5 AS DOUBLE) AS INT) AS a",                                                        // Rounds
             "SELECT round(1.23456, CAST(2 AS INT)) AS r",                                                          // FoldedCasts
         ];

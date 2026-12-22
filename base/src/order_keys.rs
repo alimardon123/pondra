@@ -6,12 +6,14 @@
 use crate::columnar;
 use crate::interval_math::span;
 use crate::nested;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray};
-use datafusion::arrow::compute::SortOptions;
+use datafusion::arrow::array::{make_comparator, Array, ArrayRef, AsArray, BinaryArray};
+use datafusion::arrow::compute::{interleave, SortOptions};
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, FieldRef, Float16Type, Float32Type, Float64Type, IntervalMonthDayNanoType, IntervalUnit};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::Result;
-use datafusion::logical_expr::{ScalarUDF, Signature, Volatility};
+use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
+use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 /// Whether a value of type `t` orders by its key and not as it is: an interval, or a nested type the row format takes.
@@ -43,12 +45,52 @@ pub fn keys(a: &ArrayRef) -> Result<ArrayRef> {
     })
 }
 
-/// `pondra_order_key(x)`: `keys` as a function over a column (any one argument, Immutable).
+/// `pondra_order_key(x)`: `keys` as a function, which the engine puts around what a query compares or sorts by.
 pub fn function() -> ScalarUDF {
-    columnar::function("pondra_order_key", Signature::any(1, Volatility::Immutable), |t| key_type(&t[0]), |a, _| keys(&a[0]))
+    ScalarUDF::new_from_impl(OrderKey(Signature::any(1, Volatility::Immutable)))
 }
 
-/// A REAL or DOUBLE column with -0.0 made 0.0 (`x + 0.0` in the root's `zeros_in.rs`, here over the type's default, which is +0.0).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct OrderKey(Signature);
+
+impl ScalarUDFImpl for OrderKey {
+    fn name(&self) -> &str { "pondra_order_key" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(key_type(&types[0])) }
+    fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> {
+        // (rows sorted by a float are sorted by its key, so a sort that is done already isn't done again; the other types' orders differ)
+        Ok(if key_type(&inputs[0].range.data_type()).is_floating() { inputs[0].sort_properties } else { SortProperties::Unordered })
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        columnar::answered(args, |a| keys(&columnar::arrays(&a)?[0]))
+    }
+}
+
+/// `pondra_greatest(…)` and `pondra_least(…)`: of a row's values of one type, the one whose key is the greatest or the least;
+/// NULLs are passed over, the first of equals is kept.
+pub fn best(name: &'static str, greatest: bool) -> ScalarUDF {
+    columnar::function(name, Signature::variadic_any(Volatility::Immutable), |t| t[0].clone(), move |columns, rows| {
+        let keyed = columns.iter().map(keys).collect::<Result<Vec<_>>>()?;
+        let ordered = keyed.iter().map(|k| Ok(keyed.iter().map(|o| make_comparator(k, o, SortOptions::default())).collect::<Result<Vec<_>, _>>()?)).collect::<Result<Vec<_>>>()?;
+        let beats = if greatest { Ordering::Greater } else { Ordering::Less };
+        let picks = (0..rows).map(|r| {
+            let of = (1..columns.len()).fold(0, |b, c| match (keyed[b].is_null(r), keyed[c].is_null(r)) {
+                (_, true) => b,
+                (true, false) => c,
+                _ => if ordered[c][b](r, r) == beats { c } else { b },
+            });
+            (of, r)
+        });
+        Ok(interleave(&columns.iter().map(|c| c.as_ref()).collect::<Vec<_>>(), &picks.collect::<Vec<_>>())?)
+    })
+}
+
+/// A REAL or DOUBLE column with -0.0 made 0.0, any other as it is: the two zeros `=` calls one value get one key wherever rows
+/// are keyed by their bytes or a float's total order. `keys` uses it, and so do the rows `set_all` counts, the duplicates a key or
+/// UNIQUE refuses (`rules::keys::twice`, `absent`), the rows ON CONFLICT DO NOTHING keeps (`change::first_of_each`), a kept view's
+/// top-N keys and order (`top`), MATCH_RECOGNIZE's partitions (`matches::Keys`), an as-of join's keys (`asof::keys_of`), a view's
+/// versions by key (`versions::Fold`) and a run's rows against its view's (`rerun::diff`). A NaN keeps its bits, as DataFusion's
+/// hashes and groups keep them (`one_nan`).
 pub fn zeroed(a: &ArrayRef) -> ArrayRef {
     match a.data_type() {
         DataType::Float16 => zeroed_of::<Float16Type>(a),
@@ -75,7 +117,7 @@ pub fn one_nan(a: &ArrayRef) -> ArrayRef {
 
 fn nans_of<T: ArrowPrimitiveType>(a: &ArrayRef, nan: T::Native) -> ArrayRef {
     let v = a.as_primitive::<T>();
-    if !v.values().iter().any(|x| x != x) {
+    if !v.values().chunks(1024).any(|c| c.iter().fold(false, |nan, x| nan | (x != x))) {
         return a.clone();
     }
     Arc::new(v.unary::<_, T>(|x| if x != x { nan } else { x }))
@@ -137,7 +179,6 @@ mod tests {
     use datafusion::arrow::datatypes::{Field, Fields, Int64Type};
     use datafusion::prelude::SessionContext;
     use futures::executor::block_on;
-    use std::cmp::Ordering;
 
     /// The first column of `select v from (values …) as t(v)`.
     fn col(values: &str) -> ArrayRef {
@@ -261,9 +302,26 @@ mod tests {
         assert_eq!(k.len(), 3);
     }
 
+    /// `sql`'s only column, each value as text, in a session that has the key, the greatest and the least.
+    fn texts(sql: &str) -> Vec<String> {
+        let ctx = SessionContext::new();
+        [function(), best("best", true), best("least_of", false)].into_iter().for_each(|f| ctx.register_udf(f));
+        let batches = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async { ctx.sql(sql).await.unwrap().collect().await.unwrap() });
+        batches.iter().flat_map(|b| (0..b.num_rows()).map(|r| datafusion::arrow::util::display::array_value_to_string(b.column(0), r).unwrap())).collect()
+    }
+
     #[test]
-    fn function_is_the_keys() {
-        let udf = function();
-        assert_eq!(udf.name(), "pondra_order_key");
+    fn a_query_sorts_by_the_key_as_a_function() {
+        let rows = "(VALUES (1, make_array(1, CAST(NULL AS BIGINT))), (2, make_array(1, 2)), (3, CAST(NULL AS BIGINT[]))) t(id, l)";
+        assert_eq!(texts(&format!("SELECT id FROM {rows} ORDER BY pondra_order_key(l) DESC NULLS LAST")), ["1", "2", "3"]);
+        assert_eq!(texts("SELECT count(DISTINCT pondra_order_key(d)) FROM (VALUES (0.0::double), (-0.0::double), ('NaN'::double), (-('NaN'::double))) t(d)"), ["2"]);
+    }
+
+    #[test]
+    fn the_greatest_and_the_least_pass_over_nulls_and_keep_the_first_of_equals() {
+        let of = |f: &str| texts(&format!("SELECT {f}(a, b, c) FROM (VALUES (INTERVAL '1 day', INTERVAL '25 hours', INTERVAL '24 hours'), (NULL, INTERVAL '30 days', INTERVAL '1 month'), (NULL, NULL, NULL)) t(a, b, c)"));
+        assert_eq!(of("best"), ["25 hours", "30 days", ""]);
+        assert_eq!(of("least_of"), ["1 days", "30 days", ""]);
+        assert_eq!(texts("SELECT best(make_array(1, 2), make_array(1, CAST(NULL AS BIGINT)))"), ["[1, ]"]);
     }
 }

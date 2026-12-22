@@ -6,36 +6,29 @@
 use crate::interval_math::span;
 use crate::order_keys::{keyed, keys, one_nan};
 use datafusion::arrow::array::{new_null_array, Array, ArrayAccessor, ArrayRef, AsArray, BooleanArray, PrimitiveArray, UInt32Array};
-use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::arrow::compute::{cast, nullif, take};
+use datafusion::arrow::compute::{cast, nullif, take, SortOptions};
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Float16Type, Float32Type, Float64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit};
 use datafusion::arrow::row::{RowConverter, SortField};
-use datafusion::arrow::compute::SortOptions;
 use datafusion::common::{Result, ScalarValue};
 use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
 use datafusion::logical_expr::function::AccumulatorArgs;
-use datafusion::logical_expr::StatisticsArgs;
-use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, EmitTo, GroupsAccumulator, ReversedUDAF, Signature};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
-use datafusion::logical_expr::SetMonotonicity;
+use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, EmitTo, GroupsAccumulator, ReversedUDAF, SetMonotonicity, Signature, StatisticsArgs};
 use datafusion::physical_expr::NullState;
 use std::collections::VecDeque;
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
-/// `max(x)`, ordered as SQL orders it (the module's doc). Name `max`.
-pub fn max() -> AggregateUDF {
-    AggregateUDF::from(Extreme { inner: max_udaf(), desc: true })
-}
+/// `max(x)`, ordered as SQL orders it (the module's doc), under the name `name`.
+pub fn max(name: &'static str) -> AggregateUDF { AggregateUDF::from(Extreme { name, inner: max_udaf(), desc: true }) }
 
-/// `min(x)`, ordered as SQL orders it (the module's doc). Name `min`.
-pub fn min() -> AggregateUDF {
-    AggregateUDF::from(Extreme { inner: min_udaf(), desc: false })
-}
+/// `min(x)`, ordered as SQL orders it (the module's doc), under the name `name`.
+pub fn min(name: &'static str) -> AggregateUDF { AggregateUDF::from(Extreme { name, inner: min_udaf(), desc: false }) }
 
 /// DataFusion's `max` (`desc`) or `min`, with the types whose order differs taken over.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Extreme {
+    name: &'static str,
     inner: Arc<AggregateUDF>,
     desc: bool,
 }
@@ -70,7 +63,7 @@ where
 
 impl AggregateUDFImpl for Extreme {
     fn name(&self) -> &str {
-        if self.desc { "max" } else { "min" }
+        self.name
     }
 
     fn signature(&self) -> &Signature {
@@ -511,6 +504,7 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{Float64Array, ListArray};
     use datafusion::arrow::datatypes::{Field, Float64Type, Int64Type};
+    use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
     /// DataFusion's collect needs a Tokio runtime.
@@ -520,8 +514,8 @@ mod tests {
 
     fn ctx() -> SessionContext {
         let ctx = SessionContext::new();
-        ctx.register_udaf(max());
-        ctx.register_udaf(min());
+        ctx.register_udaf(max("max"));
+        ctx.register_udaf(min("min"));
         ctx
     }
 
@@ -574,8 +568,8 @@ mod tests {
     #[test]
     fn floats_with_nans_and_infinities_per_group_over_three_batches_and_four_partitions() {
         let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
-        ctx.register_udaf(max());
-        ctx.register_udaf(min());
+        ctx.register_udaf(max("max"));
+        ctx.register_udaf(min("min"));
         let batch = |vs: &str| format!("select * from (values {vs}) as t(g, v)");
         let sql = format!(
             "select g, max(v), min(v), count(*) from ({} union all {} union all {}) as u group by g order by g",

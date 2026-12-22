@@ -27,8 +27,8 @@ pub fn violated(name: &str, columns: &[String], key: String) -> anyhow::Error {
 /// time, as a hash join hashes its keys, and only rows of one hash are compared (`hashed`); a type
 /// that can't be hashed or compared so, or two values sharing a 64-bit hash, goes the exact way.
 pub fn twice(new: &RecordBatch, columns: &[String], key: &[String]) -> Result<Option<String>> {
-    // (-0.0 as 0.0, the one value `=` makes them: `zeros_in::zeroed`)
-    let pick = |names: &[String]| names.iter().map(|c| new.column_by_name(c).map(crate::zeros_in::zeroed).ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>();
+    // (-0.0 as 0.0, the one value `=` makes them: `order_keys::zeroed`)
+    let pick = |names: &[String]| names.iter().map(|c| new.column_by_name(c).map(crate::order_keys::zeroed).ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>();
     let (values, keys) = (pick(columns)?, pick(key)?);
     hashed(&values, &keys).or_else(|_| exactly(&values, &keys))
 }
@@ -94,7 +94,7 @@ fn exactly(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::ar
 /// key in one change keep the key's new row.
 pub fn absent(of: &RecordBatch, among: &RecordBatch, key: &[String]) -> Result<datafusion::arrow::array::BooleanArray> {
     use datafusion::arrow::row::{RowConverter, SortField};
-    let columns = |b: &RecordBatch| key.iter().map(|c| b.column_by_name(c).map(crate::zeros_in::zeroed).ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>();
+    let columns = |b: &RecordBatch| key.iter().map(|c| b.column_by_name(c).map(crate::order_keys::zeroed).ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>();
     let mine = columns(of)?; // (-0.0 as 0.0, as in `twice`)
     let converter = RowConverter::new(mine.iter().map(|a| SortField::new(a.data_type().clone())).collect())?;
     let theirs = columns(among)?.iter().zip(&mine).map(|(a, m)| datafusion::arrow::compute::cast(a, m.data_type())).collect::<std::result::Result<Vec<_>, _>>()?;

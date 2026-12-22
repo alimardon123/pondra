@@ -48,7 +48,7 @@ pub use pondra_base::column;
 pub use pondra_base::memo;
 use pondra_base::walk;
 use pondra_base::grouping;
-use pondra_base::{array_query, interval_math, named_windows, row_values};
+use pondra_base::{array_query, extremes, interval_math, named_windows, order_keys, row_values};
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
@@ -167,6 +167,7 @@ mod in_turn;
 mod few_groups;
 mod struct_nulls;
 mod zeros_in;
+mod sql_order;
 mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)
