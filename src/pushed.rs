@@ -105,10 +105,8 @@ pub(crate) fn open(plan: &LogicalPlan) -> Result<Vec<(Column, FieldRef)>> {
             })
         })?;
         if let LogicalPlan::Join(j) = plan {
-            if let Some(s) = lateral(&j.right) {
-                walk(&j.left, inside, out)?;
-                return inner(s, plan, inside, out);
-            }
+            walk(&j.left, inside, out)?;
+            return inner(&j.right, plan, inside, out); // (a LATERAL, or a subquery inside it, may read the left side)
         }
         plan.inputs().into_iter().try_for_each(|i| walk(i, inside, out))
     }
@@ -324,6 +322,7 @@ impl Rows<'_> {
                 let exprs = self.named(&pr.expr, &p.keys)?.into_iter().chain(p.carried()).collect();
                 Pushed { plan: project(p.plan, exprs)?, empty, ..p }
             }
+            LogicalPlan::Subquery(s) => return self.push(&s.subquery), // (a FROM's one item that is a function's rows)
             LogicalPlan::SubqueryAlias(a) => {
                 let p = below!(&a.input);
                 let own = |c: &Column| Column::new(Some(a.alias.clone()), c.name.clone());
@@ -624,7 +623,9 @@ impl Rows<'_> {
             return Ok(p);
         }
         let named = name(self.names, "row");
-        let number = row_number().partition_by(p.key_columns()).order_by(p.order.clone()).build()?.alias(&named);
+        let number = row_number().partition_by(p.key_columns());
+        // (an ORDER BY of nothing is another frame than none)
+        let number = if p.order.is_empty() { number.build()? } else { number.order_by(p.order.clone()).build()? }.alias(&named);
         let plan = LogicalPlan::Window(Window::try_new(vec![number], Arc::new(p.plan))?);
         let row = || Expr::Column(Column::new_unqualified(&named));
         let mut by = vec![];

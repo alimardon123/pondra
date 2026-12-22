@@ -15,17 +15,18 @@ use std::sync::Arc;
 
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, JoinType, Result};
+use datafusion::common::{not_impl_err, Column, DFSchema, JoinType, Result};
 use datafusion::functions_aggregate::expr_fn::{bool_or, count};
 use datafusion::logical_expr::expr::{InSubquery, SetQuantifier};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::logical_plan::{Distinct, FetchType, Join, SkipType};
+use datafusion::logical_expr::logical_plan::{Distinct, FetchType, Join, SkipType, Sort};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction};
-use datafusion::logical_expr::{lit, not, when, BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator, Subquery, Volatility};
+use datafusion::logical_expr::{lit, not, when, BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator, Subquery};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 
 use crate::optimize::{any_expr, any_step, Looks};
 use crate::pushed::{join, lateral, matched, name, open, or_empty, project, subquery, Names, Pushed, Rows};
+use crate::steady::steady;
 
 /// The analyzer rule. Runs before type coercion, so what it writes is typed as the planner's own is, and after `OneRow`,
 /// which gives one row to a scalar subquery that may have more.
@@ -79,8 +80,17 @@ enum Asks {
 /// `p` with its subqueries that are this rule's gone; None where it has none, or one that stays as it was.
 fn step(p: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
     if let LogicalPlan::Join(j) = p {
-        if let Some(s) = lateral(&j.right) {
-            return if stock(Asks::Lateral, s, j.left.schema())? { Ok(None) } else { beside(j, s, names) };
+        // (the planner marks one whose own steps read the left side, not one that a subquery inside it reads it in alone)
+        let marked = lateral(&j.right);
+        let s = marked.unwrap_or(&j.right);
+        if marked.is_some() || open(s)?.iter().any(|(c, _)| j.left.schema().has_column(c)) {
+            return if marked.is_some() && stock(Asks::Lateral, s, j.left.schema())? { Ok(None) } else { beside(j, s, names) };
+        }
+    }
+    if let LogicalPlan::Sort(s) = p {
+        if let Some(wider) = reaching(s)? {
+            let sorted = step(&wider, names)?.unwrap_or(wider);
+            return only(sorted, p.schema()).map(Some);
         }
     }
     let scope: Vec<&DFSchema> = p.inputs().iter().map(|i| i.schema().as_ref()).collect();
@@ -96,6 +106,27 @@ fn step(p: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
         LogicalPlan::Join(j) => joined(j, names),
         _ => valued(p, names),
     }
+}
+
+/// `s` over the columns its subqueries read that the select list under it leaves out, where that list's own rows have them:
+/// `SELECT x FROM t ORDER BY (SELECT … t.k …)` (the planner reaches past a select list for a sort's own columns alone).
+fn reaching(s: &Sort) -> Result<Option<LogicalPlan>> {
+    let LogicalPlan::Projection(list) = s.input.as_ref() else { return Ok(None) };
+    let mut wants = vec![];
+    for o in &s.expr {
+        o.expr.apply(|e| {
+            if let Some(s) = subquery(e) {
+                wants.extend(open(s)?.into_iter().map(|(c, _)| c).filter(|c| !list.schema.has_column(c) && list.input.schema().has_column(c)));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    let wants: BTreeSet<Column> = wants.into_iter().collect();
+    if wants.is_empty() {
+        return Ok(None);
+    }
+    let wider = project(list.input.as_ref().clone(), list.expr.iter().cloned().chain(wants.into_iter().map(Expr::Column)).collect())?;
+    Ok(Some(LogicalPlan::Sort(Sort { input: Arc::new(wider), ..s.clone() })))
 }
 
 /// Whether `e` holds a subquery this rule takes, in a step whose inputs have `scope`. DataFusion takes none in a join's ON.
@@ -175,6 +206,9 @@ fn stock(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<bool> {
             LogicalPlan::SubqueryAlias(x) => {
                 let Some(below) = walk(&x.input, asks)? else { return Ok(None) };
                 // (the alias keeps the columns it had: one its input gained isn't seen past it)
+                if asks == Asks::Lateral && !below.cols.is_empty() {
+                    return Ok(None);
+                }
                 let has = x.input.schema();
                 let cols = below.cols.iter().map(|c| has.has_column(c).then(|| Column::new(Some(x.alias.clone()), &c.name))).collect::<Option<_>>();
                 cols.map(|cols| Below { cols, ..below })
@@ -221,19 +255,6 @@ fn single(plan: &LogicalPlan) -> bool {
     }
 }
 
-/// Whether `plan` gives the same rows each time it is read: `pushed` may read the outer rows more than once. (A `sum` of
-/// floats adds them in the order they come, and its last digit hangs on it.)
-fn steady(plan: &LogicalPlan) -> bool {
-    !any_step(plan, &mut |p| match p {
-        LogicalPlan::Limit(_) | LogicalPlan::Window(_) | LogicalPlan::Distinct(Distinct::On(_)) | LogicalPlan::RecursiveQuery(_) | LogicalPlan::Extension(_) => true,
-        LogicalPlan::Sort(s) => s.fetch.is_some(),
-        LogicalPlan::Aggregate(a) => a.aggr_expr.iter().zip(a.schema.fields().iter().skip(a.schema.fields().len() - a.aggr_expr.len())).any(|(e, f)| {
-            f.data_type().is_floating() || any_expr(p, &mut |e| matches!(e, Expr::AggregateFunction(f) if !f.func.order_sensitivity().is_insensitive())) || e.is_volatile()
-        }),
-        _ => any_expr(p, &mut |e| matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility == Volatility::Volatile)),
-    })
-}
-
 /// The outer rows for `s`, a subquery of a step that reads `base`.
 fn rows<'a>(s: &LogicalPlan, base: &'a LogicalPlan, names: &'a Names) -> Result<Rows<'a>> {
     let cols = open(s)?.into_iter().filter(|(c, _)| base.schema().has_column(c)).collect();
@@ -242,7 +263,19 @@ fn rows<'a>(s: &LogicalPlan, base: &'a LogicalPlan, names: &'a Names) -> Result<
 
 impl Rows<'_> {
     /// `push`, where the outer rows are the same each time it reads them.
-    fn once(&self, s: &LogicalPlan) -> Result<Option<Pushed>> { Ok(self.push(s)?.filter(|_| !self.again.get() || steady(self.base))) }
+    fn once(&self, s: &LogicalPlan) -> Result<Option<Pushed>> {
+        let p = self.push(s)?;
+        self.sure().map(|_| p)
+    }
+
+    /// Refuses outer rows that are read again and may be others then (`steady`): an answer could miss them.
+    fn sure(&self) -> Result<()> {
+        if !self.again.get() || steady(self.base, &self.cols.iter().map(|(c, _)| c.clone()).collect())? {
+            return Ok(());
+        }
+        let cols = self.cols.iter().map(|(c, _)| c.flat_name()).collect::<Vec<_>>().join(", ");
+        not_impl_err!("a subquery reads {cols} of rows that a LIMIT, a window function or a sum of floats may give otherwise each time they are read: order those rows by a column that tells them apart, or keep them in a table first")
+    }
 
     /// That an outer row's columns are `p`'s keys.
     fn mine(&self, p: &Pushed) -> Vec<Expr> { p.keys.iter().map(|(i, k)| matched(Expr::Column(self.cols[*i].0.clone()), Expr::Column(k.column.clone()), k.strict)).collect() }
@@ -528,9 +561,7 @@ fn beside(j: &Join, s: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan
     // (an ON may drop the row an aggregate has for no rows: it has to be there to be dropped)
     let on_all = matches!(j.filter, None | Some(Expr::Literal(datafusion::common::ScalarValue::Boolean(Some(true)), _)));
     let p = if j.join_type == JoinType::Left && !on_all { rows.whole(p)? } else { p };
-    if rows.again.get() && !steady(rows.base) {
-        return Ok(None);
-    }
+    rows.sure()?;
     let there = name(names, "there");
     let own = s.schema().columns().into_iter().zip(j.right.schema().iter()).map(|(c, (q, f))| Expr::Column(c).alias_qualified(q.cloned(), f.name()));
     let exprs = own.chain(p.key_columns()).chain(p.empty.iter().map(|_| lit(true).alias(&there))).collect();

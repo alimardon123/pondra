@@ -1,0 +1,1501 @@
+# Subqueries that read the outer row, of every shape, wherever one may stand: as a value, in EXISTS, IN, NOT IN, ANY and
+# ALL (NULLs on either side), and as a LATERAL's rows. `correlated::stock` tells those DataFusion answers from those Pondra
+# writes to run once; the answers are Postgres's
+statement ok
+CREATE TABLE ct (x INT, k INT, s TEXT)
+
+statement ok
+INSERT INTO ct VALUES (1, 10, 'a'), (2, 20, 'b'), (2, 20, 'b'), (3, 30, NULL), (4, NULL, 'd')
+
+statement ok
+CREATE TABLE cu (k INT, y INT, w TEXT)
+
+statement ok
+INSERT INTO cu VALUES (10, 1, 'p'), (10, 2, 'q'), (20, 2, 'p'), (20, 5, NULL), (30, NULL, 'r'), (40, 9, 'p')
+
+# The first of its rows in an order
+query IIBBBBB
+SELECT x, (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y DESC NULLS LAST LIMIT 1) AS v, EXISTS (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y DESC NULLS LAST LIMIT 1) AS e, x IN (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y DESC NULLS LAST LIMIT 1) AS i, x NOT IN (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y DESC NULLS LAST LIMIT 1) AS n, x > ANY (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y DESC NULLS LAST LIMIT 1) AS a, x <= ALL (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y DESC NULLS LAST LIMIT 1) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 5 true false true false true
+2 5 true false true false true
+3 NULL true NULL NULL NULL NULL
+4 NULL false false true false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y DESC NULLS LAST LIMIT 1) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y DESC NULLS LAST LIMIT 1) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y DESC NULLS LAST LIMIT 1) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y DESC NULLS LAST LIMIT 1) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+none 4
+not in 1
+not in 2
+not in 2
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y DESC NULLS LAST LIMIT 1) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 5
+2 5
+3 NULL
+4 NULL
+
+# The same, of rows it isn't equal to
+query IIBBBBB
+SELECT x, (SELECT y FROM cu u WHERE u.y <= t.x ORDER BY y DESC LIMIT 1) AS v, EXISTS (SELECT y FROM cu u WHERE u.y <= t.x ORDER BY y DESC LIMIT 1) AS e, x IN (SELECT y FROM cu u WHERE u.y <= t.x ORDER BY y DESC LIMIT 1) AS i, x NOT IN (SELECT y FROM cu u WHERE u.y <= t.x ORDER BY y DESC LIMIT 1) AS n, x > ANY (SELECT y FROM cu u WHERE u.y <= t.x ORDER BY y DESC LIMIT 1) AS a, x <= ALL (SELECT y FROM cu u WHERE u.y <= t.x ORDER BY y DESC LIMIT 1) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 2 true true false false true
+2 2 true true false false true
+3 2 true false true true false
+4 2 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT y FROM cu u WHERE u.y <= t.x ORDER BY y DESC LIMIT 1) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT y FROM cu u WHERE u.y <= t.x ORDER BY y DESC LIMIT 1) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT y FROM cu u WHERE u.y <= t.x ORDER BY y DESC LIMIT 1) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT y FROM cu u WHERE u.y <= t.x ORDER BY y DESC LIMIT 1) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+in 2
+in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT y FROM cu u WHERE u.y <= t.x ORDER BY y DESC LIMIT 1) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 2
+2 2
+3 2
+4 2
+
+# The second
+query IIBBBBB
+SELECT x, (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y LIMIT 1 OFFSET 1) AS v, EXISTS (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y LIMIT 1 OFFSET 1) AS e, x IN (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y LIMIT 1 OFFSET 1) AS i, x NOT IN (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y LIMIT 1 OFFSET 1) AS n, x > ANY (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y LIMIT 1 OFFSET 1) AS a, x <= ALL (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y LIMIT 1 OFFSET 1) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 5 true false true false true
+2 5 true false true false true
+3 NULL false false true false true
+4 NULL false false true false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y LIMIT 1 OFFSET 1) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y LIMIT 1 OFFSET 1) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y LIMIT 1 OFFSET 1) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y LIMIT 1 OFFSET 1) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+none 3
+none 4
+not in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y LIMIT 1 OFFSET 1) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 5
+2 5
+3 NULL
+4 NULL
+
+# None of them
+query IIBBBBB
+SELECT x, (SELECT y FROM cu u WHERE u.k = t.k LIMIT 0) AS v, EXISTS (SELECT y FROM cu u WHERE u.k = t.k LIMIT 0) AS e, x IN (SELECT y FROM cu u WHERE u.k = t.k LIMIT 0) AS i, x NOT IN (SELECT y FROM cu u WHERE u.k = t.k LIMIT 0) AS n, x > ANY (SELECT y FROM cu u WHERE u.k = t.k LIMIT 0) AS a, x <= ALL (SELECT y FROM cu u WHERE u.k = t.k LIMIT 0) AS b FROM ct t ORDER BY 1
+----
+1 NULL false false true false true
+2 NULL false false true false true
+2 NULL false false true false true
+3 NULL false false true false true
+4 NULL false false true false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT y FROM cu u WHERE u.k = t.k LIMIT 0) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT y FROM cu u WHERE u.k = t.k LIMIT 0) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT y FROM cu u WHERE u.k = t.k LIMIT 0) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT y FROM cu u WHERE u.k = t.k LIMIT 0) ORDER BY 1, 2
+----
+none 1
+none 2
+none 2
+none 3
+none 4
+not in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT y FROM cu u WHERE u.k = t.k LIMIT 0) q(v) ON true ORDER BY 1, 2
+----
+1 NULL
+2 NULL
+2 NULL
+3 NULL
+4 NULL
+
+# An aggregate
+query IIBBBBB
+SELECT x, (SELECT max(y) FROM cu u WHERE u.k = t.k) AS v, EXISTS (SELECT max(y) FROM cu u WHERE u.k = t.k) AS e, x IN (SELECT max(y) FROM cu u WHERE u.k = t.k) AS i, x NOT IN (SELECT max(y) FROM cu u WHERE u.k = t.k) AS n, x > ANY (SELECT max(y) FROM cu u WHERE u.k = t.k) AS a, x <= ALL (SELECT max(y) FROM cu u WHERE u.k = t.k) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 5 true false true false true
+2 5 true false true false true
+3 NULL true NULL NULL NULL NULL
+4 NULL true NULL NULL NULL NULL
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT max(y) FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT max(y) FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT max(y) FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT max(y) FROM cu u WHERE u.k = t.k) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+not in 1
+not in 2
+not in 2
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT max(y) FROM cu u WHERE u.k = t.k) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 5
+2 5
+3 NULL
+4 NULL
+
+# Of rows by another comparison
+query IIBBBBB
+SELECT x, (SELECT max(y) FROM cu u WHERE u.y < t.x) AS v, EXISTS (SELECT max(y) FROM cu u WHERE u.y < t.x) AS e, x IN (SELECT max(y) FROM cu u WHERE u.y < t.x) AS i, x NOT IN (SELECT max(y) FROM cu u WHERE u.y < t.x) AS n, x > ANY (SELECT max(y) FROM cu u WHERE u.y < t.x) AS a, x <= ALL (SELECT max(y) FROM cu u WHERE u.y < t.x) AS b FROM ct t ORDER BY 1
+----
+1 NULL true NULL NULL NULL NULL
+2 1 true false true true false
+2 1 true false true true false
+3 2 true false true true false
+4 2 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT max(y) FROM cu u WHERE u.y < t.x) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT max(y) FROM cu u WHERE u.y < t.x) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT max(y) FROM cu u WHERE u.y < t.x) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT max(y) FROM cu u WHERE u.y < t.x) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT max(y) FROM cu u WHERE u.y < t.x) q(v) ON true ORDER BY 1, 2
+----
+1 NULL
+2 1
+2 1
+3 2
+4 2
+
+# A count, 0 where no row is
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM cu u WHERE u.k = t.k) AS v, EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k) AS e, x IN (SELECT count(*) FROM cu u WHERE u.k = t.k) AS i, x NOT IN (SELECT count(*) FROM cu u WHERE u.k = t.k) AS n, x > ANY (SELECT count(*) FROM cu u WHERE u.k = t.k) AS a, x <= ALL (SELECT count(*) FROM cu u WHERE u.k = t.k) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 2 true true false false true
+2 2 true true false false true
+3 1 true false true true false
+4 0 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM cu u WHERE u.k = t.k) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 2
+in 2
+not in 1
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM cu u WHERE u.k = t.k) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 2
+2 2
+3 1
+4 0
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM cu u WHERE u.y < t.x) AS v, EXISTS (SELECT count(*) FROM cu u WHERE u.y < t.x) AS e, x IN (SELECT count(*) FROM cu u WHERE u.y < t.x) AS i, x NOT IN (SELECT count(*) FROM cu u WHERE u.y < t.x) AS n, x > ANY (SELECT count(*) FROM cu u WHERE u.y < t.x) AS a, x <= ALL (SELECT count(*) FROM cu u WHERE u.y < t.x) AS b FROM ct t ORDER BY 1
+----
+1 0 true false true true false
+2 1 true false true true false
+2 1 true false true true false
+3 3 true true false false true
+4 3 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM cu u WHERE u.y < t.x) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM cu u WHERE u.y < t.x) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM cu u WHERE u.y < t.x) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM cu u WHERE u.y < t.x) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 3
+not in 1
+not in 2
+not in 2
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM cu u WHERE u.y < t.x) q(v) ON true ORDER BY 1, 2
+----
+1 0
+2 1
+2 1
+3 3
+4 3
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM cu u WHERE u.k = t.k OR u.y = t.x) AS v, EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k OR u.y = t.x) AS e, x IN (SELECT count(*) FROM cu u WHERE u.k = t.k OR u.y = t.x) AS i, x NOT IN (SELECT count(*) FROM cu u WHERE u.k = t.k OR u.y = t.x) AS n, x > ANY (SELECT count(*) FROM cu u WHERE u.k = t.k OR u.y = t.x) AS a, x <= ALL (SELECT count(*) FROM cu u WHERE u.k = t.k OR u.y = t.x) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 3 true false true false true
+2 3 true false true false true
+3 1 true false true true false
+4 0 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k OR u.y = t.x) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k OR u.y = t.x) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM cu u WHERE u.k = t.k OR u.y = t.x) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM cu u WHERE u.k = t.k OR u.y = t.x) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+not in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM cu u WHERE u.k = t.k OR u.y = t.x) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 3
+2 3
+3 1
+4 0
+
+# A HAVING, of the subquery's own and of the outer row
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) > 1) AS v, EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) > 1) AS e, x IN (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) > 1) AS i, x NOT IN (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) > 1) AS n, x > ANY (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) > 1) AS a, x <= ALL (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) > 1) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 2 true true false false true
+2 2 true true false false true
+3 NULL false false true false true
+4 NULL false false true false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) > 1) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) > 1) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) > 1) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) > 1) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+in 2
+in 2
+none 3
+none 4
+not in 1
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) > 1) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 2
+2 2
+3 NULL
+4 NULL
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) = 0) AS v, EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) = 0) AS e, x IN (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) = 0) AS i, x NOT IN (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) = 0) AS n, x > ANY (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) = 0) AS a, x <= ALL (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) = 0) AS b FROM ct t ORDER BY 1
+----
+1 NULL false false true false true
+2 NULL false false true false true
+2 NULL false false true false true
+3 NULL false false true false true
+4 0 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) = 0) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) = 0) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) = 0) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) = 0) ORDER BY 1, 2
+----
+exists 4
+none 1
+none 2
+none 2
+none 3
+not in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) = 0) q(v) ON true ORDER BY 1, 2
+----
+1 NULL
+2 NULL
+2 NULL
+3 NULL
+4 0
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) >= t.x) AS v, EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) >= t.x) AS e, x IN (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) >= t.x) AS i, x NOT IN (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) >= t.x) AS n, x > ANY (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) >= t.x) AS a, x <= ALL (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) >= t.x) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 2 true true false false true
+2 2 true true false false true
+3 NULL false false true false true
+4 NULL false false true false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) >= t.x) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) >= t.x) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) >= t.x) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) >= t.x) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+in 2
+in 2
+none 3
+none 4
+not in 1
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM cu u WHERE u.k = t.k HAVING count(*) >= t.x) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 2
+2 2
+3 NULL
+4 NULL
+
+# Grouped, and an aggregate of that
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM cu u WHERE u.k = t.k GROUP BY w ORDER BY 1 LIMIT 1) AS v, EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k GROUP BY w ORDER BY 1 LIMIT 1) AS e, x IN (SELECT count(*) FROM cu u WHERE u.k = t.k GROUP BY w ORDER BY 1 LIMIT 1) AS i, x NOT IN (SELECT count(*) FROM cu u WHERE u.k = t.k GROUP BY w ORDER BY 1 LIMIT 1) AS n, x > ANY (SELECT count(*) FROM cu u WHERE u.k = t.k GROUP BY w ORDER BY 1 LIMIT 1) AS a, x <= ALL (SELECT count(*) FROM cu u WHERE u.k = t.k GROUP BY w ORDER BY 1 LIMIT 1) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 1 true false true true false
+2 1 true false true true false
+3 1 true false true true false
+4 NULL false false true false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k GROUP BY w ORDER BY 1 LIMIT 1) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM cu u WHERE u.k = t.k GROUP BY w ORDER BY 1 LIMIT 1) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM cu u WHERE u.k = t.k GROUP BY w ORDER BY 1 LIMIT 1) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM cu u WHERE u.k = t.k GROUP BY w ORDER BY 1 LIMIT 1) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+in 1
+none 4
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM cu u WHERE u.k = t.k GROUP BY w ORDER BY 1 LIMIT 1) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 1
+2 1
+3 1
+4 NULL
+
+query IIBBBBB
+SELECT x, (SELECT max(n) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k GROUP BY w) g) AS v, EXISTS (SELECT max(n) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k GROUP BY w) g) AS e, x IN (SELECT max(n) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k GROUP BY w) g) AS i, x NOT IN (SELECT max(n) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k GROUP BY w) g) AS n, x > ANY (SELECT max(n) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k GROUP BY w) g) AS a, x <= ALL (SELECT max(n) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k GROUP BY w) g) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 1 true false true true false
+2 1 true false true true false
+3 1 true false true true false
+4 NULL true NULL NULL NULL NULL
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT max(n) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k GROUP BY w) g) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT max(n) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k GROUP BY w) g) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT max(n) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k GROUP BY w) g) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT max(n) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k GROUP BY w) g) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+not in 2
+not in 2
+not in 3
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT max(n) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k GROUP BY w) g) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 1
+2 1
+3 1
+4 NULL
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k) g) AS v, EXISTS (SELECT count(*) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k) g) AS e, x IN (SELECT count(*) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k) g) AS i, x NOT IN (SELECT count(*) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k) g) AS n, x > ANY (SELECT count(*) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k) g) AS a, x <= ALL (SELECT count(*) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k) g) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 1 true false true true false
+2 1 true false true true false
+3 1 true false true true false
+4 1 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k) g) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k) g) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k) g) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k) g) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM (SELECT count(*) AS n FROM cu u WHERE u.k = t.k) g) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 1
+2 1
+3 1
+4 1
+
+# Matched by an expression
+query IIBBBBB
+SELECT x, (SELECT max(y) FROM cu u WHERE abs(u.k) = t.k) AS v, EXISTS (SELECT max(y) FROM cu u WHERE abs(u.k) = t.k) AS e, x IN (SELECT max(y) FROM cu u WHERE abs(u.k) = t.k) AS i, x NOT IN (SELECT max(y) FROM cu u WHERE abs(u.k) = t.k) AS n, x > ANY (SELECT max(y) FROM cu u WHERE abs(u.k) = t.k) AS a, x <= ALL (SELECT max(y) FROM cu u WHERE abs(u.k) = t.k) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 5 true false true false true
+2 5 true false true false true
+3 NULL true NULL NULL NULL NULL
+4 NULL true NULL NULL NULL NULL
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT max(y) FROM cu u WHERE abs(u.k) = t.k) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT max(y) FROM cu u WHERE abs(u.k) = t.k) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT max(y) FROM cu u WHERE abs(u.k) = t.k) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT max(y) FROM cu u WHERE abs(u.k) = t.k) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+not in 1
+not in 2
+not in 2
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT max(y) FROM cu u WHERE abs(u.k) = t.k) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 5
+2 5
+3 NULL
+4 NULL
+
+# The outer row read outside a WHERE
+query IIBBBBB
+SELECT x, (SELECT t.x + max(y) FROM cu u) AS v, EXISTS (SELECT t.x + max(y) FROM cu u) AS e, x IN (SELECT t.x + max(y) FROM cu u) AS i, x NOT IN (SELECT t.x + max(y) FROM cu u) AS n, x > ANY (SELECT t.x + max(y) FROM cu u) AS a, x <= ALL (SELECT t.x + max(y) FROM cu u) AS b FROM ct t ORDER BY 1
+----
+1 10 true false true false true
+2 11 true false true false true
+2 11 true false true false true
+3 12 true false true false true
+4 13 true false true false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT t.x + max(y) FROM cu u) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT t.x + max(y) FROM cu u) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT t.x + max(y) FROM cu u) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT t.x + max(y) FROM cu u) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+not in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT t.x + max(y) FROM cu u) q(v) ON true ORDER BY 1, 2
+----
+1 10
+2 11
+2 11
+3 12
+4 13
+
+# DISTINCT
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM (SELECT DISTINCT y FROM cu u WHERE u.y <= t.x) d) AS v, EXISTS (SELECT count(*) FROM (SELECT DISTINCT y FROM cu u WHERE u.y <= t.x) d) AS e, x IN (SELECT count(*) FROM (SELECT DISTINCT y FROM cu u WHERE u.y <= t.x) d) AS i, x NOT IN (SELECT count(*) FROM (SELECT DISTINCT y FROM cu u WHERE u.y <= t.x) d) AS n, x > ANY (SELECT count(*) FROM (SELECT DISTINCT y FROM cu u WHERE u.y <= t.x) d) AS a, x <= ALL (SELECT count(*) FROM (SELECT DISTINCT y FROM cu u WHERE u.y <= t.x) d) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 2 true true false false true
+2 2 true true false false true
+3 2 true false true true false
+4 2 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM (SELECT DISTINCT y FROM cu u WHERE u.y <= t.x) d) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM (SELECT DISTINCT y FROM cu u WHERE u.y <= t.x) d) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM (SELECT DISTINCT y FROM cu u WHERE u.y <= t.x) d) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM (SELECT DISTINCT y FROM cu u WHERE u.y <= t.x) d) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+in 2
+in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM (SELECT DISTINCT y FROM cu u WHERE u.y <= t.x) d) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 2
+2 2
+3 2
+4 2
+
+# A window over its rows
+query IIBBBBB
+SELECT x, (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.k = t.k) q) AS v, EXISTS (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.k = t.k) q) AS e, x IN (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.k = t.k) q) AS i, x NOT IN (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.k = t.k) q) AS n, x > ANY (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.k = t.k) q) AS a, x <= ALL (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.k = t.k) q) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 2 true true false false true
+2 2 true true false false true
+3 1 true false true true false
+4 NULL true NULL NULL NULL NULL
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.k = t.k) q) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.k = t.k) q) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.k = t.k) q) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.k = t.k) q) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 2
+in 2
+not in 1
+not in 3
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.k = t.k) q) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 2
+2 2
+3 1
+4 NULL
+
+query IIBBBBB
+SELECT x, (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.y <= t.x) q) AS v, EXISTS (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.y <= t.x) q) AS e, x IN (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.y <= t.x) q) AS i, x NOT IN (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.y <= t.x) q) AS n, x > ANY (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.y <= t.x) q) AS a, x <= ALL (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.y <= t.x) q) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 3 true false true false true
+2 3 true false true false true
+3 3 true true false false true
+4 3 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.y <= t.x) q) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.y <= t.x) q) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.y <= t.x) q) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.y <= t.x) q) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+in 3
+not in 2
+not in 2
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY y) AS r FROM cu u WHERE u.y <= t.x) q) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 3
+2 3
+3 3
+4 3
+
+# Joins inside, whose sides read the outer row
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM cu u LEFT JOIN (SELECT 1 AS a, z.k AS zk FROM (VALUES (10), (20)) z(k) WHERE z.k = t.k) j ON j.zk = u.k WHERE u.y > 1 AND j.a IS NULL) AS v, EXISTS (SELECT count(*) FROM cu u LEFT JOIN (SELECT 1 AS a, z.k AS zk FROM (VALUES (10), (20)) z(k) WHERE z.k = t.k) j ON j.zk = u.k WHERE u.y > 1 AND j.a IS NULL) AS e, x IN (SELECT count(*) FROM cu u LEFT JOIN (SELECT 1 AS a, z.k AS zk FROM (VALUES (10), (20)) z(k) WHERE z.k = t.k) j ON j.zk = u.k WHERE u.y > 1 AND j.a IS NULL) AS i, x NOT IN (SELECT count(*) FROM cu u LEFT JOIN (SELECT 1 AS a, z.k AS zk FROM (VALUES (10), (20)) z(k) WHERE z.k = t.k) j ON j.zk = u.k WHERE u.y > 1 AND j.a IS NULL) AS n, x > ANY (SELECT count(*) FROM cu u LEFT JOIN (SELECT 1 AS a, z.k AS zk FROM (VALUES (10), (20)) z(k) WHERE z.k = t.k) j ON j.zk = u.k WHERE u.y > 1 AND j.a IS NULL) AS a, x <= ALL (SELECT count(*) FROM cu u LEFT JOIN (SELECT 1 AS a, z.k AS zk FROM (VALUES (10), (20)) z(k) WHERE z.k = t.k) j ON j.zk = u.k WHERE u.y > 1 AND j.a IS NULL) AS b FROM ct t ORDER BY 1
+----
+1 3 true false true false true
+2 2 true true false false true
+2 2 true true false false true
+3 4 true false true false true
+4 4 true true false false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM cu u LEFT JOIN (SELECT 1 AS a, z.k AS zk FROM (VALUES (10), (20)) z(k) WHERE z.k = t.k) j ON j.zk = u.k WHERE u.y > 1 AND j.a IS NULL) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM cu u LEFT JOIN (SELECT 1 AS a, z.k AS zk FROM (VALUES (10), (20)) z(k) WHERE z.k = t.k) j ON j.zk = u.k WHERE u.y > 1 AND j.a IS NULL) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM cu u LEFT JOIN (SELECT 1 AS a, z.k AS zk FROM (VALUES (10), (20)) z(k) WHERE z.k = t.k) j ON j.zk = u.k WHERE u.y > 1 AND j.a IS NULL) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM cu u LEFT JOIN (SELECT 1 AS a, z.k AS zk FROM (VALUES (10), (20)) z(k) WHERE z.k = t.k) j ON j.zk = u.k WHERE u.y > 1 AND j.a IS NULL) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 2
+in 2
+in 4
+not in 1
+not in 3
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM cu u LEFT JOIN (SELECT 1 AS a, z.k AS zk FROM (VALUES (10), (20)) z(k) WHERE z.k = t.k) j ON j.zk = u.k WHERE u.y > 1 AND j.a IS NULL) q(v) ON true ORDER BY 1, 2
+----
+1 3
+2 2
+2 2
+3 4
+4 4
+
+query IIBBBBB
+SELECT x, (SELECT count(v.b) FROM (SELECT * FROM cu u WHERE u.k = t.k) l LEFT JOIN (VALUES (2, 7)) v(a, b) ON v.a = l.y) AS v, EXISTS (SELECT count(v.b) FROM (SELECT * FROM cu u WHERE u.k = t.k) l LEFT JOIN (VALUES (2, 7)) v(a, b) ON v.a = l.y) AS e, x IN (SELECT count(v.b) FROM (SELECT * FROM cu u WHERE u.k = t.k) l LEFT JOIN (VALUES (2, 7)) v(a, b) ON v.a = l.y) AS i, x NOT IN (SELECT count(v.b) FROM (SELECT * FROM cu u WHERE u.k = t.k) l LEFT JOIN (VALUES (2, 7)) v(a, b) ON v.a = l.y) AS n, x > ANY (SELECT count(v.b) FROM (SELECT * FROM cu u WHERE u.k = t.k) l LEFT JOIN (VALUES (2, 7)) v(a, b) ON v.a = l.y) AS a, x <= ALL (SELECT count(v.b) FROM (SELECT * FROM cu u WHERE u.k = t.k) l LEFT JOIN (VALUES (2, 7)) v(a, b) ON v.a = l.y) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 1 true false true true false
+2 1 true false true true false
+3 0 true false true true false
+4 0 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(v.b) FROM (SELECT * FROM cu u WHERE u.k = t.k) l LEFT JOIN (VALUES (2, 7)) v(a, b) ON v.a = l.y) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(v.b) FROM (SELECT * FROM cu u WHERE u.k = t.k) l LEFT JOIN (VALUES (2, 7)) v(a, b) ON v.a = l.y) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(v.b) FROM (SELECT * FROM cu u WHERE u.k = t.k) l LEFT JOIN (VALUES (2, 7)) v(a, b) ON v.a = l.y) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(v.b) FROM (SELECT * FROM cu u WHERE u.k = t.k) l LEFT JOIN (VALUES (2, 7)) v(a, b) ON v.a = l.y) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(v.b) FROM (SELECT * FROM cu u WHERE u.k = t.k) l LEFT JOIN (VALUES (2, 7)) v(a, b) ON v.a = l.y) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 1
+2 1
+3 0
+4 0
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM cu u JOIN (VALUES (1, 1), (2, 2), (3, 2)) v(a, b) ON v.b = u.y AND v.a <= t.x WHERE u.k = t.k) AS v, EXISTS (SELECT count(*) FROM cu u JOIN (VALUES (1, 1), (2, 2), (3, 2)) v(a, b) ON v.b = u.y AND v.a <= t.x WHERE u.k = t.k) AS e, x IN (SELECT count(*) FROM cu u JOIN (VALUES (1, 1), (2, 2), (3, 2)) v(a, b) ON v.b = u.y AND v.a <= t.x WHERE u.k = t.k) AS i, x NOT IN (SELECT count(*) FROM cu u JOIN (VALUES (1, 1), (2, 2), (3, 2)) v(a, b) ON v.b = u.y AND v.a <= t.x WHERE u.k = t.k) AS n, x > ANY (SELECT count(*) FROM cu u JOIN (VALUES (1, 1), (2, 2), (3, 2)) v(a, b) ON v.b = u.y AND v.a <= t.x WHERE u.k = t.k) AS a, x <= ALL (SELECT count(*) FROM cu u JOIN (VALUES (1, 1), (2, 2), (3, 2)) v(a, b) ON v.b = u.y AND v.a <= t.x WHERE u.k = t.k) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 1 true false true true false
+2 1 true false true true false
+3 0 true false true true false
+4 0 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM cu u JOIN (VALUES (1, 1), (2, 2), (3, 2)) v(a, b) ON v.b = u.y AND v.a <= t.x WHERE u.k = t.k) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM cu u JOIN (VALUES (1, 1), (2, 2), (3, 2)) v(a, b) ON v.b = u.y AND v.a <= t.x WHERE u.k = t.k) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM cu u JOIN (VALUES (1, 1), (2, 2), (3, 2)) v(a, b) ON v.b = u.y AND v.a <= t.x WHERE u.k = t.k) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM cu u JOIN (VALUES (1, 1), (2, 2), (3, 2)) v(a, b) ON v.b = u.y AND v.a <= t.x WHERE u.k = t.k) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM cu u JOIN (VALUES (1, 1), (2, 2), (3, 2)) v(a, b) ON v.b = u.y AND v.a <= t.x WHERE u.k = t.k) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 1
+2 1
+3 0
+4 0
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM (SELECT * FROM cu u WHERE u.k = t.k) l JOIN (SELECT * FROM (VALUES (1), (2), (3)) v(a) WHERE v.a <= t.x) r ON r.a = l.y) AS v, EXISTS (SELECT count(*) FROM (SELECT * FROM cu u WHERE u.k = t.k) l JOIN (SELECT * FROM (VALUES (1), (2), (3)) v(a) WHERE v.a <= t.x) r ON r.a = l.y) AS e, x IN (SELECT count(*) FROM (SELECT * FROM cu u WHERE u.k = t.k) l JOIN (SELECT * FROM (VALUES (1), (2), (3)) v(a) WHERE v.a <= t.x) r ON r.a = l.y) AS i, x NOT IN (SELECT count(*) FROM (SELECT * FROM cu u WHERE u.k = t.k) l JOIN (SELECT * FROM (VALUES (1), (2), (3)) v(a) WHERE v.a <= t.x) r ON r.a = l.y) AS n, x > ANY (SELECT count(*) FROM (SELECT * FROM cu u WHERE u.k = t.k) l JOIN (SELECT * FROM (VALUES (1), (2), (3)) v(a) WHERE v.a <= t.x) r ON r.a = l.y) AS a, x <= ALL (SELECT count(*) FROM (SELECT * FROM cu u WHERE u.k = t.k) l JOIN (SELECT * FROM (VALUES (1), (2), (3)) v(a) WHERE v.a <= t.x) r ON r.a = l.y) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 1 true false true true false
+2 1 true false true true false
+3 0 true false true true false
+4 0 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM (SELECT * FROM cu u WHERE u.k = t.k) l JOIN (SELECT * FROM (VALUES (1), (2), (3)) v(a) WHERE v.a <= t.x) r ON r.a = l.y) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM (SELECT * FROM cu u WHERE u.k = t.k) l JOIN (SELECT * FROM (VALUES (1), (2), (3)) v(a) WHERE v.a <= t.x) r ON r.a = l.y) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM (SELECT * FROM cu u WHERE u.k = t.k) l JOIN (SELECT * FROM (VALUES (1), (2), (3)) v(a) WHERE v.a <= t.x) r ON r.a = l.y) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM (SELECT * FROM cu u WHERE u.k = t.k) l JOIN (SELECT * FROM (VALUES (1), (2), (3)) v(a) WHERE v.a <= t.x) r ON r.a = l.y) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM (SELECT * FROM cu u WHERE u.k = t.k) l JOIN (SELECT * FROM (VALUES (1), (2), (3)) v(a) WHERE v.a <= t.x) r ON r.a = l.y) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 1
+2 1
+3 0
+4 0
+
+# Set operations and VALUES
+query IIBBBBB
+SELECT x, (SELECT max(v) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION ALL SELECT t.x) q) AS v, EXISTS (SELECT max(v) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION ALL SELECT t.x) q) AS e, x IN (SELECT max(v) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION ALL SELECT t.x) q) AS i, x NOT IN (SELECT max(v) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION ALL SELECT t.x) q) AS n, x > ANY (SELECT max(v) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION ALL SELECT t.x) q) AS a, x <= ALL (SELECT max(v) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION ALL SELECT t.x) q) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 5 true false true false true
+2 5 true false true false true
+3 3 true true false false true
+4 4 true true false false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT max(v) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION ALL SELECT t.x) q) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT max(v) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION ALL SELECT t.x) q) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT max(v) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION ALL SELECT t.x) q) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT max(v) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION ALL SELECT t.x) q) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 3
+in 4
+not in 1
+not in 2
+not in 2
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT max(v) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION ALL SELECT t.x) q) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 5
+2 5
+3 3
+4 4
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION SELECT t.x) q) AS v, EXISTS (SELECT count(*) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION SELECT t.x) q) AS e, x IN (SELECT count(*) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION SELECT t.x) q) AS i, x NOT IN (SELECT count(*) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION SELECT t.x) q) AS n, x > ANY (SELECT count(*) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION SELECT t.x) q) AS a, x <= ALL (SELECT count(*) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION SELECT t.x) q) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 2 true true false false true
+2 2 true true false false true
+3 2 true false true true false
+4 1 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION SELECT t.x) q) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION SELECT t.x) q) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION SELECT t.x) q) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION SELECT t.x) q) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 2
+in 2
+not in 1
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM (SELECT y AS v FROM cu u WHERE u.k = t.k UNION SELECT t.x) q) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 2
+2 2
+3 2
+4 1
+
+query IIBBBBB
+SELECT x, (SELECT max(v) FROM (VALUES (t.x), (t.k), (3)) q(v)) AS v, EXISTS (SELECT max(v) FROM (VALUES (t.x), (t.k), (3)) q(v)) AS e, x IN (SELECT max(v) FROM (VALUES (t.x), (t.k), (3)) q(v)) AS i, x NOT IN (SELECT max(v) FROM (VALUES (t.x), (t.k), (3)) q(v)) AS n, x > ANY (SELECT max(v) FROM (VALUES (t.x), (t.k), (3)) q(v)) AS a, x <= ALL (SELECT max(v) FROM (VALUES (t.x), (t.k), (3)) q(v)) AS b FROM ct t ORDER BY 1
+----
+1 10 true false true false true
+2 20 true false true false true
+2 20 true false true false true
+3 30 true false true false true
+4 4 true true false false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT max(v) FROM (VALUES (t.x), (t.k), (3)) q(v)) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT max(v) FROM (VALUES (t.x), (t.k), (3)) q(v)) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT max(v) FROM (VALUES (t.x), (t.k), (3)) q(v)) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT max(v) FROM (VALUES (t.x), (t.k), (3)) q(v)) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 4
+not in 1
+not in 2
+not in 2
+not in 3
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT max(v) FROM (VALUES (t.x), (t.k), (3)) q(v)) q(v) ON true ORDER BY 1, 2
+----
+1 10
+2 20
+2 20
+3 30
+4 4
+
+query IIBBBBB
+SELECT x, (SELECT t.x + 1) AS v, EXISTS (SELECT t.x + 1) AS e, x IN (SELECT t.x + 1) AS i, x NOT IN (SELECT t.x + 1) AS n, x > ANY (SELECT t.x + 1) AS a, x <= ALL (SELECT t.x + 1) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 3 true false true false true
+2 3 true false true false true
+3 4 true false true false true
+4 5 true false true false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT t.x + 1) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT t.x + 1) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT t.x + 1) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT t.x + 1) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+not in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT t.x + 1) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 3
+2 3
+3 4
+4 5
+
+query IIBBBBB
+SELECT x, (SELECT t.x WHERE t.x > 1) AS v, EXISTS (SELECT t.x WHERE t.x > 1) AS e, x IN (SELECT t.x WHERE t.x > 1) AS i, x NOT IN (SELECT t.x WHERE t.x > 1) AS n, x > ANY (SELECT t.x WHERE t.x > 1) AS a, x <= ALL (SELECT t.x WHERE t.x > 1) AS b FROM ct t ORDER BY 1
+----
+1 NULL false false true false true
+2 2 true true false false true
+2 2 true true false false true
+3 3 true true false false true
+4 4 true true false false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT t.x WHERE t.x > 1) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT t.x WHERE t.x > 1) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT t.x WHERE t.x > 1) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT t.x WHERE t.x > 1) ORDER BY 1, 2
+----
+exists 2
+exists 2
+exists 3
+exists 4
+in 2
+in 2
+in 3
+in 4
+none 1
+not in 1
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT t.x WHERE t.x > 1) q(v) ON true ORDER BY 1, 2
+----
+1 NULL
+2 2
+2 2
+3 3
+4 4
+
+# Subqueries inside subqueries, some of which read a row two queries out
+query IIBBBBB
+SELECT x, (SELECT max(y) FROM cu u WHERE u.k = t.k AND u.y >= (SELECT min(b) FROM (VALUES (10, 1), (20, 3)) v(a, b) WHERE v.a = u.k)) AS v, EXISTS (SELECT max(y) FROM cu u WHERE u.k = t.k AND u.y >= (SELECT min(b) FROM (VALUES (10, 1), (20, 3)) v(a, b) WHERE v.a = u.k)) AS e, x IN (SELECT max(y) FROM cu u WHERE u.k = t.k AND u.y >= (SELECT min(b) FROM (VALUES (10, 1), (20, 3)) v(a, b) WHERE v.a = u.k)) AS i, x NOT IN (SELECT max(y) FROM cu u WHERE u.k = t.k AND u.y >= (SELECT min(b) FROM (VALUES (10, 1), (20, 3)) v(a, b) WHERE v.a = u.k)) AS n, x > ANY (SELECT max(y) FROM cu u WHERE u.k = t.k AND u.y >= (SELECT min(b) FROM (VALUES (10, 1), (20, 3)) v(a, b) WHERE v.a = u.k)) AS a, x <= ALL (SELECT max(y) FROM cu u WHERE u.k = t.k AND u.y >= (SELECT min(b) FROM (VALUES (10, 1), (20, 3)) v(a, b) WHERE v.a = u.k)) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 5 true false true false true
+2 5 true false true false true
+3 NULL true NULL NULL NULL NULL
+4 NULL true NULL NULL NULL NULL
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT max(y) FROM cu u WHERE u.k = t.k AND u.y >= (SELECT min(b) FROM (VALUES (10, 1), (20, 3)) v(a, b) WHERE v.a = u.k)) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT max(y) FROM cu u WHERE u.k = t.k AND u.y >= (SELECT min(b) FROM (VALUES (10, 1), (20, 3)) v(a, b) WHERE v.a = u.k)) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT max(y) FROM cu u WHERE u.k = t.k AND u.y >= (SELECT min(b) FROM (VALUES (10, 1), (20, 3)) v(a, b) WHERE v.a = u.k)) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT max(y) FROM cu u WHERE u.k = t.k AND u.y >= (SELECT min(b) FROM (VALUES (10, 1), (20, 3)) v(a, b) WHERE v.a = u.k)) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+not in 1
+not in 2
+not in 2
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT max(y) FROM cu u WHERE u.k = t.k AND u.y >= (SELECT min(b) FROM (VALUES (10, 1), (20, 3)) v(a, b) WHERE v.a = u.k)) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 5
+2 5
+3 NULL
+4 NULL
+
+query IIBBBBB
+SELECT x, (SELECT max(y) FROM cu u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM (VALUES (1), (2)) v(a) WHERE v.a = t.x)) AS v, EXISTS (SELECT max(y) FROM cu u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM (VALUES (1), (2)) v(a) WHERE v.a = t.x)) AS e, x IN (SELECT max(y) FROM cu u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM (VALUES (1), (2)) v(a) WHERE v.a = t.x)) AS i, x NOT IN (SELECT max(y) FROM cu u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM (VALUES (1), (2)) v(a) WHERE v.a = t.x)) AS n, x > ANY (SELECT max(y) FROM cu u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM (VALUES (1), (2)) v(a) WHERE v.a = t.x)) AS a, x <= ALL (SELECT max(y) FROM cu u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM (VALUES (1), (2)) v(a) WHERE v.a = t.x)) AS b FROM ct t ORDER BY 1
+----
+1 2 true false true false true
+2 5 true false true false true
+2 5 true false true false true
+3 NULL true NULL NULL NULL NULL
+4 NULL true NULL NULL NULL NULL
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT max(y) FROM cu u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM (VALUES (1), (2)) v(a) WHERE v.a = t.x)) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT max(y) FROM cu u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM (VALUES (1), (2)) v(a) WHERE v.a = t.x)) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT max(y) FROM cu u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM (VALUES (1), (2)) v(a) WHERE v.a = t.x)) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT max(y) FROM cu u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM (VALUES (1), (2)) v(a) WHERE v.a = t.x)) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+not in 1
+not in 2
+not in 2
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT max(y) FROM cu u WHERE u.k = t.k AND EXISTS (SELECT 1 FROM (VALUES (1), (2)) v(a) WHERE v.a = t.x)) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 5
+2 5
+3 NULL
+4 NULL
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM cu u WHERE u.y = (SELECT max(a) FROM (VALUES (1), (2), (5)) v(a) WHERE v.a <= t.x + u.y - u.y)) AS v, EXISTS (SELECT count(*) FROM cu u WHERE u.y = (SELECT max(a) FROM (VALUES (1), (2), (5)) v(a) WHERE v.a <= t.x + u.y - u.y)) AS e, x IN (SELECT count(*) FROM cu u WHERE u.y = (SELECT max(a) FROM (VALUES (1), (2), (5)) v(a) WHERE v.a <= t.x + u.y - u.y)) AS i, x NOT IN (SELECT count(*) FROM cu u WHERE u.y = (SELECT max(a) FROM (VALUES (1), (2), (5)) v(a) WHERE v.a <= t.x + u.y - u.y)) AS n, x > ANY (SELECT count(*) FROM cu u WHERE u.y = (SELECT max(a) FROM (VALUES (1), (2), (5)) v(a) WHERE v.a <= t.x + u.y - u.y)) AS a, x <= ALL (SELECT count(*) FROM cu u WHERE u.y = (SELECT max(a) FROM (VALUES (1), (2), (5)) v(a) WHERE v.a <= t.x + u.y - u.y)) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 2 true true false false true
+2 2 true true false false true
+3 2 true false true true false
+4 2 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM cu u WHERE u.y = (SELECT max(a) FROM (VALUES (1), (2), (5)) v(a) WHERE v.a <= t.x + u.y - u.y)) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM cu u WHERE u.y = (SELECT max(a) FROM (VALUES (1), (2), (5)) v(a) WHERE v.a <= t.x + u.y - u.y)) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM cu u WHERE u.y = (SELECT max(a) FROM (VALUES (1), (2), (5)) v(a) WHERE v.a <= t.x + u.y - u.y)) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM cu u WHERE u.y = (SELECT max(a) FROM (VALUES (1), (2), (5)) v(a) WHERE v.a <= t.x + u.y - u.y)) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+in 2
+in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM cu u WHERE u.y = (SELECT max(a) FROM (VALUES (1), (2), (5)) v(a) WHERE v.a <= t.x + u.y - u.y)) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 2
+2 2
+3 2
+4 2
+
+# A function's rows
+query IIBBBBB
+SELECT x, (SELECT sum(v) FROM unnest(ARRAY[t.x, t.k]) q(v)) AS v, EXISTS (SELECT sum(v) FROM unnest(ARRAY[t.x, t.k]) q(v)) AS e, x IN (SELECT sum(v) FROM unnest(ARRAY[t.x, t.k]) q(v)) AS i, x NOT IN (SELECT sum(v) FROM unnest(ARRAY[t.x, t.k]) q(v)) AS n, x > ANY (SELECT sum(v) FROM unnest(ARRAY[t.x, t.k]) q(v)) AS a, x <= ALL (SELECT sum(v) FROM unnest(ARRAY[t.x, t.k]) q(v)) AS b FROM ct t ORDER BY 1
+----
+1 11 true false true false true
+2 22 true false true false true
+2 22 true false true false true
+3 33 true false true false true
+4 4 true true false false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT sum(v) FROM unnest(ARRAY[t.x, t.k]) q(v)) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT sum(v) FROM unnest(ARRAY[t.x, t.k]) q(v)) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT sum(v) FROM unnest(ARRAY[t.x, t.k]) q(v)) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT sum(v) FROM unnest(ARRAY[t.x, t.k]) q(v)) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 4
+not in 1
+not in 2
+not in 2
+not in 3
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT sum(v) FROM unnest(ARRAY[t.x, t.k]) q(v)) q(v) ON true ORDER BY 1, 2
+----
+1 11
+2 22
+2 22
+3 33
+4 4
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM generate_series(1, t.x) g) AS v, EXISTS (SELECT count(*) FROM generate_series(1, t.x) g) AS e, x IN (SELECT count(*) FROM generate_series(1, t.x) g) AS i, x NOT IN (SELECT count(*) FROM generate_series(1, t.x) g) AS n, x > ANY (SELECT count(*) FROM generate_series(1, t.x) g) AS a, x <= ALL (SELECT count(*) FROM generate_series(1, t.x) g) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 2 true true false false true
+2 2 true true false false true
+3 3 true true false false true
+4 4 true true false false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM generate_series(1, t.x) g) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM generate_series(1, t.x) g) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM generate_series(1, t.x) g) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM generate_series(1, t.x) g) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+in 2
+in 2
+in 3
+in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM generate_series(1, t.x) g) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 2
+2 2
+3 3
+4 4
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM (SELECT y FROM cu u WHERE u.k = t.k EXCEPT SELECT t.x) q) AS v, EXISTS (SELECT count(*) FROM (SELECT y FROM cu u WHERE u.k = t.k EXCEPT SELECT t.x) q) AS e, x IN (SELECT count(*) FROM (SELECT y FROM cu u WHERE u.k = t.k EXCEPT SELECT t.x) q) AS i, x NOT IN (SELECT count(*) FROM (SELECT y FROM cu u WHERE u.k = t.k EXCEPT SELECT t.x) q) AS n, x > ANY (SELECT count(*) FROM (SELECT y FROM cu u WHERE u.k = t.k EXCEPT SELECT t.x) q) AS a, x <= ALL (SELECT count(*) FROM (SELECT y FROM cu u WHERE u.k = t.k EXCEPT SELECT t.x) q) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 1 true false true true false
+2 1 true false true true false
+3 1 true false true true false
+4 0 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM (SELECT y FROM cu u WHERE u.k = t.k EXCEPT SELECT t.x) q) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM (SELECT y FROM cu u WHERE u.k = t.k EXCEPT SELECT t.x) q) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM (SELECT y FROM cu u WHERE u.k = t.k EXCEPT SELECT t.x) q) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM (SELECT y FROM cu u WHERE u.k = t.k EXCEPT SELECT t.x) q) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM (SELECT y FROM cu u WHERE u.k = t.k EXCEPT SELECT t.x) q) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 1
+2 1
+3 1
+4 0
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM (SELECT y FROM cu u INTERSECT SELECT t.x) q) AS v, EXISTS (SELECT count(*) FROM (SELECT y FROM cu u INTERSECT SELECT t.x) q) AS e, x IN (SELECT count(*) FROM (SELECT y FROM cu u INTERSECT SELECT t.x) q) AS i, x NOT IN (SELECT count(*) FROM (SELECT y FROM cu u INTERSECT SELECT t.x) q) AS n, x > ANY (SELECT count(*) FROM (SELECT y FROM cu u INTERSECT SELECT t.x) q) AS a, x <= ALL (SELECT count(*) FROM (SELECT y FROM cu u INTERSECT SELECT t.x) q) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 1 true false true true false
+2 1 true false true true false
+3 0 true false true true false
+4 0 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM (SELECT y FROM cu u INTERSECT SELECT t.x) q) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM (SELECT y FROM cu u INTERSECT SELECT t.x) q) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM (SELECT y FROM cu u INTERSECT SELECT t.x) q) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM (SELECT y FROM cu u INTERSECT SELECT t.x) q) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM (SELECT y FROM cu u INTERSECT SELECT t.x) q) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 1
+2 1
+3 0
+4 0
+
+# A CTE read twice
+query IIBBBBB
+SELECT x, (WITH c AS (SELECT y FROM cu u WHERE u.k = t.k) SELECT max(a.y + b.y) FROM c a, c b) AS v, EXISTS (WITH c AS (SELECT y FROM cu u WHERE u.k = t.k) SELECT max(a.y + b.y) FROM c a, c b) AS e, x IN (WITH c AS (SELECT y FROM cu u WHERE u.k = t.k) SELECT max(a.y + b.y) FROM c a, c b) AS i, x NOT IN (WITH c AS (SELECT y FROM cu u WHERE u.k = t.k) SELECT max(a.y + b.y) FROM c a, c b) AS n, x > ANY (WITH c AS (SELECT y FROM cu u WHERE u.k = t.k) SELECT max(a.y + b.y) FROM c a, c b) AS a, x <= ALL (WITH c AS (SELECT y FROM cu u WHERE u.k = t.k) SELECT max(a.y + b.y) FROM c a, c b) AS b FROM ct t ORDER BY 1
+----
+1 4 true false true false true
+2 10 true false true false true
+2 10 true false true false true
+3 NULL true NULL NULL NULL NULL
+4 NULL true NULL NULL NULL NULL
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (WITH c AS (SELECT y FROM cu u WHERE u.k = t.k) SELECT max(a.y + b.y) FROM c a, c b) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (WITH c AS (SELECT y FROM cu u WHERE u.k = t.k) SELECT max(a.y + b.y) FROM c a, c b) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (WITH c AS (SELECT y FROM cu u WHERE u.k = t.k) SELECT max(a.y + b.y) FROM c a, c b) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (WITH c AS (SELECT y FROM cu u WHERE u.k = t.k) SELECT max(a.y + b.y) FROM c a, c b) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+not in 1
+not in 2
+not in 2
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (WITH c AS (SELECT y FROM cu u WHERE u.k = t.k) SELECT max(a.y + b.y) FROM c a, c b) q(v) ON true ORDER BY 1, 2
+----
+1 4
+2 10
+2 10
+3 NULL
+4 NULL
+
+# Aggregates that read an order, a FILTER, a ROLLUP
+query IIBBBBB
+SELECT x, (SELECT ascii(string_agg(w, '' ORDER BY y)) FROM cu u WHERE u.k = t.k) AS v, EXISTS (SELECT ascii(string_agg(w, '' ORDER BY y)) FROM cu u WHERE u.k = t.k) AS e, x IN (SELECT ascii(string_agg(w, '' ORDER BY y)) FROM cu u WHERE u.k = t.k) AS i, x NOT IN (SELECT ascii(string_agg(w, '' ORDER BY y)) FROM cu u WHERE u.k = t.k) AS n, x > ANY (SELECT ascii(string_agg(w, '' ORDER BY y)) FROM cu u WHERE u.k = t.k) AS a, x <= ALL (SELECT ascii(string_agg(w, '' ORDER BY y)) FROM cu u WHERE u.k = t.k) AS b FROM ct t ORDER BY 1
+----
+1 112 true false true false true
+2 112 true false true false true
+2 112 true false true false true
+3 114 true false true false true
+4 NULL true NULL NULL NULL NULL
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT ascii(string_agg(w, '' ORDER BY y)) FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT ascii(string_agg(w, '' ORDER BY y)) FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT ascii(string_agg(w, '' ORDER BY y)) FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT ascii(string_agg(w, '' ORDER BY y)) FROM cu u WHERE u.k = t.k) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+not in 1
+not in 2
+not in 2
+not in 3
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT ascii(string_agg(w, '' ORDER BY y)) FROM cu u WHERE u.k = t.k) q(v) ON true ORDER BY 1, 2
+----
+1 112
+2 112
+2 112
+3 114
+4 NULL
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u WHERE u.k = t.k) AS v, EXISTS (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u WHERE u.k = t.k) AS e, x IN (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u WHERE u.k = t.k) AS i, x NOT IN (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u WHERE u.k = t.k) AS n, x > ANY (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u WHERE u.k = t.k) AS a, x <= ALL (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u WHERE u.k = t.k) AS b FROM ct t ORDER BY 1
+----
+1 1 true true false false true
+2 1 true false true true false
+2 1 true false true true false
+3 0 true false true true false
+4 0 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u WHERE u.k = t.k) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u WHERE u.k = t.k) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 1
+2 1
+3 0
+4 0
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u) AS v, EXISTS (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u) AS e, x IN (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u) AS i, x NOT IN (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u) AS n, x > ANY (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u) AS a, x <= ALL (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u) AS b FROM ct t ORDER BY 1
+----
+1 4 true false true false true
+2 2 true true false false true
+2 2 true true false false true
+3 2 true false true true false
+4 2 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+in 2
+in 2
+not in 1
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FILTER (WHERE u.y > t.x) FROM cu u) q(v) ON true ORDER BY 1, 2
+----
+1 4
+2 2
+2 2
+3 2
+4 2
+
+query IIBBBBB
+SELECT x, (SELECT count(*) FROM (SELECT w, count(*) FROM cu u WHERE u.k = t.k GROUP BY ROLLUP (w)) q) AS v, EXISTS (SELECT count(*) FROM (SELECT w, count(*) FROM cu u WHERE u.k = t.k GROUP BY ROLLUP (w)) q) AS e, x IN (SELECT count(*) FROM (SELECT w, count(*) FROM cu u WHERE u.k = t.k GROUP BY ROLLUP (w)) q) AS i, x NOT IN (SELECT count(*) FROM (SELECT w, count(*) FROM cu u WHERE u.k = t.k GROUP BY ROLLUP (w)) q) AS n, x > ANY (SELECT count(*) FROM (SELECT w, count(*) FROM cu u WHERE u.k = t.k GROUP BY ROLLUP (w)) q) AS a, x <= ALL (SELECT count(*) FROM (SELECT w, count(*) FROM cu u WHERE u.k = t.k GROUP BY ROLLUP (w)) q) AS b FROM ct t ORDER BY 1
+----
+1 3 true false true false true
+2 3 true false true false true
+2 3 true false true false true
+3 2 true false true true false
+4 1 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT count(*) FROM (SELECT w, count(*) FROM cu u WHERE u.k = t.k GROUP BY ROLLUP (w)) q) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT count(*) FROM (SELECT w, count(*) FROM cu u WHERE u.k = t.k GROUP BY ROLLUP (w)) q) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT count(*) FROM (SELECT w, count(*) FROM cu u WHERE u.k = t.k GROUP BY ROLLUP (w)) q) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT count(*) FROM (SELECT w, count(*) FROM cu u WHERE u.k = t.k GROUP BY ROLLUP (w)) q) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+exists 4
+not in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT count(*) FROM (SELECT w, count(*) FROM cu u WHERE u.k = t.k GROUP BY ROLLUP (w)) q) q(v) ON true ORDER BY 1, 2
+----
+1 3
+2 3
+2 3
+3 2
+4 1
+
+# Rows, not one value
+query IBBBBB
+SELECT x, EXISTS (SELECT y FROM cu u WHERE u.k = t.k) AS e, x IN (SELECT y FROM cu u WHERE u.k = t.k) AS i, x NOT IN (SELECT y FROM cu u WHERE u.k = t.k) AS n, x > ANY (SELECT y FROM cu u WHERE u.k = t.k) AS a, x <= ALL (SELECT y FROM cu u WHERE u.k = t.k) AS b FROM ct t ORDER BY 1
+----
+1 true true false false true
+2 true true false false true
+2 true true false false true
+3 true NULL NULL NULL NULL
+4 false false true false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT y FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT y FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT y FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT y FROM cu u WHERE u.k = t.k) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+in 1
+in 2
+in 2
+none 4
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT y FROM cu u WHERE u.k = t.k) q(v) ON true ORDER BY 1, 2
+----
+1 1
+1 2
+2 2
+2 2
+2 5
+2 5
+3 NULL
+4 NULL
+
+query IBBBBB
+SELECT x, EXISTS (SELECT y FROM cu u WHERE u.y < t.x) AS e, x IN (SELECT y FROM cu u WHERE u.y < t.x) AS i, x NOT IN (SELECT y FROM cu u WHERE u.y < t.x) AS n, x > ANY (SELECT y FROM cu u WHERE u.y < t.x) AS a, x <= ALL (SELECT y FROM cu u WHERE u.y < t.x) AS b FROM ct t ORDER BY 1
+----
+1 false false true false true
+2 true false true true false
+2 true false true true false
+3 true false true true false
+4 true false true true false
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT y FROM cu u WHERE u.y < t.x) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT y FROM cu u WHERE u.y < t.x) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT y FROM cu u WHERE u.y < t.x) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT y FROM cu u WHERE u.y < t.x) ORDER BY 1, 2
+----
+exists 2
+exists 2
+exists 3
+exists 4
+none 1
+not in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT y FROM cu u WHERE u.y < t.x) q(v) ON true ORDER BY 1, 2
+----
+1 NULL
+2 1
+2 1
+3 1
+3 2
+3 2
+4 1
+4 2
+4 2
+
+query IBBBBB
+SELECT x, EXISTS (SELECT y FROM cu u WHERE u.k = t.k AND u.y <= t.x) AS e, x IN (SELECT y FROM cu u WHERE u.k = t.k AND u.y <= t.x) AS i, x NOT IN (SELECT y FROM cu u WHERE u.k = t.k AND u.y <= t.x) AS n, x > ANY (SELECT y FROM cu u WHERE u.k = t.k AND u.y <= t.x) AS a, x <= ALL (SELECT y FROM cu u WHERE u.k = t.k AND u.y <= t.x) AS b FROM ct t ORDER BY 1
+----
+1 true true false false true
+2 true true false false true
+2 true true false false true
+3 false false true false true
+4 false false true false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT y FROM cu u WHERE u.k = t.k AND u.y <= t.x) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT y FROM cu u WHERE u.k = t.k AND u.y <= t.x) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT y FROM cu u WHERE u.k = t.k AND u.y <= t.x) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT y FROM cu u WHERE u.k = t.k AND u.y <= t.x) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+in 1
+in 2
+in 2
+none 3
+none 4
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT y FROM cu u WHERE u.k = t.k AND u.y <= t.x) q(v) ON true ORDER BY 1, 2
+----
+1 1
+2 2
+2 2
+3 NULL
+4 NULL
+
+query IBBBBB
+SELECT x, EXISTS (SELECT u.y + t.x FROM cu u WHERE u.k = t.k) AS e, x IN (SELECT u.y + t.x FROM cu u WHERE u.k = t.k) AS i, x NOT IN (SELECT u.y + t.x FROM cu u WHERE u.k = t.k) AS n, x > ANY (SELECT u.y + t.x FROM cu u WHERE u.k = t.k) AS a, x <= ALL (SELECT u.y + t.x FROM cu u WHERE u.k = t.k) AS b FROM ct t ORDER BY 1
+----
+1 true false true false true
+2 true false true false true
+2 true false true false true
+3 true NULL NULL NULL NULL
+4 false false true false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT u.y + t.x FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT u.y + t.x FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT u.y + t.x FROM cu u WHERE u.k = t.k) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT u.y + t.x FROM cu u WHERE u.k = t.k) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+exists 3
+none 4
+not in 1
+not in 2
+not in 2
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT u.y + t.x FROM cu u WHERE u.k = t.k) q(v) ON true ORDER BY 1, 2
+----
+1 2
+1 3
+2 4
+2 4
+2 7
+2 7
+3 NULL
+4 NULL
+
+# All but the first
+query IBBBBB
+SELECT x, EXISTS (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y OFFSET 1) AS e, x IN (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y OFFSET 1) AS i, x NOT IN (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y OFFSET 1) AS n, x > ANY (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y OFFSET 1) AS a, x <= ALL (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y OFFSET 1) AS b FROM ct t ORDER BY 1
+----
+1 true false true false true
+2 true false true false true
+2 true false true false true
+3 false false true false true
+4 false false true false true
+
+query TI
+SELECT 'exists' AS asks, x FROM ct t WHERE EXISTS (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y OFFSET 1) UNION ALL SELECT 'none', x FROM ct t WHERE NOT EXISTS (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y OFFSET 1) UNION ALL SELECT 'in', x FROM ct t WHERE x IN (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y OFFSET 1) UNION ALL SELECT 'not in', x FROM ct t WHERE x NOT IN (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y OFFSET 1) ORDER BY 1, 2
+----
+exists 1
+exists 2
+exists 2
+none 3
+none 4
+not in 1
+not in 2
+not in 2
+not in 3
+not in 4
+
+query II
+SELECT t.x, q.v FROM ct t LEFT JOIN LATERAL (SELECT y FROM cu u WHERE u.k = t.k ORDER BY y OFFSET 1) q(v) ON true ORDER BY 1, 2
+----
+1 2
+2 5
+2 5
+3 NULL
+4 NULL
+

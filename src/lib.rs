@@ -67,6 +67,7 @@ pub use pondra_catalog::sketch;
 mod asof;
 mod correlated;
 mod pushed;
+mod steady;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
