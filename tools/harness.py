@@ -18060,6 +18060,21 @@ def served():
         r = answer(port, f"SELECT count(*) AS n FROM {table}")
         return r[0]["n"] if isinstance(r, list) else r
 
+    def written(port, q):  # (a write as the clients send it: refused as never run, 57P03, or its door shut, it is sent again)
+        for again in itertools.count():
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                c.request("POST", "/sql", q.encode(), H)
+                r = c.getresponse()
+                said, code = r.read(), r.getheader("x-pondra-sqlstate")
+            except ConnectionRefusedError as e:
+                said, code, r = str(e), "57P03", None
+            if r and r.status == 200:
+                return again
+            if code != "57P03" or again == 100:
+                raise RuntimeError(f"{code}: {said[:3000]!r}")
+            time.sleep(0.2)
+
     def door_of(port, token=None):  # (the store's door, read with http.client: its listing is NDJSON)
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         c.request("GET", "/cluster/store?prefix=", b"", {"Authorization": f"Bearer {token}"} if token else {})
@@ -18141,7 +18156,8 @@ def served():
         call(pa, "GET", "/stats", headers=H)["role"] == "leader" and until(lambda: count(pb), 2000, 60) == 2000 and until(lambda: count(pc), 2000, 60) == 2000
     checks["the follower that waited started once its holder answered"] = until(lambda: bool(box), True, 30) and isinstance(box[0], Node)
     C_node = box[0] if box and isinstance(box[0], Node) else C_node
-    sqlt(pb, "INSERT INTO t VALUES (2000, 'b')")
+    # (the holder leads a new term, and a follower that hasn't followed it yet, a second at most, writes nothing in it)
+    info["a write on a follower as its holder is back was sent again"] = written(pb, "INSERT INTO t VALUES (2000, 'b')")
     checks["a write on a follower after that goes through the holder: 2,001 on every node"] = all(until(lambda p=p: count(p), 2001, 20) == 2001 for p in (pa, pb, pc))
     # A follower whose holder goes away as it opens the lake (its door answers the follower's join, then nothing: the holder
     # stopping, or starting again) waits for it, as its start does, and opens the lake once it answers again.
