@@ -1436,8 +1436,9 @@ mod tests {
                 run_sql(&app, &node, &format!("CREATE TABLE {t} (a BIGINT, b BIGINT)")).await.unwrap();
                 for _ in 0..2 {
                     let who = crate::routines::Who::signed(node.clone(), node.role, false);
-                    let sql = format!("ALTER TABLE {t} DROP COLUMN a, {second}");
-                    crate::routines::one(&app, &sql, who, Some(job.into())).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    let req = crate::routines::Request { sql: format!("ALTER TABLE {t} DROP COLUMN a, {second}"), ..Default::default() };
+                    let how = crate::statement::How { job: Some(job), ..crate::statement::How::NONE };
+                    crate::statement::run(&app, req, how, who, crate::answer::Takes::Rows).await.unwrap_or_else(|e| panic!("{second}: {e:#}"));
                 }
             }
         })

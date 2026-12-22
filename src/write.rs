@@ -3398,7 +3398,7 @@ async fn counters(lake: &Lake, tables: &[String]) -> Result<Vec<String>> {
         ensure!(other.is_none(), crate::codes::coded("0A000", format!("TRUNCATE {t} RESTART IDENTITY: another database's ids start again from a node of that database")));
         for (also, m) in crate::store::TABLES.all(&lake.cat).await? {
             if let Some(shared) = numbered(&m).into_iter().find(|s| also != name && ours.contains(s)) {
-                return Err(crate::codes::coded("0A000", format!("TRUNCATE {t} RESTART IDENTITY: {also} takes its ids from the same counter, {shared}: TRUNCATE {t} without RESTART IDENTITY, and the ids go on")));
+                return Err(crate::codes::coded("0A000", format!("TRUNCATE {t} RESTART IDENTITY: {also} takes its ids from the same counter, {shared}: write TRUNCATE {t} without RESTART IDENTITY, and the ids go on")));
             }
         }
         out.extend(ours);
