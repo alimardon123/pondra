@@ -12273,7 +12273,7 @@ mod tests {
                 let read = |v: String| run(format!("SELECT {columns} FROM {v} ORDER BY ALL"));
                 assert_eq!(read(view.into()).await, rows, "{view}");
                 let made = run(format!("SHOW CREATE MATERIALIZED VIEW {view}")).await;
-                let query = made.split_once(" AS ").map(|(_, q)| q.trim_end().trim_end_matches(';').replace("\\n", "\n")).unwrap();
+                let query = made[made.find("SELECT").expect("its query")..].trim_end().trim_end_matches(';').replace("\\n", "\n");
                 run(format!("CREATE MATERIALIZED VIEW again_{view} AS {query}")).await;
                 assert_eq!(read(format!("again_{view}")).await, rows, "{view} made again: {query}");
             }
