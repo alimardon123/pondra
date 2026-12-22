@@ -52,3 +52,18 @@ INSERT INTO cn_auto VALUES (2, 4)
 
 statement error 23514 cn_auto_b_check1
 INSERT INTO cn_auto VALUES (3, 3)
+
+statement ok
+CREATE TABLE cn_late (a INT, b INT, CONSTRAINT cn_late_pkey CHECK (b > 0))
+
+statement ok
+ALTER TABLE cn_late ADD PRIMARY KEY (a)
+
+statement ok
+INSERT INTO cn_late VALUES (1, 1)
+
+statement error 23505 cn_late_pkey1
+INSERT INTO cn_late VALUES (1, 2)
+
+statement error 23514 cn_late_pkey
+INSERT INTO cn_late VALUES (2, 0)

@@ -96,7 +96,7 @@ SELECT id FROM ol_seen ORDER BY id
 
 # a function's body is read where it is called, not by the front: it read a table named `only`
 statement ok
-CREATE FUNCTION ol_ids(least INT) RETURNS TABLE (id INT) LANGUAGE sql AS $$ SELECT id FROM ONLY ol WHERE id > least $$
+CREATE FUNCTION ol_ids(lo INT) RETURNS TABLE (id INT) LANGUAGE sql AS $$ SELECT id FROM ONLY ol WHERE id > lo $$
 
 statement ok
 CREATE FUNCTION ol_last() RETURNS INT LANGUAGE sql AS $$ SELECT max(id) FROM ONLY (ol) $$

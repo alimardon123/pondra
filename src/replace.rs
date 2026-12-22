@@ -140,6 +140,10 @@ where
     if !named.is_empty() && crate::constraints::taken(name, &m, named) {
         return Err(crate::rules::create::name_taken(short, named, crate::constraints::index_named(name, &m, named)));
     }
+    // (one given no name goes past the names the table's constraints have, as a CREATE TABLE's does)
+    let called = crate::table_record::pkey("", name);
+    let past = crate::rules::free_name(&called, &|n| crate::constraints::taken(name, &m, n));
+    let named = if named.is_empty() && past != called { past.as_str() } else { named };
     if m.live().any(|(_, n, _)| n == "_deleted") {
         return Err(crate::codes::coded("42701", format!("{name} has a column _deleted, which a keyed table keeps its deletes in: rename it (ALTER TABLE {name} RENAME COLUMN _deleted TO …), then add the key")));
     }
