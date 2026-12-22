@@ -514,6 +514,11 @@ impl ScalarUDFImpl for Lists {
             Kind::Shared => self.shared(args)?,
             Kind::Resized => self.resized(args)?,
             Kind::Int => self.narrowed(args, DataType::Int32)?,
+            // (Postgres's array_length(a, n): NULL for a dimension the array hasn't, and an empty one has none. DuckDB's, of the
+            // list alone, is 0)
+            Kind::Big if types.len() == 2 && self.name == "array_length" => {
+                Arc::new(self.narrowed(args, DataType::Int64)?.as_primitive::<Int64Type>().iter().map(|n| n.filter(|n| *n != 0)).collect::<Int64Array>())
+            }
             Kind::Big => self.narrowed(args, DataType::Int64)?,
             Kind::Element if self.ours(&types) => text_at(&args.args, args.number_rows)?,
             Kind::Contains if self.ours(&types) => self.contains(args)?,
@@ -715,6 +720,9 @@ mod tests {
         // (DuckDB 2.0's: 2 as an INTEGER, NULL where no item is or the list is NULL; a list's length a BIGINT)
         let sql = "SELECT array_position(make_array(1, 2, 3), 2), arrow_typeof(array_position(make_array(1, 2, 3), 2)), array_position(make_array(1, 2, 3), 5), array_position(CAST(NULL AS INT[]), 2), list_indexof(make_array(1, 2), 1), arrow_typeof(array_length(make_array(1, 2, 3))), array_length(make_array(1, 2, 3), 1), array_length(CAST(NULL AS INT[]))";
         assert_eq!(row(sql).await.unwrap(), ok(&["2", "Int32", "NULL", "NULL", "1", "Int64", "3", "NULL"]));
+        // (Postgres's, of a dimension: an empty array has none)
+        let sql = "SELECT array_length(CAST(make_array() AS INT[]), 1), array_length(CAST(make_array() AS INT[])), array_length(make_array(make_array(1, 2)), 2)";
+        assert_eq!(row(sql).await.unwrap(), ok(&["NULL", "0", "2"]));
     }
 
     #[tokio::test]
