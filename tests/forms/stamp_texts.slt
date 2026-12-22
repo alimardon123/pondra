@@ -1,0 +1,84 @@
+# A date's text, as Postgres 16 reads it: a column's (the texts of one array) and a literal's
+query T
+SELECT s::date AS d FROM (VALUES (1, '2024-1-5'), (2, '2024/01/05'), (3, '20240105'), (4, 'Jan 5, 2024'), (5, '5 January 2024'), (6, '2024-01-05 23:00:00-08'), (7, '2024-01-05T10:30Z'), (8, 'J2460315'), (9, '2024.005'), (10, 'Fri Jan 05 2024'), (11, NULL), (12, '2024-01-05')) v(n, s) ORDER BY n
+----
+2024-01-05
+2024-01-05
+2024-01-05
+2024-01-05
+2024-01-05
+2024-01-05
+2024-01-05
+2024-01-05
+2024-01-05
+2024-01-05
+NULL
+2024-01-05
+
+query TTTTTT
+SELECT '2024-1-5'::date AS a, DATE '5 Jan 2024' AS b, '01/05/2024'::date AS c, '1/5/24'::date AS d, '31-Dec-99'::date AS e, 'epoch'::date AS f
+----
+2024-01-05 2024-01-05 2024-01-05 2024-01-05 1999-12-31 1970-01-01
+
+# A timestamp's: the wall clock it writes, whatever its zone; the seconds may be left out
+query T
+SELECT s::timestamp::text AS t FROM (VALUES (1, '2024-01-05 10:30'), (2, '2024-1-5 1:30 PM'), (3, '20240105 103015'), (4, '20240105T103015.25'), (5, '2024-01-05 10:30:15+02'), (6, '2024-01-05 10:30 EST'), (7, '2024-01-05 10:30:15 America/New_York'), (8, '2024-01-05 24:00'), (9, 'Jan 5 10:30:15 2024'), (10, '2024-01-05'), (11, NULL), (12, '2024-01-05 23:59:60')) v(n, s) ORDER BY n
+----
+2024-01-05 10:30:00
+2024-01-05 13:30:00
+2024-01-05 10:30:15
+2024-01-05 10:30:15.25
+2024-01-05 10:30:15
+2024-01-05 10:30:00
+2024-01-05 10:30:15
+2024-01-06 00:00:00
+2024-01-05 10:30:15
+2024-01-05 00:00:00
+NULL
+2024-01-06 00:00:00
+
+query TTT
+SELECT ('2024-01-05 10:30 EST'::timestamp)::text AS a, (TIMESTAMP '5 Jan 2024 1:30 pm')::text AS b, (min(TIMESTAMP '2024-01-01 12:30'))::text AS c FROM (VALUES (1)) v(n)
+----
+2024-01-05 10:30:00 2024-01-05 13:30:00 2024-01-01 12:30:00
+
+# A timestamptz's: an offset, an abbreviation, a region in any case with that day's offset; none is the session's zone
+query T
+SELECT (s::timestamptz AT TIME ZONE 'UTC')::text AS t FROM (VALUES (1, '2024-01-05 10:30+02'), (2, '2024-01-05 10:30:15 -0330'), (3, '2024-01-05 10:30 EST'), (4, '2024-07-05 10:30 america/new_york'), (5, '2024-01-05 10:30 America/New_York'), (6, '2024-01-05 10:30 zulu'), (7, '2024-01-05 10:30:15+15:59:59'), (8, '20240105 1030-08'), (9, '2024-01-05 10:30 UTC+3'), (10, NULL)) v(n, s) ORDER BY n
+----
+2024-01-05 08:30:00
+2024-01-05 14:00:15
+2024-01-05 15:30:00
+2024-07-05 14:30:00
+2024-01-05 15:30:00
+2024-01-05 10:30:00
+2024-01-04 18:30:16
+2024-01-05 18:30:00
+2024-01-05 13:30:00
+NULL
+
+# In a comparison too, which coercion casts
+query III
+SELECT count(*) FILTER (WHERE d = '5 Jan 2024') AS a, count(*) FILTER (WHERE t > '2024-1-5 9:30') AS b, count(*) FILTER (WHERE d IN ('2024/01/05', '1/6/2024')) AS c FROM (VALUES (DATE '2024-01-05', TIMESTAMP '2024-01-05 09:30:01'), (DATE '2024-01-06', TIMESTAMP '2024-01-05 09:30:00')) v(d, t)
+----
+1 1 2
+
+# What isn't one is refused in Postgres's words
+statement error 22007 invalid input syntax for type date: "nope"
+SELECT 'nope'::date
+
+statement error 22008 date/time field value out of range: "2024-02-30"
+SELECT '2024-02-30'::date
+
+statement error 22008 date/time field value out of range: "2024-13-01 10:00"
+SELECT s::timestamp FROM (VALUES ('2024-01-01'), ('2024-13-01 10:00')) v(s)
+
+statement error 22009 time zone displacement out of range: "2024-01-05 10:30+17"
+SELECT '2024-01-05 10:30+17'::timestamptz
+
+statement error 22007 invalid input syntax for type timestamp: ""
+SELECT ''::timestamp
+
+statement error 22023 time zone "mars/olympus" not recognized
+SELECT '2024-01-05 10:30 Mars/Olympus'::timestamptz
+
