@@ -250,7 +250,8 @@ pub(crate) fn scheme(url: &str) -> Option<&str> {
         return Some("blob");
     }
     let s = url.split_once("://")?.0;
-    ["s3", "r2", "gs", "gcs", "az", "azure", "abfs", "abfss", "http", "https", "kafka", "file", "cn"].contains(&s).then_some(s) // (cn: a connection's files, `connections::SCHEME`)
+    let sim = cfg!(all(feature = "doors", any(test, feature = "sim"))) && s == "sim"; // (a sim cluster's bucket: `sim::store`)
+    (sim || ["s3", "r2", "gs", "gcs", "az", "azure", "abfs", "abfss", "http", "https", "kafka", "file", "cn"].contains(&s)).then_some(s) // (cn: a connection's files, `connections::SCHEME`)
 }
 
 pub use crate::lake_files::is_blob;

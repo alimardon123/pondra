@@ -2712,11 +2712,12 @@ async fn a_spread_insert_of_a_group_by_is_written_by_every_member_and_each_group
     }
 }
 
-/// `q` answers over three members (`spread=1`) as on one node (`spread=0`), which answers some rows, and ran over them: member
-/// 0's counter of joins read by ranges of a key (`ranged`), or gone broadcast after all, says so (one that can't be spread runs on one node, and answers alike whatever the members would).
-async fn alike(c: &Cluster, seed: u64, q: &str, ranged: bool) {
+/// `q` answers over three members (`spread=1`) as on one node (`spread=0`), which answers some rows, and ran over them as the
+/// test means it to: `counted` of member 0's counters says so (one that can't be spread runs on one node, and answers alike
+/// whatever the members would).
+async fn alike(c: &Cluster, seed: u64, q: &str, counted: fn(&crate::metrics::Metrics) -> &std::sync::atomic::AtomicU64) {
     let node = c.node(0).expect("member 0 is up");
-    let count = || if ranged { &node.metrics.ranged } else { &node.metrics.joins_broadcast }.load(std::sync::atomic::Ordering::Relaxed);
+    let count = || counted(&node.metrics).load(std::sync::atomic::Ordering::Relaxed);
     let (one, before) = (answered(c, "/sql?spread=0", q).await, count());
     let spread = answered(c, "/sql?spread=1", q).await;
     assert!(!rows(&one).is_empty(), "seed {seed}: {q} answers rows");
@@ -2726,20 +2727,24 @@ async fn alike(c: &Cluster, seed: u64, q: &str, ranged: bool) {
 
 /// 12-22 hunt D1: each group of a ROLLUP, a CUBE or GROUPING SETS once over a join whose tables are read by ranges of its key:
 /// a set without the key (the total among them) has rows on every member, which answered it one partial row each. And D2: an
-/// EXCEPT ALL or INTERSECT ALL right above a join that goes broadcast after all counts a row's copies where they all are.
+/// EXCEPT ALL or INTERSECT ALL right above a join counts a row's copies where they all are, so its join stays as it is, though
+/// one side comes out small: the same join under a GROUP BY goes broadcast after all.
 #[tokio::test(start_paused = true)]
 async fn a_spread_grouping_set_or_count_of_copies_is_one_nodes() {
     for seed in seeds() {
         let c = three(seed).await;
         three_tables(&c, seed).await;
-        for (i, q) in [
+        for q in [
             "SELECT total, count(*) AS groups, sum(n) AS n FROM (SELECT grouping(t.k) AS total, t.k, count(*) AS n FROM t JOIN w USING (k) GROUP BY ROLLUP (t.k)) g GROUP BY total ORDER BY total",
             "SELECT t.k, t.v, count(*) AS n FROM t JOIN w USING (k) WHERE t.k % 500 = 3 GROUP BY CUBE (t.k, t.v) ORDER BY 1, 2, 3",
             "SELECT t.k, t.v, sum(w.v) AS n FROM t JOIN w USING (k) WHERE t.k % 500 = 3 GROUP BY GROUPING SETS ((t.k), (t.v), ()) ORDER BY 1, 2, 3",
-            "SELECT v, count(*) AS n FROM (SELECT u.v FROM u LEFT JOIN (SELECT k FROM t WHERE k + v < 6) x ON u.v = x.k EXCEPT ALL SELECT v FROM w WHERE k < 1400) e GROUP BY v ORDER BY v",
-            "SELECT v, count(*) AS n FROM (SELECT u.v FROM u LEFT JOIN (SELECT k FROM t WHERE k + v < 6) x ON u.v = x.k INTERSECT ALL SELECT v FROM w WHERE k < 1400) e GROUP BY v ORDER BY v",
-        ].into_iter().enumerate() {
-            alike(&c, seed, q, i < 3).await;
+        ] {
+            alike(&c, seed, q, |m| &m.ranged).await;
+        }
+        let small = "u LEFT JOIN (SELECT k FROM t WHERE k + v < 6) x ON u.v = x.k";
+        alike(&c, seed, &format!("SELECT u.k % 5 AS g, count(*) AS n, count(x.k) AS m FROM {small} GROUP BY 1 ORDER BY 1"), |m| &m.joins_broadcast).await;
+        for op in ["EXCEPT ALL", "INTERSECT ALL"] {
+            alike(&c, seed, &format!("SELECT v, count(*) AS n FROM (SELECT u.v FROM {small} {op} SELECT v FROM w WHERE k < 1400) e GROUP BY v ORDER BY v"), |m| &m.shuffled).await;
         }
     }
 }
@@ -2761,20 +2766,24 @@ async fn a_spread_statement_has_one_now() {
     }
 }
 
-/// A folder on the members' machine for a test's COPY … TO, and how many rows its CSV files hold, and of how many keys.
-struct Folder(std::path::PathBuf);
+/// A folder of the cluster's bucket, beside its lake, for a test's COPY … TO (a folder of a machine's own disk is written by
+/// the one node), and how many rows its CSV files hold, and of how many keys.
+struct Folder(String);
 
 impl Folder {
-    fn new() -> Folder { Folder(std::env::temp_dir().join(format!("pondra-copy-to-{}", uuid::Uuid::new_v4().simple()))) }
+    fn new(c: &Cluster, name: &str) -> Folder { Folder(format!("{}/{name}", c.dir(0).trim_end_matches("/lake"))) }
 
     async fn holds(&self, c: &Cluster) -> (i64, i64) {
-        let a = c.sql(0, &format!("SELECT count(*) AS n, count(DISTINCT k) AS keys FROM '{}/*.csv'", self.0.display())).await.unwrap();
+        let a = c.sql(0, &format!("SELECT count(*) AS n, count(DISTINCT k) AS keys FROM '{}/*.csv'", self.0)).await.unwrap();
         (rows(&a)[0]["n"].as_i64().unwrap(), rows(&a)[0]["keys"].as_i64().unwrap())
     }
-}
 
-impl Drop for Folder {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    /// How many files it holds.
+    async fn files(&self) -> usize {
+        use futures::StreamExt;
+        let (_, store) = crate::store::open_store(&self.0, None).unwrap();
+        store.list(None).filter(|o| futures::future::ready(o.is_ok())).count().await
+    }
 }
 
 /// 12-22 hunt D3: a session's COPY … TO a folder writes what the session reads, however many members there are: its temporary
@@ -2790,13 +2799,13 @@ async fn a_spread_copy_writes_what_its_session_reads() {
             assert_eq!(status, 200, "seed {seed}: {sql}: {}", String::from_utf8_lossy(&body));
         };
         run("SET TimeZone = 'Asia/Tokyo'".into()).await;
-        let (zoned, temp) = (Folder::new(), Folder::new());
-        run(format!("COPY (SELECT k, CAST(to_timestamp(k) AS VARCHAR) AS at FROM t) TO '{}/' (FORMAT csv, HEADER true)", zoned.0.display())).await;
+        let (zoned, temp) = (Folder::new(&c, "zoned"), Folder::new(&c, "temp"));
+        run(format!("COPY (SELECT k, CAST(CAST(to_timestamp(k) AS TIMESTAMPTZ) AS VARCHAR) AS at FROM t) TO '{}/' (FORMAT csv, HEADER true)", zoned.0)).await;
         assert_eq!(zoned.holds(&c).await, (4000, 4000), "seed {seed}");
-        let zones = c.sql(0, &format!("SELECT DISTINCT right(at, 3) AS zone FROM '{}/*.csv'", zoned.0.display())).await.unwrap();
+        let zones = c.sql(0, &format!("SELECT DISTINCT right(at, 3) AS zone FROM '{}/*.csv'", zoned.0)).await.unwrap();
         assert_eq!(zones, serde_json::json!([{"zone": "+09"}]), "seed {seed}");
         run("CREATE TEMP TABLE t AS SELECT 1 AS k, 1 AS v".into()).await;
-        run(format!("COPY t TO '{}/' (FORMAT csv, HEADER true)", temp.0.display())).await;
+        run(format!("COPY t TO '{}/' (FORMAT csv, HEADER true)", temp.0)).await;
         assert_eq!(temp.holds(&c).await, (1, 1), "seed {seed}");
     }
 }
@@ -2808,8 +2817,8 @@ async fn a_spread_copy_that_starts_over_leaves_anothers_files() {
     for seed in seeds() {
         let c = three_of(seed, true).await;
         dealt_t(&c, seed).await;
-        let folder = Folder::new();
-        let copy = format!("COPY t TO '{}/' (FORMAT csv, HEADER true, APPEND true)", folder.0.display());
+        let folder = Folder::new(&c, "out");
+        let copy = format!("COPY t TO '{}/' (FORMAT csv, HEADER true, APPEND true)", folder.0);
         c.faults(0).lose_answer("/cluster/copy");
         let (a, b) = futures::join!(answered(&c, "/sql?spread=1", &copy), answered(&c, "/sql?spread=1", &copy));
         assert!(!c.faults(0).losing(), "seed {seed}: a member's answer was lost: {a}, {b}");
@@ -2824,13 +2833,13 @@ async fn a_spread_copy_ends_unsure_when_a_member_stops_answering() {
     for seed in seeds() {
         let c = three_of(seed, true).await;
         dealt_t(&c, seed).await;
-        let folder = Folder::new();
+        let folder = Folder::new(&c, "out");
         c.faults(2).freeze();
-        let (_, code, body) = c.ask_with(0, "POST", "/sql?spread=1", &[], format!("COPY t TO '{}/' (FORMAT csv, HEADER true)", folder.0.display()).into_bytes()).await.unwrap();
+        let (_, code, body) = c.ask_with(0, "POST", "/sql?spread=1", &[], format!("COPY t TO '{}/' (FORMAT csv, HEADER true)", folder.0).into_bytes()).await.unwrap();
         let said = String::from_utf8_lossy(&body);
         assert_eq!(code.as_deref(), Some("40003"), "seed {seed}: {said}");
         c.faults(2).thaw();
-        c.until("its share comes", Duration::from_secs(20), || async { std::fs::read_dir(&folder.0).is_ok_and(|d| d.count() > 0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.until("its share comes", Duration::from_secs(20), || async { folder.files().await > 0 }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
 }
 
