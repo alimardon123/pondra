@@ -4047,7 +4047,7 @@ pub struct Taken(Arc<Job>);
 /// The job that step `s` of a shuffle ran in here, held while its answer is sent: the last step's rows may be on this disk.
 pub fn answering(lake: &Lake, s: &Slice) -> Option<Taken> {
     let key = s.shuffle.as_ref()?.key();
-    held(lake, |held| Ok(held.jobs.get(&key).cloned())).ok().flatten().map(Taken)
+    held(lake, |held| held.jobs.get(&key).cloned()).ok().flatten().map(Taken)
 }
 
 impl Drop for Taken {
