@@ -352,6 +352,11 @@ pub async fn caught<T>(f: impl Future<Output = T>) -> Result<T, String> {
     }
 }
 
+/// `f`, a panic in it an error of its own ([`caught`]), so whoever waits for it hears why it ended.
+pub async fn erring<T>(f: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    caught(f).await.unwrap_or_else(|p| Err(anyhow::anyhow!(p)))
+}
+
 tokio::task_local! {
     /// Set around the node's own work, which no request asked for ([`as_node`]: a loop of the node's, a task's tick).
     static NODE: ();
@@ -447,7 +452,19 @@ impl Tasks {
 
     /// Has the node's stop ended its work (`abort_all`)? Asked of a node kept after its host started another: the sim's
     /// tests ask whether a member's old node had halted yet.
-    pub fn ended(&self) -> bool { self.started.lists.iter().any(|l| lock(l).ended) }
+    pub fn ended(&self) -> bool { self.end().came() }
+
+    /// Its end, which can be asked for once the node itself is gone ([`End`]).
+    pub fn end(&self) -> End { End(self.started.clone()) }
+}
+
+/// The end of a node's work ([`Tasks::end`]), kept by what outlives the node: its lifecycle, which must tell a node that
+/// was halted from one only let go of. It holds the list and not the node, nor its lifecycle.
+pub struct End(std::sync::Arc<Shards>);
+
+impl End {
+    /// Did the node's stop end its work (`Tasks::abort_all`)?
+    pub fn came(&self) -> bool { self.0.lists.iter().any(|l| lock(l).ended) }
 }
 
 /// The node's own work, as a [`Carry`] ([`Tasks::aside`] of a view's run): [`as_node`].

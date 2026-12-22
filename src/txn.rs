@@ -341,12 +341,16 @@ struct Mark {
 struct Kept {
     made: Vec<Made>,         // the tables it made, in order: its own until COMMIT
     dropped: Vec<Dropped>,   // the tables it dropped that were there before it: theirs until COMMIT
+    dropped_by: Option<crate::log::By>, // who dropped them, its first DROP's: what its COMMIT names when it wrote no rows (`Commit::by`)
     altered: Vec<Altered>,   // the tables it altered, in the order of their first ALTER: its own until COMMIT
     renamed: Vec<Renamed>,   // the tables it renamed (RENAME TO), in order: under their new names to it until COMMIT
     indexes: Vec<KeptIndex>, // the indexes it made, in order: its own until COMMIT, written at once by `made_at_once`
     own: Vec<Pointed>,       // the own tables it wrote (I9t), in the order of their first INSERT: their pointers moved at COMMIT
     fed: Vec<(crate::column_lineage::Write, crate::rights::Scope)>, // the writes whose column lineage is noted at COMMIT (`fed_at_commit`): ROLLBACK forgets them
 }
+
+/// The name a table's kept copy says dropped it (`ddl::Dropped::by`), of who did, `by`: the node's own (`auth::user_named`) for none.
+fn user_of(by: Option<&crate::log::By>) -> &str { by.map_or("pondra", |b| b.user.as_str()) }
 
 impl Txn {
     /// Takes out of its kept DDL, and every savepoint's, what `forget` takes (`made_at_once`: what ran at once is kept no more).
@@ -1287,7 +1291,10 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
                     t.tables.remove(&name);
                     t.by_key.remove(&name);
                     t.reads.remove(&name);
-                    t.kept.dropped.extend(what);
+                    if let Some(d) = what {
+                        t.kept.dropped.push(d);
+                        t.kept.dropped_by.get_or_insert_with(|| by.author());
+                    }
                 }
             })
             .context(NO_SESSION)?;
@@ -2403,12 +2410,12 @@ pub fn on_branch(word: &str, table: &str, scope: &crate::rights::Scope) -> Resul
 /// runs as it did, and nothing is refused that ran before. What ran ("the DROP TABLE of a, the CREATE TABLE of b and the ALTER
 /// TABLE of c"), None for nothing.
 pub async fn made_at_once(app: &crate::app::App, making: &[String]) -> Result<Option<String>> {
-    let dropped = with_txn(|t| t.kept.dropped.clone()).unwrap_or_default();
+    let (dropped, by) = with_txn(|t| (t.kept.dropped.clone(), user_of(t.kept.dropped_by.as_ref()).to_string())).unwrap_or_default();
     for d in &dropped {
         if !app.lake.cat.get::<TableMeta>(&table_key(&d.name)).await?.is_some_and(|m| d.is(&m)) {
             return Err(dropped_meanwhile(&d.name));
         }
-        Box::pin(at_once(crate::write::drop_now(app, &d.name, d.purge))).await?;
+        Box::pin(at_once(crate::write::drop_now(app, &d.name, d.purge, &by))).await?;
         crate::write::seen_here(app).await; // (a follower reads it gone before what follows)
         with_txn(|t| t.ran(|k| k.dropped.retain(|x| x.name != d.name)));
     }
@@ -3592,7 +3599,8 @@ pub struct Commit {
     /// With `rows`: `loads` as they are.
     #[serde(skip)]
     pub load_rows: BTreeMap<String, (Vec<RecordBatch>, Vec<RecordBatch>)>,
-    /// Who made its rows (`Txn::by`, W1): put on each of its rows' parts (`write_changes_in`). Sent by a follower only once the
+    /// Who made its rows (`Txn::by`, W1), or, where it has none, dropped its tables (`Kept::dropped_by`): put on each of its rows'
+    /// parts, and kept as who dropped the tables it drops (`write_changes_in`). Sent by a follower only once the
     /// lake is at `format::AUTHORS` (`write::to_leader`): a leader from step 10 until then refuses a field it doesn't know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<crate::log::By>,
@@ -3813,7 +3821,7 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     let found = t.tables.iter().filter(|(_, c)| !c.found.is_empty()).map(|(n, c)| (n.clone(), c.found.clone())).collect();
     let met = t.tables.iter().filter_map(|(n, c)| Some((n.clone(), c.made_for.met()?))).collect();
     let made = t.kept.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let mut c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone() };
+    let mut c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()) };
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
         None => {
@@ -3963,12 +3971,13 @@ fn write_changes<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, c: Commit, 
 /// `write_changes`'s body, as its box polls it.
 async fn write_changes_body(lake: &Lake, seq: &crate::log::Sequencer, c: Commit, turn: Option<&mut crate::lake_lock::Turn<'_>>) -> Result<Value> {
     let mark = made_by(c.job.as_ref().unwrap_or(&c.id));
+    let by = user_of(c.by.as_ref()).to_string();
     let mut done = Done::default();
     let out = write_changes_in(lake, seq, c, turn, &mut done).await;
     if out.is_err() && !done.landed {
         for name in &done.made {
             // (only the table this commit made, `made_by`; under the lake's lock still, which `commit_here` holds)
-            if let Err(e) = crate::ddl::drop_table(lake, name, true, true, Some(&mark), &[]).await {
+            if let Err(e) = crate::ddl::drop_table(lake, name, true, true, Some(&mark), &[], &by).await {
                 eprintln!("{name}: made at once for a COMMIT that failed, and not dropped again: {e:#}");
             }
         }
@@ -4035,7 +4044,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     let with: Vec<String> = c.dropped.iter().map(|d| d.name.clone()).collect(); // (all of them go in this commit: their links to each other don't count)
     for d in &c.dropped {
         match lake.cat.get::<TableMeta>(&table_key(&d.name)).await?.filter(|m| d.is(m)) {
-            Some(meta) => drops.push(Box::pin(crate::ddl::dropping(lake, &d.name, &meta, d.purge, &with)).await?),
+            Some(meta) => drops.push(Box::pin(crate::ddl::dropping(lake, &d.name, &meta, d.purge, &with, user_of(c.by.as_ref()))).await?),
             None => return Err(dropped_meanwhile(&d.name)),
         }
     }

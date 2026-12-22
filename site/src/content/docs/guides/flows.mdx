@@ -120,7 +120,8 @@ same source without `GROUP BY`, and let the grouped view follow that one.
 - **A view of a `GROUP BY` view** sees that view's partial rows (a few per key, combined as you
   read them), not its totals. So it must combine them the same way, a **rollup**: `GROUP BY` some of
   the view's keys, a `WHERE` on those keys only, `sum()` of its sums and counts, `min()` of its
-  mins, `max()` of its maxes. Anything else (`SELECT * FROM gold WHERE total > 100`) runs its
+  mins, `max()` of its maxes, `hll_combine()` of its `hll_accumulate()`s and
+  `approx_percentile_combine()` of its `approx_percentile_accumulate()`s. Anything else (`SELECT * FROM gold WHERE total > 100`) runs its
   query whole again after each change instead, as `pondra.flows` says
   ([Views kept current](/pondra/guides/views/#anything-else-run-whole)); a stored view
   (`CREATE VIEW`) reads the totals as they are when asked, and costs nothing until then.

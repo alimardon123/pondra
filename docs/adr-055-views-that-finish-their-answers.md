@@ -60,11 +60,10 @@ asked to fix before calling `EMIT FINAL` done.
   full load. That covers expressions over aggregates, `HAVING`, `ORDER BY … LIMIT`, and keys not
   selected. A new view fills once from the rows already there, as before (invariant 76), and from
   then on each write adds its partial rows in its own commit.
-- What still needs every row is refused, never recomputed in secret. The next step on the same
-  shape is sketches, which add up as moments do: `approx_distinct` as a HyperLogLog
-  (`sketch.rs` has one), and `approx_percentile_cont` as Pondra's percentile sketch
-  (`quantile_sketch.rs`: exact up to 1,024 values). Each is a kind of partial
-  column plus a line in `Parts::of`.
+- What still needs every row is refused, never recomputed in secret. Sketches add up as moments
+  do, so they are kept the same way (`Partial::Sketch`): `approx_distinct` as a HyperLogLog
+  (`sketch.rs`, format 33) and `approx_percentile_cont` as Pondra's percentile sketch
+  (`quantile_sketch.rs`: exact up to 1,024 values, format 35).
 - Reads do a little more work: one projection, and a filter for `HAVING`, over rows already
   combined per group. A view without a finishing step reads exactly as before.
 - `harness.py finishes` checks all of this, and `finish.rs`'s unit tests check the split and the
