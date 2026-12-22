@@ -310,7 +310,11 @@ pub(crate) fn writes_of(stmt: &crate::write::Stmt) -> Vec<Write> {
 /// What the writes seen so far fill their targets' columns from, by the write (a pipeline's statements come again), so
 /// a query is planned for it once.
 #[derive(Default)]
-pub(crate) struct Noted(std::sync::Mutex<HashMap<u64, BTreeMap<String, Sources>>>);
+pub(crate) struct Noted {
+    fed: std::sync::Mutex<HashMap<u64, BTreeMap<String, Sources>>>,
+    /// The targets the log named already, a write to each not planned here: once a target, whatever the statement.
+    told: std::sync::Mutex<HashSet<String>>,
+}
 
 impl crate::lake_state::LakeState for Noted {
     const NAME: &'static str = "column lineage";
@@ -326,7 +330,7 @@ pub(crate) async fn note(app: &crate::app::App, w: Write, scope: &crate::rights:
     let key = w.key();
     let Ok(noted) = app.lake.state::<Noted>() else { return };
     let Ok(Some(meta)) = app.lake.cat.meta(&table_key(&w.target)).await else { return };
-    let known = noted.0.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    let known = noted.fed.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
     let fed = match known {
         Some(fed) => fed,
         None => {
@@ -335,11 +339,13 @@ pub(crate) async fn note(app: &crate::app::App, w: Write, scope: &crate::rights:
             let fed = match of_query(&app.lake, &w.query, scope).await {
                 Ok(columns) => filled(&meta, &w, columns),
                 Err(e) => {
-                    eprintln!("column lineage: what a write to {} read isn't known, so its columns take no tags from it: {e:#}", w.target);
+                    if noted.told.lock().unwrap_or_else(|e| e.into_inner()).insert(w.target.clone()) {
+                        eprintln!("column lineage: what a write to {} read isn't known, so its columns take no tags from it: {e:#}", w.target);
+                    }
                     BTreeMap::new()
                 }
             };
-            let mut seen = noted.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = noted.fed.lock().unwrap_or_else(|e| e.into_inner());
             if seen.len() >= 10_000 {
                 seen.clear(); // (a bound: what goes is planned once more)
             }

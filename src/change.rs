@@ -82,7 +82,12 @@ impl Merge {
                 true => String::new(),
                 false => format!("({})", u.columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", ")),
             };
-            let updated = u.update.as_ref().and_then(|(set, _)| sets(set, &format!("{mine} CROSS JOIN ({}) AS excluded{named}", u.query)));
+            // (rows of VALUES come from no column: one says their types, and the statement is known by it, however many it has)
+            let one = match (&rows, crate::rules::rows::values_of(&u.parsed).and_then(|v| v.rows.first())) {
+                (None, Some(row)) => format!("VALUES {}", crate::text::print(row)),
+                _ => u.query.clone(),
+            };
+            let updated = u.update.as_ref().and_then(|(set, _)| sets(set, &format!("{mine} CROSS JOIN ({one}) AS excluded{named}")));
             return rows.into_iter().chain(updated).collect();
         }
         self.clauses.iter().filter_map(|c| match (&c.action, c.kind) {

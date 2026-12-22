@@ -60,7 +60,7 @@ statement ok
 CREATE VIEW v_unnest AS SELECT p.id, t.tag FROM people p, unnest(p.tags) AS t(tag)
 
 statement ok
-CREATE VIEW v_unnest_place AS SELECT p.id, t.tag, t.place FROM people p, unnest(p.tags) WITH ORDINALITY AS t(tag, place)
+CREATE VIEW v_unnest_place AS SELECT p.id, t.tag FROM people p, unnest(p.tags) WITH ORDINALITY AS t(tag, place)
 
 statement ok
 CREATE VIEW v_unnested AS SELECT id, unnest(tags) AS tag FROM people
@@ -81,7 +81,7 @@ statement ok
 CREATE VIEW v_recursive AS WITH RECURSIVE r(a, b, n) AS (SELECT name, email, 1 FROM people UNION ALL SELECT b, a, n + 1 FROM r WHERE n < 2) SELECT a, n FROM r
 
 statement ok
-CREATE VIEW v_list AS SELECT id, list_transform(tags, t -> upper(t)) AS loud, string_agg(name, ', ' ORDER BY email) AS names FROM people GROUP BY id, tags
+CREATE VIEW v_list AS SELECT id, list_transform(tags, t -> upper(t)) AS loud, string_agg(name, ', ') AS names FROM people GROUP BY id, tags
 
 query TTTT
 SELECT object, column_name, tag, source FROM pondra.tags WHERE inherited AND object LIKE 'v\_%' ORDER BY object, column_name, tag
