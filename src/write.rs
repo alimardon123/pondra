@@ -3692,7 +3692,8 @@ impl Emptied {
 /// (`txn::as_one`, the job naming its commit), so `TRUNCATE a, nope` empties no table. Each DELETE goes through every door's
 /// checks (`on_node_listed`: a temporary table's, a protected one's), after the caller's rights on every table were asked
 /// (`rights::may_write`; those CASCADE adds, here). RESTART IDENTITY: their identity columns number from their start again, once
-/// the rows are gone; a TRUNCATE sent again, whose rows went the first time, leaves them (rows written since have ids by now).
+/// the rows are gone (in a client's transaction, for its own rows at once and for everyone's once its COMMIT is in:
+/// `txn::restart`); a TRUNCATE sent again, whose rows went the first time, leaves them (rows written since have ids by now).
 /// Sent with others and no BEGIN, it runs as outside a transaction (`txn::apart`), but one table's, which is its DELETE.
 async fn truncate_each(app: &crate::app::App, tables: Vec<String>, how: Emptied, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let tables = if how.quiet { those_there(app, tables).await? } else { tables };
@@ -3709,9 +3710,9 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, how: Emptied,
         Ok(j!({"rows": rows}))
     };
     if crate::txn::open() && !crate::txn::sent_together() {
-        // (a counter moves at once, whatever the transaction's end: started again by one rolled back, it would give ids that are there)
-        ensure!(counters.is_empty(), crate::codes::coded("0A000", format!("TRUNCATE … RESTART IDENTITY of {} isn't taken in a transaction: TRUNCATE it there, and ALTER SEQUENCE {} RESTART after its COMMIT", tables.join(", "), counters[0])));
-        return all().await;
+        let out = all().await?;
+        crate::txn::restart(&app.lake, counters).await?;
+        return Ok(out);
     }
     if tables.len() > 1 || !counters.is_empty() {
         crate::txn::apart(app).await?;

@@ -108,7 +108,10 @@ the row, as a load does, and `MERGE` does the same jobs and more. Two rows of on
 too, use `DROP TABLE`. `TRUNCATE a, b` empties several tables in one commit: all of them or none, as in
 Postgres. `TRUNCATE t CASCADE` empties the tables that reference `t` by a `FOREIGN KEY` too, and those that
 reference them; without `CASCADE`, or with `RESTRICT`, they keep their rows, where Postgres refuses. `TRUNCATE t RESTART IDENTITY`
-starts the ids of an identity column again too, in a commit after the one that takes the rows.
+starts the ids of an identity column again too, in a commit after the one that takes the rows. In a transaction, its own rows
+are numbered from the start at once, and everyone's once it commits; a `ROLLBACK` leaves the ids as they were. Nothing locks the
+table meanwhile, as Postgres would: a row another session inserts before then keeps an id that comes again later, so
+run it while nothing else writes to the table.
 
 ```sql
 CREATE TABLE scratch (a BIGINT);

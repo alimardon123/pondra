@@ -151,11 +151,10 @@ impl Held {
                 (0, 0, 0)
             }
             (Op::Set { value, called, .. }, Some(s)) => {
-                let Ok(shape) = shape(&s.declared) else { return refused(format!("sequence {name}'s options don't hold")) };
-                if !(shape.min..=shape.max).contains(&value) {
-                    return refused(format!("setval: value {value} is out of bounds for sequence \"{name}\" ({}..{})", shape.min, shape.max));
+                if let Err(e) = set(s, &name, value, called) {
+                    return refused(e);
                 }
-                (s.last, s.called, s.version) = (value, called, version);
+                s.version = version;
                 (0, 0, 0)
             }
             (Op::Rename { to, .. }, Some(_)) => return Ok(Outcome::Acks(vec![self.swap(lake, &name, &to, version).await?])),
@@ -204,9 +203,19 @@ impl Held {
     }
 }
 
+/// `setval`: `value` is the last `s` gave (`called`), or the next it gives.
+pub fn set(s: &mut Sequence, name: &str, value: i64, called: bool) -> std::result::Result<(), String> {
+    let shape = shape(&s.declared).map_err(|_| format!("sequence {name}'s options don't hold"))?;
+    if !(shape.min..=shape.max).contains(&value) {
+        return Err(format!("setval: value {value} is out of bounds for sequence \"{name}\" ({}..{})", shape.min, shape.max));
+    }
+    (s.last, s.called) = (value, called);
+    Ok(())
+}
+
 /// Up to `count` values of `s`, from the next on: (the first, how many, the step). Past its
 /// bounds it starts again at the other end if it cycles; otherwise it is used up.
-fn take(s: &mut Sequence, name: &str, count: u64) -> std::result::Result<(i64, u64, i64), String> {
+pub fn take(s: &mut Sequence, name: &str, count: u64) -> std::result::Result<(i64, u64, i64), String> {
     let shape = shape(&s.declared).map_err(|e| format!("{e:#}"))?;
     let (inc, min, max) = (shape.increment, shape.min, shape.max);
     let next = if s.called { s.last.checked_add(inc) } else { Some(s.last) };

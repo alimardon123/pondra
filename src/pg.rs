@@ -1454,6 +1454,7 @@ impl Backend {
         }
         let kept = crate::txn::copy_kept(&self.app.lake, &table).await.map_err(self.err())?;
         if kept.is_none() && crate::txn::open() {
+            crate::txn::counts_for_all(&self.app.lake, &table).await.map_err(self.err())?;
             // (into a table this transaction made, which nobody else sees: made at once first, as before, `txn::made_at_once`)
             let ran = match crate::txn::made_in(&self.app.lake, &table) {
                 Some(_) => Box::pin(crate::txn::made_at_once(&self.app, &[])).await.map_err(self.err())?,

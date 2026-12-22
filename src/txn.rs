@@ -581,6 +581,7 @@ struct Kept {
     indexes: Vec<KeptIndex>, // the indexes it made, in order: its own until COMMIT, written at once by `made_at_once`
     own: Vec<Pointed>,       // the own tables it wrote (I9t), in the order of their first INSERT: their pointers moved at COMMIT
     fed: Vec<(crate::column_lineage::Write, crate::rights::Scope)>, // the writes whose column lineage is noted at COMMIT (`fed_at_commit`): ROLLBACK forgets them
+    restarted: BTreeMap<String, crate::seq::Sequence>, // the counters its TRUNCATE … RESTART IDENTITY started again, as its own rows count them: everyone's once its COMMIT is in (`restart`)
 }
 
 /// The name a table's kept copy says dropped it (`ddl::Dropped::by`), of who did, `by`: the node's own (`auth::user_named`) for none.
@@ -3056,6 +3057,39 @@ pub fn began<F: Future>(id: Option<String>, f: F) -> impl Future<Output = F::Out
 /// The transaction the current statement began in (`began`), if it began in one.
 fn began_id() -> Option<String> { BEGAN.try_with(|b| b.clone()).ok().flatten() }
 
+/// `TRUNCATE … RESTART IDENTITY` in this session's transaction (`write::truncate_each`): the counters `names` start again for its
+/// own rows, by its own copies of them, and everyone else's go on until its COMMIT is in (`send`), which puts them where its rows
+/// left off. So a ROLLBACK, or one TO a savepoint before it, leaves them as they were, and no id its rows took comes again.
+pub async fn restart(lake: &Lake, names: Vec<String>) -> Result<()> {
+    for name in names {
+        if let Some(s) = crate::seq::restarted(lake, &name).await? {
+            with_own(|t| t.kept.restarted.insert(name, s))?;
+        }
+    }
+    Ok(())
+}
+
+/// `f` on the counter `name` of `lake` as this session's transaction counts it, where it started it again (`restart`).
+pub fn own_counter<R>(lake: &Lake, name: &str, f: impl FnOnce(&mut crate::seq::Sequence) -> R) -> Result<Option<R>> {
+    let own = with_own(|t| match t.lake.upgrade().is_some_and(|l| std::ptr::eq(&*l, lake)) {
+        true => t.kept.restarted.get_mut(name).map(f),
+        false => None,
+    })?;
+    Ok(own.flatten())
+}
+
+/// Refused (0A000) where this session's transaction started table `name`'s ids again (`restart`), for a COPY whose rows go in at
+/// once (`copy_kept`): numbered as the transaction counts, they would have ids that a ROLLBACK gives back to the old rows.
+pub async fn counts_for_all(lake: &Lake, name: &str) -> Result<()> {
+    let own = with_txn(|t| t.kept.restarted.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+    if own.is_empty() {
+        return Ok(());
+    }
+    let numbered = crate::write::entry_as_read(lake, None, name).await?.is_some_and(|m| m.list().columns.iter().any(|c| c.identity.as_ref().is_some_and(|i| own.contains(&i.sequence))));
+    ensure!(!numbered, crate::codes::coded("0A000", format!("COPY {name}: it runs at once here, and this transaction started its ids again (TRUNCATE … RESTART IDENTITY): COMMIT first, or INSERT the rows")));
+    Ok(())
+}
+
 /// The error for a statement that outlived its transaction (25000).
 fn ended_since() -> anyhow::Error { crate::codes::coded("25000", "the transaction this statement began in has ended") }
 
@@ -3319,6 +3353,13 @@ pub async fn ddl_at_once(app: &crate::app::App, stmt: &Stmt) -> Result<Option<St
     for table in ddl_tables(stmt) {
         if let (None, name) = crate::ddl::resolve(&app.lake, &table).await? {
             names.push(name); // (an attached lake's table isn't this transaction's)
+        }
+    }
+    if let Stmt::Ddl(ddl) = stmt {
+        if let [crate::ddl::Ddl::Sequence(crate::seq::Change::Alter { name, .. })] = &ddl[..] {
+            // (it would move everyone's, which this transaction's COMMIT then moves again)
+            let own = crate::ddl::local(&app.lake, name).is_some_and(|name| with_txn(|t| t.kept.restarted.contains_key(&name)).unwrap_or(false));
+            ensure!(!own, crate::codes::coded("0A000", format!("ALTER SEQUENCE {name}: this transaction started it again (TRUNCATE … RESTART IDENTITY), which its COMMIT keeps: setval('{name}', n, false) moves it here, or COMMIT first")));
         }
     }
     if let Some(name) = with_txn(|t| names.iter().find(|n| t.tables.get(*n).is_some_and(pending) || t.kept.own.iter().any(|p| p.pointer.table == **n)).cloned()).flatten() {
@@ -4826,12 +4867,19 @@ async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option
     if only_read(&t) {
         release_txn(&t);
         noted(app, std::mem::take(&mut t.kept.fed)).await; // (a write of no rows: noted as one outside a transaction is)
+        started_again(app, &mut t).await; // (a TRUNCATE of tables that held none)
         return Ok(("COMMIT", None, j!({})));
     }
     // (an own table's staged metadata older than `STAGED_FOR`: the orphan pass may have taken its files, I9t)
     if let Some(p) = t.kept.own.iter().find(|p| p.since.elapsed() > STAGED_FOR) {
         release_txn(&t);
         return Err(crate::codes::coded("40001", format!("could not serialize the transaction's INSERT into {}: its first rows were written over {} hours ago, and its files may have been swept as named by nothing since. Run it again", p.pointer.table, STAGED_FOR.as_secs() / 3600)));
+    }
+    if !t.kept.restarted.is_empty() {
+        if let Err(e) = Box::pin(crate::seq::cleared(&app.lake, &t.kept.restarted)).await {
+            release_txn(&t);
+            return Err(e);
+        }
     }
     let local = app.seq.is_some(); // (this node leads: its rows go to `commit_here` as they are)
     let (mut tables, mut rows, mut made_for, mut loads, mut load_rows) = (vec![], vec![], vec![], BTreeMap::new(), BTreeMap::new());
@@ -4884,7 +4932,23 @@ async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option
         s.drop = None;
     }
     crate::write::seen_here(app).await; // (the next statement here reads it)
+    if sent["duplicate"] != true {
+        started_again(app, &mut t).await; // (sent again, it leaves them: rows written since have ids by now)
+    }
     Ok(("COMMIT", None, sent))
+}
+
+/// The counters transaction `t` started again (`restart`) are everyone's, its COMMIT being in. One that can't be told so, its
+/// leader gone since, goes on after its rows' ids (`seq::cleared`), and a warning says it: the rows are committed.
+async fn started_again(app: &crate::app::App, t: &mut Txn) {
+    let own = std::mem::take(&mut t.kept.restarted);
+    if own.is_empty() {
+        return;
+    }
+    let names = own.keys().cloned().collect::<Vec<_>>().join(", ");
+    if let Err(e) = Box::pin(crate::seq::put_back(&app.lake, own)).await {
+        crate::routines::heard(crate::answer::Notice::warning(format!("{names}: the ids go on, not started again by TRUNCATE … RESTART IDENTITY, whose rows are gone: {e:#}")));
+    }
 }
 
 /// What a job names a transaction of its own (`alone`): its commit is producer `txn:{this}:{table}`.

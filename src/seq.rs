@@ -304,6 +304,14 @@ impl Meant {
         }
     }
 
+    /// `f` on the count of it that the session's transaction keeps, having started it again (`txn::own_counter`). None: it counts for all.
+    fn own<R>(&self, lake: &Lake, f: impl FnOnce(&mut Sequence) -> R) -> Result<Option<R>> {
+        match self.other {
+            None => crate::txn::own_counter(lake, &self.name, f),
+            Some(_) => Ok(None),
+        }
+    }
+
     /// What a session keeps of it: the `value` its `nextval` gave, or its `setval` set (`set`).
     fn moved(self, value: i64, set: bool) -> Moved { Moved { db: self.other.map(|(db, _)| db), sequence: self.name, id: self.s.object_id, value, set } }
 }
@@ -814,10 +822,23 @@ impl crate::lake_state::LakeState for Blocks {
 const FIRST: u64 = 32; // a node's first block (CACHE asks for more)
 const MOST: u64 = 1 << 20;
 
-/// `n` values of the sequence `name` for this node's rows, in order: another database's (`b.s`) from that database's leader.
+/// `n` values of the sequence `name` for this node's rows, in order: another database's (`b.s`) from that database's leader, and
+/// one the session's transaction started again from its own count (`restarted`).
 pub async fn next(lake: &Lake, name: &str, n: usize, scope: &crate::rights::Scope) -> Result<Vec<i64>> {
     let at = meant(lake, name).await?;
     may_move(lake, &at, false, scope).await?;
+    let out = match at.own(lake, |s| counted(s, &at.name, n))? {
+        Some(own) => own?,
+        None => reserved(lake, &at, n).await?,
+    };
+    if let (Some(session), Some(last)) = (crate::temp::here(), out.last()) {
+        at.moved(*last, false).kept(&session);
+    }
+    Ok(out)
+}
+
+/// `n` values of `at` in order, out of this node's block of it, refilled at its leader as it runs out.
+async fn reserved(lake: &Lake, at: &Meant, n: usize) -> Result<Vec<i64>> {
     let base = (shape(&at.s.declared)?.cache as u64).max(if lake.to.get().is_some() { FIRST } else { 1 }); // (a node keeps what it doesn't use for its next statement)
     let blocks = at.home(lake).state::<Blocks>()?;
     let mut blocks = blocks.0.lock().await; // (one refill at a time: the others wait for it)
@@ -842,10 +863,52 @@ pub async fn next(lake: &Lake, name: &str, n: usize, scope: &crate::rights::Scop
         b.left -= k;
         b.next = b.next.wrapping_add(k as i64 * b.step); // (past the block's end only when it's used up)
     }
-    if let (Some(session), Some(last)) = (crate::temp::here(), out.last()) {
-        at.moved(*last, false).kept(&session);
+    Ok(out)
+}
+
+/// `n` values of `s`, the sequence `name` as one transaction counts it, in order.
+fn counted(s: &mut Sequence, name: &str, n: usize) -> Result<Vec<i64>> {
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        let (first, k, step) = crate::sequencer::take(s, name, (n - out.len()) as u64).map_err(anyhow::Error::msg)?;
+        out.extend((0..k as i64).map(|i| first + i * step));
     }
     Ok(out)
+}
+
+/// The lake's sequence `name` at its first value again, for the transaction whose `TRUNCATE … RESTART IDENTITY` starts it so
+/// (`txn::restart`): it numbers its rows by this copy, and nobody else's change until its COMMIT.
+pub(crate) async fn restarted(lake: &Lake, name: &str) -> Result<Option<Sequence>> {
+    let Some(mut s) = lake.cat.get::<Sequence>(&key(name)).await? else { return Ok(None) };
+    (s.last, s.called) = (shape(&s.declared)?.start, false);
+    Ok(Some(s))
+}
+
+/// Before a transaction's COMMIT: the lake's counters are past the numbers it took of its own copies `own` (`restarted`), by a
+/// block taken and left, and no node's block from before stands (the ALTER that says nothing else). So neither another node, nor
+/// this one stopped once the commit is in and before `put_back`, leaves an id of its rows to come again: the ids go on after them.
+pub(crate) async fn cleared(lake: &Lake, own: &std::collections::BTreeMap<String, Sequence>) -> Result<()> {
+    for (name, s) in own.iter().filter(|(_, s)| s.called) {
+        let Some(now) = lake.cat.get::<Sequence>(&key(name)).await? else { continue };
+        let past = (s.last as i128 - now.last as i128) / shape(&s.declared)?.increment as i128 + i128::from(!now.called); // (as this node has it: it has only moved on since)
+        if past > 0 {
+            submit(lake, Op::Take { name: name.clone(), count: past as u64 }).await?;
+        }
+        submit(lake, Op::Alter { name: name.clone(), declared: vec![], restart: None }).await?;
+    }
+    Ok(())
+}
+
+/// After its COMMIT: the lake's counters are where the transaction left its own copies `own`. Not one whose name is no longer
+/// the sequence it copied: it went with its table, or a table made again in the same commit has the name (`again`).
+pub(crate) async fn put_back(lake: &Lake, own: std::collections::BTreeMap<String, Sequence>) -> Result<()> {
+    for (name, s) in own {
+        if lake.cat.get::<Sequence>(&key(&name)).await?.is_some_and(|now| now.object_id.0 == s.object_id.0) {
+            submit(lake, Op::Set { name: name.clone(), value: s.last, called: s.called }).await?;
+            lake.state::<Blocks>()?.0.lock().await.remove(&name);
+        }
+    }
+    Ok(())
 }
 
 /// A sequence a session moved: the last value its `nextval` gave or its `setval` set as given, for `currval`, and the last one its
@@ -1256,6 +1319,7 @@ pub(crate) async fn row(lake: &Lake, name: &str, scope: &crate::rights::Scope) -
         return Ok(None); // (a name of any kind comes here, a file's too)
     }
     let Some((name, s)) = there(lake, name).await? else { return Ok(None) }; // (one that went with its table)
+    let s = crate::txn::own_counter(lake, &name, |own| own.clone())?.unwrap_or(s);
     let taking = if scope.whole() { vec![] } else { takers(lake, &name).await? };
     ensure!(read_by(scope, None, table_of(&s).into_iter().chain(taking.iter().map(String::as_str))),
         crate::codes::coded("42501", format!("permission denied for sequence {name}: it is read by whoever holds a privilege on a table that takes values from it")));
@@ -1276,8 +1340,13 @@ pub(crate) fn read_by<'a>(scope: &crate::rights::Scope, db: Option<&str>, tables
 async fn set(lake: &Lake, name: &str, value: i64, called: bool, scope: &crate::rights::Scope) -> Result<i64> {
     let at = meant(lake, name).await?;
     may_move(lake, &at, true, scope).await?;
-    at.submit(lake, Op::Set { name: at.name.clone(), value, called }).await?;
-    at.home(lake).state::<Blocks>()?.0.lock().await.remove(&at.name);
+    match at.own(lake, |s| crate::sequencer::set(s, &at.name, value, called))? {
+        Some(own) => own.map_err(anyhow::Error::msg)?,
+        None => {
+            at.submit(lake, Op::Set { name: at.name.clone(), value, called }).await?;
+            at.home(lake).state::<Blocks>()?.0.lock().await.remove(&at.name);
+        }
+    }
     if let (true, Some(session)) = (called, crate::temp::here()) {
         at.moved(value, true).kept(&session);
     }
