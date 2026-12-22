@@ -32,7 +32,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`Overlay::past`, 64 MB at most), and all of it goes in under one lock once its own view has the missing ones. It dropped
    its mirror and read its view at once, up to a flush (5 s) old: a writer's batch 714, then 707 (12-21, resilience's
    `restart`). A read of its own write waits for it by name (`Catalog::holds`), and the mirror isn't seeded while a gap is
-   open. `cargo test --lib built_tests::tests::a_gap_in_the_stream_takes_no_read_back`.
+   open. `cargo test -p pondra-catalog store::tests::`
+   (`a_gap_in_the_stream_takes_no_read_back`, `reads_go_forward_through_every_gap`).
 11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed,
    plus one when a leader takes over (followers' views read no WAL and need it). Each flush is a
    level-0 file; flushing on every tiering call stalled writes for 9 s at a time (round 6). The WAL

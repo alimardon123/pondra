@@ -1765,75 +1765,6 @@ mod store {
         Ok(())
     }
 
-    /// Waits until a follower's own view of the bucket has commit `c` (its writer checkpointed it), and refreshes it.
-    async fn viewed(reader: &Lake, c: u64) -> Result<()> {
-        let since = Instant::now();
-        while reader.cat.view_now().await? < c {
-            anyhow::ensure!(since.elapsed() < Duration::from_secs(10), "the reader's view never had commit {c}");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        reader.cat.refresh().await
-    }
-
-    /// A follower that missed commits in its stream goes on answering what it answered until its own view has them, then
-    /// changes over in one step: no read sees less than one before it, a second gap meanwhile or not, and a write past the
-    /// gap is waited for by name (`holds`). It answered from its view at once, as old as the last flush: a writer's batch
-    /// 714, then 707 (12-21, resilience's `restart`, a leader back at its own address).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_gap_in_the_stream_takes_no_read_back() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("pondra-gap-reads-{}", uuid::Uuid::new_v4()));
-        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        // Commit `i` puts t/x = i and makes i the log's end; `ids[i]` is its number.
-        let puts = |i: u64| vec![("t/x".to_string(), json(&i)), ("n".to_string(), json(&(i + 1)))];
-        let mut ids = vec![0];
-        let mut commit = async |upto: u64| {
-            for i in ids.len() as u64..=upto {
-                writer.cat.commit(puts(i), &[]).await?;
-                ids.push(writer.cat.committed());
-            }
-            anyhow::Ok(ids.clone())
-        };
-        commit(1).await?;
-        writer.cat.checkpoint().await?; // (a reader's view sees only what is flushed)
-        let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
-        commit(7).await?;
-        writer.cat.checkpoint().await?;
-        let ids = commit(9).await?;
-        let stream = |i: u64, more: usize| {
-            let id = ids[i as usize];
-            let puts = puts(i).into_iter().chain([("c".to_string(), json(&id)), ("d/big".to_string(), vec![0; more])]);
-            reader.cat.apply(&Delta { id, puts: puts.map(|(k, v)| (k, Bytes::from(v))).collect(), deletes: vec![] })
-        };
-        let reads = async || anyhow::Ok((reader.cat.get::<u64>("t/x").await?, reader.visible()));
-        assert_eq!(reads().await?, (Some(1), 1), "as it opened");
-        (stream(2, 0), stream(3, 0));
-        assert_eq!(reads().await?, (Some(3), 3), "as streamed");
-        stream(5, 0);
-        assert_eq!(reads().await?, (Some(3), 3), "commit 4 never came: what it answered, not its older view");
-        assert!(reader.cat.holds(ids[3]) && !reader.cat.holds(ids[5]), "a write past the gap isn't here yet");
-        (stream(8, 0), stream(9, 0), stream(2, 0));
-        assert_eq!(reads().await?, (Some(3), 3), "nor 6 and 7, and an old commit sent again takes nothing back");
-        viewed(&reader, ids[7]).await?;
-        assert_eq!(reads().await?, (Some(9), 9), "its view has 7: 8 and 9 over it");
-        assert!(reader.cat.holds(ids[9]));
-        // Past `RECENT_BYTES` waiting, they go too: its view has to pass every one of them.
-        commit(11).await?;
-        writer.cat.checkpoint().await?;
-        let ids = commit(13).await?;
-        let stream = |i: u64, more: usize| reader.cat.apply(&Delta { id: ids[i as usize], puts: vec![("t/x".into(), json(&i).into()), ("n".into(), json(&(i + 1)).into()), ("d/big".into(), vec![0; more].into())], deletes: vec![] });
-        (stream(11, 40 << 20), stream(12, 40 << 20));
-        viewed(&reader, ids[11]).await?;
-        assert_eq!(reads().await?, (Some(9), 9), "its view has 11, not 12, which it let go");
-        stream(13, 0);
-        writer.cat.checkpoint().await?;
-        viewed(&reader, ids[13]).await?;
-        assert_eq!(reads().await?, (Some(13), 13));
-        reader.cat.close().await?;
-        writer.cat.close().await?;
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
     /// A follower that missed commits in its stream moves its rights, and wakes whoever follows them, only once its view
     /// has passed the gap: a REVOKE among the missed commits is in place before a stream signs in again (11-30 audit M3:
     /// it was woken at once, signed in again on the old grants, and stamped with the new version).
@@ -1854,7 +1785,12 @@ mod store {
         assert!(!moved.has_changed()?, "nobody is told while the commit before {n} is not readable here");
         assert_eq!(reader.cat.rights_version(), before, "the rights stay where they were");
         writer.cat.checkpoint().await?;
-        viewed(&reader, n - 1).await?;
+        let since = Instant::now();
+        while reader.cat.view_now().await? < n - 1 {
+            anyhow::ensure!(since.elapsed() < Duration::from_secs(10), "the reader's view never passed the gap");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        reader.cat.refresh().await?;
         assert!(moved.has_changed()?, "told once the view has passed the gap");
         assert_eq!(reader.cat.rights_version(), n, "to the last commit that moved them");
         reader.cat.close().await?;
@@ -1955,15 +1891,9 @@ mod store {
         let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
         let at = reader.cat.version().expect("a streamed reader holds the whole catalog");
         let kept = reader.cat.seen(["a".to_string()], Part::Rows, at).expect("read at its version");
-        // A commit that never arrived: what it changed is unknown, so nothing read before it is kept once it is read here.
-        writer.cat.commit(vec![("q/v".into(), b"{}".to_vec())], &[]).await?;
-        writer.cat.commit(vec![("q/w".into(), b"{}".to_vec())], &[]).await?;
-        let n = writer.cat.committed();
-        reader.cat.apply(&Delta { id: n, puts: vec![("q/w".into(), Bytes::from_static(b"{}")), ("c".into(), Bytes::from(json(&n)))], deletes: vec![] });
-        assert!(reader.cat.still(&kept), "past a gap in the stream, it reads what it read until its view has it");
-        writer.cat.checkpoint().await?;
-        viewed(&reader, n - 1).await?;
-        assert!(!reader.cat.still(&kept), "a gap in the stream keeps nothing");
+        let n = writer.cat.committed() + 1;
+        reader.cat.apply(&Delta { id: n, puts: vec![("q/v".into(), Bytes::from_static(b"{}")), ("c".into(), Bytes::from(json(&n)))], deletes: vec![] });
+        assert!(!reader.cat.still(&kept), "a view's record streamed to it does too"); // (a gap in the stream: `a_gap_in_the_stream_takes_no_read_back`)
         reader.cat.close().await?;
         writer.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
