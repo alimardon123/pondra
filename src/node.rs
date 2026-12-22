@@ -14033,6 +14033,7 @@ mod tests {
     async fn a_change_sent_to_its_leader_is_its_sessions() {
         async {
             let (app, marks) = lake_app().await;
+            crate::format::set(&app.lake, crate::format::AUTHORS).await.unwrap(); // (whose every node reads what is asked)
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| {
                 let (app, node) = (&app, &node);
@@ -14157,7 +14158,9 @@ mod tests {
                 let (app, node) = (&app, &node);
                 async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
             };
-            for sql in ["CREATE TABLE w (id BIGINT PRIMARY KEY, v BIGINT)", "INSERT INTO w SELECT i, 0 FROM generate_series(1, 10001) g(i)", "CREATE DATABASE dev", "CREATE TABLE dev.public.x (id BIGINT PRIMARY KEY, v BIGINT)", "INSERT INTO dev.public.x VALUES (1, 0)"] {
+            let dir = std::env::temp_dir().join(format!("pondra-dev-{}", uuid::Uuid::new_v4().simple()));
+            run_sql(&app, &node, &format!("CREATE DATABASE dev LOCATION '{}'", dir.display())).await.unwrap();
+            for sql in ["CREATE TABLE w (id BIGINT PRIMARY KEY, v BIGINT)", "INSERT INTO w SELECT i, 0 FROM generate_series(1, 10001) g(i)", "CREATE TABLE dev.public.x (id BIGINT PRIMARY KEY, v BIGINT)", "INSERT INTO dev.public.x VALUES (1, 0)"] {
                 run(sql).await;
             }
             for (one, two, sum, wanted) in [
@@ -14173,6 +14176,7 @@ mod tests {
             run("DELETE FROM w WHERE v > 0").await;
             assert_eq!(run("SELECT count(*) FROM w").await, "0", "a DELETE of as many");
             marks.abort();
+            std::fs::remove_dir_all(dir).unwrap();
         }
         .await
     }
