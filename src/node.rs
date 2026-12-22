@@ -1430,7 +1430,7 @@ mod tests {
             assert_eq!(once_mark(Some(""), &rename), None);
             assert_eq!(once_mark(Some("j3"), &rename).as_deref(), Some("ddl:j3:rename_table"));
             assert_eq!(once_mark(Some("j3"), &Ddl::RefreshView { name: "x".into() }), None);
-            assert_eq!(once_mark(Some("j3"), &Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None }), None);
+            assert_eq!(once_mark(Some("j3"), &Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None, renewed: false }), None);
             assert_eq!(once_mark(Some("j3"), &Ddl::Staged { name: "x".into(), job: "j3".into(), step: Step::Swap }), None);
         }
         .await
@@ -15222,6 +15222,194 @@ mod tests {
         .unwrap();
     }
 
+    /// 12-22 hunt C2: a bulk write's files are recorded into the table they were written for, or not at all: one renamed,
+    /// swapped, dropped or made again meanwhile refuses them (40001), also from a node that doesn't say which table it was. They
+    /// were recorded under the name, in a folder the entry doesn't have, and the sweep took them a day later. Rows and columns
+    /// changed meanwhile leave it the same table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bulk_write_goes_into_the_table_it_was_written_for() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let written = async |job: &str| crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT CAST(7 AS BIGINT) AS a", job, None).await.unwrap().expect("files to record");
+            for (i, meanwhile) in [&["ALTER TABLE t SWAP WITH u"][..], &["DROP TABLE t"], &["ALTER TABLE t RENAME TO v"], &["DROP TABLE t", "CREATE TABLE t (a BIGINT)"], &["CREATE OR REPLACE TABLE t (a BIGINT)"]].into_iter().enumerate() {
+                for said in [true, false] {
+                    for t in ["t", "u", "v"] {
+                        run_sql(&app, &node, &format!("DROP TABLE IF EXISTS {t}")).await.unwrap();
+                    }
+                    run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+                    run_sql(&app, &node, "CREATE TABLE u (a BIGINT)").await.unwrap();
+                    let mut f = written(&format!("w-{i}-{said}")).await;
+                    if !said {
+                        let mut v = serde_json::to_value(&f).unwrap();
+                        assert!(v.as_object_mut().unwrap().remove("of").is_some() && v.as_object_mut().unwrap().remove("began").is_some());
+                        f = serde_json::from_value(v).unwrap();
+                    }
+                    for sql in meanwhile {
+                        run_sql(&app, &node, sql).await.unwrap();
+                    }
+                    if !said && i == 1 {
+                        continue; // (nothing has the name: `POST /insert/{t}` makes such a table, and an older node's files don't say)
+                    }
+                    let e = app.record_files(f).await.expect_err(&format!("{meanwhile:?}, said: {said}"));
+                    assert_eq!(crate::codes::of(&e), "40001", "{meanwhile:?}, said: {said}: {e:#}");
+                }
+            }
+            run_sql(&app, &node, "CREATE OR REPLACE TABLE t (a BIGINT)").await.unwrap();
+            let f = written("same").await;
+            run_sql(&app, &node, "INSERT INTO t VALUES (1)").await.unwrap();
+            run_sql(&app, &node, "ALTER TABLE t ALTER COLUMN a SET DEFAULT 3").await.unwrap();
+            app.record_files(f).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT sum(a) FROM t").await.unwrap(), "8");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// 12-22 hunt C5: a write begun half a day ago is recorded when its files are all there, and refused (54000) when the sweep
+    /// took one of them as no write's: its rows were acknowledged, and gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_whose_first_files_the_sweep_took_is_refused() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+            let written = async |job: &str| crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT CAST(7 AS BIGINT) AS a", job, None).await.unwrap().expect("files to record");
+            let (whole, gone) = (written("whole").await, written("gone").await);
+            app.lake.delete(&gone.paths()[0]).await;
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 13 * 3_600_000); // (thirteen hours on)
+            app.record_files(whole).await.unwrap();
+            let e = app.record_files(gone).await.expect_err("a file of it is gone");
+            assert_eq!(crate::codes::of(&e), "54000", "{e:#}");
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 0);
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM t").await.unwrap(), "1");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// 12-22 hunt C1: an object no table lists that was there as a branch last listed this lake stays while the branch does, also
+    /// one written after its pin's own time (a minute before it was made; its CLONE's, after a REFRESH). A renewal lists nothing,
+    /// so it moves that on no further. Without one a purged table's file went, and with it, 12-22 hunt C8, a published copy's
+    /// files, which stayed for ever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sweep_keeps_what_a_branch_last_listed() {
+        async {
+            let node = crate::auth::Principal::node();
+            for renewed in [false, true] {
+                let (app, marks) = lake_app().await;
+                let (branch, now) = ("memory://no-such-branch", crate::log::now_ms());
+                let old = crate::branch::Pin { lake: branch.into(), ms: now - 3 * 3_600_000, at_ms: now - 2 * 3_600_000, lease: false, by: None, release: None, listed_ms: None };
+                app.lake.cat.commit(vec![(crate::branch::pin_key(branch), crate::store::json(&old))], &[]).await.unwrap();
+                crate::branch::pin(&app.lake, branch, None, false, None, renewed, Some(&node)).await.unwrap();
+                let files = ["data/nobody/_delta_log/00000000000000000000.json", "data/nobody/g.parquet"];
+                for f in files {
+                    put_x(&app, f).await;
+                }
+                app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old)
+                crate::tier::expire(&app.lake, 0).await.unwrap();
+                assert_eq!(under(&app, "data/nobody").await, if renewed { vec![] } else { files.to_vec() }, "renewed: {renewed}");
+                marks.abort();
+                crate::memory_lake::forget_memory(&app.lake.url);
+            }
+        }
+        .await
+    }
+
+    /// 12-22 hunt C3: a lake restored from a branch's backup keeps its bases' files, under `data/_bases/`, which any table may
+    /// list, through the sweep a day on; one no table lists goes. The folder went as a gone table's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sweep_keeps_a_restored_branchs_base_files() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t AS SELECT 7 AS a").await.unwrap();
+            let key = crate::store::table_key("t");
+            let mut meta = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
+            let based = format!("{}/abc/{}", crate::backup::BASES, meta.files[0].path);
+            let bytes = app.lake.store.get(&object_store::path::Path::from(meta.files[0].path.as_str())).await.unwrap().bytes().await.unwrap();
+            app.lake.put(&based, bytes.to_vec()).await.unwrap();
+            meta.files[0].path = based.clone();
+            app.lake.cat.commit(vec![(key, crate::store::json(&meta))], &[]).await.unwrap();
+            put_x(&app, "data/_bases/abc/data/gone/g.parquet").await;
+            app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 25 * 3_600_000); // (objects a day old)
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            assert_eq!(under(&app, crate::backup::BASES).await, [based]);
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM t").await.unwrap(), "7");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// 12-22 hunt C4: a keyed table's past goes with it into a branch, whose entry names its history files in the base, and into a
+    /// backup, which holds them; a branch WITH NO DATA begins one of its own. They were named and not there: an AT failed, and
+    /// once enough of them were to be merged, every round's upkeep of the table with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keyed_tables_past_goes_with_its_branches_and_backups() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE k (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            for v in 0..3 {
+                run_sql(&app, &node, &format!("INSERT INTO k VALUES (1, {v}) ON CONFLICT (id) DO UPDATE SET v = excluded.v")).await.unwrap();
+                app.tier_all(0).await.unwrap();
+            }
+            let of = async |lake: &crate::store::Lake| lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
+            let past: Vec<String> = of(&app.lake).await.versions.into_iter().map(|f| f.path).collect();
+            assert!(!past.is_empty(), "it keeps a past");
+            for data in [true, false] {
+                let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
+                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+                let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
+                let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data, secrets: vec![], owner: None, owner_name: None, agent: None };
+                crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap();
+                let meta = of(&branch).await;
+                let named: Vec<String> = meta.versions.iter().map(|f| f.path.clone()).collect();
+                let based = |p: &String| format!("_base/{}/{p}", crate::branch::id_of(&app.lake.url));
+                assert_eq!(named, if data { past.iter().map(based).collect() } else { vec![] }, "data: {data}");
+                assert_eq!(meta.past_from.is_some(), data, "one with no data begins its own at its first round");
+            }
+            let dir = std::env::temp_dir().join(format!("pondra-past-{}", uuid::Uuid::new_v4().simple()));
+            run_sql(&app, &node, &format!("BACKUP DATABASE TO '{}'", dir.display())).await.unwrap();
+            for f in &past {
+                assert!(dir.join(f).exists(), "the backup holds {f}");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// 12-22 hunt C6: in a lake with a share, a file let go of stays as long as a link a recipient was given may read it
+    /// (`shares::readers`), not the lake's own grace.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_let_go_of_stays_while_a_shares_links_last() {
+        async {
+            let node = crate::auth::Principal::node();
+            for (shared, minutes, stays) in [(false, 2, false), (true, 2, true), (true, 17, false)] {
+                let (app, marks) = lake_app().await;
+                run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+                if shared {
+                    run_sql(&app, &node, "CREATE SHARE s").await.unwrap();
+                }
+                let (key, old) = (crate::store::table_key("t"), "data/t/old.parquet");
+                put_x(&app, old).await;
+                let mut meta = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
+                meta.garbage.push((old.into(), crate::log::now_ms() - minutes * 60_000));
+                app.lake.cat.commit(vec![(key, crate::store::json(&meta))], &[]).await.unwrap();
+                crate::tier::expire(&app.lake, 60_000).await.unwrap();
+                assert_eq!(!under(&app, "data/t").await.is_empty(), stays, "shared: {shared}, let go of {minutes} minutes ago");
+                marks.abort();
+                crate::memory_lake::forget_memory(&app.lake.url);
+            }
+        }
+        .await
+    }
+
     /// Publishing a kept table writes nothing into its folder (its metadata is its format's); DROP and UNDROP keep its metadata
     /// object, though its publish names the format; the REST door serves its own metadata, not one derived from its record.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15263,7 +15451,7 @@ mod tests {
             assert!(format!("{err:#}").contains("ice's versions are kept by iceberg"), "{err:#}");
             // (a branch made of this lake: its base's pin written, as `pin_in` writes it, so the make reads the base)
             let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None };
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None };
             app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
             let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
             let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
@@ -15378,14 +15566,14 @@ mod tests {
             crate::format::require(&app.lake, crate::format::JOINED_KEYS, "a test's base").await.unwrap();
             let at = crate::format::of(&app.lake.cat).await.unwrap().format;
             let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None };
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None };
             app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
             let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
             let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
             crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap();
             assert!(crate::format::of(&branch.cat).await.unwrap().format >= at);
             let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None };
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None };
             app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
             let branch2 = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
             crate::format::as_if_a_node_knew(&branch2, at - 1);
@@ -17761,7 +17949,7 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO ice VALUES (4)").await.unwrap();
             let (ids, ts) = snapshots_of(&own_metadata(&app, "ice").await.1);
             assert_eq!((ids.len(), ts.len()), (4, 4));
-            let pin = crate::branch::Pin { lake: "memory://no-such-branch".into(), ms: pin_ms, at_ms: crate::log::now_ms(), lease: false, by: None, release: None };
+            let pin = crate::branch::Pin { lake: "memory://no-such-branch".into(), ms: pin_ms, at_ms: crate::log::now_ms(), lease: false, by: None, release: None, listed_ms: None };
             app.lake.cat.commit(vec![("pn/i9g".to_string(), crate::store::json(&pin))], &[]).await.unwrap();
             let held = crate::pins::held(&app.lake).await.unwrap();
             assert_eq!(held.map(|h| h.0), Some(pin_ms), "the pin is the oldest moment held: {held:?}");

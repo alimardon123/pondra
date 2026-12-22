@@ -219,13 +219,13 @@ async fn backup_body(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, dat
             None => Box::pin(crate::write::send(&source.url, Request::Ddl(d, None), &lake.node)).await,
         }
     };
-    let first = ask(Ddl::Pin { lake: pin.clone(), ms: None, lease: false, release: None }).await.with_context(|| format!("pinning {}", source.url))?;
+    let first = ask(Ddl::Pin { lake: pin.clone(), ms: None, lease: false, release: None, renewed: false }).await.with_context(|| format!("pinning {}", source.url))?;
     let ms = first["ms"].as_u64();
     let renew = async {
         // (a pin whose lake isn't there is let go after an hour: `branch::sweep`)
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(20 * 60)).await;
-            if let Err(e) = ask(Ddl::Pin { lake: pin.clone(), ms, lease: false, release: None }).await {
+            if let Err(e) = ask(Ddl::Pin { lake: pin.clone(), ms, lease: false, release: None, renewed: true }).await {
                 eprintln!("renewing the pin {pin} in {}: {e:#}", source.url);
             }
         }
@@ -559,7 +559,7 @@ async fn table_objects(lake: &Lake, name: &str, meta: &TableMeta) -> Result<Vec<
     if let Some(s) = &meta.sealed {
         out.push((s.list.clone(), FILE));
     }
-    let mut files = meta.files.clone();
+    let mut files: Vec<DataFile> = meta.files.iter().chain(&meta.versions).cloned().collect(); // (a keyed table's past with it: 12-22 hunt C4)
     for m in crate::manifest::list(lake, meta).await? {
         files.extend(crate::manifest::files(lake, &m).await?);
         out.push((m.path, FILE));
@@ -599,11 +599,15 @@ fn segment_objects(seg: &Segment, needed: bool, out: &mut BTreeMap<String, Wante
 
 // ---------------------------------------------------------------- paths
 
+/// Where a backup keeps the files of a branch's bases, which any of its tables may name (`place`); a lake restored from it
+/// holds them there on, and its sweep looks for each in every table (`tier::collect_orphans`).
+pub(crate) const BASES: &str = "data/_bases";
+
 /// Where a source's object goes in its backup: where it is, except a branch's base's file (under
 /// `_base/<id>/`), which the backup keeps under `data/_bases/<id>/` (a backup has no bases).
 fn place(path: &str) -> String {
     match crate::branch::split(path) {
-        Some((id, rest)) => format!("data/_bases/{id}/{rest}"),
+        Some((id, rest)) => format!("{BASES}/{id}/{rest}"),
         None => path.to_string(),
     }
 }
@@ -680,7 +684,7 @@ async fn table_placed(source: &Lake, name: &str, mut meta: TableMeta, target: &S
         sealed.extend(crate::manifest::files(source, m).await?);
     }
     let mut objects = vec![];
-    for f in meta.files.iter().chain(&sealed) {
+    for f in meta.files.iter().chain(&meta.versions).chain(&sealed) {
         file_objects(f, FILE, &mut objects);
     }
     let based = |p: &str| p.starts_with("_base/");
@@ -697,7 +701,7 @@ async fn table_placed(source: &Lake, name: &str, mut meta: TableMeta, target: &S
         }
         None => {}
     }
-    meta.files.iter_mut().chain(meta.replaced.iter_mut()).for_each(placed_file);
+    meta.files.iter_mut().chain(&mut meta.versions).chain(&mut meta.replaced).for_each(placed_file);
     (meta.garbage, meta.garbage_deletes) = Default::default(); // (the source's to delete: the backup keeps its own)
     Ok((meta, objects))
 }
@@ -855,7 +859,7 @@ mod tests {
         assert_eq!(refused(unless(Ddl::Backup(run(true, false)))), "42501", "a first run, IF NOT EXISTS");
         assert_eq!(refused(Ddl::Replacing { name: "b".into(), then: Box::new(Ddl::Backup(run(false, true))) }), "42501", "a restore, OR REPLACE");
         assert!(sent(&Ddl::Backup(run(false, false))).is_ok(), "a later run of a backup");
-        assert!(sent(&Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None }).is_ok(), "another Ddl");
+        assert!(sent(&Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None, renewed: false }).is_ok(), "another Ddl");
     }
 
     /// I9a (worker A): a table whose versions another format keeps is copied whole, its folder's objects (data and metadata),

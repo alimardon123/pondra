@@ -3257,6 +3257,7 @@ impl Streamed {
     /// until the end (`{producer}:rejects`, once).
     async fn run(self, app: &crate::app::App, seq: &crate::log::Sequencer, log: &crate::log::Log) -> Result<Option<Filled>> {
         let lake = &app.lake;
+        let began = lake.bucket_ms();
         let Streamed { name, v, meta, sql, upto, producer, node } = self;
         // (a row view of the tables it joins carries its source rows' ids, as `written` writes them: M18c)
         let spread_files = match by_source(&v, &meta) {
@@ -3295,7 +3296,7 @@ impl Streamed {
         }
         let job = v.fill.as_ref().map_or_else(|| name.clone(), |f| format!("fill-{}", f.id));
         let filled = Filled { rows: files.iter().map(|f| f.rows).sum(), files: files.len(), bytes: files.iter().map(|f| f.bytes).sum() };
-        let commit = crate::adopt::FileCommit { table: name, job, added: files, producer: Some(producer), ..Default::default() };
+        let commit = crate::adopt::FileCommit { table: name, job, added: files, producer: Some(producer), began: Some(began), ..Default::default() };
         crate::adopt::file(lake, seq, &[commit]).await?;
         Ok(Some(filled))
     }

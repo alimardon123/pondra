@@ -494,7 +494,7 @@ pub enum Ddl {
     Detach { name: String, if_exists: bool },
     CreateDatabase { name: String, if_not_exists: bool, dir: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] clone: Option<crate::branch::CloneOf> }, // a new lake (beside this one unless `dir`), attached; a branch of another (ADR-047)
     Branch(crate::branch::Make),            // the new lake's leader: make it its base as that is now (ADR-047)
-    Pin { lake: String, ms: Option<u64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] lease: bool, #[serde(default, skip_serializing_if = "Option::is_none")] release: Option<String> }, // a base's leader: keep the files a branch reads (lease: renewed by a branch on another server, let go when it isn't: `branch::lapse`; release: the asking server's, stamped where its call comes in, `branch::said_release`)
+    Pin { lake: String, ms: Option<u64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] lease: bool, #[serde(default, skip_serializing_if = "Option::is_none")] release: Option<String>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] renewed: bool }, // a base's leader: keep the files a branch reads (lease: renewed by a branch on another server, let go when it isn't: `branch::lapse`; release: the asking server's, stamped where its call comes in, `branch::said_release`; renewed: kept on, nothing listed now, `Pin::listed_ms`)
     Unpin { lake: String },
     Uses { path: String, uses: Vec<crate::file_uses::Used>, version: String }, // what a workspace file says it uses, after a save of it as `version` (`file_uses.rs`; none: its entry deleted; no version: the file's delete)
     Refresh { database: Option<String>, tables: Vec<String> }, // ALTER DATABASE b REFRESH t, …: b's leader (ADR-047)
@@ -939,7 +939,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::AttachAt { name, of, at, expr } => crate::attach_at::attach(lake, &name, &of, &at, &expr, &by.scope).await,
         Ddl::CreateDatabase { name, if_not_exists, dir, clone: Some(of) } => crate::branch::create(lake, &name, if_not_exists, dir, of, by).await,
         Ddl::Branch(m) => crate::branch::make(lake, m, &by.scope).await,
-        Ddl::Pin { lake: branch, ms, lease, release } => crate::branch::pin(lake, &branch, ms, lease, release, Some(by)).await,
+        Ddl::Pin { lake: branch, ms, lease, release, renewed } => crate::branch::pin(lake, &branch, ms, lease, release, renewed, Some(by)).await,
         Ddl::Unpin { lake: branch } => crate::branch::unpin(lake, &branch).await,
         Ddl::Uses { path, uses, version } => crate::file_uses::carry_out(lake, &path, uses, version).await,
         Ddl::Refresh { .. } => bail!("ALTER DATABASE … REFRESH is done by its database's leader (write::handle)"),

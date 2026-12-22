@@ -1875,7 +1875,7 @@ pub(crate) async fn own_orphans(lake: &Lake, name: &str, at: &str, named: &std::
     if entry.registered {
         return Ok(());
     }
-    let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64;
+    let bucket_now = lake.bucket_ms();
     let pinned = held.map_or(0, |p| p.1) as i64;
     // (as the store lists a path)
     let mut named: std::collections::HashSet<String> = named.iter().chain(entry.garbage.iter().map(|(p, _)| p)).map(|p| Path::from(p.as_str()).to_string()).collect();
@@ -1954,7 +1954,7 @@ async fn collect_orphans_body(lake: &Lake) -> Result<()> {
     const DAY: u64 = 24 * HOUR;
     let rounds = lake.state::<Rounds>()?;
     let now = crate::log::now_ms();
-    let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64; // (objects' times are the bucket's: a machine whose clock is ahead must not judge them old)
+    let bucket_now = lake.bucket_ms(); // (objects' times are the bucket's: a machine whose clock is ahead must not judge them old)
     if now - rounds.swept.lock().unwrap().0 < HOUR {
         return Ok(());
     }
@@ -1995,6 +1995,10 @@ async fn collect_orphans_body(lake: &Lake) -> Result<()> {
     let released: std::collections::HashSet<String> = crate::ddl::RELEASED_FOLDERS.all(&lake.cat).await?
         .into_iter().map(|(part, _)| key(&format!("data/{}", crate::ddl::folder_unpart(&part)))).collect();
     let listed = lake.store.list_with_delimiter(Some(&Path::from("data"))).await?; // (one request a thousand folders)
+    if listed.common_prefixes.iter().any(|p| p.as_ref() == crate::backup::BASES) {
+        // (a lake restored from a branch's backup: its bases' files, any table's (12-22 hunt C3: they went as a gone table's))
+        folders.insert(crate::backup::BASES.into(), tables.iter().filter(|(_, m)| m.kept_by().is_none()).map(|(n, m)| (n.as_str(), m)).collect());
+    }
     let gone = listed.common_prefixes.iter().map(|p| p.to_string()).filter(|p| !folders.contains_key(p) && !released.contains(p));
     // (a folder of a table another format keeps is that format's: never swept, its objects listed by that format (I9))
     let ours = folders.iter().filter(|(p, all)| !all.iter().any(|(_, m)| m.kept_by().is_some()) && !released.contains(*p)).map(|(p, _)| p.clone());
@@ -2034,7 +2038,9 @@ async fn collect_orphans_body(lake: &Lake) -> Result<()> {
         for o in objects {
             let old = bucket_now - o.last_modified.timestamp_millis() > DAY as i64;
             let derived = o.location.as_ref().contains("/metadata/d-") && !derived_kept;
-            if old && o.last_modified.timestamp_millis() > pinned && !used.has(o.location.as_ref()) && (derived || !crate::store::published(o.location.as_ref())) {
+            // (a table gone has no published copy: one its drop was still deleting as its node stopped goes here, 12-22 hunt C8)
+            let ours = derived || !folders.contains_key(&part) || !crate::store::published(o.location.as_ref());
+            if old && o.last_modified.timestamp_millis() > pinned && !used.has(o.location.as_ref()) && ours {
                 let _ = object_store::ObjectStoreExt::delete(&lake.store, &o.location).await; // (by the listed path itself)
             }
         }

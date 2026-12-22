@@ -4,6 +4,7 @@
 //! a node. A lake on a disk links to a node, which checks the link's signature (the lake's key)
 //! and time and serves the bytes, a range at a time if asked. The one place a grant becomes bytes
 //! outside the nodes: the sharing door uses it now, other doors later.
+use crate::shares::link_secs;
 use crate::store::Lake;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64U, Engine};
@@ -15,9 +16,6 @@ use std::time::Duration;
 /// What the lake's key signs a node's link for (`users::sign_for`).
 const LINK: &str = "share-link";
 
-/// How long a link lasts: `PONDRA_SHARE_URL_SECS` (900, at most a week: S3's limit).
-pub fn secs() -> u64 { crate::env::secs("PONDRA_SHARE_URL_SECS").as_secs().clamp(1, 7 * 86400) } // (a link's time is whole seconds)
-
 /// What a file handed out is known by (Delta Sharing's file `id`): the first 32 hex digits of the SHA-256 of its path as
 /// the table's log names it, the same each time it is handed out, whatever its link.
 #[cfg(feature = "doors")]
@@ -26,7 +24,7 @@ pub fn file_id(path: &str) -> String { crate::users::sha256(path)[..32].to_strin
 /// Links to these objects of the lake (`data/…`, as the lake names them) for `who`, and when they
 /// end (ms). `base` is where a node's links point (a lake on a disk): the sharing door's address.
 pub async fn links(lake: &Lake, base: &str, keys: &[String], who: &str) -> Result<(Vec<String>, u64)> {
-    let until = crate::log::now_ms() + secs() * 1000;
+    let until = crate::log::now_ms() + link_secs() * 1000;
     let Some((scheme, rest)) = lake.url.split_once("://") else {
         let mut out = Vec::with_capacity(keys.len());
         for k in keys {
@@ -39,7 +37,7 @@ pub async fn links(lake: &Lake, base: &str, keys: &[String], who: &str) -> Resul
     };
     let (bucket, prefix) = rest.trim_end_matches('/').split_once('/').unwrap_or((rest, ""));
     let paths: Vec<object_store::path::Path> = keys.iter().map(|k| object_store::path::Path::from(if prefix.is_empty() { k.clone() } else { format!("{prefix}/{k}") })).collect();
-    let signed = signer(scheme, bucket)?.signed_urls(object_store::signer::Method::GET, &paths, Duration::from_secs(secs())).await
+    let signed = signer(scheme, bucket)?.signed_urls(object_store::signer::Method::GET, &paths, Duration::from_secs(link_secs())).await
         .with_context(|| format!("signing links to {}'s files (its credentials must be able to sign: an access key, a service account's key, an account key)", lake.url))?;
     Ok((signed.into_iter().map(|u| u.to_string()).collect(), until))
 }

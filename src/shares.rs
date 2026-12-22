@@ -24,6 +24,21 @@ use std::sync::Arc;
 pub fn share_key(n: &str) -> String { format!("sh/{n}") }
 pub fn recipient_key(n: &str) -> String { format!("sr/{n}") }
 
+/// How long a link to a shared file lasts: `PONDRA_SHARE_URL_SECS` (900, at most a week: S3's limit).
+pub fn link_secs() -> u64 { crate::env::secs("PONDRA_SHARE_URL_SECS").as_secs().clamp(1, 7 * 86400) } // (a link's time is whole seconds)
+
+/// Recipients as readers of a lake with a share (`pins`): a link reads its file until it ends, so a file let go of stays as
+/// long, and a minute more, since the version a recipient is given can be that old (12-22 hunt C6: the files went after the
+/// lake's grace, a minute, under links that promised fifteen). A link names what the catalog lists: newest 0.
+pub fn readers() -> crate::pins::Pin {
+    crate::pins::Pin { name: "share links", held: |l| Box::pin(held(l)), lapse: None, sweep: None, floor: None }
+}
+
+async fn held(lake: &Lake) -> Result<Option<(u64, u64)>> {
+    let (shares, _) = lake.cat.scan_page("sh/", "sh0", 1, |_| true).await?;
+    Ok((!shares.is_empty()).then(|| (crate::log::now_ms().saturating_sub((link_secs() + 60) * 1000), 0)))
+}
+
 /// Where recipients reach a lake's door, as its node said (invariant 301): `sharing::set_endpoint`.
 #[derive(Default)]
 pub struct Endpoint(pub(crate) std::sync::OnceLock<String>);

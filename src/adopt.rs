@@ -350,6 +350,9 @@ pub struct FileCommit {
     pub rows: Option<u64>,
     /// Who made its files' rows (W1): its `Filing::by`, and its job mark's `Src::by`.
     pub by: Option<crate::log::By>,
+    /// When the write of `added` began, by the lake's bucket's clock (`Lake::bucket_ms`): one from long ago is looked at first
+    /// (`still_there`).
+    pub began: Option<i64>,
 }
 
 impl FileCommit {
@@ -370,6 +373,29 @@ pub async fn file(lake: &Lake, seq: &crate::log::Sequencer, commits: &[FileCommi
     crate::views::LOCKED.scope(true, file_locked(lake, seq, commits)).await
 }
 
+/// How long a write's files wait for the commit that names them before its leader looks whether they are all there still: half
+/// the day the sweep leaves an object no entry names (`tier::collect_orphans`).
+const UNNAMED_FOR_MS: i64 = 12 * 3_600_000;
+
+/// Refuses a file commit whose write began so long ago (`FileCommit::began`) that the sweep took a file of it as no write's: its
+/// rows would be recorded, and gone (12-22 hunt C5). Under the lake's lock, as the sweep is. (54000, not 40001: run again as it
+/// is, the statement would take as long.)
+async fn still_there(lake: &Lake, c: &FileCommit) -> Result<()> {
+    if c.began.is_none_or(|at| lake.bucket_ms() - at < UNNAMED_FOR_MS) {
+        return Ok(());
+    }
+    let looked = futures::stream::iter(&c.added).map(|f| async move {
+        match object_store::ObjectStoreExt::head(&lake.store, &object_store::path::Path::from(f.path.as_str())).await {
+            Err(object_store::Error::NotFound { .. }) => Ok(true),
+            other => other.map(|_| false).with_context(|| format!("looking for {}", f.path)),
+        }
+    });
+    match looked.buffer_unordered(64).try_any(|gone| async move { gone }).await? {
+        true => Err(crate::codes::coded("54000", format!("the write into {} took so long that files it wrote first were let go of as no write's (a day after they were put): write its rows in parts", c.table))),
+        false => Ok(()),
+    }
+}
+
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
 fn file_locked<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, commits: &'a [FileCommit]) -> futures::future::BoxFuture<'a, Result<Option<u64>>> {
     Box::pin(file_locked_body(lake, seq, commits))
@@ -380,6 +406,7 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
     use crate::log::{Append, Filing, Outcome, Src};
     let mut added = vec![];
     for c in commits {
+        still_there(lake, c).await?;
         added.push(with_ids(lake, seq, &c.added).await?);
     }
     loop {

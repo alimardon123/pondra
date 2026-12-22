@@ -783,9 +783,11 @@ pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, 
 pub(crate) fn gathered(lake: &Lake, table: &str, shares: Vec<Result<crate::write::Written>>) -> Result<crate::write::Written> {
     let (wrote, failed): (Vec<_>, Vec<_>) = shares.into_iter().partition(Result::is_ok);
     let mut wrote: Vec<crate::write::Written> = wrote.into_iter().flatten().collect();
+    let of: Vec<crate::store::Itself> = wrote.iter().filter_map(|w| w.of.clone()).collect(); // (a node from before 12-22 doesn't say)
     let refused = match failed.into_iter().find_map(Result::err) {
         Some(e) => Some(e),
         None if !wrote.windows(2).all(|w| w[0].columns == w[1].columns) => Some(anyhow::anyhow!("nodes wrote {table} with different columns")),
+        None if !of.windows(2).all(|w| w[0] == w[1]) => Some(anyhow::anyhow!("nodes wrote into two tables named {table}: one took the other's name meanwhile")),
         None => None,
     };
     let checked = match refused {
@@ -801,7 +803,7 @@ pub(crate) fn gathered(lake: &Lake, table: &str, shares: Vec<Result<crate::write
         }
     };
     let columns = wrote.first().map(|w| w.columns.clone()).unwrap_or_default();
-    Ok(crate::write::Written { columns, files: wrote.into_iter().flat_map(|w| w.files).collect(), checked })
+    Ok(crate::write::Written { columns, files: wrote.into_iter().flat_map(|w| w.files).collect(), checked, of: of.into_iter().next() })
 }
 
 tokio::task_local! {
@@ -4338,7 +4340,7 @@ mod tests {
         };
         let columns = |t: &str| vec![("i".to_string(), t.to_string())];
         let failed = ["t/a.parquet", "t/b.parquet"];
-        let wrote = |columns: Vec<(String, String)>, files: Vec<DataFile>| crate::write::Written { columns, files, checked: Default::default() };
+        let wrote = |columns: Vec<(String, String)>, files: Vec<DataFile>| crate::write::Written { columns, files, checked: Default::default(), of: None };
         let shares = vec![Ok(wrote(columns("Int64"), vec![put(failed[0]).await])), Err(anyhow::anyhow!("a node stopped")), Ok(wrote(columns("Int64"), vec![put(failed[1]).await]))];
         assert!(gathered(&lake, "t", shares).is_err_and(|e| e.to_string() == "a node stopped"), "the failed share's error");
         assert!(settled(&failed, 0).await, "the other shares' files are deleted: {} left", there(&failed).await);

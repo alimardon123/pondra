@@ -2210,16 +2210,25 @@ pub struct Files {
     /// W1: so no format gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<crate::log::By>,
+    /// The table they were written for (`Written::of`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    of: Option<Itself>,
+    /// When its write began, by its bucket's clock (`Lake::bucket_ms`): `adopt::FileCommit::began`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    began: Option<i64>,
 }
 
 /// The rows a bulk write wrote into the table's folder (`write_rows_as`): their columns, stored names and types; their files;
-/// and what the table's checks that keep or leave out a row did with them, which the leader commits with the files.
+/// what the table's checks that keep or leave out a row did with them, which the leader commits with the files; and the table
+/// it was, by its entry as they were written (None: none had the name, or a node from before 12-22 wrote them).
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Written {
     pub columns: Vec<(String, String)>,
     pub files: Vec<DataFile>,
     #[serde(default, skip_serializing_if = "Checked::is_empty")]
     pub checked: Checked,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<Itself>,
 }
 
 /// What a bulk write's checks that keep or leave out a row did (`shaped_stream`): the ids of the checks its rows went through
@@ -2484,9 +2493,27 @@ impl Files {
         crate::views::table_checked(meta, &self.table, &format!("job:{}", self.job), &found)
     }
 
-    /// The files an INSERT wrote without rows (`keep_load`: a Parquet file's copy), as `write_rows` would have given them.
-    pub(crate) fn new(table: &str, job: &str, columns: Vec<(String, String)>, files: Vec<DataFile>) -> Self {
-        Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table), checked: Checked::default(), by: None }
+    /// What a write of `table` begun at `began` (`Lake::bucket_ms`) wrote, for the leader to record under `job` (`record`).
+    pub(crate) fn of(table: &str, job: &str, began: i64, w: Written) -> Self {
+        Files { table: table.into(), job: job.into(), columns: w.columns, files: w.files, placed: crate::log::placed_for(table), checked: w.checked, by: None, of: w.of, began: Some(began) }
+    }
+
+    /// Refused (40001) when they were written for another table than `now`, the one with the name by now: one renamed, swapped,
+    /// dropped or made again meanwhile. They are in the other's folder, so an entry that listed them would name files the sweep
+    /// takes a day later, their rows acknowledged (12-22 hunt C2).
+    pub(crate) fn go_into(&self, now: Option<&TableMeta>) -> Result<()> {
+        let same = match (&self.of, now) {
+            (Some(of), now) => now.is_some_and(|m| m.itself(&self.table) == *of),
+            (None, Some(m)) => {
+                let folder = format!("data/{}/", m.folder(&self.table));
+                self.files.iter().all(|f| f.path.starts_with(&folder)) // (no table had the name, or their node doesn't say which had)
+            }
+            (None, None) => true,
+        };
+        match same {
+            true => Ok(()),
+            false => Err(crate::codes::coded("40001", format!("could not serialize the INSERT into {}: the table was dropped, renamed, swapped or made again while its rows were written. Run it again", self.table))),
+        }
     }
 }
 
@@ -2503,6 +2530,7 @@ pub async fn write_files_as(lake: &Lake, ctx: &SessionContext, table: &str, meta
     if recorded(lake, job).await? {
         return Ok(None);
     }
+    let began = lake.bucket_ms();
     // (out of memory, once more frugally: the first try's files are never recorded, and the orphan sweep takes them)
     let mut written = crate::query::frugally(&lake.node, ctx, |ctx| {
         let meta = meta.clone();
@@ -2516,8 +2544,7 @@ pub async fn write_files_as(lake: &Lake, ctx: &SessionContext, table: &str, meta
         }
     }).await?;
     settled(lake, table, &mut written).await?;
-    let Written { columns, files, checked } = written;
-    Ok(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table), checked, by: None }))
+    Ok(Some(Files::of(table, job, began, written)))
 }
 
 /// Whether the leader has recorded this INSERT's files already.
@@ -2592,7 +2619,7 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
     let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?; // (the entry given)
     files.iter_mut().for_each(|f| f.spec = spec); // (split by the spec read with the table: `TableMeta::spec_of`)
     let applied = rules.as_ref().map(|(t, _)| t.rule_ids().map(str::to_string).collect()).unwrap_or_default();
-    Ok(Written { columns, files, checked: sink.checked(applied)? })
+    Ok(Written { columns, files, checked: sink.checked(applied)?, of: meta.map(|m| m.itself(table)) })
 }
 
 /// A bulk write's rows, each batch shaped for `t` (`rules::shape`) as rows whose columns are `names`, the table's first ones
@@ -2663,10 +2690,11 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
     if lake.cat.get::<u64>(&producer_key(&format!("job:{}", f.job))).await?.is_some() {
         return Ok(j!({"duplicate": true})); // the same job finished concurrently
     }
+    let entry = lake.cat.get::<TableMeta>(&table_key(&f.table)).await?;
     let new = match made {
         Some(made) => {
             // (its rows were written while the lock wasn't held: nothing took the name, its schema or its folder meanwhile)
-            if new_table(lake, &f.table).await? != f.table || lake.cat.get::<TableMeta>(&table_key(&f.table)).await?.is_some() {
+            if new_table(lake, &f.table).await? != f.table || entry.is_some() {
                 return Err(already(&f.table));
             }
             ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&f.table)).await?.is_none(), "{} is a view", f.table);
@@ -2676,9 +2704,9 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
             }
             *made
         }
-        None => { let mut entry = TableMeta::with_columns(f.columns.clone()); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry }, // (a table `POST /insert/{t}` makes starts at the log's end, as CREATE TABLE's does; SQL's INSERT needs one already: `is_there`)
+        None => { f.go_into(entry.as_ref())?; let mut entry = TableMeta::with_columns(f.columns.clone()); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry }, // (a table `POST /insert/{t}` makes starts at the log's end, as CREATE TABLE's does; SQL's INSERT needs one already: `is_there`)
     };
-    let meta = lake.cat.get::<TableMeta>(&table_key(&f.table)).await?.unwrap_or_else(|| new.clone());
+    let meta = entry.unwrap_or_else(|| new.clone());
     // Types as the lake stores them, so a writer may name them its own way (`Utf8View`, `VARIANT`).
     let types = |c: &[(String, String)]| c.iter().map(|(_, t)| crate::answer::dtype(t).map(|t| crate::answer::type_name(&t)).unwrap_or_else(|_| t.clone())).collect::<Vec<_>>();
     ensure!(meta.key.is_empty(), "INSERT into a keyed table goes through the log");
@@ -2691,7 +2719,7 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
     ensure!(f.placed.is_none_or(|placed| meta.places(placed)), crate::log::moved(&f.table)); // (a move the node hadn't seen: `log::placed_for`)
     let rows: u64 = f.files.iter().map(|f| f.rows).sum();
     let also = f.findings(&meta)?;
-    let commit = crate::adopt::FileCommit { table: f.table.clone(), job: f.job.clone(), added: f.files, new: Some(new), also, by: f.by, ..Default::default() };
+    let commit = crate::adopt::FileCommit { table: f.table.clone(), job: f.job.clone(), added: f.files, new: Some(new), also, by: f.by, began: f.began, ..Default::default() };
     Ok(match crate::adopt::file(lake, seq, &[commit]).await? {
         Some(_) => j!({"rows": rows}),
         None => j!({"duplicate": true}),
@@ -4002,12 +4030,12 @@ async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, 
     if recorded(&app.lake, job).await? {
         return Ok(Some(None));
     }
+    let began = app.lake.bucket_ms();
     let over = crate::spmd::Over::of(&*app.members, &app.lake, &query, None).await?;
     match crate::spmd::insert(&app.lake, &over, app.members.me(), &query, table, stamp.map(|r| (r, to)), None, scope).await {
         Ok(Some(mut written)) => {
             settled(&app.lake, table, &mut written).await?;
-            let Written { columns, files, checked } = written;
-            Ok(Some(Some(Files { table: table.into(), job: job.into(), columns, files, placed: crate::log::placed_for(table), checked, by: None })))
+            Ok(Some(Some(Files::of(table, job, began, written))))
         }
         Ok(None) => Ok(None),
         Err(e) => {
@@ -5048,9 +5076,9 @@ mod tests {
         let (kind, body) = plain.inbox()?;
         let Request::Change(_, _, _, got) = Request::from_inbox(&kind, body.into())? else { panic!("a change") };
         assert_eq!(got, None);
-        let f = Files::new("t", "j", vec![], vec![]);
+        let f = Files::of("t", "j", 0, Written::default());
         assert!(serde_json::to_value(&f)?.get("by").is_none(), "no author, no key: as every file before W1");
-        let mut named_files = Files::new("t", "j", vec![], vec![]);
+        let mut named_files = Files::of("t", "j", 0, Written::default());
         named_files.by = Some(by.clone());
         let back: Files = serde_json::from_str(&serde_json::to_string(&named_files)?)?;
         assert_eq!(back.by, Some(by));

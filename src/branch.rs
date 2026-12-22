@@ -170,6 +170,17 @@ pub struct Pin {
     pub by: Option<String>, // (the limited user who made it, a CLONE grant's: it renews only its own pins; none for the cluster's, an admin's, a superuser's)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>, // (the release the server holding it said it runs at its last pin or renewal: a base names who an older release would leave behind before it raises its format, N1; none: this server's own, or a pin from before)
+    /// When its branch last listed this lake (CLONE, REFRESH), once a renewal has moved `at_ms` on (`newest`). None: at `at_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_ms: Option<u64>,
+}
+
+impl Pin {
+    /// No object written after this is one its branch reads: what it lists was there as it last read this lake's catalog, within
+    /// an hour of its pin (`snapshot` waits a minute for it once the branch's leader is up; and two clocks are read, this
+    /// leader's and the bucket's). Its `ms` is before that: a branch made or refreshed lists what is there then, not what was
+    /// at `ms`, and the sweep took a file it listed that this lake had let go of unlisted, a purged table's (12-22 hunt C1).
+    fn newest(&self) -> u64 { self.listed_ms.unwrap_or(self.at_ms).saturating_add(3_600_000).max(self.ms) }
 }
 
 /// `CLONE a [WITH (schemas = (x, y))] [WITH NO DATA]`.
@@ -396,11 +407,12 @@ struct Pinned {
 
 /// Pin `branch` in the lake at `at`: here, or through its own leader (invariant 20), with `key` when
 /// it has one (a branch's renewal, `keyed`). `lease`: the branch is on another server (`pin`). `asker`: who asks for it
-/// (None: the node's own).
+/// (None: the node's own renewal, `renew`, which lists nothing).
 async fn pin_in(lake: &Lake, at: &str, branch: &str, ms: Option<u64>, key: Option<&str>, lease: bool, asker: Option<&crate::auth::Principal>) -> Result<Pinned> {
+    let renewed = asker.is_none();
     let v = match at == lake.url {
-        true => pin(lake, branch, ms, lease, None, asker).await?,
-        false => Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Pin { lake: branch.into(), ms, lease, release: None }, None), key, &lake.node)).await?, // (the receiver stamps its release)
+        true => pin(lake, branch, ms, lease, None, renewed, asker).await?,
+        false => Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Pin { lake: branch.into(), ms, lease, release: None, renewed }, None), key, &lake.node)).await?, // (the receiver stamps its release)
     };
     Ok(Pinned {
         ms: v["ms"].as_u64().context("a pin's time")?,
@@ -421,8 +433,9 @@ async fn unpin_in(lake: &Lake, at: &str, branch: &str, key: Option<&str>) -> Res
 /// A base's leader: keep every file live at `ms` (now, less a margin, unless a branch of a branch
 /// carries its own base's on) while `branch` is there. A lease (a branch on another server) goes when
 /// it isn't renewed (`lapse`). `release`: what the asking server said it runs (`said_release`), None for this server's own.
-/// `asker`: who asks for it (None: the node's own renewal, `renew`).
-pub async fn pin(lake: &Lake, branch: &str, ms: Option<u64>, lease: bool, release: Option<String>, asker: Option<&crate::auth::Principal>) -> Result<Value> {
+/// `renewed`: the pin is kept on, by a branch that lists nothing now (`Pin::listed_ms`; an older server's renewal doesn't say
+/// so, and holds more). `asker`: who asks for it (None: the node's own renewal, `renew`).
+pub async fn pin(lake: &Lake, branch: &str, ms: Option<u64>, lease: bool, release: Option<String>, renewed: bool, asker: Option<&crate::auth::Principal>) -> Result<Value> {
     let (key, now) = (pin_key(branch), crate::log::now_ms());
     let mut release = release;
     let mut ms = ms.unwrap_or(now.saturating_sub(MARGIN_MS));
@@ -436,7 +449,9 @@ pub async fn pin(lake: &Lake, branch: &str, ms: Option<u64>, lease: bool, releas
         false => None,
     };
     let mut by = me.clone();
+    let mut listed_ms = None;
     if let Some(p) = lake.cat.get::<Pin>(&key).await? {
+        listed_ms = renewed.then(|| p.listed_ms.unwrap_or(p.at_ms));
         ensure!(!limited || p.by == me, crate::codes::coded("42501", format!("permission denied: {branch} is pinned by another; a CLONE grant renews only the pins it made")));
         ms = ms.min(p.ms);
         lease |= p.lease;
@@ -445,7 +460,7 @@ pub async fn pin(lake: &Lake, branch: &str, ms: Option<u64>, lease: bool, releas
             by = p.by; // (a cluster's or an admin's renewal keeps who made the pin)
         }
     }
-    lake.cat.commit(vec![(key, json(&Pin { lake: branch.into(), ms, at_ms: now, lease, by, release }))], &[]).await?;
+    lake.cat.commit(vec![(key, json(&Pin { lake: branch.into(), ms, at_ms: now, lease, by, release, listed_ms }))], &[]).await?;
     let mut out = j!({"pinned": branch, "ms": ms, "at_ms": now, "key": key_for(lake, branch).await?});
     // (a user granted CLONE on some schemas only: the branch takes only those, and says so here)
     if let Some(s) = asker.and_then(|a| a.scope.clones()).filter(|s| !s.is_empty()) {
@@ -613,10 +628,11 @@ pub fn readers() -> crate::pins::Pin {
     crate::pins::Pin { name: "branches", held: |l| Box::pin(pins(l)), lapse: Some(|l| Box::pin(lapse(l))), sweep: Some(|l| Box::pin(sweep(l))), floor: None }
 }
 
-/// The pins clean-up keeps files for: the oldest and the newest (None: no branch reads this lake).
+/// The pins clean-up keeps files for: the oldest, and the newest its branches have listed (`Pin::newest`; None: no branch
+/// reads this lake).
 pub async fn pins(lake: &Lake) -> Result<Option<(u64, u64)>> {
     let all = lake.cat.scan::<Pin>("pn/", "pn0").await?;
-    Ok(all.iter().map(|(_, p)| p.ms).min().zip(all.iter().map(|(_, p)| p.ms).max()))
+    Ok(all.iter().map(|(_, p)| p.ms).min().zip(all.iter().map(|(_, p)| p.newest()).max()))
 }
 
 /// Hourly, on a base's leader: a pin whose branch is gone (its lake deleted without a DROP
@@ -767,7 +783,10 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 }
                 match m.data {
                     true => listed(&mut meta, &id),
-                    false => (meta.files, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at) = (vec![], None, end, vec![], false, Default::default(), 0),
+                    false => {
+                        (meta.files, meta.versions, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at) = (vec![], vec![], None, end, vec![], false, Default::default(), 0);
+                        meta.past_from = (!crate::tier::upsert(&meta)).then_some((end, crate::log::now_ms())); // (empty, its past is its own: a keyed one's begins at its first round, `tier::keeps_past`)
+                    }
                 }
                 // (what the base deletes, publishes and shares is the base's: never the branch's)
                 (meta.garbage, meta.garbage_deletes, meta.replaced, meta.shares, meta.publish) = Default::default();
@@ -920,7 +939,7 @@ pub(crate) async fn snapshot(base: &Lake, pin: &str, at_ms: u64) -> Result<BTree
 /// A base's table as a branch lists it: its files where they are, and nothing the base alone does
 /// with them (deletes, publishes, shares).
 fn listed(meta: &mut TableMeta, id: &str) {
-    meta.files.iter_mut().for_each(|f| rebase_file(f, id));
+    meta.files.iter_mut().chain(&mut meta.versions).for_each(|f| rebase_file(f, id)); // (a keyed table's past with it: 12-22 hunt C4)
     if let Some(s) = &mut meta.sealed {
         s.list = rebase(&s.list, id);
     }
@@ -1150,7 +1169,7 @@ mod tests {
 
     #[test]
     fn a_pin_with_no_maker_has_no_by_key_and_old_pins_read_back() {
-        let p = Pin { lake: "_base/x".into(), ms: 1, at_ms: 2, lease: false, by: None, release: None };
+        let p = Pin { lake: "_base/x".into(), ms: 1, at_ms: 2, lease: false, by: None, release: None, listed_ms: None };
         let v = serde_json::to_value(&p).unwrap();
         assert!(v.get("by").is_none(), "{v}");
         let old: Pin = serde_json::from_str(r#"{"lake":"_base/x","ms":1,"at_ms":2}"#).unwrap();
@@ -1190,7 +1209,7 @@ mod tests {
 
     #[test]
     fn said_release_fills_only_a_pin_with_none() {
-        let pin = |release: Option<String>| Ddl::Pin { lake: "b".into(), ms: None, lease: true, release };
+        let pin = |release: Option<String>| Ddl::Pin { lake: "b".into(), ms: None, lease: true, release, renewed: false };
         let fill = |mut d: Ddl, s: &str| {
             said_release(&mut d, s.into());
             d

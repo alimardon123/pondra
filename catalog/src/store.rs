@@ -1320,6 +1320,9 @@ impl TableMeta {
     /// A stored column's name in SQL.
     pub fn name_of<'a>(&'a self, stored: &'a str) -> &'a str { self.record.among(&self.record.marked().renamed, stored).map_or(stored, |c| &c.name) }
 
+    /// Which table the entry under `name` is (`Itself`).
+    pub fn itself(&self, name: &str) -> Itself { Itself { made: self.made, marks: self.marks.clone(), folder: self.folder(name).to_string() } }
+
     /// The folder under `data/` its files are in (`name`'s, unless it was renamed).
     pub fn folder<'a>(&'a self, name: &'a str) -> &'a str { self.folder.as_deref().unwrap_or(name) }
 
@@ -1721,6 +1724,17 @@ impl TableMeta {
         self.garbage_deletes.extend(files.iter().flat_map(|f| f.delete_files()).map(|p| (p.clone(), now)));
         self.replaced.extend(files.iter().map(|f| DataFile { stats: Default::default(), sketch: Default::default(), nulls: None, ..f.clone() }));
     }
+}
+
+/// Which table an entry is, whatever its rows and columns are by now: when it was made, its marks' own name and its folder. An
+/// ALTER, or rows added, leave it the same table; a drop, a rename, a swap or a table made again under the name don't.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Itself {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<String>,
+    pub folder: String,
 }
 
 /// One log segment = one node's flush, holding rows for many tables. Small segments are stored
@@ -3233,6 +3247,9 @@ impl Lake {
     pub fn of(lake: &std::sync::Weak<Lake>) -> datafusion::error::Result<Arc<Lake>> {
         lake.upgrade().ok_or_else(|| datafusion::error::DataFusionError::Execution("the lake this session queried is closed".into()))
     }
+
+    /// The time (ms) by the lake's bucket's clock, as its node reckons it: what its objects' times are compared with.
+    pub fn bucket_ms(&self) -> i64 { (self.node.at(&self.url).bucket_us() / 1000) as i64 }
 
     /// Full URL of an object, for DataFusion.
     pub fn full(&self, path: &str) -> String {

@@ -2805,12 +2805,15 @@ pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commi
             crate::views::can_follow(lake, &c.table).await.map_err(|e| anyhow::anyhow!("{REFUSED}: {e:#}"))?;
         }
         still_deleting(lake, c, &meta).await?;
+        if let Some(w) = &c.written {
+            w.go_into(Some(&meta))?;
+        }
         let (added, also) = match (&c.written, c.adopt) {
             (_, true) => (c.incoming.clone(), vec![]),
             (Some(w), _) => (w.files.clone(), w.findings(&meta)?), // (copied through the table's checks: what they found, with them)
             (None, _) => (vec![], vec![]),
         };
-        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None, producer: None, name: Some((c.snapshot, c.summary.clone())), also, pointer: None, columns: vec![], rows: None, by: None });
+        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None, producer: None, name: Some((c.snapshot, c.summary.clone())), also, pointer: None, columns: vec![], rows: None, by: None, began: None });
     }
     if !files.is_empty() {
         crate::adopt::file(lake, seq, &files).await?;
