@@ -307,6 +307,12 @@ impl Rel {
         }
     }
 
+    /// `column`'s identity, where Postgres's catalog has one: a `serial` has a DEFAULT there, and no identity.
+    fn identity_of(&self, column: &str) -> Option<&crate::seq::Identity> { self.identity.get(column).filter(|i| !i.serial) }
+
+    /// Its constraints, as Postgres lists them: a UNIQUE said `CREATE UNIQUE INDEX` is an index alone.
+    fn listed_constraints(&self) -> impl Iterator<Item = &crate::constraints::Constraint> { self.constraints.iter().filter(|c| !c.index) }
+
     /// A view's query as Postgres says one, its `;` with it (pg_dump takes the last character off to write `CREATE VIEW`).
     fn definition(&self) -> Option<String> { self.sql.as_ref().map(|q| format!("{};", q.trim_end().trim_end_matches(';'))) }
 }
@@ -319,6 +325,7 @@ struct PgIndex {
     table: u32,
     table_name: String,
     at: Vec<i16>, // its keys' columns, numbered from 1 (0: an expression)
+    types: Vec<u32>, // each key's type (0: an expression's, which isn't kept)
     keys: Vec<String>, // each key as its definition says it, without its order: `pg_get_indexdef(index, n, …)`
     options: Vec<i16>, // each key's order, as `indoption` says it (`key_option`)
     def: String,
@@ -401,7 +408,7 @@ fn depends(l: &Lakes) -> Vec<Vec<ScalarValue>> {
         rows.push(row(CLASS, r.oid, 2615, schema_oid(&r.schema), 0, "n"));
         for (column, id) in &r.identity {
             if let (Some(q), Some(at)) = (l.sequences.iter().find(|q| q.lake_name == id.sequence), r.columns.iter().position(|(c, ..)| c == column)) {
-                rows.push(row(CLASS, q.oid, CLASS, r.oid, at as i32 + 1, "i"));
+                rows.push(row(CLASS, q.oid, CLASS, r.oid, at as i32 + 1, if id.serial { "a" } else { "i" })); // (as `OWNED BY` and an identity are)
             }
         }
         if r.kind == 'r' {
@@ -453,6 +460,7 @@ struct Lakes {
     activity: Vec<Vec<ScalarValue>>, // (`pg_stat_activity`'s rows: `activity`)
     rights: Rights, // (what `has_table_privilege` and its kin say)
     takes: Vec<(u32, u32)>, // (a default's oid, and that of a sequence it takes its numbers from: `pg_depend`)
+    row_types: std::sync::OnceLock<HashMap<u32, usize>>, // (each relation's place, by its row type's oid: made where one is named, `format_type`)
 }
 
 /// What the functions that ask of a privilege answer by (`register_rights`): the rights of whom the listing is for, and those
@@ -558,8 +566,9 @@ fn names(ctx: &SessionContext) -> u64 {
 }
 
 /// Another database a session reads by name: a lake attached, one attached as it was at a moment (`ATTACH … AT`), a
-/// catalog attached. `information_schema` lists its schemas, tables, views and columns under its name, as the SQL door's
-/// listing always did; Postgres's own catalog (`pg_class`, `pg_attribute`) keeps to the connection's database.
+/// catalog attached. `information_schema` lists its schemas, tables, views and columns under its name at the SQL door, as
+/// that door's listing always did (`EVERY_DATABASE`); Postgres's own catalog (`pg_class`, `pg_attribute`), and all of it
+/// for a request that speaks Postgres, keeps to the connection's database.
 struct Other {
     name: String,
     schemas: Vec<String>,
@@ -603,7 +612,14 @@ impl Lakes {
 
     fn enum_type(&self, oid: u32) -> Option<&EnumType> { self.types.iter().find(|t| t.oid == oid) }
 
-    fn format_type(&self, oid: u32, typmod: i32) -> Option<String> { type_shown(&self.types, &self.visible, oid, typmod) }
+    /// `format_type(oid, typmod)`: `type_shown`, or a relation's name for its row type.
+    fn format_type(&self, oid: u32, typmod: i32) -> Option<String> {
+        type_shown(&self.types, &self.visible, oid, typmod).or_else(|| {
+            let places = self.row_types.get_or_init(|| self.rels.iter().enumerate().map(|(i, r)| (row_type(r), i)).collect());
+            let r = &self.rels[*places.get(&oid)?];
+            Some(self.visible.said(Fam::Relation, &r.schema, &r.name))
+        })
+    }
 }
 
 /// `format_type(oid, typmod)`: the name of one of `types`, the lake's enums, or its array's (`mood[]`), else what `format_type` says
@@ -674,7 +690,7 @@ const CATALOG: &[(&str, u32)] = &[("pg_class", 1259), ("pg_namespace", 2615), ("
     ("pg_stat_user_tables", 12007), ("pg_stat_all_tables", 12008), ("pg_sequences", 12009), ("pg_policies", 12010), ("pg_available_extensions", 12011), ("pg_default_acl", 826),
     ("pg_db_role_setting", 2964), ("pg_aggregate", 2600), ("pg_conversion", 2607), ("pg_foreign_data_wrapper", 2328), ("pg_foreign_server", 1417), ("pg_auth_members", 1261),
     ("pg_operator", 2617), ("pg_opfamily", 2753), ("pg_amop", 2602), ("pg_amproc", 2603), ("pg_transform", 3576), ("pg_ts_config", 3602), ("pg_ts_dict", 3600), ("pg_ts_parser", 3601), ("pg_ts_template", 3764),
-    ("pg_subscription", 6100), ("pg_init_privs", 3394), ("pg_seclabel", 3596), ("pg_seclabels", 12012), ("pg_largeobject_metadata", 2995), ("pg_user_mappings", 12013)];
+    ("pg_subscription", 6100), ("pg_init_privs", 3394), ("pg_seclabel", 3596), ("pg_seclabels", 12012), ("pg_largeobject_metadata", 2995), ("pg_user_mappings", 12013), ("pg_stat_user_indexes", 12014), ("pg_stat_all_indexes", 12015)];
 
 /// The rows each table holds in the log and not yet in its files. Tiering takes them within seconds,
 /// but until then a table filled a moment ago would read as empty to a tool that sizes tables by
@@ -711,8 +727,8 @@ fn table_columns(l: &TableMeta, read: &mut HashMap<String, DataType>) -> Vec<(St
             Some(t) => t.clone(),
             None => read.entry(c.dtype.clone()).or_insert_with(|| crate::answer::dtype(&c.dtype).unwrap_or(DataType::Utf8)).clone(),
         };
-        // (an identity column's default is its sequence: Postgres keeps no default for it in its catalog)
-        (c.name.clone(), t, c.not_null, c.default.clone().filter(|_| c.identity.is_none()))
+        // (an identity column's default is its sequence: Postgres keeps no default for it in its catalog, but a serial's)
+        (c.name.clone(), t, c.not_null, c.default.clone().filter(|_| c.identity.as_ref().is_none_or(|i| i.serial)))
     }).collect()
 }
 
@@ -908,7 +924,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
             continue; // (its definition would name a column its reader may not read, 11-09 audit M2)
         }
         let name = crate::text::split(&k[3..]).1.to_string();
-        let at = i.keys.iter().map(|key| {
+        let at: Vec<i16> = i.keys.iter().map(|key| {
             let column = key.expr.strip_prefix('"').and_then(|e| e.strip_suffix('"')).filter(|c| !c.contains('"'));
             let named = column.map(|c| meta.as_ref().map_or(c, |m| m.name_of(c)));
             named.and_then(|c| r.columns.iter().position(|(n, ..)| n == c)).map_or(0, |p| p as i16 + 1)
@@ -920,12 +936,13 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
         }
         let def = crate::index::create_sql(&crate::objects::ident(&name), &table, &i, meta.as_deref());
         let (keys, options) = (crate::index::keys_sql(&i, meta.as_deref()), i.keys.iter().map(|key| key_option(&key.rest)).collect());
-        indexes.push(PgIndex { oid: oid("ix", &k[3..]), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), at, keys, options, def, unique: false });
+        indexes.push(PgIndex { oid: oid("ix", &k[3..]), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at, keys, options, def, unique: false });
     }
     // An enforced UNIQUE is an index too, as Postgres makes one for it (`\d` lists it).
     for r in &rels {
         for c in r.constraints.iter().filter(|c| c.enforced && c.kind == crate::constraints::Kind::Unique) {
-            indexes.push(PgIndex { oid: unique_index(r, c), schema: r.schema.clone(), name: c.name.clone(), table: r.oid, table_name: r.name.clone(), at: at_of(r, &c.columns),
+            let at = at_of(r, &c.columns);
+            indexes.push(PgIndex { oid: unique_index(r, c), schema: r.schema.clone(), name: c.name.clone(), table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at,
                 keys: idents(&c.columns), options: vec![0; c.columns.len()], def: unique_def(&c.name, r, &c.columns), unique: true });
         }
     }
@@ -964,7 +981,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     let mut all_schemas: Vec<(u32, String)> = vec![(11, "pg_catalog".into()), (13_000, "information_schema".into())];
     all_schemas.extend(schemas.iter().map(|s| (schema_oid(s), s.clone())));
     all_schemas.push((schema_oid(TEMP), TEMP.into()));
-    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible, takes, members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![], rights })
+    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible, takes, row_types: Default::default(), members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![], rights })
 }
 
 /// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
@@ -1132,11 +1149,15 @@ impl Cols {
         self.put(|b: &mut datafusion::arrow::array::ListBuilder<Box<dyn datafusion::arrow::array::ArrayBuilder>>| b.append_null())
     }
 
-    fn table(mut self) -> Result<Arc<MemTable>> {
+    fn batch(mut self) -> Result<RecordBatch> {
         anyhow::ensure!(self.at == 0, "a catalog table's last row is {} values short", self.builders.len() - self.at);
         let arrays = self.builders.iter_mut().map(|b| b.finish()).collect();
-        let batch = RecordBatch::try_new(self.schema.clone(), arrays)?;
-        Ok(Arc::new(MemTable::try_new(self.schema, vec![vec![batch]])?))
+        Ok(RecordBatch::try_new(self.schema, arrays)?)
+    }
+
+    fn table(self) -> Result<Arc<MemTable>> {
+        let batch = self.batch()?;
+        Ok(Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?))
     }
 }
 
@@ -1195,6 +1216,60 @@ fn names_any(text: &str, columns: &[String]) -> bool {
 
 /// Columns' places in a relation, numbered from 1 (0: not one of its columns).
 fn at_of(r: &Rel, columns: &[String]) -> Vec<i16> { columns.iter().map(|c| r.columns.iter().position(|(n, ..)| n == c).map_or(0, |p| p as i16 + 1)).collect() }
+
+/// The types of `r`'s columns numbered `at`, from 1 (0 for an expression: no column's).
+fn types_at(r: &Rel, at: &[i16]) -> Vec<u32> {
+    at.iter().map(|k| usize::try_from(k - 1).ok().and_then(|k| r.columns.get(k)).map_or(0, |(c, t, ..)| r.column_type(c, t).0)).collect()
+}
+
+/// Postgres 16's default btree operator classes of the types here, each its oid, its name, its family and the type it takes: what an
+/// index's `indclass` says of its keys. Tools join `pg_opclass` to describe an index (Drizzle, Prisma, SQLAlchemy).
+const OPCLASSES: &[(u32, &str, u32, u32)] = &[(1978, "int4_ops", 1976, 23), (1979, "int2_ops", 1976, 21), (1981, "oid_ops", 1989, 26), (3122, "date_ops", 434, 1082), (3123, "float8_ops", 1970, 701),
+    (3124, "int8_ops", 1976, 20), (3125, "numeric_ops", 1988, 1700), (TEXT_OPS, "text_ops", 1994, 25), (3127, "timestamptz_ops", 434, 1184), (3128, "timestamp_ops", 434, 1114),
+    (ARRAY_OPS, "array_ops", 397, 2277), (10002, "bit_ops", 423, 1560), (10003, "bool_ops", 424, 16), (10004, "bpchar_ops", 426, 1042), (10006, "bytea_ops", 428, 17), (10007, "char_ops", 429, 18),
+    (10012, "float4_ops", 1970, 700), (10015, "inet_ops", 1974, 869), (10022, "interval_ops", 1982, 1186), (10038, "time_ops", 1996, 1083), (10065, "uuid_ops", 2968, 2950),
+    (ENUM_OPS, "enum_ops", 3522, 3500), (10088, "jsonb_ops", 4033, 3802)];
+const TEXT_OPS: u32 = 3126;
+const ARRAY_OPS: u32 = 10_000;
+const ENUM_OPS: u32 = 10_069;
+
+/// The operator class of an index's key of type `typ` (`OPCLASSES`): any array's is one, any enum's another, and a varchar's is
+/// text's, as in Postgres. So is an expression's, whose type isn't kept: most are of text (`lower(email)`).
+fn operator_class(l: &Lakes, typ: u32) -> u32 {
+    match OPCLASSES.iter().find(|c| c.3 == typ) {
+        Some(class) => class.0,
+        None if TYPES.iter().any(|t| t.5 != 0 && t.5 == typ) => ARRAY_OPS,
+        None if l.enum_type(typ).is_some() => ENUM_OPS,
+        None => TEXT_OPS,
+    }
+}
+
+/// What `pg_indexam_has_property` says yes to of btree, and `pg_index_has_property` of a btree index.
+const METHOD_HAS: &[&str] = &["can_order", "can_unique", "can_multi_col", "can_exclude", "can_include"];
+const INDEX_HAS: &[&str] = &["clusterable", "index_scan", "bitmap_scan", "backward_scan"];
+
+/// Yes to a property of `these`, in either case, and NULL to a word that is none, as Postgres answers.
+fn has(these: &[&str], property: &str) -> Option<bool> { these.iter().any(|p| p.eq_ignore_ascii_case(property)).then_some(true) }
+
+/// What `pg_index_column_has_property` says of a btree index's key whose order `option` is (`key_option`).
+fn key_has(option: i16, property: &str) -> Option<bool> {
+    let (descending, nulls_first) = (option & 1 != 0, option & 2 != 0);
+    Some(match property.to_lowercase().as_str() {
+        "asc" => !descending,
+        "desc" => descending,
+        "nulls_first" => nulls_first,
+        "nulls_last" => !nulls_first,
+        "orderable" | "returnable" | "search_array" | "search_nulls" => true,
+        "distance_orderable" => false,
+        _ => return None,
+    })
+}
+
+fn yes_or_no(rows: impl Iterator<Item = Option<bool>>) -> ArrayRef { Arc::new(rows.collect::<datafusion::arrow::array::BooleanArray>()) }
+
+/// The oid of a relation's row type: Postgres makes one with each table and view (`pg_class.reltype`, a `pg_type` of kind 'c'),
+/// and none with an index or a sequence. Prisma takes no relation without one for a table.
+fn row_type(r: &Rel) -> u32 { oid("rt", &format!("{}.{}", r.schema, r.name)) }
 
 /// The oid of a key's own index.
 fn key_index(r: &Rel) -> u32 { oid("i", &format!("{}.{}", r.schema, r.name)) }
@@ -1300,7 +1375,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     if want("pg_class") {
         let linked = linked(l);
         for r in &l.rels {
-            classes.push(vec![o(r.oid), s(r.name.clone()), o(ns(&r.schema)), o(0), o(0), o(owner), o(if r.kind == 'v' { 0 } else { 2 }), o(r.oid), o(0), i4((r.bytes / 8192) as i32),
+            classes.push(vec![o(r.oid), s(r.name.clone()), o(ns(&r.schema)), o(row_type(r)), o(0), o(owner), o(if r.kind == 'v' { 0 } else { 2 }), o(r.oid), o(0), i4((r.bytes / 8192) as i32),
                 f4(match r.rows { Some(rows) if r.kind != 'v' => rows as f32, _ => -1.0 }), i4(0), o(0), b(!r.key.is_empty() || l.indexes.iter().any(|i| i.table == r.oid)), b(false), s(if r.schema == TEMP { "t" } else { "p" }), s(r.kind.to_string()), i2(r.columns.len() as i16), i2(r.checks.len() as i16),
                 b(r.kind == 'v'), b(linked.contains(&r.oid)), b(false), b(false), b(false), b(true), s("d"), b(false), o(0), o(0), o(0), n(), n(), n()]);
             if !r.key.is_empty() {
@@ -1338,8 +1413,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             for (i, (name, t, not_null, default)) in r.columns.iter().enumerate() {
                 let (typ, typmod, len) = r.column_type(name, t);
                 let not_null = *not_null || r.key.contains(name);
-                let identity = r.identity.get(name).map_or("", |i| if i.always { "a" } else { "d" }); // (an identity has no default of its own, as in Postgres)
-                let default = default.as_ref().filter(|_| identity.is_empty());
+                let identity = r.identity_of(name).map_or("", |i| if i.always { "a" } else { "d" });
                 attrs.oid(r.oid).str(name).oid(typ).int4(Some(-1)).int2(len).int2(i as i16 + 1).int4(Some(0)).int4(Some(-1)).int4(Some(typmod)).flag(len > 0 && len <= 8)
                     .str("i").str(storage(typ, len)).str("").flag(not_null).flag(default.is_some()).flag(false).str(identity).str("").flag(false).flag(true)
                     .int4(Some(0)).oid(if matches!(typ, 25 | 1043) { 100 } else { 0 }).no_list().no_list().no_list().text(None);
@@ -1397,18 +1471,31 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         labels.extend(t.labels.iter().enumerate().map(|(i, label)| vec![o(oid("ev", &format!("{}/{label}", t.oid))), o(t.oid), f4(i as f32 + 1.0), s(label.clone())]));
     }
     add!("pg_enum", &[("oid", OID), ("enumtypid", OID), ("enumsortorder", DataType::Float32), ("enumlabel", TEXT)], labels);
-    add!("pg_type", &[("oid", OID), ("typname", TEXT), ("typnamespace", OID), ("typowner", OID), ("typlen", INT2), ("typbyval", BOOL), ("typtype", TEXT), ("typcategory", TEXT),
-        ("typispreferred", BOOL), ("typisdefined", BOOL), ("typdelim", TEXT), ("typrelid", OID), ("typsubscript", TEXT), ("typelem", OID), ("typarray", OID), ("typinput", TEXT), ("typoutput", TEXT),
-        ("typreceive", TEXT), ("typsend", TEXT), ("typmodin", TEXT), ("typmodout", TEXT), ("typanalyze", TEXT), ("typbasetype", OID), ("typtypmod", INT4), ("typnotnull", BOOL), ("typndims", INT4),
-        ("typcollation", OID), ("typdefaultbin", TEXT), ("typdefault", TEXT), ("typalign", TEXT), ("typstorage", TEXT), ("typacl", list(TEXT))], types);
+    if want("pg_type") {
+        let columns = [("oid", OID), ("typname", TEXT), ("typnamespace", OID), ("typowner", OID), ("typlen", INT2), ("typbyval", BOOL), ("typtype", TEXT), ("typcategory", TEXT),
+            ("typispreferred", BOOL), ("typisdefined", BOOL), ("typdelim", TEXT), ("typrelid", OID), ("typsubscript", TEXT), ("typelem", OID), ("typarray", OID), ("typinput", TEXT), ("typoutput", TEXT),
+            ("typreceive", TEXT), ("typsend", TEXT), ("typmodin", TEXT), ("typmodout", TEXT), ("typanalyze", TEXT), ("typbasetype", OID), ("typtypmod", INT4), ("typnotnull", BOOL), ("typndims", INT4),
+            ("typcollation", OID), ("typdefaultbin", TEXT), ("typdefault", TEXT), ("typalign", TEXT), ("typstorage", TEXT), ("typacl", list(TEXT))];
+        // (each relation's row type, made column by column: a driver reads this table as it connects, whatever the lake holds.
+        // No type is an array of one here, so `typarray` is 0)
+        let mut rows = Cols::new(&columns, l.rels.len());
+        for r in &l.rels {
+            rows.oid(row_type(r)).str(&r.name).oid(ns(&r.schema)).oid(owner).int2(-1).flag(false).str("c").str("C").flag(false).flag(true).str(",").oid(r.oid).str("-").oid(0).oid(0)
+                .str("record_in").str("record_out").str("record_recv").str("record_send").str("-").str("-").str("-").oid(0).int4(Some(-1)).flag(false).int4(Some(0)).oid(0)
+                .text(None).text(None).str("d").str("x").no_list();
+        }
+        let (types, rows) = (batch(&columns, types)?, rows.batch()?);
+        out.push(("pg_type", Arc::new(MemTable::try_new(types.schema(), vec![vec![types, rows]])?)));
+    }
     // Keys: an index and a constraint for each keyed table.
     let (mut indexes, mut constraints) = (vec![], vec![]);
     if want("pg_index") || want("pg_constraint") {
+        let classes = |types: &[u32]| ScalarValue::List(ScalarValue::new_list_nullable(&types.iter().map(|t| o(operator_class(l, *t))).collect::<Vec<_>>(), &OID));
         for r in l.rels.iter().filter(|r| !r.key.is_empty()) {
             let at: Vec<i16> = r.key.iter().filter_map(|k| r.columns.iter().position(|(c, ..)| c == k).map(|i| i as i16 + 1)).collect();
             let full = format!("{}.{}", r.schema, r.name);
             indexes.push(vec![o(oid("i", &full)), o(r.oid), i2(at.len() as i16), i2(at.len() as i16), b(true), b(false), b(true), b(false), b(true), b(false), b(true), b(false), b(true), b(true), b(false), i2s(&at), ScalarValue::List(ScalarValue::new_list_nullable(&at.iter().map(|_| o(0)).collect::<Vec<_>>(), &OID)),
-                ScalarValue::List(ScalarValue::new_list_nullable(&at.iter().map(|_| o(3124)).collect::<Vec<_>>(), &OID)), i2s(&at.iter().map(|_| 0).collect::<Vec<_>>()), n(), n()]);
+                classes(&types_at(r, &at)), i2s(&at.iter().map(|_| 0).collect::<Vec<_>>()), n(), n()]);
             // (a materialized view's key says no index: Postgres's have an index and no key, so pg_dump writes that alone)
             let by = if r.kind == 'm' { 0 } else { oid("i", &full) };
             constraints.push(vec![o(oid("c", &full)), s(format!("{}_pkey", r.name)), o(ns(&r.schema)), s("p"), b(false), b(false), b(true), o(r.oid), o(0), o(by), o(0), o(0), s(" "), s(" "), s(" "),
@@ -1417,7 +1504,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         for i in &l.indexes {
             let each = |v: ScalarValue| ScalarValue::List(ScalarValue::new_list_nullable(&i.at.iter().map(|_| v.clone()).collect::<Vec<_>>(), &OID));
             indexes.push(vec![o(i.oid), o(i.table), i2(i.at.len() as i16), i2(i.at.len() as i16), b(i.unique), b(false), b(false), b(false), b(true), b(false), b(true), b(false), b(true), b(true), b(false), i2s(&i.at), each(o(0)),
-                each(o(3124)), i2s(&i.options), n(), n()]);
+                classes(&i.types), i2s(&i.options), n(), n()]);
         }
         for r in &l.rels {
             for (name, cond) in &r.checks {
@@ -1428,7 +1515,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             }
         }
         for r in &l.rels {
-            for c in &r.constraints {
+            for c in r.listed_constraints() {
                 let to = c.references.as_ref().and_then(|(t, cols)| referred(&l.rels, t).map(|t| (t, referred_columns(t, cols))));
                 // (a foreign key's index is the one it is checked by, on the table it names: pgjdbc's `getImportedKeys` joins on it)
                 let (kind, index) = match c.kind {
@@ -1450,6 +1537,8 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("conrelid", OID), ("contypid", OID), ("conindid", OID), ("conparentid", OID), ("confrelid", OID), ("confupdtype", TEXT), ("confdeltype", TEXT), ("confmatchtype", TEXT),
         ("conislocal", BOOL), ("coninhcount", INT4), ("connoinherit", BOOL), ("conkey", list(INT2)), ("confkey", list(INT2)), ("conpfeqop", list(OID)), ("conppeqop", list(OID)),
         ("conffeqop", list(OID)), ("confdelsetcols", list(INT2)), ("conexclop", list(OID)), ("conbin", TEXT), ("conenforced", BOOL)], constraints);
+    add!("pg_opclass", &[("oid", OID), ("opcmethod", OID), ("opcname", TEXT), ("opcnamespace", OID), ("opcowner", OID), ("opcfamily", OID), ("opcintype", OID), ("opcdefault", BOOL), ("opckeytype", OID)],
+        OPCLASSES.iter().map(|(oid, name, family, of)| vec![o(*oid), o(403), s(*name), o(11), o(owner), o(*family), o(*of), b(true), o(0)]).collect());
     // Sequences: their type and options, as `seq::shape` works them out (Postgres's oids for the types).
     let sequence_rows = l.sequences.iter().map(|q| {
         let typ = match q.shape.as_type { "SMALLINT" => 21, "INTEGER" => 23, _ => 20 };
@@ -1470,6 +1559,16 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     }
     add!("pg_stat_user_tables", &stat_columns(), stats.clone());
     add!("pg_stat_all_tables", &stat_columns(), stats);
+    // Statistics of each index, whose scans aren't counted.
+    let mut stats: Vec<Vec<ScalarValue>> = vec![];
+    if want("pg_stat_user_indexes") || want("pg_stat_all_indexes") {
+        let row = |table: u32, index: u32, schema: &str, of: &str, name: String| vec![o(table), o(index), s(schema), s(of), s(name), i8(0), n(), i8(0), i8(0)];
+        stats = l.rels.iter().filter(|r| !r.key.is_empty() && r.schema != TEMP).map(|r| row(r.oid, key_index(r), &r.schema, &r.name, format!("{}_pkey", r.name)))
+            .chain(l.indexes.iter().map(|i| row(i.table, i.oid, &i.schema, &i.table_name, i.name.clone()))).collect();
+    }
+    let index_stats = [("relid", OID), ("indexrelid", OID), ("schemaname", TEXT), ("relname", TEXT), ("indexrelname", TEXT), ("idx_scan", INT8), ("last_idx_scan", timestamptz()), ("idx_tup_read", INT8), ("idx_tup_fetch", INT8)];
+    add!("pg_stat_user_indexes", &index_stats, stats.clone());
+    add!("pg_stat_all_indexes", &index_stats, stats);
     add!("pg_sequences", &[("schemaname", TEXT), ("sequencename", TEXT), ("sequenceowner", TEXT), ("data_type", TEXT), ("start_value", INT8), ("min_value", INT8),
         ("max_value", INT8), ("increment_by", INT8), ("cycle", BOOL), ("cache_size", INT8), ("last_value", INT8)],
         l.sequences.iter().map(|q| vec![s(q.schema.clone()), s(q.name.clone()), s(l.user.clone()), s(match q.shape.as_type { "SMALLINT" => "smallint", "INTEGER" => "integer", _ => "bigint" }),
@@ -1572,7 +1671,6 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("pg_publication", vec![("oid", OID), ("pubname", TEXT), ("pubowner", OID), ("puballtables", BOOL)]),
         ("pg_event_trigger", vec![("oid", OID), ("evtname", TEXT), ("evtevent", TEXT), ("evtowner", OID), ("evtfoid", OID), ("evtenabled", TEXT), ("evttags", list(TEXT))]),
         ("pg_cast", vec![("oid", OID), ("castsource", OID), ("casttarget", OID), ("castfunc", OID), ("castcontext", TEXT), ("castmethod", TEXT)]),
-        ("pg_opclass", vec![("oid", OID), ("opcmethod", OID), ("opcname", TEXT), ("opcnamespace", OID), ("opcowner", OID), ("opcfamily", OID), ("opcintype", OID), ("opcdefault", BOOL), ("opckeytype", OID)]),
         ("pg_policies", vec![("schemaname", TEXT), ("tablename", TEXT), ("policyname", TEXT), ("permissive", TEXT), ("roles", list(TEXT)), ("cmd", TEXT), ("qual", TEXT), ("with_check", TEXT)]),
         ("pg_default_acl", vec![("oid", OID), ("defaclrole", OID), ("defaclnamespace", OID), ("defaclobjtype", TEXT), ("defaclacl", list(TEXT))]),
         ("pg_db_role_setting", vec![("setdatabase", OID), ("setrole", OID), ("setconfig", list(TEXT))]),
@@ -1720,11 +1818,11 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                     None => ("pg_catalog", udt.as_str()),
                 };
                 // An identity column's options, from its sequence (the standard's identity_* columns).
-                let identity = r.identity.get(name);
+                let identity = r.identity_of(name);
                 let shape = identity.and_then(|id| l.sequences.iter().find(|q| q.lake_name == id.sequence)).map(|q| &q.shape);
                 let (generation, start, increment, maximum, minimum, cycle) = match (identity, shape) {
                     (Some(id), Some(sh)) => (Some(if id.always { "ALWAYS" } else { "BY DEFAULT" }), Some(sh.start.to_string()), Some(sh.increment.to_string()), Some(sh.max.to_string()), Some(sh.min.to_string()), yes(sh.cycle)),
-                    _ => (None, None, None, None, None, None),
+                    _ => (None, None, None, None, None, yes(false)),
                 };
                 // (a VARCHAR(n)'s length, and its bytes at UTF-8's four a character, as Postgres says; text's 1 GB)
                 let (chars, octets) = match (typ, typmod) {
@@ -1754,7 +1852,7 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
     let mut used: Vec<Vec<ScalarValue>> = keyed.iter().flat_map(|r| r.key.iter().map(move |k| (r, k))).map(|(r, k)| vec![db(), s(r.schema.clone()), s(r.name.clone()), s(k.clone()), db(), s(r.schema.clone()), s(format!("{}_pkey", r.name))]).collect();
     let mut referential = vec![];
     for r in &l.rels {
-        for c in &r.constraints {
+        for c in r.listed_constraints() {
             use crate::constraints::Kind;
             let kind = match c.kind {
                 Kind::Unique => "UNIQUE",
@@ -1778,8 +1876,8 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                     if let Some(t) = to {
                         used.extend(to_cols.iter().map(|col| vec![db(), s(t.schema.clone()), s(t.name.clone()), s(col.clone()), db(), s(r.schema.clone()), s(c.name.clone())]));
                     }
-                    // (the referred table's key or UNIQUE of those columns, when it has one)
-                    let unique = to.and_then(|t| Some((t.schema.clone(), unique_of(t, &to_cols)?.0)));
+                    // (the referred table's key or UNIQUE of those columns, when it has one: a unique index has no constraint's name)
+                    let unique = to.and_then(|t| Some((t.schema.clone(), unique_of(t, &to_cols)?.0))).filter(|(_, name)| to.is_some_and(|t| !t.constraints.iter().any(|c| c.index && c.name == *name)));
                     referential.push(vec![db(), s(r.schema.clone()), s(c.name.clone()), unique.as_ref().map_or(n(), |_| db()), unique.as_ref().map_or(n(), |u| s(u.0.clone())), unique.map_or(n(), |u| s(u.1)), s(if c.full { "FULL" } else { "NONE" }), s("NO ACTION"), s("NO ACTION")]);
                 }
                 _ => used.extend(c.columns.iter().map(|col| vec![db(), s(r.schema.clone()), s(r.name.clone()), s(col.clone()), db(), s(r.schema.clone()), s(c.name.clone())])),
@@ -1838,11 +1936,15 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
     }
     add!("sequences", &[("sequence_catalog", TEXT), ("sequence_schema", TEXT), ("sequence_name", TEXT), ("data_type", TEXT), ("numeric_precision", INT4),
         ("numeric_precision_radix", INT4), ("numeric_scale", INT4), ("start_value", TEXT), ("minimum_value", TEXT), ("maximum_value", TEXT), ("increment", TEXT), ("cycle_option", TEXT)],
-        l.sequences.iter().map(|q| {
-            let (data_type, bits) = match q.shape.as_type { "SMALLINT" => ("smallint", 16), "INTEGER" => ("integer", 32), _ => ("bigint", 64) };
-            vec![db(), s(q.schema.clone()), s(q.name.clone()), s(data_type), i4(bits), i4(2), i4(0), s(q.shape.start.to_string()), s(q.shape.min.to_string()),
-                s(q.shape.max.to_string()), s(q.shape.increment.to_string()), yes(q.shape.cycle)]
-        }).collect());
+        {
+            // (an identity column's sequence is its column's own, and Postgres leaves it out; a serial's is listed)
+            let numbers: BTreeSet<&str> = l.rels.iter().flat_map(|r| r.identity.values()).filter(|i| !i.serial).map(|i| i.sequence.as_str()).collect();
+            l.sequences.iter().filter(|q| !numbers.contains(q.lake_name.as_str())).map(|q| {
+                let (data_type, bits) = match q.shape.as_type { "SMALLINT" => ("smallint", 16), "INTEGER" => ("integer", 32), _ => ("bigint", 64) };
+                vec![db(), s(q.schema.clone()), s(q.name.clone()), s(data_type), i4(bits), i4(2), i4(0), s(q.shape.start.to_string()), s(q.shape.min.to_string()),
+                    s(q.shape.max.to_string()), s(q.shape.increment.to_string()), yes(q.shape.cycle)]
+            }).collect()
+        });
     add!("referential_constraints", &[("constraint_catalog", TEXT), ("constraint_schema", TEXT), ("constraint_name", TEXT), ("unique_constraint_catalog", TEXT),
         ("unique_constraint_schema", TEXT), ("unique_constraint_name", TEXT), ("match_option", TEXT), ("update_rule", TEXT), ("delete_rule", TEXT)], referential);
     add!("constraint_column_usage", &[("table_catalog", TEXT), ("table_schema", TEXT), ("table_name", TEXT), ("column_name", TEXT), ("constraint_catalog", TEXT),
@@ -2000,12 +2102,20 @@ fn json_udf(name: &'static str, body: impl Fn(&[ArrayRef], usize) -> datafusion:
     crate::pg_functions::marked(name, signature, |_| DataType::Utf8, Some("json"), body)
 }
 
-/// A relation's name as `regclass` reads it from text: its schema, if it says one, and its name, each part as SQL reads it
-/// (`'Orders'` is orders, `'"Orders"'` is Orders: `text::parts`). None: three parts or more, as no relation here is named.
-fn schema_and_name(text: &str) -> Option<(Option<String>, String)> {
-    match crate::text::parts(text).as_slice() {
+/// A name in text as Postgres splits one: its parts as SQL reads them (`'Orders'` is orders, `'"Orders"'` is Orders:
+/// `text::parts`), a dot between two. None for what is no name (`'a b'`, which was read as `a.b`; `''`; `'a.'`).
+fn name_parts(text: &str) -> Option<Vec<String>> {
+    static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"^\s*(?:"(?:[^"]|"")*"|[^."\s]+)(?:\s*\.\s*(?:"(?:[^"]|"")*"|[^."\s]+))*\s*$"#).expect("a regex"));
+    NAME.is_match(text).then(|| crate::text::parts(text))
+}
+
+/// An object's name as `regclass` reads it from text: its schema, if it says one, and its name. It may say the database it is
+/// in too, `l`'s. None: another's, or no name.
+fn schema_and_name(l: &Lakes, text: &str) -> Option<(Option<String>, String)> {
+    match name_parts(text)?.as_slice() {
         [name] => Some((None, name.clone())),
         [schema, name] => Some((Some(schema.clone()), name.clone())),
+        [database, schema, name] if *database == l.database => Some((Some(schema.clone()), name.clone())),
         _ => None,
     }
 }
@@ -2098,7 +2208,7 @@ impl Named {
         }
         // (`array_in(cstring,oid,integer)`: by its name, its arguments aside)
         let name = if self.kind.starts_with("regproc") { text.split('(').next().unwrap_or(text) } else { text };
-        let (schema, name) = schema_and_name(name)?;
+        let (schema, name) = schema_and_name(&self.l, name)?;
         let at = |schema: &str| self.oids.get(&(schema.to_string(), name.clone())).copied();
         match schema {
             Some(s) => at(&s),
@@ -2116,22 +2226,33 @@ impl Named {
         name.unwrap_or_else(|| oid.to_string())
     }
 
-    /// What a cast of `text`, which names nothing, is refused as, in Postgres's words and code.
+    /// What a cast of `text`, which names nothing, is refused as, in Postgres's words and code: by its name as it was read (a
+    /// function's as it was written).
     fn refusal(&self, text: &str) -> datafusion::error::DataFusionError {
-        let (code, what) = match self.kind {
-            "regclass" => ("42P01", "relation"),
-            "regtype" => ("42704", "type"),
-            "regnamespace" => ("3F000", "schema"),
-            "regrole" => ("42704", "role"),
-            _ => ("42883", "function"),
+        let parts = name_parts(text);
+        let read = parts.as_ref().map_or_else(|| text.to_string(), |p| p.join("."));
+        let (code, what, name) = match (self.kind, parts.as_deref()) {
+            ("regtype", Some([schema, _])) if !self.l.schemas.iter().any(|(_, s)| s == schema) => ("3F000", "schema", schema.as_str()),
+            ("regtype", _) => ("42704", "type", read.as_str()),
+            ("regprocedure", _) | ("regproc", Some(_)) => ("42883", "function", text),
+            ("regclass", Some([_] | [_, _])) => ("42P01", "relation", read.as_str()),
+            ("regclass", Some([database, _, _])) if *database == self.l.database => ("42P01", "relation", read.as_str()),
+            ("regnamespace", Some([_])) => ("3F000", "schema", read.as_str()),
+            ("regrole", Some([_])) => ("42704", "role", read.as_str()),
+            ("regclass", Some([_, _, _])) => return refused("0A000", format!("cross-database references are not implemented: \"{read}\"")),
+            ("regclass", Some(_)) => return refused("42601", format!("improper relation name (too many dotted names): {read}")),
+            _ => return refused("42602", "invalid name syntax".into()),
         };
-        crate::codes::for_datafusion(crate::codes::coded(code, format!("{what} \"{text}\" does not exist")))
+        refused(code, format!("{what} \"{name}\" does not exist"))
     }
 }
 
+/// An error a function of the catalog gives, with its SQLSTATE.
+fn refused(code: &'static str, message: String) -> datafusion::error::DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, message)) }
+
 /// The type `text` names: by either of its names (`int4`, `integer`), another of SQL's (`int`, `varchar(10)`), its array's
-/// (`int[]`, `_int4`), or an enum type of the lake's (psycopg's EnumInfo looks one up so), one with no schema in the first of `path`
-/// that has it.
+/// (`int[]`, `_int4`), an enum type of the lake's (psycopg's EnumInfo looks one up so) or a relation's row type, one with no schema in
+/// the first of `path` that has it.
 fn type_named(l: &Lakes, text: &str, path: &[String]) -> Option<u32> {
     if let Some(item) = text.trim().strip_suffix("[]") {
         let item = type_named(l, item, path)?;
@@ -2151,12 +2272,14 @@ fn type_named(l: &Lakes, text: &str, path: &[String]) -> Option<u32> {
         _ => None,
     });
     built_in.or_else(|| {
-        let (schema, name) = schema_and_name(text)?;
+        let (schema, name) = schema_and_name(l, text)?;
         let named = |name: &str| {
             let of = |schema: &String| l.types.iter().find(|t| t.name == name && t.schema == *schema);
             schema.as_ref().map_or_else(|| path.iter().find_map(of), of)
         };
-        named(&name).map(|t| t.oid).or_else(|| named(name.strip_prefix('_')?).map(|t| t.array))
+        let relation = |schema: &String| l.rels.iter().find(|r| r.name == name && r.schema == *schema);
+        let row = || schema.as_ref().map_or_else(|| path.iter().find_map(relation), relation).map(row_type);
+        named(&name).map(|t| t.oid).or_else(|| named(name.strip_prefix('_')?).map(|t| t.array)).or_else(row)
     })
 }
 
@@ -2333,7 +2456,8 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
                 let object = match (kind, names[i].as_deref()) {
                     (_, None) => oids[i].map(|oid| oid as u32),
                     ("table" | "column" | "sequence", Some(text)) => Some(relations.oid(text).ok_or_else(|| relations.refusal(text))?),
-                    ("schema", Some(text)) => Some(schemas.oid(text).ok_or_else(|| schemas.refusal(text))?),
+                    // (a schema's name as it is, never read as SQL: `has_schema_privilege(nspname, …)` of one named `Sales`)
+                    ("schema", Some(text)) => Some(*schemas.oids.get(&(String::new(), text.to_string())).ok_or_else(|| refused("3F000", format!("schema \"{text}\" does not exist")))?),
                     ("database", Some(text)) if !l.databases.iter().any(|d| d == text) => return Err(for_datafusion(coded("3D000", format!("database \"{text}\" does not exist")))),
                     (_, Some(_)) => Some(0), // (of a kind every one of which anyone may use)
                 };
@@ -2438,14 +2562,17 @@ fn typed_by(plan: &datafusion::logical_expr::LogicalPlan) -> &datafusion::logica
     }
 }
 
-/// The sequence a table's identity column counts by, named as Postgres names it (`schema.name`, a part quoted where SQL needs it);
-/// None for a column that has none, or a name that isn't a table.
-fn serial_sequence(l: &Lakes, table: &str, column: &str) -> Option<String> {
-    let (schema, name) = schema_and_name(table)?;
-    let rel = l.rels.iter().find(|r| r.kind != 'v' && r.name == name && schema.as_ref().is_none_or(|s| *s == r.schema))?;
-    let id = rel.identity.get(column)?;
-    let seq = l.sequences.iter().find(|q| q.lake_name == id.sequence)?;
-    Some(crate::objects::name_sql(&format!("{}.{}", seq.schema, seq.name)))
+/// The sequence a table's identity or serial column counts by, named as Postgres names it (`schema.name`, a part quoted where SQL
+/// needs it); None for a column that has none. The table is the one `'t'::regclass` is, on the session's path: the first of
+/// its name in any schema was another table's sequence, which a `setval` then moved.
+fn serial_sequence(l: &Lakes, relations: &Named, table: &str, column: &str) -> datafusion::error::Result<Option<String>> {
+    let oid = relations.oid(table).ok_or_else(|| relations.refusal(table))?;
+    let Some(rel) = l.rels.iter().find(|r| r.oid == oid && r.kind != 'v') else { return Ok(None) };
+    if !rel.columns.iter().any(|c| c.0 == column) {
+        return Err(refused("42703", format!("column \"{column}\" of relation \"{}\" does not exist", rel.name)));
+    }
+    let sequence = rel.identity.get(column).and_then(|id| l.sequences.iter().find(|q| q.lake_name == id.sequence));
+    Ok(sequence.map(|q| crate::objects::name_sql(&format!("{}.{}", q.schema, q.name))))
 }
 
 /// A column's identity options as the JSON Postgres's query gives (`identity_of`): its sequence's
@@ -2487,8 +2614,11 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
             Ok(Arc::new((0..n).map(|i| oids[i].map(|o| !hidden.contains(&(o as u32)))).collect::<datafusion::arrow::array::BooleanArray>()))
         }));
     }
-    // An enum type is hidden the same way (`\dT` lists the visible ones).
-    let hidden_types: Arc<std::collections::HashSet<u32>> = Arc::new(l.types.iter().filter(|t| l.visible.hidden(Fam::Type, &t.schema, &t.name)).flat_map(|t| [t.oid, t.array]).collect());
+    // An enum type is hidden the same way (`\dT` lists the visible ones), and a row type as its relation is. Made at the first
+    // call, as `said` is below.
+    let made = l.clone();
+    let hidden_types = std::sync::LazyLock::new(move || made.types.iter().filter(|t| made.visible.hidden(Fam::Type, &t.schema, &t.name)).flat_map(|t| [t.oid, t.array])
+        .chain(made.rels.iter().filter(|r| hidden.contains(&r.oid)).map(row_type)).collect::<std::collections::HashSet<u32>>());
     ctx.register_udf(udf("pg_type_is_visible", to_bool, move |a, n| {
         let oids = int_arg(&a[0])?;
         Ok(Arc::new((0..n).map(|i| oids[i].map(|o| !hidden_types.contains(&(o as u32)))).collect::<datafusion::arrow::array::BooleanArray>()))
@@ -2640,8 +2770,13 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         key.into_iter().chain(constraints).chain(checks)
     }).collect();
     ctx.register_udf(udf("pg_get_constraintdef", to_text, move |a, n| {
-        let v = int_arg(&a[0])?;
-        Ok(texts_out((0..n).map(|i| declared.get(&(v[i]? as u32)).cloned())))
+        // (a check in one pair of brackets where it is asked for pretty, as psql's `\d` does, else in two, as a dump reads it)
+        let (v, pretty) = (int_arg(&a[0])?, a.get(1).map(yes_arg).transpose()?.unwrap_or_default());
+        Ok(texts_out((0..n).map(|i| {
+            let def = declared.get(&(v[i]? as u32))?;
+            let check = def.strip_prefix("CHECK (").and_then(|d| d.strip_suffix(')')).filter(|_| pretty.get(i) == Some(&true));
+            Some(check.map_or_else(|| def.clone(), |cond| format!("CHECK {cond}")))
+        })))
     }));
     // (an index's definition, or its `n`th key alone: `pg_get_indexdef(index, n, pretty)`, '' for a key it hasn't)
     let keyed = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), (unique_def(&format!("{}_pkey", r.name), r, &r.key), idents(&r.key))));
@@ -2655,6 +2790,46 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
                 nth => keys.get(usize::try_from(nth - 1).ok()?).cloned().unwrap_or_default(),
             })
         })))
+    }));
+    // What an index can do, each a btree as Postgres describes one: EF Core asks whether its keys have an order. Made at the
+    // first call, as `said` is below.
+    let (made, by_name) = (l.clone(), rels.clone());
+    let options = Arc::new(std::sync::LazyLock::new(move || {
+        let keys = made.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), vec![0; r.key.len()]));
+        keys.chain(made.indexes.iter().map(|i| (i.oid, i.options.clone()))).collect::<BTreeMap<u32, Vec<i16>>>()
+    }));
+    let object = move |a: &ArrayRef| -> datafusion::error::Result<Vec<Option<u32>>> { // (said by its oid, or by its name)
+        Ok(match a.data_type().is_integer() {
+            true => int_arg(a)?.into_iter().map(|o| o.map(|o| o as u32)).collect(),
+            false => text_arg(a)?.iter().map(|x| x.as_deref().and_then(|x| by_name.oid(x))).collect(),
+        })
+    };
+    ctx.register_udf(udf("pg_indexam_has_property", to_bool, |a, n| {
+        let (methods, asked) = (int_arg(&a[0])?, text_arg(&a[1])?);
+        Ok(yes_or_no((0..n).map(|i| methods[i].filter(|m| *m == 403).and(has(METHOD_HAS, asked[i].as_deref()?)))))
+    }));
+    let (of, indexes) = (object.clone(), options.clone());
+    ctx.register_udf(udf("pg_index_has_property", to_bool, move |a, n| {
+        let (oids, asked) = (of(&a[0])?, text_arg(&a[1])?);
+        Ok(yes_or_no((0..n).map(|i| indexes.get(&oids[i]?).and(has(INDEX_HAS, asked[i].as_deref()?)))))
+    }));
+    let of = object.clone();
+    ctx.register_udf(udf("pg_index_column_has_property", to_bool, move |a, n| {
+        let (oids, places, asked) = (of(&a[0])?, int_arg(&a[1])?, text_arg(&a[2])?);
+        Ok(yes_or_no((0..n).map(|i| key_has(*options.get(&oids[i]?)?.get(usize::try_from(places[i]? - 1).ok()?)?, asked[i].as_deref()?))))
+    }));
+    // (a table's columns can be written, a view's can't: Npgsql asks it of each column of an answer)
+    let made = l.clone();
+    let written = Arc::new(std::sync::LazyLock::new(move || made.rels.iter().filter(|r| r.kind == 'r').map(|r| r.oid).collect::<std::collections::HashSet<u32>>()));
+    let (of, tables) = (object.clone(), written.clone());
+    ctx.register_udf(udf("pg_column_is_updatable", to_bool, move |a, n| {
+        let (oids, places) = (of(&a[0])?, int_arg(&a[1])?);
+        Ok(yes_or_no((0..n).map(|i| Some(tables.contains(&oids[i]?) && places[i]? > 0))))
+    }));
+    ctx.register_udf(udf("pg_relation_is_updatable", |_| DataType::Int32, move |a, n| {
+        let oids = object(&a[0])?;
+        // (which of them can be: 4 an UPDATE, 8 an INSERT, 16 a DELETE)
+        Ok(Arc::new((0..n).map(|i| oids[i].map(|o| if written.contains(&o) { 28 } else { 0 })).collect::<datafusion::arrow::array::Int32Array>()))
     }));
     // Functions and procedures: what they take and give, as `\df` shows them (and a built-in's, as `functions` said them: `\dfS`).
     // Made at the first call, as each body is parsed for it: a catalog query that asks for none pays nothing.
@@ -2709,10 +2884,14 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         })))
     }));
     // SQLAlchemy's identity query: the sequence a column counts by (its options are `identity_options`, below).
-    let lk = l.clone();
+    let (lk, by_name) = (l.clone(), rels.clone());
     ctx.register_udf(udf("pg_get_serial_sequence", to_text, move |a, n| {
         let (tables, columns) = (text_arg(&a[0])?, text_arg(&a[1])?);
-        Ok(texts_out((0..n).map(|i| serial_sequence(&lk, tables[i].as_deref()?, columns[i].as_deref()?))))
+        let named = (0..n).map(|i| match (tables[i].as_deref(), columns[i].as_deref()) {
+            (Some(table), Some(column)) => serial_sequence(&lk, &by_name, table, column),
+            _ => Ok(None),
+        });
+        Ok(texts_out(named.collect::<datafusion::error::Result<Vec<_>>>()?))
     }));
     // The identity options `identity_of` puts in place of SQLAlchemy's subquery: (attrelid, attname, attidentity).
     ctx.register_udf(json_udf("identity_options", move |a, n| {
@@ -2747,7 +2926,8 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
         _ => (lakes(lake, user, columns, counts, texts, &scope, None).await?, None),
     };
     crate::query::mark("catalog's relations listed");
-    if words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
+    let every = POSTGRES.try_with(|_| ()).is_err() || words.contains(EVERY_DATABASE);
+    if every && words.contains(PG_INFO) && OTHERS_LISTED.iter().any(|t| words.contains(t)) {
         l.others = others(lake, &l.database, user, columns, texts, &scope).await?; // (the other databases a session reads by name: `Other`)
     }
     if ["pg_proc", "pondra_regproc", "pondra_regprocedure", "to_regproc", "to_regprocedure"].iter().any(|w| words.contains(w)) || (words.contains(PG_INFO) && ["routines", "parameters"].iter().any(|t| words.contains(t))) {
@@ -2959,6 +3139,12 @@ async fn functions_body(ctx: &SessionContext, lake: &Lake, l: &Lakes) -> Result<
 
 /// The tables of `information_schema` that list the other databases a session reads by name too (`Other`): what names them.
 const OTHERS_LISTED: [&str; 4] = ["schemata", "tables", "columns", "views"];
+
+/// The alias a statement gives one of them to be told of every database whichever door it came by, as `SHOW DATABASES` and
+/// `SHOW SCHEMAS` are. Without it a request that speaks Postgres (`POSTGRES`) is told of the database it is in alone, as
+/// Postgres tells it: a migration that asks whether a table is there found another database's, and a tool that lists a
+/// table's columns had each once a database.
+pub(crate) const EVERY_DATABASE: &str = "every_database";
 
 /// The tables `information_schema.tables` lists in each database's `information_schema`: Postgres's (`INFO_TABLES`) and the one
 /// only DataFusion has (a statement naming it reads DataFusion's own).
@@ -3264,7 +3450,7 @@ fn marked(e: &ast::Expr, kind: &str) -> Option<ast::Expr> { expr(&format!("pondr
 #[allow(clippy::type_complexity)]
 fn shapes() -> &'static (HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>) {
     static SHAPES: std::sync::LazyLock<(HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>)> = std::sync::LazyLock::new(|| {
-        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: Visible::new(vec![], std::iter::empty()), takes: vec![], members: vec![], code: false, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()) };
+        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: Visible::new(vec![], std::iter::empty()), takes: vec![], row_types: Default::default(), members: vec![], code: false, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()) };
         let schemas = |made: Result<Vec<(&'static str, Arc<MemTable>)>>| made.unwrap_or_default().into_iter().map(|(n, t)| (n, datafusion::datasource::TableProvider::schema(t.as_ref()))).collect::<Vec<_>>();
         let names = |s: &[(&'static str, datafusion::arrow::datatypes::SchemaRef)]| s.iter().map(|(n, t)| (*n, t.fields().iter().map(|f| f.name().clone()).collect())).collect();
         let (pg, info) = (schemas(tables(&empty, &|_| true)), schemas(information_schema(&empty, &|_| true)));
@@ -3315,7 +3501,7 @@ fn vector_text(e: &ast::Expr) -> Option<ast::Expr> { expr(&format!("array_to_str
 
 /// Catalog tables that are always empty here: a subquery that joins one gives no row.
 const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_inherits", "pg_collation", "pg_extension", "pg_range", "pg_trigger",
-    "pg_foreign_table", "pg_partitioned_table", "pg_policy", "pg_statistic_ext", "pg_publication", "pg_event_trigger", "pg_cast", "pg_opclass", "pg_policies",
+    "pg_foreign_table", "pg_partitioned_table", "pg_policy", "pg_statistic_ext", "pg_publication", "pg_event_trigger", "pg_cast", "pg_policies",
     "pg_default_acl", "pg_db_role_setting", "pg_aggregate", "pg_conversion", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_available_extensions", "pg_operator", "pg_opfamily", "pg_amop", "pg_amproc",
     "pg_transform", "pg_ts_config", "pg_ts_dict", "pg_ts_parser", "pg_ts_template", "pg_subscription", "pg_init_privs", "pg_seclabel", "pg_seclabels", "pg_largeobject_metadata", "pg_user_mappings"];
 
@@ -3389,9 +3575,39 @@ fn over_catalog(q: &ast::Query) -> bool {
     !found.is_empty() && found.iter().all(|theirs| *theirs)
 }
 
+/// Puts each outer column of a subquery's list that `same` pairs with one of the subquery's own as that one (`settle`), but in no
+/// query within the list: one there may name a table of its own as the outer row's is named.
+struct Same<'a> {
+    same: Vec<(&'a ast::Expr, &'a ast::Expr)>,
+    within: usize,
+}
+
+impl VisitorMut for Same<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+        self.within += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+        self.within -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+        if let Some((_, own)) = self.same.iter().filter(|_| self.within == 0).find(|(outer, _)| **outer == *e) {
+            *e = (*own).clone();
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// A scalar subquery over the catalog that DataFusion can't decorrelate as Postgres writes it, said another way: its conditions on
 /// the outer row alone taken out of it (`(SELECT … WHERE d.x = a.x AND a.flag)` → `CASE WHEN a.flag THEN (SELECT … WHERE d.x = a.x)
-/// ELSE NULL END`). And one that reads what gives no row (`reads_nothing`), over any table: NULL, or 0 where it counts them.
+/// ELSE NULL END`), and an outer column in what it lists, which DataFusion takes in the conditions alone, as the column of its own an
+/// `=` there holds to be the same (`(SELECT f(d.y, a.x) … WHERE d.x = a.x)` → `f(d.y, d.x)`: `Same`). And one that reads what gives
+/// no row (`reads_nothing`), over any table: NULL, or 0 where it counts them.
 fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
     let theirs = over_catalog(q);
     let ast::SetExpr::Select(sel) = q.body.as_mut() else { return None };
@@ -3404,14 +3620,34 @@ fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
         return None; // (the user's own, planned as every other is: `one_row`)
     }
     let mut inner: Vec<String> = vec![]; // (the names its own FROM gives)
+    let mut columns: Vec<&String> = vec![]; // (and the columns of the catalog's tables there)
     for f in sel.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))) {
-        if let ast::TableFactor::Table { name, alias, .. } = f {
-            inner.push(alias.as_ref().map_or_else(|| last_name(name), |a| a.name.value.to_lowercase()));
+        use ast::TableFactor as F;
+        if let F::Table { name, .. } = f {
+            columns.extend(shapes().0.get(last_name(name).as_str()).into_iter().flatten());
+        }
+        match f {
+            F::Table { name, alias: None, .. } => inner.push(last_name(name)),
+            F::Table { alias: Some(a), .. } | F::Derived { alias: Some(a), .. } | F::UNNEST { alias: Some(a), .. } | F::Function { alias: Some(a), .. } => inner.push(a.name.value.to_lowercase()),
+            _ => {}
         }
     }
     let selection = sel.selection.take()?;
     let mut conds = vec![];
     split_and(selection, &mut conds);
+    let own = |e: &ast::Expr| match e {
+        ast::Expr::CompoundIdentifier(p) => inner.contains(&p[p.len().saturating_sub(2)].value.to_lowercase()),
+        ast::Expr::Identifier(i) => columns.iter().any(|c| i.value.eq_ignore_ascii_case(c)),
+        _ => false,
+    };
+    // (a column alone, never a value: `coalesce(max(d.x), 0) … WHERE d.n = 0` keeps its 0, which stands outside the `max`)
+    let theirs = |e: &ast::Expr| matches!(e, ast::Expr::CompoundIdentifier(_) | ast::Expr::Identifier(_)) && !own(e);
+    let same: Vec<(&ast::Expr, &ast::Expr)> = conds.iter().filter_map(|c| match c {
+        ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } if own(left) && theirs(right) => Some((&**right, &**left)),
+        ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } if own(right) && theirs(left) => Some((&**left, &**right)),
+        _ => None,
+    }).collect();
+    let _ = crate::walk::visit_mut(&mut sel.projection, &mut Same { same, within: 0 });
     let outer_only = |c: &ast::Expr| {
         let (mut qualifiers, mut bare) = (vec![], false);
         let _ = crate::walk::visit_expressions(c, |x| {
@@ -3590,6 +3826,10 @@ impl VisitorMut for Rewriter<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, f: &mut ast::TableFactor) -> ControlFlow<()> {
+        // (every door's, said here for a vector, whose elements are numbered from 0: Rails' `generate_subscripts(d.indkey, 1) AS k`)
+        if let Some(places) = crate::pg_functions::subscripts(f, |list| self.aliases.vector(list)) {
+            *f = places;
+        }
         // (`pg_get_keywords()`, a function of no arguments: a table of `tables`)
         if let ast::TableFactor::Table { name, args: args @ Some(_), .. } = f {
             if last_name(name) == KEYWORDS {
@@ -3927,7 +4167,7 @@ impl VisitorMut for Rewriter<'_> {
                         let vector = matches!(a, ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(a)) if self.aliases.vector(a));
                         expr(&match vector {
                             true => format!("unnest(generate_series(0, CAST(cardinality({list}) AS BIGINT) - 1))"),
-                            false => format!("unnest(generate_series(1, cardinality({list})))"),
+                            false => format!("unnest(generate_series(1, array_length({list}, 1)))"),
                         })
                     }),
                     Some("current_schema") => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.schema.to_string()).into())),
@@ -4167,7 +4407,7 @@ mod tests {
             indexes: vec![], database: "lake".into(), databases: vec!["lake".into()], user: "u".into(),
             schemas: vec![(2200, "public".into()), (oid("n", "crm"), "crm".into())],
             rels: vec![rel("sales", 'r', 20000), rel("crm.customers", 'r', 2), rel("sales_by_region", 'v', 0), rel("mv", 'm', 4)],
-            sequences: vec![sequence], types: vec![], routines: vec![], visible: Visible::new(vec!["pg_catalog".into(), "public".into()], std::iter::empty()), takes: vec![], members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()),
+            sequences: vec![sequence], types: vec![], routines: vec![], visible: Visible::new(vec!["pg_catalog".into(), "public".into()], std::iter::empty()), takes: vec![], row_types: Default::default(), members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()),
         }
     }
 
@@ -4247,6 +4487,7 @@ mod tests {
             ("SELECT 'sales'::regclass", "sales"),
             ("SELECT 'sales'::regclass FROM pg_class LIMIT 1", "sales"),
             ("SELECT 'Public.SALES'::regclass", "sales"), // (each part as SQL reads it, and shown bare on the search path)
+            ("SELECT 'lake.public.\"sales\"'::regclass", "sales"), // (its database said too, the connection's)
             ("SELECT CAST('crm.customers' AS regclass)", "crm.customers"),
             ("SELECT 'pg_catalog.pg_class'::pg_catalog.regclass", "pg_class"),
             ("SELECT 'sales'::regclass::oid", sales.as_str()),
@@ -4277,10 +4518,31 @@ mod tests {
         ] {
             assert_eq!(says(&ctx, sql).await, [answer], "{sql}");
         }
-        for (sql, refusal) in [("SELECT 'nosuch'::regclass", "relation \"nosuch\" does not exist"), ("SELECT 'nosuch'::regtype", "type \"nosuch\" does not exist"),
-            ("SELECT 'nosuch'::regnamespace", "schema \"nosuch\" does not exist"), ("SELECT 'nosuch'::regrole", "role \"nosuch\" does not exist")] {
-            let said = async { ctx.sql(&rewrite(sql, "u", "public")).await?.collect().await }.await.unwrap_err().to_string();
-            assert!(said.contains(refusal), "{sql}: {said}");
+        // (what names nothing is refused by its name as it was read, a function's as it was written: Postgres 16's words and codes)
+        for (cast, code, refusal) in [
+            ("'nosuch'::regclass", "42P01", "relation \"nosuch\" does not exist"),
+            ("'NoSuch'::regclass", "42P01", "relation \"nosuch\" does not exist"),
+            ("'\"No such\"'::regclass", "42P01", "relation \"No such\" does not exist"),
+            ("'\"Crm\".x'::regclass", "42P01", "relation \"Crm.x\" does not exist"),
+            ("'public sales'::regclass", "42602", "invalid name syntax"), // (it was public.sales)
+            ("''::regclass", "42602", "invalid name syntax"),
+            ("'sales.'::regclass", "42602", "invalid name syntax"),
+            ("'other.public.sales'::regclass", "0A000", "cross-database references are not implemented: \"other.public.sales\""),
+            ("'a.b.c.d'::regclass", "42601", "improper relation name (too many dotted names): a.b.c.d"),
+            ("'nosuch'::regtype", "42704", "type \"nosuch\" does not exist"),
+            ("'\"NoSuch\"'::regtype", "42704", "type \"NoSuch\" does not exist"),
+            ("'crm.nosuch'::regtype", "42704", "type \"crm.nosuch\" does not exist"),
+            ("'nosuch.x'::regtype", "3F000", "schema \"nosuch\" does not exist"),
+            ("'nosuch'::regnamespace", "3F000", "schema \"nosuch\" does not exist"),
+            ("'\"NoSuch\"'::regnamespace", "3F000", "schema \"NoSuch\" does not exist"),
+            ("'a.b'::regnamespace", "42602", "invalid name syntax"),
+            ("'NoSuch'::regrole", "42704", "role \"nosuch\" does not exist"),
+            ("'\"NoSuch\"'::regproc", "42883", "function \"\"NoSuch\"\" does not exist"),
+            ("'NoSuch(int)'::regprocedure", "42883", "function \"NoSuch(int)\" does not exist"),
+        ] {
+            let e = async { ctx.sql(&rewrite(&format!("SELECT {cast}"), "u", "public")).await?.collect().await }.await.unwrap_err();
+            let e = anyhow::Error::from(e);
+            assert!(format!("{e:#}").contains(refusal) && crate::codes::of(&e) == code, "{cast}: {} {e:#}", crate::codes::of(&e));
         }
         assert_eq!(rewrite("SELECT nextval('sales_seq'::regclass)", "u", "public"), "SELECT nextval('sales_seq')", "a sequence by its name, as `seq.rs` reads it");
         // (asked of the text as the client sent it and, where it runs, as it was rewritten)

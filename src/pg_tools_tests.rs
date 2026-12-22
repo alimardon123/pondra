@@ -178,14 +178,13 @@ mod tests {
     async fn psqls_describe_commands_answer() {
         over_the_lake(|app| async move {
             let app = &app;
-            let calls: [(&str, &[&str]); 11] = [
+            let calls: [(&str, &[&str]); 10] = [
                 (r"psql \dp", &["public|big_orders|view|||", "public|customers|table|||", "public|customers_id_seq|sequence|||", "public|orders|table|||", "public|tickets|sequence|||"]),
                 (r"psql \sv", &["public|big_orders|v|SELECT id, amount FROM orders WHERE amount > 10;||"]),
                 (r"psql \dL", &[]),
                 (r"psql \dd", &[]),
                 (r"psql \do", &[]),
                 (r"psql \dF", &[]),
-                (r"psql \dAc", &[]),
                 (r"psql \d of an index, its columns", &["customer_id|bigint|yes|customer_id", "item|text|yes|item"]),
                 (r"psql \d of an index, its footer", &["false|false|false|true|false|false|false|false|btree|orders|"]),
                 ("SELECT count(*) FROM pg_operator o JOIN pg_namespace n ON n.oid = o.oprnamespace", &["0"]),
@@ -195,6 +194,8 @@ mod tests {
                 let sql = if call.starts_with("SELECT") { call.to_string() } else { said(app, call).await };
                 assert_eq!(rows(app, &sql, &[]).await, answer, "{call}");
             }
+            let classes = answers(app, r"psql \dAc", &[]).await; // (those an index's keys may be of)
+            assert!(["btree|anyarray||array_ops|yes", "btree|bigint||int8_ops|yes", "btree|text||text_ops|yes"].iter().all(|c| classes.iter().any(|x| x == c)), "{classes:?}");
             // (a foreign key is shown at both its ends, as Postgres 16 says one that rows already there may break; a table with none is asked for none)
             assert_eq!(rows(app, "SELECT relname, relhastriggers, hastriggers FROM pg_class JOIN pg_tables ON tablename = relname WHERE relkind = 'r' ORDER BY 1", &[]).await,
                 ["customers|true|true", "notes|false|false", "orders|true|true"]);
@@ -214,6 +215,9 @@ mod tests {
                 ("SELECT (SELECT max(d.description) FROM pg_description d WHERE d.objoid = c.oid AND d.classoid = c.tableoid AND d.objsubid = 0) FROM pg_class c WHERE relname = 'orders'", "the orders"),
                 ("SELECT string_agg(c.relname || ':' || coalesce(k.tableoid::text, 'none'), ',' ORDER BY c.relname) FROM pg_class c LEFT JOIN pg_constraint k ON k.conindid = c.oid AND k.contype = 'p' WHERE c.relname IN ('orders', 'orders_pkey')",
                     "orders:none,orders_pkey:2606"),
+                // (`\d` asks for a check pretty, in one pair of brackets, and a dump doesn't)
+                ("SELECT r.conname, pg_catalog.pg_get_constraintdef(r.oid, true), pg_get_constraintdef(r.oid), pg_get_constraintdef(r.oid, false) FROM pg_catalog.pg_constraint r WHERE r.conrelid = 'customers'::regclass AND r.contype = 'c'",
+                    "customers_credit_check|CHECK (credit >= 0)|CHECK ((credit >= 0))|CHECK ((credit >= 0))"),
             ] {
                 assert_eq!(rows(app, sql, &[]).await, [answer], "{sql}");
             }
@@ -228,7 +232,7 @@ mod tests {
         over_the_lake(|app| async move {
             let app = &app;
             for none in ["extensions", "extension members", "extensions' keys", "default privileges", "event triggers", "triggers", "policies", "subscriptions", "initial privileges", "labels",
-                "aggregates", "operators", "operator classes", "operator families", "text search parsers", "text search templates", "text search dictionaries", "text search configurations", "foreign-data wrappers",
+                "aggregates", "operators", "operator families", "text search parsers", "text search templates", "text search dictionaries", "text search configurations", "foreign-data wrappers",
                 "foreign servers", "collations", "conversions", "casts", "transforms", "inheritance", "partitioned tables", "extended statistics", "publications", "publication tables", "publication schemas",
                 "large objects", "columns with rights", "materialized views' order", "foreign keys of no table"] {
                 assert!(answers(app, &format!("pg_dump {none}"), &[]).await.is_empty(), "{none}");
@@ -253,11 +257,12 @@ mod tests {
                 assert_eq!(answers(app, &format!("pg_dump {picked}"), &[]).await, rows(app, &format!("SELECT {oid}::oid"), &[]).await, "{picked}");
             }
             // (among others, in the order of their oids)
-            let calls: [(&str, &[&str], &[&str]); 5] = [
+            let calls: [(&str, &[&str], &[&str]); 6] = [
                 ("namespaces", &["tableoid", "nspname", "acldefault"], &["2615|crm|[ann=UC/ann]"]),
                 ("tables", &["relname", "relkind", "acldefault", "is_identity_sequence"],
                     &["customers|r|[ann=arwdDxt/ann]|false", "customers_id_seq|S|[ann=rwU/ann]|true", "tickets|S|[ann=rwU/ann]|false", "big_orders|v|[ann=arwdDxt/ann]|false"]),
-                ("types", &["typname", "isarray"], &["int4|false", "_int4|true"]),
+                ("types", &["typname", "typrelkind", "isarray"], &["int4| |false", "_int4| |true", "orders|r|false", "big_orders|v|false"]), // (a relation's row type: it writes none)
+                ("operator classes", &["opcname", "opcnamespace"], &["int8_ops|11", "text_ops|11"]),
                 ("columns", &["attname", "atttypname", "attstorage", "attnotnull", "attidentity"],
                     &["id|bigint|p|true|d", "name|character varying(40)|x|true|", "credit|numeric(10,2)|m|false|", "customer_id|bigint|p|true|", "amount|double precision|p|false|"]),
                 ("indexes", &["indexname", "indexdef", "contype", "condef"], &["orders_pkey|CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)|p|PRIMARY KEY (id)",
@@ -712,10 +717,13 @@ mod tests {
             for (user, call, code, said) in [
                 ("carol", "has_table_privilege('orders', 'select')", "42P01", "relation \"orders\" does not exist"), // (hidden: as if it weren't there)
                 ("bob", "has_table_privilege('nope', 'select')", "42P01", "relation \"nope\" does not exist"),
+                ("bob", "has_table_privilege('\"Nope\"', 'select')", "42P01", "relation \"Nope\" does not exist"),
+                ("bob", "has_table_privilege('public orders', 'select')", "42602", "invalid name syntax"),
                 ("bob", "has_table_privilege('orders', 'x')", "22023", "unrecognized privilege type: \"x\""),
                 ("bob", "has_column_privilege('orders', 'nope', 'select')", "42703", "column \"nope\" of relation \"orders\" does not exist"),
                 ("bob", "has_table_privilege('nobody', 'orders', 'select')", "42704", "role \"nobody\" does not exist"),
                 ("bob", "has_schema_privilege('nope', 'usage')", "3F000", "schema \"nope\" does not exist"),
+                ("bob", "has_schema_privilege('PUBLIC', 'usage')", "3F000", "schema \"PUBLIC\" does not exist"), // (its name as it is, not as SQL reads one)
                 ("bob", "has_table_privilege('orders')", "42883", "does not exist"),
                 // (another kind of relation is no sequence: it answered true to who may write the table)
                 ("bob", "has_sequence_privilege('orders', 'usage')", "42809", "\"orders\" is not a sequence"),
@@ -844,6 +852,204 @@ mod tests {
                 ("SELECT pg_get_indexdef('orders_pkey'::regclass)".to_string(), "CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)"),
             ] {
                 assert_eq!(rows(app, &sql, &[]).await, [answer], "{sql}");
+            }
+        })
+        .await
+    }
+
+    /// A `serial` column is a DEFAULT of its sequence's next number and no identity, and a `CREATE UNIQUE INDEX` an index and no
+    /// constraint, as Postgres 16 answers each (Alembic's autogenerate compared a model with ours and never settled); each still
+    /// numbers and checks its rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_serial_is_a_default_and_a_unique_index_is_no_constraint() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TABLE ser (id SERIAL PRIMARY KEY, b BIGSERIAL, v TEXT, u INT UNIQUE)", "CREATE TABLE ident (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, a INT GENERATED ALWAYS AS IDENTITY)",
+                "CREATE UNIQUE INDEX ser_v ON ser (v)", "CREATE TABLE child (id INT PRIMARY KEY, v TEXT REFERENCES ser (v) NOT ENFORCED)", "CREATE TABLE plain (v TEXT)", "CREATE UNIQUE INDEX plain_v ON plain (v)", "INSERT INTO ser (v) VALUES ('a'), ('b')"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for (sql, answer) in [
+                ("SELECT c.relname, a.attname, a.attidentity, a.atthasdef, a.attnotnull, pg_get_expr(d.adbin, d.adrelid) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+                    LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE c.relname IN ('ser', 'ident') AND a.attnum > 0 ORDER BY c.relname, a.attnum",
+                    &["ident|id|d|false|true|", "ident|a|a|false|true|", "ser|id||true|true|nextval('ser_id_seq'::regclass)", "ser|b||true|true|nextval('ser_b_seq'::regclass)", "ser|v||false|false|", "ser|u||false|false|"][..]),
+                ("SELECT column_name, column_default, is_identity, identity_generation, identity_cycle FROM information_schema.columns WHERE table_name IN ('ser', 'ident') ORDER BY table_name, ordinal_position",
+                    &["id||YES|BY DEFAULT|NO", "a||YES|ALWAYS|NO", "id|nextval('ser_id_seq'::regclass)|NO||NO", "b|nextval('ser_b_seq'::regclass)|NO||NO", "v||NO||NO", "u||NO||NO"]),
+                ("SELECT q.relname, d.deptype, d.refobjid::regclass, d.refobjsubid FROM pg_depend d JOIN pg_class q ON q.oid = d.objid WHERE q.relkind = 'S' AND d.refclassid = 'pg_class'::regclass
+                    AND d.refobjid IN ('ser'::regclass, 'ident'::regclass) ORDER BY 1", &["ident_a_seq|i|ident|2", "ident_id_seq|i|ident|1", "ser_b_seq|a|ser|2", "ser_id_seq|a|ser|1"]),
+                ("SELECT sequence_name FROM information_schema.sequences ORDER BY 1", &["ser_b_seq", "ser_id_seq", "tickets"]),
+                ("SELECT pg_get_serial_sequence('ser', 'id'), pg_get_serial_sequence('ident', 'id')", &["public.ser_id_seq|public.ident_id_seq"]),
+                ("SELECT conname, contype FROM pg_constraint WHERE conrelid = 'ser'::regclass ORDER BY 1", &["ser_pkey|p", "ser_u_key|u"]),
+                ("SELECT x.relname, i.indisunique, c.conname FROM pg_index i JOIN pg_class x ON x.oid = i.indexrelid LEFT JOIN pg_constraint c ON c.conindid = i.indexrelid AND c.contype = 'u'
+                    WHERE i.indrelid = 'ser'::regclass ORDER BY 1",
+                    &["ser_pkey|true|", "ser_u_key|true|ser_u_key", "ser_v|true|"]),
+                ("SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 'ser' ORDER BY 1", &["ser_pkey|PRIMARY KEY", "ser_u_key|UNIQUE"]),
+                ("SELECT constraint_name, column_name FROM information_schema.key_column_usage WHERE table_name = 'ser' ORDER BY 1", &["ser_pkey|id", "ser_u_key|u"]),
+                ("SELECT constraint_name, column_name FROM information_schema.constraint_column_usage WHERE table_name = 'ser' ORDER BY 1", &["child_v_fkey|v", "ser_pkey|id", "ser_u_key|u"]),
+                // (a foreign key to a unique index says the index, and no constraint's name)
+                ("SELECT conindid::regclass FROM pg_constraint WHERE conname = 'child_v_fkey'", &["ser_v"]),
+                ("SELECT unique_constraint_name IS NULL FROM information_schema.referential_constraints WHERE constraint_name = 'child_v_fkey'", &["true"]),
+                ("SELECT id, b FROM ser ORDER BY id", &["1|1", "2|2"]),
+            ] {
+                assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+            }
+            let e = run(app, "INSERT INTO ser (v) VALUES ('a')").await.expect_err("the index checks its rows");
+            assert_eq!(crate::codes::of(&e), "23505", "{e:#}");
+            // (and said again as SHOW CREATE writes it, the table is the same)
+            run(app, "CREATE OR ALTER TABLE plain (v TEXT, w INT, CONSTRAINT plain_v UNIQUE (v))").await.unwrap();
+            assert_eq!(rows(app, "SELECT count(*) FROM pg_constraint WHERE conname = 'plain_v'", &[]).await, ["0"]);
+            // (a table's sequence is the one's its name means on the path, not another schema's table of the name, which a `setval` moved)
+            run(app, "CREATE TABLE crm.ser (id SERIAL PRIMARY KEY, v TEXT)").await.unwrap();
+            for (of, answer) in [("'ser', 'id'", "public.ser_id_seq"), ("'crm.\"ser\"', 'id'", "crm.ser_id_seq"), ("'ser', 'v'", ""), ("'ser_v', 'v'", ""), ("NULL, 'id'", "")] {
+                assert_eq!(rows(app, &format!("SELECT pg_get_serial_sequence({of})"), &[]).await, [answer], "{of}");
+            }
+            for (of, code, said) in [("'\"nope\"', 'id'", "42P01", "relation \"nope\" does not exist"), ("'ser', 'nope'", "42703", "column \"nope\" of relation \"ser\" does not exist"),
+                ("'crm ser', 'id'", "42602", "invalid name syntax")] {
+                let e = asked(app, &format!("SELECT pg_get_serial_sequence({of})")).await.expect_err(of);
+                assert!(crate::codes::of(&e) == code && format!("{e:#}").contains(said), "{of}: {} {e:#}", crate::codes::of(&e));
+            }
+        })
+        .await
+    }
+
+    /// Prisma's `db pull` reads a relation's columns only where `pg_class.reltype` is one, and each index's operator class: a table
+    /// and a view have a row type, in `pg_type` as Postgres 16 has it, an index and a sequence none, and psql's `\dT` lists none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relation_has_a_row_type_and_prisma_reads_its_columns() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            assert_eq!(answers(app, "Prisma columns", &["namespace", "table_name", "column_name", "formatted_type", "column_default", "is_nullable", "is_identity"]).await,
+                ["public|big_orders|id|bigint||YES|NO", "public|big_orders|amount|double precision||YES|NO", "public|customers|id|bigint||NO|YES", "public|customers|name|character varying(40)||NO|NO",
+                    "public|customers|email|text||YES|NO", "public|customers|region|text|'north'::text|YES|NO", "public|customers|credit|numeric(10,2)||YES|NO", "public|orders|id|bigint||NO|NO",
+                    "public|orders|customer_id|bigint||NO|NO", "public|orders|item|text||NO|NO", "public|orders|amount|double precision||YES|NO"]);
+            assert_eq!(answers(app, "Prisma indexes", &["index_name", "column_name", "is_unique", "is_primary_key", "column_index", "opclass", "opcdefault", "column_order", "nulls_first", "condeferrable"]).await,
+                ["customers_email_key|email|true|false|0|text_ops|true|ASC|false|false", "customers_pkey|id|true|true|0|int8_ops|true|ASC|false|false",
+                    "orders_by_customer|customer_id|false|false|0|int8_ops|true|ASC|false|", "orders_by_customer|item|false|false|1|text_ops|true|DESC|true|", "orders_pkey|id|true|true|0|int8_ops|true|ASC|false|false"]);
+            for (sql, answer) in [
+                ("SELECT relname, reltype = 0 FROM pg_class WHERE relname IN ('orders', 'orders_pkey', 'tickets', 'big_orders') ORDER BY 1", &["big_orders|false", "orders|false", "orders_pkey|true", "tickets|true"][..]),
+                ("SELECT t.typname, n.nspname, t.typtype, t.typcategory, t.typrelid::regclass, t.typinput, t.typlen, t.typalign, t.typstorage, pg_type_is_visible(t.oid) FROM pg_class c
+                    JOIN pg_type t ON t.oid = c.reltype JOIN pg_namespace n ON n.oid = t.typnamespace ORDER BY 1",
+                    &["big_orders|public|c|C|big_orders|record_in|-1|d|x|true", "customers|public|c|C|customers|record_in|-1|d|x|true", "notes|crm|c|C|crm.notes|record_in|-1|d|x|false", "orders|public|c|C|orders|record_in|-1|d|x|true"]),
+                ("SELECT 'orders'::regtype, 'crm.notes'::regtype, to_regtype('nosuch'), format_type((SELECT reltype FROM pg_class WHERE relname = 'orders'), NULL)", &["orders|crm.notes||orders"]),
+                // (psql's `\dT`: pgvector's type alone)
+                ("SELECT n.nspname, pg_catalog.format_type(t.oid, NULL) FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+                    WHERE (t.typrelid = 0 OR (SELECT c.relkind = 'c' FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid)) AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_type el WHERE el.oid = t.typelem AND el.typarray = t.oid)
+                    AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema' AND pg_catalog.pg_type_is_visible(t.oid) ORDER BY 1, 2", &["public|vector"]),
+            ] {
+                assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+            }
+        })
+        .await
+    }
+
+    /// Drizzle's introspection reads each index with the operator classes of its keys, and `pg_stat_user_indexes`, which lists the
+    /// indexes there are. A key's class is its type's, as Postgres 16 gives it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_index_says_its_operator_classes_and_its_statistics() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TYPE mood AS ENUM ('sad', 'ok')", "CREATE TABLE every_type (a VARCHAR(4), b TEXT[], c INET, d UUID, e BOOLEAN, f JSONB, g TIMESTAMPTZ, h mood, i DATE, j REAL, k SMALLINT, l NUMERIC(10, 2), m TIMESTAMP, n INT)",
+                "CREATE INDEX every_index ON every_type (a, b, c, d, e, f, g, h, i, j, k, l, m, n)"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let classes = "SELECT o.opcname FROM (SELECT unnest(indclass) AS c, generate_subscripts(indclass, 1) AS ord FROM pg_index WHERE indexrelid = 'every_index'::regclass) x JOIN pg_opclass o ON o.oid = x.c ORDER BY x.ord";
+            assert_eq!(rows(app, classes, &[]).await,
+                ["text_ops", "array_ops", "inet_ops", "uuid_ops", "bool_ops", "jsonb_ops", "timestamptz_ops", "enum_ops", "date_ops", "float4_ops", "int2_ops", "numeric_ops", "timestamp_ops", "int4_ops"]);
+            let mut indexes = answers(app, "Drizzle indexes", &["indexname", "index_order", "is_unique", "method", "column_name", "is_expression", "descending", "nulls_first"]).await;
+            indexes.sort();
+            assert_eq!(indexes, ["orders_by_customer|1|false|btree|customer_id|0|false|false", "orders_by_customer|2|false|btree|item|0|true|true", "orders_pkey|1|true|btree|id|0|false|false"]);
+            let mut made = answers(app, "Drizzle indexes and their constraints", &[]).await;
+            made.sort();
+            assert_eq!(made, ["orders_by_customer|orders|public|0", "orders_pkey|orders|public|1"]);
+            assert_eq!(rows(app, "SELECT relid::regclass, indexrelid::regclass, idx_scan, last_idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_all_indexes WHERE schemaname = 'crm'", &[]).await, ["crm.notes|crm.notes_pkey|0||0|0"]);
+        })
+        .await
+    }
+
+    /// Rails' `db:schema:dump` lists an index's keys by their places (`generate_subscripts(d.indkey, 1)`, a vector's from 0) in an
+    /// ARRAY of the outer row's, and a key's columns by those of `conkey` in a subquery of a subquery's FROM; Django and others number
+    /// the elements themselves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rails_reads_the_columns_of_a_key_by_their_places() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            assert_eq!(answers(app, "Rails indexes", &["relname", "indisunique", "columns"]).await, ["orders_by_customer|false|[customer_id, item]"]);
+            assert_eq!(answers(app, "Rails unique_constraints", &["conname", "conkey_names"]).await, ["customers_email_key|[email]"]);
+            assert_eq!(answers(app, "Rails foreign_keys", &["to_table", "name", "on_delete", "conkey_names", "confkey_names"]).await, ["customers|orders_customer_id_fkey|a|[customer_id]|[id]"]);
+            let of = "i.indexrelid = 'orders_by_customer'::regclass";
+            for (sql, answer) in [
+                (format!("SELECT k, i.indkey[k] FROM pg_index i, generate_subscripts(i.indkey, 1) AS k WHERE {of} ORDER BY 1"), &["0|2", "1|3"][..]),
+                (format!("SELECT k.i, k.o FROM pg_index i CROSS JOIN LATERAL pg_catalog.generate_subscripts(i.indkey, 1) WITH ORDINALITY AS k(i, o) WHERE {of} ORDER BY 1"), &["0|1", "1|2"]),
+                ("SELECT c.conname, k FROM pg_constraint c, generate_subscripts(c.conkey, 1) k WHERE c.conname = 'orders_pkey'".into(), &["orders_pkey|1"]),
+                (format!("SELECT ARRAY(SELECT k FROM generate_series(1, array_length(i.indkey, 1)) AS k ORDER BY k DESC) FROM pg_index i WHERE {of}"), &["[2, 1]"]),
+                // (a condition on the function's own rows is the subquery's, not one of the outer row's)
+                (format!("SELECT (SELECT a.attname FROM unnest(i.indkey) WITH ORDINALITY AS k(n, ord) JOIN pg_attribute a ON a.attnum = k.n WHERE a.attrelid = i.indrelid AND k.ord = 2) FROM pg_index i WHERE {of}"), &["item"]),
+            ] {
+                assert_eq!(rows(app, &sql, &[]).await, answer, "{sql}");
+            }
+        })
+        .await
+    }
+
+    /// EF Core's scaffold and Npgsql's `GetSchemaTable` read a column's default by a subquery that lists an outer column, and ask what
+    /// an index and a column can do, as Postgres 16 answers it (a view's columns can't be written here).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ef_core_and_npgsql_read_defaults_and_what_an_index_can_do() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            let mut columns = answers(app, "Npgsql GetSchemaTable", &["relname", "attname", "typoid", "attnotnull", "isidentity", "default", "is_updatable", "isprimarykey", "isunique"]).await;
+            columns.sort();
+            assert_eq!(columns, ["big_orders|amount|701|false|false||false|false|false", "customers|email|25|false|false||true|false|true", "customers|id|20|true|true||true|true|true",
+                "customers|region|25|false|false|'north'::text|true|false|false"]);
+            let columns = answers(app, "EF Core columns", &["relname", "attname", "formatted_typname", "nullable", "default", "attidentity", "seqstart"]).await;
+            for row in ["customers|id|bigint|false||d|1", "customers|name|character varying(40)|false|||", "customers|region|text|true|'north'::text||", "notes|body|text|true|||"] {
+                assert!(columns.iter().any(|c| c == row), "{row}: {columns:?}");
+            }
+            let mut indexes = answers(app, "EF Core indexes", &["idx_relname", "indisunique", "indnkeyatts", "amcanorder", "amname", "exprs"]).await;
+            indexes.sort();
+            assert_eq!(indexes, ["customers_email_key|true|1|true|btree|", "orders_by_customer|false|2|true|btree|"]);
+            for (sql, answer) in [
+                ("SELECT relname, (SELECT c.oid::regclass || ': ' || d.description FROM pg_description d WHERE c.oid = d.objoid AND d.objsubid = 0) FROM pg_class c WHERE relkind = 'r' ORDER BY 1", &["customers|", "notes|", "orders|orders: the orders"][..]),
+                // (a value a condition says stays that value, no column of the subquery's, and a query in the list reads its own table of
+                // the outer row's name: it gave customers.region's own number, 4)
+                ("SELECT relname, (SELECT coalesce(max(length(d.description)), 0) FROM pg_description d WHERE d.objoid = c.oid AND d.objsubid = 0) FROM pg_class c WHERE relkind = 'r' ORDER BY 1", &["customers|0", "notes|0", "orders|10"]),
+                ("SELECT (SELECT (SELECT max(a.attnum) FROM pg_attribute a WHERE a.attrelid = 'crm.notes'::regclass) FROM pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum) FROM pg_attribute a WHERE a.attrelid = 'customers'::regclass AND a.attname = 'region'", &["2"]),
+                ("SELECT pg_indexam_has_property(403, 'CAN_ORDER'), pg_indexam_has_property(403, 'can_include'), pg_indexam_has_property(403, 'asc'), pg_indexam_has_property(2, 'can_order')", &["true|true||"]),
+                ("SELECT pg_index_has_property('orders_by_customer'::regclass, 'clusterable'), pg_index_has_property('orders_pkey', 'backward_scan'), pg_index_has_property('orders'::regclass, 'clusterable'), pg_index_has_property('orders_pkey'::regclass, 'asc')", &["true|true||"]),
+                ("SELECT n, pg_index_column_has_property('orders_by_customer'::regclass, n, 'asc'), pg_index_column_has_property('orders_by_customer'::regclass, n, 'nulls_first'), pg_index_column_has_property('orders_by_customer'::regclass, n, 'distance_orderable'),
+                    pg_index_column_has_property('orders_by_customer'::regclass, n, 'returnable') FROM generate_series(0, 3) AS s(n) ORDER BY 1", &["0||||", "1|true|false|false|true", "2|false|true|false|true", "3||||"]),
+                ("SELECT pg_column_is_updatable('orders'::regclass, 1::int2, false), pg_column_is_updatable('orders'::regclass, 0::int2, true), pg_column_is_updatable('big_orders'::regclass, 1::int2, false), pg_column_is_updatable(NULL, 1::int2, false)", &["true|false|false|"]),
+                ("SELECT pg_relation_is_updatable('orders'::regclass, false), pg_relation_is_updatable('big_orders'::regclass, true)", &["28|0"]),
+            ] {
+                assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+            }
+        })
+        .await
+    }
+
+    /// `information_schema` is the connection's database's for a client that speaks Postgres, as Postgres's is and as `pg_class`
+    /// is here: a table that another database has too is there once, and each of its columns once. The SQL door lists every
+    /// database by its name, and `SHOW DATABASES` and `SHOW SCHEMAS` do whichever door they come by.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn information_schema_is_of_the_connections_database_for_a_client_of_postgres() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            run(app, &format!("ATTACH memory AS nov1 AT (VERSION => {})", app.lake.visible())).await.unwrap();
+            let listed = [
+                ("SELECT DISTINCT catalog_name FROM information_schema.schemata", vec!["memory"], vec!["memory", "nov1"]),
+                ("SELECT table_catalog FROM information_schema.tables WHERE table_name = 'orders'", vec!["memory"], vec!["memory", "nov1"]),
+                ("SELECT table_catalog FROM information_schema.views WHERE table_name = 'big_orders'", vec!["memory"], vec!["memory", "nov1"]),
+                ("SELECT column_name FROM information_schema.columns WHERE table_schema = 'crm' AND table_name = 'notes'", vec!["body", "id"], vec!["body", "body", "id", "id"]),
+            ];
+            for (sql, postgres, every) in listed {
+                let sql = format!("{sql} ORDER BY 1");
+                assert_eq!(rows(app, &sql, &[]).await, postgres, "a client of Postgres's: {sql}");
+                assert_eq!(texts(&crate::pg_catalog::speaking(true, run(app, &sql)).await.unwrap(), &[]), postgres, "?catalog=postgres: {sql}");
+                assert_eq!(texts(&run(app, &sql).await.unwrap(), &[]), every, "the SQL door: {sql}");
+            }
+            for (sql, every) in [("SHOW DATABASES", vec!["memory", "nov1"]), ("SHOW DATABASES LIKE 'nov%'", vec!["nov1"]), ("SHOW SCHEMAS LIKE 'crm'", vec!["memory|crm", "nov1|crm"])] {
+                let port = crate::pg_catalog::speaking_as("ann", false, run(app, sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert_eq!(texts(&port, &[]), every, "{sql}");
+                assert_eq!(texts(&run(app, sql).await.unwrap(), &[]), every, "{sql} at the SQL door");
             }
         })
         .await

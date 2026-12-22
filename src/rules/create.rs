@@ -80,7 +80,7 @@ fn unique(name: Option<String>, columns: Vec<String>, u: &ast::UniqueConstraint,
         return Err(crate::codes::coded("0A000", "UNIQUE NULLS NOT DISTINCT isn't taken yet: a UNIQUE column holds any number of NULLs, as by default; write plain UNIQUE"));
     }
     deferred(&u.characteristics)?;
-    Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics), on: None, full: false, id: String::new() })
+    Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics), on: None, full: false, index: false, id: String::new() })
 }
 
 /// A FOREIGN KEY as its statement says it. Said NOT ENFORCED, it is a link on a table (`links` Some: checked on each write,
@@ -127,7 +127,7 @@ fn fact(name: Option<String>, kind: Kind, columns: Vec<String>, references: Opti
         Kind::PrimaryKey => format!("{table}_pkey"),
         _ => fk_name(table, &columns),
     });
-    Constraint { name, kind, columns, references, enforced: false, on: None, full: false, id: String::new() }
+    Constraint { name, kind, columns, references, enforced: false, on: None, full: false, index: false, id: String::new() }
 }
 
 fn deferred(c: &Option<ast::ConstraintCharacteristics>) -> Result<()> {
@@ -348,7 +348,7 @@ pub fn identity_of(c: &ast::ColumnDef) -> Result<Option<Identity>> {
     }
     if let ast::DataType::Custom(n, a) = &c.data_type {
         if a.is_empty() && ["serial", "bigserial", "smallserial", "serial4", "serial8", "serial2"].contains(&n.to_string().to_lowercase().as_str()) {
-            out = out.or(Some(Identity::default()));
+            out = out.or(Some(Identity { serial: true, ..Default::default() }));
         }
     }
     // (an identity counts its own values, so a DEFAULT beside it is refused, as Postgres refuses it)
@@ -1569,7 +1569,7 @@ mod tests {
     #[test]
     fn a_links_clause_is_written_back_and_read_again() {
         use crate::rules::OnViolation::{Drop, Fail, Keep};
-        let link = |on| Constraint { name: "has_shop".into(), kind: Kind::ForeignKey, columns: vec!["shop".into()], references: Some(("shops".into(), vec!["id".into()])), enforced: false, on, full: false, id: "x".into() };
+        let link = |on| Constraint { name: "has_shop".into(), kind: Kind::ForeignKey, columns: vec!["shop".into()], references: Some(("shops".into(), vec!["id".into()])), enforced: false, on, full: false, index: false, id: "x".into() };
         let k = link(Some(Drop));
         assert_eq!(k.sql(&crate::objects::ident), "CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES shops(id) NOT ENFORCED ON VIOLATION DROP ROW");
         assert_eq!(k.def(&crate::objects::ident), "FOREIGN KEY (shop) REFERENCES shops(id) NOT ENFORCED");

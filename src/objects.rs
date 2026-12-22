@@ -1115,8 +1115,8 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
         }
         link_to(lake, &table, &old, c).await?;
     }
-    // (a link's id is the leader's: said again, it is the same link)
-    let blank = |k: &[Constraint]| k.iter().map(|c| Constraint { id: String::new(), ..c.clone() }).collect::<Vec<_>>();
+    // (a link's id is the leader's: said again, it is the same link. A UNIQUE made as an index is said as SHOW CREATE writes it)
+    let blank = |k: &[Constraint]| k.iter().map(|c| Constraint { id: String::new(), index: false, ..c.clone() }).collect::<Vec<_>>();
     ensure!(blank(&constraints) == blank(&old.constraints), "{table}'s UNIQUE, PRIMARY KEY and FOREIGN KEY constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
     let enums: BTreeMap<String, crate::table_record::Enum> = serde_json::from_value(s["enums"].clone()).unwrap_or_default();
     if let Some((c, _)) = was.iter().find(|(c, _)| enums.get(c) != old.col(c).and_then(|h| h.labels.as_ref())) {
