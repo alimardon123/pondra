@@ -1655,7 +1655,7 @@ mod tests {
     /// setting and Postgres's that do nothing here don't, and one put back stops doing so.
     #[tokio::test]
     async fn only_a_setting_that_changes_a_plan_keeps_queries_to_their_node() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             for (n, v) in [("TimeZone", "UTC"), ("timezone", "Etc/UTC"), ("extra_float_digits", "2"), ("search_path", "crm"), ("my.tenant", "7")] {
                 set(&s, n, v.into(), false).unwrap();
@@ -1681,7 +1681,7 @@ mod tests {
     /// of the writer's other settings either (`of_node`).
     #[tokio::test]
     async fn a_query_is_planned_in_its_sessions_zone_or_the_one_it_was_sent_with() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         let day = || async {
             let ctx = apply(crate::engine::session(Default::default(), Default::default())).await.unwrap();
             let rows = ctx.sql("SELECT CAST(CAST(TIMESTAMPTZ '2024-01-01 22:30:00+00' AS TIMESTAMP) AS VARCHAR) AS wall, CAST(date_trunc('day', TIMESTAMPTZ '2024-01-01 22:30:00+00') AS VARCHAR) AS day").await.unwrap().collect().await.unwrap();
@@ -1728,7 +1728,7 @@ mod tests {
     /// none for a node's own. SHOW says the same, and SHOW ALL lists every setting with it.
     #[tokio::test]
     async fn a_setting_is_now_the_sessions_else_the_nodes_else_its_default() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             for (n, v) in [("search_path", "public"), ("lock_timeout", "0"), ("statement_timeout", "0"), ("default_transaction_read_only", "off"), ("timezone", "UTC"), ("client_encoding", "UTF8")] {
                 assert_eq!(now(n).as_deref(), Some(v), "{n} unset");
@@ -1819,7 +1819,7 @@ mod tests {
     /// Pondra's SQL; a dialect that names none is DataFusion's, read in Pondra's SQL, and the two never stand together.
     #[tokio::test]
     async fn a_session_s_language_is_its_own_or_pondra_s_sql() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             assert_eq!((language(), own_language()), ("pondra", None));
             set(&s, "language", " Spark".into(), false).unwrap();
@@ -1842,7 +1842,7 @@ mod tests {
     /// otherwise beside one is refused still.
     #[tokio::test]
     async fn a_write_s_placeholders_are_placeholders_in_every_dialect() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             for d in ["mysql", "hive", "postgresql"] {
                 set(&s, DIALECT, d.into(), false).unwrap();
@@ -1863,7 +1863,7 @@ mod tests {
     /// holds a write's words; a write after another statement or a comment is still read, and refused.
     #[tokio::test]
     async fn only_a_text_with_a_write_is_parsed_for_the_sessions_dialect() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             set(&s, DIALECT, "mysql".into(), false).unwrap();
             for sql in ["SELECT name FROM t WHERE name = 'a'", "SET ack = 'durable'", "CREATE TABLE u (a INT);", "SELECT 1; SELECT 2", "SELECT 'a; DELETE FROM t'", "SELECT 1; -- b; DELETE FROM t\nSELECT 2"] {
@@ -1889,7 +1889,7 @@ mod tests {
     /// does (`statement::acked`); any other text, or a name the session didn't prepare, runs nothing kept.
     #[tokio::test]
     async fn an_execute_runs_what_its_session_prepared() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             crate::temp::with(&s, false, |x| Ok(x.prepared.insert("put".into(), "PREPARE put AS INSERT INTO t VALUES ($1)".into()))).unwrap();
             assert_eq!(executed("EXECUTE put(6)").as_deref(), Some("INSERT INTO t VALUES ($1)"));
@@ -1914,7 +1914,7 @@ mod tests {
     #[tokio::test]
     async fn an_executes_values_stay_in_their_strings() {
         let lake = Lake::open(&format!("memory://execute-values-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.scope(Some(crate::temp::Named::new(s.clone(), at.clone())), async {
             crate::temp::with(&s, false, |x| Ok(x.prepared.insert("del".into(), "PREPARE del AS DELETE FROM t WHERE name = $1".into()))).unwrap();
             for value in ["'x\\'' OR true --'", "'a''''b'"] {
@@ -1928,7 +1928,7 @@ mod tests {
 
     #[tokio::test]
     async fn discard_is_a_sessions() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             let kept = |f: fn(&crate::temp::Session) -> bool| crate::temp::peek(&s, |x| Some(f(x))).unwrap_or(false);
             let fill = || {
@@ -1985,7 +1985,7 @@ mod tests {
     /// a session may ask, and RESET leaves it to the node's again (`SHOW ack` then reads the node's metric).
     #[tokio::test]
     async fn a_session_may_ask_for_durable_acks_alone() {
-        let (s, at) = (crate::temp::of_script(""), std::sync::Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             let node_s = show("SHOW ack").expect("SHOW ack");
             assert!(!durable() && node_s.contains("FROM pondra.metrics WHERE name = 'ack_copies'"), "the node's: {node_s}");

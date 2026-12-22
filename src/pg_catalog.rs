@@ -4164,7 +4164,7 @@ mod tests {
     /// the setting then has, as `current_setting` reads it: asyncpg turns `jit` off so while it reads the catalog.
     #[tokio::test]
     async fn set_config_sets_the_sessions_setting() {
-        let (s, at) = (crate::temp::of_script(""), Arc::new(crate::temp::Sessions::default()));
+        let (s, at) = ("pg-set-config".to_string(), Arc::new(crate::temp::Sessions::default())); // (a Postgres connection's: it ends with the connection)
         let here = Some(crate::temp::Named::new(s.clone(), at.clone()));
         let ctx = crate::temp::SESSION.scope(here.clone(), catalog()).await;
         assert_eq!(column(&ctx, "SELECT current_setting('jit'), set_config('jit', 'off', false)").await, vec!["off"]);

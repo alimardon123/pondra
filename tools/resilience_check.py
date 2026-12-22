@@ -953,6 +953,35 @@ def clients(a):
         n = con.sql("SELECT count(*) AS n FROM events WHERE producer = 'txn'").rows()[0]["n"]
         check("…nothing of it applied, and the connection goes on with another node", n == 0, n)
         holder.start()
+        # the case that was silent: a node killed and started again holds nothing of the session; its next statement is refused
+        # 08006 and the transaction isn't run on without its first half (a new connection finds no row of it)
+        lost = pondra.connect(urls, echo=False)
+        lost.sql("BEGIN")
+        lost.sql("INSERT INTO events VALUES ('restarted', 1, 0)")
+        holder = nodes[urls.index(lost._held)] if lost._held in urls else nodes[0]
+        holder.kill()
+        holder.start()
+        said = None
+        try:
+            lost.sql("INSERT INTO events VALUES ('restarted', 2, 0)")
+        except pondra.PondraError as e:
+            said = e.sqlstate
+        other = pondra.connect(urls, echo=False)
+        n = other.sql("SELECT count(*) AS n FROM events WHERE producer = 'restarted'").rows()[0]["n"]
+        other.close()
+        check("a session its node lost (killed and started again): the next INSERT says 08006, and the table has nothing of the transaction", said == "08006" and n == 0, (said, n))
+        # and one that set search_path the same way: its next statement is 08006, not run without its schema
+        sp = pondra.connect(urls, echo=False)
+        sp.sql("SET search_path = public")
+        holder = nodes[urls.index(sp._held)] if sp._held in urls else nodes[0]
+        holder.kill()
+        holder.start()
+        said = None
+        try:
+            sp.sql("INSERT INTO events VALUES ('path', 1, 0)")
+        except pondra.PondraError as e:
+            said = e.sqlstate
+        check("a connection that set search_path, its node killed and started again: its next statement is 08006, not run without it", said == "08006", said)
     finally:
         stop.set()
         if js and js.poll() is None:

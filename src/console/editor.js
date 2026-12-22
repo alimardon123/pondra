@@ -284,7 +284,8 @@ export function complete(ed, force) {
   const ta = ed.ta, at = ta.selectionStart, before = ta.value.slice(0, at), sql = ed.language === 'sql' || ed.language === 'python' && inSql(before);
   const m = before.match(ed.language === 'sql' ? /[\w.$"]*$/ : /[\w.$]*$/), word = m[0].replace(/"/g, ''); // (in Python a quote starts the string, not a name)
   if (!word && !force) return false;
-  if (sql && word.includes('.')) { // (after `o.`, `sales.orders.`, `sales.`: that table's columns, or that schema's tables)
+  // (after `o.`, `sales.orders.`, `sales.`: that table's columns, or that schema's tables)
+  if (sql && word.includes('.')) {
     const dot = word.lastIndexOf('.'), q = word.slice(0, dot).toLowerCase(), rest = word.slice(dot + 1), objs = S.objects || [];
     const named = n => objs.filter(t => [t.t, `${t.s}.${t.t}`, t.q].some(x => x.toLowerCase() === n.toLowerCase()));
     let tables = named(q);

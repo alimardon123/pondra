@@ -98,6 +98,7 @@ pub async fn live(State(app): State<App>, Query(p): Query<Params>, who: Option<a
                 Some(v) => h.insert("x-pondra-session", v),
                 None => h.remove("x-pondra-session"),
             };
+            h.remove(crate::statement::WAS_HELD); // (the held mark is the request's, not this query's session's)
             let one = serde_json::to_vec(&serde_json::json!({"sql": q.sql, "params": q.params})).unwrap_or_default();
             let (tag, shows) = (format!("\"id\":{},", serde_json::Value::from(q.id)), who.scope.shows_code());
             all.push(match watch(&app, &who, signed, &h, None, "application/json", &one, every, tag.clone()).await {

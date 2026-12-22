@@ -214,18 +214,13 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     let block = crate::script::is(&req.sql) && routines::split(&req.sql).len() == 1;
     // A script sent without a session is one of its own while it runs: its SET, PREPARE, BEGIN
     // and temporary tables last to its end.
-    let own = (temp::current().is_none() && routines::split(&req.sql).len() > 1).then(|| temp::of_script(who.name()));
+    let own = (temp::current().is_none() && routines::split(&req.sql).len() > 1).then(|| temp::Owned::script(&app.lake, who.name())).flatten();
     let tables = Arc::new(req.tables);
     let script = crate::query::SENT.scope(tables, routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string), as_sent));
     let out = match &own {
-        Some(s) => temp::SESSION.scope(temp::named(&app.lake, Some(s.clone())), script).await,
+        Some(s) => temp::SESSION.scope(Some(s.named()), script).await,
         None => script.await,
     };
-    own.inspect(|s| {
-        if let Some(at) = temp::sessions(&app.lake) {
-            at.end(s);
-        }
-    });
     // (a statement's plan's spot, counted in the script's text (`codes::lifted`), is one in the caller's where no
     // language read changed it: E1)
     let out = out.map_err(|e| match as_sent {
@@ -1189,6 +1184,12 @@ pub(crate) fn owner(home: &crate::store::Lake, auth: &crate::auth::Auth, headers
 /// node meanwhile. Each door adds it (HTTP's `held_session`, a page's `lake_sql`).
 pub const HELD_SESSION: (&str, &str) = ("x-pondra-session", "held");
 
+/// The header a client sends once a node told it `HELD_SESSION`, until an answer doesn't: a node that no longer keeps the
+/// session (it restarted, or the session went idle) refuses the request (`SESSION_GONE`, 08006). It would run it without the
+/// session's transaction, settings and temporary tables: half a transaction committed, a write in another schema.
+pub const WAS_HELD: &str = "x-pondra-held";
+pub const SESSION_GONE: &str = "this node doesn't hold this connection's session any more (it restarted, or the session sat unused past PONDRA_SESSION_IDLE_SECS): its transaction, temporary tables, settings and variables are gone, and this statement was not run";
+
 /// The mark that the session a request names is answering its client (`txn::Talking`): an HTTP reply holds it until its
 /// last byte is written (`server::sql`), so its transaction isn't idle meanwhile.
 #[cfg(feature = "doors")]
@@ -1635,11 +1636,11 @@ pub struct Said {
     pub session: Option<String>,
 }
 
-#[cfg(feature = "doors")]
 impl Said {
     /// Does its session hold anything on `lake`'s node now (`temp::Sessions::holds`: temporary tables, views, settings, a
-    /// transaction)? Its door then says so (`HELD_SESSION`), and the client keeps to this node meanwhile.
-    pub fn held(&self, lake: &crate::store::Lake) -> bool { self.session.as_deref().is_some_and(|s| temp::sessions(lake).is_some_and(|at| at.holds(s))) }
+    /// transaction)? Its door then says so (`HELD_SESSION`), and the node keeps the session from then on (`hold`): the client
+    /// keeps to this node meanwhile.
+    pub fn held(&self, lake: &crate::store::Lake) -> bool { self.session.as_deref().is_some_and(|s| temp::sessions(lake).is_some_and(|at| at.hold(s))) }
 }
 
 /// `f` in the scope a `/sql` request's statement runs in: its session's temporary tables, views and variables (`session`), and

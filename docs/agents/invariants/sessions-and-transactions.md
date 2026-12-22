@@ -64,3 +64,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    statement that can't be held in it (`write::held_together`) goes through `apart` before it writes, never refused for what
    it was sent with; so a new kind of write is held, or asks `apart`. `cargo test --lib node::run::tests::a_querys_statements`,
    `a_pipelines_statements`, `what_no_transaction_holds`, `a_statement_sent_alone`.
+500. **A session its node lost is refused, never replaced by an empty one** (`temp::of`, `statement::WAS_HELD`,
+   ADR-084). A client told `x-pondra-session: held` says so with each request (`x-pondra-held`), and a node that doesn't
+   keep that session any more answers 08006 before anything runs: run without it, half a transaction was committed and an
+   INSERT went to another schema (12-21). A node that says `held` keeps the session from then on (`Sessions::hold`); only
+   one a client names goes idle (`temp::idles`), never while it answers; and a transaction that a statement begins for
+   itself ends with it (`txn::as_one`). `cargo test --lib a_session_its_node_lost_is_refused_not_run`, `harness.py temps`,
+   `resilience_check.py clients`.

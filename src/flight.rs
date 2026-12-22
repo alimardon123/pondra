@@ -474,6 +474,7 @@ type Work<T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, Stat
 /// GetFlightInfo of a script, on a node with a follower (its query planned for `spmd` too), took over 8 MB of one
 /// worker's stack in those copies and the node died of a stack overflow (CI, PR #1100; `harness.py flight`).
 async fn worked<T: Send + 'static>(w: Worded, lake: Arc<crate::statement::Lake>, session: Option<Session>, f: Work<T>) -> Result<T, Status> {
+    let _talking = session.as_ref().map(Session::talking); // (its session answers its client while this runs: not idle)
     crate::pages::expire(&lake); // (every Flight call that runs work lets go of the held answers that expired, not only a script's)
     match statement::guarded_work(&lake.node, session, f).await {
         Ok(out) => out,

@@ -1067,6 +1067,74 @@ mod tests {
         (app, marks)
     }
 
+    /// A session its node lost is refused, not run: a client told `held` says so with each request, and a node that no longer
+    /// keeps the session answers 08006 before anything runs. A COMMIT that ends its transaction keeps the session.
+    #[tokio::test]
+    async fn a_session_its_node_lost_is_refused_not_run() {
+        async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let by = crate::auth::Principal::node();
+            let run = |sql: &'static str, session: Option<&'static str>, held: bool| {
+                let mut h = http::HeaderMap::new();
+                if let Some(s) = session {
+                    h.insert("x-pondra-session", s.parse().unwrap());
+                }
+                if held {
+                    h.insert(crate::statement::WAS_HELD, "1".parse().unwrap());
+                }
+                crate::statement::sql(app.clone(), Default::default(), crate::auth::Role::Admin, by.clone(), h, bytes::Bytes::from_static(sql.as_bytes()))
+            };
+            run("CREATE TABLE a (x BIGINT)", None, false).await.reply.map_err(|e| format!("{e:#}")).unwrap();
+            let begun = run("BEGIN", Some("held-lost-1"), false).await;
+            begun.reply.as_ref().map_err(|e| format!("{e:#}")).unwrap();
+            assert!(begun.held(&lake), "its node holds the session from its answer");
+            let ended = begun.session.clone().expect("a session");
+            let ins = run("INSERT INTO a VALUES (1)", Some("held-lost-1"), false).await;
+            ins.reply.as_ref().map_err(|e| format!("{e:#}")).unwrap();
+            assert!(crate::temp::sessions(&lake).unwrap().end(&ended), "the node restarts: the session is gone");
+            let lost = run("INSERT INTO a VALUES (2)", Some("held-lost-1"), true).await;
+            assert_eq!(crate::codes::of(lost.reply.as_ref().err().expect("refused")), "08006");
+            assert_eq!(run_sql(&app, &by, "SELECT count(*) AS n FROM a").await.unwrap(), "0", "the refused write and the lost transaction wrote nothing");
+            run("INSERT INTO a VALUES (3)", Some("held-lost-1"), false).await.reply.map_err(|e| format!("{e:#}")).unwrap();
+            assert_eq!(run_sql(&app, &by, "SELECT count(*) AS n FROM a").await.unwrap(), "1", "without the header it runs as before");
+            let s = "held-commit-1";
+            assert!(run("BEGIN", Some(s), false).await.held(&lake), "its door says so as it answers");
+            run("INSERT INTO a VALUES (4)", Some(s), true).await.reply.map_err(|e| format!("{e:#}")).unwrap();
+            run("COMMIT", Some(s), true).await.reply.map_err(|e| format!("{e:#}")).unwrap();
+            let after = run("SELECT 1 AS one", Some(s), true).await;
+            after.reply.as_ref().map_err(|e| format!("{e:#}")).unwrap();
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        }
+        .await
+    }
+
+    /// A transaction `txn::as_one` began in a session ends with it, however it ends: a body that never ends, its request dropped
+    /// midway, leaves none open for the session's next statement, and the session itself stays (its client opened it).
+    #[tokio::test]
+    async fn a_dropped_writes_own_transaction_ends() {
+        use futures::FutureExt;
+        async {
+            let (app, marks) = lake_app().await;
+            let lake = app.lake.clone();
+            let at = crate::temp::sessions(&lake).unwrap();
+            let s = "held-dropped-1";
+            at.with(s, false, |_| Ok(())).unwrap();
+            crate::temp::SESSION
+                .scope(crate::temp::named(&lake, Some(s.into())), async {
+                    let body = || async { std::future::pending::<anyhow::Result<()>>().await };
+                    let _ = crate::txn::as_one(&app, None, body).now_or_never(); // (polled once, then dropped)
+                })
+                .await;
+            assert!(!crate::txn::held(&at, s), "its transaction ended with it");
+            assert!(at.kept(s), "the session itself is kept");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        }
+        .await
+    }
+
     /// A workspace file holds only the names its saver may know of (12-15 audit M1, `file_uses::saved`): a hidden one is
     /// answered as not there and holds nothing.
     #[tokio::test]
