@@ -293,6 +293,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `'a_b' LIKE 'a\_b'` | true: a backslash escapes | false: no escape unless `ESCAPE` gives one | true, Postgres's |
 | `substring('abcdef', -1, 3)` | `'a'`: the positions before the text count | `'f'`: from the end | `'a'`, Postgres's |
 | `split_part(s, ',', 0)` | refused | `''` | refused (`22023`), Postgres's |
+| `CAST('abcdef' AS VARCHAR(3))` | `'abc'`: cut to its length | `'abcdef'` | `'abc'`, Postgres's. `CHAR(n)` is cut too, with no blanks added; a `CHAR` with no length isn't cut |
 | `x SIMILAR TO 'a%'` | the whole text against SQL's pattern (`%`, `_`, `.` literal) | a regular expression | Postgres's |
 | `CAST(0.1 AS REAL) = 0.1` | false: compared as `DOUBLE`s | true: compared as `FLOAT`s | false, Postgres's. Where a `REAL` and a `DECIMAL` become one value (`coalesce`, `CASE`, `UNION`, a list, `VALUES`) it is a `REAL` in all three |
 | `CAST(INTERVAL '1 year 2 months' AS VARCHAR)`, `CAST(INTERVAL '-1 day' AS VARCHAR)` | `'1 year 2 mons'`, `'-1 days'` | `'1 year 2 months'`, `'-1 day'` | Postgres's |

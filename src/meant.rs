@@ -4,9 +4,9 @@
 //! `unnest` by then) and before DuckDB's forms. One DataFusion refuses is here too: an ORDER BY position of a grouped
 //! SELECT's expression (`placed`). And two in an aggregate's call: `every`, Postgres's name for `bool_and`, and a number in
 //! its own ORDER BY, which is a constant there and no position (`string_agg(name, ',' ORDER BY 1)` was in the order of the
-//! table's first column).
+//! table's first column). And a cast to `VARCHAR(n)` or `CHAR(n)`, which cuts its text to `n` characters.
 use anyhow::Result;
-use datafusion::sql::sqlparser::ast::{Distinct, Expr, Function, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, ObjectName, OrderBy, OrderByKind, Query, SelectItem, SetExpr, Statement, Value, Visitor, VisitorMut};
+use datafusion::sql::sqlparser::ast::{DataType, Distinct, Expr, Function, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, ObjectName, OrderBy, OrderByKind, Query, SelectItem, SetExpr, Statement, Value, ValueWithSpan, Visitor, VisitorMut};
 use regex::Regex;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
@@ -16,7 +16,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass {
         name: "meant.forms",
         order: 32,
-        words: vec!["array", "row", "group", "order", "every"],
+        words: vec!["array", "row", "group", "order", "every", "varchar", "nvarchar", "char", "character"],
         // (a row compared, with a row or a query on the other side, and one that `IS NULL`)
         marks: vec![&[")", "="], &[")", "<"], &[")", ">"], &[")", "!"], &[")", "is"], &[")", "in"], &[")", "not"], &[")", "between"]],
         literals: false,
@@ -32,6 +32,7 @@ fn wants(sql: &str) -> bool {
             r"|\)\s*(?:<>|!=|[<>]=?|=|is\s+(?:not\s+)?distinct\s+from\b|(?:not\s+)?between\b)\s*\(",
             r"|\)\s*(?:not\s+)?in\s*\(\s*(?:\(|(?:select|with|values|table|from)\b)",
             r"|\bevery\s*\(",
+            r"|(?:\bas|::)\s*(?:n?varchar|char(?:acter)?(?:\s+varying)?)\s*\(",
             r"|\border\s+by\b(?:[^()]*,)?\s*\d+(?:\s+(?:asc|desc)\b)?(?:\s+nulls\s+\w+)?\s*(?:,(?:[^()]|\([^()]*\))*)?\)",
             r"|(?:\bgroup\s+by\b|\()[\s\S]*\border\s+by\b(?:[\s\S]*,)?\s*\d+\s*(?:$|[,);]|(?:asc|desc|nulls|limit|offset|fetch|for)\b)",
         ))
@@ -62,9 +63,18 @@ fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statemen
 struct Placed(bool);
 
 impl VisitorMut for Placed {
-    type Break = ();
+    type Break = anyhow::Error;
 
-    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<anyhow::Error> {
+        if let Expr::Cast { .. } = e {
+            return match cut(e) {
+                Ok(changed) => {
+                    self.0 |= changed;
+                    ControlFlow::Continue(())
+                }
+                Err(e) => ControlFlow::Break(e),
+            };
+        }
         let Expr::Function(f) = e else { return ControlFlow::Continue(()) };
         if crate::text::object(&f.name) == "every" {
             f.name = ObjectName::from(vec![Ident::new("bool_and")]);
@@ -81,7 +91,7 @@ impl VisitorMut for Placed {
         ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+    fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<anyhow::Error> {
         let (SetExpr::Select(s), Some(OrderBy { kind: OrderByKind::Expressions(keys), .. })) = (&mut *q.body, &mut q.order_by) else { return ControlFlow::Continue(()) };
         if let Some(Distinct::On(on)) = &mut s.distinct {
             // (an ORDER BY's position of a column or of a named item is found; written out, its name might be another item's)
@@ -115,6 +125,21 @@ impl VisitorMut for Placed {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// `x::VARCHAR(3)` as `left(x::VARCHAR, 3)`: Postgres cuts a text a cast gives to the type's length (DuckDB and DataFusion take
+/// the length and drop it). A literal is cut where it stands. A `CHAR(n)` is cut and gets no blanks after it.
+fn cut(e: &mut Expr) -> Result<bool> {
+    let Expr::Cast { data_type, expr, .. } = &mut *e else { return Ok(false) };
+    let Some(n) = crate::text::length_of(data_type, true)? else { return Ok(false) };
+    *data_type = DataType::Varchar(None);
+    if let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) = expr.as_mut() {
+        *s = s.chars().take(n as usize).collect();
+        return Ok(true);
+    }
+    let text = std::mem::replace(e, Expr::value(Value::Null));
+    *e = crate::text::function("left", vec![text, Expr::value(Value::Number(n.to_string(), false))]);
+    Ok(true)
 }
 
 /// The item at `at`, where each before it is one column: no `*`, no DuckDB's COLUMNS(…).
@@ -162,10 +187,12 @@ fn holds(e: &Expr, is: &dyn Fn(&Function) -> bool) -> bool {
     crate::walk::visit(e, &mut Calls(is, 0)).is_break()
 }
 
-fn placed(s: &mut Statement) -> bool {
+fn placed(s: &mut Statement) -> Result<bool> {
     let mut p = Placed(false);
-    let _ = crate::walk::visit_mut(s, &mut p);
-    p.0
+    match crate::walk::visit_mut(s, &mut p) {
+        ControlFlow::Break(e) => Err(e),
+        ControlFlow::Continue(()) => Ok(p.0),
+    }
 }
 
 /// `s` with each form written out, an item of a SELECT list with no name keeping the one it was written with; whether any was.
@@ -183,7 +210,7 @@ fn rewrite(s: &mut Statement) -> Result<bool> {
 fn written(s: &mut Statement) -> Result<bool> {
     let mut changed = crate::row_values::rewrite(s)?;
     changed |= crate::array_query::rewrite(s, &crate::measure_views::is_aggregate)?;
-    Ok(placed(s) | changed)
+    Ok(placed(s)? | changed)
 }
 
 #[cfg(test)]
@@ -206,6 +233,7 @@ mod tests {
             "SELECT array ( (SELECT 1) UNION SELECT 2)",
             "SELECT g, round(avg(x), 2) FROM t GROUP BY g ORDER BY g, 2 DESC LIMIT 3",
             "SELECT every (x > 1) FROM t",
+            "SELECT x::character varying (3), CAST(y AS CHAR(2)) FROM t",
             "SELECT string_agg(s, ',' ORDER BY 1) FROM t",
             "SELECT array_agg(s ORDER BY s, 2 DESC NULLS LAST, lower(u)) FROM t",
         ] {
@@ -221,6 +249,26 @@ mod tests {
         let mut stmts = crate::parsed::generic("SELECT (1, 2) = (x, 3), ARRAY(SELECT y FROM u) AS l FROM t").expect("parses");
         assert!(rewrite(&mut stmts[0]).expect("rewritten"));
         assert_eq!(crate::text::sql(&stmts[0]), "SELECT (1 = x AND 2 = 3) AS \"(1, 2) = (x, 3)\", coalesce((SELECT array_agg(y) FROM u), make_array()) AS l FROM t");
+    }
+
+    #[test]
+    fn a_cast_cuts_its_text_to_its_length() {
+        let read = |sql: &str| {
+            let mut stmts = crate::parsed::generic(sql).expect("parses");
+            rewrite(&mut stmts[0]).map(|changed| changed.then(|| crate::text::sql(&stmts[0])))
+        };
+        for (sql, want) in [
+            ("SELECT t.X::varchar(3), CAST(1 + 2 AS CHAR(1)) FROM t", "SELECT left(t.X::VARCHAR, 3) AS \"x\", left(CAST(1 + 2 AS VARCHAR), 1) AS \"CAST(1 + 2 AS CHAR(1))\" FROM t"),
+            ("SELECT x FROM t WHERE x = 'aébc'::character varying(2)", "SELECT x FROM t WHERE x = 'aé'::VARCHAR"),
+            ("CREATE TABLE u AS SELECT TRY_CAST(a AS NVARCHAR(5)) AS a FROM t", "CREATE TABLE u AS SELECT left(TRY_CAST(a AS VARCHAR), 5) AS a FROM t"),
+        ] {
+            assert_eq!(read(sql).unwrap().as_deref(), Some(want), "{sql}");
+        }
+        for sql in ["SELECT x::varchar, y::char, z::varchar(3)[] FROM t", "CREATE TABLE t (a VARCHAR(3), b CHAR(2))"] {
+            assert_eq!(read(sql).unwrap(), None, "{sql}");
+        }
+        let refused = read("SELECT x::varchar(0) FROM t").unwrap_err();
+        assert_eq!(crate::codes::of(&refused), "22023", "{refused}");
     }
 
     #[test]

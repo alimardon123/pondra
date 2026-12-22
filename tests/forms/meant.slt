@@ -408,3 +408,47 @@ Q Q
 R R
 NULL NULL
 
+
+# A cast to VARCHAR(n) or CHAR(n) cuts its text to n characters
+statement ok
+CREATE TABLE cuts (id INT PRIMARY KEY, name TEXT, n INT)
+
+statement ok
+INSERT INTO cuts VALUES (1, 'abcdef', 12345), (2, 'ab', 7), (3, NULL, NULL), (4, 'éàüö', -120)
+
+query ITTTT
+SELECT id, name::varchar(3), CAST(name AS CHARACTER VARYING(2)), n::varchar(3), upper(name)::char(1) FROM cuts ORDER BY id
+----
+1 abc ab 123 A
+2 ab ab 7 A
+3 NULL NULL NULL NULL
+4 éàü éà -12 É
+
+query I
+SELECT id FROM cuts WHERE name::varchar(2) = 'ab' ORDER BY id
+----
+1
+2
+
+query TI
+SELECT name::varchar(2) AS s, count(*) FROM cuts GROUP BY 1 ORDER BY 1
+----
+ab 2
+éà 1
+NULL 1
+
+query TTTITTT
+SELECT 'abcdef'::varchar(3), 'abc'::varchar(10), 'abcdef'::char(2) || '|', length('abcdef'::varchar(4)), 12.5::varchar(3), true::varchar(2), '2024-01-02'::date::varchar(4)
+----
+abc abc ab| 4 12. tr 2024
+
+query T
+SELECT s FROM (SELECT name::varchar(3) AS s, id FROM cuts) q WHERE s LIKE '%c' ORDER BY id
+----
+abc
+
+statement error 22023 at least 1
+SELECT 'a'::varchar(0)
+
+statement ok
+DROP TABLE cuts

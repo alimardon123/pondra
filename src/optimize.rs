@@ -1077,6 +1077,8 @@ fn floated(united: &DataType, types: &[&DataType]) -> DataType {
 /// A VALUES list whose column has a float in one row and a DECIMAL in another: the column is the widest float (`floated`),
 /// as in Postgres and DuckDB. DataFusion typed it a DECIMAL and cast each row to it; a row is read through that cast.
 fn values_floats(v: Values) -> Result<Transformed<LogicalPlan>> {
+    // (a value's name is nobody's: a rule before this one kept `1e14`'s)
+    let v = Values { schema: v.schema, values: v.values.into_iter().map(|row| row.into_iter().map(Expr::unalias).collect()).collect() };
     let width = v.schema.fields().len();
     let empty = DFSchema::empty();
     let column = |j: usize| v.schema.field(j).data_type().clone();

@@ -322,10 +322,11 @@ fn output_names(q: &mut ast::Query) -> bool {
 /// A call's text as DataFusion names it, near enough to compare: without its casts (`CAST(c AS
 /// DOUBLE) * 2` is named as `c * 2` is) and the brackets around it, lower-cased, unquoted.
 fn said(e: &Expr) -> String {
-    let mut e = e.clone();
-    while let Expr::Nested(inner) = e {
-        e = *inner;
+    let mut at = e;
+    while let Expr::Nested(inner) | Expr::Cast { expr: inner, .. } = at {
+        at = inner;
     }
+    let mut e = at.clone();
     let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
         if let Expr::Cast { expr, .. } = x {
             *x = (**expr).clone();
