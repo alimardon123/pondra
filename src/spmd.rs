@@ -976,11 +976,7 @@ async fn deal(lake: &Lake, meta: &TableMeta, table: &str, n: usize) -> Result<Ve
     }
     files.extend(meta.files.iter().cloned());
     let (mut parts, mut load) = (vec![Part { table: table.into(), purged: meta.purged(), pointer: pointer(table, meta), ..Default::default() }; n], vec![0u64; n]);
-    let lightest = |load: &[u64]| load.iter().enumerate().min_by_key(|(i, b)| (**b, *i)).expect("a node").0;
-    for m in manifests {
-        let i = lightest(&load);
-        (load[i], _) = (load[i] + m.bytes.max(1), parts[i].manifests.push(m));
-    }
+    deal_manifests(&mut parts, &mut load, manifests);
     let cuts = meta.ext.is_none() && meta.key.is_empty() && !meta.changed; // (an append table's: read plain, `query::Pruned`)
     deal_out(&mut parts, &mut load, files.into_iter().flat_map(|f| cut(f, n, least, cuts)));
     Ok(parts)
@@ -990,7 +986,7 @@ async fn deal(lake: &Lake, meta: &TableMeta, table: &str, n: usize) -> Result<Ve
 /// file whole, or a range of one, the file listed once in the part.
 fn deal_out(parts: &mut [Part], load: &mut [u64], splits: impl Iterator<Item = crate::table_formats::Split>) {
     for s in splits {
-        let i = load.iter().enumerate().min_by_key(|(i, b)| (**b, *i)).expect("a node").0;
+        let i = lightest(load);
         load[i] += s.bytes().max(1);
         let p = &mut parts[i];
         match s.range {
@@ -1003,6 +999,63 @@ fn deal_out(parts: &mut [Part], load: &mut [u64], splits: impl Iterator<Item = c
             }
         }
     }
+}
+
+/// The node with the fewest bytes so far (`load`), the first of them: every node deals alike.
+fn lightest(load: &[u64]) -> usize {
+    load.iter().enumerate().min_by_key(|(i, b)| (**b, *i)).expect("a node").0
+}
+
+/// A table's manifests dealt over `parts`, each to whichever has the fewest bytes so far (`load`), as `deal_out` deals files.
+fn deal_manifests(parts: &mut [Part], load: &mut [u64], manifests: Vec<Manifest>) {
+    for m in manifests {
+        let i = lightest(load);
+        load[i] += m.bytes.max(1);
+        parts[i].manifests.push(m);
+    }
+}
+
+/// A lost member's `parts` cut into `k` shares, one for each live member that plays its scans: its tables sliced by a key's
+/// ranges cut at the same keys within its range (`ranges::within`), every share listing all the files, of which its scan
+/// prunes those outside its own range; a table dealt by size dealt again (`redealt`). None: its range can't be cut.
+#[cfg_attr(not(test), allow(dead_code))] // (called by the next piece: step 11a)
+fn shares(parts: &[Part], k: usize) -> Option<Vec<Vec<Part>>> {
+    let ranged: Vec<&Part> = parts.iter().filter(|p| p.range.is_some()).collect();
+    let cuts = if ranged.is_empty() { vec![] } else { crate::ranges::within(&ranged, k)? };
+    let mut out: Vec<Vec<Part>> = vec![vec![]; k];
+    for p in parts {
+        match &p.range {
+            Some(r) => {
+                for (j, share) in out.iter_mut().enumerate() {
+                    // (the tail too: each share reads the log through its range)
+                    share.push(Part { range: Some(r.share(&cuts, j)), ..p.clone() });
+                }
+            }
+            None => {
+                for (share, d) in out.iter_mut().zip(redealt(p, k)) {
+                    share.push(d);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A part not sliced by a range, dealt over `k` copies of it as `deal` deals a table: its manifests and files by bytes, a
+/// file its `splits` name by those splits only, any other whole. The tail goes to the first copy: only the coordinator's
+/// part has one, and the coordinator is never lost, so a part dealt again has none to keep.
+fn redealt(p: &Part, k: usize) -> Vec<Part> {
+    let bare = Part { manifests: vec![], files: vec![], splits: vec![], tail: None, ..p.clone() };
+    let mut parts = vec![bare; k];
+    let mut load = vec![0u64; k];
+    deal_manifests(&mut parts, &mut load, p.manifests.clone());
+    let splits = p.files.iter().flat_map(|f| {
+        let named: Vec<crate::table_formats::Split> = p.splits.iter().filter(|s| s.file.path == f.path).cloned().collect();
+        if named.is_empty() { vec![crate::table_formats::Split { file: f.clone(), range: None }] } else { named }
+    });
+    deal_out(&mut parts, &mut load, splits);
+    parts[0].tail = p.tail;
+    parts
 }
 
 /// A file of the lake's own as `deal` deals it over `n` members: whole, or cut into byte ranges at its row groups, each
@@ -2657,6 +2710,50 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         _ => None,
     }
     .or_else(|| refused(format!("{} over {kids:?}", line.trim())))
+}
+
+/// Whether what `p` makes depends on its rows alone, not on the order they come in: a list of what may, not of what may not.
+/// Once a lost member's scans are dealt again (`shares`), some live members hold pieces of the first dealing and others of
+/// the second, the same rows in another order. An operator that breaks a tie by the order of its input (a window, a top K,
+/// a LIMIT, `first_value`, `array_agg`, `any_value`) would keep other rows from each, so a row would count twice or not at
+/// all; one this list doesn't know keeps the lost part whole on one stand-in, which is only slower. Not `order_sensitivity()`:
+/// DataFusion 55's says every aggregate without an ORDER BY is insensitive, `array_agg` included. DOUBLE sums are order-free
+/// here (`fsum.rs`, `fvar.rs`); a DISTINCT one isn't. A top K or a limit carries a `fetch()` (`SortExec(TopK)`, a coalesce
+/// with one), which is what keeps it off the list; `PartitionedTopKExec` reports none, but it isn't on the list either.
+#[cfg_attr(not(test), allow(dead_code))] // (called by the next piece: step 11a)
+fn by_rows(p: &Arc<dyn ExecutionPlan>) -> bool {
+    if matches!(p.name(), "ShareExec" | "WholeExec") {
+        return true;
+    }
+    p.fetch().is_none() && p.children().into_iter().all(by_rows) && (BY_ROWS_OPS.contains(&p.name()) || by_rows_aggregate(p))
+}
+
+/// The operators `by_rows` lets through, whatever their rows' order: each one's output is a function of its input's rows.
+const BY_ROWS_OPS: &[&str] = &[
+    "DataSourceExec", "EmptyExec", "PlaceholderRowExec", "ProjectionExec", "FilterExec", "CoalesceBatchesExec",
+    "CooperativeExec", "CoalescePartitionsExec", "SortPreservingMergeExec", "RepartitionExec", "UnionExec", "InterleaveExec",
+    "UnnestExec", "SortExec", "ReuseExec", "HeldInExec", "HeldOutExec", "LeanExec", "HashJoinExec", "CrossJoinExec",
+    "NestedLoopJoinExec",
+];
+
+/// The aggregates `by_rows` lets through with or without DISTINCT: `count`, `min`, `max` (names as the plan carries them).
+const BY_ROWS_ANY: &[&str] = &["count", "min", "max"];
+
+/// The aggregates `by_rows` lets through without DISTINCT: `sum` (`fsum.rs`'s, whose DOUBLE sums are order-free), `avg` (its
+/// name is a literal in `avg.rs`), the boolean and bit ones, and the variances and deviations `fvar.rs` registers, under the
+/// names their functions carry (`var_samp` is DataFusion's `var`; its alias `variance` never reaches a plan).
+const BY_ROWS_PLAIN: &[&str] = &[
+    "sum", "avg", "bool_and", "bool_or", "bit_and", "bit_or", "bit_xor", "var", "var_pop", "stddev", "stddev_pop",
+];
+
+/// An aggregate `by_rows` lets through: no limit (a top K's), and every function in it on the list for its DISTINCT-ness.
+fn by_rows_aggregate(p: &Arc<dyn ExecutionPlan>) -> bool {
+    use datafusion::physical_plan::aggregates::AggregateExec;
+    let Some(a) = p.downcast_ref::<AggregateExec>() else { return false };
+    a.limit_options().is_none() && a.aggr_expr().iter().all(|e| {
+        let name = e.fun().name();
+        BY_ROWS_ANY.contains(&name) || (!e.is_distinct() && BY_ROWS_PLAIN.contains(&name))
+    })
 }
 
 /// Does `p` run within one step on every node, each node its own share or a whole copy, nothing exchanged in it: a
@@ -5054,5 +5151,97 @@ mod tests {
         let keyed = Arc::new(RepartitionExec::try_new(sales.clone(), Partitioning::Hash(vec![col("k", 0)], 4)).unwrap()) as Arc<dyn ExecutionPlan>;
         assert_eq!(spread(&top(keyed), &mut vec![]), Some(Spread::Keyed), "over its rows sent by key");
         assert_eq!(spread(&top(sales), &mut vec![]), None, "over each node's share as it is");
+    }
+
+    /// A lost member's parts cut into shares (`shares`): each file, split and manifest of a table dealt by size is in exactly
+    /// one share (its splits in the share that lists their file), its tail is in one, and a ranged table's files are in every
+    /// share, with the ranges meeting end to end.
+    #[test]
+    fn a_lost_parts_shares_hold_each_file_once() {
+        use crate::table_formats::Split;
+        let file = |path: &str, bytes: u64, lo: &str, hi: &str| DataFile {
+            path: path.into(),
+            rows: 1,
+            bytes,
+            stats: [("k".to_string(), (lo.to_string(), hi.to_string()))].into_iter().collect(),
+            ..Default::default()
+        };
+        let whole = |path: &str, bytes: u64| DataFile { path: path.into(), rows: 1, bytes, ..Default::default() };
+        let sliced = Part {
+            table: "sliced".into(),
+            files: vec![file("a.parquet", 100, "10", "19"), file("b.parquet", 100, "20", "29")],
+            range: Some(crate::ranges::Range {
+                column: "k".into(),
+                lo: Some("10".into()),
+                hi: Some("30".into()),
+                t: Some(datafusion::arrow::datatypes::DataType::Int64),
+            }),
+            ..Default::default()
+        };
+        let cut = whole("s.parquet", 100);
+        let dealt = Part {
+            table: "dealt".into(),
+            files: vec![whole("w1.parquet", 50), whole("w2.parquet", 70), cut.clone()],
+            manifests: vec![Manifest { path: "m.json".into(), files: 1, rows: 1, bytes: 30, ..Default::default() }],
+            splits: vec![
+                Split { file: cut.clone(), range: Some((0, 40)) },
+                Split { file: cut, range: Some((40, 100)) },
+            ],
+            tail: Some((5, 9)),
+            ..Default::default()
+        };
+        let shared = shares(&[sliced, dealt], 2).expect("a cut for two shares");
+        assert_eq!(shared.len(), 2);
+        let of = |table: &str| -> Vec<&Part> { shared.iter().flatten().filter(|p| p.table == table).collect() };
+
+        let parts = of("dealt");
+        let mut paths: Vec<&str> = parts.iter().flat_map(|p| p.files.iter().map(|f| f.path.as_str())).collect();
+        paths.sort();
+        assert_eq!(paths, ["s.parquet", "w1.parquet", "w2.parquet"], "each file in one share");
+        let manifests: Vec<&str> = parts.iter().flat_map(|p| p.manifests.iter().map(|m| m.path.as_str())).collect();
+        assert_eq!(manifests, ["m.json"], "the manifest in one share");
+        let mut split: Vec<(u64, u64)> = parts.iter().flat_map(|p| p.splits.iter().filter_map(|s| s.range)).collect();
+        split.sort();
+        assert_eq!(split, [(0, 40), (40, 100)], "each split once");
+        for p in &parts {
+            for s in &p.splits {
+                assert!(p.files.iter().any(|f| f.path == s.file.path), "a split's file is in its share");
+            }
+        }
+        assert_eq!(parts.iter().filter(|p| p.tail.is_some()).count(), 1, "the tail once");
+
+        let ranges = of("sliced");
+        assert_eq!(ranges.len(), 2);
+        assert!(ranges.iter().all(|p| p.files.len() == 2), "a ranged table's files in every share");
+        let (first, second) = (ranges[0].range.as_ref().unwrap(), ranges[1].range.as_ref().unwrap());
+        assert_eq!(first.lo.as_deref(), Some("10"), "the first share's lo is the range's own");
+        assert_eq!(first.hi, second.lo, "the ranges meet");
+        assert_eq!(second.hi.as_deref(), Some("30"), "the last share's hi is the range's own");
+    }
+
+    /// What may be dealt again is a list (`by_rows`): a filter with a sum and a count of DISTINCT rows, and an ORDER BY
+    /// alone, are on it; a window, an array, any value, a first value, a sum of DISTINCT rows, a LIMIT, and an ORDER BY
+    /// with one are not.
+    #[tokio::test]
+    async fn what_may_be_dealt_again_is_a_list() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        async fn dealt_again(ctx: &SessionContext, sql: &str) -> Result<bool> {
+            Ok(by_rows(&ctx.sql(sql).await?.create_physical_plan().await?))
+        }
+        let ctx = SessionContext::new();
+        let g: ArrayRef = Arc::new(Int64Array::from_iter_values((0..100).map(|i| i % 3)));
+        let x: ArrayRef = Arc::new(Int64Array::from_iter_values(0..100));
+        ctx.register_batch("t", RecordBatch::try_from_iter([("g", g), ("x", x)])?)?;
+        let filtered = "SELECT g, sum(x), count(DISTINCT x) FROM t WHERE x > 1 GROUP BY g";
+        assert!(dealt_again(&ctx, filtered).await?, "a filter, a sum, a count of DISTINCT");
+        assert!(dealt_again(&ctx, "SELECT x FROM t ORDER BY x").await?, "an ORDER BY alone");
+        assert!(!dealt_again(&ctx, "SELECT g, row_number() OVER (ORDER BY x) FROM t").await?, "a window");
+        assert!(!dealt_again(&ctx, "SELECT g, array_agg(x) FROM t GROUP BY g").await?, "an array");
+        assert!(!dealt_again(&ctx, "SELECT g, any_value(x) FROM t GROUP BY g").await?, "any value");
+        assert!(!dealt_again(&ctx, "SELECT g, first_value(x) FROM t GROUP BY g").await?, "a first value");
+        assert!(!dealt_again(&ctx, "SELECT g, sum(DISTINCT x) FROM t GROUP BY g").await?, "a sum of DISTINCT rows");
+        assert!(!dealt_again(&ctx, "SELECT x FROM t LIMIT 5").await?, "a LIMIT");
+        assert!(!dealt_again(&ctx, "SELECT x FROM t ORDER BY x LIMIT 5").await?, "an ORDER BY with a LIMIT");
+        Ok(())
     }
 }
