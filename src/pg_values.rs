@@ -393,15 +393,12 @@ fn float_literal(text: &str, t: &Type) -> anyhow::Result<String> { float(text, t
 fn float(text: &str, t: &Type) -> anyhow::Result<(String, &'static str)> {
     let text = text.trim();
     let bad = || crate::codes::coded("22P02", format!("invalid input syntax for type {}: \"{text}\"", t.name()));
-    let (sql, name, shown) = match *t {
-        Type::FLOAT4 => ("REAL", "real", text.parse::<f32>().map_err(|_| bad())?.to_string()),
-        _ => ("DOUBLE", "double precision", text.parse::<f64>().map_err(|_| bad())?.to_string()), // (Rust's text of the value: `inf`, `NaN`, or the digits)
+    let (sql, name, read) = match *t {
+        Type::FLOAT4 => ("REAL", "real", text.parse::<f32>().map(|x| (x.to_string(), f64::from(x)))),
+        _ => ("DOUBLE", "double precision", text.parse::<f64>().map(|x| (x.to_string(), x))), // (Rust's text of the value: `inf`, `NaN`, or the digits)
     };
-    let mantissa = text.split(['e', 'E']).next().unwrap_or_default();
-    let named_infinity = text.trim_start_matches(['+', '-']).to_ascii_lowercase().starts_with("inf");
-    let overflow = shown.contains("inf") && !named_infinity;
-    let underflow = shown.bytes().all(|b| matches!(b, b'0' | b'.' | b'-')) && mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b));
-    if overflow || underflow {
+    let (shown, value) = read.map_err(|_| bad())?;
+    if crate::casts::past_float(text, value) {
         return Err(crate::codes::coded("22003", format!("\"{text}\" is out of range for type {name}")));
     }
     let shown = match shown.as_str() {

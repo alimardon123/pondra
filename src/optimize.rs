@@ -1297,12 +1297,12 @@ pub fn seconds(s: &str) -> Option<String> {
 }
 
 /// `CAST('2024-05-01 10:30' AS TIMESTAMP)`, `TIMESTAMP '…'`, `ts > '2024-05-01 10:30'`: text
-/// that DataFusion will parse as a timestamp, given its seconds if it has none (`seconds`),
-/// before the literal is folded.
+/// that DataFusion will parse as a timestamp, given its seconds if it has none, and written as that
+/// parser reads it (`moment_text::moment`: `Jan 5 2024`), before the literal is folded.
 #[derive(Debug)]
 struct Seconds;
 
-/// The text `e` casts to a timestamp with the seconds it leaves out. None for one that writes them, and for anything else.
+/// The text `e` casts to a timestamp as `moment_text::moment` writes it. None for one read as it stands, and for anything else.
 fn short(e: &Expr) -> Option<String> {
     let (text, field) = match e {
         Expr::Cast(c) => (c.expr.as_ref(), &c.field),
@@ -1310,7 +1310,7 @@ fn short(e: &Expr) -> Option<String> {
         _ => return None,
     };
     match text {
-        Expr::Literal(v, _) if matches!(field.data_type(), DataType::Timestamp(..)) => seconds(v.try_as_str().flatten()?),
+        Expr::Literal(v, _) if matches!(field.data_type(), DataType::Timestamp(..)) => crate::moment_text::moment(v.try_as_str().flatten()?),
         _ => None,
     }
 }

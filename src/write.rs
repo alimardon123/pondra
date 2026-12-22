@@ -2344,7 +2344,12 @@ pub async fn held(lake: &Lake, name: &str, rows: &RecordBatch, scope: &crate::ri
 /// `SELECT * FROM (VALUES …) AS __pondra_v(…)` that `rules::rows::rows_for` makes for a list naming the delete marker, by name.
 fn values_typed<'a>(sql: &'a str, target: &datafusion::arrow::datatypes::Schema) -> std::borrow::Cow<'a, str> {
     let quoted = |s: String| ast::Expr::value(ast::Value::SingleQuotedString(s));
-    values_read(sql, target, &measured, &|e, t| crate::text::function("arrow_cast", vec![e, quoted(t.to_string())]))
+    values_read(sql, target, &measured, &|e, t| match (crate::untyped::quoted(&e).is_some(), t) {
+        // (a text's cast is one a query writes, which refuses `'1e400'`: `casts::misread`)
+        (true, DataType::Float32) => crate::text::cast(e, ast::DataType::Real),
+        (true, DataType::Float64) => crate::text::cast(e, ast::DataType::DoublePrecision),
+        _ => crate::text::function("arrow_cast", vec![e, quoted(t.to_string())]),
+    })
 }
 
 /// A DOUBLE, a REAL or a DECIMAL: what `values_typed` casts a value to.

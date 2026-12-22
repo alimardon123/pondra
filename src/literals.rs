@@ -151,7 +151,7 @@ fn fold(e: &Expr, ctx: &SimplifyContext, zoned: bool) -> Option<ScalarValue> {
         Expr::Cast(c) => {
             let v = fold(&c.expr, ctx, zoned)?;
             // (what the optimizer's `Seconds` rule does before a text is cast to a time: `'… 10:30'` has seconds first)
-            let v = match (c.field.data_type(), text(&v).and_then(crate::optimize::seconds)) {
+            let v = match (c.field.data_type(), text(&v).and_then(crate::moment_text::moment)) {
                 (DataType::Timestamp(..), Some(s)) => ScalarValue::Utf8(Some(s)),
                 _ => v,
             };
@@ -181,7 +181,16 @@ fn typed(mut rows: Vec<Vec<ScalarValue>>, target: &Schema) -> Option<Vec<Vec<Sca
         for (v, f) in row.iter_mut().zip(crate::write::by_position(target)) {
             let t = f.data_type();
             if t.is_floating() || t.is_decimal() {
-                *v = v.cast_to(t).ok()?;
+                let number = v.cast_to(t).ok()?;
+                let read = match number {
+                    ScalarValue::Float64(x) => x,
+                    ScalarValue::Float32(x) => x.map(f64::from),
+                    _ => None,
+                };
+                if text(v).zip(read).is_some_and(|(s, x)| crate::casts::past_float(s, x)) {
+                    return None; // (`'1e400'`: refused as it is written, `casts::into`)
+                }
+                *v = number;
             }
         }
     }

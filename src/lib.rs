@@ -72,6 +72,7 @@ mod divide;
 mod div;
 mod interval_text;
 mod letter_case;
+mod moment_text;
 mod radix;
 #[cfg(feature = "spark")]
 mod sparksql;

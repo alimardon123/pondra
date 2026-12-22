@@ -32,7 +32,7 @@ Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an e
 | `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters |
 | `UUID` | | a uuid, kept as text written one way: lower case with hyphens |
 | `BOOLEAN` | `LOGICAL` | true or false |
-| `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262) |
+| `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262). A cast to fewer places rounds, as in Postgres and DuckDB: `TIMESTAMP '2024-01-01 10:11:12.5'::timestamp(0)` is `10:11:13` |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | an instant, kept and shown in UTC with its zone: `2026-09-29T05:00:00Z` |
 | `BYTEA` | `BINARY`, `VARBINARY`, `BLOB` | bytes |
 | `JSON` | `VARIANT` | JSON text, read with `json_get` and `->` (see [functions](/pondra/sql/functions/)) |
@@ -53,6 +53,9 @@ Postgres and DuckDB do: `x > 0.5` and `x * 1.5` on a `DOUBLE` column are worked 
 A `TIMESTAMPTZ` written with an offset (`'2026-09-29 10:00:00+05'`) is stored as the instant it names,
 so it reads back as `2026-09-29T05:00:00Z`. A time may leave out its seconds, as in Postgres and
 DuckDB: `'2024-05-01 10:30'` is a timestamp in `INSERT`, `CAST`, `TIMESTAMP '…'` and comparisons.
+A month may be written by its name (`'Jan 5 2024'`, `'5-Jan-2024'`), the end of a day as `24:00`, and a
+`TIME` in digits alone (`'040506'`), as in Postgres. A date in digits whose order depends on a `DateStyle`
+(`'1/5/2024'`) is refused, and so is a text column cast to `DATE` that holds a month's name.
 `to_timestamp(…)` answers a `TIMESTAMP`, not a `TIMESTAMPTZ`: see
 [dates and times](/pondra/sql/functions/#dates-and-times).
 

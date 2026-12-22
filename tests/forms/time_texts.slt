@@ -1,0 +1,144 @@
+# The texts Postgres 16 reads a date, a time, a timestamp, a float and a bytea from, where our parsers read another value or
+# none (moment_text.rs, casts.rs, pg_bytea.rs), and a timestamp's fraction rounded to the places its type has. Postgres 16.15's
+# answers.
+
+# A time of day in digits alone was a count of nanoseconds
+query TTTT
+SELECT CAST('040506'::time AS VARCHAR), CAST(TIME '0405' AS VARCHAR), CAST('040506.789'::time AS VARCHAR), CAST('04:05:06' AS VARCHAR)
+----
+04:05:06 04:05:00 04:05:06.789 04:05:06
+
+query TI
+SELECT CAST(x::time AS VARCHAR), extract(hour FROM x::time)::int FROM (VALUES ('040506'), ('2359'), ('10:11:12.5'), (NULL)) AS v(x) ORDER BY x
+----
+04:05:06 4
+10:11:12.5 10
+23:59:00 23
+NULL NULL
+
+statement error
+SELECT '5'::time
+
+statement error
+SELECT x::time FROM (VALUES ('04:05'), ('12345')) AS v(x)
+
+# A date with its month by name, alone or with a time after it, in a cast, a comparison and an INSERT
+query TTTT
+SELECT CAST('Jan 5 2024'::date AS VARCHAR), CAST(DATE '5 January, 2024' AS VARCHAR), CAST('8-Jan-1999'::date AS VARCHAR), CAST('1999-Jan-08'::date AS VARCHAR)
+----
+2024-01-05 2024-01-05 1999-01-08 1999-01-08
+
+query TTB
+SELECT CAST('Sept 5, 2024 10:11'::timestamp AS VARCHAR), CAST('5 Jan 2024 10:11:12+02'::timestamp AS VARCHAR), DATE '2024-02-29' = 'Feb 29 2024'
+----
+2024-09-05 10:11:00 2024-01-05 10:11:12 true
+
+statement error
+SELECT 'Feb 30 2024'::date
+
+statement error
+SELECT 'Janu 5 2024'::date
+
+# A day's end is the next day's midnight, and no later time of it is one
+query TTT
+SELECT CAST('2024-01-01 24:00'::timestamp AS VARCHAR), CAST(TIMESTAMP '2024-12-31T24:00:00' AS VARCHAR), CAST('Feb 28 2024 24:00:00.0'::timestamp AS VARCHAR)
+----
+2024-01-02 00:00:00 2025-01-01 00:00:00 2024-02-29 00:00:00
+
+query T
+SELECT CAST(CAST('2024-01-01 24:00:00+02' AS TIMESTAMPTZ) AT TIME ZONE 'UTC' AS VARCHAR)
+----
+2024-01-01 22:00:00
+
+query T
+SELECT CAST(x::timestamp AS VARCHAR) FROM (VALUES ('2024-01-01 24:00'), ('Jan 5 2024 10:11:12'), ('2024-01-03 10:11:12'), ('2024-01-04')) AS v(x) ORDER BY x::timestamp
+----
+2024-01-02 00:00:00
+2024-01-03 10:11:12
+2024-01-04 00:00:00
+2024-01-05 10:11:12
+
+statement error
+SELECT '2024-01-01 24:00:01'::timestamp
+
+statement ok
+CREATE TABLE written (d DATE, t TIME, ts TIMESTAMP, f DOUBLE PRECISION)
+
+statement ok
+INSERT INTO written VALUES ('Jan 5 2024', '040506', '2024-01-05 24:00', '1.5')
+
+statement ok
+INSERT INTO written SELECT d, t, ts, f FROM (VALUES ('2024-01-06'::date, '0405'::time, 'Jan 6 2024 10:11'::timestamp, '-0'::float8)) AS v(d, t, ts, f)
+
+query TTTB
+SELECT CAST(d AS VARCHAR), CAST(t AS VARCHAR), CAST(ts AS VARCHAR), f = 1.5 FROM written ORDER BY written.d
+----
+2024-01-05 04:05:06 2024-01-06 00:00:00 true
+2024-01-06 04:05:00 2024-01-06 10:11:00 false
+
+statement error
+INSERT INTO written VALUES ('2024-01-07', '5', NULL, NULL)
+
+statement error 22003
+INSERT INTO written (f) VALUES ('1e400')
+
+statement error 22003
+INSERT INTO written (f) VALUES ('1e-400')
+
+query I
+SELECT count(*) FROM written
+----
+2
+
+# A number past a float's range is refused, not an infinity or a zero; an infinity by its name is one
+statement error 22003
+SELECT '1e400'::float8
+
+statement error 22003
+SELECT CAST('1e-400' AS DOUBLE PRECISION)
+
+statement error 22003
+SELECT '1e40'::real
+
+query BBB
+SELECT '1e40'::float8 > 0, 'Infinity'::float8 = '-inf'::float8, '0e400'::float8 = 0
+----
+true false true
+
+# Hex digits alone, an odd number of them, are no bytea
+statement error 22023
+SELECT '\xabc'::bytea
+
+query T
+SELECT encode('\xab0c'::bytea, 'hex')
+----
+ab0c
+
+# A fraction past a TIMESTAMP's places is rounded into them, a half away from 2000-01-01
+query TTTT
+SELECT CAST('2024-01-01 10:11:12.5'::timestamp(0) AS VARCHAR), CAST(TIMESTAMP(3) '2024-01-01 10:11:12.0005' AS VARCHAR), CAST('1969-12-31 23:59:59.5'::timestamp(0) AS VARCHAR), CAST('2024-01-01 10:11:12.4999'::timestamp(0) AS VARCHAR)
+----
+2024-01-01 10:11:13 2024-01-01 10:11:12.001 1969-12-31 23:59:59 2024-01-01 10:11:12
+
+query TT
+SELECT CAST(x::timestamp(0) AS VARCHAR) AS a, CAST(x::timestamp(3) AS VARCHAR) AS b FROM (VALUES (TIMESTAMP '1980-01-01 00:00:00.5'), (TIMESTAMP '1980-01-01 00:00:00.000501'), (TIMESTAMP '1999-12-31 23:59:59.5'), (TIMESTAMP '2000-01-01 00:00:00.5'), (TIMESTAMP '2024-12-31 23:59:59.9996'), (NULL)) AS v(x) ORDER BY v.x
+----
+1980-01-01 00:00:00 1980-01-01 00:00:00.001
+1980-01-01 00:00:00 1980-01-01 00:00:00.5
+1999-12-31 23:59:59 1999-12-31 23:59:59.5
+2000-01-01 00:00:01 2000-01-01 00:00:00.5
+2025-01-01 00:00:00 2025-01-01 00:00:00
+NULL NULL
+
+query TI
+SELECT CAST(CAST(x AS TIMESTAMP(0)) AS VARCHAR), count(*)::int FROM (VALUES ('2024-01-01 10:11:11.5'), ('2024-01-01 10:11:12.4')) AS v(x) GROUP BY CAST(x AS TIMESTAMP(0))
+----
+2024-01-01 10:11:12 2
+
+query T
+SELECT CAST(CAST('2024-01-01 10:11:12.5+00' AS TIMESTAMP(0) WITH TIME ZONE) AT TIME ZONE 'UTC' AS VARCHAR)
+----
+2024-01-01 10:11:13
+
+statement ok
+DROP TABLE written

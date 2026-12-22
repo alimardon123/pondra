@@ -20,7 +20,12 @@
 //!
 //! A text cast to a TIMESTAMP with no zone is read as the wall-clock time it writes, any zone after it dropped (`local_text`):
 //! `CAST('2024-01-02 03:04:05+02' AS TIMESTAMP)` is `2024-01-02 03:04:05`, as in Postgres and DuckDB. A list of texts cast to
-//! a list of times is read so text by text (`texts_listed`).
+//! a list of times is read so text by text (`texts_listed`). A DATE's, a TIME's and a TIMESTAMP's texts in the other forms
+//! Postgres reads (`Jan 5 2024`, `040506`) are written as Arrow reads them (`moment_text`), and a text of a number past a
+//! float's range is refused (`past_float`), where Arrow read `1e400` as Infinity.
+//!
+//! A timestamp cast to one of fewer places is rounded, not cut, as Postgres and DuckDB round it (`placed`):
+//! `'2024-01-02 03:04:05.5'::timestamp(0)` is `03:04:06`.
 //!
 //! A cast that keeps no order says so (`unordered`): a TIMESTAMP's time of day begins again each day, but DataFusion takes a
 //! cast between any two types that aren't text as keeping its values' order, and left out files whose first and last times
@@ -32,7 +37,7 @@
 use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray, StringArray, StringBuilder};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
-use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, FieldRef, Float32Type, Float64Type};
+use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, FieldRef, Float32Type, Float64Type, Int64Type, TimeUnit};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
@@ -95,8 +100,81 @@ pub fn into(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
     if c.data_type() == t {
         return Ok(c.clone());
     }
-    let c = if t.is_integer() && fractional(c.data_type()) { whole(c)? } else { c.clone() };
-    cast_with_options(&c, t, &CastOptions { safe: false, ..Default::default() }).map_err(|e| refused(&c, t, e))
+    let c = match t {
+        t if t.is_integer() && fractional(c.data_type()) => whole(c)?,
+        DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_) => wall_texts(c, t),
+        DataType::Timestamp(unit @ (TimeUnit::Second | TimeUnit::Millisecond), zone) => {
+            let read = if textual(c.data_type()) { into(c, &DataType::Timestamp(TimeUnit::Microsecond, zone.clone()))? } else { c.clone() };
+            in_places(&read, unit)?
+        }
+        _ => c.clone(),
+    };
+    let out = cast_with_options(&c, t, &CastOptions { safe: false, ..Default::default() }).map_err(|e| refused(&c, t, e))?;
+    if textual(c.data_type()) && matches!(t, DataType::Float32 | DataType::Float64) {
+        in_range(&c, &out)?;
+    }
+    Ok(out)
+}
+
+/// Is `t` one of Arrow's types of text?
+fn textual(t: &DataType) -> bool { matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) }
+
+/// Is `x`, what Rust reads the text `s` as, an infinity or a zero that stands for a number past a float type's range, as
+/// `1e400` and `1e-400` are past a DOUBLE's? (A named infinity has no digit.) Postgres refuses such a text (22003).
+pub fn past_float(s: &str, x: f64) -> bool {
+    let digit = |s: &str, least: u8| s.bytes().any(|b| (least..=b'9').contains(&b));
+    (x.is_infinite() && digit(s, b'0')) || (x == 0.0 && digit(s.split(['e', 'E']).next().unwrap_or_default(), b'1'))
+}
+
+/// The refusal of `s`, past the range of the float type `t` (`past_float`), in Postgres's words.
+fn float_refusal(s: &str, t: &DataType) -> DataFusionError {
+    external(format!("\"{}\" is out of range for type {}", s.trim(), pg_name(t).unwrap_or_default()), "22003")
+}
+
+/// Refuses the first of `texts` past the range of the type of `floats`, the numbers read of them (`past_float`). Only a text
+/// read as zero or an infinity is looked at.
+fn in_range(texts: &ArrayRef, floats: &ArrayRef) -> Result<()> {
+    let read = cast(floats, &DataType::Float64)?;
+    let read = read.as_primitive::<Float64Type>().values();
+    let odd = |x: &f64| *x == 0.0 || x.is_infinite();
+    if !read.iter().any(odd) {
+        return Ok(());
+    }
+    let texts = cast(texts, &DataType::Utf8)?;
+    let texts = texts.as_string::<i32>();
+    match (0..texts.len()).find(|&i| odd(&read[i]) && texts.is_valid(i) && past_float(texts.value(i), read[i])) {
+        Some(i) => Err(float_refusal(texts.value(i), floats.data_type())),
+        None => Ok(()),
+    }
+}
+
+/// Timestamps rounded to the places `unit` has, of the type they were, as Postgres rounds one into a TIMESTAMP(0) or (3): to
+/// the nearest, a half away from its first day, 2000-01-01. (Arrow's cast cuts them, toward 1970.) Any other values, and
+/// timestamps of no more places, are as they are.
+fn in_places(c: &ArrayRef, unit: &TimeUnit) -> Result<ArrayRef> {
+    let DataType::Timestamp(of, _) = c.data_type() else { return Ok(c.clone()) };
+    let step = per_second(of) / per_second(unit);
+    if step <= 1 {
+        return Ok(c.clone());
+    }
+    let first = 946_684_800 * per_second(of); // (2000-01-01, counted from 1970)
+    let nearest = |x: i64| {
+        let at = x.saturating_sub(first);
+        at.saturating_add(if at < 0 { -step / 2 } else { step / 2 }) / step * step + first
+    };
+    let counts = cast(c, &DataType::Int64)?;
+    let rounded: ArrayRef = Arc::new(counts.as_primitive::<Int64Type>().unary::<_, Int64Type>(nearest));
+    Ok(cast(&rounded, c.data_type())?)
+}
+
+/// How many of `unit` a second has.
+fn per_second(unit: &TimeUnit) -> i64 {
+    match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => 1_000_000_000,
+    }
 }
 
 /// The refusal of a value that the CSV reader couldn't parse as its column's type, from the text of the error (Arrow's
@@ -287,12 +365,17 @@ fn decimal<T: DecimalType>(a: &PrimitiveArray<T>, rounds: bool) -> Result<Primit
 /// what `Rounds` puts in a cast of a text to a TIMESTAMP with no zone. One static holds them (`tools/per_node_check.py`
 /// lists this one, and a second would need its own entry there); and `pondra_interval_text(x)` (at `[5]`, and its lenient
 /// `pondra_try_interval_text(x)` at `[6]`), what `Rounds` puts in a cast of a text to an INTERVAL; and
-/// `pondra_unordered(x)` (`Unordered`, at `[7]`), what it puts in a cast that keeps no order.
-static WHOLE: LazyLock<[Arc<ScalarUDF>; 8]> = LazyLock::new(|| {
+/// `pondra_unordered(x)` (`Unordered`, at `[7]`), what it puts in a cast that keeps no order; `pondra_clock_text(x)` (at `[8]`),
+/// what it puts in a cast of a text to a TIME; and `pondra_rounded_time(x, places)` (`RoundedTime`, at `[9]`), what it puts in a
+/// cast of a timestamp to one of fewer places.
+static WHOLE: LazyLock<[Arc<ScalarUDF>; 10]> = LazyLock::new(|| {
     let one = || Signature::any(1, Volatility::Immutable);
     let interval = |lenient| Arc::new(ScalarUDF::new_from_impl(IntervalText { lenient, signature: one() }));
-    let (local, unordered) = (Arc::new(ScalarUDF::new_from_impl(LocalText(one()))), Arc::new(ScalarUDF::new_from_impl(Unordered(one()))));
-    [udf(false), udf(true), text_udf(false), text_udf(true), local, interval(false), interval(true), unordered]
+    let wall = |to| Arc::new(ScalarUDF::new_from_impl(LocalText { to, signature: one() }));
+    let (local, clock) = (wall(DataType::Timestamp(TimeUnit::Microsecond, None)), wall(DataType::Time64(TimeUnit::Nanosecond)));
+    let unordered = Arc::new(ScalarUDF::new_from_impl(Unordered(one())));
+    let rounded = Arc::new(ScalarUDF::new_from_impl(RoundedTime(Signature::any(2, Volatility::Immutable))));
+    [udf(false), udf(true), text_udf(false), text_udf(true), local, interval(false), interval(true), unordered, clock, rounded]
 });
 
 /// `pondra_interval_text(x)`: each text read as Postgres reads an interval's text and written as the text Arrow's cast reads
@@ -365,36 +448,71 @@ pub fn local_text(s: &str) -> &str {
     }
 }
 
-/// `local_text`, with the seconds a time of day leaves out (`2024-05-01 10:30`, `optimize::seconds`): Arrow's parser wants
-/// them, and a literal's are given it by `optimize::Seconds`.
-fn wall_text(s: &str) -> Cow<'_, str> {
+/// The text Arrow's parser is given of `s` for a DATE, a TIME or a TIMESTAMP with no zone (`t`): with no zone (`local_text`),
+/// and one in another form Postgres reads written as that parser reads it (`moment_text`).
+fn wall_text<'a>(s: &'a str, t: &DataType) -> Cow<'a, str> {
+    // (nearly every date is ten bytes and nearly every time digits and colons: one look at each)
+    let b = s.as_bytes();
+    let plain = match t {
+        DataType::Date32 | DataType::Date64 => b.len() == 10 && b[4] == b'-' && b[7] == b'-',
+        DataType::Time32(_) | DataType::Time64(_) => b.get(2) == Some(&b':') && b[3..].iter().all(|c| c.is_ascii_digit() || matches!(c, b':' | b'.')),
+        _ => false,
+    };
+    if plain {
+        return Cow::Borrowed(s);
+    }
     let local = local_text(s);
-    // (nearly every one writes its seconds, or no time at all: one look at its bytes)
-    match local.as_bytes().get(16) != Some(&b':') && local.bytes().filter(|b| *b == b':').count() == 1 {
-        true => crate::optimize::seconds(local).map_or(Cow::Borrowed(local), Cow::Owned),
-        false => Cow::Borrowed(local),
+    let read = match t {
+        DataType::Date32 | DataType::Date64 => crate::moment_text::date(local),
+        DataType::Time32(_) | DataType::Time64(_) => crate::moment_text::clock(local),
+        _ => crate::moment_text::moment(local),
+    };
+    read.map_or(Cow::Borrowed(local), Cow::Owned)
+}
+
+/// The texts of `a`, each as `wall_text` has it. An array whose texts are all so already, as nearly every one's are, or that
+/// holds none, is returned as it was.
+pub fn wall_texts(a: &ArrayRef, t: &DataType) -> ArrayRef {
+    use datafusion::arrow::array::{LargeStringArray, StringViewArray};
+    let other = |s: Option<&str>| s.map(|s| (s.len(), wall_text(s, t))).is_some_and(|(n, w)| matches!(w, Cow::Owned(_)) || w.len() != n);
+    match a.data_type() {
+        DataType::Utf8 if a.as_string::<i32>().iter().any(other) => Arc::new(a.as_string::<i32>().iter().map(|s| s.map(|s| wall_text(s, t))).collect::<StringArray>()),
+        DataType::LargeUtf8 if a.as_string::<i64>().iter().any(other) => Arc::new(a.as_string::<i64>().iter().map(|s| s.map(|s| wall_text(s, t))).collect::<LargeStringArray>()),
+        DataType::Utf8View if a.as_string_view().iter().any(other) => Arc::new(a.as_string_view().iter().map(|s| s.map(|s| wall_text(s, t))).collect::<StringViewArray>()),
+        _ => a.clone(),
     }
 }
 
-/// `pondra_local_text(x)`: `wall_text` of each text, a list's too. An array whose texts are all so already is returned as it
-/// was.
+/// `pondra_local_text(x)`, and `pondra_clock_text(x)` for a TIME: `wall_text` of each text, a list's too.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct LocalText(Signature);
+struct LocalText {
+    to: DataType,
+    signature: Signature,
+}
 
 impl ScalarUDFImpl for LocalText {
-    fn name(&self) -> &str { "pondra_local_text" }
+    fn name(&self) -> &str { if matches!(self.to, DataType::Time64(_)) { "pondra_clock_text" } else { "pondra_local_text" } }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(types[0].clone()) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { each_text(&args.args[0], &|a: &ArrayRef| Ok(wall_texts(a, &self.to))) }
+}
+
+/// `pondra_rounded_time(x, places)`: the timestamps `x` rounded to 0 or 3 places (`in_places`), of the type they were.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct RoundedTime(Signature);
+
+impl ScalarUDFImpl for RoundedTime {
+    fn name(&self) -> &str { "pondra_rounded_time" }
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(types[0].clone()) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        use datafusion::arrow::array::{LargeStringArray, StringViewArray};
-        let other = |s: Option<&str>| s.map(|s| (s.len(), wall_text(s))).is_some_and(|(n, w)| matches!(w, Cow::Owned(_)) || w.len() != n);
-        each_text(&args.args[0], &|a: &ArrayRef| -> Result<ArrayRef> {
-            Ok(match a.data_type() {
-                DataType::Utf8 if a.as_string::<i32>().iter().any(other) => Arc::new(a.as_string::<i32>().iter().map(|s| s.map(wall_text)).collect::<StringArray>()),
-                DataType::LargeUtf8 if a.as_string::<i64>().iter().any(other) => Arc::new(a.as_string::<i64>().iter().map(|s| s.map(wall_text)).collect::<LargeStringArray>()),
-                DataType::Utf8View if a.as_string_view().iter().any(other) => Arc::new(a.as_string_view().iter().map(|s| s.map(wall_text)).collect::<StringViewArray>()),
-                _ => a.clone(),
-            })
+        let unit = match &args.args[1] {
+            ColumnarValue::Scalar(ScalarValue::Int64(Some(0))) => TimeUnit::Second,
+            _ => TimeUnit::Millisecond,
+        };
+        Ok(match &args.args[0] {
+            ColumnarValue::Array(a) => ColumnarValue::Array(in_places(a, &unit)?),
+            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(ScalarValue::try_from_array(&in_places(&v.to_array()?, &unit)?, 0)?),
         })
     }
 }
@@ -886,7 +1004,7 @@ fn unescaped(s: &str) -> String {
     out
 }
 
-/// Registers `pondra_whole`, `pondra_truncate`, `pondra_nested_text`, `pondra_leaf_text`, `pondra_local_text`, `pondra_interval_text`, `pondra_try_interval_text` and `pondra_unordered` in a session (`engine.rs`), for plans that name them.
+/// Registers `pondra_whole`, `pondra_truncate`, `pondra_nested_text`, `pondra_leaf_text`, `pondra_local_text`, `pondra_interval_text`, `pondra_try_interval_text`, `pondra_unordered`, `pondra_clock_text` and `pondra_rounded_time` in a session (`engine.rs`), for plans that name them.
 pub fn register(ctx: &SessionContext) {
     for f in WHOLE.iter() {
         ctx.register_udf(f.as_ref().clone());
@@ -899,15 +1017,16 @@ pub fn register(ctx: &SessionContext) {
 /// simplifier would make it one later, past this rule). A list, a struct or a map cast to text is a cast of its
 /// `pondra_nested_text` (`listed`), and a text cast to a TIMESTAMP with no zone a cast of its `pondra_local_text`
 /// (`localized`), and a text cast to an INTERVAL a cast of its `pondra_interval_text` (`intervaled`), a list of texts cast to
-/// a list of either too (`texts_listed`), and a cast that keeps no order one of `pondra_unordered` (`unordered`).
+/// a list of either too (`texts_listed`), a cast to a TIMESTAMP of fewer places one of its `pondra_rounded_time` (`placed`), and
+/// a cast that keeps no order one of `pondra_unordered` (`unordered`).
 #[derive(Debug)]
 pub struct Rounds;
 
-/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, to an INTERVAL or a list of times, a text
-/// that names a zone to a DATE or a TIME, or to a type some values reach out of their order, or compares a map's literal key: what
-/// `Rounds` changes (its look, and the rule's skip).
+/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone or of fewer places, to an INTERVAL or a list
+/// of times, a text that Arrow misreads to a DATE or a float, or to a type some values reach out of their order (a TIME too), or
+/// compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e) || to_times(e) || zoned_literal(e) || may_disorder(e)
+    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_places(e) || to_interval(e) || to_times(e) || misread(e).is_some() || may_disorder(e)
 }
 
 impl Looks for Rounds {
@@ -931,7 +1050,7 @@ impl AnalyzerRule for Rounds {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| texts_listed(e, &schema))?.transform_data(|e| unordered(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
+                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| placed(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| texts_listed(e, &schema))?.transform_data(|e| unordered(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
@@ -1046,25 +1165,52 @@ fn to_local(e: &Expr) -> bool {
     }
 }
 
-/// Is `e` a cast to a DATE or a TIME of a literal that names a zone (`'2026-01-31 +00'::date`)?
-fn zoned_literal(e: &Expr) -> bool {
-    let (Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })) = e else { return false };
-    matches!(field.data_type(), DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_))
-        && matches!(expr.as_ref(), Expr::Literal(v, _) if v.try_as_str().flatten().is_some_and(|s| local_text(s).len() != s.len()))
+/// Is `e` a cast to a TIME?
+fn to_clock(e: &Expr) -> bool {
+    match e {
+        Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => matches!(field.data_type(), DataType::Time32(_) | DataType::Time64(_)),
+        _ => false,
+    }
+}
+
+/// The text of `e`, a literal cast to a DATE, a TIME or a float, where Arrow would refuse it or take it for another: as that
+/// cast is to read it (`wall_text`: `'2026-01-31 +00'::date`, `'Jan 5 2024'::date`, `'040506'::time`), or the refusal of a
+/// number past the float's range (`'1e400'::float8`).
+fn misread(e: &Expr) -> Option<Result<String>> {
+    let (Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })) = e else { return None };
+    let Expr::Literal(v, _) = expr.as_ref() else { return None };
+    let (s, t) = (v.try_as_str().flatten()?, field.data_type());
+    let float = match t {
+        DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_) => {
+            let read = wall_text(s, t);
+            return (*read != *s).then(|| Ok(read.into_owned()));
+        }
+        DataType::Float32 => f64::from(s.trim().parse::<f32>().ok()?),
+        DataType::Float64 => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    past_float(s, float).then(|| Err(float_refusal(s, t)))
 }
 
 /// A cast of a text to a TIMESTAMP with no zone as a cast of its `pondra_local_text`: the wall-clock time it writes, any
-/// zone after it dropped (`local_text`), as Postgres and DuckDB read it. A cast coercion adds (`ts = '…+02'`) is one too. A
-/// literal cast to a DATE or a TIME drops its zone too; a column of texts cast to one is Arrow's to read, as before.
+/// zone after it dropped (`local_text`), as Postgres and DuckDB read it, and one to a TIME as a cast of its
+/// `pondra_clock_text`. A cast coercion adds (`ts = '…+02'`) is one too. A literal Arrow misreads (`misread`) is written as it
+/// reads it, or refused (NULL under a TRY_CAST); a column of texts cast to a DATE is Arrow's to read, as before.
 fn localized(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if let Some(read) = misread(&e) {
+        let text = match read {
+            Err(_) if matches!(e, Expr::TryCast(_)) => None,
+            read => Some(read?),
+        };
+        return Ok(Transformed::yes(recast(e, |_| Expr::Literal(ScalarValue::Utf8(text), None))));
+    }
+    let clock = to_clock(&e);
     let value = match &e {
-        Expr::Cast(c) if to_local(&e) => c.expr.as_ref(),
-        Expr::TryCast(c) if to_local(&e) => c.expr.as_ref(),
-        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) if zoned_literal(&e) => expr.as_ref(),
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) if clock || to_local(&e) => expr.as_ref(),
         _ => return Ok(Transformed::no(e)),
     };
-    let text = value.get_type(schema).is_ok_and(|t| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
-    if !text || matches!(value, Expr::ScalarFunction(f) if f.func.name() == "pondra_local_text") {
+    let text = value.get_type(schema).is_ok_and(|t| textual(&t));
+    if !text || matches!(value, Expr::ScalarFunction(f) if READ.contains(&f.func.name())) {
         return Ok(Transformed::no(e));
     }
     // (a literal's text is cut here, once, and stays a literal: `optimize::Seconds` still gives `'… 10:00'` its seconds)
@@ -1082,7 +1228,37 @@ fn localized(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         let literal = Expr::Literal(cut(v), None);
         return Ok(Transformed::yes(recast(e, |_| literal)));
     }
-    Ok(Transformed::yes(recast(e, local)))
+    Ok(Transformed::yes(recast(e, |v| WHOLE[if clock { 8 } else { 4 }].call(vec![v]))))
+}
+
+/// Is `e` a cast to a TIMESTAMP of fewer places than a microsecond's?
+fn to_places(e: &Expr) -> bool {
+    match e {
+        Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => matches!(field.data_type(), DataType::Timestamp(TimeUnit::Second | TimeUnit::Millisecond, _)),
+        _ => false,
+    }
+}
+
+/// A cast to a TIMESTAMP of fewer places (`ts::timestamp(0)`) as a cast of its value rounded to them (`in_places`), a text
+/// read to the microsecond first. A value of no more places than those is cast as it is.
+fn placed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let (Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })) = &e else { return Ok(Transformed::no(e)) };
+    let DataType::Timestamp(unit @ (TimeUnit::Second | TimeUnit::Millisecond), zone) = field.data_type() else { return Ok(Transformed::no(e)) };
+    let done = matches!(expr.as_ref(), Expr::ScalarFunction(f) if f.func.name() == "pondra_rounded_time");
+    let value = match expr.get_type(schema) {
+        Ok(DataType::Timestamp(of, _)) if !done && per_second(&of) > per_second(unit) => expr.as_ref().clone(),
+        Ok(of) if textual(&of) => {
+            let micros = Arc::new(field.as_ref().clone().with_data_type(DataType::Timestamp(TimeUnit::Microsecond, zone.clone())));
+            match &e {
+                Expr::TryCast(_) => Expr::TryCast(TryCast::new_from_field(expr.clone(), micros)),
+                _ => Expr::Cast(Cast::new_from_field(expr.clone(), micros)),
+            }
+        }
+        _ => return Ok(Transformed::no(e)),
+    };
+    let places: i64 = if *unit == TimeUnit::Second { 0 } else { 3 };
+    let rounded = WHOLE[9].call(vec![value, datafusion::logical_expr::lit(places)]);
+    Ok(Transformed::yes(recast(e, |_| rounded)))
 }
 
 /// Is `e` a cast to a list of TIMESTAMPs, of TIMESTAMPTZs or of INTERVALs?
@@ -1096,7 +1272,7 @@ fn to_times(e: &Expr) -> bool {
 }
 
 /// What reads a text as a time is written before a cast of it: here, or by `zones::InZone`.
-const READ: [&str; 4] = ["pondra_local_text", "pondra_interval_text", "pondra_try_interval_text", crate::zones::SESSION_TEXT];
+const READ: [&str; 5] = ["pondra_local_text", "pondra_clock_text", "pondra_interval_text", "pondra_try_interval_text", crate::zones::SESSION_TEXT];
 
 /// A cast of a list of texts to a list of times (`ARRAY['2024-01-01 10:00']::timestamp[]`) as a cast of the list with each
 /// text read as a lone one's cast reads it: a TIMESTAMP's by `wall_text`, an INTERVAL's by `interval_text::canonical`, and a
@@ -1466,6 +1642,49 @@ mod tests {
         assert!(refusal(&big, &DataType::Int8).1.contains("Can't cast value 300 to type Int8"));
     }
 
+    /// A text of a number past a float's range is refused, as Postgres refuses it, among the zeros and the infinities that are
+    /// what they say; and a time of day in digits alone is that time, not a count of nanoseconds.
+    #[test]
+    fn a_text_read_as_another_value_is_refused_or_read_as_postgres_reads_it() {
+        let texts = |xs: &[&str]| -> ArrayRef { Arc::new(StringArray::from(xs.to_vec())) };
+        let floats = into(&texts(&["0", "-0.0", "0e400", "inf", "-Infinity", "1e-300", "1e40"]), &DataType::Float64).unwrap();
+        assert_eq!(floats.as_primitive::<Float64Type>().values().to_vec(), [0.0, 0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY, 1e-300, 1e40]);
+        for (text, t, name) in [("1e400", DataType::Float64, "double precision"), ("-1e400", DataType::Float64, "double precision"), ("1e-400", DataType::Float64, "double precision"), ("1e40", DataType::Float32, "real"), ("1e-50", DataType::Float32, "real")] {
+            assert_eq!(refusal(&texts(&["0", "1.5", text]), &t), ("22003", format!("\"{text}\" is out of range for type {name}")));
+        }
+        let time = DataType::Time64(TimeUnit::Nanosecond);
+        let read = into(&texts(&["040506", "0405", "04:05:06.5", "040506.5"]), &time).unwrap();
+        let shown: Vec<String> = (0..4).map(|i| array_value_to_string(&read, i).unwrap()).collect();
+        assert_eq!(shown, ["04:05:06", "04:05:00", "04:05:06.500", "04:05:06.500"]);
+        assert_eq!(refusal(&texts(&["04:05", "5"]), &time).0, "22P02");
+        assert_eq!(array_value_to_string(&into(&texts(&["Jan 5 2024"]), &DataType::Date32).unwrap(), 0).unwrap(), "2024-01-05");
+    }
+
+    /// A timestamp going into fewer places is rounded to the nearest, a half away from 2000-01-01 (Postgres 16.15's answers), a
+    /// text's and one's of any unit; one of no more places is as it was.
+    #[tokio::test]
+    async fn a_timestamp_of_fewer_places_is_rounded_as_postgres_rounds_it() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (text, second, milli) in [
+            ("2000-01-01 00:00:00.5", "2000-01-01 00:00:01", "2000-01-01 00:00:00.5"),
+            ("1999-12-31 23:59:59.5", "1999-12-31 23:59:59", "1999-12-31 23:59:59.5"),
+            ("1980-01-01 00:00:00.500001", "1980-01-01 00:00:01", "1980-01-01 00:00:00.5"),
+            ("1980-01-01 00:00:00.0005", "1980-01-01 00:00:00", "1980-01-01 00:00:00"),
+            ("1969-12-31 23:59:58.5", "1969-12-31 23:59:58", "1969-12-31 23:59:58.5"),
+            ("2024-01-01 10:11:12.0005", "2024-01-01 10:11:12", "2024-01-01 10:11:12.001"),
+            ("2024-01-01 10:11:12.499999", "2024-01-01 10:11:12", "2024-01-01 10:11:12.5"),
+        ] {
+            for value in [format!("'{text}'"), format!("TIMESTAMP '{text}'"), format!("CAST('{text}' AS TIMESTAMP(9))"), format!("(SELECT x FROM (VALUES ('{text}')) AS v(x))")] {
+                let sql = format!("SELECT CAST(CAST({value} AS TIMESTAMP(0)) AS VARCHAR) AS a, CAST(CAST({value} AS TIMESTAMP(3)) AS VARCHAR) AS b, CAST(TRY_CAST({value} AS TIMESTAMP(0)) AS VARCHAR) AS c");
+                let batches = ctx.sql(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+                let got: Vec<String> = (0..3).map(|i| array_value_to_string(batches[0].column(i), 0).unwrap()).collect();
+                assert_eq!(got, [second, milli, second], "{sql}");
+            }
+        }
+        let millis: ArrayRef = Arc::new(datafusion::arrow::array::TimestampMillisecondArray::from(vec![Some(1_500), None]));
+        assert_eq!(in_places(&millis, &TimeUnit::Millisecond).unwrap().as_ref(), millis.as_ref());
+    }
+
     /// The SQLSTATE and words of a refused cast, as a door gets them.
     fn refusal(c: &ArrayRef, t: &DataType) -> (&'static str, String) {
         let e = anyhow::Error::from(into(c, t).expect_err("refused"));
@@ -1623,6 +1842,12 @@ mod tests {
             ("SELECT CAST(TIME '10:11:12+02' AS VARCHAR)", "10:11:12"),
             ("SELECT CAST(TRY_CAST('10:11:12Z' AS TIME) AS VARCHAR)", "10:11:12"),
             ("SELECT CAST(CAST('2026-01-31 +00' AS TIMESTAMP) AS VARCHAR)", "2026-01-31 00:00:00"),
+            // (and in another form Postgres reads, it is that day or time: `moment_text`)
+            ("SELECT CAST(DATE '5 Jan 2024' AS VARCHAR)", "2024-01-05"),
+            ("SELECT CAST(TIME '040506' AS VARCHAR)", "04:05:06"),
+            ("SELECT CAST(CAST(x AS TIME) AS VARCHAR) FROM (VALUES ('0405')) AS v(x)", "04:05:00"),
+            ("SELECT CAST(TRY_CAST('5' AS TIME) IS NULL AS VARCHAR)", "true"),
+            ("SELECT CAST(TRY_CAST('1e400' AS DOUBLE) IS NULL AS VARCHAR)", "true"),
         ] {
             let batches = ctx.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
             assert_eq!(array_value_to_string(batches[0].column(0), 0).unwrap(), text, "{sql}");
@@ -1644,9 +1869,11 @@ mod tests {
             ("2024-01-01 10:00:07.5 UTC", "2024-01-01 10:00:07.5"),
             ("2024-01-01", "2024-01-01"),
             ("soon: now", "soon: now"),
+            ("Jan 5 2024 10:00+05", "2024-01-05 10:00:00"),
+            ("2024-01-01 24:00", "2024-01-02 00:00:00"),
             ("", ""),
         ] {
-            assert_eq!(wall_text(text), wall, "{text}");
+            assert_eq!(wall_text(text, &DataType::Timestamp(TimeUnit::Microsecond, None)), wall, "{text}");
         }
         let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
         for (value, text) in [

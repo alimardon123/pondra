@@ -245,7 +245,7 @@ fn steady(us: i64, zone: Zone) -> bool {
 /// text that names its own zone, or is no timestamp: it stays as it is, and is read or refused as it was.
 fn instant_text(s: &str, zone: Zone) -> Option<String> {
     let s = s.trim();
-    let whole = crate::optimize::seconds(s); // (`10:30` as `10:30:00`, as every reader of a timestamp's text takes it)
+    let whole = crate::moment_text::moment(s); // (`10:30` as `10:30:00`, as every reader of a timestamp's text takes it)
     let s = whole.as_deref().unwrap_or(s);
     let utc = string_to_datetime(&Utc, s).ok()?;
     let east = string_to_datetime(&FixedOffset::east_opt(3600)?, s).ok()?;
@@ -359,7 +359,7 @@ pub(crate) fn leaves(x: &ArrayRef, f: &dyn Fn(&ArrayRef) -> Result<ArrayRef>) ->
 /// parser wants them), in the text type they came in.
 fn texts_in(x: &ArrayRef, zone: Zone) -> Result<ArrayRef> {
     let texts = cast(x, &DataType::Utf8)?;
-    let read: StringArray = texts.as_string::<i32>().iter().map(|s| s.map(|s| instant_text(s, zone).or_else(|| crate::optimize::seconds(s.trim())).map_or(Cow::Borrowed(s), Cow::Owned))).collect();
+    let read: StringArray = texts.as_string::<i32>().iter().map(|s| s.map(|s| instant_text(s, zone).or_else(|| crate::moment_text::moment(s.trim())).map_or(Cow::Borrowed(s), Cow::Owned))).collect();
     Ok(cast(&(Arc::new(read) as ArrayRef), x.data_type())?)
 }
 

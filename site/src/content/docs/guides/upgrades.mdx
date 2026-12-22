@@ -83,6 +83,9 @@ time while it takes writes. What follows is what you may have to change.
   a subquery holds. A date plus days or months written out (`INTERVAL '1 day'`, `n * INTERVAL '1 month'`) is still a
   `DATE`. A materialized view made before keeps the `DATE` column it has, and its new rows are cut to their day: make
   it again to have the time.
+- **A cast to `TIMESTAMP(0)` or `TIMESTAMP(3)` rounds** (`10:11:12.5` is `10:11:13`), where 0.33 cut the fraction:
+  make a materialized view that casts so again. A text of a number past a float's range (`'1e400'::float8`) is
+  refused (`22003`), where 0.33 read `Infinity`.
 - **Text written into a `BYTEA` column is read as Postgres reads it:** `'\x00ff'` is two bytes, where 0.33
   kept the text's six.
 - **A string compared with a `jsonb` column is compared as JSON**, so `j = '{"b": 1, "a": 2}'` finds the
