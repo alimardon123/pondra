@@ -116,6 +116,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             "eliminate_cross_join" => *r = Arc::new(crate::apart::CrossJoins(r.clone())),
             "extract_equijoin_predicate" => *r = Arc::new(crate::apart::Equals(r.clone())),
             "push_down_leaf_projections" => *r = Arc::new(crate::apart::Leaves(r.clone())),
+            "rewrite_set_comparison" => *r = Arc::new(crate::apart::Compared(r.clone())),
             _ => {}
         }
     }

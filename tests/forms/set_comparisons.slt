@@ -1,0 +1,183 @@
+# `>= ALL`, `> ANY` and their kin over a subquery (`apart::Compared`): Postgres 16's answers. A subquery of the same table
+# gives a column of the outer one's name, and each row was compared with itself.
+statement ok
+CREATE TABLE p (id INT, dept TEXT, pay INT)
+
+statement ok
+INSERT INTO p VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 30), (4, 'b', 30)
+
+statement ok
+CREATE TABLE pn (id INT, dept TEXT, pay INT)
+
+statement ok
+INSERT INTO pn VALUES (1, 'a', 10), (2, 'a', NULL), (3, 'b', 30)
+
+query II
+SELECT id, pay FROM p WHERE pay >= ALL (SELECT pay FROM p) ORDER BY id
+----
+3 30
+4 30
+
+query I
+SELECT id FROM p WHERE pay > ANY (SELECT pay FROM p) ORDER BY id
+----
+2
+3
+4
+
+query I
+SELECT id FROM p WHERE pay > SOME (SELECT pay FROM p) ORDER BY id
+----
+2
+3
+4
+
+query I
+SELECT id FROM p WHERE pay = ALL (SELECT pay FROM p) ORDER BY id
+----
+
+query I
+SELECT id FROM p WHERE pay <> ALL (SELECT pay FROM p) ORDER BY id
+----
+
+query I
+SELECT id FROM p WHERE pay <> ANY (SELECT pay FROM p) ORDER BY id
+----
+1
+2
+3
+4
+
+query I
+SELECT id FROM p WHERE pay > ALL (SELECT pay FROM p WHERE dept = 'a') ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM p WHERE pay + 10 IN (SELECT pay FROM p) ORDER BY id
+----
+1
+2
+
+# Beside `=`, IN, and a correlated subquery of the same table under a name of its own or without one.
+query I
+SELECT id FROM p WHERE pay >= ALL (SELECT p.pay FROM p) AND pay = ANY (SELECT p.pay FROM p) AND pay IN (SELECT pay FROM p) ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM p o WHERE pay > ANY (SELECT pay FROM p WHERE dept = o.dept) ORDER BY id
+----
+2
+
+query I
+SELECT id FROM p WHERE pay > ANY (SELECT q.pay FROM p q WHERE q.dept = p.dept) ORDER BY id
+----
+2
+
+query I
+SELECT id FROM p WHERE pay >= ALL (SELECT pay FROM p WHERE id = ANY (SELECT id FROM p WHERE id < 3)) ORDER BY id
+----
+2
+3
+4
+
+# A NULL among the rows makes the answer NULL where none decides it; no row at all is true for ALL and false for ANY.
+query IBBBB
+SELECT id, pay >= ALL (SELECT pay FROM pn) AS a, pay > ANY (SELECT pay FROM pn) AS b, pay = ANY (SELECT pay FROM pn) AS c, pay <> ALL (SELECT pay FROM pn) AS d FROM pn ORDER BY id
+----
+1 false NULL true false
+2 NULL NULL NULL NULL
+3 NULL true true false
+
+query I
+SELECT id FROM pn WHERE pay >= ALL (SELECT pay FROM pn) ORDER BY id
+----
+
+query I
+SELECT id FROM pn WHERE NOT (pay >= ALL (SELECT pay FROM pn)) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM pn WHERE pay >= ALL (SELECT pay FROM pn WHERE pay IS NOT NULL) ORDER BY id
+----
+3
+
+query IBB
+SELECT id, pay > ALL (SELECT pay FROM pn WHERE id = 99) AS a, pay > ANY (SELECT pay FROM pn WHERE id = 99) AS b FROM pn ORDER BY id
+----
+1 true false
+2 true false
+3 true false
+
+# Over a GROUP BY, a WITH, a derived table and a join.
+query TI
+SELECT dept, max(pay) FROM p GROUP BY dept HAVING max(pay) >= ALL (SELECT max(pay) FROM p GROUP BY dept) ORDER BY dept
+----
+b 30
+
+query T
+SELECT dept FROM p GROUP BY dept HAVING sum(pay) > ANY (SELECT sum(pay) FROM p GROUP BY dept) ORDER BY dept
+----
+b
+
+query I
+WITH w AS (SELECT * FROM p) SELECT id FROM w WHERE pay >= ALL (SELECT pay FROM w) ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM (SELECT id, pay FROM p) w WHERE pay >= ALL (SELECT pay FROM (SELECT id, pay FROM p) w) ORDER BY id
+----
+3
+4
+
+query II
+SELECT p.id, pn.id FROM p JOIN pn ON p.id = pn.id WHERE p.pay >= ALL (SELECT p.pay FROM p JOIN pn ON p.id = pn.id) ORDER BY 1
+----
+3 3
+
+# With no name given to it: in a select list, a CASE, a GROUP BY, a FILTER and an ORDER BY.
+query IB
+SELECT id, pay >= ALL (SELECT pay FROM p) FROM p ORDER BY id
+----
+1 false
+2 false
+3 true
+4 true
+
+query T
+SELECT CASE WHEN pay >= ALL (SELECT pay FROM p) THEN 'top' ELSE 'no' END FROM p ORDER BY id
+----
+no
+no
+top
+top
+
+query BI
+SELECT pay >= ALL (SELECT pay FROM p) AS top, count(*) FROM p GROUP BY 1 ORDER BY 1
+----
+false 2
+true 2
+
+query I
+SELECT count(*) FILTER (WHERE pay >= ALL (SELECT pay FROM p)) FROM p
+----
+2
+
+query I
+SELECT id FROM p ORDER BY pay >= ALL (SELECT pay FROM p), id
+----
+1
+2
+3
+4
+
+query BB
+SELECT 30 >= ALL (SELECT pay FROM p), 5 = ANY (SELECT pay FROM p)
+----
+true false
