@@ -235,6 +235,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    answer nobody takes for a second (a portal read in part, a client that stopped reading) lets go of its
    turn (`app::rests`, at `query::give`, the one place a plan waits for its door), and stands in line for
    one again before more of its plan runs: the test is `a_portal_read_in_part_gives_its_turn_to_who_waits`.
+   Its `statement_timeout` doesn't count that time where its client fetches rows a few at a time (`audit::rests`).
    `pondra_queries_running` and `pondra_queries_waiting` count them. `harness.py answers_big`:
    two turns and four slow queries, two at once and the rest refused (53300) or answered after;
    one turn does for a PIVOT, which asks the data first.

@@ -351,7 +351,7 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
         let _turn = quota.turn().await.map_err(|m| E::refusal("53000", m))?; // (insufficient_resources)
         let flag = Arc::new(AtomicBool::new(false)); // (set if the work is dropped first: a timeout drops it, inside the timeout)
         match quota.timeout {
-            Some(t) => crate::landing::unless(crate::landing::Landing::inside(), Box::pin(stoppable(flag, f)), tokio::time::sleep(t)).await.unwrap_or_else(|| Err(E::refusal("57014", timed_out(&quota, t)))),
+            Some(t) => crate::landing::unless(crate::landing::Landing::inside(), Box::pin(stoppable(flag, f)), past(t)).await.unwrap_or_else(|| Err(E::refusal("57014", timed_out(&quota, t)))),
             None => stoppable(flag, f).await,
         }
     }))))))
@@ -381,6 +381,53 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     }
     crate::history::ended(app, by, class, sql, outcome, message, took, note); // (`pondra.history`)
     out
+}
+
+tokio::task_local! {
+    /// How long the statement this task runs has rested (`rests`), where its client asks for its rows a few at a time (`fetched`).
+    static RESTED: Arc<Rested>;
+}
+
+/// The time a statement's client took from the rows it asked for to asking for more: in all, and since when it does now.
+#[derive(Default)]
+struct Rested(std::sync::Mutex<(Duration, Option<Instant>)>);
+
+impl Rested {
+    fn all(&self) -> std::sync::MutexGuard<'_, (Duration, Option<Instant>)> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
+
+    fn so_far(&self) -> Duration {
+        let (before, since) = *self.all();
+        before + since.map_or(Duration::ZERO, |at| at.elapsed())
+    }
+}
+
+/// `statement`, whose client asks for its rows a few at a time (an Execute with a limit: JDBC's fetchSize): what it does
+/// between two of its asks is no time of the statement's, whose timeout stops what runs too long. Postgres's timer ends
+/// with each of them. A client that asks for every row and reads slowly has its reading counted, there and here.
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (the Postgres door's)
+pub fn fetched<F: Future>(statement: F) -> impl Future<Output = F::Output> { RESTED.scope(Default::default(), statement) }
+
+/// `wait`, for the client of the statement this task runs to take more of its answer: no time of a `fetched` one's.
+pub async fn rests<T>(wait: impl Future<Output = T>) -> T {
+    let Ok(rested) = RESTED.try_with(Arc::clone) else { return wait.await };
+    rested.all().1 = Some(Instant::now());
+    let out = wait.await;
+    let mut all = rested.all();
+    let took = all.1.take().map_or(Duration::ZERO, |at| at.elapsed());
+    all.0 += took;
+    out
+}
+
+/// Ends once a statement that begins now has run for `t`, its timeout: past it, unless it has rested meanwhile (`rests`).
+fn past(t: Duration) -> impl Future<Output = ()> {
+    let (begun, over) = (Instant::now(), tokio::time::sleep(t));
+    async move {
+        over.await;
+        let Ok(rested) = RESTED.try_with(Arc::clone) else { return };
+        while let Some(left) = (t + rested.so_far()).checked_sub(begun.elapsed()).filter(|left| !left.is_zero()) {
+            tokio::time::sleep(left.max(Duration::from_millis(100))).await; // (one that rests with little left is looked at no oftener)
+        }
+    }
 }
 
 /// What a statement stopped past its timeout `t` says: Postgres's own words for a session's timeout (a client matches them),

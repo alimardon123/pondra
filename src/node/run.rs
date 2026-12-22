@@ -2040,6 +2040,23 @@ mod tests {
         }
     }
 
+    /// A `statement_timeout` counts what its statement runs, not what a client that reads its portal in parts does between two
+    /// of them, as Postgres's does (it said 57014 of a portal left for longer than that). One that runs on past it is stopped.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_portal_read_in_parts_times_out_only_by_what_it_runs() {
+        let mut wire = Wire::open().await;
+        wire.sql("SET statement_timeout = '2s'").await;
+        half_read(&mut wire).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(rest_of(&mut wire).await, (None, 199_990));
+        wire.holds([
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+            (vec![parse("", "SELECT pg_sleep(60)", &[]), bind("", ""), execute("", 1), SYNC], "1, 2, E 57014, Z I"),
+        ]).await;
+        wire.close();
+    }
+
     /// What can't be followed (a message of a kind there is none of, a length no message has) ends its connection, and its
     /// transaction with it: a row that one had locked is another's to write.
     #[cfg(unix)]

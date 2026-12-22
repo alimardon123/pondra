@@ -92,7 +92,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::new(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::new(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default(), fetched: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Pg(backend, startup, self.cancel.clone()), session))
     }
@@ -168,6 +168,7 @@ struct Backend {
     marks: std::sync::atomic::AtomicUsize, // (the savepoints its transaction has, as its last word left them: `after_word`)
     under: std::sync::Mutex<std::collections::HashMap<String, usize>>, // (the portals made since a savepoint, each with how many there were: a ROLLBACK TO ends them. Empty where `marks` is 0)
     landing: std::sync::Mutex<Arc<crate::landing::Landing>>, // (its running statement's commits on their way, which a cancel request waits for: `messages::unless`)
+    fetched: std::sync::atomic::AtomicBool, // (the statement about to run is one whose client asks for its rows a few at a time: `audit::fetched`)
     stored: std::sync::atomic::AtomicBool, // (pgwire's store ever held a statement or a portal of its: a client that sends only Queries takes none of the store's locks)
 }
 
@@ -1101,7 +1102,10 @@ impl Backend {
         let answered = Box::pin(self.run(user, sql, values, format));
         let run = async { crate::panics::door(&self.app.lake.node, answered).await.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))) };
         let by = self.who();
-        crate::audit::statement(&self.app, Some(&by), sql, run).await
+        match self.fetched.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            false => crate::audit::statement(&self.app, Some(&by), sql, run).await,
+            true => crate::audit::fetched(Box::pin(crate::audit::statement(&self.app, Some(&by), sql, run))).await,
+        }
     }
 
     /// Whoever signed in on this connection (nobody, before).
@@ -2920,7 +2924,7 @@ impl ExtendedQueryHandler for Backend {
         Ok(())
     }
 
-    async fn do_query<C>(&self, client: &mut C, portal: &Portal<Self::Statement>, _max_rows: usize) -> PgWireResult<Response>
+    async fn do_query<C>(&self, client: &mut C, portal: &Portal<Self::Statement>, most: usize) -> PgWireResult<Response>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
@@ -2945,6 +2949,7 @@ impl ExtendedQueryHandler for Backend {
             crate::temp::SESSION.scope(self.named(), self.types(&portal.statement, untyped_binary(portal))).await
         });
         let _told = self.telling(statement); // (its rows go as its Describe told them: `as_told`)
+        self.fetched.store(most > 0, std::sync::atomic::Ordering::Relaxed);
         let run = Box::pin(async {
             let values = values_of(portal, inferred.await, false)?;
             match written {

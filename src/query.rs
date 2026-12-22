@@ -2083,9 +2083,9 @@ impl Maker {
 
 /// Gives the door one part, or says why it can't: its client went, or took no part for `patience` (a client that stops
 /// reading would hold the query's memory for ever). A query whose door has two parts to read already waits here, the one
-/// place it does, and rests meanwhile: another takes its turn (`app::rests`), and it stands in line for one before its plan is
-/// asked for more. What it holds then is bounded: those two parts, this one, what its plan's own channels take before they
-/// are full, and the memory its plan reserved.
+/// place it does, and rests meanwhile: another takes its turn (`app::rests`), its timeout waits where its client fetches rows
+/// (`audit::rests`), and it stands in line for a turn before its plan is asked for more. What it holds then is bounded: those
+/// two parts, this one, what its plan's own channels take before they are full, and the memory its plan reserved.
 async fn give(tx: &Feed, piece: Result<crate::answer::Part>, patience: std::time::Duration) -> Result<()> {
     use tokio::sync::mpsc::error::TrySendError;
     let piece = match tx.try_send(piece) {
@@ -2093,7 +2093,7 @@ async fn give(tx: &Feed, piece: Result<crate::answer::Part>, patience: std::time
         Err(TrySendError::Closed(_)) => return Err(gone()),
         Err(TrySendError::Full(piece)) => piece,
     };
-    match tokio::time::timeout(patience, crate::app::rests(tx.send(piece))).await {
+    match crate::audit::rests(tokio::time::timeout(patience, crate::app::rests(tx.send(piece)))).await {
         Ok(Ok(())) => {}
         Ok(Err(_)) => return Err(gone()),
         Err(_) if patience == FORMAT_PATIENCE => return Err(crate::codes::coded("57014", "the client took no piece of the answer for a minute")),
