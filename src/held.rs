@@ -766,12 +766,13 @@ mod tests {
         Ok(())
     }
 
-    /// Nothing after it moves a window: only `few_groups::FewGroups`, which wraps a partial aggregate where it is.
+    /// Nothing after it moves a window: only `few_groups::FewGroups`, which wraps a partial aggregate where it is, and
+    /// `nans::NanBounds`, which marks a scan's filter.
     #[test]
     fn the_window_rule_is_the_last_physical_rule() {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
-        assert_eq!(names[at + 1..], ["few_groups"], "{names:?}");
+        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds"], "{names:?}");
     }
 
     /// DataFusion's own physical rules, plus `LeanSorts` when `lean`, and `Windows` last as `physical_rules` ends
