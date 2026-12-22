@@ -11,3 +11,7 @@ reads them on every form; DuckDB reads each as that file expects.
 - `nested`: structs in a list (their two fields' names swapped), in a map (`a` dropped, another `a` added) and alone (all of
   its fields replaced) since the first file. pyiceberg's Arrow schema makes the lists `LargeList` in the files.
 - `mapped`: a file written without field ids, taken in by the table's name mapping, two nested fields renamed since.
+- `wide`: sixteen columns and more, and a struct whose fields changed after its file was written: one renamed, one no
+  longer required, one added, a struct in it with a field renamed; and a map in it.
+- `upgraded`: made v3 after its first rows (its manifest list by hand: pyiceberg writes no v3), one file of before with no
+  row ids, and a manifest that still lists a deleted file before one whose rows have the ids it would have had.

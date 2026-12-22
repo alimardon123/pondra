@@ -1,6 +1,6 @@
 # Iceberg tables whose reading takes a rule of the spec beyond a plain read, on every form: a partition column no file
-# holds, an equality delete in its own partition, columns matched by field id, structs in lists and maps, and a file
-# written without field ids. The tables and how they were made: tests/fixtures/iceberg-rules (its README).
+# holds, an equality delete in its own partition, columns matched by field id, structs in lists and maps, a file written
+# without field ids, a filter on a struct's changed field in a wide top-N, and row ids after an upgrade to v3. The tables and how they were made: tests/fixtures/iceberg-rules (its README).
 put hive from tests/fixtures/iceberg-rules/hive
 
 put parts from tests/fixtures/iceberg-rules/parts
@@ -10,6 +10,10 @@ put swapped from tests/fixtures/iceberg-rules/swapped
 put nested from tests/fixtures/iceberg-rules/nested
 
 put mapped from tests/fixtures/iceberg-rules/mapped
+
+put wide from tests/fixtures/iceberg-rules/wide
+
+put upgraded from tests/fixtures/iceberg-rules/upgraded
 
 query II
 SELECT id, p FROM iceberg_scan('hive', allow_moved_paths => true) ORDER BY id
@@ -69,3 +73,56 @@ SELECT id, s['xx'], s['y'], ls[1]['x'], ls[1]['yy'], m['k']['x'], m['k']['y'], s
 ----
 1 1 one 2 two 3 three false
 2 NULL NULL NULL NULL NULL NULL true
+
+# (a top-N of sixteen columns or more filters as it reads its file: 12-22 audit H1)
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM iceberg_scan('wide', allow_moved_paths => true) WHERE loc['latitude'] > 40 ORDER BY id LIMIT 10
+----
+1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM iceberg_scan('wide', allow_moved_paths => true) WHERE loc['lon'] > 10 ORDER BY id LIMIT 10
+----
+1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM iceberg_scan('wide', allow_moved_paths => true) WHERE loc['alt'] IS NULL ORDER BY id LIMIT 10
+----
+1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
+2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2
+3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM iceberg_scan('wide', allow_moved_paths => true) WHERE loc['alt'] > 0 ORDER BY id LIMIT 10
+----
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM iceberg_scan('wide', allow_moved_paths => true) WHERE loc['at']['tz'] = 'CET' AND c2 > 1 ORDER BY id LIMIT 10
+----
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM iceberg_scan('wide', allow_moved_paths => true) WHERE loc['tags']['k'] = 2 ORDER BY id LIMIT 10
+----
+3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4
+
+query IRRTI
+SELECT id, loc['latitude'], loc.lon, loc.at.tz, loc['tags']['k'] FROM iceberg_scan('wide', allow_moved_paths => true) ORDER BY id
+----
+1 52.5 13.4 CET 1
+2 NULL NULL NULL NULL
+3 -33.9 151.2 AEST 2
+4 48.9 2.4 CET 2
+
+query III
+SELECT id, _row_id, _last_updated_sequence_number FROM iceberg_scan('upgraded', allow_moved_paths => true) ORDER BY id
+----
+3 10 3
+4 11 3
+5 12 3
+6 13 4
+7 NULL NULL

@@ -5,13 +5,14 @@ it writes no equality deletes): tests/forms/iceberg_rules.slt reads them on ever
 import json, os, shutil, sys, time, uuid
 import pyarrow as pa, pyarrow.parquet as pq
 from pyiceberg import manifest as M
+from pyiceberg.avro.file import AvroOutputFile
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import Record
-from pyiceberg.types import IntegerType, ListType, LongType, MapType, NestedField, StringType, StructType
+from pyiceberg.types import DoubleType, IntegerType, ListType, LongType, MapType, NestedField, StringType, StructType
 
 w = sys.argv[1]
 os.makedirs(w + "/tables")
@@ -135,8 +136,44 @@ pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64()), "s": pa.array([{"x"
 t.add_files([f"file://{w}/wh/n/mapped/data/raw.parquet"])
 change(t, lambda u: u.rename_column("s.x", "xx"), lambda u: u.rename_column("ls.element.y", "yy"))
 
+# Sixteen columns and more (a top-N of it filters as it decodes), and a struct whose fields changed after its file was
+# written: one renamed, one no longer required, one added, a struct in it with a field renamed, and a map.
+t = table("wide", o(1, "id", LongType()), *(o(i, f"c{i}", IntegerType()) for i in range(2, 17)),
+          o(17, "loc", StructType(o(20, "lat", DoubleType()), NestedField(21, "lon", DoubleType(), required=True), o(22, "at", StructType(o(23, "zone", StringType()))), o(24, "tags", MapType(25, StringType(), 26, IntegerType(), value_required=False)))))
+place = lambda lat, lon, zone, k: {"lat": lat, "lon": lon, "at": {"zone": zone}, "tags": [("k", k)]}
+t.append(pa.Table.from_pylist([{"id": i, **{f"c{n}": i for n in range(2, 17)}, "loc": loc} for i, loc in enumerate([place(52.5, 13.4, "CET", 1), None, place(-33.9, 151.2, "AEST", 2), place(48.9, 2.4, "CET", 2)], 1)], schema=t.schema().as_arrow()))
+change(t, lambda u: u.rename_column("loc.lat", "latitude"), lambda u: u.make_column_optional("loc.lon"), lambda u: u.add_column(("loc", "alt"), DoubleType()), lambda u: u.rename_column("loc.at.zone", "tz"))
+
+# A table made v3 after its first rows (pyiceberg writes no v3: its manifest list by hand): id 7's file is of a manifest with
+# no first row id, from before; ids 1 and 2's was deleted, its entry still in the manifest of ids 3 to 5's, whose first row
+# id is 10; id 6's manifest has 13.
+t = table("upgraded", abc[0], rows=[[{"id": i} for i in ids] for ids in ((7,), (1, 2), (3, 4, 5), (6,))])
+md, snap = t.metadata, t.metadata.current_snapshot()
+manifests = {f.data_file.record_count if f.data_file.record_count > 1 else m.sequence_number * 10: (m, f) for m in snap.manifests(IO) for f in m.fetch_manifest_entry(IO)}
+
+
+def of_entries(sequence, *entries):
+    with M.ManifestWriterV2(md.specs()[0], md.schema(), IO.new_output(f"{md.location}/metadata/{uuid.uuid4()}-m0.avro"), snap.snapshot_id, "deflate") as mw:
+        for status, e in entries:
+            mw.add_entry(M.ManifestEntry.from_args(status=status, snapshot_id=e.snapshot_id, sequence_number=e.sequence_number, file_sequence_number=e.sequence_number, data_file=e.data_file))
+    m = mw.to_manifest_file()
+    m.sequence_number = sequence
+    return m
+
+
+kept = of_entries(4, (M.ManifestEntryStatus.DELETED, manifests[2][1]), (M.ManifestEntryStatus.EXISTING, manifests[3][1]))
+listed = [(manifests[10][0], None), (kept, 10), (manifests[40][0], 13)]
+v3 = Schema(*M.MANIFEST_LIST_FILE_SCHEMAS[2].fields, o(520, "first_row_id", LongType()))
+lp = f"{md.location}/metadata/snap-{snap.snapshot_id}-1-{uuid.uuid4()}.avro"
+with AvroOutputFile(IO.new_output(lp), v3, "manifest_file", metadata={"format-version": "3"}) as out:
+    out.write_block([Record(*(getattr(m, f.name) for f in v3.fields[:-1]), first) for m, first in listed])
+meta = json.load(open(t.metadata_location.replace("file://", "")))
+meta.update({"format-version": 3, "next-row-id": 14})
+next(s for s in meta["snapshots"] if s["snapshot-id"] == snap.snapshot_id).update({"manifest-list": lp, "first-row-id": 10, "added-rows": 1})
+write("upgraded", (meta, t.metadata_location.replace("file://", "").replace("/00004-", "/00005-")))
+
 # Each table with its newest metadata file alone, and what its snapshot names.
-for name in ("hive", "parts", "swapped", "nested", "mapped"):
+for name in ("hive", "parts", "swapped", "nested", "mapped", "wide", "upgraded"):
     at = latest.get(name) or cat.load_table("n." + name).metadata_location.replace("file://", "")
     meta = json.load(open(at))
     snap = next(s for s in meta["snapshots"] if s["snapshot-id"] == meta["current-snapshot-id"])
