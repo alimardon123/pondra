@@ -2124,3 +2124,60 @@ DROP TABLE lo
 
 statement ok
 DROP TABLE lu
+
+# a constant beside a subquery with a NULL among its rows
+statement ok
+CREATE TABLE cin (k INT, f DOUBLE PRECISION)
+
+statement ok
+INSERT INTO cin VALUES (1, 2), (2, NULL), (3, 5)
+
+query I
+SELECT k FROM cin WHERE 1 NOT IN (SELECT f FROM cin) ORDER BY k
+----
+
+query I
+SELECT k FROM cin WHERE NOT 1 IN (SELECT f FROM cin) ORDER BY k
+----
+
+query I
+SELECT k FROM cin WHERE 1 NOT IN (SELECT f FROM cin WHERE f IS NOT NULL) ORDER BY k
+----
+1
+2
+3
+
+query I
+SELECT k FROM cin WHERE 2 NOT IN (SELECT f FROM cin) ORDER BY k
+----
+
+query I
+SELECT k FROM cin WHERE NULL::int NOT IN (SELECT f FROM cin) ORDER BY k
+----
+
+query I
+SELECT k FROM cin WHERE NULL::int NOT IN (SELECT f FROM cin WHERE k > 9) ORDER BY k
+----
+1
+2
+3
+
+query I
+SELECT k FROM cin WHERE 2 IN (SELECT f FROM cin) AND k > 1 ORDER BY k
+----
+2
+3
+
+query I
+SELECT c.k FROM cin c WHERE 1 NOT IN (SELECT a.f FROM cin a WHERE a.k = c.k) ORDER BY c.k
+----
+1
+3
+
+query I
+SELECT count(*) AS n FROM cin WHERE k > 1 AND 1 NOT IN (SELECT f FROM cin)
+----
+0
+
+statement ok
+DROP TABLE cin
