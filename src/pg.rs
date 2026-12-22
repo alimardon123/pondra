@@ -3727,14 +3727,15 @@ impl Backend {
             true => nulled(sql),
             false => bound(sql, values).map_err(self.err())?,
         };
-        let schema = match crate::statement::described_here(&self.app, &probe, &self.scope()).await.map_err(self.err())? {
+        // (planned as the statement the client sent: a refusal names the columns that one names, `script::asked`)
+        let schema = match crate::authored::door(client, crate::statement::described_here(&self.app, &probe, &self.scope())).await.map_err(self.err())? {
             // (FETCH's columns are its cursor's, which a DECLARE may change: asked each time)
             Described::Cursor(columns) => return Ok((columns.map_or(vec![], |s| described(&s, &[], format)), Columns::Each)),
             Described::Count | Described::Nothing | Described::Runs => return Ok((vec![], Columns::None)), // (a transaction's word sends none)
             Described::Said(schema) | Described::Rows(schema) => schema,
             Described::Query(text) => {
                 let text = crate::sys::planned(&text).map_err(self.err())?;
-                let ctx = self.session(&text, "").await?;
+                let ctx = crate::authored::door(client, self.session(&text, "")).await?;
                 match planned_schema(&ctx, &text).await {
                     Ok(schema) => schema,
                     Err(e) => {

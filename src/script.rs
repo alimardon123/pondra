@@ -546,6 +546,10 @@ pub async fn unshown<T>(go: impl std::future::Future<Output = T>) -> T { UNSHOWN
 
 fn quoted() -> bool { UNSHOWN.try_with(|_| ()).is_err() }
 
+/// The statement being run as whoever runs it wrote it (`authored::text`), whose names they know already: none of a text made
+/// from it, whose passes wrote every column a `*` stands for, nor of a procedure's they aren't shown (`unshown`).
+pub(crate) fn asked() -> std::sync::Arc<str> { crate::authored::text().filter(|_| quoted()).unwrap_or_else(|| std::sync::Arc::from("")) }
+
 /// The `i`th statement, as an error names it: its number and its first 80 characters (its number alone inside `unshown`).
 fn statement(i: usize, s: &str) -> String { if quoted() { format!("statement {}: {}", i + 1, short(s)) } else { format!("statement {}", i + 1) } }
 

@@ -770,7 +770,8 @@ fn across(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, l
 /// A table as a user granted some of it reads it (`users.rs`): planned as the table is, so that a statement naming a
 /// column it may not read is refused for that column, not told it isn't there; a scan of such a column is refused, the
 /// columns its filters use included, and every scan, if it may read none (or `why` not). The refusal names the columns
-/// the statement (`asked`) names itself: of `SELECT *` none, for they may be ones it is shown nowhere, as Postgres names
+/// its asker named (`asked`: the statement as they wrote it, `script::asked`): of `SELECT *` none, nor those a pass wrote
+/// where `to_json(t)`, `COLUMNS('…')` or an UPDATE stood, for they may be ones it is shown nowhere, as Postgres names
 /// none. `shown`: as a statement that shows its columns sees it (DESCRIBE, SHOW COLUMNS, `information_schema`: `shown`),
 /// with only the columns it may read.
 #[derive(Debug, Clone)]
@@ -843,12 +844,7 @@ impl Guarded {
     /// projection if so; refused as `SELECT` of the columns it may not read if not. Asked as a plan is run (`scan`) and as
     /// it is only described (`described`), so describing a query is refused as running it is.
     fn checked(&self, projection: Option<&Vec<usize>>, filters: &[Expr]) -> datafusion::error::Result<Option<Vec<usize>>> {
-        let denied = |not: &[String]| {
-            let named: Vec<&str> = not.iter().filter(|c| names_column(&self.asked, c)).map(String::as_str).collect(); // (the ones it asked for by name)
-            let what = if named.is_empty() { String::new() } else { format!(" ({})", named.join(", ")) };
-            datafusion::error::DataFusionError::Plan(self.why.clone().unwrap_or_else(|| format!("permission denied: SELECT{what} on {} (GRANT SELECT ON {} TO …)", self.name, self.name)))
-        };
-        let Some(columns) = &self.columns else { return Err(denied(&[])) };
+        let Some(columns) = &self.columns else { return Err(self.denied(&[])) };
         // (shown: its columns are the ones it may read, by place; the inner table's by name)
         let shown;
         let projection = match self.shown {
@@ -858,7 +854,7 @@ impl Guarded {
                 // (a statement that also lists columns, reading every column it may read of a table that has more: `SELECT *`
                 // as far as this can tell, refused as it is anywhere else, never answered with fewer columns)
                 if places.len() == these.fields().len() && these.fields().len() < all.fields().len() {
-                    return Err(denied(&[]));
+                    return Err(self.denied(&[]));
                 }
                 shown = places.iter().map(|&i| all.index_of(these.field(i).name())).collect::<std::result::Result<Vec<usize>, _>>()?;
                 Some(&shown)
@@ -877,10 +873,17 @@ impl Guarded {
             not.sort();
             not.dedup();
             if !not.is_empty() {
-                return Err(denied(&not));
+                return Err(self.denied(&not));
             }
         }
         Ok(projection)
+    }
+
+    /// The refusal of a read of the columns `not`, naming those its asker named.
+    fn denied(&self, not: &[String]) -> datafusion::error::DataFusionError {
+        let named: Vec<&str> = not.iter().filter(|c| names_column(&self.asked, c)).map(String::as_str).collect();
+        let what = if named.is_empty() { String::new() } else { format!(" ({})", named.join(", ")) };
+        datafusion::error::DataFusionError::Plan(self.why.clone().unwrap_or_else(|| format!("permission denied: SELECT{what} on {} (GRANT SELECT ON {} TO …)", self.name, self.name)))
     }
 }
 
@@ -2463,7 +2466,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     ctx.state_ref().write().config_mut().set_extension(Arc::new(reading)); // (held by the session, and by every task planned from it)
     crate::hot::Seen::onto(&ctx); // (its scans of a file read it alike, from memory or not)
     scope.onto(&ctx); // (whose it is, for everything planned in it: `Scope::of_session`)
-    let asked: Arc<str> = Arc::from(if scope.whole() { "" } else { sql }); // (what a refusal of a column may name: `Guarded`)
+    let asked = if scope.whole() { Arc::from("") } else { crate::script::asked() }; // (what a refusal of a column may name: `Guarded`)
     let mut temps = crate::temp::views(sql); // (the session's own: over the lake's of the same name)
     for (_, v) in temps.iter_mut() {
         let expanded = crate::routines::expand_temp_view(lake, v, scope).await?; // (read as a stored view is: the door's rewrites, with the tables' types now; the text was kept as written)
