@@ -1339,7 +1339,12 @@ pub fn fixed_name(t: &DataType, fixed: bool) -> String {
 /// `t` without its nested fields' metadata (Parquet's field ids: an Iceberg struct's, map's), which a type's text can't
 /// say: Arrow's parser reads none back (`dtype`), and a table whose column's type it named was unreadable, every column of it.
 fn unmarked(t: &DataType) -> DataType {
-    let field = |f: &Arc<Field>| Arc::new(Field::new(f.name(), unmarked(f.data_type()), f.is_nullable()));
+    renamed(t, &|n| n.to_string())
+}
+
+/// `t` with each nested field's name as `name` gives it (`unmarked`'s walk: the same types, NULLs and nesting).
+fn renamed(t: &DataType, name: &dyn Fn(&str) -> String) -> DataType {
+    let field = |f: &Arc<Field>| Arc::new(Field::new(name(f.name()), renamed(f.data_type(), name), f.is_nullable()));
     match t {
         DataType::Struct(fs) => DataType::Struct(fs.iter().map(field).collect()),
         DataType::List(f) => DataType::List(field(f)),
@@ -1477,9 +1482,32 @@ pub fn dtype(t: &str) -> Result<DataType> {
         Some(item) => DataType::List(Arc::new(Field::new("item", dtype(item)?, true))),
         None => match t.to_uppercase().as_str() {
             "VARIANT" | "JSON" => DataType::Utf8,
+            _ if t.contains('\\') => escaped(t).ok_or_else(|| anyhow::anyhow!("unknown column type {t}"))?,
             _ => t.parse::<DataType>().map_err(|e| anyhow::anyhow!("unknown column type {t}: {e}"))?,
         },
     })
+}
+
+/// `dtype` of a text with a backslash in it. Arrow writes a nested field's name with Rust's escapes and its parser undoes none of
+/// them, so they are undone first, a quote and a backslash as marks (noncharacters, which a name's text has only escaped) put back once it is read.
+fn escaped(t: &str) -> Option<DataType> {
+    const QUOTE: char = '\u{fdd0}'; const SLASH: char = '\u{fdd1}';
+    let (mut text, mut chars) = (String::with_capacity(t.len()), t.chars());
+    while let Some(c) = chars.next() {
+        text.push(match c {
+            '\\' => match chars.next()? {
+                '"' => QUOTE, '\\' => SLASH,
+                'n' => '\n', 'r' => '\r', 't' => '\t', '0' => '\0',
+                'u' => {
+                    let hex: String = chars.by_ref().skip(1).take_while(|c| *c != '}').collect(); // (`{301}`)
+                    char::from_u32(u32::from_str_radix(&hex, 16).ok()?).filter(|c| ![QUOTE, SLASH].contains(c))?
+                }
+                c => c,
+            },
+            c => c,
+        });
+    }
+    Some(renamed(&text.parse::<DataType>().ok()?, &|n| n.replace(QUOTE, "\"").replace(SLASH, "\\")))
 }
 
 /// The element type a list column's stored type names: `T` of `T[]`, and of a fixed-size list
@@ -1487,7 +1515,7 @@ pub fn dtype(t: &str) -> Result<DataType> {
 pub fn list_item(t: &str) -> Option<String> {
     match t.strip_suffix("[]") {
         Some(item) => Some(item.to_string()),
-        None if t.starts_with("FixedSizeList(") => match t.parse() {
+        None if t.starts_with("FixedSizeList(") => match dtype(t) {
             Ok(DataType::FixedSizeList(f, _)) => Some(f.data_type().to_string()),
             _ => None,
         },
@@ -1975,6 +2003,20 @@ mod tests {
         assert_eq!(Status { said: said(4), rows: Some(10), ..Default::default() }.written(), Some(4), "a write's count first");
         assert_eq!(Status { said: Some(j!({"job": "x"})), ..Default::default() }.written(), None, "said, but no rows");
         assert_eq!(Status::default().written(), None, "a query, a CALL");
+    }
+
+    /// A field's name with a quote or a backslash in it reads back as it was (`escaped`): Arrow writes the name with Rust's
+    /// escapes, and every type that holds it reads back as the type it was.
+    #[test]
+    fn a_field_name_with_a_quote_or_a_backslash_reads_back() {
+        for name in ["q\"t", "a\\b", "\\", "ends\\", "\\\"", "x'y", "a, b): c", "a\tb", "a\nb", "a\0b", "é", "\"\u{301}x\""] {
+            let inner = DataType::Struct(Fields::from(vec![Field::new(name, DataType::Int64, true), Field::new("b", DataType::Struct(Fields::from(vec![Field::new(name, DataType::Utf8, true)])), true)]));
+            let list = DataType::List(Arc::new(Field::new("item", inner.clone(), true)));
+            let entries = Field::new("key_value", DataType::Struct(Fields::from(vec![Field::new("key", DataType::Utf8, false), Field::new("value", inner.clone(), true)])), false);
+            for t in [inner.clone(), list, DataType::Map(Arc::new(entries), false)] {
+                assert_eq!(dtype(&type_name(&t)).unwrap(), t, "{name:?}: {}", type_name(&t));
+            }
+        }
     }
 
     /// A nested field's metadata (an Iceberg struct's and map's field ids, as Parquet carries them) is left out of a type's
