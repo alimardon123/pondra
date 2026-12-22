@@ -20,6 +20,7 @@ use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast::{self, Expr, SelectItem, Statement};
 use serde_json::Value;
+use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
@@ -52,7 +53,19 @@ struct Kept {
 tokio::task_local! {
     /// Where the write being run keeps its rows (`wrote`), while a RETURNING waits for them.
     static KEPT: Arc<Mutex<Option<Kept>>>;
+    /// What the client of a prepared write was told its RETURNING answers (`promised`).
+    static PROMISED: Promise;
 }
+
+/// Are the columns a RETURNING would answer those its client was told?
+pub type Promise = Arc<dyn Fn(&Schema) -> bool + Send + Sync>;
+
+/// Runs `go`, a prepared write whose client was told its RETURNING's columns: one that would answer others now (its table
+/// altered since) is refused before it writes anything.
+pub fn promised<F: Future>(told: Promise, go: F) -> impl Future<Output = F::Output> { PROMISED.scope(told, go) }
+
+/// The refusal of a prepared statement whose columns changed since its client was told them, in Postgres's words.
+pub fn changed() -> anyhow::Error { crate::codes::coded("0A000", "cached plan must not change result type") }
 
 /// Does a RETURNING wait for the rows of the write being run? (An INSERT then goes through the log: `write::run_listed`.)
 pub fn asked() -> bool { KEPT.try_with(|_| ()).is_ok() }
@@ -147,7 +160,10 @@ pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Princi
     crate::rights::may_write(by, &stmt)?;
     let (table, shown) = target(app, r, &stmt).await?;
     let items = r.items();
-    answer(app, &items, RecordBatch::new_empty(shown.clone()), &by.scope).await?; // (a wrong item refuses the write, as Postgres refuses it)
+    let empty = answer(app, &items, RecordBatch::new_empty(shown.clone()), &by.scope).await?; // (a wrong item refuses the write, as Postgres refuses it)
+    if PROMISED.try_with(|told| !told(&empty.schema())).unwrap_or(false) {
+        return Err(changed());
+    }
     crate::rights::may_via(by, crate::rights::Action::SelectAll, crate::rights::Object::Table(&table), crate::rights::Via::Sql)?; // (RETURNING reads the rows it wrote: SELECT on every column, as Postgres asks; as SQL's own write, which MAX_ROWS doesn't refuse as a stream: `rights::uncut`)
     let kept = Arc::new(Mutex::new(None));
     let out = KEPT.scope(kept.clone(), write(app, r, &table, stmt, job.clone(), files, by)).await?;

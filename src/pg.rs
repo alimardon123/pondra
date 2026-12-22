@@ -15,7 +15,7 @@ use crate::answer::Kind;
 use crate::app::App;
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Fields, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, IntervalMonthDayNanoType, IntervalUnit, Schema, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, CastKind, ExactNumberInfo, Expr, UnaryOperator, Value};
@@ -31,10 +31,10 @@ use pgwire::api::store::{Entry, PortalStore};
 use pgwire::api::{ClientInfo, ClientPortalStore, ConnectionManager, PgWireServerHandlers, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::{CopyData, CopyDone, CopyFail};
-use pgwire::messages::extendedquery::{Bind, BindComplete, Describe, Execute, Parse, ParseComplete, TARGET_TYPE_BYTE_PORTAL};
+use pgwire::messages::extendedquery::{Bind, BindComplete, Describe, Execute, Parse, ParseComplete, TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT};
 use pgwire::messages::simplequery::Query;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
-use pgwire::messages::data::RowDescription;
+use pgwire::messages::data::{NoData, ParameterDescription, RowDescription};
 use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -91,7 +91,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), in_turn: Default::default(), taken: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), in_turn: Default::default(), running: Default::default(), taken: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
     }
@@ -159,6 +159,7 @@ struct Backend {
     ended: std::sync::Mutex<Option<crate::answer::Ended>>, // (the End of the answer `told` just gave as it is made: what its statement said after its rows, `rows_out`)
     late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers pgwire writes a few rows an Execute: written once their rows are, `on_execute`)
     in_turn: InTurn, // (the tags of a simple query's answers pgwire writes in turn: `Corked::retag`)
+    running: std::sync::Mutex<Option<Arc<Found>>>, // (what a Describe found of the prepared statement running, where it told its client its columns: `Told`)
     taken: std::sync::Mutex<Option<crate::node_state::Busy>>, // (a statement taken during a stop holds its count until its message's answer is written: `Answered`, ADR-079)
 }
 
@@ -166,6 +167,14 @@ struct Backend {
 struct Answered<'a>(&'a std::sync::Mutex<Option<crate::node_state::Busy>>);
 
 impl Drop for Answered<'_> {
+    fn drop(&mut self) { self.0.lock().unwrap().take(); }
+}
+
+/// Lets go of the prepared statement running (`Backend::running`) once its run is over, however it ends: the next statement on
+/// the connection has its own, or none.
+struct Told<'a>(&'a std::sync::Mutex<Option<Arc<Found>>>);
+
+impl Drop for Told<'_> {
     fn drop(&mut self) { self.0.lock().unwrap().take(); }
 }
 
@@ -699,6 +708,12 @@ impl Backend {
         let how = crate::statement::How { read: Some(!as_sent), placed, ..crate::statement::How::NONE };
         let req = crate::routines::Request { sql: text, params: values.clone(), ..Default::default() };
         let run = crate::statement::run(&self.app, req, how, who, crate::answer::Takes::KeptRows);
+        // (a prepared write's RETURNING answers the columns its client was told, or writes nothing: `returning::promised`)
+        let promise = self.running.lock().unwrap().clone().filter(|_| crate::statement::writes_rows(sql));
+        let run = match promise {
+            Some(found) => futures::future::Either::Left(crate::returning::promised(Arc::new(move |now| found.answers(now)), run)),
+            None => futures::future::Either::Right(run),
+        };
         let spotted = |e: anyhow::Error| {
             let at = crate::codes::at(&e).filter(|_| as_sent);
             positioned(err(e), |_| at)
@@ -755,7 +770,7 @@ impl Backend {
             None => schema,
         };
         let shape = self.shape_of(sql).await;
-        let schema = crate::pg_types::typed(&schema, &shape);
+        let schema = self.as_told(crate::pg_types::typed(&schema, &shape));
         let mut answer = rows(&schema, batches, format)?;
         if let Some(prefix) = rows_tag(status.kind.as_ref()) {
             answer.command_tag = prefix;
@@ -767,6 +782,20 @@ impl Backend {
             *self.ended.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(Some(kept))));
         }
         Ok(Response::Query(answer))
+    }
+
+    /// The columns an answer of `schema`'s goes out as: its own, or those a Describe told the client of the prepared
+    /// statement running, where they differ. The client reads the rows by those (an Execute sends none), so each value is
+    /// cast to its column's (`each_row`); whether the statement still answers them is `answered`'s to say, before a row goes.
+    fn as_told(&self, schema: Arc<Schema>) -> Arc<Schema> {
+        let running = self.running.lock().unwrap();
+        let Some((found, told)) = running.as_ref().and_then(|found| Some((found, found.told()?))).filter(|(_, told)| !alike(told, &schema)) else { return schema };
+        *found.sent.lock().unwrap() = Some(schema.clone());
+        if told.fields().len() != schema.fields().len() {
+            return schema; // (`answered` refuses it)
+        }
+        let fields = told.fields().iter().zip(schema.fields()).map(|(told, own)| if typed_as(told) == typed_as(own) { own.clone() } else { told.clone() });
+        Arc::new(Schema::new(fields.collect::<Fields>())) // (one of the same type keeps its own Arrow type: a numeric its scale)
     }
 
     /// The Postgres types of `sql`'s rows as the client wrote it (its uuids, enums and names, which the plan's Arrow types
@@ -853,7 +882,7 @@ impl Backend {
     /// them, typed by the statement's columns (`shape_of`). One whose statement fails after its rows ends with that
     /// error, an ErrorResponse after them, never as if whole; a suspended portal holds it between Executes.
     fn streamed(&self, answer: crate::answer::Answer, shape: &crate::pg_types::Shape, format: &Format) -> (QueryResponse, crate::answer::Ended) {
-        let schema = crate::pg_types::typed(&answer.schema, shape);
+        let schema = self.as_told(crate::pg_types::typed(&answer.schema, shape));
         let (info, types) = fields(&schema, &|i| format.format_for(i));
         let (each, marked, failed) = (info.clone(), schema.fields().clone(), self.err());
         let ended = crate::answer::Ended::default();
@@ -1472,7 +1501,8 @@ fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: im
         Some(show) if *t == DataType::Utf8 => show(c),
         // (a value as kept, as every door sends it: a `varchar(n)` row written before writes cut trailing spaces to `n` is sent
         // as written, not cut here alone. 12-11 audit L6)
-        _ => cast(c, t).map_err(anyhow::Error::from),
+        // (a value past the type its Describe told is refused, never sent as NULL: `as_told`)
+        _ => cast_with_options(c, t, &CastOptions { safe: false, ..Default::default() }).map_err(|e| crate::casts::number_refusal(t, e).into()),
     };
     match b.columns().iter().zip(fields.iter().zip(types)).map(sent).collect::<anyhow::Result<Vec<_>>>() {
         Ok(cols) => (0..b.num_rows()).map(|i| row(&cols, i)).collect(),
@@ -1530,7 +1560,7 @@ pub(crate) fn pg_type(t: &DataType, format: FieldFormat) -> (Type, DataType) {
         DataType::Float64 => (Type::FLOAT8, DataType::Float64),
         DataType::Decimal128(..) => (Type::NUMERIC, t.clone()), // (`Numeric`: text or binary)
         DataType::Decimal256(..) if format == FieldFormat::Text => (Type::NUMERIC, DataType::Utf8),
-        DataType::Decimal256(..) => (Type::FLOAT8, DataType::Float64),
+        DataType::Decimal256(..) => (Type::NUMERIC, t.clone()), // (as a Describe, which knows no format yet, says it)
         DataType::Date32 | DataType::Date64 => (Type::DATE, DataType::Date32),
         DataType::Time32(_) | DataType::Time64(_) => (Type::TIME, DataType::Time64(TimeUnit::Microsecond)), // (`time`, as `micros_time` gives it)
         DataType::Interval(_) => (Type::INTERVAL, DataType::Interval(IntervalUnit::MonthDayNano)), // (`PgInterval`: Postgres's text and binary)
@@ -1554,6 +1584,7 @@ pub(crate) fn pg_type(t: &DataType, format: FieldFormat) -> (Type, DataType) {
                 _ => (Type::VARCHAR, DataType::Utf8),
             }
         }
+        DataType::Null => (Type::TEXT, DataType::Utf8), // (`SELECT NULL`, or a parameter nothing types: text, as Postgres has it)
         _ => (Type::VARCHAR, DataType::Utf8),
     }
 }
@@ -1594,6 +1625,7 @@ macro_rules! encode {
                 _ => row.encode_field(&None::<i32>),
             },
             DataType::Decimal128(..) => row.encode_field(&Numeric(c.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>().value_as_string(i))),
+            DataType::Decimal256(..) => row.encode_field(&Numeric(c.as_primitive::<datafusion::arrow::datatypes::Decimal256Type>().value_as_string(i))),
             _ => row.encode_field(&c.as_string::<i32>().value(i)),
         }
     }};
@@ -2120,8 +2152,56 @@ struct Found {
     /// the statement's whatever its values (its text, its types). A portal's own texts are kept in a context inside this
     /// one (`Prepared::context`), so its bound text a Describe of it planned is not parsed again to run.
     context: Arc<crate::context::Context>,
-    types: tokio::sync::OnceCell<Vec<Type>>, // ($1, $2…: `param_types`, the first time they are asked for)
+    params: tokio::sync::OnceCell<Params>, // ($1, $2…: `param_types`, the first time they are asked for)
+    /// A row write's as a Bind of texts takes them before any Describe, unplanned (`Backend::types`).
+    unplanned: tokio::sync::OnceCell<Params>,
     columns: std::sync::Mutex<Columns>,
+    /// The columns its run answered, where they aren't those its client was told (`Backend::as_told`, `Backend::answered`).
+    sent: std::sync::Mutex<Option<Arc<Schema>>>,
+    /// Those of them that its values made so, not a change under it: the next run that answers them is not described again.
+    varied: std::sync::OnceLock<Arc<Schema>>,
+}
+
+impl Found {
+    /// The columns its client was told, if a Describe told it any that are kept.
+    fn told(&self) -> Option<Arc<Schema>> {
+        match &*self.columns.lock().unwrap() {
+            Columns::Kept(schema) | Columns::Changed(schema) => Some(schema.clone()),
+            Columns::Unknown | Columns::None | Columns::Each => None,
+        }
+    }
+
+    /// Would a RETURNING of `now`'s columns answer those its client was told, by their Arrow types (all it has before it
+    /// writes: `returning::promised`)? A NULL bound for one of them is as told, and so is a whole number a parameter widens.
+    /// Changed from here on if not.
+    fn answers(&self, now: &Schema) -> bool {
+        let of = |f: &Field| pg_type(f.data_type(), FieldFormat::Text).0;
+        let same = self.told().is_none_or(|told| paired(&told, now, |t, n| n.data_type().is_null() || of(t) == of(n) || self.widens() && whole(t) > 0 && whole(t) == whole(n)));
+        if !same {
+            self.changed();
+        }
+        same
+    }
+
+    /// Is a whole number its runs answer worked out of a parameter, as a bigint where its client was told an int4 (`exact`)?
+    fn widens(&self) -> bool { self.params.get().is_some_and(|p| !p.computed.is_empty()) }
+
+    /// Its runs are refused until a Describe finds its columns afresh.
+    fn changed(&self) {
+        if let Some(told) = self.told() {
+            *self.columns.lock().unwrap() = Columns::Changed(told);
+        }
+    }
+}
+
+/// What a statement says of its parameters (`Backend::param_types`).
+#[derive(Default)]
+struct Params {
+    /// Each one's type: text where nothing says.
+    types: Vec<Type>,
+    /// Those whose own type decides the type of what is worked out where they stand, by number less one
+    /// (`pg_params::Read::computed`).
+    computed: Vec<usize>,
 }
 
 /// What a statement's Describe found, for the next one.
@@ -2131,11 +2211,12 @@ enum Columns {
     Unknown,
     /// No rows: a write or a session's command, as its text says.
     None,
-    /// A query's columns. `given` once a Describe was answered from them, not found afresh: the client
-    /// reads the rows by them, so an answer whose columns differ is refused (`answered`).
-    Kept { schema: Arc<Schema>, given: bool },
-    /// Described each time: a cursor's FETCH (its cursor may be declared again), a SHOW, or a statement
-    /// whose columns changed once.
+    /// The columns a Describe told the client, which reads the rows by them until it asks again.
+    Kept(Arc<Schema>),
+    /// The same, but the statement answers others since (a table altered, another search path), so its runs are refused
+    /// (`Backend::answered`) until a Describe of a portal finds those afresh.
+    Changed(Arc<Schema>),
+    /// Described each time: a cursor's FETCH (its cursor may be declared again) or a SHOW.
     Each,
 }
 
@@ -2150,43 +2231,51 @@ impl Prepared {
 
     /// The columns a Describe of the portal answers without planning, if kept.
     fn kept(&self, format: &Format) -> Option<Vec<FieldInfo>> {
-        match &mut *self.found.columns.lock().unwrap() {
+        match &*self.found.columns.lock().unwrap() {
             Columns::None => Some(vec![]),
-            Columns::Kept { schema, given } => {
-                *given = true;
-                Some(described(schema, format))
-            }
-            Columns::Unknown | Columns::Each => None,
+            Columns::Kept(schema) => Some(described(schema, format)),
+            Columns::Unknown | Columns::Changed(_) | Columns::Each => None,
         }
     }
 
     /// Did a Describe say it answers no rows? Its Execute then sends none (`unsent`).
     fn answers_none(&self) -> bool { matches!(*self.found.columns.lock().unwrap(), Columns::None) }
 
-    /// What its first Describe found, kept (a later one's never replaces it).
-    fn keep(&self, columns: Columns) {
-        let mut kept = self.found.columns.lock().unwrap();
-        if matches!(*kept, Columns::Unknown) {
-            *kept = columns;
-        }
-    }
+    /// What a Describe found, kept for the next one: the client reads its rows by the last it asked for.
+    fn keep(&self, columns: Columns) { *self.found.columns.lock().unwrap() = columns; }
+}
 
-    /// An answer checked against the columns its Describe gave from what was kept: a query whose columns
-    /// changed since (a table altered, another search path) is refused, as Postgres refuses it (0A000),
-    /// and described afresh from then on. One that differs from a Describe found afresh is answered as
-    /// it was before anything was kept, and not kept.
-    fn answered(&self, out: &Response, format: &Format) -> PgWireResult<()> {
-        let mut kept = self.found.columns.lock().unwrap();
-        let (Columns::Kept { schema, given }, Response::Query(q)) = (&*kept, out) else { return Ok(()) };
-        if described(schema, format).iter().map(FieldInfo::datatype).eq(q.row_schema.iter().map(FieldInfo::datatype)) {
-            return Ok(());
-        }
-        let given = *given;
-        *kept = Columns::Each;
-        match given {
-            true => Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "0A000".into(), "cached plan must not change result type".into())))),
-            false => Ok(()),
-        }
+/// Are `a`'s columns and `b`'s of the same Postgres types, one by one?
+fn alike(a: &Schema, b: &Schema) -> bool { paired(a, b, |a, b| typed_as(a) == typed_as(b)) }
+
+/// Do `a`'s columns differ from `b`'s only in how wide their whole numbers are?
+fn widened(a: &Schema, b: &Schema) -> bool { paired(a, b, |a, b| typed_as(a) == typed_as(b) || whole(a) > 0 && whole(a) == whole(b)) }
+
+/// Does each of the columns `told` hold what `sent`'s has, or refuse it (`each_row`: a whole number past it)? One whose values
+/// go as text holds any, and a double any number; another cast would lose some of a value: a numeric's fraction, a timestamp's
+/// time.
+fn holds(told: &Schema, sent: &Schema) -> bool {
+    paired(told, sent, |t, s| {
+        let ((told, goes), sent) = (field_type(t, FieldFormat::Text), typed_as(s));
+        s.data_type().is_null() || told == sent || goes == DataType::Utf8 || whole(t) > 0 && whole(t) == whole(s)
+            || told == Type::FLOAT8 && sent == Type::NUMERIC || whole(s) == 1 && matches!(told, Type::FLOAT8 | Type::NUMERIC)
+    })
+}
+
+/// Have `a` and `b` as many columns, and does `are` hold of each pair?
+fn paired(a: &Schema, b: &Schema, are: impl Fn(&Field, &Field) -> bool) -> bool {
+    a.fields().len() == b.fields().len() && a.fields().iter().zip(b.fields()).all(|(a, b)| are(a, b))
+}
+
+/// The Postgres type a Describe says of `f`, whatever the format its values go in.
+fn typed_as(f: &Field) -> Type { field_type(f, FieldFormat::Text).0 }
+
+/// 1 for a column of whole numbers, 2 for one of their lists, whatever their width; 0 for any other.
+fn whole(f: &Field) -> u8 {
+    match typed_as(f) {
+        Type::INT2 | Type::INT4 | Type::INT8 => 1,
+        Type::INT2_ARRAY | Type::INT4_ARRAY | Type::INT8_ARRAY => 2,
+        _ => 0,
     }
 }
 
@@ -2215,30 +2304,52 @@ type Values = std::collections::HashMap<String, serde_json::Value>;
 
 /// The portal's values, `$1`, `$2`…, each as the value a client sends `POST /sql` for it (`pg_values::param`), for the run
 /// to bind: typed in its plan where it can, else into its text by its tree (`statement::run`). A parameter's type is the
-/// client's, or else the one the query implies (`inferred`).
-fn values_of(portal: &Portal<Prepared>, inferred: &[Type]) -> PgWireResult<Values> {
-    use serde_json::Value;
-    let sql = |l: Option<String>| l.map_or(Value::Null, |l| serde_json::json!({"sql": l}));
+/// client's (`given`), or else the one the query implies (`params`). `described`: for a Describe of the portal, whose columns
+/// are of its values' own types (`exact`).
+fn values_of(portal: &Portal<Prepared>, params: &Params, described: bool) -> PgWireResult<Values> {
     let mut values = Values::with_capacity(portal.parameter_len());
     for i in 0..portal.parameter_len() {
-        let given = portal.statement.parameter_types.get(i).cloned().flatten().filter(|t| *t != Type::UNKNOWN);
-        let (t, binary) = read_as(given, inferred.get(i), portal.parameter_format.is_binary(i));
-        let v = match t {
-            Type::BOOL => portal.parameter::<bool>(i, &t)?.map_or(Value::Null, Value::Bool),
-            Type::INT2 => portal.parameter::<i16>(i, &t)?.map_or(Value::Null, Value::from),
-            Type::INT4 => portal.parameter::<i32>(i, &t)?.map_or(Value::Null, Value::from),
-            Type::INT8 => portal.parameter::<i64>(i, &t)?.map_or(Value::Null, Value::from),
-            // arrays (embeddings for vector search): DataFusion's `[a, b, …]`
-            Type::FLOAT4_ARRAY => sql(list(portal.parameter::<Vec<Option<f32>>>(i, &t)?)),
-            Type::FLOAT8_ARRAY => sql(list(portal.parameter::<Vec<Option<f64>>>(i, &t)?)),
-            Type::INT4_ARRAY => sql(list(portal.parameter::<Vec<Option<i32>>>(i, &t)?)),
-            Type::INT8_ARRAY => sql(list(portal.parameter::<Vec<Option<i64>>>(i, &t)?)),
-            Type::OID_ARRAY => sql(list(portal.parameter::<Vec<Option<u32>>>(i, &t)?)), // (asyncpg's type lookup, `pg_catalog::driver_query`)
-            _ => crate::pg_values::param(&t, portal.parameters[i].as_deref(), binary).map_err(plain)?,
-        };
-        values.insert((i + 1).to_string(), v);
+        let (t, binary) = read_as(given(&portal.statement, i), params.types.get(i), portal.parameter_format.is_binary(i));
+        let v = crate::pg_values::param(&t, portal.parameters[i].as_deref(), binary).map_err(plain)?;
+        values.insert((i + 1).to_string(), exact(params, i, &t, v, described));
     }
     Ok(values)
+}
+
+/// A value for each parameter to describe `statement` with, before any Bind: one of its type (`pg_values::sample`), read as a
+/// value sent is, so its columns are worked out as its runs' are. None where each is NULL (`describe` plans that itself), in a
+/// text that reads its literals, and in a write that answers no rows.
+fn samples(statement: &StoredStatement<Prepared>, params: &Params) -> PgWireResult<Values> {
+    let sql = &statement.statement.sql;
+    if reads_literals(sql) || crate::statement::writes_rows(sql) && !crate::text::contains_ci(sql, "returning") {
+        return Ok(Values::new());
+    }
+    let mut values = Values::with_capacity(params.types.len());
+    for i in 0..params.types.len() {
+        let (t, _) = read_as(given(statement, i), params.types.get(i), false);
+        let v = crate::pg_values::param(&t, crate::pg_values::sample(&t).map(str::as_bytes), false).map_err(plain)?;
+        values.insert((i + 1).to_string(), exact(params, i, &t, v, true));
+    }
+    Ok(if values.values().all(serde_json::Value::is_null) { Values::new() } else { values })
+}
+
+/// Parameter `i`'s value `v` of type `t`, cast to `t` where that decides what is worked out (`Params::computed`): a numeric
+/// each time (`$1 / 2` of a 5), a whole number for a Describe (`described`), which then says an int4 of `i + $1` as Postgres
+/// does. The run works those out as bigints, which overflow later, and sends them as told (`Backend::as_told`), or refuses
+/// one past that type (22003).
+fn exact(params: &Params, i: usize, t: &Type, v: serde_json::Value, described: bool) -> serde_json::Value {
+    match params.computed.contains(&i) && (described || *t == Type::NUMERIC) {
+        true => crate::pg_values::exact(t, v),
+        false => v,
+    }
+}
+
+/// The type the client gave parameter `i` (`$1` is 0) at its Parse: None where it left it to the statement.
+fn given(statement: &StoredStatement<Prepared>, i: usize) -> Option<Type> { statement.parameter_types.get(i).cloned().flatten().filter(|t| *t != Type::UNKNOWN) }
+
+/// Did the client send a value in binary whose type it left to the statement? Only that type says what its bytes are.
+fn untyped_binary(portal: &Portal<Prepared>) -> bool {
+    (0..portal.parameter_len()).any(|i| portal.parameter_format.is_binary(i) && portal.parameters[i].is_some() && given(&portal.statement, i).is_none())
 }
 
 /// The type a Bind's value is read by, and whether it is read as binary: the client's type (`given`), else the statement's
@@ -2279,11 +2390,6 @@ fn bound(sql: &str, values: &Values) -> anyhow::Result<String> {
         Err(e) if crate::routines::refused(&e) => Err(e),
         Err(_) => Ok(sql.to_string()), // (a value no literal reads: the text as sent, whose run says which `$n` it can't bind)
     }
-}
-
-fn list<T: ToString>(v: Option<Vec<Option<T>>>) -> Option<String> {
-    let item = |x: &Option<T>| x.as_ref().map_or("NULL".to_string(), T::to_string);
-    v.map(|v| format!("[{}]", v.iter().map(item).collect::<Vec<_>>().join(", ")))
 }
 
 #[async_trait]
@@ -2508,7 +2614,21 @@ impl ExtendedQueryHandler for Backend {
                 crate::temp::SESSION.sync_scope(self.named(), || cursor_portal(&*client, name));
             }
         }
-        self._on_describe(&mut Corked::new(client), message).await
+        let client = &mut Corked::new(client);
+        // (a statement that answers no rows says NoData whatever parameters it takes: pgwire's own answer says an empty
+        // RowDescription where it takes any, which pgjdbc reads as a query's)
+        if message.target_type == TARGET_TYPE_BYTE_STATEMENT {
+            if let Some(Entry::Value(statement)) = client.portal_store().get_statement(message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME)) {
+                let DescribeStatementResponse { parameters, fields, .. } = self.do_describe_statement(client, &statement).await?;
+                client.feed(PgWireBackendMessage::ParameterDescription(ParameterDescription::new(parameters.iter().map(Type::oid).collect()))).await?;
+                client.feed(match fields.is_empty() {
+                    true => PgWireBackendMessage::NoData(NoData::new()),
+                    false => PgWireBackendMessage::RowDescription(RowDescription::new(fields.iter().map(Into::into).collect())),
+                }).await?;
+                return Ok(());
+            }
+        }
+        self._on_describe(client, message).await
     }
 
     // (pgwire's own Parse and Bind, their answers written at the Sync with the rest: `Corked`)
@@ -2584,10 +2704,11 @@ impl ExtendedQueryHandler for Backend {
             if !crate::statement::writes_rows(&statement.sql) && !self.pointed(&statement.sql).await {
                 let _ = crate::parsed::read(&statement.sql);
             }
-            crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, false))).await
+            crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, self.types(statement, untyped_binary(portal)))).await
         });
+        let _told = self.telling(statement); // (its rows go as its Describe told them: `as_told`)
         let run = Box::pin(async {
-            let values = values_of(portal, inferred.await)?;
+            let values = values_of(portal, inferred.await, false)?;
             match written {
                 false => self.told(client, &user, &statement.sql, values, &portal.result_column_format, true).await,
                 true => self.told(client, &user, &bound(&statement.sql, &values).map_err(self.err())?, Values::new(), &portal.result_column_format, true).await,
@@ -2600,7 +2721,7 @@ impl ExtendedQueryHandler for Backend {
             false => e,
         })?;
         let ended = self.ended.lock().unwrap().take(); // (a portal's: pgwire writes its rows, and what came after them is the run log's)
-        match statement.answered(&out, &portal.result_column_format) {
+        match self.answered(&portal.statement).await {
             Ok(()) => match out {
                 Response::Query(mut rows) if statement.answers_none() => unsent(client, &mut rows, ended, &statement.sql).await,
                 Response::Query(mut rows) if max_rows == 0 => {
@@ -2627,22 +2748,10 @@ impl ExtendedQueryHandler for Backend {
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
     {
-        let sql = pg_dialect(&self.app.lake, &stmt.statement.sql, "", &self.scope());
-        // (as whoever signed in, as the statement will run: its grants decide what it is told, 11-08 audit M6)
-        let who = match self.signed().await {
-            Ok(who) => who,
-            Err(e) => return self.noted(&stmt.statement.sql, Err(e)).await,
-        };
-        let described = Box::pin(async {
-            let types = self.types(&stmt.statement, true).await.to_vec();
-            let (fields, columns) = self.describe(&sql, &stmt.statement.sql, &Values::new(), &Format::UnifiedText, !stmt.statement.translated).await?;
-            if matches!(columns, Columns::None) {
-                stmt.statement.keep(columns); // (its words say it answers none, whatever its values: each Execute keeps to it)
-            }
-            Ok(DescribeStatementResponse::new(types, fields))
-        });
-        let out = crate::context::carried(stmt.statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, described))).await; // (its temporary tables too)
-        self.noted(&stmt.statement.sql, out).await
+        let out = Box::pin(self.said_of(stmt)).await;
+        let (types, fields, columns) = self.noted(&stmt.statement.sql, out).await?;
+        stmt.statement.keep(columns); // (its runs keep to what it told: `as_told`, `answers_none`)
+        Ok(DescribeStatementResponse::new(types, fields))
     }
 
     async fn do_describe_portal<C>(&self, _client: &mut C, portal: &Portal<Self::Statement>) -> PgWireResult<DescribePortalResponse>
@@ -2659,7 +2768,7 @@ impl ExtendedQueryHandler for Backend {
             Err(e) => return self.noted(&statement.sql, Err(e)).await,
         };
         let described = Box::pin(async {
-            let values = values_of(portal, crate::context::carried(statement.found.context.clone(), self.types(statement, false)).await)?;
+            let values = values_of(portal, crate::context::carried(statement.found.context.clone(), self.types(statement, untyped_binary(portal))).await, true)?;
             // (a text that reads its literals has them written in first, as its Execute's has: `do_query`'s `written`)
             let written = reads_literals(&statement.sql);
             let (sent, values) = match written {
@@ -2682,6 +2791,56 @@ impl Backend {
     /// whatever values it is sent with, and its run reads no tree.
     async fn pointed(&self, sql: &str) -> bool { matches!(crate::serve::point(&self.app.lake, sql, &self.scope()).await, Ok(Some(_))) }
 
+    /// What a Describe says of a statement: the types of its parameters, those the client gave at its Parse as it gave them and
+    /// the rest as the statement implies them; its columns; and what of them its runs keep to.
+    async fn said_of(&self, stmt: &StoredStatement<Prepared>) -> PgWireResult<(Vec<Type>, Vec<FieldInfo>, Columns)> {
+        let statement = &stmt.statement;
+        let sql = pg_dialect(&self.app.lake, &statement.sql, "", &self.scope());
+        let who = self.signed().await?; // (as whoever signed in, as the statement will run: its grants decide what it is told, 11-08 audit M6)
+        let described = Box::pin(async {
+            let params = self.types(statement, true).await;
+            let said = |i: usize| given(stmt, i).or_else(|| params.types.get(i).filter(|t| **t != Type::UNKNOWN).cloned()).unwrap_or(Type::TEXT);
+            let types = (0..params.types.len().max(stmt.parameter_types.len())).map(said).collect();
+            let samples = samples(stmt, params)?;
+            let sampled = match samples.is_empty() {
+                true => None,
+                false => self.describe(&sql, &statement.sql, &samples, &Format::UnifiedText, false).await.ok(),
+            };
+            let (fields, columns) = match sampled {
+                Some(said) => said,
+                None => self.describe(&sql, &statement.sql, &Values::new(), &Format::UnifiedText, !statement.translated).await?, // (each a NULL, its error the statement's own)
+            };
+            Ok((types, fields, columns))
+        });
+        crate::context::carried(statement.found.context.clone(), crate::temp::SESSION.scope(self.named(), crate::auth::WHO.scope(who, described))).await // (its temporary tables too)
+    }
+
+    /// `statement`'s run keeps to the columns a Describe told its client, until the guard drops (`as_told`).
+    fn telling(&self, statement: &Prepared) -> Told<'_> {
+        *statement.found.sent.lock().unwrap() = None; // (an earlier run's, which failed after it)
+        *self.running.lock().unwrap() = Some(statement.found.clone()).filter(|found| found.told().is_some());
+        Told(&self.running)
+    }
+
+    /// Refuses a prepared statement whose columns are no more those its client was told, as Postgres refuses it (0A000), where
+    /// its run answered others (`as_told`). Which it is, a change under it (a table altered, another search path) or only this
+    /// run's values, a Describe of it says; not asked where its parameters widen a whole number (`exact`), nor of a statement
+    /// that wrote, which can't be refused now (a RETURNING was asked before: `returning::promised`).
+    async fn answered(&self, stmt: &StoredStatement<Prepared>) -> PgWireResult<()> {
+        let found = &stmt.statement.found;
+        let (Some(sent), Some(told)) = (found.sent.lock().unwrap().take(), found.told()) else { return Ok(()) };
+        let wrote = || told.fields().len() == sent.fields().len() && !crate::statement::plain_statement(&stmt.statement.sql);
+        if found.widens() && widened(&told, &sent) || found.varied.get().is_some_and(|known| alike(known, &sent)) || wrote() {
+            return Ok(());
+        }
+        if holds(&told, &sent) && !matches!(Box::pin(self.said_of(stmt)).await, Ok((.., Columns::Kept(now))) if alike(&now, &sent)) {
+            let _ = found.varied.set(sent);
+            return Ok(());
+        }
+        found.changed();
+        Err(plain(crate::returning::changed()))
+    }
+
     /// A Describe that failed: the client gives up on the statement at that error, so it never runs, and it
     /// is recorded here as failed, as `caught` records every statement that runs (`audit::statement`: the
     /// history and the audit log). Metabase's and DBeaver's catalog queries failed this way, unrecorded.
@@ -2693,66 +2852,90 @@ impl Backend {
     }
 
     /// A statement's `param_types`, worked out once (`Prepared`). `described`: for a Describe of the statement, whose answer
-    /// the client sends its values by (asyncpg's every statement), and the Binds after it read them so.
-    async fn types<'a>(&self, statement: &'a Prepared, described: bool) -> &'a [Type] {
-        statement.found.types.get_or_init(|| async { self.param_types(&pg_dialect(&self.app.lake, &statement.sql, "", &self.scope()), described).await }).await
+    /// the client sends its values by (asyncpg's every statement), and for a value sent in binary untyped (`untyped_binary`);
+    /// a row write's are planned only for these. A Bind of texts with no Describe before it (node-postgres, pgbench's -M
+    /// extended: a Parse for each run) takes them unplanned, as the write casts them to its columns, and pays for no plan.
+    async fn types<'a>(&self, statement: &'a Prepared, described: bool) -> &'a Params {
+        let (found, sql) = (&statement.found, &statement.sql);
+        if let Some(params) = found.params.get().or_else(|| found.unplanned.get().filter(|_| !described)) {
+            return params;
+        }
+        let writes = || crate::statement::writes_rows(sql) || crate::text::first_word(sql).get(..4).is_some_and(|w| w.eq_ignore_ascii_case("with")) && crate::write::parse(sql).is_some();
+        let planned = described || !writes();
+        let params = if planned { &found.params } else { &found.unplanned };
+        params.get_or_init(|| async { self.param_types(&pg_dialect(&self.app.lake, sql, "", &self.scope()), planned).await }).await
     }
 
-    /// The types of `$1`, `$2`… as the query implies them (`WHERE id = $1`: id's type); text when
-    /// it doesn't say. A row write's are planned only for a Describe (`described`): a Bind with no Describe before it
-    /// (node-postgres, pgbench's -M extended: a Parse for each run) takes its values as text, which the write casts to its
-    /// columns, and pays for no plan.
-    async fn param_types(&self, sql: &str, described: bool) -> Vec<Type> {
-        let mut types = self.inferred(sql, described).await;
-        for (i, ty) in crate::pg_types::params(&self.app.lake, sql, &self.scope()).await {
-            if let Some(t) = types.get_mut(i).filter(|t| **t == Type::TEXT) {
-                // (a uuid's: asyncpg sends it as one, and `pg_values` takes it as Postgres's text or binary; a jsonb's is
-                // read as jsonb's text there, as the string it is compared with would be)
-                *t = match ty {
-                    crate::pg_types::Ty::Jsonb => Type::JSONB,
-                    _ => Type::UUID,
-                };
+    /// The types of `$1`, `$2`… as the query implies them (`WHERE id = $1`: id's type); text when it doesn't say. `planned`:
+    /// a row write's too (`types`).
+    async fn param_types(&self, sql: &str, planned: bool) -> Params {
+        let mut params = self.inferred(sql, planned).await;
+        for (i, ty) in crate::pg_types::params(&self.app.lake, sql, &self.scope(), planned).await {
+            // (a uuid's: asyncpg sends it as one, and `pg_values` takes it as Postgres's text or binary; a jsonb's is
+            // read as jsonb's text there, as the string it is compared with would be)
+            let ours = match ty {
+                crate::pg_types::Ty::Json => Type::JSON,
+                crate::pg_types::Ty::Jsonb => Type::JSONB,
+                _ => Type::UUID,
+            };
+            match params.types.get_mut(i) {
+                Some(t) if *t == Type::TEXT => *t = ours,
+                Some(t) if *t == Type::TEXT_ARRAY => *t = crate::pg_values::list_of(&ours).unwrap_or(Type::TEXT_ARRAY),
+                _ => {}
             }
         }
-        types
+        params
     }
 
-    /// `param_types`, but for uuids and jsonbs (`pg_types`), which are text to the planner.
-    async fn inferred(&self, sql: &str, described: bool) -> Vec<Type> {
+    /// `param_types`, but for uuids and jsons (`pg_types`), which are text to the planner.
+    async fn inferred(&self, sql: &str, planned: bool) -> Params {
         if let Ok(Some(p)) = crate::serve::point(&self.app.lake, sql, &self.scope()).await {
-            return p.parameters(sql).iter().map(|t| pg_type(t, FieldFormat::Text).0).collect(); // (a key lookup's: its key's types, unplanned)
+            return Params { types: p.parameters(sql).iter().map(|t| pg_type(t, FieldFormat::Text).0).collect(), computed: vec![] }; // (a key lookup's: its key's types, unplanned)
         }
         let n = (1..).take_while(|i| sql.contains(&format!("${i}"))).count();
-        let mut types = vec![Type::TEXT; n]; // (text when the query doesn't say, as the doc above has it)
-        if n > 0 {
-            arithmetic_types(sql, &mut types); // (an operand of + - * / %: the other operand's type, as Postgres gives it; the plan below still wins)
+        if n == 0 {
+            return Params::default();
         }
-        // (a row write is planned and never run: DataFusion gives INSERT's VALUES and UPDATE's SET their columns' types,
-        // and a WHERE's what it compares with, so asyncpg sends an int as one. Any other write stays text)
-        use crate::write::Stmt;
-        let write = crate::write::parse(sql);
-        let rows = write.as_ref().is_none_or(|w| described && matches!(w, Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..)));
-        if n > 0 && rows && session_command(sql).is_none() && !crate::set::is(sql) && Copy::of(sql).is_none() && !crate::script::is(sql) {
-            let fields = async {
-                let sql = crate::routines::expand(&self.app.lake, sql, &self.scope()).await.ok()?;
-                planned_parameters(&self.session(&sql, "").await.ok()?, &sql, write.is_some()).await
-            }.await;
-            // (by its field, so one compared with an INET is an inet, which asyncpg then sends as one)
-            for (name, f) in fields.unwrap_or_default() {
-                if let (Some(i @ 1..), Some(f)) = (name.trim_start_matches('$').parse::<usize>().ok(), f) {
-                    if i <= n {
-                        types[i - 1] = match field_type(&f, FieldFormat::Text).0 {
-                            Type::INET => Type::INET,
-                            _ => pg_type(f.data_type(), FieldFormat::Text).0,
-                        };
-                    }
+        let statement = crate::pg_types::one(sql);
+        let read = statement.as_ref().map(crate::pg_params::Read::of).unwrap_or_default();
+        let mut types = vec![Type::TEXT; n]; // (text when the query doesn't say, as the doc above has it)
+        // (a row write is planned and never run, for a Describe or for a parameter whose text says nothing untyped, a list's:
+        // DataFusion gives INSERT's VALUES and UPDATE's SET their columns' types, and a WHERE's what it compares with, so
+        // asyncpg sends an int as one. Any other write stays text)
+        let rows = matches!(statement, Some(ast::Statement::Query(_) | ast::Statement::Insert(_) | ast::Statement::Update(_) | ast::Statement::Delete(_)));
+        let plans = crate::write::parse(sql).is_none() || rows && (planned || read.listed);
+        if plans && session_command(sql).is_none() && !crate::set::is(sql) && Copy::of(sql).is_none() && !crate::script::is(sql) {
+            let probes = crate::pg_params::probes(sql, statement.as_ref());
+            let mut found = std::collections::HashMap::new();
+            for probe in &probes.texts {
+                for (i, f) in self.implied(probe).await.unwrap_or_default() {
+                    found.entry(i).or_insert(f);
+                }
+            }
+            for (i, f) in found {
+                let f = probes.is(i, f);
+                // (by its field, so one compared with an INET is an inet, which asyncpg then sends as one)
+                let t = match field_type(&f, FieldFormat::Text).0 {
+                    Type::INET => Type::INET,
+                    _ => pg_type(f.data_type(), FieldFormat::Text).0,
+                };
+                if let Some(slot) = types.get_mut(i) {
+                    *slot = if probes.lists.contains(&i) { crate::pg_values::list_of(&t).unwrap_or(Type::TEXT_ARRAY) } else { t };
                 }
             }
         }
-        if n > 0 {
-            cast_types(sql, &mut types); // ($1::vector, CAST($2 AS date): the cast's type, over the plan's, which reads the cast's input untyped)
+        arithmetic_types(sql, &mut types); // (an operand of + - * / %: a number's own type, as Postgres gives it)
+        for i in &read.counts {
+            types.get_mut(*i).into_iter().for_each(|t| *t = Type::INT8);
         }
-        types
+        cast_types(sql, &mut types); // ($1::vector, CAST($2 AS date): the cast's type, over the plan's, which reads the cast's input untyped)
+        Params { types, computed: read.computed }
+    }
+
+    /// The fields of a probe's parameters, by number less one, from its plan (`pg_params::implied`). None where it doesn't plan.
+    async fn implied(&self, probe: &str) -> Option<std::collections::HashMap<usize, FieldRef>> {
+        let sql = crate::routines::expand(&self.app.lake, probe, &self.scope()).await.ok()?;
+        planned_parameters(&self.session(&sql, "").await.ok()?, &sql).await
     }
 
     /// `sql` with the session's search path written in (`path.rs`). Only a session that set one:
@@ -2770,7 +2953,8 @@ impl Backend {
     /// prepared statement may keep (`Columns`). `sql` is what is planned (rewritten for Postgres's catalog);
     /// `written` is the statement as the client sent it, whose uuids and column names are the answer's, as
     /// `run` has them (a rewrite turns `current_user` into a literal, and the literal has no name of its own). `values`:
-    /// a portal's Bind's (`values_of`), none for a Describe of the statement, whose plans read each `$i` as NULL. `spots`:
+    /// a portal's Bind's (`values_of`), or for a Describe of the statement one of each parameter's type (`samples`); none, and
+    /// its plans read each `$i` as NULL. `spots`:
     /// `written` is the client's own text, so a plan's error says where it stood in it (`spot_of`, E1). What the door answers
     /// by its wire comes first (SHOW, a session's command, COPY) and a key lookup's columns, unplanned; the rest is read as
     /// `run` reads it (`statement::described_here`), and a query is planned here, with Postgres's catalog where it reads it.
@@ -2792,7 +2976,7 @@ impl Backend {
         if !crate::temp::mentioned(sql) {
             let point = crate::serve::point(&self.app.lake, sql, &self.scope()).await.ok().flatten();
             if let Some(schema) = point.and_then(|p| Some(crate::pg_types::typed(&p.schema().ok()?, &p.types().into()))) {
-                return Ok((described(&schema, format), Columns::Kept { schema, given: false }));
+                return Ok((described(&schema, format), Columns::Kept(schema)));
             }
         }
         // (a Bind's values written in by the tree (`bound`), or each `$i` as NULL: no plan reads a placeholder)
@@ -2828,25 +3012,22 @@ impl Backend {
         };
         let marks = crate::pg_types::columns_kept(&self.app.lake, &written, &self.scope()).await; // (its uuids, from the statement as written, as `run` has them)
         let schema = crate::pg_types::typed(&schema, &marks);
-        Ok((described(&schema, format), Columns::Kept { schema, given: false }))
+        Ok((described(&schema, format), Columns::Kept(schema)))
     }
 }
 
-/// The fields DataFusion gives `$1`, `$2`… of `sql` in `ctx`: a query's from its plan, and a row write's from its plan, made
-/// and never run (INSERT's VALUES and UPDATE's SET give their columns', a WHERE what it compares with). None where it doesn't plan.
-async fn planned_parameters(ctx: &datafusion::prelude::SessionContext, sql: &str, write: bool) -> Option<std::collections::HashMap<String, Option<datafusion::arrow::datatypes::FieldRef>>> {
+/// The fields of `$1`, `$2`… of `sql` in `ctx` by where they stand in its plan, made and never run, by number less one. None
+/// where it doesn't plan.
+async fn planned_parameters(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Option<std::collections::HashMap<usize, FieldRef>> {
     let sql = crate::sys::planned(sql).ok()?;
-    let plan = match write {
-        true => crate::engine::planned(ctx, &sql).await.ok()?,
-        false => crate::engine::sql(ctx, &sql).await.ok()?.logical_plan().clone(),
-    };
-    plan.get_parameter_fields().ok()
+    Some(crate::pg_params::implied(&crate::engine::planned(ctx, &sql).await.ok()?))
 }
 
 /// Where an unknown parameter is an operand of `+ - * / %` (`$1 * 1000000000000000 + $2`), its type as Postgres gives it: the
 /// other operand's. A client that sends text (pgbench, node-postgres, psycopg's str) then lands as that number, not as text.
-/// Written into `types`, which holds TEXT where nothing says. A parameter whose other operand is a column or a function is
-/// UNKNOWN, which `pg_values::literal` writes as a number when it reads as one. A parse and a walk, with no plan, so a write
+/// Written into `types`, over what the plan gave, whose number literals are bigints. A parameter whose other operand is a
+/// column or a function keeps what the plan gave it, and is UNKNOWN where `types` holds TEXT, nothing having said, which
+/// `pg_values::literal` writes as a number when it reads as one. A parse and a walk, with no plan, so a write
 /// takes it too (`INSERT … VALUES ($1 * …)`).
 fn arithmetic_types(sql: &str, types: &mut [Type]) {
     let Some(statement) = crate::pg_types::one(sql) else { return };
@@ -2877,7 +3058,7 @@ fn arithmetic_types(sql: &str, types: &mut [Type]) {
         typed[i] = Some(Type::UNKNOWN);
     }
     for (t, found) in types.iter_mut().zip(typed) {
-        if let Some(found) = found {
+        if let Some(found) = found.filter(|f| *f != Type::UNKNOWN || *t == Type::TEXT) {
             *t = found;
         }
     }
@@ -2901,7 +3082,7 @@ fn arithmetic_params(statement: &ast::Statement, mut f: impl FnMut(usize, &Expr)
 }
 
 /// Is `op` one of the operators whose operands Postgres types alike: `+ - * / %`.
-fn is_arithmetic(op: &BinaryOperator) -> bool {
+pub(crate) fn is_arithmetic(op: &BinaryOperator) -> bool {
     matches!(op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo)
 }
 
@@ -2959,7 +3140,7 @@ fn cast_types(sql: &str, types: &mut [Type]) {
 
 /// The Postgres type a cast names, of those a parameter is read as (`bind`, `pg_values`): a number's (`cast_type`), text,
 /// varchar, bool, date, time, timestamp with or without its zone, interval, uuid, json, jsonb, bytea, inet, pgvector's
-/// `vector`, and `oid[]`. None for any other type.
+/// `vector`, `oid[]`, and a list of any of them. None for any other type.
 fn named_type(t: &ast::DataType) -> Option<Type> {
     use ast::{DataType as D, TimezoneInfo as Z};
     if let Some(t) = cast_type(t) {
@@ -2979,6 +3160,7 @@ fn named_type(t: &ast::DataType) -> Option<Type> {
         D::JSONB => Type::JSONB,
         D::Bytea => Type::BYTEA,
         D::Array(ast::ArrayElemTypeDef::SquareBracket(e, _)) if matches!(**e, D::IntUnsigned(_) | D::IntegerUnsigned(_)) => Type::OID_ARRAY, // (`oid[]`, as `pg_catalog::rewrite` casts it)
+        D::Array(ast::ArrayElemTypeDef::SquareBracket(e, _)) => return crate::pg_values::list_of(&named_type(e)?),
         D::Custom(name, _) => match name.to_string().to_lowercase().as_str() {
             "vector" => crate::pg_values::vector_type(),
             "inet" => Type::INET,
@@ -3181,12 +3363,13 @@ mod tests {
         crate::write::create_table(&lake, "users", r#"{"columns": [["id", "Int64"], ["name", "Utf8"], ["score", "Float64"]]}"#).await?;
         let types = async |sql: &str| -> anyhow::Result<Vec<String>> {
             let ctx = crate::query::session_for(&lake, sql, "", None, &crate::rights::Scope::everything()).await?;
-            let mut fields: Vec<_> = planned_parameters(&ctx, sql, crate::write::parse(sql).is_some()).await.unwrap_or_default().into_iter().collect();
+            let mut fields: Vec<_> = planned_parameters(&ctx, sql).await.unwrap_or_default().into_iter().collect();
             fields.sort_by(|a, b| a.0.cmp(&b.0));
-            Ok(fields.into_iter().map(|(n, f)| format!("{n}:{}", f.map_or("?".into(), |f| f.data_type().to_string()))).collect())
+            Ok(fields.into_iter().map(|(n, f)| format!("${}:{}", n + 1, f.data_type())).collect())
         };
         assert_eq!(types("INSERT INTO users VALUES ($1, $2, $3)").await?, ["$1:Int64", "$2:Utf8View", "$3:Float64"]);
         assert_eq!(types("INSERT INTO users (score, id) VALUES ($1, $2), ($3, $4)").await?, ["$1:Float64", "$2:Int64", "$3:Float64", "$4:Int64"]);
+        assert_eq!(types("INSERT INTO users (id, name) SELECT $1, $2").await?, ["$1:Int64", "$2:Utf8View"]);
         assert_eq!(types("UPDATE users SET score = $1 WHERE id = $2").await?, ["$1:Float64", "$2:Int64"]);
         assert_eq!(types("DELETE FROM users WHERE name = $1").await?, ["$1:Utf8View"]);
         assert_eq!(types("SELECT name FROM users WHERE id = $1").await?, ["$1:Int64"], "a query's, as before");
@@ -3216,7 +3399,7 @@ mod tests {
         assert_eq!(cast("SELECT * FROM t WHERE d > CAST($1 AS date) AND n = $2::int AND ok = $3::boolean AND id = ($4)::bigint", 4), ["date", "int4", "bool", "int8"]);
         assert_eq!(cast("SELECT $1::timestamptz, $2::timestamp with time zone, $3::timestamp, $4::jsonb, $5::uuid, $6::interval", 6),
             ["timestamptz", "timestamptz", "timestamp", "jsonb", "uuid", "interval"]);
-        assert_eq!(cast("SELECT $1::text[], $2 || 'x', $3::varchar", 3), ["text", "text", "varchar"], "an array's cast and no cast: as found");
+        assert_eq!(cast("SELECT $1::text[], $2 || 'x', $3::varchar, $4::int[], $5::point", 5), ["_text", "text", "varchar", "_int4", "text"], "no cast, or a type not read here: as found");
     }
 
     /// The types of `n` parameters of `sql`, as `arithmetic_types` leaves them (TEXT where nothing says).
@@ -3243,6 +3426,29 @@ mod tests {
         assert_eq!(typed("SELECT $2::BIGINT + $1", 2), [Type::INT8, Type::TEXT]);
         assert_eq!(typed("SELECT $1 + $2", 2), [Type::UNKNOWN, Type::UNKNOWN]);
         assert_eq!(typed("SELECT $1 + 1 + abalance * $2", 2), [Type::INT4, Type::UNKNOWN]);
+        // (a plan's types keep where the tree says nothing, and give way to a literal's, a bigint to the engine)
+        let mut planned = vec![Type::INT4, Type::INT8];
+        arithmetic_types("SELECT abalance * $1, $2 + 1", &mut planned);
+        assert_eq!(planned, [Type::INT4, Type::INT4]);
+    }
+
+    /// Which answers go out under the columns their client was told: the same types, other widths of whole numbers, and what a
+    /// column told holds whole; never a cast that would cut a value (`Backend::answered`).
+    #[test]
+    fn an_answer_goes_under_the_columns_told_only_where_they_hold_it() {
+        use DataType::{Date32, Decimal128, Float64, Int32, Int64, Null, Utf8};
+        let of = |types: &[DataType]| Schema::new(types.iter().map(|t| Field::new("x", t.clone(), true)).collect::<Vec<_>>());
+        let ints = |t: DataType| DataType::new_list(t, true);
+        assert!(alike(&of(&[Int32, Decimal128(5, 2)]), &of(&[Int32, Decimal128(38, 0)])), "a numeric, whatever its scale");
+        assert!(!alike(&of(&[Int32]), &of(&[Int64])) && !alike(&of(&[Int32]), &of(&[Int32, Int32])));
+        assert!(widened(&of(&[Int32, ints(Int32)]), &of(&[Int64, ints(Int64)])) && !widened(&of(&[Int32]), &of(&[Float64])) && !widened(&of(&[Int32]), &of(&[ints(Int32)])));
+        for (told, sent) in [(Int32, Int64), (Utf8, Date32), (Decimal128(5, 2), Int64), (Float64, Int32), (Float64, Decimal128(5, 2)), (Date32, Null), (Null, Int64)] {
+            assert!(holds(&of(&[told.clone()]), &of(&[sent.clone()])), "{told} holds {sent}");
+        }
+        for (told, sent) in [(Int64, Decimal128(5, 2)), (Int32, Utf8), (Date32, DataType::Timestamp(TimeUnit::Microsecond, None)), (Int32, ints(Int32)), (ints(Int32), Int32)] {
+            assert!(!holds(&of(&[told.clone()]), &of(&[sent.clone()])), "{told} cuts {sent}");
+        }
+        assert!(!holds(&of(&[Utf8]), &of(&[Utf8, Utf8])), "another count of columns");
     }
 
     /// A startup's `options` are read as Postgres reads them: `-c name=value` in its three spellings, backslashes keeping a

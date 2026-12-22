@@ -294,7 +294,7 @@ zones engine
 # engine: Postgres's SQL, which every session speaks, a page's too (lib.rs builds it without the doors): its functions, JSON,
 # casts and text forms, the column types it names at every door (`statement::Stamps`) and its catalog, the SQL door's
 # information_schema, all registered by the `postgres` built-in (`pg_functions::POSTGRES`). The Postgres door itself (its
-# listener and wire: pg, pg_values, pg_copy) stays on the extensions floor, as `postgres`.
+# listener and wire: pg, pg_params, pg_values, pg_copy) stays on the extensions floor, as `postgres`.
 duck_json engine
 pg_bytea engine
 pg_casts engine
@@ -355,6 +355,7 @@ publish extensions:semantic
 ossie extensions:semantic
 pg extensions:postgres
 pg_copy extensions:postgres
+pg_params extensions:postgres
 pg_values extensions:postgres
 pyfn extensions:python
 python extensions:python
