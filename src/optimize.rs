@@ -561,13 +561,51 @@ impl AnalyzerRule for Runnable {
 /// from `1e15` couldn't be written. Postgres reads `1e15` as the numeric `1000000000000000`, so here
 /// it is that number at scale 0 (as a decimal of 38 digits or fewer, of 76, and past that a float
 /// read from its text). Done first, so WiderWins and type coercion see whole decimals.
+///
+/// The places of a `round(x, 2)` are written as the INTEGER that function reads, too (`places`).
 #[derive(Debug)]
 struct WholeLiterals;
 
-/// Whether an expression is a number with an exponent in it: `WholeLiterals` changes only a step holding one (its look
-/// (`looks_in`), and the rule's skip).
+/// Whether an expression is a number with an exponent in it, or a `round` whose places aren't an INTEGER yet: `WholeLiterals`
+/// changes only a step holding one (its look (`looks_in`), and the rule's skip).
 fn whole_at(e: &Expr) -> bool {
-    matches!(e, Expr::Literal(v, _) if whole(v).is_some())
+    matches!(e, Expr::Literal(v, _) if whole(v).is_some()) || rounds_to(e).is_some()
+}
+
+/// The places of `e`, where it is a `round` whose places are a constant that isn't an INTEGER number.
+fn rounds_to(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::ScalarFunction(f) if f.name() == "round" => {
+            f.args.get(1).filter(|n| !matches!(n, Expr::Literal(ScalarValue::Int32(_), _)) && !n.any_column_refs())
+        }
+        _ => None,
+    }
+}
+
+/// The constant places of a `round`, as the INTEGER it reads. Type coercion would put a cast round them instead, beside which
+/// DataFusion's `round` of a DECIMAL says one type, and another once that cast is a number: `WHERE round(price, 2) = price`
+/// then compared two scales and was refused.
+fn places(e: &Expr) -> Option<ScalarValue> {
+    let n = constant(rounds_to(e)?)?;
+    if !(n.data_type().is_integer() || n.is_null()) {
+        return None; // (type coercion's to read, or to refuse)
+    }
+    n.cast_to(&DataType::Int32).ok()
+}
+
+/// The value of an expression that reads no row, folded as the simplifier folds it. `None` where it isn't one.
+pub(crate) fn constant(e: &Expr) -> Option<ScalarValue> {
+    if let Expr::Literal(v, _) = e {
+        return Some(v.clone());
+    }
+    if e.any_column_refs() || e.is_volatile() {
+        return None;
+    }
+    let simplifier = datafusion::optimizer::simplify_expressions::ExprSimplifier::new(datafusion::logical_expr::simplify::SimplifyContext::builder().build());
+    match simplifier.simplify(e.clone()).ok()? {
+        Expr::Literal(v, _) => Some(v),
+        _ => None,
+    }
 }
 
 impl Looks for WholeLiterals {
@@ -724,16 +762,24 @@ pub(crate) fn settled(plan: LogicalPlan) -> Result<LogicalPlan> {
     }
 }
 
-/// `whole` for every literal of an expression, as `WholeLiterals` gives a plan's. For an expression
+/// `whole` for every literal of an expression, and `places` for every `round`, as `WholeLiterals` gives a plan's. For an expression
 /// that plans with no analyzer of its own (a DEFAULT or a CHECK, a Python table function's arguments,
 /// a literal read by `literals.rs`), so `1e15` is the same number there as in a planned query.
 pub(crate) fn whole_literals(e: Expr) -> Result<Expr> {
-    e.transform_up(|e| match e {
-        Expr::Literal(v, m) => Ok(match whole(&v) {
-            Some(w) => Transformed::yes(Expr::Literal(w, m)),
-            None => Transformed::no(Expr::Literal(v, m)),
-        }),
-        e => Ok(Transformed::no(e)),
+    e.transform_up(|mut e| {
+        if let Some(n) = places(&e) {
+            if let Expr::ScalarFunction(f) = &mut e {
+                f.args[1] = Expr::Literal(n, None);
+            }
+            return Ok(Transformed::yes(e));
+        }
+        Ok(match e {
+            Expr::Literal(v, m) => match whole(&v) {
+                Some(w) => Transformed::yes(Expr::Literal(w, m)),
+                None => Transformed::no(Expr::Literal(v, m)),
+            },
+            e => Transformed::no(e),
+        })
     })
     .data()
 }
@@ -1533,16 +1579,7 @@ fn decimal_identity(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     }
     let never_null = |x: &Expr| x.nullable(schema).is_ok_and(|n| !n);
     // (the constant's value, folded as the simplifier folds it; rare: a DECIMAL result with a side that can't be NULL)
-    let value = |x: &Expr| -> Option<ScalarValue> {
-        if x.any_column_refs() || x.is_volatile() {
-            return None;
-        }
-        let simplifier = datafusion::optimizer::simplify_expressions::ExprSimplifier::new(datafusion::logical_expr::simplify::SimplifyContext::builder().build());
-        match simplifier.simplify(x.clone()).ok()? {
-            Expr::Literal(v, _) if !v.is_null() => Some(v),
-            _ => None,
-        }
-    };
+    let value = |x: &Expr| constant(x).filter(|v| !v.is_null());
     let zero = |x: &Expr| value(x).is_some_and(|v| ScalarValue::new_zero(&v.data_type()).is_ok_and(|z| z == v));
     match b.op {
         Operator::Multiply if (never_null(&b.left) && zero(&b.right)) || (never_null(&b.right) && zero(&b.left)) => Some(Expr::Literal(ScalarValue::new_zero(&t).ok()?, None)),
@@ -4769,6 +4806,7 @@ mod tests {
         }
         let statements = [
             "SELECT 1e3 AS x",                                                                                     // WholeLiterals
+            "SELECT round(v / 4, 1 + 1) = v AS x FROM (VALUES (1.5)) AS s(v)",                                     // WholeLiterals (`places`)
             "SELECT t.id, u.x FROM t CROSS JOIN LATERAL unnest(t.xs) AS u(x)",                                     // Lateral
             "SELECT v FROM (SELECT 1 AS v UNION ALL SELECT 2.5) s",                                                // WiderWins
             "SELECT p.id FROM p WHERE p.id = ANY (SELECT c.id FROM c)",                                            // Quantified

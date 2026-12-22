@@ -476,6 +476,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::finish::register(&ctx); // pondra_moments(x): what a view kept for a variance (made before format 7)
     crate::fvar::register_parts(&ctx); // pondra_mean_parts(x), pondra_var_parts(x): what a view keeps for an average and a variance
     crate::optimize::register_zoned(&ctx); // to_timestamp(column): in the zone its type says
+    pondra_base::moment::register(&ctx); // now() and clock_timestamp(), in microseconds
     crate::zones::register(&ctx); // pondra_at_time_zone(x, z): AT TIME ZONE and timezone(z, x), as Postgres answers
     // `pg_bytea` gives Postgres's bytea functions, `byte_length` among them (DataFusion's other byte functions, sha256
     // and md5, take BINARY as they are); substr is below.
@@ -873,10 +874,10 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
 /// Volatile whatever it says, and its own word is its routine's (`App::remembered`).
 pub(crate) fn moving_in(plan: &LogicalPlan) -> std::collections::BTreeSet<String> {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    use datafusion::functions::datetime::{current_date::CurrentDateFunc, current_time::CurrentTimeFunc, now::NowFunc};
+    use datafusion::functions::datetime::{current_date::CurrentDateFunc, current_time::CurrentTimeFunc};
     let moving = |f: &ScalarUDF| {
         let inner = f.inner();
-        f.signature().volatility == Volatility::Volatile || inner.is::<NowFunc>() || inner.is::<CurrentDateFunc>() || inner.is::<CurrentTimeFunc>()
+        f.signature().volatility == Volatility::Volatile || pondra_base::moment::is_now(f) || inner.is::<CurrentDateFunc>() || inner.is::<CurrentTimeFunc>()
     };
     let mut names = std::collections::BTreeSet::new();
     let _ = plan.apply_with_subqueries(|node| {
