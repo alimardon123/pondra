@@ -1244,7 +1244,7 @@ pub(crate) async fn ticks(app: App) -> Result<()> {
         if kept.ticking.with(&job, |r| r.running) == Some(true) {
             continue; // (a tick still running: the next waits for it)
         }
-        let tick = match due(&app, name, task).await {
+        let tick = match due(&app, name, task, &all).await {
             Ok(Some(t)) => t,
             Ok(None) => continue,
             Err(e) => {
@@ -1406,7 +1406,7 @@ async fn results(lake: &Lake, sql: &str, at: u64) -> String {
 /// that has come since the last; for one that follows others, the latest run of their graph that
 /// every one of them ended well in, and it hasn't run in. A suspended task runs only when
 /// `EXECUTE TASK` named it (its own tick, above); its followers wait.
-async fn due(app: &App, name: &str, task: &Task) -> Result<Option<Tick>> {
+async fn due(app: &App, name: &str, task: &Task, all: &[(String, Task)]) -> Result<Option<Tick>> {
     let lake = &app.lake;
     let mine = owners(lake, task.owner.as_deref(), &task.what(name)); // (the owner's task: its runs are the owner's, `Tick::as_owner`)
     let last = lake.cat.get::<Tick>(&tick_key(name)).await?;
@@ -1417,6 +1417,11 @@ async fn due(app: &App, name: &str, task: &Task) -> Result<Option<Tick>> {
         true => {
             if task.suspended {
                 return Ok(None);
+            }
+            if let Some(t) = last.as_ref() {
+                if graph_busy(lake, all, name, t.at).await? {
+                    return Ok(None); // (a graph has one run at a time: this tick comes while the last one still runs)
+                }
             }
             let after = counted_from(last.as_ref().map(|t| t.at), task);
             let Some(at) = latest(&every(&task.schedule)?, after, now_ms()) else { return Ok(None) };
@@ -1453,6 +1458,47 @@ async fn due(app: &App, name: &str, task: &Task) -> Result<Option<Tick>> {
 /// missed while suspended doesn't run once it's resumed). `due` and `pondra.tasks`' next tick both read it so.
 fn counted_from(last_at: Option<u64>, task: &Task) -> u64 {
     last_at.unwrap_or(0).max(task.created_ms).max(task.resumed_ms)
+}
+
+/// Whether a graph's run at tick `at` (its root's last tick) still has a task running or to come (`going`). Read only when some
+/// task follows `name`; the others' ticks are read as they are kept.
+async fn graph_busy(lake: &Lake, all: &[(String, Task)], name: &str, at: u64) -> Result<bool> {
+    if !all.iter().any(|(_, t)| t.after.iter().any(|a| a == name)) {
+        return Ok(false);
+    }
+    let mut ticks = HashMap::new();
+    for (n, _) in all {
+        if let Some(t) = lake.cat.get::<Tick>(&tick_key(n)).await? {
+            ticks.insert(n.clone(), t);
+        }
+    }
+    Ok(going(at, all, &ticks))
+}
+
+/// Whether a graph's run at tick `at` has a task still running in it, or to come: a follower whose tick is `at` and not done, or
+/// whose last tick is before `at` (or none), that isn't suspended, was made before `at`, and whose every task after it has
+/// passed at `at` or is running or to come (what `due` starts a follower by). Only a failed task settles those after it.
+fn going(at: u64, tasks: &[(String, Task)], ticks: &HashMap<String, Tick>) -> bool {
+    let running = |n: &str| ticks.get(n).is_some_and(|t| t.at == at && !t.done);
+    let passed = |n: &str| ticks.get(n).is_some_and(|t| t.at == at && t.passed());
+    let mut to_come: HashSet<&str> = HashSet::new();
+    loop {
+        let mut grew = false;
+        for (n, t) in tasks {
+            let (name, last_before) = (n.as_str(), ticks.get(n).is_none_or(|l| l.at < at));
+            if t.after.is_empty() || to_come.contains(name) || running(name) || !last_before || t.suspended || t.created_ms >= at {
+                continue;
+            }
+            if t.after.iter().all(|a| passed(a.as_str()) || running(a.as_str()) || to_come.contains(a.as_str())) {
+                to_come.insert(name);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    tasks.iter().any(|(n, _)| running(n.as_str()) || to_come.contains(n.as_str()))
 }
 
 /// How often: every so many seconds (aligned to the epoch), or a cron expression in a time zone.
@@ -1954,6 +2000,33 @@ mod tests {
         let resumed = Task { created_ms: 100, resumed_ms: 500, ..Default::default() };
         assert_eq!(counted_from(Some(200), &resumed), 500, "a tick from before the RESUME doesn't run at once");
         assert!(latest(&every("1 second").unwrap(), counted_from(Some(200), &resumed), 800_000).is_some_and(|t| t > 500));
+    }
+
+    #[test]
+    fn a_graph_runs_one_run_at_a_time() {
+        let task = |after: &[&str], created_ms: u64, suspended: bool| Task { schedule: String::new(), sql: "SELECT 1".into(), after: after.iter().map(|a| a.to_string()).collect(), created_ms, suspended, ..Default::default() };
+        let tick = |at: u64, done: bool, status: &str| Tick { at, done, status: Some(status.into()), ..Default::default() };
+        // (a diamond: r, then a and b, then c after both; r's tick 10 is done and ok)
+        let tasks = |c_suspended: bool, c_created: u64| vec![
+            ("r".to_string(), task(&[], 0, false)), ("a".to_string(), task(&["r"], 0, false)),
+            ("b".to_string(), task(&["r"], 0, false)), ("c".to_string(), task(&["a", "b"], c_created, c_suspended)),
+        ];
+        let ticks = |a: Option<Tick>, b: Option<Tick>, c: Option<Tick>| {
+            let mut m = HashMap::from([("r".to_string(), tick(10, true, "ok"))]);
+            for (n, t) in [("a", a), ("b", b), ("c", c)] {
+                if let Some(t) = t {
+                    m.insert(n.to_string(), t);
+                }
+            }
+            m
+        };
+        let ok = || Some(tick(10, true, "ok"));
+        assert!(going(10, &tasks(false, 0), &ticks(Some(tick(10, false, "running")), ok(), None)), "a slow branch: c is to come");
+        assert!(!going(10, &tasks(false, 0), &ticks(ok(), Some(tick(10, true, "failed")), None)), "a failed branch settles c");
+        assert!(!going(10, &tasks(true, 0), &ticks(ok(), ok(), None)), "a suspended follower doesn't run");
+        assert!(!going(10, &tasks(false, 10), &ticks(ok(), ok(), None)), "a follower made at the tick doesn't run in it");
+        assert!(going(10, &tasks(false, 0), &ticks(ok(), ok(), None)), "both branches passed: c is to come");
+        assert!(!going(10, &tasks(false, 0), &ticks(ok(), ok(), ok())), "all of it ran: nothing to come");
     }
 
     #[test]
