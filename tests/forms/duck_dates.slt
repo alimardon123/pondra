@@ -267,3 +267,13 @@ SELECT mode() WITHIN GROUP (ORDER BY x) AS m, mode() WITHIN GROUP (ORDER BY s) A
 ----
 2 a 3
 
+
+# isfinite and isinf of an untyped NULL are NULL, not true or false
+query BBB
+SELECT isfinite(NULL), isinf(NULL), isfinite(CAST(NULL AS DATE))
+----
+NULL NULL NULL
+
+# to_quarters of a count whose months don't fit an interval is out of range, as in DuckDB
+statement error 22008 out of range
+SELECT to_quarters(1000000000)
