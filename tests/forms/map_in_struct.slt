@@ -1,0 +1,37 @@
+# A map's key read inside a struct, `s['m']['k']`, on every form: DataFusion's Parquet reader took the key for a field of
+# the struct, so a read of a file failed, and a top-N of sixteen columns or more, which filters as it reads its files,
+# gave rows its filter refuses.
+put wide from tests/fixtures/iceberg-rules/wide
+
+query IRI
+SELECT id, loc['lat'], loc['tags']['k'] FROM read_parquet('wide/data/00000-0-cf714c04-fe4f-4a5e-b998-da528ad92226.parquet') WHERE loc['tags']['k'] = 2 ORDER BY id
+----
+3 -33.9 2
+4 48.9 2
+
+query I
+SELECT count(*) FROM read_parquet('wide/data/00000-0-cf714c04-fe4f-4a5e-b998-da528ad92226.parquet') WHERE loc.tags['k'] = 2
+----
+2
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM read_parquet('wide/data/00000-0-cf714c04-fe4f-4a5e-b998-da528ad92226.parquet') WHERE loc['tags']['k'] = 2 ORDER BY id LIMIT 10
+----
+3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4
+
+statement ok
+CREATE TABLE maps_in AS SELECT * FROM read_parquet('wide/data/00000-0-cf714c04-fe4f-4a5e-b998-da528ad92226.parquet')
+
+query IIIIIIIIIIIIIIII
+SELECT * EXCLUDE (loc) FROM maps_in WHERE loc['tags']['k'] = 2 ORDER BY id LIMIT 10
+----
+3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3
+4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4
+
+query II
+SELECT loc['tags']['k'] AS k, count(*) FROM maps_in GROUP BY k ORDER BY k
+----
+1 1
+2 2
+NULL 1

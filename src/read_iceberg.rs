@@ -326,7 +326,7 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
         // (v3: a data file without its own first row id has the manifest's, after the rows of the files before it without theirs)
         let mut next = m["first_row_id"].as_i64();
         let spec = m["partition_spec_id"].as_i64().or(meta["default-spec-id"].as_i64()).unwrap_or(0);
-        for e in entries.iter() {
+        for e in entries.iter().filter(|e| e["status"].as_i64() != Some(2)) { // (2: deleted, its rows' ids taken by none here)
             let f = &e["data_file"];
             let first = match f["first_row_id"].as_i64() {
                 None if f["content"].as_i64().unwrap_or(0) == 0 => {
@@ -336,9 +336,6 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
                 }
                 id => id,
             };
-            if e["status"].as_i64() == Some(2) {
-                continue; // (deleted)
-            }
             // Its data sequence number: its own, or (added in this manifest) the manifest's.
             let seq = e["sequence_number"].as_i64().or(m["sequence_number"].as_i64()).unwrap_or(0);
             match f["content"].as_i64().unwrap_or(0) {
