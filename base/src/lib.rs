@@ -62,6 +62,8 @@ pub mod named_windows;
 pub mod row_values;
 // How a function over whole columns meets DataFusion: every Postgres function is made with it.
 pub mod udf;
+// Postgres's regular expression functions over whole columns: regexp_like, regexp_match, regexp_replace and the rest, as Postgres answers.
+pub mod pg_matches;
 // `ARRAY(SELECT …)` as a list of its query's values in its order, `{}` when it has none (DataFusion answers `[]`): `array_query::rewrite`.
 pub mod array_query;
 pub mod ext_spec;
