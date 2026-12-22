@@ -11,3 +11,31 @@ put nested from tests/fixtures/iceberg-rules/nested
 
 put mapped from tests/fixtures/iceberg-rules/mapped
 
+query II
+SELECT id, p FROM iceberg_scan('hive', allow_moved_paths => true) ORDER BY id
+----
+1 1
+2 2
+3 NULL
+
+query III
+SELECT count(p), min(p), max(p) FROM iceberg_scan('hive', allow_moved_paths => true)
+----
+2 1 2
+
+query I
+SELECT id FROM iceberg_scan('hive', allow_moved_paths => true) WHERE p IS NULL
+----
+3
+
+query I
+SELECT id FROM iceberg_scan('hive', allow_moved_paths => true) WHERE p = 2
+----
+2
+
+query II
+SELECT p, count(*) FROM iceberg_scan('hive', allow_moved_paths => true) GROUP BY p ORDER BY p
+----
+1 1
+2 1
+NULL 1

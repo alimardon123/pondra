@@ -321,9 +321,11 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
     let entries: Vec<Arc<Vec<Value>>> = futures::StreamExt::collect::<Vec<_>>(futures::StreamExt::buffered(futures::stream::iter(reads), 16)).await.into_iter().collect::<Result<_>>()?;
     let read: Vec<(&Value, Arc<Vec<Value>>)> = manifests.iter().zip(entries).collect();
     let (mut data, mut positions, mut equality) = (vec![], vec![], vec![]);
+    let specs = specs(meta);
     for (m, entries) in &read {
         // (v3: a data file without its own first row id has the manifest's, after the rows of the files before it without theirs)
         let mut next = m["first_row_id"].as_i64();
+        let spec = m["partition_spec_id"].as_i64().or(meta["default-spec-id"].as_i64()).unwrap_or(0);
         for e in entries.iter() {
             let f = &e["data_file"];
             let first = match f["first_row_id"].as_i64() {
@@ -340,19 +342,19 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
             // Its data sequence number: its own, or (added in this manifest) the manifest's.
             let seq = e["sequence_number"].as_i64().or(m["sequence_number"].as_i64()).unwrap_or(0);
             match f["content"].as_i64().unwrap_or(0) {
-                0 => data.push((seq, first, f.clone())),
+                0 => data.push((seq, first, spec, f.clone())),
                 1 => positions.push((seq, f.clone())),
-                2 => equality.push((seq, f.clone())),
+                2 => equality.push((seq, spec, f.clone())),
                 c => bail!("{at}: manifest content {c}"),
             }
         }
     }
-    for (_, _, f) in &data {
+    for (_, _, _, f) in &data {
         let format = f["file_format"].as_str().unwrap_or("PARQUET");
         ensure!(format.eq_ignore_ascii_case("parquet"), "{at}: {} is {format} (Pondra reads Iceberg's Parquet files)", f["file_path"]);
     }
     let mut files = vec![];
-    for (seq, first, f) in &data {
+    for (seq, first, spec, f) in &data {
         let written = f["file_path"].as_str().context("a data file without its path")?; // (as its deletes name it)
         let path = place(written);
         let mut d = DataFile { path: path.clone(), bytes: f["file_size_in_bytes"].as_u64().unwrap_or(0), rows: f["record_count"].as_u64().unwrap_or(0), ..Default::default() };
@@ -367,6 +369,18 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
         }
         let nulls = by_count(&f["null_value_counts"]);
         d.nulls = ids.keys().all(|id| nulls.contains_key(id)).then(|| ids.iter().filter(|(id, _)| nulls[*id] > 0).map(|(_, (n, _))| n.clone()).collect());
+        // The value of a column the table is partitioned by as it is, unless the manifest says the file holds it (NULL: as a lacking one reads).
+        let fields = specs.get(spec).map_or(&[][..], |f| f.as_slice());
+        let mut constants = vec![];
+        for (i, p) in fields.iter().enumerate().filter(|(_, p)| p["transform"] == "identity") {
+            let Some((id, (name, t))) = p["source-id"].as_i64().and_then(|id| ids.get_key_value(&id)) else { continue }; // (dropped since)
+            let Some(v) = partition_value(f, p, i).filter(|_| !nulls.contains_key(id)) else { continue };
+            let b = single(v, t).ok_or_else(|| crate::codes::coded("0A000", format!("{written} is partitioned by {name}, whose value {v} doesn't read as its type")))?;
+            if let Some(b) = bound(&b, t) {
+                d.stats.insert(name.clone(), (b.clone(), b)); // (so a filter leaves the file out before it is dealt to a member)
+            }
+            constants.push((*id, crate::bounds::Bound(b)));
+        }
         let mut deletes = vec![];
         for (dseq, p) in &positions {
             let applies = match p["referenced_data_file"].as_str() {
@@ -383,7 +397,7 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
                 other => bail!("{at}: position deletes in {other}, which aren't read"),
             });
         }
-        for (dseq, e) in &equality {
+        for (dseq, _, e) in &equality {
             if *dseq > *seq {
                 let names = e["equality_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).map(|id| ids.get(&id).map(|(n, _)| n.clone()).with_context(|| format!("{at}: an equality delete on field {id}, not in the schema"))).collect::<Result<Vec<_>>>()?;
                 deletes.push(Delete::Equality { path: place(e["file_path"].as_str().context("a delete file without its path")?), columns: names, seq: *dseq });
@@ -392,7 +406,7 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
         // Rows deleted by position: its count is no longer exact, just an upper bound.
         // (with equality deletes about, every file's sequence number: a newer row isn't deleted; a v3 table's, and its first
         // row id, for its rows' lineage)
-        d.outside = (lineage || !deletes.is_empty() || !equality.is_empty()).then(|| Box::new(Outside { values: vec![], deletes, rows: Some(d.rows), seq: Some(*seq), first_row: *first, guessed: false }));
+        d.outside = (lineage || !deletes.is_empty() || !equality.is_empty() || !constants.is_empty()).then(|| Box::new(Outside { values: vec![], deletes, rows: Some(d.rows), seq: Some(*seq), first_row: *first, guessed: false, constants }));
         files.push(d);
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -852,6 +866,33 @@ fn by_id(v: &Value) -> HashMap<i64, Vec<u8>> {
     pairs.into_iter().filter_map(|(k, v)| Some((k, crate::avro::unhex(v.as_str()?).ok()?))).collect()
 }
 
+/// The table's partition specs, each one's fields by its id (a v1 table's may be `partition-spec` alone).
+fn specs(meta: &Value) -> HashMap<i64, Vec<Value>> {
+    let fields = |f: &Value| f.as_array().cloned().unwrap_or_default();
+    let Some(all) = meta["partition-specs"].as_array() else { return HashMap::from([(0, fields(&meta["partition-spec"]))]) };
+    all.iter().map(|s| (s["spec-id"].as_i64().unwrap_or(0), fields(&s["fields"]))).collect()
+}
+
+/// A manifest entry's value of its spec's field `p`, the `i`th: by its name, or by its place (Avro can't spell every name).
+fn partition_value<'a>(f: &'a Value, p: &Value, i: usize) -> Option<&'a Value> {
+    let values = f["partition"].as_object()?;
+    values.get(p["name"].as_str()?).or_else(|| values.values().nth(i)).filter(|v| !v.is_null())
+}
+
+/// A partition's value, as `avro::records` gives it, in Iceberg's single-value form for a column of type `t` (`bounds::decode`).
+fn single(v: &Value, t: &DataType) -> Option<Vec<u8>> {
+    Some(match t {
+        DataType::Boolean => vec![v.as_bool()? as u8],
+        DataType::Int32 | DataType::Date32 => i32::try_from(v.as_i64()?).ok()?.to_le_bytes().to_vec(),
+        DataType::Int64 | DataType::Time64(_) | DataType::Timestamp(..) => v.as_i64()?.to_le_bytes().to_vec(),
+        DataType::Float32 => (v.as_f64()? as f32).to_le_bytes().to_vec(),
+        DataType::Float64 => v.as_f64()?.to_le_bytes().to_vec(),
+        DataType::Utf8 => v.as_str()?.as_bytes().to_vec(),
+        DataType::Decimal128(..) | DataType::Binary | DataType::FixedSizeBinary(_) => crate::avro::unhex(v.as_str()?).ok()?, // (hex text)
+        _ => return None,
+    })
+}
+
 fn by_count(v: &Value) -> HashMap<i64, i64> {
     match v {
         Value::Array(a) => a.iter().filter_map(|kv| Some((kv["key"].as_i64()?, kv["value"].as_i64()?))).collect(),
@@ -878,7 +919,10 @@ fn in_bounds(delete: &Value, path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{hinted_file, under};
+    use super::{hinted_file, partition_value, single, under};
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::common::ScalarValue;
+    use serde_json::json;
 
     /// A moved table's files are those under its location, as a folder holds them: not another's whose name it begins.
     #[test]
@@ -887,6 +931,28 @@ mod tests {
         assert_eq!(under("file:///t/x", "file:///t/x"), Some(""));
         assert_eq!(under("file:///t/x", "file:///t/x2/data/a.parquet"), None, "another table's folder");
         assert_eq!(under("s3://b/t", "s3://b/u/t/a.parquet"), None);
+    }
+
+    /// A partition's value in a manifest reads back in its column's type (`single`, then `bounds::decode`).
+    #[test]
+    fn a_partition_value_reads_back_in_its_columns_type() {
+        let back = |t: &DataType, v: serde_json::Value| crate::bounds::decode(&single(&v, t).unwrap(), t);
+        assert_eq!(back(&DataType::Int32, json!(7)), Some(ScalarValue::Int32(Some(7))));
+        assert_eq!(back(&DataType::Int64, json!(-2)), Some(ScalarValue::Int64(Some(-2))));
+        assert_eq!(back(&DataType::Date32, json!(19000)), Some(ScalarValue::Date32(Some(19000))));
+        assert_eq!(back(&DataType::Utf8, json!("p")), Some(ScalarValue::Utf8(Some("p".into()))));
+        assert_eq!(back(&DataType::Decimal128(10, 2), json!("3039")), Some(ScalarValue::Decimal128(Some(12345), 10, 2)), "a decimal's hex");
+        assert_eq!(single(&json!("x"), &DataType::Int32), None, "a value of another type");
+    }
+
+    /// A manifest entry's partition value is found by the field's name, or by its place where the name is spelled another way,
+    /// and a NULL one is none.
+    #[test]
+    fn a_partition_value_is_found_by_its_name_or_its_place() {
+        let f = json!({"partition": {"p": 2, "q": null}});
+        assert_eq!(partition_value(&f, &json!({"name": "p"}), 1), Some(&json!(2)), "by its name");
+        assert_eq!(partition_value(&f, &json!({"name": "zz"}), 0), Some(&json!(2)), "by its place");
+        assert_eq!(partition_value(&f, &json!({"name": "q"}), 1), None, "NULL");
     }
 
     #[test]

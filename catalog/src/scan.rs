@@ -39,6 +39,10 @@ pub struct Outside {
     /// Its rows are a guess from its size (its table's log doesn't count them): an estimate for the planner, never an answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guessed: bool,
+    /// The values of its partition for columns it may not hold (Iceberg's, partitioned by the column itself: a file brought
+    /// from a Hive table lacks it): the column's field id -> every row's value, in Iceberg's single-value form.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constants: Vec<(i64, crate::bounds::Bound)>,
 }
 
 /// How another engine's table matches its files' columns to its own (Iceberg: by field id).
@@ -276,11 +280,19 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
             (_, Some(n)) => (n, true),
             (_, None) => (f.rows, !f.outside.as_ref().is_some_and(|o| o.guessed)),
         };
-        let stats = Arc::new(statistics(f, rows, counted, gone.as_ref().map_or(0, |g| g.len()), table.is_none(), &file_schema));
+        // (a column its partition gives and it may not hold: that value in every row, `Outside::constants`)
+        let constants = f.outside.iter().flat_map(|o| &o.constants).filter_map(|(id, v)| Some((file_schema.fields().iter().position(|c| ids.get(c.name()) == Some(id))?, v))).map(|(i, v)| {
+            let c = file_schema.field(i);
+            Ok::<_, anyhow::Error>((i, constant(&v.0, c.data_type()).with_context(|| format!("{}: its partition's value of {} isn't a {}", f.path, c.name(), c.data_type()))?))
+        }).collect::<Result<Vec<_>>>()?;
+        if lineaged && !constants.is_empty() && f.outside.as_ref().is_some_and(|o| o.first_row.is_none()) {
+            return Err(crate::codes::coded("0A000", format!("{}: its rows have no row ids yet, and a column only its partition gives: read it without _row_id", f.path)));
+        }
+        let stats = Arc::new(with_constants(statistics(f, rows, counted, gone.as_ref().map_or(0, |g| g.len()), table.is_none(), &file_schema), &constants));
         let whole = File { key, size: f.bytes, rows, partition, deleted: gone, range: None, only: None, bytes: None, stats, modified: f.modified, format: crate::file_formats::parquet() };
         match cuts.as_ref().and_then(|c| c.by.get(&f.path)) {
             // (a split of it: its share of the rows, and no count of them a statistic could answer for the whole file)
-            Some(cut) => out.extend(cut.iter().map(|&(from, to)| File { bytes: Some((from, to)), stats: Arc::new(share(&whole.stats, to - from, f.bytes)), ..whole.clone() })),
+            Some(cut) => out.extend(cut.iter().map(|&(from, to)| File { bytes: Some((from, to)), stats: Arc::new(with_constants(share(&whole.stats, to - from, f.bytes), &constants)), ..whole.clone() })),
             None => out.push(whole),
         }
     }
@@ -337,6 +349,27 @@ fn share(s: &datafusion::common::Statistics, part: u64, of: u64) -> datafusion::
         (c.min_value, c.max_value, c.sum_value, c.distinct_count) = (c.min_value.clone().to_inexact(), c.max_value.clone().to_inexact(), datafusion::common::stats::Precision::Absent, c.distinct_count.to_inexact());
     }
     s
+}
+
+/// `s` with each of `constants` (a column's place, its value) the one value of every row: DataFusion's Parquet reader then puts
+/// it in the column's place, in what is read and in the filters, and never asks the file for it (`constant_columns_from_stats`).
+fn with_constants(mut s: datafusion::common::Statistics, constants: &[(usize, ScalarValue)]) -> datafusion::common::Statistics {
+    use datafusion::common::stats::Precision::Exact;
+    for (i, v) in constants {
+        s.column_statistics[*i] = datafusion::common::ColumnStatistics { null_count: Exact(0), min_value: Exact(v.clone()), max_value: Exact(v.clone()), ..datafusion::common::ColumnStatistics::new_unknown() };
+    }
+    s
+}
+
+/// `Outside::constants`' value for a column of type `t`: as a bound's, and the types that have none.
+fn constant(b: &[u8], t: &DataType) -> Option<ScalarValue> {
+    Some(match t {
+        DataType::Binary => ScalarValue::Binary(Some(b.to_vec())),
+        DataType::BinaryView => ScalarValue::BinaryView(Some(b.to_vec())),
+        DataType::FixedSizeBinary(n) if b.len() == *n as usize => ScalarValue::FixedSizeBinary(*n, Some(b.to_vec())),
+        DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Microsecond) => ScalarValue::Time64Microsecond(Some(i64::from_le_bytes(b.try_into().ok()?))),
+        _ => crate::bounds::decode(b, t)?,
+    })
 }
 
 /// What the planner knows of a file before reading it (the join order rests on it): its rows
@@ -1105,6 +1138,53 @@ mod tests {
             all.sort_unstable();
             assert_eq!(all, (0..10_000).collect::<Vec<_>>(), "{k} ranges: every row once");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A column its partition gives, which the file doesn't hold, reads that value in every row, whole and in each of a
+    /// file's two ranges (`Outside::constants`), and a filter on another value leaves the file's rows out.
+    #[tokio::test]
+    async fn a_partitions_value_is_in_every_row_of_every_range() -> Result<()> {
+        use datafusion::arrow::datatypes::Int32Type;
+        use datafusion::prelude::{col, lit};
+        let dir = std::env::temp_dir().join(format!("pondra-constants-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("t.parquet");
+        let file_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true).with_metadata([("PARQUET:field_id".to_string(), "1".to_string())].into())]));
+        let props = datafusion::parquet::file::properties::WriterProperties::builder().set_max_row_group_row_count(Some(1000)).build();
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path)?, file_schema.clone(), Some(props))?;
+        w.write(&RecordBatch::try_new(file_schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..10_000))])?)?;
+        w.close()?;
+        let bytes = std::fs::metadata(&path)?.len();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("p", DataType::Int32, true)]));
+        let table = Table { field_ids: [("id".to_string(), 1), ("p".to_string(), 2)].into(), ..Default::default() };
+        let outside = Outside { rows: Some(10_000), constants: vec![(2, crate::bounds::Bound(7i32.to_le_bytes().to_vec()))], ..Default::default() };
+        let file = crate::data_file::DataFile { path: format!("file://{}", path.display()), bytes, rows: 10_000, outside: Some(Box::new(outside)), ..Default::default() };
+        let read = |cut: Option<(u64, u64)>| {
+            let (file, schema, table) = (file.clone(), schema.clone(), table.clone());
+            async move {
+                let ctx = datafusion::prelude::SessionContext::new();
+                if let Some(r) = cut {
+                    let by = [(file.path.clone(), vec![r])].into_iter().collect();
+                    ctx.state_ref().write().config_mut().set_extension(Arc::new(Ranges { by, read: Default::default() }));
+                }
+                let df = read(&ctx, &[&file], &schema, Some(&table)).await?;
+                let n = df.clone().count().await?;
+                let ps: Vec<Option<i32>> = df.collect().await?.iter().flat_map(|b| b.column(1).as_primitive::<Int32Type>().iter().collect::<Vec<_>>()).collect();
+                anyhow::Ok((n, ps))
+            }
+        };
+        let (n, ps) = read(None).await?;
+        assert_eq!(n, 10_000);
+        assert!(ps.iter().all(|p| *p == Some(7)), "every row holds its partition's value");
+        let half = bytes / 2;
+        let (a, b) = (read(Some((0, half))).await?, read(Some((half, bytes))).await?);
+        assert!(a.1.iter().chain(&b.1).all(|p| *p == Some(7)), "every row of every range holds it");
+        assert_eq!(a.0 + b.0, 10_000, "the two ranges have every row once");
+        let ctx = datafusion::prelude::SessionContext::new();
+        let filtered = super::read(&ctx, &[&file], &schema, Some(&table)).await?.filter(col("p").eq(lit(8i32)))?.count().await?;
+        assert_eq!(filtered, 0, "a filter on another value leaves the file's rows out");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
