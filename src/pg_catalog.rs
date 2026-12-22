@@ -1284,10 +1284,11 @@ pub const SETTINGS: &[(&str, &str)] = &[("server_version", "16.0"), ("server_ver
     ("jit", "off")]; // (no JIT here: asyncpg reads it, and turns it off while it reads the catalog)
 
 /// A setting's value in the current session: the open transaction's or the session's own (`SET`, `set_config`), else
-/// Postgres's as served here, else its default; '' for a setting of Postgres's that has none here. None: no setting's name.
+/// Postgres's as served here, else its default; '' for a setting of Postgres's that has none here, and for one
+/// of the client's own once it is unset. None: no setting's name.
 pub(crate) fn setting(n: &str) -> Option<String> {
     let served = || SETTINGS.iter().find(|(k, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.to_string());
-    crate::txn::shown(&n.to_lowercase()).or_else(|| crate::set::shown(n)).or_else(served).or_else(|| crate::set::now(n)).or_else(|| crate::set::known(n).then(String::new))
+    crate::txn::shown(&n.to_lowercase()).or_else(|| crate::set::shown(n)).or_else(served).or_else(|| crate::set::now(n)).or_else(|| (crate::set::known(n) || crate::set::placeholder(n)).then(String::new))
 }
 
 /// The SQL standard's `information_schema`, Postgres's way: its types by Postgres's names.
@@ -3055,6 +3056,7 @@ mod tests {
         assert_eq!(column(&ctx, "SELECT set_config('jit', 'on', false)").await, vec!["on"]);
         assert_eq!(column(&ctx, "SELECT current_setting('jit')").await, vec!["on"]);
         assert_eq!(column(&ctx, "SELECT set_config('jit', NULL, false)").await, vec!["off"], "NULL resets it");
+        assert_eq!(column(&ctx, "SELECT set_config('my.unset', NULL, false)").await, vec![""], "one of the client's own is then ''");
         assert_eq!(column(&ctx, "SELECT set_config('application_name', 'app', true)").await, vec!["app"], "is_local is SET LOCAL's");
         let shown = |n: &str| crate::temp::SESSION.sync_scope(here.clone(), || crate::set::shown(n));
         assert_eq!(shown("application_name"), None, "outside a transaction it is over with its statement");

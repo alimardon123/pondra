@@ -1865,22 +1865,26 @@ async fn run(app: &App, name: String, r: Routine, row: RecordBatch, who: Who, jo
     let shows = who.scope.shows_code();
     let inner = Who { depth: who.depth + 1, ..who };
     let mut heard = vec![];
-    let out = match (r.python(), name == "do") {
-        (true, true) => Box::pin(python(app, &name, &r, row, inner, job, &mut heard)).await, // (a session's DO: the session's variables)
-        (true, false) => Box::pin(crate::vars::own(HashMap::new(), python(app, &name, &r, row, inner, job, &mut heard))).await,
-        (false, _) => {
-            let mut values = values_of(&row)?;
-            for (i, p) in r.params.iter().enumerate() {
-                values.insert((i + 1).to_string(), values[&p.name].clone()); // ($1: the first)
-            }
-            let (given, views) = (HashMap::new(), HashMap::new());
-            let go = crate::vars::own(values, script(app, &r.body, &given, &views, inner, job)); // (a procedure's variables are its own)
-            match name == "do" || shows {
-                true => Box::pin(go).await,
-                false => Box::pin(crate::script::unshown(go)).await, // (its errors don't quote its code to this caller: S27)
+    // (its body is one: what it SET LOCAL holds to its end, or to the end of what it was sent with, `txn::Block`)
+    let out = crate::txn::in_block(app, async {
+        match (r.python(), name == "do") {
+            (true, true) => Box::pin(python(app, &name, &r, row, inner, job, &mut heard)).await, // (a session's DO: the session's variables)
+            (true, false) => Box::pin(crate::vars::own(HashMap::new(), python(app, &name, &r, row, inner, job, &mut heard))).await,
+            (false, _) => {
+                let mut values = values_of(&row)?;
+                for (i, p) in r.params.iter().enumerate() {
+                    values.insert((i + 1).to_string(), values[&p.name].clone()); // ($1: the first)
+                }
+                let (given, views) = (HashMap::new(), HashMap::new());
+                let go = crate::vars::own(values, script(app, &r.body, &given, &views, inner, job)); // (a procedure's variables are its own)
+                match name == "do" || shows {
+                    true => Box::pin(go).await,
+                    false => Box::pin(crate::script::unshown(go)).await, // (its errors don't quote its code to this caller: S27)
+                }
             }
         }
-    };
+    })
+    .await;
     let _ = log.end(app, &out, heard); // (written a moment later: a call doesn't wait for its log)
     out
 }

@@ -101,6 +101,7 @@ A connection is a session: `CREATE TEMP TABLE`, temporary views, settings, prepa
 cursors are the connection's own, and end when it closes. Its startup parameters are its settings from the first statement, and what `RESET`
 goes back to; `client_encoding`, `TimeZone`, `DateStyle` and the others Postgres reports are reported to the client as they change. So do its Python variables: `DO LANGUAGE python` blocks on one connection share
 them ([Functions and procedures](/pondra/guides/functions-and-procedures/#cells-that-share-variables)). A request with several statements, separated by `;`, runs them in order.
+Text is UTF-8: a client that would ask for another encoding, as `psql` does in a LATIN1 or WIN1252 locale, connects with `PGCLIENTENCODING=UTF8`, or `client_encoding=UTF8` in its connection string.
 
 ```bash
 psql "postgresql://admin@localhost:5432/lake" -c "SHOW TABLES" -c "DESCRIBE orders"

@@ -132,6 +132,7 @@ pub struct Session {
     pub settings: Settings,                                         // SET name = value (`set.rs`: `Sessions::set` alone changes them)
     pub start: Settings,                                            // those it began with (a Postgres client's startup parameters): what RESET goes back to
     pub tuned: bool,                                                // one of them may be an installed extension's (`set::assign`)
+    pub placeholders: std::collections::BTreeSet<String>,           // the client's own (`my.tenant`) it ever set: unset, each reads as '' (`set::placeholder`)
     pub pinned: bool,                                               // they keep its queries to its node (`set::any`), worked out as they change
     pub zone: Option<String>,                                       // their time zone, where it isn't the node's own (`set::zone`), worked out so too
     pub prepared: HashMap<String, String>,                          // PREPARE name AS …: its text
@@ -147,9 +148,6 @@ pub struct Sessions {
     /// (by a fast hash: a statement looks its session up some ten times)
     all: Mutex<datafusion::common::HashMap<String, Session>>,
     changes: tokio::sync::watch::Sender<u64>,
-    /// How many times any session's settings changed: a door that tells its client what changed looks no further while it
-    /// stands (`pg::Backend::report`).
-    sets: std::sync::atomic::AtomicU64,
     /// Its sessions' transactions (`txn::Book`).
     pub(crate) book: Mutex<crate::txn::Book>,
     /// Its sessions' cursors, by session and name (`cursors.rs`): their answers are held within one budget, the node's.
@@ -172,7 +170,7 @@ pub trait Keeps: Send + Sync {
 
 impl Default for Sessions {
     fn default() -> Self {
-        Sessions { all: Default::default(), changes: tokio::sync::watch::channel(0).0, sets: Default::default(), book: Default::default(), cursors: Default::default(), leases: Default::default(), keepers: Default::default(), loops: Default::default() }
+        Sessions { all: Default::default(), changes: tokio::sync::watch::channel(0).0, book: Default::default(), cursors: Default::default(), leases: Default::default(), keepers: Default::default(), loops: Default::default() }
     }
 }
 
@@ -241,19 +239,15 @@ impl Sessions {
     }
 
     /// Changes a session's settings by `f`, the one place they change (`set::change`, and a transaction's end, `txn::Sets`):
-    /// what follows from them is worked out here (`Session::pinned`, `Session::zone`), and the change counted (`sets`). It
-    /// makes no session.
+    /// what follows from them is worked out here (`Session::pinned`, `Session::zone`), and the session's door told that they
+    /// did (`txn::changed`). It makes no session.
     pub fn set(&self, session: &str, f: impl FnOnce(&mut Session)) {
         if let Some(x) = self.all.lock().unwrap().get_mut(session) {
             f(x);
             (x.pinned, x.zone) = (crate::set::pins(x), crate::set::zone_of(x));
         }
-        self.sets.fetch_add(1, std::sync::atomic::Ordering::Release);
+        crate::txn::changed(self, session);
     }
-
-    /// How many times any session's settings changed (`set`).
-    #[cfg(feature = "doors")]
-    pub fn sets(&self) -> u64 { self.sets.load(std::sync::atomic::Ordering::Acquire) }
 
     /// A transaction of the session's ended, either way: its temporary tables made ON COMMIT DELETE ROWS are emptied, and those
     /// made ON COMMIT DROP go. (Their rows are the session's memory, so a ROLLBACK empties them as a COMMIT does.)
@@ -657,7 +651,8 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
 }
 
 /// A statement made or wrote one of the session's tables with an ON COMMIT: what that says is done as the open transaction
-/// ends (`txn::tidies`), or now where none is open, since the statement was its own transaction (`Sessions::at_end`).
+/// ends, or the statements sent with it do (`txn::tidies`), or now for one sent alone, which was its own transaction
+/// (`Sessions::at_end`).
 fn ends(s: &str) -> Result<()> {
     if !crate::txn::tidies() {
         here().context("no session here")?.at.at_end(s);

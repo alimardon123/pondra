@@ -91,7 +91,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), sets: Default::default(), told: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::new(&at, &session)), sets: Default::default(), told: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Pg(backend, startup, self.cancel.clone()), session))
     }
@@ -156,8 +156,9 @@ struct Backend {
     late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers pgwire writes a few rows an Execute: written once their rows are, `on_execute`)
     running: std::sync::Mutex<Option<Arc<Found>>>, // (what a Describe found of the prepared statement running, where it told its client its columns: `Told`)
     taken: std::sync::Mutex<Option<crate::node_state::Busy>>, // (a statement taken during a stop holds its count until its message's answer is written: `Answered`, ADR-079)
-    sessions: Option<Arc<crate::temp::Sessions>>, // (its node's, whose count of settings changed says when to look: `report`)
-    sets: std::sync::atomic::AtomicU64,           // (that count, when its client was last told)
+    sessions: Option<Arc<crate::temp::Sessions>>, // (its node's: `named`)
+    block: Option<crate::txn::Opened>, // (its session's implicit block: what a Query's statements, or a pipeline's, leave to do at their end, `ready` and `refused`)
+    sets: std::sync::atomic::AtomicU64, // (how many times its session's settings had changed when its client was last told: `report`)
     told: std::sync::Mutex<[Option<String>; REPORTED.len()]>, // (what it was told each of `REPORTED` is)
 }
 
@@ -678,17 +679,17 @@ fn stands(query: &str, statements: &[String], i: usize) -> Option<usize> {
 
 impl Backend {
     /// This connection's session, with its node's sessions (the scope its statements run in: `temp::SESSION`).
-    fn named(&self) -> Option<crate::temp::Named> { crate::temp::named(&self.app.lake, Some(self.session.clone())) }
+    fn named(&self) -> Option<crate::temp::Named> { Some(crate::temp::Named { name: self.session.clone(), at: self.sessions.clone()? }) }
 
     /// Tells the client what the statements since it was last told made of the settings Postgres reports (`REPORTED`), before
     /// the ReadyForQuery that ends their message: a SET, a `set_config`, a transaction's end that put one back. The end of a
-    /// message calls it; where no session's settings changed since, that is a count read and compared.
+    /// message calls it; where its session's settings haven't changed since, that is a count read and compared.
     async fn report<C>(&self, client: &mut C) -> PgWireResult<()>
     where
         C: Sink<PgWireBackendMessage> + Unpin + Send,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        if self.sessions.as_ref().is_some_and(|at| at.sets() != self.sets.load(std::sync::atomic::Ordering::Relaxed)) {
+        if self.block.as_ref().is_some_and(|b| b.changes() != self.sets.load(std::sync::atomic::Ordering::Relaxed)) {
             for (name, value) in self.untold() {
                 client.feed(PgWireBackendMessage::ParameterStatus(pgwire::messages::startup::ParameterStatus::new(name.into(), value))).await?;
             }
@@ -705,8 +706,8 @@ impl Backend {
 
     /// Those of `REPORTED` that aren't what the client was last told, each with what it is now, which it is told next.
     fn untold(&self) -> Vec<(&'static str, String)> {
-        if let Some(at) = &self.sessions {
-            self.sets.store(at.sets(), std::sync::atomic::Ordering::Relaxed); // (before they are read: a change after it is looked for again)
+        if let Some(b) = &self.block {
+            self.sets.store(b.changes(), std::sync::atomic::Ordering::Relaxed); // (before they are read: a change after it is looked for again)
         }
         let (now, idle) = crate::temp::SESSION.sync_scope(self.named(), || (REPORTED.map(|n| crate::pg_catalog::setting(n).unwrap_or_default()), crate::set::shown("idle_session_timeout")));
         let idle = idle.as_deref().and_then(crate::settings::limit).map_or(0, |d| d.as_millis() as u64);

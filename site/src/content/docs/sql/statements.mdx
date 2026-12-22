@@ -714,7 +714,7 @@ one script's (statements sent together over HTTP).
 |---|---|
 | Set | `SET name = value`, `SET name TO value`, `SET TIME ZONE 'Asia/Singapore'`. A time zone is a name, in any case, or hours east of Greenwich (`SET TIME ZONE 8`), as Postgres's SET reads a number, or an offset after `UTC` or `GMT` by POSIX's sign, as Postgres reads one (`'GMT-08:00'` is eight hours east, which `SHOW TimeZone` calls `Etc/GMT-8` to a Postgres client); an offset with a sign alone (`'+08:00'`) is refused, as Postgres reads it west of Greenwich, and so is a zone no name has, at the SET |
 | Show | `SHOW name`, `SHOW TIME ZONE`, `SHOW ALL` (every setting, with what each is now: [`pondra.settings`](/pondra/sql/system-tables/#settings)). `SHOW name` of a node's own setting is its value there (`SHOW cores`), and `SHOW threads` the threads a query runs on, as DuckDB names it |
-| Set for a transaction | `SET LOCAL name = value`: until the open transaction ends, whichever way. Outside one it changes nothing, with a warning (`25P01`), as in Postgres |
+| Set for a transaction | `SET LOCAL name = value`: until the open transaction ends, whichever way. With none open, it holds to the end of the statements it was sent with (a query of several, a driver's pipeline, a script, the body of a `DO` or of a procedure), and an error among them undoes their plain `SET`s too. Sent alone it changes nothing, with a warning (`25P01`). All as in Postgres |
 | Set back | `RESET name`, `RESET ALL`: to what the session began with, a Postgres client's startup parameters among it |
 | Use a schema or database | `USE s`, `USE db`, `USE db.s`; `USE DATABASE db`, `USE SCHEMA s` when a name is both |
 | Prepare | `PREPARE p [(type, …)] AS statement`, with `$1`, `$2`, … where the values go |
@@ -731,8 +731,8 @@ one script's (statements sent together over HTTP).
 - `measure_checks` is how a query that likely counts wrong is told in this session: `notice`, `error` (it is refused
   before it runs, `42000`) or `off`. The stricter of it and the role's `MEASURE_CHECKS` holds, so a session tightens what its
   role says and never loosens it; where neither says, `notice`.
-- The settings Pondra reads are checked as they are set: `search_path`, `lock_timeout` and `statement_timeout`
-  (a time as Postgres writes one: `500ms`, `2s`, `1min`), `default_transaction_read_only` (`on` or `off`),
+- The settings Pondra reads are checked as they are set: `search_path`, `lock_timeout`, `statement_timeout`,
+  `idle_session_timeout` and `idle_in_transaction_session_timeout` (a time as Postgres writes one: `500ms`, `2s`, `1min`), `default_transaction_read_only` (`on` or `off`),
   `default_transaction_isolation`, `client_encoding`, `standard_conforming_strings`, `autocommit`, `role`,
   `timezone`, `threads`, `language`, `measure_checks`. A value not of its kind is refused (`22023`), naming what it takes, and so is
   one Pondra does another way (`SET client_encoding = 'LATIN1'`: text is UTF-8 here). `SET name TO DEFAULT` is as
@@ -746,7 +746,8 @@ one script's (statements sent together over HTTP).
   `SHOW`, since clients set many as they connect; most do nothing here. One only a server sets (`shared_buffers`) is
   refused (`55P02`), and so is a name no setting has (`42704`).
 - A name with a dot that no extension declares is a setting of your own: `SET my.tenant = '7'`, which
-  `current_setting('my.tenant', true)` reads (NULL where it isn't set).
+  `current_setting('my.tenant', true)` reads: NULL where the session never set it, and `''` once it is unset
+  (`RESET`, a `ROLLBACK`, the end of a `SET LOCAL`), as in Postgres.
 - A `SET` in a transaction is undone with it: by `ROLLBACK`, by a failed `COMMIT`, and by `ROLLBACK TO` a savepoint
   taken before it.
 - `ack = 'durable'` answers each of the session's writes once it is in the bucket, where its nodes acknowledge a
@@ -785,7 +786,8 @@ one script's (statements sent together over HTTP).
   Another language is refused (`22023`), naming those there are. The node's default is
   [`PONDRA_LANGUAGE`](/pondra/reference/environment/).
   - A request's statements are read in turn, each in the language its session has when it comes to it: after a
-    `SET language` in the same request, the statements that follow are read in that language.
+    `SET language` in the same request, the statements that follow are read in that language, until a `ROLLBACK` undoes it
+    or, for a `SET LOCAL`, its transaction or the request ends. One set inside a `CALL`, a `DO` or a block counts from the next request.
   - Pondra's own statements read as written in any language: `SET`, `SHOW`, `RESET`, `PREPARE`, `DISCARD`, transactions, cursors,
     `CHECKPOINT`, and the statements of their own words (`COPY`, `ATTACH`, `CREATE SEQUENCE`, `CREATE USER`, …).
   - A text Spark's grammar refuses is refused in its words (`42601`), DuckDB's forms (`FROM t SELECT …`) among them.
@@ -969,8 +971,8 @@ each key with its `__start_at` and `__end_at` ([history per key](/pondra/guides/
 a version from each commit that changed the key's row ([versions from commits](/pondra/guides/flows/#versions-from-commits)), and with `scd = 0` its first row.
 A temporary table lives in the memory of the node a session talks to, and ends with the session (a
 Postgres connection, or a Python or JavaScript client until `close()`). One made `ON COMMIT DELETE ROWS` is emptied as each
-transaction ends, and one made `ON COMMIT DROP` goes with the transaction that made it; a statement outside `BEGIN … COMMIT` is
-a transaction of its own.
+transaction ends, and one made `ON COMMIT DROP` goes with the transaction that made it. Outside `BEGIN … COMMIT` that is the
+end of the statements sent together (a query of several, a script), or of the one sent alone.
 
 ```sql
 CREATE VIEW tea_orders AS SELECT * FROM orders WHERE item = 'tea';
