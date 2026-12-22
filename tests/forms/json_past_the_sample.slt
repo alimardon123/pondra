@@ -2,7 +2,6 @@
 # refused by name (22P02); read some, or declare the columns, it is left out as before. Each file has one fault, after row 1,000.
 put plain.json from tests/fixtures/json/plain.json
 put late.json from tests/fixtures/json/late.json
-put late_second.json from tests/fixtures/json/late_second.json
 put nested.json from tests/fixtures/json/nested.json
 
 statement error 22P02 late: a key the first rows don't have
@@ -22,10 +21,10 @@ statement error 22P02 o.b: a key the first rows don't have
 SELECT * FROM 'nested.json'
 
 statement error 22P02 late: a key the first rows don't have
-SELECT * FROM read_json(['plain.json', 'late_second.json'])
+SELECT * FROM read_json(['plain.json', 'late.json'])
 
 query I
-SELECT count(*) FROM read_json(['plain.json', 'late_second.json'])
+SELECT count(*) FROM read_json(['plain.json', 'late.json'])
 ----
 2002
 
