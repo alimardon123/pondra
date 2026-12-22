@@ -1713,7 +1713,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
                 bail!("nodes planned the query differently");
             }
             if step < job.exchanges.len() {
-                sizes.insert(step, outs.iter().map(|(_, sent, ..)| serde_json::from_str(sent).unwrap_or_default()).collect());
+                sizes.insert(step, outs.iter().map(|(_, sent, ..)| cells_sent(sent)).collect::<Result<_>>()?);
             }
             // (a join's build side: every member's keys merged, for its probe side's step: `join_filters`)
             for f in job.filters.iter().filter(|f| f.build == step) {
@@ -1762,6 +1762,10 @@ fn answered(reply: &str) -> (&str, &str, &str) {
     let mut lines = reply.splitn(4, '\n'); // (a fourth, what its part ran: `with_shown`)
     (lines.next().unwrap_or(""), lines.next().unwrap_or(""), lines.next().unwrap_or(""))
 }
+
+/// The bytes a reply says its step sent each member's partitions (`answered`). One that can't be read is an error, not a
+/// step that sent nothing: the joins above are chosen by these sizes.
+fn cells_sent(sent: &str) -> Result<Vec<Vec<u64>>> { serde_json::from_str(sent).with_context(|| format!("a member's answer doesn't say what it sent: {sent:?}")) }
 
 /// Join `f`'s build keys, every member's (`keys`, as their replies carry them) merged into one: None where a member's
 /// say nothing (none hashed is still a summary: an empty side's), so its probe side runs unfiltered.
@@ -1957,8 +1961,7 @@ fn joined(job: &Job, step: usize, answers: &[(String, Vec<Spill>)]) -> Result<(S
     let shape = answers.iter().map(|(reply, _)| answered(reply).0).find(|shape| *shape != job.shape).unwrap_or_else(|| answers.first().map_or("", |(reply, _)| answered(reply).0));
     let mut sent: Vec<Vec<u64>> = vec![];
     for (reply, _) in answers {
-        let more: Vec<Vec<u64>> = serde_json::from_str(answered(reply).1).unwrap_or_default();
-        for (to, cells) in more.into_iter().enumerate() {
+        for (to, cells) in cells_sent(answered(reply).1)?.into_iter().enumerate() {
             if sent.len() <= to {
                 sent.resize(to + 1, vec![]);
             }
@@ -2114,7 +2117,7 @@ async fn at_once(co: &Coordinator<'_>, ends: &Ends<'_>) -> Result<Last> {
             }
             match step == n {
                 true => last.push((reply.clone(), parts)),
-                false => sizes.entry(step).or_default().push(serde_json::from_str(sent).unwrap_or_default()),
+                false => sizes.entry(step).or_default().push(cells_sent(sent)?),
             }
         }
     }
@@ -5454,6 +5457,7 @@ mod tests {
         let apart = [answer(&shape, "[[1]]"), answer("another shape", "[[2]]")];
         let (reply, _) = joined(&job, 0, &apart)?;
         assert!(reply.starts_with("another shape\n"), "the shape another share planned is the answer's: {reply}");
+        assert!(joined(&job, 0, &[answer(&shape, "[[1]]"), answer(&shape, "[[2")]).is_err(), "an answer cut short isn't a share that sent nothing");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -5486,7 +5490,8 @@ mod tests {
 
     /// Which steps of a lost member's part may be dealt again (`Job::shareable`, step 11a): those that read tables and no exchange,
     /// and only where no step's rows are taken in an order that matters (`by_rows`). A GROUP BY over a GROUP BY: its first step
-    /// alone. With a window between them, none: a window's rows are kept by their order. A step that reads a scalar subquery's
+    /// alone. With a window between them, none, as a window keeps rows by their order; but one over every row runs in the last step,
+    /// which has them all on each member, so one member's alone is taken. A step that reads a scalar subquery's
     /// answer is not dealt again, but the subquery's own step is. A top K over a GROUP BY is in the last step, so it keeps its steps.
     #[tokio::test]
     async fn which_steps_are_dealt_again() -> Result<()> {
@@ -5494,9 +5499,12 @@ mod tests {
         let (lake, dir, job) = job_over_t(groups).await?;
         assert_eq!(job.shareable(), vec![0], "groups over groups: its first step alone");
         drop((lake, job));
-        let window = "SELECT n, sum(c) AS s FROM (SELECT n, c, row_number() OVER (ORDER BY c) AS r FROM (SELECT k % 10 AS n, count(*) AS c FROM t GROUP BY k % 10)) WHERE r <= 3 GROUP BY n";
-        let (lake, _, job) = job_over_t(window).await?;
-        assert!(job.shareable().is_empty(), "a window between the groups: none");
+        let ranked = |over: &str| format!("SELECT m, sum(c) AS s FROM (SELECT m, c, row_number() OVER ({over}ORDER BY c) AS r FROM (SELECT k % 10 AS n, v % 3 AS m, count(*) AS c FROM t GROUP BY k % 10, v % 3)) WHERE r <= 3 GROUP BY m");
+        let (lake, _, job) = job_over_t(&ranked("PARTITION BY n ")).await?;
+        assert_eq!(job.shareable(), Vec::<usize>::new(), "a window between the groups: none");
+        drop((lake, job));
+        let (lake, _, job) = job_over_t(&ranked("")).await?;
+        assert_eq!((job.whole, job.shareable()), (true, vec![0]), "a window over every row, in the last step");
         drop((lake, job));
         let subquery = "SELECT k % 10 AS n, count(*) AS c FROM t WHERE v > (SELECT avg(v) FROM t) GROUP BY k % 10";
         let (lake, _, job) = job_over_t(subquery).await?;

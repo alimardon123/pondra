@@ -115,8 +115,8 @@ impl Span {
             let to = hi.and_then(int).map_or(b, |h| b.min(h - 1));
             let share = (to - from + 1) as f64 / (b - a + 1) as f64;
             self.bytes = ((self.bytes as f64 * share) as u64).max(1);
-            self.lo = ScalarValue::Int64(Some(from)).cast_to(&self.lo.data_type()).ok()?;
-            self.hi = ScalarValue::Int64(Some(to)).cast_to(&self.hi.data_type()).ok()?;
+            self.lo = whole(from, &self.lo.data_type())?;
+            self.hi = whole(to, &self.hi.data_type())?;
         }
         Some(self)
     }
@@ -161,8 +161,8 @@ fn cuts(spans: &[Span], n: usize) -> Option<Vec<ScalarValue>> {
                 w if w <= before => s.lo.clone(),
                 w if w < before + bytes && s.lo.data_type().is_integer() => {
                     let (lo, hi) = (int(&s.lo)?, int(&s.hi)?);
-                    let at = lo + ((hi - lo) as f64 * (w - before) as f64 / bytes as f64) as i64;
-                    ScalarValue::Int64(Some(at.max(lo + 1))).cast_to(&s.lo.data_type()).ok()?
+                    let at = lo + ((hi - lo) as f64 * (w - before) as f64 / bytes as f64) as i128;
+                    whole(at.max(lo + 1), &s.lo.data_type())?
                 }
                 _ => break,
             };
@@ -176,12 +176,16 @@ fn cuts(spans: &[Span], n: usize) -> Option<Vec<ScalarValue>> {
     (out.len() + 1 == n).then_some(out)
 }
 
-fn int(v: &ScalarValue) -> Option<i64> {
+/// A whole number, wide enough that the distance between any two is one too: a hash kept as BIGINT spans the whole type.
+fn int(v: &ScalarValue) -> Option<i128> {
     match v.cast_to(&DataType::Int64).ok()? {
-        ScalarValue::Int64(Some(x)) => Some(x),
+        ScalarValue::Int64(Some(x)) => Some(x.into()),
         _ => None,
     }
 }
+
+/// `x` as a value of column type `t`.
+fn whole(x: i128, t: &DataType) -> Option<ScalarValue> { ScalarValue::Int64(Some(x.try_into().ok()?)).cast_to(t).ok() }
 
 /// What slicing a table's pieces by `cuts` costs: the bytes every node reads, over the table's
 /// (a piece two ranges share is read twice), and the most any node keeps, as a share of all
@@ -373,6 +377,12 @@ mod tests {
                 assert!((60..=90).contains(&width), "about a third of the keys each: {shares:?}");
             }
         }
+
+        // (a file of hashes kept as BIGINT: its keys span the whole type, whose width an i64 can't hold)
+        let hashes = vec![file(&i64::MIN.to_string(), &i64::MAX.to_string(), 100, false)];
+        assert_eq!(within(&[&ranged(None, None, DataType::Int64, hashes.clone())], 2), Some(vec!["0".to_string()]));
+        let half = within(&[&ranged(Some("0"), None, DataType::Int64, hashes)], 2).expect("a cut inside the upper half");
+        assert!((half[0].parse::<i64>().unwrap() - (1 << 62)).abs() < 1 << 40, "{half:?}");
 
         let mut with_nulls = files();
         with_nulls.push(file("300", "310", 100, true));
