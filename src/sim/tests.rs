@@ -734,7 +734,7 @@ async fn a_new_leader_deletes_no_file_a_followers_old_node_still_reads() {
 }
 
 /// What a follower's old node still writes, once its leader came back at its own address and leads the next term, is refused
-/// before it runs, whichever way it goes there (`server::its_term`, invariant 518): the old node's reads stand where its
+/// before it runs, whichever way it goes there (`server::its_term`, invariant 520): the old node's reads stand where its
 /// own term's stream ended, so a write built on them would be wrong. Each script here had written a row before, so its
 /// client hears that it stands (40003, `script::stands`), not that it may send the whole script again (57P03).
 #[tokio::test(start_paused = true)]

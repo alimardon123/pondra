@@ -203,7 +203,7 @@ pub async fn call(node: &crate::node_state::NodeState, to: &str, c: Call) -> Res
 /// The term a node says it follows, on each call to that term's leader. A leader started again at its own address leads the
 /// next term there, while a node of the old one may still finish what it runs, its reads standing where the old term's
 /// stream ended: a write of its, taken by the new term, would be built on rows it can't see. So what only a leader does is
-/// done for its own term's nodes alone (`server::its_term`, invariant 518).
+/// done for its own term's nodes alone (`server::its_term`, invariant 520).
 pub const TERM: &str = "x-pondra-term";
 
 /// Node `node` follows the leader at `addr`, of term `n` (`Cluster::join`).

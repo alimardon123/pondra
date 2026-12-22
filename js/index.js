@@ -562,8 +562,8 @@ export class Pondra {
   async append(table, rows) {
     const body = ndjson(rows);
     // (a producer's batch numbered below its last one is taken for one sent again, so appends at once, which may reach the
-    // lake in any order, each have a producer of their own: the connection's, then `.2`, `.3`, …)
-    const own = this.free.pop() ?? { name: ++this.named === 1 ? this.producer : `${this.producer}.${this.named}`, seq: 0 };
+    // lake in any order, each have a producer of their own: the connection's, then `~2`, `~3`, …)
+    const own = this.free.pop() ?? { name: ++this.named === 1 ? this.producer : `${this.producer}~${this.named}`, seq: 0 };
     try {
       return await (await this.request("POST", `/append/${table}?producer=${own.name}&seq=${++own.seq}`, body, "application/x-ndjson", true)).json();
     } finally {

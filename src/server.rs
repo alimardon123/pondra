@@ -430,7 +430,7 @@ async fn whoami(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 
 /// What only a leader does, asked by a node that says which term it follows (`calls::TERM`), is done by that term's leader
 /// alone, and refused by any other before it runs (421, which `log::led` tells as never run): the asker's reads stand where
-/// its own term ended, so what it writes may be built on rows it can't see (invariant 518). A node that says none (an older
+/// its own term ended, so what it writes may be built on rows it can't see (invariant 520). A node that says none (an older
 /// release, a program's own, another lake's) is taken as it comes.
 pub(crate) async fn its_term(State(app): State<App>, req: Request, next: Next) -> Response {
     let said = req.headers().get(crate::calls::TERM).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());

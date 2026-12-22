@@ -47,6 +47,21 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    leader started again looks for the next term meanwhile (`Cluster::next`), so its new node starts while that leader opens
    the lake. `cargo test --lib a_node_beside_follows_the_term_found`, `cargo test --lib a_follower_finds_the_next_term`,
    `tools/resilience_check.py restart` (the longest wait).
+520. **What only a leader does, it does for its own term's nodes alone** (`calls::TERM`, `server::its_term`). A node that found
+   a newer term goes on running what it had (`kept::retire`), its reads standing where its own term's stream ended, while the
+   next leader may answer at the old one's address: an UPDATE of the old node, sent there, would be worked out again or
+   committed over rows it never saw, and an INSERT's key checked against a catalog that lacks the newest. So each call to the
+   leader a node follows names that term, and a leader of another refuses it (421) before anything runs, which the client
+   hears as never run (57P03, `log::led`). A call that names none (an older release's, another lake's) is taken as it comes.
+   `cargo test --lib what_an_old_node_runs`.
+521. **A write's failure says "it never ran" only when that is sure** (`log::Refusal::told`, `log::ask_leader`,
+   `calls::unsent`). Sent and not answered, it is told as an answer lost: 08006 when sent again it lands once (its client
+   named the job or the producer), 40003 when it may land twice. A script's later statement refused as never run is 40003
+   too once an earlier one wrote (`script::stands`), a write whose durable wait broke off (`statement::durably`), and a
+   request left in the bucket (`inbox::send`). And once a commit is in, what fails after it is a warning beside its answer
+   (`write::landed`), never the statement's error. Sent again under its job, a write is answered from the job's mark before
+   anything is read: a DELETE's rows are gone, a TRUNCATE's other tables may hold new ones, a CREATE TABLE … AS's table may
+   be gone. `cargo test --lib sent_again`.
 11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed,
    plus one when a leader takes over (followers' views read no WAL and need it). Each flush is a
    level-0 file; flushing on every tiering call stalled writes for 9 s at a time (round 6). The WAL

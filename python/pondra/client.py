@@ -847,13 +847,13 @@ class Pondra:
     def _own(self):
         """A producer no other append is using now, and its last batch's number. A producer's batch numbered below its last
         one is taken for one sent again, so appends at once (from several threads), which may reach the lake in any order,
-        each have a producer of their own: the connection's, then `.2`, `.3`, …"""
+        each have a producer of their own: the connection's, then `~2`, `~3`, …"""
         self._after_a_fork()
         try:
             return self._free.pop()
         except IndexError:
             n = next(self._named)
-            return [self.producer if n == 1 else f"{self.producer}.{n}", 0]
+            return [self.producer if n == 1 else f"{self.producer}~{n}", 0]
 
     def _after_a_fork(self):
         """In a process forked from the one that connected, its writes go under a name of their own: under its parent's, their
