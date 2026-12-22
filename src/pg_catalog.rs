@@ -447,6 +447,7 @@ struct Lakes {
     activity: Vec<Vec<ScalarValue>>, // (`pg_stat_activity`'s rows: `activity`)
     rights: Rights, // (what `has_table_privilege` and its kin say)
     takes: Vec<(u32, u32)>, // (a default's oid, and that of a sequence it takes its numbers from: `pg_depend`)
+    row_types: std::sync::OnceLock<HashMap<u32, usize>>, // (each relation's place, by its row type's oid: made where one is named, `format_type`)
 }
 
 /// What the functions that ask of a privilege answer by (`register_rights`): the rights of whom the listing is for, and those
@@ -597,7 +598,14 @@ impl Lakes {
 
     fn enum_type(&self, oid: u32) -> Option<&EnumType> { self.types.iter().find(|t| t.oid == oid) }
 
-    fn format_type(&self, oid: u32, typmod: i32) -> Option<String> { type_shown(&self.types, &self.visible, oid, typmod) }
+    /// `format_type(oid, typmod)`: `type_shown`, or a relation's name for its row type.
+    fn format_type(&self, oid: u32, typmod: i32) -> Option<String> {
+        type_shown(&self.types, &self.visible, oid, typmod).or_else(|| {
+            let places = self.row_types.get_or_init(|| self.rels.iter().enumerate().map(|(i, r)| (row_type(r), i)).collect());
+            let r = &self.rels[*places.get(&oid)?];
+            Some(self.visible.said(Fam::Relation, &r.schema, &r.name))
+        })
+    }
 }
 
 /// `format_type(oid, typmod)`: the name of one of `types`, the lake's enums, or its array's (`mood[]`), else what `format_type` says
@@ -958,7 +966,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     let mut all_schemas: Vec<(u32, String)> = vec![(11, "pg_catalog".into()), (13_000, "information_schema".into())];
     all_schemas.extend(schemas.iter().map(|s| (schema_oid(s), s.clone())));
     all_schemas.push((schema_oid(TEMP), TEMP.into()));
-    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible, takes, members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![], rights })
+    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible, takes, row_types: Default::default(), members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![], rights })
 }
 
 /// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
@@ -1126,11 +1134,15 @@ impl Cols {
         self.put(|b: &mut datafusion::arrow::array::ListBuilder<Box<dyn datafusion::arrow::array::ArrayBuilder>>| b.append_null())
     }
 
-    fn table(mut self) -> Result<Arc<MemTable>> {
+    fn batch(mut self) -> Result<RecordBatch> {
         anyhow::ensure!(self.at == 0, "a catalog table's last row is {} values short", self.builders.len() - self.at);
         let arrays = self.builders.iter_mut().map(|b| b.finish()).collect();
-        let batch = RecordBatch::try_new(self.schema.clone(), arrays)?;
-        Ok(Arc::new(MemTable::try_new(self.schema, vec![vec![batch]])?))
+        Ok(RecordBatch::try_new(self.schema, arrays)?)
+    }
+
+    fn table(self) -> Result<Arc<MemTable>> {
+        let batch = self.batch()?;
+        Ok(Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]])?))
     }
 }
 
@@ -1189,6 +1201,9 @@ fn names_any(text: &str, columns: &[String]) -> bool {
 
 /// Columns' places in a relation, numbered from 1 (0: not one of its columns).
 fn at_of(r: &Rel, columns: &[String]) -> Vec<i16> { columns.iter().map(|c| r.columns.iter().position(|(n, ..)| n == c).map_or(0, |p| p as i16 + 1)).collect() }
+/// The oid of a relation's row type: Postgres makes one with each table and view (`pg_class.reltype`, a `pg_type` of kind 'c'),
+/// and none with an index or a sequence. Prisma takes no relation without one for a table.
+fn row_type(r: &Rel) -> u32 { oid("rt", &format!("{}.{}", r.schema, r.name)) }
 
 /// The oid of a key's own index.
 fn key_index(r: &Rel) -> u32 { oid("i", &format!("{}.{}", r.schema, r.name)) }
@@ -1294,7 +1309,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     if want("pg_class") {
         let linked = linked(l);
         for r in &l.rels {
-            classes.push(vec![o(r.oid), s(r.name.clone()), o(ns(&r.schema)), o(0), o(0), o(owner), o(if r.kind == 'v' { 0 } else { 2 }), o(r.oid), o(0), i4((r.bytes / 8192) as i32),
+            classes.push(vec![o(r.oid), s(r.name.clone()), o(ns(&r.schema)), o(row_type(r)), o(0), o(owner), o(if r.kind == 'v' { 0 } else { 2 }), o(r.oid), o(0), i4((r.bytes / 8192) as i32),
                 f4(match r.rows { Some(rows) if r.kind != 'v' => rows as f32, _ => -1.0 }), i4(0), o(0), b(!r.key.is_empty() || l.indexes.iter().any(|i| i.table == r.oid)), b(false), s(if r.schema == TEMP { "t" } else { "p" }), s(r.kind.to_string()), i2(r.columns.len() as i16), i2(r.checks.len() as i16),
                 b(r.kind == 'v'), b(linked.contains(&r.oid)), b(false), b(false), b(false), b(true), s("d"), b(false), o(0), o(0), o(0), n(), n(), n()]);
             if !r.key.is_empty() {
@@ -1390,10 +1405,22 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         labels.extend(t.labels.iter().enumerate().map(|(i, label)| vec![o(oid("ev", &format!("{}/{label}", t.oid))), o(t.oid), f4(i as f32 + 1.0), s(label.clone())]));
     }
     add!("pg_enum", &[("oid", OID), ("enumtypid", OID), ("enumsortorder", DataType::Float32), ("enumlabel", TEXT)], labels);
-    add!("pg_type", &[("oid", OID), ("typname", TEXT), ("typnamespace", OID), ("typowner", OID), ("typlen", INT2), ("typbyval", BOOL), ("typtype", TEXT), ("typcategory", TEXT),
-        ("typispreferred", BOOL), ("typisdefined", BOOL), ("typdelim", TEXT), ("typrelid", OID), ("typsubscript", TEXT), ("typelem", OID), ("typarray", OID), ("typinput", TEXT), ("typoutput", TEXT),
-        ("typreceive", TEXT), ("typsend", TEXT), ("typmodin", TEXT), ("typmodout", TEXT), ("typanalyze", TEXT), ("typbasetype", OID), ("typtypmod", INT4), ("typnotnull", BOOL), ("typndims", INT4),
-        ("typcollation", OID), ("typdefaultbin", TEXT), ("typdefault", TEXT), ("typalign", TEXT), ("typstorage", TEXT), ("typacl", list(TEXT))], types);
+    if want("pg_type") {
+        let columns = [("oid", OID), ("typname", TEXT), ("typnamespace", OID), ("typowner", OID), ("typlen", INT2), ("typbyval", BOOL), ("typtype", TEXT), ("typcategory", TEXT),
+            ("typispreferred", BOOL), ("typisdefined", BOOL), ("typdelim", TEXT), ("typrelid", OID), ("typsubscript", TEXT), ("typelem", OID), ("typarray", OID), ("typinput", TEXT), ("typoutput", TEXT),
+            ("typreceive", TEXT), ("typsend", TEXT), ("typmodin", TEXT), ("typmodout", TEXT), ("typanalyze", TEXT), ("typbasetype", OID), ("typtypmod", INT4), ("typnotnull", BOOL), ("typndims", INT4),
+            ("typcollation", OID), ("typdefaultbin", TEXT), ("typdefault", TEXT), ("typalign", TEXT), ("typstorage", TEXT), ("typacl", list(TEXT))];
+        // (each relation's row type, made column by column: a driver reads this table as it connects, whatever the lake holds.
+        // No type is an array of one here, so `typarray` is 0)
+        let mut rows = Cols::new(&columns, l.rels.len());
+        for r in &l.rels {
+            rows.oid(row_type(r)).str(&r.name).oid(ns(&r.schema)).oid(owner).int2(-1).flag(false).str("c").str("C").flag(false).flag(true).str(",").oid(r.oid).str("-").oid(0).oid(0)
+                .str("record_in").str("record_out").str("record_recv").str("record_send").str("-").str("-").str("-").oid(0).int4(Some(-1)).flag(false).int4(Some(0)).oid(0)
+                .text(None).text(None).str("d").str("x").no_list();
+        }
+        let (types, rows) = (batch(&columns, types)?, rows.batch()?);
+        out.push(("pg_type", Arc::new(MemTable::try_new(types.schema(), vec![vec![types, rows]])?)));
+    }
     // Keys: an index and a constraint for each keyed table.
     let (mut indexes, mut constraints) = (vec![], vec![]);
     if want("pg_index") || want("pg_constraint") {
@@ -2127,8 +2154,8 @@ impl Named {
 }
 
 /// The type `text` names: by either of its names (`int4`, `integer`), another of SQL's (`int`, `varchar(10)`), its array's
-/// (`int[]`, `_int4`), or an enum type of the lake's (psycopg's EnumInfo looks one up so), one with no schema in the first of `path`
-/// that has it.
+/// (`int[]`, `_int4`), an enum type of the lake's (psycopg's EnumInfo looks one up so) or a relation's row type, one with no schema in
+/// the first of `path` that has it.
 fn type_named(l: &Lakes, text: &str, path: &[String]) -> Option<u32> {
     if let Some(item) = text.trim().strip_suffix("[]") {
         let item = type_named(l, item, path)?;
@@ -2153,7 +2180,9 @@ fn type_named(l: &Lakes, text: &str, path: &[String]) -> Option<u32> {
             let of = |schema: &String| l.types.iter().find(|t| t.name == name && t.schema == *schema);
             schema.as_ref().map_or_else(|| path.iter().find_map(of), of)
         };
-        named(&name).map(|t| t.oid).or_else(|| named(name.strip_prefix('_')?).map(|t| t.array))
+        let relation = |schema: &String| l.rels.iter().find(|r| r.name == name && r.schema == *schema);
+        let row = || schema.as_ref().map_or_else(|| path.iter().find_map(relation), relation).map(row_type);
+        named(&name).map(|t| t.oid).or_else(|| named(name.strip_prefix('_')?).map(|t| t.array)).or_else(row)
     })
 }
 
@@ -2485,7 +2514,8 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         }));
     }
     // An enum type is hidden the same way (`\dT` lists the visible ones).
-    let hidden_types: Arc<std::collections::HashSet<u32>> = Arc::new(l.types.iter().filter(|t| l.visible.hidden(Fam::Type, &t.schema, &t.name)).flat_map(|t| [t.oid, t.array]).collect());
+    let hidden_types: Arc<std::collections::HashSet<u32>> = Arc::new(l.types.iter().filter(|t| l.visible.hidden(Fam::Type, &t.schema, &t.name)).flat_map(|t| [t.oid, t.array])
+        .chain(l.rels.iter().filter(|r| hidden.contains(&r.oid)).map(row_type)).collect()); // (a row type is hidden as its relation is)
     ctx.register_udf(udf("pg_type_is_visible", to_bool, move |a, n| {
         let oids = int_arg(&a[0])?;
         Ok(Arc::new((0..n).map(|i| oids[i].map(|o| !hidden_types.contains(&(o as u32)))).collect::<datafusion::arrow::array::BooleanArray>()))
@@ -3261,7 +3291,7 @@ fn marked(e: &ast::Expr, kind: &str) -> Option<ast::Expr> { expr(&format!("pondr
 #[allow(clippy::type_complexity)]
 fn shapes() -> &'static (HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>) {
     static SHAPES: std::sync::LazyLock<(HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>)> = std::sync::LazyLock::new(|| {
-        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: Visible::new(vec![], std::iter::empty()), takes: vec![], members: vec![], code: false, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()) };
+        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: Visible::new(vec![], std::iter::empty()), takes: vec![], row_types: Default::default(), members: vec![], code: false, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()) };
         let schemas = |made: Result<Vec<(&'static str, Arc<MemTable>)>>| made.unwrap_or_default().into_iter().map(|(n, t)| (n, datafusion::datasource::TableProvider::schema(t.as_ref()))).collect::<Vec<_>>();
         let names = |s: &[(&'static str, datafusion::arrow::datatypes::SchemaRef)]| s.iter().map(|(n, t)| (*n, t.fields().iter().map(|f| f.name().clone()).collect())).collect();
         let (pg, info) = (schemas(tables(&empty, &|_| true)), schemas(information_schema(&empty, &|_| true)));
@@ -4164,7 +4194,7 @@ mod tests {
             indexes: vec![], database: "lake".into(), databases: vec!["lake".into()], user: "u".into(),
             schemas: vec![(2200, "public".into()), (oid("n", "crm"), "crm".into())],
             rels: vec![rel("sales", 'r', 20000), rel("crm.customers", 'r', 2), rel("sales_by_region", 'v', 0), rel("mv", 'm', 4)],
-            sequences: vec![sequence], types: vec![], routines: vec![], visible: Visible::new(vec!["pg_catalog".into(), "public".into()], std::iter::empty()), takes: vec![], members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()),
+            sequences: vec![sequence], types: vec![], routines: vec![], visible: Visible::new(vec!["pg_catalog".into(), "public".into()], std::iter::empty()), takes: vec![], row_types: Default::default(), members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()),
         }
     }
 

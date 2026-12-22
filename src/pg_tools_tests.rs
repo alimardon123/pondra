@@ -257,7 +257,7 @@ mod tests {
                 ("namespaces", &["tableoid", "nspname", "acldefault"], &["2615|crm|[ann=UC/ann]"]),
                 ("tables", &["relname", "relkind", "acldefault", "is_identity_sequence"],
                     &["customers|r|[ann=arwdDxt/ann]|false", "customers_id_seq|S|[ann=rwU/ann]|true", "tickets|S|[ann=rwU/ann]|false", "big_orders|v|[ann=arwdDxt/ann]|false"]),
-                ("types", &["typname", "isarray"], &["int4|false", "_int4|true"]),
+                ("types", &["typname", "typrelkind", "isarray"], &["int4| |false", "_int4| |true", "orders|r|false", "big_orders|v|false"]), // (a relation's row type: it writes none)
                 ("columns", &["attname", "atttypname", "attstorage", "attnotnull", "attidentity"],
                     &["id|bigint|p|true|d", "name|character varying(40)|x|true|", "credit|numeric(10,2)|m|false|", "customer_id|bigint|p|true|", "amount|double precision|p|false|"]),
                 ("indexes", &["indexname", "indexdef", "contype", "condef"], &["orders_pkey|CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)|p|PRIMARY KEY (id)",
@@ -848,6 +848,33 @@ mod tests {
             // (and said again as SHOW CREATE writes it, the table is the same)
             run(app, "CREATE OR ALTER TABLE plain (v TEXT, w INT, CONSTRAINT plain_v UNIQUE (v))").await.unwrap();
             assert_eq!(rows(app, "SELECT count(*) FROM pg_constraint WHERE conname = 'plain_v'", &[]).await, ["0"]);
+        })
+        .await
+    }
+
+    /// Prisma's `db pull` reads a relation's columns only where `pg_class.reltype` is one: a table
+    /// and a view have a row type, in `pg_type` as Postgres 16 has it, an index and a sequence none, and psql's `\dT` lists none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relation_has_a_row_type_and_prisma_reads_its_columns() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            assert_eq!(answers(app, "Prisma columns", &["namespace", "table_name", "column_name", "formatted_type", "column_default", "is_nullable", "is_identity"]).await,
+                ["public|big_orders|id|bigint||YES|NO", "public|big_orders|amount|double precision||YES|NO", "public|customers|id|bigint||NO|YES", "public|customers|name|character varying(40)||NO|NO",
+                    "public|customers|email|text||YES|NO", "public|customers|region|text|'north'::text|YES|NO", "public|customers|credit|numeric(10,2)||YES|NO", "public|orders|id|bigint||NO|NO",
+                    "public|orders|customer_id|bigint||NO|NO", "public|orders|item|text||NO|NO", "public|orders|amount|double precision||YES|NO"]);
+            for (sql, answer) in [
+                ("SELECT relname, reltype = 0 FROM pg_class WHERE relname IN ('orders', 'orders_pkey', 'tickets', 'big_orders') ORDER BY 1", &["big_orders|false", "orders|false", "orders_pkey|true", "tickets|true"][..]),
+                ("SELECT t.typname, n.nspname, t.typtype, t.typcategory, t.typrelid::regclass, t.typinput, t.typlen, t.typalign, t.typstorage, pg_type_is_visible(t.oid) FROM pg_class c
+                    JOIN pg_type t ON t.oid = c.reltype JOIN pg_namespace n ON n.oid = t.typnamespace ORDER BY 1",
+                    &["big_orders|public|c|C|big_orders|record_in|-1|d|x|true", "customers|public|c|C|customers|record_in|-1|d|x|true", "notes|crm|c|C|crm.notes|record_in|-1|d|x|false", "orders|public|c|C|orders|record_in|-1|d|x|true"]),
+                ("SELECT 'orders'::regtype, 'crm.notes'::regtype, to_regtype('nosuch'), format_type((SELECT reltype FROM pg_class WHERE relname = 'orders'), NULL)", &["orders|crm.notes||orders"]),
+                // (psql's `\dT`: pgvector's type alone)
+                ("SELECT n.nspname, pg_catalog.format_type(t.oid, NULL) FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+                    WHERE (t.typrelid = 0 OR (SELECT c.relkind = 'c' FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid)) AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_type el WHERE el.oid = t.typelem AND el.typarray = t.oid)
+                    AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema' AND pg_catalog.pg_type_is_visible(t.oid) ORDER BY 1, 2", &["public|vector"]),
+            ] {
+                assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+            }
         })
         .await
     }

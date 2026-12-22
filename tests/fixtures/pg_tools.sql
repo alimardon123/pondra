@@ -767,3 +767,35 @@ WHERE p.oid = $1 AND l.oid = p.prolang
 PREPARE getColumnACLs(pg_catalog.oid) AS
 SELECT at.attname, at.attacl, '{}' AS acldefault, pip.privtype, pip.initprivs FROM pg_catalog.pg_attribute at LEFT JOIN pg_catalog.pg_init_privs pip ON (at.attrelid = pip.objoid AND pip.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND at.attnum = pip.objsubid) WHERE at.attrelid = $1 AND NOT at.attisdropped AND (at.attacl IS NOT NULL OR pip.initprivs IS NOT NULL) ORDER BY at.attnum
 
+-- @ Prisma columns
+SELECT
+    oid.namespace,
+    info.table_name,
+    info.column_name,
+    format_type(att.atttypid, att.atttypmod) as formatted_type,
+    info.numeric_precision,
+    info.numeric_scale,
+    info.numeric_precision_radix,
+    info.datetime_precision,
+    info.data_type,
+    info.udt_schema as type_schema_name,
+    info.udt_name as full_data_type,
+    pg_get_expr(attdef.adbin, attdef.adrelid) AS column_default,
+    info.is_nullable,
+    info.is_identity,
+    info.character_maximum_length,
+    col_description(att.attrelid, ordinal_position) AS description
+FROM information_schema.columns info
+JOIN pg_attribute att ON att.attname = info.column_name
+JOIN (
+     SELECT pg_class.oid, relname, pg_namespace.nspname as namespace
+     FROM pg_class
+     JOIN pg_namespace on pg_namespace.oid = pg_class.relnamespace
+     AND pg_namespace.nspname = ANY ( ARRAY['public'] )
+     WHERE reltype > 0
+    ) as oid on oid.oid = att.attrelid
+      AND relname = info.table_name
+      AND namespace = info.table_schema
+LEFT OUTER JOIN pg_attrdef attdef ON attdef.adrelid = att.attrelid AND attdef.adnum = att.attnum AND table_schema = namespace
+WHERE table_schema = ANY ( ARRAY['public'] )
+ORDER BY namespace, table_name, ordinal_position
