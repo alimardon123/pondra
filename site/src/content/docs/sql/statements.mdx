@@ -786,6 +786,8 @@ one script's (statements sent together over HTTP).
     SQL its clients' drivers write. A pooler's reset (`RESET ALL`, or PgBouncer's `DISCARD ALL`) gives it back, so
     the next client of a pooled connection reads Pondra's SQL.
 - `datafusion.sql_parser.dialect = 'duckdb'` takes DuckDB's `STRUCT(a INT)` in `CREATE TABLE`.
+  A dialect set this way changes which words are read, not how operators group: `4 | 5 & 3` is `(4 | 5) & 3`, as in
+  Postgres and DuckDB, under `'mysql'` too.
 - A prepared statement can be a query or a write. `EXECUTE` puts its values where `$1`, `$2`, …
   were, each cast to the type `PREPARE` gave, and runs it as if it were sent.
 - `PREPARE` and [`EXECUTE IMMEDIATE`](#scripts) both bind values as `$1`, `$2`, …, never pasted into
