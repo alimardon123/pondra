@@ -3980,6 +3980,15 @@ pub async fn committed(lake: &Lake, job: &str, table: &str) -> Result<bool> {
     Ok(lake.cat.get::<u64>(&crate::store::producer_key(&format!("txn:{}:{table}", as_job(job)))).await?.unwrap_or(0) > 0)
 }
 
+/// Leaves the mark of `job`, a name its client gave it, that `committed` finds: a statement whose steps ran one after another is
+/// done, all of it. (In an open transaction its COMMIT leaves it; a guest that writes by the lake's inbox leaves none.)
+pub async fn mark_done(app: &crate::app::App, job: &str) -> Result<()> {
+    if open() || !crate::store::client_named(job) || leader_needed(app).is_err() {
+        return Ok(());
+    }
+    as_one(app, Some(job.into()), || async { Ok(()) }).await.map(drop)
+}
+
 /// A write run as a transaction of its own, for its RETURNING (`returning.rs`): BEGIN, the statement and COMMIT, in the caller's
 /// session (none open there: its temporary tables and settings are read as the statement's own would be), or one of its own.
 /// It is for a change the leader would otherwise work out (`write::changes`): here its rows are worked out where they can be
