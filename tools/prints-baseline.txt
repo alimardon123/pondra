@@ -1,22 +1,22 @@
 # tools/prints_check.py's counts on main: each may only fall (`--write-baseline` after one does).
 # (a count's note says why it stays: shown in an error, compared or searched as text, a key or a name; a note that says "parsed again" is a bug to fix)
-prints base/src/parsed.rs 2
+prints base/src/parsed.rs 2  # 100 tests how a print begins; 128 compares two prints (never parsed)
 prints src/about.rs 4  # 429 and 622 are shown in errors; 1123 tests a print for INLINE; 1182 searches a print for a word (never parsed)
 prints src/across.rs 7  # shown in errors, or by at::shown (never parsed)
 prints src/at.rs 6  # shown in errors (441, 539, 659, 1350); 772 is a side's key, compared as text; 795 compares two prints (never parsed)
 prints src/behind.rs 4  # 309 and 310 name a column by its print when it has no name; 342 and 343 compare prints (never parsed)
-prints src/diff.rs 2
-prints src/expander.rs 1
-prints src/ext.rs 1
+prints src/diff.rs 2  # shown in errors
+prints src/expander.rs 1  # 565 compares two prints (never parsed)
+prints src/ext.rs 1  # 1373 is shown in a refusal, as the COPY to write
 prints src/friendly.rs 7  # shown in errors (2419, 3824, 3972, 3981, 4106); 890 is a key and 1811 a column's name, both from the print (compared or listed, not parsed here)
-prints src/layout.rs 1
+prints src/layout.rs 1  # shown in an error
 prints src/measure_query.rs 3  # shown in errors (never parsed)
 prints src/measure_views.rs 4  # shown in errors (152, 156, 158); 164 tests a print for a marker (never parsed)
-prints src/measures.rs 3  # 300 returns a form's print from kept (its caller not traced: possibly parsed again); 390 and 401 compare prints
-prints src/ossie.rs 4  # 129 and 131 go into an Ossie document's expression, which from_ossie parses again (ossie.rs:432, parsed at 515-520); 351 and 353 are shown
+prints src/measures.rs 2  # 390 and 401 compare prints (never parsed)
+prints src/ossie.rs 2  # shown in errors
 prints src/pattern.rs 5  # shown in errors (never parsed)
-prints src/pg_json_sets.rs 1
-prints src/rules/create.rs 2
-prints src/set.rs 1
-prints src/sparksql.rs 5  # 462 and 475 compare a print; 995 reads a print back as an integer; 1201 returns a print (not traced); 896 makes a quoted alias from a print, which the rewrite writes as SQL and Pondra parses again (a bug)
+prints src/pg_json_sets.rs 1  # names a call in a refusal
+prints src/rules/create.rs 2  # 227 reads a print as a whole number; 615 is a key's column by its name
+prints src/set.rs 1  # shown in an error
+prints src/sparksql.rs 5  # 462 and 475 compare a print; 995 reads a print as a whole number; 896 and 1201 name a column, as Spark does, by its expression's text (a name, never read as SQL)
 prints src/sparksql/rules.rs 3  # 381 and 436 are shown in errors; 393 counts a word in a print (never parsed)

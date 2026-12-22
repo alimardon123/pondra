@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 r"""Direct prints of parsed SQL, counted (invariant 495: `text::print` is the one way to write a tree back to text).
 
-sqlparser's `Display` writes a string's value without doubling its quotes (`'O''Neil'` comes out as `'O'Neil'`), so a tree
-printed with it and parsed again can be other SQL. base/src/text.rs's `print` (with `sql`, `print_cte` and `print_name`) is
+sqlparser's `Display` writes some strings' quotes as they are held (`'a''''b'`, two quotes in a row, comes out as `'a''b'`, one),
+so a tree printed with it and parsed again can be other SQL. base/src/text.rs's `print` (with `sql`, `print_cte` and `print_name`) is
 the one way. This counts the direct prints left in every crate's folder (layers.py's SOURCES), by file: outside tests,
 comments and strings (scope_check's `code_of`). A file's count may only fall.
 
@@ -28,8 +28,8 @@ is not one. Left out on purpose: `Ident`, `ObjectName` and `Value` (a name print
 `Number`, `SingleQuotedString` and `Placeholder`.
 
 Not seen (so not counted): a tree from a call the script doesn't know; a field of a field (`a.b.c.to_string()`); a tree in a
-tuple; a struct literal printed directly (`Statement::Prepare { … }.to_string()`); a tree passed through a generic; a
-format argument on a later line than its format string; a tree bound by a macro.
+tuple; a struct literal printed directly (`Statement::Prepare { … }.to_string()`); a tree passed through a generic; a tree
+bound by a macro.
 A print shown only to a person (an error message, EXPLAIN) is still counted: its baseline note says "shown, never parsed".
 
   python3 tools/prints_check.py                  # report: the total, then every file's count
@@ -61,13 +61,15 @@ NOT_TREE = {"Identifier", "CompoundIdentifier", "Value", "Number", "SingleQuoted
 def top_args(tail):
     """The arguments of a macro call at its own level (commas inside a nested call or a closure are not its): (offset, text)
     for each, the offset in `tail`. `tail` starts after the format string and ends at the call's `)`."""
-    out, depth, start = [], 0, 0
+    out, depth, start, named = [], 0, 0, False
     for i, c in enumerate(tail):
-        if c in "([{|":
+        if c == "|":
+            named = not named  # (between a closure's bars: its parameters)
+        elif c in "([{":
             depth += 1
-        elif c in ")]}|" and depth:
+        elif c in ")]}" and depth:
             depth -= 1
-        elif c == ")" or (c == "," and depth == 0):
+        elif c == ")" or (c == "," and depth == 0 and not named):
             out.append((start, tail[start:i]))
             start = i + 1
             if c == ")":
@@ -242,16 +244,18 @@ def sites(rel, raw, ix):
             continue
         cline = lines[k] if k < len(lines) else ""
         inside = start[k] + (cline.index('""') + 1 if '""' in cline else len(cline))  # (within the string: a closure around it is still open)
-        for s in re.finditer(r'"((?:[^"\\]|\\.)*)"', line):
+        ends = [start[k] + m.end() for m in re.finditer('""', cline)]  # (each string's end: its call's arguments follow it, on later lines too)
+        for i, s in enumerate(re.finditer(r'"((?:[^"\\]|\\.)*)"', line)):
             for v in re.finditer(r"(?<!\{)\{(\w+)\}(?!\})", s.group(1)):
                 if treeish(v.group(1), inside):
                     out[k + 1] = v.group(1)
-            if "{}" in s.group(1) and '""' in cline:
-                at = cline.index('""') + 2  # (the format string's end: the arguments follow it)
-                for off, arg in top_args(cline[at:]):
+            if "{}" in s.group(1) and i < len(ends):
+                for off, arg in top_args(code[ends[i]: ends[i] + 2000]):
                     m = re.fullmatch(r"\s*[&*]*(\w+)\s*", arg)
-                    if m and treeish(m.group(1), start[k] + at + off):
+                    if m and treeish(m.group(1), ends[i] + off):
                         out[k + 1] = m.group(1)
+                    elif re.fullmatch(r"\s*[&*]*" + call + r"(?:[^()]|\([^()]*\))*\)\??\s*", arg):
+                        out[k + 1] = "call"
     raw_lines = raw.split("\n")
     return [(line, out[line], raw_lines[line - 1].strip()) for line in sorted(out)]
 
