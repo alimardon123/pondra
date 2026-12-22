@@ -34,6 +34,19 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `restart`). A read of its own write waits for it by name (`Catalog::holds`), and the mirror isn't seeded while a gap is
    open. `cargo test -p pondra-catalog store::tests::`
    (`a_gap_in_the_stream_takes_no_read_back`, `reads_go_forward_through_every_gap`).
+515. **A member takes the frames of the term it follows, and no other's** (`cluster::mirror`). The leader it follows, killed and
+   started again at its own address, leads the next term there, and numbers its commits and row ids over again. The member's
+   stream ends at that term's first frame and wakes its follow loop, which follows the term on a node beside the old one
+   (ADR-077 part 2), so what the member runs goes on. An attached lake's stream, which no follow loop keeps, goes on with
+   whoever leads there (`members::follow` starts the ids again). `cargo test --lib a_members_stream_ends`,
+   `cargo test --lib a_follower_rejoins_beside`.
+517. **A node started beside one that found a newer term follows it without asking its leader first** (`Cluster::join`,
+   `found`). A new leader answers and takes writes once it has its members' copies (`replica::recover`), and this member gives
+   its own once it has started: asking first, each waited for the other, and writes waited 11 s instead of 6 for a leader
+   started again on a slow bucket. A leader gone meanwhile is the follow loop's to pass. And a member whose beat waits at a
+   leader started again looks for the next term meanwhile (`Cluster::next`), so its new node starts while that leader opens
+   the lake. `cargo test --lib a_node_beside_follows_the_term_found`, `cargo test --lib a_follower_finds_the_next_term`,
+   `tools/resilience_check.py restart` (the longest wait).
 11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed,
    plus one when a leader takes over (followers' views read no WAL and need it). Each flush is a
    level-0 file; flushing on every tiering call stalled writes for 9 s at a time (round 6). The WAL

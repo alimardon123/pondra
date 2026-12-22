@@ -8,11 +8,13 @@ use anyhow::Result;
 use base64::Engine;
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::common::tree_node::TreeNode;
 use datafusion::common::ScalarValue;
 use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion::logical_expr::{Accumulator, Operator};
-use datafusion::physical_expr::expressions::{lit, BinaryExpr, InListExpr};
+use datafusion::physical_expr::expressions::{lit, BinaryExpr, InListExpr, Literal};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr_common::physical_expr::snapshot_physical_expr;
 use datafusion::common::NullEquality;
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation};
@@ -47,12 +49,108 @@ pub(crate) fn joins(region: &Arc<dyn ExecutionPlan>, exchange: &dyn Fn(&Arc<dyn 
     out
 }
 
+/// How a filter made of a join's build keys (their least and greatest value, and the keys as a list) fits its probe side:
+/// whether it keeps every row the join matches (`fit`).
+pub(crate) enum Fit {
+    /// It does.
+    Whole,
+    /// It does once widened (`widened`) by this test: whether a row's float key is a zero.
+    Widened(Arc<dyn PhysicalExpr>),
+    /// It doesn't.
+    None,
+}
+
+/// How a filter made of join `j`'s build keys fits, by how each key's type compares and how the join matches it. The join
+/// takes 0.0 and -0.0 for one value, and the list doesn't, nor do the bounds, whose order puts -0.0 first: a filter of
+/// floats is widened. A struct or a list with a NULL inside comes first in a comparison, and is left out of the least and
+/// greatest; an interval is compared field by field: such a join makes no filter. DataFusion's own
+/// (`same_names::Unmixed`) and the shuffled one (`allowed`) dropped rows by chance, by which side was in first (12-22).
+pub(crate) fn fit(j: &HashJoinExec) -> Fit {
+    fn plain(t: &DataType) -> bool {
+        match t {
+            DataType::Dictionary(_, v) => plain(v),
+            t => !(t.is_floating() || t.is_nested() || matches!(t, DataType::Interval(_))),
+        }
+    }
+    let (schema, probe) = (j.right().schema(), j.on().iter().map(|(_, k)| k.clone()).collect::<Vec<_>>());
+    match probe.iter().all(|k| k.data_type(&schema).is_ok_and(|t| t.is_floating() || plain(&t))) {
+        true => zero(&probe, &schema).map_or(Fit::Whole, Fit::Widened),
+        false => Fit::None,
+    }
+}
+
+/// Whether a float among the key expressions `keys` is a zero, of either sign, as a scan can prune by it; None where none
+/// of them is a float.
+fn zero(keys: &[Arc<dyn PhysicalExpr>], schema: &Schema) -> Option<Arc<dyn PhysicalExpr>> {
+    let of = |k: &Arc<dyn PhysicalExpr>| {
+        let zero = k.data_type(schema).ok().filter(DataType::is_floating).and_then(|t| ScalarValue::new_zero(&t).ok())?;
+        let least = Arc::new(BinaryExpr::new(k.clone(), Operator::GtEq, lit(zero.arithmetic_negate().ok()?)));
+        Some(Arc::new(BinaryExpr::new(least, Operator::And, Arc::new(BinaryExpr::new(k.clone(), Operator::LtEq, lit(zero))))) as Arc<dyn PhysicalExpr>)
+    };
+    keys.iter().filter_map(of).reduce(|a, b| Arc::new(BinaryExpr::new(a, Operator::Or, b)))
+}
+
+/// `filter`, made of build keys, letting through every row the join may match by its float keys: one whose key is a zero
+/// (`zero`) too, and every row where the build side holds a NaN, the least or greatest of its keys then: a Parquet
+/// footer's greatest value leaves NaN out, so a scan would skip a row group of the very rows that match.
+fn widened(filter: Arc<dyn PhysicalExpr>, zero: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
+    let literal = |e: &Arc<dyn PhysicalExpr>, is: &dyn Fn(&ScalarValue) -> bool| e.downcast_ref::<Literal>().is_some_and(|l| is(l.value()));
+    let nan = |v: &ScalarValue| matches!(v, ScalarValue::Float64(Some(x)) if x.is_nan()) || matches!(v, ScalarValue::Float32(Some(x)) if x.is_nan()) || matches!(v, ScalarValue::Float16(Some(x)) if x.is_nan());
+    if literal(&filter, &|_| true) {
+        return filter; // (true: the build side isn't in yet. False: it is, and holds no key)
+    }
+    match filter.exists(|e| Ok(literal(e, &nan))).unwrap_or(true) {
+        true => lit(true),
+        false => Arc::new(BinaryExpr::new(filter, Operator::Or, zero)),
+    }
+}
+
+/// A join's own filter, which changes as its build side comes in, `widened` as it is each time it is read.
+#[derive(Debug, Clone)]
+pub(crate) struct Widened {
+    pub filter: Arc<dyn PhysicalExpr>,
+    pub zero: Arc<dyn PhysicalExpr>,
+}
+
+impl PartialEq for Widened {
+    fn eq(&self, o: &Widened) -> bool { self.filter.eq(&o.filter) && self.zero.eq(&o.zero) }
+}
+
+impl Eq for Widened {}
+
+impl std::hash::Hash for Widened {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.filter.hash(h);
+        self.zero.hash(h);
+    }
+}
+
+impl std::fmt::Display for Widened {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{} OR {}", self.filter, self.zero) }
+}
+
+impl PhysicalExpr for Widened {
+    fn data_type(&self, _: &Schema) -> datafusion::error::Result<DataType> { Ok(DataType::Boolean) }
+    fn nullable(&self, _: &Schema) -> datafusion::error::Result<bool> { Ok(true) }
+    fn evaluate(&self, batch: &datafusion::arrow::array::RecordBatch) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
+        widened(snapshot_physical_expr(self.filter.clone())?, self.zero.clone()).evaluate(batch)
+    }
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> { vec![&self.filter, &self.zero] }
+    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn PhysicalExpr>>) -> datafusion::error::Result<Arc<dyn PhysicalExpr>> {
+        let [filter, zero]: [Arc<dyn PhysicalExpr>; 2] = children.try_into().map_err(|c: Vec<_>| datafusion::error::DataFusionError::Internal(format!("Widened has two children, not {}", c.len())))?;
+        Ok(Arc::new(Widened { filter, zero }))
+    }
+    // (what a scan prunes by: the filter as it is now, its own snapshot taken first)
+    fn snapshot(&self) -> datafusion::error::Result<Option<Arc<dyn PhysicalExpr>>> { Ok(Some(widened(snapshot_physical_expr(self.filter.clone())?, self.zero.clone()))) }
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self}") }
+}
+
 /// Whether join `j` may filter its probe side by its build keys: DataFusion's own rule for its dynamic filter (the ON
 /// clause's: a predicate on the probe side may go below it; a null-aware join with a nullable build key never), and
-/// only where a null key matches nothing (the filter drops nulls).
+/// only where a null key matches nothing (the filter drops nulls) and it fits the keys (`fit`).
 pub(crate) fn allowed(j: &HashJoinExec) -> bool {
     let nullable = j.on().iter().any(|(build, _)| build.nullable(&j.left().schema()).unwrap_or(true));
-    j.join_type().on_lr_is_preserved().1 && !(j.null_aware && nullable) && j.null_equality() == NullEquality::NullEqualsNothing
+    j.join_type().on_lr_is_preserved().1 && !(j.null_aware && nullable) && j.null_equality() == NullEquality::NullEqualsNothing && !matches!(fit(j), Fit::None)
 }
 
 /// The top of a probe side's step: it offers its join's merged filter to the scans below it, in DataFusion's Post phase
@@ -253,8 +351,17 @@ impl Keys {
     /// key between its least and greatest value, and in the list when there is one of at most `distinct` keys (the
     /// shapes DataFusion's pruning knows: not BETWEEN, not a struct IN; its own cap on an in-list's keys), or else in
     /// the Bloom filter while it is half empty or more (one made of the list when only it came). False when no key was
-    /// hashed on any member: no probe row can match.
+    /// hashed on any member: no probe row can match. `widened` where a key is a float.
     pub(crate) fn filter(&mut self, probe: &[Arc<dyn PhysicalExpr>], schema: &Schema, distinct: usize) -> Result<Arc<dyn PhysicalExpr>> {
+        let filter = self.of_values(probe, schema, distinct)?;
+        Ok(match zero(probe, schema) {
+            Some(zero) => widened(filter, zero),
+            None => filter,
+        })
+    }
+
+    /// `filter`, by the keys' values alone.
+    fn of_values(&mut self, probe: &[Arc<dyn PhysicalExpr>], schema: &Schema, distinct: usize) -> Result<Arc<dyn PhysicalExpr>> {
         let mut parts: Vec<Arc<dyn PhysicalExpr>> = vec![];
         for ((min, max), key) in self.bounds.iter_mut().zip(probe) {
             let (lo, hi) = (min.evaluate()?, max.evaluate()?);
@@ -678,6 +785,39 @@ mod tests {
         let mut nulls = Keys::new(&[DataType::Int64], 1 << 20).unwrap();
         nulls.add(&[ints(&[None])]).unwrap();
         assert_eq!(passes(&nulls.filter(&key, &schema, 150).unwrap(), &[1]), [false]);
+    }
+
+    /// A filter of float keys lets both zeros through and drops the rest as any filter does; one of a build side with a NaN
+    /// drops nothing, for a scan's footers say nothing of NaN. The join's own, which changes as it is read, does the same.
+    #[test]
+    fn a_filter_of_floats_keeps_both_zeros_and_every_row_beside_a_nan() {
+        let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Float64, true)]));
+        let key = [col("d", &schema).unwrap()];
+        let floats = |v: &[f64]| Arc::new(datafusion::arrow::array::Float64Array::from(v.to_vec())) as ArrayRef;
+        let rows = RecordBatch::try_new(schema.clone(), vec![floats(&[-0.0, 0.0, 5.0, 6.0, 8.0, 9.0, f64::NAN])]).unwrap();
+        let kept = |f: &Arc<dyn PhysicalExpr>| -> Vec<bool> { f.evaluate(&rows).unwrap().into_array(7).unwrap().as_any().downcast_ref::<BooleanArray>().unwrap().iter().map(|b| b == Some(true)).collect() };
+        for cap in [1 << 20, 1] {
+            // (listed, and over the cap)
+            for (built, want) in [
+                (vec![5.0, 8.0], [true, true, true, false, true, false, false]),
+                (vec![0.0, 8.0], [true, true, false, false, true, false, false]),
+                (vec![-0.0], [true, true, false, false, false, false, false]),
+                (vec![5.0, f64::NAN], [true; 7]),
+                (vec![5.0, -f64::NAN], [true; 7]),
+            ] {
+                let mut keys = Keys::new(&[DataType::Float64], cap).unwrap();
+                keys.add(&[floats(&built)]).unwrap();
+                assert_eq!(kept(&keys.filter(&key, &schema, 150).unwrap()), want, "{built:?}, cap {cap}");
+                let own = Arc::new(DynamicFilterPhysicalExpr::new(key.to_vec(), lit(true)));
+                let read = Arc::new(Widened { filter: own.clone(), zero: zero(&key, &schema).unwrap() }) as Arc<dyn PhysicalExpr>;
+                assert_eq!(kept(&read), [true; 7], "the build side isn't in yet");
+                own.update(keys.of_values(&key, &schema, 150).unwrap()).unwrap();
+                assert_eq!(kept(&read), want, "{built:?}, as the join reads it");
+                assert_eq!(kept(&snapshot_physical_expr(read).unwrap()), want, "{built:?}, as a scan prunes by it");
+            }
+        }
+        let mut none = Keys::new(&[DataType::Float64], 1 << 20).unwrap();
+        assert_eq!(kept(&none.filter(&key, &schema, 150).unwrap()), [false; 7], "nothing built, nothing matches");
     }
 
     #[test]

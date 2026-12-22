@@ -629,6 +629,9 @@ pub async fn step_down(store: &Store, n: u64, claims: &Claims) {
     release(store, n, claims).await;
 }
 
+/// Is term `n` claimed? (One request, where `latest` lists and reads.)
+pub async fn claimed(store: &Store, n: u64) -> bool { store.head(&Path::from(format!("cluster/term/{n:020}"))).await.is_ok() }
+
 /// Has the leader of term `n` stepped down?
 pub async fn stepped_down(store: &Store, n: u64) -> bool { store.head(&Path::from(format!("cluster/left/{n:020}"))).await.is_ok() }
 

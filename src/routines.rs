@@ -1555,9 +1555,8 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
 }
 
 /// A statement Postgres does in one go that is taken one part at a time, each part a statement of its
-/// own, with its notice: `ALTER TABLE t a1, a2` (Postgres applies the actions as one; here each is
-/// its own commit) and `DROP TABLE t CASCADE` (the views that read it, deepest first, then it). Every
-/// part is checked before the first runs, so a refusal changes nothing. None: `sql` is neither.
+/// own, with its notice: `ALTER TABLE t a1, a2` and `DROP TABLE t CASCADE` (the views that read it, deepest
+/// first, then it). The parts run as one where they can (`run_steps`). None: `sql` is neither.
 async fn steps(app: &App, sql: &str, who: Who) -> Result<Option<Vec<(String, Option<String>)>>> {
     let parts = match verb(sql) {
         v if v.eq_ignore_ascii_case("alter") => alter_steps(sql),
@@ -1763,9 +1762,25 @@ async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str,
     Ok(())
 }
 
-/// Runs the steps one after another, each with its notice and its own job part (`{job}:{i}`).
+/// Runs the steps as one, all of them or none (`txn::kept_whole`). Where one of them can't be kept until a COMMIT (SET NOT NULL,
+/// a constraint, a view's DROP), one after another, each with its own job part (`{job}:{i}`). Each has its notice.
 async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, job: Option<String>) -> Result<Answer> {
     let mut last = None;
+    let all = || async {
+        let mut last = None;
+        for (step, _) in &steps {
+            last = Some(one_of(app, step, who.clone(), None, true).await?);
+        }
+        last.context("no statement to run")
+    };
+    let done = match steps.len() {
+        1 => None,
+        _ => Box::pin(crate::txn::kept_whole(app, job.clone(), all)).await?,
+    };
+    if let Some(done) = done {
+        steps.iter().filter_map(|(_, n)| n.as_deref()).for_each(|n| heard(crate::answer::Notice::notice(n)));
+        return Ok(done.unwrap_or_else(|| Answer::done(j!({"duplicate": true}))));
+    }
     for (i, (step, notice)) in steps.iter().enumerate() {
         if let Some(n) = notice {
             heard(crate::answer::Notice::notice(n.as_str()));
