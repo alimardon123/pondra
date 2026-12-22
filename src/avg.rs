@@ -7,20 +7,20 @@
 //! values back out, and DISTINCT are its own), and the answer is that sum divided by that count (`divide::divided`):
 //! exact, in i256s where the scaled sum doesn't fit an i128. In Spark's dialect `avg` is Spark's (`set::apply`).
 //! A DOUBLE's, and an integer's, is the same in any order (`fvar`), integers of 32 bits or fewer summed exactly as they
-//! are.
+//! are. An interval's is Postgres's (`interval_math::avg`), an interval.
 //!
 //! A materialized view's `avg` is finished from the sum and the count it keeps (`finish.rs`), by
 //! `pondra_avg_of(sum, count)`, which divides them the same way, so the view and the query agree.
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Decimal128Array};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, IntervalMonthDayNanoArray};
 use datafusion::arrow::compute::{cast, cast_with_options, sum, CastOptions};
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, UInt64Type};
-use datafusion::common::{exec_datafusion_err, exec_err, plan_err, Result, ScalarValue};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalMonthDayNanoType, IntervalUnit, UInt64Type};
+use datafusion::common::{exec_datafusion_err, exec_err, not_impl_err, plan_err, Result, ScalarValue};
 use datafusion::functions_aggregate::average::Avg;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Documentation, EmitTo, GroupsAccumulator, ReversedUDAF,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, SetMonotonicity, Signature, Volatility,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, SetMonotonicity, Signature, TypeSignature, Volatility,
 };
 use crate::divide::Scaling;
 use datafusion::prelude::SessionContext;
@@ -30,7 +30,7 @@ use std::sync::Arc;
 pub fn register(ctx: &SessionContext) {
     let avg = Avg::default();
     let wholes = crate::fvar::with_wholes(avg.signature());
-    ctx.register_udaf(AggregateUDF::from(RoundedAvg(avg, wholes)));
+    ctx.register_udaf(AggregateUDF::from(RoundedAvg(avg, with_intervals(wholes))));
     ctx.register_udf(AVG_OF.as_ref().clone());
 }
 
@@ -69,6 +69,27 @@ fn averaged(input: &DataType) -> Option<DataType> {
 /// DataFusion's `avg`, and its signature with integers of 32 bits or fewer taken as they are (`fvar::with_wholes`).
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct RoundedAvg(Avg, Signature);
+
+/// `signature`, and an interval as it is (`of_intervals`): DataFusion's `avg` takes a Duration only.
+fn with_intervals(signature: Signature) -> Signature {
+    let interval = TypeSignature::Exact(vec![DataType::Interval(IntervalUnit::MonthDayNano)]);
+    match signature.type_signature {
+        TypeSignature::OneOf(mut all) => {
+            all.push(interval);
+            Signature::one_of(all, signature.volatility)
+        }
+        it => Signature::one_of(vec![it, interval], signature.volatility),
+    }
+}
+
+/// The average of values of this type when it is Postgres's of intervals (`interval_math::avg`); None for any other type.
+fn of_intervals(input: Option<&DataType>) -> Option<&'static AggregateUDF> {
+    static OF_INTERVALS: std::sync::LazyLock<AggregateUDF> = std::sync::LazyLock::new(pondra_base::interval_math::avg);
+    matches!(input, Some(DataType::Interval(_))).then(|| &*OF_INTERVALS)
+}
+
+/// `of_intervals` of what an accumulator is given.
+fn over_intervals(args: &AccumulatorArgs) -> Option<&'static AggregateUDF> { of_intervals(args.expr_fields.first().map(|f| f.data_type())) }
 
 /// How an average is worked out: its sum, at the values' scale, over its count, into the average's type.
 #[derive(Debug)]
@@ -141,15 +162,22 @@ impl AggregateUDFImpl for RoundedAvg {
     fn signature(&self) -> &Signature { &self.1 }
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
-        match types.first().and_then(averaged) {
-            Some(t) => Ok(t),
-            None => self.0.return_type(types),
+        match (types.first().and_then(averaged), of_intervals(types.first())) {
+            (Some(t), _) => Ok(t),
+            (None, Some(intervals)) => intervals.return_type(types),
+            (None, None) => self.0.return_type(types),
         }
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         if crate::fvar::steady(&args) {
             return Ok(crate::fvar::mean_accumulator(&args));
+        }
+        if let Some(intervals) = over_intervals(&args) {
+            return match args.is_distinct {
+                true => not_impl_err!("avg(DISTINCT …) of intervals beside other aggregates: average them in a query over SELECT DISTINCT"),
+                false => intervals.accumulator(args),
+            };
         }
         if args.expr_fields.first().is_some_and(|f| crate::fvar::is_whole(f.data_type())) {
             return crate::fvar::as_double(args, |a| self.0.accumulator(a)); // (DISTINCT)
@@ -168,6 +196,9 @@ impl AggregateUDFImpl for RoundedAvg {
     // The state is the count and the sum (DataFusion's, whatever the answer's type), or for DISTINCT the values; over
     // DOUBLE, the sum's error too, and over whole numbers the sum exact (`fvar`).
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        if let Some(intervals) = of_intervals(args.input_fields.first().map(|f| f.data_type())) {
+            return intervals.state_fields(args);
+        }
         let double = |f: &FieldRef| f.data_type() == &DataType::Float64;
         let input = |f: &FieldRef| double(f) || crate::fvar::is_whole(f.data_type());
         match !args.is_distinct && double(&args.return_field) && args.input_fields.first().is_some_and(input) {
@@ -176,11 +207,19 @@ impl AggregateUDFImpl for RoundedAvg {
         }
     }
 
-    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool { self.0.groups_accumulator_supported(args) }
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        match over_intervals(&args) {
+            Some(_) => !args.is_distinct,
+            None => self.0.groups_accumulator_supported(args),
+        }
+    }
 
     fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
         if crate::fvar::steady(&args) {
             return Ok(crate::fvar::mean_groups(&args));
+        }
+        if let Some(intervals) = over_intervals(&args) {
+            return intervals.create_groups_accumulator(args);
         }
         match keeper(&self.0, args)? {
             (inner, Some(by)) => Ok(Box::new(Averages { inner: self.0.create_groups_accumulator(inner)?, by })),
@@ -307,7 +346,8 @@ impl GroupsAccumulator for Averages {
 
 /// An average from its sum and count kept apart, as `avg` answers it: a view's (`finish.rs`), a DECIMAL sum over a count
 /// (`Quotient`), in the type the view's query has; and the eager rule's (`eager.rs`), a whole sum (BIGINT, or UBIGINT) of
-/// integers of 32 bits or fewer over their count, as a DOUBLE rounded once (`fvar::whole_mean`). NULL for no rows.
+/// integers of 32 bits or fewer over their count, as a DOUBLE rounded once (`fvar::whole_mean`). An interval's sum over
+/// its count is an interval. NULL for no rows.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct AvgOf(Signature);
 
@@ -319,7 +359,8 @@ impl ScalarUDFImpl for AvgOf {
         match quotient_of(&types[0]) {
             Some(t) => Ok(t),
             None if matches!(types[0], DataType::Int64 | DataType::UInt64) => Ok(DataType::Float64),
-            None => plan_err!("pondra_avg_of takes a DECIMAL or whole sum, not {}", types[0]),
+            None if of_intervals(types.first()).is_some() => Ok(types[0].clone()),
+            None => plan_err!("pondra_avg_of takes a DECIMAL, interval or whole sum, not {}", types[0]),
         }
     }
 
@@ -335,7 +376,17 @@ impl ScalarUDFImpl for AvgOf {
                     .collect();
                 Ok(ColumnarValue::Array(Arc::new(means)))
             }
-            t => exec_err!("pondra_avg_of takes a DECIMAL or whole sum, not {t}"),
+            DataType::Interval(_) => {
+                let counts = cast(counts, &DataType::Int64)?;
+                let means: IntervalMonthDayNanoArray = sums.as_primitive::<IntervalMonthDayNanoType>().iter().zip(counts.as_primitive::<Int64Type>().iter())
+                    .map(|(s, n)| match (s, n) {
+                        (Some(s), Some(n)) if n != 0 => pondra_base::interval_math::divided(s, n as f64).map(Some),
+                        _ => Ok(None),
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(ColumnarValue::Array(Arc::new(means)))
+            }
+            t => exec_err!("pondra_avg_of takes a DECIMAL, interval or whole sum, not {t}"),
         }
     }
 }

@@ -689,6 +689,8 @@ fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
             let v = a.as_primitive::<IntervalDayTimeType>().value(i);
             IntervalMonthDayNano::new(0, v.days, i64::from(v.milliseconds) * 1_000_000)
         }
+        // (the difference of two timestamps: the interval Postgres and DuckDB make of it)
+        DataType::Duration(_) => crate::interval_math::of_duration(&a.slice(i, 1))?.as_primitive::<IntervalMonthDayNanoType>().value(0),
         _ => return Ok(leaf_text(a, f.value(i).try_to_string()?)),
     };
     Ok(crate::interval_text::write(interval))
@@ -998,12 +1000,12 @@ fn wall_cast(e: Expr, schema: &DFSchema, wall: &ScalarUDF) -> Result<Transformed
     }))
 }
 
-/// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float or an interval), not by Arrow's cast.
+/// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float, an interval or a Duration), not by Arrow's cast.
 pub(crate) fn leaf_written(t: &DataType) -> bool {
-    matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_))
+    matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_) | DataType::Duration(_))
 }
 
-/// A cast to text of a timestamp, a time, a float or an interval as a cast of its `pondra_leaf_text`.
+/// A cast to text of a timestamp, a time, a float, an interval or a difference of timestamps as a cast of its `pondra_leaf_text`.
 fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let value = match &e {
         Expr::Cast(c) if to_text(&e) => c.expr.as_ref(),

@@ -48,8 +48,7 @@ impl Whole {
     /// What its hidden table answers as it is read (`TableMeta::finish`): `KEY`, `HOLDS` (`now()` the read's) and `TAKEN`,
     /// over the partial rows `p` adds up.
     pub fn finish(&self, p: &Partials) -> Result<crate::table_record::Finish> {
-        let decimal = |c: &str| p.schema.field_with_name(c).is_ok_and(|f| matches!(f.data_type(), DataType::Decimal128(..) | DataType::Decimal256(..)));
-        let sql = self.split.finish(decimal, &[]);
+        let sql = self.split.finish(&p.schema, &[]);
         let mut q = match Parser::parse_sql(&GenericDialect {}, &sql)?.pop() {
             Some(ast::Statement::Query(q)) => q,
             _ => bail!("a rule's finish is a query: {sql}"),

@@ -1,0 +1,128 @@
+# Postgres's functions over patterns, numbers, arrays and intervals (`pondra_base`'s pg_matches, pg_numbers, pg_arrays and
+# interval_math). Each answer is Postgres 16's.
+statement ok
+CREATE TABLE pf (id INT, s TEXT, p TEXT, n NUMERIC(12, 3), a INT[], i INTERVAL)
+
+statement ok
+INSERT INTO pf VALUES (1, 'ab12ab', '\d', 1234.5, ARRAY[1, 2, 2, 3], INTERVAL '1 day'), (2, 'Tea  time', '\s+', -0.25, ARRAY[2, NULL], INTERVAL '27 hours'), (3, NULL, 'x', NULL, NULL, NULL), (4, 'x', NULL, 7, ARRAY[]::int[], INTERVAL '-1 mon 2 days')
+
+# Patterns: a column of them, and the start, the match, the flags and the group a call may name.
+query IIIIBTT
+SELECT id, regexp_count(s, p), regexp_instr(s, p), length(regexp_substr(s, p)), regexp_like(s, p), regexp_replace(s, p, '_', 'g'), array_to_string(regexp_split_to_array(s, p), '|') FROM pf ORDER BY id
+----
+1 2 3 1 true ab__ab ab||ab
+2 1 4 2 true Tea_time Tea|time
+3 NULL NULL NULL NULL NULL NULL
+4 NULL NULL NULL NULL NULL NULL
+
+query IIIIII
+SELECT regexp_count('ab12ab', 'a', 2), regexp_count('ABab', 'a', 1, 'i'), regexp_instr('ab12ab', 'a', 1, 2), regexp_instr('ab12ab', 'a', 1, 2, 1), regexp_instr('ab12', '(a)(b)', 1, 1, 0, 'i', 2), regexp_instr('abc', 'z')
+----
+1 2 5 6 2 0
+
+query TTT
+SELECT regexp_substr('order A12, order B7', '[A-Z][0-9]+', 1, 2), regexp_substr('k=v', '(\w)=(\w)', 1, 1, 'i', 2), regexp_substr('abc', 'z')
+----
+B7 v NULL
+
+query TTTTT
+SELECT regexp_replace('tea  and   cake', '\s+', '_'), regexp_replace('abcabc', 'b', 'X', 1, 2), regexp_replace('John Smith', '(\w+) (\w+)', '\2 \1'), regexp_replace('abc', 'b', '[\&]'), regexp_replace('abc', 'B', 'x', 'i')
+----
+tea_and   cake abcaXc Smith John a[b]c axc
+
+# A dot takes a newline too, until the flag n; ^ and $ are the text's ends, until it.
+query BBBBBB
+SELECT regexp_like('Abc', 'abc'), regexp_like('Abc', 'abc', 'i'), regexp_like('a' || chr(10) || 'b', 'a.b'), regexp_like('a' || chr(10) || 'b', 'a.b', 'n'), regexp_like('a' || chr(10) || 'b', '^b$'), regexp_like('a' || chr(10) || 'b', '^b$', 'n')
+----
+false true true false false true
+
+statement error 2201B invalid regular expression
+SELECT regexp_like('abc', '(')
+
+statement error 22023 regexp_like() does not support the "global" option
+SELECT regexp_like('abc', 'b', 'g')
+
+# Numbers as text, by a template, and back.
+query ITTT
+SELECT id, to_char(n, 'FM9,990.00'), to_char(n, 'S0000.0'), ltrim(to_char(id, '000')) FROM pf ORDER BY id
+----
+1 1,234.50 +1234.5 001
+2 -0.25 -0000.3 002
+3 NULL NULL 003
+4 7.00 +0007.0 004
+
+query TTTTTT
+SELECT to_char(1234567.891, 'FM9,999,990.00'), to_char(-5, 'FMS999'), to_char(-12.5, 'FM999.9PR'), to_char(485, 'FMRN'), ltrim(to_char(12345, '9.99EEEE')), to_char(1234, 'FM999')
+----
+1,234,567.89 -5 <12.5> CDLXXXV 1.23e+04 ###
+
+query TTTT
+SELECT to_number('1,234.50', '9G999D99')::text, to_number('-12', 'S99')::text, to_number('$42', 'L99')::text, to_number('<12>', '99PR')::text
+----
+1234.50 -12 42 -12
+
+query TTT
+SELECT to_hex(255), to_hex(CAST(-1 AS INT)), to_hex(4294967296)
+----
+ff ffffffff 100000000
+
+# Arrays: an item found by IS NOT DISTINCT FROM, a NULL array, and arrays of arrays.
+query ITTTTIITI
+SELECT id, array_remove(a, 2)::text, array_replace(a, 2, 9)::text, array_append(a, 7)::text, array_prepend(0, a)::text, array_length(a, 1), array_ndims(a), array_dims(a), cardinality(a) FROM pf ORDER BY id
+----
+1 [1, 3] [1, 9, 9, 3] [1, 2, 2, 3, 7] [0, 1, 2, 2, 3] 4 1 [1:4] 4
+2 [NULL] [9, NULL] [2, NULL, 7] [0, 2, NULL] 2 1 [1:2] 2
+3 NULL NULL [7] [0] NULL NULL NULL NULL
+4 [] [] [7] [0] NULL NULL NULL 0
+
+query TTIIII
+SELECT array_remove(ARRAY[1, NULL, 3], NULL)::text, array_replace(ARRAY[1, NULL], NULL, 0)::text, array_length(ARRAY[[1, 2], [3, 4], [5, 6]], 2), array_length(ARRAY[1], 2), array_ndims(ARRAY[[1, 2], [3, 4]]), cardinality(ARRAY[[1, 2], [3, 4]])
+----
+[1, 3] [1, 0] 2 NULL 2 4
+
+query TTTTT
+SELECT array_fill(0, ARRAY[3])::text, array_fill('x'::text, ARRAY[2, 2])::text, array_fill(NULL::int, ARRAY[2])::text, trim_array(ARRAY[1, 2, 3, 4], 2)::text, trim_array(NULL::int[], 1)::text
+----
+[0, 0, 0] [[x, x], [x, x]] [NULL, NULL] [1, 2] NULL
+
+statement error 2202E number of elements to trim must be between 0 and 2
+SELECT trim_array(ARRAY[1, 2], 3)
+
+# Intervals: their hours as days and their days as months, a product, a quotient and a sign of each field, compared by length.
+query ITTTTTTB
+SELECT id, justify_hours(i)::text, justify_days(i)::text, justify_interval(i)::text, (i * 1.5)::text, (i / 2)::text, (-i)::text, i < INTERVAL '25 hours' FROM pf ORDER BY id
+----
+1 1 day 1 day 1 day 1 day 12:00:00 12:00:00 -1 days true
+2 1 day 03:00:00 27:00:00 1 day 03:00:00 40:30:00 13:30:00 -27:00:00 false
+3 NULL NULL NULL NULL NULL NULL NULL
+4 -1 mons +2 days -28 days -28 days -1 mons -12 days -14 days 1 mon -2 days true
+
+query TTTTBB
+SELECT (-INTERVAL '1 day 2 hours')::text, (- INTERVAL '-3 days 01:00:00')::text, (INTERVAL '1 mon' / 4)::text, (2 * INTERVAL '1 hour')::text, INTERVAL '1 day' = INTERVAL '24 hours', INTERVAL '1 mon' > INTERVAL '29 days'
+----
+-1 days -02:00:00 3 days -01:00:00 7 days 12:00:00 02:00:00 true true
+
+query TTTB
+SELECT avg(i)::text, sum(i)::text, avg(DISTINCT i)::text, avg(i) FILTER (WHERE id > 9) IS NULL FROM pf
+----
+-9 days +09:00:00 -1 mons +3 days 27:00:00 -9 days +09:00:00 true
+
+query IT
+SELECT id % 2, avg(i)::text FROM pf GROUP BY 1 ORDER BY 1
+----
+0 -14 days +13:30:00
+1 1 day
+
+query IT
+SELECT id, (avg(i) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW))::text FROM pf ORDER BY id
+----
+1 1 day
+2 25:30:00
+3 27:00:00
+4 -1 mons +2 days
+
+query T
+SELECT avg(b - a)::text FROM (VALUES (TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02'), (TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-05')) AS t(a, b)
+----
+2 days 12:00:00
+

@@ -1,5 +1,5 @@
 //! Postgres's array functions that answered wrongly or were missing: `array_remove`, `array_replace`, `array_append`,
-//! `array_prepend`, `array_length`, `array_ndims`, `array_dims` and `pondra_array_fill` (the engine's `array_fill`).
+//! `array_prepend`, `array_length`, `array_ndims`, `array_dims`, `trim_array` and `pondra_array_fill` (the engine's `array_fill`).
 //! Each argument is coerced first, as Postgres coerces it: a list's items and the scalar meet at the one type that holds
 //! both (`type_union_resolution`), and a NULL array is a list of that type. A body works on whole columns: one comparison
 //! (`make_comparator`) over every item, a `take` to expand the scalar to the items, then one `zip` or `filter` and new
@@ -90,6 +90,7 @@ pub fn functions() -> Vec<ScalarUDF> {
         udf("array_ndims", coerce_one_list, |_| DataType::Int32, |a, n| body_ndims(&a[0], n)),
         udf("array_dims", coerce_one_list, |_| DataType::Utf8, |a, n| body_dims(&a[0], n)),
         udf("pondra_array_fill", coerce_fill, fill_type, body_fill),
+        udf("trim_array", coerce_trim, first_type, |a, _| body_trim(a)),
     ]
 }
 
@@ -167,6 +168,11 @@ fn coerce_remove(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
     }
     let u = union(&[e, x])?;
     Ok(vec![DataType::new_list(u.clone(), true), u])
+}
+
+fn coerce_trim(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
+    let [a, _] = arity::<2>(t, "trim_array")?;
+    Ok(vec![list_type(&a, "trim_array", t)?, DataType::Int64])
 }
 
 fn coerce_replace(t: &[DataType]) -> anyhow::Result<Vec<DataType>> {
@@ -440,6 +446,23 @@ fn body_length(args: &[ArrayRef], n: usize) -> anyhow::Result<ArrayRef> {
     Ok(Arc::new(out))
 }
 
+/// The list without its last items, as many as the second argument says: fewer than none, or more than it has, is refused.
+fn body_trim(args: &[ArrayRef]) -> anyhow::Result<ArrayRef> {
+    let (top, cut) = (compact(list_arg(&args[0])?)?, args[1].as_primitive::<Int64Type>());
+    let nulls = NullBuffer::union(top.nulls(), cut.nulls());
+    let mut keep = Vec::with_capacity(top.values().len());
+    for (i, w) in top.value_offsets().windows(2).enumerate() {
+        let len = i64::from(w[1] - w[0]);
+        let left = match nulls.as_ref().is_none_or(|n| n.is_valid(i)) {
+            true => len - Some(cut.value(i)).filter(|c| (0..=len).contains(c)).ok_or_else(|| coded("2202E", format!("number of elements to trim must be between 0 and {len}")))?,
+            false => 0,
+        };
+        keep.extend((0..len).map(|k| k < left));
+    }
+    let keep = BooleanArray::from(keep);
+    list_from(kept_offsets(top.value_offsets(), &keep), filter(top.values().as_ref(), &keep)?, nulls)
+}
+
 fn body_ndims(a: &ArrayRef, n: usize) -> anyhow::Result<ArrayRef> {
     let l = list_arg(a)?;
     let depth = depth_of(l);
@@ -584,7 +607,6 @@ mod tests {
         let f = functions().into_iter().find(|f| f.name() == name).expect("a function of this module");
         let types: Vec<DataType> = args.iter().map(|a| a.data_type().clone()).collect();
         let coerced = f.coerce_types(&types)?;
-        // (the rows are the first argument's; a one-row argument is a scalar, as the planner passes a constant)
         // (the rows are the first column's: the one argument that isn't a scalar; a one-row argument is a scalar, as the planner passes a constant)
         let n = args.iter().map(|a| a.len()).find(|&l| l != 1).unwrap_or(1);
         let cast: Vec<ArrayRef> = args.iter().zip(&coerced).map(|(a, t)| datafusion::arrow::compute::cast(a, t)).collect::<Result<_, _>>()?;
@@ -707,6 +729,17 @@ mod tests {
         check("array_replace", vec![hid.clone(), int(1), int(0)], &[Some("{0,5,0}"), None, Some("{9,0}")]);
         // Postgres: array_append(ARRAY[1,5,1], 2) is {1,5,1,2}; array_append(NULL::int[], 2) is {2}; the hidden items are not kept
         check("array_append", vec![hid, int(2)], &[Some("{1,5,1,2}"), Some("{2}"), Some("{9,1,2}")]);
+    }
+
+    #[test]
+    fn trim_array_cuts_the_last_items() {
+        // Postgres: trim_array(ARRAY[1,2,3], 2) is {1}, trim_array(ARRAY[4], 1) is {}, and a NULL count is NULL
+        let rows = ints(&[Some(&[Some(9)]), Some(&[Some(1), Some(2), None]), Some(&[Some(4)]), None, Some(&[Some(5), Some(6)])]).slice(1, 4);
+        let cut: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), Some(1), Some(7), None]));
+        check("trim_array", vec![rows.clone(), cut], &[Some("{1,2}"), Some("{}"), None, None]);
+        for n in [-1, 4] {
+            refused("trim_array", vec![rows.slice(0, 1), Arc::new(Int64Array::from(vec![n]))], "2202E", "number of elements to trim must be between 0 and 3");
+        }
     }
 
     #[test]

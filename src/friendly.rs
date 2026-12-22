@@ -3111,6 +3111,15 @@ fn expression(e: &mut Expr) -> Result<()> {
         *e = templated("pondra_bit_not($_1)", &[(**expr).clone()]);
         return Ok(());
     }
+    // (DataFusion's planner puts the sign in the text, so `-INTERVAL '1 day 2 hours'` lost it past the first field: in
+    // parentheses it is negated whole, as every database has it)
+    if let Expr::UnaryOp { op: UnaryOperator::Minus, expr } = e {
+        if matches!(&**expr, Expr::Interval(_)) {
+            let interval = std::mem::replace(&mut **expr, Expr::value(Value::Null));
+            **expr = Expr::Nested(Box::new(interval));
+            return Ok(());
+        }
+    }
     // (`x AT TIME ZONE z`, which DataFusion plans as a cast to x's zone and not as Postgres answers: `pondra_at_time_zone(x, z)`)
     if let Expr::AtTimeZone { timestamp, time_zone } = e {
         *e = templated("pondra_at_time_zone($_1, $_2)", &[(**timestamp).clone(), (**time_zone).clone()]);

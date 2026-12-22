@@ -277,7 +277,7 @@ enum Kind {
 
 /// `to_char(ts, 'YYYY-MM-DD')`, `to_date(text, 'DD Mon YYYY')`, `to_timestamp(text, 'HH24:MI')`: a format
 /// with no `%` is a Postgres template, read as Postgres 16 reads it; one with `%` (chrono's) is DataFusion's,
-/// and so is every other call (`to_timestamp(epoch)`, several formats, a number to `to_char`).
+/// and so is every other call (`to_timestamp(epoch)`, several formats). A number to `to_char` is `pg_numbers::to_char`'s.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Templated {
     inner: Arc<ScalarUDF>,
