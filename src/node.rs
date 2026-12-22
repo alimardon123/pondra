@@ -14550,6 +14550,48 @@ mod tests {
         .await
     }
 
+    /// The rows a transaction's FOREIGN KEY is added over are all counted, a CREATE TABLE … AS's too, which are in the table's files
+    /// and not among those the transaction kept; and those it kept have met the key, so its COMMIT takes them though DDL that runs
+    /// at once put the key in the lake before it (40001 each time otherwise: `txn::MadeFor::meets`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_foreign_key_meets_every_row_already_there() {
+        let node = crate::auth::Principal::node();
+        async {
+            let (app, marks) = lake_app().await;
+            let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
+            for sql in ["BEGIN", "CREATE TABLE p (id BIGINT PRIMARY KEY)", "INSERT INTO p VALUES (1)", "CREATE TABLE c AS SELECT 1 AS a, 1 AS p UNION ALL SELECT 2, 9", "SAVEPOINT s"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            let e = run("ALTER TABLE c ADD CONSTRAINT c_p FOREIGN KEY (p) REFERENCES p NOT ENFORCED ON VIOLATION FAIL").await.expect_err("a row of its query breaks it");
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert!(format!("{e:#}").contains("1 row already there has a key no row of \"p\" holds"), "{e:#}");
+            for sql in ["ROLLBACK TO s", "INSERT INTO p VALUES (9)", "ALTER TABLE c ADD CONSTRAINT c_p FOREIGN KEY (p) REFERENCES p NOT ENFORCED ON VIOLATION FAIL", "COMMIT"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM c ORDER BY a").await.unwrap(), "1\n2");
+            assert_eq!(listed_links(&app, "other").await.len(), 1, "added once no row breaks it");
+            // (rows kept before the key and after it, then a view's CREATE, which names the tables and the key at once)
+            for sql in [
+                "BEGIN",
+                "CREATE TABLE q (id BIGINT PRIMARY KEY)",
+                "CREATE TABLE d (a BIGINT, q BIGINT)",
+                "INSERT INTO q VALUES (1)",
+                "INSERT INTO d VALUES (1, 1)",
+                "ALTER TABLE d ADD CONSTRAINT d_q FOREIGN KEY (q) REFERENCES q NOT ENFORCED ON VIOLATION FAIL",
+                "INSERT INTO d VALUES (2, 1)",
+                "CREATE VIEW w AS SELECT 1 AS a",
+                "COMMIT",
+            ] {
+                run(sql).await.unwrap_or_else(|e| panic!("at once: {e:#}"));
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT a FROM d ORDER BY a").await.unwrap(), "1\n2", "both rows, once each");
+            let e = run("INSERT INTO d VALUES (3, 9)").await.expect_err("the key holds");
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A statement begun outside a transaction writes nothing in one its session began while it ran (another request of the
     /// session's): it is refused (25000) by every way in, and the transaction goes on to its COMMIT without it. A write that
     /// runs as a transaction of its own (`txn::as_one`) neither joins that one nor commits it.

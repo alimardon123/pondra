@@ -128,6 +128,14 @@ impl MadeFor {
         };
     }
 
+    /// After rule `id` was added and its statements' rows so far were checked against it (`link_added`).
+    fn meets(&mut self, id: &str) {
+        if let Some(mut ids) = self.met() {
+            ids.push(id.to_string());
+            *self = MadeFor::Mixed(ids);
+        }
+    }
+
     fn rules(&self) -> Option<Arc<crate::rules::Table>> {
         match self {
             MadeFor::For(t) => Some(t.clone()),
@@ -2107,10 +2115,8 @@ async fn link_added(app: &crate::app::App, table: &str, link: &Constraint, by: &
     }
     let link = link_kept(lake, &name, None, link.clone()).await?;
     let mut out = j!({"table": name, "constraint": link.name});
-    let breaking = match snapshot().filter(|_| touched(&name)) {
-        Some(at) => crate::constraints::violations(lake, &name, &link, at).await?.unwrap_or(0),
-        None => 0, // (no row of it is anywhere yet)
-    };
+    // (its rows as the transaction's statements read them: those it kept, and those a CREATE TABLE … AS wrote with the table)
+    let breaking = crate::constraints::violations(lake, &name, &link, snapshot().context(NO_SESSION)?).await?.unwrap_or(0);
     match link.on {
         _ if breaking == 0 => {}
         Some(OnViolation::Fail) => {
@@ -2120,6 +2126,8 @@ async fn link_added(app: &crate::app::App, table: &str, link: &Constraint, by: &
         _ if by.scope.whole() || by.scope.reads_all(&name) => out["notice"] = j!(crate::write::already_breaking(&link.name, &name, breaking)),
         _ => {} // (told to one who reads all of the table, as `write::breaking` tells it)
     }
+    // (checked now, those it kept have met the key: named at once later, `made_at_once`, the table asks them at COMMIT)
+    with_own(|t| if let Some(c) = t.tables.get_mut(&name) { c.made_for.meets(&link.id); })?.context(NO_SESSION)?;
     Ok(Some(out))
 }
 
