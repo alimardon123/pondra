@@ -21,12 +21,9 @@ use crate::clock::Instant;
 use crate::node_state::NodeState;
 use anyhow::Result;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::Arc;
-use std::task::{ready, Context, Poll};
 use std::time::Duration;
-use tokio::sync::oneshot;
 
 /// It was stopped: what may still run of it (a task of its own ends at its next poll) hands no commit over any more.
 const STOPPED: u32 = 1 << 31;
@@ -168,7 +165,8 @@ pub fn carried<F: Future>(f: F) -> impl Future<Output = F::Output> + use<F> {
 }
 
 /// A commit of the running statement on its way, from just before it is handed over until its answer is in, when this is
-/// dropped. Refused (57014) in what still runs of a statement that was stopped.
+/// dropped; the default is nobody's. Refused (57014) in what still runs of a statement that was stopped (`under_way`).
+#[derive(Default)]
 #[must_use]
 pub struct UnderWay(Option<Arc<Landing>>);
 
@@ -212,29 +210,6 @@ pub async fn commit(put: impl Future<Output = Result<bool>>) -> Result<bool> {
         way.landed();
     }
     Ok(landed)
-}
-
-/// The answer to a commit handed over, as its receiver gives it, on its way until then (`way`; None: nothing its statement
-/// answers for).
-pub struct Answer<T> {
-    rx: oneshot::Receiver<T>,
-    way: Option<UnderWay>,
-}
-
-impl<T> Answer<T> {
-    pub fn new(rx: oneshot::Receiver<T>, way: Option<UnderWay>) -> Answer<T> { Answer { rx, way } }
-}
-
-impl<T> Future for Answer<T> {
-    type Output = Result<T, oneshot::error::RecvError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let got = ready!(Pin::new(&mut self.rx).poll(cx));
-        if let Some(way) = self.way.take().filter(|_| got.is_ok()) {
-            way.landed();
-        }
-        Poll::Ready(got)
-    }
 }
 
 /// The running statement goes on to another statement, or another write of its own: what landed before is no reason to wait, and
@@ -324,13 +299,14 @@ async fn tell(node: &NodeState, to: &str, mark: &Landing, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::oneshot;
 
     fn ms(n: u64) -> tokio::time::Sleep { tokio::time::sleep(Duration::from_millis(n)) }
 
     /// A commit handed over as the log's are: its answer (its number, `n`) comes `after` ms later.
     async fn commit(n: u32, after: u64) -> Result<u32> {
         let (tx, rx) = oneshot::channel();
-        let answer = Answer::new(rx, Some(under_way()?));
+        let answer = std::sync::Arc::<crate::lake_lock::Left>::default().answer(rx).on_its_way(under_way()?);
         tokio::spawn(async move {
             ms(after).await;
             let _ = tx.send(n);

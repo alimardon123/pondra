@@ -3060,7 +3060,7 @@ def retries():
 def clients():
     """SQL writes, the Python client, the Postgres protocol, tokens, the bucket inbox and attached
     lakes, all against one small cluster."""
-    import asyncio, asyncpg, pandas as pd, polars as pl, psycopg, psycopg2, sqlalchemy as sa
+    import asyncio, asyncpg, concurrent.futures, pathlib, pandas as pd, polars as pl, psycopg, psycopg2, sqlalchemy as sa
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
     import pondra
     tokens = {"read_token": "r-tok", "write_token": "w-tok", "admin_token": "a-tok"}
@@ -3087,6 +3087,28 @@ def clients():
     checks["lookup"] = reader.lookup("users", 3)["name"] == "cy"
     feed = list(itertools.islice(reader.watch("users", after=0), 5))
     checks["change feed replay (upserts + delete)"] = len(feed) == 5 and any(r.get("_deleted") for r in feed)
+    # appends at once through one connection: from threads, from a forked process beside its parent, and a page of JavaScript
+    # promises. They shared one producer's numbers, and a batch that came after a later one was answered as one sent again.
+    admin.sql("CREATE TABLE at_once (who VARCHAR, n BIGINT)")
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda n: writer.append("at_once", [{"who": "threads", "n": n}]), range(200)))
+    twenty = lambda first: [writer.append("at_once", [{"who": "fork", "n": n}]) for n in range(first, first + 20)]
+    child = os.fork()
+    if not child:
+        try:
+            twenty(20)
+        finally:
+            os._exit(0)  # (the forked harness ends here, whatever its appends did: its rows are counted below)
+    twenty(0)
+    os.waitpid(child, 0)
+    js = "import { connect } from " + json.dumps(pathlib.Path(__file__).resolve().parent.parent.joinpath("js", "index.js").as_uri()) + "; " \
+        f"const db = await connect('http://127.0.0.1:{A.port}', {{ token: 'w-tok' }}); " \
+        "await Promise.all(Array.from({ length: 100 }, (_, n) => db.append('at_once', [{ who: 'js', n }]))); await db.close();"
+    ran = subprocess.run(["node", "--input-type=module", "-e", js], capture_output=True, text=True, timeout=60)
+    landed = {r["who"]: (r["rows"], r["each"]) for r in reader.sql("SELECT who, count(*) AS rows, count(DISTINCT n) AS each FROM at_once GROUP BY who").rows()}
+    checks["appends at once each land once (threads, a fork, promises)"] = landed == {"threads": (200, 200), "fork": (40, 40), "js": (100, 100)}
+    if not checks["appends at once each land once (threads, a fork, promises)"]:
+        print("at once:", landed, ran.stderr[-300:])
     # Postgres protocol: psycopg 3 (extended, text and binary), psycopg2, SQLAlchemy + pandas, asyncpg
     dsn = f"host=127.0.0.1 port={A.port + 10} dbname=pondra user=writer password=w-tok"
     with psycopg.connect(dsn, autocommit=True) as c:
@@ -18125,6 +18147,21 @@ def served():
         r = answer(port, f"SELECT count(*) AS n FROM {table}")
         return r[0]["n"] if isinstance(r, list) else r
 
+    def written(port, q):  # (a write as the clients send it: refused as never run, 57P03, or its door shut, it is sent again)
+        for again in itertools.count():
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                c.request("POST", "/sql", q.encode(), H)
+                r = c.getresponse()
+                said, code = r.read(), r.getheader("x-pondra-sqlstate")
+            except ConnectionRefusedError as e:
+                said, code, r = str(e), "57P03", None
+            if r and r.status == 200:
+                return again
+            if code != "57P03" or again == 100:
+                raise RuntimeError(f"{code}: {said[:3000]!r}")
+            time.sleep(0.2)
+
     def door_of(port, token=None):  # (the store's door, read with http.client: its listing is NDJSON)
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         c.request("GET", "/cluster/store?prefix=", b"", {"Authorization": f"Bearer {token}"} if token else {})
@@ -18206,7 +18243,8 @@ def served():
         call(pa, "GET", "/stats", headers=H)["role"] == "leader" and until(lambda: count(pb), 2000, 60) == 2000 and until(lambda: count(pc), 2000, 60) == 2000
     checks["the follower that waited started once its holder answered"] = until(lambda: bool(box), True, 30) and isinstance(box[0], Node)
     C_node = box[0] if box and isinstance(box[0], Node) else C_node
-    sqlt(pb, "INSERT INTO t VALUES (2000, 'b')")
+    # (the holder leads a new term, and a follower that hasn't followed it yet, a second at most, writes nothing in it)
+    info["a write on a follower as its holder is back was sent again"] = written(pb, "INSERT INTO t VALUES (2000, 'b')")
     checks["a write on a follower after that goes through the holder: 2,001 on every node"] = all(until(lambda p=p: count(p), 2001, 20) == 2001 for p in (pa, pb, pc))
     # A follower whose holder goes away as it opens the lake (its door answers the follower's join, then nothing: the holder
     # stopping, or starting again) waits for it, as its start does, and opens the lake once it answers again.
