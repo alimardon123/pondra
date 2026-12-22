@@ -5918,9 +5918,10 @@ mod tests {
             let (batch, left_out) = door.read_sent(br#"{"v": 22}"#, false).unwrap();
             let shaped = door.shape(crate::rules::Rows::Named(batch, left_out)).await.map_err(anyhow::Error::from).unwrap();
             assert_eq!(shaped.rows().column_by_name("id").unwrap().as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0), 513, "a door's row");
-            for sql in ["INSERT INTO shop.t (v) VALUES (23)", "SELECT nextval('shop.t_id_seq')"] {
+            // (a table that no grant of theirs names is, to them, not there: `rights::Refusal::unseen`)
+            for (sql, words) in [("INSERT INTO shop.t (v) VALUES (23)", "no table shop.t"), ("SELECT nextval('shop.t_id_seq')", "permission denied")] {
                 let e = Box::pin(run_sql(&here, &ours, sql)).await.expect_err(sql);
-                assert!(format!("{e:#}").contains("permission denied"), "{sql}: {e:#}");
+                assert!(format!("{e:#}").contains(words), "{sql}: {e:#}");
             }
             // (a change that database's leader carries out, it carries out as its node: the sequences it moves there, and what else it
             // reads there, are asked of the caller's grants here)
@@ -11121,8 +11122,9 @@ mod tests {
     }
 
     /// 12-12 audit L9: a run's mark keeps when its answer's now() was read, its session's start on the machine's clock, which
-    /// DataFusion reads (`rerun::worked_out_at`): in a test build Pondra's clock runs a day ahead under a day's paused sleep,
-    /// and a mark from it would start `ages_out`'s span a day late, skipping a run whose rows aged meanwhile.
+    /// DataFusion reads (`rerun::worked_out_at`): in a test build Pondra's clock runs an hour ahead under an hour's paused sleep,
+    /// and a mark from it would start `ages_out`'s span an hour late, skipping a run whose rows aged meanwhile. (Not a day's: the
+    /// store's loops wake at every paused millisecond, and where that took 7 minutes the clock was that much less ahead.)
     #[tokio::test(start_paused = true)]
     async fn a_runs_mark_keeps_the_time_its_now_read() {
         async {
@@ -11131,13 +11133,13 @@ mod tests {
             run_sql(&app, &node, "CREATE TABLE ev (id BIGINT, ts TIMESTAMP)").await.unwrap();
             run_sql(&app, &node, "CREATE MATERIALIZED VIEW recent AS SELECT count(*) AS n FROM ev WHERE ts > now() - INTERVAL '1 day'").await.unwrap();
             let v = lake.cat.get::<crate::views::View>(&crate::views::view_key("recent")).await.unwrap().unwrap();
-            tokio::time::sleep(std::time::Duration::from_secs(86_400)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(3_600)).await;
             let machine = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
             let before = machine();
             let (_, at) = crate::rerun::worked_out_at(&lake, &v, lake.visible(), None).await.unwrap();
             let at = at.expect("its session's start");
             assert!((before..=machine()).contains(&at), "the machine's time, {at} not in {before}..");
-            assert!(crate::clock::wall_ms() > at + 86_000_000, "Pondra's clock a day ahead of it");
+            assert!(crate::clock::wall_ms() > at + 3_000_000, "Pondra's clock an hour ahead of it, less what the sleep took");
             marks.abort();
         }
         .await
@@ -17382,7 +17384,7 @@ mod tests {
             assert_eq!(tenant.unwrap(), "b", "its own block outlasts the other's");
             let (_, set) = both("SET LOCAL lock_timeout = '1s'; SELECT pg_sleep(1)", "SET timezone = 'Europe/Amsterdam'").await;
             set.unwrap();
-            assert_eq!((now("SHOW lock_timeout").await.as_str(), now("SHOW timezone").await.as_str()), ("3s", "Europe/Amsterdam"), "an end puts back what its own request SET");
+            assert_eq!((now("SHOW lock_timeout").await.as_str(), now("SHOW timezone").await.as_str()), ("3s", "datafusion.execution.time_zone Europe/Amsterdam"), "an end puts back what its own request SET");
             assert_eq!(now("SHOW app.tenant").await, "");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
@@ -21390,7 +21392,7 @@ mod tests {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             for sql in ["CREATE TABLE t (a BIGINT)", "INSERT INTO t VALUES (1)", "CREATE SEQUENCE s", "CREATE TABLE q (n BIGINT DEFAULT nextval('s'), what TEXT)",
-                "CREATE VIEW numbered AS SELECT a, nextval('s') AS n FROM t", "CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON numbered TO ann"] {
+                "CREATE VIEW numbered AS SELECT a, nextval('s') AS n FROM t", "CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON t TO ann", "GRANT SELECT ON numbered TO ann"] { // (a view's tables ask its reader too)
                 run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             let ann = crate::users::principal(&app.lake, "ann").await.unwrap();

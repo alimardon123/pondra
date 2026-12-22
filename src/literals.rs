@@ -29,7 +29,6 @@ use datafusion::logical_expr::{AggregateUDF, Expr, HigherOrderUDF, ScalarUDF, Ta
 use datafusion::prelude::SessionConfig;
 use datafusion::sql::planner::{ParserOptions, PlannerContext, SqlToRel};
 use datafusion::sql::sqlparser::ast::{self, Statement};
-use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use std::sync::Arc;
 
 /// The rows of an INSERT's query, when it is a `VALUES` of literals only, as DataFusion would plan them
@@ -103,7 +102,7 @@ fn statement_functions(options: &ConfigOptions) -> Vec<Arc<ScalarUDF>> {
 /// The expressions of a query that is only `VALUES`: no WITH, ORDER BY, LIMIT, FETCH or the like, one
 /// statement. None for anything else (rows of other widths: `literal_rows_of`).
 fn value_rows(sql: &str) -> Option<Vec<Vec<ast::Expr>>> {
-    let mut parsed = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let mut parsed = crate::parsed::once(sql).ok()?;
     if parsed.len() != 1 {
         return None;
     }

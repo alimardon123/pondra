@@ -146,7 +146,7 @@ pub(crate) fn params(p: &mut Parser) -> Result<Vec<Param>> {
             }
         };
         let default = match p.parse_keyword(Keyword::DEFAULT) || p.consume_token(&Token::Eq) {
-            true => Some(crate::text::print(&p.parse_expr()?)),
+            true => Some(crate::text::print(&crate::parsed::next_expression(p)?)),
             false => None,
         };
         Ok(Param { name, ty, default })
@@ -200,12 +200,12 @@ pub fn names(r: &Routine) -> Vec<&str> { r.params.iter().map(|p| p.name.as_str()
 /// `sql` read as one expression, and nothing after it: `1) OR (1` is refused, never read as `1` with the rest left over.
 pub(crate) fn parse_expr(sql: &str) -> Result<Expr> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
-    let e = p.parse_expr()?;
+    let e = crate::parsed::next_expression(&mut p)?;
     ensure!(p.peek_token().token == Token::EOF, "{sql}: more than one expression");
     Ok(e)
 }
 
-pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_query()?) }
+pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*crate::parsed::query(sql)?) }
 
 /// A query that may start with FROM (DuckDB's `FROM t`, alone or as a subquery, a CTE or a view's, an INSERT's rows
 /// (`INSERT INTO t [(a, b)] FROM u`) or a side of a UNION, INTERSECT or EXCEPT). One it misses is planned with no
@@ -244,6 +244,12 @@ pub(crate) fn named_apart(sql: &str) -> Option<String> {
     if sql.len() > 64 << 10 || !MAY.is_match(sql) && !VALUES_SUB.is_match(sql) {
         return None; // (a SELECT with more than one column or a cast, or VALUES with a subquery; not a long INSERT's rows)
     }
+    let mut stmts = crate::parsed::generic(sql).ok()?; // (parsed once for the front's looks: `parsed.rs`)
+    names_apart(&mut stmts).then(|| crate::text::text_kept(stmts)) // (the tree kept as its text's parse: `parsed::keep`)
+}
+
+/// `named_apart` on statements read already; true if any query needed it.
+fn names_apart(stmts: &mut [Statement]) -> bool {
     struct Names(bool, usize);
     impl VisitorMut for Names {
         type Break = ();
@@ -256,12 +262,11 @@ pub(crate) fn named_apart(sql: &str) -> Option<String> {
             ControlFlow::Continue(())
         }
     }
-    let mut stmts = crate::parsed::generic(sql).ok()?; // (parsed once for the front's looks: `parsed.rs`)
     let mut names = Names(false, 0);
     for s in stmts.iter_mut().filter(|s| !matches!(s, Statement::CreateMacro { .. })) {
         let _ = crate::walk::visit_mut(s, &mut names);
     }
-    names.0.then(|| crate::text::text_kept(stmts)) // (the tree kept as its text's parse: `parsed::keep`)
+    names.0
 }
 
 /// VALUES that may hold a subquery (`values_apart`).
@@ -608,6 +613,29 @@ type Scope<'a> = (Vec<Relation<'a>>, Vec<String>);
 type Relation<'a> = (Option<ast::ObjectName>, Option<&'a [String]>);
 
 impl<'a> Expander<'a> {
+    /// Names each file a FROM reads and doesn't name (`ext_names::called`), so `FROM 'orders.csv' JOIN 'lines.csv' ON orders.id =
+    /// lines.id` finds its columns. A name that two of them, or one and a table (`target`: the one written), would share is given to
+    /// neither: no column is read by a name that could mean another's.
+    fn name_files(&self, target: Option<&TableFactor>, from: &mut [ast::TableWithJoins]) { self.name_each(target, from.iter_mut().flat_map(|t| std::iter::once(&mut t.relation).chain(t.joins.iter_mut().map(|j| &mut j.relation))).collect()) }
+
+    fn name_each(&self, target: Option<&TableFactor>, from: Vec<&mut TableFactor>) {
+        let own: Vec<Option<String>> = from.iter().map(|t| crate::ext_names::called(t, self.outside, self.formats)).collect();
+        if own.iter().all(Option::is_none) {
+            return;
+        }
+        let known = |t: &TableFactor| match t {
+            TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } | TableFactor::Function { alias: Some(a), .. } | TableFactor::UNNEST { alias: Some(a), .. } => Some(ident(&a.name)),
+            TableFactor::Table { name, .. } => name.0.last().and_then(|p| p.as_ident()).map(ident),
+            _ => None,
+        };
+        let names: Vec<Option<String>> = from.iter().zip(&own).map(|(t, own)| own.clone().or_else(|| known(t))).chain(target.map(known)).collect();
+        for (t, own) in from.into_iter().zip(own) {
+            if let (TableFactor::Table { alias, .. }, true) = (t, own.is_some() && names.iter().filter(|n| **n == own).count() == 1) {
+                *alias = own.map(|n| ast::TableAlias { explicit: true, name: ast::Ident::with_quote('"', n), columns: vec![], at: None });
+            }
+        }
+    }
+
     /// The relations `from` reads, as an argument's columns are found in them.
     fn relations(&self, from: &[ast::TableWithJoins], ctes: &[String]) -> Scope<'a> {
         let columns = self.columns;
@@ -785,6 +813,9 @@ fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Stat
     Box::pin(async move {
         let expands = facts.expands();
         if !expands && !facts.from_first {
+            // (named apart all the same: another pass may rewrite a part of it, and its columns are then named by this tree. A
+            // text no pass changes is named by the front, `named_apart`)
+            names_apart(stmts);
             return Ok(false);
         }
         let all = &facts.routines.own;
@@ -892,6 +923,21 @@ impl VisitorMut for Expander<'_> {
 
     fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<Self::Break> {
         self.own = own_values(s);
+        match s {
+            Statement::Update(u) => {
+                if let Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)) = &mut u.from {
+                    self.name_files(Some(&u.table.relation), f);
+                }
+            }
+            Statement::Delete(d) => {
+                let (ast::FromTable::WithFromKeyword(f) | ast::FromTable::WithoutKeyword(f)) = &d.from;
+                if let (Some(using), [t]) = (&mut d.using, &f[..]) {
+                    self.name_files(Some(&t.relation), using);
+                }
+            }
+            Statement::Merge(m) => self.name_each(Some(&m.table), vec![&mut m.source]),
+            _ => {}
+        }
         let from = match s {
             Statement::Update(u) => std::iter::once(u.table.clone()).chain(match &u.from {
                 Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)) => f.clone(),
@@ -906,7 +952,15 @@ impl VisitorMut for Expander<'_> {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<Self::Break> {
+        self.name_files(None, &mut s.from); // (a UNION's branches too)
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<Self::Break> {
+        if let ast::SetExpr::Select(s) = &mut *q.body {
+            self.name_files(None, &mut s.from); // (before its scope is read)
+        }
         let ctes: Vec<String> = q.with.iter().flat_map(|w| &w.cte_tables).map(|c| ident(&c.alias.name)).collect();
         let scope = match &*q.body {
             ast::SetExpr::Select(s) => Some(self.relations(&s.from, &ctes)),

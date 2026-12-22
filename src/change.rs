@@ -67,13 +67,31 @@ enum Action {
 }
 
 impl Merge {
-    /// What it writes from, for column lineage (`column_lineage::write_of`): an upsert's query and the columns it names
-    /// (none: the table's in order); a MERGE's source read whole, its columns going to the target's of the same name.
-    pub(crate) fn fed_from(&self) -> (String, Option<Vec<String>>) {
-        match &self.upsert {
-            Some(u) => (u.query.clone(), Some(u.columns.clone())),
-            None => (format!("SELECT * FROM {}", self.source), None),
+    /// What it fills its target's columns from, for column lineage (`column_lineage::writes_of`): an upsert's query and what
+    /// its DO UPDATE sets; and each value a MERGE's clause sets or inserts, over the rows that clause reads.
+    pub(crate) fn fed_from(&self) -> Vec<crate::column_lineage::Write> {
+        use crate::column_lineage::Write;
+        let mine = format!("{} AS {}", crate::text::sql_name(&self.target), crate::text::quoted(&self.alias));
+        let sets = |set: &[(String, String)], from: &str, also: &[&str]| {
+            let (into, values): (Vec<String>, Vec<String>) = set.iter().cloned().unzip();
+            Write::of_values(&self.target, &into, &values, from, &[&[self.alias.as_str()], also].concat())
+        };
+        if let Some(u) = &self.upsert {
+            let rows = crate::text::mentions(&u.query, "from").then(|| Write { target: self.target.clone(), query: u.query.clone(), into: u.columns.clone(), excluded: None });
+            // (rows of VALUES come from no column: one says their types, and the statement is known by it, however many it has)
+            let one = match (&rows, crate::rules::rows::values_of(&u.parsed).and_then(|v| v.rows.first())) {
+                (None, Some(row)) => format!("VALUES ({})", row.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
+                _ => u.query.clone(),
+            };
+            let updated = u.update.as_ref().and_then(|(set, _)| sets(set, &mine, &["excluded"]));
+            return rows.into_iter().chain(updated.map(|w| Write { excluded: Some((one, u.columns.clone())), ..w })).collect();
         }
+        self.clauses.iter().filter_map(|c| match (&c.action, c.kind) {
+            (Action::Update(set), Kind::NotMatchedBySource) => sets(set, &mine, &[]),
+            (Action::Update(set), _) => sets(set, &format!("{mine} CROSS JOIN {}", self.source), &[]),
+            (Action::Insert(columns, values), _) => Write::of_values(&self.target, columns, values, &self.source, &[]),
+            (Action::Delete, _) => None,
+        }).collect()
     }
 
     /// The columns an INSERT … ON CONFLICT is on, when it is one (`Upsert::on`): its conflict target, whose values the rows it
@@ -281,13 +299,12 @@ fn same_name(a: &ast::Ident, b: &ast::Ident) -> bool {
 /// they are (`semi`: a DELETE's, which a row matching two source rows doesn't refuse); `sql`: the
 /// statement as written, which the leader parses again.
 pub fn merge_from(target: &ast::TableFactor, source: &ast::TableFactor, cond: Option<&ast::Expr>, action: &str, semi: bool, sql: String) -> Option<Merge> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     // (each part as `text::print` writes it: sqlparser's own print keeps a value's `''` and `\'` as they are, which this
     // parse reads as another value, or as the string's end and more SQL)
     let on = cond.map_or("true".to_string(), crate::text::print);
     let (target, source) = (crate::text::print(target), crate::text::print(source));
     let merge = format!("MERGE INTO {target} USING {source} ON {on} WHEN MATCHED THEN {action}");
-    let ast::Statement::Merge(m) = Parser::parse_sql(&GenericDialect {}, &merge).ok()?.pop()? else { return None };
+    let ast::Statement::Merge(m) = crate::parsed::once(&merge).ok()?.pop()? else { return None };
     Some(Merge { sql, semi, ..merge_of(&m)? })
 }
 
@@ -473,8 +490,7 @@ impl Merge {
 
 /// A SQL expression read back from its text (a MERGE's ON and its insert values are kept as text).
 fn expr(text: &str) -> Option<ast::Expr> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    Parser::new(&GenericDialect {}).try_with_sql(text).ok()?.parse_expr().ok()
+    crate::parsed::expression(text).ok()
 }
 
 /// Is a value one that can't fail (a column, a literal, NULL): no CASE need take it (`one_pass`)?
@@ -1228,8 +1244,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
 /// table function's), which is read unwrapped. (Every source is wrapped, or a WHEN of its columns is worked out under the join
 /// on rows the join leaves out: `10 / src.d` on a matched row's 0, 12-01 audit M1.)
 fn read_as(source: &str) -> Option<String> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let ast::Statement::Query(query) = Parser::parse_sql(&GenericDialect {}, &format!("SELECT 1 FROM {source}")).ok()?.pop()? else { return None };
+    let ast::Statement::Query(query) = crate::parsed::once(&format!("SELECT 1 FROM {source}")).ok()?.pop()? else { return None };
     let ast::SetExpr::Select(select) = *query.body else { return None };
     match &select.from.first()?.relation {
         ast::TableFactor::Table { alias: Some(a), args: None, .. } | ast::TableFactor::Derived { alias: Some(a), .. } => Some(a.name.to_string()),
@@ -1966,11 +1981,11 @@ pub type Sent = Vec<(String, String)>;
 /// statement gave it); and this session's `currval` and `lastval()` as the numbers they are (`seq::known`). Another database's
 /// leader is told of its own sequences by their names there, and of none of this lake's (`seq::for_its_leader`).
 pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str, sql: &str, files: bool, scope: &crate::rights::Scope) -> Result<(String, Sent)> {
-    use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
+    use datafusion::sql::sqlparser::ast::*;
     use std::collections::{HashMap, HashSet};
     use std::ops::ControlFlow;
     let same = std::ptr::eq(query, target);
-    let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let stmts = crate::parsed::once(sql)?;
     let db = (!same).then(|| written.split('.').next().unwrap_or_default()); // (the name that database is attached under here)
     let mut stmts = crate::seq::known(query, target, db, local, sql, stmts, scope).await?;
     struct Seen {

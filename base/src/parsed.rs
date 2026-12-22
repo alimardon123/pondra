@@ -3,7 +3,7 @@
 //! generic dialect: about 0.4M instructions each for a TPC-H query, where a copy of what one parse made is a fifteenth of that.
 //! So a statement's texts are kept with what they parsed to, in its context (`context.rs`), and each look takes its own
 //! copy, to change as it likes. A text's tokens are kept the same way (`text::tokens`).
-use datafusion::sql::sqlparser::ast::{self, Expr, Statement};
+use datafusion::sql::sqlparser::ast::{self, Expr, Query, Statement};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use std::ops::ControlFlow;
@@ -42,6 +42,29 @@ pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
     Arc::try_unwrap(shared(sql)).unwrap_or_else(|kept| (*kept).clone()) // (a kept parse copied outside the lock: another statement's look waits for no copy)
 }
 
+/// `sql` parsed as `generic` parses it, and kept nowhere: for a text that isn't one the running statement asks for again.
+pub fn once(sql: &str) -> Result<Vec<Statement>, ParserError> { settled_parse(sql, Parser::parse_sql(&GenericDialect {}, sql)?) }
+
+/// One expression, and one query, read from a text as `once` reads statements.
+pub fn expression(sql: &str) -> Result<Expr, ParserError> { next_expression(&mut Parser::new(&GenericDialect {}).try_with_sql(sql)?) }
+
+pub fn query(sql: &str) -> Result<Box<Query>, ParserError> { next_query(&mut Parser::new(&GenericDialect {}).try_with_sql(sql)?) }
+
+/// The expression, or the query, a statement of Pondra's own has next, as `settled` holds one.
+pub fn next_expression(p: &mut Parser) -> Result<Expr, ParserError> {
+    let mut e = p.parse_expr()?;
+    crate::balanced::settle(&mut e)?;
+    signed_in(&mut e);
+    Ok(e)
+}
+
+pub fn next_query(p: &mut Parser) -> Result<Box<Query>, ParserError> {
+    let mut q = p.parse_query()?;
+    crate::balanced::settle(&mut *q)?;
+    signed_in(&mut *q);
+    Ok(q)
+}
+
 /// `generic`'s parse of `sql`, kept as `generic` keeps it and not copied: for a caller that hands it on as it is (a door's
 /// query: `engine::handed_query`) or copies it only to change it (`sys::planned_front`).
 pub fn shared(sql: &str) -> Parsed { kept_generic(sql) }
@@ -74,7 +97,7 @@ fn made(sql: &str) -> Parsed {
         Some(t) => Parser::new(&crate::dialect::Generic).with_tokens_with_locations(Arc::try_unwrap(t).map_or_else(|t| t.spanned(), crate::text::Tokens::into_spanned)).parse_statements(),
         None => Parser::parse_sql(&GenericDialect {}, sql),
     }
-    .map(|s| signed_parse(sql, s));
+    .and_then(|s| settled_parse(sql, s));
     if let (Ok(stmts), true) = (&parsed, checked()) {
         // (a panic: a request's is answered as an error, so a gate's run names the text)
         for s in stmts.iter().filter(|s| matches!(s, Statement::Query(_))) {
@@ -107,16 +130,22 @@ pub fn signed_in<V: datafusion::sql::sqlparser::ast::VisitMut>(s: &mut V) -> boo
     any
 }
 
-/// `signed` on each statement.
-pub fn signed_all(mut stmts: Vec<Statement>) -> Vec<Statement> {
-    stmts.iter_mut().for_each(|s| {
+/// What a text parsed to, as the front holds it: a long chain balanced and a tree too deep refused (`balanced::settle`),
+/// then `signed`. Each parse of a text has it done.
+pub fn settled(mut stmts: Vec<Statement>) -> Result<Vec<Statement>, ParserError> { settle(&mut stmts).map(|()| stmts) }
+
+/// `settled` on statements where they stand.
+pub fn settle(stmts: &mut [Statement]) -> Result<(), ParserError> {
+    stmts.iter_mut().try_for_each(|s| {
+        crate::balanced::settle(s)?;
         signed(s);
-    });
-    stmts
+        Ok(())
+    })
 }
 
-/// `signed_all` on what `sql` parsed to, when it may have a minus to fix: a text without a `-` parses to none (`signed`).
-fn signed_parse(sql: &str, stmts: Vec<Statement>) -> Vec<Statement> { if sql.contains('-') { signed_all(stmts) } else { stmts } }
+/// `settled` on what `sql` parsed to, when there may be something to settle: a short text has no long chain, and one
+/// without a `-` no minus to fix.
+fn settled_parse(sql: &str, stmts: Vec<Statement>) -> Result<Vec<Statement>, ParserError> { if sql.contains('-') || crate::balanced::may_be_long(sql) { settled(stmts) } else { Ok(stmts) } }
 
 /// Whether `s` prints as a text that reads back as it means: one statement, `s` again (as `generic` parses it), or one
 /// that prints as the same text (a print sqlparser reads back to another tree of the same text). A print that a comment
@@ -124,7 +153,7 @@ fn signed_parse(sql: &str, stmts: Vec<Statement>) -> Vec<Statement> { if sql.con
 pub fn reads_back(s: &Statement) -> bool {
     let printed = crate::text::print(s); // (its literals as they read back; not `text::sql`, whose other fixes would hide a print that misreads)
     // (parsed here, not by `generic`: its check would ask this of the print again)
-    match Parser::parse_sql(&GenericDialect {}, &printed).map(signed_all).as_deref() {
+    match Parser::parse_sql(&GenericDialect {}, &printed).and_then(settled).as_deref() {
         Ok([back]) => back == s || back.to_string() == printed,
         _ => false,
     }
@@ -147,7 +176,7 @@ pub fn read(sql: &str) -> Result<Vec<Statement>, ParserError> {
         }
     }
     match theirs {
-        Ok(stmts) => Ok(signed_parse(sql, stmts)),
+        Ok(stmts) => settled_parse(sql, stmts),
         Err(e) if reached(&e) > reached(&refused) => Err(e),
         Err(_) => Err(refused),
     }
@@ -212,9 +241,12 @@ pub fn already(sql: &str) -> Option<Parsed> { crate::context::already(sql) }
 /// `Display`). A text `keeps` doesn't take yet (past `SHORT`, and nothing tokenized it: a print) is kept by its tree's size,
 /// at most `MOST_EXPRESSIONS`, up to `LONGEST`. Under the one-parse check (`checked`) each tree kept is held to the text's own
 /// parse here, and the one the engine plans from to DataFusion's parse of the text too (`engine::datafusions_parse`).
-pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
+pub(crate) fn keep(sql: &str, mut stmts: Vec<Statement>) {
     if !keeps(sql) && !(sql.len() <= LONGEST && small(&stmts)) {
         return;
+    }
+    if crate::balanced::may_be_long(sql) && crate::balanced::settle(&mut stmts).is_err() {
+        return; // (too deep, with what a pass put in: the text's parse says so)
     }
     if checked() {
         holds(sql, &stmts);
@@ -248,7 +280,7 @@ pub(crate) fn held(sql: &str, stmts: &[Statement]) {
 
 /// That `stmts` is `sql`'s own parse (`held`, `keep`).
 fn holds(sql: &str, stmts: &[Statement]) {
-    let theirs = Parser::parse_sql(&GenericDialect {}, sql).map(signed_all);
+    let theirs = Parser::parse_sql(&GenericDialect {}, sql).and_then(settled);
     // (a panic: a request's is answered as an error, so a gate's run names the text; neither caller says anything back)
     assert!(theirs.as_deref().is_ok_and(|t| t == stmts), "one parse: a tree kept is not its text's parse, for {sql}\nthe tree: {stmts:?}\nthe text's: {theirs:?}");
 }
@@ -299,7 +331,7 @@ mod tests {
             assert!(!Arc::ptr_eq(&d, &crate::text::tokens(&dense).expect("tokenized again")), "a dense text's tokens: made each time");
             assert!(!keeps(&dense));
             assert!(!Arc::ptr_eq(&shared(&dense), &shared(&dense)), "and its parse");
-            assert_eq!(generic(&dense), Parser::parse_sql(&GenericDialect {}, &dense).map(signed_all), "parsed as it parses");
+            assert_eq!(generic(&dense), Parser::parse_sql(&GenericDialect {}, &dense).and_then(settled), "parsed as it parses");
         });
     }
 
@@ -330,7 +362,7 @@ mod tests {
     fn a_long_print_is_kept_by_its_trees_size() {
         let strings = format!("INSERT INTO t VALUES {}", (0..100).map(|i| format!("({i}, '{}')", "x".repeat(2000))).collect::<Vec<_>>().join(", "));
         let dense = format!("INSERT INTO t VALUES {}", (0..40_000).map(|i| format!("({i},{i})")).collect::<Vec<_>>().join(","));
-        let tree = |t: &str| Parser::parse_sql(&GenericDialect {}, t).map(signed_all).unwrap();
+        let tree = |t: &str| Parser::parse_sql(&GenericDialect {}, t).and_then(settled).unwrap();
         crate::context::sync_scope(|| {
             assert!(!keeps(&strings), "a print: nothing tokenized it");
             keep(&strings, tree(&strings));
@@ -359,7 +391,7 @@ mod tests {
         for sql in &texts {
             let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
             minus += stmts.iter().filter(|s| !reads_back(s)).count(); // (sqlparser's own tree: `(- -3)` prints `(--3)`)
-            for s in signed_all(stmts) {
+            for s in settled(stmts).unwrap() {
                 if !reads_back(&s) {
                     differ.push(format!("{sql}\n  prints {s}"));
                 }
@@ -377,7 +409,7 @@ mod tests {
         assert!(reads_back(&generic(sql).unwrap()[0]));
     }
 
-    /// `signed_parse` skips the walk for a text without a `-`: such a text parses to no minus to fix, so `generic` reads it
+    /// `settled_parse` skips the walk for a text without a `-`: such a text parses to no minus to fix, so `generic` reads it
     /// as sqlparser does, and one with a minus still prints `- -3` as `-(-3)`.
     #[test]
     fn a_text_without_a_minus_parses_as_the_parser_reads_it_and_one_with_is_signed() {
