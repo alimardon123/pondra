@@ -64,6 +64,15 @@ impl Landing {
     /// One inside the running statement's, where it has one: a commit on its way holds off whoever stops either.
     pub fn inside() -> Arc<Landing> { Arc::new(Landing { of: this(), ..Default::default() }) }
 
+    /// The running statement's own mark, for the rest of it once its answer was handed over (`query::told`), which runs on as a
+    /// work of its own: a commit of it that is in, or on its way, is that rest's still, whoever stops it. (Who waited to stop what
+    /// ran before has its answer, and waits no more: `ASKED` would hold up the rest for nobody, `goes_on`.)
+    pub fn rest() -> Arc<Landing> {
+        let mark = this().unwrap_or_default();
+        mark.at.fetch_and(!ASKED, SeqCst);
+        mark
+    }
+
     /// `kept`, as new, for the next statement: nothing is allocated, unless something of an earlier one still holds it (a
     /// stopped one's task that hasn't ended yet), which keeps it.
     pub fn next(kept: &mut Arc<Landing>) -> Arc<Landing> {
@@ -107,6 +116,14 @@ impl Landing {
         all
     }
 
+    /// Is a commit of it on its way, or in and not gone on from: is it about to answer for one, whoever stops it?
+    pub fn lands(&self) -> bool { self.at.load(SeqCst) & (COUNT | LANDED | ENDED) != 0 }
+
+    /// Marks it stopped, as `may_stop` does, for who looks again soon and waits for nothing: false while it `lands`.
+    pub fn stops(&self) -> bool {
+        self.at.fetch_update(SeqCst, SeqCst, |at| (at & (COUNT | LANDED | ENDED) == 0).then_some(at | STOPPED)).is_ok()
+    }
+
     /// Ends once the statement may be stopped, and marks it stopped: with no commit on its way, and none in that it is about to
     /// answer for.
     async fn may_stop(&self) {
@@ -138,6 +155,9 @@ pub async fn unless<T>(mark: Arc<Landing>, run: impl Future<Output = T>, stop: i
     }
 }
 
+/// `run`, marked by `mark`, which whoever may stop it asks (`unless`, where nobody waits for that).
+pub fn within<F: Future>(mark: Arc<Landing>, run: F) -> impl Future<Output = F::Output> + use<F> { THIS.scope(mark, run) }
+
 /// `f` with the running statement's mark, wherever it is polled: work a statement waits for in a task of its own, which has
 /// none of its caller's scopes.
 pub fn carried<F: Future>(f: F) -> impl Future<Output = F::Output> + use<F> {
@@ -154,10 +174,19 @@ pub struct UnderWay(Option<Arc<Landing>>);
 
 pub fn under_way() -> Result<UnderWay> {
     match this() {
-        Some(mark) if !mark.more() => Err(crate::codes::coded("57014", "canceling statement: it was stopped before its commit")),
+        Some(mark) if !mark.more() => Err(before_its_commit()),
         mark => Ok(UnderWay(mark)),
     }
 }
+
+/// Refused (57014) in what still runs of a statement that was stopped, as a commit of it is (`under_way`): for what a statement
+/// leaves with a transaction, whose COMMIT is another's.
+pub fn stands() -> Result<()> {
+    let stopped = THIS.try_with(|m| m.all().any(|m| m.at.load(SeqCst) & STOPPED != 0)).unwrap_or(false);
+    if stopped { Err(before_its_commit()) } else { Ok(()) }
+}
+
+fn before_its_commit() -> anyhow::Error { crate::codes::coded("57014", "canceling statement: it was stopped before its commit") }
 
 /// Is `e` `under_way`'s refusal: a commit never handed over, as its statement was stopped before?
 pub fn stopped(e: &anyhow::Error) -> bool { crate::codes::of(e) == "57014" }
@@ -233,6 +262,12 @@ pub async fn asked() {
 /// to read what it answers.
 pub fn ended() {
     let _ = THIS.try_with(|m| m.set(|at| if at & LANDED != 0 { at | ENDED } else { at }));
+}
+
+/// What runs now only reads on in the answer of a statement that ended before, with a commit of it in (a portal read in parts,
+/// whose every Execute is marked anew): it stands as that one did (`ended`).
+pub fn reads_on() {
+    let _ = THIS.try_with(|m| m.set(|at| at | LANDED | ENDED));
 }
 
 /// The header a commit's post to its leader carries: a name of its own for it, by which a stop reaches it there (`post`).
@@ -382,6 +417,27 @@ mod tests {
         assert_eq!(rx.await.unwrap(), Err("57014".to_string()));
         let timed = async { unless(Landing::inside(), commit(5, 1_000), ms(5)).await };
         assert_eq!(stopped(timed).await.flatten().unwrap().unwrap(), 5);
+    }
+
+    /// The rest of a statement whose answer was handed over, run as a work of its own, stands as the statement does: a stop that
+    /// comes there says nothing of a write that is in, and one that waited before it holds up nothing of it.
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_of_a_statement_stands_as_it_does() {
+        let handed = |goes: bool| async move {
+            commit(1, 100).await?;
+            ended();
+            let rest = async {
+                ms(600_000).await;
+                if goes {
+                    goes_on().await;
+                }
+            };
+            let stop = async { if goes { std::future::pending().await } else { ms(10).await } };
+            anyhow::Ok(unless(Landing::rest(), rest, stop).await)
+        };
+        for goes in [false, true] {
+            assert!(stopped(handed(goes)).await.expect("its commit is in").unwrap().is_some(), "{goes}");
+        }
     }
 
     /// A door's mark is as new for each statement, and another one while something of a stopped one holds it.

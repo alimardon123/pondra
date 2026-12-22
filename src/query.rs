@@ -1559,7 +1559,7 @@ pub enum Told<T> {
 /// A door's statement, run where its answer may be handed over as its plan makes it: the hand-off, written once for
 /// every door (HTTP, Flight, Postgres). `statement` comes boxed where it is made (a statement's future is big, and each
 /// scope it went into would move it) with every scope it runs in around it, since once its answer is handed over its
-/// rest runs on aside in them, on `node` (`panics::work`), as its caller (`auth::caller`). `ended` says how that rest
+/// rest runs on aside in them, on `node` (`panics::rest`), as its caller (`auth::caller`). `ended` says how that rest
 /// ended, for the answer's `End`, which waits for it (`Pieces::end`). `hands`: false runs it with no hand, so its
 /// answer is collected. What it said before its first row (all it said, if nothing was handed) comes back with it;
 /// what it says later goes with the `End` (`answer::Status::notices`). The door's own `panics::work` covers it until
@@ -1594,7 +1594,7 @@ where
             // state, its audit line) is polled on the queries' runtime while its client reads, as the plan's partition tasks
             // are wherever the prefix spawned them (`spawns::off_node`). The node may still stop it for memory (`oom.rs`).
             let (said, late) = (ear.take(), ear.clone());
-            let rest = crate::panics::work(node, true, go);
+            let rest = crate::panics::rest(node, go); // (on this one's mark: what it wrote is in)
             node.tasks.aside(crate::auth::caller(), async move {
                 let how = ended(rest.await);
                 pieces.end(how, late.take()).await

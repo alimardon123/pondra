@@ -1401,16 +1401,22 @@ async fn by_itself(app: &App, sql: &str) -> Result<bool> {
 /// inside it, so a refusal there is audited and fails the transaction too: a write in a READ ONLY one (25006) leaves it
 /// failed, and the next statement gets 25P02). A failed transaction takes nothing but its end, READ COMMITTED reads the
 /// newest commit, and the transaction stays busy while `f` runs (`txn::next`); a write that outlives the transaction it
-/// began in is refused (25000, `txn::began`); an error fails the transaction it ran in (`txn::failed`, told as `shows`
-/// says). Every statement `one` runs, and a read `statement::run` runs in a transaction.
+/// began in, or that began in none and finds one begun since, is refused (25000, `txn::began`); an error fails the
+/// transaction it ran in (`txn::failed`, told as `shows` says). Every statement `one` runs, and a read `statement::run` runs
+/// in a transaction.
 pub(crate) async fn guarded<T>(app: &App, by: Option<&crate::auth::Principal>, shows: bool, sql: &str, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    let out = crate::audit::statement(app, by, sql, async move {
+    let mut began = None;
+    let out = crate::audit::statement(app, by, sql, async {
         let busy = crate::txn::next(app, sql).await?; // (the guard keeps the transaction busy while this runs)
-        crate::txn::began(busy.id(), f).await
+        began = busy.id();
+        crate::txn::began(began.clone(), f).await
     })
     .await;
     if let Err(e) = &out {
-        crate::txn::failed(&crate::codes::told(e, shows)); // (in a transaction: it fails with the statement)
+        // (in a transaction: it fails with the statement; not another one, begun since, that refused it for being none of its own)
+        if crate::codes::of(e) != "25000" || crate::txn::id() == began {
+            crate::txn::failed(&crate::codes::told(e, shows));
+        }
     }
     out
 }

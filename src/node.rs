@@ -14153,6 +14153,171 @@ mod tests {
         .await
     }
 
+    /// A READ COMMITTED transaction's statement that took no locks (an INSERT into a table without a key, one that found no row,
+    /// any on an enforced UNIQUE) holds no row that a later one read to the commit it read at itself: another session's change
+    /// of that row between them is one the later statement saw, and COMMIT takes it (12-22: 40001). A row both changed is held
+    /// to the first's, so no update is lost, and a REPEATABLE READ transaction reads as its BEGIN did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_read_after_another_sessions_change_is_no_conflict_whatever_ran_before() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            const ADDS: &str = "UPDATE t SET v = v + 1 WHERE id = 2";
+            for (made, begun, first, left) in [
+                ("CREATE TABLE t (id BIGINT, v BIGINT)", "BEGIN", "INSERT INTO t VALUES (9, 9)", Ok("21")),
+                ("CREATE TABLE t (id BIGINT, v BIGINT)", "BEGIN", "UPDATE t SET v = 0 WHERE id = 77", Ok("21")),
+                ("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)", "BEGIN", "DELETE FROM t WHERE id = 77", Ok("21")),
+                ("CREATE TABLE t (id BIGINT UNIQUE, v BIGINT)", "BEGIN", "UPDATE t SET v = 0 WHERE id = 3", Ok("21")),
+                ("CREATE TABLE t (id BIGINT UNIQUE, v BIGINT)", "BEGIN", "INSERT INTO t VALUES (9, 9)", Ok("21")),
+                ("CREATE TABLE t (id BIGINT UNIQUE, v BIGINT)", "BEGIN", "UPDATE t SET v = v + 100 WHERE id = 2", Err("20")),
+                ("CREATE TABLE t (id BIGINT, v BIGINT)", "BEGIN ISOLATION LEVEL REPEATABLE READ", "INSERT INTO t VALUES (9, 9)", Err("20")),
+                // (more rows than are locked or named, `LOCK_MAX`: the row is held to that statement where it changed it, and not where it didn't)
+                ("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)", "BEGIN", "INSERT INTO t SELECT value + 10, 0 FROM generate_series(1, 10001) AS g(value)", Ok("21")),
+                ("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)", "BEGIN", "INSERT INTO t SELECT value, 100 FROM generate_series(1, 10001) AS g(value) ON CONFLICT (id) DO UPDATE SET v = t.v + 100", Err("20")),
+            ] {
+                run(made).await;
+                run("INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)").await;
+                for sql in [begun, first] {
+                    in_session(&app, "txn-1", sql).await.unwrap_or_else(|e| panic!("{made}, {first}: {e:#}"));
+                }
+                run("UPDATE t SET v = 20 WHERE id = 2").await;
+                let changed = in_session(&app, "txn-1", ADDS).await;
+                let ended = match changed {
+                    Ok(()) => in_session(&app, "txn-1", "COMMIT").await,
+                    refused => in_session(&app, "txn-1", "ROLLBACK").await.and(refused),
+                };
+                match left {
+                    Ok(_) => ended.unwrap_or_else(|e| panic!("{made}, {begun}, {first}: {e:#}")),
+                    Err(_) => assert_eq!(crate::codes::of(&ended.expect_err(first)), "40001", "{made}, {begun}, {first}"),
+                }
+                let (Ok(v) | Err(v)) = left;
+                assert_eq!(run("SELECT v FROM t WHERE id = 2").await, v, "{made}, {begun}, {first}");
+                run("DROP TABLE t").await;
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A CREATE TABLE … AS in a transaction reads as its other statements do: a table it made (empty under its own name, or under
+    /// a hidden one, or filled), altered or renamed, its rows of them included; and none it dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_table_as_in_a_transaction_reads_what_the_transaction_made() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for (first, then, query, rows) in [
+                ("CREATE TABLE a (x BIGINT)", "INSERT INTO a VALUES (7), (8)", "SELECT x + 1 AS y FROM a", "8\n9"),
+                ("CREATE TABLE a (x BIGINT PRIMARY KEY)", "INSERT INTO a VALUES (7), (8)", "SELECT x + 1 AS y FROM a", "8\n9"),
+                ("CREATE TABLE a AS SELECT CAST(7 AS BIGINT) AS x", "INSERT INTO a VALUES (8)", "SELECT x + 1 AS y FROM a", "8\n9"),
+                ("ALTER TABLE t ADD COLUMN w BIGINT", "INSERT INTO t (x, w) VALUES (3, 13)", "SELECT w FROM t WHERE w IS NOT NULL", "13"),
+                ("ALTER TABLE t RENAME TO a", "SELECT 1", "SELECT x FROM a", "1\n2"),
+                ("DROP TABLE t", "SELECT 1", "SELECT x FROM t", ""),
+            ] {
+                for sql in ["DROP TABLE IF EXISTS b", "DROP TABLE IF EXISTS a", "DROP TABLE IF EXISTS t", "CREATE TABLE t (x BIGINT)", "INSERT INTO t VALUES (1), (2)"] {
+                    run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+                for sql in ["BEGIN", first, then] {
+                    in_session(&app, "txn-1", sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+                }
+                let made = in_session(&app, "txn-1", &format!("CREATE TABLE b AS {query}")).await;
+                if rows.is_empty() {
+                    assert!(made.is_err(), "{first}: it is gone for the transaction");
+                    in_session(&app, "txn-1", "ROLLBACK").await.unwrap();
+                    continue;
+                }
+                made.unwrap_or_else(|e| panic!("{first}: {e:#}"));
+                assert_eq!(in_session_rows(&app, "txn-1", "SELECT * FROM b ORDER BY 1").await.unwrap(), rows, "{first}: in the transaction");
+                in_session(&app, "txn-1", "COMMIT").await.unwrap_or_else(|e| panic!("{first}: {e:#}"));
+                assert_eq!(run_sql(&app, &node, "SELECT * FROM b ORDER BY 1").await.unwrap(), rows, "{first}: committed");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A FOREIGN KEY's maker reads all of its parent (`constraints::may_reference_in`), in a transaction as outside one: a
+    /// CREATE TABLE there made its link unasked, and its writes told which keys the parent holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_foreign_key_made_in_a_transaction_asks_its_maker_to_read_its_parent() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let blind = crate::auth::Principal { scope: crate::rights::Scope::nothing(), ..crate::auth::Principal::node() };
+            run_sql(&app, &node, "CREATE TABLE parent (id BIGINT PRIMARY KEY)").await.unwrap();
+            for begun in [false, true] {
+                if begun {
+                    in_session(&app, "txn-1", "BEGIN").await.unwrap();
+                }
+                let made = |by: &'static str| {
+                    let stmt = crate::write::parse(&format!("CREATE TABLE by_{by} (id BIGINT PRIMARY KEY, p BIGINT REFERENCES parent (id))")).unwrap();
+                    let (app, who) = (&app, if by == "blind" { &blind } else { &node });
+                    crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("txn-1".into())), crate::write::on_node(app, stmt, None, who))
+                };
+                let e = made("blind").await.expect_err("it reads no row of the parent");
+                assert_eq!(crate::codes::of(&e), "42501", "begun: {begun}: {e:#}");
+                assert!(format!("{e:#}").contains("a FOREIGN KEY reads every key it holds"), "begun: {begun}: {e:#}");
+                made("node").await.unwrap_or_else(|e| panic!("begun: {begun}: {e:#}"));
+                run_sql(&app, &node, "DROP TABLE IF EXISTS by_node").await.unwrap();
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A statement begun outside a transaction writes nothing in one its session began while it ran (another request of the
+    /// session's): it is refused (25000) by every way in, and the transaction goes on to its COMMIT without it. A write that
+    /// runs as a transaction of its own (`txn::as_one`) neither joins that one nor commits it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_begun_outside_writes_nothing_in_a_transaction_begun_since() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1, 1)").await.unwrap();
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let late = [
+                "INSERT INTO t VALUES (2, 2)",
+                "UPDATE t SET v = 9 WHERE id = 1",
+                "DELETE FROM t WHERE id = 1",
+                "SELECT v FROM t WHERE id = 1 FOR UPDATE",
+                "CREATE TABLE u (a BIGINT)",
+                "CREATE TABLE u AS SELECT 1 AS a",
+                "ALTER TABLE t ADD COLUMN w BIGINT",
+                "DROP TABLE t",
+                "CREATE VIEW w AS SELECT id FROM t",
+                "", // (a transaction of its own)
+            ];
+            for (n, sql) in late.into_iter().enumerate() {
+                let id = n + 10;
+                let run = crate::routines::guarded(&app, None, true, "SELECT 1", async {
+                    for sql in ["BEGIN", format!("INSERT INTO t VALUES ({id}, 0)").as_str()] {
+                        Box::pin(in_session(&app, "txn-1", sql)).await?;
+                    }
+                    match crate::write::parse(sql) {
+                        _ if sql.is_empty() => Box::pin(crate::txn::as_one(&app, None, false, || async { anyhow::Ok(()) })).await.map(drop),
+                        Some(stmt) => crate::write::on_node(&app, stmt, None, &node).await.map(drop),
+                        None => Box::pin(crate::txn::locked_read(&app, sql, &who)).await.map(drop),
+                    }
+                });
+                let e = crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("txn-1".into())), Box::pin(run)).await.expect_err(sql);
+                assert_eq!(crate::codes::of(&e), "25000", "{sql}: {e:#}");
+                let there = format!("SELECT count(*) FROM t WHERE id = {id}");
+                assert_eq!(run_sql(&app, &node, &there).await.unwrap(), "0", "{sql}: the transaction is open still");
+                in_session(&app, "txn-1", "COMMIT").await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert_eq!(run_sql(&app, &node, &there).await.unwrap(), "1", "{sql}: the transaction's own row");
+                assert_eq!(run_sql(&app, &node, "SELECT * FROM t WHERE id < 10").await.unwrap(), "1 1", "{sql}: nothing of the other's");
+            }
+            assert!(run_sql(&app, &node, "SELECT * FROM u").await.is_err(), "no table of the other's");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A transaction's rows of a table it made with an EXPECT commit, though the leader makes the table again from its words
     /// with new ids for its rules: the rows were shaped for the same rules. So do its rows of a table whose EXPECT it dropped
     /// with its column after writing them. Neither is refused as stale (40001): only rows that missed a rule the table has are.

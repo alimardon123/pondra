@@ -17,7 +17,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    under the lake's lock: the conflict check (40001), then `change::appends` for every table, one
    `change::submit`. Its default is READ COMMITTED: each statement reads the newest commit, and its
    writes take row locks on the leader (ADR-067, invariants 322–325); REPEATABLE READ is the
-   snapshot of its first statement. `tools/harness.py begin`; `tools/bench/pgbench.py`.
+   snapshot of its first statement. A statement writes in its own transaction alone (`txn::its_own`): the one it began in,
+   or one the statements sent with it began since. One begun outside it, or stopped, is refused where it comes to write
+   (`with_own`) and where it keeps its rows (`still`); a new thing a transaction keeps asks the same.
+   The rows its INSERTs keep in memory have a COPY's room (`insert_room`, `copy_room`): a quarter of the node's memory for
+   queries, refused past it (53200).
+   `tools/harness.py begin`; `tools/bench/pgbench.py`; `a_statement_keeps_nothing_in_a_transaction_that_isnt_its_own`.
 188. **A session's settings are checked as they are set, and travel with its queries only**
    (`set.rs`, round 31): `SET datafusion.*` is validated against DataFusion's options and
    applied in `query::session_for` (and `write::declared`); a session that has any runs its queries
@@ -30,8 +35,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    with none, and a transaction's locks go once its commit is visible on the leader. COMMIT still
    checks under the lake's lock that every row it changed is at the version it read, so a lost or
    lapsed lock, or a writer that takes none (a loading door, a UNIQUE table's write), makes a COMMIT
-   refuse 40001 and never loses an update. Waits are first come, first served; a wait that would
-   close a loop is 40P01 at once; `lock_timeout` is 55P03. `harness.py waits`.
+   refuse 40001 and never loses an update. Each row is held to the commit its own statement read it at
+   (`txn::note`), locked or not: another session's change that a later statement saw is no conflict. Waits are first
+   come, first served; a wait that would close a loop is 40P01 at once; `lock_timeout` is 55P03. `harness.py waits`,
+   `cargo test --lib a_row_read_after_another_sessions_change`.
 323. **READ COMMITTED reads the newest commit at each statement, and a write that waited is worked
    out again at its grant** (`txn::next`, `locks::passes`, ADR-067 §1–3): a write locks the rows it
    would change and runs again from the commit its locks were granted at, for as long as a pass
