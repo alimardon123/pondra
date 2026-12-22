@@ -1283,27 +1283,41 @@ pub fn seconds(s: &str) -> Option<String> {
 #[derive(Debug)]
 struct Seconds;
 
+/// The text `e` casts to a timestamp with the seconds it leaves out. None for one that writes them, and for anything else.
+fn short(e: &Expr) -> Option<String> {
+    let (text, field) = match e {
+        Expr::Cast(c) => (c.expr.as_ref(), &c.field),
+        Expr::TryCast(c) => (c.expr.as_ref(), &c.field),
+        _ => return None,
+    };
+    match text {
+        Expr::Literal(v, _) if matches!(field.data_type(), DataType::Timestamp(..)) => seconds(v.try_as_str().flatten()?),
+        _ => None,
+    }
+}
+
+/// `e` with each text it casts to a timestamp given its seconds (`Seconds`; a FROM's function's arguments too, which no
+/// optimizer's rule reads: `untyped::Arguments`).
+pub(crate) fn seconds_in(e: Expr) -> Result<Transformed<Expr>> {
+    e.transform_up(|e| Ok(match short(&e) {
+        Some(s) => Transformed::yes(crate::casts::recast(e, |_| datafusion::logical_expr::lit(s))),
+        None => Transformed::no(e),
+    }))
+}
+
 impl OptimizerRule for Seconds {
     fn name(&self) -> &str { "pondra_seconds" }
     fn apply_order(&self) -> Option<ApplyOrder> { Some(ApplyOrder::TopDown) }
     fn supports_rewrite(&self) -> bool { true }
     fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
-        use datafusion::common::ScalarValue;
-        let fixed = |e: &Expr| match e {
-            Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::Utf8View(Some(s)) | ScalarValue::LargeUtf8(Some(s)), _) => seconds(s).map(|s| Box::new(Expr::Literal(ScalarValue::Utf8(Some(s)), None))),
-            _ => None,
-        };
-        plan.map_expressions(|e| e.transform_up(|e| Ok(match e {
-            Expr::Cast(mut c) if matches!(c.field.data_type(), DataType::Timestamp(..)) => match fixed(&c.expr) {
-                Some(l) => { c.expr = l; Transformed::yes(Expr::Cast(c)) }
-                None => Transformed::no(Expr::Cast(c)),
-            },
-            Expr::TryCast(mut c) if matches!(c.field.data_type(), DataType::Timestamp(..)) => match fixed(&c.expr) {
-                Some(l) => { c.expr = l; Transformed::yes(Expr::TryCast(c)) }
-                None => Transformed::no(Expr::TryCast(c)),
-            },
-            e => Transformed::no(e),
-        })))
+        let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan); // (`SELECT ts = '… 10:30'`: the column keeps the name its text gave it)
+        plan.map_expressions(|e| {
+            if !any_in(&e, &mut |e| short(e).is_some()) {
+                return Ok(Transformed::no(e));
+            }
+            let name = names.save(&e);
+            Ok(seconds_in(e)?.update_data(|e| name.restore(e)))
+        })
     }
 }
 
@@ -3700,6 +3714,23 @@ mod tests {
         let two = options_in("datafusion.execution.time_zone = Asia/Karachi, x.y=a=b,,nothing");
         assert_eq!(two, [("datafusion.execution.time_zone".to_string(), "Asia/Karachi".to_string()), ("x.y".into(), "a=b".into())]);
         assert!(options_in("").is_empty());
+    }
+
+    /// A time's text given its seconds (`Seconds`) leaves its column the name that text gave it: an answer with no name of its
+    /// own was refused, its plan's schema another than it had (XX000). The answers are Postgres 16.15's.
+    #[tokio::test]
+    async fn a_text_given_its_seconds_keeps_its_columns_name() {
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Default::default());
+        for (value, name, answer) in [
+            ("ts = '2024-01-01 10:00'", r#"v.ts = Utf8("2024-01-01 10:00")"#, "true"),
+            ("max(ts) > '2024-01-01 10:00'", r#"max(v.ts) > Utf8("2024-01-01 10:00")"#, "false"),
+            ("ts > TRY_CAST('2024-01-01 09:59' AS TIMESTAMP) AS later", "later", "true"),
+        ] {
+            let sql = format!("SELECT {value} FROM (VALUES (TIMESTAMP '2024-01-01 10:00:00')) AS v(ts)");
+            let rows = crate::engine::sql(&ctx, &sql).await.unwrap().collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(rows[0].schema().field(0).name(), name, "{sql}");
+            assert_eq!(datafusion::arrow::util::display::array_value_to_string(rows[0].column(0), 0).unwrap(), answer, "{sql}");
+        }
     }
 
     /// The shared looks find a step anywhere: `any_step` a join in a subquery's plan (`eliminate_join`'s look,

@@ -336,7 +336,7 @@ pub fn offsets(text: &str) -> Result<impl Fn(i64) -> (i32, String)> {
 }
 
 /// `x` with `f` run over its values, or over a list's (at any depth), whose type becomes that of what `f` gives.
-fn leaves(x: &ArrayRef, f: &dyn Fn(&ArrayRef) -> Result<ArrayRef>) -> Result<ArrayRef> {
+pub(crate) fn leaves(x: &ArrayRef, f: &dyn Fn(&ArrayRef) -> Result<ArrayRef>) -> Result<ArrayRef> {
     let item = |of: &FieldRef, v: &ArrayRef| Arc::new(of.as_ref().clone().with_data_type(v.data_type().clone()));
     Ok(match x.data_type() {
         DataType::List(of) => {
@@ -358,10 +358,11 @@ fn leaves(x: &ArrayRef, f: &dyn Fn(&ArrayRef) -> Result<ArrayRef>) -> Result<Arr
     })
 }
 
-/// The texts of `x`, each as `instant_text` gives it in `zone`, in the text type they came in.
+/// The texts of `x`, each as `instant_text` gives it in `zone` (one that names its own zone with its seconds, as Arrow's
+/// parser wants them), in the text type they came in.
 fn texts_in(x: &ArrayRef, zone: Zone) -> Result<ArrayRef> {
     let texts = cast(x, &DataType::Utf8)?;
-    let read: StringArray = texts.as_string::<i32>().iter().map(|s| s.map(|s| instant_text(s, zone).map_or(Cow::Borrowed(s), Cow::Owned))).collect();
+    let read: StringArray = texts.as_string::<i32>().iter().map(|s| s.map(|s| instant_text(s, zone).or_else(|| crate::optimize::seconds(s.trim())).map_or(Cow::Borrowed(s), Cow::Owned))).collect();
     Ok(cast(&(Arc::new(read) as ArrayRef), x.data_type())?)
 }
 
@@ -486,7 +487,7 @@ struct SessionText {
     signature: Signature,
 }
 
-const SESSION_TEXT: &str = "pondra_session_text";
+pub(crate) const SESSION_TEXT: &str = "pondra_session_text";
 
 impl ScalarUDFImpl for SessionText {
     fn name(&self) -> &str {
@@ -564,11 +565,11 @@ fn shifted(v: i64, unit: TimeUnit, by: IntervalMonthDayNano, minus: bool, zone: 
 }
 
 /// Whether a type is text.
-fn worded(t: &DataType) -> bool {
+pub(crate) fn worded(t: &DataType) -> bool {
     matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
 }
 
-fn dated(t: &DataType) -> bool {
+pub(crate) fn dated(t: &DataType) -> bool {
     matches!(t, DataType::Date32 | DataType::Date64)
 }
 
@@ -586,17 +587,24 @@ fn item(t: &DataType) -> Option<&DataType> {
 }
 
 /// A type's values' type: a list's, at any depth, or its own.
-fn leaf(t: &DataType) -> &DataType {
+pub(crate) fn leaf(t: &DataType) -> &DataType {
     item(t).map_or(t, leaf)
 }
 
-/// Whether a cast from `from` to `to` reads texts as TIMESTAMPTZs, one by one or a list of them as a list.
-fn reads_texts(from: &DataType, to: &DataType) -> bool {
+/// The type a cast from `from` to `to` reads texts as: `to`, or for a list of them its items' type, at any depth. None where
+/// it reads no texts.
+pub(crate) fn texts_to<'a>(from: &DataType, to: &'a DataType) -> Option<&'a DataType> {
     match (item(from), item(to)) {
-        (Some(from), Some(to)) => reads_texts(from, to),
-        (None, None) => worded(from) && zoned(to),
-        _ => false,
+        (Some(from), Some(to)) => texts_to(from, to),
+        (None, None) => worded(from).then_some(to),
+        _ => None,
     }
+}
+
+/// `pondra_session_text` of a session in UTC, where a lone text needs none: what a list of texts is read by there as it
+/// becomes a list of TIMESTAMPTZs (`casts::texts_listed`).
+pub(crate) fn texts_in_utc() -> ScalarUDF {
+    ScalarUDF::new_from_impl(SessionText { session: "UTC".into(), signature: Signature::any(1, Volatility::Immutable) })
 }
 
 /// `t` with its TIMESTAMPTZ (or its lists' values) labelled with `zone`: the same instants, read on that zone's clock by the
@@ -873,7 +881,7 @@ impl Here {
             (DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(_))) => {
                 Some(self.wall.call(vec![if *t == PLAIN { x.clone() } else { to(x.clone(), PLAIN) }]))
             }
-            (t, wanted) if reads_texts(t, wanted) => self.text(x),
+            (t, wanted) if texts_to(t, wanted).is_some_and(zoned) => self.text(x),
             // (its date, its time or its text, on the clock its label names)
             (t, wanted) if worded(leaf(wanted)) || matches!(leaf(wanted), DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_)) => Some(to(x.clone(), labelled(t, &self.label)?)),
             _ => None,
