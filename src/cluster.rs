@@ -782,7 +782,7 @@ fn refused(lake: &Lake, leader: &str, status: u16, words: String) {
 }
 
 /// Follower or read-only node: follow the leader's commit stream (see `store.rs`). If it breaks,
-/// reconnect; meanwhile our own catalog view keeps us correct, just a little behind. A follower
+/// reconnect; meanwhile reads stay where the stream was, just a little behind. A follower
 /// (`replica`) of a leader that replicates commits also keeps every change on local disk and
 /// says so: that is what lets the leader acknowledge a write before the bucket has it. `down` says whether the leader's
 /// commit stream is down (`watch_leader` reads it: a read-only node then looks for a new leader).

@@ -1366,7 +1366,7 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<A
         let answer = crate::audit::statement(app, by.as_ref(), sql, Box::pin(crate::txn::command(app, word, sql))).await; // (on the heap: procedures call procedures deep)
         crate::cursors::sweep(); // (a COMMIT or ROLLBACK ends the cursors without HOLD: their answers go now, refused or not)
         let (tag, warning) = answer?;
-        warning.iter().for_each(|w| heard(crate::answer::Notice::warning(w.clone())));
+        warning.into_iter().for_each(|w| heard(crate::rules::txn::warning(w)));
         let mut done = crate::answer::Whole::done(j!({"transaction": tag.to_lowercase()}));
         (done.status.kind, done.status.txn) = (Some(crate::answer::Kind::new(tag)), crate::txn::word_change(word));
         return Ok(done.answer());
