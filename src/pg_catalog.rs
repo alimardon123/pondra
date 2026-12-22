@@ -887,7 +887,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     };
     let public = |schema: &str| schema == crate::text::PUBLIC;
     let functions = routines.iter().filter(|(_, schema, ..)| public(schema)).map(|(_, _, name, _)| name.clone());
-    let whole = if texts { crate::path::Whole::new(lake, &visible, functions, types.iter().filter(|t| public(&t.schema)).map(|t| t.name.clone()), scope) } else { None };
+    let whole = texts.then(|| crate::path::Whole::new(lake, &visible, functions, types.iter().filter(|t| public(&t.schema)).map(|t| t.name.clone()), scope)).flatten();
     let mut indexes = vec![];
     for (k, mut i) in lake.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
         let Some(r) = rels.iter().find(|r| r.oid == oid("r", &i.table)) else { continue };
