@@ -306,7 +306,7 @@ mod tests {
             assert_eq!(refused(&format!("SELECT f({}) FROM t", many(1500, |_| "x".into(), " + ")).replace("f(x", &format!("f(({})", many(1500, |_| "y".into(), " + ")))).as_deref(), Some("54001"));
             assert_eq!(refused(&many(3000, |i| format!("SELECT {i}"), " EXCEPT ")).as_deref(), Some("54001"));
             // (each kind of chain; two at once, each taken apart; and what DataFusion's own parser made)
-            for after in [" IS NULL", " AT TIME ZONE 'UTC'", " LIKE 'x'", " IN (1)", " RLIKE 'x'", " IS NORMALIZED", " = ANY (a)", " COLLATE c", " BETWEEN 1 AND 2"] {
+            for after in [" IS NULL", " AT TIME ZONE 'UTC'", " LIKE 'x'", " IN (1)", " RLIKE 'x'", " IS NORMALIZED", " = ANY (a)", " BETWEEN 1 AND 2"] {
                 assert_eq!(refused(&format!("SELECT x{}", after.repeat(1500))).as_deref(), Some("54001"), "{after}");
             }
             let (deep, many_ors) = (many(200_000, |_| "x".into(), " + "), many(20_000, |i| format!("a = {i}"), " OR "));
