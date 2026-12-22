@@ -88,6 +88,16 @@ impl Merge {
         self.clauses.iter().any(|c| matches!(&c.action, Action::Update(s) if set(s))) || self.upsert.as_ref().and_then(|u| u.update.as_ref()).is_some_and(|(s, _)| set(s))
     }
 
+    /// May a row it inserts give `columns` (a UNIQUE's) a value that a row holds? Not an upsert whose conflict they are, nor a DO
+    /// NOTHING on any conflict: those looked for who holds it (`txn::gives`).
+    pub fn may_meet(&self, columns: &[String]) -> bool {
+        match &self.upsert {
+            Some(u) if u.on.is_empty() => u.update.is_some(),
+            Some(u) => u.on.len() != columns.len() || !columns.iter().all(|c| u.on.contains(c)),
+            None => self.clauses.iter().any(|c| matches!(c.action, Action::Insert(..))),
+        }
+    }
+
     /// Does it put values by the table's columns' order: an `INSERT … ON CONFLICT` (or `INSERT OR …`) without a column list, or
     /// a `WHEN NOT MATCHED THEN INSERT VALUES` without one? Then the order its node had is checked on the leader, as a plain
     /// INSERT's is (`write::in_sql_order`).

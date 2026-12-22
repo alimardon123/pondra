@@ -20896,6 +20896,49 @@ mod tests {
         .await
     }
 
+    /// A UNIQUE's value is looked for at the statement that gives it among the rows other sessions committed meanwhile too, in a
+    /// small table, whose values a transaction reads once and brings up to date, and in one of more rows than its first look reads
+    /// (`txn::Unique`). A value two transactions give at once is refused at the second's COMMIT, which leaves nothing of it: the
+    /// column its ALTER dropped and its values stay.
+    #[tokio::test]
+    async fn a_unique_is_checked_at_its_statement_against_the_newest_rows() {
+        async {
+            let (app, marks) = lake_app().await;
+            let app = &app;
+            let run = |session: &'static str, sql: String| async move { Box::pin(in_session_rows(app, session, &sql)).await.map_err(|e| crate::codes::of(&e).to_string()) };
+            for sql in ["CREATE TABLE small (id BIGINT, u BIGINT UNIQUE)", "INSERT INTO small VALUES (1, 1)", "CREATE TABLE big (id BIGINT, u BIGINT UNIQUE)",
+                "INSERT INTO big SELECT value, value FROM range(0, 30000)", "CREATE TABLE ra (id INT, v INT)", "INSERT INTO ra VALUES (1, 10)"] {
+                assert!(run("s1", sql.into()).await.is_ok(), "{sql}");
+            }
+            for t in ["small", "big"] {
+                let steps = [
+                    ("s1", "BEGIN", true),
+                    ("s1", "INSERT INTO t VALUES (2, 100001)", true),
+                    ("s2", "INSERT INTO t VALUES (3, 100002)", true),
+                    ("s1", "SAVEPOINT s", true),
+                    ("s1", "INSERT INTO t VALUES (4, 100002)", false),
+                    ("s1", "ROLLBACK TO SAVEPOINT s", true),
+                    ("s1", "INSERT INTO t VALUES (4, 1)", false),
+                    ("s1", "ROLLBACK TO SAVEPOINT s", true),
+                    ("s1", "INSERT INTO t VALUES (4, 100003)", true),
+                    ("s1", "COMMIT", true),
+                ];
+                for (session, sql, taken) in steps {
+                    let out = run(session, sql.replace(" t ", &format!(" {t} "))).await.map(drop);
+                    assert_eq!(out, if taken { Ok(()) } else { Err("23505".to_string()) }, "{t}: {session}: {sql}");
+                }
+                assert_eq!(run("s2", format!("SELECT id FROM {t} WHERE u > 100000 ORDER BY id")).await.unwrap(), "2\n3\n4");
+            }
+            for (session, sql) in [("s1", "BEGIN"), ("s1", "ALTER TABLE ra DROP COLUMN v"), ("s1", "DELETE FROM ra WHERE id = 1"), ("s1", "INSERT INTO small VALUES (7, 7)"), ("s2", "INSERT INTO small VALUES (8, 7)")] {
+                assert!(run(session, sql.into()).await.is_ok(), "{sql}");
+            }
+            assert_eq!(run("s1", "COMMIT".into()).await.map(drop), Err("23505".to_string()));
+            assert_eq!(run("s1", "SELECT * FROM ra".into()).await.unwrap(), "1 10");
+            marks.abort();
+        }
+        .await
+    }
+
     /// `ON CONFLICT DO NOTHING` with no columns named leaves out a row that breaks any of a table's unique constraints, as
     /// Postgres does (it looked at the key alone), and every form takes a key left to its default (it was refused); a table
     /// with nothing unique takes every row, and a column it hasn't is 42703.
