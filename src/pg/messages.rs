@@ -5,6 +5,7 @@
 //! message it answers), or in a COPY … FROM STDIN, which its client's rows, its timeout or a cancel request ends
 //! (`Pg::quiet`).
 use super::*;
+use bytes::BytesMut;
 use futures::channel::oneshot::Receiver;
 use pgwire::api::{ConnectionHandle, DefaultClient, PgWireConnectionState as State};
 use pgwire::messages::response::{EmptyQueryResponse, ReadyForQuery, TransactionStatus};
@@ -15,10 +16,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
-use tokio_util::codec::{Framed, FramedParts};
+use tokio_util::codec::{Decoder, Framed, FramedParts};
 
-/// A client: pgwire's codec over its socket.
+/// A client: pgwire's codec over its socket. What it sends is read here (`read`), what it is told is written by the frame.
 type Client = Framed<Socket, PgWireMessageServerCodec<Prepared>>;
+
+/// What came from a client: the kind of its message (0: a first one, or none), and the message, or why it is none.
+type Read = (u8, PgWireResult<PgWireFrontendMessage>);
 
 /// How long a client may take to sign in, its TLS included (Postgres's `authentication_timeout`).
 const SIGN_IN_WITHIN: Duration = Duration::from_secs(60);
@@ -66,6 +70,59 @@ pub(super) struct Rest {
 /// An error that ends the connection, for a client that can't be followed (08P01, protocol_violation).
 fn broken(why: String) -> PgWireError { PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "08P01".into(), why))) }
 
+/// The client's next message, once all of it is in `unread`, where what came after it stays. None: the client went.
+async fn read(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
+    use tokio::io::AsyncReadExt;
+    loop {
+        if let Some(message) = cut(client, unread) {
+            return Some(message);
+        }
+        unread.reserve(1); // (it doubles as a long message comes, and is used again once the messages in it are gone)
+        match client.get_mut().read_buf(unread).await {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => return Some((0, Err(broken(e.to_string())))),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// The message at the front of `unread`, cut out by its own length (split off, nothing copied) before pgwire reads its fields,
+/// so one shorter than they are is never read on into the next: it is an error its client is told, and the next is read as
+/// itself, as Postgres does it. What can't be followed ends the connection: a kind there is none of, and a length no message
+/// has, both before the rest of it comes. None: it isn't all there yet.
+fn cut(client: &mut Client, unread: &mut BytesMut) -> Option<Read> {
+    let first = matches!(client.state(), State::AwaitingStartup); // (the one message with no kind before its length)
+    let at = usize::from(!first);
+    let kind = unread.first().copied().filter(|_| !first).unwrap_or_default();
+    let whole = match unread.get(at..).and_then(|b| b.first_chunk()).map(|n| i32::from_be_bytes(*n)) {
+        Some(length) if length < 4 => return Some((kind, Err(broken("invalid message length".into())))),
+        Some(length) => at + length as usize,
+        None => usize::MAX,
+    };
+    if unread.len() < whole {
+        let unfit = client.codec_mut().decode(unread).err()?; // (it reads no further than the length of one that isn't whole)
+        return Some((kind, Err(broken(unfit.to_string()))));
+    }
+    let mut message = unread.split_to(whole);
+    let least = match kind { // (pgwire reads a string that isn't there as an empty one)
+        b'Q' | b'f' => 1,
+        b'D' | b'C' => 2,
+        _ => 0,
+    };
+    let short = message.len() < at + 4 + least;
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| client.codec_mut().decode(&mut message))); // (it panics past its end)
+    let message = match read {
+        Ok(Ok(Some(_))) if short => Err(error("08P01", "insufficient data left in message")),
+        Ok(Ok(Some(m))) if message.is_empty() || first || b"cX".contains(&kind) => Ok(m),
+        Ok(Ok(Some(_))) => Err(error("08P01", "invalid message format")),
+        Ok(Ok(None)) => Err(broken("invalid length of startup packet".into())),
+        Err(_) | Ok(Err(PgWireError::InvalidElementCount(..))) => Err(error("08P01", "insufficient data left in message")),
+        Ok(Err(e)) => Err(broken(e.to_string())),
+    };
+    Some((kind, message))
+}
+
 /// What a cancel request that names this connection's key says from now on, to the statement or the COPY that asks here.
 async fn cancel_of(client: &Client) -> Option<Receiver<()>> {
     let handle = client.session_extensions().get::<Arc<ConnectionHandle>>()?;
@@ -99,11 +156,13 @@ impl Pg {
 
     /// Each message in turn, until the client goes or an error ends the connection.
     async fn messages(&self, client: &mut Client, by: Instant) -> PgWireResult<()> {
+        let mut unread = BytesMut::with_capacity(8 << 10);
+        unread.extend_from_slice(&std::mem::take(client.read_buffer_mut())); // (what the negotiation read past its own messages)
         let mut cancel = None; // (a COPY … FROM STDIN's, while it waits for its client's rows)
-        while let Some(message) = self.next(client, by, &mut cancel).await {
+        while let Some((kind, message)) = self.next(client, &mut unread, by, &mut cancel).await {
             let extended = match client.state() {
                 State::CopyInProgress(extended) => extended,
-                _ => message.as_ref().is_ok_and(|m| m.is_extended_query()),
+                _ => b"PBDECH".contains(&kind), // (not a Sync: its error is answered with its ReadyForQuery)
             };
             let answered = match message {
                 Ok(PgWireFrontendMessage::Terminate(_)) => break,
@@ -112,6 +171,8 @@ impl Pg {
                     break;
                 }
                 Ok(m) => self.message(client, m).await,
+                // (one that can't be read is dropped with what else comes before the Sync that is waited for)
+                Err(PgWireError::UserError(info)) if matches!(client.state(), State::AwaitingSync) && kind != b'S' && !info.is_fatal() => continue,
                 Err(e) => Err(e),
             };
             if let Err(e) = answered {
@@ -128,22 +189,14 @@ impl Pg {
         Ok(())
     }
 
-    /// The client's next message, or the error that comes instead: what its wait ends with (`quiet`), or a message that can't
-    /// be read, which ends the connection. None: the client went, or never signed in.
-    async fn next(&self, client: &mut Client, by: Instant, cancel: &mut Option<Receiver<()>>) -> Option<PgWireResult<PgWireFrontendMessage>> {
-        use futures::{FutureExt, StreamExt};
+    /// The client's next message (`read`), or what its wait ends with instead (`quiet`). None: the client went, or never
+    /// signed in.
+    async fn next(&self, client: &mut Client, unread: &mut BytesMut, by: Instant, cancel: &mut Option<Receiver<()>>) -> Option<Read> {
         let quiet = self.quiet(client.state(), by, cancel);
-        let read = std::panic::AssertUnwindSafe(client.next()).catch_unwind(); // (pgwire's codec panics at a message shorter than its fields)
         tokio::select! {
             biased; // (a client that never stops sending is stopped too)
-            why = quiet => why.map(Err),
-            read = read => match read {
-                Ok(None) => None,
-                Ok(Some(Err(PgWireError::IoError(e)))) if e.kind() != io::ErrorKind::InvalidData => None,
-                Ok(Some(Err(e))) => Some(Err(broken(e.to_string()))),
-                Ok(Some(Ok(m))) => Some(Ok(m)),
-                Err(_) => Some(Err(broken("a message is shorter than what it holds".into()))),
-            },
+            why = quiet => why.map(|e| (0, Err(e))),
+            message = read(client, unread) => message,
         }
     }
 

@@ -1506,21 +1506,21 @@ mod tests {
         wire.close();
     }
 
-    /// A message that can't be read (shorter than its fields, or of a kind there is none of) ends its connection, and its
-    /// transaction with it: a row that one had locked is another's to write. (Postgres answers the short one with an error
-    /// and goes on: it takes a message whole before it reads its fields.)
+    /// What can't be followed (a message of a kind there is none of, a length no message has) ends its connection, and its
+    /// transaction with it: a row that one had locked is another's to write.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_message_that_cant_be_read_ends_its_connection_and_lets_its_locks_go() {
+        use tokio::io::AsyncWriteExt;
         let mut wire = Wire::open().await;
         wire.sql("CREATE TABLE r (id INT PRIMARY KEY, a INT)").await;
         wire.sql("INSERT INTO r VALUES (1, 1)").await;
-        for unread in [('E', vec![0]), ('!', vec![])] {
+        for unread in [b"!\0\0\0\x04", b"S\0\0\0\x03"] {
             let mut holder = wire.beside("u").await;
             holder.send(&[query("BEGIN; UPDATE r SET a = 2 WHERE id = 1")]).await;
             assert_eq!(holder.heard('Z').await, "C BEGIN, C UPDATE 1, Z T");
             wire.holds([(vec![query("SET lock_timeout = '100ms'; UPDATE r SET a = 3 WHERE id = 1")], "C SET, E 55P03, Z I")]).await;
-            holder.send(&[unread]).await;
+            holder.socket.write_all(unread).await.unwrap();
             assert_eq!(holder.heard('Z').await, "FATAL 08P01, end");
             wire.holds([(vec![query("SET lock_timeout = '5s'; UPDATE r SET a = 3 WHERE id = 1")], "C SET, C UPDATE 1, Z I")]).await;
         }
@@ -1528,7 +1528,7 @@ mod tests {
     }
 
     /// A client that hasn't signed in can't have the door gather more than 256 KB of it: the message that would is refused,
-    /// and ends the connection.
+    /// and ends the connection. So does any that is no part of its sign-in, a Query too.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_client_that_hasnt_signed_in_may_send_only_so_much() {
@@ -1536,6 +1536,9 @@ mod tests {
         wire.sql("CREATE USER ann PASSWORD 'ann-password-1'").await;
         let mut ann = wire.beside("ann").await;
         ann.send(&[query(&" ".repeat(300_000))]).await;
+        assert_eq!(ann.heard('Z').await, "FATAL 08P01, end");
+        let mut ann = wire.beside("ann").await;
+        ann.send(&[query("SELECT 1")]).await;
         assert_eq!(ann.heard('Z').await, "FATAL 08P01, end");
         wire.close();
     }
@@ -1615,13 +1618,24 @@ mod tests {
     }
 
     /// A message shorter than its fields isn't read on into the next one, which came with it: its client is told, not left
-    /// waiting for the answer to a Sync that was read as a row count.
+    /// waiting for the answer to a Sync that was read as a row count, and the next is read as itself. One with more than its
+    /// fields is refused too, and either, once an error is told, is dropped with the rest before its Sync.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_message_shorter_than_its_fields_isnt_read_on_into_the_next() {
         let mut wire = Wire::open().await;
-        wire.send(&[('E', vec![0]), SYNC]).await;
-        assert_eq!(wire.heard('Z').await, "FATAL 08P01, end");
+        for (kind, body) in [('E', &b"\0"[..]), ('E', b"\0\0\0\0\0\0"), ('P', b"\0SELECT 1\0"), ('B', b"\0\0\0\x01"), ('D', b"S"), ('C', b"")] {
+            wire.holds([(vec![(kind, body.to_vec()), SYNC], "E 08P01, Z I")]).await;
+        }
+        wire.holds([
+            (vec![('Q', vec![])], "E 08P01, Z I"),
+            (vec![('Q', b"SELECT 1".to_vec())], "E 08P01, Z I"),
+            (vec![('S', vec![0])], "E 08P01, Z I"),
+            (vec![bind("", "nope"), ('E', vec![0]), SYNC], "E 26000, Z I"),
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![('E', vec![0]), SYNC], "E 08P01, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
         wire.close();
     }
 

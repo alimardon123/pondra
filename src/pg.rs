@@ -548,7 +548,7 @@ impl StartupHandler for Startup {
                     }
                 }
             }
-            _ => {}
+            _ => return Err(error("08P01", "expected a password response")), // (a statement before its client signed in: FATAL, as any error here, `Pg::refused`)
         }
         Ok(())
     }
@@ -642,6 +642,9 @@ fn in_line(e: PgWireError, line: String) -> PgWireError {
         e => e,
     }
 }
+
+/// An error the door gives itself, `code` its SQLSTATE.
+fn error(code: &str, why: impl Into<String>) -> PgWireError { PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), code.into(), why.into()))) }
 
 /// An error whose words quote no routine's code (a COPY's form, a parameter's value, a value's cast): the same for every
 /// caller, said as to one who may not see code.
