@@ -123,7 +123,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    room to merge too, and a join's small build side, which can't spill), counted by consumer and paid back first; a loan
    is at most half of what is left to lend, so operators that still gather never leave nothing for one that merges. A cap
    (`MAX_MEMORY`, a retry's half) lends a 64th of itself the same way. A spiller's first batch, with nothing to spill
-   either, has what nobody holds, past the operator's part.
+   either, has what nobody holds, past the operator's part, up to a 16th of the room (a larger one is a whole state,
+   `array_agg`'s lists, copied beside what is counted: given it, a GROUP BY too big for its node overshot the stop line).
    `cargo test -p pondra-base ledger::` (`a_spiller_has_what_it_works_in_beside_caches_that_keep_the_line`,
    `a_spillers_working_room_stands_whatever_the_others_hold`, `a_cap_lends_a_merge_its_room_as_the_line_does`,
    `a_spillers_first_batch_has_what_nobody_holds`).
