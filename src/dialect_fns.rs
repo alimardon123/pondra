@@ -1145,6 +1145,15 @@ mod duck {
     }
 
     impl Counted {
+        /// Each value of `values`, `times` of its place more; -0.0 and 0.0 are one, as `=` has them.
+        fn add(&mut self, values: &ArrayRef, times: impl Fn(usize) -> u64) -> Result<()> {
+            let values = crate::zeros_in::zeroed(values);
+            for i in (0..values.len()).filter(|&i| values.is_valid(i)) {
+                *self.counts.entry(ScalarValue::try_from_array(&values, i)?).or_default() += times(i);
+            }
+            Ok(())
+        }
+
         /// The values in order, and their counts.
         fn sorted(&self) -> (Vec<ScalarValue>, Vec<u64>) {
             let mut all: Vec<(&ScalarValue, &u64)> = self.counts.iter().collect();
@@ -1154,20 +1163,13 @@ mod duck {
     }
 
     impl Accumulator for Counted {
-        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-            for i in (0..values[0].len()).filter(|&i| values[0].is_valid(i)) {
-                *self.counts.entry(ScalarValue::try_from_array(&values[0], i)?).or_default() += 1;
-            }
-            Ok(())
-        }
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.add(&values[0], |_| 1) }
         fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
             let (keys, counts) = (states[0].as_list::<i32>(), states[1].as_list::<i32>());
             for row in (0..keys.len()).filter(|&r| keys.is_valid(r)) {
-                let (k, n) = (keys.value(row), counts.value(row));
+                let n = counts.value(row);
                 let n = n.as_primitive::<UInt64Type>();
-                for j in 0..k.len() {
-                    *self.counts.entry(ScalarValue::try_from_array(&k, j)?).or_default() += n.value(j);
-                }
+                self.add(&keys.value(row), |i| n.value(i))?;
             }
             Ok(())
         }

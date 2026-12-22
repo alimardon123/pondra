@@ -297,7 +297,7 @@ pub fn kept(sql: &str) -> Result<Option<String>> {
     if d.measures.iter().any(|(n, _)| crate::at::measure_holds_at(&d, n)) {
         return Err(crate::codes::coded("0A000", "a measure with AT (…) in a materialized view isn't taken yet: make it a view with measures, and read it there"));
     }
-    Ok(Some(default_form(&d)?.to_string()))
+    Ok(Some(text::print(&default_form(&d)?)))
 }
 
 fn position(n: usize) -> Expr {
@@ -1651,7 +1651,7 @@ mod tests {
     }
 
     /// A view's text as it is stored: read as the front reads it, with the fallback dialect's `AS MEASURE name`, printed.
-    fn stored(sql: &str) -> String { crate::parsed::read(sql).expect("reads").iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ") }
+    fn stored(sql: &str) -> String { crate::parsed::read(sql).expect("reads").iter().map(text::sql).collect::<Vec<_>>().join("; ") }
 
     /// `AS MEASURE name` reads as the tree generic reads its stored text as (each measure an alias `"pondra_measure:name"`),
     /// in a view, a subquery, beside another hook's form and an alias named measure, so the kept tree is the stored text's.
@@ -1867,6 +1867,9 @@ mod tests {
         let joined = stored("SELECT o.day, c.region, sum(o.amount) AS MEASURE revenue, count(*) AS MEASURE orders, revenue / orders AS MEASURE per_order FROM orders o JOIN customers c ON o.customer = c.id");
         assert_eq!(kept(&joined).expect("kept").as_deref(), Some("SELECT o.day AS day, c.region AS region, sum(o.amount) AS revenue, count(*) AS orders, (sum(o.amount)) / (count(*)) AS per_order FROM orders o JOIN customers c ON o.customer = c.id GROUP BY 1, 2"));
         assert_eq!(kept("SELECT a, sum(b) FROM t GROUP BY a").expect("no measure"), None);
+        // (kept as text and read again: a string with two quotes in a row is still that string, invariant 495)
+        let quoted = stored("SELECT region, sum(amount) FILTER (WHERE region = 'a''''b') AS MEASURE r FROM sold");
+        assert_eq!(kept(&quoted).expect("kept").as_deref(), Some("SELECT region AS region, sum(amount) FILTER (WHERE region = 'a''''b') AS r FROM sold GROUP BY 1"));
         let no_group = kept(&stored("SELECT region, sum(amount) AS MEASURE r FROM sold GROUP BY region")).expect_err("a GROUP BY is refused");
         assert!(format!("{no_group:#}").contains("has no GROUP BY"), "{no_group:#}");
         assert_eq!(crate::codes::of(&no_group), "42P17", "{no_group:#}");

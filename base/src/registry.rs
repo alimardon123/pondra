@@ -189,6 +189,7 @@ impl crate::calls::Dial for NoMembers {
         Box::pin(async { anyhow::bail!("base's own tests reach no other member") })
     }
     fn unreached(&self, _e: &anyhow::Error) -> bool { true }
+    fn unsent(&self, _e: &anyhow::Error) -> bool { true }
 }
 
 #[cfg(all(feature = "lake", any(test, feature = "testing")))]

@@ -561,11 +561,7 @@ impl App {
 
     /// Record an INSERT's files: here on the leader, or forwarded to it.
     pub async fn record_files(&self, f: crate::write::Files) -> anyhow::Result<Value> {
-        let Some(seq) = &self.seq else {
-            let r = crate::calls::call(&self.lake.node, &self.members.leader().addr, crate::calls::Call::json("/cluster/files", &f)?).await?;
-            anyhow::ensure!(r.ok(), "leader: {}", r.text().await?);
-            return Ok(r.json().await?);
-        };
+        let Some(seq) = &self.seq else { return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Files(f)).await };
         let _guard = self.lock.lock().await;
         crate::write::record(&self.lake, f, seq).await
     }
@@ -974,7 +970,7 @@ pub(crate) static KINDS: &[crate::jobs::Kind] = &[
         run: |a| Box::pin(async move { crate::views::fill_all(&a).await }) },
     crate::jobs::Kind { name: "stream joins", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::views::VIEWS.prefix],
         run: |a| Box::pin(async move { crate::views::join_all(&a).await }) },
-    crate::jobs::Kind { name: "views kept by key", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::views::VIEWS.prefix],
+    crate::jobs::Kind { name: crate::rerun::LOOK, wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::views::VIEWS.prefix],
         run: |a| Box::pin(async move { match &a.seq { Some(seq) => crate::rerun::run_all(&a, seq).await, None => Ok(()) } }) },
     crate::jobs::Kind { name: crate::runs::TICKS, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[],
         run: |a| Box::pin(crate::runs::ticks(a)) },
