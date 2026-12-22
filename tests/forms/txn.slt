@@ -565,5 +565,41 @@ SELECT v FROM bk ORDER BY v
 4
 5
 
+# a one-row upsert finds the row of such a key, in a transaction and outside one, and keeps it or adds to it (Postgres 16's answers)
+statement ok
+INSERT INTO bk VALUES ('\x41', 100) ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO bk VALUES ('\xfd', 100) ON CONFLICT (k) DO NOTHING
+
+statement ok
+INSERT INTO bk AS t VALUES ('\x41', 20) ON CONFLICT (k) DO UPDATE SET v = t.v + excluded.v
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO bk VALUES ('\xfc', 100) ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO bk AS t VALUES ('\xfd', 20) ON CONFLICT (k) DO UPDATE SET v = t.v + excluded.v
+
+statement ok
+INSERT INTO bk AS t VALUES ('\xfb', 6) ON CONFLICT (k) DO UPDATE SET v = t.v + excluded.v
+
+statement ok
+INSERT INTO bk AS t VALUES ('\xfb', 60) ON CONFLICT (k) DO UPDATE SET v = t.v + excluded.v
+
+statement ok
+COMMIT
+
+query I
+SELECT v FROM bk ORDER BY v
+----
+5
+23
+24
+66
+
 statement ok
 DROP TABLE bk

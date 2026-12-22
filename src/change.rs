@@ -449,7 +449,7 @@ impl Merge {
     /// its row gives (`given`) and its SET (`update`). `name` is the table as its lake names it (`ddl::resolve`), `stored` its
     /// stored meta; the statement's database being this one is the caller's to say. None: the planned MERGE answers it, as
     /// it always has. Its conditions: a table `txn::point_table` takes, no ttl (a table with a TTL takes no key fast path: SQL
-    /// answers its upsert), with the ids a change keeps, no enforced UNIQUE, and no sign-in with limited access (a
+    /// answers its upsert), with the ids a change keeps, no enforced UNIQUE, no bytea in its key, and no sign-in with limited access (a
     /// point read gives up for those too); a conflict target that is the key; one row of values that read no table
     /// (`Upsert::row`, from `rules::rows::constant_width`: the row is worked out before the key's lock); a row the table's columns and no system
     /// name, with the key in it, as wide as the statement's columns; and a SET of columns the table has, but not the key,
@@ -466,7 +466,9 @@ impl Merge {
             return None;
         }
         let width = u.row?;
-        if !self.on_key(stored) {
+        // (a bytea key's row is looked up by a text a lookup reads as the text's own bytes: SQL finds it)
+        let bytes = |k: &String| stored.columns().any(|(n, t)| n == k && crate::answer::dtype(t).is_ok_and(|t| crate::engine::bytes(&t)));
+        if !self.on_key(stored) || stored.key.iter().any(bytes) {
             return None;
         }
         let given: Vec<String> = match u.columns.is_empty() {
