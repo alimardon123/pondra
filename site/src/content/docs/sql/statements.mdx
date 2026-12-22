@@ -31,6 +31,7 @@ Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an e
 | `VARCHAR` | `TEXT`, `STRING`, `BPCHAR` | text |
 | `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters |
 | `UUID` | | a uuid, kept as text written one way: lower case with hyphens |
+| `INET` | | one IPv4 or IPv6 address, with no network's mask: `'10.0.0.1'`, `'2001:db8::1'`. Every IPv4 address sorts before every IPv6 one, and `ip::text` is the address alone, as in DuckDB (Postgres adds `/32`) |
 | `BOOLEAN` | `LOGICAL` | true or false |
 | `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262) |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | an instant, kept and shown in UTC with its zone: `2026-09-29T05:00:00Z` |

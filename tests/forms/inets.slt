@@ -390,3 +390,17 @@ query T
 SELECT replace(definition, chr(10), ' ') FROM pondra.objects WHERE name = 'nets'
 ----
 CREATE TABLE nets ( id integer, ips inet[] )
+
+# (a quoted text is read as the other side's type)
+query I
+SELECT id FROM nets WHERE '10.0.0.2' = ANY (ips)
+----
+1
+
+query IBB
+SELECT id, v = ANY ('{10.0.0.1,::1}'), v <> ALL ('{10.0.0.1,::1}') FROM ipt ORDER BY id
+----
+1 true false
+2 false true
+3 NULL NULL
+4 true false

@@ -6,7 +6,7 @@
 //! `pondra_<type>(x)` (TRY_CAST: `pondra_<type>(x, true)`, NULL for what isn't one), and `x::text` is
 //! `pondra_<type>_text(x)`. Every session has both functions for each such type (`register`), so a plan spread over the
 //! nodes names them.
-use crate::column_types::{mark, named, of, own, ColumnType};
+use crate::column_types::{holds_own, mark, named, of, own, ColumnType};
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::config::ConfigOptions;
@@ -302,9 +302,10 @@ fn touches(plan: &LogicalPlan) -> Result<bool> {
     Ok(found)
 }
 
-/// Whether a plan node's schema has a column of a type whose storage isn't text: the step part of `Casts`' look.
+/// Whether a plan node's schema has a column of a type whose storage isn't text, or one that holds addresses: the step part of
+/// `Casts`' look.
 pub fn typed_in_schema(p: &LogicalPlan) -> bool {
-    p.schema().fields().iter().any(|f| typed_field(f).is_some())
+    p.schema().fields().iter().any(|f| typed_field(f).is_some() || f.data_type().is_nested() && holds_own(f.data_type()))
 }
 
 /// Whether an expression is a cast to a type whose storage isn't text: the expression part of `Casts`' look.
@@ -346,6 +347,10 @@ fn rewrite(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let met = match &mut e {
         Expr::Cast(_) | Expr::TryCast(_) => return read(e, schema),
         Expr::BinaryExpr(b) if !matches!(b.op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) => vec![],
+        Expr::ScalarFunction(f) if matches!(f.func.name(), "pondra_any" | "pondra_all") => {
+            let any = among(&mut f.args, schema)?;
+            return Ok(Transformed::new_transformed(e, any));
+        }
         Expr::ScalarFunction(f) if !crate::quoted::ALIKE.contains(&f.func.name()) => vec![],
         // (`lag(ip, 1, '10.0.0.1')`: the value and what stands in for it)
         Expr::WindowFunction(w) if matches!(w.fun.name(), "lag" | "lead") => match &mut w.params.args[..] {
@@ -359,6 +364,22 @@ fn rewrite(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         any |= alike(es, schema)?;
     }
     Ok(Transformed::new_transformed(e, any))
+}
+
+/// `x op ANY(list)` or ALL, a text on one side read as the other side's type where that is one `own` names: `'10.0.0.1' =
+/// ANY(ips)`, `ip = ANY('{10.0.0.1,::1}')`. Whether one was.
+fn among(args: &mut [Expr], schema: &DFSchema) -> Result<bool> {
+    let [x, list, ..] = args else { return Ok(false) };
+    let (one, many) = (x.get_type(schema)?, list.get_type(schema)?);
+    let item = crate::united::items(&many).map_or(&many, |f| f.data_type());
+    match (own(&one), own(item)) {
+        (None, Some(t)) => as_typed(t, x),
+        (Some(_), None) if is_text(item) => {
+            *list = datafusion::logical_expr::cast(std::mem::take(list), DataType::new_list(one, true));
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// A cast that is one of a type whose storage isn't text's (`cast`), in a rule's walk; any other expression as it was.
