@@ -710,6 +710,9 @@ pub enum Alter {
     Type { column: String, sql_type: String },
     /// `ALTER [COLUMN] c FIRST | AFTER b` (`ddl::column_placed`)
     Place { column: String, place: crate::ddl::Place },
+    /// `ADD [COLUMN] c type NOT NULL | DEFAULT e …`, of a table with no rows (`defaults::column_filled`), which COMMIT finds
+    /// empty still (`defaults::unwritten`)
+    Fill(crate::ddl::Filled),
 }
 
 impl Alter {
@@ -726,6 +729,7 @@ impl Alter {
         use crate::ddl::Change;
         let change = match self {
             Alter::Add { column, sql_type, place } => return Ok(Some(crate::write::column_added(lake, name, m, column, sql_type, place.as_ref()).await?)),
+            Alter::Fill(f) => return Ok(Some(crate::defaults::column_filled(lake, name, m, f).await?)),
             Alter::Default { column, expr } => return crate::defaults::changed(lake, name, m, column, Change::Default(expr.clone())).await.map(|puts| Some((puts, vec![]))),
             Alter::Nullable { column } => return crate::defaults::changed(lake, name, m, column, Change::NotNull(false)).await.map(|puts| Some((puts, vec![]))),
             Alter::Place { column, place } => return crate::ddl::column_placed(lake, name, m, column, place).await,
@@ -738,14 +742,14 @@ impl Alter {
     }
 
     /// A column's ALTER as a transaction keeps it, for the kinds it keeps (not SET NOT NULL: T3c; nor ADD GENERATED … AS IDENTITY,
-    /// whose sequence is made at once, as CREATE SEQUENCE's).
+    /// whose sequence is made at once, as CREATE SEQUENCE's; an ADD COLUMN is a statement of its own: `kept_ddl`).
     fn of(column: &str, change: &crate::ddl::Change) -> Option<Alter> {
         use crate::ddl::Change;
         let column = column.to_string();
         Some(match change {
             Change::Default(expr) => Alter::Default { column, expr: expr.clone() },
             Change::NotNull(false) => Alter::Nullable { column },
-            Change::NotNull(true) | Change::Identity { .. } => return None,
+            Change::NotNull(true) | Change::Identity { .. } | Change::Fill(_) => return None,
             Change::Rename(to) => Alter::Rename { column, to: to.clone() },
             Change::Drop { if_exists } => Alter::Drop { column, if_exists: *if_exists },
             Change::Type(sql_type) => Alter::Type { column, sql_type: sql_type.clone() },
@@ -756,9 +760,12 @@ impl Alter {
     /// The column it alters.
     fn column(&self) -> &str {
         match self {
-            Alter::Add { column, .. } | Alter::Default { column, .. } | Alter::Nullable { column } | Alter::Rename { column, .. } | Alter::Drop { column, .. } | Alter::Type { column, .. } | Alter::Place { column, .. } => column,
+            Alter::Add { column, .. } | Alter::Default { column, .. } | Alter::Nullable { column } | Alter::Rename { column, .. } | Alter::Drop { column, .. } | Alter::Type { column, .. } | Alter::Place { column, .. } | Alter::Fill(crate::ddl::Filled { column, .. }) => column,
         }
     }
+
+    /// Does it add a column?
+    fn adds(&self) -> bool { matches!(self, Alter::Add { .. } | Alter::Fill(_)) }
 
     /// Does it change what other engines read of a published table (its columns, their names, types or order)?
     fn shown(&self) -> bool { !matches!(self, Alter::Default { .. } | Alter::Nullable { .. }) }
@@ -775,6 +782,7 @@ impl Alter {
             Alter::Drop { column: c, if_exists } => crate::write::ddl_now(app, column(c, Change::Drop { if_exists: *if_exists })).await,
             Alter::Type { column: c, sql_type } => crate::write::ddl_now(app, column(c, Change::Type(sql_type.clone()))).await,
             Alter::Place { column: c, place } => crate::write::ddl_now(app, column(c, Change::Place(place.clone()))).await,
+            Alter::Fill(f) => crate::write::ddl_now(app, column(&f.column, Change::Fill(Box::new(f.clone())))).await,
         }
     }
 
@@ -1570,7 +1578,7 @@ fn moved_away(r: &Renamed) -> anyhow::Error {
 }
 
 /// Might `kept_ddl` keep this statement? DDL only, and not under `at_once`: asked before its future is made.
-pub fn keeps(stmt: &Stmt) -> bool { matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_) | Stmt::AddColumn(..)) && !once() }
+pub fn keeps(stmt: &Stmt) -> bool { matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_) | Stmt::AddColumn(..) | Stmt::AddFilled(_, _, None, _)) && !once() }
 
 /// DDL that is the open transaction's own until COMMIT (step 10, T1 and T2: l3/step10-txn-ddl-plan.md), under READ
 /// COMMITTED: a CREATE TABLE of a plain table (no query, key, identity, constraint, partitions or publishing:
@@ -1692,6 +1700,12 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
             let alter = Alter::Add { column: column.clone(), sql_type: sql_type.clone(), place: place.clone() };
             alter_kept(lake, table, alter, *if_not_exists).await
         }
+        // (one with an identity runs at once: its sequence is made at once, as CREATE SEQUENCE's)
+        Stmt::AddFilled(table, f, None, if_not_exists) => {
+            named_if_written(app, table).await?;
+            let f = crate::ddl::Filled { id: crate::log::new_marks(), ..(**f).clone() };
+            alter_kept(lake, table, Alter::Fill(f), *if_not_exists).await
+        }
         Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::Index(crate::index::Change::Create { .. })]) => {
             let [crate::ddl::Ddl::Index(c)] = &ds[..] else { return Ok(None) };
             index_kept(lake, c.clone()).await
@@ -1735,7 +1749,8 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
 /// own, `own_in`, or the lake's) and kept with it (`Altered`), so its statements read the new entry, everyone else the old,
 /// and ROLLBACK forgets it. Refused as at once where it would be (a column there, without IF NOT EXISTS; a DEFAULT of another
 /// type…). None: one that runs at once, as before: an attached lake's table, a view's, a materialized view's, one Pondra writes
-/// alone, none at all (the ALTER's own refusal), and an ADD COLUMN that what reads the table by position follows.
+/// alone, none at all (the ALTER's own refusal), an ADD COLUMN that what reads the table by position follows, and one that owes
+/// the rows there a value where there are any (`replace::add_filled` writes them again, or `ddl_pending` refuses it).
 async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool) -> Result<Option<Value>> {
     let (other, name) = crate::ddl::resolve(lake, table).await?;
     if other.is_some() || crate::sys::hidden(&name) || lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await?.is_some() || crate::ddl::query_owned(lake, &name).await?.is_some() {
@@ -1756,13 +1771,24 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
     let mut m = (*base).clone();
     let column = alter.column().to_string();
     let gone_column = m.stored(&column).map(str::to_string).filter(|_| matches!(alter, Alter::Drop { .. })); // (its stored name: a DROP takes the indexes on it)
-    if !matches!(alter, Alter::Add { .. }) {
+    if !alter.adds() {
         crate::ddl::column_alterable(lake, &name, &column).await?;
     }
     let unchanged = || Ok(Some(j!({"table": name, "unchanged": true})));
-    if matches!(alter, Alter::Add { .. }) && m.stored(&column).is_some() {
+    if alter.adds() && m.stored(&column).is_some() {
         ensure!(if_not_exists, crate::rules::alter::has_column(&name, &column));
         return unchanged();
+    }
+    if let Alter::Fill(f) = &alter {
+        let rows = crate::write::holds_rows(lake, &name).await?;
+        if rows || touched(&name) {
+            // (what is wrong with the column itself is said here: at once would be after the statement's other actions ran)
+            alter.made(lake, &name, &mut m, false).await?;
+            if rows {
+                crate::defaults::owed(&name, f)?;
+            }
+            return Ok(None);
+        }
     }
     if matches!(alter, Alter::Drop { .. }) {
         crate::seq::droppable(lake, &name, &m, &column).await?;
@@ -1780,7 +1806,7 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
         return Ok(None); // (they'd read its columns anew at COMMIT, and the transaction's statements read them as they are: at once)
     }
     let out = match &alter {
-        Alter::Add { .. } => j!({"table": name, "publish": m.publish}),
+        Alter::Add { .. } | Alter::Fill(_) => j!({"table": name, "publish": m.publish}),
         _ => j!({"table": name, "column": column}),
     };
     // (a retyped column as the new entry has it: its kept rows are cast to it)
@@ -3142,7 +3168,7 @@ fn word_of(stmt: &Stmt) -> &'static str {
         Stmt::Delete(..) => "DELETE",
         Stmt::Truncate(..) => "TRUNCATE TABLE",
         Stmt::Merge(_) => "MERGE",
-        Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) => "ALTER TABLE",
+        Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) | Stmt::AddFilled(..) => "ALTER TABLE",
         Stmt::CopyTo(..) | Stmt::CopyInto(..) | Stmt::Theirs => "COPY",
         Stmt::UndropFile(_) => "UNDROP FILE",
         Stmt::Ddl(ds) => match ds.first() {
@@ -3260,7 +3286,7 @@ fn unowned() -> bool { AT_ONCE.try_with(|v| *v).unwrap_or(false) }
 fn is_ddl(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Create(c) => !c.temporary,
-        Stmt::Ddl(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) => true,
+        Stmt::Ddl(_) | Stmt::Define(..) | Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) | Stmt::AddFilled(..) => true,
         _ => false,
     }
 }
@@ -3476,7 +3502,7 @@ fn pending(c: &Changes) -> bool { !c.new.is_empty() || !c.old.is_empty() }
 fn ddl_tables(stmt: &Stmt) -> Vec<String> {
     match stmt {
         Stmt::Create(c) => vec![crate::text::object(&c.name)],
-        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) => vec![t.clone()],
+        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) | Stmt::AddFilled(t, ..) => vec![t.clone()],
         Stmt::Ddl(ds) => ds.iter().flat_map(ddl_names).collect(),
         _ => vec![],
     }
@@ -5271,6 +5297,10 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     let mut altered: Vec<(String, Arc<TableMeta>)> = vec![];
     let (mut alter_puts, mut readers, mut rules_gone) = (vec![], vec![], vec![]);
     for a in &c.altered {
+        // (a column that owes the rows there a value, kept while there were none: none still, and none till the commit)
+        if a.read.is_some() && a.alters.iter().any(|x| matches!(x, Alter::Fill(_))) && lake.cat.get_raw(&table_key(&a.name)).await?.is_some() {
+            held.push(crate::defaults::unwritten(lake, &a.name).await?);
+        }
         let made = defined.iter().position(|(n, _)| *n == a.name);
         let mut m = match (&a.read, made) {
             (None, Some(i)) => (*defined[i].1).clone(),

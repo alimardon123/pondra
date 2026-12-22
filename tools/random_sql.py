@@ -59,8 +59,8 @@ class Gen:
         self.r = rnd
         self.x = extra  # (its own draws, for the division and ORDER BY choices: the main stream's draws stay as they were)
 
-    def literal(self, kind):
-        r = self.r
+    def literal(self, kind, r=None):
+        r = r or self.r
         if r.random() < 0.15:
             return "NULL"
         return {"i": lambda: str(r.randint(-5, 5)), "b": lambda: str(r.choice([r.randint(-5, 5), r.randint(-10**12, 10**12)])),
@@ -69,16 +69,26 @@ class Gen:
                 "dt": lambda: f"DATE '2026-0{r.randint(1, 9)}-{r.randint(10, 28)}'"}[kind]()
 
     def tables(self):
-        """Two or three tables: their columns, and the SQL that makes them."""
+        """Two or three tables: their columns, and the SQL that makes them. One in three gets its last column by an ALTER with a
+        DEFAULT, which the rows there take (ADR-090)."""
         out, sql = {}, []
         for n in range(self.r.randint(2, 3)):
             cols = [(f"c{i}", self.r.choice(list(TYPES))) for i in range(self.r.randint(3, 6))]
             name = f"t{n}"
             out[name] = cols
-            sql.append(f"CREATE TABLE {name} ({', '.join(f'{c} {TYPES[k]}' for c, k in cols)})")
-            rows = [f"({', '.join(self.literal(k) for _, k in cols)})" for _ in range(self.r.randint(0, 60))]
-            for i in range(0, len(rows), 30):
-                sql.append(f"INSERT INTO {name} VALUES {', '.join(rows[i:i + 30])}")
+            rows = [[self.literal(k) for _, k in cols] for _ in range(self.r.randint(0, 60))]
+            x = random.Random(repr(rows))  # (its own draws: a seed's queries stay as they were)
+            before = x.randint(0, len(rows)) if x.random() < 1 / 3 else None  # (the rows there when the ALTER comes)
+            first = cols if before is None else cols[:-1]
+            sql.append(f"CREATE TABLE {name} ({', '.join(f'{c} {TYPES[k]}' for c, k in first)})")
+            def insert(rows):
+                for i in range(0, len(rows), 30):
+                    sql.append(f"INSERT INTO {name} VALUES {', '.join('(' + ', '.join(row) + ')' for row in rows[i:i + 30])}")
+            insert([row[:len(first)] for row in rows[:before]])
+            if before is not None:
+                c, k = cols[-1]
+                sql.append(f"ALTER TABLE {name} ADD COLUMN {c} {TYPES[k]} DEFAULT {self.literal(k, x)}")
+                insert(rows[before:])
         return out, sql
 
     def expr(self, cols, kind, depth=0):

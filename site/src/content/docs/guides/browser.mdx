@@ -82,8 +82,8 @@ Enum types are made as on a node, `CREATE TYPE mood AS ENUM ('sad', 'ok')`, and 
 column uses (`2BP01`). A kept page keeps its types.
 
 `ALTER TABLE` adds, drops and renames columns, and renames the table (`RENAME TO`, and `ALTER VIEW … RENAME TO` for a
-view). A column added is NULL in the rows already there, so it takes its type alone: `NOT NULL`, a `DEFAULT`, an
-identity, a `CHECK` or `UNIQUE` on it is refused, as on a node. A rename takes the table's rules along (its key, its
+view). A column added takes a `NOT NULL`, a `DEFAULT` and an identity, as on a node, and no `CHECK` or `UNIQUE`: add those
+after it. A rename takes the table's rules along (its key, its
 `UNIQUE` and its `CHECK`s read the column by its new name), and a dropped column takes its `UNIQUE` and `CHECK`s with
 it. A column of a table that a view reads isn't renamed or dropped until the view is. `TRUNCATE t` empties a table.
 

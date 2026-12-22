@@ -198,7 +198,7 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
 /// a view is refused (it would make a table by that name). None: not a view.
 pub async fn view_write(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<Option<(String, String, BTreeMap<String, String>)>> {
     use crate::write::Stmt;
-    let (Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) | Stmt::AddColumn(t, ..)) = stmt else { return Ok(None) };
+    let (Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) | Stmt::AddColumn(t, ..) | Stmt::AddFilled(t, ..)) = stmt else { return Ok(None) };
     let Ok((None, name)) = crate::ddl::resolve(lake, t).await else { return Ok(None) };
     let Some(view) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await? else { return Ok(None) };
     ensure!(view.external, "{name} is a view: write to the tables it reads");

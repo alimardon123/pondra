@@ -637,8 +637,9 @@ impl Log {
                 let rules = m.rules()?;
                 let batch = match &made_for {
                     Some(t) if crate::table_record::Table::same(t, &rules) => batch,
-                    // (checks that keep or leave out a row changed: what they found is the old ones'. Sent again, they are shaped anew)
-                    Some(t) if t.expect != rules.expect || t.links != rules.links => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks changed while its rows were on their way. Send them again"))),
+                    // (checks that keep or leave out a row changed: what they found is the old ones'; or a column came with a value for
+                    // every row, which these lack. Sent again, they are shaped anew)
+                    Some(t) if t.expect != rules.expect || t.links != rules.links || t.filled != rules.filled => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks or columns changed while its rows were on their way. Send them again"))),
                     // (rows nothing shaped, as a door and a streaming task shape theirs: what checks that keep or leave out a row find has no commit to go with here)
                     None if rules.decides() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach this way of writing yet"))),
                     _ => checks(|c| c.rows)?(&rules, &table, batch)?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)

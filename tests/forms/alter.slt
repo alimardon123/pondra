@@ -21,10 +21,7 @@ ALTER TABLE at1 ADD COLUMN IF NOT EXISTS w INT
 statement error 42701
 ALTER TABLE at1 ADD COLUMN w INT
 
-statement error 0A000
-ALTER TABLE at1 ADD COLUMN d INT DEFAULT 7
-
-statement error 0A000
+statement error 23502
 ALTER TABLE at1 ADD COLUMN nn INT NOT NULL
 
 statement error 0A000

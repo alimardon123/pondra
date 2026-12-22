@@ -1207,6 +1207,12 @@ mod log {
         f.checked = true;
         assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "a leader's checked flush is not checked again here");
         assert_eq!(mark(&lake, "leader").await, Some(1));
+        // (a column that gives each row a value came while the rows were on their way: they would read NULL in it for good, 529)
+        let mut filled = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        filled.filled = Some("c1".into());
+        lake.cat.commit(vec![(table_key("f"), json(&filled))], &[]).await?;
+        assert!(matches!(s.commit(pack(&lake, &[one_row("f", "without", Some(vec![]))]).await?).await, Outcome::Acks(a) if a[0].stale), "shaped before the column came");
+        assert!(matches!(s.commit(pack(&lake, &[one_row("f", "with", Some(vec!["c1".into()]))]).await?).await, Outcome::Acks(a) if !a[0].stale), "shaped with it");
         let mut derived = one_row("t", "derived", Some(vec![]));
         derived.also = vec![("pondra$expectations".into(), RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([2])) as ArrayRef)]).unwrap())]; // (a view's rows: `views::EXPECTED`)
         // (step 0 sends a flush whose derived part no view owes back to be packed again, before step 2 looks at the rows: so

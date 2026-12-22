@@ -685,7 +685,9 @@ run it again.
 `SET DEFAULT`, `DROP DEFAULT` and `DROP NOT NULL`. That holds whether the transaction made the table or not,
 and even after it wrote to it. Its statements see each change at once: rows it wrote before hold `NULL` in
 a new column, go by a column's new name and type, and lose a dropped column, so one added again under its
-name is `NULL` in them, as on Postgres. Its inserts take a new default. Other sessions see the table as it
+name is `NULL` in them, as on Postgres. Its inserts take a new default. (An `ADD COLUMN` with a `NOT NULL` or a
+`DEFAULT` belongs to it on a table with no rows; on one with rows, and with an identity, it runs at once and
+`ROLLBACK` doesn't undo it.) Other sessions see the table as it
 was until `COMMIT`, which writes the change with the transaction's rows. So a migration's step and the rows
 it writes land together, or not at all:
 

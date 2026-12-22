@@ -12,7 +12,7 @@
 //! - a staged table a node left behind is let go once older than `PONDRA_STAGED_SECS` (`drop_stale_staged`).
 //! CREATE OR REPLACE MATERIALIZED VIEW is staged too, in its own steps (`view_staged`, `Ddl::Staged`).
 
-use crate::ddl::{drop_table, drop_view, keeps, left_shares, links_kept, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, Ddl, Removal, StoredView, Step};
+use crate::ddl::{drop_table, drop_view, keeps, left_shares, links_kept, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, Change, Ddl, Filled, Removal, StoredView, Step};
 use crate::store::{table_key, Lake, TableMeta};
 use crate::write::{create_spec, made_by_job, undo_made, Stmt};
 use anyhow::{ensure, Result};
@@ -48,11 +48,11 @@ async fn rewrites_itself(lake: &Lake, name: &str, query: &str) -> Result<Option<
     let (other, local) = crate::ddl::resolve(lake, name).await?;
     let Some(m) = lake.cat.get::<TableMeta>(&table_key(&local)).await?.filter(|_| other.is_none()) else { return Ok(None) };
     let (reads, _) = crate::rerun::reads(lake, query, &local).await?;
-    Ok(reads.contains(&local).then(|| Rewrite { read_at, was: definition(&local, &m.logical()), anew: true }))
+    Ok(reads.contains(&local).then(|| Rewrite { read_at, was: definition(&local, &m.logical()), anew: true, filled: None }))
 }
 
 /// What a replace makes in the table's place: a CREATE OR REPLACE TABLE's table, or the table itself made again with
-/// another definition (`add_key`): its spec, and what the replace checks of it (`Rewrite`).
+/// another definition (`add_key`, `add_filled`): its spec, and what the replace checks of it (`Rewrite`).
 pub(crate) enum New<'a> {
     Create(&'a ast::CreateTable, Option<Rewrite>),
     Rewrite(String, Rewrite),
@@ -60,20 +60,19 @@ pub(crate) enum New<'a> {
 
 impl New<'_> {
     /// The statement, as its refusals name it.
-    fn said(&self) -> &'static str { said(matches!(self, New::Create(..))) }
-}
-
-fn said(anew: bool) -> &'static str {
-    match anew {
-        true => "CREATE OR REPLACE TABLE",
-        false => "ALTER TABLE … ADD PRIMARY KEY",
+    fn said(&self) -> &'static str {
+        match self {
+            New::Create(..) => "CREATE OR REPLACE TABLE",
+            New::Rewrite(_, r) => r.said(),
+        }
     }
 }
 
-/// A rewrite's replace (`ALTER TABLE … ADD PRIMARY KEY`, `add_key`): its rows were read from the table as of commit `read_at`,
-/// when its definition was `was` (`definition`). The leader refuses the replace (40001) if a commit since wrote rows into the
-/// table or took rows out of it, or its definition changed: the new table would be without that change. Rows on their way
-/// meanwhile wait for the replace, and go into the new table (`ddl::still`).
+/// A rewrite's replace (`ALTER TABLE … ADD PRIMARY KEY`, `add_key`; `… ADD COLUMN … DEFAULT`, `add_filled`): its rows were
+/// read from the table as of commit `read_at`, when its definition was `was` (`definition`). The leader refuses the replace
+/// (40001) if a commit since wrote rows into the table or took rows out of it, or its definition changed: the new table would
+/// be without that change. Rows on their way meanwhile wait for the replace, and go into the new table (`ddl::still`), or back
+/// to be shaped with the column it adds (`filled`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Rewrite {
     pub read_at: u64,
@@ -82,6 +81,20 @@ pub struct Rewrite {
     /// over, since the statement says all of the new one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub anew: bool,
+    /// An ADD COLUMN's: the id its table's entry has of it from the replace on (`TableMeta::filled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled: Option<String>,
+}
+
+impl Rewrite {
+    /// The statement, as its refusals name it.
+    fn said(&self) -> &'static str {
+        match (self.anew, &self.filled) {
+            (true, _) => "CREATE OR REPLACE TABLE",
+            (_, Some(_)) => "ALTER TABLE … ADD COLUMN",
+            _ => "ALTER TABLE … ADD PRIMARY KEY",
+        }
+    }
 }
 
 /// What a rewrite reads the table as: its CREATE TABLE (`objects::table_sql`) and its other engines' properties. Its columns'
@@ -106,14 +119,8 @@ where
 {
     let lake = &app.lake;
     let read_at = lake.visible(); // (the rows checked, and the rows copied: those of this commit)
-    let (other, local) = crate::ddl::resolve(lake, name).await?;
-    if other.is_some() {
-        return Err(crate::codes::coded("0A000", format!("ALTER TABLE {name} ADD PRIMARY KEY: another database's table is changed from a node of that database")));
-    }
-    let name = local.as_str(); // (as its lake keeps it: `public.t` is `t`, with any search_path)
-    let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? else {
-        return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist")));
-    };
+    let (local, m) = entry_to_rewrite(lake, name, "ADD PRIMARY KEY").await?;
+    let name = local.as_str();
     if m.made_by.as_deref() == Some(job) {
         return Ok(j!({"table": name, "duplicate": true})); // (a retry: the replace this job sent went through)
     }
@@ -138,16 +145,100 @@ where
     }
     replaceable(lake, name).await?; // (a view, a hidden table, one followed: refused before any row is read)
     Box::pin(keyable(lake, name, key, read_at)).await?;
-    let spec = rewrite_spec(&m, key);
-    let rewrite = Rewrite { read_at, was: definition(name, &m), anew: false };
-    let (on, as_by, from, given, at_job) = (app.clone(), by.clone(), name.to_string(), key.to_vec(), job.to_string());
+    let rewrite = Rewrite { read_at, was: definition(name, &m), anew: false, filled: None };
+    let mut out = rewritten(run, app, name, New::Rewrite(rewrite_spec(&m, key), rewrite), Copied { at: read_at, without: None, in_order: false }, job, armed, by).await?;
+    if out["duplicate"] != true {
+        out["key"] = j!(key);
+    }
+    Ok(out)
+}
+
+/// The table an ALTER (`what`) makes again, `add_key`'s or `add_filled`'s: its name as its lake keeps it (`public.t` is `t`,
+/// with any search_path), and its entry now.
+async fn entry_to_rewrite(lake: &Lake, name: &str, what: &str) -> Result<(String, TableMeta)> {
+    let (other, local) = crate::ddl::resolve(lake, name).await?;
+    if other.is_some() {
+        return Err(crate::codes::coded("0A000", format!("ALTER TABLE {name} {what}: another database's table is changed from a node of that database")));
+    }
+    match lake.cat.get::<TableMeta>(&table_key(&local)).await? {
+        Some(m) => Ok((local, m)),
+        None => Err(crate::codes::coded("42P01", format!("relation \"{local}\" does not exist"))),
+    }
+}
+
+/// `name` made again as `new` says, its rows copied into the staged table (`copy_rows`): the last steps of `add_key` and
+/// `add_filled`. How many rows went in, in the answer.
+#[allow(clippy::too_many_arguments)] // (a replace's steps, as `replacing_with` takes them)
+async fn rewritten<F>(run: &F, app: &crate::app::App, name: &str, new: New<'_>, copied: Copied, job: &str, armed: &mut (dyn FnMut(&str) + Send), by: &crate::auth::Principal) -> Result<Value>
+where
+    F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
+{
+    let (on, as_by, from, at_job) = (app.clone(), by.clone(), name.to_string(), job.to_string());
     let fill = move |staged: String| -> futures::future::BoxFuture<'static, Option<Result<Value>>> {
         Box::pin(async move {
-            let copied = copy_rows(&on, &from, &staged, read_at, &at_job, &as_by).await;
-            Some(copied.map(|rows| j!({"table": staged, "key": given, "rows": rows})))
+            let rows = copy_rows(&on, &from, &staged, &copied, &at_job, &as_by).await;
+            Some(rows.map(|rows| j!({"table": staged, "rows": rows})))
         })
     };
-    Box::pin(replacing_with(run, lake, New::Rewrite(spec, rewrite), name, job, false, armed, &by.scope, fill)).await
+    Box::pin(replacing_with(run, &app.lake, new, name, job, false, armed, &by.scope, fill)).await
+}
+
+/// `ALTER TABLE t ADD [COLUMN] c type` with a value for the rows there (`f`): NOT NULL, a DEFAULT, or an identity
+/// (`identity`), ADR-090. Postgres keeps a constant beside the table and reads it in the rows from before; here a file without a
+/// column reads as NULL in it, everywhere it is read, so the value is written into the rows:
+/// - a table with no rows takes the column in its entry alone, by the leader, in one commit that finds it empty still
+///   (`defaults::fill`; 40001 where a row came, and then as below). An identity's sequence is made with a table, so not it;
+/// - one with rows is made again with them, as `add_key` makes it: what that keeps, and refuses, holds here too, and one in a
+///   share, or followed by a materialized view or a task, is told of the other way to the same end. The copy leaves the column
+///   out, so each row takes its DEFAULT as an INSERT that leaves it out does: one value for all of them where it is constant or
+///   `now()`, one a row where it is `random()` or `nextval('s')`, the numbers in the order the rows were written. NOT NULL with
+///   no DEFAULT has no value for them: 23502, as in Postgres.
+#[allow(clippy::too_many_arguments)] // (`add_key`'s, and what the column is)
+pub(crate) async fn add_filled<F>(run: &F, app: &crate::app::App, name: &str, f: &Filled, identity: Option<&crate::seq::Identity>, if_not_exists: bool, job: &str, armed: &mut (dyn FnMut(&str) + Send), by: &crate::auth::Principal) -> Result<Value>
+where
+    F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
+{
+    let lake = &app.lake;
+    let (local, m) = entry_to_rewrite(lake, name, "ADD COLUMN").await?;
+    let (name, c) = (local.as_str(), f.column.as_str());
+    if m.stored(c).is_some() {
+        if crate::write::ran_apart(lake, job).await? {
+            return Ok(j!({"table": name, "duplicate": true})); // (a retry: this job added it)
+        }
+        ensure!(if_not_exists, crate::rules::alter::has_column(name, c));
+        return Ok(j!({"table": name, "unchanged": true}));
+    }
+    let f = Filled { id: crate::log::new_marks(), ..f.clone() };
+    if identity.is_none() && !crate::write::holds_rows(lake, name).await? {
+        let alter = Ddl::AlterColumn { table: name.to_string(), column: c.to_string(), change: Change::Fill(Box::new(f.clone())) };
+        match run(Stmt::Ddl(vec![alter])).await {
+            Err(e) if crate::codes::of(&e) == "40001" => crate::write::seen_here(app).await, // (a row came meanwhile: read here, and written again below)
+            out => return out,
+        }
+    }
+    let read_at = lake.visible(); // (the rows copied: those of this commit)
+    let (_, m) = entry_to_rewrite(lake, name, "ADD COLUMN").await?;
+    let mut to = m.clone();
+    crate::defaults::column_filled(lake, name, &mut to, &f).await?; // (refused here as an empty table's is: its type, its DEFAULT, its place)
+    if let (Some(i), Some(stored)) = (identity, to.stored(c).map(str::to_string)) {
+        to.set_identity(&stored, i.clone()); // (its sequence is made with the staged table: `write::table_def`)
+    } else {
+        crate::defaults::owed(name, &f)?;
+    }
+    let followers = crate::ddl::followed_by(lake, name).await?;
+    let held = match crate::ddl::share_of(lake, name).await? {
+        Some(s) => Some(format!("is in share {s}, whose recipients read its files")),
+        None => (!followers.is_empty()).then(|| format!("is followed by {}", followers.join(", "))),
+    };
+    if let Some(held) = held {
+        return Err(crate::codes::coded("0A000", format!("{name} {held}, so it isn't made again with a value for {c} in each row: ALTER TABLE {name} ADD COLUMN {c} with its type alone, then UPDATE {name} SET {c} = …, then ALTER COLUMN {c} SET DEFAULT … and SET NOT NULL")));
+    }
+    replaceable(lake, name).await?; // (a view, a hidden table, one another format keeps: refused before any row is read)
+    let (m, to) = (m.logical(), to.logical()); // (as SQL names them)
+    let rewrite = Rewrite { read_at, was: definition(name, &m), anew: false, filled: Some(f.id.clone()) };
+    let counts = identity.is_some() || f.default.as_deref().is_some_and(crate::seq::calls);
+    let copied = Copied { at: read_at, without: Some(c.to_string()), in_order: counts && m.ids };
+    rewritten(run, app, name, New::Rewrite(rewrite_spec(&to, &to.key), rewrite), copied, job, armed, by).await
 }
 
 /// …its rows put in the staged table by `fill` (none: no rows, as a replace without a query): another engine's files
@@ -229,7 +320,7 @@ async fn keyable(lake: &Lake, name: &str, key: &[String], at: u64) -> Result<()>
 }
 
 /// The definition of `m` (as SQL names it) made again with `key` as its key: what `write::table_def` takes, as a CREATE TABLE's
-/// spec gives it (`write::spec_planned`), with `_deleted` for its deletes. Its columns in SQL's order, each with its type as
+/// spec gives it (`write::spec_planned`), with `_deleted` for a keyed one's deletes. Its columns in SQL's order, each with its type as
 /// stored, its NOT NULL, DEFAULT, enum labels and held type; an identity column keeps its sequence, so its numbers go on.
 fn rewrite_spec(m: &TableMeta, key: &[String]) -> String {
     // (its checks that keep or leave out a row, counted from 0 in the table made again: its rows are written into it again;
@@ -238,32 +329,50 @@ fn rewrite_spec(m: &TableMeta, key: &[String]) -> String {
     let fresh = |e: &[crate::rules::Expect]| e.iter().map(|e| crate::rules::Expect { id: String::new(), ..e.clone() }).collect::<Vec<_>>();
     let cols: Vec<&crate::store::Col> = m.star_cols().collect();
     let mut columns: Vec<(&str, &str)> = cols.iter().map(|c| (c.name.as_str(), c.dtype.as_str())).collect();
-    columns.push(("_deleted", "Boolean"));
+    if !key.is_empty() {
+        columns.push(("_deleted", "Boolean"));
+    }
     let identity: std::collections::BTreeMap<&str, &crate::seq::Identity> = cols.iter().filter_map(|c| Some((c.name.as_str(), c.identity.as_ref()?))).collect();
     let defaults: std::collections::BTreeMap<&str, &str> = cols.iter().filter(|c| c.identity.is_none()).filter_map(|c| Some((c.name.as_str(), c.default.as_deref()?))).collect();
     let not_null: Vec<&str> = cols.iter().filter(|c| c.not_null).map(|c| c.name.as_str()).collect();
     let enums: std::collections::BTreeMap<&str, &crate::types::Enum> = cols.iter().filter_map(|c| Some((c.name.as_str(), c.labels.as_ref()?))).collect();
     let sql_types: std::collections::BTreeMap<&str, &str> = cols.iter().filter_map(|c| Some((c.name.as_str(), c.held.as_deref()?))).collect();
     let retention = m.retention_secs.map(|s| format!("{s} seconds"));
-    j!({"columns": columns, "key": key, "publish": m.publish, "cluster_by": m.cluster, "partition_by": m.partition, "not_null": not_null, "defaults": defaults,
+    let ttl = m.ttl.as_ref().map(|(c, secs)| format!("{c}:{secs}"));
+    j!({"columns": columns, "key": key, "publish": m.publish, "cluster_by": m.cluster, "partition_by": m.partition, "ttl": ttl, "order_by": m.order, "not_null": not_null, "defaults": defaults,
         "properties": m.properties, "checks": m.checks, "expect": fresh(&m.expect), "retention": retention, "file_format": (!m.file_format.is_empty()).then_some(&m.file_format),
         "identity": identity, "constraints": m.constraints.iter().map(|c| crate::constraints::Constraint { id: String::new(), ..c.clone() }).collect::<Vec<_>>(), "enums": enums, "sql_types": sql_types})
     .to_string()
 }
 
-/// A rewrite's rows (`add_key`): `from`'s as of commit `at`, every column, into the staged table `to`, as a load's (a COPY's)
-/// go in: a set of about `REWRITE_SET` bytes at a time, each one commit, through `to`'s writer, so a table of any size is
+/// Which rows a rewrite copies (`copy_rows`): the table's as of commit `at`, `without` the column it adds, which each row takes
+/// its DEFAULT in; `in_order`, as they were written, where that counts them.
+struct Copied {
+    at: u64,
+    without: Option<String>,
+    in_order: bool,
+}
+
+/// A rewrite's rows (`add_key`, `add_filled`): `from`'s (`copied`), every column, into the staged table `to`, as a load's (a
+/// COPY's) go in: a set of about `REWRITE_SET` bytes at a time, each one commit, through `to`'s writer, so a table of any size is
 /// streamed, not held. Each set is the job's producer's next (`rewrite:{job}`): a statement run again with its job writes
 /// none twice. Rows of one key replace each other in a keyed table, and `keyable` found none. Its identity columns keep
-/// their values, which a load gives as it is. Returns how many rows.
-async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &str, by: &crate::auth::Principal) -> Result<u64> {
+/// their values, which a load gives as it is. `now()` in a DEFAULT is one instant in every set, the statement's. Returns how
+/// many rows.
+async fn copy_rows(app: &crate::app::App, from: &str, to: &str, copied: &Copied, job: &str, by: &crate::auth::Principal) -> Result<u64> {
     use futures::StreamExt;
     let lake = &app.lake;
-    let writer = crate::writer::Writer::open(app, by.clone(), to, crate::rules::How::Load, crate::writer::Ask::Sql(vec![])).await?;
-    let given: Vec<String> = writer.rules().order.iter().filter(|c| *c != "_deleted").cloned().collect();
+    let now = chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64);
+    let writer = crate::writer::Writer::open(app, by.clone(), to, crate::rules::How::Load, crate::writer::Ask::Sql(vec![])).await?.at(now);
+    let given: Vec<String> = writer.rules().order.iter().filter(|c| !writer.rules().marker(c) && copied.without.as_ref() != Some(*c)).cloned().collect();
     let q = |c: &String| format!("\"{}\"", c.replace('"', "\"\""));
-    let sql = format!("SELECT {} FROM {}", given.iter().map(q).collect::<Vec<_>>().join(", "), crate::write::sql_name(from));
-    let ctx = crate::constraints::every_row(lake, &sql, at).await?;
+    let order = if copied.in_order { " ORDER BY \"_row_id\"" } else { "" };
+    let sql = format!("SELECT {} FROM {}{order}", given.iter().map(q).collect::<Vec<_>>().join(", "), crate::write::sql_name(from));
+    let ctx = crate::constraints::every_row(lake, &sql, copied.at).await?;
+    if writer.rules().key.is_empty() {
+        // (its files read one after another: rows that came in order of time stay so in the new files, so a filter skips as many)
+        ctx.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
+    }
     let mut stream = crate::engine::sql(&ctx, &sql).await?.execute_stream().await?;
     let schema = stream.schema();
     let (mut set, mut bytes, mut seq, mut rows) = (vec![], 0, 0, 0);
@@ -407,7 +516,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
             None => true,
         };
         if changed {
-            return Err(crate::codes::coded("40001", format!("could not serialize access due to concurrent update of {name}: it changed while {} ran (try again)", said(r.anew))));
+            return Err(crate::codes::coded("40001", format!("could not serialize access due to concurrent update of {name}: it changed while {} ran (try again)", r.said())));
         }
     }
     let rewrite = rewrite.filter(|r| !r.anew);
@@ -452,8 +561,9 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
         for (column, about) in &abouts {
             m.set_about(column, about.clone()); // (a rewrite's columns are stored under their names in SQL)
         }
-        if let (Some(_), Some(old)) = (rewrite, &old) {
+        if let (Some(r), Some(old)) = (rewrite, &old) {
             m.about = old.about.clone(); // (what the table itself means, likewise)
+            m.filled = r.filled.clone().or_else(|| old.filled.clone()); // (rows on their way without the column go back: `TableMeta::filled`)
         }
     };
     let (moved, mut gone) = move_entry(lake, staged, name, stamp).await?;

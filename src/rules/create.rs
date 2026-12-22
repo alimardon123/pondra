@@ -219,6 +219,7 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
         planned: Default::default(),
         planned_expect: Default::default(),
         links: vec![],
+        filled: None,
     })
 }
 
@@ -324,27 +325,32 @@ pub fn in_order(sql: &str) -> Option<String> {
 }
 
 
-/// A column of `CREATE TABLE` that is an identity: ALWAYS or not, and its options. A computed
-/// column (`GENERATED ALWAYS AS (expr)`) isn't taken yet, and says so.
+/// A column's option that makes it an identity (GENERATED … AS IDENTITY, IDENTITY(1, 1), AUTO_INCREMENT): ALWAYS or not, and
+/// its options. None: another option. A computed column (`GENERATED ALWAYS AS (expr)`) isn't taken yet, and says so.
+pub(super) fn counted(column: &ast::Ident, option: &ast::ColumnOption) -> Result<Option<Identity>> {
+    Ok(match option {
+        ast::ColumnOption::Generated { generation_expr: Some(e), .. } => return Err(crate::codes::coded("0A000", format!("{column} … GENERATED ALWAYS AS ({e}): generated columns come after 1.0; write a view that computes it"))),
+        ast::ColumnOption::Generated { generated_as, sequence_options, .. } => {
+            let always = matches!(generated_as, ast::GeneratedAs::Always);
+            Some(Identity { always, declared: options(sequence_options.as_deref().unwrap_or_default())?, ..Default::default() })
+        }
+        ast::ColumnOption::Identity(ast::IdentityPropertyKind::Identity(p) | ast::IdentityPropertyKind::Autoincrement(p)) => {
+            let declared = match &p.parameters {
+                Some(ast::IdentityPropertyFormatKind::FunctionCall(x) | ast::IdentityPropertyFormatKind::StartAndIncrement(x)) => options(&[ast::SequenceOptions::StartWith(x.seed.clone(), true), ast::SequenceOptions::IncrementBy(x.increment.clone(), true)])?,
+                None => vec![],
+            };
+            Some(Identity { declared, ..Default::default() })
+        }
+        ast::ColumnOption::DialectSpecific(t) if matches!(&t[..], [w] if ["AUTO_INCREMENT", "AUTOINCREMENT"].contains(&w.to_string().to_uppercase().as_str())) => Some(Identity::default()),
+        _ => None,
+    })
+}
+
+/// A column of `CREATE TABLE`, or of `ADD COLUMN`, that is an identity, by one of its options (`counted`) or by its type (`serial`).
 pub fn identity_of(c: &ast::ColumnDef) -> Result<Option<Identity>> {
     let mut out = None;
     for o in &c.options {
-        out = match &o.option {
-            ast::ColumnOption::Generated { generation_expr: Some(e), .. } => return Err(crate::codes::coded("0A000", format!("{} … GENERATED ALWAYS AS ({e}): generated columns come after 1.0; write a view that computes it", c.name))),
-            ast::ColumnOption::Generated { generated_as, sequence_options, .. } => {
-                let always = matches!(generated_as, ast::GeneratedAs::Always);
-                Some(Identity { always, declared: options(sequence_options.as_deref().unwrap_or_default())?, ..Default::default() })
-            }
-            ast::ColumnOption::Identity(ast::IdentityPropertyKind::Identity(p) | ast::IdentityPropertyKind::Autoincrement(p)) => {
-                let declared = match &p.parameters {
-                    Some(ast::IdentityPropertyFormatKind::FunctionCall(x) | ast::IdentityPropertyFormatKind::StartAndIncrement(x)) => options(&[ast::SequenceOptions::StartWith(x.seed.clone(), true), ast::SequenceOptions::IncrementBy(x.increment.clone(), true)])?,
-                    None => vec![],
-                };
-                Some(Identity { declared, ..Default::default() })
-            }
-            ast::ColumnOption::DialectSpecific(t) if matches!(&t[..], [w] if ["AUTO_INCREMENT", "AUTOINCREMENT"].contains(&w.to_string().to_uppercase().as_str())) => Some(Identity::default()),
-            _ => out,
-        };
+        out = counted(&c.name, &o.option)?.or(out);
     }
     if let ast::DataType::Custom(n, a) = &c.data_type {
         if a.is_empty() && ["serial", "bigserial", "smallserial", "serial4", "serial8", "serial2"].contains(&n.to_string().to_lowercase().as_str()) {
@@ -1486,7 +1492,7 @@ mod tests {
         for sql in ["ALTER TABLE s.t ADD COLUMN c INT EXPECT (c > 0)", "ALTER TABLE t ADD IF NOT EXISTS c INT NOT NULL CHECK (c > 0) ON VIOLATION DROP ROW", "ALTER TABLE t ADD COLUMN c INT CONSTRAINT p EXPECT (c > 0), ADD COLUMN d INT"] {
             let e = listed(sql).expect_err(sql);
             assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
-            assert!(format!("{e:#}").contains("takes its type alone") && format!("{e:#}").contains(" c … "), "{sql}: {e:#}");
+            assert!(format!("{e:#}").contains("takes its type, NOT NULL, a DEFAULT or an identity, no constraint") && format!("{e:#}").contains(" c … "), "{sql}: {e:#}");
         }
         assert_eq!(listed("ALTER TABLE t ADD COLUMN c INT CHECK (c > 0)").unwrap(), None, "sqlparser's own, refused there");
         assert_eq!(listed("ALTER TABLE t ADD COLUMN expect INT DEFAULT (1), ADD COLUMN d INT").unwrap(), None, "a column named expect");

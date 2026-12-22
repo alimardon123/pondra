@@ -3,7 +3,7 @@
 //! `DEFAULT`), a JSON row without the key, an Arrow batch or a `COPY` without the column. A NULL
 //! in a `NOT NULL` column (a key's columns are) is refused, naming the column, whichever door the
 //! write came in by: SQL, append, Kafka, Flight, `COPY`, `UPDATE`, `MERGE`.
-use crate::ddl::Change;
+use crate::ddl::{Change, Filled};
 use crate::store::{Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch};
@@ -173,6 +173,9 @@ pub use crate::rules::alter::is_null; // (`DEFAULT NULL` is no default: the core
 /// written from now on, not for the rows there; SET NOT NULL is refused while a row there is NULL.
 /// Neither changes a name or a type, so a view that reads the table doesn't stop them.
 pub async fn alter(lake: &Lake, table: &str, column: &str, change: Change) -> Result<Value> {
+    if let Change::Fill(f) = &change {
+        return fill(lake, table, f).await;
+    }
     let key = crate::store::table_key(table);
     let mut m: TableMeta = lake.cat.get(&key).await?.with_context(|| format!("no table {table}"))?;
     if let Change::NotNull(true) = change {
@@ -186,6 +189,52 @@ pub async fn alter(lake: &Lake, table: &str, column: &str, change: Change) -> Re
     let with = changed(lake, table, &mut m, column, change).await?;
     lake.cat.commit(std::iter::once((key, crate::store::json(&m))).chain(with).collect(), &[]).await?;
     Ok(json!({"table": table, "column": column}))
+}
+
+/// `ADD COLUMN` with a value for the rows there (`f`), of a table that has none (leader, under the lake's lock): its entry alone
+/// changes, in one commit. 40001 where it has some: the node that asked makes the table again (`replace::add_filled`).
+async fn fill(lake: &Lake, table: &str, f: &Filled) -> Result<Value> {
+    let _held = unwritten(lake, table).await?;
+    let key = crate::store::table_key(table);
+    let mut m: TableMeta = lake.cat.get(&key).await?.with_context(|| format!("no table {table}"))?; // (read once its appends are held)
+    let (puts, readers) = column_filled(lake, table, &mut m, f).await?;
+    lake.cat.commit(std::iter::once((key, crate::store::json(&m))).chain(puts).collect(), &[]).await?;
+    crate::write::published(lake, &m, &readers).await?;
+    Ok(json!({"table": table, "publish": m.publish}))
+}
+
+/// Table `table`'s appends held (`ddl::still`), and no row in it as they are (40001 otherwise): what an ADD COLUMN that owes the
+/// rows there a value needs to change the entry alone, at once (`fill`) and at a transaction's COMMIT (`txn::write_changes`). A
+/// row that comes meanwhile waits for the commit, and then goes back to be shaped with the column (`TableMeta::filled`).
+pub(crate) async fn unwritten(lake: &Lake, table: &str) -> Result<crate::log::Hold> {
+    let held = crate::ddl::still(lake, &[table.to_string(), crate::sys::deleted(table)]).await?;
+    if crate::write::holds_rows(lake, table).await? {
+        return Err(crate::codes::coded("40001", format!("could not serialize the ALTER TABLE {table}: rows came into it while it ran. Run it again")));
+    }
+    Ok(held)
+}
+
+/// `ADD COLUMN` with a value for the rows there (`f`) made to table `table`'s entry `m`, and written by the caller, who sees to
+/// the rows (`Filled`): the column as `write::column_added` adds one, with its DEFAULT and its NOT NULL. Gives what that one
+/// gives: the puts that go with it, and what reads the table by position.
+pub(crate) async fn column_filled(lake: &Lake, table: &str, m: &mut TableMeta, f: &Filled) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+    let (mut puts, readers) = crate::write::column_added(lake, table, m, &f.column, &f.sql_type, f.place.as_ref()).await?;
+    if f.default.is_some() {
+        puts.extend(changed(lake, table, m, &f.column, Change::Default(f.default.clone())).await?);
+    }
+    let stored = column_of(table, m, &f.column)?;
+    m.set_not_null(&stored, f.not_null);
+    m.filled = Some(f.id.clone());
+    Ok((puts, readers))
+}
+
+/// Refused (23502): an ADD COLUMN that is NOT NULL with no DEFAULT (`f`), of table `table`, whose rows would have no value for it.
+pub(crate) fn owed(table: &str, f: &Filled) -> Result<()> {
+    if !f.not_null || f.default.is_some() {
+        return Ok(());
+    }
+    let e = crate::codes::coded("23502", format!("column \"{}\" of relation \"{}\" contains null values", f.column, crate::text::split(table).1));
+    Err(crate::codes::About::column(table, &f.column).on(e))
 }
 
 /// The stored name of table `table`'s `column` (entry `m`), whose DEFAULT or NOT NULL changes: not an identity column's.

@@ -972,6 +972,12 @@ pub struct TableMeta {
     /// (`constraints.rs`, ADR-057): an enforced UNIQUE has every write checked on the leader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<crate::table_record::Constraint>,
+    /// The id of the last ADD COLUMN that gave the rows there a value (NOT NULL, a DEFAULT, an identity: `ddl::Filled`,
+    /// ADR-090). One of the ids a write's rows are held to (`rule_ids`): rows shaped before the column came have no value for
+    /// it, and would read as NULL in it for good, so their write is sent again (invariant 529). (A node from before that writes
+    /// the entry again drops it: in a rolling upgrade's mix, rows on their way through the ALTER may land without the value.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled: Option<String>,
     /// Not the lake's: files outside it a query reads as a table (`ext.rs`). In the catalog, a table whose versions another
     /// table format keeps (I9: `CREATE TABLE … USING iceberg`): the format's current metadata, its `urls[0]`; such an entry
     /// has no files and no log rows of its own (`kept_by`).
@@ -1524,8 +1530,8 @@ impl TableMeta {
     /// has. The one place that says which constraints are checked links.
     pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> { self.constraints.iter().filter(|c| c.is_link()) }
 
-    /// The ids of the rules that keep, leave out or count a row: EXPECT's, then each link's (`Table::rule_ids`).
-    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())) }
+    /// The ids a write's rows are held to: EXPECT's, then each link's, then its last filled column's (`Table::rule_ids`).
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())).chain(self.filled.as_deref()) }
 
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
@@ -1579,6 +1585,7 @@ impl TableMeta {
                     })
                 })
                 .collect(),
+            filled: self.filled.clone(),
         })
     }
 

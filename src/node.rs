@@ -5992,7 +5992,7 @@ mod tests {
     /// it hasn't (42703).
     #[test]
     fn an_added_primary_key_writes_the_table_again_under_it() {
-        // (its steps are statements run inside the ALTER's own (`add_key_on_node`), as a CREATE OR REPLACE's are: in a debug
+        // (its steps are statements run inside the ALTER's own (`rewritten_on_node`), as a CREATE OR REPLACE's are: in a debug
         // build two statements' frames pass the 8 MiB a node's thread has, as `page.rs`'s joined steps do)
         std::thread::Builder::new()
             .stack_size(32 << 20)
@@ -6053,6 +6053,177 @@ mod tests {
             assert_eq!(ids, vec![(1, 1), (2, 2), (5, 3)], "its rows, and the next number after the four taken");
             let (c, said) = code(run("ALTER TABLE t ADD PRIMARY KEY (v)").await);
             assert_eq!((c.as_str(), said.as_str()), ("42P16", "multiple primary keys for table \"t\" are not allowed"));
+            marks.abort();
+        }
+        .await
+    }
+
+    /// `ALTER TABLE … ADD COLUMN` with a value for the rows there (ADR-090). A table with no rows takes the column in its entry
+    /// alone: the table it was. One with rows is made again with them: a constant or `now()` is one value for all of them, a
+    /// `random()` one each, a sequence counts them in the order they were written; it keeps its key, its layout, its rules and
+    /// what its columns mean. A table in a share or followed is refused, by a way round that works there, and an ALTER sent
+    /// again under its job adds nothing.
+    #[test]
+    fn an_added_column_gives_the_rows_there_its_value() {
+        std::thread::Builder::new()
+            .stack_size(32 << 20) // (as `an_added_primary_key_writes_the_table_again_under_it`'s)
+            .spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(added_column_steps()))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn added_column_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let sent = |sql: &str, job: Option<&str>| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), job.map(str::to_string), &node);
+            let run = |sql: &'static str| {
+                let sent = sent(sql, None);
+                async move { sent.await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let refused = |sql: &'static str| {
+                let sent = sent(sql, None);
+                async move {
+                    let e = sent.await.err().unwrap_or_else(|| panic!("{sql}: taken"));
+                    (crate::codes::of(&e), format!("{e:#}"))
+                }
+            };
+            let entry = |table: &'static str| {
+                let lake = app.lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(table)).await.unwrap().unwrap() }
+            };
+            let read = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+
+            run("CREATE TABLE e (id BIGINT)").await;
+            let was = entry("e").await;
+            run("ALTER TABLE e ADD COLUMN c INT NOT NULL DEFAULT 7").await;
+            let m = entry("e").await;
+            assert_eq!((&m.marks, &m.made_by), (&was.marks, &was.made_by), "no rows: the table it was, its entry changed");
+            assert!(m.filled.is_some());
+            run("ALTER TABLE e ADD COLUMN d INT NOT NULL").await;
+            let (code, said) = refused("INSERT INTO e (id) VALUES (1)").await;
+            assert_eq!(code, "23502", "{said}");
+            run("INSERT INTO e (id, d) VALUES (1, 2)").await;
+            assert_eq!(read("SELECT id, c, d FROM e").await, "1 7 2");
+
+            run("CREATE TABLE t (id BIGINT PRIMARY KEY CHECK (id > 0), w VARCHAR, ts TIMESTAMP) WITH (order_by = 'ts', ttl = 'ts:3153600000')").await;
+            run("ALTER TABLE t RENAME COLUMN w TO v").await;
+            run("COMMENT ON COLUMN t.v IS 'what it says'").await;
+            crate::format::require(&app.lake, crate::format::LISTS, "a table's columns").await.unwrap();
+            run("ALTER TABLE t ALTER COLUMN v SET (label = 'Value')").await;
+            run("INSERT INTO t SELECT value, 'v' || value, TIMESTAMP '2024-01-01' FROM range(1, 301)").await;
+            run("DELETE FROM t WHERE id = 300").await;
+            let was = entry("t").await;
+            run("ALTER TABLE t ADD COLUMN c INT NOT NULL DEFAULT 0").await;
+            let m = entry("t").await;
+            assert_ne!(m.marks, was.marks, "rows: a table made again");
+            assert_eq!((m.sql_key(), m.order.as_deref(), m.ttl.clone(), m.checks.len()), (vec!["id".to_string()], Some("ts"), Some(("ts".to_string(), 3153600000)), 1));
+            assert!(m.list().columns.iter().find(|c| c.name == "v").is_some_and(|c| c.about.is_some()), "its column's label");
+            let comment = app.lake.cat.get::<String>(&crate::objects::comment_key("column", "t/v")).await.unwrap();
+            assert_eq!(comment.as_deref(), Some("what it says"));
+            read("ALTER TABLE t ADD COLUMN made TIMESTAMPTZ NOT NULL DEFAULT now(), ADD COLUMN chance DOUBLE DEFAULT random(), ADD COLUMN u UUID DEFAULT gen_random_uuid()").await;
+            assert_eq!(read("SELECT count(*), sum(c), count(DISTINCT made), count(DISTINCT chance), count(DISTINCT u), min(v), max(id) FROM t").await, "299 0 1 299 299 v1 299");
+            assert_eq!(refused("INSERT INTO t (id, ts) VALUES (1, TIMESTAMP '2025-01-01')").await.0, "23505", "its key");
+            assert_eq!(refused("INSERT INTO t (id, ts) VALUES (-1, TIMESTAMP '2025-01-01')").await.0, "23514", "its CHECK");
+
+            run("CREATE TABLE n (v VARCHAR)").await;
+            for sql in ["INSERT INTO n VALUES ('c')", "INSERT INTO n VALUES ('a'), ('b')", "CHECKPOINT", "INSERT INTO n VALUES ('d')", "CREATE SEQUENCE s START 5"] {
+                read(sql).await;
+            }
+            run("ALTER TABLE n ADD COLUMN id SERIAL").await;
+            run("ALTER TABLE n ADD COLUMN g BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 100 INCREMENT BY 10)").await;
+            run("ALTER TABLE n ADD COLUMN s BIGINT DEFAULT nextval('s')").await;
+            run("INSERT INTO n (v) VALUES ('e')").await;
+            assert_eq!(read("SELECT v, id, g, s FROM n ORDER BY id").await, "c 1 100 5\na 2 110 6\nb 3 120 7\nd 4 130 8\ne 5 140 9", "in the order they were written, and on from there");
+            assert_eq!(refused("INSERT INTO n (v, g) VALUES ('f', 1)").await.0, "428C9");
+
+            for (sql, code, words) in [
+                ("ALTER TABLE n ADD COLUMN x INT NOT NULL", "23502", "column \"x\" of relation \"n\" contains null values"),
+                ("ALTER TABLE n ADD COLUMN x INT NOT NULL DEFAULT NULL", "23502", "column \"x\" of relation \"n\" contains null values"),
+                ("ALTER TABLE n ADD COLUMN v INT DEFAULT 1", "42701", "n already has a column v"),
+                ("ALTER TABLE n ADD COLUMN x INT DEFAULT 'one'", "22P02", "one"),
+                ("ALTER TABLE n ADD COLUMN x INT DEFAULT 1 / 0", "22012", "zero"),
+                ("ALTER TABLE n ADD COLUMN x VARCHAR(2) DEFAULT 'abc'", "22001", "too long"),
+                ("ALTER TABLE nope ADD COLUMN x INT DEFAULT 1", "42P01", "relation \"nope\" does not exist"),
+                ("ALTER TABLE n ADD COLUMN x INT DEFAULT 1 CHECK (x > 0)", "0A000", "ADD CONSTRAINT"),
+                ("ALTER TABLE n ADD COLUMN x INT GENERATED ALWAYS AS (id + 1) STORED", "0A000", "generated columns come after 1.0"),
+            ] {
+                let (got, said) = refused(sql).await;
+                assert_eq!(got, code, "{sql}: {said}");
+                assert!(said.contains(words), "{sql}: {said}");
+            }
+            let was = entry("n").await;
+            run("ALTER TABLE n ADD COLUMN IF NOT EXISTS v INT DEFAULT 1").await;
+            assert_eq!(entry("n").await.marks, was.marks, "refused, or there already: the table it was");
+
+            run("CREATE TABLE f (id BIGINT)").await;
+            for (sql, job) in [("ALTER TABLE n ADD COLUMN once INT DEFAULT 1", "with-rows"), ("ALTER TABLE f ADD COLUMN once INT DEFAULT 1", "with-none")] {
+                sent(sql, Some(job)).await.unwrap();
+                let again = sent(sql, Some(job)).await.unwrap();
+                assert_eq!(again["duplicate"], true, "{sql}: {again}");
+            }
+
+            run("CREATE MATERIALIZED VIEW per_v AS SELECT v, count(*) AS n FROM n GROUP BY v").await;
+            run("CREATE SHARE handed").await;
+            run("ALTER SHARE handed ADD TABLE e").await;
+            for (sql, words) in [("ALTER TABLE n ADD COLUMN x INT DEFAULT 1", "n is followed by materialized view per_v"), ("ALTER TABLE e ADD COLUMN x INT DEFAULT 1", "e is in share handed")] {
+                let (code, said) = refused(sql).await;
+                assert_eq!(code, "0A000", "{said}");
+                assert!(said.contains(words) && said.contains("with its type alone, then UPDATE"), "{said}");
+            }
+            for sql in ["ALTER TABLE n ADD COLUMN x INT", "UPDATE n SET x = 1", "ALTER TABLE n ALTER COLUMN x SET DEFAULT 1", "ALTER TABLE n ALTER COLUMN x SET NOT NULL"] {
+                read(sql).await; // (the way round)
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// Rows shaped before an ADD COLUMN that gives each row a value came don't land without it (invariant 529): a transaction's
+    /// INSERT into a table another session gave such a column meanwhile is 40001 at COMMIT. And an ALTER kept until COMMIT, as the
+    /// table had no rows, is 40001 where one came meanwhile; with none, it lands with the transaction's own rows, and ROLLBACK
+    /// forgets it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_added_columns_value_is_in_every_row_that_races_it() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let steps = |steps: &'static [&'static str]| {
+                let app = &app;
+                async move {
+                    for sql in steps {
+                        in_session(app, "txn-1", sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+                    }
+                }
+            };
+            run("CREATE TABLE t (id BIGINT)").await;
+            steps(&["BEGIN", "INSERT INTO t VALUES (1)"]).await;
+            run("ALTER TABLE t ADD COLUMN c INT NOT NULL DEFAULT 7").await;
+            let e = in_session(&app, "txn-1", "COMMIT").await.expect_err("its row has no c");
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert_eq!(run("SELECT count(*) FROM t").await, "0");
+
+            steps(&["BEGIN", "ALTER TABLE t ADD COLUMN d INT NOT NULL DEFAULT 8", "INSERT INTO t (id) VALUES (2)"]).await;
+            assert_eq!(in_session_rows(&app, "txn-1", "SELECT id, c, d FROM t").await.unwrap(), "2 7 8", "its own, before its COMMIT");
+            run("INSERT INTO t (id) VALUES (1)").await;
+            let e = in_session(&app, "txn-1", "COMMIT").await.expect_err("a row came that has no d");
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert_eq!(run("SELECT * FROM t").await, "1 7", "nothing of it landed");
+
+            run("DELETE FROM t").await;
+            steps(&["BEGIN", "ALTER TABLE t ADD COLUMN d INT NOT NULL DEFAULT 8", "INSERT INTO t (id) VALUES (2)", "ROLLBACK"]).await;
+            assert_eq!(run("SELECT * FROM t").await, "");
+            steps(&["BEGIN", "ALTER TABLE t ADD COLUMN d INT NOT NULL DEFAULT 8", "INSERT INTO t (id) VALUES (2)", "CREATE TABLE made (id BIGINT)", "ALTER TABLE made ADD COLUMN c INT NOT NULL DEFAULT 4", "INSERT INTO made (id) VALUES (1)", "COMMIT"]).await;
+            assert_eq!(run("SELECT * FROM t").await, "2 7 8");
+            assert_eq!(run("SELECT * FROM made").await, "1 4");
             marks.abort();
         }
         .await

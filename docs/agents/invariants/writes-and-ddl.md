@@ -307,3 +307,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    sequence of the name, silently. A change sent to that database's leader names its sequences as it knows them, once the
    caller's grants here let it move each; one of this lake's in it is refused (`seq::for_its_leader`). `cargo test --lib node::tests::an_attached_databases_table_takes`,
    `seq::tests::another_databases_sequences`; `harness.py schemas`, "an INSERT into an attached database nobody leads…".
+529. **An `ADD COLUMN` that gives the rows there a value gives it to every row, those on their way too** (`TableMeta::filled`,
+   ADR-090). A file without the column reads as NULL in it, so a row shaped before the column came would have no value for
+   good: the entry's id of its last such column is one of the ids a write's rows are held to (`TableMeta::rule_ids`), and one shaped
+   under another is sent again or refused (40001). The column goes into the entry alone only where the table has no row
+   with its appends held (`defaults::unwritten`), at a transaction's COMMIT too. `cargo test --lib an_added_columns_value`,
+   `a_part_checked_against_other_rules_is_stale`, `tests/forms/add_column.slt`

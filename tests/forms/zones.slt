@@ -336,6 +336,18 @@ statement ok
 ALTER TABLE z ALTER COLUMN tz SET DEFAULT '2024-03-06 00:00'
 
 statement ok
+CREATE TABLE z_added (k INT)
+
+statement ok
+ALTER TABLE z_added ADD COLUMN empty TIMESTAMPTZ DEFAULT '2024-03-06 00:00'
+
+statement ok
+INSERT INTO z_added (k) VALUES (1)
+
+statement ok
+ALTER TABLE z_added ADD COLUMN filled TIMESTAMPTZ NOT NULL DEFAULT '2024-03-06 00:00'
+
+statement ok
 INSERT INTO z (k) VALUES (9)
 
 statement ok
@@ -343,6 +355,15 @@ SET TIME ZONE 'UTC'
 
 statement ok
 INSERT INTO z (k) VALUES (10)
+
+statement ok
+INSERT INTO z_added (k) VALUES (2)
+
+query ITT
+SELECT k, CAST(empty AS VARCHAR), CAST(filled AS VARCHAR) FROM z_added ORDER BY k
+----
+1 2024-03-05 19:00:00+00 2024-03-05 19:00:00+00
+2 2024-03-05 19:00:00+00 2024-03-05 19:00:00+00
 
 statement ok
 INSERT INTO z (k, tz) VALUES (9, '2024-01-01 00:00') ON CONFLICT (k) DO UPDATE SET tz = DEFAULT

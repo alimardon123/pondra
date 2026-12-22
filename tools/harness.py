@@ -12069,10 +12069,10 @@ def found():
     checks["DEFAULT for a column a write leaves out (INSERT, DEFAULT, append, COPY, Flight, Kafka, bulk INSERT), each row its own"] = \
         seen["defaults"] == [row(1, "ann"), row(2, "bob", n=7), row(3, "cy", "old"), row(4, "dee"), row(5, "eve", None), row(6, "fay"), row(7, "gus"), row(8, "hal")] \
         and q("SELECT count(DISTINCT tag) AS n FROM acct") == [{"n": 8}] and q("SELECT v, count(*) AS n FROM big GROUP BY v ORDER BY v") == [{"v": "d", "n": 2}, {"v": "x", "n": 5}]
-    checks["NOT NULL refused by name on every door (a key's columns too); a bad DEFAULT refused at CREATE; ADD COLUMN … DEFAULT refused"] = \
+    checks["NOT NULL refused by name on every door (a key's columns too); a bad DEFAULT refused at CREATE; ADD COLUMN … NOT NULL with no DEFAULT refused"] = \
         all("is NOT NULL" in v for v in null_refused.values()) and "acct.id is NOT NULL" in null_refused["a NULL key"] and q("SELECT count(*) AS n FROM acct") == [{"n": 8}] \
         and "invalid input syntax for type bigint" in fails("CREATE TABLE bad (a BIGINT DEFAULT 'abc')") and "nope" in fails("CREATE TABLE bad (a BIGINT DEFAULT nope())") \
-        and "rows already there" in fails("ALTER TABLE acct ADD COLUMN z BIGINT DEFAULT 3")
+        and "contains null values" in fails("ALTER TABLE acct ADD COLUMN z BIGINT NOT NULL")
     _short_rows(q, pgport, checks, seen)
     # DEFAULT as the column's default in upserts, MERGE, UPDATE and VALUES (Postgres 16's answers): `_default_words`.
     _default_words(q, pgport, checks, seen)
@@ -24183,7 +24183,11 @@ def sequences():
     q("CREATE TABLE d (n BIGINT DEFAULT nextval('o2'), v INT)")
     q("INSERT INTO d (v) VALUES (1)")
     no = [err(x) for x in ("DROP SEQUENCE o2", "DROP SEQUENCE orders_id_seq", "CREATE TABLE bad (n BIGINT DEFAULT nextval('missing'))",
-                           "CREATE MATERIALIZED VIEW mv AS SELECT nextval('s') AS n, v FROM d", "CREATE TEMP SEQUENCE t1", "ALTER TABLE d ADD COLUMN m BIGINT GENERATED ALWAYS AS IDENTITY")]
+                           "CREATE MATERIALIZED VIEW mv AS SELECT nextval('s') AS n, v FROM d", "CREATE TEMP SEQUENCE t1")]
+    # (an identity added to a table with rows numbers them, and goes on: ADR-090)
+    q("ALTER TABLE d ADD COLUMN m BIGINT GENERATED ALWAYS AS IDENTITY")
+    q("INSERT INTO d (v) VALUES (2)")
+    numbered = [r["m"] for r in q("SELECT m FROM d ORDER BY v")]
     q("DROP TABLE ser")
     q("UNDROP TABLE ser")
     q("INSERT INTO ser (v) VALUES (3)")
@@ -24194,8 +24198,9 @@ def sequences():
     q("INSERT INTO ser (v) VALUES (1)")
     fresh = q("SELECT a FROM ser")
     listed = sorted(r["name"] for r in q("SELECT name FROM pondra.objects WHERE kind = 'sequence'"))
-    info["owned"] = [no, undropped, gone, fresh, listed]
-    checks["DROP SEQUENCE refused while a DEFAULT or a table uses it; a missing one, a materialized view's nextval, TEMP and an added identity refused"] = all(r[0] >= 400 for r in no)
+    info["owned"] = [no, numbered, undropped, gone, fresh, listed]
+    checks["DROP SEQUENCE refused while a DEFAULT or a table uses it; a missing one, a materialized view's nextval, and TEMP refused; an added identity numbers the rows there and goes on"] = \
+        all(r[0] >= 400 for r in no) and numbered == [1, 2]
     checks["an owned sequence: kept with a dropped table and its UNDROP, gone with PURGE, made again with the table; not listed apart"] = \
         undropped == [1, 2, 3] and gone[1] == "42P01" and fresh == [{"a": 1}] and listed == ["c", "e", "o2", "s"]
     # past a leader's kill, no value is handed out again
@@ -24472,7 +24477,7 @@ def ddlgaps():
             return None
     checks, info = {}, {}
 
-    # ADD COLUMN … DEFAULT NULL on a table with rows: Postgres adds NULLs; a real DEFAULT still refused
+    # ADD COLUMN … DEFAULT NULL on a table with rows: Postgres adds NULLs; a real DEFAULT is in every row there (ADR-090)
     q("CREATE TABLE people (id INT, name TEXT)")
     q("INSERT INTO people VALUES (1, 'Ann'), (2, 'Bo')")
     added = [pg_state("ALTER TABLE people ADD COLUMN full_name varchar(200) DEFAULT NULL"),
@@ -24480,10 +24485,10 @@ def ddlgaps():
              pg_state("ALTER TABLE people ADD COLUMN age INT DEFAULT CAST(NULL AS INT)")]
     real = pg_state("ALTER TABLE people ADD COLUMN city TEXT DEFAULT 'none'")
     pg_state("INSERT INTO people (id, name) VALUES (3, 'Cy')")
-    info["people"] = conn.execute("SELECT id, full_name, nick, age FROM people ORDER BY id").fetchall()
-    checks["ADD COLUMN … DEFAULT NULL on a table with rows: added, NULLs; a real DEFAULT there is still refused"] = \
-        added == [None, None, None] and real is not None and \
-        [list(r) for r in info["people"]] == [[1, None, None, None], [2, None, None, None], [3, None, None, None]]
+    info["people"] = conn.execute("SELECT id, full_name, nick, age, city FROM people ORDER BY id").fetchall()
+    checks["ADD COLUMN … DEFAULT NULL on a table with rows: added, NULLs; a real DEFAULT is in the rows there and the next"] = \
+        added == [None, None, None] and real is None and \
+        [list(r) for r in info["people"]] == [[i, None, None, None, "none"] for i in (1, 2, 3)]
 
     # CREATE MATERIALIZED VIEW IF NOT EXISTS (and OR REPLACE): a fresh view answers with its rows at once
     q("CREATE TABLE facts (id INT, v INT)")
@@ -41422,6 +41427,21 @@ def pkey():
     checks["ALTER TABLE … ADD PRIMARY KEY from a follower: 23505 (naming the key) and 23502 refuse it; then 3,000 rows are keyed, a held key's INSERT is refused, the identity numbers on, a second key is 42P16"] = \
         add_dup[1] == "23505" and "Key (k)=(7) is duplicated" in add_dup[2] and add_null[1] == "23502" and added[0] == 200 and refused(add_held) \
         and grown == [{"n": 3001, "k": 3001, "ids": 3001, "top": grown[0]["top"]}] and grown[0]["top"] > 3002 and add_again[1] == "42P16"
+
+    # ALTER TABLE … ADD COLUMN with a value for the rows there (ADR-090), sent to a follower: with rows it writes them again,
+    # with none the leader's entry takes it; NOT NULL with no DEFAULT is refused, the table as it was; every node reads the same.
+    fill_none = err("ALTER TABLE grown ADD COLUMN must INT NOT NULL", P + 1)
+    fills = [err("ALTER TABLE grown ADD COLUMN kind TEXT NOT NULL DEFAULT 'old'", P + 1), err("ALTER TABLE grown ADD COLUMN u UUID DEFAULT gen_random_uuid()", P + 1)]
+    q("CREATE TABLE unfilled (id BIGINT)")
+    fills.append(err("ALTER TABLE unfilled ADD COLUMN n INT NOT NULL DEFAULT 4", P + 1))
+    q("INSERT INTO unfilled (id) VALUES (1)")
+    unfilled = q("SELECT id, n FROM unfilled")
+    fills.append(err("INSERT INTO grown (k, v, kind) VALUES (3002, 'last', 'new')", P + 1))  # (the follower reads its own write)
+    filled = [q("SELECT kind, count(*) AS n, count(DISTINCT u) AS u, count(DISTINCT id) AS ids FROM grown GROUP BY kind ORDER BY kind", p) for p in (P, P + 1)]
+    info["add_filled"] = [fill_none, fills, unfilled, filled]
+    checks["ALTER TABLE … ADD COLUMN … DEFAULT from a follower: every row there has the value, gen_random_uuid() its own; a table with no rows takes it too; NOT NULL with no DEFAULT is 23502"] = \
+        fill_none[1] == "23502" and all(f[0] == 200 for f in fills) and unfilled == [{"id": 1, "n": 4}] \
+        and filled == [[{"kind": "new", "n": 1, "u": 1, "ids": 1}, {"kind": "old", "n": 3001, "u": 3001, "ids": 3001}]] * 2
 
     # Upserts whose rows share a key (`change.rs`, `Upsert::merge`): Postgres 16's answers, checked against it one statement at
     # a time in fresh tables. A statement meets k (holding (1, 'a')) or u (empty) as it would alone. DO NOTHING keeps each key's

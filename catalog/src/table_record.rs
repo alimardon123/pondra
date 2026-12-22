@@ -38,6 +38,8 @@ pub struct Table {
     pub planned_expect: PlannedRules,
     /// The FOREIGN KEYs checked on writes (`rules::links`).
     pub links: Vec<Link>,
+    /// The last ADD COLUMN that gave the rows there a value (`TableMeta::filled`): rows shaped before it lack that column.
+    pub filled: Option<String>,
 }
 
 impl Table {
@@ -67,9 +69,10 @@ impl Table {
     /// together, or, for a bulk write, at its end (`write::settled`).
     pub fn self_linked(&self, name: &str) -> bool { self.links.iter().any(|l| l.parent == name) }
 
-    /// The ids of the rules that keep, leave out or count a row, as a write's rows went through them: EXPECT's, then each
-    /// link's (`TableMeta::rule_ids` says the same over the catalog's record).
-    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links.iter().map(|l| l.rule.id.as_str())) }
+    /// The ids a write's rows are held to, as they went through the table's rules: those that keep, leave out or count a row
+    /// (EXPECT's, then each link's), then its last filled column's (`filled`). `TableMeta::rule_ids` says the same over the
+    /// catalog's record.
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links.iter().map(|l| l.rule.id.as_str())).chain(self.filled.as_deref()) }
 
     /// Do rows `shape` made for `a` meet `b`'s rules as they are? The same `Arc` does, and so does an equal `Table` built
     /// apart. `Table` is `PartialEq`, not `Eq`, so the pointer test is explicit.
