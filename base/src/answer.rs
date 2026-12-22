@@ -1240,17 +1240,38 @@ pub fn as_sent(b: RecordBatch, format: Option<&str>) -> RecordBatch {
 /// into, and a batch kept in memory holds them: a 10-row answer of ClickBench's was 220 MB.
 /// A buffer its views' list names more than once is named once (`lean`).
 pub fn compact(b: RecordBatch) -> RecordBatch {
-    let Some(columns) = leaner(b.columns()) else { return b };
+    leaner(b, Lean::Own)
+}
+
+/// A batch whose views name few buffers, each once: what a join hands to one that puts its batches end to end
+/// (`held::LeanBuilds`). A column that names up to `FEW` is as it was, not even read. Of one that names more, short strings
+/// are copied out; long ones stay in the buffers they share with other rows, or a string of a dimension that a thousand rows
+/// name would be held a thousand times.
+pub fn few_names(b: RecordBatch) -> RecordBatch { leaner(b, Lean::Named) }
+
+/// The buffers a column may name in a batch before `few_names` looks at them.
+const FEW: usize = 16;
+
+/// What makes a column of views lean: only its own rows' strings (`compact`), or few names (`few_names`).
+#[derive(Clone, Copy)]
+enum Lean {
+    Own,
+    Named,
+}
+
+/// `b` with its columns lean.
+fn leaner(b: RecordBatch, how: Lean) -> RecordBatch {
+    let Some(columns) = lean_columns(b.columns(), how) else { return b };
     RecordBatch::try_new_with_options(b.schema(), columns, &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows()))).unwrap_or(b)
 }
 
 /// `columns` with those that aren't lean made so; None: all are.
-fn leaner(columns: &[ArrayRef]) -> Option<Vec<ArrayRef>> {
-    let lean: Vec<Option<ArrayRef>> = columns.iter().map(lean_column).collect();
+fn lean_columns(columns: &[ArrayRef], how: Lean) -> Option<Vec<ArrayRef>> {
+    let lean: Vec<Option<ArrayRef>> = columns.iter().map(|c| lean_column(c, how)).collect();
     lean.iter().any(Option::is_some).then(|| lean.into_iter().zip(columns).map(|(l, c)| l.unwrap_or_else(|| c.clone())).collect())
 }
 
-/// Whether a column of type `t` holds views, itself or in its fields or items: what `compact` looks at.
+/// Whether a column of type `t` holds views, itself or in its fields or items: what `compact` and `few_names` look at.
 pub fn holds_views(t: &DataType) -> bool {
     match t {
         DataType::Utf8View | DataType::BinaryView => true,
@@ -1261,33 +1282,33 @@ pub fn holds_views(t: &DataType) -> bool {
 }
 
 /// `c` lean (`lean`), a struct by its fields and a list by its items; None: it is so already.
-fn lean_column(c: &ArrayRef) -> Option<ArrayRef> {
+fn lean_column(c: &ArrayRef, how: Lean) -> Option<ArrayRef> {
     use datafusion::arrow::array::{Array, AsArray, ListArray, StructArray};
     match c.data_type() {
-        DataType::Utf8View => lean(c.as_string_view()).map(|v| Arc::new(v) as ArrayRef),
-        DataType::BinaryView => lean(c.as_binary_view()).map(|v| Arc::new(v) as ArrayRef),
+        DataType::Utf8View => lean(c.as_string_view(), how).map(|v| Arc::new(v) as ArrayRef),
+        DataType::BinaryView => lean(c.as_binary_view(), how).map(|v| Arc::new(v) as ArrayRef),
         DataType::Struct(fields) => {
             let s = c.as_struct();
-            StructArray::try_new(fields.clone(), leaner(s.columns())?, s.nulls().cloned()).ok().map(|s| Arc::new(s) as ArrayRef)
+            StructArray::try_new(fields.clone(), lean_columns(s.columns(), how)?, s.nulls().cloned()).ok().map(|s| Arc::new(s) as ArrayRef)
         }
         DataType::List(item) => {
             let l = c.as_list::<i32>();
             // (a slice's items are the whole list's: left, or each slice would copy them all)
             let whole = l.offsets().first() == Some(&0) && l.offsets().last() == Some(&(l.values().len() as i32));
-            let items = whole.then(|| lean_column(l.values())).flatten()?;
+            let items = whole.then(|| lean_column(l.values(), how)).flatten()?;
             ListArray::try_new(item.clone(), l.offsets().clone(), items, l.nulls().cloned()).ok().map(|l| Arc::new(l) as ArrayRef)
         }
         _ => None,
     }
 }
 
-/// A column of views `compact`ed: its own rows' strings copied out where its buffers mostly hold others', else each buffer
-/// named once. None: it is so already. (Batches put end to end name a buffer they share once a batch, and views read out
+/// A column of views made lean: its own rows' strings copied out where its buffers mostly hold others' (`Lean::Own`), or
+/// where they are short and in many buffers (`Lean::Named`), else each buffer named once. None: it is so already. (Batches put end to end name a buffer they share once a batch, and views read out
 /// of them name them all: 25 batches, 25 times, and each join that gathers another's rows 25 times that. The fifth named
 /// one page 390,000 times in each batch it handed up.)
-fn lean<T: datafusion::arrow::datatypes::ByteViewType>(v: &datafusion::arrow::array::GenericByteViewArray<T>) -> Option<datafusion::arrow::array::GenericByteViewArray<T>> {
+fn lean<T: datafusion::arrow::datatypes::ByteViewType>(v: &datafusion::arrow::array::GenericByteViewArray<T>, how: Lean) -> Option<datafusion::arrow::array::GenericByteViewArray<T>> {
     use datafusion::arrow::array::{Array, ByteView, GenericByteViewArray};
-    if v.data_buffers().is_empty() {
+    if v.data_buffers().len() <= if matches!(how, Lean::Named) { FEW } else { 0 } {
         return None;
     }
     let (mut once, mut places, mut seen) = (vec![], Vec::with_capacity(v.data_buffers().len()), std::collections::HashMap::new());
@@ -1298,7 +1319,11 @@ fn lean<T: datafusion::arrow::datatypes::ByteViewType>(v: &datafusion::arrow::ar
         }));
     }
     let used = v.total_buffer_bytes_used();
-    if used == 0 || once.iter().map(|b| b.len()).sum::<usize>() > 2 * used + (8 << 10) {
+    let copied = match how {
+        Lean::Own => once.iter().map(|b| b.len()).sum::<usize>() > 2 * used + (8 << 10),
+        Lean::Named => once.len() > FEW && used <= 64 * v.len(),
+    };
+    if used == 0 || copied {
         return Some(v.gc());
     }
     if once.len() == places.len() {
@@ -1600,6 +1625,13 @@ mod tests {
         let short = batch((0..400).map(|i| Some(format!("{i}"))).chain([Some("one long text among the short ones".into())]).collect()).slice(0, 400);
         assert_eq!(buffers(&short), 1);
         assert_eq!((buffers(&compact(short.clone())), compact(short.clone())), (0, short));
+        // What a join hands to another: few names are left as they are, a shared buffer is named once, short strings in many
+        // buffers are copied into one, and long ones stay where they are.
+        let named = |b: &RecordBatch| { let few = few_names(b.clone()); assert_eq!(&few, b); buffers(&few) };
+        assert_eq!(named(&shared), 5);
+        assert_eq!(named(&concat_batches(&a.schema(), vec![&a; 20]).unwrap()), 1);
+        let many = |wide: usize| concat_batches(&a.schema(), &(0..20).map(|i| batch(vec![Some(format!("{i:0wide$}"))])).collect::<Vec<_>>()).unwrap();
+        assert_eq!((named(&many(40)), named(&many(400))), (1, 20));
         // A struct's field and a list's items too; a slice of a list stays as it is.
         let inner = |b: &RecordBatch| {
             let of = |a: &ArrayRef| a.as_any().downcast_ref::<StringViewArray>().unwrap().data_buffers().len();

@@ -39,11 +39,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    batch it hands up points into the current batch of every run it merges, and the `SortPreservingMergeExec`
    above counts those buffers whole: a 10M-row sort of md5 strings on 4 partitions counted 66 MB for about 2 MB of
    rows and a 256 MB query memory refused it, one run in three. A top-N keeps a few rows and is left alone.
-   `harness.py scale`: "a sort of 10M strings under a 256 MB query memory answers every time…". So does a join whose
-   rows another join gathers as its build side, and one inside a recursive query (`LeanBuilds`): a build side is its
-   batches end to end, and each batch read out of it names every buffer of them all, a shared one once a batch, so the
-   buffers a batch names grew by the build side's batches with each join (six joins of 200,000 rows ran past 8 s, ten
-   ran a node out of memory). `joins_that_gather_joins_name_each_buffer_a_few_times`,
+   `harness.py scale`: "a sort of 10M strings under a 256 MB query memory answers every time…". A join
+   whose rows another join gathers as its build side, or a recursive query's next round, hands up batches that name few
+   buffers, each once (`LeanBuilds`, `answer::few_names`): a build side is its batches end to end, and each batch read out
+   of it names every buffer of them all, a shared one once a batch, so the buffers a batch names grew by the build side's
+   batches with each join (six joins of 200,000 rows ran past 8 s, ten ran a node out of memory). Long strings stay in the
+   buffers they share: copied out, a dimension's text would be held once for each row that names it. `joins_that_gather_joins_name_each_buffer_a_few_times`,
    `a_batch_names_each_buffer_of_its_strings_once`.
 417. **A node stops the query that grew it past its memory line, not the node** (`oom.rs`, `panics::work`): some
    operators grow without asking the query memory pool (`array_agg`, `median`, `string_agg` over huge groups), so the

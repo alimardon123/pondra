@@ -369,27 +369,39 @@ impl ExecutionPlan for HeldInExec {
 /// so 4 partitions of a 10 M-row sort of md5 strings counted 66 MB for about 2 MB of rows, and a 256 MB pool refused
 /// it (`SortPreservingMergeExec`). Passing the batches through `compact` costs a copy only where they are wasteful.
 ///
-/// Or (`with_values`) hands up each batch as it is, but none that holds no value of one column: a look at its count of
-/// NULLs (why: `optimize::MinMaxBounds`).
+/// What it does to a batch is `Lean`'s: rows a join hands to one that gathers them need less (why: `LeanBuilds`), and those
+/// a MIN's bound is read from something else (why: `optimize::MinMaxBounds`).
 #[derive(Debug)]
 pub struct LeanExec {
     input: Arc<dyn ExecutionPlan>,
-    valued: Option<usize>, // (the column each batch handed up holds a value of)
+    how: Lean,
+}
+
+/// What a `LeanExec` does to each batch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Lean {
+    /// It holds only its own rows' strings (`answer::compact`).
+    Own,
+    /// It names few buffers, each once (`answer::few_names`).
+    Named,
+    /// It is as it was, and left out when no row has a value of this column: a look at its count of NULLs.
+    Valued(usize),
 }
 
 impl LeanExec {
     /// `input` without its batches of no rows, and those whose every row is NULL in `column`.
     pub(crate) fn with_values(input: Arc<dyn ExecutionPlan>, column: usize) -> LeanExec {
-        LeanExec { input, valued: Some(column) }
+        LeanExec { input, how: Lean::Valued(column) }
     }
 }
 
 impl DisplayAs for LeanExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "LeanExec")?;
-        match self.valued {
-            Some(c) => write!(f, ": batches with a value of {}", self.input.schema().field(c).name()),
-            None => Ok(()),
+        match self.how {
+            Lean::Own => Ok(()),
+            Lean::Named => write!(f, ": few string buffers"),
+            Lean::Valued(c) => write!(f, ": batches with a value of {}", self.input.schema().field(c).name()),
         }
     }
 }
@@ -413,7 +425,7 @@ impl ExecutionPlan for LeanExec {
     }
 
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(LeanExec { input: one_input(children)?, valued: self.valued }))
+        Ok(Arc::new(LeanExec { input: one_input(children)?, how: self.how }))
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -434,21 +446,23 @@ impl ExecutionPlan for LeanExec {
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
-        match self.valued {
-            Some(_) => CardinalityEffect::LowerEqual,
-            None => CardinalityEffect::Equal,
+        match self.how {
+            Lean::Valued(_) => CardinalityEffect::LowerEqual,
+            Lean::Own | Lean::Named => CardinalityEffect::Equal,
         }
     }
 
     fn execute(&self, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let s = self.input.execute(p, ctx)?;
         let schema = s.schema();
-        if let Some(c) = self.valued {
-            let out = s.filter(move |item| std::future::ready(item.as_ref().map_or(true, |b| b.column(c).logical_null_count() < b.num_rows())));
-            return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out)));
-        }
-        let out = s.map(|item| item.map(crate::answer::compact));
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out)))
+        Ok(match self.how {
+            Lean::Own => Box::pin(RecordBatchStreamAdapter::new(schema, s.map(|item| item.map(crate::answer::compact)))),
+            Lean::Named => Box::pin(RecordBatchStreamAdapter::new(schema, s.map(|item| item.map(crate::answer::few_names)))),
+            Lean::Valued(c) => {
+                let out = s.filter(move |item| std::future::ready(item.as_ref().map_or(true, |b| b.column(c).logical_null_count() < b.num_rows())));
+                Box::pin(RecordBatchStreamAdapter::new(schema, out))
+            }
+        })
     }
 }
 
@@ -461,14 +475,14 @@ impl PhysicalOptimizerRule for LeanSorts {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_up(|node| {
             if let Some(lean) = node.downcast_ref::<LeanExec>() {
-                if lean.valued.is_none() && lean.input.is::<LeanExec>() {
+                if lean.how == Lean::Own && lean.input.is::<LeanExec>() {
                     return Ok(Transformed::yes(lean.input.clone()));
                 }
                 return Ok(Transformed::no(node));
             }
             let all_rows = node.downcast_ref::<SortExec>().is_some_and(|s| s.fetch().is_none());
             if all_rows && has_views(&node) {
-                let lean: Arc<dyn ExecutionPlan> = Arc::new(LeanExec { input: node, valued: None });
+                let lean: Arc<dyn ExecutionPlan> = Arc::new(LeanExec { input: node, how: Lean::Own });
                 return Ok(Transformed::yes(lean));
             }
             Ok(Transformed::no(node))
@@ -489,21 +503,29 @@ impl PhysicalOptimizerRule for LeanSorts {
 /// query, whose next round gathers them. A join puts its build side's batches end to end, and each batch it hands up names
 /// every buffer of every string batch in there; gathered again, once for each batch. So the buffers a batch names grew by
 /// the build side's batches with each join: with 200,000 rows on the build side (25 batches), five joins took 0.6 s, six
-/// ran past 8 s and ten ran a node out of memory, and each batch counted all of them in the build's memory. An aggregate
-/// hands up strings of its own, so nothing is asked below it.
+/// ran past 8 s and ten ran a node out of memory. The one next below the gathering join is enough (it hands up the columns
+/// of those below it too), and an aggregate's strings are its own.
 #[derive(Debug)]
 pub struct LeanBuilds;
 
 impl LeanBuilds {
     /// `node` with what it says done below it, and on it. `gathered`: rows that `node` hands up are gathered above.
     fn below(node: Arc<dyn ExecutionPlan>, gathered: bool) -> Result<Arc<dyn ExecutionPlan>> {
-        let join = node.is::<HashJoinExec>() || node.is::<NestedLoopJoinExec>() || node.is::<CrossJoinExec>();
-        let own = node.is::<AggregateExec>() || node.downcast_ref::<LeanExec>().is_some_and(|l| l.valued.is_none()); // (what it hands up names its own strings)
-        let above = |i: usize| (gathered && !own) || (join && i == 0) || node.is::<RecursiveQueryExec>();
+        // (the input a join puts end to end)
+        let gathers = match () {
+            _ if node.is::<HashJoinExec>() || node.is::<NestedLoopJoinExec>() || node.is::<CrossJoinExec>() => Some(0),
+            _ if node.is::<crate::asof::AsOfJoinExec>() => Some(1),
+            _ => None,
+        };
+        let lean = node.is::<AggregateExec>() || node.downcast_ref::<LeanExec>().is_some_and(|l| !matches!(l.how, Lean::Valued(_)));
+        let above = |i: usize| match gathers {
+            Some(input) => i == input,
+            None => (gathered && !lean) || node.is::<RecursiveQueryExec>(),
+        };
         let inputs = node.children().into_iter().enumerate().map(|(i, input)| LeanBuilds::below(input.clone(), above(i))).collect::<Result<Vec<_>>>()?;
         let node = if inputs.is_empty() { node } else { replace_children_if_necessary(node, inputs)? };
-        Ok(match join && gathered && has_views(&node) {
-            true => Arc::new(LeanExec { input: node, valued: None }),
+        Ok(match gathers.is_some() && gathered && has_views(&node) {
+            true => Arc::new(LeanExec { input: node, how: Lean::Named }),
             false => node,
         })
     }
@@ -830,6 +852,7 @@ mod tests {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
         assert_eq!(names[at + 1..], ["few_groups"], "{names:?}");
+        assert!(names.contains(&"lean_sorts") && names.contains(&"lean_builds"), "{names:?}");
     }
 
     /// DataFusion's own physical rules, plus `LeanSorts` when `lean`, and `Windows` last as `physical_rules` ends
@@ -944,8 +967,8 @@ mod tests {
             let ctx = session(lean);
             ctx.register_table("t", Arc::new(table(1, 640, DataType::Utf8View)?))?;
             let batches = answer(&ctx, joins).await?;
-            let named = most(&batches); // (each build side is 10 batches of 64 rows)
-            assert!(if lean { named <= 10 } else { named >= 100 }, "lean: {lean}, {named} buffers");
+            let named = most(&batches); // (each build side is 10 batches of 64 rows, and the table's strings are in two buffers or so)
+            assert!(if lean { named <= 50 } else { named >= 100 }, "lean: {lean}, {named} buffers");
             let mut found = rows(&batches);
             found.sort();
             answers.push(found);
@@ -959,6 +982,16 @@ mod tests {
         assert_eq!((text.matches("HashJoinExec").count(), text.matches("LeanExec").count()), (3, 2), "{text}");
         let grouped = planned(&ctx, "SELECT x.k FROM (SELECT a.k FROM t a JOIN t b ON b.id = a.id GROUP BY a.k) x JOIN t y ON y.k = x.k").await?;
         assert!(!grouped.contains("LeanExec"), "{grouped}"); // (an aggregate's strings are its own)
+        let probed = planned(&ctx, "SELECT x.k FROM t y JOIN (SELECT a.k, a.id FROM t a JOIN t b ON b.id = a.id) x ON y.id = x.id").await?;
+        assert!(!probed.contains("LeanExec"), "{probed}"); // (nothing gathers the rows a join probes with)
+        for (sql, lean) in [
+            ("SELECT x.k FROM (SELECT a.k, a.id FROM t a CROSS JOIN t b) x JOIN t y ON y.id = x.id", 1),
+            ("SELECT x.k FROM (SELECT a.k, a.id FROM t a JOIN t b ON b.id > a.id) x JOIN t y ON y.id = x.id", 1),
+            ("WITH RECURSIVE r AS (SELECT id, k FROM t WHERE id < 5 UNION ALL SELECT t.id, r.k FROM r JOIN t ON t.id = r.id + 1) SELECT count(k) FROM r", 1),
+        ] {
+            let text = planned(&ctx, sql).await?;
+            assert_eq!(text.matches("LeanExec: few string buffers").count(), lean, "{sql}: {text}");
+        }
         Ok(())
     }
 

@@ -213,10 +213,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    one read held them (`fluss_bench.py`: 267 MB of a node's 740 once idle). `harness.py tails`:
    "decoded log rows go when their table is tiered, with no read since".
 526. **A scan of a table's log rows says what its files' scan says of their columns** (`log_rows::LogRows`): each
-   number's, date's and time's least and greatest value (from the batches' bounds, worked out once a batch), and the
+   number's, date's and time's least and greatest value (a running range kept with
+   the tail, so a plan pays for the new rows alone), and the
    distinct values the catalog knows. A union knows of a column only what all its parts do, so one row in the log had a
    key taken for as many values as the table has rows, a star join for the rows of its dimension, and each join after
-   it held the big side. `a_star_over_rows_in_the_log_expects_every_row`: one row there, every row there, a changed row.
+   it held the big side. `a_star_over_rows_in_the_log_expects_every_row`: one row there, every row there, a changed row
+   (whose table's reads, planned as a query of their own, are told what the catalog knows too: `query::known_in`).
 288. **An answer is counted until it is sent, and a big one goes in pieces** (`query::collect`,
    `server::answer`, `stream`). A query's answer counts in the node's memory for queries as its
    batches come, each buffer once (`RecordBatchMemoryCounter`: a page's batches share their
