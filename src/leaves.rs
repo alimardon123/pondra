@@ -1,7 +1,7 @@
 //! A value cast to a type, each leaf of it read as a cast of that leaf alone reads it (`cast_as`): text given for a TIMESTAMP
 //! is the wall-clock time it writes, with its seconds if it has none, an INTERVAL's is read as Postgres reads it (`'5'` is 5
 //! seconds), a bytea's by its form (`\x00ff`) and a list's by its own (`{a,b}`, `[a, 'b,c']`), and a fraction going into an
-//! integer rounds. Arrow's cast reads `'5'` as 5 months, a bytea's text as its own bytes, any text as a list of itself, and
+//! integer rounds, and a decimal is the float nearest to it (`narrowed::nearest`). Arrow's cast reads `'5'` as 5 months, a bytea's text as its own bytes, any text as a list of itself, and
 //! drops a fraction.
 //!
 //! A write's values go through it (`rules::fit::strict`), and a query's casts wherever a leaf is inside a list, a struct or a
@@ -29,7 +29,7 @@ fn is_list(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::Lar
 fn misread(from: &DataType, to: &DataType) -> bool {
     match is_text(from) {
         true => matches!(to, DataType::Timestamp(..) | DataType::Interval(_)) || is_bytes(to) || is_list(to),
-        false => to.is_integer() && fractional(from),
+        false => to.is_integer() && fractional(from) || crate::narrowed::misses(from, to),
     }
 }
 
@@ -83,6 +83,7 @@ pub fn cast_as(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
         DataType::Timestamp(..) if is_text(from) => with_seconds(c)?, // ('… 10:00')
         DataType::Interval(_) if is_text(from) => intervals(c, lenient)?,
         t if is_text(from) && is_bytes(t) => bytes(c, lenient)?,
+        t if crate::narrowed::misses(from, t) => return crate::narrowed::nearest(c, t),
         _ => parts(c, to, lenient)?,
     };
     match lenient {

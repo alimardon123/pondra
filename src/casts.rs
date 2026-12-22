@@ -857,7 +857,7 @@ pub fn register(ctx: &SessionContext) {
         ctx.register_udf(f.as_ref().clone());
     }
     crate::leaves::register(ctx); // pondra_leaves(x, t): what `Rounds` puts in a cast to a list, a struct or a map
-    crate::narrowed::register(ctx); // pondra_narrowed(x, t): what a cast to a decimal of fewer places is
+    crate::narrowed::register(ctx); // pondra_narrowed(x, t): what a cast of a decimal to fewer places, or to a float, is
 }
 
 /// Puts `pondra_whole` in every cast (and `TRY_CAST`) of a decimal with places or a float to an
@@ -867,14 +867,14 @@ pub fn register(ctx: &SessionContext) {
 /// `pondra_nested_text` (`listed`), and a text cast to a TIMESTAMP with no zone a cast of its `pondra_local_text`
 /// (`localized`), and a text cast to an INTERVAL a cast of its `pondra_interval_text` (`intervaled`). A cast to a list, a struct
 /// or a map is one of its `pondra_leaves` where a leaf needs it (`leaves::read`), a decimal's to fewer places its
-/// `pondra_narrowed` (`narrowed::read`), and a number's to a BOOLEAN is `number <> 0` (`truth`).
+/// `pondra_narrowed` (`narrowed::rounded`), and a number's to a BOOLEAN is `number <> 0` (`truth`).
 #[derive(Debug)]
 pub struct Rounds;
 
 /// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, to an INTERVAL, to a decimal, to a
 /// BOOLEAN or to a nested type, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e) || to_boolean(e) || crate::narrowed::to_decimal(e) || crate::leaves::to_nested(e)
+    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e)
 }
 
 impl Looks for Rounds {
@@ -898,7 +898,7 @@ impl AnalyzerRule for Rounds {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::read(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema)))?;
+                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })

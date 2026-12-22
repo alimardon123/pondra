@@ -119,7 +119,7 @@ SELECT i, [f] = [0.5], [f] = [1.2345678901234567e-10] FROM (VALUES (1, 0.5::DOUB
 query BRIB
 SELECT {'a': f} = {'a': 1.2345678901234567e-10::DOUBLE}, list_append([f], 0.5), list_position([f, 9], 0.5::DOUBLE), list_has_any([f], [0.5, 1]) FROM (VALUES (1.2345678901234567e-10::DOUBLE), (0.5)) t(f) ORDER BY f
 ----
-true [1.2345678901234568e-10, 0.5] NULL false
+true [1.23456789012e-10, 0.5] NULL false
 false [0.5, 0.5] 1 true
 
 query TBBB
