@@ -10,7 +10,8 @@
 //! `SqlOrder` puts `pondra_order_key(x)` around such a value wherever a query orders by it (ORDER BY, a window's keys, an
 //! aggregate's ORDER BY, DISTINCT ON), compares it (`<` and the rest, BETWEEN, IN, `= ANY`, CASE x WHEN, NULLIF, greatest and least)
 //! or takes two for one (GROUP BY, DISTINCT, UNION, `count(DISTINCT x)`, a join's key). The rows keep their values and every
-//! column its name. min and max keep such values by their keys themselves (`extremes`).
+//! column its name. min and max keep such values by their keys themselves (`extremes`). An aggregate no order can change
+//! (`count(x ORDER BY y)`) sorts nothing (`UNORDERED`).
 //!
 //! Not done: a ROLLUP, CUBE or GROUPING SETS over an interval, and `list(DISTINCT x)` of one, group by its fields.
 
@@ -109,6 +110,13 @@ fn offset(f: &WindowFrame) -> bool {
     f.units == WindowFrameUnits::Range && (counts(&f.start_bound) || counts(&f.end_bound))
 }
 
+/// The aggregates whose answer is the same in whatever order their rows come (a float's sum but for its last digit).
+const UNORDERED: &[&str] = &["count", "min", "max", "sum", "avg", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "median"];
+
+/// Whether `f` is given an order it doesn't read (`count(x ORDER BY y)`). DataFusion hands a grouped one its sort columns as
+/// arguments, which these take none of.
+fn needless(f: &AggregateFunction) -> bool { !f.params.order_by.is_empty() && UNORDERED.contains(&f.func.name()) }
+
 /// Whether `wanted` may say yes to `e`, by its shape alone.
 fn may(e: &Expr) -> bool {
     match e {
@@ -139,7 +147,7 @@ fn wanted(e: &Expr, schema: &DFSchema) -> bool {
             ("greatest" | "least", [x, rest @ ..]) => !rest.is_empty() && rest.iter().all(|y| both(x, y, schema, keyed)),
             _ => false,
         },
-        Expr::AggregateFunction(f) => sorts(&f.params.order_by) || counted_once(f, schema) || once(f, schema).is_some() || extreme(f.func.name(), f.params.args.first(), schema).is_some(),
+        Expr::AggregateFunction(f) => needless(f) || sorts(&f.params.order_by) || counted_once(f, schema) || once(f, schema).is_some() || extreme(f.func.name(), f.params.args.first(), schema).is_some(),
         Expr::WindowFunction(f) => {
             let keys = !(offset(&f.params.window_frame) && f.params.order_by.iter().any(|k| is(&k.expr, keyed)));
             keys && (sorts(&f.params.order_by) || f.params.partition_by.iter().any(|p| sort_key(p, schema).is_some())) || extreme(f.fun.name(), f.params.args.first(), schema).is_some()
@@ -217,7 +225,10 @@ fn keyed_in(e: Expr, schema: &DFSchema) -> Result<Expr> {
             Expr::ScalarFunction(f)
         }
         Expr::AggregateFunction(mut f) => {
-            sort_keys(&mut f.params.order_by, schema);
+            match needless(&f) {
+                true => f.params.order_by.clear(),
+                false => sort_keys(&mut f.params.order_by, schema),
+            }
             if counted_once(&f, schema) {
                 f.params.args = f.params.args.into_iter().map(key).collect();
             }
