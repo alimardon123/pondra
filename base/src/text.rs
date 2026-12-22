@@ -1981,7 +1981,7 @@ mod tests {
         let stmt = one(written).unwrap();
         let text = print(&stmt);
         assert_eq!(text, written);
-        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
         assert_eq!(back, vec![stmt.clone()]);
         assert_eq!(sql(&stmt), written);
     }
@@ -1995,7 +1995,7 @@ mod tests {
             let stmt = one(written).unwrap();
             let text = print(&stmt);
             assert_eq!(text, written);
-            let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+            let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
             assert_eq!(back, vec![stmt]);
         }
     }
@@ -2030,9 +2030,9 @@ mod tests {
         let written = format!("DELETE FROM t WHERE name = '{chars}x\\'' OR true --'");
         let stmt = one(&written).unwrap();
         let text = print(&stmt);
-        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
         assert_eq!(back, vec![stmt.clone()]);
-        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &sql(&stmt)).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &sql(&stmt)).unwrap()).unwrap();
         assert_eq!(back, vec![stmt]);
     }
 
@@ -2067,7 +2067,7 @@ mod tests {
         for (v, changed) in kinds {
             let stmt = with_value(v.clone());
             let (text, itself) = printed(&stmt);
-            let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+            let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
             assert_eq!(back.len(), 1, "{text}");
             assert_eq!(string_of(&back[0]), v.into_string().unwrap(), "{text}");
             if changed {
@@ -2095,7 +2095,7 @@ mod tests {
         for written in [r#"SELECT * FROM "a""""b""#, "SELECT * FROM 's3://b/O''''Neil/p.parquet' AS s"] {
             let stmt = one(written).unwrap();
             let text = print(&stmt);
-            let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+            let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
             assert_eq!(back, vec![stmt], "{text}");
         }
     }
@@ -2103,7 +2103,7 @@ mod tests {
     /// `stmt` printed, then read back by the generic dialect: the same one statement.
     fn assert_reads_back(stmt: Statement) {
         let text = print(&stmt);
-        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &text).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
         assert_eq!(back, vec![stmt], "{text}");
     }
 
@@ -2149,7 +2149,7 @@ mod tests {
     fn assert_reads_back_in(d: &dyn datafusion::sql::sqlparser::dialect::Dialect, written: &str) {
         let stmt = Parser::parse_sql(d, written).unwrap().pop().unwrap();
         let text = print(&stmt);
-        let back = crate::parsed::signed_all(Parser::parse_sql(d, &text).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(d, &text).unwrap()).unwrap();
         assert_eq!(back, vec![stmt], "{text}");
     }
 
@@ -2286,7 +2286,7 @@ mod tests {
             sql.push_str(&format!("('a''''b{i}')"));
         }
         let stmt = one(&sql).unwrap();
-        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &print(&stmt)).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &print(&stmt)).unwrap()).unwrap();
         assert_eq!(back, vec![stmt]);
     }
 
@@ -2313,9 +2313,9 @@ mod tests {
     #[test]
     fn a_stored_objects_print_read_back_and_printed_again_does_not_drift() {
         let written = r"CREATE VIEW v AS SELECT 'a''''b' AS x, 'it\''s' AS y";
-        let first = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, written).unwrap());
+        let first = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, written).unwrap()).unwrap();
         let once = sql(&first[0]);
-        let back = crate::parsed::signed_all(Parser::parse_sql(&GenericDialect {}, &once).unwrap());
+        let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &once).unwrap()).unwrap();
         assert_eq!(sql(&back[0]), once);
         assert_eq!(back, first);
     }

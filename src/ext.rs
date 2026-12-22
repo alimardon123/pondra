@@ -1564,7 +1564,7 @@ fn at_args(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<(String
     if !["version", "timestamp", "offset"].contains(&at.as_str()) || !p.consume_token(&Token::RArrow) {
         return None;
     }
-    let expr = crate::text::print(&p.parse_expr().ok()?);
+    let expr = crate::text::print(&crate::parsed::next_expression(p).ok()?);
     if !p.consume_token(&Token::RParen) {
         return None;
     }
@@ -1582,7 +1582,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
     }
     let invalid = |e: String| Some(crate::write::Stmt::Invalid(format!("COPY … TO 'url' (FORMAT parquet, …): {e}")));
     let (query, table) = match p.consume_token(&Token::LParen) {
-        true => match p.parse_query().and_then(|q| p.expect_token(&Token::RParen).map(|_| q)) {
+        true => match crate::parsed::next_query(p).and_then(|q| p.expect_token(&Token::RParen).map(|_| q)) {
             Ok(q) => (crate::text::print(&*q), None),
             Err(e) => return invalid(e.to_string()),
         },
@@ -1698,7 +1698,7 @@ fn copy_into_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Op
         return invalid("FROM is missing".into());
     }
     let from = if p.consume_token(&Token::LParen) {
-        match p.parse_query().and_then(|q| p.expect_token(&Token::RParen).map(|_| q)) {
+        match crate::parsed::next_query(p).and_then(|q| p.expect_token(&Token::RParen).map(|_| q)) {
             Ok(q) => Source::Query(crate::text::print(&*q)), // (`text::print`: its values' `''` and `\'` read back as written)
             Err(e) => return invalid(e.to_string()),
         }

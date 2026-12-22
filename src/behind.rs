@@ -361,7 +361,7 @@ pub fn definition_of(sql: &str) -> Result<Definition> {
 fn condition(w: &str) -> Result<Expr> {
     let refused = |e: &dyn std::fmt::Display| coded("42601", format!("pondra.rows_behind: the condition is one condition on the view's columns, as SQL ({e})"));
     let mut parser = Parser::new(&GenericDialect {}).try_with_sql(w).map_err(|e| refused(&e))?;
-    let expr = parser.parse_expr().map_err(|e| refused(&e))?;
+    let expr = crate::parsed::next_expression(&mut parser).map_err(|e| refused(&e))?;
     match parser.peek_token().token {
         datafusion::sql::sqlparser::tokenizer::Token::EOF => Ok(expr),
         t => Err(refused(&format!("{t} after it"))),

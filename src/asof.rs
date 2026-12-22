@@ -159,7 +159,7 @@ pub(crate) fn as_of_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statem
                 JoinConstraint::None => marker,
                 _ => anyhow::bail!("ASOF JOIN: its keys go in ON a.k = b.k (not USING or NATURAL)"),
             };
-            j.join_operator = JoinOperator::Left(JoinConstraint::On(Parser::new(&GenericDialect {}).try_with_sql(&on)?.parse_expr()?));
+            j.join_operator = JoinOperator::Left(JoinConstraint::On(crate::parsed::expression(&on)?));
             *found = true;
         }
         Ok(())

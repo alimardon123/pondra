@@ -120,7 +120,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    as sqlparser's generic dialect does; they share one parse. The last 4 texts of up to 64 KB are kept with what they
    parsed to (a longer one, a bulk INSERT's rows, is parsed each time), and each look takes its own copy to change. A
    look at a statement's strings makes no error to drop: `pg_casts::uuid_spelled` and `pg_json_make::jsonb_text_if`
-   answer `Option` (each refusal took a backtrace under `RUST_BACKTRACE`). `cargo test --lib parsed::`
+   answer `Option` (each refusal took a backtrace under `RUST_BACKTRACE`). Every parse is settled (`balanced.rs`): a long
+   chain of ORs or UNIONs is held as a balanced tree, and a tree too deep to walk is refused (54001), since a walk of
+   it overflows the stack and ends the process. So a text goes to a parser through `parsed.rs`, or `engine::statement_of`
+   where DataFusion's own statement is wanted, never `sql_to_statement` or a `Parser` alone. `cargo test --lib parsed::`,
+   `cargo test -p pondra-base balanced::`, tests/forms/long_statements.slt
 470. **Another database's call written as Pondra's keeps its place inside an operator** (`friendly::expression`,
    `expander::grouped`). A call written as an expression (DATEADD as `(d) + n * INTERVAL '1 day'`,
    TIMESTAMP_TRUNC(ts, WEEK)) is put in parentheses where it isn't one term: sqlparser
