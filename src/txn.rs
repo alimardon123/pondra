@@ -4508,8 +4508,13 @@ where
     let job = job.map(|j| as_job(&j));
     let run = async {
         let mut tries = 0;
+        let moved = crate::temp::peek(&s, |x| Some(x.moved.clone())).unwrap_or_default();
         loop {
             tries += 1;
+            if tries > 1 {
+                // (nothing was answered yet: a `lastval()` in the body is the caller's still, not a number its last run took)
+                let _ = crate::temp::with(&s, false, |x| Ok(x.moved.clone_from(&moved)));
+            }
             // (the caller's session is kept, the transaction begun here not)
             let _ends = start(app, &s, Level::Committed, false, job.clone(), false, None).then(|| crate::temp::named(&app.lake, Some(s.clone())).and_then(Ends::of)).flatten();
             let out = {
