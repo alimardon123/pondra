@@ -189,8 +189,8 @@ impl ScalarUDFImpl for Beside {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { self.inner.invoke_with_args(args) }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         let fields: Vec<FieldRef> = types.iter().map(|t| Arc::new(Field::new("x", t.clone(), true))).collect();
-        let own = fields_with_udf(&fields, self.inner.as_ref()).map(|fields| fields.iter().map(|f| f.data_type().clone()).collect());
-        own.or_else(|refusal| {
+        let made = fields_with_udf(&fields, self.inner.as_ref()).map(|fields| fields.iter().map(|f| f.data_type().clone()).collect());
+        made.or_else(|refusal| {
             let others: Vec<DataType> = types.iter().filter(|t| !t.is_null() && !is_text(t)).cloned().collect();
             match crate::united::united(&others) {
                 // (a text beside a type `own` names stays one: `column_sql::Casts` reads it, which no cast of DataFusion's does)
