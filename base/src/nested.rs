@@ -11,7 +11,7 @@
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray};
 use datafusion::arrow::array::OffsetSizeTrait;
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::Result;
 use std::sync::Arc;
 
@@ -84,6 +84,23 @@ pub fn holds(t: &DataType, leaf: &dyn Fn(&DataType) -> bool) -> bool {
             DataType::Dictionary(_, v) => holds(v, leaf),
             _ => false,
         }
+}
+
+/// `t` with each type `leaf` gives another for as that one, at any depth `rebuilt` goes to: what a value's items are rebuilt as.
+pub fn retyped(t: &DataType, leaf: &dyn Fn(&DataType) -> Option<DataType>) -> DataType {
+    if let Some(t) = leaf(t) {
+        return t;
+    }
+    let part = |f: &FieldRef| -> FieldRef { Arc::new(f.as_ref().clone().with_data_type(retyped(f.data_type(), leaf))) };
+    match t {
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(part).collect()),
+        DataType::List(f) => DataType::List(part(f)),
+        DataType::LargeList(f) => DataType::LargeList(part(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(part(f), *n),
+        DataType::Map(f, sorted) => DataType::Map(part(f), *sorted),
+        DataType::Dictionary(k, v) => DataType::Dictionary(k.clone(), Box::new(retyped(v, leaf))),
+        t => t.clone(),
+    }
 }
 
 /// `c` NULL wherever `n` (its struct's NULLs) is; as it is when it already is, or has no NULLs of its own to hold them.

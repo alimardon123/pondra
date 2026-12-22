@@ -711,16 +711,17 @@ impl Shown {
 }
 
 /// `b` as a text answer writes it (`Shown`): each column of a type whose storage isn't text as its text, but for one a JSON
-/// answer (`json`) writes as JSON itself, a struct (FILE's object). A batch with no field metadata, nearly every one, is as
-/// it was.
+/// answer (`json`) writes as JSON itself, a struct (FILE's object); and each interval in any other as its text
+/// (`interval_math::spans_as_text`). A batch with neither, nearly every one, is as it was.
 fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBatch>> {
+    use crate::interval_math::{holds_spans, spans_as_text};
     use std::borrow::Cow;
-    if b.schema_ref().fields().iter().all(|f| f.metadata().is_empty()) {
-        return Ok(Cow::Borrowed(b));
-    }
-    let Some(registered) = crate::registry::get().find::<Shown>().and_then(|s| s.0) else { return Ok(Cow::Borrowed(b)) };
-    let show_of = |f: &Field| registered(f).filter(|_| !(json && f.data_type().is_nested()));
-    if !b.schema_ref().fields().iter().any(|f| show_of(f).is_some()) {
+    let registered = match b.schema_ref().fields().iter().all(|f| f.metadata().is_empty()) {
+        true => None,
+        false => crate::registry::get().find::<Shown>().and_then(|s| s.0),
+    };
+    let show_of = |f: &Field| registered.and_then(|of| of(f)).filter(|_| !(json && f.data_type().is_nested()));
+    if !b.schema_ref().fields().iter().any(|f| holds_spans(f.data_type()) || show_of(f).is_some()) {
         return Ok(Cow::Borrowed(b));
     }
     let (mut fields, mut columns) = (vec![], vec![]);
@@ -731,8 +732,9 @@ fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBat
                 fields.push(Field::new(f.name(), DataType::Utf8, f.is_nullable()));
             }
             None => {
-                columns.push(c.clone());
-                fields.push(f.as_ref().clone());
+                let c = spans_as_text(c)?;
+                fields.push(f.as_ref().clone().with_data_type(c.data_type().clone()));
+                columns.push(c);
             }
         }
     }
@@ -1498,18 +1500,8 @@ pub fn stored(t: &DataType) -> DataType {
 /// as it was, a table with an `INTERVAL` column never left the log, and its failing round stopped
 /// every other table's too.
 pub fn storable(batch: &RecordBatch) -> Result<RecordBatch> {
-    use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, Schema};
-    fn stored(t: &DataType) -> DataType {
-        let item = |f: &std::sync::Arc<Field>| std::sync::Arc::new(f.as_ref().clone().with_data_type(stored(f.data_type())));
-        match t {
-            DataType::Interval(IntervalUnit::MonthDayNano) => DataType::Utf8,
-            DataType::List(f) => DataType::List(item(f)),
-            DataType::LargeList(f) => DataType::LargeList(item(f)),
-            DataType::FixedSizeList(f, n) => DataType::FixedSizeList(item(f), *n),
-            DataType::Struct(fs) => DataType::Struct(fs.iter().map(item).collect()),
-            t => t.clone(),
-        }
-    }
+    use datafusion::arrow::datatypes::IntervalUnit;
+    let stored = |t: &DataType| crate::nested::retyped(t, &|t| matches!(t, DataType::Interval(IntervalUnit::MonthDayNano)).then_some(DataType::Utf8));
     let schema = batch.schema();
     if schema.fields().iter().all(|f| stored(f.data_type()) == *f.data_type()) {
         return Ok(batch.clone());

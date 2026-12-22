@@ -8,7 +8,7 @@ use crate::interval_math::span;
 use crate::nested;
 use datafusion::arrow::array::{make_comparator, Array, ArrayRef, AsArray, BinaryArray};
 use datafusion::arrow::compute::{interleave, SortOptions};
-use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, FieldRef, Float16Type, Float32Type, Float64Type, IntervalMonthDayNanoType, IntervalUnit};
+use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Float16Type, Float32Type, Float64Type, IntervalMonthDayNanoType, IntervalUnit};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::Result;
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
@@ -155,22 +155,8 @@ fn plain(a: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
     }
 }
 
-/// `t` with each interval leaf a DECIMAL(38, 0), changed under exactly the types `nested::rebuilt` walks.
-fn plain_type(t: &DataType) -> DataType {
-    fn field(f: &FieldRef) -> FieldRef {
-        Arc::new(f.as_ref().clone().with_data_type(plain_type(f.data_type())))
-    }
-    match t {
-        DataType::Interval(IntervalUnit::MonthDayNano) => DataType::Decimal128(38, 0),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
-        DataType::List(f) => DataType::List(field(f)),
-        DataType::LargeList(f) => DataType::LargeList(field(f)),
-        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(field(f), *n),
-        DataType::Map(f, sorted) => DataType::Map(field(f), *sorted),
-        DataType::Dictionary(k, v) => DataType::Dictionary(k.clone(), Box::new(plain_type(v))),
-        _ => t.clone(),
-    }
-}
+/// `t` with each interval leaf a DECIMAL(38, 0).
+fn plain_type(t: &DataType) -> DataType { nested::retyped(t, &|t| matches!(t, DataType::Interval(IntervalUnit::MonthDayNano)).then_some(DataType::Decimal128(38, 0))) }
 
 #[cfg(test)]
 mod tests {

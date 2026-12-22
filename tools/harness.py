@@ -1854,7 +1854,7 @@ def tiering():
     untiered = call(A.port, "GET", "/stats")["untiered_rows"]
     # (an interval's text as Postgres writes it: 12 months are `1 year`, the time `+hh:mm:ss.f`)
     year_mons = lambda r: " ".join(p for p in [f"{r // 12} year{'s' * (r // 12 != 1)}" * (r >= 12), f"{r % 12} mon{'s' * (r % 12 != 1)}" * (r % 12 != 0)] if p)
-    want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r} hours", None]} for r in range(1, rounds + 1)]
+    want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r:02d}:00:00", None]} for r in range(1, rounds + 1)]
     spans = sql(A.port, "SELECT k, CAST(i AS VARCHAR) AS i, l FROM spans ORDER BY k") == want
     out = subprocess.run([BIN, "catalog", "--dir", lake, "t/"], capture_output=True, text=True).stdout
     files = {l.split(" ", 1)[0][2:]: len(json.loads(l.split(" ", 1)[1])["files"]) for l in out.splitlines()}
@@ -23871,7 +23871,7 @@ def objects():
                                      "MERGE INTO orders USING t ON orders.id = t.a WHEN MATCHED THEN UPDATE SET amount = 1, amount = 2",
                                      "MERGE INTO orders o USING t AS o ON o.id = o.a WHEN MATCHED THEN DELETE")]
     interval = q("SELECT 3 * INTERVAL '37 seconds' AS a, INTERVAL '1 month' * 2.5 AS b")
-    checks["MERGE's mistakes refused; n * INTERVAL as Postgres"] = refused == [500, 500, 500] and interval == [{"a": "1 mins 51.000000000 secs", "b": "2 mons 15 days"}]
+    checks["MERGE's mistakes refused; n * INTERVAL as Postgres"] = refused == [500, 500, 500] and interval == [{"a": "00:01:51", "b": "2 mons 15 days"}]
     # Other engines' spellings of what Pondra does, and what a write may say that it doesn't, refused
     # (each was read and then dropped: the table had no partitions, OR IGNORE replaced the row)
     q("CREATE TABLE laid (ts TIMESTAMP, user_id BIGINT, url VARCHAR) PARTITION BY days(ts) CLUSTER BY (user_id, url)")

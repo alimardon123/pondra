@@ -49,7 +49,7 @@ pub use pondra_base::column;
 pub use pondra_base::memo;
 use pondra_base::walk;
 use pondra_base::grouping;
-use pondra_base::{array_query, balanced, extremes, interval_math, order_keys, row_values, united};
+use pondra_base::{array_query, balanced, extremes, interval_math, interval_text, order_keys, row_values, united};
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
@@ -71,7 +71,6 @@ mod explain;
 mod multiply;
 mod divide;
 mod div;
-mod interval_text;
 mod time_text;
 mod letter_case;
 mod radix;

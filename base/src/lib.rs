@@ -59,6 +59,8 @@ pub mod grouping;
 pub mod row_values;
 // Postgres's interval arithmetic over (months, days, nanoseconds): justify, extract, `*` and `/` by a fraction, avg.
 pub mod interval_math;
+// An interval's text, read and written as Postgres reads and writes it.
+pub mod interval_text;
 // How a function over whole columns meets DataFusion, and answers one value where every argument is one.
 pub mod columnar;
 // The keys whose order is SQL's where DataFusion's differs (a NULL in a nested value, an interval's span, a float's zeros and NaNs).

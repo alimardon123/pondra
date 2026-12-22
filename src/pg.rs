@@ -1468,6 +1468,10 @@ fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: im
         Some(show) if *t == DataType::Utf8 => show(c),
         // (a value as kept, as every door sends it: a `varchar(n)` row written before writes cut trailing spaces to `n` is sent
         // as written, not cut here alone. 12-11 audit L6)
+        // (`ts - ts`, an Arrow Duration, as the interval Postgres's is)
+        _ if matches!((c.data_type(), t), (DataType::Duration(_), DataType::Interval(_))) => crate::interval_math::as_intervals(c).map_err(anyhow::Error::from),
+        // (a list with no Postgres array type here, a struct or a map: its text as a cast to text writes it)
+        _ if c.data_type().is_nested() && *t == DataType::Utf8 => crate::casts::nested_text(c).map_err(anyhow::Error::from),
         _ => cast(c, t).map_err(anyhow::Error::from),
     };
     match b.columns().iter().zip(fields.iter().zip(types)).map(sent).collect::<anyhow::Result<Vec<_>>>() {
@@ -1529,7 +1533,7 @@ pub(crate) fn pg_type(t: &DataType, format: FieldFormat) -> (Type, DataType) {
         DataType::Decimal256(..) => (Type::FLOAT8, DataType::Float64),
         DataType::Date32 | DataType::Date64 => (Type::DATE, DataType::Date32),
         DataType::Time32(_) | DataType::Time64(_) => (Type::TIME, DataType::Time64(TimeUnit::Microsecond)), // (`time`, as `micros_time` gives it)
-        DataType::Interval(_) => (Type::INTERVAL, DataType::Interval(IntervalUnit::MonthDayNano)), // (`PgInterval`: Postgres's text and binary)
+        DataType::Interval(_) | DataType::Duration(_) => (Type::INTERVAL, DataType::Interval(IntervalUnit::MonthDayNano)), // (`PgInterval`: Postgres's text and binary)
         DataType::Timestamp(_, Some(_)) => (Type::TIMESTAMPTZ, DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))), // (an instant: sent in UTC)
         DataType::Timestamp(..) => (Type::TIMESTAMP, DataType::Timestamp(TimeUnit::Microsecond, None)),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => (Type::BYTEA, DataType::Binary),

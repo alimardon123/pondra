@@ -193,6 +193,7 @@ array_query engine
 asks engine
 columnar base
 interval_math base
+interval_text base
 join_using engine
 meant engine
 pg_arrays engine
@@ -203,7 +204,6 @@ shown engine
 one_report engine
 index engine
 intervals engine
-interval_text engine
 time_text engine
 json_rows engine
 keys_below engine

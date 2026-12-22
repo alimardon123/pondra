@@ -27,3 +27,21 @@ a
 b
 e
 d
+
+# An answer writes an interval as Postgres does, a difference of two timestamps and one inside a list too
+query TTTT
+SELECT INTERVAL '1 day 2 hours', '2024-03-01 12:00:00'::timestamp - '2024-02-28 10:30:00'::timestamp, INTERVAL '-1 mon' * 3, ARRAY[INTERVAL '90 minutes', NULL]
+----
+1 day 02:00:00 2 days 01:30:00 -3 mons [01:30:00, NULL]
+
+query T
+SELECT x - y FROM (VALUES ('2024-01-01'::timestamp, '2024-01-02 03:00'::timestamp), ('2024-01-05', NULL), ('2024-01-05', '2024-01-01')) v(x, y) ORDER BY 1
+----
+-1 days -03:00:00
+4 days
+NULL
+
+query T
+SELECT max(x) - min(x) FROM (VALUES ('2024-01-01'::timestamp), ('2024-01-02 03:00:00.5')) v(x)
+----
+1 day 03:00:00.5
