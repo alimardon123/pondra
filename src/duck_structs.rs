@@ -141,7 +141,9 @@ impl ScalarUDFImpl for Values {
             let columns = columnar::arrays(&args)?;
             let s = columns[0].as_struct();
             let DataType::Struct(fields) = args.return_field.data_type() else { return exec_err!("struct_values's answer is a STRUCT") };
-            Ok(Arc::new(StructArray::try_new(fields.clone(), s.columns().to_vec(), s.nulls().cloned())?))
+            // (each NULL where the struct is: a reader of one of these may not look at the struct's own)
+            let values = s.columns().iter().map(|c| masked(c, s.nulls())).collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(StructArray::try_new(fields.clone(), values, s.nulls().cloned())?))
         })
     }
 }
@@ -161,7 +163,7 @@ impl ScalarUDFImpl for Concat {
                 if fields.iter().any(|y| y.name() == x.name()) {
                     return Err(refused("42701", format!("the field {} is in two of struct_concat's structs", x.name())));
                 }
-                fields.push(x.clone());
+                fields.push(Arc::new(x.as_ref().clone().with_nullable(true))); // (a field of a NULL struct is NULL)
             }
         }
         Ok(DataType::Struct(fields.into()))
