@@ -10208,11 +10208,11 @@ console.log(JSON.stringify(seen));"""
     checks["several on one connection: each line names its query, a change answers only its own, a refused one says why alone, closed ends them all"] = \
         first == [("a", [{"n": 6}]), ("b", [{"n": 1}]), ("bad", "a live qu")] and after == [("b", [{"n": 2}])] and while_open == 2 and shared_after == 0
     # A live query over a file in the lake's own files/ folder (any reader may read those: no owner's key). Its
-    # error names the file as SQL does, never by its internal ext: name (said, `ext::said`).
+    # error names the file's columns as SQL does, never by the file's internal ext: name (said, `ext::said`).
     call(A.port, "PUT", "/files/x.csv", b"id,v\n1,a\n", headers={"content-type": "text/csv"})
     file_err = _raises_text(lambda: next(db.live(f"SELECT nosuch FROM '{os.path.realpath(lake)}/files/x.csv'")))
-    checks["a live query over a file: its error names the file as SQL does ('…x.csv'), no ext: name"] = \
-        "No field named nosuch" in file_err and "files/x.csv'" in file_err and "ext:" not in file_err
+    checks["a live query over a file: its error names the file's columns as SQL does, no ext: name"] = \
+        "No field named nosuch" in file_err and "Valid fields are id, v" in file_err and "ext:" not in file_err
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"live": checks, "ok": ok}, indent=1))

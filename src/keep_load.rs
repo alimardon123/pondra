@@ -141,11 +141,16 @@ fn copies(target: &Lake) -> usize {
 /// `copies` on this many cores with this much query memory free.
 fn at_once(cores: usize, free: usize) -> usize { cores.min(free / (8 * tier::FILE_BYTES)).max(2) }
 
-/// The name of the file a query is a bare scan of (`SELECT * FROM "ext:…"`, as `front::expand` writes `FROM 'f'`):
+/// The name of the file a query is a bare scan of (`SELECT * FROM "ext:…" AS "f"`, as `front::expand` writes `FROM 'f.parquet'`):
 /// None for any other query, one this parser doesn't read included.
 fn bare_scan(sql: &str) -> Option<String> {
     let text = expander::parse_query(sql).ok()?.to_string();
-    text.strip_prefix("SELECT * FROM \"").and_then(|t| t.strip_suffix('"')).filter(|n| crate::ext_names::is(n)).map(str::to_string)
+    let (name, rest) = text.strip_prefix("SELECT * FROM \"")?.split_once('"')?;
+    let alone = match rest.strip_prefix(" AS ") {
+        None => rest.is_empty(),
+        Some(alias) => alias.strip_prefix('"').map_or_else(|| alias.chars().all(|c| c.is_alphanumeric() || c == '_'), |a| a.find('"') == Some(a.len() - 1)),
+    };
+    (alone && crate::ext_names::is(name)).then(|| name.to_string())
 }
 
 /// One cut of one of the query's files: the range to read, and the footer its copy is made from.
@@ -510,6 +515,11 @@ mod tests {
     #[test]
     fn only_a_bare_scan_of_a_file_is_kept() {
         assert_eq!(bare_scan("SELECT * FROM \"ext:abc\"").as_deref(), Some("ext:abc"));
+        assert_eq!(bare_scan("SELECT * FROM \"ext:abc\" AS \"my file\"").as_deref(), Some("ext:abc"), "the name a file goes by");
+        assert_eq!(bare_scan("SELECT * FROM \"ext:abc\" AS f").as_deref(), Some("ext:abc"));
+        assert_eq!(bare_scan("SELECT * FROM \"ext:abc\" AS f WHERE true"), None, "a filter after a name");
+        assert_eq!(bare_scan("SELECT * FROM \"ext:abc\" AS \"f\" WHERE \"a\""), None, "a filter after a quoted name");
+        assert_eq!(bare_scan("SELECT * FROM \"ext:abc\" AS f(a)"), None, "columns renamed");
         assert_eq!(bare_scan("SELECT a FROM \"ext:abc\""), None, "a projection");
         assert_eq!(bare_scan("SELECT * FROM \"ext:abc\" WHERE true"), None, "a filter");
         assert_eq!(bare_scan("SELECT * FROM t"), None, "a table");
