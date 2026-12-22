@@ -673,10 +673,13 @@ mod tests {
             for (user, call, code, said) in [
                 ("carol", "has_table_privilege('orders', 'select')", "42P01", "relation \"orders\" does not exist"), // (hidden: as if it weren't there)
                 ("bob", "has_table_privilege('nope', 'select')", "42P01", "relation \"nope\" does not exist"),
+                ("bob", "has_table_privilege('\"Nope\"', 'select')", "42P01", "relation \"Nope\" does not exist"),
+                ("bob", "has_table_privilege('public orders', 'select')", "42602", "invalid name syntax"),
                 ("bob", "has_table_privilege('orders', 'x')", "22023", "unrecognized privilege type: \"x\""),
                 ("bob", "has_column_privilege('orders', 'nope', 'select')", "42703", "column \"nope\" of relation \"orders\" does not exist"),
                 ("bob", "has_table_privilege('nobody', 'orders', 'select')", "42704", "role \"nobody\" does not exist"),
                 ("bob", "has_schema_privilege('nope', 'usage')", "3F000", "schema \"nope\" does not exist"),
+                ("bob", "has_schema_privilege('PUBLIC', 'usage')", "3F000", "schema \"PUBLIC\" does not exist"), // (its name as it is, not as SQL reads one)
                 ("bob", "has_table_privilege('orders')", "42883", "does not exist"),
                 // (another kind of relation is no sequence: it answered true to who may write the table)
                 ("bob", "has_sequence_privilege('orders', 'usage')", "42809", "\"orders\" is not a sequence"),
@@ -850,6 +853,16 @@ mod tests {
             // (and said again as SHOW CREATE writes it, the table is the same)
             run(app, "CREATE OR ALTER TABLE plain (v TEXT, w INT, CONSTRAINT plain_v UNIQUE (v))").await.unwrap();
             assert_eq!(rows(app, "SELECT count(*) FROM pg_constraint WHERE conname = 'plain_v'", &[]).await, ["0"]);
+            // (a table's sequence is the one's its name means on the path, not another schema's table of the name, which a `setval` moved)
+            run(app, "CREATE TABLE crm.ser (id SERIAL PRIMARY KEY, v TEXT)").await.unwrap();
+            for (of, answer) in [("'ser', 'id'", "public.ser_id_seq"), ("'crm.\"ser\"', 'id'", "crm.ser_id_seq"), ("'ser', 'v'", ""), ("'ser_v', 'v'", ""), ("NULL, 'id'", "")] {
+                assert_eq!(rows(app, &format!("SELECT pg_get_serial_sequence({of})"), &[]).await, [answer], "{of}");
+            }
+            for (of, code, said) in [("'\"nope\"', 'id'", "42P01", "relation \"nope\" does not exist"), ("'ser', 'nope'", "42703", "column \"nope\" of relation \"ser\" does not exist"),
+                ("'crm ser', 'id'", "42602", "invalid name syntax")] {
+                let e = asked(app, &format!("SELECT pg_get_serial_sequence({of})")).await.expect_err(of);
+                assert!(crate::codes::of(&e) == code && format!("{e:#}").contains(said), "{of}: {} {e:#}", crate::codes::of(&e));
+            }
         })
         .await
     }

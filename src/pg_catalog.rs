@@ -2090,12 +2090,20 @@ fn json_udf(name: &'static str, body: impl Fn(&[ArrayRef], usize) -> datafusion:
     crate::pg_functions::marked(name, signature, |_| DataType::Utf8, Some("json"), body)
 }
 
-/// A relation's name as `regclass` reads it from text: its schema, if it says one, and its name, each part as SQL reads it
-/// (`'Orders'` is orders, `'"Orders"'` is Orders: `text::parts`). None: three parts or more, as no relation here is named.
-fn schema_and_name(text: &str) -> Option<(Option<String>, String)> {
-    match crate::text::parts(text).as_slice() {
+/// A name in text as Postgres splits one: its parts as SQL reads them (`'Orders'` is orders, `'"Orders"'` is Orders:
+/// `text::parts`), a dot between two. None for what is no name (`'a b'`, which was read as `a.b`; `''`; `'a.'`).
+fn name_parts(text: &str) -> Option<Vec<String>> {
+    static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"^\s*(?:"(?:[^"]|"")*"|[^."\s]+)(?:\s*\.\s*(?:"(?:[^"]|"")*"|[^."\s]+))*\s*$"#).expect("a regex"));
+    NAME.is_match(text).then(|| crate::text::parts(text))
+}
+
+/// An object's name as `regclass` reads it from text: its schema, if it says one, and its name. It may say the database it is
+/// in too, `l`'s. None: another's, or no name.
+fn schema_and_name(l: &Lakes, text: &str) -> Option<(Option<String>, String)> {
+    match name_parts(text)?.as_slice() {
         [name] => Some((None, name.clone())),
         [schema, name] => Some((Some(schema.clone()), name.clone())),
+        [database, schema, name] if *database == l.database => Some((Some(schema.clone()), name.clone())),
         _ => None,
     }
 }
@@ -2188,7 +2196,7 @@ impl Named {
         }
         // (`array_in(cstring,oid,integer)`: by its name, its arguments aside)
         let name = if self.kind.starts_with("regproc") { text.split('(').next().unwrap_or(text) } else { text };
-        let (schema, name) = schema_and_name(name)?;
+        let (schema, name) = schema_and_name(&self.l, name)?;
         let at = |schema: &str| self.oids.get(&(schema.to_string(), name.clone())).copied();
         match schema {
             Some(s) => at(&s),
@@ -2206,18 +2214,29 @@ impl Named {
         name.unwrap_or_else(|| oid.to_string())
     }
 
-    /// What a cast of `text`, which names nothing, is refused as, in Postgres's words and code.
+    /// What a cast of `text`, which names nothing, is refused as, in Postgres's words and code: by its name as it was read (a
+    /// function's as it was written).
     fn refusal(&self, text: &str) -> datafusion::error::DataFusionError {
-        let (code, what) = match self.kind {
-            "regclass" => ("42P01", "relation"),
-            "regtype" => ("42704", "type"),
-            "regnamespace" => ("3F000", "schema"),
-            "regrole" => ("42704", "role"),
-            _ => ("42883", "function"),
+        let parts = name_parts(text);
+        let read = parts.as_ref().map_or_else(|| text.to_string(), |p| p.join("."));
+        let (code, what, name) = match (self.kind, parts.as_deref()) {
+            ("regtype", Some([schema, _])) if !self.l.schemas.iter().any(|(_, s)| s == schema) => ("3F000", "schema", schema.as_str()),
+            ("regtype", _) => ("42704", "type", read.as_str()),
+            ("regprocedure", _) | ("regproc", Some(_)) => ("42883", "function", text),
+            ("regclass", Some([_] | [_, _])) => ("42P01", "relation", read.as_str()),
+            ("regclass", Some([database, _, _])) if *database == self.l.database => ("42P01", "relation", read.as_str()),
+            ("regnamespace", Some([_])) => ("3F000", "schema", read.as_str()),
+            ("regrole", Some([_])) => ("42704", "role", read.as_str()),
+            ("regclass", Some([_, _, _])) => return refused("0A000", format!("cross-database references are not implemented: \"{read}\"")),
+            ("regclass", Some(_)) => return refused("42601", format!("improper relation name (too many dotted names): {read}")),
+            _ => return refused("42602", "invalid name syntax".into()),
         };
-        crate::codes::for_datafusion(crate::codes::coded(code, format!("{what} \"{text}\" does not exist")))
+        refused(code, format!("{what} \"{name}\" does not exist"))
     }
 }
+
+/// An error a function of the catalog gives, with its SQLSTATE.
+fn refused(code: &'static str, message: String) -> datafusion::error::DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, message)) }
 
 /// The type `text` names: by either of its names (`int4`, `integer`), another of SQL's (`int`, `varchar(10)`), its array's
 /// (`int[]`, `_int4`), an enum type of the lake's (psycopg's EnumInfo looks one up so) or a relation's row type, one with no schema in
@@ -2241,7 +2260,7 @@ fn type_named(l: &Lakes, text: &str, path: &[String]) -> Option<u32> {
         _ => None,
     });
     built_in.or_else(|| {
-        let (schema, name) = schema_and_name(text)?;
+        let (schema, name) = schema_and_name(l, text)?;
         let named = |name: &str| {
             let of = |schema: &String| l.types.iter().find(|t| t.name == name && t.schema == *schema);
             schema.as_ref().map_or_else(|| path.iter().find_map(of), of)
@@ -2425,7 +2444,8 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
                 let object = match (kind, names[i].as_deref()) {
                     (_, None) => oids[i].map(|oid| oid as u32),
                     ("table" | "column" | "sequence", Some(text)) => Some(relations.oid(text).ok_or_else(|| relations.refusal(text))?),
-                    ("schema", Some(text)) => Some(schemas.oid(text).ok_or_else(|| schemas.refusal(text))?),
+                    // (a schema's name as it is, never read as SQL: `has_schema_privilege(nspname, …)` of one named `Sales`)
+                    ("schema", Some(text)) => Some(*schemas.oids.get(&(String::new(), text.to_string())).ok_or_else(|| refused("3F000", format!("schema \"{text}\" does not exist")))?),
                     ("database", Some(text)) if !l.databases.iter().any(|d| d == text) => return Err(for_datafusion(coded("3D000", format!("database \"{text}\" does not exist")))),
                     (_, Some(_)) => Some(0), // (of a kind every one of which anyone may use)
                 };
@@ -2530,14 +2550,17 @@ fn typed_by(plan: &datafusion::logical_expr::LogicalPlan) -> &datafusion::logica
     }
 }
 
-/// The sequence a table's identity column counts by, named as Postgres names it (`schema.name`, a part quoted where SQL needs it);
-/// None for a column that has none, or a name that isn't a table.
-fn serial_sequence(l: &Lakes, table: &str, column: &str) -> Option<String> {
-    let (schema, name) = schema_and_name(table)?;
-    let rel = l.rels.iter().find(|r| r.kind != 'v' && r.name == name && schema.as_ref().is_none_or(|s| *s == r.schema))?;
-    let id = rel.identity.get(column)?;
-    let seq = l.sequences.iter().find(|q| q.lake_name == id.sequence)?;
-    Some(crate::objects::name_sql(&format!("{}.{}", seq.schema, seq.name)))
+/// The sequence a table's identity or serial column counts by, named as Postgres names it (`schema.name`, a part quoted where SQL
+/// needs it); None for a column that has none. The table is the one `'t'::regclass` is, on the session's path: the first of
+/// its name in any schema was another table's sequence, which a `setval` then moved.
+fn serial_sequence(l: &Lakes, relations: &Named, table: &str, column: &str) -> datafusion::error::Result<Option<String>> {
+    let oid = relations.oid(table).ok_or_else(|| relations.refusal(table))?;
+    let Some(rel) = l.rels.iter().find(|r| r.oid == oid && r.kind != 'v') else { return Ok(None) };
+    if !rel.columns.iter().any(|c| c.0 == column) {
+        return Err(refused("42703", format!("column \"{column}\" of relation \"{}\" does not exist", rel.name)));
+    }
+    let sequence = rel.identity.get(column).and_then(|id| l.sequences.iter().find(|q| q.lake_name == id.sequence));
+    Ok(sequence.map(|q| crate::objects::name_sql(&format!("{}.{}", q.schema, q.name))))
 }
 
 /// A column's identity options as the JSON Postgres's query gives (`identity_of`): its sequence's
@@ -2837,10 +2860,14 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         })))
     }));
     // SQLAlchemy's identity query: the sequence a column counts by (its options are `identity_options`, below).
-    let lk = l.clone();
+    let (lk, by_name) = (l.clone(), rels.clone());
     ctx.register_udf(udf("pg_get_serial_sequence", to_text, move |a, n| {
         let (tables, columns) = (text_arg(&a[0])?, text_arg(&a[1])?);
-        Ok(texts_out((0..n).map(|i| serial_sequence(&lk, tables[i].as_deref()?, columns[i].as_deref()?))))
+        let named = (0..n).map(|i| match (tables[i].as_deref(), columns[i].as_deref()) {
+            (Some(table), Some(column)) => serial_sequence(&lk, &by_name, table, column),
+            _ => Ok(None),
+        });
+        Ok(texts_out(named.collect::<datafusion::error::Result<Vec<_>>>()?))
     }));
     // The identity options `identity_of` puts in place of SQLAlchemy's subquery: (attrelid, attname, attidentity).
     ctx.register_udf(json_udf("identity_options", move |a, n| {
@@ -4410,6 +4437,7 @@ mod tests {
             ("SELECT 'sales'::regclass", "sales"),
             ("SELECT 'sales'::regclass FROM pg_class LIMIT 1", "sales"),
             ("SELECT 'Public.SALES'::regclass", "sales"), // (each part as SQL reads it, and shown bare on the search path)
+            ("SELECT 'lake.public.\"sales\"'::regclass", "sales"), // (its database said too, the connection's)
             ("SELECT CAST('crm.customers' AS regclass)", "crm.customers"),
             ("SELECT 'pg_catalog.pg_class'::pg_catalog.regclass", "pg_class"),
             ("SELECT 'sales'::regclass::oid", sales.as_str()),
@@ -4440,10 +4468,31 @@ mod tests {
         ] {
             assert_eq!(says(&ctx, sql).await, [answer], "{sql}");
         }
-        for (sql, refusal) in [("SELECT 'nosuch'::regclass", "relation \"nosuch\" does not exist"), ("SELECT 'nosuch'::regtype", "type \"nosuch\" does not exist"),
-            ("SELECT 'nosuch'::regnamespace", "schema \"nosuch\" does not exist"), ("SELECT 'nosuch'::regrole", "role \"nosuch\" does not exist")] {
-            let said = async { ctx.sql(&rewrite(sql, "u", "public")).await?.collect().await }.await.unwrap_err().to_string();
-            assert!(said.contains(refusal), "{sql}: {said}");
+        // (what names nothing is refused by its name as it was read, a function's as it was written: Postgres 16's words and codes)
+        for (cast, code, refusal) in [
+            ("'nosuch'::regclass", "42P01", "relation \"nosuch\" does not exist"),
+            ("'NoSuch'::regclass", "42P01", "relation \"nosuch\" does not exist"),
+            ("'\"No such\"'::regclass", "42P01", "relation \"No such\" does not exist"),
+            ("'\"Crm\".x'::regclass", "42P01", "relation \"Crm.x\" does not exist"),
+            ("'public sales'::regclass", "42602", "invalid name syntax"), // (it was public.sales)
+            ("''::regclass", "42602", "invalid name syntax"),
+            ("'sales.'::regclass", "42602", "invalid name syntax"),
+            ("'other.public.sales'::regclass", "0A000", "cross-database references are not implemented: \"other.public.sales\""),
+            ("'a.b.c.d'::regclass", "42601", "improper relation name (too many dotted names): a.b.c.d"),
+            ("'nosuch'::regtype", "42704", "type \"nosuch\" does not exist"),
+            ("'\"NoSuch\"'::regtype", "42704", "type \"NoSuch\" does not exist"),
+            ("'crm.nosuch'::regtype", "42704", "type \"crm.nosuch\" does not exist"),
+            ("'nosuch.x'::regtype", "3F000", "schema \"nosuch\" does not exist"),
+            ("'nosuch'::regnamespace", "3F000", "schema \"nosuch\" does not exist"),
+            ("'\"NoSuch\"'::regnamespace", "3F000", "schema \"NoSuch\" does not exist"),
+            ("'a.b'::regnamespace", "42602", "invalid name syntax"),
+            ("'NoSuch'::regrole", "42704", "role \"nosuch\" does not exist"),
+            ("'\"NoSuch\"'::regproc", "42883", "function \"\"NoSuch\"\" does not exist"),
+            ("'NoSuch(int)'::regprocedure", "42883", "function \"NoSuch(int)\" does not exist"),
+        ] {
+            let e = async { ctx.sql(&rewrite(&format!("SELECT {cast}"), "u", "public")).await?.collect().await }.await.unwrap_err();
+            let e = anyhow::Error::from(e);
+            assert!(format!("{e:#}").contains(refusal) && crate::codes::of(&e) == code, "{cast}: {} {e:#}", crate::codes::of(&e));
         }
         assert_eq!(rewrite("SELECT nextval('sales_seq'::regclass)", "u", "public"), "SELECT nextval('sales_seq')", "a sequence by its name, as `seq.rs` reads it");
         // (asked of the text as the client sent it and, where it runs, as it was rewritten)
