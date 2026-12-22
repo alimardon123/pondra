@@ -588,7 +588,7 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
     }
     ensure!(emit.is_some() || slide_secs.is_none(), "slide_secs slides a window: window = '…', size_secs = …");
     let join = match kv.get("join").map(String::as_str) {
-        Some("streams") => Some(Join { tables: vec![], time: kv.get("time").map(|t| t.split(',').map(|c| c.trim().to_string()).collect()).unwrap_or_default(), within_secs: kv.get("within_secs").map(|_| num("within_secs", 0)).transpose()? }),
+        Some("streams") => Some(Join { tables: vec![], time: kv.get("time").map(|t| crate::text::names(t)).unwrap_or_default(), within_secs: kv.get("within_secs").map(|_| num("within_secs", 0)).transpose()? }),
         Some(other) => bail!("join = '{other}': join = 'streams' pairs the rows of two tables as they arrive on either side"),
         None => None,
     };
@@ -598,23 +598,22 @@ pub fn options(kv: &std::collections::BTreeMap<String, String>) -> Result<Option
         Some(e) => serde_json::from_str(e).context("expect: a JSON list of {\"name\", \"check\", \"on\": \"keep\" | \"drop\" | \"fail\"}")?,
         None => vec![],
     };
-    let list = |v: &str| v.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect::<Vec<_>>();
     let scd = scd_key(kv)?;
     // (type 2 with sequence_by: its rows are its versions, `History`; else the answer each key's newest row, type 1's, and
     // for types 2 and 0 the versions of it its runs keep, M10b)
     let rows_are_versions = scd.as_ref().is_some_and(|(_, t)| *t == 2) && kv.contains_key("sequence_by");
-    let versions = scd.as_ref().filter(|(_, t)| *t != 1 && !rows_are_versions).map(|(_, t)| crate::versions::Versions { scd: *t, track: kv.get("track").map(|t| list(t).iter().map(|c| crate::text::object_of(c)).collect()).unwrap_or_default() });
-    let newest = scd.as_ref().filter(|(_, t)| *t != 2 || !rows_are_versions).map(|(k, _)| crate::rerun::Newest { key: list(k), sequence_by: kv.get("sequence_by").map(|s| crate::text::object_of(s.trim())), delete_when: kv.get("delete_when").cloned() });
+    let versions = scd.as_ref().filter(|(_, t)| *t != 1 && !rows_are_versions).map(|(_, t)| crate::versions::Versions { scd: *t, track: kv.get("track").map(|t| crate::text::items(t).into_iter().map(crate::text::object_of).collect()).unwrap_or_default() });
+    let newest = scd.as_ref().filter(|(_, t)| *t != 2 || !rows_are_versions).map(|(k, _)| crate::rerun::Newest { key: crate::text::names(k), sequence_by: kv.get("sequence_by").map(|s| crate::text::object_of(s.trim())), delete_when: kv.get("delete_when").cloned() });
     let key = scd.filter(|_| rows_are_versions).map(|(k, _)| k).or_else(|| kv.get("history").cloned()); // (`history = 'id'`: a view made before M10)
     let history = key.map(|k| Ok::<_, anyhow::Error>(History {
-        key: list(&k),
+        key: crate::text::names(&k),
         sequence_by: kv.get("sequence_by").map(|s| crate::text::object_of(s.trim())).context("scd = 2 keeps each key's versions in an order: sequence_by = a column (a time, or a number that grows)")?,
         deletes: kv.contains_key("delete_when"),
     })).transpose()?;
     ensure!(history.is_some() || newest.is_some() || (!kv.contains_key("sequence_by") && !kv.contains_key("delete_when")), "sequence_by and delete_when go with a key: CREATE MATERIALIZED VIEW v (PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at) AS …");
     let mut lag_secs = time("lag")?.filter(|&s| s > 0); // (retired, `retired`: a view's DDL from another node may still say it, as it may say refresh, which is read past: the way is chosen, M17)
     // (`SCHEDULE '…'` and `AFTER …`, read before AS: `view_clauses.rs`)
-    let mut moves = crate::rerun::Moves { cron: None, after: kv.get("after").map(|a| a.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect()).unwrap_or_default() };
+    let mut moves = crate::rerun::Moves { cron: None, after: kv.get("after").map(|a| crate::text::names(a)).unwrap_or_default() };
     if let Some(text) = kv.get("schedule") {
         ensure!(lag_secs.is_none(), "SCHEDULE and lag say the same: give SCHEDULE '…' alone");
         match crate::runs::every(text).map_err(|e| coded("22023", format!("SCHEDULE {}: {e:#}", crate::text::literal(text))))? {
@@ -759,7 +758,7 @@ async fn writing_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Res
     if crate::text::contains_ci(sql, "match_recognize") {
         return Ok((sql.to_string(), vec![])); // (written in, its CTE would be a subquery before the pattern: `pattern::refused`'s case)
     }
-    let Ok(mut parsed) = datafusion::sql::sqlparser::parser::Parser::parse_sql(&datafusion::sql::sqlparser::dialect::GenericDialect {}, sql) else { return Ok((sql.to_string(), vec![])) };
+    let Ok(mut parsed) = crate::parsed::once(sql) else { return Ok((sql.to_string(), vec![])) };
     let [Statement::Query(q)] = &mut parsed[..] else { return Ok((sql.to_string(), vec![])) };
     let views: HashMap<String, String> = crate::query::stored_views(lake, sql, false, scope).await?.into_iter().collect();
     if q.with.is_none() && views.is_empty() {
@@ -1647,8 +1646,8 @@ fn extended(src: &TableMeta, time: &str) -> Result<datafusion::arrow::datatypes:
 /// A session view's SQL grouped by session too: `session_start` and `session_end` join its
 /// SELECT and its GROUP BY (where it doesn't name them itself).
 fn sessionized(sql: &str) -> Result<String> {
-    use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
-    let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+    use datafusion::sql::sqlparser::ast;
+    let mut stmts = crate::parsed::once(sql)?;
     let plain = "a session view is one SELECT … GROUP BY <its key columns>";
     let [ast::Statement::Query(q)] = &mut stmts[..] else { bail!(plain) };
     let ast::SetExpr::Select(s) = q.body.as_mut() else { bail!(plain) };
@@ -1900,7 +1899,7 @@ fn aside(lake: &Arc<Lake>, turn: Turn, run: impl std::future::Future<Output = Re
     // (on the heap at once: a view's run is a future of 100s of KB, which each frame of a spawn held a copy of, past a
     // page's 1 MB stack: M8c's fill crashed one, `memory access out of bounds`)
     let run = Box::pin(run);
-    // (a view's run is the node's own work, as its refresh is, whoever reads it after: `auth::as_node`)
+    // (a view's run is the node's own work, as its refresh is, whoever reads it after)
     lake.node.tasks.aside(crate::spawns::Node, async move {
         turn.ended(&run.await);
     });
@@ -2135,7 +2134,7 @@ pub async fn taken(app: &crate::app::App, a: Away) -> Result<Ran> {
         return Err(busy("this node is behind the leader"));
     }
     crate::metrics::add(&app.lake.node.metrics.view_runs_taken, 1);
-    crate::auth::as_node(run_here(app, &a)).await // (the node's own work, as on the leader: `aside`)
+    run_here(app, &a).await // (the node's own work, as on the leader: `aside`)
 }
 
 /// `a`'s run here: its view read again (dropped or made again since: nothing), its rows appended through the app's log.
@@ -2764,7 +2763,7 @@ async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[Re
     // (each group once: a group the old and the new rows both touch is one marker)
     let marks = {
         let converter = datafusion::arrow::row::RowConverter::new(keys.columns().iter().map(|c| datafusion::arrow::row::SortField::new(c.data_type().clone())).collect())?;
-        let rows = converter.convert_columns(keys.columns())?;
+        let rows = converter.convert_columns(&keys.columns().iter().map(crate::zeros_in::zeroed).collect::<Vec<_>>())?; // (-0.0 and 0.0 are one group)
         let mut seen = std::collections::HashSet::new();
         let once = datafusion::arrow::array::BooleanArray::from((0..keys.num_rows()).map(|i| Some(seen.insert(rows.row(i).as_ref().to_vec()))).collect::<Vec<_>>());
         filter_record_batch(&keys, &once)?
@@ -2890,11 +2889,13 @@ pub(crate) async fn unfilled(lake: &Lake, entry: &str, v: &View) -> Result<bool>
     Ok(v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(entry, v)))).await?.is_none())
 }
 
-/// Lets go of the inline views (`inline`): a view was made, dropped or changed, so the next commit reads them again.
+/// Lets go of the inline views (`inline`): a view was made, dropped or changed, so the next commit reads them again, and
+/// the jobs that start from the views look at once (`jobs::records_changed`: a new view waited up to a second for its first run).
 pub fn forget(lake: &Lake) {
     if let Ok(k) = lake.state::<Kept>() {
         k.forget();
     }
+    crate::jobs::records_changed(lake, VIEWS.prefix);
 }
 
 impl Kept {

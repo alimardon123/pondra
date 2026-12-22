@@ -13,6 +13,7 @@ use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use crate::text::{items, listed, unquoted};
 
 /// What a field takes of its column.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,19 +39,8 @@ const WORDS: &str = "PARTITION BY: columns, each as it is, year, month, day or h
 
 impl Spec {
     pub fn parse(text: &str) -> Result<Spec> {
-        let (mut fields, mut depth, mut at) = (vec![], 0i32, 0);
-        for (i, c) in text.char_indices().chain([(text.len(), ',')]) {
-            match c {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                ',' if depth == 0 => {
-                    fields.push(field(text[at..i].trim())?);
-                    at = i + 1;
-                }
-                _ => {}
-            }
-        }
-        ensure!(!fields.is_empty() && depth == 0, "{WORDS}");
+        let fields = crate::text::items(text).into_iter().map(field).collect::<Result<Vec<_>>>()?;
+        ensure!(!fields.is_empty(), "{WORDS}");
         Ok(Spec { fields })
     }
 
@@ -90,9 +80,12 @@ impl Spec {
     }
 }
 
-/// `text` with its columns named by `name` (stored names to SQL's, or SQL's quoted where SQL needs it, as SHOW CREATE
-/// writes them), as written: `day(ts), bucket(16, id)`. A text that doesn't parse comes back as it is.
-pub fn renamed(text: &str, name: impl Fn(&str) -> String) -> String {
+/// `text` with its columns named by `name` (SQL's names to stored ones, or back), as `Spec::parse` reads it.
+pub fn renamed(text: &str, name: impl Fn(&str) -> String) -> String { written(text, |c| listed(&name(c))) }
+
+/// `text` with each column written as `name` writes it (`ident`: in quotes where SQL needs them, as SHOW CREATE writes it):
+/// `day(ts), bucket(16, id)`. A text that doesn't parse comes back as it is.
+pub fn written(text: &str, name: impl Fn(&str) -> String) -> String {
     match Spec::parse(text) {
         Ok(s) => s.fields.into_iter().map(|f| text_of(&Field { column: name(&f.column), ..f })).collect::<Vec<_>>().join(", "),
         Err(_) => text.to_string(),
@@ -100,19 +93,11 @@ pub fn renamed(text: &str, name: impl Fn(&str) -> String) -> String {
 }
 
 fn field(text: &str) -> Result<Field> {
-    // (a double-quoted name reads as SQL reads it: `"a""b"` is `a"b`; a lone quote, `x"`, is as it is)
-    let unquote = |c: &str| {
-        let c = c.trim();
-        match c.len() >= 2 && c.starts_with('"') && c.ends_with('"') {
-            true => c[1..c.len() - 1].replace("\"\"", "\""),
-            false => c.to_string(),
-        }
+    // (a call, or a column: a quoted name may hold a parenthesis)
+    let Some((name, rest)) = text.split_once('(').filter(|(name, _)| !name.contains('"')) else {
+        return Ok(Field { transform: Transform::Identity, column: unquoted(text) });
     };
-    let Some((name, rest)) = text.split_once('(') else {
-        ensure!(!text.is_empty(), "{WORDS}");
-        return Ok(Field { transform: Transform::Identity, column: unquote(text) });
-    };
-    let args: Vec<&str> = rest.strip_suffix(')').ok_or_else(|| anyhow!("{WORDS}"))?.split(',').map(str::trim).collect();
+    let args = items(rest.strip_suffix(')').ok_or_else(|| anyhow!("{WORDS}"))?);
     let width = |n: &str| n.parse::<u32>().ok().filter(|n| (1..=i32::MAX as u32).contains(n)).ok_or_else(|| anyhow!("{WORDS}: {n} is not a positive whole number"));
     let transform = match (name.trim().to_ascii_lowercase().as_str(), args.len()) {
         ("year", 1) => Transform::Time("year"),
@@ -123,7 +108,7 @@ fn field(text: &str) -> Result<Field> {
         ("truncate", 2) => Transform::Truncate(width(args[0])?),
         _ => bail!("{WORDS}: not {text}"),
     };
-    Ok(Field { transform, column: unquote(args[args.len() - 1]) })
+    Ok(Field { transform, column: unquoted(args[args.len() - 1]) })
 }
 
 pub fn text_of(f: &Field) -> String {
@@ -369,11 +354,20 @@ mod tests {
     #[test]
     fn renamed_reads_back_and_quoted_names_read_as_sql() {
         for raw in ["Region", "day(Ts)", "bucket(4, it's)", "truncate(3, a\"b)", "month(order)", "day(ts), id"] {
-            assert_eq!(Spec::parse(&renamed(raw, crate::kinds::ident)).unwrap(), Spec::parse(raw).unwrap(), "{raw}");
+            assert_eq!(Spec::parse(&written(raw, crate::kinds::ident)).unwrap(), Spec::parse(raw).unwrap(), "{raw}");
         }
-        assert_eq!(renamed("bucket(4, it's)", crate::kinds::ident), r#"bucket(4, "it's")"#);
+        assert_eq!(written("bucket(4, it's)", crate::kinds::ident), r#"bucket(4, "it's")"#);
         assert_eq!(Spec::parse(r#"bucket(4, "a""b")"#).unwrap().fields[0].column, r#"a"b"#);
         assert_eq!(Spec::parse("x\"").unwrap().fields[0].column, "x\"");
+        // (a name that holds a comma or a parenthesis, however it is stored)
+        for (raw, columns) in [(r#""Reg,ion", bucket(4, "Id, x")"#, ["Reg,ion", "Id, x"]), (r#"day("at (utc)"), "f(x)""#, ["at (utc)", "f(x)"])] {
+            let spec = Spec::parse(raw).unwrap();
+            assert_eq!(spec.columns(), columns, "{raw}");
+            assert_eq!(Spec::parse(&renamed(raw, |c| c.to_string())).unwrap(), spec, "{raw}");
+        }
+        for wrong in ["", " , ", "bucket(4, id", "day()", "f(x)"] {
+            assert!(Spec::parse(wrong).is_err(), "{wrong}");
+        }
     }
 
 }

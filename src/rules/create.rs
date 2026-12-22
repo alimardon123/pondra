@@ -379,18 +379,14 @@ pub fn identity_default(sequence: &str) -> String { format!("nextval('{}')", seq
 /// name (`inet`, held as its own storage: `column_types::stored`), or `varchar(n)` for a length (`VARCHAR(n)`, `CHARACTER VARYING(n)`, `NVARCHAR(n)`). An array of uuids is
 /// refused by name (a list's items aren't checked yet).
 pub fn sql_type(t: &ast::DataType) -> Result<Option<String>> {
-    use ast::{ArrayElemTypeDef as A, CharacterLength as L, DataType as D};
+    use ast::{ArrayElemTypeDef as A, DataType as D};
+    if let Some(n) = crate::text::length_of(t, false)? {
+        return Ok(Some(format!("varchar({n})")));
+    }
     match t {
         D::Uuid => Ok(Some("uuid".into())),
         D::JSON => Ok(Some("json".into())),
         D::JSONB => Ok(Some("jsonb".into())),
-        D::Varchar(Some(L::IntegerLength { length, .. }))
-        | D::CharacterVarying(Some(L::IntegerLength { length, .. }))
-        | D::CharVarying(Some(L::IntegerLength { length, .. }))
-        | D::Nvarchar(Some(L::IntegerLength { length, .. })) => match *length {
-            0 => Err(crate::codes::coded("22023", format!("{t}: a length is at least 1"))),
-            n => Ok(Some(format!("varchar({n})"))),
-        },
         // (a column type of the registry's by its name alone, INET: `column_types`)
         D::Custom(name, args) if args.is_empty() && name.0.len() == 1 => Ok(crate::column_types::named(&name.to_string().to_lowercase()).map(|t| t.name.to_string())),
         D::Array(A::AngleBracket(e) | A::SquareBracket(e, _) | A::Parenthesis(e)) if matches!(**e, D::Uuid) => {
@@ -677,14 +673,14 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
         return Err(crate::codes::coded("22023", format!("CREATE TABLE … WITH ({k} = …): tables take {}", OPTIONS.join(", ")))); // (invalid_parameter_value, as Postgres refuses an option it doesn't know)
     }
     let mut d = Declared { key, identity, not_null, defaults, checks, expect, options: opts, merge: BTreeMap::new(), constraints: vec![] };
-    d.merge = d.list("merge").unwrap_or_default().iter().filter_map(|m| m.rsplit_once(':')).map(|(c, f)| (c.into(), f.into())).collect(); // (the last `:`: a column's name may hold one, a function's never)
+    d.merge = d.list("merge").unwrap_or_default().iter().filter_map(|m| m.rsplit_once(':')).map(|(c, f)| (crate::text::unquoted(c), f.into())).collect(); // (the last `:`: a column's name may hold one, a function's never)
     d.constraints = constraints_of(c, &table, &links).map_err(definition)?;
     Ok(d)
 }
 
 impl Declared {
-    /// A WITH option as a list: its comma-separated items, trimmed, the empty ones left out.
-    pub fn list(&self, k: &str) -> Option<Vec<String>> { self.options.get(k).map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()) }
+    /// A WITH option as a list of names (`text::names`).
+    pub fn list(&self, k: &str) -> Option<Vec<String>> { self.options.get(k).map(|v| crate::text::names(v)) }
 
     /// Is the table keyed: its key is checked by a plain INSERT, and no MERGE combines its rows (`TableMeta::key_checked`).
     pub fn keyed(&self) -> bool { !self.key.is_empty() && self.merge.is_empty() }

@@ -414,7 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_is_made_shown_changed_renamed_and_dropped() -> Result<()> {
-        crate::auth::as_node(async move { // (the operator's statements, as `pondra sql` runs them: `auth::as_node`)
+        async move { // (the operator's statements, as `pondra sql` runs them)
             let lake = lake().await?;
             run(&lake, "CREATE CONNECTION drop_zone TYPE s3 WITH (url = 's3://bucket/incoming')").await.unwrap();
             let kept: Definition = lake.cat.get(&key("drop_zone")).await?.expect("kept");
@@ -462,7 +462,7 @@ mod tests {
             assert_eq!(code(run(&lake, "DROP CONNECTION landing").await).0, "42704");
             assert_eq!(run(&lake, "DROP CONNECTION IF EXISTS landing").await.unwrap()[0]["dropped"], false);
             Ok(())
-        })
+        }
         .await
     }
 
@@ -527,8 +527,7 @@ mod tests {
             let lake = lake.clone();
             async move {
                 let ana = crate::users::principal(&lake, "ana").await.unwrap();
-                let scope = ana.scope.clone();
-                crate::auth::WHO.scope(ana, async { crate::ext::through("cn://drop_zone/a.csv", privilege, &scope) }).await
+                crate::ext::through("cn://drop_zone/a.csv", privilege, &ana.scope)
             }
         };
         let e = may("READ").await.unwrap_err();

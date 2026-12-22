@@ -245,7 +245,7 @@ pub async fn view_write(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::r
         }
     }
     match spec.options.get("hive_types") {
-        Some(h) => _ = options.insert("partition_by".into(), crate::write::declared(h).await?.iter().map(|f| f.name().clone()).collect::<Vec<_>>().join(",")), // (its folders' keys: a folder a value)
+        Some(h) => _ = options.insert("partition_by".into(), crate::text::list_of(&crate::write::declared(h).await?.iter().map(|f| f.name().clone()).collect::<Vec<_>>())), // (its folders' keys: a folder a value)
         None => ensure!(spec.options.get("hive_partitioning").is_none_or(|v| v == "false"), "INSERT INTO {name}: its folders' keys aren't declared (CREATE EXTERNAL TABLE {name} (…, day DATE) … PARTITIONED BY (day))"),
     }
     Ok(Some((rows, folder, options)))
@@ -1538,7 +1538,7 @@ fn at_args(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<(String
     if !["version", "timestamp", "offset"].contains(&at.as_str()) || !p.consume_token(&Token::RArrow) {
         return None;
     }
-    let expr = crate::text::print(&p.parse_expr().ok()?);
+    let expr = crate::text::print(&crate::parsed::next_expression(p).ok()?);
     if !p.consume_token(&Token::RParen) {
         return None;
     }
@@ -1556,7 +1556,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
     }
     let invalid = |e: String| Some(crate::write::Stmt::Invalid(format!("COPY … TO 'url' (FORMAT parquet, …): {e}")));
     let (query, table) = match p.consume_token(&Token::LParen) {
-        true => match p.parse_query().and_then(|q| p.expect_token(&Token::RParen).map(|_| q)) {
+        true => match crate::parsed::next_query(p).and_then(|q| p.expect_token(&Token::RParen).map(|_| q)) {
             Ok(q) => (crate::text::print(&*q), None),
             Err(e) => return invalid(e.to_string()),
         },
@@ -1594,7 +1594,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
             options.insert("format".to_string(), f.value.to_lowercase());
         } else if p.parse_keywords(&[Keyword::PARTITIONED, Keyword::BY]) {
             match p.expect_token(&Token::LParen).and_then(|_| p.parse_comma_separated(|p| p.parse_identifier())).and_then(|l| p.expect_token(&Token::RParen).map(|_| l)) {
-                Ok(l) => _ = options.insert("partition_by".to_string(), l.iter().map(crate::text::ident).collect::<Vec<_>>().join(",")),
+                Ok(l) => _ = options.insert("partition_by".to_string(), crate::text::list_of(&l.iter().map(crate::text::ident).collect::<Vec<_>>())),
                 Err(e) => return invalid(e.to_string()),
             }
         } else if p.parse_keyword(Keyword::OPTIONS) {
@@ -1623,7 +1623,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
             let v = match p.peek_token().token {
                 Token::Comma | Token::RParen => "true".to_string(),
                 Token::LParen => match p.expect_token(&Token::LParen).and_then(|_| p.parse_comma_separated(|p| p.parse_identifier())).and_then(|l| p.expect_token(&Token::RParen).map(|_| l)) {
-                    Ok(l) => l.iter().map(|i| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() }).collect::<Vec<_>>().join(","), // (as SQL reads names)
+                    Ok(l) => crate::text::list_of(&l.iter().map(crate::text::ident).collect::<Vec<_>>()), // (as SQL reads names)
                     Err(e) => return invalid(e.to_string()),
                 },
                 _ => match p.next_token().token {
@@ -1672,7 +1672,7 @@ fn copy_into_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Op
         return invalid("FROM is missing".into());
     }
     let from = if p.consume_token(&Token::LParen) {
-        match p.parse_query().and_then(|q| p.expect_token(&Token::RParen).map(|_| q)) {
+        match crate::parsed::next_query(p).and_then(|q| p.expect_token(&Token::RParen).map(|_| q)) {
             Ok(q) => Source::Query(crate::text::print(&*q)), // (`text::print`: its values' `''` and `\'` read back as written)
             Err(e) => return invalid(e.to_string()),
         }
@@ -2197,15 +2197,12 @@ mod tests {
         Ok(())
     }
 
-    /// `said` names no caller, so it words an error as for one not shown code, whoever the task runs as: a routine's
-    /// quoted line is cut even for an admin's task (S27, M8). A door that knows its caller words it with `codes::told`.
-    #[tokio::test]
-    async fn said_fails_closed_whoever_the_task_runs_as() {
-        let e = || anyhow::anyhow!("ZeroDivisionError: division by zero\n  line 2: total = rate / 0");
-        let admin = crate::auth::Principal::of(crate::auth::Role::Admin);
-        assert!(admin.scope.shows_code(), "an admin is shown code");
-        assert_eq!(crate::auth::WHO.scope(admin, async { said(&e()) }).await, "ZeroDivisionError: division by zero\n  line 2");
-        assert_eq!(said(&e()), "ZeroDivisionError: division by zero\n  line 2");
+    /// `said` names no caller, so it words an error as for one not shown code: a routine's quoted line is cut (S27, M8). A
+    /// door that knows its caller words it with `codes::told`.
+    #[test]
+    fn said_fails_closed() {
+        let e = anyhow::anyhow!("ZeroDivisionError: division by zero\n  line 2: total = rate / 0");
+        assert_eq!(said(&e), "ZeroDivisionError: division by zero\n  line 2");
     }
 
     /// A bucket's KMS key (`KMS_KEY_ID`, DuckDB's name, beside `REGION`) encrypts each object written with it: the
@@ -2266,6 +2263,17 @@ mod tests {
         assert_eq!(b.get_config_value(&key("aws_sse_kms_key_id")).as_deref(), Some(lakes));
         let none = crate::store::with_kms(AmazonS3Builder::new(), None);
         assert_eq!(none.get_config_value(&key("aws_sse_kms_key_id")), None);
+    }
+
+    /// COPY's folders, as either wording lists them, keep a column's name that holds a comma (12-22: cut in two).
+    #[test]
+    fn a_copys_partition_columns_are_the_names_written() {
+        for by in [r#"(FORMAT parquet, PARTITION_BY ("Reg,ion (EU)", Day))"#, r#"STORED AS parquet PARTITIONED BY ("Reg,ion (EU)", Day)"#] {
+            match crate::write::parse(&format!("COPY t TO 's3://b/out/' {by}")) {
+                Some(crate::write::Stmt::CopyTo(_, _, options)) => assert_eq!(crate::text::names(&options["partition_by"]), ["Reg,ion (EU)", "day"], "{by}"),
+                _ => panic!("{by}: not a COPY to a file"),
+            }
+        }
     }
 
     #[test]
@@ -2423,17 +2431,13 @@ mod tests {
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let stage = format!("{}/stage", lake.url.trim_end_matches('/'));
         let ali = crate::auth::Principal { name: "ali".into(), role: crate::auth::Role::Write, scope: crate::rights::Scope::everything(), door: "http", from: None, client_name: None, operator: false, epoch: 0, until: None, reads: false, provider: None }.asking();
-        let scope = ali.scope.clone();
+        let scope = ali.scope;
         assert!(!own_stage(&lake, &format!("{stage}/616c69/j1/*.parquet"), &crate::rights::Scope::nothing()), "with no sign-in, none");
-        crate::auth::WHO
-            .scope(ali, async {
-                assert!(own_stage(&lake, &format!("{stage}/616c69/j1/*.parquet"), &scope), "the caller's own staged rows");
-                assert!(!own_stage(&lake, &format!("{stage}/626f62/j1/*.parquet"), &scope), "another user's slug");
-                assert!(!own_stage(&lake, &format!("{stage}/616c69/%2E%2E/%2E%2E/files/x.parquet"), &scope), "an escaped .. reaches past the slug");
-                assert!(!own_stage(&lake, &format!("{stage}/616c69/../../files/x.parquet"), &scope), "a plain .. reaches past the slug");
-                assert!(!own_file(&lake, &format!("{stage}/616c69/j1/*.parquet")), "not the lake's files");
-            })
-            .await;
+        assert!(own_stage(&lake, &format!("{stage}/616c69/j1/*.parquet"), &scope), "the caller's own staged rows");
+        assert!(!own_stage(&lake, &format!("{stage}/626f62/j1/*.parquet"), &scope), "another user's slug");
+        assert!(!own_stage(&lake, &format!("{stage}/616c69/%2E%2E/%2E%2E/files/x.parquet"), &scope), "an escaped .. reaches past the slug");
+        assert!(!own_stage(&lake, &format!("{stage}/616c69/../../files/x.parquet"), &scope), "a plain .. reaches past the slug");
+        assert!(!own_file(&lake, &format!("{stage}/616c69/j1/*.parquet")), "not the lake's files");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

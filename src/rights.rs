@@ -425,7 +425,7 @@ struct Asker {
     name: String,
     role: Role,         // (its role: Admin with a whole scope is a superuser's, `Scope::superuser`; `Scope::writer`)
     door: &'static str, // (which door it came in by: `Scope::on_postgres`)
-    reads: bool,        // (it asked at a door that reads only: `Scope::reads_only_door`, `auth::reading`)
+    reads: bool,        // (it asked at a door that reads only: `Scope::reads_only_door`, `Principal::reading`)
     roles: Vec<String>, // (its roles, direct and inherited, sorted: a filter's `current_roles()`, `row_filter::Reader`)
     operator: bool,     // (whoever runs the nodes: `Principal::operator`, `Scope::operator`)
 }
@@ -458,26 +458,13 @@ impl Asking {
     pub fn scope(&self) -> Scope { self.0.read().unwrap().clone().unwrap_or_else(Scope::nothing) }
 }
 
-/// The scope of the request being served: its principal's (`Principal::scope`), or the node's own work's (`auth::as_node`:
-/// `Principal::node`'s, whole). Work with neither sees nothing (M8): work a request started and lost its caller on the way
-/// (spawned without `auth::carried`) reads no table and lists none.
-/// (Test-only now: no code reads the request's scope from here; the doors pass theirs.)
-#[cfg(test)]
-pub fn scope() -> Scope {
-    match crate::auth::current() {
-        Some(p) => p.scope,
-        None if crate::auth::node_work() => crate::auth::Principal::node().scope,
-        None => Scope::nothing(),
-    }
-}
-
 impl Scope {
     /// Everything, this lake's and the lakes attached to it: a token's, a superuser's, an open node's, and the node's own
     /// work's (`auth::Principal::node`). `tools/scope_check.py` counts where one is made.
     pub fn everything() -> Scope { Scope { access: None, asker: None, key: None, writing: None } }
 
-    /// Nothing: no table, column, name or code. Whoever isn't signed in (`Principal::of(Role::None)`), and work with no
-    /// caller that isn't the node's own (`scope`).
+    /// Nothing: no table, column, name or code. Whoever isn't signed in (`Principal::of(Role::None)`), and a session planned
+    /// for no one (`Asking::scope`).
     pub fn nothing() -> Scope { Scope { access: Some(std::sync::Arc::new(Default::default())), asker: None, key: None, writing: None } }
 
     /// What a user who isn't a superuser may see: what `access` grants it (`users::principal_with` makes it once, as the
@@ -485,7 +472,7 @@ impl Scope {
     pub fn granted(access: std::sync::Arc<crate::users::Access>) -> Scope { Scope { access: Some(access), asker: None, key: None, writing: None } }
 
     /// The scope a planning session was made for (`query::session_for`): the session carries it to everything planned in it
-    /// (a `SessionConfig` extension), so no planning reads the task's caller. A session made without one sees nothing: it
+    /// (a `SessionConfig` extension). A session made without one sees nothing: it
     /// never falls back to whole (M8 piece 3).
     pub fn of_session(config: &datafusion::prelude::SessionConfig) -> Scope {
         config.get_extension::<Scope>().map_or_else(Scope::nothing, |s| (*s).clone())
@@ -550,13 +537,13 @@ impl Scope {
 
     /// Who asks, as `current_user` says it: its principal's name, or `pondra` for the node's own work, no one, or a scope
     /// made without a principal (`auth::user_named`, as a write's author is stamped).
-    pub fn user(&self) -> String { self.asker.as_ref().map_or_else(|| "pondra".into(), |a| crate::auth::user_named(&a.name, a.door)) }
+    pub fn user(&self) -> String { self.asker.as_ref().map_or_else(|| crate::auth::NODE_USER.into(), |a| crate::auth::user_named(&a.name, a.door)) }
 
     /// Whom it is for, as one string: an answer kept for it is read back only by a scope for the same (`pages.rs`), its
     /// principal's name, role and whether it runs the nodes; `node` for a scope made without a principal (the node's own work's).
     pub fn holder(&self) -> String { self.asker.as_ref().map_or_else(|| "node".into(), |a| format!("{}|{:?}|{}", a.name, a.role, a.operator)) }
 
-    /// Did whom it is for ask at a door that reads only (`auth::reading`: MCP's query tool, a Flight ticket), so nothing it runs
+    /// Did whom it is for ask at a door that reads only (`Principal::reading`: MCP's query tool, a Flight ticket), so nothing it runs
     /// moves a sequence. False without an asker.
     pub fn reads_only_door(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.reads) }
 
@@ -1023,31 +1010,19 @@ mod tests {
         assert!(!words.contains("card"), "{words}");
     }
 
-    /// What work with no caller sees: nothing (11-08 audit M8), as it may do nothing. No table, column or name, no code,
-    /// and no answer kept under a whole scope's key. The node's own work (`as_node`) sees everything, as
-    /// `Principal::node`; so does a token, and whoever isn't signed in sees nothing.
-    #[tokio::test]
-    async fn work_with_no_caller_sees_nothing() {
-        use crate::auth::{as_node, WHO};
+    /// Whoever isn't signed in sees nothing (11-08 audit M8), as it may do nothing: no table, column or name, no code, and no
+    /// answer kept under a whole scope's key; nor does a session planned for no one. The node's own work sees everything, and
+    /// so does a token.
+    #[test]
+    fn no_one_sees_nothing() {
         let sees = |s: &Scope| (s.whole(), s.sees(Object::Table("t")), s.columns("t").is_some(), s.reads("t", ["a"].into_iter()), s.shows_code(), s.key().is_empty());
         let nothing = (false, false, false, false, false, false);
         let everything = (true, true, true, true, true, true);
-        assert_eq!(sees(&scope()), nothing, "no caller, not the node's own work");
-        assert_eq!(sees(&tokio::spawn(async { scope() }).await.unwrap()), nothing);
-        assert_eq!(sees(&as_node(async { scope() }).await), everything);
-        assert_eq!(sees(&Principal::node().scope), everything);
-        assert_eq!(sees(&WHO.scope(Principal::token(Role::Read), async { scope() }).await), everything);
         assert_eq!(sees(&Principal::of(Role::None).scope), nothing, "nobody signed in");
+        assert_eq!(sees(&Asking::default().scope()), nothing, "a session planned for no one");
+        assert_eq!(sees(&Principal::node().scope), everything);
+        assert_eq!(sees(&Principal::token(Role::Read).scope), everything);
         assert!(Principal::of(Role::Read).scope.whole() && Principal::of(Role::Admin).scope.whole());
-        let ann = Principal { name: "ann".into(), scope: Scope::granted(Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("t".into()), columns: vec![], rows: None }]))), ..Principal::of(Role::Read) };
-        let node = crate::node_state::NodeState::unhosted();
-        let (here, spawned, carried) = WHO
-            .scope(ann, async { (scope(), node.tasks.aside(crate::auth::Door, async { scope() }).await.unwrap(), node.tasks.aside(crate::auth::caller(), async { scope() }).await.unwrap()) })
-            .await;
-        assert_eq!((sees(&here).1, sees(&spawned).1), (true, false), "a task spawned without its caller sees nothing of its caller's");
-        assert_eq!((sees(&carried).1, sees(&carried).0), (true, false), "a task spawned as its caller sees what its caller does, no more");
-        let ours = node.tasks.spawn_node(crate::spawns::Vital::Own, async { scope() }).await.unwrap();
-        assert_eq!(sees(&ours), everything, "the node's own task sees everything");
     }
 
     /// An answer is kept under what its scope holds (`Scope::key`): the same grants and names in any order are one key;
@@ -1203,7 +1178,7 @@ mod tests {
         assert!(Scope::of_session(ctx.state().config()).writer(), "and planning reads the session's");
     }
 
-    /// A reading door's principal marks its scope, as it marks the caller (`auth::reading`).
+    /// A reading door's principal marks its scope (`Principal::reading`).
     #[test]
     fn a_reading_door_marks_the_scope() {
         assert!(!Principal::of(Role::Read).scope.reads_only_door());
@@ -1236,7 +1211,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn what_a_scope_costs() -> anyhow::Result<()> {
-        crate::auth::as_node(async move {
+        async move {
             let dir = std::env::temp_dir().join(format!("pondra-scope-costs-{}", uuid::Uuid::new_v4()));
             let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             const N: u32 = 4000;
@@ -1250,7 +1225,7 @@ mod tests {
             println!("onto, a lake.session()'s sequences told: {ns:.0} ns each");
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
-        })
+        }
         .await
     }
 }

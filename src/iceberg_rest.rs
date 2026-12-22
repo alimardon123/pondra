@@ -616,9 +616,9 @@ fn create_sql(name: &str, asked: &Value) -> Result<String> {
     match spec.as_slice() {
         [] => {}
         [f] => {
-            let col = by_id(&f["source-id"])?;
+            let col = crate::text::listed(by_id(&f["source-id"])?); // (as an option's list writes a name: `text::names`)
             let by = match f["transform"].as_str().unwrap_or("identity") {
-                "identity" => col.to_string(),
+                "identity" => col,
                 t @ ("year" | "month" | "day" | "hour") => format!("{t}({col})"),
                 t => bail!("a partition by {t}: Pondra's tables partition by a column, or the year, month, day or hour of one"),
             };
@@ -631,9 +631,9 @@ fn create_sql(name: &str, asked: &Value) -> Result<String> {
         let mut cols = vec![];
         for f in &order {
             anyhow::ensure!(f["transform"].as_str().unwrap_or("identity") == "identity" && f["direction"].as_str().unwrap_or("asc") == "asc", "a write order by {} {}: Pondra's tables sort by columns, ascending (cluster_by)", f["transform"], f["direction"]);
-            cols.push(by_id(&f["source-id"])?);
+            cols.push(by_id(&f["source-id"])?.to_string());
         }
-        options.push(format!("cluster_by = {}", crate::text::plain_lit(&cols.join(","))));
+        options.push(format!("cluster_by = {}", crate::text::plain_lit(&crate::text::list_of(&cols))));
     }
     // (Pondra's own format, published as Iceberg, whatever the schema's default: the engine asks the catalog for an Iceberg
     // table, which a Pondra table published so is, its key too; an own table takes neither key nor publish, audit 12-13 M3)
@@ -717,9 +717,9 @@ fn order_sql(name: &str, meta: &Value, updates: &[Value]) -> Result<Option<Strin
     for f in order["fields"].as_array().into_iter().flatten() {
         anyhow::ensure!(f["transform"].as_str().unwrap_or("identity") == "identity" && f["direction"].as_str().unwrap_or("asc") == "asc", "a write order by {} {}: Pondra's tables sort by columns, ascending (cluster_by)", f["transform"], f["direction"]);
         let col = current["fields"].as_array().into_iter().flatten().find(|c| c["id"] == f["source-id"]).and_then(|c| c["name"].as_str()).with_context(|| format!("no field {} in the schema", f["source-id"]))?;
-        cols.push(col);
+        cols.push(col.to_string());
     }
-    Ok(Some(format!("ALTER TABLE {name} SET (cluster_by = {})", crate::text::plain_lit(&cols.join(",")))))
+    Ok(Some(format!("ALTER TABLE {name} SET (cluster_by = {})", crate::text::plain_lit(&crate::text::list_of(&cols)))))
 }
 
 /// A commit that changes the schema (`add-schema` and `set-current-schema`, no snapshot: PyIceberg's
@@ -1150,7 +1150,7 @@ mod tests {
         let set = |id: i64| serde_json::json!({"action": "set-default-sort-order", "sort-order-id": id});
         let order = |updates: Vec<serde_json::Value>| super::order_sql("t", &meta, &updates);
         assert_eq!(order(vec![add(2, vec![field(1, "asc")]), set(-1)]).unwrap().as_deref(), Some("ALTER TABLE t SET (cluster_by = 'id')"));
-        assert_eq!(order(vec![add(2, vec![field(1, "asc"), field(3, "asc")]), set(-1)]).unwrap().as_deref(), Some("ALTER TABLE t SET (cluster_by = 'id,b')"));
+        assert_eq!(order(vec![add(2, vec![field(1, "asc"), field(3, "asc")]), set(-1)]).unwrap().as_deref(), Some("ALTER TABLE t SET (cluster_by = 'id, b')"));
         assert_eq!(order(vec![add(2, vec![]), set(-1)]).unwrap().as_deref(), Some("ALTER TABLE t SET (cluster_by = '')"));
         assert_eq!(order(vec![set(1)]).unwrap().as_deref(), Some("ALTER TABLE t SET (cluster_by = 'ts')"));
         assert_eq!(order(vec![add(2, vec![field(1, "asc")])]).unwrap(), None, "none made default: no statement");
@@ -1164,7 +1164,7 @@ mod tests {
     fn a_columns_quote_is_kept_in_the_tables_options() {
         let asked = serde_json::json!({"schema": {"fields": [{"id": 1, "name": "it's", "type": "date"}, {"id": 2, "name": "a\"b", "type": "long"}]},
             "partition-spec": {"fields": [{"source-id": 1, "transform": "day"}]}, "write-order": {"fields": [{"source-id": 1}, {"source-id": 2}]}});
-        assert_eq!(super::create_sql("t", &asked).unwrap(), r#"CREATE TABLE t ("it's" DATE, "a""b" BIGINT) USING pondra WITH (publish = 'iceberg', partition_by = 'day(it''s)', cluster_by = 'it''s,a"b')"#);
+        assert_eq!(super::create_sql("t", &asked).unwrap(), r#"CREATE TABLE t ("it's" DATE, "a""b" BIGINT) USING pondra WITH (publish = 'iceberg', partition_by = 'day(it''s)', cluster_by = 'it''s, "a""b"')"#);
         let meta = serde_json::json!({"current-schema-id": 0, "schemas": [{"schema-id": 0, "fields": [{"id": 1, "name": "it's"}]}]});
         let updates = [serde_json::json!({"action": "add-sort-order", "sort-order": {"order-id": 1, "fields": [{"transform": "identity", "source-id": 1, "direction": "asc"}]}}),
             serde_json::json!({"action": "set-default-sort-order", "sort-order-id": -1})];

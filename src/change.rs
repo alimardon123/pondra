@@ -67,13 +67,35 @@ enum Action {
 }
 
 impl Merge {
-    /// What it writes from, for column lineage (`column_lineage::write_of`): an upsert's query and the columns it names
-    /// (none: the table's in order); a MERGE's source read whole, its columns going to the target's of the same name.
-    pub(crate) fn fed_from(&self) -> (String, Option<Vec<String>>) {
-        match &self.upsert {
-            Some(u) => (u.query.clone(), Some(u.columns.clone())),
-            None => (format!("SELECT * FROM {}", self.source), None),
+    /// What it fills its target's columns from, for column lineage (`column_lineage::writes_of`): an upsert's query and what
+    /// its DO UPDATE sets; and each value a MERGE's clause sets or inserts, over the rows that clause reads.
+    pub(crate) fn fed_from(&self) -> Vec<crate::column_lineage::Write> {
+        use crate::column_lineage::Write;
+        let mine = format!("{} AS {}", crate::text::sql_name(&self.target), crate::text::quoted(&self.alias));
+        let sets = |set: &[(String, String)], from: &str| {
+            let (into, values): (Vec<String>, Vec<String>) = set.iter().cloned().unzip();
+            Write::of_values(&self.target, &into, &values, from, &[&self.alias, "excluded"])
+        };
+        if let Some(u) = &self.upsert {
+            let rows = crate::text::mentions(&u.query, "from").then(|| Write { target: self.target.clone(), query: u.query.clone(), into: u.columns.clone() });
+            let named = match u.columns.is_empty() {
+                true => String::new(),
+                false => format!("({})", u.columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", ")),
+            };
+            // (rows of VALUES come from no column: one says their types, and the statement is known by it, however many it has)
+            let one = match (&rows, crate::rules::rows::values_of(&u.parsed).and_then(|v| v.rows.first())) {
+                (None, Some(row)) => format!("VALUES ({})", row.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
+                _ => u.query.clone(),
+            };
+            let updated = u.update.as_ref().and_then(|(set, _)| sets(set, &format!("{mine} CROSS JOIN ({one}) AS excluded{named}")));
+            return rows.into_iter().chain(updated).collect();
         }
+        self.clauses.iter().filter_map(|c| match (&c.action, c.kind) {
+            (Action::Update(set), Kind::NotMatchedBySource) => sets(set, &mine),
+            (Action::Update(set), _) => sets(set, &format!("{mine} CROSS JOIN {}", self.source)),
+            (Action::Insert(columns, values), _) => Write::of_values(&self.target, columns, values, &self.source, &[]),
+            (Action::Delete, _) => None,
+        }).collect()
     }
 
     /// The columns an INSERT … ON CONFLICT is on, when it is one (`Upsert::on`): its conflict target, whose values the rows it
@@ -281,13 +303,12 @@ fn same_name(a: &ast::Ident, b: &ast::Ident) -> bool {
 /// they are (`semi`: a DELETE's, which a row matching two source rows doesn't refuse); `sql`: the
 /// statement as written, which the leader parses again.
 pub fn merge_from(target: &ast::TableFactor, source: &ast::TableFactor, cond: Option<&ast::Expr>, action: &str, semi: bool, sql: String) -> Option<Merge> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     // (each part as `text::print` writes it: sqlparser's own print keeps a value's `''` and `\'` as they are, which this
     // parse reads as another value, or as the string's end and more SQL)
     let on = cond.map_or("true".to_string(), crate::text::print);
     let (target, source) = (crate::text::print(target), crate::text::print(source));
     let merge = format!("MERGE INTO {target} USING {source} ON {on} WHEN MATCHED THEN {action}");
-    let ast::Statement::Merge(m) = Parser::parse_sql(&GenericDialect {}, &merge).ok()?.pop()? else { return None };
+    let ast::Statement::Merge(m) = crate::parsed::once(&merge).ok()?.pop()? else { return None };
     Some(Merge { sql, semi, ..merge_of(&m)? })
 }
 
@@ -470,8 +491,7 @@ impl Merge {
 
 /// A SQL expression read back from its text (a MERGE's ON and its insert values are kept as text).
 fn expr(text: &str) -> Option<ast::Expr> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    Parser::new(&GenericDialect {}).try_with_sql(text).ok()?.parse_expr().ok()
+    crate::parsed::expression(text).ok()
 }
 
 /// Is a value one that can't fail (a column, a literal, NULL): no CASE need take it (`one_pass`)?
@@ -1162,8 +1182,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
 /// table function's), which is read unwrapped. (Every source is wrapped, or a WHEN of its columns is worked out under the join
 /// on rows the join leaves out: `10 / src.d` on a matched row's 0, 12-01 audit M1.)
 fn read_as(source: &str) -> Option<String> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let ast::Statement::Query(query) = Parser::parse_sql(&GenericDialect {}, &format!("SELECT 1 FROM {source}")).ok()?.pop()? else { return None };
+    let ast::Statement::Query(query) = crate::parsed::once(&format!("SELECT 1 FROM {source}")).ok()?.pop()? else { return None };
     let ast::SetExpr::Select(select) = *query.body else { return None };
     match &select.from.first()?.relation {
         ast::TableFactor::Table { alias: Some(a), args: None, .. } | ast::TableFactor::Derived { alias: Some(a), .. } => Some(a.name.to_string()),
@@ -1462,7 +1481,7 @@ pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<
 /// `txn::write_changes`.
 pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<Outcome> {
     loop {
-        match queue_defining(lake, seq, pending, defined, puts, deletes).await?.await? {
+        match queue_defining(lake, seq, pending, defined, puts, deletes).await?.outcome().await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: pack again)
             o => return Ok(o),
         }
@@ -1472,12 +1491,12 @@ pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], d
 /// `submit_defining`'s flush, packed and queued in the log: its outcome is to be waited for (a transaction's commit in its turn
 /// of the lake's lock, `txn::write_changes`).
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-pub fn queue_defining<'a>(lake: &'a Lake, seq: &'a Sequencer, pending: &'a [Append], defined: &'a [(String, Arc<TableMeta>)], puts: &'a [(String, Vec<u8>)], deletes: &'a [String]) -> futures::future::BoxFuture<'a, Result<tokio::sync::oneshot::Receiver<Outcome>>> {
+pub fn queue_defining<'a>(lake: &'a Lake, seq: &'a Sequencer, pending: &'a [Append], defined: &'a [(String, Arc<TableMeta>)], puts: &'a [(String, Vec<u8>)], deletes: &'a [String]) -> futures::future::BoxFuture<'a, Result<crate::log::Queued>> {
     Box::pin(queue_defining_body(lake, seq, pending, defined, puts, deletes))
 }
 
 /// `queue_defining`'s body, as its box polls it.
-async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<tokio::sync::oneshot::Receiver<Outcome>> {
+async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<crate::log::Queued> {
     // (its rows met the UNIQUE constraints: `appends`. A write to a table GROUP BY views join holds their sources' appends
     // before it is packed, M18b2)
     let hold = crate::views::holding(lake, seq, pending).await?;
@@ -1532,14 +1551,8 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     // (the table's rows a plain INSERT or a by-position MERGE put by its node's order carry it, for the leader: `log::placed_for`)
     let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), rules: None, also: vec![], followed: None };
     let mut pending = vec![];
-    // (a keyed table's change hands its views the rows it replaces only once views that take them back follow it, `taken_back`)
-    if old.is_some() && (meta.key.is_empty() || meta.taken_back) {
-        if meta.key.is_empty() {
-            companion(lake, table, meta).await?;
-        }
-        for (view, vmeta) in crate::views::row_views(lake, table).await? {
-            companion(lake, &view, &vmeta).await?; // (its rows of the old ones go there: `views::derive`)
-        }
+    if old.is_some() {
+        companions(lake, table, meta).await?;
     }
     let mut taken = None; // (a keyed table that views kept from each change follow: the rows its change found, for `Append::followed`)
     if meta.key.is_empty() {
@@ -1718,6 +1731,23 @@ pub async fn companion(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()>
     lake.cat.commit(vec![(table_key(&sys::deleted(table)), json(&deleted)), (table_key(table), json(&changed))], &[]).await
 }
 
+/// The tables a change that takes rows of `table` away puts them in, made if they aren't there yet (`companion`): its own
+/// `$deleted` (an append table's), and each row view's of it, whose rows of the old ones go there (`views::derive`). A keyed
+/// table's change hands its views the rows it replaces only once views that take them back follow it (`taken_back`).
+/// Each marks the entry of the table it is made for, in a commit of its own: a commit that writes one of those entries again
+/// asks this before it reads them (`txn::write_changes_in`).
+pub(crate) async fn companions(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
+    if meta.key.is_empty() {
+        companion(lake, table, meta).await?;
+    } else if !meta.taken_back {
+        return Ok(());
+    }
+    for (view, vmeta) in crate::views::row_views(lake, table).await? {
+        companion(lake, &view, &vmeta).await?;
+    }
+    Ok(())
+}
+
 /// The old rows as `{t}$deleted` holds them: `_version` renamed `_old_version`.
 pub fn as_deleted(b: &RecordBatch) -> Result<RecordBatch> {
     let fields = b.schema().fields().iter().map(|f| match f.name() == crate::text::VERSION {
@@ -1869,10 +1899,10 @@ pub type Sent = Vec<(String, String)>;
 /// can't — another lake's table or view, a file or table function here, this session's temporary
 /// tables — read here and sent with it, as `__sent_1`, … (under the name the statement gave it).
 pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str, sql: &str, files: bool, scope: &crate::rights::Scope) -> Result<(String, Sent)> {
-    use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
+    use datafusion::sql::sqlparser::ast::*;
     use std::collections::{HashMap, HashSet};
     use std::ops::ControlFlow;
-    let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let mut stmts = crate::parsed::once(sql)?;
     struct Seen {
         ctes: HashSet<String>,
         tables: Vec<(String, ObjectName, bool)>, // (key, name, a file or a function's rows)

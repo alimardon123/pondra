@@ -15,6 +15,7 @@ column base
 dialect base
 env base
 grouping base
+balanced base
 lifecycle base
 machine base
 clock base
@@ -115,6 +116,7 @@ authored engine
 avg engine
 hll engine
 quantile_sketch engine
+held_states engine
 branch engine
 backup engine
 memory engine  # (a lake in memory moving out: ALTER DATABASE … SET LOCATION's copy and settle; the host only stops and starts the node)
@@ -190,11 +192,12 @@ columnar base
 interval_math base
 join_using engine
 meant engine
-named_windows engine
 pg_arrays engine
 pg_matches engine
 pg_numbers engine
 row_values engine
+shown engine
+one_report engine
 index engine
 intervals engine
 interval_text engine
@@ -232,6 +235,9 @@ morsels engine
 multiply engine
 once engine
 one_row engine
+true_keys engine
+true_orders engine
+whole_windows engine
 oom engine
 checked engine
 optimize engine

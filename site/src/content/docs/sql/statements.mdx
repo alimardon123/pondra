@@ -26,8 +26,8 @@ Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an e
 |---|---|---|
 | `TINYINT`, `SMALLINT`, `INT`, `BIGINT` | `INT1`, `SHORT`, `LONG` | 8, 16, 32 and 64-bit integers |
 | `TINYINT UNSIGNED`, …, `BIGINT UNSIGNED` | `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | integers of no sign |
-| `REAL`, `DOUBLE` | | 32 and 64-bit floating point |
-| `DECIMAL(p, s)` | | exact numbers; `0.07` in SQL is a decimal |
+| `REAL`, `DOUBLE` | `FLOAT`, `FLOAT(24)` and below; `FLOAT(25)` to `FLOAT(53)` | 32 and 64-bit floating point |
+| `DECIMAL(p, s)` | `NUMERIC(p, s)` | exact numbers of `p` digits (at most 38), `s` of them decimals; `0.07` in SQL is a decimal. With no `(p, s)` it is `DECIMAL(38, 10)`: a value of more decimals is rounded to 10, so name the scale where they count |
 | `VARCHAR` | `TEXT`, `STRING`, `BPCHAR` | text |
 | `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters |
 | `UUID` | | a uuid, kept as text written one way: lower case with hyphens |
@@ -183,7 +183,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `DESCRIBE t`, `SHOW TABLES`, `SHOW ALL TABLES`, `SHOW COLUMNS FROM t` | what the lake holds: SHOW TABLES the current schema's tables and views and the session's temporary ones, SHOW ALL TABLES every schema's with their columns |
 | `SHOW VIEWS`, `SHOW MATERIALIZED VIEWS [LIKE 'p%']`, `SELECT … FROM pondra.tables` | each table and view with its kind (see [system tables](/pondra/sql/system-tables/#tables-and-views)) |
 | `SHOW SCHEMAS`, `SHOW DATABASES`, `SHOW SECRETS`, `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS` (each `[LIKE 'p%']`) | the schemas, the lakes a query can name, the secrets (never their values), users, roles and grants |
-| `SELECT … FROM 'file.parquet'` | a file or URL as a table (see [names](/pondra/reference/names/)) |
+| `SELECT … FROM 'file.parquet'` | a file or URL as a table (see [names](/pondra/reference/names/)). Without an `AS` it goes by its own name up to the first dot, as in DuckDB: `FROM 'orders.csv' JOIN 'lines.csv' ON orders.id = lines.id`; `read_csv(…)` goes by `read_csv` |
 | `SELECT … FROM spark_sql('SELECT …')` | a query in Spark SQL's grammar, with Spark's functions (PySpark's `spark.sql` sends this) |
 
 ```sql
@@ -298,6 +298,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `'a_b' LIKE 'a\_b'` | true: a backslash escapes | false: no escape unless `ESCAPE` gives one | true, Postgres's |
 | `substring('abcdef', -1, 3)` | `'a'`: the positions before the text count | `'f'`: from the end | `'a'`, Postgres's |
 | `split_part(s, ',', 0)` | refused | `''` | refused (`22023`), Postgres's |
+| `CAST('abcdef' AS VARCHAR(3))` | `'abc'`: cut to its length | `'abcdef'` | `'abc'`, Postgres's. `CHAR(n)` is cut too, with no blanks added; a `CHAR` with no length isn't cut |
 | `x SIMILAR TO 'a%'` | the whole text against SQL's pattern (`%`, `_`, `.` literal) | a regular expression | Postgres's |
 | `CAST(0.1 AS REAL) = 0.1` | false: compared as `DOUBLE`s | true: compared as `FLOAT`s | false, Postgres's. Where a `REAL` and a `DECIMAL` become one value (`coalesce`, `CASE`, `UNION`, a list, `VALUES`) it is a `REAL` in all three |
 | `CAST(INTERVAL '1 year 2 months' AS VARCHAR)`, `CAST(INTERVAL '-1 day' AS VARCHAR)` | `'1 year 2 mons'`, `'-1 days'` | `'1 year 2 months'`, `'-1 day'` | Postgres's |
@@ -791,6 +792,8 @@ one script's (statements sent together over HTTP).
     SQL its clients' drivers write. A pooler's reset (`RESET ALL`, or PgBouncer's `DISCARD ALL`) gives it back, so
     the next client of a pooled connection reads Pondra's SQL.
 - `datafusion.sql_parser.dialect = 'duckdb'` takes DuckDB's `STRUCT(a INT)` in `CREATE TABLE`.
+  A dialect set this way changes which words are read, not how operators group: `4 | 5 & 3` is `(4 | 5) & 3`, as in
+  Postgres and DuckDB, under `'mysql'` too.
 - A prepared statement can be a query or a write. `EXECUTE` puts its values where `$1`, `$2`, …
   were, each cast to the type `PREPARE` gave, and runs it as if it were sent.
 - `PREPARE` and [`EXECUTE IMMEDIATE`](#scripts) both bind values as `$1`, `$2`, …, never pasted into

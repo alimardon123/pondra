@@ -198,8 +198,7 @@ async fn said_no(app: &App, path: &str, headers: &axum::http::HeaderMap, r: crat
 
 /// Who asks (see `auth.rs`, `users.rs`): a token, a user's token, session or password; the
 /// program that started the node (`owner`); or, when nothing needs a sign-in, anyone, as an admin.
-/// Its role must cover the route; the request then runs as it (`auth::WHO`), and handlers see its
-/// role too.
+/// Its role must cover the route; handlers are given it and its role (the request's extensions).
 async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
     // (while a stop drains, a `/sql` request naming a session whose transaction is at work is decided after the sign-in, as
@@ -245,7 +244,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
         let who = crate::auth::Principal { scope: crate::auth::Scope::everything(), ..crate::auth::Principal::of(crate::auth::Role::None) }.at("http", from);
         req.extensions_mut().insert(who.role);
         req.extensions_mut().insert(who.clone()); // (`ddl`'s asker, as for any sign-in: whole, so `branch::pin` takes its renewal as no CLONE grant's)
-        return match crate::statement::guarded_request(&app.lake, false, false, None, crate::auth::WHO.scope(who, next.run(req))).await {
+        return match crate::statement::guarded_request(&app.lake, false, false, None, next.run(req)).await {
             Ok(r) => told_to(true, r), // (a whole scope is shown code)
             Err(m) => E(anyhow::anyhow!(m)).into_response(),
         };
@@ -351,7 +350,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     // (a Python procedure of an apply calls back with its lent token: those calls are the apply's, as its statements are)
     let applying = crate::auth::lent_applying(&app.lake, token);
     let shows_code = who.scope.shows_code(); // (an error's full words, or the words without its quoted lines: `told_to`)
-    let run = crate::auth::WHO.scope(who, next.run(req));
+    let run = next.run(req);
     // (a statement the node stopped for memory fails its session's transaction, as an error's does: `guarded_request`)
     match crate::statement::guarded_request(&app.lake, heavy, applying, asked, run).await {
         Ok(r) => {
@@ -565,7 +564,7 @@ async fn create_view(State(app): State<App>, Path(name): Path<String>, Query(opt
 pub(crate) fn cluster_call(app: &App, headers: &HeaderMap) -> bool {
     match crate::auth::Credential::of_headers(headers) {
         crate::auth::Credential::None => !headers.contains_key("authorization"),
-        // (a `pn_` key counts only without an admin token, as in `users::who_at`)
+        // (a `pn_` key counts only without an admin token, as in `users::who_or_why`)
         c => c.token().is_some_and(|b| (b.starts_with("pn_") && !app.auth.admin_set()) || app.auth.token_role(b) > crate::auth::Role::None),
     }
 }

@@ -415,7 +415,7 @@ async fn set(lake: &Lake, name: &str, value: i64, called: bool, scope: &crate::r
 /// INSERT or UPDATE a table that takes values from it (`takers`), and UPDATE one for `setval` (`set`), which can make
 /// later rows take values already taken, as Postgres asks UPDATE on the sequence for it. A user granted only SELECT, a
 /// read token, and a scope that asks for no one never move one. Nor does a caller at a door that reads only
-/// (`auth::reading`, `Scope::reads_only_door`), whoever it is, nor a transaction that reads only (`txn::reads_only`).
+/// (`Principal::reading`, `Scope::reads_only_door`), whoever it is, nor a transaction that reads only (`txn::reads_only`).
 /// The node's own work moves it too: its scope is a whole admin's (`defaults::Node::of_node`), which meets the READ ONLY
 /// transaction check like any other (a read-only transaction refuses the node's work too).
 async fn may_move(lake: &Lake, name: &str, s: &Sequence, set: bool, scope: &crate::rights::Scope) -> Result<()> {
