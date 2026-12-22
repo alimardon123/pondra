@@ -121,15 +121,15 @@ fn counted(values: &[f64], places: f64, parts: f64, nulls: Option<&NullBuffer>) 
     const ROUNDS: f64 = 6_755_399_441_055_744.0; // (2^52 + 2^51: a number added to it is rounded to a whole one)
     let by = 1.0 / (places * parts);
     let count = |v: f64| ((v * places + ROUNDS) - ROUNDS) * parts;
-    // (a few at a time, so doubles that aren't are told at once and the check runs several a step; NaN and -0.0 fail it)
-    let same = |some: &[f64]| some.iter().fold(true, |same, &v| same & ((count(v) * by).to_bits() == v.to_bits()));
-    if !values.chunks(64).all(same) {
+    // (a few at a time, so doubles that aren't are told at once and the check runs several a step. Past 2^51 `ROUNDS` no longer
+    // rounds, and a half would be told as whole; under it each sum here and in `doubles` is a whole number a double holds. No
+    // NaN is under it, and -0.0 comes back 0.0)
+    let told = |some: &[f64]| some.iter().fold(true, |told, &v| told & (count(v).abs() <= TWO_52 / 2.0) & ((count(v) * by).to_bits() == v.to_bits()));
+    if !values.chunks(64).all(told) {
         return None;
     }
     let (least, most) = values.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, m), &v| (l.min(count(v)), m.max(count(v))));
-    // (past 2^51 `ROUNDS` no longer rounds, and a half would be told as whole; under it, each sum here and in `doubles` is a
-    // whole number a double holds)
-    if least.abs().max(most.abs()) > TWO_52 / 2.0 || most - least > u32::MAX as f64 {
+    if most - least > u32::MAX as f64 {
         return None;
     }
     let far = values.iter().map(|&v| (count(v) - least) as u32);

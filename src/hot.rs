@@ -1774,7 +1774,7 @@ mod tests {
         assert!(c.keep(&rows.slice(0, 1)), "its share is the next file's");
         drop((b, c));
         let s = hot.state.lock().unwrap();
-        assert!(s.writing == 0 && s.used >= 8 << 20 && s.used < 9 << 20, "the held file alone: {} and {}", s.writing, s.used);
+        assert!(s.writing == 0 && s.used >= 2 << 20 && s.used < 3 << 20, "the held file alone, two bytes a number: {} and {}", s.writing, s.used);
     }
 
     /// A column a running scan holds isn't freed by the cache letting go of it, so a take-back leaves it and doesn't count
