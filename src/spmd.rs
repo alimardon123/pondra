@@ -260,6 +260,61 @@ impl Slice {
     }
 }
 
+/// Who plays each member's part of a shuffle now (step 11.5): the member itself, or once it is gone a live one, its stand-in (`stand_in`),
+/// and which of a lost member's steps every live member plays a share of (step 11a: `shared`).
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Hosts {
+    /// By member; empty: the members themselves. Only members of one release share a query, so what goes on the wire may change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    of: Vec<String>,
+    /// The lost members' steps played in shares (`Shared`); empty while no member is gone, or none of its steps is shared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shared: Vec<Shared>,
+}
+
+/// Member `member`'s steps `steps` played in shares (step 11a), share `j` by `hosts[j]`: each live member plays one, over its own
+/// cut of the member's parts (`dealt_again`). The cut is the coordinator's alone; a share is sent its own, in its slice.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Shared {
+    pub member: usize,
+    pub steps: Vec<usize>,
+    pub hosts: Vec<String>,
+    #[serde(skip)]
+    pub parts: Arc<Vec<Vec<Part>>>,
+}
+
+impl Hosts {
+    /// The node that plays member `i`'s part now.
+    fn on<'a>(&'a self, nodes: &'a [String], i: usize) -> &'a String { self.of.get(i).unwrap_or(&nodes[i]) }
+
+    /// Whether member `i`'s part is played by a stand-in, not by the member itself.
+    fn moved(&self, nodes: &[String], i: usize) -> bool { self.on(nodes, i) != &nodes[i] }
+
+    /// The members on their own part and not in `gone`, in member order: those that may play a stand-in or a share.
+    pub fn live<'a>(&'a self, nodes: &'a [String], gone: &'a [usize]) -> impl Iterator<Item = usize> + 'a {
+        (0..nodes.len()).filter(move |&i| !self.moved(nodes, i) && !gone.contains(&i))
+    }
+
+    /// Member `d` is gone: the next live member after it, round robin, of those still on their own part and not gone with it
+    /// (`gone`), plays its part. (When places come, of `d`'s place, read from its member record: seam 1.)
+    fn stand_in(&mut self, nodes: &[String], gone: &[usize], d: usize) {
+        let live: Vec<usize> = self.live(nodes, gone).collect();
+        let i = (d + 1..nodes.len()).chain(0..d).find(|i| live.contains(i)).expect("a live member");
+        if self.of.is_empty() {
+            self.of = nodes.to_vec(); // (filled the first time a member is stood in for: an undisturbed shuffle sends nothing more)
+        }
+        self.of[d] = nodes[i].clone();
+    }
+
+    /// Member `i`'s step `step` where it is played in shares, if it is (`Shared`).
+    pub fn share_of(&self, i: usize, step: usize) -> Option<&Shared> {
+        self.shared.iter().find(|s| s.member == i && s.steps.contains(&step))
+    }
+
+    /// Whether node `host` plays a share of some member's step: a member gone that does takes its shares with it (`lost`).
+    fn holds_share(&self, host: &str) -> bool { self.shared.iter().any(|s| s.hosts.iter().any(|h| h == host)) }
+}
+
 /// A shuffle, as one node takes part in it.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Shuffle {
@@ -291,14 +346,12 @@ pub struct Shuffle {
     /// waits for it (`pieces::kept_when`).
     #[serde(default)]
     pub streamed: bool,
-    /// Where each member's part is served (step 11.5): `nodes[i]`, but where a member gone is played by a live one, a
-    /// stand-in (`run`). Empty: `nodes`.
+    /// Who plays each member's part (step 11.5: `Hosts`), where a member gone is played by a live one, a stand-in (`run`).
     #[serde(default)]
-    pub hosts: Vec<String>,
-    /// This step plays member `me`'s part for a member gone (a stand-in's: `run`), on a node that has its own part too:
-    /// its job here is kept apart from that node's own (`key`).
-    #[serde(default)]
-    pub stands_in: bool,
+    pub hosts: Hosts,
+    /// Which share of member `me`'s part this step plays (`Shared`). None: all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<usize>,
     /// Its last step writes its rows into a table's folder, not to its coordinator: an `INSERT … SELECT` whose plan takes
     /// exchanges (`insert`, B1c). None: a query's.
     #[serde(default)]
@@ -325,33 +378,56 @@ enum Out {
     Written(crate::write::Written),
 }
 
+/// One place a member's pieces of an exchange lie: the node, and its job's key there.
+pub(crate) struct Source {
+    pub(crate) member: usize,
+    pub(crate) host: String,
+    pub(crate) key: String,
+}
+
 impl Shuffle {
-    /// Its job's key on this node: the shuffle's id, or for a stand-in, the id and the part it plays.
+    /// Its job's key on this node: the shuffle's id, or for a stand-in, the id and the part it plays (and for a share, which).
     pub(crate) fn key(&self) -> String {
-        match self.stands_in {
-            true => played(&self.id, self.me),
+        match self.stands_in() {
+            true => played(&self.id, self.me, self.share),
             false => self.id.clone(),
         }
     }
 
+    /// Whether this step plays member `me`'s part for a member gone (a stand-in's: `run`), on a node that has its own part too:
+    /// its job here is kept apart from that node's own (`key`).
+    pub(crate) fn stands_in(&self) -> bool { self.hosts.moved(&self.nodes, self.me) }
+
     /// What a try's pieces are named after, so no try writes over another's still on this node: "" for the first, `r`
     /// for a second (`again`), and after a member gone, the number of parts moved to stand-ins (`hosts`).
     pub(crate) fn tried(&self) -> String {
-        let moved = self.hosts.iter().zip(&self.nodes).filter(|(h, n)| h != n).count();
+        let moved = (0..self.nodes.len()).filter(|&i| self.hosts.moved(&self.nodes, i)).count();
         format!("{}{}", if self.again { "r" } else { "" }, if moved > 0 { moved.to_string() } else { String::new() })
     }
 
-    /// Where member `i`'s part is served, and its job's key there (a stand-in's own: `key`).
-    pub(crate) fn host(&self, i: usize) -> (String, String) {
-        match self.hosts.get(i).filter(|h| **h != self.nodes[i]) {
-            Some(h) => (h.clone(), played(&self.id, i)),
-            None => (self.nodes[i].clone(), self.id.clone()),
+    /// Where member `i`'s pieces of exchange `k` lie: with whoever plays its part, or where its part's step `k` is played in
+    /// shares (`Hosts::share_of`): one source a share, in share order. A second and later source is another share of the same
+    /// step, whose pieces are the member's together: `received` takes them from every source alike.
+    pub(crate) fn sources(&self, i: usize, k: usize) -> Vec<Source> {
+        if let Some(shared) = self.hosts.share_of(i, k) {
+            return shared.hosts.iter().enumerate().map(|(j, host)| Source { member: i, host: host.clone(), key: played(&self.id, i, Some(j)) }).collect();
         }
+        let (host, key) = match self.hosts.moved(&self.nodes, i) {
+            true => (self.hosts.on(&self.nodes, i).clone(), played(&self.id, i, None)),
+            false => (self.nodes[i].clone(), self.id.clone()),
+        };
+        vec![Source { member: i, host, key }]
     }
 }
 
-/// The key of a stand-in's job for member `i`'s part of shuffle `id` (`Shuffle::key`).
-fn played(id: &str, i: usize) -> String { format!("{id}~{i}") }
+/// The key of a stand-in's job for member `i`'s part of shuffle `id` (`Shuffle::key`), or of its share `j` (`Shared`): `id~i`,
+/// or `id~i.j`. `shuffle_of` cuts either at the `~`.
+fn played(id: &str, i: usize, share: Option<usize>) -> String {
+    match share {
+        Some(j) => format!("{id}~{i}.{j}"),
+        None => format!("{id}~{i}"),
+    }
+}
 
 /// The shuffle a job's key is of (`Shuffle::key`): the key itself, or a stand-in's without its part.
 fn shuffle_of(key: &str) -> &str { key.split_once('~').map_or(key, |(id, _)| id) }
@@ -955,11 +1031,7 @@ async fn deal(lake: &Lake, meta: &TableMeta, table: &str, n: usize) -> Result<Ve
     }
     files.extend(meta.files.iter().cloned());
     let (mut parts, mut load) = (vec![Part { table: table.into(), purged: meta.purged(), pointer: pointer(table, meta), ..Default::default() }; n], vec![0u64; n]);
-    let lightest = |load: &[u64]| load.iter().enumerate().min_by_key(|(i, b)| (**b, *i)).expect("a node").0;
-    for m in manifests {
-        let i = lightest(&load);
-        (load[i], _) = (load[i] + m.bytes.max(1), parts[i].manifests.push(m));
-    }
+    deal_manifests(&mut parts, &mut load, manifests);
     let cuts = meta.ext.is_none() && meta.key.is_empty() && !meta.changed; // (an append table's: read plain, `query::Pruned`)
     deal_out(&mut parts, &mut load, files.into_iter().flat_map(|f| cut(f, n, least, cuts)));
     Ok(parts)
@@ -969,7 +1041,7 @@ async fn deal(lake: &Lake, meta: &TableMeta, table: &str, n: usize) -> Result<Ve
 /// file whole, or a range of one, the file listed once in the part.
 fn deal_out(parts: &mut [Part], load: &mut [u64], splits: impl Iterator<Item = crate::table_formats::Split>) {
     for s in splits {
-        let i = load.iter().enumerate().min_by_key(|(i, b)| (**b, *i)).expect("a node").0;
+        let i = lightest(load);
         load[i] += s.bytes().max(1);
         let p = &mut parts[i];
         match s.range {
@@ -982,6 +1054,62 @@ fn deal_out(parts: &mut [Part], load: &mut [u64], splits: impl Iterator<Item = c
             }
         }
     }
+}
+
+/// The node with the fewest bytes so far (`load`), the first of them: every node deals alike.
+fn lightest(load: &[u64]) -> usize {
+    load.iter().enumerate().min_by_key(|(i, b)| (**b, *i)).expect("a node").0
+}
+
+/// A table's manifests dealt over `parts`, each to whichever has the fewest bytes so far (`load`), as `deal_out` deals files.
+fn deal_manifests(parts: &mut [Part], load: &mut [u64], manifests: Vec<Manifest>) {
+    for m in manifests {
+        let i = lightest(load);
+        load[i] += m.bytes.max(1);
+        parts[i].manifests.push(m);
+    }
+}
+
+/// A lost member's `parts` cut into `k` shares, one for each live member that plays its scans: its tables sliced by a key's
+/// ranges cut at the same keys within its range (`ranges::within`), every share listing all the files, of which its scan
+/// prunes those outside its own range; a table dealt by size dealt again (`redealt`). None: its range can't be cut.
+fn dealt_again(parts: &[Part], k: usize) -> Option<Vec<Vec<Part>>> {
+    let ranged: Vec<&Part> = parts.iter().filter(|p| p.range.is_some()).collect();
+    let cuts = if ranged.is_empty() { vec![] } else { crate::ranges::within(&ranged, k)? };
+    let mut out: Vec<Vec<Part>> = vec![vec![]; k];
+    for p in parts {
+        match &p.range {
+            Some(r) => {
+                for (j, share) in out.iter_mut().enumerate() {
+                    // (the tail too: each share reads the log through its range)
+                    share.push(Part { range: Some(r.share(&cuts, j)), ..p.clone() });
+                }
+            }
+            None => {
+                for (share, d) in out.iter_mut().zip(redealt(p, k)) {
+                    share.push(d);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A part not sliced by a range, dealt over `k` copies of it as `deal` deals a table: its manifests and files by bytes, a
+/// file its `splits` name by those splits only, any other whole. The tail goes to the first copy: only the coordinator's
+/// part has one, and the coordinator is never lost, so a part dealt again has none to keep.
+fn redealt(p: &Part, k: usize) -> Vec<Part> {
+    let bare = Part { manifests: vec![], files: vec![], splits: vec![], tail: None, ..p.clone() };
+    let mut parts = vec![bare; k];
+    let mut load = vec![0u64; k];
+    deal_manifests(&mut parts, &mut load, p.manifests.clone());
+    let splits = p.files.iter().flat_map(|f| {
+        let named: Vec<crate::table_formats::Split> = p.splits.iter().filter(|s| s.file.path == f.path).cloned().collect();
+        if named.is_empty() { vec![crate::table_formats::Split { file: f.clone(), range: None }] } else { named }
+    });
+    deal_out(&mut parts, &mut load, splits);
+    parts[0].tail = p.tail;
+    parts
 }
 
 /// A file of the lake's own as `deal` deals it over `n` members: whole, or cut into byte ranges at its row groups, each
@@ -1345,19 +1473,20 @@ struct Ends<'a> {
     mine: usize,
     id: &'a str,
     pieces: Option<Arc<dyn pieces::Pieces>>, // (None: ended)
-    stood: Mutex<Vec<usize>>, // (the members stood in for: `stood_in`)
+    also: Mutex<Vec<usize>>, // (the members to tell too when it answered: `also`)
 }
 
 impl Ends<'_> {
-    /// Member `d` is gone, and stood in for: told to forget the shuffle at its end, however it ends (its part's job, its
-    /// buckets and its spill would otherwise wait ten minutes for the sweep, if it comes back).
-    fn stood_in(&self, d: usize) { self.stood.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(d) }
+    /// Member `i` is to be told to forget the shuffle at its end too, however it ends: one stood in for (a member gone, its
+    /// part's job, its buckets and its spill would otherwise wait ten minutes for the sweep, if it comes back), or a live
+    /// member that plays one of its shares (a share's job, whose last step never runs, would wait as long on its host).
+    fn also(&self, i: usize) { self.also.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(i) }
 
-    /// The others told to forget the shuffle: every one when it failed or was dropped; when it answered, those stood in
-    /// for (the others' jobs are done, and go with their sweep in half a minute, kept meanwhile for a step run again).
+    /// The others told to forget the shuffle: every one when it failed or was dropped; when it answered, those `also` names
+    /// (the others' jobs are done, and go with their sweep in half a minute, kept meanwhile for a step run again).
     fn others(&self, answered: bool) -> Vec<&String> {
-        let stood = self.stood.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.nodes.iter().enumerate().filter(|&(i, _)| i != self.mine && (!answered || stood.contains(&i))).map(|(_, n)| n).collect()
+        let also = self.also.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.nodes.iter().enumerate().filter(|&(i, _)| i != self.mine && (!answered || also.contains(&i))).map(|(_, n)| n).collect()
     }
 
     /// The run's end, reached (`answered`: it answered): let go, its pieces in the store deleted before the run answers.
@@ -1446,7 +1575,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree
         let cut = |t: &String, meta: &TableMeta| how == How::Sliced || t == main || size(meta).1 >= broadcast_bytes() || scheme.as_ref().is_some_and(|s| s.columns.contains_key(t));
         let big: Vec<(String, TableMeta)> = appends.into_iter().filter(|(t, m)| cut(t, m)).collect();
         let id = uuid::Uuid::new_v4().to_string();
-        let shuffle = |me: usize| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false, hosts: vec![], stands_in: false, write: writes[me].clone(), placed: None });
+        let shuffle = |me: usize| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false, hosts: Hosts::default(), share: None, write: writes[me].clone(), placed: None });
         let mut slices: Vec<Slice> = (0..nodes.len()).map(|me| Slice { shuffle: shuffle(me), id: id.clone(), upto, ..slice.clone() }).collect();
         for (t, meta) in &big {
             let parts = match scheme.as_ref().filter(|s| s.columns.contains_key(t)) {
@@ -1542,36 +1671,35 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
             Ok((Out::Rows(rows), Some(finish)))
         }
     };
-    let ends = Ends { lake, nodes, mine, id: &id, pieces: Some(job.pieces.clone()), stood: Default::default() };
+    let ends = Ends { lake, nodes, mine, id: &id, pieces: Some(job.pieces.clone()), also: Default::default() };
+    let co = Coordinator { lake, nodes, mine, slices, job: &job, scope };
     let run = async {
         let (mut last, mut sizes): (Last, HashMap<usize, Vec<Vec<Vec<u64>>>>) = (vec![], HashMap::new());
         if streamed {
-            let last = at_once(lake, nodes, mine, slices, &job, &ends, scope).await?;
+            let last = at_once(&co, &ends).await?;
             return end(last).await;
         }
         // Each member's part, where it runs: on the member, or once the member is gone, on a live one that stands in for
         // it (step 11.5: `Shuffle::hosts`), which every later step's takes from it are sent to.
         let in_store = slices[mine].shuffle.as_ref().is_some_and(|sh| sh.in_store);
-        let (mut hosts, mut adapts): (Vec<String>, HashMap<usize, crate::skew::Adapt>) = (nodes.to_vec(), HashMap::new());
+        let (mut hosts, mut adapts): (Hosts, HashMap<usize, crate::skew::Adapt>) = (Hosts::default(), HashMap::new());
         let mut keyed: HashMap<usize, crate::join_filters::Sent> = HashMap::new(); // (merged build keys, by the probe side's exchange)
         for step in 0..=job.exchanges.len() {
             let adapt = adapted(lake, &job, step, &sizes, in_store, &keyed); // (what this step's joins make of their sides' sizes)
             adapts.insert(step, adapt.clone());
-            let runs = (0..nodes.len()).map(|i| tried(lake, nodes, mine, slices, i, step, &hosts, &adapt, scope));
+            let runs = (0..nodes.len()).map(|i| co.tried(i, step, &hosts, &adapt));
             let mut outs = futures::future::join_all(runs).await;
             if outs.iter().any(Result::is_err) {
                 let failed: Vec<usize> = (0..nodes.len()).filter(|&i| outs[i].is_err()).collect();
                 let room = outs.iter().any(|o| o.as_ref().err().is_some_and(out_of_room));
-                let lost = lost(lake, nodes, mine, &hosts, &failed, room).await;
+                let lost = co.lost(&hosts, &failed, room).await;
                 let Some(lost) = lost else {
                     // (out of room, or nobody gone to stand in for: given up, as the step's first error says)
                     return Err(outs.into_iter().find_map(Result::err).expect("a failed step"));
                 };
                 gone_whole(&job, &lost)?;
                 for &d in &lost {
-                    hosts[d] = nodes[stand_in(nodes, &hosts, &lost, d)].clone();
-                    ends.stood_in(d);
-                    eprintln!("shuffle: node {d} is gone; {} stands in for it from step {}", hosts[d], if in_store { step } else { 0 });
+                    co.stand_in(&mut hosts, &lost, d, &ends);
                 }
                 // A member's pieces went with it, so its part's steps before this one are run again on its stand-in, from
                 // its slice of the tables and the live members' pieces for it, kept until the job ends. In the store
@@ -1579,12 +1707,12 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
                 // (a stand-in that fails too gives the run up, and it runs again without the member gone: `shuffle`)
                 let given_up = |e: anyhow::Error| anyhow::Error::from(Dead { node: lost[0], why: format!("stood in for, then {e:#}") });
                 for before in (0..step).filter(|_| !in_store) {
-                    let runs = lost.iter().map(|&d| rerun(lake, nodes, mine, slices, d, before, &hosts, &adapts[&before], false, "gone", scope));
+                    let runs = lost.iter().map(|&d| co.rerun(d, before, &hosts, &adapts[&before], false, "gone"));
                     futures::future::try_join_all(runs).await.map_err(given_up)?;
                 }
                 // This step again: the parts gone on their stand-ins, the others that failed on their members, with fresh
                 // operators (they were reading from a member gone: `received`'s second try).
-                let runs = failed.iter().map(|&i| rerun(lake, nodes, mine, slices, i, step, &hosts, &adapt, !lost.contains(&i), if lost.contains(&i) { "gone" } else { "read from one gone" }, scope));
+                let runs = failed.iter().map(|&i| co.rerun(i, step, &hosts, &adapt, !lost.contains(&i), if lost.contains(&i) { "gone" } else { "read from one gone" }));
                 for (i, out) in failed.iter().zip(futures::future::join_all(runs).await) {
                     outs[*i] = Ok(out.map_err(given_up)?);
                 }
@@ -1604,7 +1732,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
                 bail!("nodes planned the query differently");
             }
             if step < job.exchanges.len() {
-                sizes.insert(step, outs.iter().map(|(_, sent, ..)| serde_json::from_str(sent).unwrap_or_default()).collect());
+                sizes.insert(step, outs.iter().map(|(_, sent, ..)| cells_sent(sent)).collect::<Result<_>>()?);
             }
             // (a join's build side: every member's keys merged, for its probe side's step: `join_filters`)
             for f in job.filters.iter().filter(|f| f.build == step) {
@@ -1654,6 +1782,10 @@ fn answered(reply: &str) -> (&str, &str, &str) {
     (lines.next().unwrap_or(""), lines.next().unwrap_or(""), lines.next().unwrap_or(""))
 }
 
+/// The bytes a reply says its step sent each member's partitions (`answered`). One that can't be read is an error, not a
+/// step that sent nothing: the joins above are chosen by these sizes.
+fn cells_sent(sent: &str) -> Result<Vec<Vec<u64>>> { serde_json::from_str(sent).with_context(|| format!("a member's answer doesn't say what it sent: {sent:?}")) }
+
 /// Join `f`'s build keys, every member's (`keys`, as their replies carry them) merged into one: None where a member's
 /// say nothing (none hashed is still a summary: an empty side's), so its probe side runs unfiltered.
 fn merged_keys<'a>(job: &Job, f: &crate::join_filters::Join, keys: impl Iterator<Item = &'a str>) -> Result<Option<crate::join_filters::Sent>> {
@@ -1676,35 +1808,196 @@ fn merged_keys<'a>(job: &Job, f: &crate::join_filters::Join, keys: impl Iterator
     })
 }
 
-/// Member `i`'s part of step `step`, as it runs now (`hosts`): its slice, told where every part is served, and whether it
-/// stands in for a member gone.
-fn part(nodes: &[String], slices: &[Slice], i: usize, step: usize, hosts: &[String], adapt: &crate::skew::Adapt, again: bool) -> Slice {
-    let mut s = slices[i].clone();
-    let sh = s.shuffle.as_mut().expect("a shuffle");
-    (sh.step, sh.splits, sh.broadcasts, sh.filters, sh.again) = (step, adapt.splits.clone(), adapt.broadcasts.clone(), adapt.filters.clone(), again);
-    sh.stands_in = hosts[i] != nodes[i];
-    sh.hosts = if hosts == nodes { vec![] } else { hosts.to_vec() };
-    s
+/// A shuffle as its coordinator runs it: its members, each one's slice, its own job, and whose rights it reads with. What
+/// never changes in a run is held here once, so that its steps, and the stand-ins that run them, need no more than their
+/// member and the hosts.
+struct Coordinator<'a> {
+    lake: &'a Lake,
+    nodes: &'a [String],
+    mine: usize,
+    slices: &'a [Slice],
+    job: &'a Job,
+    scope: &'a crate::rights::Scope,
 }
 
-/// One try of member `i`'s part `s` where it runs now (`hosts`), timed in the query's trace.
-async fn once(lake: &Lake, nodes: &[String], mine: usize, i: usize, hosts: &[String], s: &Slice, scope: &crate::rights::Scope) -> Result<(String, Vec<Spill>)> {
-    let step = s.shuffle.as_ref().map_or(0, |sh| sh.step);
-    let (host, role) = (&hosts[i], (hosts[i] != nodes[i]).then_some(i));
-    let began = crate::clock::Instant::now();
-    let out = match *host == nodes[mine] {
-        true => stage(lake, s, scope).await,
-        false => remote(host, s, &lake.node).await,
-    };
-    crate::history::span_as(format!("step {step}"), host, role, began);
-    // (EXPLAIN ANALYZE: what the part ran, kept for its run's answer, `explained`; a stand-in's and a second try's marked)
-    if let Some(plan) = out.as_ref().ok().filter(|_| s.analyze).and_then(|(reply, _)| ran(reply)) {
-        let by = role.and_then(|_| nodes.iter().position(|n| n == host)).map(|j| format!(" (stood in by member {j})")).unwrap_or_default();
-        let again = if s.shuffle.as_ref().is_some_and(|sh| sh.again) { ", again" } else { "" };
-        let shown = (step, i, format!("step {step}, member {i}{again}{by}"), plan);
-        let _ = held(lake, |h| h.ran.entry(s.id.clone()).or_default().push(shown));
+impl Coordinator<'_> {
+    /// Member `i`'s part of step `step`, as it runs now (`hosts`): its slice, told where every part is served (`Shuffle::hosts`),
+    /// and with `share` (`Hosts::share_of`) the share of it that runs, over that share's own cut of the parts.
+    fn part(&self, i: usize, step: usize, hosts: &Hosts, adapt: &crate::skew::Adapt, again: bool, share: Option<usize>) -> Slice {
+        let mut s = self.slices[i].clone();
+        let sh = s.shuffle.as_mut().expect("a shuffle");
+        (sh.step, sh.splits, sh.broadcasts, sh.filters, sh.again) = (step, adapt.splits.clone(), adapt.broadcasts.clone(), adapt.filters.clone(), again);
+        sh.hosts = hosts.clone();
+        sh.share = share;
+        if let (Some(j), Some(shared)) = (share, hosts.share_of(i, step)) {
+            s.parts = shared.parts[j].clone();
+        }
+        s
     }
-    out
+
+    /// One try of member `i`'s part of step `step` where it runs now (`hosts`), timed in the query's trace. Where the step is
+    /// played in shares (`Hosts::share_of`), every share at once, each on its host, and their answers joined (`joined`).
+    async fn once(&self, i: usize, step: usize, hosts: &Hosts, adapt: &crate::skew::Adapt, again: bool) -> Result<(String, Vec<Spill>)> {
+        let Some(shared) = hosts.share_of(i, step) else {
+            let s = self.part(i, step, hosts, adapt, again, None);
+            return self.play(hosts.on(self.nodes, i), &s).await;
+        };
+        let runs = (0..shared.hosts.len()).map(|j| {
+            let s = self.part(i, step, hosts, adapt, again, Some(j));
+            async move { self.play(&shared.hosts[j], &s).await }
+        });
+        let answers = futures::future::try_join_all(runs).await?;
+        joined(self.job, step, &answers)
+    }
+
+    /// The part `s` run on `host`: here, or a member's (`remote`). A stand-in's or a share's is marked as one, by the member it
+    /// plays for (`Shuffle::stands_in`).
+    async fn play(&self, host: &String, s: &Slice) -> Result<(String, Vec<Spill>)> {
+        let (step, i) = s.shuffle.as_ref().map_or((0, 0), |sh| (sh.step, sh.me)); // (`i`: the member `s` is the part of)
+        let role = s.shuffle.as_ref().filter(|sh| sh.stands_in()).map(|sh| sh.me);
+        let began = crate::clock::Instant::now();
+        let out = match *host == self.nodes[self.mine] {
+            true => stage(self.lake, s, self.scope).await,
+            false => remote(host, s, &self.lake.node).await,
+        };
+        crate::history::span_as(format!("step {step}"), host, role, began);
+        // (EXPLAIN ANALYZE: what the part ran, kept for its run's answer, `explained`; a stand-in's and a second try's marked)
+        if let Some(plan) = out.as_ref().ok().filter(|_| s.analyze).and_then(|(reply, _)| ran(reply)) {
+            let by = s.shuffle.as_ref().filter(|sh| sh.stands_in()).map(|sh| self.stood_by(host, sh)).unwrap_or_default();
+            let again = if s.shuffle.as_ref().is_some_and(|sh| sh.again) { ", again" } else { "" };
+            let shown = (step, i, format!("step {step}, member {i}{again}{by}"), plan);
+            let _ = held(self.lake, |h| h.ran.entry(s.id.clone()).or_default().push(shown));
+        }
+        out
+    }
+
+    /// Member `i`'s part of step `step`. A step is the same work every time (the buckets it reads are kept until the job
+    /// ends), so a part that stumbles (a timeout, a restart mid-step) gets one more try before it is given up on (`Dead`).
+    async fn tried(&self, i: usize, step: usize, hosts: &Hosts, adapt: &crate::skew::Adapt) -> Result<(String, Vec<Spill>)> {
+        let first = match self.once(i, step, hosts, adapt, false).await {
+            // Out of disk (SQLSTATE class 53) is the node's room, not its health: running the step again only fills the disk
+            // again, so the query is given up here and runs on the coordinator.
+            Err(first) if out_of_room(&first) => {
+                eprintln!("shuffle: node {i}'s step {step} is out of room ({first:#}); it is not run again");
+                return Err(first);
+            }
+            Err(first) => first,
+            ok => return ok,
+        };
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let began = crate::clock::Instant::now();
+        match self.once(i, step, hosts, adapt, true).await {
+            Ok(out) => {
+                eprintln!("shuffle: node {i}'s step {step} failed ({first:#}); its second try answered");
+                self.traced(hosts, i, step, &format!("{first:#}"), began);
+                crate::metrics::add(&self.lake.node.metrics.steps_rerun_failed, 1);
+                Ok(out)
+            }
+            Err(second) if out_of_room(&second) => Err(second),
+            Err(second) => Err(Dead { node: i, why: format!("{first:#}; then {second:#}") }.into()),
+        }
+    }
+
+    /// Member `i`'s part of step `step` run again, once, where it runs now (`hosts`): a part gone on its stand-in, whose job
+    /// there is new; a live member's that failed with fresh operators (`again`). Written to the query's trace as it answers
+    /// (`history::rerun`, `why`), and counted (`pondra_shuffle_steps_rerun_total`).
+    async fn rerun(&self, i: usize, step: usize, hosts: &Hosts, adapt: &crate::skew::Adapt, again: bool, why: &str) -> Result<(String, Vec<Spill>)> {
+        let began = crate::clock::Instant::now();
+        let out = self.once(i, step, hosts, adapt, again).await;
+        if out.is_ok() {
+            self.traced(hosts, i, step, why, began);
+            crate::metrics::add(if hosts.moved(self.nodes, i) { &self.lake.node.metrics.steps_rerun_lost } else { &self.lake.node.metrics.steps_rerun_failed }, 1);
+        }
+        out.with_context(|| format!("node {i}'s step {step}, run again on {}", hosts.on(self.nodes, i)))
+    }
+
+    /// The query's trace names each node that played member `i`'s step `step` again (`history::rerun`): every share's host where
+    /// the step is played in shares, else the one host that plays the part (`hosts.on`). `began` is when the run began.
+    fn traced(&self, hosts: &Hosts, i: usize, step: usize, why: &str, began: crate::clock::Instant) {
+        match hosts.share_of(i, step) {
+            Some(shared) => shared.hosts.iter().for_each(|host| crate::history::rerun(host, i, step, why, began)),
+            None => crate::history::rerun(hosts.on(self.nodes, i), i, step, why, began),
+        }
+    }
+
+    /// Of the parts whose step failed (`failed`), those whose members are gone: their hosts don't answer at all. None where
+    /// the step can't go on with stand-ins: a part out of room (not run again), nobody gone (the step's own failure), this
+    /// node gone (it can't be), a stand-in gone too, fewer than two members left (the query runs here: `shuffle`), or a member
+    /// gone that holds shares of a lost member's steps: its shares went with it, and the run is given up, as after a stand-in's
+    /// loss (a second loss, step 11a: the shares would have to be dealt a third time).
+    async fn lost(&self, hosts: &Hosts, failed: &[usize], room: bool) -> Option<Vec<usize>> {
+        if room {
+            return None;
+        }
+        let probes = failed.iter().map(|&i| answers(self.lake, hosts.on(self.nodes, i), &self.nodes[self.mine]));
+        let gone: Vec<usize> = failed.iter().zip(futures::future::join_all(probes).await).filter(|(_, up)| !up).map(|(&i, _)| i).collect();
+        let live = hosts.live(self.nodes, &gone).count();
+        let holding = gone.iter().any(|&d| hosts.holds_share(hosts.on(self.nodes, d)));
+        (!gone.is_empty() && !gone.contains(&self.mine) && gone.iter().all(|&d| !hosts.moved(self.nodes, d)) && live >= 2 && !holding).then_some(gone)
+    }
+
+    /// Member `d` is gone (`gone`: and who with it): a live one stands in for it (`Hosts::stand_in`), and with the pieces on the
+    /// members every live one plays a share of the steps that may be dealt again (`Job::shareable`): not in the store, where
+    /// only the failed step runs again, and only where `dealt_again` can cut its parts.
+    /// What each of them keeps of it is let go of at the run's end (`Ends::also`): a share's job whose last step never runs too.
+    fn stand_in(&self, hosts: &mut Hosts, gone: &[usize], d: usize, ends: &Ends<'_>) {
+        hosts.stand_in(self.nodes, gone, d);
+        ends.also(d);
+        let live: Vec<usize> = hosts.live(self.nodes, gone).collect();
+        let in_store = self.slices[self.mine].shuffle.as_ref().is_some_and(|sh| sh.in_store);
+        let steps = match in_store { true => vec![], false => self.job.shareable() }; // (two live or more: `lost` saw to it)
+        let cut = match steps.is_empty() { true => None, false => dealt_again(&self.slices[d].parts, live.len()) };
+        let names = |is: &[usize]| is.iter().map(|&i| self.nodes[i].as_str()).collect::<Vec<_>>().join(", ");
+        match cut {
+            Some(parts) => {
+                hosts.shared.push(Shared { member: d, steps, hosts: live.iter().map(|&i| self.nodes[i].clone()).collect(), parts: Arc::new(parts) });
+                live.iter().for_each(|&i| ends.also(i));
+                eprintln!("shuffle: node {d} is gone; {} stands in for it, its scans shared by {}", hosts.on(self.nodes, d), names(&live));
+            }
+            None => eprintln!("shuffle: node {d} is gone; {} stands in for it", hosts.on(self.nodes, d)),
+        }
+    }
+
+    /// How a stand-in's or a share's part is marked in EXPLAIN ANALYZE (`play`): the member `host` is, and for a share, its
+    /// number among the shares of its step.
+    fn stood_by(&self, host: &str, sh: &Shuffle) -> String {
+        let Some(j) = self.nodes.iter().position(|n| n == host) else { return String::new() };
+        match sh.share {
+            Some(share) => {
+                let of = sh.hosts.share_of(sh.me, sh.step).map_or(0, |s| s.hosts.len());
+                format!(" (share {} of {of}, by member {j})", share + 1)
+            }
+            None => format!(" (stood in by member {j})"),
+        }
+    }
+}
+
+/// The answers of a step's shares as their member's one (`Coordinator::once`): what each sent every member's partitions added
+/// up, and a build side's keys merged (`merged_keys`), so whoever reads a member's answer needs to know nothing of shares. A share
+/// that planned the query apart is said so as a member's is: its shape is the answer's. A step played in shares is never the
+/// last, so it gives no rows.
+fn joined(job: &Job, step: usize, answers: &[(String, Vec<Spill>)]) -> Result<(String, Vec<Spill>)> {
+    let shape = answers.iter().map(|(reply, _)| answered(reply).0).find(|shape| *shape != job.shape).unwrap_or_else(|| answers.first().map_or("", |(reply, _)| answered(reply).0));
+    let mut sent: Vec<Vec<u64>> = vec![];
+    for (reply, _) in answers {
+        for (to, cells) in cells_sent(answered(reply).1)?.into_iter().enumerate() {
+            if sent.len() <= to {
+                sent.resize(to + 1, vec![]);
+            }
+            let row = &mut sent[to]; // (a share may have fewer partitions than another: a missing cell is 0)
+            if row.len() < cells.len() {
+                row.resize(cells.len(), 0);
+            }
+            for (q, bytes) in cells.into_iter().enumerate() {
+                row[q] += bytes;
+            }
+        }
+    }
+    let keys = match job.filters.iter().find(|f| f.build == step) {
+        Some(f) => merged_keys(job, f, answers.iter().map(|(reply, _)| answered(reply).2))?,
+        None => None,
+    };
+    Ok((format!("{shape}\n{}\n{}", serde_json::to_string(&sent)?, serde_json::to_string(&keys)?), vec![]))
 }
 
 /// A member gone from a job with a volatile expression below an exchange gives its run up (`Dead`: the shuffle runs again
@@ -1716,61 +2009,6 @@ fn gone_whole(job: &Job, gone: &[usize]) -> Result<()> {
         Some(&node) => Err(Dead { node, why: "gone; not stood in for, as a volatile expression below an exchange would draw its values again".into() }.into()),
         None => Ok(()),
     }
-}
-
-/// Member `i`'s part of step `step`. A step is the same work every time (the buckets it reads are kept until the job
-/// ends), so a part that stumbles (a timeout, a restart mid-step) gets one more try before it is given up on (`Dead`).
-#[allow(clippy::too_many_arguments)]
-async fn tried(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], i: usize, step: usize, hosts: &[String], adapt: &crate::skew::Adapt, scope: &crate::rights::Scope) -> Result<(String, Vec<Spill>)> {
-    let first = match once(lake, nodes, mine, i, hosts, &part(nodes, slices, i, step, hosts, adapt, false), scope).await {
-        // Out of disk (SQLSTATE class 53) is the node's room, not its health: running the step again only fills the disk
-        // again, so the query is given up here and runs on the coordinator.
-        Err(first) if out_of_room(&first) => {
-            eprintln!("shuffle: node {i}'s step {step} is out of room ({first:#}); it is not run again");
-            return Err(first);
-        }
-        Err(first) => first,
-        ok => return ok,
-    };
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let began = crate::clock::Instant::now();
-    match once(lake, nodes, mine, i, hosts, &part(nodes, slices, i, step, hosts, adapt, true), scope).await {
-        Ok(out) => {
-            eprintln!("shuffle: node {i}'s step {step} failed ({first:#}); its second try answered");
-            crate::history::rerun(&hosts[i], i, step, format!("{first:#}"), began);
-            crate::metrics::add(&lake.node.metrics.steps_rerun_failed, 1);
-            Ok(out)
-        }
-        Err(second) if out_of_room(&second) => Err(second),
-        Err(second) => Err(Dead { node: i, why: format!("{first:#}; then {second:#}") }.into()),
-    }
-}
-
-/// Member `i`'s part of step `step` run again, once, where it runs now (`hosts`): a part gone on its stand-in, whose job
-/// there is new; a live member's that failed with fresh operators (`again`). Written to the query's trace as it answers
-/// (`history::rerun`, `why`), and counted (`pondra_shuffle_steps_rerun_total`).
-#[allow(clippy::too_many_arguments)]
-async fn rerun(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], i: usize, step: usize, hosts: &[String], adapt: &crate::skew::Adapt, again: bool, why: &str, scope: &crate::rights::Scope) -> Result<(String, Vec<Spill>)> {
-    let began = crate::clock::Instant::now();
-    let out = once(lake, nodes, mine, i, hosts, &part(nodes, slices, i, step, hosts, adapt, again), scope).await;
-    if out.is_ok() {
-        crate::history::rerun(&hosts[i], i, step, why, began);
-        crate::metrics::add(if hosts[i] != nodes[i] { &lake.node.metrics.steps_rerun_lost } else { &lake.node.metrics.steps_rerun_failed }, 1);
-    }
-    out.with_context(|| format!("node {i}'s step {step}, run again on {}", hosts[i]))
-}
-
-/// Of the parts whose step failed (`failed`), those whose members are gone: their hosts don't answer at all. None where
-/// the step can't go on with stand-ins: a part out of room (not run again), nobody gone (the step's own failure), this
-/// node gone (it can't be), a stand-in gone too, or fewer than two members left (the query runs here: `shuffle`).
-async fn lost(lake: &Lake, nodes: &[String], mine: usize, hosts: &[String], failed: &[usize], room: bool) -> Option<Vec<usize>> {
-    if room {
-        return None;
-    }
-    let probes = failed.iter().map(|&i| answers(lake, &hosts[i], &nodes[mine]));
-    let gone: Vec<usize> = failed.iter().zip(futures::future::join_all(probes).await).filter(|(_, up)| !up).map(|(&i, _)| i).collect();
-    let live = (0..nodes.len()).filter(|&i| hosts[i] == nodes[i] && !gone.contains(&i)).count();
-    (!gone.is_empty() && !gone.contains(&mine) && gone.iter().all(|&d| hosts[d] == nodes[d]) && live >= 2).then_some(gone)
 }
 
 /// Whether node `host` answers at all (`/healthz`) within a few seconds: a member gone doesn't. This node (`me`) does.
@@ -1816,22 +2054,17 @@ pub(crate) async fn while_answers<T>(here: &NodeState, host: &str, work: impl st
     }
 }
 
-/// The live member that stands in for member `d`, gone: the next after it, round robin, of those still on their own part
-/// and not gone with it (`gone`). (When places come, of `d`'s place, read from its member record: seam 1.)
-fn stand_in(nodes: &[String], hosts: &[String], gone: &[usize], d: usize) -> usize {
-    (d + 1..nodes.len()).chain(0..d).find(|&i| hosts[i] == nodes[i] && !gone.contains(&i)).expect("a live member")
-}
-
 /// Every step of a streamed job on every member at once (piece 11.4b), each step's takes waiting for the pieces of the
 /// step below, but at its adapt points (piece 11.4c): a step that joins two shuffled sides that may share out a hot
 /// partition (`skew::joins`) starts once the steps below it have answered, so that their sizes say which partitions it
 /// shares out, or whether it goes broadcast after all (`skew::adapt`), as the stepped run's do. The steps between two adapt points run at once. A member gone
 /// is stood in for, and what failed runs again (piece 11.5b); any other failure fails the run, and `spread_once` runs it
 /// again one step after another. The last step's replies and parts, in member order, as the stepped run gives them.
-async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: &Job, ends: &Ends<'_>, scope: &crate::rights::Scope) -> Result<Last> {
-    let (n, in_store) = (job.exchanges.len(), slices[mine].shuffle.as_ref().is_some_and(|sh| sh.in_store));
+async fn at_once(co: &Coordinator<'_>, ends: &Ends<'_>) -> Result<Last> {
+    let (lake, nodes, slices, job) = (co.lake, co.nodes, co.slices, co.job);
+    let (n, in_store) = (job.exchanges.len(), slices[co.mine].shuffle.as_ref().is_some_and(|sh| sh.in_store));
     let (mut sizes, mut last): (HashMap<usize, Vec<Vec<Vec<u64>>>>, Last) = (HashMap::new(), vec![]);
-    let (mut hosts, mut adapts): (Vec<String>, HashMap<usize, crate::skew::Adapt>) = (nodes.to_vec(), HashMap::new());
+    let (mut hosts, mut adapts): (Hosts, HashMap<usize, crate::skew::Adapt>) = (Hosts::default(), HashMap::new());
     let mut keyed: HashMap<usize, crate::join_filters::Sent> = HashMap::new(); // (a join's build keys, for its probe step in a later run of steps)
     let mut ran: Vec<usize> = vec![]; // (the steps of this run and the runs before it, in order)
     for steps in &job.runs {
@@ -1842,9 +2075,8 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
         }
         // (in step, then member, order: what each member sent to each member's partitions, by step, as the stepped run keeps it)
         let cells: Vec<(usize, usize)> = steps.iter().flat_map(|&step| (0..nodes.len()).map(move |i| (step, i))).collect();
-        let shuffles: Vec<Slice> = cells.iter().map(|&(step, i)| part(nodes, slices, i, step, &hosts, &adapts[&step], false)).collect();
-        let runs = cells.iter().zip(&shuffles).map(|(&(_, i), s)| once(lake, nodes, mine, i, &hosts, s, scope));
-        let mut outs = built(lake, job, &nodes[mine], &hosts, &cells, steps, runs).await;
+        let runs = cells.iter().map(|&(step, i)| co.once(i, step, &hosts, &adapts[&step], false));
+        let mut outs = built(co, &hosts, &cells, steps, runs).await;
         if outs.iter().filter_map(|o| o.as_ref().err()).any(apart) {
             // (a member that planned it apart said so: it isn't run again one step after another, which plans it the same way)
             crate::metrics::add(&lake.node.metrics.fewer_planned, 1);
@@ -1859,14 +2091,12 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
             let mut parts: Vec<usize> = failed.iter().map(|&(_, i)| i).collect();
             (parts.sort_unstable(), parts.dedup());
             let room = outs.iter().any(|o| o.as_ref().err().is_some_and(out_of_room));
-            let Some(gone) = lost(lake, nodes, mine, &hosts, &parts, room).await else {
+            let Some(gone) = co.lost(&hosts, &parts, room).await else {
                 return Err(outs.into_iter().find_map(Result::err).expect("a failed step"));
             };
             gone_whole(job, &gone)?;
             for &d in &gone {
-                hosts[d] = nodes[stand_in(nodes, &hosts, &gone, d)].clone();
-                ends.stood_in(d);
-                eprintln!("shuffle: node {d} is gone; {} stands in for it, its steps at once", hosts[d]);
+                co.stand_in(&mut hosts, &gone, d, ends);
             }
             let given_up = |e: anyhow::Error| anyhow::Error::from(Dead { node: gone[0], why: format!("stood in for, then {e:#}") });
             // What runs again: every step that failed; and with pieces on the members, every step of a part gone up to
@@ -1880,7 +2110,7 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
             for &step in &ran {
                 let wave: Vec<usize> = again.iter().filter(|&&(at, _)| at == step).map(|&(_, i)| i).collect();
                 let why = |i: usize| if gone.contains(&i) { "gone" } else { "read from one gone" };
-                let runs = wave.iter().map(|&i| rerun(lake, nodes, mine, slices, i, step, &hosts, &adapts[&step], !gone.contains(&i), why(i), scope));
+                let runs = wave.iter().map(|&i| co.rerun(i, step, &hosts, &adapts[&step], !gone.contains(&i), why(i)));
                 for (i, out) in wave.iter().zip(futures::future::join_all(runs).await) {
                     let out = out.map_err(given_up)?;
                     if let Some(at) = cells.iter().position(|&c| c == (step, *i)).filter(|&at| outs[at].is_err()) {
@@ -1906,7 +2136,7 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
             }
             match step == n {
                 true => last.push((reply.clone(), parts)),
-                false => sizes.entry(step).or_default().push(serde_json::from_str(sent).unwrap_or_default()),
+                false => sizes.entry(step).or_default().push(cells_sent(sent)?),
             }
         }
     }
@@ -1918,8 +2148,9 @@ async fn at_once(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], j
 /// probe step in the same run (`tell`, step 11.8b): its scans prune what they have not read yet by them, and its rows not
 /// yet sent are dropped. A probe step that waits for them (`waits`) is told too where there are none (a member said
 /// nothing, or a build part failed), and then reads unfiltered.
-async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(lake: &Lake, job: &Job, here: &str, hosts: &[String], cells: &[(usize, usize)], steps: &[usize], runs: impl Iterator<Item = F>) -> Vec<Result<(String, Vec<Spill>)>> {
+async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(co: &Coordinator<'_>, hosts: &Hosts, cells: &[(usize, usize)], steps: &[usize], runs: impl Iterator<Item = F>) -> Vec<Result<(String, Vec<Spill>)>> {
     use futures::StreamExt;
+    let (lake, job) = (co.lake, co.job);
     let mut outs: Vec<Option<Result<(String, Vec<Spill>)>>> = (0..cells.len()).map(|_| None).collect();
     let mut running: futures::stream::FuturesUnordered<_> = runs.enumerate().map(|(at, run)| async move { (at, run.await) }).collect();
     let mut telling = futures::stream::FuturesUnordered::new();
@@ -1941,7 +2172,7 @@ async fn built<F: std::future::Future<Output = Result<(String, Vec<Spill>)>>>(la
                         crate::metrics::add(&lake.node.metrics.join_filters, 1);
                     }
                     let probe = f.probe;
-                    telling.push(async move { tell(lake, job, here, hosts, probe, merged.as_ref()).await });
+                    telling.push(async move { tell(co, hosts, probe, merged.as_ref()).await });
                     false
                 });
             }
@@ -2202,6 +2433,12 @@ fn held<T>(lake: &Lake, f: impl FnOnce(&mut Held) -> T) -> Result<T> {
     Ok(f(&mut held))
 }
 
+/// The keys of the jobs open on this lake's node (a share's job is `id~i.j`): what a run leaves behind, for the sim's tests.
+#[cfg(test)]
+pub(crate) fn jobs_here(lake: &Lake) -> Vec<String> {
+    held(lake, |held| held.jobs.keys().cloned().collect()).unwrap_or_default()
+}
+
 /// A job opened here, or was forgotten: a take waiting for one looks again (`opened`).
 fn changed(lake: &Lake) {
     if let Ok(shuffles) = lake.state::<Shuffles>() {
@@ -2390,6 +2627,47 @@ impl Job {
     /// Done here for half a minute (the others have fetched what they need), or given up on ten
     /// minutes ago.
     fn stale(&self) -> bool { self.at.elapsed().as_secs() >= if self.done.load(std::sync::atomic::Ordering::Relaxed) { 30 } else { 600 } }
+
+    /// What step `step` runs on each member, over what the steps below it sent: below its exchange (or the exchange's own plan,
+    /// where every member has it whole), or after the last one, below the cut.
+    fn top(&self, step: usize) -> Arc<dyn ExecutionPlan> {
+        if step == self.exchanges.len() {
+            return self.cut.as_ref().map_or(self.plan.clone(), |c| c.children()[0].clone());
+        }
+        let x = &self.exchanges[step];
+        match x.whole {
+            true => x.plan.clone(),
+            false => x.plan.children()[0].clone(),
+        }
+    }
+
+    /// The steps of a lost member's part that may be dealt again, a share to each live member (`dealt_again`, step 11a): those
+    /// that read tables and no exchange (one between two scalar subqueries may read the first's answer, which its share works
+    /// out for itself from the pieces sent to the lost member), their rows split among the members. None where a member could
+    /// tell the two dealings apart: the live ones keep what they took of the first, so a step that breaks a tie by the order of
+    /// its rows (`by_rows`) would keep one row here and another there. The last step is worked out once for each row, so only
+    /// what every member has whole there must come out the same (`same_everywhere`). Worked out when a member is lost: a run that
+    /// loses none pays nothing for it.
+    fn shareable(&self) -> Vec<usize> {
+        let n = self.exchanges.len();
+        let same = self.exchanges.iter().all(|x| by_rows(&x.plan)) && self.subqueries.iter().all(|q| same_everywhere(&q.plan));
+        if !same || !(self.whole || same_everywhere(&self.top(n))) {
+            return vec![];
+        }
+        // (an `own` step's rows are whole on every member, so its spread is `Whole`, never one of these: it is never dealt again)
+        let reads = step_reads(&self.exchanges, &self.subqueries);
+        (0..n).filter(|&k| reads[k].is_empty() && matches!(spread(&self.top(k), &mut vec![]), Some(Spread::Split | Spread::Ranged))).collect()
+    }
+}
+
+/// Whether what every member has whole in `p` (`Spread::Whole`) comes out the same on each from the same rows in another order
+/// (`by_rows`). Where `p` is split or kept by key, its rows differ from member to member, so the check goes down to the parts
+/// that every member has whole.
+fn same_everywhere(p: &Arc<dyn ExecutionPlan>) -> bool {
+    match spread(p, &mut vec![]) {
+        Some(Spread::Whole) => by_rows(p),
+        _ => p.children().into_iter().all(same_everywhere),
+    }
 }
 
 /// Why a query runs on one node after all (`PONDRA_DEBUG_SPREAD=1` prints it on stderr).
@@ -2632,6 +2910,49 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         _ => None,
     }
     .or_else(|| refused(format!("{} over {kids:?}", line.trim())))
+}
+
+/// Whether what `p` makes depends on its rows alone, not on the order they come in: a list of what may, not of what may not.
+/// Once a lost member's scans are dealt again (`dealt_again`), some live members hold pieces of the first dealing and others of
+/// the second, the same rows in another order. An operator that breaks a tie by the order of its input (a window, a top K,
+/// a LIMIT, `first_value`, `array_agg`, `any_value`) would keep other rows from each, so a row would count twice or not at
+/// all; one this list doesn't know keeps the lost part whole on one stand-in, which is only slower. Not `order_sensitivity()`:
+/// DataFusion 55's says every aggregate without an ORDER BY is insensitive, `array_agg` included. DOUBLE sums are order-free
+/// here (`fsum.rs`, `fvar.rs`); a DISTINCT one isn't. A top K or a limit carries a `fetch()` (`SortExec(TopK)`, a coalesce
+/// with one), which is what keeps it off the list; `PartitionedTopKExec` reports none, but it isn't on the list either.
+fn by_rows(p: &Arc<dyn ExecutionPlan>) -> bool {
+    if matches!(p.name(), "ShareExec" | "WholeExec") {
+        return true;
+    }
+    p.fetch().is_none() && p.children().into_iter().all(by_rows) && (BY_ROWS_OPS.contains(&p.name()) || by_rows_aggregate(p))
+}
+
+/// The operators `by_rows` lets through, whatever their rows' order: each one's output is a function of its input's rows.
+const BY_ROWS_OPS: &[&str] = &[
+    "DataSourceExec", "EmptyExec", "PlaceholderRowExec", "ProjectionExec", "FilterExec", "CoalesceBatchesExec",
+    "CooperativeExec", "CoalescePartitionsExec", "SortPreservingMergeExec", "RepartitionExec", "UnionExec", "InterleaveExec",
+    "UnnestExec", "SortExec", "ReuseExec", "HeldInExec", "HeldOutExec", "LeanExec", "HashJoinExec", "CrossJoinExec",
+    "NestedLoopJoinExec",
+];
+
+/// The aggregates `by_rows` lets through with or without DISTINCT: `count`, `min`, `max` (names as the plan carries them).
+const BY_ROWS_ANY: &[&str] = &["count", "min", "max"];
+
+/// The aggregates `by_rows` lets through without DISTINCT: `sum` (`fsum.rs`'s, whose DOUBLE sums are order-free), `avg` (its
+/// name is a literal in `avg.rs`), the boolean and bit ones, and the variances and deviations `fvar.rs` registers, under the
+/// names their functions carry (`var_samp` is DataFusion's `var`; its alias `variance` never reaches a plan).
+const BY_ROWS_PLAIN: &[&str] = &[
+    "sum", "avg", "bool_and", "bool_or", "bit_and", "bit_or", "bit_xor", "var", "var_pop", "stddev", "stddev_pop",
+];
+
+/// An aggregate `by_rows` lets through: no limit (a top K's), and every function in it on the list for its DISTINCT-ness.
+fn by_rows_aggregate(p: &Arc<dyn ExecutionPlan>) -> bool {
+    use datafusion::physical_plan::aggregates::AggregateExec;
+    let Some(a) = p.downcast_ref::<AggregateExec>() else { return false };
+    a.limit_options().is_none() && a.aggr_expr().iter().all(|e| {
+        let name = e.fun().name();
+        BY_ROWS_ANY.contains(&name) || (!e.is_distinct() && BY_ROWS_PLAIN.contains(&name))
+    })
 }
 
 /// Does `p` run within one step on every node, each node its own share or a whole copy, nothing exchanged in it: a
@@ -3030,7 +3351,7 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
         // own lock, and the others, waiting for it, find it open (or abandoned: `Job::open` checks under the same hold).
         // A stand-in's first step may be past step 0 too: with the pieces in the store, only the step its member was
         // gone in runs again (`run`).
-        (None, _) if sh.streamed || sh.stands_in => {
+        (None, _) if sh.streamed || sh.stands_in() => {
             let lock = opening(lake, &key)?;
             let _one = lock.lock().await;
             let open = held(lake, |held| {
@@ -3090,7 +3411,7 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
             match sh.filters.iter().find(|(k, _)| *k == sh.step) {
                 Some((_, sent)) => give(job, sh.step, Some(sent))?,
                 None if !sh.streamed => filter.mark_complete(),
-                None => wait = (!sh.again && !sh.stands_in && waits(job, sh.step)).then_some(KEYS_WAITED),
+                None => wait = (!sh.again && !sh.stands_in() && waits(job, sh.step)).then_some(KEYS_WAITED),
             }
             crate::join_filters::offered(top, filter.clone(), wait, &config)?
         }
@@ -3317,9 +3638,10 @@ pub fn told(lake: &Lake, id: &str, step: usize, keys: Option<&crate::join_filter
 /// Tell every member that runs probe step `step` of `job` its join's merged build keys (`told`; None: there are none, and
 /// its probe reads unfiltered), each host once: the coordinator's own job here directly. A member that can't be told
 /// runs its step unfiltered, which is still right (one that waits, once `KEYS_WAITED` has passed).
-async fn tell(lake: &Lake, job: &Job, here: &str, hosts: &[String], step: usize, keys: Option<&crate::join_filters::Sent>) {
-    let id = shuffle_of(&job.id).to_string();
-    let mut to: Vec<&String> = hosts.iter().collect();
+async fn tell(co: &Coordinator<'_>, hosts: &Hosts, step: usize, keys: Option<&crate::join_filters::Sent>) {
+    let (lake, here) = (co.lake, co.nodes[co.mine].as_str());
+    let id = shuffle_of(&co.job.id).to_string();
+    let mut to: Vec<&String> = (0..co.nodes.len()).map(|i| hosts.on(co.nodes, i)).collect();
     (to.sort(), to.dedup());
     let calls = to.into_iter().map(|host| {
         let id = id.clone();
@@ -3350,14 +3672,7 @@ async fn exchange_step(lake: &Lake, job: &Arc<Job>, sh: &Shuffle, analyze: bool)
         }).await?;
     }
     let last = sh.step == job.exchanges.len();
-    let top = match last {
-        true => job.cut.as_ref().map_or(job.plan.clone(), |c| c.children()[0].clone()),
-        false => match job.exchanges[sh.step].whole {
-            true => job.exchanges[sh.step].plan.clone(),
-            false => job.exchanges[sh.step].plan.children()[0].clone(),
-        },
-    };
-    let top = received(job, &lake.node, sh, &top).await?;
+    let top = received(job, &lake.node, sh, &job.top(sh.step)).await?;
     let top = filtered(job, sh, top)?;
     // A second try's pieces take names of their own: a first try still finishing on this node must not
     // write over them (the step's number with an `r` after it).
@@ -3481,6 +3796,10 @@ async fn received(job: &Arc<Job>, here: &Arc<NodeState>, sh: &Shuffle, top: &Arc
             continue;
         }
         let (own, n, members) = (job.exchanges[k].own, x.output_partitioning().partition_count(), sh.nodes.len());
+        // (member `i`'s pieces for `to`, from every place they lie: `Shuffle::sources`, each with its member)
+        let take = |i: usize, to: usize, part: Option<usize>| -> Result<Vec<(usize, Vec<Fill>)>> {
+            sh.sources(i, k).into_iter().map(|from| Ok((from.member, job.pieces.take(job, here, sh, &from, k, to, part, n)?))).collect()
+        };
         // Each sender's bucket for this node. But a join gone broadcast after all (`skew::adapt`, step 11.7): on the side
         // that stays, this node's own buckets for every node, so it joins every row it hashed itself and none moves; on
         // the side that goes, every sender's buckets for every node. A key hashes to one (node, partition) bucket, so
@@ -3490,10 +3809,10 @@ async fn received(job: &Arc<Job>, here: &Arc<NodeState>, sh: &Shuffle, top: &Arc
         let (from, kind): (Vec<(usize, Vec<Fill>)>, &'static str) = match sh.broadcasts.iter().find(|w| w.stays == k || w.goes == k) {
             Some(w) => {
                 let senders = if w.stays == k { sh.me..sh.me + 1 } else { 0..members };
-                let from = senders.flat_map(|i| (0..members).map(move |to| (i, to))).map(|(i, to)| Ok((i, job.pieces.take(job, here, sh, i, k, to, None, n)?))).collect::<Result<_>>()?;
+                let from = senders.flat_map(|i| (0..members).map(move |to| (i, to))).map(|(i, to)| take(i, to, None)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
                 (from, if w.stays == k { "broadcast after all, stays" } else { "broadcast after all, goes" })
             }
-            None => ((0..members).filter(|i| !own || *i == sh.me).map(|i| Ok((i, job.pieces.take(job, here, sh, i, k, sh.me, None, n)?))).collect::<Result<_>>()?, if own { "own" } else { "hash" }),
+            None => ((0..members).filter(|i| !own || *i == sh.me).map(|i| take(i, sh.me, None)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect(), if own { "own" } else { "hash" }),
         };
         let mut parts: Vec<Vec<(usize, Fill)>> = (0..n).map(|q| from.iter().map(|(i, f)| (*i, f[q].clone())).collect()).collect();
         // A hot partition shared out (`skew.rs`): on its split side, each node keeps the share it
@@ -3503,12 +3822,12 @@ async fn received(job: &Arc<Job>, here: &Arc<NodeState>, sh: &Shuffle, top: &Arc
             let q = sp.part;
             let more: Vec<(usize, Fill)> = match (sp.exchange == k, sp.node == sh.me) {
                 (true, true) => {
-                    parts[q] = from.iter().find(|(i, _)| *i == sh.me).and_then(|(i, f)| Some((*i, f.get(q)?.clone()))).into_iter().collect(); // (only my share)
+                    parts[q] = from.iter().filter(|(i, _)| *i == sh.me).filter_map(|(i, f)| Some((*i, f.get(q)?.clone()))).collect(); // (only my share, wherever it lies)
                     continue;
                 }
-                (true, false) => job.pieces.take(job, here, sh, sh.me, k, sp.node, Some(q), n)?.into_iter().map(|f| (sh.me, f)).collect(),
+                (true, false) => take(sh.me, sp.node, Some(q))?.into_iter().flat_map(|(i, fills)| fills.into_iter().map(move |f| (i, f))).collect(),
                 (false, true) => continue,
-                (false, false) => (0..sh.nodes.len()).map(|i| Ok(job.pieces.take(job, here, sh, i, k, sp.node, Some(q), n)?.into_iter().map(move |f| (i, f)))).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect(),
+                (false, false) => (0..sh.nodes.len()).map(|i| take(i, sp.node, Some(q))).collect::<Result<Vec<_>>>()?.into_iter().flatten().flat_map(|(i, fills)| fills.into_iter().map(move |f| (i, f))).collect(),
             };
             parts[q].extend(more);
         }
@@ -3528,8 +3847,8 @@ async fn received(job: &Arc<Job>, here: &Arc<NodeState>, sh: &Shuffle, top: &Arc
     // try: a reset join drops its dynamic filter, which a first try's scans still prune by. A live member's
     // step run again after a member is gone (`run`, step 11.5) is such a try too: its scans keep the first
     // try's dynamic filters, which hold only because the rerun reads the same rows (the live members' kept
-    // pieces, and the gone member's replayed by its stand-in from the same slice). A stand-in plans its part
-    // afresh (`Shuffle::key`), so it needs no reset.
+    // pieces, and the gone member's replayed by its stand-in from the same slice, or by its shares, each from its own
+    // cut of the same rows: `Shuffle::sources`). A stand-in plans its part afresh (`Shuffle::key`), so it needs no reset.
     Ok(match sh.again {
         true => reset_plan_states(top)?,
         false => top,
@@ -4331,7 +4650,7 @@ mod tests {
         let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
         let scope = crate::rights::Scope::everything();
         let id = uuid::Uuid::new_v4().to_string();
-        let sh = Shuffle { id: id.clone(), nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: vec![], stands_in: false, write: None, placed: None };
+        let sh = Shuffle { id: id.clone(), nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: Hosts::default(), share: None, write: None, placed: None };
         let slice = |sh: &Shuffle| Slice { parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: id.clone(), partitions: 2, ..Slice::of(&lake, GROUPED, &["t".to_string()], &[], lake.visible()) };
         let job = Job::open(&lake, &slice(&sh), &scope).await?.context("a job")?;
         let n = job.exchanges.len();
@@ -4457,7 +4776,7 @@ mod tests {
         crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]]}"#).await?;
         let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
         let scope = crate::rights::Scope::everything();
-        let shuffle = |id: String| Shuffle { id, nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: false, hosts: vec![], stands_in: false, write: None, placed: None };
+        let shuffle = |id: String| Shuffle { id, nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: false, hosts: Hosts::default(), share: None, write: None, placed: None };
         let slice = |sh: &Shuffle| Slice { parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: sh.id.clone(), partitions: 2, ..Slice::of(&lake, GROUPED, &["t".to_string()], &[], lake.visible()) };
         let sh = shuffle(uuid::Uuid::new_v4().to_string());
         open_early(&lake, &slice(&sh), &scope).await?;
@@ -5038,5 +5357,203 @@ mod tests {
         let keyed = Arc::new(RepartitionExec::try_new(sales.clone(), Partitioning::Hash(vec![col("k", 0)], 4)).unwrap()) as Arc<dyn ExecutionPlan>;
         assert_eq!(spread(&top(keyed), &mut vec![]), Some(Spread::Keyed), "over its rows sent by key");
         assert_eq!(spread(&top(sales), &mut vec![]), None, "over each node's share as it is");
+    }
+
+    /// A lost member's parts cut into shares (`dealt_again`): each file, split and manifest of a table dealt by size is in exactly
+    /// one share (its splits in the share that lists their file), its tail is in one, and a ranged table's files are in every
+    /// share, with the ranges meeting end to end.
+    #[test]
+    fn a_lost_parts_shares_hold_each_file_once() {
+        use crate::table_formats::Split;
+        let file = |path: &str, bytes: u64, lo: &str, hi: &str| DataFile {
+            path: path.into(),
+            rows: 1,
+            bytes,
+            stats: [("k".to_string(), (lo.to_string(), hi.to_string()))].into_iter().collect(),
+            ..Default::default()
+        };
+        let whole = |path: &str, bytes: u64| DataFile { path: path.into(), rows: 1, bytes, ..Default::default() };
+        let sliced = Part {
+            table: "sliced".into(),
+            files: vec![file("a.parquet", 100, "10", "19"), file("b.parquet", 100, "20", "29")],
+            range: Some(crate::ranges::Range {
+                column: "k".into(),
+                lo: Some("10".into()),
+                hi: Some("30".into()),
+                t: Some(datafusion::arrow::datatypes::DataType::Int64),
+            }),
+            ..Default::default()
+        };
+        let cut = whole("s.parquet", 100);
+        let dealt = Part {
+            table: "dealt".into(),
+            files: vec![whole("w1.parquet", 50), whole("w2.parquet", 70), cut.clone()],
+            manifests: vec![Manifest { path: "m.json".into(), files: 1, rows: 1, bytes: 30, ..Default::default() }],
+            splits: vec![
+                Split { file: cut.clone(), range: Some((0, 40)) },
+                Split { file: cut, range: Some((40, 100)) },
+            ],
+            tail: Some((5, 9)),
+            ..Default::default()
+        };
+        let shared = dealt_again(&[sliced, dealt], 2).expect("a cut for two shares");
+        assert_eq!(shared.len(), 2);
+        let of = |table: &str| -> Vec<&Part> { shared.iter().flatten().filter(|p| p.table == table).collect() };
+
+        let parts = of("dealt");
+        let mut paths: Vec<&str> = parts.iter().flat_map(|p| p.files.iter().map(|f| f.path.as_str())).collect();
+        paths.sort();
+        assert_eq!(paths, ["s.parquet", "w1.parquet", "w2.parquet"], "each file in one share");
+        let manifests: Vec<&str> = parts.iter().flat_map(|p| p.manifests.iter().map(|m| m.path.as_str())).collect();
+        assert_eq!(manifests, ["m.json"], "the manifest in one share");
+        let mut split: Vec<(u64, u64)> = parts.iter().flat_map(|p| p.splits.iter().filter_map(|s| s.range)).collect();
+        split.sort();
+        assert_eq!(split, [(0, 40), (40, 100)], "each split once");
+        for p in &parts {
+            for s in &p.splits {
+                assert!(p.files.iter().any(|f| f.path == s.file.path), "a split's file is in its share");
+            }
+        }
+        assert_eq!(parts.iter().filter(|p| p.tail.is_some()).count(), 1, "the tail once");
+
+        let ranges = of("sliced");
+        assert_eq!(ranges.len(), 2);
+        assert!(ranges.iter().all(|p| p.files.len() == 2), "a ranged table's files in every share");
+        let (first, second) = (ranges[0].range.as_ref().unwrap(), ranges[1].range.as_ref().unwrap());
+        assert_eq!(first.lo.as_deref(), Some("10"), "the first share's lo is the range's own");
+        assert_eq!(first.hi, second.lo, "the ranges meet");
+        assert_eq!(second.hi.as_deref(), Some("30"), "the last share's hi is the range's own");
+    }
+
+    /// What may be dealt again is a list (`by_rows`): a filter with a sum and a count of DISTINCT rows, and an ORDER BY
+    /// alone, are on it; a window, an array, any value, a first value, a sum of DISTINCT rows, a LIMIT, and an ORDER BY
+    /// with one are not.
+    #[tokio::test]
+    async fn what_may_be_dealt_again_is_a_list() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        async fn listed(ctx: &SessionContext, sql: &str) -> Result<bool> {
+            Ok(by_rows(&ctx.sql(sql).await?.create_physical_plan().await?))
+        }
+        let ctx = SessionContext::new();
+        let g: ArrayRef = Arc::new(Int64Array::from_iter_values((0..100).map(|i| i % 3)));
+        let x: ArrayRef = Arc::new(Int64Array::from_iter_values(0..100));
+        ctx.register_batch("t", RecordBatch::try_from_iter([("g", g), ("x", x)])?)?;
+        let filtered = "SELECT g, sum(x), count(DISTINCT x) FROM t WHERE x > 1 GROUP BY g";
+        assert!(listed(&ctx, filtered).await?, "a filter, a sum, a count of DISTINCT");
+        assert!(listed(&ctx, "SELECT x FROM t ORDER BY x").await?, "an ORDER BY alone");
+        assert!(!listed(&ctx, "SELECT g, row_number() OVER (ORDER BY x) FROM t").await?, "a window");
+        assert!(!listed(&ctx, "SELECT g, array_agg(x) FROM t GROUP BY g").await?, "an array");
+        assert!(!listed(&ctx, "SELECT g, any_value(x) FROM t GROUP BY g").await?, "any value");
+        assert!(!listed(&ctx, "SELECT g, first_value(x) FROM t GROUP BY g").await?, "a first value");
+        // (one DISTINCT alone becomes a grouping of its own, whose sum is a plain one)
+        assert!(!listed(&ctx, "SELECT g, sum(DISTINCT x), sum(DISTINCT x % 7) FROM t GROUP BY g").await?, "sums of DISTINCT rows");
+        assert!(!listed(&ctx, "SELECT x FROM t LIMIT 5").await?, "a LIMIT");
+        assert!(!listed(&ctx, "SELECT x FROM t ORDER BY x LIMIT 5").await?, "an ORDER BY with a LIMIT");
+        Ok(())
+    }
+
+    /// A job over a table `t (k, v)` of 1000 rows in one file, opened as a shuffle's coordinator opens it (`Job::open`) for `sql`,
+    /// with the lake and its directory (to remove after): the lake goes with the job it made.
+    async fn job_over_t(sql: &str) -> Result<(Arc<Lake>, std::path::PathBuf, Arc<Job>)> {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        let dir = std::env::temp_dir().join(format!("pondra-shares-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("data/t"))?;
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("v", DataType::Int64, true)]));
+        let path = "data/t/a.parquet";
+        let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(std::fs::File::create(dir.join(path))?, schema.clone(), None)?;
+        let (k, v) = (Int64Array::from_iter_values(0..1000), Int64Array::from_iter_values((0..1000).map(|i| i % 7)));
+        w.write(&RecordBatch::try_new(schema, vec![Arc::new(k), Arc::new(v)])?)?;
+        w.close()?;
+        let lake = Lake::open(dir.to_str().expect("a path"), true, false, NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"], ["v", "Int64"]]}"#).await?;
+        let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
+        let id = uuid::Uuid::new_v4().to_string();
+        let sh = Shuffle { id: id.clone(), nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: Hosts::default(), share: None, write: None, placed: None };
+        let s = Slice { sql: sql.into(), parts: vec![Part { table: "t".into(), files: vec![file], ..Default::default() }], shuffle: Some(sh), id, whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, tree: None };
+        let job = Job::open(&lake, &s, &crate::rights::Scope::everything()).await?.context("a job")?;
+        Ok((lake, dir, job))
+    }
+
+    /// A step played in shares answers as its member's one (`joined`): what the shares sent every member's partitions added up cell
+    /// by cell (a share with fewer partitions counts 0 beyond its own), no rows (a step dealt again is never the last), and the
+    /// shape of the answer is the first share's that differs from the job's, as a member's is.
+    #[tokio::test]
+    async fn a_steps_shares_answer_as_one() -> Result<()> {
+        let (_lake, dir, job) = job_over_t("SELECT k % 10 AS n, count(*) AS c FROM t GROUP BY k % 10").await?;
+        let shape = job.shape.clone();
+        let answer = |shape: &str, sent: &str| (format!("{shape}\n{sent}\nnull"), Vec::<Spill>::new());
+        let two = [answer(&shape, "[[1,2],[3]]"), answer(&shape, "[[10,20,30],[4]]")];
+        let (reply, parts) = joined(&job, 0, &two)?;
+        assert_eq!(reply, format!("{shape}\n[[11,22,30],[7]]\nnull"), "the sent cells added up, a missing one counted as 0");
+        assert!(parts.is_empty(), "a step played in shares gives no rows");
+        let apart = [answer(&shape, "[[1]]"), answer("another shape", "[[2]]")];
+        let (reply, _) = joined(&job, 0, &apart)?;
+        assert!(reply.starts_with("another shape\n"), "the shape another share planned is the answer's: {reply}");
+        assert!(joined(&job, 0, &[answer(&shape, "[[1]]"), answer(&shape, "[[2")]).is_err(), "an answer cut short isn't a share that sent nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Where a lost member's pieces lie once some of its steps are played in shares (`Shuffle::sources`, `Shuffle::key`): a live
+    /// member's with it; a stand-in's under its one job; a share's one source each, under its own key; and the hosts go through
+    /// serde with their shares, but not their parts (only the coordinator has those).
+    #[test]
+    fn where_a_lost_members_pieces_lie() -> Result<()> {
+        let nodes: Vec<String> = ["a:1", "b:1", "c:1"].map(String::from).to_vec();
+        let mut hosts = Hosts::default();
+        hosts.stand_in(&nodes, &[2], 2); // (member 2 gone: the next live member after it, a:1, stands in for it)
+        hosts.shared.push(Shared { member: 2, steps: vec![0], hosts: vec!["a:1".into(), "b:1".into()], parts: Default::default() });
+        let at = |me: usize, step: usize, share: Option<usize>| Shuffle { id: "s".into(), nodes: nodes.clone(), me, step, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: false, hosts: hosts.clone(), share, write: None, placed: None };
+        let pieces = |sh: &Shuffle, i: usize, k: usize| sh.sources(i, k).into_iter().map(|s| (s.member, s.host, s.key)).collect::<Vec<_>>();
+        let (sh, later) = (at(0, 0, None), at(0, 1, None));
+        assert_eq!(pieces(&sh, 1, 0), [(1, "b:1".to_string(), "s".to_string())], "a live member's pieces: with it, under the shuffle's key");
+        assert_eq!(pieces(&sh, 2, 0), [(2, "a:1".to_string(), "s~2.0".to_string()), (2, "b:1".to_string(), "s~2.1".to_string())], "a share's: one source each, in share order");
+        assert_eq!(pieces(&later, 2, 1), [(2, "a:1".to_string(), "s~2".to_string())], "a step not in shares: the stand-in's one job");
+        assert_eq!(at(2, 0, None).key(), "s~2", "a stand-in's job");
+        assert_eq!(at(2, 0, Some(1)).key(), "s~2.1", "a share's job, apart from the stand-in's and the others'");
+        assert_eq!(shuffle_of("s~2.1"), "s", "a share's key is the shuffle's");
+        let back: Hosts = serde_json::from_str(&serde_json::to_string(&hosts)?)?;
+        assert_eq!(back.on(&nodes, 2), "a:1", "the stand-in goes with the hosts");
+        let shared = back.share_of(2, 0).context("the share of step 0")?;
+        assert_eq!((shared.hosts.len(), shared.parts.len()), (2, 0), "its hosts, and no parts over the wire");
+        assert!(back.share_of(2, 1).is_none(), "step 1 is not in shares");
+        Ok(())
+    }
+
+    /// Which steps of a lost member's part may be dealt again (`Job::shareable`, step 11a): those that read tables and no exchange,
+    /// and only where no step's rows are taken in an order that matters (`by_rows`). A GROUP BY over a GROUP BY: its first step
+    /// alone. With a window between them, none, as a window keeps rows by their order; but one over every row runs in the last step,
+    /// which has them all on each member, so one member's alone is taken. A step that reads a scalar subquery's
+    /// answer is not dealt again, but the subquery's own step is. A top K over a GROUP BY is in the last step, so it keeps its steps.
+    #[tokio::test]
+    async fn which_steps_are_dealt_again() -> Result<()> {
+        let groups = "SELECT n, sum(c) AS s FROM (SELECT k % 10 AS n, count(*) AS c FROM t GROUP BY k % 10) GROUP BY n";
+        let (lake, dir, job) = job_over_t(groups).await?;
+        assert_eq!(job.shareable(), vec![0], "groups over groups: its first step alone");
+        drop((lake, job));
+        let ranked = |over: &str| format!("SELECT m, sum(c) AS s FROM (SELECT m, c, row_number() OVER ({over}ORDER BY c) AS r FROM (SELECT k % 10 AS n, v % 3 AS m, count(*) AS c FROM t GROUP BY k % 10, v % 3)) WHERE r <= 3 GROUP BY m");
+        let (lake, _, job) = job_over_t(&ranked("PARTITION BY n ")).await?;
+        assert_eq!(job.shareable(), Vec::<usize>::new(), "a window between the groups: none");
+        drop((lake, job));
+        let (lake, _, job) = job_over_t(&ranked("")).await?;
+        assert_eq!((job.whole, job.shareable()), (true, vec![0]), "a window over every row, in the last step");
+        drop((lake, job));
+        let subquery = "SELECT k % 10 AS n, count(*) AS c FROM t WHERE v > (SELECT avg(v) FROM t) GROUP BY k % 10";
+        let (lake, _, job) = job_over_t(subquery).await?;
+        assert_eq!(job.shareable(), vec![0], "a subquery's answer read by the grouping: the subquery's own step alone");
+        drop((lake, job));
+        let top_k = "SELECT k % 10 AS n, count(*) AS c FROM t WHERE v > (SELECT avg(v) FROM t) GROUP BY k % 10 ORDER BY c DESC LIMIT 5";
+        let (lake, _, job) = job_over_t(top_k).await?;
+        assert!(!job.shareable().is_empty(), "a top K is in the last step: the steps below keep their shares");
+        drop((lake, job));
+        let nested = "SELECT k % 10 AS n, count(*) AS c FROM t WHERE v > (SELECT avg(v) FROM t WHERE k > (SELECT avg(k) FROM t)) GROUP BY k % 10";
+        let (lake, _, job) = job_over_t(nested).await?;
+        let reads = step_reads(&job.exchanges, &job.subqueries);
+        let shareable = job.shareable();
+        assert!(shareable.iter().all(|&k| reads[k].is_empty()), "a subquery within a subquery: only steps that read no step: {shareable:?}");
+        drop((lake, job));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

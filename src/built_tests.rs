@@ -1044,7 +1044,7 @@ mod log {
         let (n, at) = (lake.cat.get::<u64>("n").await?, lake.cat.committed());
         drop(seq.hold(&["t".to_string()]).await?);
         assert_eq!((lake.cat.get::<u64>("n").await?, lake.cat.committed()), (n, at), "no commit");
-        let before = seq.enqueue(Flush { reserve: 1, ..Default::default() }).await?;
+        let before = seq.enqueue(Flush { reserve: 1, ..Default::default() }).await?.outcome();
         let mut before = std::pin::pin!(before);
         drop(seq.hold(&["t".to_string()]).await?);
         assert!(futures::poll!(before.as_mut()).is_ready(), "the flush before the hold is answered first");

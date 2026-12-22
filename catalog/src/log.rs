@@ -251,6 +251,14 @@ pub struct Flush {
 }
 
 impl Flush {
+    /// Whose write it is, by which an answer lost is told (`Refusal::told`): its first rows' producer, or, when it changes
+    /// tables with no rows (a transaction's CREATE TABLE), one of its own, as a resend is another. None: no write of a
+    /// client's (numbers, ids, a sequence's move, a barrier).
+    pub fn producer(&self) -> Option<String> {
+        let changes = !(self.filed.is_empty() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty());
+        self.parts.iter().find_map(|p| p.src.as_ref()).map(|s| s.producer.clone()).or_else(|| changes.then(|| "txn:".into()))
+    }
+
     /// Asks nothing of a commit: no rows, files, numbers, blocks or sequence (`Sequencer::hold`). Alone in its batch, it
     /// writes no commit: it is answered once the commit before it is (`commit`).
     fn barrier(&self) -> bool {
@@ -405,6 +413,22 @@ impl Refusal {
     }
 }
 
+/// A write sent to the node that leads its lake (`to`), and that leader's whole answer. When none came to a call that may
+/// have reached it (its connection broke, its answer broke off, or a proxy between them answered for it), the write may
+/// have landed: the error is what `producer` hears of an answer lost (`Refusal::told`), never one that says to send it
+/// again (audit 12-22 H2). A leader that was never reached wrote nothing, and the call's own error says so. It is on its way
+/// until then (`landing::post`): no cancel or timeout says it was stopped.
+pub async fn ask_leader(node: &crate::node_state::NodeState, to: &str, write: calls::Call, producer: impl FnOnce() -> String) -> Result<calls::Reply> {
+    let answer = match crate::landing::post(node, to, write).await {
+        Err(e) if calls::unsent(node, &e) || crate::landing::stopped(&e) => return Err(e),
+        Err(e) => Err(e),
+        // (a node's own refusal names its SQLSTATE, or is a 503 made before the write ran; 502 and 504 are a proxy's)
+        Ok(r) if matches!(r.status, 502 | 504) && r.sqlstate.is_none() => Err(anyhow!("HTTP status {}", r.status)),
+        Ok(r) => r.whole().await,
+    };
+    answer.map_err(|e| Refusal { why: format!("the answer of the leader at {to} was lost ({e:#})"), lost: true }.told(&producer()))
+}
+
 /// Whether an append from `producer` sent again lands once: `Some(true)` when its sender sends it again under the same
 /// producer and sequence (a door's producer, Kafka's idempotent one, a task's, a job its client named), `Some(false)` when
 /// the resend is another producer (a statement's job made here, `auto_job`; a transaction's own id, not its client's job;
@@ -412,8 +436,8 @@ impl Refusal {
 fn lands_once(producer: &str) -> Option<bool> {
     match producer.split_once(':') {
         _ if producer.is_empty() => None,
-        Some(("sql", job)) => Some(!made_here(job)),
-        Some(("txn", rest)) => Some(rest.starts_with("job-")), // (`txn:job-{job}:…` named; `txn:{id}:…` a transaction's own)
+        Some(("sql" | "job", job)) => Some(!made_here(job)), // (`job:`, an INSERT's files)
+        Some(("txn", rest)) => Some(rest.strip_prefix("job-").is_some_and(|job| !made_here(job))), // (`txn:job-{job}:…` named; `txn:{id}:…` a transaction's own)
         Some(("copy", _)) => Some(false),
         _ => Some(true),
     }
@@ -662,7 +686,7 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
                     unanswered = true;
                     let reply = seq.enqueue(f).await?;
                     drop(done.take());
-                    let outcome = reply.await?;
+                    let outcome = reply.reply.await?;
                     unanswered = false;
                     anyhow::Ok(outcome)
                 }
@@ -998,7 +1022,7 @@ impl Sequencer {
         Ok(seq)
     }
 
-    pub async fn submit(&self, f: Flush) -> Result<Outcome> { Ok(self.enqueue(f).await?.await?) }
+    pub async fn submit(&self, f: Flush) -> Result<Outcome> { self.enqueue(f).await?.outcome().await }
 
     /// A commit number of its own and its time, here (no block of ids: `block`).
     pub async fn number(&self) -> Result<Reserved> { reserved(self.submit(Flush { reserve: 1, ..Default::default() }).await?) }
@@ -1031,13 +1055,31 @@ impl Sequencer {
     }
 
     /// Queue a flush; its outcome comes once it's committed.
-    pub async fn enqueue(&self, f: Flush) -> Result<Answer<Outcome>> {
+    pub async fn enqueue(&self, f: Flush) -> Result<Queued> {
         let (reply, rx) = oneshot::channel();
         let place = self.tx.reserve().await.map_err(|_| anyhow!("sequencer stopped"))?;
+        let producer = f.producer();
         let way = f.answered_for().then(crate::landing::under_way).transpose()?;
-        let answer = Answer::new(rx, way); // (once queued, it lands whoever waits for it)
+        let queued = Queued { reply: Answer::new(rx, way), producer }; // (once queued, it lands whoever waits for it)
         place.send((f, reply));
-        Ok(answer)
+        Ok(queued)
+    }
+}
+
+/// A flush in the sequencer's queue (`Sequencer::enqueue`).
+pub struct Queued {
+    reply: Answer<Outcome>,
+    producer: Option<String>,
+}
+
+impl Queued {
+    /// What its commit made of it. None came when the sequencer failed as it committed, and the flush may be in the lake: the
+    /// error is what its producer hears of an answer lost, as a write sent to another node is told (`ask_leader`).
+    pub async fn outcome(self) -> Result<Outcome> {
+        self.reply.await.map_err(|_| match self.producer {
+            Some(producer) => Refusal { why: "the sequencer stopped before it answered".into(), lost: true }.told(&producer),
+            None => anyhow!("the sequencer stopped before it answered"),
+        })
     }
 }
 
@@ -1132,14 +1174,14 @@ pub fn own_mark(producer: &str, now: u64) -> Vec<(String, Vec<u8>)> {
 /// A job id for a write that names none: `auto-` and 32 hex digits, kept for the retry window (`store::kept_ms`).
 pub fn auto_job() -> String { format!("auto-{}", uuid::Uuid::new_v4().simple()) }
 
-/// Whether `job` is one `auto_job` made, or one made from it (a files INSERT tried again as `{job}-again`, write.rs). The
-/// clients' own `auto-` ids don't start with 32 hex digits (`auto-until<S>-{producer}-{n}`, `auto-{producer}-{n}`); a
+/// Whether `job` is one `auto_job` made, or one made from it (a files INSERT tried again as `{job}-again`, a statement's
+/// DDL, `{job}#ddl0`, write.rs). The clients' own `auto-` ids don't start with 32 hex digits (`auto-until<S>-{producer}-{n}`, `auto-{producer}-{n}`); a
 /// client that names its job as this does is answered as one made here, which only means it isn't told a resend is safe
 /// (`lands_once`).
 fn made_here(job: &str) -> bool {
     let Some(rest) = job.strip_prefix("auto-") else { return false };
-    let (hex, after) = rest.split_at(rest.len().min(32));
-    hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) && (after.is_empty() || after.starts_with('-'))
+    let Some((hex, after)) = rest.split_at_checked(32) else { return false }; // (a client's own name may have a letter across it)
+    hex.bytes().all(|b| b.is_ascii_hexdigit()) && !after.starts_with(|c: char| c.is_alphanumeric())
 }
 
 /// Where the old marks' pass is (`OLD_MARKS`): `Cursor` at the last `p/` key it swept ("p/" before the
@@ -1929,7 +1971,12 @@ mod tests {
             ("", "08006", twice),
             (&*format!("sql:{}", auto_job()), "40003", unknown),
             (&*format!("sql:{}-again", auto_job()), "40003", unknown), // (a files INSERT tried again, write.rs)
+            (&*format!("sql:{}#ddl0", auto_job()), "40003", unknown), // (a statement's DDL)
+            (&*format!("job:{}", auto_job()), "40003", unknown), // (an INSERT's files)
+            ("job:nightly-load", "08006", once),
+            (&*format!("sql:auto-{}\u{e9}", "a".repeat(31)), "08006", once), // (a letter across the 32nd byte: audit 12-22 L4)
             ("txn:fl-0a1b2c:t", "40003", unknown),
+            (&*format!("txn:job-{}:t", auto_job()), "40003", unknown), // (a transaction whose job was made here)
             ("copy:0f6c4c1e-2f5d-4b0a-9c55-0d3c2e8b1a77", "40003", unknown),
         ] {
             let e = lost(producer);

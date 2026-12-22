@@ -3900,9 +3900,9 @@ fn keys_of(b: &RecordBatch, key: &[String]) -> Result<Keys> {
     Ok((0..b.num_rows()).map(|i| cols.iter().map(|c| c.as_string::<i32>().value(i).to_string()).collect()).collect())
 }
 
-/// A batch's key columns as text.
+/// A batch's key columns as text, -0.0 as 0.0, one key as `=` has it (`zeroed`).
 fn key_columns(b: &RecordBatch, key: &[String]) -> Result<Vec<ArrayRef>> {
-    key.iter().map(|k| Ok(datafusion::arrow::compute::cast(b.column_by_name(k).with_context(|| format!("no key column {k}"))?, &DataType::Utf8)?)).collect()
+    key.iter().map(|k| Ok(datafusion::arrow::compute::cast(&crate::zeros_in::zeroed(b.column_by_name(k).with_context(|| format!("no key column {k}"))?), &DataType::Utf8)?)).collect()
 }
 
 // ---------------------------------------------------------------- locking reads (SELECT … FOR UPDATE)
@@ -4193,6 +4193,9 @@ impl Commit {
     /// check must see every commit before it, which a turn doesn't): committed in a turn of the lake's lock, not the whole lock
     /// (`commit_here`).
     fn rows_alone(&self) -> bool { self.made.is_empty() && self.dropped.is_empty() && self.altered.is_empty() && self.renamed.is_empty() && self.indexes.is_empty() && self.own.is_empty() }
+
+    /// The producer of its rows in each table, but for the table's name (`write_changes`).
+    pub(crate) fn producer(&self) -> String { format!("txn:{}:", self.job.as_ref().unwrap_or(&self.id)) }
 
     /// Does `sent`, a commit as it is sent (`write::Request::http`), carry what a leader before step 10 drops unread (serde
     /// skips fields it doesn't know)? Any field it serialized that such a leader doesn't read (`READ_BEFORE`): a table's
@@ -4606,7 +4609,7 @@ async fn write_changes_body(lake: &Lake, seq: &crate::log::Sequencer, c: Commit,
     let mark = made_by(c.job.as_ref().unwrap_or(&c.id));
     let by = user_of(c.by.as_ref()).to_string();
     let out = write_changes_in(lake, seq, c, turn, done).await;
-    if out.is_err() && !done.landed {
+    if out.as_ref().is_err_and(|e| !crate::log::unanswered(e)) && !done.landed { // (no answer came: it may have landed)
         for name in &done.made {
             // (only the table this commit made, `made_by`; under the lake's lock still, which `commit_here` holds)
             if let Err(e) = crate::ddl::drop_table(lake, name, true, true, Some(&mark), &[], &by).await {
@@ -4641,7 +4644,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     // since (`write::record_pointer` asks `recorded` first too); its mark answers duplicate.
     let (mut pointed, mut own_marks): (Vec<(String, Vec<u8>)>, Vec<crate::log::Append>) = (vec![], vec![]);
     for p in &c.own {
-        let producer = format!("txn:{}:{}", c.job.as_ref().unwrap_or(&c.id), p.table);
+        let producer = format!("{}{}", c.producer(), p.table);
         let mut meta = lake.cat.get::<TableMeta>(&table_key(&p.table)).await?.ok_or_else(|| own_moved(&p.table, &p.from))?;
         if lake.cat.get::<u64>(&producer_key(&producer)).await?.unwrap_or(0) == 0 {
             let folder = format!("data/{}/metadata/", meta.folder(&p.table));
@@ -4867,7 +4870,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         if turn.is_some() {
             flown.insert(name.clone(), mine);
         }
-        let producer = format!("txn:{}:{name}", c.job.as_ref().unwrap_or(&c.id));
+        let producer = format!("{}{name}", c.producer());
         // (a plain INSERT's key is new at COMMIT too: `constraints.rs`; the rows' CHECKs met them as each statement wrote them,
         // and the rest of the table's rules too while they are the ones the rows were shaped for: IPC rows, and rows shaped for
         // other rules, are checked again, as `rules::checked` checks any door's: its rules that keep, leave out or count a row
@@ -4958,7 +4961,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             let queued = crate::change::queue_defining(lake, seq, &pending, &entries, beside).await?;
             let _flight = turn.fly(flown);
             turn.checked();
-            match queued.await? {
+            match queued.outcome().await? {
                 crate::log::Outcome::Retry(r) if r.is_empty() => crate::change::submit_defining(lake, seq, &pending, &entries, beside).await?, // (views changed: packed again)
                 o => o,
             }
@@ -5317,6 +5320,18 @@ mod tests {
         let (kind, body) = kept.inbox()?;
         let crate::write::Request::Txn(back) = crate::write::Request::from_inbox(&kind, body.into())? else { panic!("a commit") };
         assert_eq!(back.made, vec![("t".to_string(), "{}".to_string())], "this release's leader reads it whole");
+        Ok(())
+    }
+
+    /// A key's text is one for -0.0 and 0.0, as `=` has them and the table's own check does: a transaction that deleted 0.0 may
+    /// insert -0.0 (audit 12-22 L5).
+    #[test]
+    fn the_two_zeros_are_one_key() -> Result<()> {
+        let k: ArrayRef = Arc::new(datafusion::arrow::array::Float64Array::from(vec![0.0, -0.0, 1.5]));
+        let b = RecordBatch::try_from_iter([("k", k.clone()), ("j", k)])?;
+        assert_eq!(key_texts(&b, &["k".into()])?, ["0.0", "0.0", "1.5"]);
+        let both = key_texts(&b, &["k".into(), "j".into()])?;
+        assert_eq!(both[0], both[1]);
         Ok(())
     }
 

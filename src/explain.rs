@@ -254,7 +254,7 @@ fn options(past: &str) -> Option<(Vec<(String, String)>, &str)> {
     }
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(past).ok()?;
     let options = p.parse_utility_options().ok()?; // (`EXPLAIN (SELECT a FROM t)` is none: a query in brackets)
-    let value = |o: Option<datafusion::sql::sqlparser::ast::Expr>| o.map_or("on".to_string(), |v| v.to_string().trim_matches(['\'', '"']).to_lowercase());
+    let value = |o: Option<datafusion::sql::sqlparser::ast::Expr>| o.map_or("on".to_string(), |v| crate::text::print(&v).trim_matches(['\'', '"']).to_lowercase());
     let options = options.into_iter().map(|o| (o.name.value.to_lowercase(), value(o.arg))).collect();
     Some((options, &past[crate::runs::offset(past, p.peek_token_ref().span.start)..]))
 }

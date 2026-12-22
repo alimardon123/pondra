@@ -159,6 +159,9 @@ pub fn under_way() -> Result<UnderWay> {
     }
 }
 
+/// Is `e` `under_way`'s refusal: a commit never handed over, as its statement was stopped before?
+pub fn stopped(e: &anyhow::Error) -> bool { crate::codes::of(e) == "57014" }
+
 impl UnderWay {
     /// Its commit is in.
     pub fn landed(self) { self.set(|at| at | LANDED) }

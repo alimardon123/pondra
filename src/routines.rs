@@ -924,8 +924,8 @@ pub fn unbound(names: &[String], why: Option<String>) -> anyhow::Error {
     if n.starts_with(|c: char| c.is_ascii_digit()) {
         return crate::codes::coded("42P02", format!("no value for {} (give it one)", names.join(", "))); // (`$1`: the request's own, never declared)
     }
-    let literal = |v: String| if v.parse::<f64>().is_ok() { v } else { quote(&v) };
-    let setting = crate::set::shown(n).map(|v| format!("; SET {n} = … made a setting, not a variable: ${n} = {} makes one", literal(v))).unwrap_or_default();
+    let written = |v: String| if v.parse::<f64>().is_ok() { v } else { quote(&v) };
+    let setting = crate::set::shown(n).map(|v| format!("; SET {n} = … made a setting, not a variable: ${n} = {} makes one", written(v))).unwrap_or_default();
     crate::codes::coded("42P02", format!("no value for {} (give it one, or declare it: DECLARE {first} = …{setting})", names.join(", "))) // (undefined_parameter)
 }
 
