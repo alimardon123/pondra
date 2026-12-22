@@ -308,15 +308,15 @@ jobs:
           printf 'binary=%s\nunit=%s\ndocs=%s\nsuite=%s\nsite=%s\nweb=%s\nforms=%s\ndbt=%s\ndeploy=%s\nfull=%s\nupgrade=%s\nresilience=%s\nsharing=%s\nsso=%s\nlean=%s\npart=%s\nupgrade_legs=%s\nupgrade_units=%s\nresilience_legs=%s\n' \
             "$binary" "$unit" "$docs" "$suite" "$site" "$web" "$forms" "$dbt" "$deploy" "$full" "$upgrade" "$resilience" "$sharing" "$sso" "$lean" "$part" "$upgrade_legs" "$upgrade_units" "$resilience_legs" >> "$GITHUB_OUTPUT"
           printf 'agents=%s\nfirst_hour=%s\n' "$agents" "$first_hour" >> "$GITHUB_OUTPUT"
-          # What the train's green run already passed on this very commit, as |job|job|: main's unit tests, page check and
-          # lean build then don't run again (about 50 of main's 370 machine-minutes on 12-21, on an account whose machines
-          # another project shares). They run when a crate below the program or a manifest changed, since main's run keeps
+          # What the train's green run already passed on this very commit, as |job|job|: main's unit tests and page check
+          # then don't run again (about 30 of main's 370 machine-minutes on 12-21, on an account whose machines another
+          # project shares; the lean build stays, since main tries it against the dist program). They run when a crate below the program or a manifest changed, since main's run keeps
           # the caches of those that every pull request reads; on a release; and when nothing can be read.
           passed=
           if [ "$event" = push ] && [ "$GITHUB_REF" = refs/heads/main ] && [ "$release" = false ] && [ "$files" != ALL ] && ! has '^(base|platform|catalog)/|(^|/)Cargo\.(toml|lock)$'; then
             train=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?branch=train&event=workflow_dispatch&status=success&head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0].id // empty') || train=
             if [ -n "$train" ]; then passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$train/jobs?per_page=100&filter=latest" --jq '"|" + ([.jobs[] | select(.conclusion == "success") | .name] | join("|")) + "|"') || passed=; fi
-            if [ -n "$passed" ]; then echo "Not run again, passed on this commit by the train (https://github.com/$GITHUB_REPOSITORY/actions/runs/$train): the unit tests, the page check and the lean build, whichever ran there." >> "$GITHUB_STEP_SUMMARY"; fi
+            if [ -n "$passed" ]; then echo "Not run again, passed on this commit by the train (https://github.com/$GITHUB_REPOSITORY/actions/runs/$train): the unit tests and the page check, whichever ran there." >> "$GITHUB_STEP_SUMMARY"; fi
           fi
           echo "passed=$passed" >> "$GITHUB_OUTPUT"
           runs=
@@ -790,7 +790,7 @@ jobs:
   # `red`), and a pull request's when Cargo.toml or the smoke changes. Its size, stripped, is in the run's summary.
   lean:
     needs: [plan, linux]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.lean == 'true' && needs.linux.result == 'success' && !contains(needs.plan.outputs.passed, '|lean build|') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.lean == 'true' && needs.linux.result == 'success' }}
     name: lean build
     runs-on: ubuntu-24.04
     timeout-minutes: 60
