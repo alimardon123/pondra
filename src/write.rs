@@ -3600,9 +3600,12 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
         let (sql, sent) = crate::change::for_leader(lake, &target, &stmt.table(), &local, &sql, files, &by.scope).await?;
         let Some(o) = other else {
             crate::users::node_key_in_hand(lake).await; // (the nodes' key, before a user's change goes to the leader)
-            return post_as(&lake.node, &app.members.leader().addr, &Request::Change(sql, job, sent, to_leader(lake, Some(by.author())).await), by.as_user()).await;
+            let mut out = post_as(&lake.node, &app.members.leader().addr, &Request::Change(sql, job, sent, to_leader(lake, Some(by.author())).await), by.as_user()).await?;
+            crate::seq::told(&mut out, true);
+            return Ok(out);
         };
-        let out = deliver(&o.url, Some(Request::Change(sql, job.clone(), sent, to_leader(&o, Some(by.author())).await)), &job, false, &lake.node).await?; // (named once that database is at AUTHORS)
+        let mut out = deliver(&o.url, Some(Request::Change(sql, job.clone(), sent, to_leader(&o, Some(by.author())).await)), &job, false, &lake.node).await?; // (named once that database is at AUTHORS)
+        crate::seq::told(&mut out, false);
         seen_there(&o, Some(producer_key(&format!("sql:{job}")))).await;
         return Ok(out);
     }
@@ -4117,7 +4120,8 @@ async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::Lake
         Request::Ddl(d, job) => ddl_here(lake, seq, lock, d, by, job.as_deref()).await,
         Request::Change(sql, job, sent, author) => {
             let _guard = lock.lock().await;
-            crate::query::SENT.scope(Arc::new(crate::change::unpack(&sent)?), crate::change::run(lake, seq, &sql, None, &job, &by.scope, author.as_ref())).await
+            let change = crate::query::SENT.scope(Arc::new(crate::change::unpack(&sent)?), crate::change::run(lake, seq, &sql, None, &job, &by.scope, author.as_ref()));
+            crate::seq::telling(lake, change).await
         }
         Request::Txn(c) => crate::txn::commit_here(lake, seq, lock, c).await, // (it takes the lock)
         Request::Iceberg(c) => {
@@ -4307,7 +4311,8 @@ async fn through_bucket_one(lake: &Arc<Lake>, stmt: Stmt, statement_job: &str, f
     };
     let mark = request_mark(&req, statement_job);
     // (the process's job, not the statement's: a run started over again keeps it, and gives each statement its part again)
-    let out = deliver(&target.url, Some(req), job(), true, &lake.node).await?;
+    let mut out = deliver(&target.url, Some(req), job(), true, &lake.node).await?;
+    crate::seq::told(&mut out, named.is_none());
     seen_there(&target, mark).await;
     Ok(out)
 }

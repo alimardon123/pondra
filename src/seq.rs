@@ -572,6 +572,33 @@ impl Moved {
     }
 }
 
+/// What a change another node sent says of the sequences it moved, in its answer (`telling`, `told`).
+const MOVED: &str = "moved";
+
+/// `change`, another node's run here at its leader: its answer with the sequences it moved, for the session that asked it there.
+/// It runs in a session of its own, which keeps them till it ends.
+pub async fn telling(lake: &Lake, change: impl std::future::Future<Output = Result<Value>>) -> Result<Value> {
+    let Some(session) = crate::temp::named(lake, Some(crate::temp::of_script(""))) else { return change.await };
+    let out = crate::temp::SESSION.scope(Some(session.clone()), change).await;
+    let moved = session.at.peek(&session.name, |x| Some(x.moved.clone())).unwrap_or_default();
+    session.at.end(&session.name);
+    let mut out = out?;
+    if let (false, Some(o)) = (moved.is_empty(), out.as_object_mut()) {
+        o.insert(MOVED.into(), j!(moved));
+    }
+    Ok(out)
+}
+
+/// The sequences a change moved at the leader (`telling`), taken out of its answer: this session's, as its own `nextval` moves
+/// them, where the lake is this node's (`ours`: another's sequences have no name here).
+pub fn told(answer: &mut Value, ours: bool) {
+    let Some(moved) = answer.as_object_mut().and_then(|o| o.remove(MOVED)) else { return };
+    let (true, Some(session)) = (ours, crate::temp::here()) else { return };
+    for m in serde_json::from_value::<Vec<Moved>>(moved).unwrap_or_default() {
+        m.kept(&session);
+    }
+}
+
 /// `currval(name)`, the session's last `nextval` of the sequence, by whatever name; or `lastval()` (no name), its last of any.
 /// A sequence whose table is gone is refused as `nextval` refuses it (`meant`).
 async fn current(lake: &Lake, session: &crate::temp::Named, name: Option<&str>) -> Result<i64> {
