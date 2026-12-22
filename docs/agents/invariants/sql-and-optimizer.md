@@ -299,7 +299,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    projections, filters and aliases keeps its sort, and so do a LIMIT's rows; `array_agg`, `string_agg`, `first`, `row_number()
    OVER ()`, `lag`, a `DISTINCT ON` that say no order of their own are given the subquery's keys (`carried`: one it doesn't
    select under `__pondra_order_N`); every other sort is dropped, as before. A new aggregate that takes its rows in turn goes
-   in `IN_TURN`. `cargo test --lib kept_order::`, tests/forms/kept_order.slt
+   in `IN_TURN`. A DISTINCT one that says no order gives its values from the least to the greatest, as Postgres's (`ordered_aggs::DistinctSorted`
+   sorts the list once it is made: an ORDER BY in the call would sort every row). `cargo test --lib kept_order::`,
+   `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt
 502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
    and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
    widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN
