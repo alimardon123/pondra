@@ -218,3 +218,74 @@ SELECT DATE '9999-12-31' - DATE '1500-01-01', (TIMESTAMP '9999-12-31 01:00' - DA
 ----
 3104560 3104560 days 01:00:00
 
+
+# dates past 2262, where nanoseconds end: an open version's end beside the statement's moment
+statement ok
+CREATE TABLE versions (id INT, valid_to DATE, closed TIMESTAMP)
+
+statement ok
+INSERT INTO versions VALUES (1, '9999-12-31', '9999-12-31 00:00:00'), (2, '1500-06-01', '1500-06-01 00:00:00'), (3, '2024-05-01', NULL)
+
+query I
+SELECT id FROM versions WHERE valid_to > now() ORDER BY id
+----
+1
+
+query I
+SELECT id FROM versions WHERE valid_to > current_timestamp - INTERVAL '900 years' ORDER BY id
+----
+1
+2
+3
+
+query IB
+SELECT id, coalesce(closed, now()) > now() AS open FROM versions ORDER BY id
+----
+1 true
+2 false
+3 false
+
+query I
+SELECT id FROM versions WHERE valid_to >= TIMESTAMP '2024-05-01 00:00:00' ORDER BY id
+----
+1
+3
+
+query I
+SELECT count(*) AS n FROM versions WHERE greatest(valid_to, now()) = now()
+----
+2
+
+query IT
+SELECT id, CASE WHEN id = 1 THEN valid_to ELSE TIMESTAMP '2024-01-01' END AS v FROM versions ORDER BY id
+----
+1 9999-12-31T00:00:00
+2 2024-01-01T00:00:00
+3 2024-01-01T00:00:00
+
+query I
+SELECT id FROM versions WHERE valid_to IN (TIMESTAMP '2024-05-01', TIMESTAMP '9999-12-31') ORDER BY id
+----
+1
+3
+
+query IT
+SELECT id, date_trunc('month', valid_to::timestamp) AS v FROM versions ORDER BY id
+----
+1 9999-12-01T00:00:00
+2 1500-06-01T00:00:00
+3 2024-05-01T00:00:00
+
+statement ok
+DROP TABLE versions
+
+# the moment's other names
+query BRR
+SELECT localtimestamp = current_timestamp::timestamp AS same, extract(microseconds FROM current_timestamp(0)) % 1000000 AS cut, extract(microseconds FROM localtimestamp(3)) % 1000 AS cut3
+----
+true 0 0
+
+query BB
+SELECT clock_timestamp() >= now() AS later, localtime IS NOT NULL AS read
+----
+true true

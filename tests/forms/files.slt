@@ -52,6 +52,13 @@ SELECT year, sum(amount) FROM 'sales/**/*.csv' GROUP BY year ORDER BY year
 2024 4
 2025 9
 
+# (a pattern goes by its own words, as in DuckDB: so do its columns in an unnamed column's name)
+query TI
+SELECT "sales/**/*.csv".item, sum("sales/**/*.csv".amount) FROM 'sales/**/*.csv' GROUP BY 1 ORDER BY 1
+----
+pie 10
+tea 3
+
 query T
 SELECT arrow_typeof(year) FROM read_csv('sales/**/*.csv', hive_types => {'year': 'INT'}) LIMIT 1
 ----

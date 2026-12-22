@@ -48,6 +48,8 @@ pub mod reaches;
 pub mod lake_state;
 // A table's columns as one list, each with its id (the redesign's step 1b).
 pub mod column;
+// The moment a statement runs at, and the clock's (`now()`, `clock_timestamp()`), in microseconds.
+pub mod moment;
 // A value made once beside what it is made from (a table entry's rules and column list).
 pub mod memo;
 // The one walk of the SQL tree (every module's walks go through it: `walk.rs`).

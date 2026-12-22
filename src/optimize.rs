@@ -7,7 +7,7 @@ use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison};
 use datafusion::logical_expr::expr_schema::cast_subquery;
 use datafusion::logical_expr::logical_plan::Values;
 use datafusion::logical_expr::{ExprSchemable, build_join_schema, Aggregate, Expr, Filter, Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Projection, Subquery, SubqueryAlias};
-use datafusion::optimizer::{analyzer::{Analyzer, AnalyzerRule}, optimizer::ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule};
+use datafusion::optimizer::{analyzer::{type_coercion::TypeCoercionRewriter, Analyzer, AnalyzerRule}, optimizer::ApplyOrder, Optimizer, OptimizerConfig, OptimizerRule};
 use datafusion::common::config::ConfigOptions;
 use datafusion::physical_optimizer::{optimizer::PhysicalOptimizer, PhysicalOptimizerRule};
 use datafusion::physical_expr::expressions::{lit, Column as PhysicalColumn, DynamicFilterPhysicalExpr};
@@ -346,6 +346,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::column_sql::Casts), // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
         Arc::new(crate::sql_order::Peers), // (before type coercion, which refuses a window's RANGE frame over an interval or a struct)
         Arc::new(crate::divide::Quotients), // (just before: what reads a quotient is typed from its type)
+        Arc::new(SetMembers), // (last: type coercion then finds a grouping set's members typed)
     ];
     let added: Vec<Arc<dyn Looks>> = crate::registry::get().find::<Analyzers>().map_or(vec![], |a| a.0.clone()); // (none in a build without Spark SQL, the one that adds them)
     let rest: Vec<Arc<dyn Looks>> = vec![
@@ -458,7 +459,7 @@ impl datafusion::common::tree_node::TreeNodeRewriter for Folding {
             false => Transformed::no(plan), // (nearly every step: no function of a literal's cast)
             true => {
                 named_exprs(plan, &mut |e| {
-                    e.transform_up(|e| match e {
+                    expr_up(e, &mut |e| match e {
                         Expr::ScalarFunction(mut f) if f.args.iter().any(|a| folded(a).is_some()) => {
                             for a in f.args.iter_mut() {
                                 if let Some(v) = folded(a) {
@@ -533,14 +534,14 @@ impl AnalyzerRule for Runnable {
             return Ok(plan);
         }
         let options = Arc::new(config.clone());
-        plan.transform_up_with_subqueries(|plan| {
+        plans_told(plan, &mut |plan| {
             let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
             if let LogicalPlan::TableScan(ts) = &plan {
                 schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?);
             }
             let info = SimplifyContext::builder().with_schema(Arc::new(schema)).with_config_options(options.clone()).build();
             named_exprs(plan, &mut |e| {
-                e.transform_up(|e| match e {
+                expr_up(e, &mut |e| match e {
                     Expr::ScalarFunction(f) => Ok(match f.func.simplify(f.args, &info)? {
                         ExprSimplifyResult::Simplified(e) => Transformed::yes(e),
                         ExprSimplifyResult::Original(args) => Transformed::no(Expr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction { func: f.func, args })),
@@ -559,13 +560,51 @@ impl AnalyzerRule for Runnable {
 /// from `1e15` couldn't be written. Postgres reads `1e15` as the numeric `1000000000000000`, so here
 /// it is that number at scale 0 (as a decimal of 38 digits or fewer, of 76, and past that a float
 /// read from its text). Done first, so WiderWins and type coercion see whole decimals.
+///
+/// The places of a `round(x, 2)` are written as the INTEGER that function reads, too (`places`).
 #[derive(Debug)]
 struct WholeLiterals;
 
-/// Whether an expression is a number with an exponent in it: `WholeLiterals` changes only a step holding one (its look
-/// (`looks_in`), and the rule's skip).
+/// Whether an expression is a number with an exponent in it, or a `round` whose places aren't an INTEGER yet: `WholeLiterals`
+/// changes only a step holding one (its look (`looks_in`), and the rule's skip).
 fn whole_at(e: &Expr) -> bool {
-    matches!(e, Expr::Literal(v, _) if whole(v).is_some())
+    matches!(e, Expr::Literal(v, _) if whole(v).is_some()) || rounds_to(e).is_some()
+}
+
+/// The places of `e`, where it is a `round` whose places are a constant that isn't an INTEGER number.
+fn rounds_to(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::ScalarFunction(f) if f.name() == "round" => {
+            f.args.get(1).filter(|n| !matches!(n, Expr::Literal(ScalarValue::Int32(_), _)) && !n.any_column_refs())
+        }
+        _ => None,
+    }
+}
+
+/// The constant places of a `round`, as the INTEGER it reads. Type coercion would put a cast round them instead, beside which
+/// DataFusion's `round` of a DECIMAL says one type, and another once that cast is a number: `WHERE round(price, 2) = price`
+/// then compared two scales and was refused.
+fn places(e: &Expr) -> Option<ScalarValue> {
+    let n = constant(rounds_to(e)?)?;
+    if !(n.data_type().is_integer() || n.is_null()) {
+        return None; // (type coercion's to read, or to refuse)
+    }
+    n.cast_to(&DataType::Int32).ok()
+}
+
+/// The value of an expression that reads no row, folded as the simplifier folds it. `None` where it isn't one.
+pub(crate) fn constant(e: &Expr) -> Option<ScalarValue> {
+    if let Expr::Literal(v, _) = e {
+        return Some(v.clone());
+    }
+    if e.any_column_refs() || e.is_volatile() {
+        return None;
+    }
+    let simplifier = datafusion::optimizer::simplify_expressions::ExprSimplifier::new(datafusion::logical_expr::simplify::SimplifyContext::builder().build());
+    match simplifier.simplify(e.clone()).ok()? {
+        Expr::Literal(v, _) => Some(v),
+        _ => None,
+    }
 }
 
 impl Looks for WholeLiterals {
@@ -580,7 +619,7 @@ impl AnalyzerRule for WholeLiterals {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up_with_subqueries(|plan| {
+        plans_told(plan, &mut |plan| {
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no number with an exponent in it)
             }
@@ -635,9 +674,47 @@ pub(crate) fn named_exprs(plan: LogicalPlan, f: &mut ExprStep) -> Result<Transfo
     })
 }
 
+/// The members of a ROLLUP, a CUBE or a GROUPING SETS typed by DataFusion's own coercion, each under the name it had.
+/// Type coercion itself names the set, which is then one key and no set: `GROUP BY ROLLUP (d + 1)` over a DATE, whose sum is
+/// coerced, was refused.
+#[derive(Debug)]
+struct SetMembers;
+
+impl Looks for SetMembers {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
+        let made = |e: &Expr| matches!(e, Expr::GroupingSet(set) if set.distinct_expr().into_iter().any(|m| !matches!(m, Expr::Column(_))));
+        matches!(step, LogicalPlan::Aggregate(a) if a.group_expr.iter().any(made))
+    }
+
+    fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
+        plans_told(plan, &mut |plan| {
+            if !self.looks(&plan, config) {
+                return Ok(Transformed::no(plan));
+            }
+            let read = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
+            named_exprs(plan, &mut |e| e.rewrite(&mut TypeCoercionRewriter::new(&read)))?.map_data(LogicalPlan::recompute_schema)
+        })
+    }
+}
+
 /// `e` rewritten bottom-up by `f`.
 pub(crate) fn expr_up(e: Expr, f: &mut ExprStep) -> Result<Transformed<Expr>> {
     e.transform_up(f)
+}
+
+/// `e` rewritten top-down by `f`.
+pub(crate) fn expr_down(e: Expr, f: &mut ExprStep) -> Result<Transformed<Expr>> {
+    e.transform_down(f)
+}
+
+/// Each of `plan`'s inputs given to `f`.
+pub(crate) fn inputs_mapped(plan: LogicalPlan, f: &mut PlanStep) -> Result<Transformed<LogicalPlan>> {
+    plan.map_children(f)
+}
+
+/// Each subquery in `plan`'s own expressions given to `f`.
+pub(crate) fn subqueries_mapped(plan: LogicalPlan, f: &mut PlanStep) -> Result<Transformed<LogicalPlan>> {
+    plan.map_subqueries(f)
 }
 
 /// Whether `f` holds for `e` or any expression inside it.
@@ -722,16 +799,24 @@ pub(crate) fn settled(plan: LogicalPlan) -> Result<LogicalPlan> {
     }
 }
 
-/// `whole` for every literal of an expression, as `WholeLiterals` gives a plan's. For an expression
+/// `whole` for every literal of an expression, and `places` for every `round`, as `WholeLiterals` gives a plan's. For an expression
 /// that plans with no analyzer of its own (a DEFAULT or a CHECK, a Python table function's arguments,
 /// a literal read by `literals.rs`), so `1e15` is the same number there as in a planned query.
 pub(crate) fn whole_literals(e: Expr) -> Result<Expr> {
-    e.transform_up(|e| match e {
-        Expr::Literal(v, m) => Ok(match whole(&v) {
-            Some(w) => Transformed::yes(Expr::Literal(w, m)),
-            None => Transformed::no(Expr::Literal(v, m)),
-        }),
-        e => Ok(Transformed::no(e)),
+    expr_up(e, &mut |mut e| {
+        if let Some(n) = places(&e) {
+            if let Expr::ScalarFunction(f) = &mut e {
+                f.args[1] = Expr::Literal(n, None);
+            }
+            return Ok(Transformed::yes(e));
+        }
+        Ok(match e {
+            Expr::Literal(v, m) => match whole(&v) {
+                Some(w) => Transformed::yes(Expr::Literal(w, m)),
+                None => Transformed::no(Expr::Literal(v, m)),
+            },
+            e => Transformed::no(e),
+        })
     })
     .data()
 }
@@ -1307,12 +1392,12 @@ fn nested(e: &Expr) -> bool {
 fn unnest(input: Arc<LogicalPlan>, exprs: Vec<Expr>) -> Result<(LogicalPlan, Vec<Expr>)> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut lifted: Vec<Expr> = vec![];
-    let exprs = exprs.into_iter().map(|e| e.transform_down(|e| {
+    let exprs = exprs.into_iter().map(|e| expr_down(e, &mut |e| {
         let Expr::ScalarFunction(f) = &e else { return Ok(Transformed::no(e)) };
         if f.func.as_async().is_none() || !f.args.iter().any(is_async) {
             return Ok(Transformed::no(e));
         }
-        let args = f.args.iter().cloned().map(|a| a.transform_down(|a| match &a {
+        let args = f.args.iter().cloned().map(|a| expr_down(a, &mut |a| match &a {
             Expr::ScalarFunction(g) if g.func.as_async().is_some() => {
                 let name = format!("__async_n{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
                 lifted.push(a.clone().alias(&name));
@@ -1344,7 +1429,7 @@ fn is_async(e: &Expr) -> bool {
 /// and `exprs` reading those columns instead.
 fn lift(input: Arc<LogicalPlan>, exprs: Vec<Expr>) -> Result<(LogicalPlan, Vec<Expr>)> {
     let mut lifted: Vec<Expr> = vec![];
-    let exprs = exprs.into_iter().map(|e| e.transform_down(|e| {
+    let exprs = exprs.into_iter().map(|e| expr_down(e, &mut |e| {
         if !matches!(&e, Expr::ScalarFunction(f) if f.func.as_async().is_some()) {
             return Ok(Transformed::no(e));
         }
@@ -1531,16 +1616,7 @@ fn decimal_identity(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     }
     let never_null = |x: &Expr| x.nullable(schema).is_ok_and(|n| !n);
     // (the constant's value, folded as the simplifier folds it; rare: a DECIMAL result with a side that can't be NULL)
-    let value = |x: &Expr| -> Option<ScalarValue> {
-        if x.any_column_refs() || x.is_volatile() {
-            return None;
-        }
-        let simplifier = datafusion::optimizer::simplify_expressions::ExprSimplifier::new(datafusion::logical_expr::simplify::SimplifyContext::builder().build());
-        match simplifier.simplify(x.clone()).ok()? {
-            Expr::Literal(v, _) if !v.is_null() => Some(v),
-            _ => None,
-        }
-    };
+    let value = |x: &Expr| constant(x).filter(|v| !v.is_null());
     let zero = |x: &Expr| value(x).is_some_and(|v| ScalarValue::new_zero(&v.data_type()).is_ok_and(|z| z == v));
     match b.op {
         Operator::Multiply if (never_null(&b.left) && zero(&b.right)) || (never_null(&b.right) && zero(&b.left)) => Some(Expr::Literal(ScalarValue::new_zero(&t).ok()?, None)),
@@ -1594,7 +1670,7 @@ impl OptimizerRule for ValuesRight {
 
 /// `e` with each `value op column` in it written `column op' value`.
 fn values_right(e: Expr) -> Result<Transformed<Expr>> {
-    e.transform_up(|e| match e {
+    expr_up(e, &mut |e| match e {
         Expr::BinaryExpr(b) if matches!(*b.left, Expr::Literal(..)) && matches!(*b.right, Expr::Column(_)) => {
             match b.op.swap().filter(|op| matches!(op, Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq)) {
                 Some(op) => Ok(Transformed::yes(Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(b.right, op, b.left)))),
@@ -1626,7 +1702,7 @@ impl OptimizerRule for InListOfRows {
 
     fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         named_exprs(plan, &mut |e| {
-            e.transform_up(|e| match e {
+            expr_up(e, &mut |e| match e {
                 Expr::InList(i) if !i.list.is_empty() && !i.list.iter().all(value) => {
                     let op = if i.negated { Operator::NotEq } else { Operator::Eq };
                     let each = i.list.into_iter().map(|x| datafusion::logical_expr::binary_expr((*i.expr).clone(), op, x)).collect();
@@ -1659,7 +1735,7 @@ impl OptimizerRule for SubqueriesMarked {
     }
 
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
-        let plan = plan.map_subqueries(|s| s.transform_down(|p| self.rewrite(p, config)))?.data;
+        let plan = subqueries_mapped(plan, &mut |s| s.transform_down(|p| self.rewrite(p, config)))?.data;
         if !matches!(plan, LogicalPlan::Projection(_) | LogicalPlan::Aggregate(_)) {
             return Ok(Transformed::no(plan));
         }
@@ -1677,7 +1753,7 @@ impl OptimizerRule for SubqueriesMarked {
         let mut exprs = Vec::new();
         for e in plan.expressions() {
             let name = names.save(&e);
-            let e = e.transform_up(|e| match marks(&input, &e, config)? {
+            let e = expr_up(e, &mut |e| match marks(&input, &e, config)? {
                 Some((joined, mark)) => {
                     input = joined;
                     Ok(Transformed::yes(mark))
@@ -1897,6 +1973,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     let requirements = rules.iter().position(|r| r.name() == "EnsureRequirements").unwrap_or(0);
     rules.insert(requirements, Arc::new(crate::held::HeldOnce)); // (before the exchanges: they then send each group's rows to one partition)
     rules.push(Arc::new(crate::held::LeanSorts)); // (a sort of strings hands up its own rows' strings: `held::LeanExec`)
+    rules.push(Arc::new(crate::held::LeanBuilds)); // (and a join whose rows another join gathers; after it: below a lean sort nothing is asked)
     let sanity = rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len());
     rules.insert(sanity, looked(Arc::new(crate::morsels::Morsels))); // (after the exchanges and the scans' ranges are in place)
     rules.insert(sanity + 1, looked(Arc::new(crate::true_orders::TrueOrders))); // (after the rules that make steps anew: a GROUP BY takes its rows by this)
@@ -2896,7 +2973,7 @@ fn dropped(plan: LogicalPlan, nulls: &HashSet<Column>) -> Result<Transformed<Log
         _ => vec![],
     };
     let mut below = below.into_iter();
-    let plan = plan.map_children(|c| dropped(c, &below.next().unwrap_or_default()))?;
+    let plan = inputs_mapped(plan, &mut |c| dropped(c, &below.next().unwrap_or_default()))?;
     match join_type {
         // (its schema as it was, its padded side's columns still nullable, as DataFusion's own rule leaves it)
         Some(t) => plan.transform_data(|p| match p {
@@ -4723,6 +4800,7 @@ mod tests {
         }
         let statements = [
             "SELECT 1e3 AS x",                                                                                     // WholeLiterals
+            "SELECT round(v / 4, 1 + 1) = v AS x FROM (VALUES (1.5)) AS s(v)",                                     // WholeLiterals (`places`)
             "SELECT t.id, u.x FROM t CROSS JOIN LATERAL unnest(t.xs) AS u(x)",                                     // Lateral
             "SELECT v FROM (SELECT 1 AS v UNION ALL SELECT 2.5) s",                                                // WiderWins
             "SELECT p.id, sum((SELECT c.price FROM c WHERE c.id = p.id)) AS s FROM p GROUP BY p.id",               // Lifted
@@ -4735,6 +4813,7 @@ mod tests {
             r"SELECT substring('foo bar' FROM '\m(b..)') AS s",                                                     // PgRegex, a pattern substring plans
             "SELECT CAST('10.0.0.1' AS INET) AS ip",                                                               // column_types Casts
             "SELECT CAST(7 AS DECIMAL(10, 2)) / CAST(2 AS DECIMAL(10, 2)) AS q",                                   // Quotients
+            "SELECT CAST('2024-01-02' AS DATE) + x AS d FROM a GROUP BY ROLLUP (CAST('2024-01-02' AS DATE) + x)",  // SetMembers
             "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // SqlOrder
             "SELECT x FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) v(x) ORDER BY x",                     // SqlOrder, a sort
             "SELECT x FROM (VALUES (1.5), (-0.0), (0.0)) v(x) ORDER BY x",                                         // SqlOrder

@@ -112,6 +112,7 @@ mod duck_types;
 mod asks;
 mod friendly;
 mod join_using;
+mod sort_names;
 mod meant;
 mod matcher;
 mod pattern;
@@ -165,6 +166,7 @@ pub mod pg_bytea;
 mod lifted;
 use pondra_base::type_names; // (one name for each type, `base/src/type_names.rs`: its SqlNames lays them over DataFusion's tables of columns)
 mod one_row;
+mod short_lists; // (an alias's or a WITH's list of names, shorter than what it names)
 mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
@@ -275,6 +277,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod constraints;
 #[cfg(feature = "lake")] mod layout;
 #[cfg(feature = "lake")] mod learned;
+#[cfg(feature = "lake")] mod log_rows;
 #[cfg(feature = "lake")] mod usage; // (`pondra.usage`: each table's and view's statements from the history, step 12)
 #[cfg(feature = "lake")] mod read_by; // (who read a column lately: Q4, a protected database's DROP or RENAME COLUMN waits for them, step 12)
 #[cfg(feature = "lake")] mod table_metrics; // (`pondra.table_metrics`: each table's versions as its files tell them, step 12)
