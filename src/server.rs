@@ -782,6 +782,10 @@ async fn watch(State(app): State<App>, Path(name): Path<String>, Query(p): Query
     if let Err(e) = may {
         return (StatusCode::FORBIDDEN, crate::codes::said(&e)).into_response(); // (a user's: the whole rows)
     }
+    // (before the stream starts, so a name that isn't there, a view, or a GROUP BY view's partial rows answers its code, not 200)
+    if let Err(e) = crate::follow::watchable(&app.lake, &name).await {
+        return E(e).into_response();
+    }
     // (as `rights::follow_until` checks the caller again: one of the nodes' own, and its `Authorization`)
     let (operator, header) = (who.as_ref().is_some_and(|w| w.operator), headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from));
     let revoked = crate::follow::until(app.clone(), who, operator, header, &name);

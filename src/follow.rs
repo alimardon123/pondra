@@ -103,6 +103,21 @@ pub(crate) async fn refuse_grouped(lake: &Lake, table: &str) -> anyhow::Result<(
     Ok(())
 }
 
+/// What `/watch` of `table` may follow, checked before its stream starts: a table that is there (a hidden name, `t$deleted`,
+/// by its base table: its companion may not be made yet), not a plain view (`/live` answers it), and not a GROUP BY view's
+/// partial rows. A name that isn't there is 42P01, which the door answers as 404.
+pub(crate) async fn watchable(lake: &Lake, table: &str) -> anyhow::Result<()> {
+    let base = table.split('$').next().unwrap_or(table);
+    if lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(base)).await?.is_none() {
+        if lake.cat.get_raw(&crate::ddl::query_key(base)).await?.is_some() {
+            return Err(crate::codes::coded("0A000", format!("{base} is a view, which keeps no rows of its own to follow: `/live?sql=SELECT …` sends its answer again as it changes")));
+        }
+        return Err(crate::codes::coded("42P01", format!("no table {table}")));
+    }
+    refuse_kept(lake, table).await?;
+    refuse_grouped(lake, table).await
+}
+
 /// The rows of `table` committed after `after`, up to and with `upto`, as `kind` reads them.
 pub async fn read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind) -> anyhow::Result<Vec<RecordBatch>> {
     refuse_kept(lake, table).await?;
@@ -405,5 +420,18 @@ mod tests {
         assert!(sizes.len() > 1, "more than one step: {sizes:?}");
         assert!(sizes[..sizes.len() - 1].iter().all(|&n| n <= STEP_ROWS as usize + 1_000), "{sizes:?}");
         assert_eq!(total, 80_000, "every row once");
+    }
+
+    /// `/watch` of a name that isn't there is 42P01 (404, as `/live`'s), and of a hidden name whose table is, followed: its
+    /// companion (`t$deleted`) may not be made yet.
+    #[tokio::test]
+    async fn watch_answers_a_missing_name_as_missing_and_follows_a_hidden_one_by_its_table() {
+        let lake = Lake::open(&format!("memory://follow-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.expect("a lake in memory");
+        crate::write::create_table(&lake, "t", r#"{"columns": [["a", "Int64"]]}"#).await.expect("a table");
+        let code = |r: anyhow::Result<()>| crate::codes::of(&r.expect_err("refused"));
+        assert_eq!(code(watchable(&lake, "nope").await), "42P01");
+        assert_eq!(code(watchable(&lake, "nope$deleted").await), "42P01");
+        assert!(watchable(&lake, "t").await.is_ok());
+        assert!(watchable(&lake, "t$deleted").await.is_ok(), "its companion may not be made yet");
     }
 }
