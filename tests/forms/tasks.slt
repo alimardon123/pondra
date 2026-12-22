@@ -8,3 +8,17 @@ CREATE TASK tk_day SCHEDULE 'cron 0 0 99 * * UTC' AS SELECT 1
 
 statement error 22023 never comes
 CREATE TASK tk_never SCHEDULE 'cron 0 0 30 2 * UTC' AS SELECT 1
+
+# EXECUTE TASK's values go to the whole graph: a name that no task of it uses is 42703, before any query runs (runs.rs
+# `graph_params`); one the task uses is taken.
+statement ok
+CREATE TASK tk_p SCHEDULE '1 hour' AS SELECT $day AS d
+
+statement error 42703 no task of its graph takes nope
+EXECUTE TASK tk_p (nope => 1)
+
+statement ok
+EXECUTE TASK tk_p (day => 1)
+
+statement ok
+DROP TASK tk_p

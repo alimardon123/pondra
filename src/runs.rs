@@ -983,11 +983,38 @@ async fn values(app: &App, task: &Task, given: HashMap<String, serde_json::Value
     out
 }
 
+/// The parameters a graph's values may give: those the task `name` and the tasks after it, through any number of steps, declare
+/// or use (in their SQL or their `WHEN`). A run's values go to the whole graph (`tools/harness.py`'s `tasks()`).
+fn graph_params(all: &[(String, Task)], name: &str) -> Vec<String> {
+    let mut graph = vec![name.to_string()];
+    while let Some((n, _)) = all.iter().find(|(n, t)| !graph.contains(n) && t.after.iter().any(|a| graph.contains(a))) {
+        graph.push(n.clone());
+    }
+    let mut out = vec![];
+    for (_, t) in all.iter().filter(|(n, _)| graph.contains(n)) {
+        for text in std::iter::once(t.sql.as_str()).chain(t.when.as_deref()) {
+            out.extend(crate::vars::parameters(text).into_iter().map(|p| p.name));
+        }
+    }
+    out
+}
+
 /// `EXECUTE TASK name (…)`: its values worked out once, here, as the caller, then the leader
 /// claims a tick for it now (`Ddl::ExecuteTask`).
 pub async fn execute(app: &App, name: String, args: Vec<(String, String)>, who: Who) -> Result<Answer> {
     let asked = |params: HashMap<String, serde_json::Value>| crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::ExecuteTask { name: name.clone(), params }]);
     crate::rights::may_write(&who.asker(), &asked(HashMap::new()))?; // (before its values: a caller who may not run it runs none of their queries)
+    // (a value the graph doesn't take is refused by name, before any query runs: a typo would otherwise be taken without a word)
+    if let Some(local) = crate::ddl::local(&app.lake, &name) {
+        let all = tasks(&app.lake).await?;
+        if all.iter().any(|(n, _)| *n == local) {
+            let takes = graph_params(&all, &local);
+            if let Some((k, _)) = args.iter().find(|(k, _)| !takes.contains(k)) {
+                let list = if takes.is_empty() { "no parameter".to_string() } else { takes.join(", ") };
+                return Err(crate::codes::coded("42703", format!("EXECUTE TASK {name}: no task of its graph takes {k}; it takes {list}")));
+            }
+        }
+    }
     let mut params = HashMap::new();
     if !args.is_empty() {
         let select = args.iter().map(|(k, v)| format!("({v}) AS {}", crate::text::quoted(k))).collect::<Vec<_>>().join(", ");
@@ -1224,7 +1251,8 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option
     };
     let how = Started { by: Some(by), attempt: Some(1), parent: parent.filter(|_| followed), ..Started::of("task") };
     // (a tick run again after a failover is the same run: its row, ended)
-    let mut run = Run::open(app, Line::new(app, name, "schedule".into(), Some(job.as_str()), "{}".into(), Some(run_id(name, tick.at)), how));
+    let args = serde_json::to_string(&tick.params).unwrap_or_else(|_| "{}".into()); // (the run's values, as pondra.runs' args)
+    let mut run = Run::open(app, Line::new(app, name, "schedule".into(), Some(job.as_str()), args, Some(run_id(name, tick.at)), how));
     let (caller, mut heard) = (format!("task:{name}"), vec![]);
     let skip = match &task.when {
         None => Ok(false),
