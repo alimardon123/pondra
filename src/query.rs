@@ -116,7 +116,7 @@ impl Listed {
     /// The least memory its log rows of `table` take in `s`'s columns: a string or a list its place (16 bytes) alone.
     fn bytes(&self, table: &str, s: &Schema) -> usize {
         let rows: u64 = self.segs.iter().filter_map(|(_, seg)| seg.parts.get(table)).flatten().map(|p| p.2).sum();
-        let width = |f: &FieldRef| match f.data_type() { DataType::Boolean => 0, t => t.primitive_width().unwrap_or(16) };
+        let width = |f: &Arc<Field>| match f.data_type() { DataType::Boolean => 0, t => t.primitive_width().unwrap_or(16) };
         rows as usize * s.fields().iter().map(width).sum::<usize>()
     }
 }
