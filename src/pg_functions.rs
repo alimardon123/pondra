@@ -528,13 +528,13 @@ impl TableFunctionImpl for PartitionTree {
 }
 
 /// The set functions of Postgres's that `from_calls` writes (JSON's are `pg_json_sets`'): the one list of them.
-pub(crate) const FROM_CALLS: &[&str] = &["generate_series", "unnest", "pg_options_to_table", "pg_partition_tree"];
+pub(crate) const FROM_CALLS: &[&str] = &["generate_series", "unnest", "generate_subscripts", "pg_options_to_table", "pg_partition_tree"];
 
 /// Whether a function of Postgres's set (a JSON set function, or one of the FROM calls `from_calls` writes) is named `n`.
 fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_CALLS.iter().any(|f| f.eq_ignore_ascii_case(n)) }
 
 /// Rewrites the calls in a statement's FROM that DataFusion would plan under other names, or refuse, into the forms it plans,
-/// in place (before the passes that read bare names and `UNNEST`). Four steps, each for a call of one of Postgres's set
+/// in place (before the passes that read bare names and `UNNEST`). Five steps, each for a call of one of Postgres's set
 /// functions, in a FROM item, the LATERAL form too:
 /// 1. `pg_catalog.f(…)` is `f(…)`: DataFusion reads the first name part as the function's, so a schema is refused.
 /// 2. `unnest(…)` with plain arguments is sqlparser's own `UNNEST`: a function named `unnest` is a table function DataFusion
@@ -543,6 +543,7 @@ fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_C
 /// 4. `pg_options_to_table(x)` is an `UNNEST` of `pondra_options(x, 'name')` and `pondra_options(x, 'value')`, its two
 ///    columns side by side (named `option_name` and `option_value` unless the alias names its columns); `WITH ORDINALITY`
 ///    numbers its rows as it numbers unnest's lists (`lateral::functions`), in a column named `ordinality`.
+/// 5. `generate_subscripts(x, 1)` is the places of `x`'s elements (`subscripts`).
 ///
 /// Another argument count stays as written. Whether anything changed.
 pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
@@ -565,8 +566,43 @@ pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
     v.changed
 }
 
+/// `generate_subscripts(x, 1)` in a FROM as an `UNNEST` of the numbers it gives, one for each element of `x`: from 1, or from 0 where
+/// `x` is a catalog's vector (`vector`: `pg_catalog.rs`). Its column is named as Postgres names it: by the alias, or by the function
+/// where it has none. Another dimension than the first, or an order, stays as written.
+pub(crate) fn subscripts(f: &ast::TableFactor, vector: impl Fn(&ast::Expr) -> bool) -> Option<ast::TableFactor> {
+    let (name, args, alias, with_ordinality) = match f {
+        ast::TableFactor::Table { name, args: Some(a), alias, with_ordinality, .. } => (name, &a.args, alias, *with_ordinality),
+        ast::TableFactor::Function { name, args, alias, with_ordinality, .. } => (name, args, alias, *with_ordinality),
+        _ => return None,
+    };
+    if !["generate_subscripts", "pg_catalog.generate_subscripts"].contains(&name.to_string().to_lowercase().as_str()) {
+        return None;
+    }
+    let [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(list)), dimension] = args.as_slice() else { return None };
+    if crate::text::print(dimension) != "1" {
+        return None;
+    }
+    let number = |n: &str| ast::Expr::value(ast::Value::Number(n.into(), false));
+    let count = Box::new(crate::text::function("cardinality", vec![list.clone()]));
+    let count = ast::Expr::Cast { kind: ast::CastKind::Cast, expr: count, data_type: ast::DataType::BigInt(None), array: false, format: None };
+    let places = match vector(list) {
+        true => vec![number("0"), ast::Expr::BinaryOp { left: Box::new(count), op: ast::BinaryOperator::Minus, right: Box::new(number("1")) }],
+        false => vec![number("1"), count],
+    };
+    let mut alias = alias.clone().unwrap_or(ast::TableAlias { explicit: true, name: ast::Ident::new("generate_subscripts"), columns: vec![], at: None });
+    if alias.columns.is_empty() {
+        alias.columns = vec![ast::TableAliasColumnDef { name: alias.name.clone(), data_type: None }];
+    }
+    let array_exprs = vec![crate::text::function("generate_series", places)];
+    Some(ast::TableFactor::UNNEST { alias: Some(alias), array_exprs, with_offset: false, with_offset_alias: None, with_ordinality })
+}
+
 /// The FROM item `f` becomes under `from_calls`, when one of its steps applies.
 fn rewritten(f: &ast::TableFactor) -> Option<ast::TableFactor> {
+    // (5. first: it says its own name whole)
+    if let Some(places) = subscripts(f, |_| false) {
+        return Some(places);
+    }
     let (name, mut args, alias, with_ordinality, function) = match f {
         ast::TableFactor::Table { name, args: Some(a), alias, with_ordinality, .. } => (name, a.args.clone(), alias.clone(), *with_ordinality, false),
         ast::TableFactor::Function { name, args, alias, with_ordinality, .. } => (name, args.clone(), alias.clone(), *with_ordinality, true),
@@ -736,6 +772,11 @@ mod tests {
         assert!(changed && s.contains("FROM UNNEST(ARRAY[1, 2]) AS u (x)"), "{s}");
         let (s, changed) = from_sql("SELECT * FROM pg_options_to_table(ARRAY['a=1']) AS o");
         assert!(changed && s.contains("FROM UNNEST(pondra_options(ARRAY['a=1'], 'name'), pondra_options(ARRAY['a=1'], 'value')) AS o (option_name, option_value)"), "{s}");
+        // (the places of a list's elements; another dimension's, or in another order, isn't one of these)
+        let (s, changed) = from_sql("SELECT k FROM t, LATERAL pg_catalog.generate_subscripts(t.xs, 1) AS k");
+        assert!(changed && s.contains("UNNEST(generate_series(1, CAST(cardinality(t.xs) AS BIGINT))) AS k (k)"), "{s}");
+        assert!(from_sql("SELECT * FROM generate_subscripts(ARRAY[4, 5], 1)").0.ends_with("AS BIGINT))) AS generate_subscripts (generate_subscripts)"));
+        assert!(!from_sql("SELECT * FROM generate_subscripts(t.xs, 2)").1 && !from_sql("SELECT * FROM generate_subscripts(t.xs, 1, true)").1);
         assert_eq!(from_sql("SELECT * FROM pg_catalog.pg_partition_tree(c.oid) AS t"), ("SELECT * FROM pg_partition_tree() AS t".to_string(), true));
         let (s, changed) = from_sql("SELECT * FROM t LEFT JOIN LATERAL pg_catalog.pg_options_to_table(t.opts) AS o ON true");
         assert!(changed && s.contains("LEFT JOIN UNNEST(pondra_options(t.opts, 'name'), pondra_options(t.opts, 'value')) AS o (option_name, option_value) ON true"), "{s}");

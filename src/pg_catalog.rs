@@ -3474,8 +3474,11 @@ fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
     }
     let mut inner: Vec<String> = vec![]; // (the names its own FROM gives)
     for f in sel.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))) {
-        if let ast::TableFactor::Table { name, alias, .. } = f {
-            inner.push(alias.as_ref().map_or_else(|| last_name(name), |a| a.name.value.to_lowercase()));
+        use ast::TableFactor as F;
+        match f {
+            F::Table { name, alias: None, .. } => inner.push(last_name(name)),
+            F::Table { alias: Some(a), .. } | F::Derived { alias: Some(a), .. } | F::UNNEST { alias: Some(a), .. } | F::Function { alias: Some(a), .. } => inner.push(a.name.value.to_lowercase()),
+            _ => {}
         }
     }
     let selection = sel.selection.take()?;
@@ -3659,6 +3662,10 @@ impl VisitorMut for Rewriter<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, f: &mut ast::TableFactor) -> ControlFlow<()> {
+        // (every door's, said here for a vector, whose elements are numbered from 0: Rails' `generate_subscripts(d.indkey, 1) AS k`)
+        if let Some(places) = crate::pg_functions::subscripts(f, |list| self.aliases.vector(list)) {
+            *f = places;
+        }
         // (`pg_get_keywords()`, a function of no arguments: a table of `tables`)
         if let ast::TableFactor::Table { name, args: args @ Some(_), .. } = f {
             if last_name(name) == KEYWORDS {

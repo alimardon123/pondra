@@ -48,6 +48,63 @@ SELECT * FROM lt LEFT JOIN LATERAL (SELECT lt.n * 10 AS v) r ON true
 statement error 0A000 LEFT JOIN LATERAL
 SELECT lt.id, r.v FROM lt LEFT JOIN LATERAL (SELECT lt.n AS v WHERE lt.n > 1) r ON true
 
+# The places of a list's elements, one a row, over a column of the FROM's or of the outer query's.
+statement ok
+CREATE TABLE lsub (id INT, xs INT[])
+
+statement ok
+INSERT INTO lsub VALUES (1, ARRAY[4, 5]), (2, NULL), (3, ARRAY[]::INT[]), (4, ARRAY[6])
+
+query III rowsort
+SELECT lsub.id, k, lsub.xs[k] FROM lsub, generate_subscripts(lsub.xs, 1) AS k
+----
+1 1 4
+1 2 5
+4 1 6
+
+query II rowsort
+SELECT lsub.id, k FROM lsub LEFT JOIN LATERAL generate_subscripts(lsub.xs, 1) AS k ON true
+----
+1 1
+1 2
+2 NULL
+3 NULL
+4 1
+
+query III rowsort
+SELECT lsub.id, g.k, g.o FROM lsub CROSS JOIN LATERAL generate_subscripts(lsub.xs, 1) WITH ORDINALITY AS g(k, o)
+----
+1 1 1
+1 2 2
+4 1 1
+
+query I
+SELECT k FROM generate_subscripts(ARRAY['a', 'b'], 1) AS k ORDER BY k
+----
+1
+2
+
+query I
+SELECT generate_subscripts FROM pg_catalog.generate_subscripts(ARRAY[7], 1)
+----
+1
+
+query IT rowsort
+SELECT lsub.id, (SELECT string_agg(CAST(lsub.xs[k] AS VARCHAR), ',' ORDER BY k DESC) FROM generate_subscripts(lsub.xs, 1) AS k) FROM lsub
+----
+1 5,4
+2 NULL
+3 NULL
+4 6
+
+query IT rowsort
+SELECT lsub.id, (SELECT string_agg(CAST(x.e AS VARCHAR), ',' ORDER BY x.k) FROM (SELECT k, lsub.xs[k] AS e FROM generate_subscripts(lsub.xs, 1) AS k) x JOIN lsub AS o ON o.id = x.k AND o.id = lsub.id) FROM lsub
+----
+1 4
+2 NULL
+3 NULL
+4 NULL
+
 statement ok
 CREATE TABLE lo (lid INT, ts INT, amt INT)
 

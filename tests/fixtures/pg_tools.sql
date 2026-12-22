@@ -894,3 +894,68 @@ SELECT
           pg_constraint con ON con.conindid = idx.indexrelid
         WHERE idx.relname = 'orders' and schemaname = 'public'
         group by index_name, table_name,schemaname, generated_by_constraint
+
+-- @ Rails indexes
+SELECT distinct i.relname, d.indisunique, d.indkey, pg_get_indexdef(d.indexrelid),
+                pg_catalog.obj_description(i.oid, 'pg_class') AS comment, d.indisvalid,
+                ARRAY(
+                  SELECT pg_get_indexdef(d.indexrelid, k + 1, true)
+                  FROM generate_subscripts(d.indkey, 1) AS k
+                  ORDER BY k
+                ) AS columns
+FROM pg_class t
+INNER JOIN pg_index d ON t.oid = d.indrelid
+INNER JOIN pg_class i ON d.indexrelid = i.oid
+LEFT JOIN pg_namespace n ON n.oid = t.relnamespace
+WHERE i.relkind IN ('i', 'I')
+  AND d.indisprimary = 'f'
+  AND t.relname = 'orders'
+  AND n.nspname = ANY (current_schemas(false))
+ORDER BY i.relname
+
+-- @ Rails unique_constraints
+SELECT c.conname, c.conrelid, c.condeferrable, c.condeferred, pg_get_constraintdef(c.oid) AS constraintdef,
+(
+  SELECT array_agg(a.attname ORDER BY idx)
+  FROM (
+    SELECT idx, c.conkey[idx] AS conkey_elem
+    FROM generate_subscripts(c.conkey, 1) AS idx
+  ) indexed_conkeys
+  JOIN pg_attribute a ON a.attrelid = t.oid
+  AND a.attnum = indexed_conkeys.conkey_elem
+) AS conkey_names
+FROM pg_constraint c
+JOIN pg_class t ON c.conrelid = t.oid
+JOIN pg_namespace n ON n.oid = c.connamespace
+WHERE c.contype = 'u'
+  AND t.relname = 'customers'
+  AND n.nspname = ANY (current_schemas(false))
+
+-- @ Rails foreign_keys
+SELECT t2.oid::regclass::text AS to_table, c.conname AS name, c.confupdtype AS on_update, c.confdeltype AS on_delete, c.convalidated AS valid, c.condeferrable AS deferrable, c.condeferred AS deferred, c.conrelid, c.confrelid,
+  (
+    SELECT array_agg(a.attname ORDER BY idx)
+    FROM (
+      SELECT idx, c.conkey[idx] AS conkey_elem
+      FROM generate_subscripts(c.conkey, 1) AS idx
+    ) indexed_conkeys
+    JOIN pg_attribute a ON a.attrelid = t1.oid
+    AND a.attnum = indexed_conkeys.conkey_elem
+  ) AS conkey_names,
+  (
+    SELECT array_agg(a.attname ORDER BY idx)
+    FROM (
+      SELECT idx, c.confkey[idx] AS confkey_elem
+      FROM generate_subscripts(c.confkey, 1) AS idx
+    ) indexed_confkeys
+    JOIN pg_attribute a ON a.attrelid = t2.oid
+    AND a.attnum = indexed_confkeys.confkey_elem
+  ) AS confkey_names
+FROM pg_constraint c
+JOIN pg_class t1 ON c.conrelid = t1.oid
+JOIN pg_class t2 ON c.confrelid = t2.oid
+JOIN pg_namespace n ON c.connamespace = n.oid
+WHERE c.contype = 'f'
+  AND t1.relname = 'orders'
+  AND n.nspname = ANY (current_schemas(false))
+ORDER BY c.conname

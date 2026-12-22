@@ -907,4 +907,29 @@ mod tests {
         })
         .await
     }
+
+    /// Rails' `db:schema:dump` lists an index's keys by their places (`generate_subscripts(d.indkey, 1)`, a vector's from 0) in an
+    /// ARRAY of the outer row's, and a key's columns by those of `conkey` in a subquery of a subquery's FROM; Django and others number
+    /// the elements themselves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rails_reads_the_columns_of_a_key_by_their_places() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            assert_eq!(answers(app, "Rails indexes", &["relname", "indisunique", "columns"]).await, ["orders_by_customer|false|[customer_id, item]"]);
+            assert_eq!(answers(app, "Rails unique_constraints", &["conname", "conkey_names"]).await, ["customers_email_key|[email]"]);
+            assert_eq!(answers(app, "Rails foreign_keys", &["to_table", "name", "on_delete", "conkey_names", "confkey_names"]).await, ["customers|orders_customer_id_fkey|a|[customer_id]|[id]"]);
+            let of = "i.indexrelid = 'orders_by_customer'::regclass";
+            for (sql, answer) in [
+                (format!("SELECT k, i.indkey[k] FROM pg_index i, generate_subscripts(i.indkey, 1) AS k WHERE {of} ORDER BY 1"), &["0|2", "1|3"][..]),
+                (format!("SELECT k.i, k.o FROM pg_index i CROSS JOIN LATERAL pg_catalog.generate_subscripts(i.indkey, 1) WITH ORDINALITY AS k(i, o) WHERE {of} ORDER BY 1"), &["0|1", "1|2"]),
+                ("SELECT c.conname, k FROM pg_constraint c, generate_subscripts(c.conkey, 1) k WHERE c.conname = 'orders_pkey'".into(), &["orders_pkey|1"]),
+                (format!("SELECT ARRAY(SELECT k FROM generate_series(1, array_length(i.indkey, 1)) AS k ORDER BY k DESC) FROM pg_index i WHERE {of}"), &["[2, 1]"]),
+                // (a condition on the function's own rows is the subquery's, not one of the outer row's)
+                (format!("SELECT (SELECT a.attname FROM unnest(i.indkey) WITH ORDINALITY AS k(n, ord) JOIN pg_attribute a ON a.attnum = k.n WHERE a.attrelid = i.indrelid AND k.ord = 2) FROM pg_index i WHERE {of}"), &["item"]),
+            ] {
+                assert_eq!(rows(app, &sql, &[]).await, answer, "{sql}");
+            }
+        })
+        .await
+    }
 }
