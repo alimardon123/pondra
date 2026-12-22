@@ -2079,7 +2079,7 @@ pub struct Busy {
 }
 
 /// Why a transaction failed that a statement was left in (`Busy`), until who stopped it says more (`failed`).
-const LEFT: &str = "a statement in it was stopped before its end: its client went away, or cancelled it";
+const LEFT: &str = "a statement in it was stopped before its end: its client went away or cancelled it, or its node was stopping";
 
 impl Busy {
     /// The transaction this statement began in, if one was open (`began`).
