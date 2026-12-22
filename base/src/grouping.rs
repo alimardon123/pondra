@@ -10,6 +10,10 @@
 //!   `a IS DISTINCT FROM b OR c` would read as `a IS DISTINCT FROM (b OR c)`: an error, or with booleans a wrong answer
 //!   and no error. Postgres and DuckDB end the right side at anything as loose as `IS` or looser (`AND`, `OR`,
 //!   `IS NULL`, …), and read `(a IS DISTINCT FROM b) OR c`.
+//! - **The bit operators, `~` and `||`.** Generic gives each a rank of its own, so `8 >> 1 & 3` would read as
+//!   `8 >> (1 & 3)`, a wrong answer and no error, and `'x' || a - b` as `('x' || a) - b`. Postgres and DuckDB give them all
+//!   one rank (`Op`), left to right, below `+` and `-`, and `~` is a prefix of that rank: `(8 >> 1) & 3`, `'x' || (a - b)`,
+//!   `~1 + 3` as `~(1 + 3)`. Spark SQL has ranks of its own (`spark`), kept in parentheses for Pondra to read (`spelled`).
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, VisitorMut};
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -23,7 +27,7 @@ const OP: u8 = 70;
 /// `jsonb_exists(doc, 'a')`, and `a IS DISTINCT FROM b OR c` as `(a IS DISTINCT FROM b) OR c`. Text that needs none of
 /// it (and any text neither dialect reads) comes back borrowed, as it was.
 pub fn text(sql: &str) -> Cow<'_, str> {
-    if !wanted(sql) {
+    if !wanted(sql) || (!marked(sql) && !wanted(crate::text::shape(sql).as_str())) {
         return Cow::Borrowed(sql);
     }
     // (the statement's own parse, kept in its context: the front and the engine take it, or the regrouped text's, again)
@@ -48,9 +52,33 @@ pub fn expression(e: &str) -> Cow<'_, str> {
 
 /// Whether `sql` may hold something generic groups otherwise: a JSON operator, or `IS [NOT] DISTINCT FROM`. A look
 /// before anything is parsed, here and for the front (`front::expand`, which groups every form's and dialect's tree).
-pub fn wanted(sql: &str) -> bool {
+pub fn wanted(sql: &str) -> bool { marked(sql) || bits(sql) }
+
+/// Whether `sql` has a JSON operator or an `IS [NOT] DISTINCT FROM`: the marks `wanted` looks for besides the bit operators.
+fn marked(sql: &str) -> bool {
     const OPERATORS: [&str; 6] = ["->", "#>", "@>", "<@", "?", "#-"];
     OPERATORS.iter().any(|op| sql.contains(op)) || distinct_from(sql)
+}
+
+/// Whether the text has a bit operator generic groups otherwise: `~`, `&`, `#`, `<<` or `>>`, a single `|`, or a `||` with one of
+/// `+ - * / %` or the word `xor` (any case).
+fn bits(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    if b.iter().any(|c| matches!(c, b'~' | b'&' | b'#')) || sql.contains("<<") || sql.contains(">>") {
+        return true;
+    }
+    let (mut i, mut concat) = (0, false);
+    while i < b.len() {
+        if b[i] == b'|' {
+            if b.get(i + 1) != Some(&b'|') {
+                return true;
+            }
+            concat = true;
+            i += 1;
+        }
+        i += 1;
+    }
+    concat && (b.iter().any(|c| matches!(c, b'+' | b'-' | b'*' | b'/' | b'%')) || sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w.eq_ignore_ascii_case("xor")))
 }
 
 /// The statements with each JSON operator and each `IS [NOT] DISTINCT FROM` regrouped where Postgres groups it
@@ -62,22 +90,26 @@ fn regrouped(mut stmts: Vec<ast::Statement>) -> Option<String> { regroup(&mut st
 /// client's frame as it is inlined (`expander.rs`).
 /// Whether any was. (The walk visits an expression after its operands, so an inner one is regrouped first.)
 pub fn regroup<V: ast::VisitMut>(stmts: &mut V) -> bool {
-    let mut moved = false;
+    let (mut moved, mut reflowed) = (false, false);
     let _ = crate::walk::visit_expressions_mut(stmts, |e| {
         if is_json_op(e) {
             moved |= regroup_at(e);
         } else {
             moved |= distinct_at(e);
+            reflowed |= reflow(e, &POSTGRES);
         }
         ControlFlow::<()>::Continue(())
     });
-    moved
+    if reflowed {
+        nest(stmts, &[&GENERIC, &POSTGRES]);
+    }
+    moved || reflowed
 }
 
 /// The front's look for `regroup` (`passes.rs`): a text that may hold what generic groups otherwise.
 pub fn pass() -> crate::passes::Pass {
     use crate::passes::{Pass, Run};
-    let marks: Vec<&'static [&'static str]> = vec![&["->"], &["#>"], &["@>"], &["<@"], &["?"], &["#-"]];
+    let marks: Vec<&'static [&'static str]> = vec![&["->"], &["#>"], &["@>"], &["<@"], &["?"], &["#-"], &["|"], &["&"], &["<<"], &[">>"], &["~"], &["#"]];
     Pass { name: "grouping.regroups", order: 85, words: vec!["distinct"], marks, literals: false, run: Run::Wants(wanted) }
 }
 
@@ -87,6 +119,8 @@ pub fn pass() -> crate::passes::Pass {
 fn questions(sql: &str) -> Option<String> {
     let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
     let _ = crate::walk::visit_mut(&mut stmts, &mut Questions);
+    reflow_all(&mut stmts, &POSTGRES);
+    nest(&mut stmts, &[&GENERIC, &POSTGRES]);
     Some(written(&stmts))
 }
 
@@ -229,8 +263,8 @@ fn pg_rank(op: &BinaryOperator) -> u8 {
         BinaryOperator::And => 20,
         BinaryOperator::Eq | BinaryOperator::NotEq | BinaryOperator::Lt | BinaryOperator::Gt | BinaryOperator::LtEq | BinaryOperator::GtEq => 50,
         BinaryOperator::Plus | BinaryOperator::Minus => 80,
-        BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo => 90,
-        BinaryOperator::PGExp => 100,
+        BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo | BinaryOperator::DuckIntegerDivide | BinaryOperator::MyIntegerDivide => 90,
+        BinaryOperator::PGExp | BinaryOperator::BitwiseXor => 100, // (`^`: generic's XOR, a power in Pondra's SQL, `friendly::carets`)
         _ => OP, // (`||`, `|`, `&`, `#`, `<<`, `>>` and the JSON operators: Postgres's `Op`)
     }
 }
@@ -386,6 +420,205 @@ fn unquestion(e: ast::Expr) -> ast::Expr {
 /// The expression at `e`, leaving a NULL behind (for a rewrite that moves it).
 fn take(e: &mut ast::Expr) -> ast::Expr { std::mem::replace(e, ast::Expr::value(ast::Value::Null)) }
 
+/// How tightly a reader binds the bit operators, `||` and arithmetic (the family): an operator's rank, None for any other,
+/// and `~`'s, which takes the operators ranked above it.
+struct Ranks {
+    op: fn(&BinaryOperator) -> Option<u8>,
+    not: u8,
+}
+
+/// Postgres's and DuckDB's (`pg_rank`).
+const POSTGRES: Ranks = Ranks { op: postgres, not: OP };
+
+/// Spark's (its grammar's `valueExpression`): `~` binds tightest, and each bit operator has a rank of its own.
+const SPARK: Ranks = Ranks { op: spark_rank, not: 95 };
+
+/// How generic reads a print (sqlparser's `prec_value`; its `~` takes the operators above `+`).
+const GENERIC: Ranks = Ranks { op: generic_rank, not: 30 };
+
+fn postgres(op: &BinaryOperator) -> Option<u8> {
+    use BinaryOperator as B;
+    matches!(op, B::PGExp | B::BitwiseXor | B::Multiply | B::Divide | B::Modulo | B::DuckIntegerDivide | B::MyIntegerDivide | B::Plus | B::Minus | B::StringConcat | B::BitwiseOr | B::BitwiseAnd | B::Xor | B::PGBitwiseXor | B::PGBitwiseShiftLeft | B::PGBitwiseShiftRight).then(|| pg_rank(op))
+}
+
+fn spark_rank(op: &BinaryOperator) -> Option<u8> {
+    use BinaryOperator as B;
+    Some(match op {
+        B::Multiply | B::Divide | B::Modulo | B::MyIntegerDivide => 90,
+        B::Plus | B::Minus | B::StringConcat => 80,
+        B::PGBitwiseShiftLeft | B::PGBitwiseShiftRight => 70,
+        B::BitwiseAnd => 60,
+        B::BitwiseXor => 50,
+        B::BitwiseOr => 40,
+        _ => return None,
+    })
+}
+
+fn generic_rank(op: &BinaryOperator) -> Option<u8> {
+    use BinaryOperator as B;
+    Some(match op {
+        B::Multiply | B::Divide | B::Modulo | B::StringConcat | B::DuckIntegerDivide | B::MyIntegerDivide => 40,
+        B::Plus | B::Minus => 30,
+        B::Xor | B::PGBitwiseXor => 24,
+        B::BitwiseAnd => 23,
+        B::PGBitwiseShiftLeft | B::PGBitwiseShiftRight | B::BitwiseXor | B::PGExp => 22,
+        B::BitwiseOr => 21,
+        _ => return None,
+    })
+}
+
+/// The rank of `e` as a family BinaryOp under `r`; None for any other expression.
+fn family_rank(r: &Ranks, e: &ast::Expr) -> Option<u8> {
+    match e {
+        ast::Expr::BinaryOp { op, .. } => (r.op)(op),
+        _ => None,
+    }
+}
+
+/// Whether the right end of `e` is a `~`: followed down family BinaryOps' right operands and signs' operands, unnested.
+fn ends_in_not(r: &Ranks, mut e: &ast::Expr) -> bool {
+    use ast::{Expr as X, UnaryOperator as U};
+    loop {
+        match e {
+            X::BinaryOp { right, .. } if family_rank(r, e).is_some() => e = &**right,
+            X::UnaryOp { op: U::Minus | U::Plus, expr } => e = &**expr,
+            X::UnaryOp { op: U::BitwiseNot, .. } => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Whether the left and the right operand of the one node `e` would be read otherwise under `r`, each operand being
+/// right itself. A prefix (`~`, a sign) is misread at its operand: a `~` whose operand is a family BinaryOp ranked not
+/// above `~`, or a `~`; a sign whose operand is a family BinaryOp. `(false, false)` for any other expression.
+fn misread(r: &Ranks, e: &ast::Expr) -> (bool, bool) {
+    use ast::{Expr as X, UnaryOperator as U};
+    match e {
+        X::BinaryOp { left, op, right } => {
+            let Some(rank) = (r.op)(op) else { return (false, false) };
+            let left_bad = family_rank(r, left).is_some_and(|k| k < rank) || (r.not < rank && ends_in_not(r, left));
+            (left_bad, family_rank(r, right).is_some_and(|k| k <= rank))
+        }
+        X::UnaryOp { op: U::BitwiseNot, expr } => (family_rank(r, expr).is_some_and(|k| k <= r.not) || matches!(&**expr, X::UnaryOp { op: U::BitwiseNot, .. }), false),
+        X::UnaryOp { op: U::Minus | U::Plus, expr } => (family_rank(r, expr).is_some(), false),
+        _ => (false, false),
+    }
+}
+
+/// One token of a region of the family: an operand, a prefix, or a binary operator with its rank.
+enum Item {
+    Atom(ast::Expr),
+    Pre(ast::UnaryOperator),
+    Bin(BinaryOperator, u8),
+}
+
+/// `e`'s region in text order, its operands, prefixes and operators moved out of the tree (an operand is taken whole).
+fn flatten(e: ast::Expr, r: &Ranks, out: &mut Vec<Item>) {
+    use ast::{Expr as X, UnaryOperator as U};
+    match e {
+        X::BinaryOp { left, op, right } => match (r.op)(&op) {
+            Some(rank) => {
+                flatten(*left, r, out);
+                out.push(Item::Bin(op, rank));
+                flatten(*right, r, out);
+            }
+            None => out.push(Item::Atom(X::BinaryOp { left, op, right })),
+        },
+        X::UnaryOp { op: op @ (U::BitwiseNot | U::Minus | U::Plus), expr } => {
+            out.push(Item::Pre(op));
+            flatten(*expr, r, out);
+        }
+        other => out.push(Item::Atom(other)),
+    }
+}
+
+type Items = std::iter::Peekable<std::vec::IntoIter<Item>>;
+
+/// The operators of `items` above `above`, grouped by their ranks, left to right: a `~` takes the operators above `r.not`,
+/// a sign takes the next prefix operand only.
+fn climb(items: &mut Items, r: &Ranks, above: u8) -> ast::Expr {
+    let mut left = unary(items, r);
+    while let Some(Item::Bin(op, rank)) = items.next_if(|i| matches!(i, Item::Bin(_, k) if *k > above)) {
+        let right = climb(items, r, rank);
+        left = ast::Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right) };
+    }
+    left
+}
+
+/// The next prefix operand with its prefixes (`climb`'s).
+fn unary(items: &mut Items, r: &Ranks) -> ast::Expr {
+    match items.next() {
+        Some(Item::Pre(op)) => {
+            let inner = if matches!(op, ast::UnaryOperator::BitwiseNot) { climb(items, r, r.not) } else { unary(items, r) };
+            ast::Expr::UnaryOp { op, expr: Box::new(inner) }
+        }
+        Some(Item::Atom(e)) => e,
+        _ => unreachable!("a region's items alternate operands and prefixes with operators"),
+    }
+}
+
+/// Regroups one node of the family under `r` where one of its operands would be read otherwise: its region is built again,
+/// by precedence, in its text order. True when it was.
+fn reflow(e: &mut ast::Expr, r: &Ranks) -> bool {
+    let (left, right) = misread(r, e);
+    if !(left || right) {
+        return false;
+    }
+    let mut items = Vec::new();
+    flatten(take(e), r, &mut items);
+    *e = climb(&mut items.into_iter().peekable(), r, 0);
+    true
+}
+
+/// `reflow` at every node of the statements, the operands first. True when any node moved.
+fn reflow_all<V: ast::VisitMut>(stmts: &mut V, r: &Ranks) -> bool {
+    let mut moved = false;
+    let _ = crate::walk::visit_expressions_mut(stmts, |e| {
+        moved |= reflow(e, r);
+        ControlFlow::<()>::Continue(())
+    });
+    moved
+}
+
+/// Each operand that one of `tables` would read otherwise goes in `Nested`, so the print reads back as this tree.
+fn nest<V: ast::VisitMut>(stmts: &mut V, tables: &[&Ranks]) {
+    let _ = crate::walk::visit_expressions_mut(stmts, |e| {
+        let (left, right) = tables.iter().fold((false, false), |(a, b), r| {
+            let (x, y) = misread(r, e);
+            (a || x, b || y)
+        });
+        match e {
+            ast::Expr::BinaryOp { left: l, right: r, .. } => {
+                if left {
+                    wrap(&mut **l);
+                }
+                if right {
+                    wrap(&mut **r);
+                }
+            }
+            ast::Expr::UnaryOp { expr, .. } if left => wrap(&mut **expr),
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+fn wrap(e: &mut ast::Expr) {
+    let inner = take(e);
+    *e = ast::Expr::Nested(Box::new(inner));
+}
+
+/// The statements of a Spark parse, grouped as Spark groups them (`sparksql::turned`, right after the parse): the bit
+/// operators regrouped, and nested where generic would read them otherwise.
+pub fn spark(stmts: &mut Vec<ast::Statement>) {
+    reflow_all(stmts, &SPARK);
+    nest(stmts, &[&GENERIC]);
+}
+
+/// The statements of a Spark parse, nested where Postgres would read their operators otherwise, so Pondra reads Spark's
+/// grouping (`sparksql::turned`, last).
+pub fn spelled(stmts: &mut Vec<ast::Statement>) { nest(stmts, &[&GENERIC, &POSTGRES]); }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +744,122 @@ mod tests {
             let batches = ctx.sql(&text(sql)).await.unwrap().collect().await.unwrap();
             let got = datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap();
             assert_eq!(got, want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn bit_operators_group_as_postgres_does() {
+        for (sql, want) in [
+            ("SELECT 8 >> 1 & 3", "SELECT (8 >> 1) & 3"),
+            ("SELECT 4 | 5 & 3", "SELECT (4 | 5) & 3"),
+            ("SELECT 5 | 3 << 1", "SELECT (5 | 3) << 1"),
+            ("SELECT 1 | 2 << 1 & 7", "SELECT ((1 | 2) << 1) & 7"),
+            ("SELECT ~1 + 3", "SELECT ~(1 + 3)"),
+            ("SELECT 2 * ~1 + 3", "SELECT 2 * ~(1 + 3)"),
+            ("SELECT ~1 || 'x'", "SELECT (~1) || 'x'"),
+            ("SELECT 'x' || a - b", "SELECT 'x' || (a - b)"),
+            ("SELECT a + b || 'x'", "SELECT (a + b) || 'x'"),
+            ("SELECT 'x' || 5 - 2 ^ 2", "SELECT 'x' || (5 - (2 ^ 2))"),
+            ("SELECT doc -> 'a' | 5 & 3", "SELECT ((doc -> 'a') | 5) & 3"),
+        ] {
+            assert_eq!(grouped(sql), want, "{sql}");
+        }
+        for sql in ["SELECT a || b || c", "SELECT 1 + 2 * 3", "SELECT (4 | 5) & 3", "SELECT 4 & 5 | 3", "SELECT 'a & b' || c"] {
+            assert_eq!(grouped(sql), sql, "{sql}: as written");
+        }
+    }
+
+    /// The statements of a Spark text, read by the Spark grammar and grouped as `spark` and `spelled` make them.
+    fn spark_set(sql: &str) -> String {
+        let mut stmts = Parser::parse_sql(&datafusion::sql::sqlparser::dialect::SparkSqlDialect {}, sql).unwrap();
+        spark(&mut stmts);
+        spelled(&mut stmts);
+        written(&stmts)
+    }
+
+    #[test]
+    fn spark_bit_operators_are_read_as_spark_groups_them() {
+        assert_eq!(spark_set("SELECT ~2 * 3"), "SELECT (~2) * 3");
+        assert_eq!(spark_set("SELECT 4 | 5 & 3"), "SELECT 4 | (5 & 3)");
+        assert_eq!(spark_set("SELECT 'x' || 5 - 3"), "SELECT ('x' || 5) - 3");
+        assert_eq!(spark_set("SELECT 1 + 2 || 'x'"), "SELECT (1 + 2) || 'x'");
+    }
+
+    /// Strips every `Nested`, as the parse of the same text without its parentheses has none.
+    fn unnested(stmts: &mut Vec<ast::Statement>) {
+        let _ = crate::walk::visit_expressions_mut(stmts, |e| {
+            if matches!(e, ast::Expr::Nested(_)) {
+                *e = unnest(take(e));
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+
+    /// A random expression of 2-7 operands over `ops`, with parentheses; `prefixes` adds `~` and `-` before some operands.
+    fn random_expr(state: &mut u64, prefixes: bool) -> String {
+        let mut next = || {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state
+        };
+        let ops = ["+", "-", "*", "/", "%", "||", "|", "&", "<<", ">>"];
+        let leaves = ["1", "2", "a", "b", "7"];
+        let n = 2 + (next() % 6) as usize;
+        let (mut out, mut depth) = (String::new(), 0);
+        for i in 0..n {
+            if next() % 4 == 0 {
+                out.push_str("( ");
+                depth += 1;
+            }
+            if prefixes && next() % 5 == 0 {
+                out.push_str("~ ");
+            }
+            if prefixes && next() % 8 == 0 {
+                out.push_str("- ");
+            }
+            out.push_str(leaves[(next() % 5) as usize]);
+            if depth > 0 && next() % 3 == 0 {
+                out.push_str(" )");
+                depth -= 1;
+            }
+            if i + 1 < n {
+                out.push_str(&format!(" {} ", ops[(next() % ops.len() as u64) as usize]));
+            }
+        }
+        for _ in 0..depth {
+            out.push_str(" )");
+        }
+        out
+    }
+
+    #[test]
+    fn random_bit_expressions_group_as_postgres_does() {
+        use datafusion::sql::sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..20_000 {
+            let sql = format!("SELECT {}", random_expr(&mut state, false));
+            let mut generic = Parser::parse_sql(&GenericDialect {}, &sql).unwrap();
+            regroup(&mut generic);
+            unnested(&mut generic);
+            let mut pg = Parser::parse_sql(&PostgreSqlDialect {}, &sql).unwrap();
+            unnested(&mut pg);
+            assert_eq!(format!("{generic:?}"), format!("{pg:?}"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn random_prefixed_expressions_print_as_their_tree() {
+        use datafusion::sql::sqlparser::dialect::GenericDialect;
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..20_000 {
+            let sql = format!("SELECT {}", random_expr(&mut state, true));
+            let mut stmts = Parser::parse_sql(&GenericDialect {}, &sql).unwrap();
+            regroup(&mut stmts);
+            let printed = written(&stmts);
+            let mut reparsed = Parser::parse_sql(&GenericDialect {}, &printed).unwrap();
+            assert_eq!(written(&reparsed), printed, "{sql} printed as {printed}");
+            assert!(!regroup(&mut reparsed), "{sql}: the print {printed} is regrouped again");
         }
     }
 }
