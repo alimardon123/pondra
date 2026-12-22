@@ -2057,6 +2057,44 @@ mod tests {
         wire.close();
     }
 
+    /// A client that goes while its query runs stops it, whatever it said on its way out (a driver says goodbye), and its turn is
+    /// another's: it held it until it had a row to write. One that goes while its write runs leaves that to its end, as
+    /// Postgres does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_that_went_stops_its_read_and_not_its_write() {
+        let mut wire = Wire::with(&[("PONDRA_QUERIES", "1")]).await;
+        wire.sql("CREATE TABLE t (a INT)").await;
+        let moment = || tokio::time::sleep(Duration::from_millis(300));
+        let slow = "SELECT pg_sleep(60)";
+        for asks in [vec![query(slow)], vec![parse("", slow, &[]), bind("", ""), execute("", 0), SYNC]] {
+            let mut gone = wire.beside("u").await;
+            gone.send(&asks).await;
+            moment().await;
+            gone.send(&[('X', vec![])]).await;
+            drop(gone);
+            assert_eq!(wire.sql("SELECT count(*) FROM generate_series(1, 10)").await, ["10"]);
+        }
+        let mut gone = wire.beside("u").await;
+        gone.send(&[query("BEGIN; INSERT INTO t VALUES (1)")]).await;
+        assert_eq!(gone.heard('Z').await, "C BEGIN, C INSERT 0 1, Z T");
+        let app = wire.door.app().clone();
+        let busy = app.lock.lock().await; // (the COMMIT waits for the lake's lock, its commit not made yet)
+        gone.send(&[query("COMMIT")]).await;
+        moment().await;
+        drop(gone);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        drop(busy);
+        for _ in 0..50 {
+            if wire.sql("SELECT a FROM t").await == ["1"] {
+                break;
+            }
+            moment().await;
+        }
+        assert_eq!(wire.sql("SELECT a FROM t").await, ["1"]);
+        wire.close();
+    }
+
     /// What can't be followed (a message of a kind there is none of, a length no message has) ends its connection, and its
     /// transaction with it: a row that one had locked is another's to write.
     #[cfg(unix)]

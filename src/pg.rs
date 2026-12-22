@@ -92,7 +92,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::new(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default(), fetched: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::new(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default(), text: Default::default(), fetched: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Pg(backend, startup, self.cancel.clone()), session))
     }
@@ -168,6 +168,7 @@ struct Backend {
     marks: std::sync::atomic::AtomicUsize, // (the savepoints its transaction has, as its last word left them: `after_word`)
     under: std::sync::Mutex<std::collections::HashMap<String, usize>>, // (the portals made since a savepoint, each with how many there were: a ROLLBACK TO ends them. Empty where `marks` is 0)
     landing: std::sync::Mutex<Arc<crate::landing::Landing>>, // (its running statement's commits on their way, which a cancel request waits for: `messages::unless`)
+    text: std::sync::Mutex<Arc<str>>, // (the statement it runs, asked whether it only reads once its client went, `gone`; none once it is answered, `ready`)
     fetched: std::sync::atomic::AtomicBool, // (the statement about to run is one whose client asks for its rows a few at a time: `audit::fetched`)
     stored: std::sync::atomic::AtomicBool, // (pgwire's store ever held a statement or a portal of its: a client that sends only Queries takes none of the store's locks)
 }
@@ -1020,7 +1021,8 @@ impl Backend {
         let t0 = crate::clock::Instant::now();
         *self.ended.lock().unwrap() = None; // (an earlier statement's End: none. A collected answer's own count sets one, `response`)
         let me = self.me.upgrade().expect("its connection holds it");
-        let (u, q, f) = (user.to_string(), sql.to_string(), format.clone());
+        let (u, q, f) = (user.to_string(), Arc::<str>::from(sql), format.clone());
+        *self.text.lock().unwrap() = q.clone();
         self.signed().await?; // (`caught` reads who it is: `who`)
         // (boxed where it is made: a statement's future is big, and the scopes around it would each move it; `query::told`
         // takes it boxed)
