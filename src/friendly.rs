@@ -2407,7 +2407,8 @@ fn unparen(q: &mut Query) {
 /// `DELETE FROM t AS d …` and `UPDATE t AS u …`: the target's alias comes off, and the references to
 /// it are written as the table's own name, which is what change.rs builds its query over (`d.id` had
 /// no `d` there, so a correlated EXISTS failed). Refused when another relation of the statement is
-/// visibly named the alias or the table: the rename would be caught by it.
+/// visibly named the alias or the table: the rename would be caught by it. Names are compared as SQL means them, and the table's
+/// is written as its statement writes it, quoted or not (Entity Framework's `UPDATE "Books" AS b … WHERE b."Price" > 2`).
 fn unalias(s: &mut Statement) -> Result<()> {
     let target = match s {
         Statement::Delete(d) => match &mut d.from {
@@ -2418,13 +2419,13 @@ fn unalias(s: &mut Statement) -> Result<()> {
     };
     let Some(TableWithJoins { relation: TableFactor::Table { name, alias, .. }, .. }) = target else { return Ok(()) };
     let Some(alias) = alias.take() else { return Ok(()) };
-    let table = name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone()).unwrap_or_default();
-    let alias = alias.name.value;
-    if alias.eq_ignore_ascii_case(&table) {
+    let Some(table) = name.0.last().and_then(|p| p.as_ident()).cloned() else { return Ok(()) };
+    let alias = ident(&alias.name);
+    if alias == ident(&table) {
         return Ok(());
     }
     // (the target itself is not visited: its name is the table's now)
-    let mut r = Renamed { alias: alias.clone(), table: table.clone(), shadow: None };
+    let mut r = Renamed { alias, table, shadow: None };
     match s {
         Statement::Delete(d) => {
             let _ = crate::walk::visit_mut(&mut d.selection, &mut r);
@@ -2440,7 +2441,7 @@ fn unalias(s: &mut Statement) -> Result<()> {
         _ => {}
     }
     match r.shadow {
-        Some(n) => Err(crate::codes::coded("0A000", format!("{alias} is the alias of {table} here, and another relation of this statement is named {n}: give that one another name"))),
+        Some(n) => Err(crate::codes::coded("0A000", format!("{} is the alias of {} here, and another relation of this statement is named {n}: give that one another name", r.alias, r.table.value))),
         None => Ok(()),
     }
 }
@@ -2450,8 +2451,8 @@ fn returning(items: &mut Option<Vec<SelectItem>>, r: &mut Renamed) {
     let _ = crate::walk::visit_mut(items, r);
     for item in items.iter_mut().flatten() {
         if let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) = item {
-            if n.0.len() == 1 && n.0[0].as_ident().is_some_and(|i| i.value.eq_ignore_ascii_case(&r.alias)) {
-                *n = ObjectName::from(vec![Ident::new(&r.table)]);
+            if n.0.len() == 1 && n.0[0].as_ident().is_some_and(|i| ident(i) == r.alias) {
+                *n = ObjectName::from(vec![r.table.clone()]);
             }
         }
     }
@@ -2460,8 +2461,8 @@ fn returning(items: &mut Option<Vec<SelectItem>>, r: &mut Renamed) {
 /// Renames one alias's references to a table's name, and notes a relation of the statement that is
 /// visibly named the alias or the table (the rename would be caught by it).
 struct Renamed {
-    alias: String,
-    table: String,
+    alias: String, // (as SQL means it)
+    table: Ident,  // (as written)
     shadow: Option<String>,
 }
 
@@ -2470,7 +2471,7 @@ impl VisitorMut for Renamed {
 
     fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
         match visible(t) {
-            Some(n) if n.eq_ignore_ascii_case(&self.alias) || n.eq_ignore_ascii_case(&self.table) => {
+            Some(n) if n == self.alias || n == ident(&self.table) => {
                 self.shadow = Some(n);
                 ControlFlow::Break(())
             }
@@ -2480,19 +2481,19 @@ impl VisitorMut for Renamed {
 
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
         if let Expr::CompoundIdentifier(parts) = e {
-            if parts.len() == 2 && parts[0].value.eq_ignore_ascii_case(&self.alias) {
-                parts[0] = Ident::new(&self.table);
+            if parts.len() == 2 && ident(&parts[0]) == self.alias {
+                parts[0] = self.table.clone();
             }
         }
         ControlFlow::Continue(())
     }
 }
 
-/// The name a relation is visible by in its statement: its alias, else its table's last name part.
+/// The name a relation is visible by in its statement, as SQL means it: its alias, else its table's last name part.
 fn visible(t: &TableFactor) -> Option<String> {
     match t {
-        TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => Some(a.name.value.clone()),
-        TableFactor::Table { name, .. } => name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone()),
+        TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => Some(ident(&a.name)),
+        TableFactor::Table { name, .. } => name.0.last().and_then(|p| p.as_ident()).map(ident),
         _ => None,
     }
 }
