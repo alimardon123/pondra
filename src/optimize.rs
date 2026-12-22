@@ -1275,6 +1275,10 @@ pub fn seconds(s: &str) -> Option<String> {
     static HHMM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^(\s*\d{4}-\d{1,2}-\d{1,2}[T ]\d{1,2}:\d{2})(\s*(?:[Zz]|[+-]\d{1,2}(?::?\d{2})?|[A-Za-z][\w/+-]*)?\s*)$").expect("a regex")
     });
+    // (`2024-05-01 10:30:00…`, which writes them, in two looks: a column of texts asks this of each row, `zones::texts_in`)
+    if let (Some(b':'), Some(b':')) = (s.as_bytes().get(13), s.as_bytes().get(16)) {
+        return None;
+    }
     HHMM.captures(s).map(|c| format!("{}:00{}", &c[1], &c[2]))
 }
 
