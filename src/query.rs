@@ -2904,12 +2904,15 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     if let Some((t, ..)) = &target {
         crate::temp::register_as(&ctx, t, TARGET_NAME)?; // (a MERGE into one: its target, over a lake table of its name)
     }
-    // (a sequence read as Postgres's is, where nothing registered above has the name: a statement of tables and views looks for none)
+    // (a sequence read as Postgres's is, where nothing else has the name: a session's own table or view comes first, so its rights
+    // to a sequence behind one aren't asked. A statement of tables and views looks for none)
     for name in unread.iter().flatten() {
+        let at = table_ref(name);
+        if views.iter().any(|(v, _)| v == name) || ctx.table_exist(at.clone()).unwrap_or(false) {
+            continue; // (an error: no such schema, which its planning says)
+        }
         if let Some(row) = crate::seq::row(lake, name, scope).await? {
-            if !ctx.table_exist(table_ref(name))? {
-                ctx.register_table(table_ref(name), row)?;
-            }
+            ctx.register_table(at, row)?;
         }
     }
     // A listing leaves out a table its user may not read, but a view over it is planned against it: the table is there
