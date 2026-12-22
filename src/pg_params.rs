@@ -10,7 +10,7 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::{utils::merge_schema, Expr as Planned, ExprSchemable, LogicalPlan, Operator, WriteOp};
-use datafusion::sql::sqlparser::ast::{self, Assignment, AssignmentTarget, BinaryOperator as Op, Expr, LimitClause, Query, Select, SelectItem, SetExpr, Statement, Visitor};
+use datafusion::sql::sqlparser::ast::{self, Assignment, AssignmentTarget, BinaryOperator as Op, Expr, LimitClause, Query, Select, SelectItem, SetExpr, Statement, TableFactor, Visitor};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -145,6 +145,14 @@ impl Visitor for Read {
 
     fn pre_visit_select(&mut self, s: &Select) -> ControlFlow<()> {
         s.projection.iter().for_each(|item| self.item(item));
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+        // (a FROM's rows made of a list are an answer's as a select's item made of it is: `SELECT * FROM unnest($1)`)
+        if let TableFactor::UNNEST { array_exprs, .. } = t {
+            self.mark(array_exprs.iter().filter_map(param), Stands::worked_out);
+        }
         ControlFlow::Continue(())
     }
 
@@ -620,6 +628,8 @@ mod tests {
         assert_eq!(read("INSERT INTO t (i, n, s) VALUES ($1, $2 + 1, $3), ($4, 1, $3) ON CONFLICT (i) DO UPDATE SET n = $4", row), [0, 2]);
         assert_eq!(read("INSERT INTO t (i, l) VALUES ($1, ARRAY['a']), ($2, $3)", row), [0, 1], "a list beside a list");
         assert_eq!(read("INSERT INTO t (i) SELECT x FROM (VALUES ($1)) v (x)", computed), [0]);
+        assert_eq!(read("INSERT INTO t (i) SELECT unnest($1)", shown), [0]);
+        assert_eq!(read("SELECT * FROM t JOIN unnest($1, $2::INT[]) u (x, y) ON t.i = u.x WHERE y = $3", computed), [0], "a cast says its own type");
         for sql in ["DELETE FROM t WHERE i = ANY($1)", "SELECT 1 FROM t WHERE tags @> $1"] {
             assert_eq!(read(sql, listed), [0], "{sql}");
         }

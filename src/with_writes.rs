@@ -238,8 +238,9 @@ impl WithWrites {
 
 /// Runs a WITH that writes: the checks that need the node, then its steps and rest in one transaction (the caller's, or one of
 /// its own: `txn::as_one`). A statement with no step to run first is a lone write, and runs as one. Where its client was told
-/// its columns (`returning::promise`), one that would answer others now is refused before a step writes; its parts are then
-/// asked nothing, as a step's RETURNING answers the next part, not the client.
+/// its columns (`returning::promise`), one that answers others now is refused before that transaction commits, so nothing of it
+/// is written: asked of the answer itself, as asking ahead of the steps would plan each of them once more at every run. Its
+/// parts are asked nothing, as a step's RETURNING answers the next part, not the client.
 pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Result<Answer> {
     names(app, w, &who.scope).await?;
     if w.steps.is_empty() {
@@ -257,12 +258,17 @@ pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Re
             }
         }
     }
-    if let Some(told) = returning::promise() {
-        if columns(app, w, &who.scope).await?.is_some_and(|now| !told(&now)) {
-            return Err(returning::changed());
+    let told = returning::promise();
+    let go = |who: Who| {
+        let told = told.clone();
+        async move {
+            let answer = returning::promised(Arc::new(|_: &Schema| true), steps(app, w, who)).await?;
+            match told.is_none_or(|told| told(&answer.schema)) {
+                true => Ok(answer),
+                false => Err(returning::changed()),
+            }
         }
-    }
-    let go = |who: Who| returning::promised(Arc::new(|_: &Schema| true), steps(app, w, who));
+    };
     if crate::txn::open() {
         return go(who).await;
     }
@@ -274,6 +280,7 @@ pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Re
 /// The columns the answer will have, worked out without writing (a Postgres Describe). Each plain CTE is planned, and each write
 /// with RETURNING answers its columns, under the rows of the parts before it; the rest answers its planned columns (a query), its
 /// RETURNING's (a write with one), or none (a write without one).
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (what a door that describes a statement asks: `statement::described_here`)
 pub async fn columns(app: &App, w: &WithWrites, scope: &crate::rights::Scope) -> Result<Option<SchemaRef>> {
     let mut sent = crate::query::SENT.try_with(|t| t.as_ref().clone()).unwrap_or_default();
     for step in &w.steps {

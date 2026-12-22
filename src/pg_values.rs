@@ -241,6 +241,7 @@ pub(crate) fn sample(t: &Type) -> Option<&'static str> {
         Type::TIMESTAMP | Type::TIMESTAMPTZ => "2000-01-01 00:00:00",
         Type::INTERVAL => "1 day",
         Type::BYTEA => "",
+        Type::INET => "0.0.0.0", // (its bytes are no text: an answer told as one couldn't be sent)
         _ if matches!(t.kind(), Kind::Array(_)) => "{}",
         _ => return None,
     })
@@ -248,8 +249,7 @@ pub(crate) fn sample(t: &Type) -> Option<&'static str> {
 
 /// `v`, an integer's, a whole numeric's or a NULL's value (`param`), cast to its type `t`, for where that type decides what is
 /// worked out: `i + $1` is an int4 for an int4, and `$1 / 2` a numeric for a numeric, while a literal's digits alone are a
-/// bigint. A list's numerics each so; an interval as one of an hour, which stands for any: a date moved by whole days would be
-/// a date.
+/// bigint. A list's numerics each so. Any other value says its type itself.
 pub(crate) fn exact(t: &Type, v: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     let v = match v {
@@ -257,8 +257,10 @@ pub(crate) fn exact(t: &Type, v: serde_json::Value) -> serde_json::Value {
         v => v,
     };
     let sql = match (t, &v) {
-        (&Type::INTERVAL, _) => Some("INTERVAL '1 hour'".to_string()),
-        (_, Value::Null) => sample(t).and_then(|_| named(t)).map(|name| format!("CAST(NULL AS {name})")),
+        (_, Value::Null) => match t.kind() {
+            Kind::Array(e) => named(e).map(|name| format!("CAST(NULL AS {name}[])")), // (`unnest` reads no bare NULL)
+            _ => sample(t).and_then(|_| named(t)).map(|name| format!("CAST(NULL AS {name})")),
+        },
         (&Type::INT2, Value::Number(n)) => Some(format!("CAST({n} AS SMALLINT)")),
         (&Type::INT4, Value::Number(n)) => Some(format!("CAST({n} AS INT)")),
         (&Type::NUMERIC, Value::Object(o)) => o.get("sql").and_then(Value::as_str).and_then(|n| {
@@ -994,8 +996,10 @@ mod tests {
         assert_eq!((exactly(Type::TEXT), exactly(Type::UNKNOWN), exactly(Type::INT4_ARRAY)), ("NULL".into(), "NULL".into(), "CAST([] AS INT[])".into()));
         let null = |t: Type| shown(&exact(&t, serde_json::Value::Null));
         assert_eq!((null(Type::INT4), null(Type::DATE), null(Type::TEXT)), ("CAST(NULL AS INT)".into(), "CAST(NULL AS DATE)".into(), "NULL".into()));
+        assert_eq!((null(Type::INT4_ARRAY), null(Type::UUID_ARRAY)), ("CAST(NULL AS INT[])".into(), "CAST(NULL AS TEXT[])".into()));
         assert_eq!(shown(&exact(&Type::NUMERIC, serde_json::json!({"sql": "1.5"}))), "1.5", "a point says its scale");
-        assert_eq!((exactly(Type::INTERVAL), null(Type::INTERVAL)), ("INTERVAL '1 hour'".into(), "INTERVAL '1 hour'".into()), "a date moved by it is a timestamp");
+        assert_eq!((exactly(Type::INTERVAL), null(Type::INTERVAL)), ("INTERVAL '0 months 1 days 0 microseconds'".into(), "CAST(NULL AS INTERVAL)".into()));
+        assert_eq!((exactly(Type::INET), null(Type::INET)), ("CAST('0.0.0.0' AS INET)".into(), "CAST(NULL AS INET)".into()));
         let list = exact(&Type::NUMERIC_ARRAY, param(&Type::NUMERIC_ARRAY, Some(b"{1,NULL,2.5}"), false).unwrap());
         assert_eq!(list, serde_json::json!([{"sql": "CAST(1 AS DECIMAL(1, 0))"}, null, {"sql": "2.5"}]));
     }

@@ -14,7 +14,7 @@ use crate::pg_types::Ty;
 use crate::answer::Kind;
 use crate::app::App;
 use async_trait::async_trait;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray};
 use datafusion::arrow::compute::{cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Fields, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, IntervalMonthDayNanoType, IntervalUnit, Schema, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -1650,7 +1650,7 @@ fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: im
         Some(show) if *t == DataType::Utf8 => show(c),
         // (a struct, a map, and a list Postgres has no array for, as `::text` writes them: `type_names::pg_of`)
         _ if *t == DataType::Utf8 && crate::casts::nested(c.data_type()) => crate::casts::nested_text(c).map_err(Into::into),
-        _ if matches!(c.data_type(), DataType::Duration(_)) && matches!(t, DataType::Interval(_)) => days_apart(c).map_err(Into::into),
+        _ if matches!(t, DataType::Interval(_) | DataType::List(_)) && apart(c.data_type()) => days_apart(c).map_err(Into::into),
         // (a value as kept, as every door sends it: a `varchar(n)` row written before writes cut trailing spaces to `n` is sent
         // as written, not cut here alone. 12-11 audit L6)
         // (a value past the type its Describe told is refused, never sent as NULL: `as_told`)
@@ -1662,8 +1662,25 @@ fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: im
     }
 }
 
-/// The time between two instants as Postgres's `-` answers it: an interval, its whole days counted as days (`1 day 02:00:00`).
+/// Is `t` the time between two instants, or a list of such times?
+fn apart(t: &DataType) -> bool {
+    match t {
+        DataType::Duration(_) => true,
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) | DataType::LargeListView(f) => apart(f.data_type()),
+        _ => false,
+    }
+}
+
+/// The time between two instants as Postgres's `-` answers it: an interval, its whole days counted as days (`1 day 02:00:00`),
+/// in a list too (`array_agg(t - u)`), which a cast would count in hours alone.
 fn days_apart(c: &ArrayRef) -> Result<ArrayRef, datafusion::arrow::error::ArrowError> {
+    if let DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::ListView(f) | DataType::LargeListView(f) = c.data_type() {
+        let lists = datafusion::arrow::compute::cast(c, &DataType::List(f.clone()))?; // (as `encode` reads one, whatever kind of list it is)
+        let lists = lists.as_list::<i32>();
+        let items = days_apart(lists.values())?;
+        let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+        return Ok(Arc::new(ListArray::try_new(item, lists.offsets().clone(), items, lists.nulls().cloned())?));
+    }
     let second: i64 = match c.data_type() {
         DataType::Duration(TimeUnit::Second) => 1,
         DataType::Duration(TimeUnit::Millisecond) => 1_000,
@@ -1808,9 +1825,13 @@ impl PgArray {
     fn of(mut items: ArrayRef) -> PgWireResult<Self> {
         let mut dims = vec![items.len()];
         while let Some(lists) = items.as_list_opt::<i32>() {
+            // (a NULL among them has no place in an array of two dimensions, and Postgres refuses to make one: said with the way
+            // out, since it is the item type's length that made this an array of two, not the client's)
+            if lists.null_count() > 0 {
+                return Err(plain(crate::codes::coded("2202E", "an array of two dimensions can't hold a NULL list or vector: leave it out, as array_agg(v) FILTER (WHERE v IS NOT NULL) does")));
+            }
             let n = lists.offsets().lengths().next().unwrap_or(0);
-            // (a NULL among them has no place in an array of two dimensions: Postgres refuses to make one, in these words)
-            if lists.null_count() > 0 || lists.offsets().lengths().any(|len| len != n) {
+            if lists.offsets().lengths().any(|len| len != n) {
                 return Err(plain(crate::codes::coded("2202E", "multidimensional arrays must have array expressions with matching dimensions")));
             }
             let within = lists.values().slice(lists.value_offsets()[0] as usize, n * lists.len());
@@ -2467,11 +2488,11 @@ impl Found {
     }
 
     /// Are `now`'s columns those `told`, by the types `of` says, but for what a run's values alone make of them: a NULL bound
-    /// for one, a whole number worked out of a parameter, as a bigint where an int4 was told (`exact`), and a date moved by an
-    /// interval of whole days, which is a date here and a timestamp in Postgres?
+    /// for one, a whole number worked out of a parameter or out of a list, as a bigint where an int4 was told (`exact`), and a
+    /// date moved by an interval of whole days, which is a date here and a timestamp in Postgres?
     fn varies(&self, told: &Schema, now: &Schema, of: impl Fn(&Field) -> Type) -> bool {
         let params = self.params.get().or(self.unplanned.get());
-        let (widens, moves) = params.map_or((false, false), |p| (p.stands.iter().any(|s| s.computed), p.moves));
+        let (widens, moves) = params.map_or((false, false), |p| (p.lists || p.stands.iter().any(|s| s.computed), p.moves));
         paired(told, now, |t, n| {
             let same = n.data_type().is_null() || of(t) == of(n);
             same || widens && whole(t) > 0 && whole(t) == whole(n) || moves && of(t) == Type::TIMESTAMP && of(n) == Type::DATE
@@ -2495,6 +2516,8 @@ struct Params {
     stands: Vec<crate::pg_params::Stands>,
     /// Is one an interval, by its client or by the statement?
     moves: bool,
+    /// Is one a list of int4s or int2s that an answer is made of (`unnest($1)`, `$1[1]`)? A run's items are bigints.
+    lists: bool,
 }
 
 /// What a statement's Describe found, for the next one.
@@ -2630,16 +2653,18 @@ fn samples(statement: &StoredStatement<Prepared>, params: &Params) -> PgWireResu
 }
 
 /// Parameter `i`'s value `v` of type `t`, cast to `t` where that decides an answer's type (`pg_params::Stands`): a numeric
-/// each time (`$1 / 2` of a 5, `round($1, 2)` of a 100), a whole number for a Describe (`described`), which then says an int4
-/// of `i + $1` as Postgres does. The run works those out as bigints, which overflow later, and sends them as told
-/// (`Backend::as_told`), or refuses one past that type (22003). A Describe's interval is one of hours, for the timestamp a
-/// date moved by it is (`Found::varies`).
+/// each time (`$1 / 2` of a 5, `round($1, 2)` of a 100), and a NULL, which says none (`$1 * 2` of a float8's would be a bigint);
+/// a whole number for a Describe (`described`), which then says an int4 of `i + $1` as Postgres does. The run works those out as
+/// bigints, which overflow later, and sends them as told (`Backend::as_told`), or refuses one past that type (22003). A
+/// Describe's interval is one of an hour whatever it is, for the timestamp a date moved by it is: moved by whole days it would
+/// be a date (`Found::varies`).
 fn exact(params: &Params, i: usize, t: &Type, v: serde_json::Value, described: bool) -> serde_json::Value {
-    let own = match (t, params.stands.get(i)) {
-        (_, Some(s)) if s.count => false,
-        (&(Type::NUMERIC | Type::NUMERIC_ARRAY), s) => s.is_some_and(|s| s.shown),
-        (&Type::INTERVAL, _) => described,
-        (_, s) => described && s.is_some_and(|s| s.computed),
+    let stands = params.stands.get(i).copied().unwrap_or_default();
+    let own = match *t {
+        _ if stands.count => false,
+        Type::INTERVAL if described => return serde_json::json!({"sql": "INTERVAL '1 hour'"}),
+        Type::INT2 | Type::INT4 | Type::INT8 => stands.computed && (described || v.is_null()),
+        _ => stands.shown, // (another type's value says it already: only a numeric's and a NULL are changed)
     };
     if own { crate::pg_values::exact(t, v) } else { v }
 }
@@ -2847,9 +2872,15 @@ impl ExtendedQueryHandler for Backend {
         let name = message.name.clone().unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
         self.stored.store(true, std::sync::atomic::Ordering::Relaxed); // (a Bind's portal is of a statement a Parse stored)
         let mut message = message;
-        let read = self.in_language(self.language(), &message.query)?; // (its `$1`s are placeholders in the language's grammar too)
+        let read = match self.in_language(self.language(), &message.query) { // (its `$1`s are placeholders in the language's grammar too)
+            Ok(read) => self.noted(&message.query, begins_a_statement(&read)).await.map(|()| read),
+            refused => refused,
+        };
+        if read.is_err() && message.name.is_none() {
+            self.forget_statement(client.portal_store(), &name); // (Postgres lets the unnamed one go before it reads the next)
+        }
+        let read = read?;
         let translated = read != message.query;
-        self.noted(&message.query, begins_a_statement(&read)).await?;
         message.query = read;
         match StoredStatement::parse(client, &message, self.query_parser()).await? {
             Some(mut stmt) => {
@@ -3004,6 +3035,10 @@ impl ExtendedQueryHandler for Backend {
     }
 }
 
+/// The portal whose Execute panics, in the tests alone: what a message's turn leaves behind when it does (`messages::caught`).
+#[cfg(test)]
+pub(crate) const PANICS: &str = "panics";
+
 impl Backend {
     /// An Execute of the portal `name`, for `most` rows at most (0: all of them). Its rows are written as its plan makes them: none
     /// is gathered first, and what a cancel or an error stops goes at once, its query's turn with it. A portal is run once, as
@@ -3037,6 +3072,8 @@ impl Backend {
             PortalExecutionState::Suspended(rows) => (rows, None),
             PortalExecutionState::Finished => return Err(error("55000", format!("portal \"{}\" cannot be run", as_sent(name)))),
         };
+        #[cfg(test)]
+        assert!(name != PANICS, "a panic of a test's own, as a statement's rows are sent");
         let last = match rows_out(client, &mut rows, ended.clone(), most).await? {
             Some(n) => {
                 let tag = Tag::new(rows.command_tag()).with_rows(n);
@@ -3058,8 +3095,9 @@ impl Backend {
     }
 
     /// Refuses a Bind of `stmt` that says two or more formats of its values, or of its columns, and not each one's (08P01), as
-    /// Postgres does: none, and one for them all, fit any number. Its columns are those its client was told; a Bind that says
-    /// several with no Describe before it is rare, and they are worked out for it. A statement that answers no rows takes any.
+    /// Postgres does: none, and one for them all, fit any number. Its columns are those its client was told; for a Bind that says
+    /// several with no Describe before it (pgx's `cache_describe`) they are worked out, and kept as a Describe's are: the
+    /// portal's Describe behind it plans nothing again. A statement that answers no rows takes any.
     async fn formats_fit(&self, stmt: &StoredStatement<Prepared>, bind: &Bind) -> PgWireResult<()> {
         let (formats, values) = (bind.parameter_format_codes.len(), bind.parameters.len());
         if formats > 1 && formats != values {
@@ -3075,7 +3113,11 @@ impl Backend {
             None if statement.answers_none() => 0,
             None => {
                 let said = Box::pin(self.said_of(stmt)).await;
-                self.noted(&statement.sql, said).await?.1.len()
+                let (_, fields, columns) = self.noted(&statement.sql, said).await?;
+                if !fields.is_empty() {
+                    statement.keep(columns); // (one said to answer none is held to that only by a Describe its client sent: `unsent`)
+                }
+                fields.len()
             }
         };
         match columns == 0 || columns == formats {
@@ -3182,7 +3224,9 @@ impl Backend {
                 _ => {}
             }
         }
-        params.moves = params.types.iter().enumerate().any(|(i, t)| given(stmt, i).as_ref().unwrap_or(t) == &Type::INTERVAL);
+        let types: Vec<Type> = params.types.iter().enumerate().map(|(i, t)| given(stmt, i).unwrap_or_else(|| t.clone())).collect();
+        params.moves = types.contains(&Type::INTERVAL);
+        params.lists = types.iter().zip(&params.stands).any(|(t, s)| s.shown && matches!(*t, Type::INT2_ARRAY | Type::INT4_ARRAY));
         params
     }
 
@@ -3230,7 +3274,7 @@ impl Backend {
             }
         }
         cast_types(sql, &mut types, |i| found.contains_key(&i)); // ($1::vector, CAST($2 AS date): the cast's type)
-        Params { types, stands, moves: false }
+        Params { types, stands, ..Default::default() }
     }
 
     /// The fields of a probe's parameters, by number less one, from its plan (`pg_params::implied`). None where it doesn't plan.
@@ -3748,10 +3792,10 @@ mod tests {
     }
 
     /// The time between two timestamps is an interval, its whole days counted as days, as Postgres's `-` answers it, however
-    /// long; and a decimal past 38 digits a numeric, in binary too.
+    /// long, and in a list; and a decimal past 38 digits a numeric, in binary too.
     #[test]
     fn a_span_goes_as_an_interval_and_a_long_decimal_as_a_numeric() {
-        use datafusion::arrow::{array::{Decimal256Array, DurationMicrosecondArray, DurationSecondArray}, datatypes::i256};
+        use datafusion::arrow::{array::{Decimal256Array, DurationMicrosecondArray, DurationSecondArray}, buffer::OffsetBuffer, datatypes::i256};
         for (c, text) in [
             (Arc::new(DurationMicrosecondArray::from(vec![180_000_000_000])) as ArrayRef, "2 days 02:00:00"),
             (Arc::new(DurationMicrosecondArray::from(vec![-90_000_000_000])), "-1 days -01:00:00"),
@@ -3759,6 +3803,14 @@ mod tests {
         ] {
             let (name, said, _) = sent(c);
             assert_eq!((name.as_str(), said.as_str()), ("interval", text));
+        }
+        let spans: ArrayRef = Arc::new(DurationMicrosecondArray::from(vec![Some(0), Some(129_600_000_000), None, Some(3_600_000_000)]));
+        let list = ListArray::new(Arc::new(Field::new("item", spans.data_type().clone(), true)), OffsetBuffer::from_lengths([1, 3]), spans, None);
+        for kind in [DataType::List, DataType::LargeList] {
+            let list = datafusion::arrow::compute::cast(&list, &kind(Arc::new(Field::new("item", list.value_type(), true)))).unwrap();
+            // (as Postgres 16 writes and sends this array: `array_send`)
+            let binary = "0000000100000001000004a20000000300000001000000100000000a0eebb0000000000100000000ffffffff0000001000000000d693a4000000000000000000";
+            assert_eq!(sent(list.slice(1, 1)), ("_interval".to_string(), r#"{"1 day 12:00:00",NULL,01:00:00}"#.to_string(), binary.to_string()));
         }
         let digits = format!("1{}", "0".repeat(39));
         let long = Decimal256Array::from(vec![i256::from_string(&digits)]).with_precision_and_scale(40, 0).unwrap();
@@ -3911,6 +3963,8 @@ mod tests {
         let (plain, sum, time) = ("SELECT i FROM t WHERE i = $1", "SELECT i + $1 FROM t", DataType::Timestamp(TimeUnit::Microsecond, None));
         assert!(varies(sum, false, &[Int32, ints(Int32)], &[Int64, ints(Int64)]) && !varies(sum, false, &[Int32], &[Float64]) && !varies(sum, false, &[Int32], &[ints(Int32)]));
         assert!(!varies(plain, false, &[Int32], &[Int64]), "no parameter widens it");
+        let of_list = Found { params: tokio::sync::OnceCell::new_with(Some(Params { lists: true, ..Default::default() })), ..Default::default() };
+        assert!(of_list.varies(&of(&[Int32]), &of(&[Int64]), typed_as) && !of_list.varies(&of(&[Int32]), &of(&[Float64]), typed_as), "an item of a list");
         assert!(varies(plain, false, &[Int32, Utf8], &[Null, Utf8]) && varies(plain, false, &[Int32, Utf8], &[Int32, Null]), "a NULL for either");
         assert!(varies(plain, true, &[time.clone()], &[Date32]) && !varies(plain, false, &[time.clone()], &[Date32]) && !varies(plain, true, &[Date32], &[time.clone()]));
         for (told, sent) in [(Int32, Int64), (Utf8, Date32), (Decimal128(5, 2), Int64), (Float64, Int32), (Float64, Decimal128(5, 2)), (Date32, Null), (Null, Int64)] {

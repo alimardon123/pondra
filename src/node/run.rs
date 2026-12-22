@@ -1010,6 +1010,9 @@ mod tests {
             (params[2..].chunks(4).map(named).collect(), columns_of(columns))
         }
 
+        /// How many of the catalog's records its node has read: a plan looks up each table it names there, so one plan more is seen.
+        fn looked_up(&self) -> u64 { self.door.lake().node.metrics.catalog_reads.load(std::sync::atomic::Ordering::Relaxed) }
+
         /// Binds `values` to the statement prepared as `name`, all in the format `sent`, and runs it with no Describe
         /// between: its rows, in the format `asked`, or its error's code.
         async fn run(&mut self, name: &str, sent: u16, values: &[Option<&[u8]>], asked: u16) -> Result<Vec<Vec<Option<Vec<u8>>>>, String> {
@@ -1337,6 +1340,79 @@ mod tests {
         wire.close();
     }
 
+    /// Nor does a NULL: what is worked out of a parameter has the parameter's type, in a write's RETURNING, in a WITH that writes
+    /// and in a query, so a NULL's run is refused in none of them, and a portal's Describe with a NULL says the same columns.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_null_changes_no_column() {
+        let mut wire = Wire::open().await;
+        for table in TABLES {
+            wire.sql(table).await;
+        }
+        for (i, (sql, column)) in [
+            ("INSERT INTO p (i, f) VALUES ($1, $2) RETURNING i, $2 * 2", "float8"),
+            ("INSERT INTO p (i, t) VALUES ($1, $2) RETURNING i, $2 + interval '1 day'", "timestamp"),
+            ("WITH a AS (INSERT INTO p (i, f) VALUES ($1, $2) RETURNING i) SELECT i, $2 * 2 FROM a", "float8"),
+        ].into_iter().enumerate() {
+            let key = i.to_string();
+            assert_eq!(wire.described("", sql, &[]).await.1, ["int4", column], "{sql}");
+            assert_eq!(wire.run("", 0, &[Some(key.as_bytes()), None], 0).await, Ok(vec![vec![Some(key.clone().into_bytes()), None]]), "{sql}");
+        }
+        assert_eq!(wire.sql("SELECT i FROM p ORDER BY i").await, ["0", "1", "2"]);
+        let (float8, timestamp, timestamptz, interval) = (701, 1114, 1184, 1186);
+        for (sql, given, column) in [
+            ("SELECT $1 * 2", float8, "float8"),
+            ("SELECT $1 + interval '1 day'", timestamptz, "timestamptz"),
+            ("SELECT date_trunc('day', $1)", timestamp, "timestamp"),
+            ("SELECT DATE '2024-01-01' + $1", interval, "timestamp"),
+        ] {
+            assert_eq!(wire.described("", sql, &[given]).await.1, [column], "{sql}");
+            assert_eq!(wire.run("", 0, &[None], 0).await, Ok(vec![vec![None]]), "{sql}");
+            wire.ask(&[parse("", sql, &[given]), SYNC]).await;
+            assert_eq!(wire.portal("", &[None]).await, (vec![column.to_string()], Ok(vec![String::new()])), "{sql}, the portal's");
+        }
+        wire.close();
+    }
+
+    /// An address given as an inet is one where it is itself an answer's column, in a query and in a write's RETURNING, a NULL
+    /// too: told a text, its bytes could not be sent as one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_inet_answered_is_told_an_inet() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE hosts (id INT, ip INET)").await;
+        let (int4, inet, address) = (23, 869, Some(b"10.0.0.1".to_vec()));
+        assert_eq!(wire.described("one", "SELECT $1", &[inet]).await, (vec!["inet".to_string()], vec!["inet".to_string()]));
+        assert_eq!(wire.run("one", 0, &[Some(b"10.0.0.1")], 0).await, Ok(vec![vec![address.clone()]]));
+        assert_eq!(wire.run("one", 0, &[Some(b"10.0.0.1")], 1).await, Ok(vec![vec![Some(vec![2, 32, 0, 4, 10, 0, 0, 1])]]), "as `inet_send` has it");
+        assert_eq!(wire.run("one", 0, &[None], 0).await, Ok(vec![vec![None]]));
+        assert_eq!(wire.described("new", "INSERT INTO hosts (id, ip) VALUES ($1, $2) RETURNING id, $2", &[int4, inet]).await.1, ["int4", "inet"]);
+        assert_eq!(wire.run("new", 0, &[Some(b"1"), Some(b"10.0.0.1")], 0).await, Ok(vec![vec![Some(b"1".to_vec()), address]]));
+        assert_eq!(wire.run("new", 0, &[Some(b"2"), None], 0).await, Ok(vec![vec![Some(b"2".to_vec()), None]]));
+        assert_eq!(wire.sql("SELECT ip FROM hosts ORDER BY id").await, ["10.0.0.1", ""]);
+        wire.close();
+    }
+
+    /// The rows made of a list have its items' type, in a select's items and in a FROM, of a list of numerics too: a WITH that
+    /// writes, told so, runs, though its run reads whole numbers as bigints. A NULL list makes none.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_list_unnested_answers_its_items_type() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE w (a NUMERIC(10, 0))").await;
+        for ids in ["SELECT unnest($1) AS id", "SELECT id FROM unnest($1) AS u (id)"] {
+            let sql = format!("WITH ids AS ({ids}), a AS (INSERT INTO w SELECT id FROM ids) SELECT id FROM ids ORDER BY id");
+            for (list, item) in [(1007, "int4"), (1231, "numeric")] {
+                assert_eq!(wire.described("", &sql, &[list]).await.1, [item], "{sql}");
+                let rows = ["1", "2"].map(|n| vec![Some(n.as_bytes().to_vec())]).to_vec();
+                assert_eq!(wire.run("", 0, &[Some(b"{1,2}")], 0).await, Ok(rows), "{sql}, of {item}s");
+                assert_eq!(wire.run("", 0, &[None], 0).await, Ok(vec![]), "{sql}, of {item}s, a NULL");
+            }
+        }
+        assert_eq!(wire.sql("SELECT count(*) FROM w").await, ["8"]);
+        wire.close();
+    }
+
     /// A WITH that writes and answers other columns than its client was told is refused before it writes, and the parts whose
     /// rows only its next part reads are asked nothing.
     #[cfg(unix)]
@@ -1354,6 +1430,51 @@ mod tests {
         assert_eq!(wire.run("all", 0, &[Some(b"2")], 0).await, Err("0A000".to_string()));
         assert_eq!(wire.sql("SELECT count(*) FROM w").await, ["2"], "the refused one wrote nothing");
         assert_eq!(wire.run("count", 0, &[Some(b"3")], 0).await, Ok(vec![vec![Some(b"1".to_vec())]]));
+        wire.close();
+    }
+
+    /// A WITH that writes, described and run many times, plans no more a run than one whose client asked for no Describe: whether
+    /// it answers the columns told is asked of its answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_described_with_that_writes_plans_no_more_a_run() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE w (a INT)").await;
+        let sql = "WITH n AS (INSERT INTO w (a) VALUES ($1) RETURNING *) SELECT * FROM n";
+        wire.described("told", sql, &[]).await;
+        wire.ask(&[parse("untold", sql, &[]), SYNC]).await;
+        let mut least = [u64::MAX; 2];
+        for _ in 0..3 {
+            for (name, least) in ["told", "untold"].into_iter().zip(&mut least) {
+                let before = wire.looked_up();
+                assert_eq!(wire.run(name, 0, &[Some(b"1")], 0).await, Ok(vec![vec![Some(b"1".to_vec())]]), "{name}");
+                *least = (*least).min(wire.looked_up() - before);
+            }
+        }
+        assert!(least[0] <= least[1], "a run looked up {} records described, {} not", least[0], least[1]);
+        wire.close();
+    }
+
+    /// A Bind that says a format for each column, with no Describe before it, finds them once: the portal's Describe behind it
+    /// (pgx's `cache_describe`: a Parse, a Bind and a Describe of its portal each run) plans no more than behind a Bind that
+    /// says one for all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bind_that_says_each_columns_format_plans_no_more() {
+        let mut wire = Wire::open().await;
+        wire.sql(TABLES[1]).await;
+        wire.sql("INSERT INTO q (i, x) VALUES (7, 1), (8, 2)").await;
+        let mut least = [u64::MAX; 2];
+        for _ in 0..3 {
+            for (formats, least) in [2u16, 1].into_iter().zip(&mut least) {
+                let bind = [&[0u8; 6][..], &formats.to_be_bytes(), &vec![0u8; 2 * usize::from(formats)]].concat();
+                let before = wire.looked_up();
+                wire.send(&[parse("", "SELECT i + 1, x FROM q ORDER BY i", &[]), ('B', bind), ('D', b"P\0".to_vec()), execute("", 0), SYNC]).await;
+                assert_eq!(wire.heard('Z').await, "1, 2, T, D 8, D 9, C SELECT 2, Z I");
+                *least = (*least).min(wire.looked_up() - before);
+            }
+        }
+        assert!(least[0] <= least[1], "looked up {} records with a format a column, {} with one", least[0], least[1]);
         wire.close();
     }
 
@@ -1727,6 +1848,12 @@ mod tests {
         assert_eq!(wire.sql("SELECT pg_typeof(ds) FROM t WHERE i = 1").await, ["date[]"]);
         assert_eq!(wire.sql("SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class k ON k.oid = a.attrelid WHERE k.relname = 't' AND a.attname IN ('v', 'ds') ORDER BY a.attnum").await, ["real[]", "date[]"]);
         assert_eq!(wire.sql("SELECT udt_name FROM information_schema.columns WHERE table_name = 't' AND column_name = 'ds'").await, ["_date"]);
+        assert_eq!(wire.sql("SELECT array_agg(d::timestamp - TIMESTAMP '2023-12-30 12:00:00' ORDER BY i) FROM t WHERE i < 3").await, [r#"{"1 day 12:00:00",NULL}"#], "a time between two counts its days");
+        let said = wire.ask(&[query("SELECT array_agg(v ORDER BY i) FROM t")]).await;
+        let (_, error) = said.iter().find(|(kind, _)| *kind == 'E').expect("a NULL vector refused");
+        let way_out = "FILTER (WHERE v IS NOT NULL)";
+        assert!(field(error, "C") == "2202E" && field(error, "M").contains(way_out), "{}", field(error, "M"));
+        assert_eq!(wire.sql(&format!("SELECT array_agg(v ORDER BY i) {way_out} FROM t")).await, ["{{1,2},{3,4}}"]);
         wire.holds([
             (vec![query("COPY (SELECT named_struct('a', i) FROM t) TO STDOUT")], "H, d, c, C COPY 3, Z I"),
             (vec![query("COPY (SELECT array_agg(v ORDER BY i) FROM t WHERE i < 3) TO STDOUT (FORMAT binary)")], "H, d, c, C COPY 1, Z I"),
@@ -2006,6 +2133,23 @@ mod tests {
         wire.close();
     }
 
+    /// A refused Parse of the unnamed statement leaves none, as Postgres lets the one before it go first: a Bind behind it finds
+    /// no statement, never the older one. One of a name leaves what the name had.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_parse_leaves_no_unnamed_statement() {
+        let mut wire = Wire::open().await;
+        wire.holds([
+            (vec![parse("", "SELECT 1", &[]), parse("p", "SELECT 2", &[]), SYNC], "1, 1, Z I"),
+            (vec![parse("", "1", &[]), SYNC], "E 42601, Z I"),
+            (vec![bind("", ""), execute("", 0), SYNC], "E 26000, Z I"),
+            (vec![parse("p", "1", &[]), SYNC], "E 42601, Z I"),
+            (vec![bind("", "p"), execute("", 0), SYNC], "2, D 2, C SELECT 1, Z I"),
+            (vec![parse("", "SELECT 3", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, D 3, C SELECT 1, Z I"),
+        ]).await;
+        wire.close();
+    }
+
     /// A message whose turn panics ends in an error (XX000), and in a sign-in with the connection, as any error there does:
     /// its task goes on to say so, and to let its session go. (An empty password message: pgwire's SASL reader takes its
     /// fields unseen.)
@@ -2017,6 +2161,27 @@ mod tests {
         let mut ann = wire.beside("ann").await;
         ann.send(&[('p', vec![])]).await;
         assert_eq!(ann.heard('Z').await, "FATAL XX000, end");
+        wire.close();
+    }
+
+    /// A panic in an Execute fails its transaction as any error does, and the connection goes on: at its ROLLBACK, the row the
+    /// transaction had locked is another's to write.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_panic_in_an_execute_lets_its_transactions_locks_go() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE r (id INT PRIMARY KEY, a INT)").await;
+        wire.sql("INSERT INTO r VALUES (1, 1)").await;
+        let (mut holder, panics) = (wire.beside("u").await, crate::pg::PANICS);
+        holder.send(&[query("BEGIN; UPDATE r SET a = 2 WHERE id = 1")]).await;
+        assert_eq!(holder.heard('Z').await, "C BEGIN, C UPDATE 1, Z T");
+        wire.holds([(vec![query("SET lock_timeout = '100ms'; UPDATE r SET a = 3 WHERE id = 1")], "C SET, E 55P03, Z I")]).await;
+        holder.holds([
+            (vec![parse("", "SELECT 1", &[]), bind(panics, ""), execute(panics, 0), SYNC], "1, 2, E XX000, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        wire.holds([(vec![query("SET lock_timeout = '5s'; UPDATE r SET a = 3 WHERE id = 1")], "C SET, C UPDATE 1, Z I")]).await;
+        assert_eq!(wire.sql("SELECT a FROM r").await, ["3"]);
         wire.close();
     }
 
