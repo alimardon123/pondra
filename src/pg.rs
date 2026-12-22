@@ -1928,7 +1928,7 @@ impl<T: postgres_types::ToSql> postgres_types::ToSql for PgFloat<T> {
     postgres_types::to_sql_checked!();
 }
 
-impl<T: pgwire::types::ToSqlText + Copy + Into<f64> + std::fmt::LowerExp> pgwire::types::ToSqlText for PgFloat<T> {
+impl<T: pgwire::types::ToSqlText + std::marker::Copy + Into<f64> + std::fmt::LowerExp> pgwire::types::ToSqlText for PgFloat<T> {
     fn to_sql_text(&self, t: &Type, out: &mut bytes::BytesMut, o: &pgwire::types::format::FormatOptions) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
         let v: f64 = self.0.into();
         let whole = if size_of::<T>() == 4 { 6 } else { 15 }; // (how many digits before its point are written plainly)

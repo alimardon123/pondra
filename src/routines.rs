@@ -1876,7 +1876,7 @@ async fn run(app: &App, name: String, r: Routine, row: RecordBatch, who: Who, jo
                     values.insert((i + 1).to_string(), values[&p.name].clone()); // ($1: the first)
                 }
                 let (given, views) = (HashMap::new(), HashMap::new());
-                let go = crate::vars::own(values, script(app, &r.body, &given, &views, inner, job)); // (a procedure's variables are its own)
+                let go = crate::vars::own(values, script(app, &r.body, &given, &views, inner, job, false)); // (a procedure's variables are its own)
                 match name == "do" || shows {
                     true => Box::pin(go).await,
                     false => Box::pin(crate::script::unshown(go)).await, // (its errors don't quote its code to this caller: S27)
