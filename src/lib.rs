@@ -165,6 +165,9 @@ mod optimize;
 mod or_ranges;
 mod shown;
 mod in_turn;
+mod unread;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the hot columns are the lake's; what reads them, `unread`, is every build's)
+mod narrow;
 mod few_groups;
 mod one_report;
 mod true_orders;
@@ -258,7 +261,6 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod envs;
 #[cfg(feature = "lake")] mod git;
 #[cfg(feature = "lake")] mod hot;
-#[cfg(feature = "lake")] mod narrow;
 #[cfg(feature = "lake")] mod index;
 #[cfg(feature = "lake")] mod types;
 #[cfg(feature = "lake")] mod undrop;

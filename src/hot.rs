@@ -32,6 +32,7 @@
 //! for a filter on the time; a top-N reads the batches in its key's order, so its bound is tight
 //! after the first few, either way round.
 use crate::store::{DataFile, Lake, Lineage, TableMeta};
+use crate::unread::{Cell, Unread};
 use datafusion::datasource::listing::{ListingTable, ListingTableConfig, ListingTableUrl};
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{new_null_array, Array, ArrayData, ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, TimestampMicrosecondArray};
@@ -103,8 +104,11 @@ impl Column {
         Column { of: of.clone(), arrays, from, ranges, sizes }
     }
 
-    /// Its `i`-th batch, as a query reads it.
-    fn batch(&self, i: usize) -> Result<ArrayRef, datafusion::arrow::error::ArrowError> { crate::narrow::wide(&self.arrays[i], &self.of, self.from[i]) }
+    /// Its `i`-th batch, as it is held.
+    fn cell(&self, i: usize) -> Cell { Cell { array: self.arrays[i].clone(), of: self.of.clone(), from: self.from[i] } }
+
+    /// Whether a batch of it is held narrow.
+    fn narrow(&self) -> bool { self.from.iter().any(|b| !matches!(b, crate::narrow::Base::Itself)) }
 
     fn bytes(&self) -> usize { self.sizes.total() }
 }
@@ -176,12 +180,8 @@ impl Held {
         Held { columns: vec![], rows: Arc::new(batches), ranges: Default::default() }
     }
 
-    /// The i-th batch of the columns `projection` names (indexes into `columns`), under `projected`, the source's
-    /// projected schema, so every batch shares one schema `Arc`. Built with the batch's row count, so a batch of no columns keeps its rows.
-    fn batch(&self, projected: &SchemaRef, projection: &[usize], i: usize) -> datafusion::error::Result<RecordBatch> {
-        let columns = projection.iter().map(|&c| self.columns[c].batch(i)).collect::<Result<_, _>>()?;
-        Ok(RecordBatch::try_new_with_options(projected.clone(), columns, &RecordBatchOptions::new().with_row_count(Some(self.rows[i])))?)
-    }
+    /// The i-th batch of the columns `projection` names (indexes into `columns`), as they are held.
+    fn batch(&self, projection: &[usize], i: usize) -> Unread { Unread { cells: projection.iter().map(|&c| self.columns[c].cell(i)).collect(), rows: self.rows[i] } }
 }
 
 /// The decoded columns give memory back first when the node needs it (`Lake::caches`): a column is decoded again when it is read.
@@ -1211,6 +1211,45 @@ impl HotSource {
             })
     }
 
+    /// A partition's batches as they are held, but those its filters rule out by their ranges.
+    fn unread(&self, partition: usize) -> impl Iterator<Item = Unread> + Send + use<> {
+        let list = self.parts[partition].clone();
+        let projection = self.projection_indices();
+        let files = self.files.clone();
+        // (a fetch counts the rows it reads, so none is skipped then)
+        let mut skip = match (&self.predicate, self.fetch) {
+            (Some(predicate), None) => {
+                let tracking = DynamicFilterTracking::classify(predicate);
+                // (a predicate with no dynamic filter is the same for every partition, so they share one pruning predicate)
+                let shared = (!tracking.contains_dynamic_filter()).then(|| self.pruning.clone());
+                Some(Skip {
+                    predicate: predicate.clone(),
+                    tracking,
+                    shared,
+                    schema: self.schema.clone(),
+                    files: files.clone(),
+                    list: list.clone(),
+                    keep: None,
+                    next: 0,
+                    gap: 1,
+                    stats: Default::default(),
+                    metrics: self.metrics.clone(),
+                })
+            }
+            _ => None,
+        };
+        let mut at = 0; // (the next batch of the list)
+        std::iter::from_fn(move || loop {
+            let i = at;
+            at += 1;
+            let &(file, batch) = list.get(i)?;
+            if skip.as_mut().is_some_and(|s| !s.keep(i)) {
+                continue;
+            }
+            return Some(files[file as usize].batch(&projection, batch as usize));
+        })
+    }
+
     /// The scan's columns the source reads: its projection, or all of them.
     fn projection_indices(&self) -> Vec<usize> {
         self.projection.clone().unwrap_or_else(|| (0..self.schema.fields().len()).collect())
@@ -1249,6 +1288,23 @@ pub(crate) fn identity(source: &dyn DataSource) -> Option<String> {
     let held: Vec<Vec<usize>> = s.files.iter().map(|f| columns.iter().filter_map(|&c| f.columns.get(c)).map(|c| Arc::as_ptr(c) as usize).collect()).collect();
     let predicate = s.predicate.as_ref().map(|p| p.to_string());
     Some(format!("hot {held:?} {:?} {:?} {predicate:?}", s.parts, s.fetch))
+}
+
+/// `plan` as a scan of hot columns of which some are held narrow, and which reads all its rows.
+fn narrowed(plan: &Arc<dyn ExecutionPlan>) -> Option<&HotSource> {
+    let s = plan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<HotSource>()?;
+    let read = s.projection_indices();
+    (s.fetch.is_none() && s.files.iter().any(|f| read.iter().any(|&c| f.columns.get(c).is_some_and(|c| c.narrow())))).then_some(s)
+}
+
+/// Whether `plan` is one (`unread::Sifts`).
+pub(crate) fn narrow(plan: &Arc<dyn ExecutionPlan>) -> bool { narrowed(plan).is_some() }
+
+/// Its partition's batches as they are held, for a step that reads few of their rows.
+pub(crate) fn unread(plan: &Arc<dyn ExecutionPlan>, partition: usize) -> Option<crate::unread::Batches> {
+    let s = narrowed(plan)?;
+    let output = datafusion::physical_plan::metrics::MetricBuilder::new(&s.ran).output_rows(partition);
+    Some(Box::new(s.unread(partition).inspect(move |b| output.add(b.rows))))
 }
 
 /// The filter pushed into a hot scan, as text (`Some(None)`: none); None for a source that isn't one (`chosen::scan`).
@@ -1299,45 +1355,14 @@ fn statistics_of(files: &[Held], list: impl Iterator<Item = (u32, u32)>, project
 
 impl DataSource for HotSource {
     fn open(&self, partition: usize, _context: Arc<datafusion::execution::TaskContext>) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
-        let list = self.parts[partition].clone();
-        let projection = self.projection_indices();
         let projected = self.projected_schema.clone();
-        let files = self.files.clone();
-        // (a fetch counts the rows it reads, so none is skipped then)
-        let mut skip = match (&self.predicate, self.fetch) {
-            (Some(predicate), None) => {
-                let tracking = DynamicFilterTracking::classify(predicate);
-                // (a predicate with no dynamic filter is the same for every partition, so they share one pruning predicate)
-                let shared = (!tracking.contains_dynamic_filter()).then(|| self.pruning.clone());
-                Some(Skip {
-                    predicate: predicate.clone(),
-                    tracking,
-                    shared,
-                    schema: self.schema.clone(),
-                    files: files.clone(),
-                    list: list.clone(),
-                    keep: None,
-                    next: 0,
-                    gap: 1,
-                    stats: Default::default(),
-                    metrics: self.metrics.clone(),
-                })
-            }
-            _ => None,
-        };
-        let (mut left, mut at) = (self.fetch, 0); // (the rows a fetch has left, and the next batch of the list)
         let output = datafusion::physical_plan::metrics::MetricBuilder::new(&self.ran).output_rows(partition);
-        let batches = std::iter::from_fn(move || loop {
+        let mut left = self.fetch; // (the rows a fetch has left)
+        let batches = self.unread(partition).map_while(move |b| {
             if left == Some(0) {
                 return None;
             }
-            let i = at;
-            at += 1;
-            let &(file, batch) = list.get(i)?;
-            if skip.as_mut().is_some_and(|s| !s.keep(i)) {
-                continue;
-            }
-            let batch = match files[file as usize].batch(&projected, &projection, batch as usize) {
+            let batch = match b.whole(&projected) {
                 Ok(batch) => batch,
                 Err(e) => return Some(Err(e)),
             };
@@ -1348,7 +1373,7 @@ impl DataSource for HotSource {
             };
             left = left.map(|n| n.saturating_sub(rows));
             output.add(batch.num_rows());
-            return Some(Ok(batch));
+            Some(Ok(batch))
         });
         let stream = datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(self.projected_schema.clone(), futures::stream::iter(batches));
         Ok(Box::pin(datafusion::physical_plan::coop::cooperative(stream)))
@@ -1614,16 +1639,39 @@ impl PruningStatistics for Skip {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use datafusion::arrow::array::{AsArray, StringViewArray};
     use datafusion::arrow::datatypes::Int64Type;
+
+    /// A scan of hot columns as a table.
+    #[derive(Debug)]
+    struct Table(HotSource);
+
+    #[async_trait::async_trait]
+    impl TableProvider for Table {
+        fn schema(&self) -> SchemaRef { self.0.schema.clone() }
+        fn table_type(&self) -> TableType { TableType::Base }
+        async fn scan(&self, _: &dyn Session, projection: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            let projected_schema = project_schema(&self.0.schema, projection)?;
+            Ok(DataSourceExec::from_data_source(HotSource { projection: projection.cloned(), projected_schema, stats: stats_for(self.0.parts.len()), ..self.0.clone() }))
+        }
+    }
+
+    /// `batches` as a table held in memory, read in two partitions.
+    pub(crate) fn table(batches: &[RecordBatch]) -> Arc<dyn TableProvider> {
+        let schema = batches[0].schema();
+        let columns: Vec<Arc<Column>> = (0..schema.fields().len()).map(|c| Arc::new(Column::new(schema.field(c).data_type(), batches.iter().map(|b| b.column(c).clone()).collect()))).collect();
+        let ranges = schema.fields().iter().zip(&columns).filter_map(|(f, c)| Some((f.name().clone(), c.ranges.clone()?))).collect();
+        let held = Held { columns, rows: Arc::new(batches.iter().map(|b| b.num_rows()).collect()), ranges: Arc::new(ranges) };
+        Arc::new(Table(HotSource::new(schema, vec![held], 2, Default::default(), Default::default())))
+    }
 
     /// Memory held by a column's arrays: each buffer once (string views of one page share its buffer).
     fn size(arrays: &[ArrayRef]) -> usize { Sizes::of(arrays, arrays[0].data_type()).total() }
 
     /// A held column's batches, as a scan reads them.
-    fn read(c: &Column) -> Vec<ArrayRef> { (0..c.arrays.len()).map(|i| c.batch(i).unwrap()).collect() }
+    fn read(c: &Column) -> Vec<ArrayRef> { (0..c.arrays.len()).map(|i| c.cell(i).read(None).unwrap()).collect() }
 
     /// A file a scan read once is loaded the next time it is read; past `NEED` files read once since, it is forgotten (read
     /// once again). Each look is one lookup: a plan of 100,000 cold files took 14 s when each scanned the list.
@@ -1741,7 +1789,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(fields.iter().map(|f| f.as_ref().clone()).collect::<Vec<Field>>()));
         let held = hot.get("data/t/x.parquet", &schema).expect("held");
-        let batches: Vec<RecordBatch> = (0..held.rows.len()).map(|i| held.batch(&schema, &[0, 1], i)).collect::<datafusion::error::Result<_>>().unwrap();
+        let batches: Vec<RecordBatch> = (0..held.rows.len()).map(|i| held.batch(&[0, 1], i).whole(&schema)).collect::<datafusion::error::Result<_>>().unwrap();
         assert_eq!(batches.iter().map(|b| b.num_rows()).collect::<Vec<_>>(), [8192, 8192, 8192, 427]);
         let values: Vec<i64> = batches.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
         assert_eq!(values, (0..25_003).collect::<Vec<i64>>());
@@ -1797,7 +1845,7 @@ mod tests {
             assert_eq!(hot.trim(usize::MAX), each, "{t}: b's column alone");
             assert_eq!(hot.usage().0, each);
             assert!(hot.get("data/t/a.parquet", &schema).is_some(), "{t}: a's stays");
-            let batch = held.batch(&schema, &[0], 1).unwrap();
+            let batch = held.batch(&[0], 1).whole(&schema).unwrap();
             drop(held);
             assert_eq!(hot.trim(usize::MAX), if narrow { each } else { 0 }, "{t}: a batch of it a query still has");
             assert_eq!(batch.column(0), &column(t, 0).slice(8_192, 1_808));
@@ -2183,18 +2231,7 @@ mod tests {
     /// not shown: its batches can't be ruled out, and the join builds no filter for it.
     #[tokio::test]
     async fn a_joins_keys_skip_the_batches_of_a_column_held_in_order() -> Result<()> {
-        use datafusion::catalog::{Session, TableProvider};
-        use datafusion::datasource::{MemTable, TableType};
-        #[derive(Debug)]
-        struct Table(HotSource);
-        #[async_trait::async_trait]
-        impl TableProvider for Table {
-            fn schema(&self) -> SchemaRef { self.0.schema.clone() }
-            fn table_type(&self) -> TableType { TableType::Base }
-            async fn scan(&self, _: &dyn Session, _: Option<&Vec<usize>>, _: &[datafusion::prelude::Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-                Ok(DataSourceExec::from_data_source(self.0.clone()))
-            }
-        }
+        use datafusion::datasource::MemTable;
         // Sixty-four batches of a thousand keys: in order (0..1000, 1000..2000, ...), or each batch's keys spread over all
         // 64,000 (the same keys, dealt by a stride).
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));

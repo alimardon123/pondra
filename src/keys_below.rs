@@ -62,12 +62,12 @@
 //! side ended first (found by `tools/random_sql.py`). `TypedNulls`, before the joins' sides are picked, gives such a
 //! key a type, BOOLEAN, on both sides: its nulls are then stored, and the join matches as it did.
 
-use datafusion::arrow::array::AsArray;
-use datafusion::arrow::compute::filter_record_batch;
+use crate::in_turn::{Kept, Term};
+use crate::unread::{Rows, Unread};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, NullEquality, Result, ScalarValue, Statistics};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -86,7 +86,7 @@ use datafusion::physical_plan::metrics::{BaselineMetrics, Count, ExecutionPlanMe
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::logical_expr::{ColumnarValue, Operator};
+use datafusion::logical_expr::Operator;
 use datafusion::physical_plan::{ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties, StatisticsArgs};
 use futures::{FutureExt, Stream, StreamExt};
 use std::collections::{HashSet, VecDeque};
@@ -225,11 +225,11 @@ impl ExecutionPlan for KeysExec {
     }
 
     fn execute(&self, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let input = self.input.execute(p, ctx.clone())?;
-        let schema = input.schema();
+        let input = crate::unread::stream(&self.input, p, ctx.clone())?;
+        let schema = self.input.schema();
         let memory = MemoryConsumer::new(format!("KeysExec[{p}]")).register(ctx.memory_pool());
         let held = MetricBuilder::new(&self.metrics).counter("held_rows", p);
-        let keyed = Keyed::new(input, self.filters.clone(), self.joins.clone(), self.seen.clone(), memory, HOLD, BaselineMetrics::new(&self.metrics, p), held);
+        let keyed = Keyed::new(input, schema.clone(), self.filters.clone(), self.joins.clone(), self.seen.clone(), memory, HOLD, BaselineMetrics::new(&self.metrics, p), held);
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, keyed)))
     }
 
@@ -242,12 +242,13 @@ impl ExecutionPlan for KeysExec {
 /// A `KeysExec` partition's rows: held while the joins it filters by build, up to `most` bytes, then checked (the
 /// module's doc).
 struct Keyed {
-    input: SendableRecordBatchStream,
+    input: Rows,
+    schema: SchemaRef,
     filters: Vec<Arc<dyn PhysicalExpr>>,
     joins: Vec<Arc<dyn PhysicalExpr>>,
     seen: Arc<[Tally]>,
     built: Option<Pin<Box<dyn Future<Output = ()> + Send>>>, // (while some join builds and rows are held: done when all are)
-    held: VecDeque<(RecordBatch, usize)>, // (and the bytes of it counted in `memory`)
+    held: VecDeque<(Unread, usize)>, // (and the bytes of it counted in `memory`)
     /// Subscribed from the first: a filter marked done while no one is subscribed is missed by whoever subscribes after,
     /// and `wait_complete` subscribes once it has looked (DataFusion's).
     _watch: Vec<DynamicFilterTracking>,
@@ -260,7 +261,7 @@ struct Keyed {
 
 impl Keyed {
     #[allow(clippy::too_many_arguments)]
-    fn new(input: SendableRecordBatchStream, filters: Vec<Arc<dyn PhysicalExpr>>, joins: Vec<Arc<dyn PhysicalExpr>>, seen: Arc<[Tally]>,
+    fn new(input: Rows, schema: SchemaRef, filters: Vec<Arc<dyn PhysicalExpr>>, joins: Vec<Arc<dyn PhysicalExpr>>, seen: Arc<[Tally]>,
            memory: MemoryReservation, most: usize, metrics: BaselineMetrics, held_rows: Count) -> Keyed {
         let _watch = joins.iter().map(DynamicFilterTracking::classify).collect();
         let waits = joins.clone();
@@ -274,7 +275,7 @@ impl Keyed {
                 }
             })),
         };
-        Keyed { input, filters, joins, seen, built, held: VecDeque::new(), _watch, memory, most, ended: false, metrics, held_rows }
+        Keyed { input, schema, filters, joins, seen, built, held: VecDeque::new(), _watch, memory, most, ended: false, metrics, held_rows }
     }
 
     /// Whether every join it waits for is built.
@@ -304,8 +305,8 @@ impl Stream for Keyed {
             match ready!(this.input.poll_next_unpin(cx)) {
                 Some(Ok(b)) => {
                     took += 1;
-                    this.held_rows.add(b.num_rows());
-                    let bytes = b.get_array_memory_size();
+                    this.held_rows.add(b.rows);
+                    let bytes = b.bytes();
                     let room = this.memory.size() + bytes <= this.most && this.memory.try_grow(bytes).is_ok();
                     this.held.push_back((b, if room { bytes } else { 0 }));
                     if !room {
@@ -325,12 +326,13 @@ impl Stream for Keyed {
                 None if this.ended => return Poll::Ready(None),
                 None => match ready!(this.input.poll_next_unpin(cx)) {
                     Some(Ok(b)) => b,
-                    other => return Poll::Ready(other),
+                    Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                    None => return Poll::Ready(None),
                 },
             };
             let kept = {
                 let _time = this.metrics.elapsed_compute().timer();
-                keep(b, &this.filters, &this.seen)
+                keep(b, &this.schema, &this.filters, &this.seen).and_then(|b| b.whole(&this.schema))
             };
             match kept {
                 Ok(b) if b.num_rows() == 0 => continue,
@@ -342,11 +344,10 @@ impl Stream for Keyed {
 }
 
 /// `batch`'s rows that `filters` keep as they stand now (a filter whose build isn't in yet is `true`), each filter
-/// with its tally in `seen`.
-fn keep(batch: RecordBatch, filters: &[Arc<dyn PhysicalExpr>], seen: &[Tally]) -> Result<RecordBatch> {
-    let mut batch = batch;
+/// with its tally in `seen`. A filter reads its keys' columns alone (`unread`).
+fn keep(mut batch: Unread, schema: &SchemaRef, filters: &[Arc<dyn PhysicalExpr>], seen: &[Tally]) -> Result<Unread> {
     for (f, seen) in filters.iter().zip(seen) {
-        if batch.num_rows() == 0 {
+        if batch.rows == 0 {
             break;
         }
         if seen.off.load(Ordering::Relaxed) {
@@ -356,15 +357,12 @@ fn keep(batch: RecordBatch, filters: &[Arc<dyn PhysicalExpr>], seen: &[Tally]) -
         if now.downcast_ref::<Literal>().is_some_and(|l| l.value() == &ScalarValue::Boolean(Some(true))) {
             continue; // (not built yet, or keeps every row)
         }
-        let before = batch.num_rows() as u64;
-        let mask = match now.evaluate(&batch)? {
-            ColumnarValue::Array(a) => a.as_boolean().clone(),
-            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => continue,
-            ColumnarValue::Scalar(_) => datafusion::arrow::array::BooleanArray::from(vec![false; batch.num_rows()]),
-        };
-        batch = filter_record_batch(&batch, &mask)?;
+        let before = batch.rows as u64;
+        let keys = Term::new(now)?;
+        let mask = batch.trues(&keys, &Arc::new(schema.project(&keys.reads)?), None)?;
+        batch = batch.kept(Kept::Some(mask), None)?;
         let checked = seen.checked.fetch_add(before, Ordering::Relaxed) + before;
-        let kept = seen.kept.fetch_add(batch.num_rows() as u64, Ordering::Relaxed) + batch.num_rows() as u64;
+        let kept = seen.kept.fetch_add(batch.rows as u64, Ordering::Relaxed) + batch.rows as u64;
         if checked >= TRIAL && kept as f64 > KEPT * checked as f64 {
             seen.off.store(true, Ordering::Relaxed); // (keeps most rows: not worth checking)
         }
@@ -700,7 +698,7 @@ mod tests {
             let set = ExecutionPlanMetricsSet::new();
             let memory = MemoryConsumer::new("test").register(&pool);
             let tally: Arc<[Tally]> = Arc::new([Tally::default()]);
-            let mut keyed = Keyed::new(input, filters.clone(), filters, tally, memory, most, BaselineMetrics::new(&set, 0), MetricBuilder::new(&set).counter("held_rows", 0));
+            let mut keyed = Keyed::new(crate::unread::rows(input), schema.clone(), filters.clone(), filters, tally, memory, most, BaselineMetrics::new(&set, 0), MetricBuilder::new(&set).counter("held_rows", 0));
             tx.unbounded_send(Ok(batch.clone())).unwrap();
             tx.unbounded_send(Ok(batch.clone())).unwrap();
             let first = keyed.next().now_or_never();
@@ -726,7 +724,7 @@ mod tests {
         let set = ExecutionPlanMetricsSet::new();
         let tally: Arc<[Tally]> = Arc::new([Tally::default()]);
         let memory = MemoryConsumer::new("test").register(&pool);
-        let mut keyed = Keyed::new(input, filters.clone(), filters, tally, memory, usize::MAX, BaselineMetrics::new(&set, 0), MetricBuilder::new(&set).counter("held_rows", 0));
+        let mut keyed = Keyed::new(crate::unread::rows(input), schema.clone(), filters.clone(), filters, tally, memory, usize::MAX, BaselineMetrics::new(&set, 0), MetricBuilder::new(&set).counter("held_rows", 0));
         assert!(keyed.next().now_or_never().is_none(), "its input all in before the keys: it waits for them");
         join.update(Arc::new(BinaryExpr::new(k.clone(), Operator::Lt, lit(10i64))))?;
         join.mark_complete();
@@ -791,20 +789,21 @@ mod tests {
         use datafusion::logical_expr::Operator;
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from((0..1000).collect::<Vec<i64>>())) as ArrayRef]).unwrap();
+        let keep = |b: RecordBatch, filters: &[Arc<dyn PhysicalExpr>], seen: &[Tally]| super::keep(b.into(), &schema, filters, seen).map(|b| b.rows);
         let one = [Tally::default()];
-        assert_eq!(keep(batch.clone(), &[lit(true)], &one).unwrap().num_rows(), 1000);
+        assert_eq!(keep(batch.clone(), &[lit(true)], &one).unwrap(), 1000);
         assert_eq!(one[0].checked.load(Ordering::Relaxed), 0, "an unbuilt filter checks nothing");
         let cmp = |op, v: i64| -> Arc<dyn PhysicalExpr> { Arc::new(BinaryExpr::new(col("k", &schema).unwrap(), op, lit(v))) };
         let (most, tenth) = (cmp(Operator::GtEq, 10), cmp(Operator::Lt, 100));
         let filters = [most, tenth];
         let two = [Tally::default(), Tally::default()];
-        assert_eq!(keep(batch.clone(), &filters, &two).unwrap().num_rows(), 90);
+        assert_eq!(keep(batch.clone(), &filters, &two).unwrap(), 90);
         while !two[0].off.load(Ordering::Relaxed) {
             keep(batch.clone(), &filters, &two).unwrap();
         }
         assert!(two[0].checked.load(Ordering::Relaxed) >= TRIAL);
         assert!(!two[1].off.load(Ordering::Relaxed), "the filter that drops most rows goes on");
-        assert_eq!(keep(batch.clone(), &filters, &two).unwrap().num_rows(), 100, "the first is off: its rows pass unchecked");
-        assert_eq!(keep(batch, &filters[..1], &two[..1]).unwrap().num_rows(), 1000);
+        assert_eq!(keep(batch.clone(), &filters, &two).unwrap(), 100, "the first is off: its rows pass unchecked");
+        assert_eq!(keep(batch, &filters[..1], &two[..1]).unwrap(), 1000);
     }
 }
