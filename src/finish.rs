@@ -588,7 +588,7 @@ mod tests {
         ).unwrap().unwrap();
         assert_eq!(s.partial, "SELECT k AS \"k\", approx_percentile_accumulate(x) AS \"__approx_percentile_combine_1\", \
             approx_percentile_accumulate(x) FILTER (WHERE x > 0) AS \"__approx_percentile_combine_2\", count(*) AS \"__count\" FROM t GROUP BY 1");
-        assert_eq!(s.finish(|_| false, &[]), "SELECT \"k\" AS \"k\", approx_percentile_estimate(\"__approx_percentile_combine_1\", 0.9) AS \"a\", \
+        assert_eq!(s.finish(&Schema::empty(), &[]), "SELECT \"k\" AS \"k\", approx_percentile_estimate(\"__approx_percentile_combine_1\", 0.9) AS \"a\", \
             approx_percentile_estimate(\"__approx_percentile_combine_1\", 0.5) AS \"b\", approx_percentile_estimate(\"__approx_percentile_combine_1\", 0.25) AS \"c\", \
             approx_percentile_estimate(\"__approx_percentile_combine_2\", 0.5) AS \"d\" FROM __partial");
         assert!(of("SELECT k, approx_percentile_accumulate(x) AS s FROM t GROUP BY k", &["k", "s"]).unwrap().is_none());
