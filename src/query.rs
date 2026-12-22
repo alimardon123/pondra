@@ -885,6 +885,35 @@ impl Guarded {
         let what = if named.is_empty() { String::new() } else { format!(" ({})", named.join(", ")) };
         datafusion::error::DataFusionError::Plan(self.why.clone().unwrap_or_else(|| format!("permission denied: SELECT{what} on {} (GRANT SELECT ON {} TO …)", self.name, self.name)))
     }
+
+    /// May its reader read `column` of it?
+    fn reads(&self, column: &str) -> bool { self.columns.as_ref().is_some_and(|c| c.as_ref().is_none_or(|c| c.contains(column))) }
+}
+
+/// `e`, which planning a statement in `state` ended in, as its asker is told it (`rights::said_to`). One that names a column
+/// of a table its asker may not read, which they didn't name, is that table's refusal: a `*` is every column by then, and
+/// DataFusion says which (`column "s.t.pay" must appear in the GROUP BY clause`). What is registered is looked through only
+/// here, on an error's way out, and never for a scope that is whole.
+pub fn said(state: &SessionState, e: datafusion::error::DataFusionError) -> datafusion::error::DataFusionError {
+    let scope = crate::rights::Scope::of_session(state.config());
+    let e = crate::rights::said_to(&scope, e);
+    if scope.whole() {
+        return e;
+    }
+    let (text, list) = (e.to_string(), state.catalog_list());
+    let schemas = list.catalog_names().into_iter().filter_map(|c| list.catalog(&c)).flat_map(|c| c.schema_names().into_iter().filter_map(|s| c.schema(&s)).collect::<Vec<_>>());
+    let tables: Vec<Arc<dyn TableProvider>> = schemas.flat_map(|s| s.table_names().into_iter().filter_map(|t| futures::FutureExt::now_or_never(s.table(&t))?.ok()?).collect::<Vec<_>>()).collect();
+    let guards: Vec<&Guarded> = tables.iter().filter_map(|t| t.downcast_ref::<Guarded>()).collect();
+    let hides = |g: &&&Guarded| {
+        g.inner.schema().fields().iter().any(|f| {
+            let c = f.name();
+            // (by its table's name; by an alias's or none, where no table it may read has one of the name)
+            let theirs = crate::rights::says_column(&text, Some(&g.name), c) || crate::rights::says_column(&text, None, c) && !guards.iter().any(|g| g.reads(c));
+            theirs && !g.reads(c) && !names_column(&g.asked, c)
+        })
+    };
+    let told = guards.iter().find(hides).map(|g| g.denied(&[]));
+    told.unwrap_or(e)
 }
 
 /// Is `filter` never true: FALSE or NULL, as `WHERE 1=0` is once simplified?

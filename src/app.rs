@@ -551,7 +551,7 @@ impl App {
                 crate::query::mark("parsed to logical plan");
                 let (state, logical) = df.into_parts(); // (its columns noted as it was planned: `engine::sql_from`)
                 let logical = crate::query::capped(logical, cap)?; // (one row more than it may have: it was cut, `answer::cut`)
-                let logical = state.optimize(&logical)?; // (as `create_physical_plan`, the plan it optimized kept: what its filters were about, `learned.rs`)
+                let logical = state.optimize(&logical).map_err(|e| crate::query::said(&state, e))?; // (as `create_physical_plan`, the plan it optimized kept: what its filters were about, `learned.rs`)
                 crate::query::mark("optimized plan");
                 let plan = state.query_planner().create_physical_plan(&logical, &state).await?;
                 crate::query::mark("physical plan");

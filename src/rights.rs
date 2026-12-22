@@ -245,6 +245,17 @@ pub fn said_to(scope: &Scope, e: datafusion::error::DataFusionError) -> datafusi
     }
 }
 
+/// Does an error's `text` name the column `name` as DataFusion writes one: with its table (`s.t.pay`), or past a `.` or a
+/// quote (`p.pay`, `'pay'`), or as a `field name pay`? A bare word of it may be a word like any other.
+pub fn says_column(text: &str, table: Option<&str>, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let found = table.map_or_else(|| name.to_string(), |t| format!("{t}.{name}"));
+    text.match_indices(&found).any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + found.len()..]);
+        !after.starts_with(part) && (table.is_some() && !before.ends_with(part) || before.ends_with(['.', '"', '\'', '`']) || before.ends_with("field name "))
+    })
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.text) }
 }
@@ -855,6 +866,24 @@ mod tests {
     }
 
     fn said(r: Result<(), Refusal>) -> String { r.err().map(|r| r.text).unwrap_or_else(|| "ok".into()) }
+
+    /// An error names a column where DataFusion wrote one (`says_column`): by its table's name, an alias's or in quotes, never
+    /// by a word that is spelled as it.
+    #[test]
+    fn a_column_is_told_from_a_word() {
+        for (text, table, named) in [
+            ("column \"crm.t.pay\" must appear in the GROUP BY clause", Some("crm.t"), true),
+            ("Too many columns! The subquery should only return one column: t.id, t.pay", Some("t"), true),
+            ("column \"s.pay\" must appear in the GROUP BY clause", None, true),
+            ("Incompatible inputs for Union on column 'pay'", None, true),
+            ("Schema error: Ambiguous reference to unqualified field name pay", None, true),
+            ("one of the rows to pay is short", None, false),
+            ("t.payroll is short, last.pay is not", Some("t"), false),
+            ("t.payroll is short", None, false),
+        ] {
+            assert_eq!(says_column(text, table, "pay"), named, "{text}");
+        }
+    }
 
     /// A privilege is kept as the word a grant always kept (users' files read as before), shown in upper case, and a word
     /// no core privilege names is an extension kind's own.
