@@ -104,6 +104,7 @@ jobs:
       upgrade_legs: ${{ steps.plan.outputs.upgrade_legs }}
       upgrade_units: ${{ steps.plan.outputs.upgrade_units }}
       resilience_legs: ${{ steps.plan.outputs.resilience_legs }}
+      passed: ${{ steps.plan.outputs.passed }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -307,6 +308,17 @@ jobs:
           printf 'binary=%s\nunit=%s\ndocs=%s\nsuite=%s\nsite=%s\nweb=%s\nforms=%s\ndbt=%s\ndeploy=%s\nfull=%s\nupgrade=%s\nresilience=%s\nsharing=%s\nsso=%s\nlean=%s\npart=%s\nupgrade_legs=%s\nupgrade_units=%s\nresilience_legs=%s\n' \
             "$binary" "$unit" "$docs" "$suite" "$site" "$web" "$forms" "$dbt" "$deploy" "$full" "$upgrade" "$resilience" "$sharing" "$sso" "$lean" "$part" "$upgrade_legs" "$upgrade_units" "$resilience_legs" >> "$GITHUB_OUTPUT"
           printf 'agents=%s\nfirst_hour=%s\n' "$agents" "$first_hour" >> "$GITHUB_OUTPUT"
+          # What the train's green run already passed on this very commit, as |job|job|: main's unit tests, page check and
+          # lean build then don't run again (about 50 of main's 370 machine-minutes on 12-21, on an account whose machines
+          # another project shares). They run when a crate below the program or a manifest changed, since main's run keeps
+          # the caches of those that every pull request reads; on a release; and when nothing can be read.
+          passed=
+          if [ "$event" = push ] && [ "$GITHUB_REF" = refs/heads/main ] && [ "$release" = false ] && [ "$files" != ALL ] && ! has '^(base|platform|catalog)/|(^|/)Cargo\.(toml|lock)$'; then
+            train=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?branch=train&event=workflow_dispatch&status=success&head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0].id // empty') || train=
+            if [ -n "$train" ]; then passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$train/jobs?per_page=100&filter=latest" --jq '"|" + ([.jobs[] | select(.conclusion == "success") | .name] | join("|")) + "|"') || passed=; fi
+            if [ -n "$passed" ]; then echo "Not run again, passed on this commit by the train (https://github.com/$GITHUB_REPOSITORY/actions/runs/$train): the unit tests, the page check and the lean build, whichever ran there." >> "$GITHUB_STEP_SUMMARY"; fi
+          fi
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
           runs=
           for k in binary full unit harness docs site web forms first_hour dbt upgrade resilience sharing sso deploy lean agents; do
             if [ "${!k}" = true ]; then runs="$runs $k"; fi
@@ -318,7 +330,7 @@ jobs:
             # `waiting for a CI slot` fails, it holds no runner, and ci-slots.yml starts it again when a
             # run ends.
             # (If the API can't be asked, it runs: a slot is never worth a stuck pull request.)
-            # (the train's run takes a slot too: tools/train.py cuts one only with a slot free, and it never waits)
+            # (the train's run takes a slot too, and never waits for one: finished pull requests go before new ones)
             going=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?per_page=100" \
               --jq "[.workflow_runs[] | select(.id < $GITHUB_RUN_ID and .status != \"completed\") | select(.head_repository.full_name == \"$GITHUB_REPOSITORY\") | select((.event == \"pull_request\" and (.pull_requests[0].number // 0) != $PR) or (.event == \"workflow_dispatch\" and .head_branch == \"train\"))] | length") || going=0
             if [ "$going" -ge "$SLOTS" ]; then
@@ -667,7 +679,7 @@ jobs:
   # 10-25), and was the run's longest path by 2.4 minutes.
   unit:
     needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.unit == 'true' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.unit == 'true' && !contains(needs.plan.outputs.passed, '|unit tests|') }}
     name: unit tests
     runs-on: ubuntu-24.04
     env:
@@ -702,7 +714,7 @@ jobs:
   # the unit tests' (it was their last step: 4 of their 27 minutes, 12-10, run 48447545529), from the same cache.
   page-core:
     needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.unit == 'true' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.unit == 'true' && !contains(needs.plan.outputs.passed, '|the browser''s half of the crate compiles|') }}
     name: the browser's half of the crate compiles
     runs-on: ubuntu-24.04
     env:
@@ -778,7 +790,7 @@ jobs:
   # `red`), and a pull request's when Cargo.toml or the smoke changes. Its size, stripped, is in the run's summary.
   lean:
     needs: [plan, linux]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.lean == 'true' && needs.linux.result == 'success' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.lean == 'true' && needs.linux.result == 'success' && !contains(needs.plan.outputs.passed, '|lean build|') }}
     name: lean build
     runs-on: ubuntu-24.04
     timeout-minutes: 60
