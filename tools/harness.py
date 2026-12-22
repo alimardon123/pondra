@@ -1142,7 +1142,7 @@ def outside():
     folders = sorted({k.split("/")[2] for k in keys("out/by_region/")})
     checks["…a folder of files by PARTITION_BY, read back as one table"] = (folders == [f"region={g}" for g in per(sales)]
         and q("SELECT region, count(*) AS n, sum(amount) AS s FROM read_parquet('s3://ext/out/by_region/', hive_partitioning => true) GROUP BY region ORDER BY region", 1) == want)
-    names = lambda prefix: {k.rsplit("/", 1)[1].split("_")[0] for k in keys(prefix)}  # (one write's files share the first part of their names)
+    names = lambda prefix: {k.rsplit("/", 1)[1].split(".")[0].split("_")[1] for k in keys(prefix)}  # (`{the statement's tag}_{a node's write}…`: a name a node that wrote)
     checks["…written by every node at once, each its own share's files"] = len(names("out/by_region/")) == 3
     q("CREATE TABLE spread_me (id BIGINT, amount BIGINT)")
     for i in range(3):
