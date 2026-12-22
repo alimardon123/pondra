@@ -16,7 +16,8 @@
 //!   `datafusion.execution.time_zone`.
 //! - Any other setting of Postgres 16's (`extra_float_digits`, `DateStyle`, …: `POSTGRES`) is kept and shown by `SHOW`, as
 //!   clients set many on connect; most do nothing here. A name neither has is refused (42704), and one with a dot is a
-//!   setting of the client's own (`my.tenant`), kept as given: `current_setting('my.tenant')` reads it.
+//!   setting of the client's own (`my.tenant`), kept as given: `current_setting('my.tenant')` reads it, as '' once it is unset
+//!   (`placeholder`).
 //! - Each change comes in by `change`, which keeps it with the open transaction, or with the statements it was sent with
 //!   (a Query of several, a pipeline, a script: `txn::Block`): a ROLLBACK or an error undoes it, and `SET LOCAL` lasts until
 //!   they end (`txn::Sets`). RESET goes back to what the session began with (`Session::start`).
@@ -226,11 +227,12 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         }
         Statement::Set(other) => return Err(crate::codes::coded("0A000", format!("{other}: not a setting here (SET name = value, or SHOW name)"))),
         Statement::Reset(r) => {
-            let name = match r.reset {
-                Reset::ALL => None,
-                Reset::ConfigurationParameter(n) => Some(crate::text::object(&n)),
-            };
-            reset(&session()?, name.as_deref(), false)?;
+            match r.reset {
+                Reset::ALL => {
+                    reset(&session()?, None, false)?;
+                }
+                Reset::ConfigurationParameter(n) => assign(lake, &session()?, &crate::text::object(&n), "DEFAULT".into(), false).await?, // (SET name TO DEFAULT, as Postgres says it)
+            }
             Done::Said(Kind::new("RESET"))
         }
         Statement::Prepare { name, data_types, statement } => {
@@ -315,7 +317,7 @@ async fn assign(lake: &Lake, session: &str, variable: &str, value: String, local
             tuned(session)?;
             change(session, local, |x| drop(x.insert(n.clone(), taken.clone())))?
         }
-        None => set(session, variable, value, local)?,
+        None => given(session, variable, value, local)?,
     };
     if local && crate::temp::here().is_some_and(|n| crate::txn::lone(&n.at, session)) {
         crate::routines::heard(crate::answer::Notice { code: "25P01", ..crate::answer::Notice::warning("SET LOCAL can only be used in transaction blocks") });
@@ -325,6 +327,26 @@ async fn assign(lake: &Lake, session: &str, variable: &str, value: String, local
 
 /// Is `n` (lower case) a name with a dot that is none of DataFusion's: an installed extension's setting, or a client's own?
 fn custom(n: &str) -> bool { n.contains('.') && !n.starts_with("datafusion.") }
+
+/// `set` of a name the client gave. One of its own (`my.tenant`) is its session's from here on, whatever takes its value away
+/// (RESET, DISCARD ALL, its transaction's end): unset, it reads as '' (`placeholder`), as Postgres's does.
+fn given(session: &str, variable: &str, value: String, local: bool) -> Result<bool> {
+    let kept = set(session, variable, value, local)?;
+    let n = name(variable);
+    if custom(&n) {
+        crate::temp::with(session, false, |x| {
+            x.placeholders.insert(n);
+            Ok(())
+        })?;
+    }
+    Ok(kept)
+}
+
+/// Is `n` a setting of the client's own that this session once named (`given`)? With no value it reads as '', which policies
+/// compare with; one never named is unrecognized (42704).
+pub fn placeholder(n: &str) -> bool {
+    crate::temp::current().is_some_and(|s| crate::temp::peek(&s, |x| x.placeholders.contains(&n.to_lowercase()).then_some(())).is_some())
+}
 
 /// Is `value` DEFAULT, which unsets its setting, as RESET does?
 fn is_default(value: &str) -> bool { value.trim().eq_ignore_ascii_case("default") }
@@ -388,10 +410,7 @@ pub fn config(n: &str, value: Option<String>, local: bool) -> Result<bool> {
     if custom(&n.to_lowercase()) {
         tuned(&session)?;
     }
-    match value {
-        Some(v) => set(&session, n, v, local),
-        None => reset(&session, Some(n), local),
-    }
+    given(&session, n, value.unwrap_or_else(|| "DEFAULT".into()), local)
 }
 
 /// `DISCARD`, as Postgres's. `ALL` is what a pooler sends before it hands a connection to another client (PgBouncer's
@@ -399,7 +418,7 @@ pub fn config(n: &str, value: Option<String>, local: bool) -> Result<bool> {
 /// pg_advisory_unlock_all(), DISCARD PLANS, TEMP and SEQUENCES. A session here has of those its cursors, settings (the
 /// language among them), prepared statements, temporary objects and sequences' currval, and its `$variables` beside:
 /// all go, as `Sessions::end` ends a session, but for the settings its client's startup gave, which it begins again with (an
-/// extension's among them: `tuned`). It
+/// extension's among them: `tuned`), and the names of its own it set, which stay known (`placeholder`). It
 /// has no role but its sign-in's (SET ROLE and SET SESSION AUTHORIZATION are refused), no LISTEN and no advisory lock yet:
 /// each, once there is one, goes here too. The statements the protocol
 /// prepared (a Parse's) are pgwire's, and the Postgres port drops them after DISCARD ALL and DEALLOCATE (`pg::forgets`).
@@ -410,13 +429,13 @@ fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
             bail!(crate::codes::coded("25001", "DISCARD ALL cannot run inside a transaction block (COMMIT or ROLLBACK first)"))
         }
         ast::DiscardObject::ALL => {
-            let (start, tuned) = at.peek(session, |x| Some((x.start.clone(), x.tuned))).unwrap_or_default();
+            let (start, tuned, names) = at.peek(session, |x| Some((x.start.clone(), x.tuned, x.placeholders.clone()))).unwrap_or_default();
             at.end(session);
             crate::txn::forgotten(&at, session); // (nothing set before it in its Query or pipeline comes back at their end)
-            if !start.is_empty() {
+            if !(start.is_empty() && names.is_empty()) {
                 at.with(session, false, |_| Ok(()))?;
             }
-            at.set(session, |x| (x.settings, x.start, x.tuned) = (start.clone(), start, tuned)); // (told to its client even where it has none: `pg::Backend::report`)
+            at.set(session, |x| (x.settings, x.start, x.tuned, x.placeholders) = (start.clone(), start, tuned, names)); // (told to its client even where it has none: `pg::Backend::report`)
         }
         ast::DiscardObject::TEMP => crate::temp::discard_temporary(session)?,
         ast::DiscardObject::SEQUENCES => crate::temp::with(session, false, |s| Ok(s.currval.clear()))?,
@@ -1176,13 +1195,17 @@ pub fn show(sql: &str) -> Option<String> {
     static DOTTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*show\s+([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\s*;?\s*$").expect("a regex"));
     if let Some(c) = DOTTED.captures(sql).filter(|c| !["datafusion", "spark"].contains(&c[1].to_lowercase().as_str())) {
         // (an installed extension's setting, `SHOW h3.resolution`: its row of `pondra.settings`, which the lake's records add,
-        // its default; a name no installed extension declares is refused as Postgres refuses it)
+        // its default; a name no installed extension declares is refused as Postgres refuses it, or '' where it is one of the
+        // client's own, unset)
         let n = format!("{}.{}", c[1].to_lowercase(), c[2].to_lowercase());
         if let Some(v) = shown(&n) {
             return Some(format!("SELECT '{}' AS \"{n}\"", v.replace('\'', "''"))); // (the session's: a client's own, or an extension's it set)
         }
-        let unknown = format!("unrecognized configuration parameter \"{n}\"");
-        return Some(format!("SELECT CASE WHEN count(*) = 0 THEN error('{unknown}') ELSE max(value) END AS \"{n}\" FROM pondra.settings WHERE name = '{n}'"));
+        let unset = match placeholder(&n) {
+            true => "''".to_string(),
+            false => format!("error('unrecognized configuration parameter \"{n}\"')"),
+        };
+        return Some(format!("SELECT CASE WHEN count(*) = 0 THEN {unset} ELSE max(value) END AS \"{n}\" FROM pondra.settings WHERE name = '{n}'"));
     }
     let n = SHOW.captures(sql)?[1].to_lowercase();
     if n == "all" {

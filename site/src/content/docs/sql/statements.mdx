@@ -746,7 +746,8 @@ one script's (statements sent together over HTTP).
   `SHOW`, since clients set many as they connect; most do nothing here. One only a server sets (`shared_buffers`) is
   refused (`55P02`), and so is a name no setting has (`42704`).
 - A name with a dot that no extension declares is a setting of your own: `SET my.tenant = '7'`, which
-  `current_setting('my.tenant', true)` reads (NULL where it isn't set).
+  `current_setting('my.tenant', true)` reads: NULL where the session never set it, and `''` once it is unset
+  (`RESET`, a `ROLLBACK`, the end of a `SET LOCAL`), as in Postgres.
 - A `SET` in a transaction is undone with it: by `ROLLBACK`, by a failed `COMMIT`, and by `ROLLBACK TO` a savepoint
   taken before it.
 - `ack = 'durable'` answers each of the session's writes once it is in the bucket, where its nodes acknowledge a

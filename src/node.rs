@@ -15862,6 +15862,15 @@ mod tests {
         assert_eq!((client.value("SELECT current_setting('my.tenant', true)").await.as_str(), client.value("SHOW my.tenant").await.as_str()), ("7", "7"));
         assert_eq!(client.value("SELECT set_config('my.tenant', '8', false)").await, "8");
         assert_eq!(client.value("SELECT current_setting('my.tenant')").await, "8");
+        // (one the session once named reads as '' with no value, whatever took it away: a policy compares it with '')
+        for (sql, name) in [("RESET my.tenant", "my.tenant"), ("SET my.a = '1'; RESET ALL", "my.a"), ("BEGIN; SET my.b = '1'; ROLLBACK", "my.b"), ("SET LOCAL my.c = '1'; SELECT 1", "my.c"),
+            ("SELECT set_config('my.d', NULL, false)", "my.d"), ("DISCARD ALL", "my.tenant")] {
+            client.ask(sql).await;
+            for read in [format!("SELECT current_setting('{name}')"), format!("SELECT current_setting('{name}', true)"), format!("SHOW {name}")] {
+                assert_eq!(client.value(&read).await, "", "{sql}, then {read}");
+            }
+        }
+        assert!(client.ask("SELECT current_setting('my.never')").await[0].starts_with("E 42704 "), "one it never named");
         // (a setting of Postgres's that has no value here is known, and says nothing)
         assert_eq!((client.value("SHOW work_mem").await.as_str(), client.value("SELECT current_setting('work_mem')").await.as_str()), ("", ""));
         marks.abort();

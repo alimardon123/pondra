@@ -132,6 +132,7 @@ pub struct Session {
     pub settings: Settings,                                         // SET name = value (`set.rs`: `Sessions::set` alone changes them)
     pub start: Settings,                                            // those it began with (a Postgres client's startup parameters): what RESET goes back to
     pub tuned: bool,                                                // one of them may be an installed extension's (`set::assign`)
+    pub placeholders: std::collections::BTreeSet<String>,           // the client's own (`my.tenant`) it ever set: unset, each reads as '' (`set::placeholder`)
     pub pinned: bool,                                               // they keep its queries to its node (`set::any`), worked out as they change
     pub zone: Option<String>,                                       // their time zone, where it isn't the node's own (`set::zone`), worked out so too
     pub prepared: HashMap<String, String>,                          // PREPARE name AS …: its text
