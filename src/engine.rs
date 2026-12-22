@@ -60,7 +60,6 @@ pub fn typed(config: SessionConfig) -> SessionStateBuilder {
 /// process tier in the registry (`Functions`, `Tier::Process`): the engine's own, Spark's, Postgres's, MATCH_RECOGNIZE's,
 /// the AI functions. A lake keeps it with its own tier added (`Lake::session_on`), and a node's statements add theirs.
 pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
-    let elsewhere = crate::zones::elsewhere(config.options()).is_some(); // (a node given a zone of its own: `PONDRA_SQL_OPTIONS`)
     let state = typed(config.with_information_schema(true)).with_runtime_env(rt);
     let mut state = state.with_analyzer_rules(crate::optimize::analyzer_rules()).with_optimizer_rules(crate::optimize::rules()).with_physical_optimizer_rules(crate::optimize::physical_rules());
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::column_sql::Compared)); // (ip = '10.0.0.1')
@@ -68,9 +67,7 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::duck_dates::extracts()); // (extract(second FROM x) with its fraction)
-    if elsewhere {
-        state.relation_planners().get_or_insert_with(Vec::new).push(Arc::new(crate::zones::Arguments));
-    }
+    state.relation_planners().get_or_insert_with(Vec::new).push(Arc::new(crate::untyped::Arguments)); // (a FROM's function's arguments, read as a statement's own expressions are)
     let mut ctx = SessionContext::new_with_state(state.build());
     for set in &crate::registry::get().section::<Functions>().0 {
         if let Tier::Process(add) = set.tier {
@@ -722,7 +719,7 @@ pub fn read_only() -> datafusion::execution::context::SQLOptions {
 /// generic dialect, Databricks' `"a"` became a column. Pondra's own queries go through here; a statement's own query
 /// goes through `sql_from`, which also notes the columns it names.
 pub async fn sql(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    planned_sql(ctx, sql, None, &[]).await
+    planned_sql(ctx, sql, None, &[], true).await
 }
 
 /// A statement's own query, planned as `sql` plans it: a read's (the front's, phase 6, step 8, or a share of a read spread
@@ -732,15 +729,25 @@ pub async fn sql(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::
 /// as SQL named them, before the planner's rules moved any: 12-11 audit L9), so a new write path that plans its query here
 /// notes them too.
 pub async fn sql_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    let df = planned_sql(ctx, sql, tree, params).await?;
-    #[cfg(feature = "lake")]
-    crate::history::named_columns(df.logical_plan());
-    Ok(df)
+    planned_sql(ctx, sql, tree, params, true).await.map(noted)
 }
 
-/// `sql` and `sql_from`'s plan.
-async fn planned_sql(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    let (plan, state) = planned_with(ctx, sql, tree).await?;
+/// An INSERT's rows as first planned: `sql_from`, but a VALUES of two types in one column is left refused
+/// (`untyped::mixed`), since its table's columns say what its texts are, not the other rows (`write::planned`).
+pub async fn rows_from(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    planned_sql(ctx, sql, None, &[], false).await.map(noted)
+}
+
+/// `df`, the columns it names noted for the statement's history.
+fn noted(df: datafusion::dataframe::DataFrame) -> datafusion::dataframe::DataFrame {
+    #[cfg(feature = "lake")]
+    crate::history::named_columns(df.logical_plan());
+    df
+}
+
+/// `sql`, `sql_from` and `rows_from`'s plan (`again`: `planned_in`).
+async fn planned_sql(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params, again: bool) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    let (plan, state) = planned_with(ctx, sql, tree, again).await?;
     let plan = bound(plan, params)?;
     read_only().verify_plan(&plan)?;
     run_planned(ctx, plan, state).await
@@ -771,7 +778,7 @@ fn bound(plan: LogicalPlan, params: &Params) -> anyhow::Result<LogicalPlan> {
 /// A user's statement planned as `sql` plans it, refused unless `may` allows its plan. `may` runs before
 /// anything does: a `CREATE TABLE … AS` runs as it is planned.
 pub async fn sql_checked(ctx: &SessionContext, sql: &str, may: impl Fn(&LogicalPlan) -> anyhow::Result<()>) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    let (plan, state) = planned_with(ctx, sql, None).await?;
+    let (plan, state) = planned_with(ctx, sql, None, true).await?;
     may(&plan)?;
     run_planned(ctx, plan, state).await
 }
@@ -785,24 +792,24 @@ pub async fn planned(ctx: &SessionContext, sql: &str) -> anyhow::Result<LogicalP
 /// (`parsed::already`, which a caller with none still goes by); its lambdas are read from it too (`friendly::lambdas`).
 /// `tree` is `sql`'s parse: the one-parse check holds it to DataFusion's parse of `sql` (`checked`).
 pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
-    Ok(planned_with(ctx, sql, tree).await?.0)
+    Ok(planned_with(ctx, sql, tree, true).await?.0)
 }
 
 /// `planned_from`'s plan with the state it was planned with: the one copy of the session's state this statement takes
 /// (a clone of all of it, about 0.3M instructions with its drop), so `run_planned` runs a query on it rather than copy
 /// it again. The copy is taken here, so a query's `now()` is the statement's start.
-async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
+async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, again: bool) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
     #[cfg_attr(not(feature = "lake"), allow(unused_mut))]
     let mut state = ctx.state();
     #[cfg(feature = "lake")]
     crate::telemetry::carry(&mut state); // (the statement's open span, if it has one, for the plan's tasks: a model call's child span)
-    Ok((planned_in(&state, sql, tree).await?, state))
+    Ok((planned_in(&state, sql, tree, again).await?, state))
 }
 
 /// A view's query planned as `sql` plans it, in `state`: a copy of its session's state taken once for every view a session
 /// registers (`query::register_views`), where `sql` made two for each, one of them a frame's.
 pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -> anyhow::Result<LogicalPlan> {
-    let plan = planned_in(state, sql, None).await?;
+    let plan = planned_in(state, sql, None, true).await?;
     read_only().verify_plan(&plan)?;
     Ok(match plan.schema().fields().iter().any(|f| matches!(f.data_type(), DataType::Union(..))) {
         true => text_unions(datafusion::dataframe::DataFrame::new(state.clone(), plan))?.into_unoptimized_plan(), // (rare: as `run` gives it)
@@ -810,28 +817,40 @@ pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -
     })
 }
 
-/// `planned_with`'s plan, in `state`.
-async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<LogicalPlan> {
+/// `planned_with`'s plan, in `state`. `again`: a VALUES refused for the two types of a column is read once more, its bare
+/// texts of the type its other rows have (`untyped::values`).
+async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>, again: bool) -> anyhow::Result<LogicalPlan> {
     use datafusion::config::Dialect;
     let generic = matches!(state.config().options().sql_parser.dialect, Dialect::Generic);
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `Rewords`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
     let as_looks = parses_as_looks(state);
-    let (stmt, kept) = match crate::friendly::lambdas(sql, tree).filter(|_| generic) {
+    let read = || match crate::friendly::lambdas(sql, tree).filter(|_| generic) {
         Some(stmt) => (Some(stmt), false),
         None => match as_looks.then(|| parsed_query(tree.cloned().or_else(|| crate::parsed::already(sql)))).flatten() {
             Some(stmt) => (Some(stmt), true),
             None => (None, false),
         },
     };
+    let (stmt, kept) = read();
     if let (Some(stmt), true) = (&stmt, kept && crate::parsed::checked()) {
         datafusions_parse(state, sql, stmt)?;
     }
-    let plan = match stmt {
+    let planned = match stmt {
         Some(stmt) => state.statement_to_plan(stmt).await,
         None => state.create_logical_plan(sql).await,
-    }
-    .map_err(|e| {
+    };
+    let planned = match planned {
+        // (only once it is refused, so a VALUES whose rows agree costs nothing for it)
+        Err(refused) if again && crate::untyped::mixed(&refused.to_string()) => {
+            match read().0.map_or_else(|| state.sql_to_statement(sql, &state.config().options().sql_parser.dialect), Ok) {
+                Ok(stmt) => Box::pin(crate::untyped::values(state, stmt, refused)).await,
+                Err(_) => Err(refused), // (it parsed before)
+            }
+        }
+        planned => planned,
+    };
+    let plan = planned.map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
         let names = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys());
         let e = crate::rights::said_to(&crate::rights::Scope::of_session(state.config()), crate::dialect_fns::hinted(e, names.map(String::as_str)));

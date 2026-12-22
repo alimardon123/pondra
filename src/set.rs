@@ -1122,12 +1122,8 @@ pub async fn apply(ctx: SessionContext) -> Result<SessionContext> {
     Ok(ctx)
 }
 
-/// `ctx`'s option `variable` set as DataFusion sets one: the functions that read it are told, and a time zone's the arguments
-/// of a FROM's functions too (`zones::Arguments`).
+/// `ctx`'s option `variable` set as DataFusion sets one: the functions that read it are told.
 async fn told(ctx: &SessionContext, variable: String, value: String) -> Result<()> {
-    if variable == ZONE {
-        ctx.register_relation_planner(std::sync::Arc::new(crate::zones::Arguments))?;
-    }
     ctx.execute_logical_plan(LogicalPlan::Statement(Plan::SetVariable(SetVariable { variable, value }))).await?;
     Ok(())
 }

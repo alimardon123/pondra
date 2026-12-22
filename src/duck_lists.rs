@@ -7,17 +7,18 @@
 //! NULL for a NULL list and pass over NULL items; `list_intersect` and `list_resize` do the same, and a NULL size is 0
 //! (`arrays_overlap` and `array_intersect` stay DataFusion's). Their positions and lengths are INTEGER and BIGINT,
 //! `array_extract` of a text is its n-th character, `contains` and `repeat` take lists (and `repeat` bytes), and `to_hex`
-//! of a text or bytes is its bytes as uppercase hex.
+//! of a text or bytes is its bytes as uppercase hex. `generate_series` and `range` take a text or a NULL as the type
+//! Postgres gives it beside the others (`series_types`), and numerics (`numbers`).
 //!
 //! A session built from another (`SessionStateBuilder::new_from_existing`) registers each function again under all its
 //! names, in no set order, so a function under a name another took from it would take it back in some sessions: here
 //! `array_distinct` is made again without its alias `list_distinct`, and `character_length` is made under each of its
 //! names, so none is left to DataFusion's (`pg_bytea` makes `length` again, Postgres's). A test checks that every name
 //! is one function's; `alone` makes a function again under one of its names only.
-use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Int64Array, ListArray, MutableArrayData, StringArray};
+use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Decimal128Array, Int64Array, ListArray, MutableArrayData, StringArray};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{cast, filter, is_not_null};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
@@ -51,8 +52,9 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(wrapped(datafusion::functions::string::repeat().as_ref().clone(), Kind::Repeated));
     ctx.register_udf(wrapped(datafusion::functions::string::to_hex().as_ref().clone(), Kind::Hex));
     let unicode = [datafusion::functions::unicode::lpad(), datafusion::functions::unicode::rpad()];
-    let nested = [datafusion::functions_nested::repeat::array_repeat_udf(), datafusion::functions_nested::range::range_udf(), datafusion::functions_nested::range::gen_series_udf()];
-    unicode.into_iter().chain(nested).for_each(|f| { ctx.register_udf(wrapped(f.as_ref().clone(), Kind::Sized)); });
+    unicode.into_iter().chain([datafusion::functions_nested::repeat::array_repeat_udf()]).for_each(|f| { ctx.register_udf(wrapped(f.as_ref().clone(), Kind::Sized)); });
+    let series = [datafusion::functions_nested::range::range_udf(), datafusion::functions_nested::range::gen_series_udf()];
+    series.into_iter().for_each(|f| { ctx.register_udf(wrapped(f.as_ref().clone(), Kind::Series)); });
 }
 
 /// `inner` under `name` alone, answering as it does.
@@ -114,6 +116,9 @@ enum Kind {
     Hex,
     /// `inner`'s answer, refused past `MOST` before it is built (`fits`).
     Sized,
+    /// `Sized`, for a series: its arguments of the types Postgres gives them (`series_types`), and a numeric one's numbers,
+    /// which `inner` knows nothing of (`numbers`).
+    Series,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -156,6 +161,7 @@ impl Lists {
             Kind::Contains => types.first().is_some_and(listed),
             Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
             Kind::Hex => types.first().is_some_and(|t| texted(t) || matches!(t, DataType::Binary)),
+            Kind::Series => types.iter().any(DataType::is_decimal),
             Kind::NoNulls | Kind::Same | Kind::Sized => false,
         }
     }
@@ -298,6 +304,98 @@ impl Lists {
 /// this keeps it well under.
 pub(crate) const MOST: u64 = 1 << 30;
 
+/// The types Postgres gives the arguments of `generate_series(start, stop[, step])` (and of `range`) where one is a text or a
+/// NULL of no type of its own, or their types differ. Beside a numeric every one is numeric: the start and the step of the
+/// finer scale of the two, which the series has, and the stop of its own. Beside whole numbers a text is one. Beside a time a
+/// text or a DATE is a TIMESTAMPTZ if either end is one, else a TIMESTAMP if either is, else a DATE; and the step is an
+/// INTERVAL. None where nothing says a type (`'1', '5'`), and where DataFusion's own signature reads or refuses them. (A
+/// text's own type is lost here, so a column of texts is read as a bare one is: Postgres refuses it.)
+pub(crate) fn series_types(types: &[DataType]) -> Option<Vec<DataType>> {
+    let (start, stop, step) = match types {
+        [start, stop] => (start, stop, None),
+        [start, stop, step] => (start, stop, Some(step)),
+        _ => return None,
+    };
+    let open = |t: &DataType| texted(t) || t.is_null();
+    if types.iter().all(|t| open(t) || t.is_integer() || t.is_decimal()) {
+        if !types.iter().any(DataType::is_decimal) {
+            let read = types.iter().any(texted) && types.iter().any(DataType::is_integer);
+            return read.then(|| vec![DataType::Int64; types.len()]);
+        }
+        if texted(start) || step.is_some_and(texted) {
+            return None; // (its own scale is the series', and only its text says it)
+        }
+        let places = |t: &DataType| match t {
+            DataType::Decimal32(_, s) | DataType::Decimal64(_, s) | DataType::Decimal128(_, s) | DataType::Decimal256(_, s) => (*s).max(0),
+            t if texted(t) => 18,
+            _ => 0,
+        };
+        let series = DataType::Decimal128(38, places(start).max(step.map_or(0, places)));
+        return Some([series.clone(), DataType::Decimal128(38, places(stop))].into_iter().chain(step.map(|_| series)).collect());
+    }
+    let dated = |t: &DataType| matches!(t, DataType::Date32 | DataType::Date64);
+    let timed = |t: &DataType| dated(t) || matches!(t, DataType::Timestamp(..));
+    let ends = [start, stop];
+    let stepped = step.is_some_and(|s| open(s) || matches!(s, DataType::Interval(_)));
+    if !stepped || !ends.iter().all(|t| open(t) || timed(t)) || !ends.iter().any(|t| timed(t)) {
+        return None;
+    }
+    let zoned = ends.iter().find_map(|t| match t { DataType::Timestamp(_, Some(z)) => Some(z.clone()), _ => None });
+    let stamped = zoned.is_some() || ends.iter().any(|t| matches!(t, DataType::Timestamp(..)));
+    let end = |t: &DataType| match t {
+        DataType::Timestamp(_, z) if z.is_some() == zoned.is_some() => t.clone(),
+        _ if stamped => DataType::Timestamp(TimeUnit::Nanosecond, zoned.clone()),
+        t if dated(t) => t.clone(),
+        _ => DataType::Date32,
+    };
+    Some(vec![end(start), end(stop), DataType::Interval(IntervalUnit::MonthDayNano)])
+}
+
+/// The numbers of a numeric `generate_series` (or `range`, which ends before its stop) for each row, a list of them with the
+/// places of the start and the step, as Postgres's have (`1.1, 2.4, 3.7`): NULL where an argument is, refused for a step of 0,
+/// and for more than `MOST` bytes in all, before any is built.
+fn numbers(name: &str, args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
+    let n = if args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) { 1 } else { n }; // (built once for them all)
+    let arrays = args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
+    let (DataType::Decimal128(precision, places), DataType::Decimal128(_, stops)) = (arrays[0].data_type(), arrays[1].data_type()) else {
+        return exec_err!("{name} takes numerics, not {} and {}", arrays[0].data_type(), arrays[1].data_type());
+    };
+    let of: Vec<_> = arrays.iter().map(|a| a.as_primitive::<Decimal128Type>()).collect();
+    // (the stop may have more places than the series: how many steps reach it is counted at the finer of the two)
+    let unit = |places: i8| 10i128.pow(places.unsigned_abs().into());
+    let (finer, coarser) = (unit((stops - places).max(0)), unit((places - stops).max(0)));
+    let (mut values, mut offsets, mut valid) = (Vec::<i128>::new(), vec![0i32], Vec::with_capacity(n));
+    for row in 0..n {
+        let live = of.iter().all(|a| a.is_valid(row));
+        if live {
+            let (start, step) = (of[0].value(row), of.get(2).map_or_else(|| unit(*places), |s| s.value(row)));
+            if step == 0 {
+                return Err(no_step());
+            }
+            let span = of[1].value(row).saturating_mul(coarser).saturating_sub(start.saturating_mul(finer));
+            let by = step.saturating_mul(finer);
+            let (far, each) = (span.unsigned_abs(), by.unsigned_abs());
+            let count = match (span.signum() * by.signum() < 0, name) {
+                (true, _) => 0, // (it steps away from the stop)
+                (_, "range") => far.div_ceil(each),
+                _ => far / each + 1,
+            };
+            if (values.len() as u128).saturating_add(count).saturating_mul(16) > u128::from(MOST) {
+                return Err(too_large(name));
+            }
+            values.extend((0..count as i128).map(|k| start + k * step));
+        }
+        offsets.push(values.len() as i32);
+        valid.push(live);
+    }
+    let values = Decimal128Array::from(values).with_precision_and_scale(*precision, *places)?;
+    let field = Arc::new(Field::new_list_field(values.data_type().clone(), true));
+    Ok(Arc::new(ListArray::try_new(field, OffsetBuffer::new(offsets.into()), Arc::new(values), Some(NullBuffer::from(valid)))?))
+}
+
+/// A series' step of nothing, in Postgres's words.
+pub(crate) fn no_step() -> DataFusionError { refused("22023", "step size cannot equal zero".into()) }
+
 fn too_large(name: &str) -> datafusion::error::DataFusionError {
     crate::codes::for_datafusion(crate::codes::coded("54000", format!("{name}: the answer would take more than 1 GB (Postgres's limit for one value): ask for less, or fewer rows at once")))
 }
@@ -354,14 +452,18 @@ fn widths(x: &ArrayRef) -> Result<Vec<u64>> {
 }
 
 /// How many items each row's `range` or `generate_series` would give, at most: its span over its step, counting a step by
-/// an interval at its shortest (a month as 28 days, a day of a timestamp as 23 hours); none where the step is 0 or a whole
-/// number pointing away from the stop.
+/// an interval at its shortest (a month as 28 days, a day of a TIMESTAMPTZ as 23 hours, `1 day -01:00` as 22); none where the
+/// step is 0 or a whole number pointing away from the stop. A step by an interval that may go forward or back, or nowhere
+/// (`1 mon -30 days`), is refused: it may never reach the stop.
 fn steps(a: &[ArrayRef]) -> Result<Vec<u64>> {
     let (start, stop) = match a { [stop] => (None, stop), [start, stop, ..] => (Some(start), stop), [] => return Ok(vec![]) };
+    let hour = 3_600_000_000_000i128;
+    // (a day at its shortest and at its longest)
     let (day, unit) = match stop.data_type() {
-        DataType::Date32 | DataType::Date64 => (1i128, DataType::Date32),
-        DataType::Timestamp(_, tz) => (23 * 3_600_000_000_000, DataType::Timestamp(TimeUnit::Nanosecond, tz.clone())),
-        _ => (0, DataType::Int64),
+        DataType::Date32 | DataType::Date64 => ((1, 1), DataType::Date32),
+        DataType::Timestamp(_, None) => ((24 * hour, 24 * hour), DataType::Timestamp(TimeUnit::Nanosecond, None)),
+        DataType::Timestamp(_, tz) => ((23 * hour, 25 * hour), DataType::Timestamp(TimeUnit::Nanosecond, tz.clone())),
+        _ => ((0, 0), DataType::Int64),
     };
     let units = |x: &ArrayRef| -> Result<Vec<i128>> {
         let x = cast(&cast(x, &unit)?, &DataType::Int64)?;
@@ -372,8 +474,20 @@ fn steps(a: &[ArrayRef]) -> Result<Vec<u64>> {
         None => (vec![1; stop.len()], true),
         Some(s) if matches!(s.data_type(), DataType::Interval(_)) => {
             let s = cast(s, &DataType::Interval(IntervalUnit::MonthDayNano))?;
-            let shortest = |v: IntervalMonthDayNano| day * (28 * i128::from(v.months).abs() + i128::from(v.days).abs()) + if day > 1 { i128::from(v.nanoseconds).abs() } else { 0 };
-            (s.as_primitive::<IntervalMonthDayNanoType>().iter().map(|v| v.map_or(0, shortest)).collect(), false)
+            let shortest = |v: IntervalMonthDayNano| {
+                // (each part's least and most: a part that goes back is least at its longest)
+                let part = |n: i32, (short, long): (i128, i128)| if n < 0 { (i128::from(n) * long, i128::from(n) * short) } else { (i128::from(n) * short, i128::from(n) * long) };
+                let (months, days) = (part(v.months, (28 * day.0, 31 * day.1)), part(v.days, day));
+                let time = if day.0 > 1 { i128::from(v.nanoseconds) } else { 0 };
+                let (least, most) = (months.0 + days.0 + time, months.1 + days.1 + time);
+                match (least, most) {
+                    (0, 0) => Ok(0),
+                    _ if least > 0 => Ok(least),
+                    _ if most < 0 => Ok(-most),
+                    _ => Err(refused("22023", "a step that may go forward or back is not one a series can take".into())),
+                }
+            };
+            (s.as_primitive::<IntervalMonthDayNanoType>().iter().map(|v| v.map_or(Ok(0), shortest)).collect::<Result<Vec<i128>>>()?, false)
         }
         Some(s) => (units(s)?, true),
     };
@@ -433,6 +547,9 @@ impl ScalarUDFImpl for Lists {
     fn signature(&self) -> &Signature { &self.signature }
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        if self.kind == Kind::Series {
+            return series_types(types).map_or_else(|| self.inner_types(types), Ok);
+        }
         if !self.ours(types) {
             return self.inner_types(types);
         }
@@ -487,6 +604,7 @@ impl ScalarUDFImpl for Lists {
             Kind::Repeated if self.ours(types) => Ok(types[0].clone()),
             Kind::Contains | Kind::HasAll | Kind::HasAny => Ok(DataType::Boolean),
             Kind::Shared | Kind::Resized => Ok(types[0].clone()),
+            Kind::Series if self.ours(types) => Ok(DataType::List(Arc::new(Field::new_list_field(types[0].clone(), true)))),
             _ => self.inner.return_type(types),
         }
     }
@@ -532,7 +650,8 @@ impl ScalarUDFImpl for Lists {
                 Arc::new((0..l.len()).map(|i| l.is_valid(i).then(|| l.value_length(i) as i64)).collect::<Int64Array>())
             }
             Kind::Joined if self.ours(&types) => joined(&args.args, args.number_rows)?,
-            Kind::Sized | Kind::Repeated => {
+            Kind::Series if self.ours(&types) => numbers(&self.name, &args.args, args.number_rows)?,
+            Kind::Sized | Kind::Repeated | Kind::Series => {
                 fits(&self.name, &args.args, args.number_rows)?;
                 return self.inner.invoke_with_args(args);
             }
@@ -764,6 +883,8 @@ mod tests {
             "SELECT cardinality(range(2000000000))",
             "SELECT cardinality(generate_series(1, 2000000000, 1))",
             "SELECT cardinality(range(TIMESTAMP '2000-01-01', TIMESTAMP '2001-01-01', INTERVAL '100 milliseconds'))",
+            "SELECT cardinality(generate_series(0.5, 2000000000))",
+            "SELECT cardinality(range(0.5, 99999999999999999999999999999999999999, 0.0000000001))",
         ] {
             let e = match crate::engine::sql(&ctx, sql).await { Ok(df) => df.collect().await.map(|_| ()).map_err(anyhow::Error::from), Err(e) => Err(e) };
             let e = e.expect_err(sql);
@@ -792,6 +913,67 @@ mod tests {
         // (one value past 1 GB at 4 bytes a character, refused alone, as Postgres refuses it)
         assert!(fits("lpad", &[text("x"), to(300_000_000)], 1).is_err());
         assert!(fits("lpad", &[text("x"), to(200_000_000)], 1).is_ok());
+    }
+
+    /// What each argument of a series is read as beside the others (Postgres's choice among its own functions: \df
+    /// generate_series), or that DataFusion's own signature says.
+    #[test]
+    fn a_series_arguments_take_each_others_types() {
+        use datafusion::arrow::datatypes::DataType::{self, Date32, Float64, Int32, Int64, Null, Utf8, Utf8View};
+        use datafusion::arrow::datatypes::{IntervalUnit, TimeUnit};
+        let (number, stamp) = (DataType::Decimal128, |zone: Option<&str>| DataType::Timestamp(TimeUnit::Nanosecond, zone.map(Into::into)));
+        let (plain, zoned, span) = (stamp(None), stamp(Some("+00:00")), DataType::Interval(IntervalUnit::MonthDayNano));
+        for (given, read) in [
+            (vec![Int64, Utf8], Some(vec![Int64, Int64])),
+            (vec![Utf8, Int32, Null], Some(vec![Int64, Int64, Int64])),
+            (vec![number(2, 1), Int64, number(3, 2)], Some(vec![number(38, 2), number(38, 0), number(38, 2)])),
+            (vec![Int64, number(2, 1)], Some(vec![number(38, 0), number(38, 1)])),
+            (vec![number(2, 1), Utf8], Some(vec![number(38, 1), number(38, 18)])),
+            (vec![plain.clone(), Utf8, Utf8], Some(vec![plain.clone(), plain.clone(), span.clone()])),
+            (vec![Utf8View, zoned.clone(), span.clone()], Some(vec![zoned.clone(), zoned.clone(), span.clone()])),
+            (vec![Date32, zoned.clone(), Null], Some(vec![zoned.clone(), zoned.clone(), span.clone()])),
+            (vec![plain.clone(), zoned.clone(), span.clone()], Some(vec![zoned.clone(), zoned.clone(), span.clone()])),
+            (vec![Date32, Utf8, Utf8], Some(vec![Date32, Date32, span.clone()])),
+            // (nothing says a type, or none that goes with the others)
+            (vec![Int64, Int64], None),
+            (vec![Utf8, Utf8], None),
+            (vec![Utf8, number(2, 1)], None),
+            (vec![Utf8, Utf8, span.clone()], None),
+            (vec![Date32, Int64, span.clone()], None),
+            (vec![Date32, Date32], None),
+            (vec![Float64, Int64], None),
+            (vec![Int64], None),
+        ] {
+            assert_eq!(super::series_types(&given), read, "{given:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_series_is_of_its_arguments_types_and_places() {
+        for (sql, wanted) in [
+            // (Postgres 16.15's numbers and times, in DuckDB's list)
+            ("generate_series(1.1, 4, 1.3)", "[1.1, 2.4, 3.7]"),
+            ("generate_series(1, 2.5)", "[1, 2]"),
+            ("generate_series(5.0, 1, -1.5)", "[5.0, 3.5, 2.0]"),
+            ("generate_series(1.5, 4.49, 1.00)", "[1.50, 2.50, 3.50]"), // (Postgres writes the first as the start is, `1.5`: a column here is of one scale)
+            ("generate_series(4.0, 1)", "[]"),
+            ("generate_series(1, '3')", "[1, 2, 3]"),
+            ("generate_series('2024-01-01 10:00'::timestamp, '2024-01-01 11:30', '1 hour')", "['2024-01-01 10:00:00', '2024-01-01 11:00:00']"),
+            // (DuckDB's range ends before its stop)
+            ("range(1.1, 3.7, 1.3)", "[1.1, 2.4]"),
+            ("range(1.1, 3.71, 1.3)", "[1.1, 2.4, 3.7]"),
+            ("generate_series(1.5, NULL)", "NULL"),
+        ] {
+            assert_eq!(row(&format!("SELECT CAST({sql} AS VARCHAR)")).await.unwrap_or_else(|e| panic!("{sql}: {e}")), ok(&[wanted]), "{sql}");
+        }
+        // (each row's own; and a step no one can say how far goes is refused before it is walked)
+        assert_eq!(row("SELECT CAST(array_agg(CAST(generate_series(n, 3, 1.5) AS VARCHAR) ORDER BY n) AS VARCHAR) FROM (VALUES (0.0), (2.5), (3.5)) AS v(n)").await.unwrap(), ok(&["['[0.0, 1.5, 3.0]', '[2.5]', '[]']"]));
+        for (sql, said) in [
+            ("generate_series(1.5, 4, 0)", "step size cannot equal zero"),
+            ("generate_series(DATE '2024-01-01', DATE '2024-02-01', INTERVAL '1 month -30 days')", "forward or back"),
+        ] {
+            assert!(row(&format!("SELECT {sql}")).await.is_err_and(|e| e.contains(said)), "{sql}");
+        }
     }
 
     #[tokio::test]

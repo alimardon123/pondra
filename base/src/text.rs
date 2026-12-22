@@ -992,6 +992,11 @@ pub fn function(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
     })
 }
 
+/// `CAST(value AS to)`.
+pub fn cast(value: ast::Expr, to: ast::DataType) -> ast::Expr {
+    ast::Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(value), data_type: to, array: false, format: None }
+}
+
 /// `s` is a uuid as Postgres writes one, the only way a uuid column holds it: 36 characters, lower
 /// case, hyphens after the 8th, 12th, 16th and 20th digits.
 pub fn is_uuid(s: &str) -> bool {

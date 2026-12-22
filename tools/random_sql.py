@@ -23,7 +23,8 @@ Postgres takes `abs(NULL)` as a DOUBLE (its numeric kind's preferred type, as Po
 whole division over one meant 0.40 to one and 0 to the other (12-20's closing run). Some queries order by all their output columns by
 position with a LIMIT, so their first rows are one bag whatever the ties. One query in six is a set operation of two
 (UNION, INTERSECT or EXCEPT, ALL or not), drawn apart from the rest so a seed's other queries stay as they were, and
-it has no ORDER BY. A disagreement is kept with its query and both answers.
+it has no ORDER BY. Now and then a boolean or a date is one a bare text gives (`untyped`). A disagreement is kept with its
+query and both answers.
 """
 import argparse, datetime, decimal, io, json, os, random, re, sys, time
 
@@ -96,9 +97,17 @@ class Gen:
         if kind == "s":
             a, b = self.expr(cols, "s", depth + 1), self.expr(cols, "s", depth + 1)
             return r.choice([f"({a} || {b})", f"upper({a})", f"lower({a})", f"COALESCE({a}, {b})", f"CASE WHEN {self.pred(cols, depth + 1)} THEN {a} ELSE {b} END"])
+        pick = self.pred(cols, depth + 1) if kind == "t" else f"COALESCE({self.expr(cols, kind, depth + 1)}, {self.literal(kind)})"
+        return self.untyped(kind) if self.x.random() < 0.08 else pick
+
+    def untyped(self, kind):
+        """A boolean or a date that a text of no type yet gives, which its place gives its own (`untyped.rs`): a VALUES' column, a
+        CASE, a FROM's function. (Not a UNION's branch, which DuckDB keeps a text.)"""
+        x, day = self.x, f"2026-0{self.x.randint(1, 9)}-{self.x.randint(10, 28)}"
         if kind == "t":
-            return self.pred(cols, depth + 1)
-        return f"COALESCE({self.expr(cols, kind, depth + 1)}, {self.literal(kind)})"
+            return x.choice(["(SELECT max(v) FROM (VALUES (FALSE), ('t')) AS u(v))", f"(CASE WHEN DATE '{day}' > DATE '2026-05-15' THEN TRUE ELSE 'f' END)"])
+        return x.choice([f"(SELECT max(v) FROM (VALUES (DATE '2026-05-15'), ('{day}')) AS u(v))",
+                         f"(SELECT CAST(max(g) AS DATE) FROM generate_series('2026-01-01 00:00'::TIMESTAMP, '{day}', '1 day') AS u(g))"])
 
     def pred(self, cols, depth=0):
         r = self.r

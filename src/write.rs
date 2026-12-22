@@ -2245,7 +2245,12 @@ pub(crate) async fn planned(ctx: &SessionContext, target: &SchemaRef, sql: &str)
         }
         false => ctx,
     };
-    let df = crate::engine::sql_from(ctx, &crate::sys::planned(&crate::routines::rows_apart(sql))?, None, &[]).await?; // (its source query: its columns noted)
+    let df = match crate::engine::rows_from(ctx, &crate::sys::planned(&crate::routines::rows_apart(sql))?).await { // (its source query: its columns noted)
+        Err(e) if !crate::untyped::mixed(&format!("{e:#}")) => return Err(e),
+        Ok(df) if !widened(df.logical_plan(), target) => df,
+        // (a column's rows are of two types: read again, each as the table's column says)
+        _ => crate::engine::sql_from(ctx, &crate::sys::planned(&crate::routines::rows_apart(&values_told(sql, target)))?, None, &[]).await?,
+    };
     let batches = df.collect().await?;
     let Some(first) = batches.first() else { return Ok(None) };
     let all = concat_batches(&first.schema(), &batches)?;
@@ -2328,10 +2333,49 @@ pub async fn held(lake: &Lake, name: &str, rows: &RecordBatch, scope: &crate::ri
 /// though the column was a DOUBLE. Values fill the table's columns as `rows` fills them: by position, or, in the
 /// `SELECT * FROM (VALUES …) AS __pondra_v(…)` that `rules::rows::rows_for` makes for a list naming the delete marker, by name.
 fn values_typed<'a>(sql: &'a str, target: &datafusion::arrow::datatypes::Schema) -> std::borrow::Cow<'a, str> {
+    let quoted = |s: String| ast::Expr::value(ast::Value::SingleQuotedString(s));
+    values_read(sql, target, &measured, &|e, t| crate::text::function("arrow_cast", vec![e, quoted(t.to_string())]))
+}
+
+/// A DOUBLE, a REAL or a DECIMAL: what `values_typed` casts a value to.
+fn measured(t: &DataType) -> bool { t.is_floating() || t.is_decimal() }
+
+/// An INSERT's `VALUES`, one of whose columns holds rows of two types, with each row's value read as its table's column says,
+/// where one type for them all would say another (Postgres reads each alone): a bare text is of its column's type
+/// (`TIMESTAMP '2024-01-01'` beside `'2024-01-01 00:00+05'`, for a TIMESTAMPTZ), and a value for a text column is its text
+/// (`1.5` beside `2.25` is `1.5`, where both as a DECIMAL(3,2) made it `1.50`). A type no cast here names is left to
+/// `untyped::values`, which goes by the other rows.
+fn values_told<'a>(sql: &'a str, target: &datafusion::arrow::datatypes::Schema) -> std::borrow::Cow<'a, str> {
+    use crate::zones::worded;
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let typed = |t: &DataType| t.is_floating() || t.is_decimal();
+    use DataType::*;
+    let timed = |t: &DataType| matches!(t, Boolean | Date32 | Timestamp(..) | Time32(_) | Time64(_) | Interval(_) | Binary | LargeBinary | BinaryView | List(_));
+    let named = |t: &DataType| match t {
+        Time32(_) | Time64(_) => Some(ast::DataType::Time(None, ast::TimezoneInfo::None)), // (DataFusion plans no `time(6)`, a column's)
+        t => Parser::new(&GenericDialect {}).try_with_sql(&crate::type_names::name(t)).and_then(|mut p| p.parse_data_type()).ok(),
+    };
+    values_read(sql, target, &|t| worded(t) || timed(t), &|e, t| match (crate::untyped::quoted(&e).map(String::from), worded(t)) {
+        (Some(_), true) => e,
+        (None, true) if crate::untyped::untold(&e) => e,
+        // (written as a cast to VARCHAR writes it; `arrow_cast` leaves behind what the value's column was marked, a jsonb's)
+        (None, true) => crate::text::function("arrow_cast", vec![crate::text::cast(e, ast::DataType::Varchar(None)), ast::Expr::value(ast::Value::SingleQuotedString("Utf8".into()))]),
+        (Some(text), false) => {
+            let read = named(t).and_then(|to| match t {
+                List(_) => crate::pg_text::array_of(&text, &to).ok(), // (a malformed one is refused as the others' type reads it)
+                _ => Some(crate::text::cast(e.clone(), to)),
+            });
+            read.unwrap_or(e)
+        }
+        (None, false) => e,
+    })
+}
+
+/// An INSERT's `VALUES` (`values_of`) with each value for a column of a type `wanted` as `read` gives it for that type. Any
+/// other query, and one for a table with no such column, is as it was.
+fn values_read<'a>(sql: &'a str, target: &datafusion::arrow::datatypes::Schema, wanted: &dyn Fn(&DataType) -> bool, read: &dyn Fn(ast::Expr, &DataType) -> ast::Expr) -> std::borrow::Cow<'a, str> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     let values = first_word(sql).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("values") || w.eq_ignore_ascii_case("select"));
-    if !values || !target.fields().iter().any(|f| typed(f.data_type())) {
+    if !values || !target.fields().iter().any(|f| wanted(f.data_type())) {
         return sql.into();
     }
     let parse = |s: &str| Parser::new(&GenericDialect {}).try_with_sql(s).and_then(|mut p| p.parse_query());
@@ -2343,15 +2387,44 @@ fn values_typed<'a>(sql: &'a str, target: &datafusion::arrow::datatypes::Schema)
     };
     for row in &mut v.rows {
         for (e, f) in row.content.iter_mut().zip(fields.iter().copied()) {
-            let Some(f) = f.filter(|f| typed(f.data_type())) else { continue };
-            let Ok(cast) = Parser::new(&GenericDialect {}).try_with_sql(&format!("arrow_cast(NULL, '{}')", f.data_type())).and_then(|mut p| p.parse_expr()) else { continue };
-            let ast::Expr::Function(mut cast) = cast else { continue };
-            let ast::FunctionArguments::List(args) = &mut cast.args else { continue };
-            args.args[0] = ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(std::mem::replace(e, ast::Expr::Value(ast::Value::Null.into()))));
-            *e = ast::Expr::Function(cast);
+            let Some(f) = f.filter(|f| wanted(f.data_type())) else { continue };
+            *e = read(std::mem::replace(e, ast::Expr::Value(ast::Value::Null.into())), f.data_type());
         }
     }
     crate::text::sql(&Statement::Query(q)).into()
+}
+
+/// Whether `plan`, an INSERT's `VALUES`, gives a text column values of two types as one of theirs (`1.5` and `2.25` as a
+/// DECIMAL(3,2), `'x'` and `1` as an integer): their texts then aren't the ones written (`values_told`). Its columns' types
+/// say so but for such a column, so no row is looked at for any other.
+fn widened(plan: &datafusion::logical_expr::LogicalPlan, target: &datafusion::arrow::datatypes::Schema) -> bool {
+    use crate::zones::worded;
+    use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, Values};
+    fn list(plan: &LogicalPlan) -> Option<&Values> {
+        match plan {
+            LogicalPlan::Values(v) => Some(v),
+            LogicalPlan::Projection(p) => list(&p.input),
+            LogicalPlan::SubqueryAlias(a) => list(&a.input),
+            _ => None,
+        }
+    }
+    let Some(v) = list(plan).filter(|v| v.schema.fields().len() == plan.schema().fields().len()) else { return false };
+    let bare = matches!(plan, LogicalPlan::Values(_)); // (by position; else `rules::rows::rows_for` names them: `values_of`)
+    let none = datafusion::common::DFSchema::empty();
+    v.schema.fields().iter().enumerate().any(|(j, made)| {
+        let t = made.data_type();
+        let column = if bare { by_position(target).nth(j).map(|f| &**f) } else { target.field_with_name(plan.schema().field(j).name()).ok() };
+        if t.is_null() || worded(t) || !column.is_some_and(|f| worded(f.data_type())) {
+            return false;
+        }
+        let own = |e: &Expr| match e {
+            Expr::Literal(v, _) if v.is_null() => None,
+            Expr::Cast(c) if c.field.data_type() == t => c.expr.get_type(&none).ok(), // (the cast that made it one: `LogicalPlanBuilder::values`)
+            e => e.get_type(&none).ok(),
+        };
+        let mut types = v.values.iter().filter_map(|row| own(&row[j]).filter(|t| !t.is_null()));
+        types.next().is_some_and(|first| types.any(|t| t != first))
+    })
 }
 
 /// The `VALUES` a query is (with no names), or the one `rules::rows::rows_for` wraps for a list naming the delete marker
@@ -5701,6 +5774,60 @@ mod tests {
         let floats = |b: &RecordBatch| b.column(1).as_any().downcast_ref::<Float64Array>().expect("floats").values().to_vec();
         assert_eq!(floats(&fit(&target, &plain).expect("fits")), [1e20, 1e-20]);
         assert_eq!(floats(&fit(&target, &named).expect("fits")), [1e20, 1e-20]);
+    }
+
+    /// An INSERT's `VALUES` whose rows are of two types in one column has each row read as its table's column says, as Postgres
+    /// 16.15 reads it (its answers), by position and in a list that names the marker.
+    #[tokio::test]
+    async fn a_values_of_two_types_is_read_as_the_tables_columns_say() {
+        use datafusion::arrow::datatypes::{IntervalUnit, TimeUnit::Microsecond};
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Default::default());
+        let into = |t: &DataType| -> SchemaRef { Arc::new(Schema::new(vec![Field::new("v", t.clone(), true), Field::new("_deleted", DataType::Boolean, true)])) };
+        let list = DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true)));
+        let zoned = DataType::Timestamp(Microsecond, Some("+00:00".into()));
+        let cases: &[(DataType, &str, &[&str])] = &[
+            (
+                DataType::Utf8,
+                "VALUES (now() > now()), ('x'), (NULL), (INTERVAL '1 day'), (1.5), (2.25), (1e20::float8), (DATE '2024-01-01'), (TIMESTAMP '2024-01-01 10:00:00')",
+                &["false", "x", "NULL", "1 day", "1.5", "2.25", "1e+20", "2024-01-01", "2024-01-01 10:00:00"],
+            ),
+            // (none refused, but one type for both isn't as either is written)
+            (DataType::Utf8, "VALUES (1.5), (2.25)", &["1.5", "2.25"]),
+            (DataType::Utf8, "VALUES ('x'), (1)", &["x", "1"]),
+            (zoned, "VALUES (TIMESTAMP '2024-01-01'), ('2024-01-01 00:00:00+05'), (DATE '2024-01-02')", &["2024-01-01 00:00:00+00", "2023-12-31 19:00:00+00", "2024-01-02 00:00:00+00"]),
+            (DataType::Timestamp(Microsecond, None), "VALUES (DATE '2024-01-01'), ('2024-01-01 10:00'), ('2024-01-02 11:00+05')", &["2024-01-01 00:00:00", "2024-01-01 10:00:00", "2024-01-02 11:00:00"]),
+            (DataType::Date32, "VALUES (DATE '2024-01-01'), ('2024-01-02'), (TIMESTAMP '2024-01-03 10:00')", &["2024-01-01", "2024-01-02", "2024-01-03"]),
+            (DataType::Boolean, "VALUES (now() = now()), ('f'), (NULL)", &["true", "false", "NULL"]),
+            (DataType::Time64(Microsecond), "VALUES (TIME '10:30'), ('11:00')", &["10:30:00", "11:00:00"]),
+            (DataType::Interval(IntervalUnit::MonthDayNano), "VALUES (INTERVAL '1 day'), ('2 days 03:04')", &["1 day", "2 days 03:04:00"]),
+            (list.clone(), "VALUES (ARRAY[1, 2]), ('{3,4}')", &["[1, 2]", "[3, 4]"]),
+            (DataType::Date32, "SELECT * FROM (VALUES (DATE '2024-01-01', false), ('2024-01-02', 'f')) AS __pondra_v(\"v\", \"_deleted\")", &["2024-01-01", "2024-01-02"]),
+        ];
+        for (t, sql, texts) in cases {
+            let target = into(t);
+            let rows = planned(&ctx, &target, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).expect("rows");
+            let kept = fit(&target, &rows).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let kept = match t {
+                DataType::List(_) => crate::casts::nested_text(kept.column(0)),
+                _ => crate::casts::leaf_texts(kept.column(0)),
+            };
+            let kept = kept.unwrap();
+            let kept: Vec<_> = kept.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().expect("texts").iter().map(|s| s.unwrap_or("NULL").to_string()).collect();
+            assert_eq!(kept, *texts, "{sql}");
+        }
+        for (t, sql, code) in [
+            (DataType::Boolean, "VALUES (true), ('maybe')", "22P02"),
+            (DataType::Date32, "VALUES ('2024-01-01'), (true)", "42804"),
+            (list, "VALUES (ARRAY[1, 2]), ('3')", "22P02"),
+        ] {
+            let e = planned(&ctx, &into(&t), sql).await.map(|_| ()).expect_err(sql);
+            assert_eq!(crate::codes::of(&e), code, "{sql}: {e:#}");
+        }
+        // (only a text column whose rows are of two types is planned again)
+        let text = into(&DataType::Utf8);
+        for (sql, again) in [("VALUES (1.5), (2.25)", true), ("VALUES (1.5), (2.5)", false), ("VALUES (1), (NULL)", false), ("VALUES ('a'), (NULL)", false)] {
+            assert_eq!(widened(crate::engine::rows_from(&ctx, sql).await.unwrap().logical_plan(), &text), again, "{sql}");
+        }
     }
 
     #[tokio::test]

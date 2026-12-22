@@ -31,18 +31,15 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, Interva
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue, TableReference};
+use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::interval_arithmetic::Interval;
-use datafusion::logical_expr::planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning};
 use datafusion::logical_expr::preimage::PreimageResult;
 use datafusion::logical_expr::simplify::SimplifyContext;
-use datafusion::logical_expr::{BinaryExpr, ColumnarValue, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::{BinaryExpr, ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
-use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::SessionContext;
-use datafusion::sql::sqlparser::ast::{FunctionArg, FunctionArgExpr, TableFactor};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -336,7 +333,7 @@ pub fn offsets(text: &str) -> Result<impl Fn(i64) -> (i32, String)> {
 }
 
 /// `x` with `f` run over its values, or over a list's (at any depth), whose type becomes that of what `f` gives.
-fn leaves(x: &ArrayRef, f: &dyn Fn(&ArrayRef) -> Result<ArrayRef>) -> Result<ArrayRef> {
+pub(crate) fn leaves(x: &ArrayRef, f: &dyn Fn(&ArrayRef) -> Result<ArrayRef>) -> Result<ArrayRef> {
     let item = |of: &FieldRef, v: &ArrayRef| Arc::new(of.as_ref().clone().with_data_type(v.data_type().clone()));
     Ok(match x.data_type() {
         DataType::List(of) => {
@@ -358,10 +355,11 @@ fn leaves(x: &ArrayRef, f: &dyn Fn(&ArrayRef) -> Result<ArrayRef>) -> Result<Arr
     })
 }
 
-/// The texts of `x`, each as `instant_text` gives it in `zone`, in the text type they came in.
+/// The texts of `x`, each as `instant_text` gives it in `zone` (one that names its own zone with its seconds, as Arrow's
+/// parser wants them), in the text type they came in.
 fn texts_in(x: &ArrayRef, zone: Zone) -> Result<ArrayRef> {
     let texts = cast(x, &DataType::Utf8)?;
-    let read: StringArray = texts.as_string::<i32>().iter().map(|s| s.map(|s| instant_text(s, zone).map_or(Cow::Borrowed(s), Cow::Owned))).collect();
+    let read: StringArray = texts.as_string::<i32>().iter().map(|s| s.map(|s| instant_text(s, zone).or_else(|| crate::optimize::seconds(s.trim())).map_or(Cow::Borrowed(s), Cow::Owned))).collect();
     Ok(cast(&(Arc::new(read) as ArrayRef), x.data_type())?)
 }
 
@@ -486,7 +484,7 @@ struct SessionText {
     signature: Signature,
 }
 
-const SESSION_TEXT: &str = "pondra_session_text";
+pub(crate) const SESSION_TEXT: &str = "pondra_session_text";
 
 impl ScalarUDFImpl for SessionText {
     fn name(&self) -> &str {
@@ -564,11 +562,11 @@ fn shifted(v: i64, unit: TimeUnit, by: IntervalMonthDayNano, minus: bool, zone: 
 }
 
 /// Whether a type is text.
-fn worded(t: &DataType) -> bool {
+pub(crate) fn worded(t: &DataType) -> bool {
     matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
 }
 
-fn dated(t: &DataType) -> bool {
+pub(crate) fn dated(t: &DataType) -> bool {
     matches!(t, DataType::Date32 | DataType::Date64)
 }
 
@@ -586,17 +584,24 @@ fn item(t: &DataType) -> Option<&DataType> {
 }
 
 /// A type's values' type: a list's, at any depth, or its own.
-fn leaf(t: &DataType) -> &DataType {
+pub(crate) fn leaf(t: &DataType) -> &DataType {
     item(t).map_or(t, leaf)
 }
 
-/// Whether a cast from `from` to `to` reads texts as TIMESTAMPTZs, one by one or a list of them as a list.
-fn reads_texts(from: &DataType, to: &DataType) -> bool {
+/// The type a cast from `from` to `to` reads texts as: `to`, or for a list of them its items' type, at any depth. None where
+/// it reads no texts.
+pub(crate) fn texts_to<'a>(from: &DataType, to: &'a DataType) -> Option<&'a DataType> {
     match (item(from), item(to)) {
-        (Some(from), Some(to)) => reads_texts(from, to),
-        (None, None) => worded(from) && zoned(to),
-        _ => false,
+        (Some(from), Some(to)) => texts_to(from, to),
+        (None, None) => worded(from).then_some(to),
+        _ => None,
     }
+}
+
+/// `pondra_session_text` of a session in UTC, where a lone text needs none: what a list of texts is read by there as it
+/// becomes a list of TIMESTAMPTZs (`casts::texts_listed`).
+pub(crate) fn texts_in_utc() -> ScalarUDF {
+    ScalarUDF::new_from_impl(SessionText { session: "UTC".into(), signature: Signature::any(1, Volatility::Immutable) })
 }
 
 /// `t` with its TIMESTAMPTZ (or its lists' values) labelled with `zone`: the same instants, read on that zone's clock by the
@@ -768,35 +773,6 @@ impl AnalyzerRule for InZone {
     }
 }
 
-/// A FROM's function given its arguments as the session's zone reads them: `generate_series(date_trunc('day', now())::timestamp,
-/// …)` starts at the session's midnight, as Postgres's does. DataFusion works such arguments out itself as it plans the FROM,
-/// before any analyzer's rule, by casts that know no zone; so there they are read here first, by the rules a plan's
-/// expressions are. A session has it once its zone is another than UTC (`set::told`, `engine::session`); one in UTC has none.
-#[derive(Debug)]
-pub struct Arguments;
-
-impl RelationPlanner for Arguments {
-    fn plan_relation(&self, relation: TableFactor, context: &mut dyn RelationPlannerContext) -> Result<RelationPlanning> {
-        let plain = |a: &FunctionArg| matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Expr(_)));
-        let called = match &relation {
-            TableFactor::Table { name, args: Some(given), .. } if given.args.iter().all(plain) => name.0.first().and_then(|n| n.as_ident()).map(ToString::to_string),
-            _ => None,
-        };
-        let here = called.is_some().then(|| Here::new(context.context_provider().options())).flatten();
-        let (Some(called), Some(here)) = (called, here) else { return Ok(RelationPlanning::Original(Box::new(relation))) };
-        let TableFactor::Table { alias, args: Some(given), .. } = relation else { unreachable!("a function, by its name") };
-        let mut args = Vec::with_capacity(given.args.len());
-        for a in given.args {
-            let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = a else { unreachable!("each a value, as asked") };
-            args.push(here.alone(context.sql_expr_to_logical_expr(e, &DFSchema::empty())?)?);
-        }
-        // (planned as DataFusion plans it, `SqlToRel::create_default_relation`, which works out what is left)
-        let source = context.context_provider().get_table_function_source(&called, args)?;
-        let plan = LogicalPlanBuilder::scan(TableReference::Bare { table: format!("{called}()").into() }, source, None)?.build()?;
-        Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, alias))))
-    }
-}
-
 /// Whether a function hands its arguments on, or says what type one is: it reads no clock, so they keep their label. So
 /// does each of Pondra's own a rule writes (a join's marker, `InZone`'s, which know the zone) but the two that write text.
 fn hands_on(name: &str) -> bool {
@@ -835,14 +811,6 @@ impl Here {
         })
     }
 
-    /// `e`, over no table's columns and in no plan, as a plan's rules leave it: `Paired`, type coercion, then `InZone`.
-    fn alone(&self, e: Expr) -> Result<Expr> {
-        let none = DFSchema::empty();
-        let e = e.transform_up(|e| Ok(paired(e, &none, &self.label))).data()?;
-        let e = ExprSimplifier::new(SimplifyContext::default()).coerce(e, &none)?;
-        e.transform_up(|e| Ok(self.read(e, &none))).data()
-    }
-
     /// `e` as the session's zone has it, of the type it had.
     fn read(&self, e: Expr, schema: &DFSchema) -> Transformed<Expr> {
         let read = match &e {
@@ -873,7 +841,7 @@ impl Here {
             (DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(_))) => {
                 Some(self.wall.call(vec![if *t == PLAIN { x.clone() } else { to(x.clone(), PLAIN) }]))
             }
-            (t, wanted) if reads_texts(t, wanted) => self.text(x),
+            (t, wanted) if texts_to(t, wanted).is_some_and(zoned) => self.text(x),
             // (its date, its time or its text, on the clock its label names)
             (t, wanted) if worded(leaf(wanted)) || matches!(leaf(wanted), DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_)) => Some(to(x.clone(), labelled(t, &self.label)?)),
             _ => None,
@@ -1442,22 +1410,6 @@ mod tests {
         let made = |z: &str| vec![Arc::new(Field::new("a", zoned(z), true)), Arc::new(Field::new_list("b", Field::new("item", zoned(z), true), true))];
         assert_eq!(kept(made("Asia/Karachi"), Some("Asia/Karachi")), made("+00:00"));
         assert_eq!(kept(made("Europe/Rome"), Some("Asia/Karachi")), made("Europe/Rome"), "another's label is the query's own");
-    }
-
-    /// A FROM's function reads its arguments on the session's clock (Postgres 16.15's answers), and an alias, a column's
-    /// too, names its rows as ever.
-    #[tokio::test]
-    async fn a_from_functions_arguments_are_the_sessions() {
-        let days = "SELECT CAST(s AS VARCHAR) AS s FROM generate_series(date_trunc('day', TIMESTAMPTZ '2024-03-01 10:00:00')::timestamp, (TIMESTAMPTZ '2024-03-02 10:00:00')::timestamp, INTERVAL '1 day') AS g(s)";
-        let made = |zone: &str| crate::engine::session(datafusion::prelude::SessionConfig::new().set_str("datafusion.execution.time_zone", zone), Default::default());
-        for zone in ["Asia/Karachi", "America/New_York", "+00:00"] {
-            let found = made(zone).sql(days).await.unwrap().collect().await.unwrap();
-            let shown = datafusion::arrow::util::pretty::pretty_format_batches(&found).unwrap().to_string();
-            assert!(shown.contains("| 2024-03-01 00:00:00 |") && shown.contains("| 2024-03-02 00:00:00 |"), "{zone}: {shown}");
-        }
-        let ctx = made("Asia/Karachi");
-        let whole = ctx.sql("SELECT count(*) AS n, max(value) AS last FROM generate_series(1, 5)").await.unwrap().collect().await.unwrap();
-        assert!(datafusion::arrow::util::pretty::pretty_format_batches(&whole).unwrap().to_string().contains("| 5 | 5    |"), "numbers, by the column's own name");
     }
 
     /// The times a kept text writes are its maker's instants where the maker's session reads a TIMESTAMPTZ, as Postgres 16.15

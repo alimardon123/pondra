@@ -19,7 +19,8 @@
 //! an implicit cast that DataFusion's coercion adds (`'x' || ts`) is left as Arrow writes it (`T`, `.500`, `Z`).
 //!
 //! A text cast to a TIMESTAMP with no zone is read as the wall-clock time it writes, any zone after it dropped (`local_text`):
-//! `CAST('2024-01-02 03:04:05+02' AS TIMESTAMP)` is `2024-01-02 03:04:05`, as in Postgres and DuckDB.
+//! `CAST('2024-01-02 03:04:05+02' AS TIMESTAMP)` is `2024-01-02 03:04:05`, as in Postgres and DuckDB. A list of texts cast to
+//! a list of times is read so text by text (`texts_listed`).
 //!
 //! A cast that keeps no order says so (`unordered`): a TIMESTAMP's time of day begins again each day, but DataFusion takes a
 //! cast between any two types that aren't text as keeping its values' order, and left out files whose first and last times
@@ -42,6 +43,7 @@ use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{wants, Looks};
 use datafusion::prelude::SessionContext;
 use crate::codes::Violation;
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 /// Can a value of this type hold a fraction that a cast to an integer would drop: a float, or a
@@ -319,21 +321,23 @@ impl ScalarUDFImpl for IntervalText {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         use datafusion::arrow::array::{LargeStringArray, StringViewArray};
         let read = |v: Option<&str>| v.map(|s| self.read(s)).transpose().map(Option::flatten);
-        Ok(match &args.args[0] {
-            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(match v {
-                ScalarValue::Utf8(s) => ScalarValue::Utf8(read(s.as_deref())?),
-                ScalarValue::LargeUtf8(s) => ScalarValue::LargeUtf8(read(s.as_deref())?),
-                ScalarValue::Utf8View(s) => ScalarValue::Utf8View(read(s.as_deref())?),
-                v => v.clone(),
-            }),
-            ColumnarValue::Array(a) => ColumnarValue::Array(match a.data_type() {
+        each_text(&args.args[0], &|a: &ArrayRef| -> Result<ArrayRef> {
+            Ok(match a.data_type() {
                 DataType::Utf8 => Arc::new(a.as_string::<i32>().iter().map(read).collect::<Result<StringArray>>()?),
                 DataType::LargeUtf8 => Arc::new(a.as_string::<i64>().iter().map(read).collect::<Result<LargeStringArray>>()?),
                 DataType::Utf8View => Arc::new(a.as_string_view().iter().map(read).collect::<Result<StringViewArray>>()?),
                 _ => a.clone(),
-            }),
+            })
         })
     }
+}
+
+/// `x`, texts or lists of them, with `f` run over its texts.
+fn each_text(x: &ColumnarValue, f: &dyn Fn(&ArrayRef) -> Result<ArrayRef>) -> Result<ColumnarValue> {
+    Ok(match x {
+        ColumnarValue::Array(a) => ColumnarValue::Array(crate::zones::leaves(a, f)?),
+        ColumnarValue::Scalar(v) => ColumnarValue::Scalar(ScalarValue::try_from_array(&crate::zones::leaves(&v.to_array()?, f)?, 0)?),
+    })
 }
 
 /// A timestamp's text without the zone it names, as Postgres and DuckDB read a TIMESTAMP's text: `2024-01-02 03:04:05+02`,
@@ -361,7 +365,19 @@ pub fn local_text(s: &str) -> &str {
     }
 }
 
-/// `pondra_local_text(x)`: `local_text` of each text. An array none of whose texts name a zone is returned as it was.
+/// `local_text`, with the seconds a time of day leaves out (`2024-05-01 10:30`, `optimize::seconds`): Arrow's parser wants
+/// them, and a literal's are given it by `optimize::Seconds`.
+fn wall_text(s: &str) -> Cow<'_, str> {
+    let local = local_text(s);
+    // (nearly every one writes its seconds, or no time at all: one look at its bytes)
+    match local.as_bytes().get(16) != Some(&b':') && local.bytes().filter(|b| *b == b':').count() == 1 {
+        true => crate::optimize::seconds(local).map_or(Cow::Borrowed(local), Cow::Owned),
+        false => Cow::Borrowed(local),
+    }
+}
+
+/// `pondra_local_text(x)`: `wall_text` of each text, a list's too. An array whose texts are all so already is returned as it
+/// was.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct LocalText(Signature);
 
@@ -371,21 +387,14 @@ impl ScalarUDFImpl for LocalText {
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(types[0].clone()) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         use datafusion::arrow::array::{LargeStringArray, StringViewArray};
-        let local = |v: Option<&str>| v.map(|s| local_text(s).to_string());
-        let zoned = |s: Option<&str>| s.is_some_and(|s| local_text(s).len() != s.len());
-        Ok(match &args.args[0] {
-            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(match v {
-                ScalarValue::Utf8(s) => ScalarValue::Utf8(local(s.as_deref())),
-                ScalarValue::LargeUtf8(s) => ScalarValue::LargeUtf8(local(s.as_deref())),
-                ScalarValue::Utf8View(s) => ScalarValue::Utf8View(local(s.as_deref())),
-                v => v.clone(),
-            }),
-            ColumnarValue::Array(a) => ColumnarValue::Array(match a.data_type() {
-                DataType::Utf8 if a.as_string::<i32>().iter().any(zoned) => Arc::new(a.as_string::<i32>().iter().map(|s| s.map(local_text)).collect::<StringArray>()),
-                DataType::LargeUtf8 if a.as_string::<i64>().iter().any(zoned) => Arc::new(a.as_string::<i64>().iter().map(|s| s.map(local_text)).collect::<LargeStringArray>()),
-                DataType::Utf8View if a.as_string_view().iter().any(zoned) => Arc::new(a.as_string_view().iter().map(|s| s.map(local_text)).collect::<StringViewArray>()),
+        let other = |s: Option<&str>| s.map(|s| (s.len(), wall_text(s))).is_some_and(|(n, w)| matches!(w, Cow::Owned(_)) || w.len() != n);
+        each_text(&args.args[0], &|a: &ArrayRef| -> Result<ArrayRef> {
+            Ok(match a.data_type() {
+                DataType::Utf8 if a.as_string::<i32>().iter().any(other) => Arc::new(a.as_string::<i32>().iter().map(|s| s.map(wall_text)).collect::<StringArray>()),
+                DataType::LargeUtf8 if a.as_string::<i64>().iter().any(other) => Arc::new(a.as_string::<i64>().iter().map(|s| s.map(wall_text)).collect::<LargeStringArray>()),
+                DataType::Utf8View if a.as_string_view().iter().any(other) => Arc::new(a.as_string_view().iter().map(|s| s.map(wall_text)).collect::<StringViewArray>()),
                 _ => a.clone(),
-            }),
+            })
         })
     }
 }
@@ -889,16 +898,16 @@ pub fn register(ctx: &SessionContext) {
 /// adds round too. `arrow_cast(x, 'Int64')` becomes the cast it stands for here (the optimizer's
 /// simplifier would make it one later, past this rule). A list, a struct or a map cast to text is a cast of its
 /// `pondra_nested_text` (`listed`), and a text cast to a TIMESTAMP with no zone a cast of its `pondra_local_text`
-/// (`localized`), and a text cast to an INTERVAL a cast of its `pondra_interval_text` (`intervaled`), and a cast that keeps no
-/// order one of `pondra_unordered` (`unordered`).
+/// (`localized`), and a text cast to an INTERVAL a cast of its `pondra_interval_text` (`intervaled`), a list of texts cast to
+/// a list of either too (`texts_listed`), and a cast that keeps no order one of `pondra_unordered` (`unordered`).
 #[derive(Debug)]
 pub struct Rounds;
 
-/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, or to an INTERVAL, a text that names a
-/// zone to a DATE or a TIME, or to a type some values reach out of their order, or compares a map's literal key: what
+/// Whether an expression casts to an integer, to text, to a TIMESTAMP with no zone, to an INTERVAL or a list of times, a text
+/// that names a zone to a DATE or a TIME, or to a type some values reach out of their order, or compares a map's literal key: what
 /// `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e) || zoned_literal(e) || may_disorder(e)
+    to_integer(e).is_some() || to_text(e) || map_key(e) || to_local(e) || to_interval(e) || to_times(e) || zoned_literal(e) || may_disorder(e)
 }
 
 impl Looks for Rounds {
@@ -922,7 +931,7 @@ impl AnalyzerRule for Rounds {
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
             plan.map_expressions(|e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| unordered(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
+                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| texts_listed(e, &schema))?.transform_data(|e| unordered(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
@@ -1013,12 +1022,16 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if !value.get_type(schema).is_ok_and(|t| leaf_written(&t)) {
         return Ok(Transformed::no(e));
     }
-    let text = |v: Expr| Box::new(WHOLE[3].call(vec![v]));
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(text(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(text(*c.expr), c.field)),
+    Ok(Transformed::yes(recast(e, |v| WHOLE[3].call(vec![v]))))
+}
+
+/// `e`, a cast or a TRY_CAST, as the same cast of `f` of its value.
+pub(crate) fn recast(e: Expr, f: impl FnOnce(Expr) -> Expr) -> Expr {
+    match e {
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(f(*c.expr)), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(f(*c.expr)), c.field)),
         e => e,
-    }))
+    }
 }
 
 /// `e`, a text, without the zone it names (`local_text`): what a cast of it to a TIMESTAMP, or a DATE, reads as Postgres
@@ -1066,18 +1079,44 @@ fn localized(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             ScalarValue::Utf8View(_) => ScalarValue::Utf8View(Some(local.to_string())),
             _ => ScalarValue::Utf8(Some(local.to_string())),
         };
-        let literal = Box::new(Expr::Literal(cut(v), None));
-        return Ok(Transformed::yes(match e {
-            Expr::Cast(c) => Expr::Cast(Cast::new_from_field(literal, c.field)),
-            Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(literal, c.field)),
-            e => e,
-        }));
+        let literal = Expr::Literal(cut(v), None);
+        return Ok(Transformed::yes(recast(e, |_| literal)));
     }
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(local(*c.expr)), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(local(*c.expr)), c.field)),
-        e => e,
-    }))
+    Ok(Transformed::yes(recast(e, local)))
+}
+
+/// Is `e` a cast to a list of TIMESTAMPs, of TIMESTAMPTZs or of INTERVALs?
+fn to_times(e: &Expr) -> bool {
+    match e {
+        Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => {
+            nested(field.data_type()) && matches!(crate::zones::leaf(field.data_type()), DataType::Timestamp(..) | DataType::Interval(_))
+        }
+        _ => false,
+    }
+}
+
+/// What reads a text as a time is written before a cast of it: here, or by `zones::InZone`.
+const READ: [&str; 4] = ["pondra_local_text", "pondra_interval_text", "pondra_try_interval_text", crate::zones::SESSION_TEXT];
+
+/// A cast of a list of texts to a list of times (`ARRAY['2024-01-01 10:00']::timestamp[]`) as a cast of the list with each
+/// text read as a lone one's cast reads it: a TIMESTAMP's by `wall_text`, an INTERVAL's by `interval_text::canonical`, and a
+/// TIMESTAMPTZ's in UTC (in a session of another zone `InZone` has read it).
+fn texts_listed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let (value, field) = match &e {
+        Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) if to_times(&e) => (expr.as_ref(), field),
+        _ => return Ok(Transformed::no(e)),
+    };
+    if matches!(value, Expr::ScalarFunction(f) if READ.contains(&f.func.name())) {
+        return Ok(Transformed::no(e));
+    }
+    let to = value.get_type(schema).ok().and_then(|from| crate::zones::texts_to(&from, field.data_type()).cloned());
+    let reader = match to {
+        None => return Ok(Transformed::no(e)),
+        Some(DataType::Timestamp(_, None)) => WHOLE[4].clone(),
+        Some(DataType::Timestamp(..)) => Arc::new(crate::zones::texts_in_utc()),
+        Some(_) => WHOLE[if matches!(e, Expr::TryCast(_)) { 6 } else { 5 }].clone(),
+    };
+    Ok(Transformed::yes(recast(e, |v| reader.call(vec![v]))))
 }
 
 /// Is `e` a cast to an INTERVAL?
@@ -1101,12 +1140,7 @@ fn intervaled(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if !text || matches!(value, Expr::ScalarFunction(f) if matches!(f.func.name(), "pondra_interval_text" | "pondra_try_interval_text")) {
         return Ok(Transformed::no(e));
     }
-    let read = |v: Expr| Box::new(WHOLE[if lenient { 6 } else { 5 }].call(vec![v]));
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(read(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(read(*c.expr), c.field)),
-        e => e,
-    }))
+    Ok(Transformed::yes(recast(e, |v| WHOLE[if lenient { 6 } else { 5 }].call(vec![v]))))
 }
 
 /// Does a cast from `from` to `to` give values in another order than its own? DataFusion takes every cast between two types
@@ -1158,13 +1192,11 @@ fn unordered(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }
     let mark = |v: Expr| WHOLE[7].call(vec![v]);
     Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(mark(*c.expr)), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(mark(*c.expr)), c.field)),
         Expr::ScalarFunction(mut f) => {
             f.args[0] = mark(std::mem::take(&mut f.args[0]));
             Expr::ScalarFunction(f)
         }
-        e => e,
+        e => recast(e, mark),
     }))
 }
 
@@ -1227,12 +1259,7 @@ fn listed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if !value.get_type(schema).is_ok_and(|t| nested(&t)) {
         return Ok(Transformed::no(e));
     }
-    let text = |v: Expr| Box::new(WHOLE[2].call(vec![v]));
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(text(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(text(*c.expr), c.field)),
-        e => e,
-    }))
+    Ok(Transformed::yes(recast(e, |v| WHOLE[2].call(vec![v]))))
 }
 
 /// Is `e` a call of one of these functions: a value already cut, as `spark_sql('…')`'s casts arrive. Its
@@ -1254,12 +1281,10 @@ fn rounded(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if already_cut(value) || !value.get_type(schema).is_ok_and(|v| fractional(&v)) {
         return Ok(Transformed::no(e));
     }
-    let cut = |v: Expr| Box::new(WHOLE[0].call(vec![v]));
+    let cut = |v: Expr| WHOLE[0].call(vec![v]);
     Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(cut(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(cut(*c.expr), c.field)),
-        Expr::ScalarFunction(mut f) => Expr::Cast(Cast::new(cut(f.args.swap_remove(0)), t)), // (arrow_cast(x, 'Int64'))
-        e => e,
+        Expr::ScalarFunction(mut f) => Expr::Cast(Cast::new(Box::new(cut(f.args.swap_remove(0))), t)), // (arrow_cast(x, 'Int64'))
+        e => recast(e, cut),
     }))
 }
 
@@ -1605,6 +1630,38 @@ mod tests {
         assert_eq!((local_text("2026-01-31"), local_text("2026-01-31 soon"), local_text("soon")), ("2026-01-31", "2026-01-31 soon", "soon"), "no zone in any");
         for (text, local) in [("2026-01-31T10:11:12.5", "2026-01-31T10:11:12.5"), ("2026-01-31 10:11:12-05", "2026-01-31 10:11:12"), ("2026-01-31T10:11:12Z", "2026-01-31T10:11:12"), ("10:11:12+02", "10:11:12"), ("2026-01-31 +05", "2026-01-31")] {
             assert_eq!(local_text(text), local, "{text}");
+        }
+    }
+
+    /// A time's text with no seconds is one, a column's as a literal's; and a list's items are read as lone texts are, under a
+    /// cast and a TRY_CAST (Postgres 16.15's answers).
+    #[tokio::test]
+    async fn a_times_text_is_read_the_same_in_a_column_and_a_list() {
+        for (text, wall) in [
+            ("2024-01-01 10:00", "2024-01-01 10:00:00"),
+            ("2024-01-01T10:00+05", "2024-01-01T10:00:00"),
+            ("2024-01-01 10:00:07", "2024-01-01 10:00:07"),
+            ("2024-01-01 10:00:07.5 UTC", "2024-01-01 10:00:07.5"),
+            ("2024-01-01", "2024-01-01"),
+            ("soon: now", "soon: now"),
+            ("", ""),
+        ] {
+            assert_eq!(wall_text(text), wall, "{text}");
+        }
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (value, text) in [
+            ("CAST(x AS TIMESTAMP)", "2024-01-01 10:00:00"),
+            ("CAST(ARRAY['2024-01-01 10:00', '2024-01-02 11:30+05'] AS TIMESTAMP[])[2]", "2024-01-02 11:30:00"),
+            ("CAST(ARRAY[x, NULL] AS TIMESTAMP[])[1]", "2024-01-01 10:00:00"),
+            ("CAST(ARRAY['2024-01-01 10:00', '2024-01-02 11:30+05'] AS TIMESTAMPTZ[])[2]", "2024-01-02 06:30:00+00"),
+            ("CAST(ARRAY[x] AS TIMESTAMPTZ[])[1]", "2024-01-01 10:00:00+00"),
+            ("CAST(ARRAY['1 day', '03:04'] AS INTERVAL[])[2]", "03:04:00"),
+            ("CAST(ARRAY[ARRAY['1 day'], ARRAY['03:04']] AS INTERVAL[][])[2][1]", "03:04:00"),
+            ("coalesce(CAST(TRY_CAST(ARRAY['1 day', 'soon'] AS INTERVAL[])[2] AS VARCHAR), 'none')", "none"),
+        ] {
+            let sql = format!("SELECT CAST({value} AS VARCHAR) FROM (VALUES ('2024-01-01 10:00')) AS v(x)");
+            let batches = ctx.sql(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(array_value_to_string(batches[0].column(0), 0).unwrap(), text, "{sql}");
         }
     }
 
