@@ -90,7 +90,7 @@ fn unsorted(e: &Expr) -> Option<&datafusion::logical_expr::expr::AggregateFuncti
 fn plain(field: &FieldRef) -> bool {
     let t = field.data_type();
     field.metadata().get(crate::type_names::MARK).is_none_or(|m| m != "jsonb")
-        && (t.is_numeric() || t.is_string() || matches!(t, DataType::Boolean | DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(..)))
+        && (t.is_numeric() || t.is_string() || matches!(t, DataType::Boolean | DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) | DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(..)))
 }
 
 /// An aggregation with each such list sorted by a projection above it, under the name it had.
