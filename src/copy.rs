@@ -415,7 +415,7 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         let (given, names) = columns_of(lake, &p.query, positional, &cols, table, &p.url, &by.scope).await?;
         if names.is_empty() {
             // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it)
-            loaded.push(serde_json::json!({"file": p.url, "version": p.version, "rows": 0}));
+            loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": 0}));
             continue;
         }
         // A CSV's text and integer columns are read as the table's types, so the file is read again with them (none
@@ -441,7 +441,7 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
             Err(e) => return Err(refused_at(lake, &query, &p.url, p.dialect, e, &by.scope).await),
         };
         if let Some(rows) = out["rows"].as_u64() {
-            loaded.push(serde_json::json!({"file": p.url, "version": p.version, "rows": rows}));
+            loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": rows}));
         }
     }
     let rows: u64 = loaded.iter().map(|l| l["rows"].as_u64().unwrap_or(0)).sum();
@@ -502,7 +502,7 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
             (None, Source::Query(q)) => {
                 let lit = format!("'{}'", spec.urls[0].replace('\'', "''"));
                 ensure!(q.matches(&lit).count() == 1, "COPY INTO (SELECT …): the file reference {lit} must appear once, as written");
-                q.replacen(&lit, &format!("'{}'", url.replace('\'', "''")), 1)
+                q.replacen(&lit, &format!("'{}'", crate::ext_names::as_url(&url).replace('\'', "''")), 1)
             }
             (None, Source::Path(_)) => unreachable!("a path has its reader"),
         };
@@ -524,7 +524,7 @@ fn reader_query(format: &str, file: &str, reader: &BTreeMap<String, String>, typ
         true => String::new(),
         false => format!(", types => {{{}}}", types.iter().map(|(c, t)| format!("'{}': '{t}'", c.replace('\'', "''"))).collect::<Vec<_>>().join(", ")),
     };
-    format!("SELECT * FROM read_{format}('{}'{args}{types})", file.replace('\'', "''"))
+    format!("SELECT * FROM read_{format}('{}'{args}{types})", crate::ext_names::as_url(file).replace('\'', "''"))
 }
 
 /// The type a CSV column is read as, when its table column is text or an integer: the table's type as SQL spells it, so
@@ -538,6 +538,9 @@ fn read_as(table_type: &str, inferred: &DataType) -> Option<String> {
     };
     (*inferred != want).then_some(spelled)
 }
+
+/// A loaded file as a person reads it: the lake's own by its place in the lake (`files/d/a.csv`), another by its URL.
+fn shown_file(lake: &Lake, url: &str) -> String { lake.inside(url).filter(|p| p.starts_with("files/")).unwrap_or_else(|| url.to_string()) }
 
 /// The columns a CSV file is read again with (`reader_query`'s `types`), by the file's own names: each whose table column
 /// `read_as` says to read as another type.
@@ -605,8 +608,8 @@ async fn refused_at(lake: &Lake, query: &str, file: &str, dialect: Option<Dialec
         None => None,
     };
     let place = match line {
-        Some(line) => format!("{file}, line {line}"),
-        None => file.to_string(),
+        Some(line) => format!("{}, line {line}", shown_file(lake, file)),
+        None => shown_file(lake, file),
     };
     match crate::casts::parse_refusal_in(&text, &place) {
         Some(refusal) => anyhow::Error::from(refusal),
@@ -622,7 +625,7 @@ async fn line_of(lake: &Lake, file: &str, dialect: Dialect, column: usize, value
     if value.is_empty() {
         return None; // (an empty value is read as null, never refused)
     }
-    let (store, path) = crate::ext::store(lake, file, scope).await.ok()?;
+    let (store, path) = crate::ext::store(lake, &crate::ext_names::as_url(file), scope).await.ok()?;
     let mut chunks = object_store_df::ObjectStoreExt::get(&store, &path).await.ok()?.into_stream();
     let mut cells = Cells::new(dialect, column, value);
     let (mut head, mut checked) = (Vec::new(), false);
@@ -882,12 +885,12 @@ async fn columns_of(lake: &Lake, query: &str, positional: bool, cols: &[String],
     let df = crate::engine::sql(&crate::query::session_for(lake, query, "", None, scope).await?, query).await?;
     let given: Vec<(String, DataType)> = df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
     if positional {
-        ensure!(given.len() <= cols.len(), "{url} has {} columns, {table} has {}", given.len(), cols.len());
+        ensure!(given.len() <= cols.len(), "{} has {} columns, {table} has {}", shown_file(lake, url), given.len(), cols.len());
         let names = cols[..given.len()].to_vec();
         return Ok((given, names));
     }
     if let Some((c, _)) = given.iter().find(|(c, _)| !cols.contains(c)) {
-        bail!("{table} has no column {c} (in {url}): COPY INTO {table} FROM (SELECT … FROM '…') to choose the columns, or ALTER TABLE {table} ADD COLUMN {c} …");
+        bail!("{table} has no column {c} (in {}): COPY INTO {table} FROM (SELECT … FROM '…') to choose the columns, or ALTER TABLE {table} ADD COLUMN {c} …", shown_file(lake, url));
     }
     let names: Vec<String> = given.iter().map(|(c, _)| c.clone()).collect();
     Ok((given, names))
@@ -971,7 +974,7 @@ pub async fn tables(lake: &Lake, text: &str, scope: &crate::rights::Scope) -> Re
             }
             schema.push(s.clone());
             table.push(t.clone());
-            file.push(e.file.clone());
+            file.push(shown_file(lake, &e.file));
             version.push(e.version.clone());
             rows.push(e.rows);
             at.push(e.at as i64);

@@ -964,6 +964,16 @@ def loads():
         and typed == [{"zip": "007"}, {"zip": "02134"}]
         and "nope" in nope and "zip, n" in nope and "struct" in as_list)
 
+    # Check 16: a client over the network loads a file of the lake's own (PUT /files/…), named by its place in the lake, never by the server's folder
+    for name, text in (("a", "id,amount\n9,90\n"), ("b", "id,nope\n9,90\n")):
+        call(A.port, "PUT", f"/files/dl/{name}.csv", text.encode(), headers={"Authorization": boss_auth})
+    run("CREATE TABLE owned (id INT, amount INT)")
+    own, no = as_user(boss_auth, "COPY INTO owned FROM 'dl/a.csv'"), as_user(boss_auth, "COPY INTO owned FROM 'dl/b.csv'")
+    checks["16. a client loads the lake's own file: its row, the file as files/dl/a.csv in the answer and in pondra.loads; a refusal names no folder of the server's"] = (
+        isinstance(own, dict) and own["rows"] == 1 and own["loaded"][0]["file"] == "files/dl/a.csv"
+        and as_user(boss_auth, "SELECT file FROM pondra.loads WHERE name = 'owned'") == [{"file": "files/dl/a.csv"}]
+        and "files/dl/b.csv" in str(no) and str(lake) not in str(no))
+
     # Check 8: a node that keeps records for two seconds (PONDRA_LOAD_RETENTION_SECS, read once): past
     # it, a load's record goes, and its old file (last changed before the window) isn't loaded again
     lake8 = new_lake()

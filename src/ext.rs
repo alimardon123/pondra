@@ -380,6 +380,7 @@ pub async fn check(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Re
 /// through `files/%2E%2E/` would reach past the grants on the lake's tables.
 fn own_file(lake: &Lake, u: &str) -> bool {
     let area = format!("{}/files/", lake.url.trim_end_matches('/'));
+    let u = if area.starts_with('/') { u.strip_prefix("file://").unwrap_or(u) } else { u }; // (a local lake's URL is a bare path; a file listed in it, as COPY INTO reads it again, is `file:///…`)
     u.starts_with(&area) && !crate::lake_files::leaves(&u[area.len()..])
 }
 
@@ -2412,6 +2413,9 @@ mod tests {
         let files = format!("{}/files", lake.url.trim_end_matches('/'));
         assert!(own_file(&lake, &format!("{files}/orders.csv")));
         assert!(!own_file(&lake, &format!("{files}/%2E%2E/catalog")), "an escaped .. reaches past files/");
+        assert!(own_file(&lake, &format!("file://{files}/orders.csv")), "a file listed in the lake, as COPY INTO reads it, is the lake's too");
+        assert!(!own_file(&lake, &format!("file://{files}/%2E%2E/catalog")));
+        assert!(!own_file(&lake, "file:///elsewhere/files/x"));
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
