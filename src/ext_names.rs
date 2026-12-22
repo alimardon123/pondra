@@ -586,7 +586,8 @@ pub async fn schema_of(state: &SessionState, spec: &Spec, found: &[Found]) -> Re
     let store = found.first().context("no files")?.store.clone();
     let first: Vec<ObjectMeta> = found.iter().take(if spec.format == "parquet" { usize::MAX } else { 16 }).map(|f| f.object.clone()).collect();
     let schema = inferred(format.as_ref(), state, &store, &first).await.with_context(|| format!("reading {}", spec.urls.join(", ")))?;
-    Ok(if matches!(spec.format.as_str(), "csv" | "json") { blanks_as_text(schema) } else { schema })
+    // (Parquet and Arrow files say their columns' types; every other format's are guessed from a sample, an extension's too)
+    Ok(if matches!(spec.format.as_str(), "parquet" | "arrow") { schema } else { blanks_as_text(schema) })
 }
 
 /// A column the sample found only blanks or nulls in, as text: Arrow's CSV reader gives NULL for every value of a `Null` column,

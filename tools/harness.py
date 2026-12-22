@@ -26513,6 +26513,7 @@ def formats():
             ("booleans and negative numbers", b"id,ok,n\n1,true,-5\n2,false,-0.25\n", {}),
             ("unicode", "id,word\n1,café\n2,東京\n3,hi 🎉\n".encode("utf-8"), {}),
             ("header only", b"id,name\n", {}),
+            ("a column blank for its first 1,100 rows", ("id,note\n" + "\n".join(f"{k}," + ("late" if k > 1100 else "") for k in range(1, 1201)) + "\n").encode(), {}),
             ("one column", b"x\n1\n2\n3\n", {}),
             ("fifty columns", (",".join(f"c{c}" for c in range(50)) + "\n" +
                                "\n".join(",".join(str(r * 50 + c) for c in range(50)) for r in range(5)) + "\n").encode(), {}),

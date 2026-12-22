@@ -68,7 +68,8 @@ removes or changes one of these fails.
   and each answers the groups' new states. One call a batch, never one a row or a group.
 - **How a file format is called:** a host makes an instance for each file it reads or writes and drops it after.
   `infer(format, head, options)` answers the columns as JSON (`[{"name", "type"}]`) from the file's first 1 MiB (the whole
-  file when it is smaller); `read-chunk(handle, bytes, last)` is given the file's bytes in order, in pieces, and answers
+  file when it is smaller), one it finds no value for as `Null`, which the read is then asked to give as text;
+  `read-chunk(handle, bytes, last)` is given the file's bytes in order, in pieces, and answers
   the rows they complete as Arrow IPC stream bytes, keeping a row a piece cuts until the next; `write-batch` answers the
   bytes that write a batch, and `write-finish` the file's last bytes. `options` are the caller's, a JSON object of strings.
 - **What `statement` answers:** `{"sql": […]}`, run in order as the caller; `{"put": {"kind", "name", "definition"}}`; or
