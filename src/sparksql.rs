@@ -751,7 +751,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
             Some(expr(&format!("(({l}) XOR ({r}))"))?)
         }
         Expr::RLike { negated, expr: x, pattern, .. } => {
-            Some(expr(&format!("{}regexp_like({}, {})", if *negated { "NOT " } else { "" }, crate::text::print(&**x), crate::text::print(&**pattern)))?)
+            Some(expr(&format!("{}regexp_like({}, {}, 'p')", if *negated { "NOT " } else { "" }, crate::text::print(&**x), crate::text::print(&**pattern)))?)
         }
         // (Spark's `a[i]`: an array's element from 0, an error past its end, or a map's value at the key: `spark_subscript`;
         // a struct's field by its name in quotes, `s['f']`, stays as it is)
@@ -1724,7 +1724,7 @@ mod tests {
     fn raw_strings_have_no_escapes() {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
         assert_eq!(q(r#"SELECT r'\d' AS d, R'(\d+)-(\d+)' AS e, r"it's" AS f FROM t"#), r#"SELECT '\d' AS d, '(\d+)-(\d+)' AS e, 'it''s' AS f FROM t"#);
-        assert_eq!(q(r#"SELECT s RLIKE r'(\d+)-(\d+)' AS m FROM t"#), r#"SELECT regexp_like(s, '(\d+)-(\d+)') AS m FROM t"#);
+        assert_eq!(q(r#"SELECT s RLIKE r'(\d+)-(\d+)' AS m FROM t"#), r#"SELECT regexp_like(s, '(\d+)-(\d+)', 'p') AS m FROM t"#);
         assert_eq!(q("SELECT 'a r' AS s, 'x' AS t FROM bar"), "SELECT 'a r' AS s, 'x' AS t FROM bar");
         assert_eq!(q("SELECT 'it''s r' AS s FROM t"), "SELECT 'it''s r' AS s FROM t");
     }

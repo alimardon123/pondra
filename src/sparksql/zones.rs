@@ -568,13 +568,13 @@ fn own_zone(plan: &LogicalPlan) -> Result<Option<String>> {
 
 /// `plan`'s casts in `zone`, a query in it in its own (`scoped`).
 fn read_in(plan: LogicalPlan, zone: Option<&str>) -> Result<datafusion::common::tree_node::Transformed<LogicalPlan>> {
-    use datafusion::common::tree_node::{Transformed, TreeNode};
-    plan.map_children(|input| match input {
+    use datafusion::common::tree_node::Transformed;
+    crate::optimize::inputs_mapped(plan, &mut |input| match input {
         LogicalPlan::SubqueryAlias(_) => scoped(input, zone),
         _ => read_in(input, zone),
     })?
     .transform_data(|p| {
-        p.map_subqueries(|q| match q {
+        crate::optimize::subqueries_mapped(p, &mut |q| match q {
             LogicalPlan::Subquery(mut s) => {
                 let read = scoped(s.subquery.as_ref().clone(), zone)?; // (its inputs shared: a clone is shallow)
                 Ok(read.update_data(|p| {
@@ -588,9 +588,9 @@ fn read_in(plan: LogicalPlan, zone: Option<&str>) -> Result<datafusion::common::
     .transform_data(|p| {
         let schema = datafusion::logical_expr::utils::merge_schema(&p.inputs());
         let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&p);
-        p.map_expressions(|e| {
+        crate::optimize::exprs_mapped(p, &mut |e| {
             let name = names.save(&e);
-            let e = e.transform_up(|e| read_in_zone(e, &schema, zone))?;
+            let e = crate::optimize::expr_up(e, &mut |e| read_in_zone(e, &schema, zone))?;
             Ok(e.update_data(|e| name.restore(e)))
         })
     })
