@@ -14630,6 +14630,26 @@ def users():
     checks["a REVOKE in the middle of a Flight DoPut stops it at its next batch (42P01), a DROP USER ends it (28000), and the batches before stay written"] = \
         put_said["revoked"][0] == 1 and "no table flown" in str(put_said["revoked"][1]) and put_said["dropped"][0] == 1 \
         and "signed out" in str(put_said["dropped"][1]) and put_said["rows"] == [{"n": 2}] or put_said
+    # A row door's refusal of a broken constraint says what SQL's does (`Scope::told`): to one who may not read the column it is
+    # over, its name and no more, whether the node that took the rows found it (a CHECK) or the log did (a UNIQUE)
+    for q in ["CREATE TABLE hushed (a BIGINT, hush BIGINT, CONSTRAINT capped CHECK (hush < 900), CONSTRAINT once UNIQUE (hush))", "INSERT INTO hushed VALUES (1, 5)",
+              "GRANT INSERT ON hushed TO bob", "GRANT SELECT (a) ON hushed TO bob"]:
+        as_(A.port, boss, q)
+    def put_hushed(who, hush):
+        rows = pa.record_batch([pa.array([2], pa.int64()), pa.array([hush], pa.int64())], names=["a", "hush"])
+        w, r = fl.FlightClient(f"grpc://127.0.0.1:{A.port + 30}").do_put(fl.FlightDescriptor.for_path("hushed"), rows.schema, options=fl.FlightCallOptions(headers=[(b"authorization", who.encode())]))
+        said = "taken"
+        for step in (lambda: w.write_batch(rows), w.done_writing, r.read, w.close):
+            try:
+                step()
+            except (fl.FlightError, pa.ArrowException) as e:
+                said = str(e) if said == "taken" else said
+        return said
+    hushed = {f"{door} {name} {who}": str(ask(auth, hush)) for who, auth in (("bob", bob), ("boss", boss)) for name, hush in (("capped", 999), ("once", 5))
+              for door, ask in (("append", lambda auth, hush: as_(A.port, auth, json.dumps({"a": 2, "hush": hush}), path="/append/hushed")), ("flight", put_hushed))}
+    shown_info["hushed"] = hushed
+    checks["a row door (/append, Flight's DoPut) names a broken constraint to one who may not read its column, and not the column; to an admin all of it"] = \
+        all(f'"{k.split()[1]}"' in v and ("hush" in v.replace("hushed", "")) == k.endswith("boss") for k, v in hushed.items()) or hushed
     # (signed in again as at every door, `signin::again`, step 7 piece 5: once its sign-in is stale, a credential that signed
     # in once is no guess. Its refusal is audited once, "sign in again", not also as a wrong sign-in counted and paused)
     flo_log = lambda: as_(A.port, boss, "SELECT statement FROM pondra.audit WHERE \"user\" = 'flo' AND door = 'flight' AND outcome = 'refused' AND statement LIKE 'sign in%' ORDER BY at")  # (not the batch it refused)
