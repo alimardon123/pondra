@@ -92,9 +92,21 @@ async fn refuse_kept(lake: &Lake, table: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuses a table that keeps a GROUP BY view's partial groups (`TableMeta::merge` or `finish`), asked by the view's own
+/// name: its groups change as rows arrive, so there are no new rows of it to follow. A table of a view's own (`v$held`,
+/// `v_final`) has no View record under its name, so it stays followed.
+pub(crate) async fn refuse_grouped(lake: &Lake, table: &str) -> anyhow::Result<()> {
+    let grouped = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(table)).await?.is_some_and(|m| !m.merge.is_empty() || m.finish.is_some());
+    if grouped && lake.cat.get::<crate::views::View>(&crate::views::view_key(table)).await?.is_some() {
+        return Err(crate::codes::coded("0A000", format!("{table} is a GROUP BY view: its groups change as rows arrive, so there are no new rows of it to follow: `/live?sql=SELECT …` sends its answer again as it changes")));
+    }
+    Ok(())
+}
+
 /// The rows of `table` committed after `after`, up to and with `upto`, as `kind` reads them.
 pub async fn read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind) -> anyhow::Result<Vec<RecordBatch>> {
     refuse_kept(lake, table).await?;
+    refuse_grouped(lake, table).await?;
     match kind {
         Kind::Rows => crate::query::tail(lake, table, after, Some(upto), false).await,
         Kind::Changes => crate::change::feed(lake, table, after, Some(upto)).await,
@@ -258,7 +270,7 @@ pub fn steps(lake: Arc<Lake>, table: String, after: u64, kind: Kind) -> impl Str
     futures::stream::unfold(Some((lake, hwm, after, table, Held::default())), move |state| async move {
         // (`_took`: the step this follower took last, held for the followers still to take it until it takes its next)
         let (lake, mut hwm, mut after, table, _took) = state?;
-        if let Err(e) = refuse_kept(&lake, &table).await {
+        if let Err(e) = refuse_kept(&lake, &table).await.and(refuse_grouped(&lake, &table).await) {
             return Some((Err(e), None));
         }
         loop {
@@ -291,6 +303,7 @@ pub fn rows(lake: Arc<Lake>, table: String, after: u64, kind: Kind) -> impl Stre
 /// from its position (MCP's `changes`).
 pub async fn some(lake: &Lake, table: &str, after: Option<u64>, kind: Kind, about: usize) -> anyhow::Result<(Vec<RecordBatch>, u64)> {
     refuse_kept(lake, table).await?;
+    refuse_grouped(lake, table).await?;
     let now = lake.visible();
     let (mut at, mut step, mut got) = (after.unwrap_or(now).min(now), 16, vec![]);
     while at < now && got.iter().map(RecordBatch::num_rows).sum::<usize>() < about {

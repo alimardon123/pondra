@@ -17,7 +17,7 @@
                                                           leader none hears but that answers its bell; a
                                                           real failure must still be taken over
 """
-import argparse, http.client, json, os, random, subprocess, sys, tempfile, threading, time
+import argparse, http.client, json, os, random, subprocess, sys, tempfile, threading, time, urllib.parse
 from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
@@ -294,16 +294,18 @@ def latency():
     time.sleep(1)
     sent, got, ack, stop = {}, {}, [], threading.Event()
 
-    def watcher():  # one long-lived HTTP response, NDJSON pushed as rows commit
+    def watcher():  # one long-lived HTTP response: /live sends the view's answer again as it changes (a GROUP BY view has no rows to watch)
         c = http.client.HTTPConnection("127.0.0.1", nodes[2].port, timeout=A.secs + 30)
-        c.request("GET", "/watch/totals")
+        c.request("GET", "/live?sql=" + urllib.parse.quote("SELECT user, total, n FROM totals"))
         r = c.getresponse()
         while not stop.is_set():
             line = r.readline()
             if not line:
                 break
-            u = json.loads(line)["user"]
-            got.setdefault(u, time.time())
+            if not line.strip():  # (a line now and then with nothing in it: the connection is kept open)
+                continue
+            for row in json.loads(line).get("rows", []):
+                got.setdefault(row["user"], time.time())
 
     def load(k):  # background producers: 5,000-row batches as fast as acks come back
         seq = 0

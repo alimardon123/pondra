@@ -107,6 +107,7 @@ mod node {
         if let Some(f) = meta.kept_by() {
             return Err(TableMeta::kept_elsewhere(t, f, "its changes aren't in Pondra's log, so changes() can't read them"));
         }
+        crate::follow::refuse_grouped(lake, &local).await?; // (a GROUP BY view's partial rows: no changes of them to read)
         Ok(Arc::new(Feed { lake: Arc::downgrade(&lake.arc()), table: local, upto, schema: shape(&meta)? }))
     }
 
