@@ -15360,6 +15360,10 @@ mod tests {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE idle (a BIGINT)").await.unwrap(); // (its mark stays before what follows)
+            // (one of its name dropped before it, and kept: its rows are in files, so it needs no log, though its mark stays too)
+            run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1)").await.unwrap();
+            run_sql(&app, &node, "DROP TABLE t").await.unwrap();
             crate::write::create_table(&app.lake, "t", r#"{"columns": [["a", "Int64"], ["s", "Utf8"]]}"#).await.unwrap();
             // (two segments with their rows in objects: past what one holds inline)
             let wide = |n: i64| format!("INSERT INTO t VALUES {}", (0..n).map(|i| format!("({i}, '{}')", uuid::Uuid::new_v4().simple().to_string().repeat(8))).collect::<Vec<_>>().join(", "));
@@ -15367,7 +15371,7 @@ mod tests {
             app.tier_all(0).await.unwrap();
             run_sql(&app, &node, &wide(400)).await.unwrap();
             let log = app.lake.cat.segments(&crate::store::seg_key(1), "s0").await.unwrap();
-            let of_t: Vec<String> = log.iter().filter(|(_, s)| s.parts.contains_key("t")).map(|(_, s)| s.path.clone()).collect();
+            let of_t: Vec<String> = log.iter().filter(|(_, s)| s.parts.contains_key("t") && !s.path.is_empty()).map(|(_, s)| s.path.clone()).collect();
             let [tiered, waiting] = of_t.try_into().unwrap();
             assert!(!tiered.is_empty() && !waiting.is_empty(), "their rows are in objects");
             let gone = async |path: &str| object_store::ObjectStoreExt::delete(&app.lake.store, &object_store::path::Path::from(path)).await.unwrap();

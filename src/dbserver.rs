@@ -111,6 +111,7 @@ struct Server {
     kafka: Option<String>, // (the Kafka address clients are told, if the server serves Kafka: each database's node is given it)
     nodes: Mutex<HashMap<String, Node>>,
     starting: Mutex<()>, // (one database's node started at a time: two requests don't start two)
+    leaving: std::sync::Mutex<std::collections::HashSet<String>>, // (the databases being dropped or undropped now: `leave`)
     tasks: crate::spawns::Tasks, // (the server's own loops and connections, ended as it stops; a database's node has its own)
 }
 
@@ -193,6 +194,9 @@ impl Server {
         if let Some(n) = gone {
             n.close().await;
         }
+        if self.leaving.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(name) {
+            return Err(being_dropped(name)); // (looked at with `starting` held, as `leave` adds it: no node starts once it is there)
+        }
         let dir = place(&self.folder, name);
         if let Some(k) = crate::undrop::lake_kept(&dir, None).await? {
             bail!("database \"{name}\" does not exist: it was dropped, and is kept until {} (UNDROP DATABASE {name} brings it back)", crate::undrop::when(k.until()));
@@ -248,14 +252,12 @@ impl Server {
     /// process leads that lake.
     async fn drop_db(&self, name: &str, if_exists: bool, purge: bool, by: &str) -> Result<Value> {
         crate::ddl::check(name)?;
+        let _leaves = self.leave(name).await?;
         let dir = place(&self.folder, name);
         if !is_lake(&dir).await? || crate::undrop::lake_kept(&dir, None).await?.is_some() {
             anyhow::ensure!(if_exists, "database \"{name}\" does not exist");
             return Ok(j!({"database": name, "dropped": false}));
         }
-        // (no node of it starts until it is gone or marked so: a client that kept asking had it led again as its node ended,
-        // and the drop was refused, however often it was asked: 12-22 hunt G3)
-        let _none_starts = self.starting.lock().await;
         let running = self.nodes.lock().await.remove(name);
         if let Some(n) = running {
             n.close().await;
@@ -268,10 +270,22 @@ impl Server {
         Ok(j!({"database": name, "dropped": true, "kept_until": kept.until()}))
     }
 
+    /// Database `name` held while it is dropped, or undropped: no node of it starts, and no other DROP or UNDROP of it runs,
+    /// until this is let go. A client that kept asking for it had it led again as its node ended, and the drop was refused,
+    /// however often it was asked (12-22 hunt G3). The others start and stop as ever: a big one's PURGE takes minutes.
+    async fn leave(&self, name: &str) -> Result<Leaves<'_>> {
+        let _one = self.starting.lock().await; // (a start of it under way ends first)
+        match self.leaving.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_string()) {
+            true => Ok(Leaves(self, name.to_string())),
+            false => Err(being_dropped(name)),
+        }
+    }
+
     /// `UNDROP DATABASE name`: the mark taken off its folder, a database again as it was dropped; its node starts as
     /// the next request for it comes.
     async fn undrop_db(&self, name: &str) -> Result<Value> {
         crate::ddl::check(name)?;
+        let _leaves = self.leave(name).await?;
         let dir = place(&self.folder, name);
         if crate::undrop::lake_kept(&dir, None).await?.is_none() {
             return Err(crate::codes::coded("3D000", format!("no dropped database {name} is kept (pondra.dropped lists those that are)")));
@@ -280,6 +294,16 @@ impl Server {
         Ok(j!({"database": name, "undropped": true, "dir": dir}))
     }
 }
+
+/// A database being dropped or undropped (`Server::leave`).
+struct Leaves<'a>(&'a Server, String);
+
+impl Drop for Leaves<'_> {
+    fn drop(&mut self) { self.0.leaving.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.1); }
+}
+
+/// What a request for a database is told while it is dropped, or undropped (`object_in_use`).
+fn being_dropped(name: &str) -> anyhow::Error { crate::codes::coded("55006", format!("database \"{name}\" is being dropped, or brought back: ask again in a moment")) }
 
 /// How many of a database's rows aren't tiered yet, as its `/stats` says (asked in this process, from this machine).
 async fn untiered_rows(router: axum::Router) -> u64 {
@@ -303,7 +327,7 @@ pub async fn serve(folder: String, addr: String, pg: Option<String>, flight: Opt
         }
     };
     let tasks = crate::spawns::Tasks::new(crate::node::native(false).life.clone()); // (a panic in a loop of its own stops the process, as a node's)
-    let server: Shared = Arc::new(Server { folder: folder.clone(), addr: addr.clone(), default, start, auth, kafka: kafka_at, nodes: Default::default(), starting: Default::default(), tasks });
+    let server: Shared = Arc::new(Server { folder: folder.clone(), addr: addr.clone(), default, start, auth, kafka: kafka_at, nodes: Default::default(), starting: Default::default(), leaving: Default::default(), tasks });
     let s = server.clone();
     server.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         for round in 0u64.. {

@@ -290,9 +290,6 @@ async fn take_led(lake: &Lake, t: Take, term: u64) -> Result<Value> {
     take(lake, t).await
 }
 
-/// What a restore into a place with a lake is refused with (Postgres's duplicate_database).
-const TAKEN: &str = "42P04";
-
 /// `RESTORE DATABASE name FROM 'url' [AT (TIMESTAMP => …)]` and `pondra restore`: a new lake at
 /// `to`, made by its own leader from the backup's run. Only read from the backup: a backup on
 /// storage that this machine may only read can be restored.
@@ -304,11 +301,10 @@ pub async fn restore(from: &str, to: &str, at: Option<u64>, node: &std::sync::Ar
     ensure!(empty(&to, reaches).await?, "{to} holds other things: restore into a new place (or an empty folder)");
     let take = Take { source: from, pin: String::new(), retention_days: None, restore: true, at, fresh: true }; // (checked empty above)
     let out = Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take), None), node)).await;
-    // (nothing half made stays, but for what another restore into this place made first: 12-22 hunt G5)
-    if out.as_ref().is_err_and(|e| crate::codes::of(e) != TAKEN) {
-        let _ = crate::ddl::delete_lake(&to, reaches).await;
+    match out {
+        Err(e) => Err(crate::ddl::unmade(&to, reaches, e).await.0),
+        made => made,
     }
-    out
 }
 
 /// What a restore copies from a run's catalog: all but the keys a lake keeps of its own. `take` never puts
@@ -366,11 +362,10 @@ pub(crate) fn sent(d: &Ddl) -> Result<()> {
 /// The backup's (or the restored lake's) leader: take the run.
 pub async fn take(lake: &Lake, t: Take) -> Result<Value> {
     let mine = lake.cat.scan_raw("", "\x7f").await?;
-    let tables = mine.keys().any(|k| k.starts_with("t/"));
     let kept: Option<Backup> = mine.get(KEY).map(|v| serde_json::from_slice(v)).transpose()?;
     if t.restore {
-        if tables || kept.is_some() {
-            return Err(crate::codes::coded(TAKEN, format!("a lake is at {} already: restore into a new place", lake.url)));
+        if kept.is_some() || !mine.keys().all(|k| own(k)) {
+            return Err(crate::codes::coded(crate::ddl::TAKEN, format!("a lake is at {} already: restore into a new place", lake.url)));
         }
         return restore_into(lake, &t).await;
     }
@@ -531,7 +526,7 @@ async fn paths(lake: &Lake, cat: &BTreeMap<String, Bytes>) -> Result<BTreeMap<St
             out.insert(p, w);
         }
     }
-    let marks = marks(&all);
+    let marks = marks(cat)?;
     for (k, v) in cat.range("s/".to_string().."s0".to_string()) {
         let seg: Segment = serde_json::from_slice(v).with_context(|| k.clone())?;
         segment_objects(&seg, crate::log::holds_rows(&seg, k[2..].parse()?, |t| marks.get(t).copied()), &mut out);
@@ -539,14 +534,11 @@ async fn paths(lake: &Lake, cat: &BTreeMap<String, Bytes>) -> Result<BTreeMap<St
     Ok(out)
 }
 
-/// How far each table is tiered: its log's rows after that are in no file yet (`log::holds_rows`). A name twice, a table made
-/// again after a drop kept to be undropped, counts from the older.
-fn marks(tables: &[(String, TableMeta)]) -> BTreeMap<&str, u64> {
-    let mut out = BTreeMap::new();
-    for (name, m) in tables {
-        out.entry(name.as_str()).and_modify(|at: &mut u64| *at = m.tiered.min(*at)).or_insert(m.tiered);
-    }
-    out
+/// How far each live table is tiered: its log's rows after that are in no file yet (`log::holds_rows`). One dropped and kept
+/// to be undropped has its rows in files (`ddl::to_files`), and holds no log back (`tier::expire`).
+fn marks(cat: &BTreeMap<String, Bytes>) -> Result<BTreeMap<&str, u64>> {
+    let live = cat.range("t/".to_string().."t0".to_string());
+    live.map(|(k, v)| Ok((&k[2..], serde_json::from_slice::<TableMeta>(v).with_context(|| k.clone())?.tiered))).collect()
 }
 
 /// Every table entry of a catalog, by its name: the live ones, and those kept to be undropped (and their `$deleted`).
@@ -647,8 +639,7 @@ async fn placed(source: &Lake, snap: &BTreeMap<String, Bytes>, target: &Store) -
             (e.1.needed, e.1.log, e.1.bytes) = (e.1.needed | w.needed, e.1.log | w.log, e.1.bytes.max(w.bytes)); // (a table's file a log segment names too)
         }
     };
-    let all = tables(snap)?;
-    let marks = marks(&all);
+    let marks = marks(snap)?;
     for (k, v) in snap {
         if own(k) {
             continue;

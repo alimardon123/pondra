@@ -339,8 +339,12 @@ pub async fn keep_lake(dir: &str, by: &str, reaches: Option<&crate::reaches::Rea
     Ok(kept)
 }
 
-/// `UNDROP DATABASE`: the mark taken off the lake at `dir`, a database again as it was.
+/// `UNDROP DATABASE`: the mark taken off the lake at `dir`, a database again as it was. Refused once its time is up: whoever
+/// sweeps may be deleting it by then (`let_go_if_due`), and half of it would come back.
 pub async fn unkeep_lake(dir: &str, reaches: Option<&crate::reaches::Reaches>) -> Result<()> {
+    if let Some(k) = lake_kept(dir, reaches).await?.filter(|k| crate::log::now_ms() >= k.until()) {
+        return Err(crate::codes::coded("3D000", format!("the dropped database at {dir} was kept until {}: it is being let go", when(k.until()))));
+    }
     crate::store::open_store(dir, reaches)?.1.delete(&mark()).await.with_context(|| format!("taking {dir}'s drop back"))?;
     Ok(())
 }
@@ -356,12 +360,16 @@ pub async fn lakes_kept(folder: &str, reaches: Option<&crate::reaches::Reaches>)
     Ok(out)
 }
 
+/// How long after its time a dropped database is deleted (`let_go_if_due`), in ms.
+const LET_GO_AFTER: u64 = 60_000;
+
 /// The dropped lake at `dir` deleted if its time is up at `now`, and whether it was. Its mark is read here, just before: a
 /// sweep that listed the marks and then deleted each lake in turn, minutes for a big one, deleted a database undropped, or
-/// dropped with PURGE and made again, in between (12-22 hunt G2).
+/// dropped with PURGE and made again, in between (12-22 hunt G2). A minute after its time, so that an UNDROP asked for before
+/// it (`unkeep_lake`) has long taken the mark off, on a machine whose clock is a little behind too.
 pub async fn let_go_if_due(dir: &str, now: u64, reaches: Option<&crate::reaches::Reaches>) -> Result<bool> {
     match lake_kept(dir, reaches).await? {
-        Some(k) if now >= k.until() => crate::ddl::delete_lake(dir, reaches).await.map(|_| true),
+        Some(k) if now >= k.until().saturating_add(LET_GO_AFTER) => crate::ddl::delete_lake(dir, reaches).await.map(|_| true),
         _ => Ok(false),
     }
 }
@@ -676,7 +684,7 @@ mod tests {
         let out = run(&home, "UNDROP DATABASE b").await.unwrap();
         assert_eq!(out["undropped"], true, "{out}");
         assert_eq!(lake_kept(&at("b"), None).await.unwrap(), None);
-        assert!(!let_go_if_due(&at("b"), kept.until(), None).await.unwrap(), "undropped since a sweep listed it: a database again");
+        assert!(!let_go_if_due(&at("b"), kept.until() + LET_GO_AFTER, None).await.unwrap(), "undropped since a sweep listed it: a database again");
         let back = home.attached.read().unwrap().iter().find(|(n, _)| n == "b").map(|(_, l)| l.clone()).expect("attached again");
         assert!(back.cat.get::<Value>(&crate::store::table_key("t")).await.unwrap().is_some(), "with its tables");
         let again = format!("{:#}", run(&home, "UNDROP DATABASE b").await.unwrap_err());
@@ -690,7 +698,13 @@ mod tests {
         let d = Lake::open(&at("d"), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
         d.cat.close().await.unwrap();
         let kept = keep_lake(&at("d"), "carol", None).await.unwrap();
-        assert_eq!(sweep_lakes(folder.to_str().unwrap(), kept.until()).await, ["d"]);
+        assert!(sweep_lakes(folder.to_str().unwrap(), kept.until()).await.is_empty(), "an UNDROP asked for a moment before may be at it");
+        let over = KeptLake { at_ms: 1, ..kept.clone() };
+        std::fs::write(folder.join("d").join(LAKE_MARK), serde_json::to_vec(&over).unwrap()).unwrap();
+        let late = unkeep_lake(&at("d"), None).await.unwrap_err();
+        assert_eq!(crate::codes::of(&late), "3D000", "{late:#}: a sweep may be deleting it");
+        assert_eq!(lake_kept(&at("d"), None).await.unwrap(), Some(over));
+        assert_eq!(sweep_lakes(folder.to_str().unwrap(), kept.until() + LET_GO_AFTER).await, ["d"]);
         assert!(!folder.join("d").exists());
         home.cat.close().await.unwrap();
         let _ = std::fs::remove_dir_all(&folder);

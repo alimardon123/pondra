@@ -1224,17 +1224,51 @@ fn taken_name(name: &str) -> anyhow::Error {
     crate::codes::coded("42710", format!("database {name} exists: DROP DATABASE {name} PURGE first (dropped without PURGE, that one is what UNDROP brings back), then UNDROP DATABASE {name}"))
 }
 
+/// What a new lake is refused with in a place that has one (Postgres's duplicate_database).
+pub(crate) const TAKEN: &str = "42P04";
+
+/// A new lake at `dir` (a clone's, a restore's) that failed with `e`: what was half made there goes, and true. False, and it
+/// all stays, where it may be a whole one: another was made there first (`TAKEN`), or only the answer was lost, and what makes
+/// it may have finished or be at it still (deleted under it, a lake would stand with files missing). 12-22 hunt G5.
+pub(crate) async fn unmade(dir: &str, reaches: Option<&crate::reaches::Reaches>, e: anyhow::Error) -> (anyhow::Error, bool) {
+    if crate::codes::of(&e) == TAKEN {
+        return (e, false);
+    }
+    if crate::codes::of(&e) == "40003" || e.downcast_ref::<crate::log::Refusal>().is_some_and(|r| r.lost) {
+        return (e.context(format!("{dir} may hold a whole database: look there before making it again, and empty it first if it holds no tables")), false);
+    }
+    let _ = delete_lake(dir, reaches).await;
+    (e, true)
+}
+
 /// Delete a lake no process leads (a dropped database's time up, or a branch half made): its folder, or every object
-/// under its prefix, reached as `reaches` say (the asking node's: `store::open_store`).
+/// under its prefix, reached as `reaches` say (the asking node's: `store::open_store`). A dropped one's mark goes last: while
+/// it is there no database takes the name, whose files these deletes would take with them.
 pub async fn delete_lake(dir: &str, reaches: Option<&crate::reaches::Reaches>) -> Result<()> {
     unled(dir, reaches).await?;
     let store = crate::store::open_store(dir, reaches)?.1;
     match dir.contains("://") {
-        false => std::fs::remove_dir_all(dir).with_context(|| format!("deleting {dir}"))?,
+        false => {
+            let gone = || {
+                for e in std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?.iter().filter(|e| e.file_name() != crate::undrop::LAKE_MARK) {
+                    match e.file_type()?.is_dir() {
+                        true => std::fs::remove_dir_all(e.path())?,
+                        false => std::fs::remove_file(e.path())?,
+                    }
+                }
+                std::fs::remove_dir_all(dir)
+            };
+            gone().with_context(|| format!("deleting {dir}"))?
+        }
         true => {
             use futures::{StreamExt, TryStreamExt};
-            let listed = store.list(None).map_ok(|o| o.location).boxed();
+            let mark = object_store::path::Path::from(crate::undrop::LAKE_MARK);
+            let listed = store.list(None).map_ok(|o| o.location).try_filter(|p| std::future::ready(*p != mark)).boxed();
             store.delete_stream(listed).try_collect::<Vec<_>>().await.with_context(|| format!("deleting {dir}"))?;
+            match store.delete(&mark).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(anyhow::Error::new(e).context(format!("deleting {dir}"))),
+            }
         }
     }
     Ok(())
@@ -5380,6 +5414,25 @@ mod tests {
         ] {
             assert_eq!(crate::kinds::kind(kind).unwrap().prefix, prefix, "{kind}");
         }
+    }
+
+    /// 12-22 hunt G5: of a clone or a restore that failed, what was half made goes; a lake made there first, and one whose
+    /// maker's answer alone was lost, stay whole.
+    #[tokio::test]
+    async fn a_new_lake_that_failed_goes_unless_it_may_be_whole() {
+        let folder = std::env::temp_dir().join(format!("pondra-unmade-{}", uuid::Uuid::new_v4().simple()));
+        let dir = folder.to_string_lossy().to_string();
+        let made = Lake::open(&dir, true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        made.cat.close().await.unwrap();
+        let lost = |producer: &str| crate::log::Refusal { why: "leading it: killed".into(), lost: true }.told(producer).context("restoring");
+        for stays in [crate::codes::coded(TAKEN, "a lake is there already"), lost("txn:"), lost("")] {
+            let words = format!("{stays:#}");
+            let (e, gone) = unmade(&dir, None, stays).await;
+            assert!(!gone && has_catalog(&dir, None).await.unwrap(), "{words}");
+            assert!(format!("{e:#}").ends_with(&words), "{e:#}");
+        }
+        let (e, gone) = unmade(&dir, None, crate::codes::coded("08006", "the backup's bucket went away").context("restoring")).await;
+        assert!(gone && !folder.exists(), "{e:#}: half made");
     }
 
     /// 12-09 audit L4: a materialized view made a view again is one commit (its drop and the view's entry together, `create_view`).

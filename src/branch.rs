@@ -341,9 +341,9 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
     let made = match made {
         Ok(v) => v,
         Err(e) => {
-            // (nothing half made stays: the lake made for it, and the pins)
-            let _ = crate::ddl::delete_lake(&dir, Some(&lake.node.reaches)).await;
-            for (b, key) in pinned {
+            // (nothing half made stays, neither the lake nor its pins; of one that may stand, both do)
+            let (e, gone) = crate::ddl::unmade(&dir, Some(&lake.node.reaches), e).await;
+            for (b, key) in pinned.into_iter().filter(|_| gone) {
                 let _ = unpin_in(lake, &b, &dir, key.as_deref()).await;
             }
             return Err(e.context(format!("cloning {}", of.from)));
@@ -719,10 +719,14 @@ pub async fn seal_keys(lake: &Lake) -> Result<()> {
 /// and what the branch writes numbers after them.
 pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<Value> {
     if let Some(b) = lake.cat.get::<Bases>(BASES).await? {
-        ensure!(b.base == m.base, "{} is a branch of {} already", lake.url, b.base);
+        if b.base != m.base {
+            return Err(crate::codes::coded(crate::ddl::TAKEN, format!("{} is a branch of {} already", lake.url, b.base)));
+        }
         return Ok(j!({"branch": lake.url, "of": m.base, "unchanged": true})); // (asked again: done)
     }
-    ensure!(lake.cat.scan_raw("t/", "t0").await?.is_empty(), "{} holds tables: a branch is made into a new database", lake.url);
+    if !lake.cat.scan_raw("t/", "t0").await?.is_empty() {
+        return Err(crate::codes::coded(crate::ddl::TAKEN, format!("{} holds tables: a branch is made into a new database", lake.url)));
+    }
     for b in m.lakes.values().filter(|b| b.read_only) {
         crate::ext::reach_base(&lake.node.reaches, &m.secrets, &b.url, b.endpoint.as_deref(), scope)?; // (its key and its leader, before it is read)
     }

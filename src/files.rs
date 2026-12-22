@@ -471,7 +471,9 @@ pub async fn deleted(lake: &Lake) -> anyhow::Result<Vec<Deleted>> {
         use object_store::ObjectStoreExt;
         let file = format!("files/{path}");
         let (there, note) = futures::join!(lake.version(&file), async { lake.store.get(&at).await?.bytes().await });
-        if there.is_ok() {
+        // (gone only where the store says so: a request that failed says nothing, and a file's versions go by this)
+        let gone = |e: &anyhow::Error| e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. }));
+        if !there.as_ref().is_err_and(gone) {
             return None;
         }
         let note: Deletion = match note.map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
@@ -620,6 +622,7 @@ mod tests {
         let kept = |path: &'static str| { let lake = &lake; async move { versions(lake, path).await.unwrap().into_iter().map(|v| v.who).collect::<Vec<_>>() } };
         assert_eq!(let_go_deleted(&lake, gone[0].kept_until() - 1).await.unwrap(), Vec::<String>::new());
         let since = format!("{}{:013}.later", kept_at("files/b.txt"), crate::log::now_ms() + 1_000);
+        use object_store::ObjectStoreExt;
         lake.store.put(&object_store::path::Path::from(since), bytes::Bytes::from_static(b"again").into()).await.unwrap();
         assert_eq!(let_go_deleted(&lake, until).await.unwrap(), ["b.txt", "notes/a.txt"]);
         assert!(deleted(&lake).await.unwrap().is_empty() && noted().await == 0, "no note is left");
