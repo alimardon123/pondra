@@ -95,6 +95,15 @@ impl Unread {
         Ok(RecordBatch::try_new_with_options(schema.clone(), columns, &RecordBatchOptions::new().with_row_count(Some(self.rows)))?)
     }
 
+    /// The same rows in batches of at most `most`, as a scan gives them out (`datafusion.execution.batch_size`).
+    fn split(self, most: usize) -> impl Iterator<Item = Unread> + Send {
+        let most = most.max(1);
+        (0..self.rows.div_ceil(most).max(1)).map(move |i| {
+            let (at, rows) = (i * most, most.min(self.rows - i * most));
+            Unread { cells: self.cells.iter().map(|c| Cell { array: c.array.slice(at, rows), ..c.clone() }).collect(), rows }
+        })
+    }
+
     /// The memory its columns hold.
     pub fn bytes(&self) -> usize { self.cells.iter().map(|c| c.array.get_array_memory_size()).sum() }
 }
@@ -107,9 +116,12 @@ pub(crate) const TURN: usize = 64;
 
 /// `plan`'s partition `p` where it is a scan of columns held narrow; None for any other step.
 #[cfg(feature = "lake")]
-fn held(plan: &Arc<dyn ExecutionPlan>, p: usize) -> Option<Batches> { crate::hot::unread(plan, p) }
+fn held(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: &TaskContext) -> Option<Batches> {
+    let most = ctx.session_config().batch_size();
+    Some(Box::new(crate::hot::unread(plan, p)?.flat_map(move |b| b.split(most))))
+}
 #[cfg(not(feature = "lake"))]
-fn held(_: &Arc<dyn ExecutionPlan>, _: usize) -> Option<Batches> { None }
+fn held(_: &Arc<dyn ExecutionPlan>, _: usize, _: &TaskContext) -> Option<Batches> { None }
 
 /// Whether `plan` is a scan of columns held narrow.
 #[cfg(feature = "lake")]
@@ -125,7 +137,7 @@ pub(crate) fn rows(s: SendableRecordBatchStream) -> Rows { s.map_ok(Unread::from
 
 /// `plan`'s partition `p`, its columns as they are held where it is a scan of columns held narrow.
 pub(crate) fn stream(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskContext>) -> Result<Rows> {
-    let Some(mut batches) = held(plan, p) else { return Ok(rows(plan.execute(p, ctx)?)) };
+    let Some(mut batches) = held(plan, p, &ctx) else { return Ok(rows(plan.execute(p, ctx)?)) };
     let mut took = 0;
     Ok(poll_fn(move |cx| {
         took += 1;
@@ -163,10 +175,11 @@ impl Runs for Sifted {
 
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let Some(f) = shown.downcast_ref::<FilterExec>() else { return internal_err!("a filter was sifted, not {}", shown.name()) };
-        let Some(batches) = held(f.input(), p) else { return shown.clone().execute(p, ctx) };
+        let Some(batches) = held(f.input(), p, &ctx) else { return shown.clone().execute(p, ctx) };
         let schema = shown.schema();
         let mut sift = Sift {
             batches: Some(batches),
+            took: 0,
             turn: self.turn.clone(),
             schemas: self.schemas.clone(),
             out: f.projection().as_ref().map(|out| out.to_vec()),
@@ -184,6 +197,7 @@ impl Runs for Sifted {
 /// A partition of a filter and its scan: its batches, small ones put together as the filter puts its own.
 struct Sift {
     batches: Option<Batches>, // (None: read to the end, or as many rows as were asked for)
+    took: usize, // (of them, so far)
     turn: Arc<InTurn>,
     schemas: Arc<[SchemaRef]>,
     out: Option<Vec<usize>>,
@@ -195,12 +209,17 @@ struct Sift {
 
 impl Sift {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<RecordBatch>>> {
-        for _ in 0..TURN {
+        loop {
             if let Some(b) = self.made.next_completed_batch() {
                 self.selectivity.add_part(b.num_rows());
                 return self.baseline.record_poll(Poll::Ready(Some(Ok(b))));
             }
             let Some(batches) = &mut self.batches else { return Poll::Ready(None) };
+            self.took += 1;
+            if self.took % TURN == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             let more = match batches.next() {
                 Some(b) => self.push(b),
                 None => Ok(false),
@@ -216,8 +235,6 @@ impl Sift {
                 Err(e) => return Poll::Ready(Some(Err(e))),
             }
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 
     /// Takes the rows of `b` that the filter keeps; whether it takes more.

@@ -73,7 +73,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::physical_expr::expressions::{cast, BinaryExpr, DynamicFilterPhysicalExpr, Literal, NotExpr};
 use datafusion::physical_expr::DynamicFilterTracking;
-use datafusion::physical_expr_common::physical_expr::snapshot_physical_expr;
+use datafusion::physical_expr_common::physical_expr::{snapshot_generation, snapshot_physical_expr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::buffer::BufferExec;
@@ -247,6 +247,7 @@ struct Keyed {
     filters: Vec<Arc<dyn PhysicalExpr>>,
     joins: Vec<Arc<dyn PhysicalExpr>>,
     seen: Arc<[Tally]>,
+    now: Vec<Option<Now>>, // (one a filter)
     built: Option<Pin<Box<dyn Future<Output = ()> + Send>>>, // (while some join builds and rows are held: done when all are)
     held: VecDeque<(Unread, usize)>, // (and the bytes of it counted in `memory`)
     /// Subscribed from the first: a filter marked done while no one is subscribed is missed by whoever subscribes after,
@@ -275,7 +276,8 @@ impl Keyed {
                 }
             })),
         };
-        Keyed { input, schema, filters, joins, seen, built, held: VecDeque::new(), _watch, memory, most, ended: false, metrics, held_rows }
+        let now = filters.iter().map(|_| None).collect();
+        Keyed { input, schema, filters, joins, seen, now, built, held: VecDeque::new(), _watch, memory, most, ended: false, metrics, held_rows }
     }
 
     /// Whether every join it waits for is built.
@@ -332,7 +334,7 @@ impl Stream for Keyed {
             };
             let kept = {
                 let _time = this.metrics.elapsed_compute().timer();
-                keep(b, &this.schema, &this.filters, &this.seen).and_then(|b| b.whole(&this.schema))
+                keep(b, &this.schema, &this.filters, &this.seen, &mut this.now).and_then(|b| b.whole(&this.schema))
             };
             match kept {
                 Ok(b) if b.num_rows() == 0 => continue,
@@ -343,23 +345,46 @@ impl Stream for Keyed {
     }
 }
 
+/// A filter as it stood at one of its generations.
+struct Now {
+    generation: u64,
+    keys: Option<(Term, SchemaRef)>, // (and the columns it reads; None: it keeps every row, its build not in yet)
+}
+
+impl Now {
+    /// `f` as it stands: `was`, until it changes.
+    fn of<'a>(f: &Arc<dyn PhysicalExpr>, schema: &SchemaRef, was: &'a mut Option<Now>) -> Result<Option<&'a (Term, SchemaRef)>> {
+        let generation = snapshot_generation(f);
+        if was.as_ref().is_none_or(|n| n.generation != generation) {
+            let now = snapshot_physical_expr(f.clone())?;
+            let every = now.downcast_ref::<Literal>().is_some_and(|l| l.value() == &ScalarValue::Boolean(Some(true)));
+            let keys = match every {
+                true => None,
+                false => {
+                    let t = Term::new(now)?;
+                    let reads = Arc::new(schema.project(&t.reads)?);
+                    Some((t, reads))
+                }
+            };
+            *was = Some(Now { generation, keys });
+        }
+        Ok(was.as_ref().and_then(|n| n.keys.as_ref()))
+    }
+}
+
 /// `batch`'s rows that `filters` keep as they stand now (a filter whose build isn't in yet is `true`), each filter
-/// with its tally in `seen`. A filter reads its keys' columns alone (`unread`).
-fn keep(mut batch: Unread, schema: &SchemaRef, filters: &[Arc<dyn PhysicalExpr>], seen: &[Tally]) -> Result<Unread> {
-    for (f, seen) in filters.iter().zip(seen) {
+/// with its tally in `seen`, and as it stood at the last batch in `now`. A filter reads its keys' columns alone (`unread`).
+fn keep(mut batch: Unread, schema: &SchemaRef, filters: &[Arc<dyn PhysicalExpr>], seen: &[Tally], now: &mut [Option<Now>]) -> Result<Unread> {
+    for ((f, seen), now) in filters.iter().zip(seen).zip(now) {
         if batch.rows == 0 {
             break;
         }
         if seen.off.load(Ordering::Relaxed) {
             continue;
         }
-        let now = snapshot_physical_expr(f.clone())?;
-        if now.downcast_ref::<Literal>().is_some_and(|l| l.value() == &ScalarValue::Boolean(Some(true))) {
-            continue; // (not built yet, or keeps every row)
-        }
+        let Some((keys, reads)) = Now::of(f, schema, now)? else { continue };
         let before = batch.rows as u64;
-        let keys = Term::new(now)?;
-        let mask = batch.trues(&keys, &Arc::new(schema.project(&keys.reads)?), None)?;
+        let mask = batch.trues(keys, reads, None)?;
         batch = batch.kept(Kept::Some(mask), None)?;
         let checked = seen.checked.fetch_add(before, Ordering::Relaxed) + before;
         let kept = seen.kept.fetch_add(batch.rows as u64, Ordering::Relaxed) + batch.rows as u64;
@@ -789,7 +814,7 @@ mod tests {
         use datafusion::logical_expr::Operator;
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from((0..1000).collect::<Vec<i64>>())) as ArrayRef]).unwrap();
-        let keep = |b: RecordBatch, filters: &[Arc<dyn PhysicalExpr>], seen: &[Tally]| super::keep(b.into(), &schema, filters, seen).map(|b| b.rows);
+        let keep = |b: RecordBatch, filters: &[Arc<dyn PhysicalExpr>], seen: &[Tally]| super::keep(b.into(), &schema, filters, seen, &mut filters.iter().map(|_| None).collect::<Vec<_>>()).map(|b| b.rows);
         let one = [Tally::default()];
         assert_eq!(keep(batch.clone(), &[lit(true)], &one).unwrap(), 1000);
         assert_eq!(one[0].checked.load(Ordering::Relaxed), 0, "an unbuilt filter checks nothing");
