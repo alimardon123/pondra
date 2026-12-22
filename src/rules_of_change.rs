@@ -526,11 +526,11 @@ fn read_on_both_sides(plan: &LogicalPlan, table: &str) -> bool {
     found
 }
 
-/// What `rerun::create` takes by key: the plan has keys, and the source is keyed by nothing, keeps no partial rows and is not finished or history,
+/// What `rerun::create` takes by key: the plan has keys, none of them nor a filter made of a system column, and the source is keyed by nothing, keeps no partial rows and is not finished or history,
 /// and, a GROUP BY over joins, it moves at ticks (Q6).
 pub(crate) fn fits_by_key(plan: &LogicalPlan, source: &Source) -> bool {
     let src = &source.meta;
-    crate::rerun::keys(plan).is_ok() && src.key.is_empty() && src.merge.is_empty() && src.finish.is_none() && src.history.is_none() && source.upstream.as_ref().is_none_or(|u| u.sessions.is_none() || u.rerun.is_some()) && source.joins.is_ok() && (source.ticks || !crate::rerun::over_joins(plan))
+    crate::rerun::keys(plan).is_ok() && !crate::rerun::picks_by_system_columns(plan) && src.key.is_empty() && src.merge.is_empty() && src.finish.is_none() && src.history.is_none() && source.upstream.as_ref().is_none_or(|u| u.sessions.is_none() || u.rerun.is_some()) && source.joins.is_ok() && (source.ticks || !crate::rerun::over_joins(plan))
 }
 
 /// `way`'s choice: the view's rule, why, the check that picked it and its words (made's checks, in made's order and words:
@@ -573,6 +573,7 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
                     // (a GROUP BY over joins that moves with every commit: whole, in its words of before, Q6)
                     _ if !source.ticks && crate::rerun::over_joins(plan) => "it reads more than one table".to_string(),
                     Err(e) => format!("{e:#}"),
+                    Ok(_) if crate::rerun::picks_by_system_columns(plan) => "a key or a filter reads a system column, which a change comes without".to_string(),
                     Ok(_) => match &source.joins {
                         Err(e) => e.clone(),
                         Ok(()) => format!("{name} cuts sessions as they close"),

@@ -59,6 +59,12 @@ pub async fn speaking_as<F: std::future::Future>(user: &str, rewritten: bool, f:
 /// `information_schema` over HTTP.)
 pub fn asked(sql: &str) -> bool { (POSTGRES.try_with(|_| ()).is_ok() && wanted(sql)) || names_catalog(sql) }
 
+/// Names as SQL reads them in a list (`"Reg,ion", id`).
+fn idents(names: &[String]) -> String { names.iter().map(|n| crate::objects::ident(n)).collect::<Vec<_>>().join(", ") }
+
+/// The index behind table `name`'s primary key, as `pg_indexes` and `pg_get_indexdef` say it, over the table written `on`.
+fn key_index(name: &str, on: &str, key: &[String]) -> String { format!("CREATE UNIQUE INDEX {} ON {on} USING btree ({})", crate::objects::ident(&format!("{name}_pkey")), idents(key)) }
+
 /// `pg_catalog.` before a name, one of `CATALOG`'s tables right after FROM or JOIN, or `information_schema.` before one of
 /// Postgres's tables of it (`swapped`): the SQL door's `information_schema` is the Postgres door's (step 8, D2b; its routines R).
 fn names_catalog(sql: &str) -> bool {
@@ -1180,7 +1186,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     add!("pg_tables", &[("schemaname", TEXT), ("tablename", TEXT), ("tableowner", TEXT), ("tablespace", TEXT), ("hasindexes", BOOL), ("hasrules", BOOL), ("hastriggers", BOOL), ("rowsecurity", BOOL)],
         rel_rows('r').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), n(), b(!r.key.is_empty()), b(false), b(false), b(false)]).collect());
     let mut listed: Vec<Vec<ScalarValue>> = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| {
-        let def = format!("CREATE UNIQUE INDEX {}_pkey ON {}.{} USING btree ({})", r.name, r.schema, r.name, r.key.join(", "));
+        let def = key_index(&r.name, &format!("{}.{}", crate::objects::ident(&r.schema), crate::objects::ident(&r.name)), &r.key);
         vec![s(r.schema.clone()), s(r.name.clone()), s(format!("{}_pkey", r.name)), n(), s(def)]
     }).collect();
     listed.extend(l.indexes.iter().map(|i| vec![s(i.schema.clone()), s(i.table_name.clone()), s(i.name.clone()), n(), s(i.def.clone())]));
@@ -1862,12 +1868,12 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
     }).collect();
     ctx.register_udf(udf("pg_get_constraintdef", to_text, move |a, n| {
         let v = int_arg(&a[0])?;
-        Ok(texts_out((0..n).map(|i| v[i].and_then(|o| declared.get(&(o as u32)).cloned().or_else(|| k2.get(&(o as u32)).map(|(_, k)| format!("PRIMARY KEY ({})", k.join(", "))))))))
+        Ok(texts_out((0..n).map(|i| v[i].and_then(|o| declared.get(&(o as u32)).cloned().or_else(|| k2.get(&(o as u32)).map(|(_, k)| format!("PRIMARY KEY ({})", idents(k))))))))
     }));
     let made: BTreeMap<u32, String> = l.indexes.iter().map(|i| (i.oid, i.def.clone())).collect();
     ctx.register_udf(udf("pg_get_indexdef", to_text, move |a, n| {
         let v = int_arg(&a[0])?;
-        Ok(texts_out((0..n).map(|i| v[i].and_then(|o| made.get(&(o as u32)).cloned().or_else(|| keys.get(&(o as u32)).map(|(t, k)| format!("CREATE UNIQUE INDEX {t}_pkey ON {t} USING btree ({})", k.join(", "))))))))
+        Ok(texts_out((0..n).map(|i| v[i].and_then(|o| made.get(&(o as u32)).cloned().or_else(|| keys.get(&(o as u32)).map(|(t, k)| key_index(t, &crate::objects::ident(t), k)))))))
     }));
     // Functions and procedures: what they take and give, as `\df` shows them.
     let sigs: Arc<BTreeMap<u32, (String, String)>> = Arc::new(l.routines.iter().map(|(oid, _, _, r)| {

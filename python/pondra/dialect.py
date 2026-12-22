@@ -48,13 +48,22 @@ def _quoted(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def _names(value):
+    """A list of columns, each written as SQL reads it: one whose name holds a comma, a quote or a parenthesis is quoted."""
+    if not isinstance(value, (list, tuple)):
+        return value
+    odd = lambda n: any(c in n for c in ',"()') and not (n.startswith('"') and n.endswith('"'))
+    return ['"' + n.replace('"', '""') + '"' if odd(n) else n for n in value]
+
+
 class PondraDDLCompiler(PGDDLCompiler):
     def post_create_table(self, table):
         """Pondra's options after the column list: `WITH (partition_by = '…', cluster_by = '…', order_by = '…')`.
         PostgreSQL's own options (PARTITION BY and the rest) come from PostgreSQL's compiler, as they are."""
         text = super().post_create_table(table)
         opts = table.dialect_options["pondra"]
-        given = [f"{key} = {_quoted(opts[key])}" for key in ("partition_by", "cluster_by", "order_by") if opts[key]]
+        given = [f"{key} = {_quoted(opts[key] if key == 'partition_by' else _names(opts[key]))}"
+                 for key in ("partition_by", "cluster_by", "order_by") if opts[key]]
         return text + (f"\n WITH ({', '.join(given)})" if given else "")
 
 

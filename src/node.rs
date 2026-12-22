@@ -5462,16 +5462,23 @@ mod tests {
             ran("CREATE MATERIALIZED VIEW after_slow AFTER slow AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
             assert_eq!(ran("SELECT count(*) FROM after_slow").await, "4", "filled while its task ran");
             seen("SELECT count(*) FROM after_slow", "5").await;
+            // (a new leader doesn't know which run it moved for: a change after that run's end still waits for the next run)
+            ran("INSERT INTO t VALUES (11, 11)").await;
+            crate::rerun::led_anew(&lake, "after_slow");
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert_eq!(ran("SELECT count(*) FROM after_slow").await, "5", "moved for a run it moved for already");
+            ran("EXECUTE TASK slow").await;
+            seen("SELECT count(*) FROM after_slow", "6").await;
             let began = std::time::Instant::now();
             ran("CREATE MATERIALIZED VIEW made AS SELECT k, median(v) AS m FROM t GROUP BY k").await;
-            seen("SELECT count(*) FROM made", "5").await;
+            seen("SELECT count(*) FROM made", "6").await;
             assert!(began.elapsed() < quick, "a view just made runs at once");
             // (one commit after another, the last one within the spacing of a run or during it: no commit comes after it)
             for n in 0..20 {
                 crate::write::on_node(&app, crate::write::parse(&format!("INSERT INTO t VALUES ({}, 1)", 100 + n)).unwrap(), None, &node).await.unwrap();
                 tokio::time::sleep(std::time::Duration::from_millis(n % 7)).await;
             }
-            seen("SELECT count(*) FROM made", "25").await;
+            seen("SELECT count(*) FROM made", "26").await;
             marks.abort();
         })
         .await

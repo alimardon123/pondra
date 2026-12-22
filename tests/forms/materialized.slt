@@ -148,3 +148,60 @@ SELECT id, g FROM filed_rows ORDER BY id
 ----
 2 2
 8 9
+
+# a view whose key, filter or order is a system column: a change comes without its rows' own, so such a view runs whole
+statement ok
+CREATE TABLE stamped (k INT, v INT)
+
+statement ok
+INSERT INTO stamped VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE MATERIALIZED VIEW stamped_key AS SELECT _created_at > TIMESTAMP '2000-01-01' AS recent, median(v) AS m FROM stamped GROUP BY 1
+
+statement ok
+CREATE MATERIALIZED VIEW stamped_since AS SELECT k, median(v) AS m FROM stamped WHERE _created_at >= TIMESTAMP '2000-01-01' GROUP BY k
+
+statement ok
+CREATE MATERIALIZED VIEW stamped_last AS SELECT k, v, _created_at AS at FROM stamped ORDER BY _created_at DESC, v DESC LIMIT 1
+
+statement ok
+CREATE MATERIALIZED VIEW stamped_shown AS SELECT k, median(v) AS m, max(_created_at) AS last FROM stamped GROUP BY k
+
+statement ok
+INSERT INTO stamped VALUES (1, 60), (1, 80)
+
+statement ok
+REFRESH MATERIALIZED VIEW stamped_key
+
+statement ok
+REFRESH MATERIALIZED VIEW stamped_since
+
+statement ok
+REFRESH MATERIALIZED VIEW stamped_last
+
+statement ok
+REFRESH MATERIALIZED VIEW stamped_shown
+
+query TR
+SELECT recent, m FROM stamped_key
+----
+true 40.0
+
+query IR rowsort
+SELECT k, m FROM stamped_since
+----
+1 60.0
+2 20.0
+
+query IIT
+SELECT k, v, at IS NOT NULL FROM stamped_last
+----
+1 80 true
+
+# (one that only shows it is still kept by key: the keys a change touches are read again from the table)
+query IRT rowsort
+SELECT k, m, last IS NOT NULL FROM stamped_shown
+----
+1 60.0 true
+2 20.0 true

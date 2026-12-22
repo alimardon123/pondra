@@ -50,8 +50,14 @@ pub enum Rank {
 impl Top {
     /// The first rows `plan` (a view's query, unoptimized) keeps, when it is a view of them over one table read row by row,
     /// and each column its key and order read is one it selects as it is (so its own rows say which key and place each
-    /// is). None for any other query.
+    /// is). None for any other query, and for one that reads a system column a change's rows come without (`_created_at`,
+    /// `_updated_at`, `_row_id`: `rerun::in_place_of`).
     pub fn of(plan: &LogicalPlan) -> Option<Top> {
+        use crate::text::{CREATED, ROW_ID, UPDATED};
+        let without = |e: &Expr| e.column_refs().iter().any(|c| [CREATED, UPDATED, ROW_ID].contains(&c.name.as_str()));
+        if plan.exists(|p| Ok(p.expressions().iter().any(without))).unwrap_or(true) {
+            return None;
+        }
         let top = peeled(plan);
         limited(top).or_else(|| ranked(top)).filter(|t| t.n > 0 && (!t.order.is_empty() || t.commit.is_some()))
     }

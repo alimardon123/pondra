@@ -609,6 +609,22 @@ fn to_base(p: &LogicalPlan, e: &Expr) -> Option<Expr> {
     }
 }
 
+/// Whether a filter, a join, or a key that `plan` groups or cuts its windows by reads a table's system column. A change
+/// comes without its rows' own (`in_place_of`: `_created_at`, `_updated_at` and `_row_id` are NULL there, and a row taken
+/// out has the commit that took it out as its `_version`), so it can't say which keys such a view must work out again.
+pub(crate) fn picks_by_system_columns(plan: &LogicalPlan) -> bool {
+    let reads = |input: &LogicalPlan, e: &Expr| to_base(input, e).is_some_and(|e| e.column_refs().iter().any(|c| crate::text::NAMES.contains(&c.name.as_str())));
+    plan.exists(|p| {
+        Ok(match p {
+            LogicalPlan::Filter(f) => reads(&f.input, &f.predicate),
+            LogicalPlan::Aggregate(a) => a.group_expr.iter().any(|e| reads(&a.input, e)),
+            LogicalPlan::Window(w) => w.window_expr.iter().any(|e| matches!(e.clone().unalias_nested().data, Expr::WindowFunction(f) if f.params.partition_by.iter().any(|e| reads(&w.input, e)))),
+            LogicalPlan::Join(j) => j.on.iter().any(|(l, r)| reads(&j.left, l) || reads(&j.right, r)) || j.filter.iter().any(|f| f.column_refs().iter().any(|c| crate::text::NAMES.contains(&c.name.as_str()))),
+            _ => false,
+        })
+    }).unwrap_or(true)
+}
+
 /// `e` with each column of `schema` replaced by what `f` gives its place; None if one has nothing.
 fn subst(e: &Expr, schema: &DFSchema, f: &dyn Fn(usize) -> Option<Expr>) -> Option<Expr> {
     let mut whole = true;
@@ -1772,6 +1788,15 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
 
 /// Whether a run of `view` is going here: taken by `run_all` and not yet ended (a test that counts what a later write
 /// leaves to its next run waits for it: a run works out the commits up to the one visible as it starts).
+/// As a new leader has it: the run of the tasks `view` follows that it last moved for, forgotten (`after_tick`).
+#[cfg(test)]
+pub(crate) fn led_anew(lake: &Lake, view: &str) {
+    if let Ok(kept) = lake.state::<Kept>() {
+        kept.pace.with_new(view, |runs| runs.own.tick = 0);
+    }
+    crate::jobs::ask(lake, LOOK);
+}
+
 #[cfg(test)]
 pub(crate) fn running(lake: &Lake, view: &str) -> bool {
     lake.state::<Kept>().is_ok_and(|k| k.pace.with(view, |runs| runs.running).unwrap_or(false))
@@ -1888,11 +1913,11 @@ async fn cron_tick(lake: &Lake, view: &str, job: &str, cron: &str) -> Result<Opt
 
 /// The latest run of the graph that `after` (the tasks a view `v` follows, `runs::ended_well`) may move the view for. A view
 /// first seen here (made, or led here since: its in-memory tick is 0) doesn't move for a run its last commit is later
-/// than, unless a table it reads changed after that commit: it moved for that run already, and has its rows. (`runs::Tick`
-/// keeps no end time, so the run's start, `at`, is compared: a view filled or refreshed while the run went, before its rows
-/// were in, moves for it.) The run it has moved for is kept as its tick, so the log is read for this once.
+/// than, unless a table it reads changed after that commit and before the run ended: it moved for that run already, and has
+/// its rows (one filled or refreshed while the run went, before its rows were in, moves for it; a change after the run's end
+/// waits for the next). The run it has moved for is kept as its tick, so the log is read for this once.
 async fn after_tick(lake: &Lake, view: &str, job: &str, v: &View, after: &[String]) -> Result<Option<u64>> {
-    let Some(at) = crate::runs::ended_well(lake, after).await? else { return Ok(None) };
+    let Some((at, ended)) = crate::runs::ended_well(lake, after).await? else { return Ok(None) };
     let kept = lake.state::<Kept>()?;
     if kept.pace.with(view, |runs| runs.own.tick).unwrap_or(0) > 0 {
         return Ok(Some(at));
@@ -1901,7 +1926,7 @@ async fn after_tick(lake: &Lake, view: &str, job: &str, v: &View, after: &[Strin
     let since = lake.cat.segments(&seg_key(d), &seg_key(lake.visible() + 1)).await?;
     let committed = since.first().filter(|(k, _)| *k == seg_key(d)).map_or(0, |(_, s)| s.ts_ms);
     let follows = follows(v);
-    let behind = since.iter().skip_while(|(k, _)| *k == seg_key(d)).any(|(_, s)| follows.iter().any(|t| moved(s, t)));
+    let behind = since.iter().skip_while(|(k, _)| *k == seg_key(d)).any(|(_, s)| (ended == 0 || s.ts_ms <= ended) && follows.iter().any(|t| moved(s, t)));
     if committed <= at || behind {
         return Ok(Some(at));
     }

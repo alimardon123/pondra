@@ -47,11 +47,14 @@
 
 
 {% macro pondra_names(names) -%}
-  {#- one column name, or a list of them, comma-separated -#}
+  {#- one column name, or a list of them, comma-separated: one of a list that holds a comma, a quote or a parenthesis is quoted -#}
   {%- if names is string -%}
     {{ names }}
   {%- else -%}
-    {{ names | join(', ') }}
+    {%- for n in names -%}
+      {%- set odd = (',' in n or '"' in n or '(' in n or ')' in n) and not (n.startswith('"') and n.endswith('"')) -%}
+      {{ '"' ~ (n | replace('"', '""')) ~ '"' if odd else n }}{{ ', ' if not loop.last }}
+    {%- endfor -%}
   {%- endif -%}
 {%- endmacro %}
 

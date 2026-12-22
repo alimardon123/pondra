@@ -743,6 +743,10 @@ impl TaskOptions {
 struct Tick {
     at: u64,
     done: bool,
+    /// When the run ended (ms), so after every row it wrote: a view that follows the task moves for no later change
+    /// (`rerun::after_tick`). 0: still running, or from before it was kept.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    ended: u64,
     /// ok, failed or skipped (None: ok, from before graphs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     status: Option<String>,
@@ -1016,17 +1020,20 @@ pub async fn execute_task(lake: &Lake, name: &str, params: HashMap<String, serde
 }
 
 /// A materialized view's `AFTER` (M17, `rerun::run_all`): the latest run of `tasks`' graph (its tick, ms) that each of them
-/// ended well in. None while one hasn't, or they are in different runs yet.
-pub async fn ended_well(lake: &Lake, tasks: &[String]) -> Result<Option<u64>> {
-    let mut at = None;
+/// ended well in, and when the last of them ended (0: one didn't say, `Tick::ended`). None while one hasn't, or they are in
+/// different runs yet.
+pub async fn ended_well(lake: &Lake, tasks: &[String]) -> Result<Option<(u64, u64)>> {
+    let mut run: Option<(u64, u64)> = None;
     for a in tasks {
         let Some(t) = lake.cat.get::<Tick>(&tick_key(a)).await?.filter(Tick::passed) else { return Ok(None) };
-        match at {
-            Some(b) if b != t.at => return Ok(None),
-            _ => at = Some(t.at),
-        }
+        run = match run {
+            Some((at, _)) if at != t.at => return Ok(None),
+            Some((at, end)) if end > 0 && t.ended > 0 => Some((at, end.max(t.ended))),
+            Some((at, _)) => Some((at, 0)),
+            None => Some((t.at, t.ended)),
+        };
     }
-    Ok(at)
+    Ok(run)
 }
 
 /// Leader: `ALTER TASK name SUSPEND | RESUME`.
@@ -1206,7 +1213,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option
     let who = Who { by: None, ..Who::signed(crate::auth::Principal::node(), Role::Admin, false) }; // (the schedule's: the node's own, signed in by no one)
     // (what started it: the tick it followed, when its graph's ended well at this tick, else an ask, else its own tick. An
     // EXECUTE TASK on a follower is asked, and names no parent run: its graph's run never happened)
-    let followed = !task.after.is_empty() && ended_well(&app.lake, &task.after).await.ok().flatten() == Some(tick.at);
+    let followed = !task.after.is_empty() && ended_well(&app.lake, &task.after).await.ok().flatten().is_some_and(|(at, _)| at == tick.at);
     let by = match (followed, tick.asked) {
         (true, _) => format!("after {}", task.after.iter().map(|a| run_id(a, tick.at)).collect::<Vec<_>>().join(", ")),
         (false, true) => "asked".to_string(),
@@ -1282,7 +1289,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option
     };
     let error = out.as_ref().err().map(|e| format!("{e:#}"));
     let _ = tokio::time::timeout(Duration::from_secs(60), run.ended(app, status, error, heard)).await; // (in the log before the tick is done)
-    let mut done = Tick { at: tick.at, done: true, status: Some(status.into()), result, params: tick.params, asked: tick.asked, owner: None };
+    let mut done = Tick { at: tick.at, done: true, ended: crate::log::now_ms(), status: Some(status.into()), result, params: tick.params, asked: tick.asked, owner: None };
     done.owner = crate::ext::owner().then(|| signed(&app.lake, &done.what(name))).flatten(); // (the run is in its owner's scope only when it was the owner's: `as_owner`)
     if let Err(e) = app.lake.cat.commit(vec![(tick_key(name), json(&done))], &[]).await {
         eprintln!("task {name}: tick {} ran, and couldn't be marked done ({e:#}): a new leader runs it again, with the same job", tick.at);
