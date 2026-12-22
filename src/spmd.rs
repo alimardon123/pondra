@@ -3023,7 +3023,7 @@ fn ranged(p: &Arc<dyn ExecutionPlan>, i: usize, sent: &[Exchange]) -> bool {
         return ranged(f.input(), f.projection().as_ref().map_or(Some(i), |cols| cols.get(i).copied()).unwrap_or(usize::MAX), sent);
     }
     if let Some(a) = p.downcast_ref::<AggregateExec>() {
-        return a.group_expr().expr().get(i).is_some_and(|(e, _)| one(e, a.input()));
+        return in_every_set(a, i).is_some_and(|e| one(e, a.input()));
     }
     if let Some(j) = p.downcast_ref::<HashJoinExec>() {
         use datafusion::common::{JoinSide, JoinType::*};
@@ -3154,7 +3154,14 @@ fn hash_keys(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn datafusion::physical_pla
 
 fn group_keys(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
     let Some(a) = p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>() else { return vec![] };
-    a.group_expr().expr().iter().map(|(e, _)| e.clone()).collect()
+    (0..a.group_expr().expr().len()).filter_map(|i| in_every_set(a, i)).cloned().collect()
+}
+
+/// Aggregation `a`'s group column `i`, where every grouping set groups by it. A set that leaves it out (`ROLLUP (k)`'s total)
+/// makes one row of every key's rows, with a NULL in its place, on each node that has some: those rows are on no one node.
+fn in_every_set(a: &datafusion::physical_plan::aggregates::AggregateExec, i: usize) -> Option<&Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
+    let g = a.group_expr();
+    (!g.groups().iter().any(|left_out| left_out.get(i) == Some(&true))).then(|| g.expr().get(i)).flatten().map(|(e, _)| e)
 }
 
 /// A join that collects its left side, where that side is spread across the nodes (a small table
@@ -4409,6 +4416,30 @@ mod tests {
         let mut sent = vec![];
         assert_eq!(spread(&join(demo, customer, "cd_id", "c_cdemo"), &mut sent), Some(Spread::Ranged));
         assert!(sent.is_empty(), "met where they are");
+    }
+
+    /// A table sliced by `k`'s ranges and grouped by sets: its groups stay where they are only where every set has `k`.
+    #[test]
+    fn a_set_that_leaves_the_range_key_out_is_shuffled() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+        use datafusion::physical_plan::{empty::EmptyExec, expressions::{lit, Column}, repartition::RepartitionExec};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("v", DataType::Int64, true)]));
+        let col = |name: &str, i: usize| (Arc::new(Column::new(name, i)) as Arc<dyn datafusion::physical_plan::PhysicalExpr>, name.to_string());
+        let none = |name: &str| (lit(datafusion::common::ScalarValue::Int64(None)), name.to_string());
+        let sent = |sets: Vec<Vec<bool>>| {
+            let share = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), "p", 1000, Some("k".into()), None).unwrap());
+            let by = PhysicalGroupBy::new(vec![col("k", 0), col("v", 1)], vec![none("k"), none("v")], sets, true);
+            let partial = Arc::new(AggregateExec::try_new(AggregateMode::Partial, by.clone(), vec![], vec![], share, schema.clone()).unwrap());
+            let keys = partial.output_group_expr();
+            let hashed = Arc::new(RepartitionExec::try_new(partial, Partitioning::Hash(keys, 2)).unwrap());
+            let whole: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(AggregateMode::FinalPartitioned, by.as_final(), vec![], vec![], hashed, schema.clone()).unwrap());
+            let mut sent = vec![];
+            (spread(&whole, &mut sent), sent.len())
+        };
+        assert_eq!(sent(vec![vec![false, false], vec![false, true]]), (Some(Spread::Ranged), 0), "(k, v) and (k): both on k's node");
+        assert_eq!(sent(vec![vec![false, true], vec![true, true]]), (Some(Spread::Keyed), 1), "ROLLUP (k): the total is on every node");
+        assert_eq!(sent(vec![vec![false, true], vec![true, false]]), (Some(Spread::Keyed), 1), "(k) and (v)");
     }
 
     /// A job's kept buckets are a cache on the node's line (step 11.6): what they hold in memory is counted, and giving back
