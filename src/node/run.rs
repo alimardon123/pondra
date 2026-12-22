@@ -1807,16 +1807,17 @@ mod tests {
     #[tokio::test]
     async fn a_binary_copy_loads_what_one_sends() {
         let mut wire = Wire::open().await;
+        wire.sql("CREATE TYPE mood AS ENUM ('ok', 'sad')").await;
         for table in ["p", "q"] {
             wire.sql(&format!(
                 "CREATE TABLE {table} (i INT, s SMALLINT, b BIGINT, f REAL, d DOUBLE, n NUMERIC(12, 3), t TEXT, v VARCHAR(5), y BYTEA, o BOOLEAN, da DATE, ti TIME, ts TIMESTAMP, \
-                 tz TIMESTAMPTZ, iv INTERVAL, u UUID, j JSON, jb JSONB, a INT[], ta TEXT[], fa DOUBLE[], ip INET, ve VECTOR(2))"
+                 tz TIMESTAMPTZ, iv INTERVAL, u UUID, j JSON, jb JSONB, a INT[], ta TEXT[], fa DOUBLE[], ip INET, ve VECTOR(2), m mood)"
             )).await;
         }
         wire.sql(
             "INSERT INTO p VALUES (1, -2, 9007199254740993, 0.1, '-1e300', -1234.500, 'é, \"x\"', 'ab', '\\x00ff', true, '1969-12-31', '23:59:59.5', '2024-02-29 12:34:56.789', \
              '2024-02-29 12:34:56+02', '1 mon 2 days 03:04:05', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{\"b\": 1,  \"a\": 2}', '{\"b\": 1, \"a\": [2]}', '{1,NULL,-3}', \
-             '{\"a,b\",NULL,\"\"}', '{0.5,-1e300}', '10.0.0.1', '[1,-2.5]')",
+             '{\"a,b\",NULL,\"\"}', '{0.5,-1e300}', '10.0.0.1', '[1,-2.5]', 'sad')",
         ).await;
         wire.sql("INSERT INTO p (i, d, t, a) VALUES (2, 'NaN', '', '{}'), (3, '-Infinity', NULL, NULL)").await;
         let sent = copied(&wire.ask(&[query("COPY (SELECT * FROM p ORDER BY i) TO STDOUT (FORMAT binary)")]).await);
@@ -1826,7 +1827,7 @@ mod tests {
         let said = wire.ask(&copy).await;
         assert_eq!(line(&said), "G, C COPY 3", "{:?}", said.iter().find(|(kind, _)| *kind == 'E').map(|(_, e)| field(e, "M")));
         let told = said.iter().find(|(kind, _)| *kind == 'G').map(|(_, body)| body[..5].to_vec());
-        assert_eq!(told, Some(vec![1, 0, 23, 0, 1])); // (binary, 23 columns, the first of them binary)
+        assert_eq!(told, Some(vec![1, 0, 24, 0, 1])); // (binary, 24 columns, the first of them binary)
         let mut rows = vec![];
         for table in ["p", "q"] {
             rows.push(String::from_utf8(copied(&wire.ask(&[query(&format!("COPY (SELECT * FROM {table} ORDER BY i) TO STDOUT"))]).await)).unwrap());
