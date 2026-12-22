@@ -96,6 +96,12 @@ impl Merge {
     }
 }
 
+/// Why a SET with several columns at once isn't taken, `SET (a, b) = …`, and what to write (None: each is one column's).
+pub fn set_at_once(set: &[ast::Assignment]) -> Option<String> {
+    let a = set.iter().find(|a| !matches!(a.target, ast::AssignmentTarget::ColumnName(_)))?;
+    Some(format!("SET {} = …: write one assignment a column, SET a = …, b = …", a.target))
+}
+
 /// A MERGE statement's pieces (None: not one Pondra takes).
 /// What a MERGE can't mean, said before it runs: no WHEN clause, a column set or inserted twice,
 /// a SET of the source's column, a source named as the target, Oracle's `… WHERE` after an action.
@@ -119,6 +125,9 @@ pub fn merge_refused(m: &ast::Merge) -> Option<String> {
             ast::MergeAction::Update(u) => {
                 if u.update_predicate.is_some() || u.delete_predicate.is_some() {
                     return Some("MERGE … UPDATE SET … WHERE: put the condition in the clause, WHEN MATCHED AND … THEN UPDATE SET …".into());
+                }
+                if let Some(said) = set_at_once(&u.assignments) {
+                    return Some(said);
                 }
                 let set: Vec<(Option<String>, String)> = u.assignments.iter().filter_map(|a| match &a.target {
                     ast::AssignmentTarget::ColumnName(n) => {
