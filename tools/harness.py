@@ -7210,7 +7210,8 @@ def copies():
         named += [(c.execute("SELECT count(*) FROM vv").fetchone()[0], 2),
                   (written("COPY (SELECT a, b FROM co ORDER BY a) TO STDOUT WITH (FORMAT csv, HEADER)"), b'a,b\n"",\n"x,""y",z\n'),
                   (written("COPY (SELECT a, b FROM co ORDER BY a) TO STDOUT CSV NULL 'z' FORCE QUOTE a"), b'"",z\n"x,""y","z"\n'),
-                  (written("COPY (SELECT a, b FROM co ORDER BY a) TO STDOUT WITH (HEADER)"), b'a\tb\n\t\\N\nx,"y\tz\n')]
+                  (written("COPY (SELECT a, b FROM co ORDER BY a) TO STDOUT WITH (HEADER)"), b'a\tb\n\t\\N\nx,"y\tz\n'),
+                  (written("COPY (SELECT a FROM co WHERE a = 'no') TO STDOUT WITH (FORMAT binary)"), b"PGCOPY\n\xff\r\n" + bytes(9) + b"\xff\xff")]
     named_ok = all(got_ == want_ for got_, want_ in named)
     # A row past 64 MB is refused (54000) as the frame that passes it comes, and the connection goes on. Both cases are
     # sent in 64 KB frames: a text line of 70 MB with no newline, then CSV with a quote opened and never closed over 70 MB
@@ -7306,7 +7307,7 @@ def copies():
     checks = {"COPY FROM STDIN, text and CSV": (text_in, csv_in) == (1000, 1000),
               "COPY FROM's end marker, blank lines, out-of-range values and options as Postgres 16 answers them (rows, or the SQLSTATE with nothing written)": edge_ok,
               "COPY by a quoted name, a name with its schema and one in capitals, and into the session's temporary table; a refused line's CONTEXT; "
-              "what COPY TO writes in CSV and text with a header: as Postgres 16": named_ok,
+              "what COPY TO writes in CSV, text with a header and binary of no rows: as Postgres 16": named_ok,
               "COPY FROM over 32 MB: the 10 rows before \\. only, the rows after the marker in later chunks not read": big_ok,
               "COPY FROM a line of another width (22P04) or a value that isn't its type (22P02): refused, nothing written":
                   refused == {"one field too many": "22P04", "one field short": "22P04", "not a number": "22P02"} and kept == 2000,

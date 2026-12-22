@@ -1041,9 +1041,11 @@ impl Backend {
             }
             Ok(out.take())
         }));
-        // The header goes in with the first row: COPY's count is of messages, and it isn't a row.
+        // The header goes in with the first row: COPY's count is of messages, and it isn't a row. (A binary COPY's is in its
+        // first row's already, as pgwire writes it: with no row, it is a message of its own.)
         let first = match rows.next() {
             Some(Ok(row)) if !header.is_empty() => Some(Ok(CopyData::new([header.freeze(), row.data].concat().into()))),
+            None if binary => Some(Ok(CopyData::new(bytes::Bytes::from_static(b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0")))),
             None if !header.is_empty() => Some(Ok(CopyData::new(header.freeze()))),
             row => row,
         };
