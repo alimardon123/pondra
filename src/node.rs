@@ -1099,7 +1099,7 @@ mod tests {
             run("INSERT INTO a VALUES (3)", Some("held-lost-1"), false).await.reply.map_err(|e| format!("{e:#}")).unwrap();
             assert_eq!(run_sql(&app, &by, "SELECT count(*) AS n FROM a").await.unwrap(), "1", "without the header it runs as before");
             let s = "held-commit-1";
-            run("BEGIN", Some(s), false).await.reply.map_err(|e| format!("{e:#}")).unwrap();
+            assert!(run("BEGIN", Some(s), false).await.held(&lake), "its door says so as it answers");
             run("INSERT INTO a VALUES (4)", Some(s), true).await.reply.map_err(|e| format!("{e:#}")).unwrap();
             run("COMMIT", Some(s), true).await.reply.map_err(|e| format!("{e:#}")).unwrap();
             let after = run("SELECT 1 AS one", Some(s), true).await;

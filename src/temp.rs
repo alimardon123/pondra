@@ -942,10 +942,10 @@ mod tests {
         tokio::time::advance(idle() + Duration::from_secs(1)).await;
         at.all.lock().unwrap().insert("ann~fresh".into(), used_now());
         assert!(!at.end_idle(), "the others stay");
-        assert_eq!(held_names(&at), ["a~b#script-1", "ann#script-1", "ann~busy", "ann~fresh", "pg-1"], "only the idle one a client names went");
+        assert_eq!(held_names(&at), ["ann#script-1", "ann~busy", "ann~fresh", "a~b#script-1", "pg-1"], "only the idle one a client names went");
         drop(mark);
         assert!(!at.end_idle(), "still some");
-        assert_eq!(held_names(&at), ["a~b#script-1", "ann#script-1", "ann~busy", "ann~fresh", "pg-1"], "its idle time starts as its answer ends");
+        assert_eq!(held_names(&at), ["ann#script-1", "ann~busy", "ann~fresh", "a~b#script-1", "pg-1"], "its idle time starts as its answer ends");
     }
 
     /// A script's own session is the script's: a setting it made is gone as the script is dropped, its caller gone included.
