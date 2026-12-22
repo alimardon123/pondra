@@ -565,7 +565,7 @@ export class Pondra {
   /** Append rows exactly once: sent again after a lost answer, on any node, it is recognised and
    * not applied twice (for up to the connection's `retrySecs`). */
   async append(table, rows) {
-    const body = ndjson(rows); // (before a producer and its seq are taken: refused rows take no number)
+    const body = ndjson(rows); // (first: refused rows take no number)
     // (a producer's batch numbered below its last one is taken for one sent again, so appends at once, which may reach the
     // lake in any order, each have a producer of their own: the connection's, then `~2`, `~3`, …)
     const own = this.free.pop() ?? { name: ++this.named === 1 ? this.producer : `${this.producer}~${this.named}`, seq: 0 };
