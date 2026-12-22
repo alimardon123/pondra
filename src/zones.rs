@@ -1001,8 +1001,8 @@ impl<'a> Constants<'a> {
         for (i, token) in tokens.toks.iter().enumerate() {
             let Token::SingleQuotedString(s) = token else { continue };
             let Some(instant) = instant_text(s, zone) else { continue };
-            // (a day no other has, far from any a text writes; with a time where this one has one, so it reads where it read)
-            let day = chrono::NaiveDate::from_ymd_opt(3001, 1, 1)?.checked_add_days(chrono::Days::new(all.len() as u64))?;
+            // (a day no other has, far from any a text writes, that nanoseconds still hold; with a time where this one has one)
+            let day = chrono::NaiveDate::from_ymd_opt(2201, 1, 1)?.checked_add_days(chrono::Days::new(all.len() as u64))?;
             let stand_in = if s.trim().len() == 10 { day.to_string() } else { format!("{day} 00:00:00") };
             all.push(Constant { at: tokens.start[i]..tokens.end[i], instant, stand_in });
         }
