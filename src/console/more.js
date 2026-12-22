@@ -78,7 +78,7 @@ export async function job(doc, every) {
   if (doc.dirty && !(confirmed(`A job runs the file as it is saved, on the node, apart from this tab. Save ${doc.title} and ${every ? 'schedule' : 'run'} it?`) && await doc.save())) return;
   if (every && !(every = await prompt('Schedule', 'How often', '1 hour', 'For example 15 minutes, 1 day, or cron 0 2 * * * UTC. It runs on the node as CALL run(…): Jobs lists it, History its runs.'))) return;
   const path = doc.kind === 'notebook' && !doc.plain ? `notebooks/${doc.name}` : doc.path, name = path.replace(/\.[^./]+$/, '').replace(/\W+/g, '_').replace(/^_+|_+$/g, '').toLowerCase() || 'job';
-  const args = quote(path) + Object.entries(doc.params?.() || {}).map(([n, v]) => `, ${ident(n)} => ${typeof v === 'string' ? quote(v) : String(v).toUpperCase()}`).join('');
+  const args = quote(path) + Object.entries(doc.params?.() || {}).map(([n, v]) => `, ${ident(n)} => ${v.sql ?? (typeof v === 'string' ? quote(v) : String(v).toUpperCase())}`).join('');
   try {
     const r = await run(every ? `CREATE OR REPLACE TASK ${ident(name)} SCHEDULE ${quote(every)} AS CALL run(${args})` : `SELECT pondra.start('run', ${args})`);
     S.jobRun = r.rows?.[0]?.[0]; // (its row in History, marked)

@@ -103,6 +103,7 @@ pondra-platform = { path = "platform", optional = true } # (the platform floor: 
 pondra-catalog = { path = "catalog", default-features = false } # (the catalog floor: the store and its log, tables' records, files and manifests, kinds, names and the key-value catalog; `src/lib.rs` re-exports its modules)
 parquet.workspace = true
 datafusion.workspace = true
+datafusion-datasource = { version = "55.1", default-features = false } # (a JSON file's lines by byte ranges: `file_numbers.rs`; already built for datafusion)
 arrow-ipc = { version = "59", features = ["zstd", "lz4"] }
 reqwest = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }

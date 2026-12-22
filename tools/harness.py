@@ -964,6 +964,28 @@ def loads():
         and typed == [{"zip": "007"}, {"zip": "02134"}]
         and "nope" in nope and "zip, n" in nope and "struct" in as_list)
 
+    # Check 16: a client over the network loads a file of the lake's own (PUT /files/…), named by its place in the lake, never by the server's folder
+    for name, text in (("a", "id,amount\n9,90\n"), ("b", "id,nope\n9,90\n")):
+        call(A.port, "PUT", f"/files/dl/{name}.csv", text.encode(), headers={"Authorization": boss_auth})
+    run("CREATE TABLE owned (id INT, amount INT)")
+    own, no = as_user(boss_auth, "COPY INTO owned FROM 'dl/a.csv'"), as_user(boss_auth, "COPY INTO owned FROM 'dl/b.csv'")
+    checks["16. a client loads the lake's own file: its row, the file as files/dl/a.csv in the answer and in pondra.loads; a refusal names no folder of the server's"] = (
+        isinstance(own, dict) and own["rows"] == 1 and own["loaded"][0]["file"] == "files/dl/a.csv"
+        and as_user(boss_auth, "SELECT file FROM pondra.loads WHERE name = 'owned'") == [{"file": "files/dl/a.csv"}]
+        and "files/dl/b.csv" in str(no) and str(lake) not in str(no))
+
+    # Check 17: values that first come after 1,000 rows load from CSV and JSON, a DEFAULT where the file has no such column; a decimal that isn't one is refused with its file and line
+    write("late/a.csv", "id,a\n" + "".join(f"{i},{i if i > 1500 else ''}\n" for i in range(1, 2001)))
+    write("late/a.json", "".join(json.dumps({"id": i, **({"a": i + 0.5} if i > 1500 else {})}) + "\n" for i in range(1, 2001)))
+    write("late/bad.csv", "id,c\n" + "".join(f"{i},1.25\n" for i in range(1, 1501)) + "1501,abc\n")
+    run("CREATE TABLE late (id INT, a DOUBLE, b INT DEFAULT 7)")
+    run("CREATE TABLE cents (id INT, c DECIMAL(10,2))")
+    run(f"COPY INTO late FROM '{d}/late/a.csv' (FORMAT csv, HEADER true)")
+    run(f"COPY INTO late FROM '{d}/late/a.json' (FORMAT json)")
+    late, bad = run("SELECT count(*) AS n, count(a) AS a, sum(b) AS b FROM late"), answer(f"COPY INTO cents FROM '{d}/late/bad.csv' (FORMAT csv, HEADER true)")
+    checks["17. values that first come after 1,000 rows load from CSV and JSON, a DEFAULT where the file has no such column; a decimal that isn't one is refused with its file and line"] = (
+        late == [{"n": 4000, "a": 1000, "b": 28000}] and bad[1] == "22P02" and 'invalid input syntax for type numeric: "abc"' in bad[2] and "bad.csv, line 1502)" in bad[2])
+
     # Check 8: a node that keeps records for two seconds (PONDRA_LOAD_RETENTION_SECS, read once): past
     # it, a load's record goes, and its old file (last changed before the window) isn't loaded again
     lake8 = new_lake()
@@ -1035,12 +1057,14 @@ def outside():
         put(f"hive_null/k={k}/data.parquet", parquet(pa.table({"v": list(range(n))})))
     web = tempfile.mkdtemp(prefix="pondra-web-")
     open(os.path.join(web, "small.parquet"), "wb").write(parquet(pa.table({"x": [1, 2, 3, 4]})))
+    for name, text in (("whole1.csv", "id,x\n1,2\n"), ("whole2.csv", "x,id\n20,10\n")):
+        open(os.path.join(web, name), "w").write(text)
 
     class Ranged(http.server.SimpleHTTPRequestHandler):  # (object stores read a file's footer by range)
         def log_message(self, *a): pass
         def send_head(self):
             path = self.translate_path(self.path)
-            if not os.path.isfile(path) or "Range" not in self.headers:
+            if not os.path.isfile(path) or "Range" not in self.headers or "whole" in path:  # (many a small server gives no part of a file)
                 return super().send_head()
             data = open(path, "rb").read()
             lo, hi = self.headers["Range"].split("=")[1].split("-")
@@ -1119,6 +1143,8 @@ def outside():
     eu = [r for r in sales if r["region"] == "eu"]
     checks["CREATE TABLE … AS and INSERT … SELECT from files"] = q("SELECT count(*) AS n FROM eu") == [{"n": len(eu) + sum(1 for r in eu if r["id"] < 100)}]
     checks["a web server's file, with its secret"] = q("SELECT sum(x) AS s FROM 'http://127.0.0.1:%d/small.parquet'" % webp) == [{"s": 10}]
+    checks["CSV files of a web server that gives no part of a file, each by its own header"] = q(
+        "SELECT id, x FROM read_csv(['http://127.0.0.1:%d/whole1.csv', 'http://127.0.0.1:%d/whole2.csv']) ORDER BY id" % (webp, webp)) == [{"id": 1, "x": 2}, {"id": 10, "x": 20}]
     total = "SELECT sum(amount) AS s FROM read_csv('s3://ext/drop/orders.csv', delim => ';')"
     before = q(total)
     put("drop/orders.csv", b"id;who;amount\n1;ann;50\n")
@@ -26624,6 +26650,7 @@ def formats():
             ("booleans and negative numbers", b"id,ok,n\n1,true,-5\n2,false,-0.25\n", {}),
             ("unicode", "id,word\n1,café\n2,東京\n3,hi 🎉\n".encode("utf-8"), {}),
             ("header only", b"id,name\n", {}),
+            ("a column blank for its first 1,100 rows", ("id,note\n" + "\n".join(f"{k}," + ("late" if k > 1100 else "") for k in range(1, 1201)) + "\n").encode(), {}),
             ("one column", b"x\n1\n2\n3\n", {}),
             ("fifty columns", (",".join(f"c{c}" for c in range(50)) + "\n" +
                                "\n".join(",".join(str(r * 50 + c) for c in range(50)) for r in range(5)) + "\n").encode(), {}),

@@ -11,6 +11,9 @@ pub use crate::routines::{Request, Who};
 /// A row of Arrow values as a request's parameters (`routines::arrow_params`): a Flight SQL prepared statement's.
 #[cfg(feature = "doors")]
 pub use crate::routines::arrow_params;
+/// A JSON number's digits as sent (`routines::keep_digits`): the MCP door reads its tool arguments with them.
+#[cfg(feature = "doors")]
+pub(crate) use crate::routines::keep_digits;
 use crate::answer::Takes;
 pub use crate::app::App;
 /// The node's lake as a door is handed it (`App::lake`), and each lake attached to it (`Lake::attached`): a door that says
@@ -798,8 +801,8 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
         // (invalid_parameter_value: a key of too few parts once read every row with the parts it had)
         return Err(crate::codes::coded("22023", format!("the key of {name} has {} parts, comma-separated in its columns' order ({}): {key:?} has {}", meta.key.len(), meta.key.join(", "), parts.len())));
     }
-    // (SQL's order, for a table that moved a column: as `SELECT *` lists them)
-    let in_order = |b: RecordBatch| meta.in_sql_order(&b);
+    // (SQL's order, for a table that moved a column: as `SELECT *` lists them; each column marked as its type)
+    let in_order = |b: RecordBatch| -> Result<RecordBatch> { meta.marked(meta.in_sql_order(&b)?) };
     if meta.merge.is_empty() && meta.ttl.is_none() && meta.order.is_none() {
         let shown = crate::answer::schema_of(meta.columns().filter(|(c, _)| *c != "_deleted"))?; // (as `SELECT *` shows it)
         let row = crate::serve::lookup(lake, name, &meta, &parts).await?.map(|r| crate::query::conform(&r, &shown)).transpose()?; // (by name: a row from before an ADD COLUMN lacks it)
