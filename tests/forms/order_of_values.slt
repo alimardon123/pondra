@@ -409,3 +409,16 @@ NULL NULL NULL NULL
 statement ok
 DROP TABLE ov
 
+
+# An ORDER BY inside an aggregate that no order changes is let be, grouped or not
+query IIIITIIIBBT
+SELECT k, count(x ORDER BY y), count(DISTINCT x ORDER BY x), min(x ORDER BY y), max(x::text ORDER BY y DESC), sum(x ORDER BY y), bit_or(x ORDER BY y), bit_and(x ORDER BY y), bool_or(x > 1 ORDER BY y), bool_and(x > 1 ORDER BY y), array_agg(x ORDER BY y)::text FROM (VALUES (1, 5, 1), (2, 4, 1), (3, 3, 2), (4, 2, 2), (NULL, 1, 2)) t(x, y, k) GROUP BY k ORDER BY k
+----
+1 2 2 1 2 3 3 0 true false [2, 1]
+2 2 2 3 4 7 7 0 true true [NULL, 4, 3]
+
+query IIB
+SELECT count(x ORDER BY y), min(x ORDER BY y), bool_or(x > 1 ORDER BY y) FROM (VALUES (1, 5), (2, 4)) t(x, y)
+----
+2 1 true
+
