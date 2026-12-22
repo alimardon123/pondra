@@ -200,7 +200,8 @@ fn parse(text: &str, kind: &str) -> Result<Parsed, String> {
 }
 
 /// `text` as a canonical text needs no change: a date, optionally with a time, the time's seconds, an optional fraction of
-/// 1 to 6 digits, and an optional zone (`Z`, `+HH` or `+HH:MM`). Returns where the zone begins (or the end). A date alone is
+/// 1 to 9 digits (a type of microseconds cuts them itself), and an optional zone (`Z`, `+HH` or `+HH:MM`). Returns where the
+/// zone begins (or the end). A date alone is
 /// never followed by a zone, and every field is in its range.
 fn plain(b: &[u8]) -> Option<usize> {
     let dig = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
@@ -228,7 +229,7 @@ fn plain(b: &[u8]) -> Option<usize> {
     if b.get(i) == Some(&b'.') {
         let start = i + 1;
         i = start;
-        while i < b.len() && i - start < 6 && dig(i) {
+        while i < b.len() && i - start < 9 && dig(i) {
             i += 1;
         }
         if i == start || dig(i) {

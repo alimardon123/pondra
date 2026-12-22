@@ -317,6 +317,19 @@ fn regrouped(a: Aggregate) -> Result<LogicalPlan> {
     Ok(LogicalPlan::Projection(Projection::try_new(out, Arc::new(grouped))?))
 }
 
+/// An aggregation whose DISTINCT aggregates read keys and keep their names: the names given by a projection above it, since
+/// DataFusion makes a GROUP BY of a `count(DISTINCT x)` (and of an `approx_median(DISTINCT x)`, which can't run as one) only
+/// where the aggregates stand bare.
+fn named_above(a: Aggregate) -> Result<LogicalPlan> {
+    let bare = Aggregate::try_new(a.input, a.group_expr, a.aggr_expr.into_iter().map(Expr::unalias).collect())?;
+    let out = bare.schema.columns().into_iter().zip(a.schema.iter()).map(|(c, (q, f))| match c.name == *f.name() {
+        true => Expr::Column(c),
+        false => Expr::Column(c).alias_qualified(q.cloned(), f.name()),
+    });
+    let out = out.collect();
+    Ok(LogicalPlan::Projection(Projection::try_new(out, Arc::new(LogicalPlan::Aggregate(bare)))?))
+}
+
 /// Whether a step takes two of its rows' values for one and one's type is `split`: a GROUP BY's keys, DISTINCT's columns, a
 /// join's keys; or sorts its rows by a key of ours.
 fn step_of_ours(plan: &LogicalPlan) -> bool {
@@ -411,6 +424,7 @@ impl Looks for SqlOrder {
                         regroups = true;
                         regrouped(a)?
                     }
+                    LogicalPlan::Aggregate(a) if a.aggr_expr.iter().any(|e| matches!(e, Expr::Alias(x) if matches!(&*x.expr, Expr::AggregateFunction(f) if f.params.distinct))) => named_above(a)?,
                     plan => plan,
                 },
             }))
@@ -502,4 +516,31 @@ impl AnalyzerRule for SqlOrder {
     fn name(&self) -> &str { "pondra_sql_order" }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> { self.analyze_told(plan, config).map(|t| t.data) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A DISTINCT aggregate over a DOUBLE is the GROUP BY DataFusion makes of one over any other type, its keys beside its
+    /// name: a hash table of all the values in one accumulator is slower, and `approx_median(DISTINCT x)` can't run as one.
+    #[tokio::test]
+    async fn a_distinct_aggregate_of_a_double_stays_a_group_by() {
+        let ctx = crate::engine::session(Default::default(), Default::default());
+        ctx.sql("CREATE TABLE t AS SELECT * FROM (VALUES (1, 0.0::double), (1, -0.0::double), (2, 1.5::double)) t(k, x)").await.unwrap();
+        for (sql, want) in [
+            ("SELECT count(DISTINCT x) FROM t", vec!["2"]),
+            ("SELECT approx_median(DISTINCT x) FROM t", vec!["0.75"]),
+            ("SELECT k, count(DISTINCT x) AS n, sum(x) AS s FROM t GROUP BY k ORDER BY k", vec!["1", "1", "0.0", "2", "1", "1.5"]),
+        ] {
+            let df = ctx.sql(sql).await.unwrap();
+            let plan = df.clone().into_optimized_plan().unwrap();
+            let distinct = plan.exists(|p| Ok(any_expr(p, &mut |e| matches!(e, Expr::AggregateFunction(f) if f.params.distinct)))).unwrap();
+            assert!(!distinct, "{sql}: {}", plan.display_indent());
+            let rows = df.collect().await.unwrap();
+            let text = |b: &datafusion::arrow::array::RecordBatch, r, c| datafusion::arrow::util::display::array_value_to_string(b.column(c), r).unwrap();
+            let got: Vec<String> = rows.iter().flat_map(|b| (0..b.num_rows()).flat_map(move |r| (0..b.num_columns()).map(move |c| text(b, r, c)))).collect();
+            assert_eq!(got, want, "{sql}");
+        }
+    }
 }

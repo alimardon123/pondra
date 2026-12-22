@@ -231,6 +231,7 @@ impl Lists {
     /// Whether this call is over lists, where this module answers rather than `inner`.
     fn ours(&self, types: &[DataType]) -> bool {
         match self.kind {
+            _ if types.is_empty() => false, // (a call of nothing: `inner` says what it takes)
             Kind::Items | Kind::Joined => types.iter().any(listed),
             Kind::HasAll | Kind::Holds | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Int | Kind::Big => true,
             Kind::Element => types.first().is_some_and(texted),
