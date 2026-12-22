@@ -878,7 +878,10 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
                 r.constraints.retain(|c| !c.columns.iter().any(|k| gone.contains(k)));
                 r.checks.retain(|(_, cond)| !names_any(cond, &gone));
                 r.comments.retain(|c, _| these.contains(c));
-                unseen.extend(r.identity.iter().filter(|(c, _)| !these.contains(*c)).map(|(_, i)| i.sequence.clone()));
+                // (but one its reader may move, as a table it only writes keeps its own: `nextval` answers it)
+                if !crate::seq::moved_by(scope, attached, false, [crate::text::join(&r.schema, &r.name).as_str()]) {
+                    unseen.extend(r.identity.iter().filter(|(c, _)| !these.contains(*c)).map(|(_, i)| i.sequence.clone()));
+                }
                 r.identity.retain(|c, _| these.contains(c));
                 r.typed.retain(|c, _| these.contains(c));
                 hidden.insert(r.oid, gone);

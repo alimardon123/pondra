@@ -498,7 +498,8 @@ struct AppendParams {
 async fn append(State(app): State<App>, Path(name): Path<String>, Query(p): Query<AppendParams>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, body: Bytes) -> Result<Json<Ack>, E> {
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0);
     // (the audit log's line for the rows, with the words its caller was told: S23)
-    crate::writer::audited(&app, &who, "/append", &name, |e: &E| e.told(&who.scope), append_rows(&app, &name, p, headers, body, &who)).await
+    let rows = async { append_rows(&app, &name, p, headers, body, &who).await.map_err(|E(e)| E(who.scope.told(e))) };
+    crate::writer::audited(&app, &who, "/append", &name, |e: &E| e.told(&who.scope), rows).await
 }
 
 async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap, body: Bytes, who: &crate::auth::Principal) -> Result<Json<Ack>, E> {
@@ -530,8 +531,8 @@ async fn insert(State(app): State<App>, Path(name): Path<String>, Query(p): Quer
     let rows = async {
         let placed = &crate::writer::place(&app.lake, &name, &who.scope).await?; // (as SQL and `/append` place it: an agent's `t` is its branch's, 12-06 audit L8)
         match p.staged {
-            Some(1) => crate::writer::insert_staged(&app, placed, &p.job, &body, &who).await.map(Json).map_err(E),
-            _ => crate::writer::insert_rows(&app, placed, p.job, body, &who).await.map(Json).map_err(E),
+            Some(1) => crate::writer::insert_staged(&app, placed, &p.job, &body, &who).await.map(Json).map_err(|e| E(who.scope.told(e))),
+            _ => crate::writer::insert_rows(&app, placed, p.job, body, &who).await.map(Json).map_err(|e| E(who.scope.told(e))),
         }
     };
     // (the audit log's line for the rows, with the words its caller was told: S23)

@@ -413,7 +413,10 @@ fn known<'a>(lake: &'a Lake, sql: &'a str, scope: &'a crate::rights::Scope) -> f
                 Ok((None, local)) => scope.knows(&local),
                 Err(_) => continue, // (a schema that isn't there: `read_at` says so)
             };
-            ensure!(known, "no table {name}");
+            if !known {
+                crate::rights::told_unseen(); // (a refusal in the audit log, as a plain read's is)
+                bail!("no table {name}");
+            }
         }
         Ok(())
     })

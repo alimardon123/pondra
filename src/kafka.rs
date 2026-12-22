@@ -681,7 +681,7 @@ fn ready(o: Outcome) -> BoxFuture<'static, Outcome> { async move { o }.boxed() }
 async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<TableMeta>, rules: &Arc<crate::rules::Table>, records: &[u8], timeout: Duration) -> BoxFuture<'static, Outcome> {
     let invalid = |e: anyhow::Error| {
         eprintln!("kafka: a record for {table} refused: {e:#}"); // (librdkafka shows only the code; this says why)
-        ready((INVALID_RECORD, -1, Some(crate::ext::said(&e))))
+        ready((INVALID_RECORD, -1, Some(crate::ext::said(&who.scope.told(e)))))
     };
     let Some(log) = app.log.clone() else {
         return ready((POLICY_VIOLATION, -1, Some("read-only node".into())));
@@ -727,10 +727,10 @@ async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<
             Ok(q) => acks.push((q.ack, q.src, q.rows)),
             Err(crate::writer::Refused::Rows(e)) => return invalid(e),
             Err(crate::writer::Refused::Rights(e)) => return denied(e),
-            Err(e) => return ready(failed(&e.into())),
+            Err(e) => return ready(failed(&who.scope.told(e.into()))),
         }
     }
-    let table = table.to_string();
+    let (table, scope) = (table.to_string(), who.scope.clone());
     // (half the producer's wait, counted from here: an answer sent at the end of it can still reach the producer before it
     // gives up and bumps its epoch, after which a batch sent again could go in twice; 11-10 audit L15)
     let until = Instant::now() + timeout / 2;
@@ -751,7 +751,7 @@ async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<
                 Ok(Ack { conflict: true, .. }) => return (OUT_OF_ORDER_SEQUENCE, -1, None),
                 Ok(Ack { duplicate: true, .. }) => {} // a retry of a committed batch: success
                 Ok(a) => first = first.or(Some(crate::log::ord(a.seg, a.row) as i64)),
-                Err(e) => return failed(&e),
+                Err(e) => return failed(&scope.told(e)),
             }
         }
         (0, first.unwrap_or(-1), None)

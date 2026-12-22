@@ -426,7 +426,7 @@ pub(crate) fn named(e: anyhow::Error, staged: &str, name: &str) -> anyhow::Error
     // (by the names' last parts, so that a key's name, which has no schema, is said of the table too: `t$new-…_pkey`)
     let [staged, name] = [staged, name].map(|n| crate::text::split(n).1);
     let said = |text: &str| text.replace(staged, name);
-    let about = crate::codes::about(&e).map(|a| crate::codes::About { table: said(&a.table), column: a.column.clone(), constraint: a.constraint.as_deref().map(said) });
+    let about = crate::codes::about(&e).map(|a| crate::codes::About { table: said(&a.table), constraint: a.constraint.as_deref().map(said), ..a.clone() });
     let text = format!("{e:#}");
     let e = match (text.contains(staged), crate::codes::of(&e)) {
         (false, _) => e,

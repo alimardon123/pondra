@@ -4219,7 +4219,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
             return Ok(out);
         };
         let req = Box::pin(change_for(&o, sql, &job, sent, Some(by.author()))).await?; // (its author named once that database is at AUTHORS)
-        let mut out = deliver(&o.url, Some(req), &job, false, &lake.node).await?;
+        let mut out = deliver(&o.url, Some(req), &job, false, &lake.node).await.map_err(|e| crate::codes::there(e, &attached_as(&stmt)))?;
         crate::seq::told(&mut out, Some(&attached_as(&stmt)));
         seen_there(&o, Some(producer_key(&format!("sql:{job}")))).await;
         return Ok(out);
@@ -4228,9 +4228,10 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let Some(other) = other {
         crate::users::across_write(&app.lake, &other, &attached_as(&stmt), &table, &stmt, &by.scope).await?; // (that lake's own sign-in)
-        let req = Box::pin(prepare(lake, &other, &table, Some(&crate::auth::catalog_name(&stmt.table())), &stmt, &job, files, &by.scope, Some(&by.author()))).await?;
+        let there = |e| crate::codes::there(e, &attached_as(&stmt));
+        let req = Box::pin(prepare(lake, &other, &table, Some(&crate::auth::catalog_name(&stmt.table())), &stmt, &job, files, &by.scope, Some(&by.author()))).await.map_err(there)?;
         let mark = req.as_ref().and_then(|r| request_mark(r, &job));
-        let out = deliver(&other.url, req, &job, false, &lake.node).await;
+        let out = deliver(&other.url, req, &job, false, &lake.node).await.map_err(there);
         if out.is_ok() {
             seen_there(&other, mark).await;
         }
