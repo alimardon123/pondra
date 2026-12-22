@@ -58,6 +58,8 @@ pub mod grouping;
 // A window call that names a WINDOW clause's window, read as that window's whole spec: DataFusion drops its partition.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites; a node's statements take them too)
 pub mod named_windows;
+// Row values compared as Postgres compares them: `(a, b) = (c, d)`, `(a, b) < (c, d)`, IN and BETWEEN over rows, as AND and OR of their items.
+pub mod row_values;
 pub mod ext_spec;
 pub mod parsed;
 pub mod context;
