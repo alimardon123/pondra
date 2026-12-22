@@ -641,12 +641,12 @@ const POSTGRES_SERVERS: &str = "archive_cleanup_command archive_command archive_
 
 /// Is `n` (lower case) one of `names`' (`POSTGRES`, `POSTGRES_SERVERS`)? Asked as a setting is set or shown by name, never by
 /// a statement that does neither.
-fn listed(names: &str, n: &str) -> bool { names.split(' ').any(|p| p == n) }
+fn among(names: &str, n: &str) -> bool { names.split(' ').any(|p| p == n) }
 
 /// Is `n` a setting's name here: one of Pondra's, one of Postgres 16's, or a client's own this session set?
 pub fn known(n: &str) -> bool {
     let n = n.to_lowercase();
-    crate::settings::named(&n).is_some_and(|s| matches!(s.who, Who::Node | Who::Session)) || listed(POSTGRES, &n) || listed(POSTGRES_SERVERS, &n) || shown(&n).is_some()
+    crate::settings::named(&n).is_some_and(|s| matches!(s.who, Who::Node | Who::Session)) || among(POSTGRES, &n) || among(POSTGRES_SERVERS, &n) || shown(&n).is_some()
 }
 
 /// Why a session may not set `n` (lower case), a name the settings table has no entry of, if it may not: one Postgres keeps
@@ -666,10 +666,10 @@ fn no_setting(n: &str) -> Option<(&'static str, String)> {
         let word = |w: &str| w.starts_with(|c: char| c.is_alphabetic() || c == '_') && w.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
         return (!n.split('.').all(word)).then(|| ("42602", format!("invalid configuration parameter name \"{n}\": a name with a dot is two or more words separated by dots")));
     }
-    if listed(POSTGRES_SERVERS, n) {
+    if among(POSTGRES_SERVERS, n) {
         return Some(("55P02", format!("parameter \"{n}\" cannot be changed: it is a server's, and no session's")));
     }
-    if n.starts_with("datafusion.") || listed(POSTGRES, n) {
+    if n.starts_with("datafusion.") || among(POSTGRES, n) {
         return None; // (DataFusion says itself which names it has: `set`)
     }
     unknown("")
@@ -890,7 +890,7 @@ pub fn now(n: &str) -> Option<String> {
     if let Some(d) = named(&n) {
         return resolved(d, None, None, None, crate::env::get(d.var).as_deref()).ok().map(|(v, _)| v); // (Pondra's own, for a node's bad one: SHOW isn't CREATE)
     }
-    let s = crate::settings::named(&n).filter(|s| s.session || listed(POSTGRES_SERVERS, &n))?;
+    let s = crate::settings::named(&n).filter(|s| s.session || among(POSTGRES_SERVERS, &n))?;
     (s.scope != Scope::Session).then(|| crate::env::get(s.var)).flatten().or_else(|| s.default())
 }
 
