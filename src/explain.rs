@@ -403,16 +403,17 @@ fn step<'a>(state: &'a datafusion::execution::SessionState, plan: &'a datafusion
 }
 
 /// Is `a` a table of the lake, by the name its FROM gives it? The steps below it (its files, its log's tail, which row of a key
-/// is its last) read tables with no name, by names of their own (`__tail`), and none of the query's.
+/// is its last) read tables with no name (`?table?`), by names of their own (`__tail`), and none of the query's.
 #[cfg(feature = "doors")]
 fn of_the_lake(a: &datafusion::logical_expr::SubqueryAlias) -> bool {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::logical_expr::{LogicalPlan as P, UNNAMED_TABLE};
-    let (mut reads, mut named) = (false, a.alias.table().starts_with("__"));
+    let own = |name: &str| name == UNNAMED_TABLE || name.starts_with("__");
+    let (mut reads, mut named) = (false, own(a.alias.table()));
     let _ = a.input.apply(|p| {
         match p {
             P::TableScan(s) => (reads, named) = (true, named || s.table_name.table() != UNNAMED_TABLE),
-            P::SubqueryAlias(under) => named |= !under.alias.table().starts_with("__"),
+            P::SubqueryAlias(under) => named |= !own(under.alias.table()),
             _ => {}
         }
         Ok(if named { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
