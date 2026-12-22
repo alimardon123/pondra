@@ -177,3 +177,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    its older files or its purge is due); /tier, CHECKPOINT and the `tiering backlog` kind leave none out (a merge they
    let go goes again). CHECKPOINT, and a table with struct ids to check, do it all under the lock.
    `cargo test --lib a_merge_runs_outside`, `a_keyed_tables_merge_beside_the_writes`, `a_tier_step_leaves_a_table_being_merged`
+527. **The orphan sweep leaves what someone may still read, though no table lists it** (`tier::collect_orphans`). A pin keeps
+   what was let go from its moment to an hour past when its holder last listed the files (`branch::Pin::newest`): a branch
+   that only renews its pin still reads the files it listed then, while its base merges them. A share's links keep what they
+   point at for as long as they last (`shares::readers`), a published table's folder its metadata though its own files are
+   gone, and a branch's backup restored its base's files (`backup::BASES`). A write whose files may have waited past the
+   sweep's day looks that each is there as it is recorded (`adopt::still_there`, 54000). `cargo test --lib the_sweep_keeps`,
+   `a_file_let_go_of_stays`, `a_write_whose_first_files_the_sweep_took`.
