@@ -271,6 +271,11 @@ pub struct Reads {
     pub(crate) floor: Option<u64>,
     #[serde(with = "pairs")]
     pub(crate) keys: HashMap<Vec<String>, u64>,
+    /// The table whose rows its statements took away (`keep`): refused as 40001 at COMMIT when another has its name by then
+    /// (`write_changes`: a CREATE OR REPLACE, a DROP and a CREATE, a swap by RENAME), whose rows they never read. Sent by a
+    /// follower only where its leader knows it, as `Commit::by` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) of: Option<Read>,
 }
 
 /// A transaction's keys as JSON wants them: a list of (key, commit) pairs, since a key is itself a list.
@@ -625,7 +630,10 @@ impl Read {
     fn of(name: &str, meta: &TableMeta) -> Self { Read { made: meta.made, marks: meta.marks.clone(), folder: meta.folder(name).to_string(), order: meta.order_placed() } }
 
     /// Is `meta` the table read, with its columns in the order read?
-    fn is(&self, name: &str, meta: &TableMeta) -> bool { meta.made == self.made && meta.marks == self.marks && meta.folder(name) == self.folder && meta.order_placed() == self.order }
+    fn is(&self, name: &str, meta: &TableMeta) -> bool { self.names(name, meta) && meta.order_placed() == self.order }
+
+    /// Is `meta` the table read, whatever its columns are by now?
+    fn names(&self, name: &str, meta: &TableMeta) -> bool { meta.made == self.made && meta.marks == self.marks && meta.folder(name) == self.folder }
 }
 
 /// Every session's transaction, and whether the upkeep loop runs (`upkeep`): one lock for all of it. A node's sessions
@@ -823,11 +831,12 @@ fn copy_room(kept: usize) -> Result<()> {
 pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_for: &Arc<crate::rules::Table>, id: &str, kept: &mut usize, by: &crate::log::By) -> Result<()> {
     *kept += rows.rows().get_array_memory_size();
     copy_room(*kept)?;
-    let key = stored_table(lake, table).await?.logical_ref().key.clone();
+    let stored = stored_table(lake, table).await?;
+    let key = stored.sql_key();
     let (rows, found) = rows.into_parts();
     if key.is_empty() {
         let at = snapshot().context(NO_SESSION)?;
-        keep(table, &[], vec![], vec![rows], made_for, at, None, id)?;
+        keep(table, &stored, vec![], vec![rows], made_for, at, None, id)?;
     } else {
         let (rows, texts) = last_of_each(&rows, key_texts(&rows, &key)?)?;
         keep_load(table, &key, rows, texts, made_for, id)?;
@@ -1827,9 +1836,6 @@ fn idle_limit() -> Duration {
 /// The session's setting that bounds its idle transactions as Postgres's does (`set::SESSION`).
 const IDLE_SETTING: &str = "idle_in_transaction_session_timeout";
 
-/// What an `Idle` names when its node's stop, not its idle time, ended the transaction (`stop`).
-const STOPPING: &str = "its node's stop";
-
 /// The error for a session whose transaction its node's stop rolled back (57P01, as the door refuses its statements):
 /// its next statement, COMMIT or suspended portal is told so, never let read on.
 fn stopped() -> anyhow::Error {
@@ -1844,44 +1850,50 @@ fn stopped() -> anyhow::Error {
 #[derive(Clone, Copy, PartialEq)]
 struct Idle {
     after: Duration,
-    by: &'static str,
+    by: EndedBy,
+}
+
+/// What ends an idle transaction: a setting's time, or its node's stop, which doesn't wait for one (`Idle::stop`).
+#[derive(Clone, Copy, PartialEq)]
+enum EndedBy {
+    Setting(&'static str),
+    #[cfg_attr(not(feature = "doors"), allow(dead_code))] // (a page's node has no stop to end one)
+    Stop,
 }
 
 impl Idle {
     /// Session `s`'s limit, in `at`: read with the book unlocked, as its settings are peeked under the sessions' lock, which the
     /// book's is taken inside of (`temp::Sessions::stale`), never the other way round.
     fn of(at: &crate::temp::Sessions, s: &str) -> Idle {
-        let node = Idle { after: idle_limit(), by: "PONDRA_TXN_IDLE_SECS" };
+        let node = Idle { after: idle_limit(), by: EndedBy::Setting("PONDRA_TXN_IDLE_SECS") };
         match crate::set::shown_by(at, s, IDLE_SETTING).as_deref().and_then(crate::settings::limit) {
-            Some(after) if after < node.after => Idle { after, by: IDLE_SETTING },
+            Some(after) if after < node.after => Idle { after, by: EndedBy::Setting(IDLE_SETTING) },
             _ => node,
         }
     }
 
     /// This limit, as its node's stop names it: the stop ended the transaction, not its idle time (`stop`).
     #[cfg(feature = "doors")]
-    fn stop(self) -> Idle { Idle { by: STOPPING, ..self } }
+    fn stop(self) -> Idle { Idle { by: EndedBy::Stop, ..self } }
 
     /// The error for a session whose transaction the idle timeout ended (25P03): its writes were dropped, so its statements
     /// are refused until a transaction word, never autocommitted. One its node's stop ended is told so (57P01, `stopped`).
     fn ended(self) -> anyhow::Error {
-        if self.by == STOPPING {
-            return stopped();
+        match self.by {
+            EndedBy::Setting(name) => crate::codes::coded("25P03", format!("its transaction ended while idle ({name}): its writes were dropped and its row locks let go; ROLLBACK to go on")),
+            EndedBy::Stop => stopped(),
         }
-        crate::codes::coded("25P03", format!("its transaction ended while idle ({}): its writes were dropped and its row locks let go; ROLLBACK to go on", self.by))
     }
 
     /// A COMMIT after the idle timeout ended the transaction: nothing was committed, and the answer says so (25P03). Never a
     /// success, which would tell the client its writes landed.
     fn commit(self) -> anyhow::Error {
-        if self.by == STOPPING {
-            return stopped();
-        }
+        let EndedBy::Setting(name) = self.by else { return stopped() };
         let after = match self.after.subsec_nanos() {
             0 => format!("{} s", self.after.as_secs()),
             _ => format!("{} ms", self.after.as_millis()),
         };
-        crate::codes::coded("25P03", format!("the transaction was ended after {after} idle ({}) and rolled back: nothing was committed", self.by))
+        crate::codes::coded("25P03", format!("the transaction was ended after {after} idle ({name}) and rolled back: nothing was committed"))
     }
 }
 
@@ -2988,7 +3000,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     };
     crate::returning::wrote(&old, &new);
     let out = tally(&old, &new);
-    keep(&name, &meta.key, old, new, writer.rules(), at, keys, &id)?;
+    keep(&name, &stored, old, new, writer.rules(), at, keys, &id)?;
     Ok(Some(out))
 }
 
@@ -3154,9 +3166,9 @@ fn drop_rows(new: &mut [RecordBatch], mine: &HashSet<i64>, mut by: Option<&mut B
 
 /// Keeps a statement's writes in its transaction. A statement that outlived its transaction (the id it captured is not the
 /// open one's) is refused (25000), never written into the next one (ADR-067 §1).
-/// `made_for`: the rules `new` was shaped for.
+/// `stored`: the table as the statement read it. `made_for`: the rules `new` was shaped for.
 #[allow(clippy::too_many_arguments)]
-fn keep(table: &str, key: &[String], old: Vec<RecordBatch>, new: Vec<RecordBatch>, made_for: &Arc<crate::rules::Table>, at: u64, keys: Option<Keys>, id: &str) -> Result<()> {
+fn keep(table: &str, stored: &TableMeta, old: Vec<RecordBatch>, new: Vec<RecordBatch>, made_for: &Arc<crate::rules::Table>, at: u64, keys: Option<Keys>, id: &str) -> Result<()> {
     let n = crate::temp::here().context(NO_SESSION)?; // (the request's node's sessions: its transactions)
     let mut book = n.at.book.lock().unwrap();
     let t = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open).context("no transaction in progress")?;
@@ -3173,7 +3185,8 @@ fn keep(table: &str, key: &[String], old: Vec<RecordBatch>, new: Vec<RecordBatch
     c.written = true;
     c.placed.extend(crate::log::placed_for(table)); // (an INSERT without a column list: the order this node put its values by)
     shaped(c, made_for);
-    let mut by = (!key.is_empty()).then(|| t.by_key.entry(table.to_string()).or_insert_with(|| ByKey { key: key.to_vec(), ..Default::default() }));
+    let mut by = (!stored.key.is_empty()).then(|| t.by_key.entry(table.to_string()).or_insert_with(|| ByKey { key: stored.sql_key(), ..Default::default() }));
+    let reads = t.reads.entry(table.to_string()).or_default();
     let mut mine = HashSet::new(); // (rows of its own it replaces: no `_version`)
     for b in old.iter().filter(|b| b.num_rows() > 0) {
         let ids = b.column_by_name(crate::text::ROW_ID).context("old rows' ids")?.as_primitive::<Int64Type>();
@@ -3185,6 +3198,9 @@ fn keep(table: &str, key: &[String], old: Vec<RecordBatch>, new: Vec<RecordBatch
             by.taken(&taken)?;
             by.dropped(&datafusion::arrow::compute::filter_record_batch(b, &datafusion::arrow::compute::not(&theirs)?)?)?;
         }
+        if taken.num_rows() > 0 {
+            reads.of.get_or_insert_with(|| Read::of(table, stored));
+        }
         c.old.push(taken);
     }
     if !mine.is_empty() {
@@ -3193,7 +3209,7 @@ fn keep(table: &str, key: &[String], old: Vec<RecordBatch>, new: Vec<RecordBatch
     for b in new {
         add_rows(&mut t.next, c, by.as_deref_mut().map(|by| (by, None)), b, made_for)?;
     }
-    note(t.reads.entry(table.to_string()).or_default(), keys, at);
+    note(reads, keys, at);
     t.used = Instant::now();
     Ok(())
 }
@@ -3704,7 +3720,7 @@ impl Commit {
         }
         for (to, from) in &hidden {
             if let Some(r) = self.reads.remove(to) {
-                early.reads.insert(from.clone(), r);
+                early.reads.insert(from.clone(), Reads { of: None, ..r }); // (still the table its CREATE made: `write_changes_in`)
             }
             if let Some(p) = self.placed.remove(to) {
                 early.placed.insert(from.clone(), p);
@@ -3842,7 +3858,11 @@ async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<
     let sent = match &app.seq {
         Some(seq) => commit_here(&app.lake, seq, &app.lock, c).await,
         None => {
-            c.by = crate::write::to_leader(&app.lake, c.by.take()).await; // (a leader from before AUTHORS refuses the author: none then)
+            // (a leader from before AUTHORS refuses the author, and the table its rows were read of: none then)
+            c.by = crate::write::to_leader(&app.lake, c.by.take()).await;
+            for r in c.reads.values_mut() {
+                r.of = crate::write::to_leader(&app.lake, r.of.take()).await;
+            }
             crate::write::post(&app.lake.node, &app.members.leader().addr, &crate::write::Request::Txn(c)).await
         }
     };
@@ -4065,6 +4085,23 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         }
         write_changes(lake, seq, early, None).await?; // (the whole lock is held: a commit with a CREATE is never rows alone)
     }
+    // (a commit from this node's own transaction carries its rows; one sent over HTTP carries them as IPC)
+    let mut rows = match c.rows.is_empty() {
+        true => c.tables.iter().map(|(_, new, old)| Ok((unipc(new)?, unipc(old)?))).collect::<Result<Vec<_>>>()?,
+        false => std::mem::take(&mut c.rows),
+    };
+    // A table whose rows it changes for the first time has its `$deleted` made before the entries an ALTER or a RENAME writes
+    // again are read: it marks the table's entry `changed`, in a commit of its own (`change::companions`). An entry read
+    // before it and written after it lost the mark, and the table's next change brought the old rows back (12-22).
+    if !c.altered.is_empty() || !c.renamed.is_empty() {
+        for ((name, ..), (_, old)) in c.tables.iter().zip(&rows) {
+            if old.iter().any(|b| b.num_rows() > 0) {
+                if let Some(meta) = lake.cat.get::<TableMeta>(&table_key(name)).await? {
+                    crate::change::companions(lake, name, &meta).await?;
+                }
+            }
+        }
+    }
     // The tables it dropped (step 10, T2), next: each still the table its DROP read (40001 otherwise), worked out as a DROP TABLE
     // outside a transaction is (its checks again, its rows into files and held there), and written in the commit below, so its
     // drops, new tables and rows land together or not at all. (A transaction a job names runs no DDL, `as_one`: a commit sent
@@ -4180,16 +4217,17 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         }
     }
     let (mut pending, mut flown) = (vec![], crate::lake_lock::Flown::new());
-    for (i, (name, new, old)) in c.tables.iter().enumerate() {
-        // (a commit from this node's own transaction carries its rows; one sent over HTTP carries them as IPC)
-        let (new, old) = match c.rows.get(i) {
-            Some((n, o)) => (n.clone(), o.clone()),
-            None => (unipc(new)?, unipc(old)?),
-        };
+    for (i, (name, ..)) in c.tables.iter().enumerate() {
+        let (new, old) = std::mem::take(&mut rows[i]);
         let stored = match defined.iter().chain(&altered).find(|(n, _)| n == name) {
             Some((_, m)) => m.clone(),
             None => lake.cat.meta(&table_key(name)).await?.with_context(|| format!("no table {name} (dropped while the transaction ran)"))?,
         };
+        // (its statements took away rows of another table of this name: one dropped, replaced or renamed away while it ran. The
+        // table here has none of them, so each new version would be a second row, and each deleted row still there)
+        if c.reads.get(name).and_then(|r| r.of.as_ref()).is_some_and(|of| !of.names(name, &stored)) {
+            return Err(crate::codes::coded("40001", format!("could not serialize access: {name} was dropped or made again since the transaction read it. Run it again")));
+        }
         // (an INSERT without a column list whose node put its values by an order of the columns the table no longer has: a
         // follower that hadn't seen a move yet, as `log::placed_for` checks an autocommitted one; under the lock DDL takes too)
         if c.placed.get(name).is_some_and(|placed| placed.iter().any(|p| !stored.places(*p))) {
@@ -5114,8 +5152,9 @@ mod tests {
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named { name: "ann~t".into(), at: at.clone() });
-        let rules = Arc::new(TableMeta::with_columns(vec![("a".into(), "Int64".into())])).rules().expect("rules");
-        let kept = || crate::temp::SESSION.sync_scope(here.clone(), || keep("held", &[], vec![], vec![], &rules, 0, None, "t"));
+        let stored = Arc::new(TableMeta::with_columns(vec![("a".into(), "Int64".into())]));
+        let rules = stored.rules().expect("rules");
+        let kept = || crate::temp::SESSION.sync_scope(here.clone(), || keep("held", &stored, vec![], vec![], &rules, 0, None, "t"));
         assert!(kept().is_ok(), "an open transaction keeps a statement's rows");
         crate::temp::SESSION.sync_scope(here.clone(), || failed("lock on held: its place ended without a grant"));
         let refused = kept().expect_err("a failed one keeps none");
@@ -5195,7 +5234,7 @@ mod tests {
     #[test]
     fn an_unlocked_read_keeps_its_floor_for_a_key_locked_later() {
         // (H2: a transaction read rows unlocked at 5, then locked k at 9: k's point is 5, so a change at 7 refuses)
-        let mut r = Reads { floor: Some(5), keys: HashMap::new() };
+        let mut r = Reads { floor: Some(5), ..Default::default() };
         note(&mut r, Some(vec![vec!["k".to_string()]]), 9);
         assert_eq!(r.keys[&vec!["k".to_string()]], 5);
         let mut fresh = Reads::default();

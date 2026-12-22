@@ -970,7 +970,7 @@ pub(crate) static KINDS: &[crate::jobs::Kind] = &[
         run: |a| Box::pin(async move { crate::views::fill_all(&a).await }) },
     crate::jobs::Kind { name: "stream joins", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::views::VIEWS.prefix],
         run: |a| Box::pin(async move { crate::views::join_all(&a).await }) },
-    crate::jobs::Kind { name: "views kept by key", wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::views::VIEWS.prefix],
+    crate::jobs::Kind { name: crate::rerun::LOOK, wakes: crate::jobs::Wakes::Commits, on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[crate::views::VIEWS.prefix],
         run: |a| Box::pin(async move { match &a.seq { Some(seq) => crate::rerun::run_all(&a, seq).await, None => Ok(()) } }) },
     crate::jobs::Kind { name: crate::runs::TICKS, wakes: crate::jobs::Wakes::Every(std::time::Duration::from_millis(500)), on: crate::jobs::On::Leader, counted: "tasks", extension: "engine", backups: false, vital: false, looks_at: &[],
         run: |a| Box::pin(crate::runs::ticks(a)) },
