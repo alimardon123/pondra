@@ -141,8 +141,12 @@ pub(crate) fn filters_ctx(ctx: &SessionContext) -> SessionContext {
 /// case of names unquoted never make two filters differ (`REVOKE … WHERE c` takes the grant whose filter is `c`'s).
 pub fn kept(text: &str) -> Result<String> { Ok(crate::text::print(&parsed(text)?)) }
 
-/// One condition, and nothing after it: names unquoted in lower case (as SQL reads them), and a minus before a minus
-/// printed as one (`parsed::signed`: `- -1`'s print, `--1`, reads back as a comment).
+/// Is the filter kept as `a` the filter `b` (as `kept` prints one)? One kept by an older release may be printed otherwise.
+pub fn same(a: Option<&str>, b: Option<&str>) -> bool { a == b || a.zip(b).is_some_and(|(a, b)| kept(a).is_ok_and(|a| a == b)) }
+
+/// One condition, and nothing after it: names unquoted in lower case (as SQL reads them), a minus before a minus
+/// printed as one (`parsed::signed`: `- -1`'s print, `--1`, reads back as a comment), and its operators in parentheses where
+/// Pondra's own dialect, which reads its print, would group them otherwise (`grouping::printable`).
 fn parsed(text: &str) -> Result<Expr> {
     let dialect = PostgreSqlDialect {};
     let said = |e: &dyn std::fmt::Display| coded("42601", format!("a filter on rows is one SQL condition: {e}"));
@@ -166,6 +170,7 @@ fn parsed(text: &str) -> Result<Expr> {
         ControlFlow::<()>::Continue(())
     });
     crate::parsed::signed_in(&mut e);
+    crate::grouping::printable(&mut e);
     Ok(e)
 }
 
@@ -295,6 +300,28 @@ mod tests {
         assert_eq!(inserted(vec![batch(&[Some("x"), Some("y")], None)]).await, "42501: new row violates the filter on t's rows of your INSERT grant");
         assert_eq!(inserted(vec![batch(&[Some("y")], Some(&[None]))]).await, "42501: new row violates the filter on t's rows of your INSERT grant", "a MERGE's insert");
         assert!(ctx.table_exist("__pondra_written").is_ok_and(|e| !e), "the check's table goes with it");
+    }
+
+    /// A filter groups its operators as the same condition in a query does, Postgres's way (#1969's review H1): kept, it shows
+    /// it in parentheses, and one that a release kept without them is filled in with them.
+    #[tokio::test]
+    async fn a_filter_groups_as_the_same_condition_in_a_query() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        for (text, grouped) in [
+            ("n >> 2 & 1 = 1", "(n >> 2) & 1 = 1"),
+            ("n > 0 AND n IS DISTINCT FROM 4 OR n = 9", "n > 0 AND (n IS DISTINCT FROM 4) OR n = 9"),
+            ("NOT n IS NOT DISTINCT FROM 4 AND n > 0", "NOT (n IS NOT DISTINCT FROM 4) AND n > 0"),
+            ("dept = 'x' OR n = 1", "dept = 'x' OR n = 1"),
+        ] {
+            assert_eq!(said(text), format!("ok: {grouped}"));
+            assert_eq!((kept(text).unwrap().as_str(), kept(grouped).unwrap().as_str(), filled(text, None).as_str()), (grouped, grouped, grouped));
+            assert!(same(Some(text), Some(grouped)) && same(None, None) && !same(None, Some(grouped)) && !same(Some("n = 1"), Some(grouped)));
+        }
+        let ctx = SessionContext::new();
+        for (n, meets) in [(1, false), (4, true), (5, true), (0, false), (6, true)] {
+            let row = RecordBatch::try_from_iter(vec![("n", std::sync::Arc::new(Int64Array::from(vec![n])) as ArrayRef)]).unwrap();
+            assert_eq!(holds(&ctx, "t", &[row], &filled("n >> 2 & 1 = 1", None), "INSERT").await.is_ok(), meets, "{n}");
+        }
     }
 
     /// 11-20 audit H2: a filter is read in its own dialect, never its reader's. MySQL's reads `"Dept"` as a string, so
