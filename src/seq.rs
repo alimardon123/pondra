@@ -622,19 +622,22 @@ pub async fn next(lake: &Lake, name: &str, n: usize, scope: &crate::rights::Scop
         b.next = b.next.wrapping_add(k as i64 * b.step); // (past the block's end only when it's used up)
     }
     if let (Some(session), Some(last)) = (crate::temp::here(), out.last()) {
-        Moved { sequence: name, id: s.object_id, value: *last }.kept(&session);
+        Moved { sequence: name, id: s.object_id, value: *last, set: false }.kept(&session);
     }
     Ok(out)
 }
 
-/// A sequence a session's `nextval` moved: the last value it gave, for `currval`, and the last of the session's (`Session::moved`)
-/// for `lastval`.
+/// A sequence a session moved: the last value its `nextval` gave or its `setval` set as given, for `currval`, and the last one its
+/// `nextval` moved (the last of `Session::moved`) for `lastval`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Moved {
     pub sequence: String,
     #[serde(default, skip_serializing_if = "ObjectId::is_empty")]
     pub id: ObjectId,
     pub value: i64,
+    /// `setval`'s, with no `nextval` of the session's before it: `lastval()`, the last of `nextval`'s, doesn't answer it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub set: bool,
 }
 
 impl Moved {
@@ -648,11 +651,19 @@ impl Moved {
         }
     }
 
-    /// `session` keeps it, as the last it moved, in place of what it kept of the same sequence.
+    /// `session` keeps it, as the last it moved, in place of what it kept of the same sequence; a `setval`'s value (`set`) in the
+    /// place of the one kept, or before every one `nextval` moved: as in Postgres, it says what `lastval()` answers only where the
+    /// session's last `nextval` was of the same sequence.
     pub fn kept(self, session: &crate::temp::Named) {
         let _ = session.at.with(&session.name, false, |x| {
-            x.moved.retain(|m| !m.of(&self.sequence, &self.id));
-            x.moved.push(self);
+            match (self.set, x.moved.iter_mut().find(|m| m.of(&self.sequence, &self.id))) {
+                (true, Some(there)) => there.value = self.value,
+                (true, None) => x.moved.insert(0, self),
+                (false, _) => {
+                    x.moved.retain(|m| !m.of(&self.sequence, &self.id));
+                    x.moved.push(self);
+                }
+            }
             Ok(())
         });
     }
@@ -746,7 +757,7 @@ pub async fn known(lake: &Lake, own: bool, table: &str, sql: &str, mut stmts: Ve
     Ok(stmts)
 }
 
-/// `currval(name)`, the session's last `nextval` of the sequence, by whatever name; or `lastval()` (no name), its last of any.
+/// `currval(name)`, the session's last `nextval` of the sequence or `setval` to a value given, by whatever name; or `lastval()` (no name), its last of any.
 /// A sequence whose table is gone is refused as `nextval` refuses it (`meant`).
 async fn current(lake: &Lake, session: &crate::temp::Named, name: Option<&str>) -> Result<i64> {
     if session.name == crate::temp::SENT {
@@ -761,7 +772,7 @@ async fn current(lake: &Lake, session: &crate::temp::Named, name: Option<&str>) 
             let last = moved.iter().rfind(|m| m.of(&name, &s.object_id));
             last.map(|m| m.value).ok_or_else(|| undefined(&format!("currval of sequence \"{}\"", crate::text::split(&name).1)))
         }
-        None => match moved.last() {
+        None => match moved.last().filter(|m| !m.set) {
             Some(last) if stands(lake, last).await? => Ok(last.value),
             _ => Err(undefined("lastval")), // (nothing moved, or that one was dropped since, or its table: as Postgres says it)
         },
@@ -783,12 +794,16 @@ async fn stands(lake: &Lake, m: &Moved) -> Result<bool> {
 }
 
 /// `setval('s', value [, is_called])`: the sequence's next value is the one after `value` (or
-/// `value` itself when not called). Every node's block from before goes.
+/// `value` itself when not called). Every node's block from before goes. A value set as given is the session's `currval`, as in
+/// Postgres; one yet to be given leaves it as it was.
 async fn set(lake: &Lake, name: &str, value: i64, called: bool, scope: &crate::rights::Scope) -> Result<i64> {
     let (name, s) = meant(lake, name).await?;
     may_move(lake, &name, &s, true, scope).await?;
     submit(lake, Op::Set { name: name.clone(), value, called }).await?;
     lake.state::<Blocks>()?.0.lock().await.remove(&name);
+    if let (true, Some(session)) = (called, crate::temp::here()) {
+        Moved { sequence: name, id: s.object_id, value, set: true }.kept(&session);
+    }
     Ok(value)
 }
 
@@ -1114,7 +1129,7 @@ mod tests {
         let change = async {
             let here = crate::temp::here().expect("a session");
             assert!(!Arc::ptr_eq(&here.at, &nodes), "a map of its own");
-            super::Moved { sequence: "s".into(), id: Default::default(), value: 3 }.kept(&here);
+            super::Moved { sequence: "s".into(), id: Default::default(), value: 3, set: false }.kept(&here);
             for name in [None, Some("s")] {
                 let e = super::current(&lake, &here, name).await.expect_err("the change's own number is not the asker's");
                 assert_eq!(crate::codes::of(&e), "0A000", "{name:?}: {e:#}");

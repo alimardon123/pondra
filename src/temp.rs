@@ -170,7 +170,7 @@ pub struct Session {
     pub zone: Option<String>,                                       // their time zone, where it isn't the node's own (`set::zone`), worked out so too
     pub prepared: HashMap<String, String>,                          // PREPARE name AS …: its text
     pub variables: std::collections::BTreeMap<String, crate::vars::Var>, // DECLARE $name …, $name = … (`vars.rs`)
-    pub moved: Vec<crate::seq::Moved>,                              // the sequences its nextval moved, each with the last value it gave (`currval`), the last moved last (`lastval()`)
+    pub moved: Vec<crate::seq::Moved>,                              // the sequences its nextval moved, each with the last value it gave (`currval`), the last moved last (`lastval()`); before them those its setval alone set
     used: Option<Instant>,
     version: u64, // changes so far (`live.rs` watches them)
 }

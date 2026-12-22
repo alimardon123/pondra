@@ -20376,6 +20376,40 @@ mod tests {
         .await
     }
 
+    /// `setval` to a value given is the session's `currval` of the sequence, and its `lastval()` where its last `nextval` was of the
+    /// same one, as Postgres's (`currval` was 55000, or the number from before); to a value yet to be given (`false`) it changes
+    /// neither, and by itself it is no `lastval()`.
+    #[tokio::test]
+    async fn setval_is_the_sessions_currval() {
+        async {
+            let (app, marks) = lake_app().await;
+            let run = |sql: &'static str| Box::pin(in_session_rows(&app, "s1", sql));
+            let undefined = |r: anyhow::Result<String>| assert_eq!(r.map_err(|e| crate::codes::of(&e)), Err("55000"));
+            for sql in ["CREATE SEQUENCE a", "CREATE SEQUENCE b"] {
+                run(sql).await.unwrap();
+            }
+            run("SELECT setval('a', 7, false)").await.unwrap();
+            undefined(run("SELECT currval('a')").await);
+            run("SELECT setval('a', 5)").await.unwrap();
+            assert_eq!(run("SELECT currval('a')").await.unwrap(), "5");
+            undefined(run("SELECT lastval()").await);
+            assert_eq!(run("SELECT nextval('b')").await.unwrap(), "1");
+            for (sql, now) in [
+                ("SELECT setval('a', 9)", "9 1 1"), // (`lastval()` is `nextval`'s: b's)
+                ("SELECT setval('b', 100)", "9 100 100"),
+                ("SELECT setval('b', 200, false)", "9 100 100"),
+                ("SELECT nextval('a')", "10 100 10"),
+                ("SELECT setval('b', 201)", "10 201 10"),
+            ] {
+                run(sql).await.unwrap();
+                assert_eq!(run("SELECT currval('a'), currval('b'), lastval()").await.unwrap(), now, "{sql}");
+            }
+            undefined(in_session_rows(&app, "s2", "SELECT currval('a')").await);
+            marks.abort();
+        }
+        .await
+    }
+
     /// A rule a row breaks says what it is about beside its words (`codes::about`): the table, and the key, UNIQUE, CHECK or
     /// FOREIGN KEY, or the column that is NOT NULL. The Postgres port says each in a field of its own.
     #[tokio::test]
