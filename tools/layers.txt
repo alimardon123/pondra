@@ -243,6 +243,7 @@ once engine
 one_row engine
 true_keys engine
 true_orders engine
+whole_groups engine
 whole_windows engine
 oom engine
 checked engine

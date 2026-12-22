@@ -343,3 +343,85 @@ SELECT q.id, q.status FROM (SELECT c.id, o.status FROM tk_c c JOIN tk_o o ON c.i
 statement error 42803 must appear in the GROUP BY
 SELECT email, name FROM tk_u GROUP BY email
 
+statement ok
+CREATE TABLE wg_t (id INT PRIMARY KEY, c TEXT, n INT)
+
+statement ok
+INSERT INTO wg_t VALUES (1, 'a', 10), (2, 'a', 20), (3, NULL, 30)
+
+statement ok
+CREATE TABLE wg_o (cid INT, status TEXT, amount INT)
+
+statement ok
+INSERT INTO wg_o VALUES (1, 'new', 5), (1, 'paid', 6), (2, 'new', 7), (1, 'new', 8)
+
+# A key beside ROLLUP: a column the key tells is rolled up too
+query ITII
+SELECT id, c, count(*) AS n, grouping(c) AS g FROM wg_t GROUP BY id, ROLLUP (id, c) ORDER BY id, g, c
+----
+1 a 1 0
+1 NULL 1 1
+1 NULL 1 1
+2 a 1 0
+2 NULL 1 1
+2 NULL 1 1
+3 NULL 1 0
+3 NULL 1 1
+3 NULL 1 1
+
+query ITI
+SELECT id, c, sum(n) AS s FROM wg_t GROUP BY id, CUBE (c) ORDER BY id, c NULLS FIRST
+----
+1 NULL 10
+1 a 10
+2 NULL 20
+2 a 20
+3 NULL 30
+3 NULL 30
+
+query ITII
+SELECT id, c, n, count(*) AS k FROM wg_t GROUP BY id, GROUPING SETS ((c), (n), ()) ORDER BY id, c NULLS FIRST, n NULLS FIRST
+----
+1 NULL NULL 1
+1 NULL 10 1
+1 a NULL 1
+2 NULL NULL 1
+2 NULL 20 1
+2 a NULL 1
+3 NULL NULL 1
+3 NULL NULL 1
+3 NULL 30 1
+
+# A column in neither, told by the key, with another table's in the sets
+query ITTI
+SELECT t.id, t.c, o.status, sum(o.amount) AS s FROM wg_t t JOIN wg_o o ON o.cid = t.id GROUP BY t.id, ROLLUP (o.status) ORDER BY t.id, o.status NULLS LAST
+----
+1 a new 13
+1 a paid 6
+1 a NULL 19
+2 a new 7
+2 a NULL 7
+
+query ITITI
+SELECT t.id, t.c, t.n, o.status, sum(o.amount) AS s FROM wg_t t JOIN wg_o o ON o.cid = t.id GROUP BY t.id, t.n, ROLLUP (t.c, o.status) ORDER BY t.id, t.c NULLS LAST, o.status NULLS LAST
+----
+1 a 10 new 13
+1 a 10 paid 6
+1 a 10 NULL 19
+1 NULL 10 NULL 19
+2 a 20 new 7
+2 a 20 NULL 7
+2 NULL 20 NULL 7
+
+statement error 42803 must appear in the GROUP BY clause
+SELECT o.cid, o.amount FROM wg_o o GROUP BY o.cid, ROLLUP (o.status)
+
+# (with a column in neither, a column of the sets that the key tells is refused: Postgres 16 rolls it up)
+statement error 0A000 name every column of the SELECT in the GROUP BY
+SELECT id, n, c, count(*) FROM wg_t GROUP BY id, ROLLUP (c)
+
+statement ok
+DROP TABLE wg_o
+
+statement ok
+DROP TABLE wg_t

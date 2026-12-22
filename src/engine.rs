@@ -832,9 +832,11 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     if let (Ok(stmt), true) = (&mut stmt, crate::whole_windows::wanted(sql)) {
         crate::whole_windows::made(stmt)?;
     }
-    let plan = match stmt {
-        Ok(stmt) => state.statement_to_plan(stmt).await,
-        Err(e) => Err(e),
+    let whole = stmt.as_ref().ok().filter(|_| crate::whole_groups::wanted(sql)).and_then(crate::whole_groups::whole);
+    let plan = match (stmt, whole) {
+        (Ok(stmt), Some(whole)) => Box::pin(whole.planned(state, stmt)).await,
+        (Ok(stmt), None) => state.statement_to_plan(stmt).await,
+        (Err(e), _) => Err(e),
     }
     .map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
