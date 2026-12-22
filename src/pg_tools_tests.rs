@@ -300,18 +300,18 @@ mod tests {
             let app = &app;
             for sql in ["CREATE TABLE feel (n BIGINT DEFAULT nextval('tickets'), what TEXT)",
                 "CREATE VIEW best AS WITH big AS (SELECT id FROM big_orders) SELECT big.id, n.body FROM big JOIN crm.notes AS n ON n.id = big.id",
-                "CREATE MATERIALIZED VIEW sold AS SELECT customer_id, item, sum(amount) AS total FROM orders GROUP BY customer_id, item",
-                "CREATE MATERIALIZED VIEW by_customer AS SELECT customer_id, sum(total) AS total FROM sold GROUP BY customer_id"] {
+                "CREATE MATERIALIZED VIEW moods AS SELECT what, count(*) AS n FROM feel GROUP BY what",
+                "CREATE MATERIALIZED VIEW tally AS SELECT what, sum(n) AS n FROM moods GROUP BY what"] {
                 run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             assert_eq!(answers(app, "pg_dump rules", &["tableoid", "rulename", "ev_type", "is_instead", "ev_enabled"]).await, ["2618|_RETURN|1|true|O"; 4]);
             let reads = "SELECT v.relname, t.relname, d.deptype FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid JOIN pg_class v ON v.oid = w.ev_class
                 JOIN pg_class t ON t.oid = d.refobjid WHERE d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'n' ORDER BY 1, 2";
-            let read = ["best|big_orders|n", "best|notes|n", "big_orders|orders|n", "by_customer|sold|n", "sold|orders|n"];
+            let read = ["best|big_orders|n", "best|notes|n", "big_orders|orders|n", "moods|feel|n", "tally|moods|n"];
             assert_eq!(rows(app, reads, &[]).await, read);
             let takes = "SELECT a.adrelid::regclass, d.refobjid::regclass, d.deptype FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid WHERE d.classid = 'pg_attrdef'::regclass";
             assert_eq!(rows(app, takes, &[]).await, ["feel|tickets|n"]);
-            let pair = rows(app, "SELECT 'by_customer'::regclass::oid, 'sold'::regclass::oid", &[]).await;
+            let pair = rows(app, "SELECT 'tally'::regclass::oid, 'moods'::regclass::oid", &[]).await;
             assert_eq!(answers(app, "pg_dump materialized views' order", &["objid", "refobjid"]).await, pair);
             assert_eq!(answers(app, r"psql \d+ of a view, its rules", &[]).await, Vec::<String>::new());
             // (and with no search path, as pg_dump has it: the same)

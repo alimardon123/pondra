@@ -270,8 +270,8 @@ fn printed(text: &str, was: &str, places: Places) -> Places {
 }
 
 /// Stored views' queries as Postgres shows them to a session whose path hasn't public: what they name of public, which they are
-/// stored without, said `public.t`. pg_dump reads them so, and what restores its dump has no path either. `made`: the
-/// routines and types public has, by which one's name is told from a function of the engine's.
+/// stored without, said `public.t`. pg_dump reads them so, and what restores its dump has no path either. `routines`
+/// and `types`: public's, by which one's name is told from a function of the engine's.
 pub(crate) struct Whole<'a> {
     path: Path,
     skip: HashSet<String>,
