@@ -681,7 +681,7 @@ mod tests {
             ("SELECT CAST(a AS DOUBLE)", "SELECT CAST(a AS DOUBLE PRECISION)"),
             ("SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t", "SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t"),
         ] {
-            let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
+            let mut stmts = crate::parsed::once(sql).unwrap();
             assert_eq!((in_postgres(&mut stmts[0]), crate::text::sql(&stmts[0]).as_str()), (sql != said, said));
         }
     }
