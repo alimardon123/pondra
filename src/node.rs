@@ -11121,8 +11121,9 @@ mod tests {
     }
 
     /// 12-12 audit L9: a run's mark keeps when its answer's now() was read, its session's start on the machine's clock, which
-    /// DataFusion reads (`rerun::worked_out_at`): in a test build Pondra's clock runs a day ahead under a day's paused sleep,
-    /// and a mark from it would start `ages_out`'s span a day late, skipping a run whose rows aged meanwhile.
+    /// DataFusion reads (`rerun::worked_out_at`): in a test build Pondra's clock runs an hour ahead under an hour's paused sleep,
+    /// and a mark from it would start `ages_out`'s span an hour late, skipping a run whose rows aged meanwhile. (Not a day's: the
+    /// store's loops wake at every paused millisecond, and where that took 7 minutes the clock was that much less ahead.)
     #[tokio::test(start_paused = true)]
     async fn a_runs_mark_keeps_the_time_its_now_read() {
         async {
@@ -11131,13 +11132,13 @@ mod tests {
             run_sql(&app, &node, "CREATE TABLE ev (id BIGINT, ts TIMESTAMP)").await.unwrap();
             run_sql(&app, &node, "CREATE MATERIALIZED VIEW recent AS SELECT count(*) AS n FROM ev WHERE ts > now() - INTERVAL '1 day'").await.unwrap();
             let v = lake.cat.get::<crate::views::View>(&crate::views::view_key("recent")).await.unwrap().unwrap();
-            tokio::time::sleep(std::time::Duration::from_secs(86_400)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(3_600)).await;
             let machine = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
             let before = machine();
             let (_, at) = crate::rerun::worked_out_at(&lake, &v, lake.visible(), None).await.unwrap();
             let at = at.expect("its session's start");
             assert!((before..=machine()).contains(&at), "the machine's time, {at} not in {before}..");
-            assert!(crate::clock::wall_ms() > at + 86_000_000, "Pondra's clock a day ahead of it");
+            assert!(crate::clock::wall_ms() > at + 3_000_000, "Pondra's clock an hour ahead of it, less what the sleep took");
             marks.abort();
         }
         .await
