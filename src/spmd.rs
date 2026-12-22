@@ -3736,8 +3736,7 @@ async fn views_read(lake: &Lake, sql: &str) -> Result<Vec<(String, String)>> { c
 /// each, CTE names left out. None for anything that isn't one query. Whether the query can be
 /// split is not decided here but from its plan (`spread`), operator by operator.
 pub fn tables(sql: &str) -> Option<Vec<String>> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let stmts = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let stmts = crate::parsed::once(sql).ok()?;
     tables_of(&stmts)
 }
 

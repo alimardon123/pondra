@@ -318,7 +318,7 @@ impl Dialect for Spark {
             for _ in 0..2 + usize::from(minus) {
                 parser.next_token();
             }
-            return Some(Parser::new(&GenericDialect {}).try_with_sql(&cast).and_then(|mut p| p.parse_expr()));
+            return Some(crate::parsed::expression(&cast));
         }
         // (Spark's `trim(BOTH FROM s)`, the spaces trimmed: sqlparser wants the characters to trim after the side, so the
         // space is written out, `TRIM(BOTH ' ' FROM s)`, which Pondra's SQL reads back)
@@ -1040,7 +1040,7 @@ fn cast_as(name: &str, x: &str) -> Option<String> {
 }
 
 fn expr(sql: &str) -> Result<Expr> {
-    Ok(Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_expr()?)
+    Ok(crate::parsed::expression(sql)?)
 }
 
 /// Spark's number suffixes where the letters touch the number (`SELECT 1 d` is the alias d): the cast the next token is
@@ -1550,7 +1550,7 @@ fn lateral(s: &mut ast::Select, views: &mut HashMap<String, String>) -> Result<(
             _ => format!("{} AS {}", crate::text::print(&call), v.lateral_col_alias[0]),
         };
         // (read as `print` writes, a quote doubled and a backslash itself: Spark's own reading would take `\'` as a quote)
-        let mut inner = *Parser::new(&GenericDialect {}).try_with_sql(&format!("SELECT {alias}.*, {made} FROM t"))?.parse_query()?;
+        let mut inner = *crate::parsed::query(&format!("SELECT {alias}.*, {made} FROM t"))?;
         if let SetExpr::Select(sel) = inner.body.as_mut() {
             sel.from[0].relation = rel.clone();
         }

@@ -165,7 +165,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         set(&session()?, "search_path", schema)?;
         return Ok(Done::Said(Kind::new("SET")));
     }
-    let mut parsed = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let mut parsed = crate::parsed::once(sql)?;
     ensure!(parsed.len() == 1, "one statement at a time");
     Ok(match parsed.remove(0) {
         Statement::Set(Set::SingleAssignment { variable, values, .. }) => {
@@ -228,7 +228,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
                         false => (crate::text::sql(&statement), sql.to_string()),
                         true => {
                             let body = crate::routines::expand(lake, &crate::text::sql(&statement), scope).await?;
-                            let Some(answered) = Parser::parse_sql(&GenericDialect {}, &body)?.pop() else { bail!("PREPARE {name}: its statement reads as none") };
+                            let Some(answered) = crate::parsed::once(&body)?.pop() else { bail!("PREPARE {name}: its statement reads as none") };
                             let checked = crate::text::sql(&Statement::Prepare { name: name.clone(), data_types: data_types.clone(), statement: Box::new(answered) });
                             (body, checked)
                         }
@@ -247,7 +247,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             let name = name.to_string().to_lowercase();
             let kept = crate::temp::with(&session()?, false, |s| Ok(s.prepared.get(&name).cloned()))?;
             let kept = kept.ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist")))?;
-            let Some(Statement::Prepare { data_types, statement, .. }) = Parser::parse_sql(&GenericDialect {}, &kept)?.pop() else { bail!("{name}: not a prepared statement (PREPARE {name} AS … makes one)") };
+            let Some(Statement::Prepare { data_types, statement, .. }) = crate::parsed::once(&kept)?.pop() else { bail!("{name}: not a prepared statement (PREPARE {name} AS … makes one)") };
             let mut statement = *statement;
             let mut args = Arguments { values: parameters, types: data_types, wrong: None };
             let _ = crate::walk::visit_mut(&mut statement, &mut args);
@@ -788,7 +788,7 @@ pub(crate) fn language_change(one: &str) -> Option<Option<String>> {
     if !["set", "reset", "discard"].iter().any(|h| head.eq_ignore_ascii_case(h)) {
         return None;
     }
-    let mut parsed = Parser::parse_sql(&GenericDialect {}, one).ok()?;
+    let mut parsed = crate::parsed::once(one).ok()?;
     let assigned = |n: &str, value: String| match name(n).as_str() {
         "language" => Some(Some(value)),
         DIALECT => Some(crate::languages::get().named(&value).map(|l| l.name.to_string())),
@@ -912,10 +912,10 @@ pub fn executed(sql: &str) -> Option<String> {
     if !crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().is_some_and(|w| w.eq_ignore_ascii_case("execute")) {
         return None; // (a word read, nothing allocated: the Postgres door asks it of every answer it types, L3)
     }
-    let Some(Statement::Execute { name: Some(name), .. }) = Parser::parse_sql(&GenericDialect {}, sql).ok()?.pop() else { return None };
+    let Some(Statement::Execute { name: Some(name), .. }) = crate::parsed::once(sql).ok()?.pop() else { return None };
     let name = name.to_string().to_lowercase();
     let kept = crate::temp::peek(&crate::temp::current()?, |s| s.prepared.get(&name).cloned())?; // (read: a session isn't made for it)
-    match Parser::parse_sql(&GenericDialect {}, &kept).ok()?.pop()? {
+    match crate::parsed::once(&kept).ok()?.pop()? {
         Statement::Prepare { statement, .. } => Some(crate::text::sql(&statement)),
         _ => None,
     }

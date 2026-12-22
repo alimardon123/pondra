@@ -16,11 +16,17 @@ const DEEPEST: usize = 2000;
 /// And how many set operations of different kinds one after the other (1,500 held).
 const DEEPEST_SETS: usize = 1000;
 
+/// What a refusal's words start with, Postgres's (`codes.rs` reads it).
+pub(crate) const REFUSED: &str = "stack depth limit exceeded";
+
+/// The chains of a tree that was put together otherwise than its text parses (`grouping`), as `settle` holds them.
+pub(crate) fn rechain<V: VisitMut>(tree: &mut V) { let _ = crate::walk::visit_mut(tree, &mut Settle { any_depth: true, ..Default::default() }); }
+
 /// A tree as the front holds it (above); an error for one too deep to run.
 pub(crate) fn settle<V: VisitMut>(tree: &mut V) -> Result<(), ParserError> {
     match crate::walk::visit_mut(tree, &mut Settle::default()) {
         ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break((what, most)) => Err(ParserError::ParserError(format!("stack depth limit exceeded: a statement nests more than {most} {what} deep; write a long list as IN (…) or VALUES"))),
+        ControlFlow::Break((what, most)) => Err(ParserError::ParserError(format!("{REFUSED}: a statement nests more than {most} {what} deep; write a long list as IN (…) or VALUES"))),
     }
 }
 
@@ -29,9 +35,10 @@ pub(crate) fn may_be_long(sql: &str) -> bool { sql.len() > 3 * LONG }
 
 #[derive(Default)]
 struct Settle {
-    /// How deep the expression being visited is, and its own weight and that of each around it.
+    any_depth: bool,
+    /// How deep the expression being visited is, and for each around it its weight and whether it is an OR.
     depth: usize,
-    weights: Vec<usize>,
+    around: Vec<(usize, bool)>,
     /// How many expressions down the left side the last count has covered: the walk goes there first.
     counted: usize,
 }
@@ -40,12 +47,8 @@ impl VisitorMut for Settle {
     type Break = (&'static str, usize);
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
-        if matches!(e, Expr::BinaryOp { op: BinaryOperator::Or, .. }) && chained(e, left_or).nth(LONG).is_some() {
-            let mut terms = split(std::mem::replace(e, Expr::value(Value::Null)), |e| match e {
-                Expr::BinaryOp { left, op: BinaryOperator::Or, right } => Ok((*left, *right)),
-                e => Err(e),
-            });
-            *e = balanced(&mut terms, &|l, r| Expr::BinaryOp { left: Box::new(l), op: BinaryOperator::Or, right: Box::new(r) });
+        if ors(e).is_some() && !self.around.last().is_some_and(|(_, or)| *or) {
+            chain_ors(e);
         }
         // (NOT of ORs is planned as ANDs of NOTs)
         if let Expr::UnaryOp { op: UnaryOperator::Not, expr } = &*e {
@@ -53,7 +56,7 @@ impl VisitorMut for Settle {
             while let Expr::Nested(x) = ors {
                 ors = x;
             }
-            if chained(ors, left_or).nth(DEEPEST).is_some() {
+            if !self.any_depth && terms(ors).0 > DEEPEST {
                 return too_deep(e);
             }
         }
@@ -61,19 +64,19 @@ impl VisitorMut for Settle {
             Some(left) => self.counted = left,
             None => {
                 let (n, deep) = chained(e, left).fold((0, 0), |(n, deep), e| (n + 1, deep + weight(e)));
-                if self.depth + deep > DEEPEST {
+                if !self.any_depth && self.depth + deep > DEEPEST {
                     return too_deep(e);
                 }
                 self.counted = n - 1;
             }
         }
         self.depth += weight(e);
-        self.weights.push(weight(e));
+        self.around.push((weight(e), ors(e).is_some()));
         ControlFlow::Continue(())
     }
 
     fn post_visit_expr(&mut self, _: &mut Expr) -> ControlFlow<Self::Break> {
-        self.depth -= self.weights.pop().unwrap_or_default();
+        self.depth -= self.around.pop().map_or(0, |(weight, _)| weight);
         ControlFlow::Continue(())
     }
 
@@ -91,7 +94,7 @@ impl VisitorMut for Settle {
                     *s = balanced(&mut arms, &|l, r| SetExpr::SetOperation { op, set_quantifier: every, left: Box::new(l), right: Box::new(r) });
                 }
             }
-            if chained(&*s, left_set).nth(DEEPEST_SETS).is_some() {
+            if !self.any_depth && chained(&*s, left_set).nth(DEEPEST_SETS).is_some() {
                 while let SetExpr::SetOperation { left, .. } = std::mem::replace(s, nothing()) {
                     *s = *left;
                 }
@@ -121,11 +124,41 @@ fn too_deep(e: &mut Expr) -> ControlFlow<(&'static str, usize)> {
 /// `e`, then what is at the left of it, and so on down, with no recursion.
 fn chained<'a, T>(e: &'a T, left: impl Fn(&'a T) -> Option<&'a T> + 'a) -> impl Iterator<Item = &'a T> { std::iter::successors(Some(e), move |e| left(e)) }
 
-fn left_or(e: &Expr) -> Option<&Expr> {
+/// An OR's two sides.
+fn ors(e: &Expr) -> Option<(&Expr, &Expr)> {
     match e {
-        Expr::BinaryOp { left, op: BinaryOperator::Or, .. } => Some(left),
+        Expr::BinaryOp { left, op: BinaryOperator::Or, right } => Some((left, right)),
         _ => None,
     }
+}
+
+/// How many terms the ORs at the top of `e` join, and whether they are grouped from the left, as a parser groups them.
+fn terms(e: &Expr) -> (usize, bool) {
+    let (mut n, mut from_the_left, mut rest) = (0, true, vec![e]);
+    while let Some(e) = rest.pop() {
+        match ors(e) {
+            Some((l, r)) => {
+                from_the_left &= ors(r).is_none();
+                rest.extend([l, r]);
+            }
+            None => n += 1,
+        }
+    }
+    (n, from_the_left)
+}
+
+/// The ORs at the top of `e` grouped from the left, or as a balanced tree where they are many.
+fn chain_ors(e: &mut Expr) {
+    let (n, from_the_left) = terms(e);
+    if n <= LONG && from_the_left {
+        return;
+    }
+    let mut terms = split(std::mem::replace(e, Expr::value(Value::Null)), |e| match e {
+        Expr::BinaryOp { left, op: BinaryOperator::Or, right } => Ok((*left, *right)),
+        e => Err(e),
+    });
+    let or = |l, r| Expr::BinaryOp { left: Box::new(l), op: BinaryOperator::Or, right: Box::new(r) };
+    *e = if n > LONG { balanced(&mut terms, &or) } else { terms.reduce(or).expect("two terms at least") };
 }
 
 fn left_set(s: &SetExpr) -> Option<&SetExpr> {
@@ -219,6 +252,17 @@ mod tests {
             let tree = generic(sql).unwrap();
             assert_eq!(tree[0].to_string(), **sql);
             assert_eq!(generic(&tree[0].to_string()).unwrap(), tree, "its print is it again");
+        }
+        // (one regrouped, its terms moved, is the text's own parse too, as the engine takes it: `parsed::keep`)
+        for n in [3, LONG - 1, LONG, LONG + 1, 1000, 20_000] {
+            for sql in [
+                format!("SELECT * FROM t WHERE x = 1 AND a IS DISTINCT FROM b OR {}", many(n, |i| format!("a = {i}"), " OR ")),
+                format!("SELECT * FROM t WHERE {} OR a IS DISTINCT FROM b AND c OR {}", many(n, |i| format!("a = {i}"), " OR "), many(n, |i| format!("doc ->> 'a' = '{i}'"), " OR ")),
+            ] {
+                let mut tree = generic(&sql).unwrap();
+                assert!(crate::grouping::regroup(&mut tree));
+                assert_eq!(generic(&tree[0].to_string()).unwrap(), tree, "{n} terms");
+            }
         }
         // (a short chain is as sqlparser parses it)
         let short = format!("SELECT {}", many(LONG, |i| format!("a = {i}"), " OR "));

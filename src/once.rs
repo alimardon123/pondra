@@ -20,7 +20,7 @@ use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
+use datafusion::sql::sqlparser::ast;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -130,7 +130,7 @@ fn hop(s: &ast::Select, stmts: &[ast::Statement], written: &str) -> Result<Optio
         return Err(coded("22023", format!("HOP({time}, INTERVAL '{}', INTERVAL '{}'): a window starts every slide, so the slide is less than the size and divides it (one as long as its slide is date_bin's)", span(slide), span(size))));
     }
     let pane = |t: &str| format!("date_bin(INTERVAL '{}', {t})", span(slide));
-    let parse = |e: &str| Parser::new(&GenericDialect {}).try_with_sql(e).and_then(|mut p| p.parse_expr());
+    let parse = |e: &str| crate::parsed::expression(e);
     let t = crate::objects::ident(&time);
     let made = [parse(&pane(&t))?, parse(&format!("{} + INTERVAL '{}'", pane(&t), span(size)))?];
     let mut stmts = stmts.to_vec();
@@ -179,7 +179,7 @@ fn hop(s: &ast::Select, stmts: &[ast::Statement], written: &str) -> Result<Optio
 
 /// The query's one SELECT, parsed.
 fn select(sql: &str) -> Result<(ast::Select, Vec<ast::Statement>)> {
-    let stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let stmts = crate::parsed::once(sql)?;
     let plain = "EMIT FINAL ends one SELECT … GROUP BY …";
     let [ast::Statement::Query(q)] = &stmts[..] else { bail!(plain) };
     let ast::SetExpr::Select(s) = q.body.as_ref() else { bail!(plain) };
@@ -553,12 +553,12 @@ pub fn written(v: &View) -> Option<(String, Vec<String>)> {
         return Some((format!("{query}\nEMIT FINAL"), with_clauses(o.lateness_secs, o.idle_secs)));
     }
     let s = v.sessions.as_ref()?;
-    let mut stmts = Parser::parse_sql(&GenericDialect {}, &v.sql).ok()?;
+    let mut stmts = crate::parsed::once(&v.sql).ok()?;
     let ast::Statement::Query(q) = stmts.first_mut()? else { return None };
     let ast::SetExpr::Select(sel) = q.body.as_mut() else { return None };
     let ast::GroupByExpr::Expressions(by, _) = &mut sel.group_by else { return None };
     let session = format!("SESSION({}, INTERVAL '{}')", crate::objects::ident(&s.time), time(s.gap_secs));
-    by.push(Parser::new(&GenericDialect {}).try_with_sql(&session).ok()?.parse_expr().ok()?);
+    by.push(crate::parsed::expression(&session).ok()?);
     Some((format!("{}\nEMIT FINAL", crate::text::sql(&stmts[0])), with_clauses(s.lateness_secs, s.idle_secs)))
 }
 

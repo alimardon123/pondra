@@ -2191,7 +2191,7 @@ fn values_typed<'a>(sql: &'a str, target: &datafusion::arrow::datatypes::Schema)
     if !values || !target.fields().iter().any(|f| typed(f.data_type())) {
         return sql.into();
     }
-    let parse = |s: &str| Parser::new(&GenericDialect {}).try_with_sql(s).and_then(|mut p| p.parse_query());
+    let parse = |s: &str| crate::parsed::query(s);
     let Ok(mut q) = parse(sql) else { return sql.into() };
     let Some((v, names)) = values_of(&mut q) else { return sql.into() };
     let fields: Vec<Option<&datafusion::arrow::datatypes::Field>> = match names {

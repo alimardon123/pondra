@@ -3282,7 +3282,7 @@ pub async fn over_ctx(lake: &Lake, source: &str, s: SchemaRef, rows: Vec<RecordB
 /// The first table in the FROM clause (looking inside a FROM subquery): the stream a view follows,
 /// or the table a distributed query slices.
 pub fn first_table(sql: &str) -> Result<String> {
-    use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
+    use datafusion::sql::sqlparser::ast::*;
     fn first(q: &Query) -> Option<String> {
         let SetExpr::Select(s) = q.body.as_ref() else { return None };
         match &s.from.first()?.relation {
@@ -3291,7 +3291,7 @@ pub fn first_table(sql: &str) -> Result<String> {
             _ => None,
         }
     }
-    match &Parser::parse_sql(&GenericDialect {}, sql)?[..] {
+    match &crate::parsed::once(sql)?[..] {
         [Statement::Query(q)] => first(q).ok_or_else(|| anyhow::anyhow!("a view is one SELECT … FROM <table> …")),
         _ => bail!("a view is one SELECT … FROM <table> …"),
     }

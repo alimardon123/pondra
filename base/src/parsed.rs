@@ -3,7 +3,7 @@
 //! generic dialect: about 0.4M instructions each for a TPC-H query, where a copy of what one parse made is a fifteenth of that.
 //! So a statement's texts are kept with what they parsed to, in its context (`context.rs`), and each look takes its own
 //! copy, to change as it likes. A text's tokens are kept the same way (`text::tokens`).
-use datafusion::sql::sqlparser::ast::{self, Expr, Statement};
+use datafusion::sql::sqlparser::ast::{self, Expr, Query, Statement};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use std::ops::ControlFlow;
@@ -40,6 +40,29 @@ type Parsed = crate::context::Parsed;
 /// it means (`reads_back`).
 pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
     Arc::try_unwrap(shared(sql)).unwrap_or_else(|kept| (*kept).clone()) // (a kept parse copied outside the lock: another statement's look waits for no copy)
+}
+
+/// `sql` parsed as `generic` parses it, and kept nowhere: for a text that isn't one the running statement asks for again.
+pub fn once(sql: &str) -> Result<Vec<Statement>, ParserError> { settled_parse(sql, Parser::parse_sql(&GenericDialect {}, sql)?) }
+
+/// One expression, and one query, read from a text as `once` reads statements.
+pub fn expression(sql: &str) -> Result<Expr, ParserError> { next_expression(&mut Parser::new(&GenericDialect {}).try_with_sql(sql)?) }
+
+pub fn query(sql: &str) -> Result<Box<Query>, ParserError> { next_query(&mut Parser::new(&GenericDialect {}).try_with_sql(sql)?) }
+
+/// The expression, or the query, a statement of Pondra's own has next, as `settled` holds one.
+pub fn next_expression(p: &mut Parser) -> Result<Expr, ParserError> {
+    let mut e = p.parse_expr()?;
+    crate::balanced::settle(&mut e)?;
+    signed_in(&mut e);
+    Ok(e)
+}
+
+pub fn next_query(p: &mut Parser) -> Result<Box<Query>, ParserError> {
+    let mut q = p.parse_query()?;
+    crate::balanced::settle(&mut *q)?;
+    signed_in(&mut *q);
+    Ok(q)
 }
 
 /// `generic`'s parse of `sql`, kept as `generic` keeps it and not copied: for a caller that hands it on as it is (a door's
@@ -215,9 +238,12 @@ pub fn already(sql: &str) -> Option<Parsed> { crate::context::already(sql) }
 /// `Display`). A text `keeps` doesn't take yet (past `SHORT`, and nothing tokenized it: a print) is kept by its tree's size,
 /// at most `MOST_EXPRESSIONS`, up to `LONGEST`. Under the one-parse check (`checked`) each tree kept is held to the text's own
 /// parse here, and the one the engine plans from to DataFusion's parse of the text too (`engine::datafusions_parse`).
-pub(crate) fn keep(sql: &str, stmts: Vec<Statement>) {
+pub(crate) fn keep(sql: &str, mut stmts: Vec<Statement>) {
     if !keeps(sql) && !(sql.len() <= LONGEST && small(&stmts)) {
         return;
+    }
+    if crate::balanced::may_be_long(sql) && crate::balanced::settle(&mut stmts).is_err() {
+        return; // (too deep, with what a pass put in: the text's parse says so)
     }
     if checked() {
         holds(sql, &stmts);

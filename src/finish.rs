@@ -17,7 +17,7 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Float64Typ
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility};
-use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
+use datafusion::sql::sqlparser::ast;
 use crate::rules_of_change::{ChangeRules, Partial};
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -66,7 +66,7 @@ pub struct Split {
 /// average or a variance is kept as its query's own state (the lake's format 7, `fvar::PARTS_FORMAT`).
 /// `None`: the query is kept as it is (or isn't one this can split, and `views::merges` says why).
 pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: bool) -> Result<Option<Split>> {
-    let Ok(mut stmts) = Parser::parse_sql(&GenericDialect {}, sql) else { return Ok(None) };
+    let Ok(mut stmts) = crate::parsed::once(sql) else { return Ok(None) };
     let (Some(ast::Statement::Query(q)), true) = (stmts.pop(), stmts.is_empty()) else { return Ok(None) };
     let ast::SetExpr::Select(s) = q.body.as_ref() else { return Ok(None) };
     let ast::GroupByExpr::Expressions(by, modifiers) = &s.group_by else { return Ok(None) };
@@ -339,10 +339,10 @@ fn alias(e: ast::Expr, n: &str) -> ast::SelectItem { ast::SelectItem::ExprWithAl
 
 fn number(n: &str) -> ast::Expr { ast::Expr::value(ast::Value::Number(n.into(), false)) }
 
-fn expr(sql: &str) -> Result<ast::Expr> { Ok(Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_expr()?) }
+fn expr(sql: &str) -> Result<ast::Expr> { Ok(crate::parsed::expression(sql)?) }
 
 fn parse_query(sql: &str) -> Result<ast::Query> {
-    match Parser::parse_sql(&GenericDialect {}, sql)?.pop() {
+    match crate::parsed::once(sql)?.pop() {
         Some(ast::Statement::Query(q)) => Ok(*q),
         _ => bail!("a query"),
     }

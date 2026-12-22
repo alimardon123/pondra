@@ -281,13 +281,12 @@ fn same_name(a: &ast::Ident, b: &ast::Ident) -> bool {
 /// they are (`semi`: a DELETE's, which a row matching two source rows doesn't refuse); `sql`: the
 /// statement as written, which the leader parses again.
 pub fn merge_from(target: &ast::TableFactor, source: &ast::TableFactor, cond: Option<&ast::Expr>, action: &str, semi: bool, sql: String) -> Option<Merge> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     // (each part as `text::print` writes it: sqlparser's own print keeps a value's `''` and `\'` as they are, which this
     // parse reads as another value, or as the string's end and more SQL)
     let on = cond.map_or("true".to_string(), crate::text::print);
     let (target, source) = (crate::text::print(target), crate::text::print(source));
     let merge = format!("MERGE INTO {target} USING {source} ON {on} WHEN MATCHED THEN {action}");
-    let ast::Statement::Merge(m) = Parser::parse_sql(&GenericDialect {}, &merge).ok()?.pop()? else { return None };
+    let ast::Statement::Merge(m) = crate::parsed::once(&merge).ok()?.pop()? else { return None };
     Some(Merge { sql, semi, ..merge_of(&m)? })
 }
 
@@ -470,8 +469,7 @@ impl Merge {
 
 /// A SQL expression read back from its text (a MERGE's ON and its insert values are kept as text).
 fn expr(text: &str) -> Option<ast::Expr> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    Parser::new(&GenericDialect {}).try_with_sql(text).ok()?.parse_expr().ok()
+    crate::parsed::expression(text).ok()
 }
 
 /// Is a value one that can't fail (a column, a literal, NULL): no CASE need take it (`one_pass`)?
@@ -1162,8 +1160,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
 /// table function's), which is read unwrapped. (Every source is wrapped, or a WHEN of its columns is worked out under the join
 /// on rows the join leaves out: `10 / src.d` on a matched row's 0, 12-01 audit M1.)
 fn read_as(source: &str) -> Option<String> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let ast::Statement::Query(query) = Parser::parse_sql(&GenericDialect {}, &format!("SELECT 1 FROM {source}")).ok()?.pop()? else { return None };
+    let ast::Statement::Query(query) = crate::parsed::once(&format!("SELECT 1 FROM {source}")).ok()?.pop()? else { return None };
     let ast::SetExpr::Select(select) = *query.body else { return None };
     match &select.from.first()?.relation {
         ast::TableFactor::Table { alias: Some(a), args: None, .. } | ast::TableFactor::Derived { alias: Some(a), .. } => Some(a.name.to_string()),
@@ -1869,10 +1866,10 @@ pub type Sent = Vec<(String, String)>;
 /// can't — another lake's table or view, a file or table function here, this session's temporary
 /// tables — read here and sent with it, as `__sent_1`, … (under the name the statement gave it).
 pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str, sql: &str, files: bool, scope: &crate::rights::Scope) -> Result<(String, Sent)> {
-    use datafusion::sql::sqlparser::{ast::*, dialect::GenericDialect, parser::Parser};
+    use datafusion::sql::sqlparser::ast::*;
     use std::collections::{HashMap, HashSet};
     use std::ops::ControlFlow;
-    let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let mut stmts = crate::parsed::once(sql)?;
     struct Seen {
         ctes: HashSet<String>,
         tables: Vec<(String, ObjectName, bool)>, // (key, name, a file or a function's rows)

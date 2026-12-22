@@ -122,7 +122,7 @@ pub fn check_reads(condition: &str, column: &str) -> bool { condition_of(conditi
 fn condition_of(text: &str) -> Option<ast::Expr> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
     let mut parser = Parser::new(&GenericDialect {}).try_with_sql(text).ok()?;
-    let condition = parser.parse_expr().ok()?;
+    let condition = crate::parsed::next_expression(&mut parser).ok()?;
     (parser.peek_token().token == Token::EOF).then_some(condition) // (an expression is read up to where it ends: the rest must be nothing)
 }
 
@@ -147,8 +147,7 @@ pub fn by_position(sql: &str) -> bool {
 /// `USING (…)`, or names it as an identifier or as any part of a compound one (`t.a`, a struct's `a.f`). A name another
 /// table's column has too counts: cautious, so an ALTER is refused rather than a view broken.
 pub fn reads_column(sql: &str, column: &str) -> bool {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let Ok(statements) = Parser::parse_sql(&GenericDialect {}, sql) else { return true };
+    let Ok(statements) = crate::parsed::once(sql) else { return true };
     by_position(sql) || statements.iter().any(|s| crate::walk::visit(s, &mut Reads { column }).is_break())
 }
 
@@ -227,8 +226,7 @@ fn stop(hit: bool) -> ControlFlow<()> {
 /// but the column `from` (ORDER BY resolves aliases first), and an unnamed item naming `from` that isn't the bare column
 /// (`upper(c)`: its output name would change).
 pub fn column_renamed(sql: &str, is: &dyn Fn(&str) -> bool, from: &str, to: &str) -> Option<String> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let statements = crate::parsed::once(sql).ok()?;
     let [ast::Statement::Query(q)] = statements.as_slice() else { return None };
     let ast::SetExpr::Select(s) = q.body.as_ref() else { return None };
     let mut queries = Queries(0);
@@ -296,8 +294,7 @@ pub fn column_renamed(sql: &str, is: &dyn Fn(&str) -> bool, from: &str, to: &str
 /// using the new name (as a relation, an alias, a CTE or the first part of a compound name: an outer one would be captured),
 /// a table function that moves, or a text that isn't one query.
 pub fn relations_renamed(sql: &str, to: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let statements = Parser::parse_sql(&GenericDialect {}, sql).ok()?;
+    let statements = crate::parsed::once(sql).ok()?;
     let [ast::Statement::Query(_)] = statements.as_slice() else { return None };
     let mut facts = Facts { to, moves: vec![], aliases: vec![], used: vec![], compounds: vec![], unsure: false };
     let _ = crate::walk::visit(&statements[0], &mut facts);
@@ -576,8 +573,7 @@ pub fn cant_move(name: &str, column: &str, why: &str, kind: &str) -> anyhow::Err
 /// same. What reads t by position and keeps what it read stays as it was so while t's columns move (`ddl::keep_readers`).
 /// A table read so already is left as it is. None: nothing to change, or `sql` doesn't read back.
 pub fn frozen(sql: &str, is: &dyn Fn(&str) -> bool, columns: &[String]) -> Option<String> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let mut q = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut p| p.parse_query()).ok()?;
+    let mut q = crate::parsed::query(sql).ok()?;
     let list = columns.iter().map(|c| crate::objects::ident(c)).collect::<Vec<_>>().join(", ");
     let mut changed = false;
     query(&mut q, is, &list, &mut changed);
@@ -608,7 +604,7 @@ pub fn frozen(sql: &str, is: &dyn Fn(&str) -> bool, columns: &[String]) -> Optio
         match f {
             ast::TableFactor::Table { name, alias, args: None, version: None, sample: None, .. } if is(&crate::text::object(name)) => {
                 let text = format!("SELECT * FROM (SELECT {list} FROM {name}) AS t");
-                let read = datafusion::sql::sqlparser::parser::Parser::new(&datafusion::sql::sqlparser::dialect::GenericDialect {}).try_with_sql(&text).and_then(|mut p| p.parse_query());
+                let read = crate::parsed::query(&text);
                 let Ok(q) = read else { return };
                 let ast::SetExpr::Select(mut s) = *q.body else { return };
                 let Some(mut t) = s.from.pop() else { return };
@@ -641,8 +637,7 @@ pub fn frozen(sql: &str, is: &dyn Fn(&str) -> bool, columns: &[String]) -> Optio
 /// columns added to what a materialized view made with a `*` reads, which it hasn't, so that SHOW CREATE makes the same
 /// view again (`ddl::keep_readers`, which proves it). None: no `*` there, or `sql` doesn't read back.
 pub fn excluding(sql: &str, extra: &[String]) -> Option<String> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let mut q = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut p| p.parse_query()).ok()?;
+    let mut q = crate::parsed::query(sql).ok()?;
     let mut changed = false;
     body(&mut q.body, extra, &mut changed);
     return changed.then(|| crate::text::print(&q));
@@ -680,8 +675,7 @@ pub fn excluding(sql: &str, extra: &[String]) -> Option<String> {
 /// table's `*`, a branch matched BY NAME, an ORDER BY ALL, …), for the caller to say with the way round it. The caller
 /// proves the result (`ddl::place_view_column`: it plans to the same columns, in the new order).
 pub fn moved(sql: &str, order: &[usize]) -> Result<String, String> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let mut q = Parser::new(&GenericDialect {}).try_with_sql(sql).and_then(|mut p| p.parse_query()).map_err(|e| format!("its query doesn't read back ({e})"))?;
+    let mut q = crate::parsed::query(sql).map_err(|e| format!("its query doesn't read back ({e})"))?;
     query(&mut q, order)?;
     return Ok(crate::text::print(&q));
 
