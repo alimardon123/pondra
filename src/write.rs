@@ -1746,7 +1746,7 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
                 let order: Vec<String> = m.sql_names();
                 spec["shown"] = j!(place.put(&order, column).map_err(|e| crate::codes::coded("42P10", e))?);
             }
-            let (planned, held, enumerated) = column_type(lake, column, sql_type).await.map_err(definition)?; // (a type that plans no column: 42P16, as at COMMIT, `column_added`)
+            let (planned, held, enumerated) = column_type(lake, sql_type).await.map_err(definition)?; // (a type that plans no column: 42P16, as at COMMIT, `column_added`)
             let mut columns = m.to_columns();
             columns.push((column.to_string(), planned));
             spec["columns"] = j!(columns);
@@ -1797,7 +1797,7 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
 
 /// An added column's type (`ADD COLUMN c sql_type`) as its table's entry holds it: the type its rows are stored in, and how
 /// they are held (a uuid, a VARCHAR(n), an INET: `rules::create::sql_type`), or the enum it takes its labels from.
-async fn column_type(lake: &Lake, column: &str, sql_type: &str) -> Result<(String, Option<String>, Option<crate::types::Enum>)> {
+async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<String>, Option<crate::types::Enum>)> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     let ctx = SessionContext::new_with_config(crate::optimize::config(datafusion::prelude::SessionConfig::new())); // (TIMESTAMPTZ in UTC)
     let declared = Parser::new(&GenericDialect {}).try_with_sql(sql_type).and_then(|mut p| p.parse_data_type());
@@ -1811,7 +1811,7 @@ async fn column_type(lake: &Lake, column: &str, sql_type: &str) -> Result<(Strin
     };
     let fixed = crate::format::fixed(lake).await?; // (FLOAT[3] keeps its size where the lake records it: format 8)
     let sql_type = if enumerated.is_some() || held.is_some() { "VARCHAR" } else { sql_type }; // (an enum, a uuid or a VARCHAR(n) column holds text)
-    ctx.sql(&format!("CREATE TABLE t ({column} {sql_type})")).await?;
+    ctx.sql(&format!("CREATE TABLE t (c {sql_type})")).await?;
     let planned = match held.as_deref().and_then(crate::column_types::stored) {
         Some(s) => crate::answer::type_name(&s), // (INET: its bytes)
         None => crate::answer::fixed_name(ctx.table("t").await?.schema().field(0).data_type(), fixed),
@@ -1860,7 +1860,7 @@ pub(crate) async fn column_added(lake: &Lake, name: &str, m: &mut TableMeta, col
         }
         None => None,
     };
-    let (planned, held, enumerated) = column_type(lake, column, sql_type).await.map_err(definition)?;
+    let (planned, held, enumerated) = column_type(lake, sql_type).await.map_err(definition)?;
     let held: BTreeMap<String, String> = held.into_iter().map(|h| (column.to_string(), h)).collect();
     let enums: BTreeMap<String, crate::types::Enum> = enumerated.into_iter().map(|e| (column.to_string(), e)).collect();
     let mut puts = added_columns(lake, name, m, &[(column.to_string(), planned)], &held, &enums).await?;

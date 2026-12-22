@@ -422,3 +422,18 @@ DROP TABLE whole2, whole
 
 statement error
 SELECT * FROM whole
+
+# (a column whose name needs its quotes)
+statement ok
+CREATE TABLE named (id INT)
+
+statement ok
+ALTER TABLE named ADD COLUMN "My Col" INT
+
+statement ok
+INSERT INTO named VALUES (1, 2)
+
+query II
+SELECT id, "My Col" FROM named
+----
+1 2
