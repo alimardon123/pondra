@@ -82,7 +82,8 @@ export class Cell {
     this.ta.addEventListener('focus', () => { nb.select(this); this.el.classList.add('editing'); nb.last = this; });
     this.ta.addEventListener('blur', () => { if (this.kind === 'markdown') drawMd(this.md, this.src); this.el.classList.remove('editing'); });
     this.el.addEventListener('mousedown', e => { if (!e.target.closest('textarea,button,select,input,a,label,.grid')) nb.select(this); });
-    this.chartKeep = { st: o.chart }; this.view = o.view || null; // (its answer's chart, and the view of it open: kept with the notebook)
+    // (its answer's chart, and the view of it open: kept with the notebook)
+    this.chartKeep = { st: o.chart }; this.view = o.view || null;
     this.setKind(this.kind, true);
     if (o.live) { this.liveBox.checked = true; this.status.textContent = 'live once run'; }
     if (o.out) this.show(o.out, true);

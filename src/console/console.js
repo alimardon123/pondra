@@ -393,7 +393,8 @@ H.openFile = openFile;
 async function query(sql, live) {
   if (S.doc?.kind === 'notebook' && !live) return S.doc.peek(sql);
   const p = S.pick, d = await newFile('sql');
-  if (p && p.type !== 'file' && p.type !== 'doc') { S.pick = p; S.pickedOn = d; mark(); detail(); } // (a table's first rows, in a tab of their own: its details stay)
+  // (a table's first rows, in a tab of their own: its details stay)
+  if (p && p.type !== 'file' && p.type !== 'doc') { S.pick = p; S.pickedOn = d; mark(); detail(); }
   d.ed.value = sql; d.live = live;
   d.run();
 }
@@ -519,7 +520,8 @@ function pick(p, tab) {
   const details = R.views.find(v => v.id === (tab || 'details'));
   if (details && sideOf(details) === 'right') { S.tab = details.id; drawRight(); }
   if (!$('#right').hidden) detail();
-  else if (!(drawer('right') && p.type === 'file')) pane('right', true); // (a file opened from the tree doesn't cover itself with its details)
+  // (a file opened from the tree doesn't cover itself with its details)
+  else if (!(drawer('right') && p.type === 'file')) pane('right', true);
   emit('pick', p);
 }
 H.pick = pick;
@@ -550,7 +552,8 @@ H.explore = explore;
 // Python, a table's profile, a file run as a job.
 const more = () => import('./more.js'), menus = () => import('./tabs.js'); // (tabs.js: the tabs' and the panes' menus)
 const viewMenu = (at, v) => menus().then(m => m.viewMenu(at, v));
-const details = () => import('./details.js'); // (a table's, a file's, an answer's: loaded with the first pick)
+// (a table's, a file's, an answer's: loaded with the first pick)
+const details = () => import('./details.js');
 const objectDetail = async t => (await details()).objectDetail(t), fileDetail = async f => (await details()).fileDetail(f), resultDetail = async p => (await details()).resultDetail(p), docDetail = async d => (await details()).docDetail(d);
 const runs = async () => (await import('./history.js')).runs(), variables = async () => (await more()).variables(), settings = async at => (await import('./settings.js')).settings(typeof at === 'string' ? at : null);
 const choosePython = async () => (await more()).choosePython();

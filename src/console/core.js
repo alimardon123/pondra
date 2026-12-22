@@ -201,7 +201,8 @@ export const SSO_WHY = /[#&]pondra_(session|error)=|[?&]pondra_sso=/.test(locati
 
 // ------------------------------------------------------------------ the page's state
 export const MODE = document.documentElement.dataset.mode; // lake: one lake (serve --lake); lakes: a folder of lakes, its databases
-export const SESSION = 'console-' + [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, '0')).join(''); // (the page's own queries: History leaves them out by this form)
+// (the page's own queries: History leaves them out by this form)
+export const SESSION = 'console-' + [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, '0')).join('');
 let tabs = 0;
 /** A tab's session on the node, made when first used: its temporary tables, SQL variables and
  * Python, apart from every other tab's (as an editor's connection is), ended when it closes. */
@@ -221,21 +222,23 @@ export class Failure extends Error { constructor(message, status) { super(messag
 export const failed = (e, stopped = 'Stopped waiting. (A statement already on its way may still finish on the node.)') => ({ kind: 'error', message: e.name === 'AbortError' ? stopped : e.message, notices: [] });
 export const ask = { token() {} }; // (the sign-in dialog of the shell)
 
-const held = new Set(); // (the sessions a node said it holds, by base and session: those requests say so, `x-pondra-held`)
+// (the sessions a node said it holds, by base and session: their requests say so, `x-pondra-held`)
+const held = new Set();
 export async function call(path, { method = 'GET', body, headers = {}, signal, root = false, session = SESSION } = {}) {
-  const key = base() + ' ' + session, says = !root && held.has(key);
-  const hd = { 'x-pondra-session': session, ...(says && { 'x-pondra-held': '1' }), ...T.headers(), ...headers };
+  const at = root ? '' : base(), key = at + session;
+  const hd = { 'x-pondra-session': session, ...(held.has(key) && { 'x-pondra-held': 1 }), ...T.headers(), ...headers };
   const token = T.token();
   if (token) hd.authorization = 'Bearer ' + token;
   let r;
   try {
-    r = await T.fetch((root ? '' : base()) + path, { method, body, headers: hd, signal });
+    r = await T.fetch(at + path, { method, body, headers: hd, signal });
   } catch (e) {
     if (e.name === 'AbortError') throw e;
     throw new Failure(`The node did not answer (${e.message}). Is it still running?`, 0);
   }
-  if (!root && path.split('?')[0] === '/sql') { // (a node that no longer holds the session refuses 08006 without saying so: the key goes)
-    if (r.headers.get('x-pondra-session') === 'held') held.add(key);
+  // (a node that no longer holds the session refuses, 08006, without saying `held`: the key goes)
+  if (/^\/sql\b(?!\/)/.test(path)) {
+    if (r.headers.get('x-pondra-session')) held.add(key);
     else if (r.ok || r.headers.get('x-pondra-sqlstate') === '08006') held.delete(key);
   }
   if (r.ok) return r;
@@ -246,7 +249,8 @@ export async function call(path, { method = 'GET', body, headers = {}, signal, r
 
 /** A statement's answer: rows (the columns with their types) or what it did, and what it printed. */
 export async function run(sql, signal, params, page, session) {
-  const at = '/sql?format=typed' + (page ? '&rows=' + page : ''); // (a page's rows: what Settings says for what the user runs; 10,000 else)
+  // (a page's rows: what Settings says for what the user runs; 10,000 else)
+  const at = '/sql?format=typed' + (page ? '&rows=' + page : '');
   const r = params && Object.keys(params).length // (values for its $names: bound on the node, never pasted in)
     ? await call(at, { method: 'POST', body: JSON.stringify({ sql, params }), headers: { 'content-type': 'application/json' }, signal, session })
     : await call(at, { method: 'POST', body: sql, headers: { 'content-type': 'text/plain; charset=utf-8' }, signal, session });
