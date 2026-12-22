@@ -8,6 +8,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit}
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::json as arrow_json;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::logical_expr::Expr;
 use datafusion::prelude::{ident, DataFrame};
@@ -203,9 +204,9 @@ impl Encoding {
             Shape::Lines => lines(b),
             Shape::Csv(delimiter) => {
                 let header = !std::mem::replace(&mut self.begun, true);
-                let mut w = datafusion::arrow::csv::WriterBuilder::new().with_header(header).with_delimiter(delimiter).build(Vec::new());
-                w.write(as_text(b, false)?.as_ref())?; // (an INET's address, a FILE's text: as a whole CSV answer shows them)
-                Ok(w.into_inner())
+                let mut out = vec![];
+                csv_rows(b, delimiter, header, &mut out)?;
+                Ok(out)
             }
             Shape::Arrow => {
                 let (mut w, schema) = match self.arrow.take() {
@@ -867,11 +868,148 @@ fn arrow_stream(batches: &[RecordBatch]) -> Result<Vec<u8>> {
 
 /// CSV (or TSV, by its delimiter), with a header.
 fn csv(batches: &[RecordBatch], delimiter: u8) -> Result<Vec<u8>> {
-    let mut w = datafusion::arrow::csv::WriterBuilder::new().with_header(true).with_delimiter(delimiter).build(Vec::new());
-    for b in batches {
-        w.write(as_text(b, false)?.as_ref())?;
+    let mut out = vec![];
+    for (i, b) in batches.iter().enumerate() {
+        csv_rows(b, delimiter, i == 0, &mut out)?;
     }
-    Ok(w.into_inner())
+    Ok(out)
+}
+
+/// A column's values for `csv_rows`: a text column's copied as they are, any other's through Arrow's formatter.
+enum Cells<'a> {
+    Utf8(&'a datafusion::arrow::array::StringArray),
+    View(&'a datafusion::arrow::array::StringViewArray),
+    Shown(ArrayFormatter<'a>),
+}
+
+/// `b`'s rows as CSV lines, added to `out`, its names' line first where `header`: as arrow-csv writes them, but for an empty string,
+/// which is `""` as Postgres writes it (a NULL is nothing, so the two were one), and bytes (`csv_columns`).
+pub fn csv_rows(b: &RecordBatch, delimiter: u8, header: bool, out: &mut Vec<u8>) -> Result<()> {
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::error::ArrowError;
+    let b = csv_columns(b)?;
+    if let Some(c) = b.columns().iter().find(|c| c.data_type().is_nested()) {
+        return Err(ArrowError::CsvError(format!("Nested type {} is not supported in CSV", c.data_type())).into()); // (arrow-csv's words, and so its SQLSTATE)
+    }
+    if header {
+        // (the names, as a row's values are below: an empty name is nothing, not `""`)
+        let start = out.len();
+        for (i, f) in b.schema_ref().fields().iter().enumerate() {
+            if i > 0 {
+                out.push(delimiter);
+            }
+            if !f.name().is_empty() {
+                csv_field(f.name(), delimiter, out);
+            }
+        }
+        csv_end(start, out);
+    }
+    let options = FormatOptions::default();
+    let columns = b
+        .columns()
+        .iter()
+        .map(|c| -> Result<_> {
+            let cells = match c.data_type() {
+                DataType::Utf8 => Cells::Utf8(c.as_string::<i32>()),
+                DataType::Utf8View => Cells::View(c.as_string_view()),
+                _ => Cells::Shown(ArrayFormatter::try_new(c.as_ref(), &options)?),
+            };
+            Ok((c.logical_nulls(), cells))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut text = String::new();
+    for row in 0..b.num_rows() {
+        let start = out.len();
+        for (i, (nulls, cells)) in columns.iter().enumerate() {
+            if i > 0 {
+                out.push(delimiter); // (three lines in the file, as its style has it)
+            }
+            match cells {
+                _ if nulls.as_ref().is_some_and(|n| n.is_null(row)) => {}
+                Cells::Utf8(c) => csv_field(c.value(row), delimiter, out),
+                Cells::View(c) => csv_field(c.value(row), delimiter, out),
+                Cells::Shown(c) => {
+                    text.clear();
+                    c.value(row).write(&mut text).map_err(|e| ArrowError::CsvError(format!("Error processing row {}, col {}: {e}", row + 1, i + 1)))?;
+                    csv_field(&text, delimiter, out);
+                }
+            }
+        }
+        csv_end(start, out);
+    }
+    Ok(())
+}
+
+/// `t` as one CSV field: empty is `""`, and a field holding the delimiter, a quote, CR or LF is quoted, its quotes doubled.
+fn csv_field(t: &str, delimiter: u8, out: &mut Vec<u8>) {
+    let t = t.as_bytes();
+    if t.is_empty() {
+        out.extend_from_slice(b"\"\"");
+        return;
+    }
+    // (no early exit: the four bytes are looked for in one pass the compiler can vectorize)
+    let quote = t.iter().fold(false, |q, &c| q | (c == delimiter) | (c == b'"') | (c == b'\r') | (c == b'\n'));
+    if !quote {
+        out.extend_from_slice(t);
+        return;
+    }
+    out.push(b'"');
+    for (i, part) in t.split(|&c| c == b'"').enumerate() {
+        if i > 0 {
+            out.extend_from_slice(b"\"\"");
+        }
+        out.extend_from_slice(part);
+    }
+    out.push(b'"');
+}
+
+/// The end of a CSV line that began at `start`: a line with nothing on it is `""`, as arrow-csv writes it.
+fn csv_end(start: usize, out: &mut Vec<u8>) {
+    if out.len() == start {
+        out.extend_from_slice(b"\"\"");
+    }
+    out.push(b'\n');
+}
+
+/// `b` as a CSV writes it: a type's whose storage isn't its text as its text (`as_text`), and bytes as Postgres writes them, `\x00ff`
+/// (bare hex, Arrow's, was read back as the bytes of its letters).
+pub fn csv_columns(b: &RecordBatch) -> Result<std::borrow::Cow<'_, RecordBatch>> {
+    use std::borrow::Cow;
+    let b = as_text(b, false)?;
+    if !b.schema_ref().fields().iter().any(|f| is_bytes(f.data_type())) {
+        return Ok(b);
+    }
+    let fields: Vec<Field> = b.schema_ref().fields().iter().map(|f| match is_bytes(f.data_type()) {
+        true => Field::new(f.name(), DataType::LargeUtf8, f.is_nullable()),
+        false => f.as_ref().clone(),
+    }).collect();
+    let columns = b.columns().iter().map(|c| match is_bytes(c.data_type()) {
+        true => hex(c),
+        false => Ok(c.clone()),
+    }).collect::<Result<Vec<ArrayRef>>>()?;
+    let schema = Arc::new(Schema::new_with_metadata(fields, b.schema_ref().metadata().clone()));
+    Ok(Cow::Owned(RecordBatch::try_new_with_options(schema, columns, &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows())))?))
+}
+
+/// Whether a type's values are bytes, which a CSV or JSON file writes as `\x` and their hex.
+fn is_bytes(t: &DataType) -> bool { matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_)) }
+
+/// A bytes column as `\x` and its hex, each value a text (a NULL stays one).
+fn hex(c: &ArrayRef) -> Result<ArrayRef> {
+    use datafusion::arrow::array::{Array, LargeStringBuilder};
+    use std::fmt::Write;
+    let shown = ArrayFormatter::try_new(c.as_ref(), &FormatOptions::default())?;
+    let mut text = LargeStringBuilder::new();
+    for i in 0..c.len() {
+        match c.is_null(i) {
+            true => text.append_null(),
+            false => {
+                write!(text, "\\x{}", shown.value(i))?;
+                text.append_value(""); // (the value ends here: what was written is it)
+            }
+        }
+    }
+    Ok(Arc::new(text.finish()))
 }
 
 /// A Parquet file of the rows (intervals as text: `storable`).
@@ -1706,6 +1844,35 @@ mod tests {
         assert_eq!(render(&[empty.clone()], Some("csv"), &|_| None).unwrap().as_ref(), b"a,b\n");
         assert_eq!(written(None, &piece_rows(&empty)), b"[]");
         assert_eq!(written(Some("csv"), &piece_rows(&empty)), b"a,b\n");
+    }
+
+    /// A CSV is arrow-csv's but for an empty string (`""`) and bytes (`\x00ff`): the same quoting, the same lines.
+    #[test]
+    fn a_csv_is_arrows_but_for_an_empty_string_and_bytes() {
+        use datafusion::arrow::array::{BinaryArray, ListArray};
+        use datafusion::arrow::datatypes::Int64Type;
+        let arrow = |b: &RecordBatch, d: u8| {
+            let mut out = vec![];
+            datafusion::arrow::csv::WriterBuilder::new().with_delimiter(d).build(&mut out).write(b).unwrap();
+            out
+        };
+        let texts = StringArray::from(vec![Some("x,y"), Some("say \"hi\""), Some("c\rd"), Some("e\nf"), Some(" g "), Some("# h"), Some("t\tu"), None]);
+        let ints = Int64Array::from(vec![Some(1), None, Some(3), Some(4), Some(5), Some(6), Some(7), Some(8)]);
+        let quoted = RecordBatch::try_from_iter([("a,b", Arc::new(texts) as ArrayRef), ("n", Arc::new(ints) as ArrayRef)]).unwrap();
+        for d in [b',', b'\t', b';'] {
+            assert_eq!(csv(&[sample(20)], d).unwrap(), arrow(&sample(20), d));
+            assert_eq!(csv(&[quoted.clone()], d).unwrap(), arrow(&quoted, d));
+        }
+        let one = RecordBatch::try_from_iter([("s", Arc::new(StringArray::from(vec![None, Some("a")])) as ArrayRef)]).unwrap();
+        assert_eq!(csv(&[one], b',').unwrap(), b"s\n\"\"\na\n");
+        let both = RecordBatch::try_from_iter([
+            ("s", Arc::new(StringArray::from(vec![Some("a"), Some(""), None])) as ArrayRef),
+            ("b", Arc::new(BinaryArray::from(vec![Some(&[0u8, 255][..]), Some(&[][..]), None])) as ArrayRef),
+        ])
+        .unwrap();
+        assert_eq!(csv(&[both], b',').unwrap(), b"s,b\na,\\x00ff\n\"\",\\x\n,\n");
+        let list = RecordBatch::try_from_iter([("l", Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(1)])])) as ArrayRef)]).unwrap();
+        assert!(csv(&[list], b',').unwrap_err().to_string().contains("is not supported in CSV"));
     }
 
     fn dictionary() -> DataType { DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)) }
