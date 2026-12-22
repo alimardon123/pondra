@@ -34729,7 +34729,8 @@ def lateral():
         checks[f"refused by name, SQLSTATE 0A000: {name}"] = status >= 400 and state == code and all(w in body for w in words)
     # Postgres's port answers the same rows (one is enough).
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pgp:
-        via_port = norm([tuple(r) for r in pgp.execute(cases[4][1]).fetchall()])
+        chained = next(text for name, text, *_ in cases if name == "two laterals chained")
+        via_port = norm([tuple(r) for r in pgp.execute(chained).fetchall()])
     checks["the Postgres port answers the same rows as HTTP ('two laterals chained')"] = key(via_port) == key(got["two laterals chained"])
     # A set function over an outer query's column, in a subquery: answered for each outer row, as Postgres 16 answers it, over HTTP and the port.
     outer_text = "SELECT id, (SELECT count(*) FROM unnest(t.xs)) FROM t"
