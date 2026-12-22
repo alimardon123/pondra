@@ -13629,6 +13629,57 @@ mod tests {
         .await
     }
 
+    /// A table made again from its own rows keeps every write answered: one that lands while the query runs isn't in what it
+    /// read, and the replace is refused (40001), the table as the write left it. With no writer, or one of another table,
+    /// it lands.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_replaced_from_itself_loses_no_write_beside_it() {
+        crate::auth::as_node(async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await }
+            };
+            let ok = |sql: &'static str| async move { run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
+            const AGAIN: &str = "CREATE OR REPLACE TABLE t AS SELECT id, v + 100 AS v FROM t WHERE pg_sleep(1) IS NOT NULL";
+            const OTHER: &str = "CREATE OR REPLACE TABLE t AS SELECT id, v + 100 AS v FROM u WHERE pg_sleep(1) IS NOT NULL";
+            for (replace, beside, left) in [
+                (AGAIN, Some("INSERT INTO t VALUES (3, 3)"), Err("1:1,2:2,3:3")),
+                (AGAIN, Some("UPDATE t SET v = 7 WHERE id = 1"), Err("1:7,2:2")),
+                (AGAIN, Some("INSERT INTO u VALUES (3, 3)"), Ok("1:101,2:102")),
+                (AGAIN, None, Ok("1:101,2:102")),
+                (OTHER, Some("INSERT INTO t VALUES (3, 3)"), Ok("1:101")), // (it reads another table's rows: t's are replaced, whichever came first)
+            ] {
+                for sql in ["CREATE TABLE t (id BIGINT, v BIGINT)", "CREATE TABLE u (id BIGINT, v BIGINT)", "INSERT INTO t VALUES (1, 1), (2, 2)", "INSERT INTO u VALUES (1, 1)"] {
+                    ok(sql).await;
+                }
+                let write = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    if let Some(sql) = beside {
+                        ok(sql).await;
+                    }
+                };
+                let (made, ()) = tokio::join!(run(replace), write);
+                let rows = ok("SELECT string_agg(id || ':' || v, ',' ORDER BY id, v) FROM t").await;
+                match (made, left) {
+                    (Ok(_), Ok(left)) => assert_eq!(rows, left, "{replace}, beside {beside:?}"),
+                    (Err(e), Err(left)) => {
+                        assert_eq!(crate::codes::of(&e), "40001", "beside {beside:?}: {e:#}");
+                        assert_eq!(rows, left, "beside {beside:?}");
+                    }
+                    (Ok(_), Err(_)) => panic!("{replace}, beside {beside:?}, was taken, and t is {rows}"),
+                    (Err(e), Ok(_)) => panic!("{replace}, beside {beside:?}: {e:#}"),
+                }
+                for sql in ["DROP TABLE t", "DROP TABLE u"] {
+                    ok(sql).await;
+                }
+            }
+            marks.abort();
+        })
+        .await
+    }
+
     /// A transaction's rows of a table it made with an EXPECT commit, though the leader makes the table again from its words
     /// with new ids for its rules: the rows were shaped for the same rules. So do its rows of a table whose EXPECT it dropped
     /// with its column after writing them. Neither is refused as stale (40001): only rows that missed a rule the table has are.
