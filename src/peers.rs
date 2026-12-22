@@ -196,7 +196,7 @@ async fn commit(State(app): State<App>, who: Option<axum::Extension<crate::auth:
     };
     async {
         let mut flush = decode_flush(body)?;
-        crate::auth::flush_from_writer(&flush)?; // (a write token's: rows, and no more)
+        crate::auth::flush_from_writer(who.as_deref(), &flush)?; // (a write token's: rows, and no more)
         if let Some(by) = writers_own(&who) {
             for s in flush.parts.iter_mut().filter_map(|p| p.src.as_mut()) {
                 s.by = Some(by.clone()); // (a writer's rows are its own, whoever its flush says made them)
@@ -472,7 +472,7 @@ fn writers_own(who: &Option<axum::Extension<crate::auth::Principal>>) -> Option<
 /// Record an INSERT's files (from another node, or a `pondra sql` somewhere else).
 async fn files(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(mut f): Json<crate::write::Files>) -> Result<Json<Value>, E> {
     let meta = app.lake.cat.meta(&table_key(f.table())).await?;
-    crate::auth::files_from_writer(f.table(), meta.as_ref().map(|m| m.folder(f.table())), &f.paths())?; // (a write token's: into its table's folder)
+    crate::auth::files_from_writer(who.as_deref(), f.table(), meta.as_ref().map(|m| m.folder(f.table())), &f.paths())?; // (a write token's: into its table's folder)
     if let Some(by) = writers_own(&who) {
         f.by = Some(by);
     }
