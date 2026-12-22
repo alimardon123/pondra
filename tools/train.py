@@ -79,7 +79,7 @@ POLL = 60  # seconds between the steps of a wait
 # again: two red trains that day waited out a whole run and a rerun on a static check that failed in its first minute.
 FLAKY = ("suite", "resilience", "upgrade", "sso", "sharing")
 JOIN = 5 * 60  # seconds into a train's run in which a newly labelled PR joins it; later, it rides a car stacked on it
-CARS = 2  # cars that run at once: each car's run takes a slot
+CARS = 2  # cars that run at once: each car's run takes a slot, and a stacked one waits for it
 
 
 class GitHubError(Exception):
@@ -246,11 +246,11 @@ class Train:
         """The build runs dispatched on the train, newest first."""
         return [r for r in self.runs() if self.ours(r) and r["event"] == "workflow_dispatch" and r["head_branch"] == "train"]
 
-    def slots(self, stopped=()):
-        """Going runs that take a slot: a PR's run or a car's, but those just `stopped`. SLOTS may go at once
-        (ci-slots.yml), no more."""
-        return sum(1 for r in self.runs() if self.ours(r) and r["status"] != "completed" and r["id"] not in stopped and (
-            r["event"] == "pull_request" or (r["event"] == "workflow_dispatch" and r["head_branch"] == "train")))
+    def slot_free(self):
+        """Whether fewer runs go than there are slots (SLOTS, ci-slots.yml): a PR's run or a car's takes one."""
+        return sum(1 for r in self.runs() if self.ours(r) and r["status"] != "completed" and (
+            r["event"] == "pull_request" or (r["event"] == "workflow_dispatch" and r["head_branch"] == "train"))
+        ) < int(os.environ.get("SLOTS") or 6)
 
     def jobs(self, run_id):
         return self.gh.api("GET", f"repos/{self.repo}/actions/runs/{run_id}/jobs?per_page=100&filter=latest")["jobs"]
@@ -450,7 +450,7 @@ class Train:
             try:
                 failed = self.failed_jobs(run["id"])
                 if failed and not any(failed.values()) and self.first(run, path):
-                    if self.slots() >= int(os.environ.get("SLOTS") or 6):
+                    if not self.slot_free():
                         return   # (a later step's, once a run ends)
                     if run["head_sha"] in {p.head for p in self.open_prs()}:   # (a push since would lose its own run to this)
                         self.write("POST", f"{path}/rerun-failed-jobs")
@@ -610,7 +610,7 @@ class Train:
         joined = any(sha in runs for _, _, sha in merges[start:-1])   # (its run was stopped for a joiner before)
         if joining and room > 0 and self.young(runs[tip], tip, joined) and (start or not self.bisecting(tip)):
             return self.stack(riders, joining[:room], first, tip, joined=runs[tip])
-        if joining and len(ends) < CARS and self.slots() < int(os.environ.get("SLOTS") or 6):
+        if joining and len(ends) < CARS and self.slot_free():
             return self.stack(riders, joining, first, tip)
         return say("waiting: run going")
 
@@ -678,15 +678,14 @@ class Train:
     def cut(self, prs):
         """Cuts the train on main's head from `prs`, in order, and starts its run. A PR that changes a workflow,
         conflicts or adds nothing loses its train label with a comment; the rest ride. The old train's runs still
-        going stop: nothing lands from them now."""
+        going stop: nothing lands from them now. It waits for no slot: ci-slots.yml gives each freed one to a waiting PR,
+        so with few slots finished PRs would wait behind new ones (it counts in the slots, and the next PR waits)."""
         git("fetch", "origin", "main")
-        stopped = [r["id"] for r in self.train_runs() if r["status"] != "completed"]
-        for run_id in stopped:
-            self.cancel({"id": run_id})
+        for run in self.train_runs():
+            if run["status"] != "completed":
+                self.cancel(run)
         if not prs:
             return self.set_riding([])   # nothing queued: no PR may keep riding a train that isn't there
-        if self.slots(stopped) >= int(os.environ.get("SLOTS") or 6):
-            return say("waiting: runs going")
         git("checkout", "-B", "train", "origin/main")
         base = git("rev-parse", "origin/main")
         merged = []

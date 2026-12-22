@@ -811,18 +811,22 @@ def a_join_whose_stop_fails(path):
 
 
 @case
-def a_red_front_is_judged_though_the_cut_waited(path):
-    """The front car's final failure stops both cars, but the slots are taken, so nothing is cut: the next step still
-    judges the front's failure and halves, not cutting the whole queue again."""
+def a_red_front_is_judged_though_the_cut_failed(path):
+    """The front car's final failure stops both cars, but the new train's push fails: the next step still judges the
+    front's failure and halves, not cutting the whole queue again."""
     with Scenario(path) as sc:
         stacked(sc)
         sc.gh.jobs[9] = [{"id": 900, "name": "unit tests", "status": "completed", "conclusion": "failure",
                           "steps": [{"name": "a", "conclusion": "failure"}]}]
-        os.environ["SLOTS"] = "0"
+        push = train.Train.push
         try:
-            expect("waiting: runs going" in sc.step() and sorted(sc.gh.cancels) == [9, 10], f"{sc.gh.cancels}")
+            train.Train.push = lambda self, fresh=True: sh("false")
+            sc.step()
+            expect(False, "the push didn't fail")
+        except subprocess.CalledProcessError:
+            expect(sorted(sc.gh.cancels) == [9, 10], f"{sc.gh.cancels}")
         finally:
-            os.environ.pop("SLOTS")
+            train.Train.push = push
         time.sleep(1.1)   # (a train cut again in the same second is the same commit: git dates to the second)
         out = sc.step()
         expect("halved the train: 2 to 1" in out and sc.train_heads() == [1], out)
@@ -1082,32 +1086,24 @@ def main_moved_mid_run(path):
 
 @case
 def slots_taken(path):
-    """Six other PR runs going (the slots when CI_SLOTS isn't set): nothing is cut."""
-    with Scenario(path) as sc:
-        sc.open_pr(1, "first", {"a.txt": "one\n"})
-        for n, branch in enumerate(["pr-u", "pr-v", "pr-w", "pr-x", "pr-y", "pr-z"]):
-            sc.add_run(20 + n, "0" * 40, event="pull_request", branch=branch, status="in_progress" if n == 0 else "queued", conclusion=None)
-        before = sc.state()
-        out = sc.step()
-        expect(sc.state() == before and sc.tip() is None, "a train was cut while six runs went")
-        expect("waiting: runs going" in out, out)
-
-
-@case
-def slots_from_variable(path):
-    """Two other PR runs going: CI_SLOTS = 2 (the workflows' SLOTS) holds the train, the default of six cuts it."""
-    with Scenario(path) as sc:
-        sc.open_pr(1, "first", {"a.txt": "one\n"})
-        sc.add_run(20, "0" * 40, event="pull_request", branch="pr-x", status="in_progress", conclusion=None)
-        sc.add_run(21, "0" * 40, event="pull_request", branch="pr-y", status="queued", conclusion=None)
-        os.environ["SLOTS"] = "2"
-        try:
-            out = sc.step()
-        finally:
-            del os.environ["SLOTS"]
-        expect(sc.tip() is None and "waiting: runs going" in out, out)
-        sc.step()
-        expect(sc.tip() is not None, "no train cut with a slot free")
+    """The slots are all taken by PRs' runs (six, or CI_SLOTS of them): the train is cut all the same; no car is stacked."""
+    for slots in (None, "2"):
+        with Scenario(os.path.join(path, str(slots))) as sc:
+            sc.open_pr(1, "first", {"a.txt": "one\n"})
+            for n in range(int(slots or 6)):
+                sc.add_run(20 + n, "0" * 40, event="pull_request", branch=f"pr-{n}", status="queued" if n else "in_progress", conclusion=None)
+            if slots:
+                os.environ["SLOTS"] = slots
+            try:
+                out = sc.step()
+                expect("cut #1" in out and sc.train_heads() == [1], out)
+                sc.add_run(9, sc.tip(), status="in_progress", conclusion=None)
+                sc.open_pr(2, "second", {"b.txt": "two\n"})
+                with old_train():
+                    out = sc.step()
+                expect("waiting: run going" in out and sc.train_heads() == [1], out)
+            finally:
+                os.environ.pop("SLOTS", None)
 
 
 @case
