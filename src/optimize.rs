@@ -366,7 +366,8 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::correlated::Correlated), // (after OneRow, and after the rules that read a step's marks: a subquery that reads the outer row, one DataFusion makes no join of)
     ];
     let added: Vec<Arc<dyn Looks>> = crate::registry::get().find::<Analyzers>().map_or(vec![], |a| a.0.clone()); // (none in a build without Spark SQL, the one that adds them)
-    let rest: Vec<Arc<dyn Looks>> = vec![
+    #[cfg_attr(not(feature = "lake"), allow(unused_mut))]
+    let mut rest: Vec<Arc<dyn Looks>> = vec![
         Arc::new(crate::zones::InZone), // (after type coercion, and before what folds its casts: they read in the session's zone; nothing in UTC)
         Arc::new(crate::casts::Rounds), // (after type coercion: the casts it adds round too)
         Arc::new(crate::sql_order::SqlOrder), // (after type coercion: what is compared is of one type, and is compared, sorted and grouped as SQL does)
@@ -374,6 +375,8 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(FoldedCasts), // (after type coercion, whose casts it folds)
         Arc::new(crate::struct_nulls::StructNulls), // (after type coercion and the casts it folds: a struct's NULLs pushed into its fields before one is read)
     ];
+    #[cfg(feature = "lake")] // (a page has no sequences: its node's tables number their rows there)
+    rest.insert(0, Arc::new(crate::numbers_in_turn::NumbersInTurn)); // (after type coercion: how many numbers a row takes, and which of them each call reads)
     let after: Vec<Arc<dyn Looks>> = added.into_iter().chain(rest).collect();
     rules.insert(at, Arc::new(Looked::new("pondra_rules_before_coercion", before, check)));
     rules.insert(at + 2, Arc::new(Looked::new("pondra_rules_after_coercion", after, check))); // (just after type coercion)
@@ -1966,6 +1969,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     let looked = |r: Arc<dyn PhysicalLooks>| Arc::new(PhysicalLooked(r)) as Arc<dyn PhysicalOptimizerRule + Send + Sync>;
     let mut rules = PhysicalOptimizer::new().rules;
     rules.insert(0, Arc::new(crate::checked::Checked)); // (first: the rules after it move the checked `+`, `-` and `*`)
+    #[cfg(feature = "lake")]
+    rules.insert(1, looked(Arc::new(crate::numbers_in_order::NumbersInOrder))); // (before the exchanges and the sorts: it asks for its own)
     for r in rules.iter_mut() {
         match r.name() {
             "ProjectionPushdown" => *r = Arc::new(GuardedPushdown(r.clone())),

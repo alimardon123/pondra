@@ -1,0 +1,306 @@
+# Each nextval a row writes takes a number of its own, row by row in the order they're written, as in Postgres: two calls of the same words were given one number, twice.
+statement ok
+CREATE SEQUENCE nt_s
+
+statement ok
+CREATE SEQUENCE nt_o START 100 INCREMENT 10
+
+statement ok
+CREATE TABLE nt_r (id INT)
+
+statement ok
+INSERT INTO nt_r VALUES (1), (2), (3)
+
+query II
+SELECT nextval('nt_s') AS a, nextval('nt_s') AS b
+----
+1 2
+
+query IIII
+SELECT id, nextval('nt_s') AS a, nextval('nt_s') AS b, nextval('nt_s') AS c FROM nt_r ORDER BY id
+----
+1 3 4 5
+2 6 7 8
+3 9 10 11
+
+query I
+SELECT nextval('nt_s') + nextval('nt_s') AS twice
+----
+25
+
+query IIII
+SELECT nextval('nt_s') - nextval('nt_s') AS apart, nextval('nt_o') AS other, nextval('nt_s') AS third, nextval('nt_o') AS another
+----
+-1 100 16 110
+
+# One call keeps its own number, and its name.
+query I
+SELECT nextval('nt_s')
+----
+17
+
+# A currval after a nextval is its row's number; one before it is the session's.
+query III
+SELECT id, nextval('nt_s') AS n, currval('nt_s') AS c FROM nt_r ORDER BY id
+----
+1 18 18
+2 19 19
+3 20 20
+
+query IIII
+SELECT nextval('nt_s') AS a, currval('nt_s') AS b, nextval('nt_s') AS c, currval('nt_s') AS d
+----
+21 21 22 22
+
+# The branches of a CASE: a row takes one of them.
+query III
+SELECT id, CASE WHEN id = 2 THEN nextval('nt_s') ELSE nextval('nt_s') END AS n, nextval('nt_s') AS then_one FROM nt_r ORDER BY id
+----
+1 23 24
+2 25 26
+3 27 28
+
+# A subquery's number and the query's own.
+query II
+SELECT n, n + nextval('nt_s') AS sums FROM (SELECT nextval('nt_s') AS n) x
+----
+29 59
+
+query I
+SELECT nextval('nt_s') - n AS apart FROM (SELECT nextval('nt_s') AS n) x
+----
+1
+
+# An INSERT's rows: keys that never meet.
+statement ok
+CREATE TABLE nt_two (a BIGINT, b BIGINT, id INT)
+
+statement ok
+INSERT INTO nt_two SELECT nextval('nt_o'), nextval('nt_o'), id FROM nt_r ORDER BY id
+
+query III
+SELECT * FROM nt_two ORDER BY id
+----
+120 130 1
+140 150 2
+160 170 3
+
+statement ok
+INSERT INTO nt_two VALUES (nextval('nt_o'), nextval('nt_o'), 4), (nextval('nt_o'), nextval('nt_o'), 5)
+
+query III
+SELECT * FROM nt_two WHERE id > 3 ORDER BY id
+----
+180 190 4
+200 210 5
+
+statement ok
+INSERT INTO nt_two (a, b, id) VALUES (nextval('nt_o'), currval('nt_o'), 6)
+
+query B
+SELECT a = b AS same FROM nt_two WHERE id = 6
+----
+true
+
+# In an aggregate and an UPDATE.
+query I
+SELECT max(nextval('nt_o')) - min(nextval('nt_o')) AS spread FROM nt_r
+----
+30
+
+statement ok
+UPDATE nt_two SET a = nextval('nt_s'), b = nextval('nt_s') WHERE id = 6
+
+query I
+SELECT b - a AS apart FROM nt_two WHERE id = 6
+----
+1
+
+# A CASE's branch and a COALESCE's next value take numbers only in the rows that come to them.
+statement ok
+CREATE SEQUENCE nt_c
+
+query II
+SELECT id, CASE WHEN id = 2 THEN 0 ELSE nextval('nt_c') END AS n FROM nt_r ORDER BY id
+----
+1 1
+2 0
+3 2
+
+query III
+SELECT id, coalesce(nullif(id, 2), nextval('nt_c')) AS n, nextval('nt_c') AS m FROM nt_r ORDER BY id
+----
+1 1 3
+2 4 5
+3 3 6
+
+query IIII
+SELECT id, CASE id WHEN 1 THEN nextval('nt_c') + nextval('nt_c') WHEN 3 THEN nextval('nt_c') END AS n, nextval('nt_c') AS m, coalesce(NULL, nullif(id, 3), nextval('nt_c')) AS o FROM nt_r ORDER BY id
+----
+1 15 9 1
+2 NULL 10 2
+3 11 12 13
+
+# An ORDER BY's rows are numbered in its order, those a LIMIT drops not at all.
+statement ok
+CREATE SEQUENCE nt_i
+
+statement ok
+CREATE TABLE nt_u (id INT, x INT)
+
+statement ok
+INSERT INTO nt_u VALUES (3, 1), (1, 1), (2, 2), (5, 2), (4, 1)
+
+query II
+SELECT id, nextval('nt_i') AS n FROM nt_u ORDER BY id
+----
+1 1
+2 2
+3 3
+4 4
+5 5
+
+query IIII
+SELECT x, id, nextval('nt_i') + 1 AS n, id * 2 AS twice FROM nt_u ORDER BY x DESC, id LIMIT 2
+----
+2 2 7 4
+2 5 8 10
+
+query I
+SELECT nextval('nt_i') AS n FROM nt_u ORDER BY id DESC LIMIT 1
+----
+8
+
+query III
+SELECT id, row_number() OVER (ORDER BY id DESC) AS r, nextval('nt_i') AS n FROM nt_u ORDER BY id
+----
+1 5 9
+2 4 10
+3 3 11
+4 2 12
+5 1 13
+
+query III
+SELECT x, sum(id) AS s, nextval('nt_i') AS n FROM nt_u GROUP BY x ORDER BY x DESC
+----
+2 7 14
+1 8 15
+
+query II
+SELECT nextval('nt_i') AS n, id FROM (SELECT id FROM nt_u ORDER BY id) q ORDER BY id
+----
+16 1
+17 2
+18 3
+19 4
+20 5
+
+query II
+SELECT nextval('nt_i') AS n, x FROM (SELECT x FROM nt_u ORDER BY id DESC) q
+----
+21 2
+22 1
+23 1
+24 2
+25 1
+
+# Sorted by the numbers themselves, they're taken first.
+query BI
+SELECT n > 24 AS taken, id FROM (SELECT nextval('nt_i') AS n, id FROM nt_u WHERE id = 3 ORDER BY n DESC) q
+----
+true 3
+
+# Keys numbered by the ORDER BY of the rows an INSERT gives: an identity, a serial, a DEFAULT.
+statement ok
+CREATE TABLE nt_k (k BIGINT GENERATED ALWAYS AS IDENTITY, id INT)
+
+statement ok
+INSERT INTO nt_k (id) SELECT id FROM nt_u ORDER BY id
+
+query II
+SELECT k, id FROM nt_k ORDER BY k
+----
+1 1
+2 2
+3 3
+4 4
+5 5
+
+statement ok
+INSERT INTO nt_k (id) SELECT id * 10 FROM nt_u ORDER BY x, id DESC LIMIT 4
+
+query II
+SELECT k, id FROM nt_k WHERE k > 5 ORDER BY k
+----
+6 40
+7 30
+8 10
+9 50
+
+statement ok
+CREATE TABLE nt_e (k SERIAL, id INT, d TEXT DEFAULT 'x')
+
+statement ok
+INSERT INTO nt_e (id) SELECT id FROM nt_u ORDER BY id DESC
+
+query IIT
+SELECT k, id, d FROM nt_e ORDER BY k
+----
+1 5 x
+2 4 x
+3 3 x
+4 2 x
+5 1 x
+
+statement ok
+INSERT INTO nt_e (id) VALUES (50), (30), (40)
+
+query II
+SELECT k, id FROM nt_e WHERE k > 5 ORDER BY k
+----
+6 50
+7 30
+8 40
+
+# The rows of a VALUES take theirs one after another, whatever each writes.
+statement ok
+CREATE SEQUENCE nt_v
+
+query IT
+SELECT column1 AS n, column2 AS word FROM (VALUES (nextval('nt_v'), 'a'), (nextval('nt_v') * 100, 'b'), (NULL, 'c'), (nextval('nt_v') + nextval('nt_v'), 'd'), (currval('nt_v'), 'e'), (7, 'f')) v ORDER BY word
+----
+1 a
+200 b
+NULL c
+7 d
+4 e
+7 f
+
+statement ok
+CREATE TABLE nt_w (n BIGINT, word TEXT, xs INT[], j JSONB)
+
+statement ok
+INSERT INTO nt_w VALUES (nextval('nt_v'), 'a', '{1,2}', '{"a": 1}'), (nextval('nt_v'), 'b', NULL, NULL), (nextval('nt_v'), 'c', '{}', '[1]'), (nextval('nt_v'), 'd', '{3}', '2')
+
+query ITTT
+SELECT n, word, xs, j::text AS j FROM nt_w ORDER BY n
+----
+5 a [1, 2] ["a": 1]
+6 b NULL NULL
+7 c [] [1]
+8 d [3] 2
+
+# As many rows as are read in parts.
+statement ok
+CREATE SEQUENCE nt_m
+
+query I
+SELECT count(*) AS out_of_turn FROM (SELECT g, nextval('nt_m') AS n FROM generate_series(1, 30000) AS t(g) ORDER BY g DESC) q WHERE n + g <> 30001
+----
+0
+
+query I
+SELECT count(*) AS out_of_turn FROM (SELECT g, nextval('nt_m') + 1 AS n, nextval('nt_m') AS m FROM (SELECT g FROM generate_series(1, 30000) AS t(g) ORDER BY abs(g - 15000), g) q) r WHERE n <> m
+----
+0
+
