@@ -1,6 +1,6 @@
 //! The types Postgres gives a statement's parameters (`$1`, `$2`…) by where they stand, for those its client left to the
 //! statement: what a Describe says of them, and what a Bind's values are read as (`pg::Backend::param_types`). A few are read
-//! from the statement's tree alone (`Read`); the rest from plans made and never run (`implied`), of texts where each
+//! from the statement's tree alone (`stands`); the rest from plans made and never run (`implied`), of texts where each
 //! parameter stands beside what types it (`probes`): DataFusion plans no ON CONFLICT and no RETURNING, and its own
 //! typing (`Expr::infer_placeholder_types`) reads operators, not functions, a CASE or an INSERT's SELECT.
 
@@ -15,28 +15,103 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// What a statement's tree says of its parameters, each by its number less one (`$1` is 0).
-#[derive(Default)]
-pub(crate) struct Read {
-    /// Those that are a LIMIT's, an OFFSET's or a FETCH's count: a bigint, which no plan says.
-    pub(crate) counts: Vec<usize>,
-    /// Those whose own type a query's column has or is worked out from (`SELECT i + $1`), or a division's answer
-    /// (`$1 / 2`): the digits of a value alone would be a bigint's (`pg_values::exact`).
-    pub(crate) computed: Vec<usize>,
-    /// Does one stand where its text is no value untyped: a list (`= ANY($1)`), a side of an operator on lists or JSON?
+/// Where a parameter stands in its statement, for what no plan says of it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Stands {
+    /// It is a LIMIT's, an OFFSET's or a FETCH's count: a bigint.
+    pub(crate) count: bool,
+    /// Its own type is an answer's, or one is worked out from it (`SELECT i + $1`), or a division's answer is (`$1 / 2`): the
+    /// digits of a value alone would be a bigint's (`pg_values::exact`).
+    pub(crate) computed: bool,
+    /// It stands anywhere in an answer but beside what it is compared with (`round($1, 2)`): a numeric is one there,
+    /// whatever its digits. Beside a column they stay bare, as a key lookup reads them.
+    pub(crate) shown: bool,
+    /// It stands where its text is no value untyped: a list (`= ANY($1)`), a side of an operator on lists or JSON.
     pub(crate) listed: bool,
 }
 
+impl Stands {
+    fn worked_out(&mut self) { (self.computed, self.shown) = (true, true) }
+}
+
+/// Where each parameter of `statement` stands, by its number less one (`$1` is 0).
+pub(crate) fn stands(statement: &Statement) -> Vec<Stands> {
+    let mut read = Read::default();
+    let _ = crate::walk::visit(statement, &mut read);
+    read.stands
+}
+
+#[derive(Default)]
+struct Read {
+    stands: Vec<Stands>,
+    /// Is the next query an INSERT's rows?
+    rows: bool,
+}
+
 impl Read {
-    pub(crate) fn of(statement: &Statement) -> Read {
-        let mut read = Read::default();
-        let _ = crate::walk::visit(statement, &mut read);
-        read
+    /// Says `what` of each parameter of `which`.
+    fn mark(&mut self, which: impl IntoIterator<Item = usize>, what: impl Fn(&mut Stands)) {
+        for i in which.into_iter().filter(|i| *i < usize::from(u16::MAX)) { // (as many as a Bind has)
+            if self.stands.len() <= i {
+                self.stands.resize(i + 1, Stands::default());
+            }
+            what(&mut self.stands[i]);
+        }
+    }
+
+    /// An item of an answer: a select's, a RETURNING's, or a value of a VALUES.
+    fn item(&mut self, item: &impl ast::Visit) {
+        let mut first = true; // (the item itself is met first)
+        let mut compared: Vec<usize> = vec![]; // (those met beside what they are compared with, their own place still to come)
+        let _ = crate::walk::visit_expressions(item, |e| {
+            if std::mem::take(&mut first) {
+                self.mark(param(e), Stands::worked_out);
+            }
+            match e {
+                Expr::Value(_) => {
+                    let Some(i) = param(e) else { return ControlFlow::Continue(()) };
+                    match compared.iter().position(|c| *c == i) {
+                        Some(at) => {
+                            compared.swap_remove(at);
+                        }
+                        None => self.mark([i], |s| s.shown = true),
+                    }
+                }
+                Expr::BinaryOp { left, op, right } if crate::pg::is_arithmetic(op) => self.mark([left, right].into_iter().filter_map(|e| param(e)), Stands::worked_out),
+                Expr::BinaryOp { left, op: Op::Eq | Op::NotEq | Op::Lt | Op::LtEq | Op::Gt | Op::GtEq, right } | Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+                    compared.extend([left, right].into_iter().filter_map(|e| param(e)));
+                }
+                Expr::Between { expr, low, high, .. } => compared.extend([expr, low, high].into_iter().filter_map(|e| param(e))),
+                Expr::InList { expr, list, .. } => compared.extend(param(expr).into_iter().chain(list.iter().filter_map(param))),
+                Expr::UnaryOp { expr, .. } => self.mark(param(expr), Stands::worked_out),
+                Expr::Array(a) => self.mark(a.elem.iter().filter_map(param), Stands::worked_out),
+                Expr::Case { conditions, else_result, .. } => self.mark(conditions.iter().map(|w| &w.result).chain(else_result.as_deref()).filter_map(param), Stands::worked_out),
+                Expr::Function(f) if ["coalesce", "greatest", "least", "nullif", "abs"].iter().any(|n| f.name.to_string().eq_ignore_ascii_case(n)) => {
+                    self.mark(args(f).unwrap_or_default().into_iter().filter_map(param), Stands::worked_out);
+                }
+                _ => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
     }
 }
 
 impl Visitor for Read {
     type Break = ();
+
+    fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
+        let returned = match s {
+            Statement::Insert(i) => {
+                self.rows = i.source.as_ref().is_some_and(|q| matches!(q.body.as_ref(), SetExpr::Values(_)));
+                &i.returning
+            }
+            Statement::Update(u) => &u.returning,
+            Statement::Delete(d) => &d.returning,
+            _ => return ControlFlow::Continue(()),
+        };
+        returned.iter().flatten().for_each(|item| self.item(item));
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
         let (limit, offset) = match &q.limit_clause {
@@ -45,37 +120,26 @@ impl Visitor for Read {
             None => (None, None),
         };
         let fetched = q.fetch.as_ref().and_then(|f| f.quantity.as_ref());
-        self.counts.extend([limit, offset, fetched].into_iter().flatten().filter_map(param));
+        self.mark([limit, offset, fetched].into_iter().flatten().filter_map(param), |s| s.count = true);
+        let inserted = std::mem::take(&mut self.rows);
+        if let (SetExpr::Values(v), false) = (q.body.as_ref(), inserted) {
+            v.rows.iter().flat_map(|row| row.iter()).for_each(|e| self.item(e));
+        }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_select(&mut self, s: &Select) -> ControlFlow<()> {
-        self.computed.extend(s.projection.iter().filter_map(|item| match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => param(e),
-            _ => None,
-        }));
-        crate::walk::visit_expressions(&s.projection, |e| {
-            match e {
-                Expr::BinaryOp { left, op, right } if crate::pg::is_arithmetic(op) => self.computed.extend([left, right].into_iter().filter_map(|e| param(e))),
-                Expr::UnaryOp { expr, .. } => self.computed.extend(param(expr)),
-                Expr::Array(a) => self.computed.extend(a.elem.iter().filter_map(param)),
-                Expr::Case { conditions, else_result, .. } => self.computed.extend(conditions.iter().map(|w| &w.result).chain(else_result.as_deref()).filter_map(param)),
-                Expr::Function(f) if ["coalesce", "greatest", "least", "nullif", "abs"].iter().any(|n| f.name.to_string().eq_ignore_ascii_case(n)) => {
-                    self.computed.extend(args(f).unwrap_or_default().into_iter().filter_map(param));
-                }
-                _ => {}
-            }
-            ControlFlow::Continue(())
-        })
+        s.projection.iter().for_each(|item| self.item(item));
+        ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
         match e {
-            Expr::BinaryOp { left, op: Op::Divide, right } => self.computed.extend([left, right].into_iter().filter_map(|e| param(e))),
+            Expr::BinaryOp { left, op: Op::Divide, right } => self.mark([left, right].into_iter().filter_map(|e| param(e)), Stands::worked_out),
             Expr::BinaryOp { left, op: Op::AtArrow | Op::ArrowAt | Op::QuestionPipe | Op::QuestionAnd | Op::HashArrow | Op::HashLongArrow | Op::HashMinus, right } => {
-                self.listed |= param(left).or(param(right)).is_some();
+                self.mark([left, right].into_iter().filter_map(|e| param(e)), |s| s.listed = true);
             }
-            Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => self.listed |= param(right).is_some(),
+            Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => self.mark(param(right), |s| s.listed = true),
             _ => {}
         }
         ControlFlow::Continue(())
@@ -517,19 +581,30 @@ mod tests {
     }
 
     /// What the tree says alone: a LIMIT's, an OFFSET's and a FETCH's counts; the parameters whose own type is an answer's, in a
-    /// query's items and either side of a division; whether one's text says nothing untyped.
+    /// query's items, in a RETURNING's and either side of a division, and those an answer shows wherever they stand in it but
+    /// beside what they are compared with; and the lists.
     #[test]
-    fn a_tree_says_its_counts_and_what_is_worked_out_of_a_parameter() {
-        let read = |sql: &str| {
-            let r = Read::of(&crate::pg_types::one(sql).expect(sql));
-            (r.counts, r.computed, r.listed)
+    fn a_tree_says_where_each_parameter_stands() {
+        let read = |sql: &str, is: fn(&Stands) -> bool| -> Vec<usize> {
+            let stands = stands(&crate::pg_types::one(sql).expect(sql));
+            stands.iter().enumerate().filter(|(_, s)| is(s)).map(|(i, _)| i).collect()
         };
-        assert_eq!(read("SELECT i FROM t WHERE i + $1 > 2 LIMIT $2 OFFSET $3"), (vec![1, 2], vec![], false));
-        assert_eq!(read("SELECT i FROM (SELECT i FROM t LIMIT $1) x FETCH FIRST $2 ROWS ONLY").0, [1, 0]);
-        assert_eq!(read("SELECT $1, i + $2, coalesce($3, i), length($4) FROM t").1, [0, 1, 2]);
-        assert_eq!(read("UPDATE t SET i = i + $1, n = $2 / 2").1, [1]);
+        let (count, computed, shown, listed) = (|s: &Stands| s.count, |s: &Stands| s.computed, |s: &Stands| s.shown, |s: &Stands| s.listed);
+        assert_eq!(read("SELECT i FROM t WHERE i + $1 > 2 LIMIT $2 OFFSET $3", count), [1, 2]);
+        assert_eq!(read("SELECT i FROM (SELECT i FROM t LIMIT $1) x FETCH FIRST $2 ROWS ONLY", count), [0, 1]);
+        assert_eq!(read("SELECT i FROM t WHERE i + $1 > 2 LIMIT $2 OFFSET $3", shown), [0usize; 0], "beside what it is compared with, or a count");
+        assert_eq!(read("SELECT $1, i + $2, coalesce($3, i), length($4) FROM t", computed), [0, 1, 2]);
+        assert_eq!(read("SELECT $1, round($2, 2), CASE WHEN n > $3 THEN n END, n IN ($4, $5), $6 = ANY(l), sum(n) FILTER (WHERE n BETWEEN $7 AND 9) FROM t WHERE n = $8", shown), [0, 1]);
+        assert_eq!(read("SELECT $1 FROM t WHERE n = $1", shown), [0], "in one of its places");
+        assert_eq!(read("UPDATE t SET i = i + $1, n = $2 / 2", computed), [1]);
+        assert_eq!(read("UPDATE t SET i = $1 RETURNING i + $2", computed), [1]);
+        assert_eq!(read("INSERT INTO t (i) VALUES ($1) RETURNING $2", shown), [1]);
+        assert_eq!(read("DELETE FROM t WHERE i = $1 RETURNING round($2, 1)", shown), [1]);
+        assert_eq!(read("VALUES ($1), ($2)", computed), [0, 1], "a query's own rows");
+        assert_eq!(read("INSERT INTO t (i) SELECT x FROM (VALUES ($1)) v (x)", computed), [0]);
         for sql in ["DELETE FROM t WHERE i = ANY($1)", "SELECT 1 FROM t WHERE tags @> $1"] {
-            assert!(read(sql).2, "{sql}");
+            assert_eq!(read(sql, listed), [0], "{sql}");
         }
+        assert!(stands(&crate::pg_types::one("SELECT $4294967295").unwrap()).is_empty(), "past what a Bind has");
     }
 }
