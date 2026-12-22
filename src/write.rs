@@ -1228,7 +1228,25 @@ async fn declared_of(columns: &[ast::ColumnDef]) -> Result<Vec<datafusion::arrow
 pub async fn declared(cols: &str) -> Result<Vec<datafusion::arrow::datatypes::FieldRef>> {
     let state = crate::engine::typed(datafusion::prelude::SessionConfig::new()).build(); // (TIMESTAMPTZ in UTC, DuckDB's MAP(K, V) as a query's cast reads it)
     let ctx = crate::set::apply(SessionContext::new_with_state(state)).await?; // (the session's dialect: DuckDB's STRUCT(a INT), …)
-    crate::ext_names::declared(ctx, cols).await
+    crate::ext_names::declared(ctx, &spelled_columns(cols)?).await
+}
+
+/// Declared columns in CREATE TABLE's spellings, written again as the reader takes them: each type as `sql_type` gives it and,
+/// where that leaves it as it was, as `friendly::spelled` reads it (`UBIGINT`, `NUMBER(10,2)`, `DATETIME`; a bare TIMESTAMP stays
+/// as written). The name and the options (`NOT NULL`) are as parsed. Text that is not exactly one column list goes on as it is.
+/// Only the outer type is read: `STRUCT(x UBIGINT)` and `UBIGINT[]` are refused as before.
+fn spelled_columns(cols: &str) -> Result<String> {
+    let Ok(stmts) = crate::parsed::read(&format!("CREATE TABLE t ({cols})")) else { return Ok(cols.to_string()) };
+    let [Statement::CreateTable(c)] = &stmts[..] else { return Ok(cols.to_string()) };
+    let mut out = vec![];
+    for col in &c.columns {
+        let written = col.data_type.to_string();
+        let ty = sql_type(&col.data_type);
+        let ty = if ty == written { crate::friendly::spelled(&ty)? } else { ty };
+        let options: String = col.options.iter().map(|o| format!(" {o}")).collect(); // (COLLATE is one of the options)
+        out.push(format!("{} {ty}{options}", col.name));
+    }
+    Ok(out.join(", "))
 }
 
 /// The `sql_types` of a table made from `sql`, whose columns are `names`: the query's output columns in its order, as
@@ -4971,6 +4989,19 @@ mod tests {
     /// A request names who made its rows only once it has one (W1): a change's body is the three parts a leader from before
     /// reads, with a fourth when it names its author, which that leader refuses whole (so `to_leader` gates it). A file's
     /// record names its author when it has one, and no key at all when it doesn't.
+    /// A TIMESTAMP declared through `declared` is what `ext_names::declared` gives it (CREATE TABLE's spelling is no change to it);
+    /// NOT NULL stays not null, and UBIGINT is read as CREATE TABLE reads it.
+    #[tokio::test]
+    async fn declared_columns_take_create_table_s_spellings() -> Result<()> {
+        let ctx = crate::set::apply(SessionContext::new_with_state(crate::engine::typed(datafusion::prelude::SessionConfig::new()).build())).await?;
+        let want = crate::ext_names::declared(ctx, "\"t\" TIMESTAMP").await?;
+        assert_eq!(declared("\"t\" TIMESTAMP").await?, want);
+        let not_null = declared("\"a\" BIGINT NOT NULL").await?;
+        assert!(!not_null[0].is_nullable(), "NOT NULL stays");
+        assert!(declared("\"a\" UBIGINT").await.is_ok(), "UBIGINT is read as CREATE TABLE reads it");
+        Ok(())
+    }
+
     #[test]
     fn a_request_names_who_made_its_rows_only_when_it_has_one() -> Result<()> {
         let by = crate::log::By { user: "ann".into(), door: "pg".into(), statement: None };

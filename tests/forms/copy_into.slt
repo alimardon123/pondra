@@ -154,3 +154,57 @@ put half.json
 
 statement error 22P02
 COPY INTO words FROM 'half.json'
+
+# A read's types, columns and hive_types take CREATE TABLE's spellings (UBIGINT, DATETIME, NUMBER(10,2), JSON, STRUCT(…)), as
+# CREATE TABLE takes them. A column of texts is read as each type says; HUGEINT is refused by its name, as CREATE TABLE refuses it.
+put typed.csv
+id,u,d,n,j
+1,18446744073709551615,2024-01-02 03:04:05,1.5,"{""a"":1}"
+2,7,2024-06-01 00:00:00,-2.25,"[1]"
+
+query IT
+SELECT id, CAST(u AS VARCHAR) FROM read_csv('typed.csv', types => {'u': 'UBIGINT'}) ORDER BY id
+----
+1 18446744073709551615
+2 7
+
+query I
+SELECT id FROM read_csv('typed.csv', types => {'d': 'DATETIME'}) WHERE d >= TIMESTAMP '2024-03-01 00:00:00' ORDER BY id
+----
+2
+
+query T
+SELECT CAST(n AS VARCHAR) FROM read_csv('typed.csv', types => {'n': 'NUMBER(10,2)'}) ORDER BY id
+----
+1.50
+-2.25
+
+query T
+SELECT j FROM read_csv('typed.csv', types => {'j': 'JSON'}) ORDER BY id
+----
+{"a":1}
+[1]
+
+put typed.json
+{"id": 1, "u": "18446744073709551615", "d": "2024-01-02 03:04:05", "n": "1.5", "j": "{\"a\":1}", "s": {"x": 1, "y": {"z": "a"}}}
+{"id": 2, "u": "7", "d": "2024-06-01 00:00:00", "n": "-2.25", "j": "[1]", "s": {"x": 2, "y": {"z": "b"}}}
+
+query I
+SELECT id FROM read_json('typed.json', types => {'s': 'STRUCT(x INT, y STRUCT(z TEXT))'}) ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM read_json('typed.json', types => {'u': 'UBIGINT', 'n': 'NUMBER(10,2)', 'j': 'JSON', 'd': 'DATETIME'}) ORDER BY id
+----
+1
+2
+
+query I
+SELECT count(*) FROM read_json('typed.json', columns => {'s': 'STRUCT(x INT)'})
+----
+2
+
+statement error 0A000
+SELECT * FROM read_csv('typed.csv', types => {'u': 'HUGEINT'})
