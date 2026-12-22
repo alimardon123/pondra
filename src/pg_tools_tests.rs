@@ -330,6 +330,16 @@ mod tests {
                 assert_eq!(rows(app, takes, &[]).await, ["public.feel|public.tickets|n"]);
             })
             .await;
+            // (a function after what it reads and what its parameters' defaults call, and a view after the functions it calls: Postgres 16 lists
+            // these but `counted`'s, whose body it keeps as a string, unread)
+            for sql in ["CREATE FUNCTION all_of() RETURNS BIGINT RETURN (SELECT count(*) FROM orders)", "CREATE FUNCTION counted(n BIGINT) RETURNS TABLE (id BIGINT) LANGUAGE sql AS 'select id from big_orders where plus1(id) > n'",
+                "CREATE FUNCTION another(x BIGINT DEFAULT plus1(1)) RETURNS BIGINT LANGUAGE sql AS 'select x'", "CREATE VIEW a_count AS SELECT c.id, another(c.id) AS n, nextval('tickets') AS t FROM counted(0) AS c"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let of = |sides: &str| format!("SELECT x.name, y.name FROM pg_depend d JOIN (SELECT oid, proname AS name FROM pg_proc UNION ALL SELECT w.oid, v.relname FROM pg_rewrite w JOIN pg_class v ON v.oid = w.ev_class) x ON x.oid = d.objid
+                JOIN (SELECT oid, proname AS name FROM pg_proc UNION ALL SELECT oid, relname FROM pg_class) y ON y.oid = d.refobjid WHERE d.deptype = 'n' AND {sides} ORDER BY 1, 2");
+            assert_eq!(rows(app, &of("d.classid = 'pg_proc'::regclass"), &[]).await, ["all_of|orders", "another|plus1", "counted|big_orders", "counted|plus1"]);
+            assert_eq!(rows(app, &of("x.name = 'a_count'"), &[]).await, ["a_count|another", "a_count|counted", "a_count|tickets"]);
         })
         .await
     }
@@ -393,6 +403,87 @@ mod tests {
                     ("SELECT c.relname, d.refobjid::regclass FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid JOIN pg_class c ON c.oid = a.adrelid WHERE d.classid = 'pg_attrdef'::regclass ORDER BY 1", &["queue|public.tickets", "queued|tickets"]),
                 ];
                 for (sql, answer) in asks {
+                    assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+                }
+            })
+            .await;
+        })
+        .await
+    }
+
+    /// What makes a lake's functions, types, defaults, checks and views again, asked with public on the path, with no path, as pg_dump
+    /// asks, and with crm first: a name that is hidden has its schema, whatever it is of. Each is Postgres 16's answer over the same
+    /// statements, less what it writes of an expression it keeps parsed (`twice((3)::bigint)`, `'sad'::public.mood` in a CHECK, a SELECT
+    /// on lines of its own, `crm.` off where crm is first).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dump_says_functions_types_and_checks_as_postgres_reads_them() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TYPE mood AS ENUM ('ok', 'sad')", "CREATE TYPE crm.mood AS ENUM ('ok', 'sad')", "CREATE TYPE \"Feel\" AS ENUM ('ok', 'sad')",
+                "CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT LANGUAGE sql IMMUTABLE AS 'select x * 2'",
+                "CREATE FUNCTION crm.twice(x BIGINT) RETURNS BIGINT LANGUAGE sql AS 'select x * 20'",
+                "CREATE FUNCTION bigs(n BIGINT) RETURNS TABLE (id BIGINT, amount DOUBLE PRECISION) LANGUAGE sql AS 'select id, amount from orders where id > n'",
+                "CREATE FUNCTION asked(BIGINT, \"X y\" TEXT DEFAULT 'a', z BIGINT DEFAULT twice(3)) RETURNS DOUBLE PRECISION LANGUAGE sql STRICT STABLE AS 'select 1.5'",
+                "CREATE FUNCTION summed(x BIGINT) RETURNS BIGINT RETURN twice(x) + (SELECT count(*) FROM orders)",
+                "CREATE TABLE felt (a TEXT[] DEFAULT ARRAY['a'], c crm.mood DEFAULT 'ok', f \"Feel\" DEFAULT 'ok', j JSONB DEFAULT '{\"a\": 1}'::jsonb, m mood DEFAULT 'ok'::mood, u UUID DEFAULT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+                    v VARCHAR(5) DEFAULT 'x', CHECK (m <> 'sad'::mood))",
+                "CREATE VIEW again AS WITH orders AS (SELECT * FROM orders) SELECT id FROM orders",
+                "CREATE VIEW listed AS SELECT id FROM bigs(3)",
+                "CREATE VIEW numbered AS SELECT nextval('tickets') AS n",
+                "CREATE VIEW twiced AS SELECT twice(id) AS t, crm.twice(id) AS c, plus1(id) AS p FROM orders"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let types = "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'public.felt'::regclass AND attname IN ('c', 'f', 'm') ORDER BY attname";
+            let defaults = "SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE d.adrelid = 'public.felt'::regclass ORDER BY a.attname";
+            let check = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'public.felt'::regclass";
+            let views = "SELECT definition FROM pg_views WHERE viewname IN ('again', 'listed', 'numbered', 'twiced') ORDER BY viewname";
+            let takes = "SELECT pg_get_function_arguments(oid), pg_get_function_identity_arguments(oid), pg_get_function_result(oid), provolatile, proisstrict FROM pg_proc WHERE proname IN ('asked', 'bigs') ORDER BY proname";
+            let body = "SELECT pg_get_function_sqlbody(oid) FROM pg_proc WHERE proname IN ('summed', 'twice') ORDER BY proname, pronamespace = 2200";
+            let twices = "SELECT oid::regprocedure, pg_function_is_visible(oid) FROM pg_proc WHERE proname = 'twice' ORDER BY pronamespace = 2200";
+            let visible = "SELECT pg_type_is_visible(oid) FROM pg_type WHERE typname IN ('Feel', 'mood') ORDER BY typname, typnamespace = 2200";
+            let bare = ["SELECT id FROM bigs(3);", "SELECT nextval('tickets') AS n;", "SELECT twice(id) AS t, crm.twice(id) AS c, plus1(id) AS p FROM orders;"];
+            let uuid = "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid";
+            let bigs = "n bigint|n bigint|TABLE(id bigint, amount double precision)|v|false";
+            let asks: [(&str, [&[&str]; 3]); 8] = [
+                (types, [&["crm.mood", "\"Feel\"", "mood"], &["crm.mood", "public.\"Feel\"", "public.mood"], &["mood", "\"Feel\"", "public.mood"]]),
+                (defaults, [&["make_array('a')", "'ok'::crm.mood", "'ok'::\"Feel\"", "'{\"a\": 1}'::jsonb", "'ok'::mood", uuid, "'x'::character varying"],
+                    &["ARRAY['a']", "'ok'::crm.mood", "'ok'::public.\"Feel\"", "'{\"a\": 1}'::jsonb", "'ok'::public.mood", uuid, "'x'::character varying"],
+                    &["ARRAY['a']", "'ok'::mood", "'ok'::\"Feel\"", "'{\"a\": 1}'::jsonb", "'ok'::public.mood", uuid, "'x'::character varying"]]),
+                (check, [&["CHECK ((m <> 'sad'::VARCHAR))"], &["CHECK ((m <> 'sad'))"], &["CHECK ((m <> 'sad'))"]]),
+                (views, [&["WITH orders AS (SELECT * FROM orders) SELECT id FROM orders;", bare[0], bare[1], bare[2]],
+                    &["WITH orders AS (SELECT * FROM public.orders) SELECT id FROM orders;", "SELECT id FROM public.bigs(3);", "SELECT nextval('public.tickets') AS n;",
+                        "SELECT public.twice(id) AS t, crm.twice(id) AS c, public.plus1(id) AS p FROM public.orders;"],
+                    &["WITH orders AS (SELECT * FROM orders) SELECT id FROM orders;", bare[0], bare[1], "SELECT public.twice(id) AS t, crm.twice(id) AS c, plus1(id) AS p FROM orders;"]]),
+                (takes, [&["bigint, \"X y\" text DEFAULT 'a', z bigint DEFAULT twice(3)|bigint, \"X y\" text, z bigint|double precision|s|true", bigs],
+                    &["bigint, \"X y\" text DEFAULT 'a', z bigint DEFAULT public.twice(3)|bigint, \"X y\" text, z bigint|double precision|s|true", bigs],
+                    &["bigint, \"X y\" text DEFAULT 'a', z bigint DEFAULT public.twice(3)|bigint, \"X y\" text, z bigint|double precision|s|true", bigs]]),
+                (body, [&["RETURN twice(x) + (SELECT count(*) FROM orders)", "", ""], &["RETURN public.twice(x) + (SELECT count(*) FROM public.orders)", "", ""], &["RETURN public.twice(x) + (SELECT count(*) FROM orders)", "", ""]]),
+                (twices, [&["crm.twice(bigint)|false", "twice(bigint)|true"], &["crm.twice(bigint)|false", "public.twice(bigint)|false"], &["twice(bigint)|true", "public.twice(bigint)|false"]]),
+                (visible, [&["true", "false", "true"], &["false", "false", "false"], &["true", "true", "false"]]),
+            ];
+            for (at, path) in ["public", "", "crm, public"].into_iter().enumerate() {
+                crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(format!("on {path:?}"))), async {
+                    asked(app, &format!("SELECT pg_catalog.set_config('search_path', '{path}', false)")).await.unwrap();
+                    for (sql, answers) in &asks {
+                        assert_eq!(rows(app, sql, &[]).await, answers[at], "{sql}, on {path:?}");
+                    }
+                })
+                .await;
+            }
+        })
+        .await
+    }
+
+    /// A session's temporary table comes before public's of its name, as in Postgres: the lake's is said with its schema where that
+    /// session reads the catalog, in a view's query and by its own name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_temporary_table_hides_publics_of_its_name() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("its own orders".into())), async {
+                run(app, "CREATE TEMP TABLE orders (id BIGINT)").await.unwrap();
+                for (sql, answer) in [("SELECT pg_get_viewdef('big_orders'::regclass::oid)", &["SELECT id, amount FROM public.orders WHERE amount > 10;"][..]),
+                    ("SELECT oid::regclass, pg_table_is_visible(oid) FROM pg_class WHERE relname = 'orders' ORDER BY relnamespace = 2200", &["orders|true", "public.orders|false"][..])] {
                     assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
                 }
             })

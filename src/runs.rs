@@ -1529,7 +1529,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
         (_, "macro") => "macro",
         _ => "function",
     };
-    let arguments = |r: &Routine| r.params.iter().map(|p| [Some(p.name.as_str()).filter(|n| !n.chars().all(|c| c.is_ascii_digit())), p.ty.as_deref(), p.default.as_ref().map(|_| "DEFAULT"), p.default.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ");
+    let arguments = |r: &Routine| r.params.iter().map(|p| [p.named(), p.ty.as_deref(), p.default.as_ref().map(|_| "DEFAULT"), p.default.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ");
     let routines = RecordBatch::try_from_iter(vec![
         ("name", r(&|n, _| Some(n.to_string()))),
         ("kind", r(&|_, r| Some(kind(r).to_string()))),
