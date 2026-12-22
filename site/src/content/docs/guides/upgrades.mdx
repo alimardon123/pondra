@@ -94,6 +94,10 @@ time while it takes writes. What follows is what you may have to change.
 - **Over the Postgres port, an answer's columns have Postgres's names:** `count(*)` is `count`, `1` is
   `?column?`, and a cast takes its type's name. HTTP, Flight and MCP keep the names they had. A string
   column is `text` in the Postgres catalog.
+- **The bit operators, `||` and `~` group as in Postgres and DuckDB**, left to right and after `+` and `-`: `8 >> 1 & 3` is
+  `(8 >> 1) & 3`, 0, where 0.33 read `8 >> (1 & 3)`, 4. So does a grant's filter on rows and a view made before. A
+  materialized view, a macro, a function, a `CHECK` or a `DEFAULT` made before keeps what it computed until you make it
+  again: look for those that mix `<<`, `>>`, `&`, `|` or `~` without parentheses.
 - MySQL's codes in `date_format(ts, '%d/%m/%Y')` and a JSON path after `->>` (`payload->>'$.a.b'`) now read
   as those databases read them. 0.33 answered both wrongly.
 

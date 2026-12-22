@@ -41,6 +41,8 @@ use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
 fn expr(sql: &str) -> Result<Expr> { Ok(Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_expr()?) }
+/// The literal `n`, made without a parse: `ORDER BY ALL` writes one for each column of its answer.
+pub(crate) fn number(n: impl std::fmt::Display) -> Expr { Expr::value(Value::Number(n.to_string(), false)) }
 /// An expression as the front reads it back (`text::print`), for the text a rewrite writes and parses again (`expr`):
 /// sqlparser's own print keeps a literal's `''` as it is, which reads back as another value (12-11 audit M2:
 /// `struct_pack(a := 'x''''y')` was `x'y`).
@@ -1477,7 +1479,7 @@ fn excluding(mut f: Function, mode: &str) -> Result<Function, ParserError> {
     let Some(first) = list.args.first_mut() else { return Ok(f) };
     let x = match first {
         FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => std::mem::replace(x, Expr::value(Value::Null)),
-        FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => Expr::value(Value::Number("1".into(), false)),
+        FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => number(1),
         _ => return Err(ParserError::ParserError(format!("EXCLUDE {}: {}'s first argument is named; write it as the first one, unnamed", mode.to_uppercase(), f.name))),
     };
     let mark = crate::text::function("pondra_excluding", vec![x, Expr::value(Value::SingleQuotedString(mode.into()))]);
@@ -2840,7 +2842,7 @@ fn top(q: &mut Query) -> Result<()> {
     }
     let n = match t.quantity {
         Some(TopQuantity::Expr(e)) => e,
-        Some(TopQuantity::Constant(c)) => expr(&c.to_string())?,
+        Some(TopQuantity::Constant(c)) => number(c),
         None => return Err(crate::codes::coded("42601", "SELECT TOP without a number: LIMIT n")),
     };
     match &mut q.limit_clause {
@@ -2898,7 +2900,7 @@ fn order_by_all(q: &mut Query, n: Option<usize>) -> Result<()> {
     };
     let Some(OrderBy { kind: OrderByKind::Expressions(es), .. }) = &mut q.order_by else { unreachable!() };
     let options = es[0].options;
-    *es = (1..=items).map(|n| OrderByExpr { expr: expr(&n.to_string()).expect("a number"), options, with_fill: None }).collect();
+    *es = (1..=items).map(|n| OrderByExpr { expr: number(n), options, with_fill: None }).collect();
     Ok(())
 }
 
