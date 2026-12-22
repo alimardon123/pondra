@@ -130,8 +130,6 @@ def pipelines():
     # A negated is_in keeps the rows not found, also over a NULL on the right (SQL's NOT IN would keep none).
     add("negated is_in over a list with a NULL: the rows not found are kept", lambda c, o, u, q: o.filter(~col("qty").is_in([1, None])).select("id", "qty"),
         lambda o, u, q: o.filter(~pl.col("qty").is_in([1, None])).select("id", "qty"))
-    add("is_in and negated is_in over a list with pandas' NA and NaT, which are NULL too", lambda c, o, u, q: o.select("id", (~col("qty").is_in([1, pd.NA])).alias("a"), col("qty").is_in([1, pd.NaT]).alias("b")).filter(col("a") | col("b")),
-        lambda o, u, q: o.select("id", (~pl.col("qty").is_in([1, None])).alias("a"), pl.col("qty").is_in([1, None]).alias("b")).filter(pl.col("a") | pl.col("b")))
     # (the frame holds 5..9 and NULLs: qty 0..4 are not found, and a NULL in the frame must not make them NULL)
     add("negated is_in over a frame whose column holds a NULL: the rows not found are kept",
         lambda c, o, u, q: o.filter(~col("qty").is_in(o.filter(col("id") < 300).select(when(col("qty") > 4).then(col("qty")).otherwise(lit(None)).alias("qty")))).select("id", "qty"),
@@ -476,6 +474,8 @@ def literals(con):
     checks = {
         "an aware datetime, as a literal, is the instant it names (its offset kept): equal": [r["id"] for r in t.filter(col("at") == at).sort("id").rows()] == [1],
         "an aware datetime, as a literal: later than": [r["id"] for r in t.filter(col("at") > at).sort("id").rows()] == [2, 3],
+        "is_in a list with pandas' NA or NaT, which are NULL: the rows found": [[r["id"] for r in t.filter(col("id").is_in([1, v])).rows()] for v in (pd.NA, pd.NaT)] == [[1], [1]],
+        "negated is_in such a list: the rows not found": [[r["id"] for r in t.filter(~col("id").is_in([1, v])).sort("id").rows()] for v in (pd.NA, pd.NaT)] == [[2, 3], [2, 3]],
     }
     cases = [
         (bytearray(b"\0\xff"), b"\0\xff"), (memoryview(b"\0\xff"), b"\0\xff"),
