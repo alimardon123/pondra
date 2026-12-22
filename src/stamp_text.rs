@@ -57,12 +57,14 @@ enum Fail {
     Held(&'static str),
 }
 
-/// A date or timestamp as it was read: its civil date, its wall-clock time in microseconds (it may pass 24:00:00) and its zone.
+/// A date or timestamp as it was read: its civil date, its wall-clock time in microseconds (it may pass 24:00:00; none
+/// where it writes none), the nanoseconds past them (a TIMESTAMP(9) keeps them) and its zone.
 struct Parsed {
     year: i64,
     month: i64,
     day: i64,
-    time: i64,
+    time: Option<i64>,
+    nanos: i64,
     zone: Option<Zone>,
 }
 
@@ -107,6 +109,7 @@ struct Read {
     julian: bool,
     era: Option<bool>,
     time: Option<i64>,
+    nanos: i64,
     pm: Option<bool>,
     zone: Option<Zone>,
     weekday: Option<bool>,
@@ -131,31 +134,27 @@ pub fn date(text: &str) -> Result<Cow<'_, str>, String> {
 }
 
 /// The same for a timestamp: the wall-clock time the text writes, the zone after it checked and dropped: `2024-01-05 10:30:15.5`.
+/// A date alone is its midnight to Arrow too.
 pub fn local(text: &str) -> Result<Cow<'_, str>, String> {
-    if let Some(zone_at) = plain(text.as_bytes()) {
-        if let Some(clock) = text.get(..zone_at).filter(|_| zone_at > 10) {
-            return Ok(Cow::Borrowed(clock));
-        }
+    if let Some(clock) = plain(text.as_bytes()).and_then(|zone_at| text.get(..zone_at)) {
+        return Ok(Cow::Borrowed(clock));
     }
     let p = parse(text, "timestamp")?;
     let us = wall(&p).and_then(checked).map_err(|f| words(f, "timestamp", text))?;
-    Ok(Cow::Owned(stamp(us)))
+    Ok(Cow::Owned(stamp(us, p.nanos)))
 }
 
 /// The same for a timestamptz, its offset kept: `2024-01-05 10:30:15+02:00`; a region's time at UTC, `2024-01-05 15:30:15Z`; none
 /// written, none given. An offset with seconds, or of a day or more, is written at UTC too.
 pub fn zoned(text: &str) -> Result<Cow<'_, str>, String> {
     let kind = "timestamp with time zone";
-    if let Some(zone_at) = plain(text.as_bytes()) {
-        let zone = &text.as_bytes()[zone_at..];
-        if zone_at > 10 && (zone.is_empty() || zone == b"Z" || zone.len() == 6) {
-            return Ok(Cow::Borrowed(text));
-        }
+    if plain(text.as_bytes()).is_some() {
+        return Ok(Cow::Borrowed(text)); // (Arrow reads `Z`, `+02` and `+02:00`)
     }
     let p = parse(text, kind)?;
-    let local = wall(&p);
+    let (local, stamp) = (wall(&p), |us| stamp(us, p.nanos));
     let out = local.and_then(|local| match &p.zone {
-        None => checked(local).map(|us| stamp(us)),
+        None => checked(local).map(stamp),
         Some(Zone::Offset(secs)) if secs % 60 == 0 && secs.abs() < DAY / SEC => match checked(local) {
             Ok(us) => Ok(format!("{}{}", stamp(us), offset_text(*secs))),
             Err(_) => checked(local - secs * SEC).map(|us| format!("{}Z", stamp(us))),
@@ -169,7 +168,23 @@ pub fn zoned(text: &str) -> Result<Cow<'_, str>, String> {
     out.map(Cow::Owned).map_err(|f| words(f, kind, text))
 }
 
-/// The SQLSTATE of a refusal of these three (from its words, as `time_text::code` does).
+/// The microseconds of the day in a text of a date and a time (`time_text`): `2024-1-5 04:05` is 04:05:00. A time of 24:00:00 is
+/// none a TIME here holds.
+pub fn clock_of(text: &str) -> Result<i64, String> {
+    match parse(text, "time")?.time {
+        Some(us) if us < DAY => Ok(us),
+        Some(_) => Err(words(Fail::Range, "time", text)),
+        None => Err(words(Fail::Syntax, "time", text)),
+    }
+}
+
+/// Whether `word` is a zone of one offset: an abbreviation (`EST`), or a POSIX name (`gmt+2`).
+pub fn is_offset(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    abbrev(&word).is_some() || matches!(posix(&word), Ok(Some(_)))
+}
+
+/// The SQLSTATE of a refusal of these, and of a time's, from its words.
 pub fn code(refusal: &str) -> &'static str {
     let of = |begins: &str| refusal.starts_with(begins);
     match refusal {
@@ -427,6 +442,11 @@ fn split_dot(t: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
+/// The nanoseconds a second's fraction has past its microseconds: its 7th to 9th digits.
+fn past_micros(f: &[u8]) -> i64 {
+    (6..9).fold(0, |v, i| v * 10 + f.get(i).map_or(0, |c| i64::from(c.wrapping_sub(b'0'))))
+}
+
 /// The microseconds of a fraction of `unit` microseconds: its first 12 digits are used, and the result is cut, not rounded.
 fn frac_micros(f: &[u8], unit: i64) -> i64 {
     let (mut num, mut den) = (0i128, 1i128);
@@ -547,6 +567,7 @@ fn decode(r: &mut Read, f: &Field) -> Result<(), Fail> {
     match f.ty {
         Ty::Time => {
             let us = clock(&f.text)?;
+            r.nanos = past_micros(split_dot(&f.text).1);
             set(&mut r.time, us)
         }
         Ty::Zone => {
@@ -564,6 +585,7 @@ fn after_t(r: &mut Read, f: &Field) -> Result<(), Fail> {
     match f.ty {
         Ty::Time => {
             let us = clock(&f.text)?;
+            r.nanos = past_micros(split_dot(&f.text).1);
             set(&mut r.time, us)
         }
         Ty::Num => run_together(r, &f.text),
@@ -715,6 +737,7 @@ fn run_together(r: &mut Read, t: &[u8]) -> Result<(), Fail> {
     }
     let part = |a: usize, b: usize| value(&whole[a..b]).unwrap_or(0);
     let secs = part(0, 2) * 3600 + part(2, 4) * 60 + if whole.len() == 6 { part(4, 6) } else { 0 };
+    r.nanos = past_micros(frac);
     set(&mut r.time, secs * SEC + frac_micros(frac, SEC))
 }
 
@@ -877,7 +900,7 @@ fn finish(r: Read) -> Result<Parsed, Fail> {
         time = Some((hour % 12 + if pm { 12 } else { 0 }) * HOUR + t % HOUR);
     }
     match (year, month, day) {
-        (Some(year), Some(month), Some(day)) => Ok(Parsed { year, month, day, time: time.unwrap_or(0), zone: r.zone }),
+        (Some(year), Some(month), Some(day)) => Ok(Parsed { year, month, day, time, nanos: r.nanos, zone: r.zone }),
         _ => Err(Fail::Syntax),
     }
 }
@@ -888,8 +911,7 @@ fn wall(p: &Parsed) -> Result<i64, Fail> {
     if !(-10_000..=10_000).contains(&p.year) {
         return Err(Fail::Beyond);
     }
-    let day = days_from_civil(p.year, p.month, p.day) + p.time.div_euclid(DAY);
-    Ok(day * DAY + p.time.rem_euclid(DAY))
+    Ok(days_from_civil(p.year, p.month, p.day) * DAY + p.time.unwrap_or(0))
 }
 
 /// `us` if its year is 1 to 9999, else refused: Arrow reads no other year.
@@ -912,14 +934,14 @@ fn date_text(year: i64, month: i64, day: i64) -> String {
     }
 }
 
-/// A clock's microseconds since 1970 as `2024-01-05 10:30:15.5`, its fraction cut of trailing zeros.
-fn stamp(us: i64) -> String {
+/// A clock's microseconds since 1970, and the nanoseconds past them, as `2024-01-05 10:30:15.5`, its fraction cut of trailing zeros.
+fn stamp(us: i64, nanos: i64) -> String {
     let (year, month, day) = civil(us.div_euclid(DAY));
     let rem = us.rem_euclid(DAY);
     let (secs, micros) = (rem / SEC, rem % SEC);
-    let fraction = match micros {
+    let fraction = match micros * 1_000 + nanos {
         0 => String::new(),
-        f => format!(".{f:06}").trim_end_matches('0').to_string(),
+        f => format!(".{f:09}").trim_end_matches('0').to_string(),
     };
     format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}{fraction}", secs / 3600, secs / 60 % 60, secs % 60)
 }
@@ -976,18 +998,20 @@ mod tests {
     #[test]
     fn a_text_is_read_as_postgres_reads_it() {
         for (text, day, local_text, zoned_text) in [
-            ("2024-01-05", "2024-01-05", "2024-01-05 00:00:00", "2024-01-05 00:00:00"),
+            ("2024-01-05", "2024-01-05", "2024-01-05", "2024-01-05"), // (its midnight to Arrow)
             ("2024-1-5 1:30", "2024-01-05", "2024-01-05 01:30:00", "2024-01-05 01:30:00"),
-            ("2024-01-05 10:30:15+02", "2024-01-05", "2024-01-05 10:30:15", "2024-01-05 10:30:15+02:00"),
-            ("2024-01-05 23:00:00-08", "2024-01-05", "2024-01-05 23:00:00", "2024-01-05 23:00:00-08:00"),
+            ("2024-01-05 10:30:15+02", "2024-01-05", "2024-01-05 10:30:15", "2024-01-05 10:30:15+02"),
+            ("2024-01-05 23:00:00 -08", "2024-01-05", "2024-01-05 23:00:00", "2024-01-05 23:00:00-08:00"),
             ("2024-01-05 10:30:15 +02:30:15", "2024-01-05", "2024-01-05 10:30:15", "2024-01-05 08:00:00Z"),
             ("2024-01-05 10:30:15 EST", "2024-01-05", "2024-01-05 10:30:15", "2024-01-05 10:30:15-05:00"),
             ("2024-01-05 10:30:15 America/New_York", "2024-01-05", "2024-01-05 10:30:15", "2024-01-05 15:30:15Z"),
             ("2000-12-05 10:00 gmt+2", "2000-12-05", "2000-12-05 10:00:00", "2000-12-05 10:00:00-02:00"),
             ("2024-01-05 24:00:00", "2024-01-05", "2024-01-06 00:00:00", "2024-01-06 00:00:00"),
+            ("5 Jan 2024 10:30:15.123456789", "2024-01-05", "2024-01-05 10:30:15.123456789", "2024-01-05 10:30:15.123456789"),
+            ("20240105 103015.0000005 EST", "2024-01-05", "2024-01-05 10:30:15.0000005", "2024-01-05 10:30:15.0000005-05:00"),
             ("2024-01-05 23:59:60", "2024-01-05", "2024-01-06 00:00:00", "2024-01-06 00:00:00"),
             ("20240105T103015", "2024-01-05", "2024-01-05 10:30:15", "2024-01-05 10:30:15"),
-            ("2024-01-05 10:30:15.123456789", "2024-01-05", "2024-01-05 10:30:15.123456", "2024-01-05 10:30:15.123456"),
+            ("2024-01-05 10:30:15.123456789", "2024-01-05", "2024-01-05 10:30:15.123456789", "2024-01-05 10:30:15.123456789"), // (a TIMESTAMP(9)'s; one of microseconds cuts it)
             ("2024-01-05 10:30 PM", "2024-01-05", "2024-01-05 22:30:00", "2024-01-05 22:30:00"),
             ("2024-01-05 12:00 am", "2024-01-05", "2024-01-05 00:00:00", "2024-01-05 00:00:00"),
             ("5 Jan 2024", "2024-01-05", "2024-01-05 00:00:00", "2024-01-05 00:00:00"),
@@ -1031,7 +1055,7 @@ mod tests {
         assert!(matches!(date("2024-01-05"), Ok(Cow::Borrowed("2024-01-05"))));
         assert!(matches!(zoned("2024-01-05T10:30:15+02:00"), Ok(Cow::Borrowed(_))));
         assert!(matches!(local("2024-01-05 10:30:15+02:00"), Ok(Cow::Borrowed("2024-01-05 10:30:15"))));
-        assert!(matches!(local("2024-01-05"), Ok(Cow::Owned(_))));
-        assert!(matches!(zoned("2024-01-05 10:30:15+02"), Ok(Cow::Owned(_))));
+        assert!(matches!(local("2024-01-05"), Ok(Cow::Borrowed("2024-01-05"))));
+        assert!(matches!(zoned("2024-01-05 10:30:15+02"), Ok(Cow::Borrowed(_))));
     }
 }

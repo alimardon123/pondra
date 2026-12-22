@@ -165,7 +165,7 @@ fn typed(mut rows: Vec<Vec<ScalarValue>>, target: &Schema) -> Option<Vec<Vec<Sca
         for (v, f) in row.iter_mut().zip(crate::write::by_position(target)) {
             let t = f.data_type();
             if t.is_floating() || t.is_decimal() {
-                *v = v.cast_to(t).ok()?;
+                *v = ScalarValue::try_from_array(&crate::leaves::cast_as(&v.to_array().ok()?, t, false).ok()?, 0).ok()?; // (the float nearest to it)
             }
         }
     }

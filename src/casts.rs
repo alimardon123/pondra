@@ -799,18 +799,18 @@ pub fn register(ctx: &SessionContext) {
 
 /// Puts `pondra_whole` in every cast (and `TRY_CAST`) of a decimal with places or a float to an
 /// integer. It runs after type coercion, so the casts coercion
-/// adds round too. `arrow_cast(x, 'Int64')` becomes the cast it stands for here (the optimizer's
+/// adds round too. `arrow_cast(x, 'Int64')` becomes the cast it stands for here (`called`; the optimizer's
 /// simplifier would make it one later, past this rule). A list, a struct or a map cast to text is a cast of its
 /// `pondra_nested_text` (`listed`), and a text cast to an INTERVAL, a DATE, a TIME or a timestamp is read as Postgres reads
-/// it (`leaves::spelled`). A cast to a list, a struct or a map is one of its `pondra_leaves` where a leaf needs it (`leaves::read`), a decimal's to fewer places its
-/// `pondra_narrowed` (`narrowed::rounded`), and a number's to a BOOLEAN is `number <> 0` (`truth`).
+/// it (`leaves::spelled`). A cast to a list, a struct or a map is one of its `pondra_leaves` where a leaf needs it (`leaves::read`), a decimal's to fewer places and a
+/// timestamp's to a TIME its `pondra_narrowed` (`narrowed::rounded`), and a number's to a BOOLEAN is `number <> 0` (`truth`).
 #[derive(Debug)]
 pub struct Rounds;
 
 /// Whether an expression casts to an integer, to text, to an INTERVAL, a DATE, a TIME or a timestamp, to a decimal,
 /// to a BOOLEAN or to a nested type, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e)
+    to_integer(e).is_some() || is_arrow_cast(e) || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e)
 }
 
 impl Looks for Rounds {
@@ -831,7 +831,7 @@ impl AnalyzerRule for Rounds {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
-            crate::optimize::named_exprs(plan, &mut |e| e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema))))
+            crate::optimize::named_exprs(plan, &mut |e| e.transform_up(|e| called(e)?.transform_data(|e| rounded(e, &schema))?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema))))
         })
         .data()
     }
@@ -942,6 +942,14 @@ fn wall_cast(e: Expr, schema: &DFSchema, wall: &ScalarUDF) -> Result<Transformed
 /// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float, an interval or a Duration), not by Arrow's cast.
 pub(crate) fn leaf_written(t: &DataType) -> bool {
     matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_) | DataType::Duration(_))
+}
+
+/// Whether a value of type `t` has a text of its own (`texts`), not Arrow's: a leaf `leaf_written` says, a list, a struct or a map.
+pub(crate) fn own_text(t: &DataType) -> bool { leaf_written(t) || nested(t) }
+
+/// The texts of a column whose type has `own_text`, as a query's cast to text writes them.
+pub(crate) fn texts(a: &ArrayRef) -> Result<ArrayRef> {
+    if nested(a.data_type()) { nested_text(a) } else { leaf_texts(a) }
 }
 
 /// What the lists of `t` hold, at the bottom of them; None where it's no list.
@@ -1064,17 +1072,30 @@ fn keyed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }
 }
 
-/// The integer type `e` casts to, if it is a cast (or `arrow_cast`) to one.
-fn to_integer(e: &Expr) -> Option<DataType> {
-    let t = match e {
-        Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => field.data_type().clone(),
-        Expr::ScalarFunction(f) if f.func.name() == "arrow_cast" => match f.args.get(1) {
-            Some(Expr::Literal(ScalarValue::Utf8(Some(t)) | ScalarValue::Utf8View(Some(t)) | ScalarValue::LargeUtf8(Some(t)), _)) => t.parse().ok()?,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    t.is_integer().then_some(t)
+/// The integer type `e` casts to, if it is a cast to one.
+fn to_integer(e: &Expr) -> Option<&DataType> {
+    match e {
+        Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => Some(field.data_type()).filter(|t| t.is_integer()),
+        _ => None,
+    }
+}
+
+/// Is `e` a call `arrow_cast(x, 'Int64')`?
+fn is_arrow_cast(e: &Expr) -> bool { matches!(e, Expr::ScalarFunction(f) if f.func.name() == "arrow_cast") }
+
+/// `arrow_cast(x, 'Int64')` as the cast it stands for (Pondra writes one for a bound value, and for a value an INSERT gives a
+/// DOUBLE or a DECIMAL column), so that it reads its value as any cast does. A type that isn't one is its own to refuse.
+fn called(e: Expr) -> Result<Transformed<Expr>> {
+    Ok(match e {
+        Expr::ScalarFunction(mut f) if f.func.name() == "arrow_cast" && f.args.len() == 2 => {
+            let said = if let Expr::Literal(t, _) = &f.args[1] { t.try_as_str().flatten().and_then(|t| t.parse::<DataType>().ok()) } else { None };
+            match said {
+                Some(t) => Transformed::yes(Expr::Cast(Cast::new(Box::new(f.args.swap_remove(0)), t))),
+                None => Transformed::no(Expr::ScalarFunction(f)),
+            }
+        }
+        e => Transformed::no(e),
+    })
 }
 
 /// Is `e` a cast to text?
@@ -1113,11 +1134,8 @@ fn already_cut(e: &Expr) -> bool {
 /// A cast to an integer of a value with a fraction, as a cast of that value rounded. A value whose type isn't known yet (a
 /// parameter) is left as it is.
 fn rounded(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    let Some(t) = to_integer(&e) else { return Ok(Transformed::no(e)) };
     let value = match &e {
-        Expr::Cast(c) => c.expr.as_ref(),
-        Expr::TryCast(c) => c.expr.as_ref(),
-        Expr::ScalarFunction(f) => &f.args[0],
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) if to_integer(&e).is_some() => expr.as_ref(),
         _ => return Ok(Transformed::no(e)),
     };
     if already_cut(value) || !value.get_type(schema).is_ok_and(|v| fractional(&v)) {
@@ -1127,7 +1145,6 @@ fn rounded(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     Ok(Transformed::yes(match e {
         Expr::Cast(c) => Expr::Cast(Cast::new_from_field(cut(*c.expr), c.field)),
         Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(cut(*c.expr), c.field)),
-        Expr::ScalarFunction(mut f) => Expr::Cast(Cast::new(cut(f.args.swap_remove(0)), t)), // (arrow_cast(x, 'Int64'))
         e => e,
     }))
 }

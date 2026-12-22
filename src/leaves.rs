@@ -1,7 +1,8 @@
 //! A value cast to a type, each leaf of it read as a cast of that leaf alone reads it (`cast_as`): text given for a TIMESTAMP
 //! is the wall-clock time it writes, an INTERVAL's, a DATE's and a TIME's too are read as Postgres reads them (`'5'` is 5
 //! seconds), a bytea's by its form (`\x00ff`) and a list's by its own (`{a,b}`, `[a, 'b,c']`), and a fraction going into an
-//! integer rounds, and a decimal is the float nearest to it (`narrowed::nearest`). Arrow's cast reads `'5'` as 5 months, a bytea's text as its own bytes, any text as a list of itself, and
+//! integer rounds, a decimal is the float nearest to it (`narrowed::nearest`), and a value going into text is the text a query's
+//! cast writes (`casts::texts`: `1 day 02:00:00`, `1e+20`). Arrow's cast reads `'5'` as 5 months, a bytea's text as its own bytes, any text as a list of itself, and
 //! drops a fraction.
 //!
 //! A write's values go through it (`rules::fit::strict`), and a query's casts wherever a leaf is inside a list, a struct or a
@@ -31,7 +32,7 @@ fn is_list(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::Lar
 fn misread(from: &DataType, to: &DataType) -> bool {
     match is_text(from) {
         true => spelling(to).is_some() || is_bytes(to) || is_list(to),
-        false => to.is_integer() && fractional(from) || crate::narrowed::misses(from, to),
+        false => to.is_integer() && fractional(from) || crate::narrowed::misses(from, to) || is_text(to) && crate::casts::own_text(from),
     }
 }
 
@@ -84,6 +85,7 @@ pub fn cast_as(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
         t if is_text(from) && is_bytes(t) => bytes(c, lenient)?,
         t if is_text(from) && spelling(t).is_some() => spelling(t).map_or_else(|| Ok(c.clone()), |s| s.texts(c, lenient))?,
         t if crate::narrowed::misses(from, t) => return crate::narrowed::nearest(c, t),
+        t if is_text(t) && crate::casts::own_text(from) => crate::casts::texts(c)?,
         _ => parts(c, to, lenient)?,
     };
     match lenient {
@@ -145,7 +147,7 @@ struct Spelling {
 
 const SPELLINGS: &[Spelling] = &[
     Spelling { of: |t| matches!(t, DataType::Interval(_)), names: ["pondra_interval_text", "pondra_try_interval_text"], canonical: |s| crate::interval_text::canonical(s).map(Cow::Owned), code: crate::interval_text::code },
-    Spelling { of: |t| matches!(t, DataType::Time32(_) | DataType::Time64(_)), names: ["pondra_time_text", "pondra_try_time_text"], canonical: |s| crate::time_text::canonical(s).map(Cow::Owned), code: crate::time_text::code },
+    Spelling { of: |t| matches!(t, DataType::Time32(_) | DataType::Time64(_)), names: ["pondra_time_text", "pondra_try_time_text"], canonical: |s| crate::time_text::canonical(s).map(Cow::Owned), code: stamp_text::code },
     Spelling { of: |t| matches!(t, DataType::Date32 | DataType::Date64), names: ["pondra_date_text", "pondra_try_date_text"], canonical: stamp_text::date, code: stamp_text::code },
     Spelling { of: |t| matches!(t, DataType::Timestamp(_, None)), names: ["pondra_local_text", "pondra_try_local_text"], canonical: stamp_text::local, code: stamp_text::code },
     Spelling { of: |t| matches!(t, DataType::Timestamp(_, Some(_))), names: ["pondra_zoned_text", "pondra_try_zoned_text"], canonical: stamp_text::zoned, code: stamp_text::code },
