@@ -549,11 +549,6 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
             continue;
         }
         let (given, mut names) = columns_of(lake, &p.query, positional, &cols, table, &p.url, &by.scope).await?;
-        if names.is_empty() {
-            // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it)
-            loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": 0}));
-            continue;
-        }
         // A CSV's columns and a JSON file's keys are read as the table's types, so the file is read again with them (none
         // for a CSV when all_varchar reads every column as text already). A JSON key the sample didn't show is named too.
         let types = match &p.reader {
@@ -561,6 +556,12 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
             Some((format, _)) if format == "json" => json_columns(&given, &mut names, &cols, &meta, &table_types),
             _ => vec![],
         };
+        if names.is_empty() {
+            // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it. A JSON
+            // file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the table's)
+            loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": 0}));
+            continue;
+        }
         let decimals: Vec<usize> = given.iter().enumerate().filter(|(_, (c, _))| types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
         let query = match &p.reader {
             Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &reader_query(format, &p.url, reader, &types), &by.scope).await?,

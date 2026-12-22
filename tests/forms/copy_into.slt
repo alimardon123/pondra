@@ -71,6 +71,22 @@ SELECT id, u::varchar, n::varchar, note, d FROM big ORDER BY id
 1 18446744073709551615 99999999999999999999999999999999999999 NULL 7
 2 9007199254740993 2 NULL 7
 
+# A JSON file whose first rows name no column has rows all the same (all `{}`, it loaded none and said so as if it had none).
+put bare.json
+{}
+{}
+
+statement ok
+CREATE TABLE bare (id INT, note VARCHAR)
+
+statement ok
+COPY INTO bare FROM 'bare.json'
+
+query II
+SELECT count(*), count(id) FROM bare
+----
+2 0
+
 # A number is read from its text: exact with more than 38 digits and an exponent too, spaces around it or not, and rounded once.
 put digits.csv
 id,d
