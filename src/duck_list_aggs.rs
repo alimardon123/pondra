@@ -11,6 +11,7 @@ use datafusion::logical_expr::{AggregateUDF, ColumnarValue, ScalarFunctionArgs, 
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// DuckDB's list aggregates by DuckDB's name, and the session's aggregate that answers each. `mad` and `sem` are on other
@@ -66,37 +67,36 @@ impl ScalarUDFImpl for ListAgg {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let item = self.items(args.arg_fields[0].data_type())?;
         let answer = self.agg.return_type(std::slice::from_ref(&item))?;
-        let lists = cast(&args.args[0].to_array(args.number_rows)?, &DataType::List(Arc::new(Field::new_list_field(item.clone(), true))))?;
-        let lists = lists.as_list::<i32>();
-        let field = Arc::new(Field::new("item", item.clone(), true));
-        let schema = Schema::new(vec![Field::new("item", item, true)]);
-        let exprs: [Arc<dyn PhysicalExpr>; 1] = [Arc::new(Column::new("item", 0))];
-        let answers = (0..lists.len())
-            .map(|row| {
-                if lists.is_null(row) {
-                    return ScalarValue::try_from(&answer);
-                }
-                let acc_args = AccumulatorArgs {
-                    return_field: Arc::new(Field::new(self.name.as_str(), answer.clone(), true)),
-                    schema: &schema,
-                    ignore_nulls: false,
-                    order_bys: &[],
-                    is_reversed: false,
-                    name: self.name.as_str(),
-                    is_distinct: false,
-                    exprs: &exprs,
-                    expr_fields: std::slice::from_ref(&field),
-                };
-                let mut acc = self.agg.accumulator(acc_args)?;
-                acc.update_batch(&[lists.value(row)])?;
-                acc.evaluate()?.cast_to(&answer)
-            })
-            .collect::<Result<Vec<ScalarValue>>>()?;
-        let out = if answers.is_empty() { new_empty_array(&answer) } else { ScalarValue::iter_to_array(answers)? };
-        match &args.args[0] {
-            ColumnarValue::Scalar(_) => Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)),
-            ColumnarValue::Array(_) => Ok(ColumnarValue::Array(out)),
-        }
+        columnar::answered(args, |args| {
+            let lists = cast(&args.args[0].to_array(args.number_rows)?, &DataType::List(Arc::new(Field::new_list_field(item.clone(), true))))?;
+            let lists = lists.as_list::<i32>();
+            let field = Arc::new(Field::new("item", item.clone(), true));
+            let schema = Schema::new(vec![Field::new("item", item, true)]);
+            let exprs: [Arc<dyn PhysicalExpr>; 1] = [Arc::new(Column::new("item", 0))];
+            let answers = (0..lists.len())
+                .map(|row| {
+                    if lists.is_null(row) {
+                        return ScalarValue::try_from(&answer);
+                    }
+                    let acc_args = AccumulatorArgs {
+                        return_field: Arc::new(Field::new(self.name.as_str(), answer.clone(), true)),
+                        schema: &schema,
+                        ignore_nulls: false,
+                        order_bys: &[],
+                        is_reversed: false,
+                        name: self.name.as_str(),
+                        is_distinct: false,
+                        exprs: &exprs,
+                        expr_fields: std::slice::from_ref(&field),
+                    };
+                    let mut acc = self.agg.accumulator(acc_args)?;
+                    acc.update_batch(&[lists.value(row)])?;
+                    acc.evaluate()?.cast_to(&answer)
+                })
+                .collect::<Result<Vec<ScalarValue>>>()?;
+            let out = if answers.is_empty() { new_empty_array(&answer) } else { ScalarValue::iter_to_array(answers)? };
+            Ok(out)
+        })
     }
 }
 

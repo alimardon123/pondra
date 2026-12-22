@@ -55,6 +55,27 @@ pub mod walk;
 // Postgres's grouping where the generic dialect groups otherwise: JSON operators, IS DISTINCT FROM's right side.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its text's readers are the lake's doors; the front's regroup is every form's)
 pub mod grouping;
+// A window call that names a WINDOW clause's window, read as that window's whole spec: DataFusion drops its partition.
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites; a node's statements take them too)
+pub mod named_windows;
+// Row values compared as Postgres compares them: `(a, b) = (c, d)`, `(a, b) < (c, d)`, IN and BETWEEN over rows, as AND and OR of their items.
+pub mod row_values;
+// Postgres's interval arithmetic over (months, days, nanoseconds): justify, extract, `*` and `/` by a fraction, avg.
+pub mod interval_math;
+// How a function over whole columns meets DataFusion, and answers one value where every argument is one.
+pub mod columnar;
+// The keys whose order is SQL's where DataFusion's differs (a NULL in a nested value, an interval's span, a float's zeros and NaNs).
+pub mod order_keys;
+// `max` and `min` that order as SQL does, over `order_keys`: per group, in one answer, and over a moving frame.
+pub mod extremes;
+// Postgres's number templates (`to_char`, `to_number`) and `to_hex`, as Postgres 16 formats and reads them.
+pub mod pg_numbers;
+// Postgres's regular expression functions over whole columns: regexp_like, regexp_match, regexp_replace and the rest, as Postgres answers.
+pub mod pg_matches;
+// `ARRAY(SELECT …)` as a list of its query's values in its order, `{}` when it has none (DataFusion answers `[]`): `array_query::rewrite`.
+pub mod array_query;
+// Postgres's array functions that answered wrongly or were missing: remove, replace, append, prepend, length, dims, fill.
+pub mod pg_arrays;
 pub mod ext_spec;
 pub mod parsed;
 pub mod context;
@@ -62,6 +83,10 @@ pub mod mentioned;
 pub mod languages;
 pub mod dialect;
 pub mod passes;
+pub mod united;
+// `x op ANY(list)` and `x op ALL(list)` with Postgres's NULLs.
+#[cfg_attr(not(feature = "lake"), allow(dead_code))]
+pub mod any_of;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 pub mod codes;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page's refusals call it; a node's statements and Python too)

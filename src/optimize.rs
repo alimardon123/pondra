@@ -20,6 +20,7 @@ use datafusion::physical_plan::work_table::WorkTableExec;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::{aggregates::AggregateExec, filter::FilterExec, joins::HashJoinExec, ExecutionPlan, PhysicalExpr};
 use datafusion::prelude::SessionConfig;
+use crate::united::floated;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -323,7 +324,7 @@ pub fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
 fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     let mut rules = Analyzer::new().rules;
     let at = rules.iter().position(|r| r.name() == "type_coercion").unwrap_or(0);
-    let readers = crate::registry::get().find::<crate::casts::CastReaders>().map(|r| r.0.clone()).unwrap_or_default();
+    let readers = std::iter::once(crate::quoted::IN_LISTS).chain(crate::registry::get().find::<crate::casts::CastReaders>().into_iter().flat_map(|r| r.0.iter().copied())).collect();
     let before: Vec<Arc<dyn Looks>> = vec![
         Arc::new(WholeLiterals), // (first: FloatsWin and type coercion see whole decimals)
         Arc::new(crate::lateral::Lateral), // (before type coercion, as the analyzer's own: a function's rows of a column, one pass)
@@ -336,14 +337,14 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::similar_to::SimilarTo), // (before type coercion, which types regexp_like's text and pattern as any text)
         Arc::new(crate::pg_regex::PgRegex), // (after SimilarTo: its regexp_like is made by then; a literal pattern is written in the regex crate's syntax)
         Arc::new(crate::column_sql::Casts), // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
+        Arc::new(crate::sql_order::Peers), // (before type coercion, which refuses a window's RANGE frame over an interval or a struct)
         Arc::new(crate::divide::Quotients), // (just before: what reads a quotient is typed from its type)
         Arc::new(crate::correlated::Correlated), // (after OneRow, and after the rules that read a step's marks: a subquery that reads the outer row, one DataFusion makes no join of)
     ];
     let added: Vec<Arc<dyn Looks>> = crate::registry::get().find::<Analyzers>().map_or(vec![], |a| a.0.clone()); // (none in a build without Spark SQL, the one that adds them)
     let rest: Vec<Arc<dyn Looks>> = vec![
         Arc::new(crate::casts::Rounds), // (after type coercion: the casts it adds round too)
-        Arc::new(crate::intervals::IntervalSpans), // (after type coercion: both sides of an interval comparison are one interval type)
-        Arc::new(crate::zeros_in::ZeroSorts), // (after type coercion: a float sort key's -0.0 is 0.0)
+        Arc::new(crate::sql_order::SqlOrder), // (after type coercion: what is compared is of one type, and is compared, sorted and grouped as SQL does)
         Arc::new(Runnable), // (after type coercion: a function's simplifier reads its arguments' types)
         Arc::new(FoldedCasts), // (after type coercion, whose casts it folds)
         Arc::new(crate::struct_nulls::StructNulls), // (after type coercion and the casts it folds: a struct's NULLs pushed into its fields before one is read)
@@ -896,17 +897,21 @@ impl Looks for FloatsWin {
 
     // (its look finds any function or aggregate, whose type it can't tell, so it often runs and changes nothing)
     fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
+        // (a step whose columns changed type is under others: each looked at after it is typed again first, or `f = 1.5` two
+        // steps over a VALUES whose `f` became a DOUBLE still compared two decimals)
+        let mut retyped = false;
         plans_told(plan, &mut |plan| {
-            if !wants(self, &plan, config) {
-                return Ok(Transformed::no(plan)); // (most steps of most queries: no float can meet anything there)
+            let plan = if retyped && !plan.inputs().is_empty() { Transformed::yes(settled(plan)?) } else { Transformed::no(plan) };
+            if !wants(self, &plan.data, config) {
+                return Ok(plan); // (most steps of most queries: no float can meet anything there)
             }
-            let plan = match plan {
-                LogicalPlan::Union(u) => union_floats(u)?,
-                LogicalPlan::Join(j) => join_floats(j)?,
-                LogicalPlan::Values(v) => values_floats(v)?,
-                plan => Transformed::no(plan),
-            };
-            plan.transform_data(|plan| {
+            let plan = plan.transform_data(|plan| match plan {
+                LogicalPlan::Union(u) => union_floats(u),
+                LogicalPlan::Join(j) => join_floats(j),
+                LogicalPlan::Values(v) => values_floats(v),
+                plan => Ok(Transformed::no(plan)),
+            })?;
+            let plan = plan.transform_data(|plan| {
                 let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
                 if let LogicalPlan::TableScan(ts) = &plan {
                     schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?);
@@ -917,7 +922,9 @@ impl Looks for FloatsWin {
                     Ok(expr_up(e, &mut |e| expr_floats(e, &schema))?.update_data(|e| name.restore(e)))
                 })?;
                 if t.transformed { t.map_data(settled) } else { Ok(t) } // (a node above reads the types its columns have now)
-            })
+            })?;
+            retyped |= plan.transformed;
+            Ok(plan)
         })
     }
 }
@@ -939,21 +946,24 @@ impl AnalyzerRule for FloatsWin {
 /// makes one, so a step with none is left as it is without working out its types: working them
 /// out for every step cost join-heavy queries 3–7% more planning (TPC-H q8 2.9 ms).
 fn may_float_step(plan: &LogicalPlan) -> bool {
-    let floats = |s: &DFSchema| s.fields().iter().any(|f| f.data_type().is_floating());
+    let floats = |s: &DFSchema| s.fields().iter().any(|f| floating(f.data_type()));
     let scanned = match plan {
-        LogicalPlan::TableScan(ts) => !ts.filters.is_empty() && ts.source.schema().fields().iter().any(|f| f.data_type().is_floating()),
+        LogicalPlan::TableScan(ts) => !ts.filters.is_empty() && ts.source.schema().fields().iter().any(|f| floating(f.data_type())),
         _ => false,
     };
     scanned || plan.inputs().into_iter().any(|p| floats(p.schema()))
 }
 
+/// Whether a value of type `t` is a float or has one inside it.
+fn floating(t: &DataType) -> bool { t.is_floating() || t.is_nested() && pondra_base::nested::holds(t, &DataType::is_floating) }
+
 /// Whether an expression may be a float, or hold one's answer: the expression part of `FloatsWin`'s look.
 fn may_float_at(e: &Expr) -> bool {
     match e {
-        Expr::Literal(v, _) => v.data_type().is_floating(),
-        Expr::Cast(c) => c.field.data_type().is_floating(),
-        Expr::TryCast(c) => c.field.data_type().is_floating(),
-        Expr::ScalarVariable(f, _) => f.data_type().is_floating(),
+        Expr::Literal(v, _) => floating(&v.data_type()),
+        Expr::Cast(c) => floating(c.field.data_type()),
+        Expr::TryCast(c) => floating(c.field.data_type()),
+        Expr::ScalarVariable(f, _) => floating(f.data_type()),
         Expr::ScalarFunction(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::ScalarSubquery(_) | Expr::Placeholder(_) | Expr::OuterReferenceColumn(..) | Expr::Unnest(_) => true,
         _ => false,
     }
@@ -984,9 +994,12 @@ fn expr_floats(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 }
 
 /// The decimals among `es` cast to DOUBLE when a float is among them too (whether any changed): a comparison's sides,
-/// arithmetic's, greatest's and least's.
+/// arithmetic's, greatest's and least's. Lists, structs and maps meet as one type (`as_floats`): `[x] = [0.5]`.
 fn as_doubles(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
     let types: Vec<Option<DataType>> = es.iter().map(|e| (**e).get_type(schema).ok()).collect();
+    if types.iter().flatten().any(DataType::is_nested) {
+        return as_floats(es, schema);
+    }
     if !types.iter().flatten().any(DataType::is_floating) || !types.iter().flatten().any(DataType::is_decimal) {
         return false;
     }
@@ -999,13 +1012,13 @@ fn as_doubles(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
 }
 
 /// Values that become one column or one list: each cast to the type they unite as, with the widest float among them in
-/// place of a DECIMAL that a float meets there, at any depth of a list (`floated`): `[CAST(0.1 AS DOUBLE), 1.5]` is a
+/// place of a DECIMAL that a float meets there, at any depth of a list, a struct or a map (`floated`): `[CAST(0.1 AS DOUBLE), 1.5]` is a
 /// list of DOUBLEs and `coalesce(CAST(0.1 AS REAL), 1.5)` a REAL, as in Postgres and DuckDB. Whether any changed.
 fn as_floats(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
     let Some(types) = es.iter().map(|e| (**e).get_type(schema).ok()).collect::<Option<Vec<DataType>>>() else { return false };
-    let Some(united) = datafusion::logical_expr::type_coercion::binary::type_union_resolution(&types) else { return false };
-    let wanted = floated(&united, &types.iter().collect::<Vec<_>>());
-    if wanted == united {
+    let Some(theirs) = datafusion::logical_expr::type_coercion::binary::type_union_resolution(&types) else { return false };
+    let wanted = floated(&theirs, &types.iter().collect::<Vec<_>>());
+    if wanted == theirs {
         return false;
     }
     let casts = es.iter().zip(&types).map(|(e, t)| match *t != wanted && !t.is_null() {
@@ -1019,23 +1032,6 @@ fn as_floats(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
         }
     }
     true
-}
-
-/// `united`, the type `types` unite as, with each DECIMAL where a float is among `types` (or among their lists' items, at
-/// the same depth) the widest of those floats.
-fn floated(united: &DataType, types: &[&DataType]) -> DataType {
-    let items = || types.iter().filter_map(|t| match t {
-        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Some(f.data_type()),
-        _ => None,
-    }).collect::<Vec<_>>();
-    let list = |f: &Arc<Field>| Arc::new(f.as_ref().clone().with_data_type(floated(f.data_type(), &items())));
-    match united {
-        t if t.is_decimal() => types.iter().filter(|t| t.is_floating()).max_by_key(|t| t.primitive_width()).map_or_else(|| t.clone(), |f| (*f).clone()),
-        DataType::List(f) => DataType::List(list(f)),
-        DataType::LargeList(f) => DataType::LargeList(list(f)),
-        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(list(f), *n),
-        t => t.clone(),
-    }
 }
 
 /// A VALUES list whose column has a float in one row and a DECIMAL in another: the column is the widest float (`floated`),
@@ -4696,10 +4692,10 @@ mod tests {
             "SELECT CAST(7 AS DECIMAL(10, 2)) / CAST(2 AS DECIMAL(10, 2)) AS q",                                   // Quotients
             "SELECT p.id, (SELECT max(c.price) FROM c WHERE c.id < p.id) AS v FROM p",                             // Correlated
             "SELECT p.id, l.n FROM p CROSS JOIN LATERAL (SELECT count(*) AS n FROM c WHERE c.id < p.id) l",         // Correlated, a LATERAL
-            "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // IntervalSpans
-            "SELECT x FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) v(x) ORDER BY x",                     // IntervalSpans, a sort
-            "SELECT x FROM (VALUES (1.5), (-0.0), (0.0)) v(x) ORDER BY x",                                         // ZeroSorts
-            "SELECT x, row_number() OVER (ORDER BY x) AS r FROM (VALUES (1.5), (-0.0)) v(x)",                      // ZeroSorts, a window
+            "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // SqlOrder
+            "SELECT x FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) v(x) ORDER BY x",                     // SqlOrder, a sort
+            "SELECT x FROM (VALUES (1.5), (-0.0), (0.0)) v(x) ORDER BY x",                                         // SqlOrder
+            "SELECT x, row_number() OVER (ORDER BY x) AS r FROM (VALUES (1.5), (-0.0)) v(x)",                      // SqlOrder, a window
             "SELECT CAST(CAST(2.5 AS DOUBLE) AS INT) AS a",                                                        // Rounds
             "SELECT round(1.23456, CAST(2 AS INT)) AS r",                                                          // FoldedCasts
         ];

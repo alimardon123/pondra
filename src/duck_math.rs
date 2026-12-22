@@ -11,6 +11,7 @@ use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use md5::{Digest, Md5};
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// The functions of this module, in a session (and the other names of DataFusion's `lcm` and `gcd`, and its `ceil` and `floor`
@@ -57,18 +58,16 @@ pub fn register(ctx: &SessionContext) {
 }
 
 /// One row at a time: each argument cast to its type in `types` (one per argument), `f` of the row's values, and NULL where
-/// any of the first `nulls` arguments is NULL. A call of scalars answers a scalar.
-fn per_row(args: &ScalarFunctionArgs, types: &[DataType], ret: &DataType, nulls: usize, f: impl Fn(&[ScalarValue]) -> Result<ScalarValue>) -> Result<ColumnarValue> {
-    let cols = args.args.iter().zip(types).map(|(a, t)| a.cast_to(t, None)?.into_array(args.number_rows)).collect::<Result<Vec<ArrayRef>>>()?;
-    let mut out = Vec::with_capacity(args.number_rows);
-    for i in 0..args.number_rows {
-        let row = cols.iter().map(|c| ScalarValue::try_from_array(c, i)).collect::<Result<Vec<_>>>()?;
-        out.push(if row[..nulls].iter().any(|v| v.is_null()) { ScalarValue::try_from(ret)? } else { f(&row)? });
-    }
-    let arr = if out.is_empty() { new_empty_array(ret) } else { ScalarValue::iter_to_array(out)? };
-    Ok(match args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) {
-        true => ColumnarValue::Scalar(ScalarValue::try_from_array(&arr, 0)?),
-        false => ColumnarValue::Array(arr),
+/// any of the first `nulls` arguments is NULL.
+fn per_row(args: ScalarFunctionArgs, types: &[DataType], ret: &DataType, nulls: usize, f: impl Fn(&[ScalarValue]) -> Result<ScalarValue>) -> Result<ColumnarValue> {
+    columnar::answered(args, |args| {
+        let cols = args.args.iter().zip(types).map(|(a, t)| a.cast_to(t, None)?.into_array(args.number_rows)).collect::<Result<Vec<ArrayRef>>>()?;
+        let mut out = Vec::with_capacity(args.number_rows);
+        for i in 0..args.number_rows {
+            let row = cols.iter().map(|c| ScalarValue::try_from_array(c, i)).collect::<Result<Vec<_>>>()?;
+            out.push(if row[..nulls].iter().any(|v| v.is_null()) { ScalarValue::try_from(ret)? } else { f(&row)? });
+        }
+        Ok(if out.is_empty() { new_empty_array(ret) } else { ScalarValue::iter_to_array(out)? })
     })
 }
 
@@ -104,7 +103,7 @@ impl ScalarUDFImpl for Gamma {
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Float64) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        per_row(&args, &[DataType::Float64], &DataType::Float64, 1, |v| {
+        per_row(args, &[DataType::Float64], &DataType::Float64, 1, |v| {
             let x = float(&v[0]);
             Ok(ScalarValue::Float64(Some(if self.log { libm::lgamma(x) } else { libm::tgamma(x) })))
         })
@@ -134,7 +133,7 @@ impl ScalarUDFImpl for NextAfter {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ret = args.return_field.data_type().clone();
         let single = ret == DataType::Float32;
-        per_row(&args, &[DataType::Float64, DataType::Float64], &ret, 2, |v| {
+        per_row(args, &[DataType::Float64, DataType::Float64], &ret, 2, |v| {
             let (x, y) = (float(&v[0]), float(&v[1]));
             let r = if single { libm::nextafterf(x as f32, y as f32) as f64 } else { libm::nextafter(x, y) };
             ScalarValue::Float64(Some(r)).cast_to(&ret)
@@ -172,17 +171,12 @@ impl ScalarUDFImpl for Whole {
         if s <= 0 {
             return self.inner.invoke_with_args(args);
         }
-        let (f, up) = (10i128.pow(s as u32), self.up);
-        let whole = |v: i128| v / f + match v % f { r if up && r > 0 => 1, r if !up && r < 0 => -1, _ => 0 };
-        Ok(match &args.args[0] {
-            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(match v {
-                ScalarValue::Decimal128(v, ..) => ScalarValue::Decimal128(v.map(whole), p, 0),
-                _ => return exec_err!("{}: a DECIMAL that isn't one", self.name()),
-            }),
-            ColumnarValue::Array(a) => {
-                let out = a.as_primitive::<Decimal128Type>().unary::<_, Decimal128Type>(whole).with_precision_and_scale(p, 0)?;
-                ColumnarValue::Array(Arc::new(out))
-            }
+        columnar::answered(args, |args| {
+            let (f, up) = (10i128.pow(s as u32), self.up);
+            let whole = |v: i128| v / f + match v % f { r if up && r > 0 => 1, r if !up && r < 0 => -1, _ => 0 };
+            let a = args.args[0].to_array(args.number_rows)?;
+            let out = a.as_primitive::<Decimal128Type>().unary::<_, Decimal128Type>(whole).with_precision_and_scale(p, 0)?;
+            Ok(Arc::new(out))
         })
     }
 }
@@ -202,14 +196,16 @@ impl ScalarUDFImpl for Sqrt {
         self.inner.output_ordering(inputs)
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        use datafusion::arrow::array::Array;
-        use datafusion::arrow::datatypes::{Float32Type, Float64Type};
-        Ok(match &args.args[0] {
-            ColumnarValue::Scalar(ScalarValue::Float64(v)) => ColumnarValue::Scalar(ScalarValue::Float64(v.map(f64::sqrt))),
-            ColumnarValue::Scalar(ScalarValue::Float32(v)) => ColumnarValue::Scalar(ScalarValue::Float32(v.map(f32::sqrt))),
-            ColumnarValue::Array(a) if *a.data_type() == DataType::Float64 => ColumnarValue::Array(Arc::new(a.as_primitive::<Float64Type>().unary::<_, Float64Type>(f64::sqrt))),
-            ColumnarValue::Array(a) if *a.data_type() == DataType::Float32 => ColumnarValue::Array(Arc::new(a.as_primitive::<Float32Type>().unary::<_, Float32Type>(f32::sqrt))),
-            other => return exec_err!("sqrt of {}", other.data_type()),
+        columnar::answered(args, |args| {
+            use datafusion::arrow::array::Array;
+            use datafusion::arrow::datatypes::{Float32Type, Float64Type};
+            let a = args.args[0].to_array(args.number_rows)?;
+            let out: ArrayRef = match a.data_type() {
+                DataType::Float64 => Arc::new(a.as_primitive::<Float64Type>().unary::<_, Float64Type>(f64::sqrt)),
+                DataType::Float32 => Arc::new(a.as_primitive::<Float32Type>().unary::<_, Float32Type>(f32::sqrt)),
+                other => return exec_err!("sqrt of {other}"),
+            };
+            Ok(out)
         })
     }
 }
@@ -273,28 +269,23 @@ impl ScalarUDFImpl for Trunc {
         let (DataType::Decimal128(_, s), DataType::Decimal128(p, to)) = (args.args[0].data_type(), args.return_field.data_type().clone()) else {
             return self.inner.invoke_with_args(args);
         };
-        let n = match args.args.get(1) {
-            None => 0,
-            Some(ColumnarValue::Scalar(v)) => places(v)?,
-            Some(ColumnarValue::Array(_)) => return exec_err!("The \"precision\" argument in function \"trunc\" must be a constant expression"),
-        };
-        let cut = move |v: i128| -> i128 {
-            if n >= 0 {
-                return v / 10i128.pow((s - to) as u32); // (the digits past `to` places, cut toward zero)
-            }
-            // (a negative n: the whole digits cut, the last |n| of them, and 0 where |n| is past the digits)
-            let units = u32::try_from(n.unsigned_abs()).ok().and_then(|k| 10i128.checked_pow(k));
-            units.map_or(0, |u| (v / 10i128.pow(s as u32)) / u * u)
-        };
-        Ok(match &args.args[0] {
-            ColumnarValue::Scalar(v) => ColumnarValue::Scalar(match v {
-                ScalarValue::Decimal128(v, ..) => ScalarValue::Decimal128(v.map(cut), p, to),
-                _ => return exec_err!("{}: a DECIMAL that isn't one", self.name()),
-            }),
-            ColumnarValue::Array(a) => {
-                let out = a.as_primitive::<Decimal128Type>().unary::<_, Decimal128Type>(cut).with_precision_and_scale(p, to)?;
-                ColumnarValue::Array(Arc::new(out))
-            }
+        columnar::answered(args, |args| {
+            let n = match args.args.get(1) {
+                None => 0,
+                Some(ColumnarValue::Scalar(v)) => places(v)?,
+                Some(ColumnarValue::Array(_)) => return exec_err!("The \"precision\" argument in function \"trunc\" must be a constant expression"),
+            };
+            let cut = move |v: i128| -> i128 {
+                if n >= 0 {
+                    return v / 10i128.pow((s - to) as u32); // (the digits past `to` places, cut toward zero)
+                }
+                // (a negative n: the whole digits cut, the last |n| of them, and 0 where |n| is past the digits)
+                let units = u32::try_from(n.unsigned_abs()).ok().and_then(|k| 10i128.checked_pow(k));
+                units.map_or(0, |u| (v / 10i128.pow(s as u32)) / u * u)
+            };
+            let a = args.args[0].to_array(args.number_rows)?;
+            let out = a.as_primitive::<Decimal128Type>().unary::<_, Decimal128Type>(cut).with_precision_and_scale(p, to)?;
+            Ok(Arc::new(out))
         })
     }
 }
@@ -308,7 +299,7 @@ impl ScalarUDFImpl for SignBit {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Boolean) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        per_row(&args, &[DataType::Float64], &DataType::Boolean, 1, |v| Ok(ScalarValue::Boolean(Some(float(&v[0]).is_sign_negative()))))
+        per_row(args, &[DataType::Float64], &DataType::Boolean, 1, |v| Ok(ScalarValue::Boolean(Some(float(&v[0]).is_sign_negative()))))
     }
 }
 
@@ -339,18 +330,17 @@ impl ScalarUDFImpl for Sign {
         Ok(if types.first().is_some_and(decimal) { DataType::Decimal128(1, 0) } else { DataType::Float64 })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        use datafusion::arrow::datatypes::Float64Type;
-        let [x] = &args.args[..] else { return exec_err!("sign takes one number") };
-        let of = |v: f64| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }; // (NaN and -0.0: 0)
-        let a = datafusion::arrow::compute::cast(&x.to_array(args.number_rows)?, &DataType::Float64)?;
-        let a = a.as_primitive::<Float64Type>();
-        let out: ArrayRef = match decimal(&x.data_type()) {
-            true => Arc::new(a.unary::<_, Decimal128Type>(|v| of(v) as i128).with_precision_and_scale(1, 0)?),
-            false => Arc::new(a.unary::<_, Float64Type>(of)),
-        };
-        Ok(match x {
-            ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-            ColumnarValue::Array(_) => ColumnarValue::Array(out),
+        columnar::answered(args, |args| {
+            use datafusion::arrow::datatypes::Float64Type;
+            let [x] = &args.args[..] else { return exec_err!("sign takes one number") };
+            let of = |v: f64| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }; // (NaN and -0.0: 0)
+            let a = datafusion::arrow::compute::cast(&x.to_array(args.number_rows)?, &DataType::Float64)?;
+            let a = a.as_primitive::<Float64Type>();
+            let out: ArrayRef = match decimal(&x.data_type()) {
+                true => Arc::new(a.unary::<_, Decimal128Type>(|v| of(v) as i128).with_precision_and_scale(1, 0)?),
+                false => Arc::new(a.unary::<_, Float64Type>(of)),
+            };
+            Ok(out)
         })
     }
 }
@@ -427,12 +417,12 @@ impl ScalarUDFImpl for RoundEven {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ret = args.return_field.data_type().clone();
         if let (DataType::Decimal128(_, s), DataType::Decimal128(p, out)) = (args.args[0].data_type(), ret.clone()) {
-            return per_row(&args, &[DataType::Decimal128(p, s), DataType::Int64], &ret, 2, |v| {
+            return per_row(args, &[DataType::Decimal128(p, s), DataType::Int64], &ret, 2, |v| {
                 let (ScalarValue::Decimal128(Some(x), ..), ScalarValue::Int64(Some(n))) = (&v[0], &v[1]) else { return ScalarValue::try_from(&ret) };
                 Ok(ScalarValue::Decimal128(Some(round_decimal(*x, s, *n, out)?), p, out))
             });
         }
-        per_row(&args, &[DataType::Float64, DataType::Int64], &ret, 2, |v| {
+        per_row(args, &[DataType::Float64, DataType::Int64], &ret, 2, |v| {
             let (ScalarValue::Float64(Some(x)), ScalarValue::Int64(Some(n))) = (&v[0], &v[1]) else { return ScalarValue::try_from(&ret) };
             ScalarValue::Float64(Some(round_float(*x, *n))).cast_to(&ret)
         })
@@ -488,7 +478,7 @@ impl ScalarUDFImpl for Md5Number {
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::UInt64) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        per_row(&args, &[DataType::Utf8], &DataType::UInt64, 1, |v| {
+        per_row(args, &[DataType::Utf8], &DataType::UInt64, 1, |v| {
             let digest = Md5::digest(text(v, 0).as_bytes());
             let half = if self.upper { &digest.as_slice()[..8] } else { &digest.as_slice()[8..] };
             let mut bytes = [0u8; 8];
@@ -507,7 +497,7 @@ impl ScalarUDFImpl for RegexpEscape {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        per_row(&args, &[DataType::Utf8], &DataType::Utf8, 1, |v| {
+        per_row(args, &[DataType::Utf8], &DataType::Utf8, 1, |v| {
             let mut out = String::new();
             for c in text(v, 0).chars() {
                 if c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_' {
@@ -530,7 +520,7 @@ impl ScalarUDFImpl for FormattedBytes {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::UInt64) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        per_row(&args, &[DataType::Utf8], &DataType::UInt64, 1, |v| Ok(ScalarValue::UInt64(Some(formatted_bytes(text(v, 0))?))))
+        per_row(args, &[DataType::Utf8], &DataType::UInt64, 1, |v| Ok(ScalarValue::UInt64(Some(formatted_bytes(text(v, 0))?))))
     }
 }
 
@@ -573,7 +563,7 @@ impl ScalarUDFImpl for PathJoin {
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let n = args.args.len();
-        per_row(&args, &vec![DataType::Utf8; n], &DataType::Utf8, n, |v| {
+        per_row(args, &vec![DataType::Utf8; n], &DataType::Utf8, n, |v| {
             let pieces: Vec<&str> = (0..v.len()).map(|i| text(v, i)).collect();
             let root = pieces.first().is_some_and(|p| p.starts_with(['/', '\\']));
             let mut out: Vec<&str> = Vec::new();
@@ -644,7 +634,8 @@ impl ScalarUDFImpl for ParsePath {
         let types = if self.part == Part::Filename { vec![DataType::Utf8, DataType::Boolean, DataType::Utf8] } else { vec![DataType::Utf8, DataType::Utf8] };
         let sep = if self.part == Part::Filename { 2 } else { 1 };
         let ret = self.return_type(&[])?;
-        per_row(&args, &types[..args.args.len()], &ret, 1, |v| {
+        let n = args.args.len();
+        per_row(args, &types[..n], &ret, 1, |v| {
             let (p, seps) = (text(v, 0), separators(text(v, sep)));
             Ok(match self.part {
                 Part::Parts => {
@@ -719,7 +710,7 @@ impl ScalarUDFImpl for UuidOf {
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ret = self.return_type(&[])?;
-        per_row(&args, &[DataType::Utf8], &ret, 1, |v| {
+        per_row(args, &[DataType::Utf8], &ret, 1, |v| {
             let s = text(v, 0);
             let u = uuid::Uuid::parse_str(s).map_err(|_| refused("22P02", format!("Could not convert string '{s}' to UUID")))?;
             let b = u.as_bytes();
@@ -754,7 +745,7 @@ impl ScalarUDFImpl for NormalizedInterval {
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ret = DataType::Interval(IntervalUnit::MonthDayNano);
-        per_row(&args, &[ret.clone()], &ret, 1, |v| {
+        per_row(args, &[ret.clone()], &ret, 1, |v| {
             let ScalarValue::IntervalMonthDayNano(Some(i)) = &v[0] else { return ScalarValue::try_from(&ret) };
             let day = 86_400_000_000_000i64;
             let days = i64::from(i.days) + i.nanoseconds.div_euclid(day);

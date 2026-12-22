@@ -48,6 +48,7 @@ pub use pondra_base::column;
 pub use pondra_base::memo;
 use pondra_base::walk;
 use pondra_base::grouping;
+use pondra_base::{array_query, extremes, interval_math, named_windows, order_keys, row_values, united};
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
@@ -108,13 +109,19 @@ mod duck_misc;
 mod dialect_stmts;
 mod duck_text;
 mod duck_types;
+mod asks;
 mod friendly;
+mod join_using;
+mod meant;
 mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
 mod lateral_join;
+mod leaves;
+mod narrowed;
+mod quoted;
 mod tried;
 mod list_reduce;
 mod sort_by;
@@ -166,6 +173,7 @@ mod in_turn;
 mod few_groups;
 mod struct_nulls;
 mod zeros_in;
+mod sql_order;
 mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)

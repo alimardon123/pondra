@@ -50,6 +50,11 @@ A `DOUBLE` or `REAL` that meets a decimal, a column or a number such as `0.5`, m
 Postgres and DuckDB do: `x > 0.5` and `x * 1.5` on a `DOUBLE` column are worked out in doubles. An
 `INSERT`'s `VALUES` are taken as their columns' types.
 
+A cast to a list, a struct or a map casts every value inside it, by the same rules as a cast of the value alone:
+`['5 days', '3 hours']::INTERVAL[]`, `[2.5, 3.5]::INT[]`. A text is read as a list in Postgres's form and in DuckDB's,
+`CAST('{1,2}' AS INT[])` and `CAST('[1, 2]' AS INT[])`, a column of them too. A number cast to `BOOLEAN` is false when
+it is 0, else true.
+
 A `TIMESTAMPTZ` written with an offset (`'2026-09-29 10:00:00+05'`) is stored as the instant it names,
 so it reads back as `2026-09-29T05:00:00Z`. A time may leave out its seconds, as in Postgres and
 DuckDB: `'2024-05-01 10:30'` is a timestamp in `INSERT`, `CAST`, `TIMESTAMP '…'` and comparisons.
@@ -1699,7 +1704,6 @@ Each function name here is refused where it is called, with the function to call
 | `patindex` | `PATINDEX is SQL Server's: write regexp_instr(s, re), a regular expression in place of LIKE's % and _` (`42883`) |
 | `percentile_approx` | `PERCENTILE_APPROX is Spark's: write approx_percentile_cont(x, p)` (`42883`) |
 | `regexp_contains` | `REGEXP_CONTAINS is BigQuery's: write regexp_like(s, re)` (`42883`) |
-| `regexp_substr` | `REGEXP_SUBSTR is Snowflake's: write regexp_extract(s, re)` (`42883`) |
 | `stuff` | `STUFF is SQL Server's: write overlay(s PLACING x FROM start FOR n)` (`42883`) |
 | `timestamp_add` | `TIMESTAMP_ADD is BigQuery's: write ts + INTERVAL 1 HOUR` (`42883`) |
 | `timestamp_sub` | `TIMESTAMP_SUB is BigQuery's: write ts - INTERVAL 1 HOUR` (`42883`) |

@@ -66,6 +66,7 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, substrings()); // (SUBSTRING of bytes too)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::quoted::Quoted)); // (ok = 'yes', at + '1 day')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::duck_dates::extracts()); // (extract(second FROM x) with its fraction)
     let mut ctx = SessionContext::new_with_state(state.build());
     for set in &crate::registry::get().section::<Functions>().0 {
@@ -275,11 +276,11 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of); // (a JSON or CSV answer shows it as text)
         r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
-        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass()].into_iter().chain(crate::friendly::passes()) {
+        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::meant::pass(), crate::join_using::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
         let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: `pondra.diff`, inline meaning's place, the expander, DuckDB's forms, a query wrapped whole keeping its order, a subquery AT (…))
-        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::friendly::tree_pass(), crate::wrap_order::tree_pass(), crate::past_names::tree_pass()] {
+        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::meant::tree_pass(), crate::join_using::tree_pass(), crate::friendly::tree_pass(), crate::wrap_order::tree_pass(), crate::past_names::tree_pass()] {
             trees.add(p);
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
@@ -463,6 +464,9 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::hll::register(&ctx); // approx_distinct, hll_accumulate, hll_combine, hll_estimate: Pondra's own, over the stable hash (before dialect_fns: duck_list_aggs copies the session's approx_distinct)
     crate::quantile_sketch::register(&ctx); // approx_percentile_cont and approx_median (over DataFusion's), approx_percentile_accumulate, approx_percentile_combine, approx_percentile_estimate: Pondra's own sketch (before dialect_fns, as hll's)
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
+    crate::sql_order::register(&ctx); // max and min whose order is SQL's (a NaN in a group), pondra_order_key(x): what a query compares and sorts by
+    pondra_base::any_of::functions().into_iter().for_each(|f| ctx.register_udf(f)); // pondra_any(x, list, op), pondra_all: x op ANY(list) and x op ALL(list)
+    crate::quoted::register(&ctx); // coalesce, nullif, greatest and least: a quoted text among their values read as their type
     crate::casts::register(&ctx); // pondra_whole(x): what a cast to an integer rounds by
     ctx.register_udf(crate::pg_regex::substring()); // pondra_substring(x, p): substring(x FROM p), planned in Substrings below
     crate::column_sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it

@@ -2926,7 +2926,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         r.tables.extend(read);
         r.other |= other;
     });
-    if (listing || shows_columns(sql) || crate::friendly::showing()) && !scope.whole() {
+    if (listing || shows_columns(sql) || crate::asks::showing()) && !scope.whole() {
         shown(&ctx).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
     }
     Ok(ctx)

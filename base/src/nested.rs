@@ -9,7 +9,8 @@
 //! has since made optional (`scan::ById`).
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray};
-use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::array::OffsetSizeTrait;
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::Result;
 use std::sync::Arc;
@@ -25,11 +26,13 @@ pub fn rebuilt(a: &ArrayRef, to: &DataType, child: &dyn Fn(&ArrayRef, &DataType)
         }
         (DataType::List(_), DataType::List(f)) => {
             let l = a.as_list::<i32>();
-            Arc::new(ListArray::try_new(f.clone(), l.offsets().clone(), child(l.values(), f.data_type())?, l.nulls().cloned())?)
+            let (values, offsets) = reached(l.values(), l.offsets());
+            Arc::new(ListArray::try_new(f.clone(), offsets, child(&values, f.data_type())?, l.nulls().cloned())?)
         }
         (DataType::LargeList(_), DataType::LargeList(f)) => {
             let l = a.as_list::<i64>();
-            Arc::new(LargeListArray::try_new(f.clone(), l.offsets().clone(), child(l.values(), f.data_type())?, l.nulls().cloned())?)
+            let (values, offsets) = reached(l.values(), l.offsets());
+            Arc::new(LargeListArray::try_new(f.clone(), offsets, child(&values, f.data_type())?, l.nulls().cloned())?)
         }
         (DataType::FixedSizeList(..), DataType::FixedSizeList(f, size)) => {
             let l = a.as_fixed_size_list();
@@ -37,8 +40,9 @@ pub fn rebuilt(a: &ArrayRef, to: &DataType, child: &dyn Fn(&ArrayRef, &DataType)
         }
         (DataType::Map(..), DataType::Map(f, sorted)) => {
             let m = a.as_map();
-            let entries = child(&(Arc::new(m.entries().clone()) as ArrayRef), f.data_type())?;
-            Arc::new(MapArray::try_new(f.clone(), m.offsets().clone(), entries.as_struct().clone(), m.nulls().cloned(), *sorted)?)
+            let (entries, offsets) = reached(&(Arc::new(m.entries().clone()) as ArrayRef), m.offsets());
+            let entries = child(&entries, f.data_type())?;
+            Arc::new(MapArray::try_new(f.clone(), offsets, entries.as_struct().clone(), m.nulls().cloned(), *sorted)?)
         }
         (DataType::Dictionary(..), DataType::Dictionary(_, v)) => {
             let d = a.as_any_dictionary();
@@ -48,11 +52,21 @@ pub fn rebuilt(a: &ArrayRef, to: &DataType, child: &dyn Fn(&ArrayRef, &DataType)
     })
 }
 
+/// The children a list's or a map's offsets reach, and the offsets less their first: a slice hands over only its own rows.
+fn reached<O: OffsetSizeTrait>(values: &ArrayRef, offsets: &OffsetBuffer<O>) -> (ArrayRef, OffsetBuffer<O>) {
+    let (start, end) = (offsets[0].as_usize(), offsets[offsets.len() - 1].as_usize());
+    if start == 0 && end == values.len() {
+        return (values.clone(), offsets.clone());
+    }
+    let rebased = offsets.iter().map(|o| O::usize_as(o.as_usize() - start)).collect::<Vec<_>>();
+    (values.slice(start, end - start), OffsetBuffer::new(ScalarBuffer::from(rebased)))
+}
+
 /// `a` with each struct's NULLs pushed into its fields, at every depth (a list's or a map's structs too): wherever a
 /// struct is NULL, each of its fields is NULL as well. Its type is exactly `a`'s: a required field may hold NULLs where
 /// its struct is NULL, so nothing above sees a new type or nullability.
 pub fn nulls_pushed(a: &ArrayRef) -> Result<ArrayRef> {
-    if !holds_struct(a.data_type()) {
+    if !holds(a.data_type(), &|t| matches!(t, DataType::Struct(_))) {
         return Ok(a.clone());
     }
     let nulls = a.as_struct_opt().and_then(|s| s.nulls()).filter(|n| n.null_count() > 0);
@@ -60,15 +74,16 @@ pub fn nulls_pushed(a: &ArrayRef) -> Result<ArrayRef> {
     rebuilt(a, a.data_type(), &|c, _| nulls_pushed(&match nulls { Some(n) => under(c, n)?, None => c.clone() }))
 }
 
-/// Whether a value of type `t` is a struct or holds one (a map's entries are none of its own).
-fn holds_struct(t: &DataType) -> bool {
-    match t {
-        DataType::Struct(_) => true,
-        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => holds_struct(f.data_type()),
-        DataType::Map(entries, _) => matches!(entries.data_type(), DataType::Struct(kv) if kv.iter().any(|f| holds_struct(f.data_type()))),
-        DataType::Dictionary(_, v) => holds_struct(v),
-        _ => false,
-    }
+/// Whether `leaf` holds of `t`, or of a value inside it at any depth (a map's entries are none of its own).
+pub fn holds(t: &DataType, leaf: &dyn Fn(&DataType) -> bool) -> bool {
+    leaf(t)
+        || match t {
+            DataType::Struct(fields) => fields.iter().any(|f| holds(f.data_type(), leaf)),
+            DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => holds(f.data_type(), leaf),
+            DataType::Map(entries, _) => matches!(entries.data_type(), DataType::Struct(kv) if kv.iter().any(|f| holds(f.data_type(), leaf))),
+            DataType::Dictionary(_, v) => holds(v, leaf),
+            _ => false,
+        }
 }
 
 /// `c` NULL wherever `n` (its struct's NULLs) is; as it is when it already is, or has no NULLs of its own to hold them.
@@ -134,6 +149,22 @@ mod tests {
     }
 
     #[test]
+    fn a_slice_of_a_list_hands_over_only_its_own_children() {
+        let s = structs();
+        let item = Arc::new(Field::new("item", s.data_type().clone(), true));
+        let list = Arc::new(ListArray::try_new(item, OffsetBuffer::from_lengths([3, 1]), s, None).unwrap()) as ArrayRef;
+        let seen = std::cell::RefCell::new(vec![]);
+        let child = |c: &ArrayRef, _: &DataType| -> Result<ArrayRef> {
+            seen.borrow_mut().push(c.len());
+            Ok(c.clone())
+        };
+        let out = rebuilt(&list.slice(1, 1), list.data_type(), &child).unwrap();
+        assert_eq!(seen.borrow().as_slice(), &[1], "one row's children, not all four");
+        assert_eq!(out.as_list::<i32>().value(0).len(), 1);
+        assert_eq!(lat(out.as_list::<i32>().values()), vec![Some(0.0)], "row 1's one child: the fourth of the structs");
+    }
+
+    #[test]
     fn a_lists_and_a_maps_structs_are_pushed_too() {
         let s = structs();
         let item = Arc::new(Field::new("item", s.data_type().clone(), true));
@@ -152,6 +183,6 @@ mod tests {
         let p = nulls_pushed(&map).unwrap();
         assert_eq!(p.data_type(), map.data_type());
         assert_eq!(lat(p.as_map().values()), vec![Some(40.7128), None, Some(51.5074), None], "a map's NULL struct values");
-        assert!(!holds_struct(&DataType::Map(Arc::new(Field::new("entries", DataType::Struct(vec![Field::new("key", DataType::Utf8, false), Field::new("value", DataType::Int32, true)].into()), false)), false)), "a map of plain values comes back as it is");
+        assert!(!holds(&DataType::Map(Arc::new(Field::new("entries", DataType::Struct(vec![Field::new("key", DataType::Utf8, false), Field::new("value", DataType::Int32, true)].into()), false)), false), &|t| matches!(t, DataType::Struct(_))), "a map of plain values comes back as it is");
     }
 }

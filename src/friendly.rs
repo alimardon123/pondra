@@ -24,6 +24,7 @@
 //! What needs the data (a PIVOT's values, a FROM's columns) is asked with a query of its own, as
 //! the caller, before the tree is rewritten: a first pass collects the questions, a second takes
 //! the answers in the same order (`Asks`).
+use crate::asks::{Ask, Asks, Column};
 use crate::expander::grouped; // (a call written as an expression: in parentheses inside an operator)
 use crate::refusals::{Named, RefusedName};
 use crate::text::ident;
@@ -36,7 +37,7 @@ use datafusion::sql::sqlparser::keywords::Keyword;
 use pondra_base::dialect::{spliced, Piece, Rest};
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
@@ -87,7 +88,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "tablesample", "sample", "pondra_sample", "pondra_limit_percent", "pivot", "unpivot", "rename", "apply",
         "list_apply", "array_apply", "top", "int64", "float64", "float", "number", "byteint", "within", "safe",
         "materialized", "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "interval", "max", "min",
-        "semi", "anti", "generate_series", "range", "positional", "ilike",
+        "semi", "anti", "generate_series", "range", "positional", "ilike", "any", "some", "distinct",
     ];
     forms.extend(CALLS);
     forms.extend(crate::dialect_fns::NAMES);
@@ -165,10 +166,10 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             order: 20,
             // (`zone`: `x AT TIME ZONE z`, which `wants_marked`'s `at time zone` finds too)
             words: vec!["bytea", "character", "zone"],
-            // (`(a, b) IN (SELECT …)` and its NOT IN, `CHAR VARYING`, `DEFAULT VALUES`, `ESCAPE '…'`, an array literal or
+            // (`CHAR VARYING`, `DEFAULT VALUES`, `ESCAPE '…'`, an array literal or
             // `ARRAY[`, a JSONPath after `->` or `->>`, a national string `N'…'`, DuckDB's `#n`)
             marks: vec![&["+0'"], &["+1'"], &["+2'"], &["+3'"], &["+4'"], &["+5'"], &["+6'"], &["+7'"], &["+8'"], &["+9'"], &["-0'"], &["-1'"], &["-2'"], &["-3'"], &["-4'"], &["-5'"], &["-6'"], &["-7'"], &["-8'"], &["-9'"],
-                &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &[")", "in"], &[")", "not"], &["char", "varying"], &["default", "values"], &["escape", "'"],
+                &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &["char", "varying"], &["default", "values"], &["escape", "'"],
                 &["["], &["->", "'$"], &["->>", "'$"], &["n'"], &["~"], &["#"]],
             literals: true,
             run: Run::Wants(wants_marked),
@@ -295,7 +296,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|@@\w|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
+        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -319,12 +320,12 @@ fn wants_forms(sql: &str) -> bool {
 fn wants_marked(sql: &str) -> bool {
     // (the forms the rewrites below take: a timestamp's one-digit zone, a number with an exponent, a bytea
     // literal in either of its forms (matched by the word, since the escape form has no `\x` to match),
-    // `(a, b) IN (SELECT …)`, a character type's Postgres name, DEFAULT VALUES, LIKE … ESCAPE, an array literal
+    // a character type's Postgres name, DEFAULT VALUES, LIKE … ESCAPE, an array literal
     // `[…]` or `ARRAY[…]` (a `[` straight after a word, `)`, `]` or `"` is a subscript, `arr[1]`), and a JSONPath
     // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, a bitwise NOT `~x`
     // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`), DuckDB's `#n`, and `AT TIME ZONE`)
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\)\s*(?:not\s+)?in\s*\(\s*(?:select|with)\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#).expect("a regex")
+        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#).expect("a regex")
     });
     MORE.is_match(sql)
 }
@@ -1522,35 +1523,9 @@ fn escape_of(e: &Option<ValueWithSpan>) -> Result<Option<char>> {
 
 // ---------------------------------------------------------------- the tree
 
-/// What a rewrite asks the data: a query's distinct values (a PIVOT's), or a FROM's columns.
-enum Ask {
-    Values(String),
-    Columns(String),
-    /// Columns that would only help (a `SELECT unnest(s)` of a struct column): a probe that fails is no columns, so
-    /// a query the probe can't plan alone (one inside a LATERAL that reads the row's columns, one over the catalog of
-    /// the door it came by) goes on as written.
-    Maybe(String),
-}
-
-#[derive(Clone, Debug)]
-struct Column {
-    table: Option<String>,
-    name: String,
-    numeric: bool,
-    sql_type: String,
-    nullable: bool,
-    /// A STRUCT's fields' names, in order (none for any other type).
-    fields: Vec<String>,
-}
-
-enum Asks {
-    Collect(Vec<Ask>),
-    Apply(VecDeque<Vec<Column>>),
-}
-
+#[derive(Default)]
 struct Friendly {
     asks: Asks,
-    with: Vec<Level>,
     orders: Vec<Option<usize>>,
     selects: Vec<Option<Vec<Column>>>,
     names: Vec<Vec<Option<String>>>,
@@ -1565,14 +1540,6 @@ struct Friendly {
 /// MATCH_RECOGNIZE's own calls, which its clause reads its match with: no other database's names for a function there. (Only
 /// an EMIT FINAL view still holds a clause here, whose matches are worked out as they end; any other is SQL by now.)
 const NAVIGATIONS: [&str; 6] = ["first", "last", "prev", "next", "classifier", "match_number"];
-
-/// A query being visited: its WITH, which of its parent's CTEs it defines (if it is one), and how
-/// many of its own CTEs have been entered (they are visited first, in order).
-struct Level {
-    with: Option<With>,
-    defines: Option<usize>,
-    entered: usize,
-}
 
 /// The front's tree pass (`front::Trees`): DuckDB's and Snowflake's forms (`rewrite`), last.
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "friendly.rewrite", order: 60, looks: &["friendly.forms", "friendly.marked", "friendly.aliases", "friendly.methods"], run: tree } }
@@ -1597,27 +1564,10 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
         unalias(s)?; // (`DELETE FROM t AS d`: `d.col` is `t.col` in the rows' query, which names the table)
         series_names(s);
     }
-    let mut f = Friendly { asks: Asks::Collect(Vec::new()), with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new(), froms: Vec::new(), outer: Vec::new(), matching: false };
     // (a stored view keeps its text: it is expanded as it is read, as its functions are)
-    let kept = kept_text;
-    for s in stmts.iter_mut().filter(|s| !kept(s)) {
-        if let ControlFlow::Break(e) = crate::walk::visit_mut(s, &mut f) {
-            return Err(e);
-        }
-    }
-    let Asks::Collect(asks) = std::mem::replace(&mut f.asks, Asks::Apply(VecDeque::new())) else { unreachable!() };
-    let mut answers = VecDeque::new();
-    for a in asks {
-        answers.push_back(Box::pin(answer(host, a)).await?); // (its query is expanded too)
-    }
-    f.asks = Asks::Apply(answers);
-    for s in stmts.iter_mut().filter(|s| !kept(s)) {
-        if let ControlFlow::Break(e) = crate::walk::visit_mut(s, &mut f) {
-            return Err(e);
-        }
-    }
-    // (after the loop above: TOP and FETCH FIRST are LIMIT by now, and `*` and ORDER BY ALL are expanded)
-    for s in stmts.iter_mut().filter(|s| !kept(s)) {
+    crate::asks::walk(host, stmts, &mut Friendly::default()).await?;
+    // (after the walk above: TOP and FETCH FIRST are LIMIT by now, and `*` and ORDER BY ALL are expanded)
+    for s in stmts.iter_mut().filter(|s| !kept_text(s)) {
         crate::lateral_join::rewrite(s)?;
     }
     Ok(before != stmts) // (a LATERAL join rewritten changes the statement, so it counts here too)
@@ -1663,113 +1613,20 @@ fn series_names(s: &mut Statement) {
     let _ = crate::walk::visit_mut(s, &mut Named);
 }
 
-tokio::task_local! {
-    /// How many asks this one is inside (an ask's query is expanded, and may ask in turn).
-    static ASKING: usize;
-    /// A DESCRIBE's own ask (`describe`): its columns are planned as DESCRIBE shows them (`showing`).
-    static SHOWING: ();
-}
-
-/// Is this a DESCRIBE's own ask? Then a table granted in part is planned with only the columns its asker may read
-/// (`query::session_for`, `Guarded::shown`), as DataFusion's DESCRIBE planned it, so `DESCRIBE t` names no column the
-/// asker may not read (the harness's `listings`).
-pub fn showing() -> bool { SHOWING.try_with(|_| ()).is_ok() }
-
-/// The answer to an ask, from a query run as the caller (itself expanded: it may hold friendly
-/// SQL too). Asks inside asks stop 8 deep: a probe that asked itself again overflowed the stack
-/// and took the node down.
-async fn answer<H: crate::front::Host + ?Sized>(host: &H, ask: Ask) -> Result<Vec<Column>> {
-    let depth = ASKING.try_with(|d| *d).unwrap_or(0);
-    ensure!(depth < 8, "a query that needs its own columns to know its own columns (asked 8 deep)");
-    ASKING.scope(depth + 1, answered(host, ask)).await
-}
-
-async fn answered<H: crate::front::Host + ?Sized>(host: &H, ask: Ask) -> Result<Vec<Column>> {
-    let (sql, values, maybe) = match ask {
-        Ask::Values(q) => (q, true, false),
-        Ask::Columns(q) => (q, false, false),
-        Ask::Maybe(q) => (q, false, true),
-    };
-    let df = match host.ask(&sql).await {
-        Err(_) if maybe => return Ok(Vec::new()),
-        df => df?,
-    };
-    if !values {
-        let fields = |t: &datafusion::arrow::datatypes::DataType| match t {
-            datafusion::arrow::datatypes::DataType::Struct(fs) => fs.iter().map(|f| f.name().clone()).collect(),
-            _ => Vec::new(),
-        };
-        return Ok(df.schema().iter().map(|(q, f)| Column { table: q.map(|q| q.table().to_string()), name: f.name().clone(), numeric: f.data_type().is_numeric(), sql_type: crate::type_names::name(f.data_type()), nullable: f.is_nullable(), fields: fields(f.data_type()) }).collect());
-    }
-    let mut out = Vec::new();
-    for b in host.collect(df).await? {
-        let col = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8)?;
-        let col = col.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().context("a pivot's values as text")?;
-        out.extend(col.iter().flatten().map(|v| Column { table: None, name: v.to_string(), numeric: false, sql_type: String::new(), nullable: true, fields: Vec::new() }));
-        ensure!(out.len() <= 1000, "PIVOT: more than 1,000 values; name them with IN (…)");
-    }
-    Ok(out)
-}
-
-impl Friendly {
-    fn collecting(&self) -> bool { matches!(self.asks, Asks::Collect(_)) }
-    /// Asked in the first pass, answered in the second.
-    fn ask(&mut self, a: impl FnOnce() -> Ask) -> Option<Vec<Column>> {
-        match &mut self.asks {
-            Asks::Collect(v) => {
-                v.push(a());
-                None
-            }
-            Asks::Apply(q) => q.pop_front(),
-        }
-    }
-    /// A query over `from`, under every WITH it is inside: inside a CTE, only the CTEs before it,
-    /// and itself as its first term when the WITH is recursive (its columns are that term's). Its
-    /// own definition in a probe would ask the same probe again, without end.
-    fn over(&self, sql: String) -> String {
-        let mut ctes = vec![];
-        for (k, level) in self.with.iter().enumerate() {
-            let Some(w) = &level.with else { continue };
-            match self.with.get(k + 1).and_then(|l| l.defines) {
-                None => ctes.extend(w.cte_tables.iter().map(crate::text::print)),
-                Some(i) => {
-                    ctes.extend(w.cte_tables[..i].iter().map(crate::text::print));
-                    if w.recursive {
-                        let mut first = &*w.cte_tables[i].query.body;
-                        while let SetExpr::SetOperation { left, .. } = first {
-                            first = left;
-                        }
-                        ctes.push(format!("{} AS ({})", w.cte_tables[i].alias, crate::text::print(first)));
-                    }
-                }
-            }
-        }
-        let recursive = self.with.iter().filter_map(|l| l.with.as_ref()).any(|w| w.recursive);
-        match ctes.is_empty() {
-            true => sql,
-            false => format!("WITH {}{} {sql}", if recursive { "RECURSIVE " } else { "" }, ctes.join(", ")),
-        }
-    }
+impl crate::asks::Asking for Friendly {
+    fn asks(&mut self) -> &mut Asks { &mut self.asks }
 }
 
 impl VisitorMut for Friendly {
     type Break = anyhow::Error;
 
     fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<anyhow::Error> {
-        let defines = self.with.last_mut().and_then(|l| {
-            let w = l.with.as_ref()?;
-            let i = l.entered;
-            (i < w.cte_tables.len() && *w.cte_tables[i].query == *q).then(|| {
-                l.entered += 1;
-                i
-            })
-        });
-        self.with.push(Level { with: q.with.clone(), defines, entered: 0 });
+        self.asks.enter(q);
         // ORDER BY ALL over `*`: how many columns the answer has
         let n = match all_of(q) == Some(true) {
             true => {
-                let probe = self.over(format!("SELECT * FROM ({}) AS __all LIMIT 0", crate::text::print(&*q.body)));
-                self.ask(|| Ask::Columns(probe)).map(|c| c.len())
+                let probe = self.asks.over(format!("SELECT * FROM ({}) AS __all LIMIT 0", crate::text::print(&*q.body)));
+                self.asks.ask(|| Ask::Columns(probe)).map(|c| c.len())
             }
             false => None,
         };
@@ -1778,9 +1635,9 @@ impl VisitorMut for Friendly {
     }
 
     fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<anyhow::Error> {
-        self.with.pop();
+        self.asks.leave();
         let n = self.orders.pop().flatten();
-        if self.collecting() {
+        if self.asks.collecting() {
             return ControlFlow::Continue(());
         }
         or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| order_positions(q)).and_then(|_| limit_percent_of(q)))
@@ -1818,8 +1675,8 @@ impl VisitorMut for Friendly {
         let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (crate::text::print(r), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
         let cols = match wanted && !from.is_empty() {
             true => {
-                let probe = self.over(format!("SELECT * FROM {from} LIMIT 0"));
-                self.ask(|| if needed { Ask::Columns(probe) } else { Ask::Maybe(probe) }).or_else(|| (!self.collecting()).then(Vec::new))
+                let probe = self.asks.over(format!("SELECT * FROM {from} LIMIT 0"));
+                self.asks.ask(|| if needed { Ask::Columns(probe) } else { Ask::Maybe(probe) }).or_else(|| (!self.asks.collecting()).then(Vec::new))
             }
             false => wanted.then(Vec::new),
         };
@@ -1831,8 +1688,8 @@ impl VisitorMut for Friendly {
                 let probes: Vec<String> = self.froms.iter().map(|f| scope_items(f, &inner)).filter(|i| !i.is_empty()).map(|i| format!("SELECT * FROM {} LIMIT 0", i.join(", "))).collect();
                 let mut outer = Vec::new();
                 for probe in probes {
-                    let probe = self.over(probe);
-                    outer.extend(self.ask(|| Ask::Columns(probe)).unwrap_or_default());
+                    let probe = self.asks.over(probe);
+                    outer.extend(self.asks.ask(|| Ask::Columns(probe)).unwrap_or_default());
                 }
                 outer
             }
@@ -1848,7 +1705,7 @@ impl VisitorMut for Friendly {
         let (cols, names) = (self.selects.pop().flatten(), self.names.pop().unwrap_or_default());
         let outer = self.outer.pop().unwrap_or_default();
         self.froms.pop();
-        if self.collecting() {
+        if self.asks.collecting() {
             return ControlFlow::Continue(());
         }
         // a column of the answer keeps the name it was written as
@@ -1891,41 +1748,41 @@ impl VisitorMut for Friendly {
                             true => "1".to_string(),
                             false => order.iter().map(crate::text::print).collect::<Vec<_>>().join(", "),
                         };
-                        Some(self.over(format!("SELECT DISTINCT {col} FROM {} ORDER BY {order}", crate::text::print(&**table))))
+                        Some(self.asks.over(format!("SELECT DISTINCT {col} FROM {} ORDER BY {order}", crate::text::print(&**table))))
                     }
-                    PivotValueSource::Subquery(q) => Some(self.over(crate::text::print(&**q))),
+                    PivotValueSource::Subquery(q) => Some(self.asks.over(crate::text::print(&**q))),
                 };
                 let values = match dynamic {
-                    Some(q) => self.ask(|| Ask::Values(q)),
+                    Some(q) => self.asks.ask(|| Ask::Values(q)),
                     None => None,
                 };
-                if self.collecting() {
+                if self.asks.collecting() {
                     return ControlFlow::Continue(());
                 }
                 or_break(pivot(t, values).map(|p| *t = p))
             }
             TableFactor::Unpivot { columns, table, .. } => {
-                let probe = columns.iter().any(|c| columns_call(&c.expr).is_some()).then(|| self.over(format!("SELECT * FROM {} LIMIT 0", crate::text::print(&**table))));
-                let cols = probe.and_then(|p| self.ask(|| Ask::Columns(p)));
-                if self.collecting() {
+                let probe = columns.iter().any(|c| columns_call(&c.expr).is_some()).then(|| self.asks.over(format!("SELECT * FROM {} LIMIT 0", crate::text::print(&**table))));
+                let cols = probe.and_then(|p| self.asks.ask(|| Ask::Columns(p)));
+                if self.asks.collecting() {
                     return ControlFlow::Continue(());
                 }
                 or_break(unpivot(t, cols).map(|u| *t = u))
             }
-            TableFactor::Table { sample: Some(_), .. } if !self.collecting() => or_break(table_sample(t)),
+            TableFactor::Table { sample: Some(_), .. } if !self.asks.collecting() => or_break(table_sample(t)),
             _ => ControlFlow::Continue(()),
         }
     }
 
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<anyhow::Error> {
-        if self.collecting() || self.matching && matches!(e, Expr::Function(f) if NAVIGATIONS.contains(&function_name(f).as_str())) {
+        if self.asks.collecting() || self.matching && matches!(e, Expr::Function(f) if NAVIGATIONS.contains(&function_name(f).as_str())) {
             return ControlFlow::Continue(());
         }
         or_break(expression(e))
     }
 
     fn post_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<anyhow::Error> {
-        if self.collecting() {
+        if self.asks.collecting() {
             return ControlFlow::Continue(());
         }
         if let Err(e) = no_positional_join_in_writes(s) {
@@ -2253,7 +2110,7 @@ struct Reads<'a> {
 }
 
 /// A lambda's parameters' names, in lower case.
-fn lambda_params(l: &LambdaFunction) -> Vec<String> {
+pub(crate) fn lambda_params(l: &LambdaFunction) -> Vec<String> {
     let ps: Vec<&LambdaFunctionParameter> = match &l.params {
         OneOrManyWithParens::One(p) => vec![p],
         OneOrManyWithParens::Many(ps) => ps.iter().collect(),
@@ -2406,21 +2263,6 @@ fn visible(t: &TableFactor) -> Option<String> {
         TableFactor::Table { name, .. } => name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone()),
         _ => None,
     }
-}
-
-/// `(a, b) IN (SELECT …)` as `EXISTS (SELECT 1 FROM (SELECT …) AS __in(__c1, __c2) WHERE __in.__c1 =
-/// a AND __in.__c2 = b)`. A NULL comparison drops the row in a WHERE, as the IN's NULL did; elsewhere
-/// the EXISTS is false where the IN would be NULL. NOT IN is refused: a NULL in the subquery changes
-/// its answer, which NOT EXISTS doesn't keep.
-fn row_in(e: &Expr) -> Result<Option<String>> {
-    let Expr::InSubquery { expr: left, subquery, negated } = e else { return Ok(None) };
-    let Expr::Tuple(items) = left.as_ref() else { return Ok(None) };
-    if *negated {
-        return Err(crate::codes::coded("0A000", format!("({}) NOT IN (subquery): a NULL in the subquery changes NOT IN's answer, and NOT EXISTS doesn't keep that: write NOT EXISTS (SELECT 1 … WHERE …) with what a NULL means for you", items.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))));
-    }
-    let cols: Vec<String> = (1..=items.len()).map(|i| format!("__c{i}")).collect();
-    let same: Vec<String> = items.iter().zip(&cols).map(|(a, c)| format!("__in.{c} = {}", Printed(a))).collect();
-    Ok(Some(format!("EXISTS (SELECT 1 FROM ({}) AS __in({}) WHERE {})", crate::text::print(&**subquery), cols.join(", "), same.join(" AND "))))
 }
 
 /// DuckDB's names for types Pondra has under another name (each DuckDB's own alias: DATETIME is TIMESTAMP, …), by their
@@ -2762,7 +2604,7 @@ fn made_here(stmts: &[Statement], lake: &str) -> BTreeSet<String> {
 }
 
 /// A stored view's or function's text, kept as it was written: it is rewritten where it is read.
-fn kept_text(s: &Statement) -> bool { matches!(s, Statement::CreateMacro { .. } | Statement::CreateView(CreateView { materialized: false, .. })) }
+pub(crate) fn kept_text(s: &Statement) -> bool { matches!(s, Statement::CreateMacro { .. } | Statement::CreateView(CreateView { materialized: false, .. })) }
 
 /// A name of more parts called (not Pondra's own, Postgres's catalogs' or BigQuery's `SAFE.`), or a call after a dot in
 /// an access (`'abc'.length()`, `x.lower().upper()`): `methods`' to read.
@@ -3270,10 +3112,75 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     }))
 }
 
+/// `x op ANY(list)` and `x op ALL(list)` over a list as `pondra_any(x, list, op)` and `pondra_all(x, list, op)` (`any_of`), and `x
+/// LIKE ANY (…)`, whose patterns are a list too: an array, or written one after another as Snowflake's. None over a
+/// subquery's rows, which DataFusion plans, and for an operator it refuses by name.
+fn over_a_list(e: &Expr) -> Option<Expr> {
+    use datafusion::sql::sqlparser::ast::Array;
+    let rows = |list: &Expr| {
+        let mut list = list;
+        while let Expr::Nested(inner) = list {
+            list = inner;
+        }
+        matches!(list, Expr::Subquery(_))
+    };
+    let call = |name: &str, x: &Expr, list: Expr, op: &str| templated(&format!("{name}($_1, $_2, '{op}')"), &[x.clone(), list]);
+    match e {
+        Expr::AnyOp { left, compare_op, right, .. } | Expr::AllOp { left, compare_op, right } if !rows(right) => {
+            use BinaryOperator as B;
+            let op = match compare_op {
+                B::Eq => "=",
+                B::NotEq => "<>",
+                B::Lt => "<",
+                B::LtEq => "<=",
+                B::Gt => ">",
+                B::GtEq => ">=",
+                _ => return None,
+            };
+            Some(call(if matches!(e, Expr::AnyOp { .. }) { "pondra_any" } else { "pondra_all" }, left, (**right).clone(), op))
+        }
+        Expr::Like { any, negated, expr, pattern, escape_char: None } | Expr::ILike { any, negated, expr, pattern, escape_char: None } if !rows(pattern) => {
+            // (the parser knows LIKE ANY; `ALL (…)` and `SOME (…)` it reads as calls)
+            let (name, mut patterns) = match &**pattern {
+                Expr::Tuple(many) if *any => ("pondra_any", many.clone()),
+                Expr::Nested(one) if *any => ("pondra_any", vec![(**one).clone()]),
+                list if *any => ("pondra_any", vec![list.clone()]),
+                Expr::Function(f) if function_name(f) == "all" => ("pondra_all", args(f).into_iter().cloned().collect()),
+                Expr::Function(f) if function_name(f) == "some" => ("pondra_any", args(f).into_iter().cloned().collect()),
+                _ => return None,
+            };
+            if patterns.iter().any(rows) {
+                return None;
+            }
+            // (one text is a pattern, unless it is an array's text: `LIKE ANY ('{a%,b%}')`)
+            let text = |e: &Expr| matches!(e, Expr::Value(v) if !matches!(&v.value, Value::SingleQuotedString(s) if s.starts_with('{')));
+            let list = if patterns.len() == 1 && !text(&patterns[0]) { patterns.swap_remove(0) } else { Expr::Array(Array { elem: patterns, named: true }) };
+            let word = if matches!(e, Expr::Like { .. }) { "like" } else { "ilike" };
+            Some(call(name, expr, list, &if *negated { format!("not {word}") } else { word.into() }))
+        }
+        _ => None,
+    }
+}
+
 /// One expression's own forms.
 fn expression(e: &mut Expr) -> Result<()> {
+    // (`x = ANY(list)`, `x <> ALL(list)`, `x LIKE ANY (…)`: `any_of`)
+    if let Some(call) = over_a_list(e) {
+        *e = call;
+        return Ok(());
+    }
     if let Expr::Like { pattern, escape_char, .. } | Expr::ILike { pattern, escape_char, .. } = e {
         return like_escape(pattern, escape_char);
+    }
+    // (`ok IS DISTINCT FROM 'yes'`: the text is no NULL, so it is `(ok = 'yes') IS NOT TRUE`, and `quoted` reads the text)
+    let unlike = matches!(e, Expr::IsDistinctFrom(..));
+    if let Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) = e {
+        let text = |e: &Expr| matches!(e, Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_), .. }));
+        if text(a) != text(b) {
+            let form = if unlike { "($_1 = $_2) IS NOT TRUE" } else { "($_1 = $_2) IS TRUE" };
+            *e = Expr::Nested(Box::new(templated(form, &[(**a).clone(), (**b).clone()])));
+            return Ok(());
+        }
     }
     // (SQL Server's `@@version`, which generic reads as a name: Pondra's version(); another `@@x` refused by name)
     if let Expr::Identifier(Ident { value, quote_style: None, .. }) = e {
@@ -3287,6 +3194,15 @@ fn expression(e: &mut Expr) -> Result<()> {
     if let Expr::UnaryOp { op: UnaryOperator::BitwiseNot, expr } = e {
         *e = templated("pondra_bit_not($_1)", &[(**expr).clone()]);
         return Ok(());
+    }
+    // (DataFusion's planner puts the sign in the text, so `-INTERVAL '1 day 2 hours'` lost it past the first field: in
+    // parentheses it is negated whole, as every database has it)
+    if let Expr::UnaryOp { op: UnaryOperator::Minus, expr } = e {
+        if matches!(&**expr, Expr::Interval(_)) {
+            let interval = std::mem::replace(&mut **expr, Expr::value(Value::Null));
+            **expr = Expr::Nested(Box::new(interval));
+            return Ok(());
+        }
     }
     // (`x AT TIME ZONE z`, which DataFusion plans as a cast to x's zone and not as Postgres answers: `pondra_at_time_zone(x, z)`)
     if let Expr::AtTimeZone { timestamp, time_zone } = e {
@@ -3309,10 +3225,6 @@ fn expression(e: &mut Expr) -> Result<()> {
     }
     if let Some(text) = typed_literal(e)? {
         *e = grouped(expr(&text)?); // (a literal in Postgres's spelling, as the expression DataFusion reads)
-        return Ok(());
-    }
-    if let Some(text) = row_in(e)? {
-        *e = grouped(expr(&text)?);
         return Ok(());
     }
     if let Some(text) = json_arrow(e)? {
@@ -4218,6 +4130,9 @@ fn positional(s: &Select) -> bool {
         || crate::walk::visit_expressions(&s.group_by, |e| if position(e).is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
+/// Does a select name columns by the place its FROM has them in: `COLUMNS(…)`, `#n`?
+pub(crate) fn by_place(s: &Select) -> bool { has_columns(s) || positional(s) }
+
 /// Each `#n` of a select's list, WHERE and GROUP BY (not of its subqueries, whose FROMs are their own) as its FROM's n-th
 /// column, named as it is (DuckDB 2.0: `SELECT #2, count(*) FROM t GROUP BY #2` groups by the second column, 12-06 audit L12).
 fn positions(s: &mut Select, cols: &[Column]) -> Result<()> {
@@ -4375,40 +4290,52 @@ fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
                 continue;
             }
         };
-        let to: HashMap<String, Ident> = match &o.opt_rename {
-            Some(RenameSelectItem::Single(r)) => [(r.ident.value.to_lowercase(), r.alias.clone())].into(),
-            Some(RenameSelectItem::Multiple(rs)) => rs.iter().map(|r| (r.ident.value.to_lowercase(), r.alias.clone())).collect(),
-            None => HashMap::new(),
-        };
-        let mut gone: HashSet<String> = HashSet::new();
-        match &o.opt_exclude {
-            Some(ExcludeSelectItem::Single(n)) => {
-                gone.insert(n.to_string().to_lowercase());
-            }
-            Some(ExcludeSelectItem::Multiple(ns)) => gone.extend(ns.iter().map(|n| n.to_string().to_lowercase())),
-            None => {}
-        }
-        if let Some(e) = &o.opt_except {
-            gone.extend(std::iter::once(&e.first_element).chain(&e.additional_elements).map(|i| i.value.to_lowercase()));
-        }
-        let replaced: HashMap<String, &Expr> = o.opt_replace.iter().flat_map(|r| r.items.iter().map(|i| (i.column_name.value.to_lowercase(), &i.expr))).collect();
+        let mut given = Vec::new();
         for c in cols.iter().filter(|c| of.as_ref().is_none_or(|t| c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t)))) {
-            let key = c.name.to_lowercase();
-            if gone.contains(&key) {
-                continue;
-            }
-            let value = match replaced.get(&key) {
-                Some(e) => (*e).clone(),
-                None => expr(&match &of {
-                    Some(t) => format!("{}.{}", name(t), name(&c.name)),
-                    None => reference(c, cols),
-                })?,
+            let value = match &of {
+                Some(t) => format!("{}.{}", name(t), name(&c.name)),
+                None => reference(c, cols),
             };
-            out.push(SelectItem::ExprWithAlias { expr: value, alias: to.get(&key).cloned().unwrap_or_else(|| Ident::with_quote('"', &c.name)) });
+            given.push((c.name.clone(), expr(&value)?));
         }
+        out.extend(star(o, given)?);
     }
     s.projection = out;
     Ok(())
+}
+
+/// The items `*` stands for, with what is written after it (EXCLUDE, EXCEPT, REPLACE, RENAME): `cols`, each its name and
+/// what it is, in their order, under their names.
+pub(crate) fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, Expr)>) -> Result<Vec<SelectItem>> {
+    if o.opt_ilike.is_some() || o.opt_alias.is_some() {
+        bail!(crate::codes::coded("0A000", format!("*{o} isn't supported here; name the columns")));
+    }
+    let to: HashMap<String, Ident> = match &o.opt_rename {
+        Some(RenameSelectItem::Single(r)) => [(r.ident.value.to_lowercase(), r.alias.clone())].into(),
+        Some(RenameSelectItem::Multiple(rs)) => rs.iter().map(|r| (r.ident.value.to_lowercase(), r.alias.clone())).collect(),
+        None => HashMap::new(),
+    };
+    let out = match &o.opt_exclude {
+        Some(ExcludeSelectItem::Single(n)) => std::slice::from_ref(n),
+        Some(ExcludeSelectItem::Multiple(ns)) => ns,
+        None => &[],
+    };
+    let mut gone: HashSet<String> = HashSet::new();
+    for n in out {
+        match n.0.as_slice() {
+            [p] => gone.extend(p.as_ident().map(|i| i.value.to_lowercase())),
+            _ => bail!(crate::codes::coded("0A000", format!("EXCLUDE ({n}) isn't supported here; name the columns"))), // (one table's column of two of that name)
+        }
+    }
+    if let Some(e) = &o.opt_except {
+        gone.extend(std::iter::once(&e.first_element).chain(&e.additional_elements).map(|i| i.value.to_lowercase()));
+    }
+    let replaced: HashMap<String, &Expr> = o.opt_replace.iter().flat_map(|r| r.items.iter().map(|i| (i.column_name.value.to_lowercase(), &i.expr))).collect();
+    let kept = cols.into_iter().filter(|(name, _)| !gone.contains(&name.to_lowercase()));
+    Ok(kept.map(|(name, is)| {
+        let key = name.to_lowercase();
+        SelectItem::ExprWithAlias { expr: replaced.get(&key).map_or(is, |e| (*e).clone()), alias: to.get(&key).cloned().unwrap_or_else(|| Ident::with_quote('"', name)) }
+    }).collect())
 }
 
 /// The select's aliases its WHERE names (DuckDB lets a WHERE use them): alias → expression,
@@ -4504,7 +4431,7 @@ fn lateral(s: &mut Select, cols: &[Column]) {
             _ => continue,
         };
         if !named.is_empty() {
-            Put::put(&named, e, 0);
+            put(&named, e);
         }
         if let SelectItem::ExprWithAlias { expr, alias } = item {
             if !cols.iter().any(|c| c.name.eq_ignore_ascii_case(&alias.value)) {
@@ -4521,29 +4448,37 @@ fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
         return Ok(());
     }
     if let Some(w) = &mut s.selection {
-        Put::put(&used, w, 0);
+        put(&used, w);
     }
     Ok(())
 }
 
-/// Each alias of `named` read in an expression of the select's own (`lateral`, `with_aliases`): the alias's expression in
-/// place of each unquoted name of it, not in a subquery (`depth`), nor where a higher-order function's lambda names it
-/// (`list_reduce(l, (a, b) -> a + b) AS a, … AS b`: its `a` and `b` are the lambda's). `held` counts the higher-order
-/// calls the walk is in, whose arguments were done as it reached them.
-struct Put<'a> {
-    named: &'a HashMap<String, Expr>,
-    depth: usize,
-    held: usize,
+/// Each unquoted name of an alias in `named` read in an expression of the select's own (`lateral`, `with_aliases`) as the
+/// alias's expression.
+fn put(named: &HashMap<String, Expr>, e: &mut Expr) {
+    read_as(e, &|i| named.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()).map(|x| Expr::Nested(Box::new(x.clone()))));
 }
 
-impl Put<'_> {
-    fn put(named: &HashMap<String, Expr>, e: &mut Expr, depth: usize) { let _ = crate::walk::visit_mut(e, &mut Put { named, depth, held: 0 }); }
+/// Each name read alone in `node` that `is` knows, as what it is: not in a subquery, nor where a higher-order function's
+/// lambda names it (`list_reduce(l, (a, b) -> a + b) AS a, … AS b`: its `a` and `b` are the lambda's). Whether any was.
+pub(crate) fn read_as(node: &mut impl VisitMut, is: &dyn Fn(&Ident) -> Option<Expr>) -> bool {
+    let mut names = ReadAs { is, depth: 0, held: 0, any: false };
+    let _ = crate::walk::visit_mut(node, &mut names);
+    names.any
+}
+
+/// `read_as`'s walk. `held` counts the higher-order calls it is in, whose arguments were done as it reached them.
+struct ReadAs<'a> {
+    is: &'a dyn Fn(&Ident) -> Option<Expr>,
+    depth: usize,
+    held: usize,
+    any: bool,
 }
 
 /// Whether `e` is a higher-order function's call (`HIGHER`).
 fn higher(e: &Expr) -> bool { matches!(e, Expr::Function(f) if HIGHER.contains(&function_name(f).as_str())) }
 
-impl VisitorMut for Put<'_> {
+impl VisitorMut for ReadAs<'_> {
     type Break = ();
     fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
         self.depth += 1;
@@ -4557,17 +4492,16 @@ impl VisitorMut for Put<'_> {
         if !higher(e) {
             return ControlFlow::Continue(());
         }
-        if let (0, Expr::Function(f)) = (self.held, &mut *e) {
+        if let (0, 0, Expr::Function(f)) = (self.depth, self.held, &mut *e) {
             if let FunctionArguments::List(l) = &mut f.args {
                 for (k, a) in l.args.iter_mut().enumerate() {
                     let (FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(x), .. }) = a else { continue };
-                    let bound: Vec<String> = match (k > 0).then(|| lambda(x)).flatten() {
-                        Some(Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::One(p), .. })) => vec![p.name.value.to_lowercase()],
-                        Some(Expr::Lambda(LambdaFunction { params: OneOrManyWithParens::Many(ps), .. })) => ps.iter().map(|p| p.name.value.to_lowercase()).collect(),
+                    // (its lambda may still be written as JSON's arrow)
+                    let own = match (k > 0).then(|| lambda(x)).flatten().as_ref().unwrap_or(x) {
+                        Expr::Lambda(l) => lambda_params(l),
                         _ => vec![],
                     };
-                    let free: HashMap<String, Expr> = self.named.iter().filter(|(n, _)| !bound.contains(n)).map(|(n, x)| (n.clone(), x.clone())).collect();
-                    Put::put(&free, x, self.depth);
+                    self.any |= read_as(x, &|i| if own.contains(&i.value.to_lowercase()) { None } else { (self.is)(i) });
                 }
             }
         }
@@ -4578,8 +4512,8 @@ impl VisitorMut for Put<'_> {
         if higher(e) {
             self.held -= 1;
         } else if let (0, 0, Expr::Identifier(i)) = (self.depth, self.held, &*e) {
-            if let Some(x) = self.named.get(&i.value.to_lowercase()).filter(|_| i.quote_style.is_none()) {
-                *e = Expr::Nested(Box::new(x.clone()));
+            if let Some(x) = (self.is)(i) {
+                (*e, self.any) = (x, true);
             }
         }
         ControlFlow::Continue(())
@@ -4632,10 +4566,10 @@ pub async fn show_columns<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -
 }
 
 /// The columns DESCRIBE and SHOW COLUMNS name for `from` (a table's name, a quoted file name or a query in parentheses), in
-/// order, each its asker may read (`showing`): its name, its one name (a table's column by the type it was declared as
+/// order, each its asker may read (`asks::showing`): its name, its one name (a table's column by the type it was declared as
 /// where its Arrow type doesn't say it, `Host::declared`, from the catalog; else `type_names::name`) and whether it takes a NULL.
 async fn described_columns<H: crate::front::Host + ?Sized>(host: &H, from: &str) -> Result<Vec<(String, String, bool)>> {
-    let cols = SHOWING.scope((), Box::pin(answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0"))))).await?; // (the columns its asker may read: `showing`)
+    let cols = crate::asks::shown(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0"))).await?; // (the columns its asker may read: `asks::showing`)
     let declared = match from.starts_with(['(', '\'']) {
         true => Default::default(),
         false => host.declared(&crate::text::object_of(from)).await,
@@ -4671,7 +4605,7 @@ pub async fn by_name<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Res
     });
     let Some(m) = BY_NAME.captures(sql) else { return Ok(None) };
     let (into, rows) = (&m[1], &m[2]);
-    let cols = Box::pin(answer(host, Ask::Columns(format!("SELECT * FROM ({rows}) AS __by_name LIMIT 0")))).await?;
+    let cols = Box::pin(crate::asks::answer(host, Ask::Columns(format!("SELECT * FROM ({rows}) AS __by_name LIMIT 0")))).await?;
     ensure!(!cols.is_empty(), "INSERT … BY NAME: the query has no columns to match by name");
     Ok(Some(format!("{into} ({}) {rows}", cols.iter().map(|c| name(&c.name)).collect::<Vec<_>>().join(", "))))
 }
@@ -4689,7 +4623,7 @@ pub async fn summarize<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> R
         true => format!("({what}) AS __summarized"),
         false => what.to_string(),
     };
-    let cols = Box::pin(answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0")))).await?;
+    let cols = Box::pin(crate::asks::answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0")))).await?;
     ensure!(!cols.is_empty(), "SUMMARIZE: no columns");
     let list = |f: &dyn Fn(&Column) -> String| format!("[{}]", cols.iter().map(f).collect::<Vec<_>>().join(", "));
     let c = |col: &Column| name(&col.name);
@@ -5259,7 +5193,7 @@ mod tests {
     /// EMIT FINAL view keeps here (#1968's CI: written last_value, the matches' query nested one in another).
     #[test]
     fn a_pattern_clauses_own_calls_keep_their_names() {
-        let mut f = Friendly { asks: Asks::Apply(VecDeque::new()), with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new(), froms: Vec::new(), outer: Vec::new(), matching: false };
+        let mut f = Friendly { asks: Asks::answered(vec![]), ..Default::default() };
         let clause = "t MATCH_RECOGNIZE(PARTITION BY k ORDER BY ts MEASURES FIRST(a.x) AS f, LAST(b.x) AS l PATTERN (a b+) DEFINE b AS b.x > PREV(b.x))";
         let mut stmts = crate::parsed::read(&format!("SELECT last(m.f), first(m.l) FROM {clause} AS m")).unwrap();
         assert!(crate::walk::visit_mut(&mut stmts[0], &mut f).is_continue());
@@ -5269,10 +5203,10 @@ mod tests {
     /// A literal holding `''` keeps its value through a TABLESAMPLE, a USING SAMPLE over one relation, a dynamic PIVOT's
     /// values query and a CTE's probe (12-15 audit, M2's class: each printed a parsed tree with sqlparser's Display and
     /// parsed it again, which lost a quote). With no host to answer, the sample is the tree's visit alone, and the probes
-    /// are collected (`Asks::Collect`) as `rewrite` collects them before it answers.
+    /// are collected (`Asks`) as `rewrite` collects them before it answers.
     #[test]
     fn a_literal_holding_two_quotes_keeps_them_through_a_sample_a_dynamic_pivot_and_a_ctes_probe() {
-        let friendly = |asks: Asks| Friendly { asks, with: Vec::new(), orders: Vec::new(), selects: Vec::new(), names: Vec::new(), froms: Vec::new(), outer: Vec::new(), matching: false };
+        let friendly = |asks: Asks| Friendly { asks, ..Default::default() };
         let visit = |sql: &str, f: &mut Friendly| {
             let mut stmts = crate::parsed::read(sql).unwrap();
             for s in stmts.iter_mut() {
@@ -5284,16 +5218,13 @@ mod tests {
         };
         // (the sample's own text, and the statement's: `USING SAMPLE` over a subquery writes that subquery's text again)
         for sql in ["SELECT * FROM t AS a TABLESAMPLE 10 PERCENT WHERE a.s = 'x''''y'", "SELECT * FROM (SELECT * FROM t WHERE s = 'x''''y') AS a USING SAMPLE 2 ROWS"] {
-            let out = crate::text::print(&visit(sql, &mut friendly(Asks::Apply(VecDeque::new())))[0]);
+            let out = crate::text::print(&visit(sql, &mut friendly(Asks::answered(vec![])))[0]);
             assert!(out.contains("'x''''y'"), "{sql} is {out}");
         }
         // (a dynamic PIVOT's values query, and a CTE's probe that names the CTE: the probes are what `over` writes)
-        let mut collect = friendly(Asks::Collect(Vec::new()));
+        let mut collect = friendly(Asks::default());
         visit("WITH c AS (SELECT * FROM t WHERE s = 'x''''y') SELECT * FROM c PIVOT (sum(v) FOR k IN (ANY ORDER BY k))", &mut collect);
-        let Asks::Collect(asks) = collect.asks else { unreachable!() };
-        let probes: Vec<String> = asks.into_iter().map(|a| match a {
-            Ask::Values(q) | Ask::Columns(q) | Ask::Maybe(q) => q,
-        }).collect();
+        let probes = collect.asks.asked();
         assert!(probes.iter().any(|q| q.contains("WITH c AS") && q.contains("'x''''y'")), "{probes:?}");
     }
 
@@ -5408,7 +5339,7 @@ mod tests {
         assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
         // (DuckDB's names: their answers are in `tests/forms/duck_names.slt`)
         assert_eq!(call("editdist3(a, b)").unwrap(), "levenshtein(a, b)");
-        assert_eq!(call("list_unique(l)").unwrap(), "CAST(cardinality(array_filter(array_distinct(l), __v -> __v IS NOT NULL)) AS BIGINT UNSIGNED)");
+        assert_eq!(call("list_unique(l)").unwrap(), "CAST(array_length(array_filter(array_distinct(l), __v -> __v IS NOT NULL)) AS BIGINT UNSIGNED)");
         assert_eq!(call("list_reverse_sort(l)").unwrap(), "array_sort(l, 'DESC', 'NULLS LAST')");
         assert_eq!(call("not_like_escape(s, 'a$%c', '$')").unwrap(), "(s NOT LIKE 'a\\%c')");
         assert_eq!(call("like_escape(s, 'a$$\\b', '$')").unwrap(), "(s LIKE 'a\\$\\\\b')"); // (the escape escaped, a backslash doubled)
@@ -5458,7 +5389,7 @@ mod tests {
         assert_eq!(call("list_aggregate(l, 'max')").unwrap(), "array_max(l)");
         assert_eq!(call("list_aggregate(l, 'median')").unwrap(), "list_median(l)");
         assert_eq!(call("list_last(l)").unwrap(), "array_element(l, -1)");
-        assert_eq!(call("list_string_agg(l)").unwrap(), "CASE WHEN cardinality(array_filter(l, __v -> __v IS NOT NULL)) > 0 THEN array_to_string(l, ',') END");
+        assert_eq!(call("list_string_agg(l)").unwrap(), "CASE WHEN array_length(array_filter(l, __v -> __v IS NOT NULL)) > 0 THEN array_to_string(l, ',') END");
         assert_eq!(crate::codes::of(&call("list_aggregate(l, 'nosuch')").unwrap_err()), "42883");
         assert!(wanted("SELECT l[:2] FROM t") && wanted("SELECT l[2:] FROM t") && wanted("SELECT time_bucket(i, ts) FROM t") && wanted("SELECT fsum(x) FROM t"));
         // (`s.*` of a STRUCT column: a qualifier that names no table of the FROM)

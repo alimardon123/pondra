@@ -22,10 +22,10 @@ const AGGREGATES: &str = "count sum min max avg median stddev stddev_pop stddev_
     bool_and bool_or corr covar_pop covar_samp any_value count_distinct";
 
 /// Whether a function is one of the `AGGREGATES`.
-pub fn aggregate(name: &ast::ObjectName) -> bool {
-    let name = text::object(name);
-    AGGREGATES.split_whitespace().any(|w| w == name)
-}
+pub fn aggregate(name: &ast::ObjectName) -> bool { is_aggregate(&text::object(name)) }
+
+/// The same of a name in lower case.
+pub fn is_aggregate(name: &str) -> bool { AGGREGATES.split_whitespace().any(|w| w == name) }
 
 // The definition: a view's SELECT, split into its dimensions and its measures.
 

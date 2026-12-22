@@ -16,10 +16,11 @@ use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
+use pondra_base::columnar;
 use std::sync::Arc;
 
 /// The functions whose second argument (index 1) is a pattern.
-const PATTERN_AT_1: &[&str] = &["regexp_like", "regexp_match", "regexp_replace", "regexp_count", "regexp_instr", "regexp_extract_all", "regexp_split_to_array", "string_split_regex", "pondra_substring"];
+const PATTERN_AT_1: &[&str] = &["regexp_like", "regexp_match", "regexp_replace", "regexp_count", "regexp_instr", "regexp_substr", "regexp_extract_all", "regexp_split_to_array", "string_split_regex", "pondra_substring"];
 
 /// `pondra_substring(x, p)`: Postgres's `substring(x FROM p)` with a text `p`, a regular expression (engine.rs's
 /// `plan_substring` plans to it, and `engine::own` registers it): the text of the first match's first group, or of the whole
@@ -46,25 +47,27 @@ impl ScalarUDFImpl for Substring {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let (cols, one_row) = crate::duck_text::columns(&args, &[DataType::Utf8, DataType::Utf8])?;
-        let (s, p) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
-        let mut out = StringBuilder::with_capacity(s.len(), 0);
-        let mut compiled: Option<(&str, regex::Regex)> = None; // (the last row's pattern, kept for rows that share it)
-        for i in 0..s.len() {
-            if s.is_null(i) || p.is_null(i) {
-                out.append_null();
-                continue;
+        columnar::answered(args, |args| {
+            let cols = crate::duck_text::columns(&args, &[DataType::Utf8, DataType::Utf8])?;
+            let (s, p) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
+            let mut out = StringBuilder::with_capacity(s.len(), 0);
+            let mut compiled: Option<(&str, regex::Regex)> = None; // (the last row's pattern, kept for rows that share it)
+            for i in 0..s.len() {
+                if s.is_null(i) || p.is_null(i) {
+                    out.append_null();
+                    continue;
+                }
+                let pattern = p.value(i);
+                let re = match compiled.take() {
+                    Some((at, re)) if at == pattern => re,
+                    _ => regex::Regex::new(pattern).map_err(|e| crate::codes::for_datafusion(crate::codes::coded("2201B", format!("invalid regular expression: {e}"))))?,
+                };
+                let group = usize::from(re.captures_len() > 1); // (group 1 where there is one, else the whole match)
+                out.append_option(re.captures(s.value(i)).and_then(|c| c.get(group)).map(|m| m.as_str()));
+                compiled = Some((pattern, re));
             }
-            let pattern = p.value(i);
-            let re = match compiled.take() {
-                Some((at, re)) if at == pattern => re,
-                _ => regex::Regex::new(pattern).map_err(|e| crate::codes::for_datafusion(crate::codes::coded("2201B", format!("invalid regular expression: {e}"))))?,
-            };
-            let group = usize::from(re.captures_len() > 1); // (group 1 where there is one, else the whole match)
-            out.append_option(re.captures(s.value(i)).and_then(|c| c.get(group)).map(|m| m.as_str()));
-            compiled = Some((pattern, re));
-        }
-        crate::duck_text::answer(Arc::new(out.finish()), one_row)
+            Ok(Arc::new(out.finish()))
+        })
     }
 }
 

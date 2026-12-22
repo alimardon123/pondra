@@ -8,7 +8,7 @@
 use crate::pg_json::is_text;
 use crate::{pg_formats, pg_text};
 use datafusion::arrow::array::builder::{ListBuilder, StringBuilder};
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array, StringArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, TimeUnit};
 use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
@@ -16,7 +16,7 @@ use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::MemTable;
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast;
 use std::ops::ControlFlow;
@@ -24,93 +24,35 @@ use std::sync::Arc;
 
 // ---------------------------------------------------------------- the builder
 // (how a function meets DataFusion: every Postgres function the core registers is made with these)
+use pondra_base::columnar;
+pub(crate) use pondra_base::columnar::{function, int_arg, text_arg, texts_out};
 
 /// The field metadata that marks an answer's column with its Postgres type (`uuid`, `json`, `jsonb`): the port reads it, other
 /// doors pass it by. The column types section's (`column_types::MARK`).
 pub use crate::column_types::MARK;
 
-type Body = dyn Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync;
-
-/// A function Postgres's catalog queries call, any arguments; `returns` from the arguments' types.
-struct PgFn {
-    name: &'static str,
-    signature: Signature,
-    returns: fn(&[DataType]) -> DataType,
-    body: Arc<Body>,
-    marks: Option<&'static str>, // the Postgres type its answers' column is marked with (`MARK`): "json"
-    follows: bool, // (no fixed mark: the answers are JSON when the first argument is, as `->` is)
-}
-
-impl std::fmt::Debug for PgFn {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "PgFn({})", self.name) }
-}
-impl PartialEq for PgFn {
-    fn eq(&self, o: &Self) -> bool { self.name == o.name }
-}
-impl Eq for PgFn {}
-impl std::hash::Hash for PgFn {
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { self.name.hash(h) }
-}
-
-impl ScalarUDFImpl for PgFn {
-    fn name(&self) -> &str { self.name }
-    fn signature(&self) -> &Signature { &self.signature }
-    fn return_type(&self, args: &[DataType]) -> datafusion::error::Result<DataType> { Ok((self.returns)(args)) }
-    // (the mark rides on the field the function returns, so a projection of it keeps it: the port sends json as json)
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> datafusion::error::Result<FieldRef> {
-        let types: Vec<DataType> = args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
-        let field = Field::new(self.name, (self.returns)(&types), true);
-        let mark = match self.marks {
-            Some(mark) => Some(mark.to_string()),
-            None if self.follows => first_json_mark(args.arg_fields),
-            None => None,
-        };
-        Ok(Arc::new(match mark.as_deref().and_then(crate::column_types::named) {
-            Some(t) => crate::column_types::mark(field, t),
-            None => field,
-        }))
-    }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::error::Result<ColumnarValue> {
-        let n = args.number_rows;
-        let arrays = args.args.iter().map(|a| a.to_array(n)).collect::<datafusion::error::Result<Vec<_>>>()?;
-        Ok(ColumnarValue::Array((self.body)(&arrays, n)?))
-    }
-}
-
-/// A function of Postgres's over whole columns: `body` gets every argument as an array of the rows' values.
-pub(crate) fn function(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, body: impl Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    marked(name, signature, returns, None, body)
-}
-
 /// `function`, whose answers are JSON text marked `mark` ("json" or "jsonb"): the column they make is sent as that type.
-pub(crate) fn marked(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, mark: Option<&'static str>, body: impl Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    ScalarUDF::new_from_impl(PgFn { name, signature, returns, body: Arc::new(body), marks: mark, follows: false })
+pub(crate) fn marked(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, mark: Option<&'static str>, body: impl Fn(&[ArrayRef], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
+    // (the mark rides on the field the function returns, so a projection of it keeps it: the port sends json as json)
+    pondra_base::columnar::with_field(name, signature, returns, move |f, _| as_marked(f, mark), body)
 }
 
 /// `function`, whose answers are JSON exactly when its first argument is (`doc -> 'a'` of a JSON column is JSON, of a
 /// text one text, as Postgres has the operator for JSON only): the mark is the first argument's, if it is JSON's.
-pub(crate) fn follows_json(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, body: impl Fn(&[ArrayRef], usize) -> datafusion::error::Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
-    ScalarUDF::new_from_impl(PgFn { name, signature, returns, body: Arc::new(body), marks: None, follows: true })
+pub(crate) fn follows_json(name: &'static str, signature: Signature, returns: fn(&[DataType]) -> DataType, body: impl Fn(&[ArrayRef], usize) -> Result<ArrayRef> + Send + Sync + 'static) -> ScalarUDF {
+    pondra_base::columnar::with_field(name, signature, returns, |f, args| as_marked(f, args.first().and_then(json_mark)), body)
 }
 
-/// The JSON mark of a function's first argument, if it has one (`json` or `jsonb`).
-fn first_json_mark(arg_fields: &[FieldRef]) -> Option<String> {
-    let mark = arg_fields.first()?.metadata().get(MARK)?;
-    matches!(mark.as_str(), "json" | "jsonb").then(|| mark.clone())
+/// A field marked with a Postgres type, where it has one.
+fn as_marked(field: Field, mark: Option<&str>) -> Field {
+    match mark.and_then(crate::column_types::named) {
+        Some(t) => crate::column_types::mark(field, t),
+        None => field,
+    }
 }
 
-/// An argument as text (NULL where it is), whatever string or number type it came as.
-pub(crate) fn text_arg(a: &ArrayRef) -> datafusion::error::Result<Vec<Option<String>>> {
-    let c = datafusion::arrow::compute::cast(a, &DataType::Utf8)?;
-    Ok(c.as_string::<i32>().iter().map(|v| v.map(str::to_string)).collect())
-}
-
-pub(crate) fn int_arg(a: &ArrayRef) -> datafusion::error::Result<Vec<Option<i64>>> {
-    let c = datafusion::arrow::compute::cast(a, &DataType::Int64)?;
-    Ok(c.as_primitive::<datafusion::arrow::datatypes::Int64Type>().iter().collect())
-}
-
-pub(crate) fn texts_out(v: impl IntoIterator<Item = Option<String>>) -> ArrayRef { Arc::new(StringArray::from_iter(v)) }
+/// A field's JSON mark, if it has one (`json` or `jsonb`).
+fn json_mark(f: &FieldRef) -> Option<&str> { f.metadata().get(MARK).map(String::as_str).filter(|m| matches!(*m, "json" | "jsonb")) }
 
 /// Postgres's functions in every session, a page's too, as the `postgres` extension's function set: its JSON (operators
 /// planned ahead of the others, `pg_json::planned`), what its clients send (`format()`, `array_upper()`,
@@ -130,6 +72,7 @@ pub static POSTGRES: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::passes::Passes>().add(crate::pg_casts::placed_pass()); // (a compared placeholder whose value would be read written there)
         r.section_mut::<crate::front::Trees>().add(crate::pg_casts::tree_pass()); // (its casts and JSON set functions in a statement's tree)
         r.section_mut::<crate::casts::CastReaders>().0.push(crate::casts::CastReader { takes: crate::pg_bytea::to_bytes, read: crate::pg_bytea::read }); // (a text cast to a bytea read as Postgres's, or DuckDB's where Postgres refuses it)
+        r.section_mut::<crate::casts::CastReaders>().0.push(crate::casts::CastReader { takes: crate::pg_bytea::may_meet, read: crate::pg_bytea::beside }); // (and a quoted text that meets a bytea)
         #[cfg(feature = "lake")]
         r.section_mut::<crate::statement::Stamps>().add(crate::pg_types::stamp); // (an answer's uuid and json columns named so at every door: `statement::stamp`)
         #[cfg(feature = "lake")]
@@ -160,13 +103,20 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(AsyncScalarUDF::new(Arc::new(Sleep(Signature::any(1, Volatility::Volatile)))).into_scalar_udf());
     for (name, kind) in [("to_char", Kind::Char), ("to_date", Kind::Date), ("to_timestamp", Kind::Timestamp)] {
         if let Ok(inner) = ctx.udf(name) {
-            ctx.register_udf(ScalarUDF::new_from_impl(Templated { inner, kind }));
+            ctx.register_udf(templated(inner, kind));
         }
     }
     // (DataFusion's `to_char` is `date_format` too, and stays so under that name alone: a session built again from this
     // one registers each function under all its names, so left as it was it took `to_char` back in some sessions)
     if let Ok(date_format) = ctx.udf("date_format") {
         ctx.register_udf(crate::duck_lists::alone(date_format, "date_format"));
+    }
+    // (over DataFusion's of the same names, under every alias they had, so a session built again from this one keeps them)
+    let whole = pondra_base::pg_arrays::functions().into_iter().chain(pondra_base::interval_math::functions()).chain(pondra_base::pg_matches::functions()).chain([pondra_base::pg_numbers::to_number()]);
+    for f in whole {
+        let aliases = ctx.udf(f.name()).map(|had| had.aliases().to_vec()).unwrap_or_default();
+        let name = f.name().to_string();
+        ctx.register_udf(crate::duck_lists::with_aliases(Arc::new(f), &name, aliases));
     }
     crate::pg_bytea::register(ctx);
     // (DataFusion's strpos goes by `instr` too, which DuckDB has as a BIGINT of its own: `pg_bytea` registers strpos with
@@ -328,23 +278,38 @@ enum Kind {
 
 /// `to_char(ts, 'YYYY-MM-DD')`, `to_date(text, 'DD Mon YYYY')`, `to_timestamp(text, 'HH24:MI')`: a format
 /// with no `%` is a Postgres template, read as Postgres 16 reads it; one with `%` (chrono's) is DataFusion's,
-/// and so is every other call (`to_timestamp(epoch)`, several formats, a number to `to_char`).
+/// and so is every other call (`to_timestamp(epoch)`, several formats). A number to `to_char` is `pg_numbers::to_char`'s.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Templated {
     inner: Arc<ScalarUDF>,
+    signature: Signature,
     kind: Kind,
+}
+
+/// `inner`, reading Postgres's templates.
+fn templated(inner: Arc<ScalarUDF>, kind: Kind) -> ScalarUDF {
+    let signature = Signature::user_defined(inner.signature().volatility);
+    ScalarUDF::new_from_impl(Templated { inner, signature, kind })
 }
 
 impl ScalarUDFImpl for Templated {
     fn name(&self) -> &str { self.inner.name() }
-    fn signature(&self) -> &Signature { self.inner.signature() }
-    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> { self.inner.coerce_types(types) }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [t, _] if self.kind == Kind::Char && t.is_numeric() => Ok(vec![t.clone(), DataType::Utf8]),
+            _ => crate::duck_lists::coerced(&self.inner, types),
+        }
+    }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
     fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
         let inner = self.inner.inner().with_updated_config(config)?;
-        Some(ScalarUDF::new_from_impl(Templated { inner: Arc::new(inner), kind: self.kind }))
+        Some(templated(Arc::new(inner), self.kind))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if self.kind == Kind::Char && args.args[0].data_type().is_numeric() {
+            return columnar::answered(args, |args| pondra_base::pg_numbers::to_char(&args.args[0].to_array(args.number_rows)?, &args.args[1].to_array(args.number_rows)?));
+        }
         // (Postgres's signatures: `to_char(timestamp, text)`, `to_date(text, text)`, `to_timestamp(text, text)`;
         // a number, or a format that isn't text, is DataFusion's call: `to_timestamp(123.5, name)` ignores
         // its format there, and `to_date(x, 12345)` is refused)

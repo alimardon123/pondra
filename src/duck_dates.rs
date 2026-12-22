@@ -10,6 +10,7 @@ use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Float6
 use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
+use pondra_base::columnar;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -46,14 +47,6 @@ pub fn register(ctx: &SessionContext) {
     for (name, of) in zones {
         ctx.register_udf(ScalarUDF::new_from_impl(Zone { name, of, signature: sig() }));
     }
-}
-
-/// The answer as the call was given: one row for a scalar, an array otherwise.
-fn answer(out: ArrayRef, scalar: bool) -> Result<ColumnarValue> {
-    Ok(match scalar {
-        true => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-        false => ColumnarValue::Array(out),
-    })
 }
 
 /// DuckDB's date part `name` of a date, a timestamp or an interval (a time for the sub-second parts), a BIGINT. `part` is None
@@ -99,39 +92,40 @@ impl ScalarUDFImpl for Part {
         Err(crate::codes::for_datafusion(crate::codes::coded("42883", format!("{} takes {takes}, not {t}", self.name))))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
-        let array = x.to_array(args.number_rows)?;
-        let kernel = |p: DatePart| -> Result<Int64Array> { Ok(date_part(&array, p)?.as_primitive::<Int32Type>().unary::<_, Int64Type>(i64::from)) };
-        let out: Int64Array = match (self.part, array.data_type()) {
-            (_, DataType::Null) => Int64Array::new_null(array.len()),
-            (None, _) => kernel(DatePart::Year)?.unary(|y| (y > 0) as i64),
-            (Some(DatePart::Year), t) if self.years > 1 => {
-                let (per, counted) = (self.years, self.years > 10 && !matches!(t, DataType::Interval(_)));
-                kernel(DatePart::Year)?.unary(|y| match (counted, y > 0) {
-                    (false, _) => y / per,
-                    (true, true) => (y - 1) / per + 1,
-                    (true, false) => y / per - 1,
-                })
-            }
-            // An interval's quarter is its months' quarter, 14 months being two months into a year.
-            (Some(DatePart::Quarter), DataType::Interval(_)) => kernel(DatePart::Month)?.unary(|m| m / 3 + 1),
-            (Some(p @ (DatePart::Millisecond | DatePart::Microsecond | DatePart::Nanosecond)), DataType::Timestamp(..) | DataType::Time64(_)) => {
-                let scale = match p {
-                    DatePart::Millisecond => 1_000,
-                    DatePart::Microsecond => 1_000_000,
-                    _ => 1_000_000_000,
-                };
-                let (sub, secs) = (kernel(p)?, kernel(DatePart::Second)?);
-                sub.iter().zip(secs.iter()).map(|(s, w)| s.zip(w).map(|(s, w)| s + w * scale)).collect()
-            }
-            // (the kernel's nanoseconds within the minute are an i32, which two seconds overflow: read from the interval here)
-            (Some(DatePart::Nanosecond), DataType::Interval(_)) => cast(&array, &DataType::Interval(IntervalUnit::MonthDayNano))?
-                .as_primitive::<IntervalMonthDayNanoType>()
-                .unary::<_, Int64Type>(|d| d.nanoseconds % 60_000_000_000),
-            (Some(p), _) => kernel(p)?,
-        };
-        answer(Arc::new(out), scalar)
+        columnar::answered(args, |args| {
+            let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
+            let array = x.to_array(args.number_rows)?;
+            let kernel = |p: DatePart| -> Result<Int64Array> { Ok(date_part(&array, p)?.as_primitive::<Int32Type>().unary::<_, Int64Type>(i64::from)) };
+            let out: Int64Array = match (self.part, array.data_type()) {
+                (_, DataType::Null) => Int64Array::new_null(array.len()),
+                (None, _) => kernel(DatePart::Year)?.unary(|y| (y > 0) as i64),
+                (Some(DatePart::Year), t) if self.years > 1 => {
+                    let (per, counted) = (self.years, self.years > 10 && !matches!(t, DataType::Interval(_)));
+                    kernel(DatePart::Year)?.unary(|y| match (counted, y > 0) {
+                        (false, _) => y / per,
+                        (true, true) => (y - 1) / per + 1,
+                        (true, false) => y / per - 1,
+                    })
+                }
+                // An interval's quarter is its months' quarter, 14 months being two months into a year.
+                (Some(DatePart::Quarter), DataType::Interval(_)) => kernel(DatePart::Month)?.unary(|m| m / 3 + 1),
+                (Some(p @ (DatePart::Millisecond | DatePart::Microsecond | DatePart::Nanosecond)), DataType::Timestamp(..) | DataType::Time64(_)) => {
+                    let scale = match p {
+                        DatePart::Millisecond => 1_000,
+                        DatePart::Microsecond => 1_000_000,
+                        _ => 1_000_000_000,
+                    };
+                    let (sub, secs) = (kernel(p)?, kernel(DatePart::Second)?);
+                    sub.iter().zip(secs.iter()).map(|(s, w)| s.zip(w).map(|(s, w)| s + w * scale)).collect()
+                }
+                // (the kernel's nanoseconds within the minute are an i32, which two seconds overflow: read from the interval here)
+                (Some(DatePart::Nanosecond), DataType::Interval(_)) => cast(&array, &DataType::Interval(IntervalUnit::MonthDayNano))?
+                    .as_primitive::<IntervalMonthDayNanoType>()
+                    .unary::<_, Int64Type>(|d| d.nanoseconds % 60_000_000_000),
+                (Some(p), _) => kernel(p)?,
+            };
+            Ok(Arc::new(out))
+        })
     }
 }
 
@@ -154,9 +148,11 @@ impl ScalarUDFImpl for Make {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [n] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
-        let unit = if self.ns { TimeUnit::Nanosecond } else { TimeUnit::Millisecond };
-        n.cast_to(&DataType::Int64, None)?.cast_to(&DataType::Timestamp(unit, None), None)?.cast_to(args.return_field.data_type(), None)
+        columnar::answered(args, |args| {
+            let [n] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
+            let unit = if self.ns { TimeUnit::Nanosecond } else { TimeUnit::Millisecond };
+            Ok(n.cast_to(&DataType::Int64, None)?.cast_to(&DataType::Timestamp(unit, None), None)?.cast_to(args.return_field.data_type(), None)?.into_array(args.number_rows)?)
+        })
     }
 }
 
@@ -174,13 +170,14 @@ impl ScalarUDFImpl for Quarters {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let [n] = &args.args[..] else { return exec_err!("to_quarters takes one value") };
-        let quarters = n.cast_to(&DataType::Int64, None)?.to_array(args.number_rows)?;
-        let out: IntervalMonthDayNanoArray = quarters
-            .as_primitive::<Int64Type>()
-            .unary_opt::<_, IntervalMonthDayNanoType>(|n| n.checked_mul(3).and_then(|m| i32::try_from(m).ok()).map(|months| IntervalMonthDayNano { months, days: 0, nanoseconds: 0 }));
-        answer(Arc::new(out), scalar)
+        columnar::answered(args, |args| {
+            let [n] = &args.args[..] else { return exec_err!("to_quarters takes one value") };
+            let quarters = n.cast_to(&DataType::Int64, None)?.to_array(args.number_rows)?;
+            let out: IntervalMonthDayNanoArray = quarters
+                .as_primitive::<Int64Type>()
+                .unary_opt::<_, IntervalMonthDayNanoType>(|n| n.checked_mul(3).and_then(|m| i32::try_from(m).ok()).map(|months| IntervalMonthDayNano { months, days: 0, nanoseconds: 0 }));
+            Ok(Arc::new(out))
+        })
     }
 }
 
@@ -218,27 +215,28 @@ impl ScalarUDFImpl for Zone {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
-        let array = x.to_array(args.number_rows)?;
-        // (a TIME has no zone: its offset is 0, as a TIMESTAMP without one is)
-        if matches!(array.data_type(), DataType::Time64(_)) {
-            return answer(Arc::new(Int64Array::new(vec![0i64; array.len()].into(), array.nulls().cloned())), scalar);
-        }
-        let zone = match array.data_type() {
-            DataType::Timestamp(_, Some(z)) => Some(z.parse::<Tz>()?),
-            _ => None,
-        };
-        let of = self.of;
-        let us = cast(&array, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
-        let out: Int64Array = us.as_primitive::<TimestampMicrosecondType>().unary_opt::<_, Int64Type>(|us| {
-            let secs = match &zone {
-                Some(z) => z.offset_from_utc_datetime(&chrono::DateTime::from_timestamp_micros(us)?.naive_utc()).fix().local_minus_utc() as i64,
-                None => 0,
+        columnar::answered(args, |args| {
+            let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
+            let array = x.to_array(args.number_rows)?;
+            // (a TIME has no zone: its offset is 0, as a TIMESTAMP without one is)
+            if matches!(array.data_type(), DataType::Time64(_)) {
+                return Ok(Arc::new(Int64Array::new(vec![0i64; array.len()].into(), array.nulls().cloned())));
+            }
+            let zone = match array.data_type() {
+                DataType::Timestamp(_, Some(z)) => Some(z.parse::<Tz>()?),
+                _ => None,
             };
-            Some(of(secs))
-        });
-        answer(Arc::new(out), scalar)
+            let of = self.of;
+            let us = cast(&array, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
+            let out: Int64Array = us.as_primitive::<TimestampMicrosecondType>().unary_opt::<_, Int64Type>(|us| {
+                let secs = match &zone {
+                    Some(z) => z.offset_from_utc_datetime(&chrono::DateTime::from_timestamp_micros(us)?.naive_utc()).fix().local_minus_utc() as i64,
+                    None => 0,
+                };
+                Some(of(secs))
+            });
+            Ok(Arc::new(out))
+        })
     }
 }
 
@@ -255,23 +253,22 @@ impl ScalarUDFImpl for MakeDate {
         if args.args.len() == 3 {
             return delegate(&datafusion::functions::datetime::make_date(), args, DataType::Date32);
         }
-        let [n] = &args.args[..] else { return exec_err!("make_date takes one or three values") };
-        if let DataType::Struct(_) = n.data_type() {
-            let scalar = matches!(n, ColumnarValue::Scalar(_));
-            let whole = n.to_array(args.number_rows)?;
-            let gone = datafusion::arrow::compute::is_null(&whole)?;
-            let parts = ["year", "month", "day"].map(|name| {
-                let part = whole.as_struct().column_by_name(name).ok_or_else(|| datafusion::common::DataFusionError::Execution(format!("make_date's struct has the fields year, month and day, not {}", n.data_type())))?;
-                Ok(ColumnarValue::Array(datafusion::arrow::compute::nullif(&cast(part, &DataType::Int64)?, &gone)?))
-            });
-            let args = ScalarFunctionArgs { args: parts.into_iter().collect::<Result<Vec<_>>>()?, ..args };
-            let out = delegate(&datafusion::functions::datetime::make_date(), args, DataType::Date32)?;
-            return match scalar {
-                true => Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out.to_array(1)?, 0)?)),
-                false => Ok(out),
-            };
-        }
-        n.cast_to(&DataType::Int32, None)?.cast_to(&DataType::Date32, None)
+        columnar::answered(args, |args| {
+            let [n] = &args.args[..] else { return exec_err!("make_date takes one or three values") };
+            if let DataType::Struct(_) = n.data_type() {
+                let rows = args.number_rows;
+                let whole = n.to_array(rows)?;
+                let gone = datafusion::arrow::compute::is_null(&whole)?;
+                let parts = ["year", "month", "day"].map(|name| {
+                    let part = whole.as_struct().column_by_name(name).ok_or_else(|| datafusion::common::DataFusionError::Execution(format!("make_date's struct has the fields year, month and day, not {}", n.data_type())))?;
+                    Ok(ColumnarValue::Array(datafusion::arrow::compute::nullif(&cast(part, &DataType::Int64)?, &gone)?))
+                });
+                let args = ScalarFunctionArgs { args: parts.into_iter().collect::<Result<Vec<_>>>()?, ..args };
+                let out = delegate(&datafusion::functions::datetime::make_date(), args, DataType::Date32)?;
+                return Ok(out.into_array(rows)?);
+            }
+            Ok(n.cast_to(&DataType::Int32, None)?.cast_to(&DataType::Date32, None)?.into_array(args.number_rows)?)
+        })
     }
 }
 
@@ -290,29 +287,30 @@ impl ScalarUDFImpl for MakeTime {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let n = args.number_rows;
-        let [h, m, s] = &args.args[..] else { return exec_err!("make_time takes three values") };
-        let (hs, ms, ss) = (cast(&h.to_array(n)?, &DataType::Int64)?, cast(&m.to_array(n)?, &DataType::Int64)?, cast(&s.to_array(n)?, &DataType::Float64)?);
-        let (hours, minutes, seconds) = (hs.as_primitive::<Int64Type>(), ms.as_primitive::<Int64Type>(), ss.as_primitive::<Float64Type>());
-        let mut out = Vec::with_capacity(n);
-        for ((h, m), s) in hours.iter().zip(minutes.iter()).zip(seconds.iter()) {
-            out.push(match (h, m, s) {
-                (Some(h), Some(m), Some(s)) => {
-                    if !(0..=24).contains(&h) || !(0..60).contains(&m) || !(0.0..61.0).contains(&s) {
-                        return exec_err!("Time out of range: {h}:{m}:{s}");
+        columnar::answered(args, |args| {
+            let n = args.number_rows;
+            let [h, m, s] = &args.args[..] else { return exec_err!("make_time takes three values") };
+            let (hs, ms, ss) = (cast(&h.to_array(n)?, &DataType::Int64)?, cast(&m.to_array(n)?, &DataType::Int64)?, cast(&s.to_array(n)?, &DataType::Float64)?);
+            let (hours, minutes, seconds) = (hs.as_primitive::<Int64Type>(), ms.as_primitive::<Int64Type>(), ss.as_primitive::<Float64Type>());
+            let mut out = Vec::with_capacity(n);
+            for ((h, m), s) in hours.iter().zip(minutes.iter()).zip(seconds.iter()) {
+                out.push(match (h, m, s) {
+                    (Some(h), Some(m), Some(s)) => {
+                        if !(0..=24).contains(&h) || !(0..60).contains(&m) || !(0.0..61.0).contains(&s) {
+                            return exec_err!("Time out of range: {h}:{m}:{s}");
+                        }
+                        let micros = (h * 3600 + m * 60) * 1_000_000 + (s * 1e6).round() as i64;
+                        // (no time past the next midnight, which DuckDB refuses too)
+                        if micros > 86_400_000_000 {
+                            return exec_err!("Time out of range: {h}:{m}:{s}");
+                        }
+                        Some(micros)
                     }
-                    let micros = (h * 3600 + m * 60) * 1_000_000 + (s * 1e6).round() as i64;
-                    // (no time past the next midnight, which DuckDB refuses too)
-                    if micros > 86_400_000_000 {
-                        return exec_err!("Time out of range: {h}:{m}:{s}");
-                    }
-                    Some(micros)
-                }
-                _ => None,
-            });
-        }
-        answer(Arc::new(Time64MicrosecondArray::from(out)), scalar)
+                    _ => None,
+                });
+            }
+            Ok(Arc::new(Time64MicrosecondArray::from(out)))
+        })
     }
 }
 
@@ -345,11 +343,12 @@ impl ScalarUDFImpl for LastDay {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let [x] = &args.args[..] else { return exec_err!("last_day takes one value") };
-        let days = cast(&x.to_array(args.number_rows)?, &DataType::Date32)?;
-        let out: Date32Array = days.as_primitive::<Date32Type>().unary_opt::<_, Date32Type>(last_of_month);
-        answer(Arc::new(out), scalar)
+        columnar::answered(args, |args| {
+            let [x] = &args.args[..] else { return exec_err!("last_day takes one value") };
+            let days = cast(&x.to_array(args.number_rows)?, &DataType::Date32)?;
+            let out: Date32Array = days.as_primitive::<Date32Type>().unary_opt::<_, Date32Type>(last_of_month);
+            Ok(Arc::new(out))
+        })
     }
 }
 
@@ -385,19 +384,21 @@ impl ScalarUDFImpl for Epoch {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
-        match x.data_type() {
-            DataType::Time64(_) | DataType::Interval(_) => epoch_of(x, args.number_rows, self.unit_ns as i128),
-            DataType::Null => Ok(ColumnarValue::Scalar(ScalarValue::Int64(None))),
-            t => {
-                let unit = if self.unit_ns == 1 { TimeUnit::Nanosecond } else { TimeUnit::Microsecond };
-                let zone = match t {
-                    DataType::Timestamp(_, z) => z,
-                    _ => None,
-                };
-                x.cast_to(&DataType::Timestamp(unit, zone), None)?.cast_to(&DataType::Int64, None)
+        columnar::answered(args, |args| {
+            let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
+            match x.data_type() {
+                DataType::Time64(_) | DataType::Interval(_) => epoch_of(x, args.number_rows, self.unit_ns as i128),
+                DataType::Null => Ok(Arc::new(Int64Array::new_null(args.number_rows))),
+                t => {
+                    let unit = if self.unit_ns == 1 { TimeUnit::Nanosecond } else { TimeUnit::Microsecond };
+                    let zone = match t {
+                        DataType::Timestamp(_, z) => z,
+                        _ => None,
+                    };
+                    Ok(x.cast_to(&DataType::Timestamp(unit, zone), None)?.cast_to(&DataType::Int64, None)?.into_array(args.number_rows)?)
+                }
             }
-        }
+        })
     }
 }
 
@@ -421,21 +422,21 @@ impl ScalarUDFImpl for Finite {
         }
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
-        let array = x.to_array(args.number_rows)?;
-        let out: datafusion::arrow::array::BooleanArray = match array.data_type() {
-            t if t.is_numeric() => cast(&array, &DataType::Float64)?.as_primitive::<Float64Type>().iter().map(|v| v.map(|v| if self.finite { v.is_finite() } else { v.is_infinite() })).collect(),
-            _ => (0..array.len()).map(|i| array.is_valid(i).then_some(self.finite)).collect(),
-        };
-        answer(Arc::new(out), scalar)
+        columnar::answered(args, |args| {
+            let [x] = &args.args[..] else { return exec_err!("{} takes one value", self.name) };
+            let array = x.to_array(args.number_rows)?;
+            let out: datafusion::arrow::array::BooleanArray = match array.data_type() {
+                t if t.is_numeric() => cast(&array, &DataType::Float64)?.as_primitive::<Float64Type>().iter().map(|v| v.map(|v| if self.finite { v.is_finite() } else { v.is_infinite() })).collect(),
+                _ => (0..array.len()).map(|i| array.is_valid(i).then_some(self.finite)).collect(),
+            };
+            Ok(Arc::new(out))
+        })
     }
 }
 
 /// `epoch_ms` of a TIME or an INTERVAL, as `dialect_fns` takes it: how many `unit_ns`-long units of time it counts, a BIGINT.
 /// A TIME counts from midnight; an INTERVAL counts its months as 30 days and its days as 24 hours, as DuckDB does.
-pub(crate) fn epoch_of(x: &ColumnarValue, rows: usize, unit_ns: i128) -> Result<ColumnarValue> {
-    let scalar = matches!(x, ColumnarValue::Scalar(_));
+pub(crate) fn epoch_of(x: &ColumnarValue, rows: usize, unit_ns: i128) -> Result<ArrayRef> {
     let array = x.to_array(rows)?;
     let out: Int64Array = match array.data_type() {
         DataType::Time64(_) => cast(&array, &DataType::Time64(TimeUnit::Microsecond))?
@@ -448,13 +449,14 @@ pub(crate) fn epoch_of(x: &ColumnarValue, rows: usize, unit_ns: i128) -> Result<
                 i64::try_from((days * 86_400_000_000_000 + d.nanoseconds as i128) / unit_ns).ok()
             }),
     };
-    answer(Arc::new(out), scalar)
+    Ok(Arc::new(out))
 }
 
 /// `date_part('second', x)` and `extract(second FROM x)`: the seconds with their fraction, a DOUBLE (`… 00:00:01.5` is 1.5), as
 /// Postgres and Spark answer them (his pick on 12-07, of the five cases where Postgres and DuckDB differ); DataFusion's, and
-/// DuckDB's, are whole (1), and DuckDB's `second(x)` stays whole (`Part`). Every other part is DataFusion's `date_part`,
-/// wrapped here under its names.
+/// DuckDB's, are whole (1), and DuckDB's `second(x)` stays whole (`Part`). The parts of an interval, and of the difference of
+/// two timestamps (which reads as the interval Postgres makes of it, whole days and a time), are Postgres's
+/// (`interval_math::part_of`). Every other part is DataFusion's `date_part`, wrapped here under its names.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Seconds(Arc<ScalarUDF>);
 
@@ -475,14 +477,19 @@ pub(crate) fn extracts() -> Arc<dyn datafusion::logical_expr::planner::ExprPlann
 }
 
 impl Seconds {
-    /// Whether the call's part (its first argument, a constant) names the seconds: `second`, `seconds`, `sec`, `s`…, as
-    /// DataFusion reads a part.
-    fn of(part: Option<&ScalarValue>) -> bool {
+    /// The part a call names (its first argument, a constant), as written in it.
+    fn named(part: Option<&ScalarValue>) -> Option<String> {
+        part.and_then(|p| p.try_as_str().flatten()).map(|p| p.trim_matches(|c| c == '\'' || c == '"').to_lowercase())
+    }
+    /// Whether `part` names the seconds: `second`, `seconds`, `sec`, `s`…, as DataFusion reads a part.
+    fn seconds(part: &str) -> bool {
         use datafusion::arrow::compute::kernels::cast_utils::IntervalUnit as Unit;
         use std::str::FromStr;
-        let text = part.and_then(|p| p.try_as_str().flatten()).map(|p| p.trim_matches(|c| c == '\'' || c == '"').to_string());
-        text.is_some_and(|t| matches!(Unit::from_str(&t), Ok(Unit::Second)))
+        matches!(Unit::from_str(part), Ok(Unit::Second))
     }
+    /// Whether this module works out `part` of an interval, or of the difference of two timestamps: every one but nanoseconds,
+    /// which Postgres hasn't.
+    fn of_a_span(part: &str, x: &DataType) -> bool { matches!(x, DataType::Interval(_) | DataType::Duration(_)) && !part.starts_with("ns") && !part.starts_with("nano") }
 }
 
 impl ScalarUDFImpl for Seconds {
@@ -491,35 +498,34 @@ impl ScalarUDFImpl for Seconds {
     fn signature(&self) -> &Signature { self.0.signature() }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.0.inner().return_type(types) }
     fn return_field_from_args(&self, args: datafusion::logical_expr::ReturnFieldArgs) -> Result<FieldRef> {
-        match Self::of(args.scalar_arguments.first().copied().flatten()) {
-            true => Ok(Arc::new(Field::new(self.name(), DataType::Float64, args.arg_fields.get(1).is_none_or(|f| f.is_nullable())))),
-            false => self.0.return_field_from_args(args),
-        }
+        let (part, x) = (Self::named(args.scalar_arguments.first().copied().flatten()).unwrap_or_default(), args.arg_fields.get(1));
+        let to = match x.is_some_and(|x| Self::of_a_span(&part, x.data_type())) {
+            _ if Self::seconds(&part) => DataType::Float64,
+            true if part == "epoch" => DataType::Float64,
+            true => DataType::Int32,
+            false => return self.0.return_field_from_args(args),
+        };
+        Ok(Arc::new(Field::new(self.name(), to, x.is_none_or(|f| f.is_nullable()))))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let part = match args.args.first() {
-            Some(ColumnarValue::Scalar(p)) => Some(p.clone()),
-            _ => None,
+            Some(ColumnarValue::Scalar(p)) => Self::named(Some(p)).unwrap_or_default(),
+            _ => String::new(),
         };
-        if !Self::of(part.as_ref()) {
+        let Some(x) = args.args.get(1).map(|x| x.data_type()) else { return self.0.invoke_with_args(args) };
+        if Self::of_a_span(&part, &x) {
+            return columnar::answered(args, |args| Ok(cast(&pondra_base::interval_math::part_of(&part, &args.args[1].to_array(args.number_rows)?)?, args.return_field.data_type())?));
+        }
+        if !Self::seconds(&part) {
             return self.0.invoke_with_args(args);
         }
-        let x = &args.args[1];
-        let a = x.to_array(args.number_rows)?;
-        let out: datafusion::arrow::array::Float64Array = match a.data_type() {
-            // (an interval's seconds past its whole minutes, fraction and sign kept: '1 minute 2.5 seconds' is 2.5, as Postgres)
-            DataType::Interval(IntervalUnit::MonthDayNano) => a.as_primitive::<IntervalMonthDayNanoType>().unary(|d| (d.nanoseconds % 60_000_000_000) as f64 / 1e9),
-            DataType::Interval(IntervalUnit::DayTime) => a.as_primitive::<datafusion::arrow::datatypes::IntervalDayTimeType>().unary(|d| (d.milliseconds % 60_000) as f64 / 1e3),
-            _ => {
-                let (secs, subsecs) = (date_part(&a, DatePart::Second)?, date_part(&a, DatePart::Nanosecond)?);
-                let (secs, subsecs) = (secs.as_primitive::<Int32Type>(), subsecs.as_primitive::<Int32Type>());
-                // (the nanoseconds past the whole second; a NULL there, where they overflow, as none: DataFusion's `seconds`)
-                secs.iter().zip(subsecs.iter()).map(|(s, n)| s.map(|s| s as f64 + (n.unwrap_or(0) % 1_000_000_000) as f64 / 1e9)).collect()
-            }
-        };
-        Ok(match x {
-            ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-            ColumnarValue::Array(_) => ColumnarValue::Array(Arc::new(out)),
+        columnar::answered(args, |args| {
+            let a = args.args[1].to_array(args.number_rows)?;
+            let (secs, subsecs) = (date_part(&a, DatePart::Second)?, date_part(&a, DatePart::Nanosecond)?);
+            let (secs, subsecs) = (secs.as_primitive::<Int32Type>(), subsecs.as_primitive::<Int32Type>());
+            // (the nanoseconds past the whole second; a NULL there, where they overflow, as none: DataFusion's `seconds`)
+            let out = secs.iter().zip(subsecs.iter()).map(|(s, n)| s.map(|s| s as f64 + (n.unwrap_or(0) % 1_000_000_000) as f64 / 1e9));
+            Ok(Arc::new(out.collect::<datafusion::arrow::array::Float64Array>()))
         })
     }
     fn preimage(&self, args: &[datafusion::logical_expr::Expr], lit: &datafusion::logical_expr::Expr, info: &datafusion::logical_expr::simplify::SimplifyContext) -> Result<datafusion::logical_expr::preimage::PreimageResult> {
