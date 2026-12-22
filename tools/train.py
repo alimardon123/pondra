@@ -96,7 +96,7 @@ class GitHub:
 
     def __init__(self, repo):
         self.repo = repo
-        self.settled = set()   # PRs' red runs a step judged already (a wait's steps share this): not read again
+        self.settled = set()   # PRs' red runs, by attempt, a step judged already (a wait's steps share this): not read again
 
     def _gh(self, args, data=None):
         r = subprocess.run(["gh", *args], input=data or "", capture_output=True, text=True)
@@ -444,7 +444,7 @@ class Train:
             if self.ours(r) and r["event"] == "pull_request" and r["conclusion"] != "skipped":
                 newest.setdefault(r["head_sha"], r)
         for run in (r for sha, r in newest.items() if sha in heads):
-            if run["conclusion"] != "failure" or run["id"] in self.gh.settled:
+            if run["conclusion"] != "failure" or (run["id"], run["run_attempt"]) in self.gh.settled:
                 continue
             path = f"repos/{self.repo}/actions/runs/{run['id']}"
             try:
@@ -457,7 +457,7 @@ class Train:
                         say(f"rerun the failed jobs of {run['head_branch']}'s run: {', '.join(failed)}")
             except GitHubError as e:   # (one PR's refusal holds no other)
                 say(f"no rerun of {run['html_url']}: {e}")
-            self.gh.settled.add(run["id"])
+            self.gh.settled.add((run["id"], run["run_attempt"]))
 
     def first(self, run, path):
         """Whether a run's checks ran once only: its first attempt, or the one after an attempt that waited for a slot."""

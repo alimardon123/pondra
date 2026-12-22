@@ -852,6 +852,14 @@ def a_pr_s_flaky_run_is_retried_once(path):
         expect(sorted(sc.gh.reruns) == [21, 25, 26] and "rerun the failed jobs of pr1's run: suite (harness, 3 of 6)" in out, out)
         sc.step()
         expect(sorted(sc.gh.reruns) == [21, 25, 26], f"reruns {sc.gh.reruns}")
+        # (a run that waited for a slot, judged by the same conductor before ci-slots.yml started it again)
+        sc.open_pr(7, "pr 7", {"f7.txt": "7\n"}, labels=("ci",))
+        sc.add_run(27, head(7), event="pull_request", branch="pr7", failed=("waiting for a CI slot",))
+        sc.step()
+        sc.gh.jobs[(27, 1)], sc.gh.jobs[27] = sc.gh.jobs[27], sc.gh.jobs[21]
+        sc.gh.runs[0]["run_attempt"] = 2
+        sc.step()
+        expect(sorted(sc.gh.reruns) == [21, 25, 26, 27], f"reruns {sc.gh.reruns}")
 
 
 @case
