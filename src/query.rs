@@ -1379,10 +1379,6 @@ impl TableProvider for Pruned {
     }
 }
 
-/// The commit a log place `ord` (`_ord`) is of, in SQL (`log::ord`). Shifted, not divided: `/` over an unsigned place and a whole
-/// number is a decimal, which grouped no two rows and which a cast rounds up past a commit's 8,388,608th row.
-fn commit_of(ord: &str) -> String { format!("CAST(({ord} >> {}) AS BIGINT)", crate::log::ORD_BITS) }
-
 /// A keyed table's versions while its past is kept (`tier::keeps_past`), over `raw_table` (with `_ord`: a file's rows
 /// its own, the log's each its own), sorted by key and `_ord`: every row, with `__next` (when its key's next version
 /// came, none for the newest), `_dead_at` (that, or its own time when it is the newest), `_dead_in` (the version its
@@ -1394,13 +1390,11 @@ pub fn versions_sql(meta: &TableMeta, raw_table: &str, collapse: bool, stays: &s
     let key = meta.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");
     let (u, v) = (q(crate::text::UPDATED), q(crate::text::VERSION));
     let w = format!("OVER (PARTITION BY {key} ORDER BY \"_ord\")");
-    // (a commit's rows carry its one version and time, so the next row's stand for the next commit's, whichever of its
-    // rows they are: the sort the window needs anyway tells a commit's last row of a key, with no grouping before it)
-    let (after, last) = match collapse {
-        true => (format!(", lead(\"_ord\") {w} AS __after"), format!(" WHERE __after IS NULL OR {} <> {}", commit_of("__after"), commit_of("\"_ord\""))),
-        false => Default::default(),
-    };
-    format!("SELECT *, coalesce(__next, {u}) AS \"_dead_at\", coalesce(__next_in, {v}) AS \"_dead_in\" FROM (SELECT *, lead({u}) {w} AS __next, lead({v}) {w} AS __next_in{after}, {stays} AS __stays FROM {}) AS w{last} ORDER BY {key}, \"_ord\"", q(raw_table))
+    // (a commit's rows carry its one version and time, so the next row's stand for the next commit's, whichever of its rows
+    // they are: a commit's last row of a key is the one whose next is of another version. The sort the window needs anyway
+    // tells, with no grouping before it, and two versions in files that share a place both stay)
+    let last = if collapse { format!(" WHERE __next_in IS NULL OR __next_in <> {v}") } else { String::new() };
+    format!("SELECT *, coalesce(__next, {u}) AS \"_dead_at\", coalesce(__next_in, {v}) AS \"_dead_in\" FROM (SELECT *, lead({u}) {w} AS __next, lead({v}) {w} AS __next_in, {stays} AS __stays FROM {}) AS w{last} ORDER BY {key}, \"_ord\"", q(raw_table))
 }
 
 /// Keyed tables as their users see them. Upsert tables: the latest row per key, without deleted
@@ -1432,7 +1426,9 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
         // (each in brackets: the parser reads all that follows `IS NOT DISTINCT FROM` as its right side, ANDs too)
         let on = meta.key.iter().map(|k| format!("(r.{} IS NOT DISTINCT FROM z.{})", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
         let newest = format!("SELECT {key}, max({r}) AS \"__reset\" FROM {rt} WHERE {r} IS NOT NULL GROUP BY {key}", r = q(RESET));
-        let past = format!("r.{r} IS NULL AND (z.\"__reset\" IS NULL OR {} > z.\"__reset\")", commit_of("r.\"_ord\""), r = q(RESET));
+        // (a place's commit (`log::ord`) is shifted out, not divided: `/` over a place is a decimal, which a cast rounds up past a
+        // commit's 8,388,608th row)
+        let past = format!("r.{r} IS NULL AND (z.\"__reset\" IS NULL OR CAST((r.\"_ord\" >> {}) AS BIGINT) > z.\"__reset\")", crate::log::ORD_BITS, r = q(RESET));
         let rows = format!("SELECT r.* FROM {rt} r LEFT JOIN ({newest}) z ON {on} WHERE {}", match keep_deleted {
             true => format!("({past}) OR r.{r} = z.\"__reset\"", r = q(RESET)),
             false => past,
