@@ -114,6 +114,17 @@ pub fn size(b: &RecordBatch) -> usize {
     b.columns().iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or_else(|_| c.get_array_memory_size())).sum()
 }
 
+/// The bytes a column's rows take, as `size` counts them, with the strings their views point to past 12 bytes (a view's
+/// slice size leaves those out).
+pub fn column_size(c: &datafusion::arrow::array::ArrayRef) -> usize {
+    use datafusion::arrow::{array::AsArray, datatypes::DataType};
+    c.to_data().get_slice_memory_size().unwrap_or_else(|_| c.get_array_memory_size()) + match c.data_type() {
+        DataType::Utf8View => c.as_string_view().total_buffer_bytes_used(),
+        DataType::BinaryView => c.as_binary_view().total_buffer_bytes_used(),
+        _ => 0,
+    }
+}
+
 /// Batches as the pieces a door sends them in: small ones next to each other as one, up to about `PIECE` (a plan's batches
 /// are 8,192 rows, so a narrow answer would otherwise be a message every 100 KB), and big ones cut (`piece_rows`).
 pub fn pieces(batches: impl IntoIterator<Item = RecordBatch>) -> Vec<RecordBatch> {

@@ -10,7 +10,7 @@ use crate::store::*;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use datafusion::arrow::array::{Array, ArrayRef};
+use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::FieldRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::SendableRecordBatchStream;
@@ -2168,7 +2168,7 @@ use crate::answer::storable;
 pub async fn write_file(lake: &Lake, table: &str, batches: &[RecordBatch], keys: &[String]) -> Result<Option<DataFile>> {
     let Some(first) = batches.iter().find(|b| b.num_rows() > 0) else { return Ok(None) };
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
-    let hot = crate::hot::of(lake).columns(meta.as_ref().map_or(table, |m| m.folder(table)), &first.schema());
+    let hot = crate::hot::of(lake).keeping(lake, meta.as_ref().map_or(table, |m| m.folder(table)), &first.schema());
     let mut file = Encoding::new(meta.as_ref(), first, keys, hot)?;
     let batches = batches.to_vec();
     let file = blocking(move || {
@@ -2194,15 +2194,9 @@ pub(crate) const FILE_BYTES: usize = 128 << 20;
 /// one put.
 const SEND_FROM: usize = 16 << 20;
 
-/// Most of a file's hot columns kept while it is written (`Encoding::keep`): a bulk INSERT's partitions
-/// write their files at once, and these copies sit outside the cache's budget until the file is put.
-/// A bigger file is read from Parquet as before, and loaded for its next reads.
-const HOT_KEEP: usize = 64 << 20;
-
 /// A Parquet file being written a batch at a time (`write` on a blocking thread), with what its
 /// entry will say of it. It holds the file's encoded bytes, never its rows, and the hot columns the
-/// table is held with: `hot` (each one's batch column index and the type it is held as) and `kept`
-/// (each one's arrays so far), which `put` hands to `hot::Hot::put`.
+/// table is held with (`hot`), which the cache holds once the file is put.
 struct Encoding {
     w: Box<dyn crate::file_formats::TableWriter>,
     format: &'static dyn crate::file_formats::TableFileFormat, // what it is written in (a file's name ends in its ending)
@@ -2211,25 +2205,19 @@ struct Encoding {
     sys: bool,
     seen: crate::manifest::Seen, // (its columns' min and max: an append table's files and a keyed table's both)
     sketches: Option<crate::sketch::Sketches>, // (an append table's: a keyed file's would count a key's old versions too)
-    hot: Vec<(usize, FieldRef)>,
-    kept: Vec<Vec<ArrayRef>>,
-    kept_bytes: usize,
+    hot: Option<crate::hot::Keeping>,
     sending: Option<crate::store::Sending>, // (a file past `SEND_FROM`: on its way as it is encoded, `send`)
 }
 
 impl Encoding {
-    /// A file of rows like `first`'s (it isn't written yet). `hot` are the table's columns held here
-    /// (`hot::Hot::columns`): a file whose rows lack one of them keeps none, and `load` reads it later.
-    fn new(meta: Option<&TableMeta>, first: &RecordBatch, keys: &[String], hot: Vec<FieldRef>) -> Result<Self> {
+    /// A file of rows like `first`'s (it isn't written yet), and what it keeps of them for the cache (`hot::Hot::keeping`).
+    fn new(meta: Option<&TableMeta>, first: &RecordBatch, keys: &[String], hot: Option<crate::hot::Keeping>) -> Result<Self> {
         let ids = field_ids(meta, &storable(&first.slice(0, 0))?.schema());
         let seen = crate::manifest::Seen::new(first.schema());
         let sketches = meta.is_none_or(|m| m.key.is_empty()).then(|| crate::sketch::Sketches::new(&first.schema()));
         let schema = first.schema();
-        let at = |f: FieldRef| Some((schema.index_of(f.name()).ok()?, f));
-        let hot: Vec<(usize, FieldRef)> = hot.into_iter().map(at).collect::<Option<_>>().unwrap_or_default();
-        let kept = vec![vec![]; hot.len()];
         let format = meta.map_or(Ok(crate::file_formats::default()), |m| crate::file_formats::table(&m.file_format))?;
-        Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), seen, sketches, hot, kept, kept_bytes: 0, sending: None })
+        Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), seen, sketches, hot, sending: None })
     }
 
     fn write(&mut self, b: &RecordBatch) -> Result<()> {
@@ -2237,27 +2225,12 @@ impl Encoding {
         if let Some(sketches) = &mut self.sketches {
             sketches.add(b);
         }
-        self.keep(b);
+        if self.hot.as_mut().is_some_and(|hot| !hot.keep(b)) {
+            self.hot = None; // (the file is read from Parquet, then loaded)
+        }
         self.w.write(&storable(b)?.with_schema(self.ids.clone())?)?;
         self.rows += b.num_rows();
         Ok(())
-    }
-
-    /// Keeps the batch's hot columns as the table holds them: the table's types, not `storable`'s text
-    /// for intervals. Past `HOT_KEEP`, or when a cast fails, none are kept (the file is read from Parquet).
-    fn keep(&mut self, b: &RecordBatch) {
-        let cols: Option<Vec<ArrayRef>> = self.hot.iter().map(|(i, f)| datafusion::arrow::compute::cast(b.column(*i), f.data_type()).ok()).collect();
-        let bytes: usize = cols.iter().flatten().map(|c| c.get_array_memory_size()).sum();
-        match cols {
-            Some(cols) if self.kept_bytes + bytes <= HOT_KEEP => {
-                self.kept_bytes += bytes;
-                self.kept.iter_mut().zip(cols).for_each(|(k, c)| k.push(c));
-            }
-            _ => {
-                self.hot.clear();
-                self.kept.clear();
-            }
-        }
     }
 
     /// Its size so far, encoded.
@@ -2294,8 +2267,7 @@ impl Encoding {
     /// The file finished and put in the table's folder, and its hot columns held there (a table whose
     /// columns are in memory reads the new file from memory at once).
     async fn put(mut self, lake: &Lake, table: &str, meta: Option<&TableMeta>) -> Result<DataFile> {
-        let hot: Vec<FieldRef> = self.hot.iter().map(|(_, f)| f.clone()).collect();
-        let kept = std::mem::take(&mut self.kept);
+        let hot = self.hot.take();
         let typed = crate::format::typed(lake).await?;
         let sending = self.sending.take();
         let path = sending.as_ref().map_or_else(|| self.path(table, meta), |s| s.path().to_string());
@@ -2309,10 +2281,9 @@ impl Encoding {
             }
         };
         maybe_crash("after_parquet_put", &lake.node);
-        if !hot.is_empty() {
-            let cache = crate::hot::of(lake);
-            let (room, held) = (cache.room_for(lake), path.clone());
-            blocking(move || Ok(cache.put(&held, &hot, kept, room))).await?;
+        if let Some(hot) = hot {
+            let (room, at) = (crate::hot::of(lake).room_for(lake), path.clone());
+            blocking(move || Ok(hot.put(&at, room))).await?;
         }
         Ok(DataFile { path, bytes, ..file })
     }
@@ -2419,7 +2390,7 @@ async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut str
             Some(file) => file,
             None => {
                 // (a file's hot columns are the table's held ones when it is opened)
-                let hot = crate::hot::of(lake).columns(meta.map_or(table, |m| m.folder(table)), &b.schema());
+                let hot = crate::hot::of(lake).keeping(lake, meta.map_or(table, |m| m.folder(table)), &b.schema());
                 Encoding::new(meta, &b, keys, hot)?
             }
         };
@@ -2651,9 +2622,9 @@ mod tests {
             RecordBatch::try_new(schema.clone(), columns).unwrap()
         };
         let batches: Vec<RecordBatch> = [0, 300_000, 600_000].into_iter().map(batch).collect();
-        let mut file = Encoding::new(None, &batches[0], &["i".to_string()], vec![]).unwrap();
+        let mut file = Encoding::new(None, &batches[0], &["i".to_string()], None).unwrap();
         batches.iter().try_for_each(|b| file.write(b)).unwrap();
-        let typed = Encoding::new(None, &batches[0], &["i".to_string()], vec![]).unwrap();
+        let typed = Encoding::new(None, &batches[0], &["i".to_string()], None).unwrap();
         let (_, typed) = batches.iter().try_fold(typed, |mut t, b| t.write(b).map(|_| t)).and_then(|t| t.finish(true)).unwrap();
         let (buf, entry) = file.finish(false).unwrap();
         let groups = SerializedFileReader::new(bytes::Bytes::from(buf)).unwrap().metadata().num_row_groups();
@@ -2970,6 +2941,26 @@ mod tests {
         briefs.insert("u".into(), brief(base + 30));
         let (rows, _) = pass(&mut seen, &briefs, base + 101).await?;
         assert_eq!(rows.get("u"), None, "its rows are in its files");
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A table whose columns are in memory keeps each file it writes there, however big the batches its rows are cut from:
+    /// a million rows in slices of 8,192, each of which holds the whole batch's buffers.
+    #[tokio::test]
+    async fn a_file_written_of_a_big_batchs_slices_is_in_memory_at_once() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let dir = std::env::temp_dir().join(format!("pondra-kept-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..1 << 20)) as ArrayRef])?;
+        let slices: Vec<RecordBatch> = (0..batch.num_rows()).step_by(8192).map(|at| batch.slice(at, 8192)).collect();
+        let hot = crate::hot::of(&lake);
+        let cold = write_file(&lake, "t", &slices, &[]).await?.unwrap();
+        assert!(!hot.has(&cold.path), "a table nobody read");
+        hot.held(&cold.path, "id", vec![batch.column(0).clone()]);
+        let next = write_file(&lake, "t", &slices, &[]).await?.unwrap();
+        assert!(hot.has(&next.path));
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())

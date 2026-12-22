@@ -7,7 +7,7 @@
 //! the columns back past its trim line, before it stops any query (`oom.rs`). Only for a file a second scan came back to:
 //! data read once — a backfill, a consumer reading the log through, a one-off report — passes through
 //! without costing the CPU that decoding it would. A table whose columns are held keeps each file it
-//! writes as written (`put`), so its new files and a merge's are read from memory at once. When full,
+//! writes as written (`Keeping`), so its new files and a merge's are read from memory at once. When full,
 //! the cache makes room only by dropping columns nobody read for a minute: a working set bigger than
 //! memory is read from Parquet as before, instead of being churned through the cache. The loads a scan
 //! starts wait for its query: the files the scan's plan reads carry a gate (`gated`), and the loads start
@@ -70,6 +70,7 @@ struct State {
     rows: BTreeMap<String, Arc<Vec<usize>>>, // file -> rows per batch (the same for all its columns)
     used: usize,
     loading: usize,                  // what the decode running now holds, about: its footer's estimate (`load`)
+    writing: usize,                  // what the files being written keep for here, all of them together (`Keeping`)
     busy: HashSet<String>,           // files being loaded
     once: std::collections::VecDeque<String>, // files a scan read once, oldest first (the next read loads them)
     read_once: HashSet<String>,      // the same, to look one up: a plan of 100,000 cold files looks each up (`twice`)
@@ -205,10 +206,10 @@ impl Hot {
 
     pub fn on(&self) -> bool { self.max > 0 }
 
-    /// Bytes held (with the estimate of a decode running now), the most it may hold, and files being loaded (or waiting to be).
+    /// Bytes held (with the estimate of a decode running now, and what the files being written keep), the most it may hold, and files being loaded (or waiting to be).
     pub fn usage(&self) -> (usize, usize, usize) {
         let s = self.state.lock().unwrap();
-        (s.used + s.loading, self.max, s.busy.len())
+        (s.used + s.loading + s.writing, self.max, s.busy.len())
     }
 
     /// Drop the least recently read columns until `bytes` are freed, and say how many were (the one
@@ -411,10 +412,29 @@ impl Hot {
         }
     }
 
+    /// What a new file of the table whose files are under `folder` keeps of its rows, like `schema`'s, as it is written
+    /// (`tier::Encoding`): the columns the table is held with (`columns`). None when it is held with none, or the rows lack
+    /// one of them: `load` reads the file later.
+    pub fn keeping(self: &Arc<Self>, lake: &Lake, folder: &str, schema: &Schema) -> Option<Keeping> {
+        let columns: Vec<(usize, FieldRef)> = self.columns(folder, schema).into_iter().map(|f| Some((schema.index_of(f.name()).ok()?, f))).collect::<Option<_>>()?;
+        let arrays = vec![vec![]; columns.len()];
+        let line = lake.ledger().filter(|_| !self.own).cloned();
+        (!columns.is_empty()).then(|| Keeping { hot: self.clone(), line, room: self.room_for(lake), columns, arrays, bytes: 0 })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has(&self, path: &str) -> bool { held(&self.state.lock().unwrap().rows, path) }
+
+    /// `column` of the file at `path`, held as a read would leave it.
+    #[cfg(test)]
+    pub(crate) fn held(&self, path: &str, column: &str, arrays: Vec<ArrayRef>) {
+        let field = Arc::new(Field::new(column, arrays[0].data_type().clone(), true));
+        assert!(self.put(path, &[field], vec![arrays], self.max) > 0);
+    }
+
     /// The columns of `schema` (by name) that the table's files under `folder` are held with here,
-    /// each with the type it is held as: what a new file of the table keeps (`tier::Encoding`).
-    /// Empty when hot is off or none of the table is held.
-    pub fn columns(&self, folder: &str, schema: &Schema) -> Vec<FieldRef> {
+    /// each with the type it is held as. Empty when hot is off or none of the table is held.
+    fn columns(&self, folder: &str, schema: &Schema) -> Vec<FieldRef> {
         if !self.on() {
             return vec![];
         }
@@ -434,32 +454,29 @@ impl Hot {
     /// Holds the columns a write kept of the file it wrote at `path`: `columns`' fields, each with its
     /// arrays in the order written. They are held as `decode` would hold them, so a scan reads the
     /// file from here at once, and a merge's file takes the replaced files' place (`forget`), rather
-    /// than each new file being read cold twice first.
-    pub fn put(&self, path: &str, fields: &[FieldRef], columns: Vec<Vec<ArrayRef>>, room: usize) {
-        if !self.on() || fields.is_empty() {
-            return;
-        }
+    /// than each new file being read cold twice first. Says how many bytes it holds of them: none when there is no room.
+    fn put(&self, path: &str, fields: &[FieldRef], columns: Vec<Vec<ArrayRef>>, room: usize) -> usize {
         // The Parquet reader cuts a file into batches of `BATCH` rows, whatever its writes were cut at:
         // a later `load` of more of its columns must find the same batches, or it gives up.
-        let Some(cut) = columns.iter().map(|arrays| cut_batches(arrays)).collect::<Option<Vec<_>>>() else { return };
-        let lens = |c: &[ArrayRef]| c.iter().map(|a| a.len()).collect::<Vec<usize>>();
-        let rows = lens(&cut[0]);
-        if cut.iter().any(|c| lens(c) != rows) {
-            return;
+        // (a column at a time, each one's copies let go of before the next's are made)
+        let (mut held, mut rows) = (Vec::with_capacity(columns.len()), None::<Vec<usize>>);
+        for arrays in columns {
+            let Some(cut) = cut_batches(&arrays) else { return 0 };
+            drop(arrays);
+            let lens: Vec<usize> = cut.iter().map(|a| a.len()).collect();
+            if *rows.get_or_insert_with(|| lens.clone()) != lens {
+                return 0;
+            }
+            let ranges = crate::scan::bounds(&cut);
+            let arrays = whole(cut);
+            let sizes = Sizes::of(&arrays);
+            held.push((arrays, ranges, sizes));
         }
-        let held: Vec<(Vec<ArrayRef>, Option<crate::scan::Bounds>, Sizes)> = cut
-            .into_iter()
-            .map(|c| {
-                let ranges = crate::scan::bounds(&c);
-                let arrays = whole(c);
-                let sizes = Sizes::of(&arrays);
-                (arrays, ranges, sizes)
-            })
-            .collect();
+        let Some(rows) = rows else { return 0 };
         let total: usize = held.iter().map(|h| h.2.total()).sum();
         let mut s = self.state.lock().unwrap();
         if s.rows.contains_key(path) || !s.room(total, room) {
-            return;
+            return 0;
         }
         s.rows.insert(path.to_string(), Arc::new(rows));
         for (f, (arrays, ranges, sizes)) in fields.iter().zip(held) {
@@ -469,7 +486,75 @@ impl Hot {
         }
         drop(s);
         crate::oom::wake(); // (the columns are in: the watch may need to give some back)
+        total
     }
+}
+
+/// The hot columns a write keeps of the file it is writing, as the table holds them (`Hot::keeping`), which the cache
+/// holds once the file is put (`put`), so its first reader finds it in memory. What it keeps counts as the cache's from
+/// the batch it came with, on the line too, as a running decode's estimate does (`State::loading`): it takes no more than
+/// the cache has room for, nor the files being written more than a `SHARE` of its budget together. A file past either
+/// keeps none, and is loaded for its later reads as any other.
+pub struct Keeping {
+    hot: Arc<Hot>,
+    line: Option<Arc<crate::ledger::Ledger>>,
+    room: usize,                    // the cache's as the file was opened (`Hot::room_for`)
+    columns: Vec<(usize, FieldRef)>, // each one's place in the rows written, and the type it is held as
+    arrays: Vec<Vec<ArrayRef>>,
+    bytes: usize,
+}
+
+impl Keeping {
+    /// The part of the cache's budget the files being written keep at most, together: a query's grow can't take these
+    /// bytes back, as it does a held column's. (Counted a file, 64 MB each, a big batch's file kept none: at TPC-H's
+    /// scale 10, four columns of the 6 million rows a batch brings are 190 MB, and each of the next reads decoded them.)
+    const SHARE: usize = 4;
+
+    /// Keeps `b`'s hot columns. False when it keeps no more of the file, nor what it kept: no room, or a type that
+    /// doesn't cast.
+    pub fn keep(&mut self, b: &RecordBatch) -> bool {
+        let cast = |(i, f): &(usize, FieldRef)| datafusion::arrow::compute::cast(b.column(*i), f.data_type()).ok();
+        let Some(columns) = self.columns.iter().map(cast).collect::<Option<Vec<ArrayRef>>>() else { return false };
+        // (its rows' own bytes: a batch is often a slice of a bigger one, whose whole buffers each slice would count again)
+        let bytes = columns.iter().map(crate::answer::column_size).sum();
+        {
+            let mut s = self.hot.state.lock().unwrap();
+            if s.writing + bytes > self.hot.max / Self::SHARE || !s.room(bytes, self.room) {
+                return false;
+            }
+            s.writing += bytes;
+        }
+        self.bytes += bytes;
+        if let Some(line) = &self.line {
+            line.cache_grew(bytes);
+        }
+        self.arrays.iter_mut().zip(columns).for_each(|(kept, c)| kept.push(c));
+        true
+    }
+
+    /// The file is at `path`: the cache holds what was kept of it, when it fits in `room` (`Hot::room_for`, read while
+    /// what it keeps is still counted).
+    pub fn put(mut self, path: &str, room: usize) {
+        let arrays = std::mem::take(&mut self.arrays);
+        self.let_go(); // (what the cache holds of them takes their place)
+        let fields: Vec<FieldRef> = self.columns.iter().map(|(_, f)| f.clone()).collect();
+        let held = self.hot.put(path, &fields, arrays, room);
+        if let Some(line) = &self.line {
+            line.cache_grew(held); // (the columns are the cache's now, until the watch's next look counts them)
+        }
+    }
+
+    fn let_go(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        self.hot.state.lock().unwrap().writing -= bytes;
+        if let Some(line) = &self.line {
+            line.cache_shrank(bytes);
+        }
+    }
+}
+
+impl Drop for Keeping {
+    fn drop(&mut self) { self.let_go() }
 }
 
 /// A column's arrays as batches of `BATCH` rows, the last one shorter: slices of one concatenated array.
@@ -521,7 +606,7 @@ impl State {
 
     /// Is there room for `bytes` more, after dropping columns unread for a minute (oldest first)?
     fn room(&mut self, bytes: usize, max: usize) -> bool {
-        let max = max.saturating_sub(self.loading); // (a decode running holds its estimate: `load`)
+        let max = max.saturating_sub(self.loading + self.writing); // (a decode running holds its estimate, `load`; a file being written what it keeps, `Keeping`)
         if self.used + bytes <= max {
             return true;
         }
@@ -1632,6 +1717,27 @@ mod tests {
         let held_fields = hot.columns("t", &schema);
         assert_eq!(names_and_types(held_fields), vec![("i".to_string(), DataType::Int64), ("s".to_string(), DataType::Utf8View)]);
         assert!(hot.columns("t2", &schema).is_empty());
+    }
+
+    /// What the files being written keep counts as the cache's while they are written, a slice of a batch by its own rows:
+    /// no more than a quarter of its budget together, and nothing once a file is put or dropped.
+    #[test]
+    fn the_files_being_written_keep_a_share_of_the_cache() {
+        let hot = Arc::new(Hot { max: 64 << 20, own: true, memory: false, state: Default::default(), slot: tokio::sync::Semaphore::new(1) });
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true)]));
+        let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..1 << 20)) as ArrayRef]).unwrap(); // (8 MB)
+        let file = || Keeping { hot: hot.clone(), line: None, room: 64 << 20, columns: vec![(0, Arc::new(schema.field(0).clone()))], arrays: vec![vec![]], bytes: 0 };
+        let written = |k: &mut Keeping| (0..rows.num_rows()).step_by(BATCH).all(|at| k.keep(&rows.slice(at, BATCH)));
+        let (mut a, mut b, mut c) = (file(), file(), file());
+        assert!(written(&mut a) && written(&mut b));
+        assert_eq!(hot.usage().0, 16 << 20, "both files' rows, each once");
+        assert!(!c.keep(&rows.slice(0, 1)), "a quarter of the budget is kept already");
+        a.put("data/t/a.parquet", 64 << 20);
+        assert_eq!(hot.get("data/t/a.parquet", &schema).expect("held").rows.iter().sum::<usize>(), rows.num_rows());
+        assert!(c.keep(&rows.slice(0, 1)), "its share is the next file's");
+        drop((b, c));
+        let s = hot.state.lock().unwrap();
+        assert!(s.writing == 0 && s.used >= 8 << 20 && s.used < 9 << 20, "the held file alone: {} and {}", s.writing, s.used);
     }
 
     /// A column a running scan holds isn't freed by the cache letting go of it, so a take-back leaves it and doesn't count
