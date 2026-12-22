@@ -1170,7 +1170,7 @@ fn join_conditions(op: &ast::JoinOperator) -> Vec<&Expr> {
 }
 
 /// How a join's rows are matched. None: an as-of join's, which has rules of its own, or a join that says nothing.
-fn constraint(op: &ast::JoinOperator) -> Option<&ast::JoinConstraint> {
+pub(crate) fn constraint(op: &ast::JoinOperator) -> Option<&ast::JoinConstraint> {
     use ast::JoinOperator as J;
     match op {
         J::Join(c) | J::Inner(c) | J::Left(c) | J::LeftOuter(c) | J::Right(c) | J::RightOuter(c) | J::FullOuter(c) | J::CrossJoin(c) | J::Semi(c)

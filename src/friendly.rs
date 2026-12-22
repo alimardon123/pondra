@@ -2142,25 +2142,19 @@ struct Twice {
 }
 
 impl Twice {
-    /// The names each item of a SELECT's FROM gives twice, by the name a reference qualifies them with: a subquery's
-    /// alias, or a CTE's alias or its own name.
-    fn froms(&self, s: &Select) -> Vec<(Option<String>, Vec<String>)> {
-        let mut out = Vec::new();
-        for r in s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))) {
-            let (alias, names) = match r {
-                TableFactor::Derived { subquery, alias, .. } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => (alias.as_ref().map(|a| ident(&a.name)), twice(subquery)),
-                TableFactor::Table { name, alias, .. } if name.0.len() == 1 && alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
-                    let Some(called) = name.0[0].as_ident().map(ident) else { continue };
-                    let Some(names) = self.ctes.iter().rev().flatten().find(|(c, _)| *c == called).map(|(_, n)| n.clone()) else { continue };
-                    (Some(alias.as_ref().map_or(called, |a| ident(&a.name))), names)
-                }
-                _ => continue,
-            };
-            if !names.is_empty() {
-                out.push((alias, names));
+    /// The names an item of a FROM gives twice, by the name a reference qualifies them with: a subquery's alias, or a CTE's
+    /// alias or its own name.
+    fn given(&self, r: &TableFactor) -> Option<(Option<String>, Vec<String>)> {
+        let (alias, names) = match r {
+            TableFactor::Derived { subquery, alias, .. } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => (alias.as_ref().map(|a| ident(&a.name)), twice(subquery)),
+            TableFactor::Table { name, alias, .. } if name.0.len() == 1 && alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
+                let called = name.0[0].as_ident().map(ident)?;
+                let names = self.ctes.iter().rev().flatten().find(|(c, _)| *c == called).map(|(_, n)| n.clone())?;
+                (Some(alias.as_ref().map_or(called, |a| ident(&a.name))), names)
             }
-        }
-        out
+            _ => return None,
+        };
+        (!names.is_empty()).then_some((alias, names))
     }
 }
 
@@ -2193,20 +2187,26 @@ impl Visitor for Twice {
     }
 
     fn pre_visit_select(&mut self, s: &Select) -> ControlFlow<anyhow::Error> {
-        let froms = self.froms(s);
+        let froms: Vec<_> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).filter_map(|r| self.given(r)).collect();
         if froms.is_empty() {
             return ControlFlow::Continue(());
         }
         let ambiguous = |name: &str| crate::codes::coded("42702", format!("column reference \"{name}\" is ambiguous"));
-        // (a USING that names it)
-        for j in s.from.iter().flat_map(|t| &t.joins) {
-            let (JoinOperator::Join(JoinConstraint::Using(names)) | JoinOperator::Inner(JoinConstraint::Using(names)) | JoinOperator::Left(JoinConstraint::Using(names))
-            | JoinOperator::LeftOuter(JoinConstraint::Using(names)) | JoinOperator::Right(JoinConstraint::Using(names)) | JoinOperator::RightOuter(JoinConstraint::Using(names))
-            | JoinOperator::FullOuter(JoinConstraint::Using(names))) = &j.join_operator else { continue };
-            for n in names.iter().filter_map(|n| n.0.last()?.as_ident().map(ident)) {
-                if froms.iter().any(|(_, twice)| twice.contains(&n)) {
-                    return ControlFlow::Break(ambiguous(&n).into());
+        // (a USING that names it, of the items its join joins)
+        for t in &s.from {
+            let mut left: Vec<String> = self.given(&t.relation).map(|(_, twice)| twice).unwrap_or_default();
+            for j in &t.joins {
+                let right = self.given(&j.relation).map(|(_, twice)| twice).unwrap_or_default();
+                if let Some(JoinConstraint::Using(names)) = crate::pg_trace::constraint(&j.join_operator) {
+                    for n in names.iter().filter_map(|n| n.0.last()?.as_ident().map(ident)) {
+                        for (side, twice) in [("left", &left), ("right", &right)] {
+                            if twice.contains(&n) {
+                                return ControlFlow::Break(crate::using::given_twice(&n, side));
+                            }
+                        }
+                    }
                 }
+                left.extend(right);
             }
         }
         // (a reference in this SELECT's own expressions, not in a query inside them, which has a FROM of its own)
@@ -5682,6 +5682,7 @@ mod tests {
         };
         let given = |n: &str| format!("column \"{n}\" specified more than once");
         let ambiguous = |n: &str| format!("column reference \"{n}\" is ambiguous");
+        let shared = |side: &str| format!("common column name \"a\" appears more than once in {side} table");
         for (sql, want) in [
             ("CREATE TABLE t2 AS SELECT 1 AS a, 2 AS a", ("42701", given("a"))),
             ("CREATE VIEW v AS SELECT x, 1 AS x FROM t", ("42701", given("x"))),
@@ -5696,7 +5697,8 @@ mod tests {
             ("SELECT 1 FROM (SELECT 1 AS a, 2 AS a) AS s WHERE a > 0", ("42702", ambiguous("a"))),
             ("SELECT count(*) FROM (SELECT 1 AS a, 2 AS a) s GROUP BY a", ("42702", ambiguous("a"))),
             ("WITH c AS (SELECT 1 AS a, 2 AS a) SELECT x.a FROM c AS x", ("42702", ambiguous("a"))),
-            ("SELECT * FROM t JOIN (SELECT 1 AS a, 2 AS a) s USING (a)", ("42702", ambiguous("a"))),
+            ("SELECT * FROM t JOIN (SELECT 1 AS a, 2 AS a) s USING (a)", ("42702", shared("right"))),
+            ("WITH s AS (SELECT 1 AS a, 2 AS a) SELECT * FROM t JOIN s ON true FULL JOIN u USING (a)", ("42702", shared("left"))),
             ("SELECT x, 1 AS x FROM t ORDER BY x", ("42702", "ORDER BY \"x\" is ambiguous".into())),
         ] {
             assert_eq!(refused(sql), Some((want.0.to_string(), want.1)), "{sql}");
@@ -5709,6 +5711,7 @@ mod tests {
             "SELECT b FROM (SELECT 1 AS a, 2 AS a, 3 AS b) s",
             "SELECT x, x FROM t ORDER BY x",
             "SELECT t.a FROM t, (SELECT 1 AS a, 2 AS a) s",
+            "SELECT b FROM t JOIN u USING (a) JOIN (SELECT 1 AS a, 2 AS a) s ON true",
             "SELECT (SELECT max(a) FROM u) FROM (SELECT 1 AS a, 2 AS a) s",
             "CREATE VIEW v (p, q) AS SELECT 1 AS a, 2 AS a",
             "INSERT INTO t SELECT 1 AS a, 2 AS a",
