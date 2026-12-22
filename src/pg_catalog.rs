@@ -54,6 +54,15 @@ pub async fn speaking_as<F: std::future::Future>(user: &str, rewritten: bool, f:
     POSTGRES.scope(Spoken { user, rewritten }, f).await
 }
 
+/// `f`, running a statement its session prepared (`set::Done::Run`): at the Postgres port a PREPARE's text was rewritten as it
+/// came in, which the EXECUTE that runs it doesn't say (`Spoken::rewritten`).
+pub async fn speaking_prepared<F: std::future::Future>(f: F) -> F::Output {
+    match POSTGRES.try_with(Spoken::clone) {
+        Ok(s) if s.user.is_some() => POSTGRES.scope(Spoken { rewritten: true, ..s }, f).await,
+        _ => f.await,
+    }
+}
+
 /// Does this request speak Postgres, and this query read its catalog? Or does the query name the catalog itself
 /// (`pg_catalog.pg_tables`, or `FROM pg_tables`: a name that means only Postgres's catalog), whoever sends it? (Any
 /// other query, and every other query of a request that doesn't, reads as before: DataFusion's own
@@ -257,6 +266,9 @@ impl Rel {
             }
         }
     }
+
+    /// A view's query as Postgres says one, its `;` with it (pg_dump takes the last character off to write `CREATE VIEW`).
+    fn definition(&self) -> Option<String> { self.sql.as_ref().map(|q| format!("{};", q.trim_end().trim_end_matches(';'))) }
 }
 
 /// An index made with `CREATE INDEX` (`index.rs`): a key's own index is its table's `Rel`'s.
@@ -1049,6 +1061,21 @@ fn stat_columns() -> Vec<(&'static str, DataType)> {
         ("analyze_count", INT8), ("autoanalyze_count", INT8)]
 }
 
+/// How Postgres keeps a type's values by default (`typstorage`, and its columns' `attstorage`: pg_dump writes a SET STORAGE for a
+/// column kept otherwise): numeric and inet apart from their rows once long, others of no fixed length compressed too, the rest plain.
+fn storage(typ: u32, len: i16) -> &'static str {
+    match typ {
+        1700 | 869 => "m",
+        22 | 30 => "p", // (int2vector, oidvector)
+        _ if len == -1 => "x",
+        _ => "p",
+    }
+}
+
+/// `acldefault`'s kinds of object: the letters of what anyone holds on one, and of what its owner does (`acl.h`).
+const ACL_DEFAULTS: &[(&str, &str, &str)] = &[("c", "", ""), ("r", "", "arwdDxt"), ("s", "", "rwU"), ("d", "Tc", "CTc"), ("f", "X", "X"), ("l", "U", "U"), ("L", "", "rw"), ("p", "", "sA"),
+    ("n", "", "UC"), ("t", "", "C"), ("F", "", "U"), ("S", "", "U"), ("T", "U", "U")];
+
 /// The roles `pg_roles` lists, as (oid, name, superuser, login): the bootstrap role first, then the
 /// lake's users and roles the caller may see, then the session user when it is none of them (a token's
 /// user, such as `admin`).
@@ -1122,7 +1149,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
                 let identity = r.identity.get(name).map_or("", |i| if i.always { "a" } else { "d" }); // (an identity has no default of its own, as in Postgres)
                 let default = default.as_ref().filter(|_| identity.is_empty());
                 attrs.oid(r.oid).str(name).oid(typ).int4(Some(-1)).int2(len).int2(i as i16 + 1).int4(Some(0)).int4(Some(-1)).int4(Some(typmod)).flag(len > 0 && len <= 8)
-                    .str("i").str("x").str("").flag(not_null).flag(default.is_some()).flag(false).str(identity).str("").flag(false).flag(true)
+                    .str("i").str(storage(typ, len)).str("").flag(not_null).flag(default.is_some()).flag(false).str(identity).str("").flag(false).flag(true)
                     .int4(Some(0)).oid(if matches!(typ, 25 | 1043) { 100 } else { 0 }).no_list().no_list().no_list().text(None);
                 if let Some(d) = default {
                     defs.push(vec![o(oid("d", &format!("{}.{}.{name}", r.schema, r.name))), o(r.oid), i2(i as i16 + 1), s(d.clone())]);
@@ -1140,7 +1167,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
                     None => ("expr", (0, -1, -1)),
                 };
                 attrs.oid(index).str(name).oid(typ).int4(Some(-1)).int2(len).int2(i as i16 + 1).int4(Some(0)).int4(Some(-1)).int4(Some(typmod)).flag(len > 0 && len <= 8)
-                    .str("i").str("p").str("").flag(false).flag(false).flag(false).str("").str("").flag(false).flag(true)
+                    .str("i").str(storage(typ, len)).str("").flag(false).flag(false).flag(false).str("").str("").flag(false).flag(true)
                     .int4(Some(0)).oid(0).no_list().no_list().no_list().text(None);
             }
         }
@@ -1165,7 +1192,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     // (the subscript, modifier and analyze functions are `-`: none, as Postgres says of a type without one)
     let mut types: Vec<Vec<ScalarValue>> = TYPES.iter().map(|t| vec![o(t.0), s(t.1), o(schema(t.0)), o(owner), i2(t.3), b(t.3 > 0 && t.3 <= 8), s(if t.4 == 'P' { "p" } else { "b" }), s(t.4.to_string()),
         b(false), b(true), s(","), o(0), s("-"), o(0), o(t.5), fun(t, "in"), fun(t, "out"), fun(t, "recv"), fun(t, "send"), s("-"), s("-"), s("-"), o(0), i4(-1), b(false), i4(0),
-        o(if matches!(t.0, 25 | 1043 | 1042 | 19) { 100 } else { 0 }), n(), n(), s("i"), s("p"), n()]).collect();
+        o(if matches!(t.0, 25 | 1043 | 1042 | 19) { 100 } else { 0 }), n(), n(), s("i"), s(storage(t.0, t.3)), n()]).collect();
     types.extend(arrays().map(|(oid, name, _, elem)| vec![o(oid), s(name), o(schema(oid)), o(owner), i2(-1), b(false), s("b"), s("A"), b(false), b(true), s(","), o(0), s("-"), o(elem), o(0), s("array_in"),
         s("array_out"), s("array_recv"), s("array_send"), s("-"), s("-"), s("-"), o(0), i4(-1), b(false), i4(0), o(0), n(), n(), s("i"), s("x"), n()]));
     // Enum types: a row of type 'e' and its array's, and a row in pg_enum for each label, in order.
@@ -1267,9 +1294,9 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     add!("pg_indexes", &[("schemaname", TEXT), ("tablename", TEXT), ("indexname", TEXT), ("tablespace", TEXT), ("indexdef", TEXT)], listed);
     // (a view's or materialized view's definition is NULL where a caller may not see its code, as `pg_get_viewdef` is)
     add!("pg_views", &[("schemaname", TEXT), ("viewname", TEXT), ("viewowner", TEXT), ("definition", TEXT)],
-        rel_rows('v').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), r.sql.clone().map(s).unwrap_or_else(n)]).collect());
+        rel_rows('v').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), r.definition().map_or_else(n, s)]).collect());
     add!("pg_matviews", &[("schemaname", TEXT), ("matviewname", TEXT), ("matviewowner", TEXT), ("tablespace", TEXT), ("hasindexes", BOOL), ("ispopulated", BOOL), ("definition", TEXT)],
-        rel_rows('m').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), n(), b(!r.key.is_empty() || l.indexes.iter().any(|i| i.table == r.oid)), b(true), r.sql.clone().map(s).unwrap_or_else(n)]).collect());
+        rel_rows('m').map(|r| vec![s(r.schema.clone()), s(r.name.clone()), s(l.user.clone()), n(), b(!r.key.is_empty() || l.indexes.iter().any(|i| i.table == r.oid)), b(true), r.definition().map_or_else(n, s)]).collect());
     // (the lake's functions and procedures, the type functions a driver joins on by name, then the built-ins (`Functions`),
     // less any the lake's own row says)
     if want("pg_proc") {
@@ -1519,7 +1546,7 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
     add!("views", &[("table_catalog", TEXT), ("table_schema", TEXT), ("table_name", TEXT), ("view_definition", TEXT), ("check_option", TEXT), ("is_updatable", TEXT),
         ("is_insertable_into", TEXT), ("is_trigger_updatable", TEXT), ("is_trigger_deletable", TEXT), ("is_trigger_insertable_into", TEXT)],
         every().flat_map(|(db, rels)| rels.iter().filter(|r| r.kind == 'v').map(move |r| (db, r)))
-            .map(|(db, r)| vec![s(db.clone()), s(r.schema.clone()), s(r.name.clone()), r.sql.clone().map(s).unwrap_or_else(n), s("NONE"), s("NO"), s("NO"), s("NO"), s("NO"), s("NO")]).collect());
+            .map(|(db, r)| vec![s(db.clone()), s(r.schema.clone()), s(r.name.clone()), r.definition().map_or_else(n, s), s("NONE"), s("NO"), s("NO"), s("NO"), s("NO"), s("NO")]).collect());
     // Each table's key, then its declared constraints, as the standard lists them.
     let yes = |b: bool| s(if b { "YES" } else { "NO" });
     let keyed: Vec<&Rel> = l.rels.iter().filter(|r| !r.key.is_empty()).collect();
@@ -2132,12 +2159,13 @@ impl datafusion::optimizer::analyzer::AnalyzerRule for Shown {
             let mark = f.metadata().get(crate::column_types::MARK)?;
             REGS.iter().map(|r| r.0).filter(|_| oids).chain(vectors).find(|k| k == mark)
         };
-        if !plan.schema().fields().iter().any(|f| kind(f).is_some()) {
+        let kinds: Vec<Option<&str>> = typed_by(&plan).schema().fields().iter().map(|f| kind(f)).collect();
+        if kinds.iter().all(Option::is_none) {
             return Ok(plan);
         }
-        let columns: Vec<Expr> = plan.schema().iter().map(|(relation, f)| {
+        let columns: Vec<Expr> = plan.schema().iter().zip(kinds).map(|((relation, f), kind)| {
             let column = Expr::Column(datafusion::common::Column::new(relation.cloned(), f.name().clone()));
-            let shown = match kind(f) {
+            let shown = match kind {
                 Some("int2vector" | "oidvector") => datafusion::functions_nested::expr_fn::array_to_string(column, lit(" ")),
                 Some(k) => self.0.call(vec![column, lit(k)]),
                 None => return column,
@@ -2145,6 +2173,17 @@ impl datafusion::optimizer::analyzer::AnalyzerRule for Shown {
             shown.alias_qualified(relation.cloned(), f.name().clone())
         }).collect();
         LogicalPlanBuilder::from(plan).project(columns)?.build()
+    }
+}
+
+/// The part of `plan` that types its columns as Postgres types a union's: the first side (DataFusion's union keeps a mark any
+/// side has: pg_dump's `SELECT classid … UNION ALL SELECT 'pg_opfamily'::regclass` is of oids).
+fn typed_by(plan: &datafusion::logical_expr::LogicalPlan) -> &datafusion::logical_expr::LogicalPlan {
+    use datafusion::logical_expr::{Distinct, LogicalPlan};
+    match plan {
+        LogicalPlan::Union(u) => typed_by(&u.inputs[0]),
+        LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Distinct(Distinct::All(_)) => typed_by(plan.inputs()[0]),
+        _ => plan,
     }
 }
 
@@ -2239,19 +2278,43 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
             notes.get((nums[i]? as usize).checked_sub(1)?)?.clone()
         })))
     }));
-    for name in ["shobj_description", "pg_get_triggerdef", "pg_get_ruledef", "pg_get_partkeydef", "pg_get_statisticsobjdef"] {
+    for name in ["shobj_description", "pg_get_function_sqlbody", "pg_get_triggerdef", "pg_get_ruledef", "pg_get_partkeydef", "pg_get_statisticsobjdef"] {
         ctx.register_udf(udf(name, to_text, move |_, n| Ok(nulls(n))));
     }
     // A role's oid names it. 10 is the session's user (every object's owner here, as before), and any
     // other oid Postgres's "unknown".
     let who = l.user.clone();
     let names: BTreeMap<u32, String> = role_rows(&l).into_iter().map(|(id, name, ..)| (id, name)).collect();
+    let named = Arc::new(move |id: i64| if id == 10 { Some(who.clone()) } else { names.get(&(id as u32)).cloned() });
+    let role = named.clone();
     ctx.register_udf(udf("pg_get_userbyid", to_text, move |a, n| {
         let ids = int_arg(&a[0])?;
-        Ok(texts_out((0..n).map(|i| ids[i].map(|id| match id {
-            10 => who.clone(),
-            id => names.get(&(id as u32)).cloned().unwrap_or_else(|| format!("unknown (OID={id})")),
-        }))))
+        Ok(texts_out((0..n).map(|i| ids[i].map(|id| role(id).unwrap_or_else(|| format!("unknown (OID={id})"))))))
+    }));
+    // (what anyone holds on an object of a kind before any GRANT, `role=letters/owner`: pg_dump reads it beside each object's own)
+    ctx.register_udf(udf("acldefault", |_| list(TEXT), move |a, n| {
+        let (kinds, owners) = (text_arg(&a[0])?, int_arg(&a[1])?);
+        let mut out = datafusion::arrow::array::ListBuilder::new(datafusion::arrow::array::StringBuilder::new());
+        for i in 0..n {
+            let (Some(kind), Some(owner)) = (kinds[i].as_deref(), owners[i]) else {
+                out.append(false);
+                continue;
+            };
+            let refused = || crate::codes::for_datafusion(crate::codes::coded("XX000", format!("unrecognized object type abbreviation: {kind}")));
+            let (_, anyone, its) = ACL_DEFAULTS.iter().find(|d| d.0 == kind).ok_or_else(refused)?;
+            let owner = named(owner).unwrap_or_else(|| owner.to_string());
+            let owner = match owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                true => owner,
+                false => format!("\"{}\"", owner.replace('"', "\"\"")),
+            };
+            for (whose, letters) in [("", anyone), (owner.as_str(), its)] {
+                if !letters.is_empty() {
+                    out.values().append_value(format!("{whose}={letters}/{owner}"));
+                }
+            }
+            out.append(true);
+        }
+        Ok(Arc::new(out.finish()))
     }));
     ctx.register_udf(udf("pg_encoding_to_char", to_text, |_, n| Ok(texts_out((0..n).map(|_| Some("UTF8".to_string()))))));
     // (every database here is UTF8, as `pg_encoding_to_char` says of each: DBDelve reads it for a column's collation)
@@ -2303,7 +2366,7 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>) {
     let sizes: Arc<BTreeMap<u32, u64>> = Arc::new(l.rels.iter().map(|r| (r.oid, r.bytes)).collect());
     let (rels, schemas) = register_regs(ctx, &l);
     register_rights(ctx, &l, &rels, &schemas);
-    let views: Arc<BTreeMap<u32, String>> = Arc::new(l.rels.iter().filter_map(|r| Some((r.oid, r.sql.clone()?))).collect());
+    let views: Arc<BTreeMap<u32, String>> = Arc::new(l.rels.iter().filter_map(|r| Some((r.oid, r.definition()?))).collect());
     let by_name = rels.clone();
     ctx.register_udf(udf("pg_get_viewdef", to_text, move |a, n| {
         let oids: Vec<Option<u32>> = match a[0].data_type().is_integer() {
@@ -2646,6 +2709,9 @@ pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
         // pg_stat_user_tables (…)` in the current schema; only reads look in pg_catalog first)
         let written = target(s).cloned();
         let _ = crate::walk::visit_mut(s, &mut r);
+        if let ast::Statement::Prepare { data_types, .. } = s {
+            data_types.iter_mut().for_each(|t| r.plain_type(t)); // (`PREPARE p(pg_catalog.oid) AS …`: pg_dump's)
+        }
         if let (Some(name), Some(t)) = (written, target(s)) {
             *t = name;
         }
@@ -2672,6 +2738,18 @@ struct Rewriter<'a> {
     schema: &'a str, // (the session's current schema: `current_schema()`)
     aliases: Aliases,
     tableoids: bool, // (does the statement name `tableoid`?)
+}
+
+impl Rewriter<'_> {
+    /// Says `t` as a cast to it is said.
+    fn plain_type(&mut self, t: &mut ast::DataType) {
+        let none = Box::new(ast::Expr::value(ast::Value::Null));
+        let mut cast = ast::Expr::Cast { kind: ast::CastKind::Cast, expr: none, data_type: t.clone(), array: false, format: None };
+        let _ = crate::walk::visit_mut(&mut cast, self);
+        if let ast::Expr::Cast { data_type, .. } = cast {
+            *t = data_type;
+        }
+    }
 }
 
 /// The catalog's tables a FROM reads, by the name each goes by there, with what `tableoid` says of a row of it: its own oid
@@ -2966,14 +3044,16 @@ fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
     let mut conds = vec![];
     split_and(selection, &mut conds);
     let outer_only = |c: &ast::Expr| {
-        let mut qualifiers = vec![];
+        let (mut qualifiers, mut bare) = (vec![], false);
         let _ = crate::walk::visit_expressions(c, |x| {
-            if let ast::Expr::CompoundIdentifier(parts) = x {
-                qualifiers.push(parts[parts.len().saturating_sub(2)].value.to_lowercase()); // (its table: `a.x`, `pg_catalog.pg_attrdef.x`)
+            match x {
+                ast::Expr::CompoundIdentifier(parts) => qualifiers.push(parts[parts.len().saturating_sub(2)].value.to_lowercase()), // (its table: `a.x`, `pg_catalog.pg_attrdef.x`)
+                ast::Expr::Identifier(_) => bare = true, // (a name of its own FROM first: pg_dump's `(SELECT … FROM pg_type te WHERE oid = pg_type.typelem)`)
+                _ => {}
             }
             ControlFlow::<()>::Continue(())
         });
-        !qualifiers.is_empty() && qualifiers.iter().all(|q| !inner.contains(q))
+        !bare && !qualifiers.is_empty() && qualifiers.iter().all(|q| !inner.contains(q))
     };
     let (outer, rest): (Vec<_>, Vec<_>) = conds.into_iter().partition(outer_only);
     sel.selection = rest.into_iter().reduce(|a, b| ast::Expr::BinaryOp { left: Box::new(a), op: ast::BinaryOperator::And, right: Box::new(b) });
@@ -3226,6 +3306,17 @@ impl VisitorMut for Rewriter<'_> {
 
     fn pre_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
         let ast::Expr::CompoundFieldAccess { root, access_chain } = e else { return ControlFlow::Continue(()) };
+        // (a name's characters count from 0: pg_dump tells an array's type by `typname[0] = '_'`)
+        let one = match access_chain.as_slice() {
+            [ast::AccessExpr::Subscript(ast::Subscript::Index { index })] if column_name(root).is_some_and(|c| c == "typname") => {
+                expr(&format!("substr({}, ({}) + 1, 1)", crate::text::print(root.as_ref()), crate::text::print(index)))
+            }
+            _ => None,
+        };
+        if let Some(one) = one {
+            *e = one;
+            return ControlFlow::Continue(());
+        }
         // pgjdbc's primary keys: `(information_schema._pg_expandarray(i.indkey)).n` and `.x` — each
         // element's place and value — as zipped `unnest`s; `(result.keys).x` as the element itself.
         // An int2vector (`i.indkey[0]`) counts from 0: DataFusion's lists from 1.

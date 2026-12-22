@@ -176,7 +176,7 @@ mod tests {
             let app = &app;
             let calls: [(&str, &[&str]); 11] = [
                 (r"psql \dp", &["public|big_orders|view|||", "public|customers|table|||", "public|customers_id_seq|sequence|||", "public|orders|table|||", "public|tickets|sequence|||"]),
-                (r"psql \sv", &["public|big_orders|v|SELECT id, amount FROM orders WHERE amount > 10||"]),
+                (r"psql \sv", &["public|big_orders|v|SELECT id, amount FROM orders WHERE amount > 10;||"]),
                 (r"psql \dL", &[]),
                 (r"psql \dd", &[]),
                 (r"psql \do", &[]),
@@ -205,6 +205,67 @@ mod tests {
             ] {
                 assert_eq!(rows(app, sql, &[]).await, [answer], "{sql}");
             }
+        })
+        .await
+    }
+
+    /// pg_dump's questions of the catalog: every relation with its default privileges, its columns, keys, indexes, defaults and
+    /// checks as what makes them again, nothing of the kinds a lake hasn't, and what it asks by prepared statements.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pg_dumps_catalog_queries_answer() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for none in ["extensions", "extension members", "extensions' keys", "default privileges", "event triggers", "triggers", "policies", "subscriptions", "initial privileges", "labels"] {
+                assert!(answers(app, &format!("pg_dump {none}"), &[]).await.is_empty(), "{none}");
+            }
+            let calls: [(&str, &[&str], &[&str]); 6] = [
+                ("functions", &["proname", "prorettype", "acldefault"], &["plus1|20|[=X/ann, ann=X/ann]"]),
+                ("access methods", &["tableoid", "amname", "amhandler"], &["2601|heap|heap_tableam_handler", "2601|btree|bthandler"]),
+                ("defaults", &["tableoid", "adnum", "adsrc"], &["2604|4|'north'::text"]),
+                ("checks", &["conname", "consrc"], &["customers_credit_check|CHECK ((credit >= 0))"]),
+                ("foreign keys", &["conname", "condef"], &["orders_customer_id_fkey|FOREIGN KEY (customer_id) REFERENCES customers(id) NOT ENFORCED"]),
+                ("comments", &["description", "objsubid"], &["the orders|0", "what was sold|3"]),
+            ];
+            for (call, columns, said) in calls {
+                assert_eq!(answers(app, &format!("pg_dump {call}"), columns).await, said, "{call}");
+            }
+            // (among others, in the order of their oids)
+            let calls: [(&str, &[&str], &[&str]); 5] = [
+                ("namespaces", &["tableoid", "nspname", "acldefault"], &["2615|crm|[ann=UC/ann]"]),
+                ("tables", &["relname", "relkind", "acldefault", "is_identity_sequence"],
+                    &["customers|r|[ann=arwdDxt/ann]|false", "customers_id_seq|S|[ann=rwU/ann]|true", "tickets|S|[ann=rwU/ann]|false", "big_orders|v|[ann=arwdDxt/ann]|false"]),
+                ("types", &["typname", "isarray"], &["int4|false", "_int4|true"]),
+                ("columns", &["attname", "atttypname", "attstorage", "attnotnull", "attidentity"],
+                    &["id|bigint|p|true|d", "name|character varying(40)|x|true|", "credit|numeric(10,2)|m|false|", "customer_id|bigint|p|true|", "amount|double precision|p|false|"]),
+                ("indexes", &["indexname", "indexdef", "contype", "condef"], &["orders_pkey|CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)|p|PRIMARY KEY (id)",
+                    "orders_by_customer|CREATE INDEX orders_by_customer ON public.orders USING btree (customer_id, item DESC)||"]),
+            ];
+            for (call, columns, said) in calls {
+                let all = answers(app, &format!("pg_dump {call}"), columns).await;
+                assert!(said.iter().all(|row| all.iter().any(|r| r == row)), "{call}: {all:?}");
+            }
+            assert_eq!(answers(app, "pg_dump languages", &["tableoid"]).await, ["2612"]);
+            assert_eq!(answers(app, "pg_dump dependencies", &["classid", "deptype"]).await, ["1259|i"]); // (a union's first side types it: an oid, not a regclass)
+            // (a column's storage is its type's, so no SET STORAGE is written)
+            assert_eq!(rows(app, "SELECT count(*) FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid WHERE a.attstorage <> t.typstorage", &[]).await, ["0"]);
+            // (it takes the `;` off a view's query)
+            let view = "SELECT id, amount FROM orders WHERE amount > 10;";
+            assert_eq!(rows(app, "SELECT pg_catalog.pg_get_viewdef('big_orders'::regclass::oid), definition FROM pg_views WHERE viewname = 'big_orders'", &[]).await, [format!("{view}|{view}")]);
+            // (each EXECUTE runs what the PREPARE's text was rewritten to, once: a vector's elements counted from 0)
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("pg_dump".into())), async {
+                let vector = "PREPARE keys(oid) AS SELECT indkey[0], indkey[1] FROM pg_catalog.pg_index WHERE indexrelid = $1".to_string();
+                for sql in [said(app, "pg_dump dumpEnumType").await, said(app, "pg_dump dumpFunc").await, vector] {
+                    asked(app, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+                let oid = |of: &'static str| async move { rows(app, &format!("SELECT {of}::oid"), &[]).await.concat() };
+                let (function, index) = (oid("'plus1'::regproc").await, oid("'orders_by_customer'::regclass").await);
+                for (sql, columns, answer) in [("EXECUTE dumpEnumType('1')".to_string(), vec![], ""), (format!("EXECUTE dumpFunc('{function}')"), vec!["lanname", "prosrc"], "sql|select x + 1"),
+                    (format!("EXECUTE keys('{index}')"), vec![], "2|3")] {
+                    let batches = crate::pg_catalog::speaking_as("ann", false, run(app, &sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    assert_eq!(texts(&batches, &columns).concat(), answer, "{sql}");
+                }
+            })
+            .await;
         })
         .await
     }

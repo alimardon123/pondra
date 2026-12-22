@@ -236,7 +236,9 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             Done::Said(Kind::new("RESET"))
         }
         Statement::Prepare { name, data_types, statement } => {
-            if !matches!(*statement, Statement::Insert(_) | Statement::Update(..) | Statement::Delete(_) | Statement::Merge(..)) {
+            // (nor one over Postgres's catalog: its tables are in the session that answers it, `pg_catalog::answer`, which an EXECUTE makes)
+            let catalog = crate::pg_catalog::asked(&crate::text::sql(&statement));
+            if !catalog && !matches!(*statement, Statement::Insert(_) | Statement::Update(..) | Statement::Delete(_) | Statement::Merge(..)) {
                 // (planned as a statement of its own, so nothing runs: a `pondra.diff_steps` call the front left for each
                 // EXECUTE (`diff::rewrite`) is checked here as the front answers it, and the text kept still calls it)
                 crate::context::scope(async {
