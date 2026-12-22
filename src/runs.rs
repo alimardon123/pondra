@@ -639,6 +639,7 @@ pub(crate) async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Resul
         false => "NULL AS kind, NULL AS started_by, CAST(NULL AS BIGINT) AS attempt, NULL AS parent",
     };
     let batches = app.query(&format!("SELECT id, routine, caller, node, job, args, started, {new} FROM pondra.runs WHERE status = 'running'{only}"), None, &crate::auth::Principal::node().scope).await?;
+    let mut gone_runs = vec![];
     for b in &batches {
         let text = |i: usize| datafusion::arrow::compute::cast(b.column(i), &DataType::Utf8);
         let (id, routine, caller, node, job, args) = (text(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?);
@@ -663,14 +664,51 @@ pub(crate) async fn stopped(app: &App, since: u64, whose: Option<&str>) -> Resul
             };
             if gone {
                 let why = format!("its node, {by}, stopped while it ran");
-                log(app, Line { id: id.value(r).into(), routine: routine.value(r).into(), caller: caller.value(r).into(), node: by.into(), job: job.is_valid(r).then(|| job.value(r).into()),
+                gone_runs.push(Line { id: id.value(r).into(), routine: routine.value(r).into(), caller: caller.value(r).into(), node: by.into(), job: job.is_valid(r).then(|| job.value(r).into()),
                     args: args.value(r).into(), started: at, ended: Some(now_ms()), status: "stopped", notices: None, error: Some(why),
                     kind: kind.is_valid(r).then(|| kind.value(r).into()), started_by: started_by.is_valid(r).then(|| started_by.value(r).into()),
-                    attempt: attempt.is_valid(r).then(|| attempt.value(r) as u32), parent: parent.is_valid(r).then(|| parent.value(r).into()), why: None, peak_memory: None }, None);
+                    attempt: attempt.is_valid(r).then(|| attempt.value(r) as u32), parent: parent.is_valid(r).then(|| parent.value(r).into()), why: None, peak_memory: None });
             }
         }
     }
+    // (a run that another node ran again, and ended, since it was read as running is no stopped run: one look at the ids
+    // left before each line is written. A task's run whose tick is that run's is the leader's to end, done or not: `due`
+    // runs the tick again, and says how it ended)
+    let ids: Vec<String> = gone_runs.iter().map(|l| l.id.clone()).collect();
+    let running = still_running(app, &ids).await?;
+    for line in gone_runs.into_iter().filter(|l| running.contains(&l.id)) {
+        if let Some((name, at)) = task_run(&line.id) {
+            if app.lake.cat.get::<Tick>(&tick_key(&name)).await?.is_some_and(|t| t.at == at) {
+                continue;
+            }
+        }
+        log(app, line, None);
+    }
     Ok(newer)
+}
+
+/// The ids of `ids` that the run log still has `running`, from one look at it.
+async fn still_running(app: &App, ids: &[String]) -> Result<HashSet<String>> {
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::datatypes::DataType;
+    let mut out = HashSet::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let list = ids.iter().map(|i| format!("'{}'", i.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+    let batches = app.query(&format!("SELECT id FROM pondra.runs WHERE status = 'running' AND id IN ({list})"), None, &crate::auth::Principal::node().scope).await?;
+    for b in &batches {
+        let col = datafusion::arrow::compute::cast(b.column(0), &DataType::Utf8)?;
+        let col = col.as_string::<i32>();
+        out.extend((0..b.num_rows()).filter(|&r| col.is_valid(r)).map(|r| col.value(r).to_string()));
+    }
+    Ok(out)
+}
+
+/// The task and tick of a task's run's id (`task-{name}-{at}`), if it is one.
+fn task_run(id: &str) -> Option<(String, u64)> {
+    let (name, at) = id.strip_prefix("task-")?.rsplit_once('-')?;
+    Some((name.to_string(), at.parse().ok()?))
 }
 
 // ---------------------------------------------------------------- tasks
@@ -1916,6 +1954,14 @@ mod tests {
         let resumed = Task { created_ms: 100, resumed_ms: 500, ..Default::default() };
         assert_eq!(counted_from(Some(200), &resumed), 500, "a tick from before the RESUME doesn't run at once");
         assert!(latest(&every("1 second").unwrap(), counted_from(Some(200), &resumed), 800_000).is_some_and(|t| t > 500));
+    }
+
+    #[test]
+    fn a_task_runs_id_names_its_task_and_tick() {
+        assert_eq!(task_run("task-nightly-1791747661016"), Some(("nightly".to_string(), 1_791_747_661_016)));
+        assert_eq!(task_run("task-my-load-5"), Some(("my-load".to_string(), 5)), "a name with dashes");
+        assert_eq!(task_run("task-nightly"), None);
+        assert_eq!(task_run("nightly-5"), None, "not a task's run");
     }
 
     #[test]
