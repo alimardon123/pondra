@@ -850,6 +850,14 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
                 Err(_) => Err(refused), // (it parsed before)
             }
         }
+        // (two columns of one name, one given with no AS: both answered, as Postgres does, their names apart in the plan)
+        Err(refused) if crate::friendly::alike(&refused.to_string()) => {
+            let mut stmt = read().0.map_or_else(|| state.sql_to_statement(sql, &state.config().options().sql_parser.dialect), Ok)?;
+            match crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()? {
+                Some(true) => Box::pin(state.statement_to_plan(stmt)).await,
+                _ => Err(refused),
+            }
+        }
         planned => planned,
     };
     let plan = planned.map_err(|e| {

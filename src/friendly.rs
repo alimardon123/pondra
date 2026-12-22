@@ -2091,6 +2091,27 @@ fn distinct_aliases(s: &mut Select) {
     }
 }
 
+/// Did the planner refuse a statement (`said`) that `distinct_aliases` may have it take: one whose list names a column twice, a
+/// name given with no AS among them (`SELECT 1 a, 2 a`), which `alias_twice` doesn't look for? Every statement would pay for it.
+pub(crate) fn alike(said: &str) -> bool { said.contains("require unique expression names") || said.contains("which would be ambiguous") }
+
+/// Each list of `stmt`, which the planner refused (`alike`), with its names apart (`distinct_aliases`), a name read that two
+/// items have refused first, as `rewrite` does it for those given with AS. Whether any was named again.
+pub(crate) fn named_apart(stmt: &mut Statement) -> Result<bool> {
+    struct Apart;
+    impl VisitorMut for Apart {
+        type Break = ();
+        fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
+            distinct_aliases(s);
+            ControlFlow::Continue(())
+        }
+    }
+    names_twice(stmt)?;
+    let before = stmt.clone();
+    let _ = crate::walk::visit_mut(stmt, &mut Apart);
+    Ok(*stmt != before)
+}
+
 /// A name given twice in one SELECT list, as Postgres reads it (12-09 audit M6): each output name, a bare column's own or an
 /// AS, is the column a reference to it reads, so a name two items have is refused where it is read, not read as the first
 /// quietly (`distinct_aliases` names the later one only so the planner takes the list):
@@ -2100,7 +2121,7 @@ fn distinct_aliases(s: &mut Select) {
 ///   twice (`SELECT a FROM (SELECT 1 AS a, 2 AS a) s`), or a USING naming it: 42702;
 /// - the query's own ORDER BY naming it where the two items are not one expression (`SELECT x, 1 AS x … ORDER BY x`): 42702.
 /// A query's answer still has both columns; `*` over such a subquery reads both.
-fn names_twice(stmt: &Statement) -> Result<()> {
+pub(crate) fn names_twice(stmt: &Statement) -> Result<()> {
     let made = match stmt {
         Statement::CreateTable(c) if c.columns.is_empty() => c.query.as_deref(),
         Statement::CreateView(v) if v.columns.is_empty() => Some(&*v.query),
@@ -5685,6 +5706,13 @@ mod tests {
         assert_eq!(named("SELECT 1 AS \"S LIKE \\abc\", 2 AS \"S LIKE \\abc\""), "SELECT 1 AS \"S LIKE \\abc\", 2 AS \"S LIKE \\abc_1\"");
         assert!(alias_twice("SELECT 1 AS a, 2 AS a") && alias_twice("SELECT x, 1 AS x FROM t") && alias_twice("SELECT 1 AS \"b c\", 2 AS \"b c\""));
         assert!(!alias_twice("SELECT x AS a, y AS b FROM t") && !alias_twice("SELECT 1 AS a UNION SELECT y AS b FROM t"));
+        // (a name given with no AS, once the planner refused the list: each list's, a reference to it refused)
+        let apart = |sql: &str| {
+            let mut stmt = Parser::parse_sql(&GenericDialect {}, sql).unwrap().remove(0);
+            named_apart(&mut stmt).map(|any| any.then(|| stmt.to_string())).map_err(|e| crate::codes::of(&e).to_string())
+        };
+        assert_eq!(apart("SELECT * FROM (SELECT 1 a, 2 a) s").unwrap().unwrap(), "SELECT * FROM (SELECT 1 AS a, 2 AS \"a_1\") AS s");
+        assert_eq!((apart("SELECT 1 a, 2 b").unwrap(), apart("SELECT 1 a, 2 a ORDER BY a").unwrap_err().as_str()), (None, "42702"));
     }
 
     #[test]

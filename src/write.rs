@@ -979,7 +979,9 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     };
     // (`SET (a, b) = …` as one assignment a column, and a word no path does refused by name: before anything reads it)
     let mut parsed = parsed;
-    if let Err(e) = crate::rules::said::set_apart(&mut parsed).and_then(|()| crate::rules::said::unread(&parsed)) {
+    // (nor is a table or a view made of a list that names a column twice, given with an AS or not: `friendly::names_twice`)
+    let twice = |s: &Statement| if matches!(s, Statement::CreateTable(_) | Statement::CreateView(_)) { crate::friendly::names_twice(s) } else { Ok(()) };
+    if let Err(e) = crate::rules::said::set_apart(&mut parsed).and_then(|()| crate::rules::said::unread(&parsed)).and_then(|()| twice(&parsed)) {
         return Some(Stmt::of_error(&e, format!("{e:#}")));
     }
     // Postgres's UPDATE … FROM and DELETE … USING read one more relation: a table or a subquery.

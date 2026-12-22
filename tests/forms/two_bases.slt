@@ -168,6 +168,45 @@ SELECT x, 1 AS x, x + 1 AS x FROM (VALUES (5)) t(x)
 ----
 5 1 6
 
+# given with no AS (psql 16: a | a, x | x, n | n; a reference to it 42702, a table or a view made of it 42701)
+query II
+SELECT 1 a, 2 a
+----
+1 2
+
+query II
+SELECT x, y x FROM (VALUES (5, 6)) t(x, y)
+----
+5 6
+
+query II
+SELECT count(*) n, sum(x) n FROM (VALUES (5), (6)) t(x)
+----
+2 11
+
+query II rowsort
+SELECT 1 a, 2 a UNION SELECT 3, 4
+----
+1 2
+3 4
+
+query I
+SELECT 5 FROM (SELECT 1 a, 2 a) s
+----
+5
+
+statement error 42702
+SELECT a FROM (SELECT 1 a, 2 a) s
+
+statement error 42702
+SELECT 1 a, 2 a ORDER BY a
+
+statement error 42701
+CREATE TABLE twice_named AS SELECT 1 a, 2 a
+
+statement error 42701
+CREATE VIEW twice_named AS SELECT 1 a, 2 a
+
 query II
 SELECT * FROM (SELECT 1 AS a, 2 AS a) s
 ----

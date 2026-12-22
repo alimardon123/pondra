@@ -17185,6 +17185,7 @@ mod tests {
             assert_eq!(c.prepared("SELECT 1 + 1").await, ["D 2", "C SELECT 1", "Z I"]);
             assert_eq!(c.prepared("INSERT INTO w VALUES (1)").await, ["C INSERT 0 1", "Z I"]);
         }
+        assert_eq!(c.prepared("SELECT 1 a, 2 a").await, ["D 1|2", "C SELECT 1", "Z I"], "two columns of one name");
         c.ask("BEGIN").await;
         c.ask("CREATE TABLE m(a INT)").await;
         assert_eq!(c.prepared("INSERT INTO m(a) VALUES (1)").await, ["C INSERT 0 1", "Z T"]);
