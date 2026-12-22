@@ -137,6 +137,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(simplified, Arc::new(DecimalIdentities)); // (just before: the simplifier's `x * 0` and `x % 1` of a DECIMAL)
     rules.insert(simplified, Arc::new(crate::checked::Constants)); // (before the simplifier folds a constant's overflow wrapped)
     rules.push(Arc::new(ScaledLiterals)); // (after the simplifier folds a literal's cast)
+    rules.push(Arc::new(MapKeys)); // (after the simplifier, which makes one read of two)
     rules.push(Arc::new(crate::zeros_in::ZerosIn)); // (after the simplifier, which makes ORed `=`s of a column one IN list)
     rules.push(Arc::new(crate::multiply::Products)); // (a DECIMAL product in native integers when its values are small)
     rules.push(Arc::new(CheapFirst));
@@ -762,7 +763,47 @@ impl OptimizerRule for ScaledLiterals {
     }
 }
 
-/// One pass of a rule that rewrites expressions by their types (`ScaledLiterals`, `multiply::Products`):
+/// A map's key read inside a struct, `s['m']['k']`, stays two reads: the struct's field, then the map's key. DataFusion's
+/// simplifier makes them one `get_field(s, 'm', 'k')`, which its Parquet reader takes for a field `k` of a struct `m` (it
+/// asks only whether `s` itself is a map) and looks for a column the file hasn't: `SELECT s['m']['k']` of a Parquet file
+/// failed, and a top-N of a wide table, whose filter the scan had taken for its own (`WideTopN`), gave rows the filter
+/// refuses.
+#[derive(Debug)]
+struct MapKeys;
+
+impl OptimizerRule for MapKeys {
+    fn name(&self) -> &str {
+        "pondra_map_keys"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        rewrite_typed(plan, |e| path_read(e).is_some(), map_keys_apart)
+    }
+}
+
+/// `e` where it reads a path of two names or more (`get_field(s, 'a', 'b')`).
+fn path_read(e: &Expr) -> Option<&datafusion::logical_expr::expr::ScalarFunction> {
+    match e { Expr::ScalarFunction(f) if f.args.len() > 2 && f.func.name() == "get_field" => Some(f), _ => None }
+}
+
+/// `e`, a path read, as `MapKeys` writes it: each map inside a struct on the path read by itself, then its key. None where
+/// the path meets none.
+fn map_keys_apart(e: &Expr, schema: &DFSchema) -> Option<Expr> {
+    let f = path_read(e)?;
+    let read = |args: Vec<Expr>| f.func.call(args);
+    let (at, map) = (2..f.args.len()).rev().find_map(|at| {
+        let map = read(f.args[..at].to_vec());
+        matches!(map.get_type(schema), Ok(DataType::Map(..))).then_some((at, map))
+    })?;
+    let map = map_keys_apart(&map, schema).unwrap_or(map);
+    Some(read(std::iter::once(map).chain(f.args[at..].iter().cloned()).collect()))
+}
+
+/// One pass of a rule that rewrites expressions by their types (`ScaledLiterals`, `MapKeys`, `multiply::Products`):
 /// where `looks` finds an expression the rule may change, `rewrite` gives its new form, given the schema
 /// its columns have (the plan's inputs', or a scan's own table's for its filters: the copy a pushed
 /// filter leaves in a scan is rewritten too). An expression keeps its name (`NamePreserver`); a grouping
