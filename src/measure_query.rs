@@ -300,6 +300,7 @@ fn literal(v: &Value) -> Result<Option<String>> {
         Value::String(s) => Ok(Some(format!("'{}'", s.replace('\'', "''")))),
         Value::Number(n) => Ok(Some(n.to_string())),
         Value::Bool(b) => Ok(Some(if *b { "TRUE" } else { "FALSE" }.to_string())),
+        Value::Object(o) if o.contains_key("sql") => Ok(Some(crate::routines::written_in(v)?)), // (a number's digits, as sent)
         v => Err(coded("22023", format!("rows_behind: a cell's value is text, a number, true, false or null, not {v}"))),
     }
 }
@@ -348,6 +349,8 @@ mod tests {
         let json = serde_json::json!({"view": "sales", "measure": "revenue", "cell": {"region": "north", "day": null, "n": 3}, "where": "status = 'paid'", "limit": 5});
         assert_eq!(Behind::of_json(&json).unwrap(), want);
         assert_eq!(want.call(), "SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' AND day IS NULL AND n = 3 AND (status = 'paid') LIMIT 5");
+        let digits = Behind::of_json(&serde_json::json!({"view": "sales", "measure": "revenue", "cell": {"n": {"sql": "1234567890123456.78"}}})).unwrap();
+        assert!(digits.call().contains("WHERE n = 1234567890123456.78"), "{}", digits.call()); // (a cell's number keeps its digits, as sent)
         let named = |sql: &str| {
             let parsed = crate::expander::parse_query(sql).unwrap();
             let datafusion::sql::sqlparser::ast::SetExpr::Select(s) = &*parsed.body else { panic!("a select") };
