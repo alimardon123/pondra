@@ -348,6 +348,8 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
         /// expression's subquery: a LATERAL derived table's left side is the Lateral rule's), and whether the next query is.
         derived: Vec<bool>,
         next_derived: bool,
+        /// And `outer` as it was before the query, where a WITH of its own hides one of those tables (`pre_visit_query`).
+        unhidden: Vec<Option<Vec<Vec<(String, ast::ObjectName, Vec<ast::Expr>)>>>>,
         implicit: bool,
         /// Whether the statement has a FROM call `correlated` could write (`over_columns`): without one, no select's plain
         /// tables or WHERE terms are read, and no select is looked at.
@@ -377,13 +379,24 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
             ControlFlow::Continue(())
         }
 
-        fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+        fn pre_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<()> {
             self.derived.push(std::mem::take(&mut self.next_derived));
+            // (a table read again by its name (`over_outer`) would be the WITH's here, another's rows: it is not read again)
+            let made: Vec<String> = q.with.iter().flat_map(|w| &w.cte_tables).map(|c| crate::text::ident(&c.alias.name)).collect();
+            let hides = |t: &ast::ObjectName| t.0.len() == 1 && last(t).is_some_and(|n| made.contains(&crate::text::ident(&n)));
+            let any = self.outer.iter().flatten().any(|(_, t, _)| hides(t));
+            self.unhidden.push(any.then(|| self.outer.clone()));
+            if any {
+                self.outer.iter_mut().for_each(|tables| tables.retain(|(_, t, _)| !hides(t)));
+            }
             ControlFlow::Continue(())
         }
 
         fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
             self.derived.pop();
+            if let Some(outer) = self.unhidden.pop().flatten() {
+                self.outer = outer;
+            }
             ControlFlow::Continue(())
         }
 
@@ -414,7 +427,7 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
         }
     }
     let calls = crate::walk::visit(&*stmt, &mut Calls).is_break();
-    let mut f = Functions { changed: false, failed: None, enclosing: vec![], outer: vec![], hidden: 0, derived: vec![], next_derived: false, implicit: false, calls };
+    let mut f = Functions { changed: false, failed: None, enclosing: vec![], outer: vec![], hidden: 0, derived: vec![], next_derived: false, unhidden: vec![], implicit: false, calls };
     let _ = crate::walk::visit_mut(stmt, &mut f);
     if let Some(e) = f.failed {
         return Err(e);
@@ -474,7 +487,7 @@ fn correlated(s: &mut ast::Select, enclosing: &[Vec<String>], outer: &[Vec<(Stri
                 if let Some(c) = o.carried {
                     carry.push(c);
                 }
-            } else if let Some((rows, matched)) = lifted(f, enclosing, outer, hidden)? {
+            } else if let Some((rows, matched)) = lifted(f, &here, enclosing, outer, hidden)? {
                 made.push((i, j, rows));
                 on.extend(matched);
             }
@@ -504,9 +517,10 @@ fn all_of(terms: impl Iterator<Item = ast::Expr>) -> Option<ast::Expr> {
 /// A FROM's subquery that lists what it reads of one set function over an outer row's columns, and no more (Rails' foreign keys: `FROM
 /// (SELECT k, c.conkey[k] AS n FROM generate_subscripts(c.conkey, 1) AS k) x JOIN pg_attribute a ON a.attnum = x.n`): the subquery
 /// as `correlated` writes one, the values its rows are of among its columns, with the `=`s that match them to the outer row, for the
-/// select it stands in. It sees that select's outer row and none of its FROM. None for any other FROM item: a clause more, or a
-/// call in its list, may make one row of several.
-fn lifted(f: &ast::TableFactor, enclosing: &[Vec<String>], outer: &[Vec<(String, ast::ObjectName, Vec<ast::Expr>)>], hidden: &mut usize) -> anyhow::Result<Option<(ast::TableFactor, Vec<ast::Expr>)>> {
+/// select it stands in. It sees that select's outer row and none of its FROM (`here`), so one that reads a name that FROM has too is
+/// left as written: the `=`s would read the select's own there (`… FROM (SELECT k FROM generate_series(1, t.n) k) x JOIN t ON …`).
+/// None for any other FROM item: a clause more, or a call in its list, may make one row of several.
+fn lifted(f: &ast::TableFactor, here: &[String], enclosing: &[Vec<String>], outer: &[Vec<(String, ast::ObjectName, Vec<ast::Expr>)>], hidden: &mut usize) -> anyhow::Result<Option<(ast::TableFactor, Vec<ast::Expr>)>> {
     let ast::TableFactor::Derived { lateral: false, subquery, alias: Some(alias), sample: None } = f else { return Ok(None) };
     let ast::SetExpr::Select(select) = subquery.body.as_ref() else { return Ok(None) };
     let [ast::TableWithJoins { relation, joins }] = &select.from[..] else { return Ok(None) };
@@ -515,8 +529,19 @@ fn lifted(f: &ast::TableFactor, enclosing: &[Vec<String>], outer: &[Vec<(String,
     if calls || !joins.is_empty() || !alias.columns.is_empty() || crate::text::print(&**subquery) != format!("SELECT {list} FROM {}", crate::text::print(relation)) {
         return Ok(None);
     }
+    if free_names(subquery).iter().any(|q| here.contains(q)) {
+        return Ok(None);
+    }
     let (mut subquery, mut terms, mut matched) = (subquery.clone(), vec![], vec![]);
     let ast::SetExpr::Select(select) = subquery.body.as_mut() else { return Ok(None) };
+    // (a column with no name of its own keeps the one it had: carried, it is read by a hidden one)
+    for item in &mut select.projection {
+        if let ast::SelectItem::UnnamedExpr(e) = item {
+            if let Some(alias) = qualified(e).map(|(_, c)| c.clone()) {
+                *item = ast::SelectItem::ExprWithAlias { expr: e.clone(), alias };
+            }
+        }
+    }
     if !correlated(select, enclosing, outer, hidden)? {
         return Ok(None);
     }
@@ -1183,6 +1208,10 @@ mod tests {
             ("SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM unnest(make_array(t.n, 0)) e WHERE e = 2)", "t.n"),
             // (a subquery of the FROM that makes one row of the function's)
             ("SELECT t.id, (SELECT max(x.c) FROM (SELECT count(*) AS c FROM unnest(t.xs)) x) FROM t", "t.xs"),
+            // (one beside a table of the outer one's name: matched to the outer row there, it read that table's rows, a wrong answer)
+            ("SELECT t.id, (SELECT max(x.e + t.id) FROM (SELECT k AS e FROM generate_series(1, t.n) AS k) x JOIN t ON t.id = x.e) FROM t", "t.n"),
+            // (nor is a table read again where a WITH has its name: it read the WITH's rows)
+            ("SELECT t.id, (WITH t AS (SELECT 1 AS n) SELECT count(*) FROM generate_series(1, t.n) AS k) FROM t", "t.n"),
         ] {
             let err = run(&ctx, sql).await.expect_err(sql);
             let words = crate::codes::words(&err);
@@ -1290,6 +1319,7 @@ mod tests {
             ("SELECT t.id, (SELECT sum(t.xs[k]) FROM unnest(generate_series(1, CAST(cardinality(t.xs) AS BIGINT))) AS k(k)) FROM t", &["1,6", "2,", "3,"]),
             // (a subquery of the FROM that only lists the function's rows is written as the function is: Rails reads a key's columns so)
             ("SELECT t.id, (SELECT max(x.e) FROM (SELECT k, t.xs[k] AS e FROM generate_series(1, t.n) AS k) x) FROM t", &["1,2", "2,", "3,"]),
+            ("SELECT t.id, (SELECT max(x.n + x.k) FROM (SELECT k, t.n FROM generate_series(1, t.n) AS k) x) FROM t", &["1,4", "2,2", "3,6"]),
             // (what an inner join's ON says of the outer row stands in the WHERE: DataFusion lost the join's own columns beside one)
             ("SELECT t.id, (SELECT max(u.id * 10 + x.j) FROM (SELECT k AS j FROM generate_series(1, t.n) AS k) x JOIN t AS u ON u.id = x.j AND u.n = t.n) FROM t", &["1,11", "2,", "3,33"]),
             ("SELECT t.id, (SELECT max(u.id * 10 + k) FROM generate_series(1, t.n) AS k INNER JOIN t AS u ON (u.id = k OR u.id = 9) AND u.n = t.n) FROM t", &["1,11", "2,", "3,33"]),
