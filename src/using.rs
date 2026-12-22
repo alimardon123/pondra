@@ -130,7 +130,7 @@ fn rewrite(s: &Statement, told: &Told) -> (Statement, Wrote) {
 
 /// Which side's column a join's shared name is.
 #[derive(Clone, Copy, PartialEq)]
-enum Whose {
+pub(crate) enum Whose {
     Left,
     Right,
     /// The first that isn't NULL (FULL).
@@ -140,15 +140,23 @@ enum Whose {
     RightAlone,
 }
 
-/// A join's side and its condition. None: a join read by other rules (ASOF's are `asof.rs`'s).
-fn sides(op: &mut JoinOperator) -> Option<(Whose, &mut JoinConstraint)> {
+pub(crate) fn whose(op: &JoinOperator) -> Whose {
     use JoinOperator as Op;
     match op {
-        Op::Join(c) | Op::Inner(c) | Op::CrossJoin(c) | Op::StraightJoin(c) | Op::Left(c) | Op::LeftOuter(c) => Some((Whose::Left, c)),
-        Op::Right(c) | Op::RightOuter(c) => Some((Whose::Right, c)),
-        Op::FullOuter(c) => Some((Whose::Both, c)),
-        Op::Semi(c) | Op::LeftSemi(c) | Op::Anti(c) | Op::LeftAnti(c) => Some((Whose::LeftAlone, c)),
-        Op::RightSemi(c) | Op::RightAnti(c) => Some((Whose::RightAlone, c)),
+        Op::Right(_) | Op::RightOuter(_) => Whose::Right,
+        Op::FullOuter(_) => Whose::Both,
+        Op::Semi(_) | Op::LeftSemi(_) | Op::Anti(_) | Op::LeftAnti(_) => Whose::LeftAlone,
+        Op::RightSemi(_) | Op::RightAnti(_) => Whose::RightAlone,
+        _ => Whose::Left,
+    }
+}
+
+/// How a join's rows are matched (`pg_trace::constraint`), to be written. None: a join read by other rules (ASOF's are `asof.rs`'s).
+fn constraint(op: &mut JoinOperator) -> Option<&mut JoinConstraint> {
+    use JoinOperator as Op;
+    match op {
+        Op::Join(c) | Op::Inner(c) | Op::CrossJoin(c) | Op::StraightJoin(c) | Op::Left(c) | Op::LeftOuter(c) | Op::Right(c) | Op::RightOuter(c) | Op::FullOuter(c) | Op::Semi(c)
+        | Op::LeftSemi(c) | Op::RightSemi(c) | Op::Anti(c) | Op::LeftAnti(c) | Op::RightAnti(c) => Some(c),
         _ => None,
     }
 }
@@ -247,7 +255,7 @@ struct Part {
 }
 
 /// The first non-NULL of `columns`: the column itself where there is one.
-fn value(columns: &[Expr]) -> Expr {
+pub(crate) fn value(columns: &[Expr]) -> Expr {
     match columns {
         [column] => column.clone(),
         columns => crate::text::function("COALESCE", columns.to_vec()),
@@ -716,8 +724,8 @@ impl Rewrite<'_> {
     /// What two sides show once joined: the columns the join shares, in its order, then the left's others and the right's.
     fn join(&mut self, mut left: Vec<Shown>, mut right: Vec<Shown>, op: &mut JoinOperator) -> Vec<Shown> {
         let apart = [&left[..], &right[..]].concat();
-        let inner = matches!(op, JoinOperator::Join(_) | JoinOperator::Inner(_));
-        let Some((whose, on)) = sides(op) else { return [apart, vec![untold()]].concat() };
+        let (whose, inner) = (whose(op), matches!(op, JoinOperator::Join(_) | JoinOperator::Inner(_)));
+        let Some(on) = constraint(op) else { return [apart, vec![untold()]].concat() };
         let natural = *on == JoinConstraint::Natural;
         let keys: Option<Vec<String>> = match on {
             JoinConstraint::On(e) => {

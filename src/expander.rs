@@ -1,5 +1,6 @@
 //! Macros, views, files, other engines' tables and FROM first, expanded in a statement's syntax tree: the front's middle pass, in every build.
 use crate::text::{args, ident, object};
+use crate::using::Whose;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Statement, TableFactor, VisitorMut};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser, tokenizer::Token};
@@ -615,8 +616,17 @@ pub(crate) struct Expander<'a> {
     pub(crate) scopes: Vec<Option<Scope<'a>>>, // (each query's FROM around a call, innermost last; None: a UNION's)
 }
 
-/// A FROM's relations, and the columns its joins' USING (or NATURAL: `*`) make one.
-type Scope<'a> = (Vec<Relation<'a>>, Vec<String>);
+/// A FROM's relations, and its joins by their columns' names.
+type Scope<'a> = (Vec<Relation<'a>>, Vec<ByNames>);
+
+/// A join by names: its right relation's place in the FROM, the names (None: NATURAL's, all the two sides have), and which
+/// side's the one column of each is.
+#[derive(Clone)]
+pub(crate) struct ByNames {
+    right: usize,
+    names: Option<Vec<String>>,
+    whose: Whose,
+}
 
 /// A relation in a FROM: the name its columns go by, and its columns if it is one of the lake's
 /// tables (a view, a subquery or a CTE: not known before planning).
@@ -659,35 +669,59 @@ impl<'a> Expander<'a> {
             }
             _ => (None, None),
         };
-        use ast::{JoinConstraint as C, JoinOperator as J};
-        let merged = |j: &ast::Join| match &j.join_operator {
-            J::Join(c) | J::Inner(c) | J::Left(c) | J::LeftOuter(c) | J::Right(c) | J::RightOuter(c) | J::FullOuter(c) | J::Semi(c) | J::LeftSemi(c) | J::RightSemi(c) | J::Anti(c) | J::LeftAnti(c) | J::RightAnti(c) => match c {
-                C::Using(names) => names.iter().map(object).collect(),
-                C::Natural => vec!["*".to_string()],
-                _ => vec![],
-            },
-            _ => vec![],
-        };
-        let relations = from.iter().flat_map(|t| std::iter::once(one(&t.relation)).chain(t.joins.iter().map(|j| one(&j.relation)))).collect();
-        (relations, from.iter().flat_map(|t| &t.joins).flat_map(merged).collect())
+        let (mut relations, mut joins) = (vec![], vec![]);
+        for t in from {
+            relations.push(one(&t.relation));
+            for j in &t.joins {
+                let names = match crate::pg_trace::constraint(&j.join_operator) {
+                    Some(ast::JoinConstraint::Using(names)) => Some(Some(names.iter().map(object).collect())),
+                    Some(ast::JoinConstraint::Natural) => Some(None),
+                    _ => None,
+                };
+                joins.extend(names.map(|names| ByNames { right: relations.len(), names, whose: crate::using::whose(&j.join_operator) }));
+                relations.push(one(&j.relation));
+            }
+        }
+        (relations, joins)
     }
 
     /// The relation a column of an argument is from, as SQL finds it: the innermost query whose
     /// FROM has it. One that might (a view, a subquery) stops the search, unless it is all its
-    /// query reads.
-    fn owner(&self, c: &str) -> Result<Option<ast::ObjectName>> {
+    /// query reads. More than one: a FULL JOIN's one column, the first of theirs that isn't NULL
+    /// (`using.rs`). None: it isn't known, or has no name.
+    fn owner(&self, c: &str) -> Result<Vec<ast::ObjectName>> {
         for scope in self.scopes.iter().rev() {
-            let Some((scope, merged)) = scope else { return Ok(None) };
-            let has: Vec<_> = scope.iter().filter(|(_, cols)| cols.is_some_and(|cols| cols.iter().any(|x| x == c))).collect();
-            match (&has[..], &scope[..]) {
-                ([(q, _)], _) | ([], [(q, None)]) => return Ok(q.clone()),
-                ([(q, _), ..], _) if merged.iter().any(|m| m == c || m == "*") => return Ok(q.clone()), // (USING's one column: the first side's)
-                ([a, b, ..], _) => bail!("{c} is a column of {} and {}: name it with its table", a.0.as_ref().map(|n| n.to_string()).unwrap_or_default(), b.0.as_ref().map(|n| n.to_string()).unwrap_or_default()),
-                ([], s) if s.iter().any(|(_, cols)| cols.is_none()) => return Ok(None),
-                _ => {}
+            let Some((relations, joins)) = scope else { return Ok(vec![]) };
+            let unknown = |upto: usize| relations[..upto].iter().filter(|(_, cols)| cols.is_none()).map(|(name, _)| name).collect::<Vec<_>>();
+            let mut of = vec![];
+            for (i, (name, cols)) in relations.iter().enumerate() {
+                let join = joins.iter().find(|j| j.right == i && j.names.as_ref().is_none_or(|names| names.iter().any(|n| n == c)));
+                let using = join.is_some_and(|j| j.names.is_some());
+                if !using && !cols.is_some_and(|cols| cols.iter().any(|x| x == c)) {
+                    continue;
+                }
+                if using && of.is_empty() {
+                    of = unknown(i); // (the join's left side has it too)
+                    if of.len() != 1 {
+                        return Ok(vec![]);
+                    }
+                }
+                match (join.map(|j| j.whose), of.first()) {
+                    (_, None) | (Some(Whose::Both), _) => of.push(name),
+                    (Some(Whose::Right | Whose::RightAlone), _) => of = vec![name],
+                    (Some(_), _) => {}
+                    (None, Some(first)) => bail!("{c} is a column of {} and {}: name it with its table", first.as_ref().map(|n| n.to_string()).unwrap_or_default(), name.as_ref().map(|n| n.to_string()).unwrap_or_default()),
+                }
+            }
+            let unknown = unknown(relations.len());
+            if of.is_empty() && relations.len() == 1 {
+                of.clone_from(&unknown);
+            }
+            if !of.is_empty() || !unknown.is_empty() {
+                return Ok(of.into_iter().cloned().collect::<Option<Vec<_>>>().unwrap_or_default());
             }
         }
-        Ok(None)
+        Ok(vec![])
     }
 
     /// An argument's columns named with their tables (`id` → `orders.id`), for a body that reads
@@ -701,8 +735,8 @@ impl<'a> Expander<'a> {
         let _ = crate::walk::visit_expressions_mut(e, |x| {
             if let Expr::Identifier(i) = x {
                 match self.owner(&ident(i)) {
-                    Ok(Some(q)) => *x = Expr::CompoundIdentifier(q.0.iter().filter_map(|p| p.as_ident().cloned()).chain([i.clone()]).collect()),
-                    Ok(None) => {}
+                    Ok(of) if of.is_empty() => {}
+                    Ok(of) => *x = crate::using::value(&of.iter().map(|q| Expr::CompoundIdentifier(q.0.iter().filter_map(|p| p.as_ident().cloned()).chain([i.clone()]).collect())).collect::<Vec<_>>()),
                     Err(e) => {
                         out = Err(e);
                         return ControlFlow::Break(());
@@ -1160,6 +1194,37 @@ mod tests {
         }
         for s in ["SELECT a FROM t", "DELETE FROM t", "UPDATE t SET a = 1 FROM u", "INSERT INTO t SELECT a FROM u", "INSERT INTO t (a) SELECT a FROM u", "SELECT * EXCEPT (a) FROM t"] {
             assert!(!seen(s), "{s}");
+        }
+    }
+
+    /// An argument's column is named with the relation it is read from, so that a body's own table can't take it; the one
+    /// column a join by names makes with the side's Postgres reads.
+    #[test]
+    fn an_arguments_column_is_named_as_the_side_a_join_reads_it_from() {
+        let columns = HashMap::from([("l", "k a"), ("r", "k b"), ("c", "k c")].map(|(t, cols)| (t.to_string(), cols.split(' ').map(String::from).collect::<Vec<_>>())));
+        let (all, views) = (HashMap::new(), HashMap::new());
+        for (from, want) in [
+            ("l", "l.k"),
+            ("l JOIN r USING (k)", "l.k"),
+            ("l LEFT JOIN r AS q USING (k)", "l.k"),
+            ("l RIGHT JOIN r AS q USING (k)", "q.k"),
+            ("l NATURAL RIGHT JOIN r", "r.k"),
+            ("l FULL JOIN r USING (k)", "COALESCE(l.k, r.k)"),
+            ("l FULL JOIN r USING (k) JOIN c USING (k)", "COALESCE(l.k, r.k)"),
+            ("l FULL JOIN r USING (k) RIGHT JOIN c USING (k)", "c.k"),
+            ("l RIGHT JOIN (SELECT 1 AS k) AS s USING (k)", "s.k"),
+            ("(SELECT 1 AS k) AS s LEFT JOIN r USING (k)", "s.k"),
+            ("(SELECT 1 AS k) AS s, (SELECT 2 AS m) AS t LEFT JOIN r USING (k)", "k"), // (it may be either's)
+            ("(SELECT 1 AS k) AS s", "s.k"),
+            ("l JOIN r ON true", "k is a column of l and r: name it with its table"),
+        ] {
+            let mut ex = Expander { name: "", all: &all, lake: &all, views: &views, outside: &[], formats: &[], depth: 0, own: 0, columns: &columns, scopes: vec![] };
+            let q = parse_query(&format!("SELECT 1 FROM {from}")).unwrap();
+            let ast::SetExpr::Select(s) = &*q.body else { unreachable!() };
+            ex.scopes = vec![Some(ex.relations(&s.from, &[]))];
+            let mut e = parse_expr("k").unwrap();
+            let said = ex.qualify(&mut e).map_or_else(|why| why.to_string(), |_| e.to_string());
+            assert_eq!(said, want, "{from}");
         }
     }
 
