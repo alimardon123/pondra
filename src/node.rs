@@ -5293,6 +5293,11 @@ mod tests {
             assert!(m.list().columns.iter().find(|c| c.name == "v").is_some_and(|c| c.about.is_some()), "its column's label kept");
             let comment = app.lake.cat.get::<String>(&crate::objects::comment_key("column", "t/v")).await.unwrap();
             assert_eq!(comment.as_deref(), Some("what it says"), "its renamed column's comment, under the name it is stored by now");
+            // (a table named with the schema it is in, as one is under another search path)
+            run("CREATE TABLE named (k BIGINT)").await.unwrap();
+            run("ALTER TABLE public.named ADD PRIMARY KEY (k)").await.unwrap();
+            let named = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("named")).await.unwrap().unwrap();
+            assert_eq!(named.key, vec!["k".to_string()]);
             run("INSERT INTO t (k, v) VALUES (3, 'd')").await.unwrap();
             let (c, said) = code(run("INSERT INTO t (k, v) VALUES (1, 'x')").await);
             assert_eq!(c, "23505", "a key it holds: {said}");

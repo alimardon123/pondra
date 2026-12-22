@@ -84,9 +84,11 @@ where
 {
     let lake = &app.lake;
     let read_at = lake.visible(); // (the rows checked, and the rows copied: those of this commit)
-    if crate::ddl::resolve(lake, name).await?.0.is_some() {
+    let (other, local) = crate::ddl::resolve(lake, name).await?;
+    if other.is_some() {
         return Err(crate::codes::coded("0A000", format!("ALTER TABLE {name} ADD PRIMARY KEY: another database's table is changed from a node of that database")));
     }
+    let name = local.as_str(); // (as its lake keeps it: `public.t` is `t`, with any search_path)
     let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? else {
         return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist")));
     };
