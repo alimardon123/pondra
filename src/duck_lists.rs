@@ -89,25 +89,6 @@ pub fn operators() -> Operators {
 }
 
 impl ExprPlanner for Operators {
-    /// `ARRAY[a, NULL]` of a bytea or an INET, and `ARRAY[ip, '10.0.0.1']`: items DataFusion finds no one type for, cast to the
-    /// one they unite as, a quoted text read as it.
-    fn plan_array_literal(&self, mut items: Vec<Expr>, schema: &DFSchema) -> Result<PlannerResult<Vec<Expr>>> {
-        let types = items.iter().map(|e| e.get_type(schema)).collect::<Result<Vec<_>>>()?;
-        if !types.is_empty() && coerced(datafusion::functions_nested::make_array::make_array_udf().as_ref(), &types).is_err() {
-            let quoted = |e: &Expr| matches!(e, Expr::Literal(v, _) if v.try_as_str().is_some());
-            let known: Vec<DataType> = items.iter().zip(&types).filter(|(e, _)| !quoted(e)).map(|(_, t)| t.clone()).collect();
-            if let Some(one) = united(&known) {
-                for (e, _) in items.iter_mut().zip(&types).filter(|(_, t)| **t != one) {
-                    *e = match std::mem::take(e) {
-                        Expr::Literal(v, _) if v.is_null() => Expr::Literal(ScalarValue::try_from(&one)?, None),
-                        e => datafusion::logical_expr::cast(e, one.clone()),
-                    };
-                }
-            }
-        }
-        Ok(PlannerResult::Original(items))
-    }
-
     fn plan_binary_op(&self, e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
         use datafusion::sql::sqlparser::ast::BinaryOperator as B;
         if !matches!(e.op, B::AtArrow | B::ArrowAt | B::PGOverlap | B::StringConcat) {
@@ -305,10 +286,14 @@ impl Lists {
     /// `inner`'s argument types for these types: where it looks for an item or for another list's (`Has`, `HasAll`,
     /// `HasAny`), both of the type they unite as (`united::listed`), as in Postgres and DuckDB: `0.5` in a DOUBLE[].
     fn inner_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        // (an INET stays one: it is written as its text before the types are settled (`casts::joined`), as DataFusion finds no way to)
+        if matches!(self.kind, Kind::Joined | Kind::Written) && types.iter().any(|t| own(t).is_some()) {
+            let written: Vec<DataType> = types.iter().map(|t| if own(t).is_some() { DataType::Utf8 } else { t.clone() }).collect();
+            let met = coerced(self.inner.as_ref(), &written)?;
+            return Ok(types.iter().zip(met).map(|(t, met)| if own(t).is_some() { t.clone() } else { met }).collect());
+        }
         let met = match (self.kind, types) {
             (Kind::Has, [list, item]) if !item.is_null() => crate::united::listed(list, item).map(|t| t.to_vec()),
-            // (an INET is given as its text, which DataFusion finds no way to)
-            (Kind::Joined | Kind::Written, _) if types.iter().any(|t| own(t).is_some()) => Some(types.iter().map(|t| if own(t).is_some() { DataType::Utf8 } else { t.clone() }).collect()),
             (Kind::HasAll | Kind::Holds | Kind::HasAny, [a, b]) => united(types).filter(|_| listed(a) && listed(b)).map(|t| vec![t; 2]),
             _ => None,
         };

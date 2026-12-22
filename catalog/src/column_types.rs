@@ -88,10 +88,20 @@ pub fn of(field: &Field) -> Option<&'static ColumnType> { field.metadata().get(M
 /// address is one in a list, a struct or a map, and out of a function that keeps no mark: `max(ip)`, `array_agg(ip)`.
 pub fn own(t: &DataType) -> Option<&'static ColumnType> { matches!(t, DataType::FixedSizeBinary(crate::type_names::INET_BYTES)).then_some(&INET) }
 
+/// `field` marked (`mark`) as the type its storage says (`own`), where it has no mark.
+pub fn marked(field: &Field) -> Option<Field> { own(field.data_type()).filter(|_| field.metadata().get(MARK).is_none()).map(|t| mark(field.clone(), t)) }
+
 /// The columns of a file that isn't Pondra's, each of 17 fixed bytes that no mark says are an address (`own`) as the bytea it is.
 pub fn outside(schema: SchemaRef) -> SchemaRef {
+    fn as_read(f: &Field) -> bool {
+        f.metadata().get(MARK).is_none()
+            && match f.data_type() {
+                DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::Map(f, _) => as_read(f),
+                DataType::Struct(fields) => fields.iter().any(|f| as_read(f)),
+                t => own(t).is_some(),
+            }
+    }
     let bytes = |t: &DataType| own(t).map(|_| DataType::Binary);
-    let as_read = |f: &Field| f.metadata().get(MARK).is_none() && holds_own(f.data_type());
     if !schema.fields().iter().any(|f| as_read(f)) {
         return schema;
     }

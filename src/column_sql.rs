@@ -257,17 +257,26 @@ impl ExprPlanner for Compared {
         use ast::BinaryOperator as B;
         let literal = |e: &Expr| matches!(e, Expr::Literal(..));
         if literal(&e.left) != literal(&e.right) && matches!(e.op, B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship) {
-            alike(vec![&mut e.left, &mut e.right], schema)?;
+            alike(vec![&mut e.left, &mut e.right], schema, false)?;
         }
         Ok(PlannerResult::Original(e))
     }
 }
 
 /// Values that are of one type with each other (two sides compared, COALESCE's), where one's storage isn't text: a string literal
-/// or a NULL among them read as one of that type. Whether any was.
-fn alike(es: Vec<&mut Expr>, schema: &DFSchema) -> Result<bool> {
+/// or a NULL among them read as one of that type, and where `columns` any other text too. Whether any was.
+fn alike(es: Vec<&mut Expr>, schema: &DFSchema, columns: bool) -> Result<bool> {
     let Some(t) = es.iter().find_map(|e| typed_expr(e, schema)) else { return Ok(false) };
-    es.into_iter().try_fold(false, |any, e| Ok(as_typed(t, e)? | any))
+    es.into_iter().try_fold(false, |any, e| {
+        if as_typed(t, e)? {
+            return Ok(true);
+        }
+        let read = columns && is_text(&e.get_type(schema)?);
+        if read {
+            *e = reader(t).call(vec![std::mem::take(e)]);
+        }
+        Ok(read | any)
+    })
 }
 
 /// What DataFusion can't plan for a type whose storage isn't text, made what it can, before type coercion: a cast to the type
@@ -344,6 +353,7 @@ fn input_schema(plan: &LogicalPlan) -> DFSchemaRef {
 }
 
 fn rewrite(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let call = matches!(e, Expr::ScalarFunction(_));
     let met = match &mut e {
         Expr::Cast(_) | Expr::TryCast(_) => return read(e, schema),
         Expr::BinaryExpr(b) if !matches!(b.op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) => vec![],
@@ -361,7 +371,7 @@ fn rewrite(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     };
     let mut any = false;
     for es in met {
-        any |= alike(es, schema)?;
+        any |= alike(es, schema, call)?;
     }
     Ok(Transformed::new_transformed(e, any))
 }
