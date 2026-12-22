@@ -263,6 +263,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    goes on to another commit says so first (`landing::goes_on`): there a stop that waited stops it. A leader stops a post its
    sender's statement was stopped in (`/cluster/stop/{name}`) by the same rule. A wait that comes after a commit hears the
    stop itself (`landing::asked`) and says what stands (40003, `statement::durably`). A COMMIT, or a landing, stopped before
-   its commit is queued lets go of its row locks; one that is queued keeps them (`txn::Locks`). A client that saw 57014 wrote
+   its commit is queued lets go of its row locks; one that is queued keeps them (`txn::CommitLocks`). A client that saw 57014 wrote
    its row again (H7). `cargo test --lib a_cancel_request_ends_a_landings_wait_and_lets_go_of_its_rows`, `cargo test -p pondra-catalog landing::`, `cargo test --lib a_write_its_timeout_stopped_was_never_written` (the sim's
    leader and follower), `a_stop_while_a_commit_is_on_its_way_hears_what_it_answers` (the Postgres port's).

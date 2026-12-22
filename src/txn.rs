@@ -4513,13 +4513,13 @@ where
 /// given up before its commit was queued (a cancel or a timeout while it waits for the lake's lock, `landing`; a follower's stop,
 /// `peers::named`): nothing of it is written then, and its client's next try writes the same rows. One dropped or unanswered
 /// with its commit in the queue keeps them till their lease ends: who took them before it lands would change rows it hasn't read.
-struct Locks<'a> {
+struct CommitLocks<'a> {
     lake: &'a Lake,
     id: String,
     done: Done,
 }
 
-impl Drop for Locks<'_> {
+impl Drop for CommitLocks<'_> {
     fn drop(&mut self) {
         if !self.done.queued {
             crate::locks::release(self.lake, &self.id); // (the transaction is over here, and its locks with it: ADR-067 §4)
@@ -4528,9 +4528,9 @@ impl Drop for Locks<'_> {
 }
 
 /// Leader: checks the transaction against what committed since the points it read at, and writes it as one flush (a
-/// retried one, by its id, changes nothing twice). Its locks are let go whatever the answer (`Locks`).
+/// retried one, by its id, changes nothing twice). Its locks are let go whatever the answer (`CommitLocks`).
 pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, c: Commit) -> Result<Value> {
-    let mut locks = Locks { lake, id: c.id.clone(), done: Done::default() };
+    let mut locks = CommitLocks { lake, id: c.id.clone(), done: Done::default() };
     let tables: Vec<String> = c.tables.iter().map(|(name, _, _)| name.clone()).collect();
     let moved: Vec<String> = c.own.iter().map(|p| p.table.clone()).collect(); // (taken before `write_changes` takes `c`)
     // (ADR-067 §7: autocommitted appends to these tables land before this commit reads them, or after it: never between)
