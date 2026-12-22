@@ -391,7 +391,7 @@ fn timed_out(quota: &crate::users::Quota, t: Duration) -> String {
 /// A statement whose work comes in several messages, held between them as `statement` holds one: a COPY FROM STDIN, whose
 /// rows and end come after it starts. Refused while this node is cut off (57P03); its user's turn taken (53000) and kept
 /// until it ends; past its timeout, it is stopped where it next goes on (`due`: 57014), or at it, by its door's timer
-/// (`left`, `pg::stop_copy_at`); written once, as it ended (`end`) or when it is dropped (its client went away), to the
+/// (`left`, `pg::Backend::copy_stops`); written once, as it ended (`end`) or when it is dropped (its client went away), to the
 /// audit log by its class and to `pondra.history`.
 pub struct Held {
     app: App,

@@ -2086,7 +2086,7 @@ impl Drop for Busy {
 }
 
 /// A session answering its client (`talking`): a door's message in progress, its answer's rows being written included
-/// (the Postgres door's `on_query`, `on_execute`, a COPY FROM STDIN until it ends; an HTTP reply until its last byte is
+/// (the Postgres door's `go_on`, `on_execute`, a COPY FROM STDIN until it ends; an HTTP reply until its last byte is
 /// written, `server::sql`; a Flight answer until its stream ends, `flight::answered`). Its transaction isn't idle while one
 /// lasts, as Postgres counts only the time a session waits for its client; when the last one ends, the idle time starts
 /// again (a portal suspended between Executes is idle, as Postgres has it). Parse, Bind, Describe and Sync take no mark:
@@ -2139,6 +2139,14 @@ fn idle_from_now(book: &mut Book, s: &str, idle: Idle) {
     if shorter {
         book.wake.notify_one();
     }
+}
+
+/// What the Postgres protocol says of a session's transaction in each ReadyForQuery: None out of one, else whether it takes
+/// nothing more but its end (a statement failed in it, or it ended while idle).
+#[cfg(feature = "doors")]
+pub fn failing(named: &Option<crate::temp::Named>) -> Option<bool> {
+    let n = named.as_ref()?;
+    n.at.book.lock().unwrap().txns.get(&n.name).map(|t| t.failed.is_some() || t.state != State::Open)
 }
 
 /// The error a session's suspended portal gets when its transaction ended while idle (25P03, `Idle::ended`), if it did: the

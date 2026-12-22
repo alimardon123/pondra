@@ -1,0 +1,371 @@
+//! A connection's messages, from its first to its last (`Pg::serve`). pgwire reads and writes them (its codec, its TLS
+//! negotiation) and answers the extended protocol's (`ExtendedQueryHandler`). What the connection is between two of them is
+//! said here, once: not signed in yet (`Socket`), in a transaction or out of one (`Backend::ready`: a ReadyForQuery's status
+//! is the session's own transaction's, `txn::failing`), after an error (`Pg::refused`: it fails that transaction, whatever
+//! message it answers), or in a COPY … FROM STDIN, which its client's rows, its timeout or a cancel request ends
+//! (`Pg::quiet`).
+use super::*;
+use futures::channel::oneshot::Receiver;
+use pgwire::api::{ConnectionHandle, DefaultClient, PgWireConnectionState as State};
+use pgwire::messages::response::{EmptyQueryResponse, ReadyForQuery, TransactionStatus};
+use pgwire::tokio::server::{negotiate_tls, MaybeTls, PgWireMessageServerCodec};
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Instant;
+use tokio_util::codec::{Framed, FramedParts};
+
+/// A client: pgwire's codec over its socket.
+type Client = Framed<Socket, PgWireMessageServerCodec<Prepared>>;
+
+/// How long a client may take to sign in, its TLS included (Postgres's `authentication_timeout`).
+const SIGN_IN_WITHIN: Duration = Duration::from_secs(60);
+
+/// How much a client may send before it has signed in. A message is gathered whole, and its length, up to 1 GB, is only what
+/// its client says; no sign-in's is near this.
+const UNSIGNED: usize = 256 << 10;
+
+/// A client's socket, which reads no more than `left` until it has signed in (None: it has).
+pub(super) struct Socket {
+    io: MaybeTls,
+    left: Option<usize>,
+}
+
+impl Socket {
+    fn new(io: MaybeTls) -> Self { Socket { io, left: Some(UNSIGNED) } }
+}
+
+impl AsyncRead for Socket {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.io).poll_read(cx, buf);
+        if let Some(left) = &mut self.left {
+            let too_long = || io::Error::new(io::ErrorKind::InvalidData, "a client that hasn't signed in may send 256 KB");
+            *left = left.checked_sub(buf.filled().len() - before).ok_or_else(too_long)?;
+        }
+        read
+    }
+}
+
+impl AsyncWrite for Socket {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> { Pin::new(&mut self.io).poll_write(cx, buf) }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.io).poll_flush(cx) }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.io).poll_shutdown(cx) }
+}
+
+/// The statements of a simple Query, and which of them runs next: kept here while one of them, a COPY … FROM STDIN, waits for
+/// its client's rows (`Backend::go_on`).
+pub(super) struct Rest {
+    query: String,
+    statements: Vec<String>,
+    next: usize,
+}
+
+/// An error that ends the connection, for a client that can't be followed (08P01, protocol_violation).
+fn broken(why: String) -> PgWireError { PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "08P01".into(), why))) }
+
+/// What a cancel request that names this connection's key says from now on, to the statement or the COPY that asks here.
+async fn cancel_of(client: &Client) -> Option<Receiver<()>> {
+    let handle = client.session_extensions().get::<Arc<ConnectionHandle>>()?;
+    Some(handle.start_query().await)
+}
+
+impl Pg {
+    /// Serves a client on a TCP socket, its TLS asked for first, where it asks.
+    pub(super) async fn tcp(&self, socket: tokio::net::TcpStream, tls: Option<tokio_rustls::TlsAcceptor>) {
+        let by = Instant::now() + SIGN_IN_WITHIN;
+        let Ok(Ok(Some(client))) = tokio::time::timeout_at(by, negotiate_tls(socket, tls)).await else { return }; // (gone, too slow, or asking for a TLS this door hasn't)
+        let was = client.into_parts();
+        let mut parts = FramedParts::new(Socket::new(was.io), was.codec);
+        (parts.read_buf, parts.write_buf) = (was.read_buf, was.write_buf);
+        self.serve(Framed::from_parts(parts), by).await;
+    }
+
+    /// Serves a client its host passed on over a pair of sockets, whose TLS ended there (its address is `Startup::peer`'s).
+    #[cfg(unix)]
+    pub(super) async fn unix(&self, socket: tokio::net::UnixStream) {
+        let nowhere = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut client = Framed::new(Socket::new(MaybeTls::Unix(socket)), PgWireMessageServerCodec::new(DefaultClient::new(nowhere, false)));
+        client.set_state(State::AwaitingStartup);
+        self.serve(client, Instant::now() + SIGN_IN_WITHIN).await;
+    }
+
+    async fn serve(&self, mut client: Client, by: Instant) {
+        let _ = self.messages(&mut client, by).await; // (an error here is its socket's: nobody is there to be told)
+        let _ = tokio::time::timeout(Duration::from_secs(1), client.close()).await; // (TLS's own goodbye, to a client that still reads)
+    }
+
+    /// Each message in turn, until the client goes or an error ends the connection.
+    async fn messages(&self, client: &mut Client, by: Instant) -> PgWireResult<()> {
+        let mut cancel = None; // (a COPY … FROM STDIN's, while it waits for its client's rows)
+        while let Some(message) = self.next(client, by, &mut cancel).await {
+            let extended = match client.state() {
+                State::CopyInProgress(extended) => extended,
+                _ => message.as_ref().is_ok_and(|m| m.is_extended_query()),
+            };
+            let answered = match message {
+                Ok(PgWireFrontendMessage::Terminate(_)) => break,
+                Ok(PgWireFrontendMessage::CancelRequest(asked)) => {
+                    self.2.on_cancel_request(asked).await; // (all its connection is for)
+                    break;
+                }
+                Ok(m) => self.message(client, m).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = answered {
+                if !self.refused(client, e, extended).await? {
+                    break;
+                }
+            }
+            cancel = match client.state() {
+                State::CopyInProgress(_) if cancel.is_none() => cancel_of(client).await,
+                State::CopyInProgress(_) => cancel,
+                _ => None,
+            };
+        }
+        Ok(())
+    }
+
+    /// The client's next message, or the error that comes instead: what its wait ends with (`quiet`), or a message that can't
+    /// be read, which ends the connection. None: the client went, or never signed in.
+    async fn next(&self, client: &mut Client, by: Instant, cancel: &mut Option<Receiver<()>>) -> Option<PgWireResult<PgWireFrontendMessage>> {
+        use futures::{FutureExt, StreamExt};
+        let quiet = self.quiet(client.state(), by, cancel);
+        let read = std::panic::AssertUnwindSafe(client.next()).catch_unwind(); // (pgwire's codec panics at a message shorter than its fields)
+        tokio::select! {
+            biased; // (a client that never stops sending is stopped too)
+            why = quiet => why.map(Err),
+            read = read => match read {
+                Ok(None) => None,
+                Ok(Some(Err(PgWireError::IoError(e)))) if e.kind() != io::ErrorKind::InvalidData => None,
+                Ok(Some(Err(e))) => Some(Err(broken(e.to_string()))),
+                Ok(Some(Ok(m))) => Some(Ok(m)),
+                Err(_) => Some(Err(broken("a message is shorter than what it holds".into()))),
+            },
+        }
+    }
+
+    /// What ends the wait for a client's next message, if anything does: the time it has to sign in (None: said to nobody), a
+    /// COPY's timeout or a cancel request (`Backend::copy_stops`), or its own `idle_session_timeout`, out of a transaction.
+    async fn quiet(&self, state: State, by: Instant, cancel: &mut Option<Receiver<()>>) -> Option<PgWireError> {
+        match state {
+            State::AwaitingStartup | State::AuthenticationInProgress => {
+                tokio::time::sleep_until(by).await;
+                None
+            }
+            State::CopyInProgress(_) => Some(self.0.copy_stops(cancel).await),
+            State::ReadyForQuery => match self.0.idle_limit() {
+                Some(limit) => {
+                    tokio::time::sleep(limit).await;
+                    Some(PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "57P05".into(), "terminating connection due to idle-session timeout".into()))))
+                }
+                None => std::future::pending().await,
+            },
+            _ => std::future::pending().await,
+        }
+    }
+
+    /// One message, answered as what the connection is has it. (Each answer's future is boxed where it is made: a connection
+    /// that waits for its client holds none of them.)
+    async fn message(&self, client: &mut Client, message: PgWireFrontendMessage) -> PgWireResult<()> {
+        use PgWireFrontendMessage as M;
+        let backend = &self.0;
+        match (client.state(), message) {
+            (State::AwaitingStartup | State::AuthenticationInProgress, m) => {
+                self.1.on_startup(client, m).await?;
+                if matches!(client.state(), State::ReadyForQuery) {
+                    client.get_mut().left = None;
+                }
+            }
+            (State::CopyInProgress(extended), m) => match m {
+                M::CopyData(d) => Box::pin(backend.copy_data(d)).await?,
+                M::CopyDone(_) => {
+                    Box::pin(backend.copy_done(client)).await?;
+                    client.set_state(State::ReadyForQuery);
+                    if !extended {
+                        Box::pin(backend.go_on(client)).await?;
+                    }
+                }
+                M::CopyFail(f) => return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57014".into(), format!("COPY from stdin failed: {}", f.message))))),
+                M::Sync(_) | M::Flush(_) => {} // (libpq sends one after its Execute, before the rows)
+                _ => return Err(PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "08P01".into(), "unexpected message during COPY from stdin".into())))),
+            },
+            (_, M::Sync(_)) => backend.ready(client).await?,
+            (State::AwaitingSync, _) => {} // (what came after an error in the extended protocol, dropped until its Sync)
+            (_, M::Query(q)) => Box::pin(backend.query(client, q.query)).await?,
+            (_, M::Parse(p)) => backend.on_parse(client, p).await?,
+            (_, M::Bind(b)) => backend.on_bind(client, b).await?,
+            (_, M::Describe(d)) => backend.on_describe(client, d).await?,
+            (_, M::Execute(e)) => backend.on_execute(client, e).await?,
+            (_, M::Close(c)) => backend.on_close(client, c).await?,
+            (_, M::Flush(f)) => backend.on_flush(client, f).await?,
+            _ => {} // (a COPY's rows and its end, sent before its client read that it had failed)
+        }
+        Ok(())
+    }
+
+    /// Tells the client the error `e` its message ended with, which fails the session's open transaction, whichever message it
+    /// was: a Parse, a Bind and a COPY's rows too. Then the ReadyForQuery, or, in the extended protocol, its Sync is waited for.
+    /// Whether the connection goes on: a FATAL error ends it, and so does any error of a sign-in.
+    async fn refused(&self, client: &mut Client, e: PgWireError, extended: bool) -> PgWireResult<bool> {
+        let backend = &self.0;
+        let e = backend.copy_ended(e);
+        backend.rest.lock().unwrap().take();
+        crate::temp::SESSION.sync_scope(backend.named(), || crate::txn::failed(&said(&e)));
+        let mut info = ErrorInfo::from(e);
+        if client.get_ref().left.is_some() {
+            info.severity = "FATAL".into();
+        }
+        let ends = info.is_fatal();
+        client.feed(PgWireBackendMessage::ErrorResponse(info.into())).await?;
+        if ends {
+            client.flush().await?;
+        } else if extended {
+            client.set_state(State::AwaitingSync);
+            client.flush().await?;
+        } else {
+            backend.ready(client).await?;
+        }
+        Ok(!ends)
+    }
+}
+
+impl Backend {
+    /// The end of a message's answer: the settings its statements changed (`report`), then the ReadyForQuery, whose status is
+    /// the session's own transaction's (`txn::failing`), never what the messages before it would have made of it. Out of a
+    /// transaction every portal ends here, as Postgres's do with theirs: one read in part lets go of its query's turn.
+    async fn ready(&self, client: &mut Client) -> PgWireResult<()> {
+        let _answered = Answered(&self.taken);
+        let status = match crate::txn::failing(&self.named()) {
+            None => TransactionStatus::Idle,
+            Some(false) => TransactionStatus::Transaction,
+            Some(true) => TransactionStatus::Error,
+        };
+        if status == TransactionStatus::Idle {
+            client.portal_store().clear_portals();
+        }
+        self.report(client).await?;
+        client.set_state(State::ReadyForQuery);
+        client.send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(status))).await?;
+        Ok(())
+    }
+
+    /// A simple Query: its statements one after another (`go_on`). It ends the unnamed statement and portal, as Postgres's does.
+    async fn query(&self, client: &mut Client, query: String) -> PgWireResult<()> {
+        client.portal_store().rm_statement(pgwire::api::DEFAULT_NAME);
+        client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+        let statements = crate::routines::split(&query);
+        if statements.is_empty() {
+            client.feed(PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new())).await?; // (nothing but comments or blanks)
+            return self.ready(client).await;
+        }
+        *self.rest.lock().unwrap() = Some(Rest { query, statements, next: 0 });
+        self.go_on(client).await
+    }
+
+    /// The simple Query's statements still to run (`Rest`), to its ReadyForQuery, or to a COPY … FROM STDIN among them, whose
+    /// end goes on with the rest. A cancel request (psql's Ctrl-C) stops the one that runs, and what is after it.
+    async fn go_on(&self, client: &mut Client) -> PgWireResult<()> {
+        use futures::future::{select, Either};
+        // (the rows are written inside this call, so the drain counts it until they are; nor is the session idle in its
+        // transaction meanwhile: rows a slow client takes slowly included)
+        let _busy = self.app.lake.node.drain.busy();
+        let _talking = crate::txn::talking(self.named());
+        let rest = self.rest.lock().unwrap().take();
+        if let Some(mut rest) = rest {
+            let cancel = cancel_of(client).await;
+            let run = Box::pin(self.each(client, &mut rest));
+            let ran = match cancel {
+                Some(cancel) => match select(run, cancel).await {
+                    Either::Left((ran, _)) => ran,
+                    Either::Right(_) => Err(PgWireError::QueryCanceled),
+                },
+                None => run.await,
+            };
+            self.forgotten(client.portal_store());
+            if ran? {
+                *self.rest.lock().unwrap() = Some(rest);
+                return Ok(());
+            }
+        }
+        self.ready(client).await
+    }
+
+    /// Runs `rest`'s statements, each answer written as its plan makes it and before the next statement runs, so what came
+    /// before an error reaches the client, as Postgres's does. True at a COPY … FROM STDIN, which waits for its client's rows.
+    async fn each(&self, client: &mut Client, rest: &mut Rest) -> PgWireResult<bool> {
+        let user = self.user_of(client);
+        let Rest { query, statements, next } = rest;
+        while let Some(q) = statements.get(*next).map(|q| q.trim()) {
+            let i = *next;
+            *next += 1;
+            let one = Box::pin(async {
+                let read = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
+                let out = match Copy::of(read) {
+                    Some(Ok(c)) if !c.to => self.copy_from(client, read, c).await,
+                    _ => self.told(client, &user, read, Values::new(), &Format::UnifiedText, true).await,
+                };
+                // (a spot in the statement, said in the query as sent; none in a text another language's read made: E1)
+                out.map_err(|e| positioned(e, |at| Some(at? + stands(query, statements, i).filter(|_| read == q)?)))
+            });
+            let answer = crate::context::scope(one).await?; // (each statement in a context of its own)
+            if self.answer(client, answer).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Writes one statement's `answer` to a simple Query. True for a COPY … FROM STDIN, whose client sends its rows now.
+    async fn answer(&self, client: &mut Client, answer: Response) -> PgWireResult<bool> {
+        let ended = self.ended.lock().unwrap().take();
+        let last = match answer {
+            Response::EmptyQuery => PgWireBackendMessage::EmptyQueryResponse(EmptyQueryResponse::new()),
+            Response::Query(mut rows) => {
+                let fields = rows.row_schema();
+                client.feed(PgWireBackendMessage::RowDescription(RowDescription::new(fields.iter().map(Into::into).collect()))).await?;
+                let n = rows_out(client, &mut rows, ended).await?;
+                PgWireBackendMessage::CommandComplete(Tag::new(rows.command_tag()).with_rows(n).into())
+            }
+            Response::Execution(tag) | Response::TransactionStart(tag) | Response::TransactionEnd(tag) => PgWireBackendMessage::CommandComplete(tag.into()),
+            Response::CopyOut(rows) => PgWireBackendMessage::CommandComplete(copied_out(client, rows, ended).await?.into()),
+            Response::CopyIn(asks) => {
+                client.set_state(State::CopyInProgress(false));
+                pgwire::api::copy::send_copy_in_response(client, asks).await?;
+                return Ok(true);
+            }
+            Response::Error(e) => return Err(PgWireError::UserError(e)),
+            Response::CopyBoth(_) => return Err(broken("no statement here copies both ways".into())),
+        };
+        client.feed(last).await?;
+        Ok(false)
+    }
+
+    /// What ends a COPY … FROM STDIN that waits for its client's rows: a cancel request (`cancel`), or its timeout.
+    async fn copy_stops(&self, cancel: &mut Option<Receiver<()>>) -> PgWireError {
+        let cancelled = async {
+            let asked = match cancel {
+                Some(asked) => asked.await.is_ok(),
+                None => false,
+            };
+            if !asked {
+                std::future::pending::<()>().await;
+            }
+        };
+        let late = async {
+            loop {
+                let Some(left) = self.copy.lock().unwrap().as_ref().and_then(|p| p.held.left()) else { return std::future::pending().await };
+                tokio::time::sleep(left).await;
+                if let Some(Err(e)) = self.copy.lock().unwrap().as_ref().map(|p| p.held.due()) {
+                    return e;
+                }
+            }
+        };
+        tokio::select! {
+            () = cancelled => PgWireError::QueryCanceled,
+            e = late => e,
+        }
+    }
+}
