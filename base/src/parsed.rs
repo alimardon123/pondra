@@ -65,6 +65,13 @@ pub fn next_query(p: &mut Parser) -> Result<Box<Query>, ParserError> {
     Ok(q)
 }
 
+/// The options in brackets a statement of Pondra's own has next (`(FORMAT JSON)`), their values as `next_expression` reads one.
+pub fn next_options(p: &mut Parser) -> Result<Vec<ast::UtilityOption>, ParserError> {
+    let mut options = p.parse_utility_options()?;
+    crate::balanced::settle(&mut options)?;
+    Ok(options)
+}
+
 /// `generic`'s parse of `sql`, kept as `generic` keeps it and not copied: for a caller that hands it on as it is (a door's
 /// query: `engine::handed_query`) or copies it only to change it (`sys::planned_front`).
 pub fn shared(sql: &str) -> Parsed { kept_generic(sql) }

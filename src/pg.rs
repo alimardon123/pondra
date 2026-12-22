@@ -2438,7 +2438,7 @@ impl Copy {
         p.expect_keyword(Keyword::COPY)?;
         let (mut table, mut columns, mut query) = (String::new(), vec![], None);
         if p.consume_token(&Token::LParen) {
-            query = Some(crate::text::print(&*p.parse_query()?)); // (as written, its values' quotes too: `text::print`)
+            query = Some(crate::text::print(&*crate::parsed::next_query(&mut p)?)); // (as written, its values' quotes too: `text::print`)
             p.expect_token(&Token::RParen)?;
         } else {
             table = p.parse_object_name(false)?.to_string();

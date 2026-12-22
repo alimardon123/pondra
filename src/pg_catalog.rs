@@ -2229,7 +2229,7 @@ const PRIVILEGE_CALLS: [(&str, &str, usize); 10] = [("has_table_privilege", "tab
 /// parameter), which may be any role.
 fn roles_asked(sql: &str) -> Option<BTreeSet<String>> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled).ok()?;
     let mut roles = BTreeSet::new();
     let all_written = crate::walk::visit_expressions(&stmts, |e| {
         let ast::Expr::Function(ast::Function { name, args: ast::FunctionArguments::List(given), .. }) = e else { return ControlFlow::Continue(()) };

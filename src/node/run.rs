@@ -2855,6 +2855,17 @@ mod tests {
         wire.close();
     }
 
+    /// A COPY's query, which this door reads by itself, is refused where it nests too deep, as any statement is (`balanced`): its
+    /// tree, dropped level by level, ended the process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copys_query_too_deep_is_refused() {
+        let mut wire = Wire::open().await;
+        let copy = format!("COPY (SELECT {}) TO STDOUT", vec!["1"; 200_000].join(" + "));
+        wire.holds([(vec![query(&copy)], "E 54001, Z I")]).await;
+        wire.close();
+    }
+
     /// `EXPLAIN (FORMAT JSON)` is one row of type json, the plan as Postgres's JSON has it, and `EXPLAIN EXECUTE` explains what a
     /// PREPARE or a Parse gave the name: together what sqlx's `query!` asks of the statement it parsed, its values all NULL,
     /// to learn which of its columns an outer join may leave NULL.
