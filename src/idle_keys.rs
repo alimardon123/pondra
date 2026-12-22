@@ -9,6 +9,7 @@
 //! Their parts' wait is `one_report`'s, a later rule that takes no `Partitioned` join.
 use crate::chosen::reads;
 use crate::keys_below::KeysExec;
+use crate::optimize::{any_exec, PhysicalLooks};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::Result;
@@ -28,6 +29,12 @@ use std::sync::Arc;
 /// that holds nothing (the module's doc).
 #[derive(Debug)]
 pub(crate) struct IdleKeys;
+
+impl PhysicalLooks for IdleKeys {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
+        any_exec(plan, &mut |p| p.downcast_ref::<HashJoinExec>().is_some_and(|j| *j.partition_mode() == PartitionMode::Partitioned))
+    }
+}
 
 impl PhysicalOptimizerRule for IdleKeys {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
@@ -177,6 +184,22 @@ mod tests {
         assert!(text.contains("mode=Partitioned"), "{text}");
         assert!(!scan_of(&text, "lineitem.parquet").contains("DynamicFilter"), "{text}");
         assert_eq!(rows, plan_and_rows(&off, sql).await.1);
+    }
+
+    /// A build side in two parts, as a table whose newest rows are still in the log is read: whole where each part is.
+    #[tokio::test]
+    async fn a_build_side_of_two_whole_parts_is_whole() {
+        let dir = folder();
+        let (ctx, off) = (with_config(split(), &[]), with_config(split().set_bool("datafusion.optimizer.enable_join_dynamic_filter_pushdown", false), &[]));
+        tables(&ctx, &dir).await;
+        tables(&off, &dir).await;
+        for (part, holds) in [("few", false), ("few WHERE v < 5", true)] {
+            let sql = format!("SELECT count(*), sum(o.v + l.v) FROM (SELECT k, v FROM orders UNION ALL SELECT k, v FROM {part}) o JOIN lineitem l ON o.k = l.k");
+            let (text, rows) = plan_and_rows(&ctx, &sql).await;
+            assert!(text.contains("mode=Partitioned") && text.contains("UnionExec"), "{text}");
+            assert_eq!(scan_of(&text, "lineitem.parquet").contains("DynamicFilter"), holds, "{text}");
+            assert_eq!(rows, plan_and_rows(&off, &sql).await.1);
+        }
     }
 
     /// The same join with a WHERE on the build side: the build isn't a whole table, so DataFusion's filter comes down, and

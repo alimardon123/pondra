@@ -1,7 +1,9 @@
 # A JSON file's columns are guessed from its first 1,000 rows, so a key first seen at row 1,001 has no column. Read every column, it is
 # refused by name (22P02); read some, or declare the columns, it is left out as before. Each file has one fault, after row 1,000.
 put plain.json from tests/fixtures/json/plain.json
+
 put late.json from tests/fixtures/json/late.json
+
 put nested.json from tests/fixtures/json/nested.json
 
 statement error 22P02 late: a key the first rows don't have

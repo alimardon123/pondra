@@ -978,12 +978,18 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
     if in_files.fields().iter().any(|f| read_as(f) != *f.data_type()) {
         in_files = Arc::new(Schema::new(in_files.fields().iter().map(|f| f.as_ref().clone().with_data_type(read_as(f))).collect::<Vec<_>>()));
     }
-    let mut by_folder: BTreeMap<(&str, &[String]), Vec<&str>> = BTreeMap::new();
-    files.iter().for_each(|&(path, part, own)| by_folder.entry((part, own)).or_default().push(path));
+    // (a file named twice, `['*.csv', 'a.csv']`, is read twice, as a Parquet file is and as DuckDB does: one listing table reads
+    // it once, so on one node its rows came once, and spread over a cluster twice)
+    let mut times: HashMap<&str, usize> = HashMap::new();
+    let mut by_folder: BTreeMap<(&str, &[String], usize), Vec<&str>> = BTreeMap::new();
+    for &(path, part, own) in files {
+        let nth = times.entry(path).and_modify(|n| *n += 1).or_default();
+        by_folder.entry((part, own, *nth)).or_default().push(path);
+    }
     let state = ctx.state();
     let format = file_format(spec, &state)?;
     let mut reads: Vec<(&str, SchemaRef, Vec<ListingTableUrl>)> = vec![]; // (files read together: their folder, their columns as they hold them, in their order)
-    for ((part, own), paths) in by_folder {
+    for ((part, own, _), paths) in by_folder {
         let urls = paths.iter().map(|p| ListingTableUrl::parse(as_url(p))).collect::<datafusion::error::Result<Vec<_>>>()?;
         if spec.format != "arrow" {
             let field = |c: &String| in_files.field_with_name(c).cloned().unwrap_or_else(|_| Field::new(c, DataType::Utf8, true));
@@ -995,10 +1001,11 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
         // the select below does; the files' notes left out, as the table's columns have none)
         use datafusion::object_store::ObjectStoreExt;
         let store = state.runtime_env().object_store(&urls[0])?;
+        let folder = reads.len();
         for u in urls {
             let meta = store.head(u.prefix()).await?;
             let held: SchemaRef = Arc::new(inferred(format.as_ref(), &state, &store, &[meta]).await?.as_ref().clone().with_metadata(Default::default()));
-            match reads.iter_mut().find(|(p, h, _)| *p == part && *h == held) {
+            match reads[folder..].iter_mut().find(|(_, h, _)| *h == held) {
                 Some((_, _, same)) => same.push(u),
                 None => reads.push((part, held, vec![u])),
             }

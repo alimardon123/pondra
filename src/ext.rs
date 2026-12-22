@@ -396,7 +396,8 @@ fn lake_places(lake: &Lake) -> impl Fn(&str) -> Vec<object_store_df::path::Path>
             return vec![];
         }
         let (now, before) = crate::store::spellings(rest);
-        [now, before].iter().filter_map(|p| object_store_df::path::Path::parse(format!("{prefix}{}", p.as_ref())).ok()).collect()
+        let other = (before != now).then_some(before); // (most names have one spelling: a folder is listed once)
+        std::iter::once(now).chain(other).filter_map(|p| object_store_df::path::Path::parse(format!("{prefix}{p}")).ok()).collect()
     }
 }
 
