@@ -59,3 +59,22 @@ Int32
 
 statement error 42P01
 SELECT * FROM 'nope.csv'
+
+# A file of no rows gives no min and no max of its partition's value (a folder's value is no statistic of a row).
+put zero from tests/fixtures/scan/zero
+put dv from tests/fixtures/scan/all_deleted
+
+query III
+SELECT min(k), max(k), count(*) FROM read_parquet('zero/**/*.parquet', hive_partitioning => true)
+----
+1 5 2
+
+query II
+SELECT count(*), min(id) FROM read_parquet('zero/k=0/f.parquet')
+----
+0 NULL
+
+query III
+SELECT min(p), max(p), count(*) FROM delta_scan('dv')
+----
+1 5 3

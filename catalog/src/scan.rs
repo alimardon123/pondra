@@ -276,6 +276,9 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
             (_, Some(n)) => (n, true),
             (_, None) => (f.rows, !f.outside.as_ref().is_some_and(|o| o.guessed)),
         };
+        if counted && rows <= gone.as_ref().map_or(0, |g| g.len()) as u64 {
+            continue; // (it has no row left: its partition's value would count as a min and a max)
+        }
         let stats = Arc::new(statistics(f, rows, counted, gone.as_ref().map_or(0, |g| g.len()), table.is_none(), &file_schema));
         let whole = File { key, size: f.bytes, rows, partition, deleted: gone, range: None, only: None, bytes: None, stats, modified: f.modified, format: crate::file_formats::parquet() };
         match cuts.as_ref().and_then(|c| c.by.get(&f.path)) {
