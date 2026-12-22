@@ -1344,7 +1344,8 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                 let (precision, scale, radix) = match t {
                     DataType::Int16 | DataType::Int8 | DataType::UInt8 => (Some(16), Some(0), Some(2)),
                     DataType::Int32 | DataType::UInt16 => (Some(32), Some(0), Some(2)),
-                    DataType::Int64 | DataType::UInt64 | DataType::UInt32 => (Some(64), Some(0), Some(2)),
+                    DataType::Int64 | DataType::UInt32 => (Some(64), Some(0), Some(2)),
+                    DataType::UInt64 => (None, None, Some(10)), // (a numeric of no precision of its own: `pg_of`)
                     DataType::Float32 => (Some(24), None, Some(2)),
                     DataType::Float64 => (Some(53), None, Some(2)),
                     DataType::Decimal128(p, s_) | DataType::Decimal256(p, s_) => (Some(*p as i32), Some(*s_ as i32), Some(10)),

@@ -449,7 +449,7 @@ impl ScalarUDFImpl for Text {
 }
 
 /// Is a value of this type a list, a struct or a map: one whose text `nested_text` writes.
-fn nested(t: &DataType) -> bool {
+pub(crate) fn nested(t: &DataType) -> bool {
     matches!(t, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) | DataType::Struct(_) | DataType::Map(..))
 }
 
@@ -726,12 +726,17 @@ fn postgres_float(a: &dyn Array, text: String) -> String {
     }
 }
 
-/// An item's text as it sits in Postgres's array text: as it is when a bare word reads back the same, else in double quotes
-/// with each `"` and `\` inside after a `\`. Bare is not empty, not NULL (any case), and holds no quote, backslash, brace,
-/// comma or ASCII white space (a vertical tab too).
-fn array_quoted(t: &str, s: &mut String) {
-    let special = |c: char| matches!(c, '"' | '\\' | '{' | '}' | ',') || c.is_ascii_whitespace() || c == '\x0B';
-    if !t.is_empty() && !t.eq_ignore_ascii_case("NULL") && !t.chars().any(special) {
+/// Does an item's text read back the same as a bare word in Postgres's array text: it is not empty, not NULL (any case), and
+/// holds no quote, backslash, brace, comma or ASCII white space (a vertical tab too).
+pub(crate) fn array_bare(t: &[u8]) -> bool {
+    let special = |b: &u8| matches!(b, b'"' | b'\\' | b'{' | b'}' | b',' | b'\x0B') || b.is_ascii_whitespace();
+    !t.is_empty() && !t.eq_ignore_ascii_case(b"NULL") && !t.iter().any(special)
+}
+
+/// An item's text as it sits in Postgres's array text: as it is when it may be bare (`array_bare`), else in double quotes
+/// with each `"` and `\` inside after a `\`.
+pub(crate) fn array_quoted(t: &str, s: &mut String) {
+    if array_bare(t.as_bytes()) {
         s.push_str(t);
         return;
     }

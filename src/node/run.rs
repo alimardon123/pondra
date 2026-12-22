@@ -1386,6 +1386,79 @@ mod tests {
         wire.close();
     }
 
+    /// A refused COPY … FROM STDIN says which line of its data was wrong, and which value, in its CONTEXT: each is Postgres
+    /// 16's answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_copy_says_where_as_postgres_does() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT, b TEXT, u UUID)").await;
+        for (copy, rows, code, context) in [
+            ("COPY t (a, b) FROM STDIN CSV", "1,a\n2,\"x\ny\",z\n", "22P04", "COPY t, line 3: \"2,\"x\ny\",z\""),
+            ("COPY t (a, b) FROM STDIN", "1\ta\\\nb\nz\tb\n", "22P02", "COPY t, line 2, column a: \"z\""),
+            ("COPY t (a, u) FROM STDIN CSV HEADER", "a,u\n1,\n2,abc\nz,\n", "22P02", "COPY t, line 3, column u: \"abc\""),
+            ("COPY t FROM STDIN (HEADER match)", "", "22P04", "COPY t, line 1: \"\""),
+            ("COPY t FROM STDIN (FORMAT csv, HEADER match)", "\\.\n", "22P04", "COPY t, line 1: \"\""),
+        ] {
+            let said = wire.ask(&[query(copy), data(rows), DONE]).await;
+            let error = &said.last().unwrap().1;
+            assert_eq!((field(error, "C").as_str(), field(error, "W").as_str()), (code, context), "{copy}");
+        }
+        // (a header that needn't match is read past, whatever it holds)
+        wire.holds([
+            (vec![query("COPY t FROM STDIN CSV HEADER"), data("a,\"b\n1,2\n"), DONE], "G, C COPY 0, Z I"),
+            (vec![query("COPY t FROM STDIN CSV HEADER"), DONE], "G, C COPY 0, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A column that a COPY's FORCE_ option names is one of its table's, or its query's (else 42703), and one the COPY copies
+    /// (else 42P10): Postgres 16's answers.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copys_options_name_columns_it_copies() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (a INT, b TEXT)").await;
+        for (copy, code) in [
+            ("COPY t FROM STDIN (FORMAT csv, FORCE_NULL (z))", "42703"),
+            ("COPY t (a) FROM STDIN (FORMAT csv, FORCE_NOT_NULL (z))", "42703"),
+            ("COPY t (a) FROM STDIN (FORMAT csv, FORCE_NULL (b))", "42P10"),
+            ("COPY t FROM STDIN (FORMAT csv, FORCE_NULL (a, a))", "42701"),
+            ("COPY t TO STDOUT (FORMAT csv, FORCE_QUOTE (z))", "42703"),
+            ("COPY t (a) TO STDOUT (FORMAT csv, FORCE_QUOTE (z))", "42703"),
+            ("COPY t (a) TO STDOUT (FORMAT csv, FORCE_QUOTE (b))", "42P10"),
+            ("COPY (SELECT a FROM t) TO STDOUT (FORMAT csv, FORCE_QUOTE (b))", "42703"),
+        ] {
+            assert_eq!(refused(&wire.ask(&[query(copy)]).await).as_deref(), Some(code), "{copy}");
+        }
+        wire.holds([(vec![query("COPY t (a) FROM STDIN (FORMAT csv, FORCE_NULL (a))"), data("1\n"), DONE], "G, C COPY 1, Z I")]).await;
+        wire.close();
+    }
+
+    /// A COPY into a temporary table in a transaction runs at once, and says so where its rows outlive a ROLLBACK: not where its
+    /// ON COMMIT takes them at either end, nor out of a transaction.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_into_a_temporary_table_says_a_rollback_keeps_its_rows() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TEMP TABLE kept (a INT)").await;
+        wire.sql("CREATE TEMP TABLE emptied (a INT) ON COMMIT DELETE ROWS").await;
+        for (table, open, said, rows) in [("kept", true, true, "1"), ("emptied", true, false, "0"), ("kept", false, false, "2")] {
+            if open {
+                wire.sql("BEGIN").await;
+            }
+            let heard = wire.ask(&[query(&format!("COPY {table} FROM STDIN")), data("1\n"), DONE]).await;
+            assert_eq!(line(&heard), "G, C COPY 1");
+            let notices: Vec<String> = heard.iter().filter(|(kind, _)| *kind == 'N').map(|(_, body)| field(body, "M")).collect();
+            assert_eq!(notices.iter().any(|n| n.contains("ROLLBACK won't undo it")), said, "{table}: {notices:?}");
+            if open {
+                wire.sql("ROLLBACK").await;
+            }
+            assert_eq!(wire.sql(&format!("SELECT count(*) FROM {table}")).await, [rows]);
+        }
+        wire.close();
+    }
+
     /// A COPY … TO STDOUT's tag counts its rows, whatever else its messages hold: a header line, a binary COPY's own.
     #[cfg(unix)]
     #[tokio::test]
@@ -1405,6 +1478,37 @@ mod tests {
         wire.holds([
             (vec![query("COPY t TO STDOUT; SELECT 1")], "H, d, c, C COPY 2, T, D 1, C SELECT 1, Z I"),
             (vec![query("COPY (SELECT a FROM t WHERE a > 9) TO STDOUT")], "H, c, C COPY 0, Z I"),
+        ]).await;
+        wire.close();
+    }
+
+    /// A list's column is one type wherever it is named: a Describe, `pg_typeof` and the catalog say the array that is sent, its
+    /// NULLs in it. A struct, and a list of lists of any length, go as text. A row of a COPY … TO STDOUT that can't be sent (a
+    /// NULL has no place in an array of two dimensions) ends it in an error, as any other statement's does, and the
+    /// connection goes on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_list_is_the_array_its_column_is_said_to_be() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (i INT, d DATE, n NUMERIC(10, 2), v VECTOR(2), ds DATE[])").await;
+        for row in ["(i, d, n, v, ds) VALUES (1, '2024-01-01', 1.5, '[1,2]', ARRAY[DATE '2024-01-01', NULL])", "(i, v) VALUES (2, '[3,4]')", "(i) VALUES (3)"] {
+            wire.sql(&format!("INSERT INTO t {row}")).await;
+        }
+        let lists = "SELECT array_agg(d ORDER BY i) AS a, array_agg(n ORDER BY i) AS b, array_agg(v ORDER BY i) AS c, named_struct('a', 1) AS e, array_agg(ds ORDER BY i) AS f FROM t WHERE i < 3";
+        let types = ["_date", "_numeric", "_float4", "varchar", "varchar"].map(String::from).to_vec();
+        assert_eq!(wire.described("lists", lists, &[]).await.1, types);
+        let texts = ["{2024-01-01,NULL}", "{1.50,NULL}", "{{1,2},{3,4}}", "{'a': 1}", "[[2024-01-01, NULL], NULL]"].map(|t| Some(t.as_bytes().to_vec())).to_vec();
+        assert_eq!(wire.run("lists", 0, &[], 0).await, Ok(vec![texts]));
+        let dates = [1, 1, 1082, 2, 1, 4, 8766, -1].map(i32::to_be_bytes).concat(); // (as Postgres's `array_send` has it)
+        assert_eq!(wire.run("lists", 0, &[], 1).await.unwrap()[0][0], Some(dates));
+        assert_eq!(wire.sql("SELECT pg_typeof(ds) FROM t WHERE i = 1").await, ["date[]"]);
+        assert_eq!(wire.sql("SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class k ON k.oid = a.attrelid WHERE k.relname = 't' AND a.attname IN ('v', 'ds') ORDER BY a.attnum").await, ["real[]", "date[]"]);
+        assert_eq!(wire.sql("SELECT udt_name FROM information_schema.columns WHERE table_name = 't' AND column_name = 'ds'").await, ["_date"]);
+        wire.holds([
+            (vec![query("COPY (SELECT named_struct('a', i) FROM t) TO STDOUT")], "H, d, c, C COPY 3, Z I"),
+            (vec![query("COPY (SELECT array_agg(v ORDER BY i) FROM t WHERE i < 3) TO STDOUT (FORMAT binary)")], "H, d, c, C COPY 1, Z I"),
+            (vec![query("COPY (SELECT array_agg(v ORDER BY i) FROM t) TO STDOUT")], "H, E 2202E, Z I"),
+            (vec![parse("", "COPY (SELECT array_agg(v ORDER BY i) FROM t) TO STDOUT", &[]), bind("", ""), execute("", 0), SYNC], "1, 2, H, E 2202E, Z I"),
         ]).await;
         wire.close();
     }
