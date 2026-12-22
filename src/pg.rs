@@ -20,7 +20,7 @@ use datafusion::arrow::datatypes::{DataType, Date32Type, FieldRef, Fields, Float
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, CastKind, ExactNumberInfo, Expr, UnaryOperator, Value};
 use futures::{stream, Sink, SinkExt};
-use pgwire::api::auth::{DefaultServerParameterProvider, StartupHandler};
+use pgwire::api::auth::{DefaultServerParameterProvider, ServerParameterProvider, StartupHandler};
 use pgwire::api::portal::{Format, Portal, PortalExecutionState};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::copy::CopyHandler;
@@ -91,7 +91,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), in_turn: Default::default(), taken: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), copy_stopped: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), in_turn: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), sets: Default::default(), told: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Arc::new(Pg(backend, Arc::new(startup), self.cancel.clone())), session))
     }
@@ -160,7 +160,14 @@ struct Backend {
     late: std::sync::Mutex<Vec<crate::answer::Ended>>,     // (the Ends of answers pgwire writes a few rows an Execute: written once their rows are, `on_execute`)
     in_turn: InTurn, // (the tags of a simple query's answers pgwire writes in turn: `Corked::retag`)
     taken: std::sync::Mutex<Option<crate::node_state::Busy>>, // (a statement taken during a stop holds its count until its message's answer is written: `Answered`, ADR-079)
+    sessions: Option<Arc<crate::temp::Sessions>>, // (its node's, whose count of settings changed says when to look: `report`)
+    sets: std::sync::atomic::AtomicU64,           // (that count, when its client was last told)
+    told: std::sync::Mutex<[Option<String>; REPORTED.len()]>, // (what it was told each of `REPORTED` is)
 }
+
+/// The settings a session can change that Postgres 16 tells its client of, as the connection opens and whenever one changes
+/// (`Backend::report`): drivers read and write values by them.
+const REPORTED: [&str; 7] = ["application_name", "client_encoding", "DateStyle", "default_transaction_read_only", "IntervalStyle", "standard_conforming_strings", "TimeZone"];
 
 /// Lets go of a statement's taken count when its message's answer is written (`caught`): the stop waits until then.
 struct Answered<'a>(&'a std::sync::Mutex<Option<crate::node_state::Busy>>);
@@ -248,18 +255,65 @@ struct Bearer {
     told: Option<String>, // (told, and why it is refused once it answers)
 }
 
-fn params() -> DefaultServerParameterProvider {
-    let mut params = DefaultServerParameterProvider::default();
-    params.server_version = "16.0 (Pondra)".into();
-    params
+/// What a client is told as its connection opens: pgwire's parameters, the session's own for those Postgres tells of
+/// (`REPORTED`: what its startup set), and no `search_path`, which Postgres 16 tells no client of (it would be wrong after a SET).
+struct Opening(Vec<(&'static str, String)>);
+
+impl ServerParameterProvider for Opening {
+    fn server_parameters<C>(&self, client: &C) -> Option<std::collections::HashMap<String, String>>
+    where
+        C: ClientInfo,
+    {
+        let mut params = DefaultServerParameterProvider::default();
+        params.server_version = "16.0 (Pondra)".into();
+        let mut told = params.server_parameters(client)?;
+        told.remove("search_path");
+        told.extend(self.0.iter().map(|(name, value)| (name.to_string(), value.clone())));
+        Some(told)
+    }
 }
 
 /// The settings a client sent at startup, for its session, in the order Postgres sets them: its `options`' (`PGOPTIONS`),
-/// then `application_name`. (The database is `ready`'s; the other startup parameters drivers send are left as before.)
-fn startup_settings(sent: &std::collections::HashMap<String, String>) -> Result<Vec<(String, String)>, String> {
-    let mut settings = sent.get("options").map(|o| startup_options(o)).transpose()?.unwrap_or_default();
-    settings.extend(sent.get("application_name").map(|v| ("application_name".to_string(), v.clone())));
+/// then every other parameter by its name, each a setting's (`set::at_start` refuses one that is none), but for those the
+/// protocol keeps for itself: `user`, `database` (`Startup::ready`'s), `_pq_.` options (`negotiated`) and `replication`, whose
+/// connections aren't built here (0A000).
+fn startup_settings(sent: &std::collections::HashMap<String, String>) -> anyhow::Result<Vec<(String, String)>> {
+    let mut settings = sent.get("options").map(|o| startup_options(o)).transpose().map_err(|why| crate::codes::coded("42601", why))?.unwrap_or_default();
+    let others = sent.iter().filter(|(n, _)| !["user", "database", "options"].contains(&n.as_str()) && !n.starts_with(PROTOCOLS));
+    for (name, value) in std::collections::BTreeMap::from_iter(others) {
+        if name != "replication" {
+            settings.push((name.clone(), value.clone()));
+            continue;
+        }
+        match crate::settings::on(value) {
+            Some(false) => {}
+            None if value != "database" => return Err(crate::codes::coded("22023", format!("invalid value for parameter \"replication\": \"{value}\""))),
+            _ => return Err(crate::codes::coded("0A000", format!("replication = '{value}': a replication connection isn't built here"))),
+        }
+    }
     Ok(settings)
+}
+
+/// What a protocol option's name begins with.
+const PROTOCOLS: &str = "_pq_.";
+
+/// The protocol's version, as pgwire settles it with the client, and the protocol options it asked for (`_pq_.…`), which it is
+/// told are none this server has, in the one message that says both; the connection then goes on without them, as Postgres's does.
+async fn negotiated<C>(client: &mut C, startup: &pgwire::messages::startup::Startup) -> PgWireResult<()>
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    use pgwire::messages::{startup::NegotiateProtocolVersion, ProtocolVersion};
+    let options: Vec<String> = startup.parameters.keys().filter(|n| n.starts_with(PROTOCOLS)).cloned().collect();
+    if options.is_empty() || startup.protocol_number_major != 3 {
+        return pgwire::api::auth::protocol_negotiation(client, startup).await;
+    }
+    let version = ProtocolVersion::from_version_number(3, startup.protocol_number_minor).unwrap_or_default();
+    client.set_protocol_version(version);
+    client.send(PgWireBackendMessage::NegotiateProtocolVersion(NegotiateProtocolVersion::new(version.into(), options))).await?;
+    Ok(())
 }
 
 /// A startup's `options` as Postgres reads them: words split at white space (a backslash keeps the character after it, a
@@ -341,12 +395,10 @@ impl Startup {
                 crate::temp::SESSION.scope(self.backend.named(), crate::auth::WHO.scope(who.clone(), into)).await.map_err(said)?;
             }
         }
-        let settings = startup_settings(client.metadata()).map_err(|why| PgWireError::UserError(Box::new(ErrorInfo::new("FATAL".into(), "42601".into(), why))))?;
-        if !settings.is_empty() {
-            let set = async { crate::set::at_start(&settings) };
-            crate::temp::SESSION.scope(self.backend.named(), crate::auth::WHO.scope(self.backend.who(), set)).await.map_err(said)?;
-        }
-        finish(client, &self.cancels).await
+        let settings = startup_settings(client.metadata()).map_err(said)?;
+        let set = crate::set::at_start(lake, &settings);
+        crate::temp::SESSION.scope(self.backend.named(), crate::auth::WHO.scope(self.backend.who(), set)).await.map_err(said)?;
+        finish(client, &self.cancels, Opening(self.backend.untold())).await
     }
 
     /// OAUTHBEARER asked for (true), when a provider that says `POSTGRES 'oauth'` would sign this user in: one
@@ -427,7 +479,7 @@ impl StartupHandler for Startup {
                 if !self.listening.allowed(secure, at.ip().is_loopback()) {
                     return Err(fatal(crate::net::PLAIN.into()));
                 }
-                pgwire::api::auth::protocol_negotiation(client, startup).await?;
+                negotiated(client, startup).await?;
                 pgwire::api::auth::save_startup_parameters_to_metadata(client, startup);
                 let epoch = app.lake.cat.rights_version(); // (before it is asked: a user made after it moves the version past it)
                 if app.open().await {
@@ -507,7 +559,7 @@ impl StartupHandler for Startup {
 }
 
 /// Signed in: Postgres's parameters, a key to cancel with, ready for queries.
-async fn finish<C>(client: &mut C, cancels: &Arc<ConnectionManager>) -> PgWireResult<()>
+async fn finish<C>(client: &mut C, cancels: &Arc<ConnectionManager>, params: Opening) -> PgWireResult<()>
 where
     C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
     C::Error: Debug,
@@ -521,7 +573,7 @@ where
     let (handle, guard) = cancels.register(pid, key);
     client.session_extensions().insert(handle);
     client.session_extensions().insert(guard);
-    pgwire::api::auth::finish_authentication(client, &params()).await
+    pgwire::api::auth::finish_authentication(client, &params).await
 }
 
 impl Debug for App {
@@ -604,6 +656,33 @@ fn stands(query: &str, statements: &[String], i: usize) -> Option<usize> {
 impl Backend {
     /// This connection's session, with its node's sessions (the scope its statements run in: `temp::SESSION`).
     fn named(&self) -> Option<crate::temp::Named> { crate::temp::named(&self.app.lake, Some(self.session.clone())) }
+
+    /// Tells the client what the statements since it was last told made of the settings Postgres reports (`REPORTED`), before
+    /// the ReadyForQuery that ends their message: a SET, a `set_config`, a transaction's end that put one back. The end of a
+    /// message calls it; where no session's settings changed since, that is a count read and compared.
+    async fn report<C>(&self, client: &mut C) -> PgWireResult<()>
+    where
+        C: Sink<PgWireBackendMessage> + Unpin + Send,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        if self.sessions.as_ref().is_some_and(|at| at.sets() != self.sets.load(std::sync::atomic::Ordering::Relaxed)) {
+            for (name, value) in self.untold() {
+                client.feed(PgWireBackendMessage::ParameterStatus(pgwire::messages::startup::ParameterStatus::new(name.into(), value))).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Those of `REPORTED` that aren't what the client was last told, each with what it is now, which it is told next.
+    fn untold(&self) -> Vec<(&'static str, String)> {
+        if let Some(at) = &self.sessions {
+            self.sets.store(at.sets(), std::sync::atomic::Ordering::Relaxed); // (before they are read: a change after it is looked for again)
+        }
+        let now = crate::temp::SESSION.sync_scope(self.named(), || REPORTED.map(|n| crate::pg_catalog::setting(n).unwrap_or_default()));
+        let mut told = self.told.lock().unwrap();
+        let changed = REPORTED.into_iter().zip(now).zip(told.iter_mut()).filter(|((_, now), told)| told.as_deref() != Some(now.as_str()));
+        changed.map(|((name, now), told)| (name, told.insert(now).clone())).collect()
+    }
 
     /// What the statements just run dropped of the protocol's (`forgets`), taken out of pgwire's store, which can't list
     /// its statements: their names are this connection's Parses'.
@@ -1358,7 +1437,7 @@ fn tag(kind: &Kind, rows: Option<u64>) -> Tag {
 }
 
 /// Postgres's session commands: `SHOW` of a Postgres setting (what the session set, or what
-/// clients expect), and a transaction's word `text::control` declines (COMMIT PREPARED) accepted. A transaction's own words
+/// clients expect; a name no setting has is refused by the front), and a transaction's word `text::control` declines (COMMIT PREPARED) accepted. A transaction's own words
 /// (`text::control`'s) are the statement path's (`routines::one`). (`SET`, `CLOSE`, `DISCARD`
 /// and the rest: `set.rs`, `cursors.rs`.)
 fn session_command(sql: &str) -> Option<Response> {
@@ -1391,16 +1470,11 @@ fn session_command(sql: &str) -> Option<Response> {
             let (name, column) = show_column(sql)?;
             // (a setting a session may set, as SHOW says it everywhere: `set::now`; but the language, which a session here
             // reads as Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
-            let now = if name == "language" { crate::set::shown(&name) } else { crate::set::now(&column) };
-            setting(&column, &now.unwrap_or_else(|| match name.as_str() {
-                "language" => "pondra".into(),
-                s if s.contains("standard_conforming_strings") => "on".into(),
-                s if s.contains("transaction") => "read committed".into(),
-                s if s.contains("server_version") => "16.0".into(),
-                s if s.contains("encoding") => "UTF8".into(),
-                s if s.contains("zone") => "UTC".into(),
-                _ => String::new(),
-            }))
+            let now = match name.as_str() {
+                "language" => crate::set::shown(&name).or(Some("pondra".into())),
+                _ => crate::set::now(&column).or_else(|| crate::pg_catalog::setting(&column)),
+            };
+            setting(&column, &now.unwrap_or_default())
         }
         _ => None,
     }
@@ -1409,7 +1483,7 @@ fn session_command(sql: &str) -> Option<Response> {
 /// Is `sql` a `SHOW CREATE …` (`objects::show_create`'s, which the front answers)? Two words read, nothing allocated.
 fn shows_create(sql: &str) -> bool { crate::text::first_word(sql).split_whitespace().nth(1).is_some_and(|w| w.eq_ignore_ascii_case("create")) }
 
-/// A `SHOW` that `session_command` answers: the setting's name, and the column its one row comes back in.
+/// A `SHOW` of a setting (`set::known`), as `session_command` answers one: its name, and the column its one row comes back in.
 /// Postgres names that column after the parameter (`SHOW TRANSACTION ISOLATION LEVEL` is
 /// `transaction_isolation`), and pgjdbc and psycopg read the row by that name, so Describe must say it too.
 fn show_column(sql: &str) -> Option<(String, String)> {
@@ -1425,7 +1499,7 @@ fn show_column(sql: &str) -> Option<(String, String)> {
         "time zone" => "timezone".to_string(),
         _ => name.replace(' ', "_"),
     };
-    Some((name, column))
+    crate::set::known(&column).then_some((name, column))
 }
 
 /// Result rows, each column as the Postgres type closest to its Arrow type — encoded a batch at a
@@ -2339,6 +2413,9 @@ impl SimpleQueryHandler for Backend {
         let out = self._on_query(&mut Corked::writing(client).retag(&self.in_turn), query).await;
         self.forgotten(client.portal_store());
         self.cancelled(&out);
+        if out.is_err() {
+            self.report(client).await?; // (its ReadyForQuery comes after the error, which pgwire writes next)
+        }
         out
     }
 
@@ -2387,6 +2464,7 @@ impl SimpleQueryHandler for Backend {
             }
         }
         *self.in_turn.lock().unwrap() = tags;
+        self.report(client).await?;
         Ok(out)
     }
 }
@@ -2476,6 +2554,7 @@ impl ExtendedQueryHandler for Backend {
     {
         let _answered = Answered(&self.taken);
         client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+        self.report(client).await?;
         client.send(PgWireBackendMessage::ReadyForQuery(pgwire::messages::response::ReadyForQuery::new(client.transaction_status()))).await?;
         client.flush().await?;
         Ok(())
@@ -3312,8 +3391,23 @@ mod tests {
         assert_eq!(pairs("--x").unwrap_err(), "--x requires a value");
         assert_eq!(pairs("-B 100").unwrap_err(), "invalid command-line argument for server process: -B");
         assert_eq!(pairs("endpoint=ep-1").unwrap_err(), "invalid command-line argument for server process: endpoint=ep-1");
-        let sent = std::collections::HashMap::from([("options".to_string(), "-c timezone=UTC".to_string()), ("application_name".to_string(), "psql".to_string()), ("client_encoding".to_string(), "UTF8".to_string())]);
-        assert_eq!(startup_settings(&sent).unwrap(), [("timezone".to_string(), "UTC".to_string()), ("application_name".to_string(), "psql".to_string())]);
+    }
+
+    /// A startup's parameters are the session's settings, its `options`' first, but for those the protocol keeps for itself; a
+    /// replication connection is refused by name, and `replication = off` is an ordinary one, as in Postgres.
+    #[test]
+    fn a_startups_parameters_are_its_sessions_settings() {
+        let settings = |sent: &[(&str, &str)]| {
+            let sent = sent.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+            startup_settings(&sent).map(|v| v.into_iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>()).map_err(|e| crate::codes::of(&e).to_string())
+        };
+        let sent = [("user", "ann"), ("database", "crm"), ("options", "-c geqo=off"), ("client_encoding", "UTF8"), ("TimeZone", "Europe/Rome"), ("application_name", "psql"), ("_pq_.new", "1"), ("replication", "false")];
+        assert_eq!(settings(&sent).unwrap(), ["geqo=off", "TimeZone=Europe/Rome", "application_name=psql", "client_encoding=UTF8"]);
+        assert_eq!(settings(&[("user", "ann")]).unwrap(), Vec::<String>::new());
+        for (value, code) in [("database", "0A000"), ("true", "0A000"), ("some", "22023")] {
+            assert_eq!(settings(&[("replication", value)]).unwrap_err(), code, "replication = {value}");
+        }
+        assert_eq!(settings(&[("options", "-c")]).unwrap_err(), "42601");
     }
 
     /// A statement that doesn't parse as one, or has no arithmetic on a parameter, leaves every type as it was.

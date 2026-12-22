@@ -609,6 +609,9 @@ pub struct Declared {
 
 /// What `c` declares (see `Declared`). Its refusals are the node's, with the same codes and words.
 pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
+    if c.on_commit.is_some() && !c.temporary {
+        return Err(crate::codes::coded("42P16", "ON COMMIT can only be used on temporary tables"));
+    }
     // (a column as SQL names it: unquoted, in lower case; quoted, as written, as the table's columns are)
     let name = |e: &ast::Expr| match e {
         ast::Expr::Identifier(i) => ident(i),
@@ -1245,7 +1248,8 @@ mod tests {
     }
 
     /// Statements the node refuses, each with the SQLSTATE and the words its refusal has.
-    const REFUSED: [(&str, &str, &str); 17] = [
+    const REFUSED: [(&str, &str, &str); 18] = [
+        ("CREATE TABLE t (a INT) ON COMMIT DELETE ROWS", "42P16", "ON COMMIT can only be used on temporary tables"),
         ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x))", "0A000", "a FOREIGN KEY is taken NOT ENFORCED"),
         ("CREATE TABLE t (a INT GENERATED ALWAYS AS (a * 2) STORED)", "0A000", "generated columns come after 1.0"),
         ("CREATE TABLE t (a INT, UNIQUE (a) DEFERRABLE)", "0A000", "DEFERRABLE: a constraint is checked at each statement"),

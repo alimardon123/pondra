@@ -6219,7 +6219,7 @@ def flight():
     # A script's answer is kept for its ticket and counts in the query memory while it is kept: the gauge rises by the answer's
     # 5 MB at GetFlightInfo (no DoGet), and falls back once the ticket reads it.
     gauge = lambda: metrics_of(port, headers={"authorization": "Bearer a"})["pondra_memory_reserved_bytes"]
-    kept_script = "SET x = 1; SELECT repeat('a', 1000) AS s FROM generate_series(1, 5000)"
+    kept_script = "SET extra_float_digits = 1; SELECT repeat('a', 1000) AS s FROM generate_series(1, 5000)"
     def pb_varint(n):
         out = bytearray()
         while n > 0x7F:
@@ -23637,9 +23637,9 @@ def objects():
     http("PREPARE big (BIGINT) AS SELECT id FROM orders WHERE amount > $1 ORDER BY id", s)
     executed = http("EXECUTE big (25)", s)[2]
     script = q("SET TIME ZONE 2; SELECT TIMESTAMPTZ '2026-10-01T00:00:00Z' AS t")
-    checks["SET, SHOW, RESET, PREPARE, EXECUTE: the session's; a script is a session of its own; an unknown dotted setting is 42704"] = zoned == [{"t": "2026-10-01T08:00:00+08:00"}] \
+    checks["SET, SHOW, RESET, PREPARE, EXECUTE: the session's; a script is a session of its own; an unknown setting is 42704, a dotted one the client's own"] = zoned == [{"t": "2026-10-01T08:00:00+08:00"}] \
         and other == [{"t": "2026-10-01T00:00:00Z"}] and shown == [{"name": "datafusion.execution.time_zone", "value": "+08:00"}] \
-        and executed == [{"id": 3}, {"id": 4}] and script == [{"t": "2026-10-01T02:00:00+02:00"}] and http("SET aa.bb = 1", s)[1] == "42704" \
+        and executed == [{"id": 3}, {"id": 4}] and script == [{"t": "2026-10-01T02:00:00+02:00"}] and http("SET aabb = 1", s)[1] == "42704" and http("SET aa.bb = 1", s)[1] is None and http("SHOW aa.bb", s)[2] == [{"aa.bb": "1"}] \
         and http("SET TIME ZONE '+08:00'", s)[1] == "22023"
     spark = q("SELECT format_string('%s x %d', 'tea', 3) AS f, pmod(-7, 3) AS m, arrow_typeof(floor(CAST(1.5 AS DOUBLE))) AS fl")
     http("SET datafusion.sql_parser.dialect = 'spark'", s)
@@ -30841,9 +30841,8 @@ def listings():
             for door, ask_ in doors.items():
                 a, b = ask_(s.format(t=hidden), what in writes), ask_(s.format(t=gone), what in writes)
                 unseen[f"{door}, {what}, {hidden}"] = (a, b)
-                # (Postgres has no SHOW COLUMNS: the port answers it as SHOW of a setting, the same for any table)
                 checks[f"{door}: {what} of {hidden}, which ann holds no privilege on, is answered as of a table that isn't there"] = same(a, b) and "permission denied" not in a \
-                    and "salary" not in a and (a != "answered" or (door, what) == ("Postgres", "SHOW COLUMNS"))
+                    and "salary" not in a and a != "answered"
         # (Postgres's Describe of a statement, not run, as the connection's user: it was planned with no sign-in, which
         # described every table's columns, 11-08 audit M6)
         for what in ("SELECT *", "a key's row"):
@@ -33994,7 +33993,8 @@ def pooled():
     refused (25001). DISCARD TEMP, SEQUENCES and PLANS each drop their part and keep the rest, and RESET ALL the
     settings. psycopg's own prepared statements are made again after DISCARD ALL. A session over HTTP is reset the
     same. What a session can't hold yet (a role other than its sign-in's, LISTEN, an advisory lock) is still refused:
-    each goes into DISCARD ALL once it is."""
+    each goes into DISCARD ALL once it is. asyncpg's pool resets a connection with a query of its own, which runs whole. A
+    setting the connection's startup gave is what each reset goes back to."""
     import psycopg
     lake = new_lake()
     node = Node(lake, A.port, pg=f"127.0.0.1:{A.port + 12}").start()
@@ -34065,19 +34065,29 @@ def pooled():
             c.execute(how)
             mine += [c.execute("SELECT %s::int + 1 AS a", (1,), prepare=True).fetchall() for _ in range(2)]
         not_yet = {}
-        for s in ("SET ROLE pondra_other", "SET SESSION AUTHORIZATION pondra_other", "LISTEN pooled", "SELECT pg_advisory_unlock_all()"):
+        for s in ("SET ROLE pondra_other", "SET SESSION AUTHORIZATION pondra_other", "LISTEN pooled", "SELECT pg_advisory_lock(1)"):
             try:
                 c.execute(s)
                 not_yet[s] = "run"
             except psycopg.Error as e:
                 not_yet[s] = e.sqlstate
+    # What libpq is told of the settings (`parameter_status`): the startup's, then each as a statement changes it.
+    resets = {}
+    with psycopg.connect(f"host=127.0.0.1 port={A.port + 12} user=pondra dbname=pondra application_name=pool options='-c TimeZone=Asia/Tokyo -c geqo=off'", autocommit=True) as c:
+        told = lambda: [c.info.parameter_status(n) for n in ("TimeZone", "application_name")]
+        for how in ("SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL;", "DISCARD ALL"):
+            began = told()
+            c.execute("SET TimeZone = 'Europe/Rome'; SET application_name = 'mine'; SET geqo = on")
+            set_ = told()
+            c.execute(how)
+            resets[how] = [began, set_, told(), c.execute("SHOW geqo").fetchone()[0]]
     # Over HTTP, a client's session is reset the same; without one, DISCARD ALL says what a session is.
     session = {"x-pondra-session": "harness-pooled-http"}
     said = lambda s: call(A.port, "POST", "/sql", s.encode(), headers=session)
     said("SET language = 'spark'")
     said("DISCARD ALL")
     http = [said("SHOW language"), said("SELECT 7 / 2 AS h"), _raises_text(lambda: q("DISCARD ALL"))]
-    info.update(before=before, after=after, in_txn=in_txn, temp_in_txn=temp_in_txn, parsed=parsed, mine=mine, not_yet=not_yet, http=http)
+    info.update(before=before, after=after, in_txn=in_txn, temp_in_txn=temp_in_txn, parsed=parsed, mine=mine, not_yet=not_yet, resets=resets, http=http)
     refused = lambda v: isinstance(v, str)
     but = lambda d, *parts: {k: v for k, v in d.items() if k not in parts}
     checks["each part a connection holds is there before a reset: a setting, the language, a prepared statement, a temporary table, view and function, a cursor WITH HOLD, a variable, a sequence's currval"] = \
@@ -34102,6 +34112,8 @@ def pooled():
         http[:2] == [[{"language": "pondra"}], [{"h": 3}]] and "is a session" in http[2]
     checks["what a session can't hold yet is refused (each goes into DISCARD ALL once it is): SET ROLE, SET SESSION AUTHORIZATION, LISTEN, advisory locks"] = \
         all(v != "run" for v in not_yet.values())
+    checks["asyncpg's reset and DISCARD ALL go back to what the startup gave, and libpq is told of each setting as it changes"] = \
+        all(v == [["Asia/Tokyo", "pool"], ["Europe/Rome", "mine"], ["Asia/Tokyo", "pool"], "off"] for v in resets.values())
     node.kill()
     ok = all(checks.values())
     print(json.dumps({"pooled": checks, "ok": ok, "info": info}, indent=1, default=str))

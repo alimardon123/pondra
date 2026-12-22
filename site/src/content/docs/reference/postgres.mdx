@@ -87,7 +87,7 @@ makes every statement its own commit.
 | `DO LANGUAGE python \| sql $$ … $$` | the block's rows, or the tag `DO`. What Python prints comes as `NOTICE` messages. It needs an admin, and Python needs a node started with `--python` |
 | `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT` | a transaction: its statements one commit |
 | `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | savepoints, as Postgres has them. The connection stays in its transaction, so psycopg's nested `conn.transaction()` works. See [Transactions](/pondra/guides/change-rows/#savepoints) |
-| `SET`, `RESET`, `SHOW` | the connection's [settings](/pondra/sql/statements/#settings-and-prepared-statements): DataFusion's `datafusion.*` options checked and used by its queries, Postgres's names kept and shown |
+| `SET`, `RESET`, `SHOW` | the connection's [settings](/pondra/sql/statements/#settings-and-prepared-statements): DataFusion's `datafusion.*` options checked and used by its queries, Postgres's names kept and shown, one of your own with a dot (`my.tenant`) too, and a name no setting has refused (`42704`). `SET LOCAL` lasts until its transaction ends, and a `SET` is undone by a `ROLLBACK` |
 | `PREPARE`, `EXECUTE`, `DEALLOCATE` | the connection's prepared statements (`DEALLOCATE name` and `DEALLOCATE ALL` drop the statements the protocol prepared too, as Postgres's) |
 | `DECLARE`, `FETCH`, `MOVE`, `CLOSE` | cursors: a query's rows a part at a time. See [Cursors](#cursors) |
 | `DISCARD ALL` | the connection starts again, as a pooler expects before it hands it on (PgBouncer's reset): its settings (its [language](/pondra/sql/statements/#settings-and-prepared-statements) too), prepared statements, variables, temporary tables, views and functions, sequences' `currval` and cursors go. Refused in a transaction (`25001`). Statements the protocol prepared (a Parse's) and their portals go too |
@@ -98,7 +98,8 @@ makes every statement its own commit.
 | `EXPLAIN query` | the plan in Postgres's text shape: one `QUERY PLAN` column, a row a line, the physical plan first, its top line ending `(cost=0.00..R rows=R width=W)`. R is the rows that step expects (1000 where nothing is known), and the cost is R too, as Pondra has no costs of its own; W is a row's bytes by its columns' types (32 a text). postgres_fdw's `use_remote_estimate` reads that line. The logical plan follows, as `logical_plan: …`. `EXPLAIN VERBOSE`, `ANALYZE` and `FORMAT` answer as over HTTP, in `plan_type` and `plan` |
 
 A connection is a session: `CREATE TEMP TABLE`, temporary views, settings, prepared statements and
-cursors are the connection's own, and end when it closes. So do its Python variables: `DO LANGUAGE python` blocks on one connection share
+cursors are the connection's own, and end when it closes. Its startup parameters are its settings from the first statement, and what `RESET`
+goes back to; `client_encoding`, `TimeZone`, `DateStyle` and the others Postgres reports are reported to the client as they change. So do its Python variables: `DO LANGUAGE python` blocks on one connection share
 them ([Functions and procedures](/pondra/guides/functions-and-procedures/#cells-that-share-variables)). A request with several statements, separated by `;`, runs them in order.
 
 ```bash

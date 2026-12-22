@@ -107,6 +107,7 @@ struct Table {
     meta: TableMeta, // its definition as a lake table's is (columns, PRIMARY KEY, NOT NULL, DEFAULT, CHECK, the typed columns): every write is checked as a lake table's is
     rules: Arc<crate::rules::Table>, // (its rules, made once at CREATE: every write's rows are shaped for them)
     rows: Vec<RecordBatch>, // its columns, then its system columns (`sys.rs`)
+    on_commit: Option<ast::OnCommit>, // what its transaction's end does to it (`at_end`): its rows go (DELETE ROWS), or it does (DROP)
     next: i64,              // the next row id
     version: i64,           // the last change's number (its rows' `_version`)
 }
@@ -119,13 +120,19 @@ impl Table {
     fn bytes(&self) -> usize { self.rows.iter().map(|b| b.get_array_memory_size()).sum() }
 }
 
+/// A session's settings, each by the name `set.rs` keeps it under.
+pub type Settings = std::collections::BTreeMap<String, String>;
+
 #[derive(Default)]
 pub struct Session {
     tables: HashMap<String, Table>,
     views: HashMap<String, String>,
     routines: HashMap<String, crate::expander::Routine>, // CREATE TEMP MACRO | FUNCTION: SQL's, expanded where called (`routines` below)
     secrets: std::collections::BTreeMap<String, crate::ext::Secret>, // (CREATE TEMPORARY SECRET: in memory only)
-    pub settings: std::collections::BTreeMap<String, String>,       // SET name = value (`set.rs`)
+    pub settings: Settings,                                         // SET name = value (`set.rs`: `Sessions::set` alone changes them)
+    pub start: Settings,                                            // those it began with (a Postgres client's startup parameters): what RESET goes back to
+    pub tuned: bool,                                                // one of them may be an installed extension's (`set::assign`)
+    pub pinned: bool,                                               // they keep its queries to its node (`set::any`), worked out as they change
     pub prepared: HashMap<String, String>,                          // PREPARE name AS …: its text
     pub variables: std::collections::BTreeMap<String, crate::vars::Var>, // DECLARE $name …, $name = … (`vars.rs`)
     pub currval: HashMap<String, i64>,                              // each sequence's last value its nextval gave (`seq.rs`)
@@ -139,6 +146,9 @@ pub struct Sessions {
     /// (by a fast hash: a statement looks its session up some ten times)
     all: Mutex<datafusion::common::HashMap<String, Session>>,
     changes: tokio::sync::watch::Sender<u64>,
+    /// How many times any session's settings changed: a door that tells its client what changed looks no further while it
+    /// stands (`pg::Backend::report`).
+    sets: std::sync::atomic::AtomicU64,
     /// Its sessions' transactions (`txn::Book`).
     pub(crate) book: Mutex<crate::txn::Book>,
     /// Its sessions' cursors, by session and name (`cursors.rs`): their answers are held within one budget, the node's.
@@ -161,7 +171,7 @@ pub trait Keeps: Send + Sync {
 
 impl Default for Sessions {
     fn default() -> Self {
-        Sessions { all: Default::default(), changes: tokio::sync::watch::channel(0).0, book: Default::default(), cursors: Default::default(), leases: Default::default(), keepers: Default::default(), loops: Default::default() }
+        Sessions { all: Default::default(), changes: tokio::sync::watch::channel(0).0, sets: Default::default(), book: Default::default(), cursors: Default::default(), leases: Default::default(), keepers: Default::default(), loops: Default::default() }
     }
 }
 
@@ -227,6 +237,33 @@ impl Sessions {
     /// (a read of a setting must not start a session, as `with` does).
     pub fn peek<T>(&self, session: &str, f: impl FnOnce(&Session) -> Option<T>) -> Option<T> {
         self.all.lock().unwrap().get(session).and_then(f)
+    }
+
+    /// Changes a session's settings by `f`, the one place they change (`set::change`, and a transaction's end, `txn::Sets`):
+    /// what follows from them is worked out here (`Session::pinned`), and the change counted (`sets`). It makes no session.
+    pub fn set(&self, session: &str, f: impl FnOnce(&mut Session)) {
+        if let Some(x) = self.all.lock().unwrap().get_mut(session) {
+            f(x);
+            x.pinned = crate::set::pins(x);
+        }
+        self.sets.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// How many times any session's settings changed (`set`).
+    #[cfg(feature = "doors")]
+    pub fn sets(&self) -> u64 { self.sets.load(std::sync::atomic::Ordering::Acquire) }
+
+    /// A transaction of the session's ended, either way: its temporary tables made ON COMMIT DELETE ROWS are emptied, and those
+    /// made ON COMMIT DROP go. (Their rows are the session's memory, so a ROLLBACK empties them as a COMMIT does.)
+    pub fn at_end(&self, session: &str) {
+        if let Some(x) = self.all.lock().unwrap().get_mut(session) {
+            x.tables.retain(|_, t| t.on_commit != Some(ast::OnCommit::Drop));
+            for t in x.tables.values_mut().filter(|t| t.on_commit == Some(ast::OnCommit::DeleteRows)) {
+                (t.rows, t.version) = (vec![], t.version + 1);
+            }
+            x.version += 1;
+        }
+        self.changes.send_modify(|v| *v += 1);
     }
 
     /// Does this node hold the session: made, used within the idle time, and not ended? One that has
@@ -600,12 +637,25 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     crate::defaults::definition(&columns, &defaults, &checks).await.map_err(crate::write::definition)?; // (checked as CREATE TABLE checks them: 42P16 when wrong)
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, not_null, defaults, ..Default::default() }); entry.key = key; entry.checks = checks; entry.ids = true; entry };
     let rules = Arc::new(meta.to_rules()?);
-    with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], next: 1, version: 0 })))?;
+    let on_commit = c.on_commit.filter(|o| *o != ast::OnCommit::PreserveRows); // (PRESERVE ROWS is what a table without one does)
+    with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], on_commit, next: 1, version: 0 })))?;
     let rows = match &c.query {
         Some(q) => insert(app, s, &name, None, &crate::text::print(&**q), files, scope).await?["rows"].clone(),
         None => j!(0),
     };
+    if on_commit.is_some() {
+        ends(s)?;
+    }
     Ok(j!({"table": name, "temporary": true, "rows": rows}))
+}
+
+/// A statement made or wrote one of the session's tables with an ON COMMIT: what that says is done as the open transaction
+/// ends (`txn::tidies`), or now where none is open, since the statement was its own transaction (`Sessions::at_end`).
+fn ends(s: &str) -> Result<()> {
+    if !crate::txn::tidies() {
+        here().context("no session here")?.at.at_end(s);
+    }
+    Ok(())
 }
 
 /// `INSERT INTO name [(columns)] query`.
@@ -675,13 +725,15 @@ fn apply(s: &str, name: &str, gone: HashSet<i64>, new: Vec<crate::rules::Shaped>
         let put = with(s, true, |x| {
             let t = x.tables.get_mut(name).with_context(|| format!("no temporary table {name}"))?;
             if t.version != version {
-                return Ok(false);
+                return Ok(None);
             }
             (t.rows, t.next, t.version) = (rows, next, version + 1);
-            Ok(true)
+            Ok(Some(t.on_commit.is_some()))
         })?;
-        if put {
-            return Ok(());
+        match put {
+            Some(true) => return ends(s),
+            Some(false) => return Ok(()),
+            None => {} // (changed meanwhile: made again from what it is now)
         }
     }
 }
@@ -801,7 +853,7 @@ mod tests {
         let s = "unit-temp-types";
         let at = Arc::new(Sessions::default());
         let meta = { let mut entry = TableMeta::made(crate::store::Made { columns: vec![("u".into(), "Utf8".into()), ("v".into(), "Utf8".into()), ("n".into(), "Int64".into())], sql_types: std::collections::BTreeMap::from([("u".to_string(), "uuid".to_string()), ("v".to_string(), "varchar(3)".to_string())]), ..Default::default() }); entry.ids = true; entry };
-        let table = Table { rules: Arc::new(meta.to_rules().unwrap()), meta, rows: vec![], next: 1, version: 0 };
+        let table = Table { rules: Arc::new(meta.to_rules().unwrap()), meta, rows: vec![], on_commit: None, next: 1, version: 0 };
         at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), table);
         SESSION.sync_scope(named(&at, s), || {
             assert_eq!(columns_of("tt"), Some(vec![("u".to_string(), Some("uuid".to_string())), ("v".to_string(), Some("varchar(3)".to_string())), ("n".to_string(), None)]));
@@ -836,7 +888,7 @@ mod tests {
         let at = Arc::new(Sessions::default());
         let meta = { let mut entry = TableMeta::made(crate::store::Made { columns: vec![("a".into(), "Int32".into()), ("c".into(), "Int32".into())], not_null: vec!["a".into()], ..Default::default() }); entry.checks = vec![("tt_c_check".into(), "c > 0".into())]; entry.ids = true; entry };
         let rules = Arc::new(meta.to_rules().unwrap());
-        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: rules.clone(), meta, rows: vec![], next: 1, version: 0 });
+        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: rules.clone(), meta, rows: vec![], on_commit: None, next: 1, version: 0 });
         let null_a = crate::rules::shape(&rules, "tt", crate::rules::Rows::Whole(ac_batch(vec![None], vec![1])), crate::rules::How::Change, &Checks).await.err().expect("a NULL in NOT NULL");
         assert!(format!("{null_a:#}").contains("tt.a is NOT NULL"), "{null_a:#}");
         let bad_c = crate::rules::shape(&rules, "tt", crate::rules::Rows::Whole(ac_batch(vec![Some(1)], vec![-5])), crate::rules::How::Change, &Checks).await.err().expect("a CHECK");
@@ -857,7 +909,7 @@ mod tests {
         let mut loose = meta.clone();
         loose.checks.clear();
         let shaped = crate::rules::shape(&Arc::new(loose.to_rules().unwrap()), "tt", crate::rules::Rows::Whole(ac_batch(vec![Some(1)], vec![-5])), crate::rules::How::Change, &Checks).await.unwrap();
-        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: Arc::new(meta.to_rules().unwrap()), meta, rows: vec![], next: 1, version: 0 });
+        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: Arc::new(meta.to_rules().unwrap()), meta, rows: vec![], on_commit: None, next: 1, version: 0 });
         let refused = SESSION.sync_scope(named(&at, s), || apply(s, "tt", HashSet::new(), vec![shaped])).unwrap_err();
         assert!(format!("{refused:#}").contains("violates check constraint \"tt_c_check\""), "{refused:#}");
         let kept: usize = at.all.lock().unwrap()[s].tables["tt"].rows.iter().map(|b| b.num_rows()).sum();

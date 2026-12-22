@@ -15491,7 +15491,7 @@ mod tests {
             assert!(format!("{e:#}").contains("ended after 200 ms idle (idle_in_transaction_session_timeout) and rolled back: nothing was committed"), "{e:#}");
             // (as the connection starts: its transactions begin with it)
             let options = [("idle_in_transaction_session_timeout".to_string(), "300".to_string())]; // (a bare number is milliseconds)
-            crate::temp::SESSION.sync_scope(crate::temp::named(&app.lake, Some("b".into())), || crate::set::at_start(&options)).unwrap();
+            crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("b".into())), crate::set::at_start(&app.lake, &options)).await.unwrap();
             in_session(&app, "b", "BEGIN").await.unwrap();
             in_session(&app, "b", "INSERT INTO t VALUES (3)").await.unwrap();
             tokio::time::sleep(idle).await;
@@ -15509,6 +15509,259 @@ mod tests {
             crate::memory_lake::forget_memory(&app.lake.url);
         })
         .await
+    }
+
+    /// A client of the Postgres door, to the byte: what it is told between its answers (a ParameterStatus, a notice) and how a
+    /// connection is refused, which drivers keep to themselves.
+    #[cfg(unix)]
+    struct Client(tokio::net::UnixStream);
+
+    #[cfg(unix)]
+    impl Client {
+        /// Connects to `door` with these startup parameters: what it was told, up to its first ReadyForQuery or the end.
+        async fn open(door: &crate::pg::Door, startup: &[(&str, &str)]) -> (Client, Vec<String>) {
+            let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+            door.take_passed(theirs, ("127.0.0.1:1".parse().unwrap(), false));
+            let mut client = Client(ours);
+            let mut body = 196_608i32.to_be_bytes().to_vec(); // (protocol 3.0)
+            for text in startup.iter().flat_map(|(n, v)| [*n, *v]).chain([""]) {
+                body.extend([text.as_bytes(), &[0]].concat());
+            }
+            client.write(None, &body).await;
+            let told = client.answered().await;
+            (client, told)
+        }
+
+        async fn write(&mut self, kind: Option<u8>, body: &[u8]) {
+            use tokio::io::AsyncWriteExt;
+            let sent = [kind.as_slice(), &(body.len() as i32 + 4).to_be_bytes(), body].concat();
+            self.0.write_all(&sent).await.unwrap();
+        }
+
+        /// The messages up to a ReadyForQuery, or the connection's end: `S name=value` (ParameterStatus), `D a|b` (a row), `C tag`,
+        /// `E code words`, `N code words`, `V option` (a protocol option it hasn't), `Z I`. Others are left out.
+        async fn answered(&mut self) -> Vec<String> {
+            use tokio::io::AsyncReadExt;
+            let mut out = vec![];
+            while let Ok(kind) = self.0.read_u8().await {
+                let mut body = vec![0; self.0.read_i32().await.unwrap() as usize - 4];
+                self.0.read_exact(&mut body).await.unwrap();
+                let texts = |b: &[u8]| b.split(|c| *c == 0).map(|t| String::from_utf8_lossy(t).to_string()).collect::<Vec<_>>();
+                match kind {
+                    b'S' => out.push(format!("S {}", texts(&body)[..2].join("="))),
+                    b'C' => out.push(format!("C {}", texts(&body)[0])),
+                    b'v' => out.extend(texts(&body[8..]).into_iter().filter(|t| !t.is_empty()).map(|t| format!("V {t}"))),
+                    b'E' | b'N' => {
+                        let said = |f: char| texts(&body).iter().find_map(|t| t.strip_prefix(f).map(str::to_string)).unwrap_or_default();
+                        out.push(format!("{} {} {}", kind as char, said('C'), said('M')));
+                    }
+                    b'D' => {
+                        let (mut row, mut values) = (&body[2..], vec![]);
+                        while let Some((len, rest)) = row.split_first_chunk::<4>() {
+                            let len = i32::from_be_bytes(*len);
+                            let (value, rest) = rest.split_at(len.max(0) as usize);
+                            values.push(if len < 0 { "NULL".into() } else { String::from_utf8_lossy(value).to_string() });
+                            row = rest;
+                        }
+                        out.push(format!("D {}", values.join("|")));
+                    }
+                    b'Z' => {
+                        out.push(format!("Z {}", body[0] as char));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+
+        /// A simple query's answer.
+        async fn ask(&mut self, sql: &str) -> Vec<String> {
+            self.write(Some(b'Q'), &[sql.as_bytes(), &[0]].concat()).await;
+            self.answered().await
+        }
+
+        /// The one value a query answers.
+        async fn value(&mut self, sql: &str) -> String {
+            let out = self.ask(sql).await;
+            out.iter().find_map(|m| m.strip_prefix("D ").map(str::to_string)).unwrap_or_else(|| panic!("{sql}: {out:?}"))
+        }
+
+        /// The answer of a statement the extended protocol prepares, binds and runs in one Sync.
+        async fn prepared(&mut self, sql: &str) -> Vec<String> {
+            self.write(Some(b'P'), &[&[0u8][..], sql.as_bytes(), &[0, 0, 0]].concat()).await;
+            self.write(Some(b'B'), &[0; 8]).await;
+            self.write(Some(b'E'), &[0; 5]).await;
+            self.write(Some(b'S'), &[]).await;
+            self.answered().await
+        }
+    }
+
+    #[cfg(unix)]
+    fn door(app: &crate::app::App) -> crate::pg::Door { crate::pg::Door::new(app.clone(), None, crate::tls::listening(), crate::pg::cancels()) }
+
+    /// Each parameter a Postgres client sends as it connects is its session's setting from its first statement, said back to it
+    /// as the connection opens by the one spelling Postgres has, and what a RESET goes back to; one that is no setting, or has
+    /// a value none takes, ends the connection by name, and a protocol option is said to be one this server hasn't.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_postgres_clients_startup_sets_its_session() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, told) = Client::open(&door, &[("user", "ann")]).await;
+        for said in ["S TimeZone=UTC", "S DateStyle=ISO, MDY", "S client_encoding=UTF8", "S IntervalStyle=postgres", "S application_name=", "S default_transaction_read_only=off", "S standard_conforming_strings=on", "Z I"] {
+            assert!(told.iter().any(|t| t == said), "{said}: {told:?}");
+        }
+        assert!(!told.iter().any(|t| t.starts_with("S search_path") || t.starts_with("V ")), "{told:?}");
+        assert_eq!(client.ask("SELECT 1").await, ["D 1", "C SELECT 1", "Z I"], "nothing set, nothing told");
+
+        let sent = [("user", "ann"), ("database", "postgres"), ("options", "-c lock_timeout=2s -c TimeZone=Asia/Tokyo"), ("TimeZone", "Europe/Rome"), ("DateStyle", "iso, dmy"),
+            ("client_encoding", "'utf-8'"), ("application_name", "pool"), ("extra_float_digits", "2"), ("geqo", "off"), ("_pq_.new", "1"), ("replication", "off")];
+        let (mut client, told) = Client::open(&door, &sent).await;
+        for said in ["V _pq_.new", "S TimeZone=Europe/Rome", "S DateStyle=ISO, DMY", "S client_encoding=UTF8", "S application_name=pool", "Z I"] {
+            assert!(told.iter().any(|t| t == said), "{said}: {told:?}");
+        }
+        assert_eq!((client.value("SHOW lock_timeout").await.as_str(), client.value("SHOW extra_float_digits").await.as_str(), client.value("SHOW geqo").await.as_str()), ("2s", "2", "off"));
+        client.ask("SET lock_timeout = '9s'").await;
+        assert_eq!(client.ask("SET TimeZone = 'UTC'").await, ["S TimeZone=UTC", "C SET", "Z I"]);
+        assert_eq!(client.ask("RESET ALL").await, ["S TimeZone=Europe/Rome", "C RESET", "Z I"], "what it began with");
+        assert_eq!(client.value("SHOW lock_timeout").await, "2s");
+        client.ask("SET lock_timeout = '9s'").await;
+        client.ask("DISCARD ALL").await;
+        assert_eq!(client.value("SHOW lock_timeout").await, "2s", "DISCARD ALL too");
+
+        for (name, value, code, words) in [("nosuch", "1", "42704", "unrecognized configuration parameter \"nosuch\""), ("client_encoding", "LATIN1", "22023", "client_encoding = 'LATIN1'"),
+            ("replication", "database", "0A000", "replication"), ("lock_timeout", "soon", "22023", "lock_timeout"), ("shared_buffers", "1GB", "55P02", "shared_buffers")] {
+            let (mut refused, told) = Client::open(&door, &[("user", "ann"), (name, value)]).await;
+            assert!(told[0].starts_with(&format!("E {code} ")) && told[0].contains(words), "{name} = {value}: {told:?}");
+            assert_eq!(refused.answered().await, Vec::<String>::new(), "{name} = {value}: its connection ends");
+        }
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// A client is told of each setting Postgres reports as a statement changes it, before the ReadyForQuery that ends its
+    /// message, whichever protocol and statement changed it: a SET, `set_config`, a transaction's end that puts one back; a
+    /// message whose later statement fails says it too. The rest are told nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_postgres_client_is_told_of_a_setting_that_changes() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
+        assert_eq!(client.ask("SET TIME ZONE 'Europe/Rome'").await, ["S TimeZone=Europe/Rome", "C SET", "Z I"]);
+        assert_eq!(client.ask("SET TIME ZONE 'Europe/Rome'").await, ["C SET", "Z I"], "the same value");
+        assert_eq!(client.ask("SET extra_float_digits = 1").await, ["C SET", "Z I"], "one Postgres doesn't report");
+        assert_eq!(client.prepared("SET application_name = 'one'").await, ["C SET", "S application_name=one", "Z I"]);
+        let mut set = client.ask("SELECT set_config('application_name', 'two', false)").await;
+        set.sort(); // (told before its rows or after them, as they were collected or not: before the ReadyForQuery either way)
+        assert_eq!(set, ["C SELECT 1", "D two", "S application_name=two", "Z I"]);
+        assert_eq!(client.ask("BEGIN").await, ["C BEGIN", "Z T"]);
+        assert_eq!(client.ask("SET LOCAL default_transaction_read_only = on").await, ["S default_transaction_read_only=on", "C SET", "Z T"]);
+        assert_eq!(client.ask("COMMIT").await, ["S default_transaction_read_only=off", "C COMMIT", "Z I"]);
+        let failed = client.ask("SET application_name = 'three'; SELECT * FROM nosuch").await;
+        assert!(failed[0] == "S application_name=three" && failed[1].starts_with("E 42P01 ") && failed[2] == "Z I", "{failed:?}");
+        // (another connection's settings are its own: what one sets, the other isn't told)
+        let (mut other, _) = Client::open(&door, &[("user", "bob")]).await;
+        other.ask("SET application_name = 'other'").await;
+        assert_eq!(client.ask("SELECT 1").await, ["D 1", "C SELECT 1", "Z I"]);
+        // (what a pool sends to reset a connection, asyncpg's: all of it runs)
+        let reset = client.ask("SELECT pg_advisory_unlock_all();\nCLOSE ALL;\nUNLISTEN *;\nRESET ALL;").await;
+        let (told, done): (Vec<_>, Vec<_>) = reset.into_iter().partition(|m| m.starts_with("S "));
+        assert_eq!(told, ["S application_name=", "S TimeZone=UTC"]);
+        assert_eq!(done, ["D ", "C SELECT 1", "C CLOSE CURSOR ALL", "C UNLISTEN", "C RESET", "Z I"]);
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// A SET in a transaction is undone with it, to a savepoint too, and SET LOCAL (`set_config(…, true)`) lasts until the
+    /// transaction ends whatever its end; a COMMIT keeps the last plain SET. Outside a transaction SET LOCAL changes
+    /// nothing, with Postgres's warning.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_setting_goes_back_as_its_transaction_ends() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
+        for (statements, then) in [
+            ("SET lock_timeout = '1s'", "1s"),
+            ("BEGIN; SET LOCAL lock_timeout = '2s'; COMMIT", "1s"),
+            ("BEGIN; SELECT set_config('lock_timeout', '2s', true); COMMIT", "1s"),
+            ("BEGIN; SET lock_timeout = '3s'; ROLLBACK", "1s"),
+            ("BEGIN; RESET lock_timeout; RESET ALL; ROLLBACK", "1s"),
+            ("BEGIN; SAVEPOINT a; SET lock_timeout = '3s'; ROLLBACK TO a; COMMIT", "1s"),
+            ("BEGIN; SET lock_timeout = '3s'; SAVEPOINT a; SET lock_timeout = '4s'; ROLLBACK TO a; COMMIT", "3s"),
+            ("BEGIN; SET lock_timeout = '4s'; SAVEPOINT a; SET lock_timeout = '5s'; RELEASE a; COMMIT", "5s"),
+            ("BEGIN; SET LOCAL lock_timeout = '6s'; SET lock_timeout = '7s'; SET LOCAL lock_timeout = '8s'; COMMIT", "7s"),
+            ("SELECT set_config('lock_timeout', '9s', true)", "7s"),
+        ] {
+            for sql in statements.split("; ") {
+                let out = client.ask(sql).await;
+                assert!(!out.iter().any(|m| m.starts_with("E ")), "{sql}: {out:?}");
+            }
+            assert_eq!(client.value("SHOW lock_timeout").await, then, "{statements}");
+        }
+        client.ask("BEGIN").await;
+        client.ask("SET LOCAL lock_timeout = '8s'").await;
+        assert_eq!(client.value("SHOW lock_timeout").await, "8s", "until its transaction ends");
+        client.ask("SET lock_timeout = '9s'").await;
+        assert!(client.ask("SELECT * FROM nosuch").await[0].starts_with("E 42P01 "));
+        assert_eq!(client.ask("COMMIT").await, ["C ROLLBACK", "Z I"]);
+        assert_eq!(client.value("SHOW lock_timeout").await, "7s", "a failed transaction's COMMIT is a ROLLBACK");
+        assert_eq!(client.ask("SET LOCAL lock_timeout = '8s'").await, ["N 25P01 SET LOCAL can only be used in transaction blocks", "C SET", "Z I"]);
+        assert_eq!(client.value("SHOW lock_timeout").await, "7s");
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// A name no setting has is refused everywhere one is named (42704), and one with a dot is a setting of the client's own,
+    /// kept as given: what row-level security in Postgres reads its tenant by.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unknown_setting_is_refused_and_a_dotted_one_is_the_clients() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
+        for sql in ["SET nosuch = 1", "RESET nosuch", "SHOW nosuch", "SELECT current_setting('nosuch')", "SELECT set_config('nosuch', '1', false)", "SELECT current_setting('my.tenant')", "SHOW my.tenant"] {
+            let out = client.ask(sql).await;
+            assert!(out[0].starts_with("E 42704 ") && out[0].contains(if sql.contains("my.") { "my.tenant" } else { "nosuch" }), "{sql}: {out:?}");
+            assert!(client.prepared(sql).await[0].starts_with("E 42704 "), "{sql}, prepared");
+        }
+        assert_eq!(client.value("SELECT current_setting('my.tenant', true)").await, "NULL");
+        assert_eq!(client.ask("SET my.tenant = '7'").await, ["C SET", "Z I"]);
+        assert_eq!((client.value("SELECT current_setting('my.tenant', true)").await.as_str(), client.value("SHOW my.tenant").await.as_str()), ("7", "7"));
+        assert_eq!(client.value("SELECT set_config('my.tenant', '8', false)").await, "8");
+        assert_eq!(client.value("SELECT current_setting('my.tenant')").await, "8");
+        // (a setting of Postgres's that has no value here is known, and says nothing)
+        assert_eq!((client.value("SHOW work_mem").await.as_str(), client.value("SELECT current_setting('work_mem')").await.as_str()), ("", ""));
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// A temporary table made ON COMMIT DROP goes, and one made ON COMMIT DELETE ROWS is emptied, as its transaction ends:
+    /// a statement's own where none is open, as in Postgres.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_temporary_table_does_what_its_on_commit_says() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
+        client.ask("BEGIN").await;
+        for sql in ["CREATE TEMP TABLE d (a INT) ON COMMIT DROP", "CREATE TEMP TABLE e ON COMMIT DELETE ROWS AS SELECT 1 AS a", "CREATE TEMP TABLE p (a INT) ON COMMIT PRESERVE ROWS", "INSERT INTO d VALUES (1)", "INSERT INTO p VALUES (1)"] {
+            let out = client.ask(sql).await;
+            assert!(out[0].starts_with("C "), "{sql}: {out:?}");
+        }
+        let counts = "SELECT (SELECT count(*) FROM d) AS d, (SELECT count(*) FROM e) AS e, (SELECT count(*) FROM p) AS p";
+        assert_eq!(client.value(counts).await, "1|1|1", "until it ends");
+        client.ask("COMMIT").await;
+        assert!(client.ask("SELECT * FROM d").await[0].starts_with("E 42P01 "), "dropped");
+        assert_eq!(client.value("SELECT (SELECT count(*) FROM e) AS e, (SELECT count(*) FROM p) AS p").await, "0|1", "emptied, and kept");
+        assert_eq!(client.ask("INSERT INTO e VALUES (1), (2)").await, ["C INSERT 0 2", "Z I"]);
+        assert_eq!(client.value("SELECT count(*) FROM e").await, "0", "a statement is its own transaction");
+        client.ask("CREATE TEMP TABLE d (a INT) ON COMMIT DROP").await;
+        assert!(client.ask("SELECT * FROM d").await[0].starts_with("E 42P01 "), "gone at once");
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
     }
 
     /// A session answering its client (`txn::talking`) isn't idle in its transaction, however long it answers: the idle time

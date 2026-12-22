@@ -532,7 +532,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("more than one row returned by a subquery") || has("scalar subquery returned more than one row") => "21000", // cardinality_violation (`one_row::MANY`; DataFusion's and spmd's words for one that reads no outer row)
         _ if has("nextval: reached") => "2200H",                                                // sequence_generator_limit_exceeded
         _ if has("is not yet defined in this session") => "55000",                              // object_not_in_prerequisite_state
-        _ if has("is not a variable which can be viewed with 'show'") => "42704",                // undefined_object (Postgres: unrecognized configuration parameter)
+        _ if has("is not a variable which can be viewed with 'show'") || has("unrecognized configuration parameter") => "42704", // undefined_object (DataFusion's words, and Postgres's, which `SHOW my.setting` raises in SQL)
         _ if has("is a session's:") => "55000",                                                 // (a SET, BEGIN or TEMP table sent with no session: send x-pondra-session)
         _ if has("violates check constraint") => "23514",                                       // check_violation
         _ if has("violates foreign key constraint") => "23503",                                 // foreign_key_violation (a link's FAIL, carried in words: an INSERT … SELECT's)
@@ -898,6 +898,7 @@ mod tests {
         assert_eq!(of("table t already exists"), "42P07");
         assert_eq!(of("multiple primary keys for table \"t\" are not allowed"), "42P16");
         assert_eq!(of("Error during planning: 'nope' is not a variable which can be viewed with 'SHOW'"), "42704");
+        assert_eq!(of("Execution error: unrecognized configuration parameter \"my.tenant\""), "42704");
         assert_eq!(of("a transaction is a session's: a Postgres connection's, or the Python or JavaScript client's (over HTTP, send x-pondra-session: <id>)"), "55000");
         assert_eq!(of("External error: invalid input value for enum mood: \"angry\" (its labels: 'sad', 'ok')"), "22P02"); // (a bulk INSERT's stream)
         assert_eq!(of("type \"mood\" does not exist"), "42704");
