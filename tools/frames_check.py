@@ -522,6 +522,29 @@ def coalesce_(*xs):
     return pondra.coalesce(*xs)
 
 
+def addresses(con):
+    """An address (INET) read into Python is its text, as every other answer gives it, not the 17 bytes Arrow carries it in; a
+    table asked for as Arrow keeps the type, so it goes back into the lake as an INET."""
+    from pondra.dbapi import _tidy
+    con.sql("CREATE TABLE hosts (id INT, ip INET)")
+    con.sql("INSERT INTO hosts VALUES (1, '10.0.0.1'), (2, '::ffff:1.2.3.4'), (3, NULL), (4, '2001:db8::1')")
+    want, hosts = ["10.0.0.1", "::ffff:1.2.3.4", None, "2001:db8::1"], con.table("hosts").sort("id")
+    sent = hosts.to_arrow()
+    con.sql("CREATE TABLE hosts_back AS SELECT * FROM sent")
+    checks = {
+        "an address is its text in rows()": [r["ip"] for r in hosts.rows()] == want,
+        "an address is its text in item()": con.sql("SELECT ip FROM hosts WHERE id = 1").item() == want[0],
+        "an address is its text in to_pandas()": [None if pd.isna(v) else v for v in hosts.to_pandas()["ip"]] == want,
+        "an address is its text in to_polars()": hosts.to_polars()["ip"].to_list() == want,
+        "an address is its text in a cursor's rows": _tidy(sent).column("ip").to_pylist() == want,
+        "an address's column, sent back as Arrow, is an INET": [r["column_type"] for r in con.sql("DESCRIBE hosts_back").rows()] == ["integer", "inet"],
+        "fill_null of a text leaves an address's column": hosts.fill_null("none").rows()[2] == {"id": 3, "ip": None},
+    }
+    con.sql("DROP TABLE hosts_back")
+    con.sql("DROP TABLE hosts")
+    return checks
+
+
 def main():
     import frame_verbs  # (tools/frame_verbs.py: both frame files' generated verbs match the spec, or this stops here)
     frame_verbs.check_or_exit()
@@ -572,6 +595,9 @@ def main():
         valued = literals(con)
         print(json.dumps({"literals": valued}), flush=True)
         kept.update(valued)
+        shown = addresses(con)
+        print(json.dumps({"addresses": shown}), flush=True)
+        kept.update(shown)
         if not only:  # (PySpark's own examples, on a node of their own; its ratchet is in spark_golden/baseline.json)
             golden = subprocess.run([sys.executable, os.path.join(HERE, "spark_golden", "check.py"), "--port", str(A.port + 10)])
             kept["pyspark's docstring examples (spark_golden/check.py)"] = golden.returncode == 0

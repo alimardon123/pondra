@@ -2146,7 +2146,7 @@ class DataFrame:
 
     def toArrow(self):
         self._gather()
-        return self._shown().collect()
+        return _client._shown(self._shown().collect())  # (Spark has no type for an address: its text)
 
     def _shown(self):
         """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time
