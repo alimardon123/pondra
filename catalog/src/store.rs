@@ -3359,7 +3359,7 @@ impl Lake {
     /// A whole lake object: from the SSD tier if it's there, else from the bucket (and kept). A
     /// user's file (`files/`) may be replaced, so it is always the bucket's (ADR-034).
     pub async fn object(&self, path: &str) -> Result<Bytes> {
-        let disk = self.disk.as_ref().filter(|_| !replaceable(path));
+        let disk = self.disk.as_ref().filter(|_| !(published(path) || replaceable(path))); // (a published table's log starts over when it is published again)
         if let Some((file, _)) = disk.and_then(|d| d.get(path)) {
             if let Ok(bytes) = tokio::fs::read(file).await {
                 return Ok(bytes.into());

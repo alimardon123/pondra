@@ -62,11 +62,23 @@ pub struct Disk {
     node: Arc<crate::node_state::NodeState>,          // whose fetches they are: its stop ends them
 }
 
+/// The tier's file that says which start of the machine wrote its newest files (`Machine::boot`).
+const BOOT: &str = ".boot";
+
+/// How long before the newest file one was surely on the disk itself: the system writes a file's bytes out within about 35 s.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(120);
+
 impl Disk {
-    /// Open (and index) the tier; what an earlier run left there is still good. Its limit is the disk's room (`tier_most`),
+    /// Open (and index) the tier; what an earlier run left there is still good. But a machine that lost its power may have
+    /// kept a file's name and not all its bytes (none is synced: the bucket has them all): at the first open after another
+    /// start, the files of the last `SETTLED` before it are let go, and an empty one always is. Its limit is the disk's room (`tier_most`),
     /// or `cap` (or 20 GB) where the disk's space can't be read.
-    pub fn open(dir: PathBuf, cap: Option<u64>, store: Arc<dyn object_store::ObjectStore>, node: Arc<crate::node_state::NodeState>) -> std::io::Result<Arc<Disk>> {
+    pub fn open(dir: PathBuf, cap: Option<u64>, store: Arc<dyn object_store::ObjectStore>, node: Arc<crate::node_state::NodeState>) -> std::io::Result<Arc<Disk>> { Self::open_in(dir, cap, store, node, crate::machine::process().boot()) }
+
+    /// `open`, in this start of the machine.
+    fn open_in(dir: PathBuf, cap: Option<u64>, store: Arc<dyn object_store::ObjectStore>, node: Arc<crate::node_state::NodeState>, boot: Option<String>) -> std::io::Result<Arc<Disk>> {
         std::fs::create_dir_all(&dir)?;
+        let boot = boot.filter(|b| std::fs::read_to_string(dir.join(BOOT)).ok().as_ref() != Some(b));
         let mut found = vec![];
         let mut todo = vec![dir.clone()];
         while let Some(d) = todo.pop() {
@@ -80,11 +92,23 @@ impl Disk {
                             drop(std::fs::remove_file(path));
                         }
                     }
+                    false if path == dir.join(BOOT) => {}
                     false => found.push((meta.modified()?, path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"), meta.len())),
                 }
             }
         }
         found.sort(); // oldest first, so they are evicted first
+        let sure = found.last().filter(|_| boot.is_some()).and_then(|(newest, ..)| newest.checked_sub(SETTLED));
+        found.retain(|(at, key, len)| {
+            let kept = *len > 0 && sure.is_none_or(|sure| *at <= sure);
+            if !kept {
+                drop(std::fs::remove_file(dir.join(key)));
+            }
+            kept
+        });
+        if let Some(boot) = boot {
+            drop(std::fs::write(dir.join(BOOT), boot)); // (once they are gone: an open cut short does it again)
+        }
         let index = Mutex::new(ByteLru::new(usize::MAX)); // (no limit until `resize` sets it, so no file found is let go early)
         let disk = Arc::new(Disk { dir, cap, most: AtomicU64::new(u64::MAX), index, store, busy: Default::default(), slots: Arc::new(tokio::sync::Semaphore::new(4)), node });
         found.into_iter().for_each(|(_, key, len)| disk.index_put(key, len));
@@ -213,9 +237,12 @@ impl Disk {
         fetched
     }
 
-    /// A byte range of a cached object.
+    /// A byte range of a cached object. One past its end is `UnexpectedEof`.
     pub async fn read(&self, path: PathBuf, range: Range<u64>) -> std::io::Result<Bytes> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        if range.start > range.end {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
         let mut f = tokio::fs::File::open(path).await?;
         f.seek(std::io::SeekFrom::Start(range.start)).await?;
         let mut buf = vec![0; (range.end - range.start) as usize];
@@ -520,8 +547,8 @@ impl CachedStore {
             false => match disk.read(file, range.clone()).await {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        disk.forget(&key); // (another node on this machine let it go: fetched again, not read through from here on)
+                    if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof) {
+                        disk.forget(&key); // (another node on this machine let it go, or it is short: fetched again, not read through from here on)
                     }
                     return None;
                 }
@@ -757,6 +784,29 @@ mod tests {
         assert!(disk.get("a").is_none() && disk.get("b").is_some());
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(names, vec!["b"], "a's file is gone, and no temporary file of it is left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The files a loss of power may have left short are let go at the first open after it, an empty one at any; the rest, and
+    /// every one after a plain restart of the node, stay. A read past a short file's end is a miss, and the file is forgotten.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn files_written_just_before_the_machine_went_down_are_let_go() {
+        let dir = std::env::temp_dir().join(format!("pondra-boot-{}", uuid::Uuid::new_v4().simple()));
+        let open = |boot: &str| Disk::open_in(dir.clone(), Some(1 << 20), Arc::new(object_store::memory::InMemory::new()), crate::node_state::NodeState::unhosted(), Some(boot.into())).unwrap();
+        let held = |d: &Disk| ["old", "new", "empty"].map(|k| d.get(k).is_some());
+        let first = open("one");
+        first.put("old", &[1; 6]);
+        first.put("new", &[2; 6]);
+        let file = std::fs::File::options().append(true).open(dir.join("old")).unwrap();
+        file.set_modified(std::time::SystemTime::now() - 2 * SETTLED).unwrap();
+        std::fs::write(dir.join("empty"), []).unwrap();
+        assert_eq!(held(&open("one")), [true, true, false], "the node started again: all but the empty one");
+        assert_eq!(held(&open("two")), [true, false, false], "the machine did: what was settled before it");
+        let again = open("two");
+        again.put("new", &[3; 6]);
+        assert_eq!(held(&open("two")), [true, true, false]);
+        let (path, _) = again.get("old").unwrap();
+        assert_eq!(again.read(path, Range { start: 9, end: 6 }).await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
