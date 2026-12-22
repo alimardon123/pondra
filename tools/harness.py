@@ -6518,6 +6518,10 @@ $$""")
     checks["a value holding a quote after a backslash is itself at every door, what follows it text"] = not wrong
     if wrong:
         print("   ", wrong)
+    # (several columns set at once: read as no column at all, the UPDATE wrote no new rows and took the old ones away)
+    q("CREATE TABLE pair (id BIGINT, a BIGINT, b BIGINT)"); q("INSERT INTO pair VALUES (1, 2, 3)")
+    checks["UPDATE … SET (a, b) = … is refused by name, its row still there"] = \
+        "one assignment a column" in err("UPDATE pair SET (a, b) = (10, 20) WHERE id = 1") and q("SELECT * FROM pair") == [{"id": 1, "a": 2, "b": 3}]
     q("CREATE SCHEMA ops"); q("CREATE MACRO ops.twice_it(x) AS x * 2")
     checks["a schema's macros"] = q("SELECT ops.twice_it(21) AS v") == [{"v": 42}]
     q("DROP SCHEMA ops CASCADE")
