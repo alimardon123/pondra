@@ -636,6 +636,19 @@ mod passes {
         });
     }
 
+    /// An INSERT fires the hook that reads its alias only where it has one: a hook that fired has the text parsed once more,
+    /// and a bulk INSERT's is megabytes.
+    #[test]
+    fn an_insert_fires_the_hook_of_its_alias_only_where_it_has_one() {
+        let s = get();
+        let hook = s.all().iter().position(|p| p.name == "friendly.spelled").expect("the hook");
+        let rows = vec!["(1, 'x')"; 10_000].join(", ");
+        for table in ["t", "s.t", "\"My t\"", "TABLE t"] {
+            assert!(!s.fired(&format!("INSERT INTO {table} (id, v) VALUES {rows}")).has(hook), "{table}");
+            assert!(s.fired(&format!("INSERT INTO {table} AS x (id, v) VALUES {rows} ON CONFLICT (id) DO UPDATE SET v = x.v")).has(hook), "{table}");
+        }
+    }
+
     /// This build's passes run in the order the front ran them when each was named in `front::expand`: the refusals, the
     /// text's rewrites, then the tree passes' looks. A new pass takes a place of its own (`Passes::add`).
     #[test]
