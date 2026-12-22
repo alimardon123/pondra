@@ -40,7 +40,7 @@ pub const NO_SESSION: &str = "a setting or a prepared statement is a session's: 
 /// Is this one of the statements kept here? (`USE`, too: the session's search path, `path.rs`.)
 pub fn is(sql: &str) -> bool {
     let word = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_uppercase();
-    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "VACUUM" | "USE" | "UNLISTEN")
+    (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "VACUUM" | "USE" | "UNLISTEN" | "LOCK")
         && crate::runs::execute_of(sql).is_none()) // (EXECUTE TASK: the leader's)
         || crate::extension::is(sql) // (DuckDB's INSTALL, FORCE INSTALL and LOAD, and Pondra's: `extension.rs`)
 }
@@ -86,6 +86,46 @@ async fn there(lake: &Lake, tables: &[ast::ObjectName], scope: &crate::rights::S
                 return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist")));
             }
         }
+    }
+    Ok(())
+}
+
+/// `LOCK TABLE t [, …] IN … MODE` (pg_dump sends one for the tables it is about to read), checked as Postgres checks it: a
+/// transaction block (25P01), its tables (42P01) and what its asker holds on them (42501). The three weakest modes wait for
+/// nobody's rows and make nobody's wait, which holds here with no lock, so none is kept; what they also keep out in Postgres,
+/// another session's DROP, ALTER or TRUNCATE, nothing keeps out here (the site's change-rows page says what is read then). A
+/// stronger one would keep writes out too: refused by name.
+async fn lock(lake: &Lake, l: &ast::Lock, scope: &crate::rights::Scope) -> Result<()> {
+    use crate::codes::coded;
+    if crate::temp::here().is_none_or(|n| crate::txn::lone(&n)) {
+        return Err(crate::rules::txn::outside("LOCK TABLE"));
+    }
+    let mode = l.lock_mode.clone().unwrap_or(ast::LockTableMode::AccessExclusive); // (Postgres's, where none is written)
+    let reads = match mode {
+        ast::LockTableMode::AccessShare => true,
+        ast::LockTableMode::RowShare | ast::LockTableMode::RowExclusive => false,
+        _ => return Err(coded("0A000", format!("LOCK TABLE … IN {mode} MODE isn't built here, as nothing locks a whole table: SELECT … FOR UPDATE locks the rows it returns until the COMMIT, and BEGIN ISOLATION LEVEL REPEATABLE READ reads every table as of one moment"))),
+    };
+    for table in &l.tables {
+        let name = crate::text::object(&table.name);
+        if crate::pg_catalog::columns_of(&name).is_some() || crate::temp::made(&name).is_some() {
+            continue; // (Postgres's own, which anyone reads, and the session's)
+        }
+        there(lake, std::slice::from_ref(&table.name), scope).await?;
+        let (other, local) = crate::ddl::resolve(lake, &name).await?;
+        if other.is_none() {
+            let kind = match crate::ddl::relation_kind(lake, &local).await? {
+                Some("materialized view") => "materialized views",
+                None if lake.cat.get_raw(&crate::seq::key(&local)).await?.is_some() => "sequences",
+                _ => "",
+            };
+            ensure!(kind.is_empty(), coded("42809", format!("cannot lock relation \"{local}\": this operation is not supported for {kind}")));
+        }
+        // (as grants name it: another lake's by the name it is attached as)
+        let granted = if other.is_some() { format!("{}.{local}", name.split('.').next().unwrap_or_default()) } else { local.clone() };
+        // (SELECT is enough for ACCESS SHARE alone, any of the others for all three)
+        let holds = |p: &crate::rights::Privilege| (reads || *p != crate::rights::Privilege::Select) && scope.holds(p, &granted, other.is_some()) == Some(None);
+        ensure!(crate::rights::Privilege::TABLE.iter().any(holds), coded("42501", format!("permission denied for table {local}: LOCK TABLE … IN {mode} MODE needs {}INSERT, UPDATE or DELETE on it", if reads { "SELECT, " } else { "" })));
     }
     Ok(())
 }
@@ -303,6 +343,10 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         Statement::Discard { object_type } => {
             discard(&session()?, object_type)?;
             Done::Said(Kind::new(format!("DISCARD {object_type}")))
+        }
+        Statement::Lock(l) => {
+            lock(lake, &l, scope).await?;
+            Done::Said(Kind::new("LOCK TABLE"))
         }
         _ => bail!("not a setting or a prepared statement (SET name = value or SHOW name for a setting, PREPARE name AS … for a statement)"),
     })

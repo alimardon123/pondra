@@ -3152,6 +3152,38 @@ mod tests {
         wire.close();
     }
 
+    /// `LOCK TABLE` in one of the weak modes is taken where a transaction or a Query of several statements is open, and refused
+    /// alone (25P01), by either protocol; a mode that would keep other sessions' writes out is refused by name (0A000), and so
+    /// is none, which is ACCESS EXCLUSIVE.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lock_table_is_taken_in_a_transaction_in_its_weak_modes() {
+        let mut wire = Wire::open().await;
+        written_to(&mut wire).await;
+        let share = "LOCK TABLE t, ONLY public.k IN ACCESS SHARE MODE";
+        wire.holds([
+            (vec![query(share)], "E 25P01, Z I"),
+            ([step(share), vec![SYNC]].concat(), "1, 2, E 25P01, Z I"),
+            (vec![query("LOCK t")], "E 25P01, Z I"),
+            (vec![query(&format!("{share}; SELECT 1"))], "C LOCK TABLE, T, D 1, C SELECT 1, Z I"),
+            (vec![query("BEGIN")], "C BEGIN, Z T"),
+            (vec![query(share)], "C LOCK TABLE, Z T"),
+            // (it reads nothing, so the transaction may still say how it reads: as Postgres)
+            (vec![query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")], "C SET, Z T"),
+            ([step("lock table k in row share mode nowait"), vec![SYNC]].concat(), "1, 2, C LOCK TABLE, Z T"),
+            (vec![query("LOCK TABLE k IN ROW EXCLUSIVE MODE")], "C LOCK TABLE, Z T"),
+            (vec![query("LOCK TABLE nope IN ACCESS SHARE MODE")], "E 42P01, Z E"),
+            (vec![query(share)], "E 25P02, Z E"),
+            (vec![query("ROLLBACK")], "C ROLLBACK, Z I"),
+        ]).await;
+        for refused in ["LOCK TABLE t", "LOCK t IN SHARE MODE", "LOCK TABLE t IN SHARE UPDATE EXCLUSIVE MODE", "LOCK TABLE t IN SHARE ROW EXCLUSIVE MODE", "LOCK TABLE t IN EXCLUSIVE MODE", "LOCK TABLE t IN ACCESS EXCLUSIVE MODE NOWAIT"] {
+            let said = wire.ask(&[query(&format!("BEGIN; {refused}"))]).await;
+            assert_eq!(line(&said), "C BEGIN, E 0A000", "{refused}");
+            wire.sql("ROLLBACK").await;
+        }
+        wire.close();
+    }
+
     /// A statement sent alone pays for no transaction: by either protocol, as the last of a Query with nothing written before
     /// it, and after reads. (A transaction's commit leaves a mark of its own, `txn:…`, which these leave none of.)
     #[cfg(unix)]

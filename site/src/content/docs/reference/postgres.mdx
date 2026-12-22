@@ -134,6 +134,7 @@ Over HTTP, MCP and Flight SQL each statement of a script is its own commit. Send
 | `DO LANGUAGE python \| sql $$ … $$` | the block's rows, or the tag `DO`. What Python prints comes as `NOTICE` messages. It needs an admin, and Python needs a node started with `--python` |
 | `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT` | a transaction: its statements one commit. `DEFERRABLE` is taken, and changes nothing; `PREPARE TRANSACTION` is refused (`0A000`) |
 | `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | savepoints, as Postgres has them. The connection stays in its transaction, so psycopg's nested `conn.transaction()` works. See [Transactions](/pondra/guides/change-rows/#savepoints) |
+| `LOCK TABLE t IN ACCESS SHARE MODE` | taken in a transaction, and `ROW SHARE` and `ROW EXCLUSIVE` too; it holds nothing. See [Lock table](/pondra/guides/change-rows/#lock-table) |
 | `SET`, `RESET`, `SHOW` | the connection's [settings](/pondra/sql/statements/#settings-and-prepared-statements): DataFusion's `datafusion.*` options checked and used by its queries, Postgres's names kept and shown, one of your own with a dot (`my.tenant`) too, and a name no setting has refused (`42704`). `SET LOCAL` lasts until its transaction ends, and a `SET` is undone by a `ROLLBACK` |
 | `PREPARE`, `EXECUTE`, `DEALLOCATE` | the connection's prepared statements (`DEALLOCATE name` and `DEALLOCATE ALL` drop the statements the protocol prepared too, as Postgres's) |
 | `DECLARE`, `FETCH`, `MOVE`, `CLOSE` | cursors: a query's rows a part at a time. See [Cursors](#cursors) |

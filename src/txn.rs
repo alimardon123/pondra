@@ -2797,7 +2797,7 @@ fn word_of(stmt: &Stmt) -> &'static str {
 /// Statements that set or show something rather than run a query: they don't make a transaction one that has run.
 fn is_setting(sql: &str) -> bool {
     let word = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default().to_uppercase();
-    matches!(word.as_str(), "SET" | "RESET" | "SHOW" | "DISCARD" | "DEALLOCATE" | "PREPARE" | "CLOSE" | "UNLISTEN")
+    matches!(word.as_str(), "SET" | "RESET" | "SHOW" | "DISCARD" | "DEALLOCATE" | "PREPARE" | "CLOSE" | "UNLISTEN" | "LOCK")
 }
 
 // ---------------------------------------------------------------- the idle end, and locks let go

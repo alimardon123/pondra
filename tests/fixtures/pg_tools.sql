@@ -572,6 +572,9 @@ SELECT label, provider, classoid, objoid, objsubid FROM pg_catalog.pg_seclabels 
 PREPARE dumpEnumType(pg_catalog.oid) AS
 SELECT oid, enumlabel FROM pg_catalog.pg_enum WHERE enumtypid = $1 ORDER BY enumsortorder
 
+-- @ pg_dump lockTables
+LOCK TABLE public.customers, public.orders, crm.notes IN ACCESS SHARE MODE
+
 -- @ pg_dump dumpFunc
 PREPARE dumpFunc(pg_catalog.oid) AS
 SELECT

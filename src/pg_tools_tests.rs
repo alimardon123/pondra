@@ -270,6 +270,46 @@ mod tests {
         .await
     }
 
+    /// `LOCK TABLE` asks what Postgres asks of each table: that it is there, that it is no sequence, and what its asker holds on
+    /// it: SELECT locks it in ACCESS SHARE alone, a write's privilege in the three modes that are taken (Postgres 16's
+    /// `LockTableAclCheck`). A table its asker knows nothing of isn't there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lock_table_asks_what_postgres_asks_of_its_tables() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE USER bob PASSWORD 'long enough'", "GRANT SELECT ON orders TO bob", "GRANT INSERT ON customers TO bob", "GRANT SELECT (id) ON crm.notes TO bob"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let dumps = said(app, "pg_dump lockTables").await;
+            let locked = |user: &'static str, sql: String| async move {
+                let by = if user == "bob" { crate::users::principal(&app.lake, user).await.unwrap() } else { crate::auth::Principal::node() };
+                crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(format!("{user}'s dump"))), async {
+                    run_as(app, by.clone(), "BEGIN").await.unwrap();
+                    let sql = crate::pg_catalog::rewrite(&sql, user, "public");
+                    let taken = crate::pg_catalog::speaking_as(user, true, run_as(app, by.clone(), &sql)).await;
+                    run_as(app, by, "ROLLBACK").await.unwrap();
+                    taken.map_or_else(|e| format!("{} {e:#}", crate::codes::of(&e)), |_| "taken".to_string())
+                }).await
+            };
+            for (user, sql, answer) in [
+                ("ann", dumps.as_str(), "taken"),
+                ("ann", "LOCK TABLE big_orders, pg_catalog.pg_class IN ROW EXCLUSIVE MODE", "taken"),
+                ("ann", "LOCK TABLE orders, nope IN ACCESS SHARE MODE", "42P01 relation \"nope\" does not exist"),
+                ("ann", "LOCK TABLE tickets IN ACCESS SHARE MODE", "42809 cannot lock relation \"tickets\""),
+                ("bob", "LOCK TABLE orders IN ACCESS SHARE MODE", "taken"),
+                ("bob", "LOCK TABLE orders IN ROW SHARE MODE", "42501 permission denied for table orders"),
+                ("bob", "LOCK TABLE customers IN ACCESS SHARE MODE", "taken"),
+                ("bob", "LOCK TABLE customers IN ROW EXCLUSIVE MODE", "taken"),
+                ("bob", "LOCK TABLE crm.notes IN ACCESS SHARE MODE", "42501 permission denied for table crm.notes"),
+                ("bob", "LOCK TABLE big_orders IN ACCESS SHARE MODE", "42P01 relation \"big_orders\" does not exist"),
+            ] {
+                let said = locked(user, sql.to_string()).await;
+                assert!(said.starts_with(answer), "{user}: {sql}: {said}");
+            }
+        })
+        .await
+    }
+
     /// `has_table_privilege` and its kin answer what a user may really do: a table's grants, one column's, a list of privileges
     /// any of which it holds; a table it knows nothing of isn't there. A BI tool shows by them what its user may read or write.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
