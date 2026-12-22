@@ -504,8 +504,9 @@ fn plain_value(text: &str) -> bool {
 
 /// The name a MERGE's source is read by (its alias, else its table's last part, as `merge_of` takes it), if it has one.
 fn source_name(source: &str) -> Option<ast::Ident> {
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    match Parser::new(&GenericDialect {}).try_with_sql(source).ok()?.parse_table_factor().ok()? {
+    let q = crate::parsed::query(&format!("SELECT * FROM {source}")).ok()?;
+    let ast::SetExpr::Select(mut s) = *q.body else { return None };
+    match s.from.pop()?.relation {
         ast::TableFactor::Table { name, alias, .. } => alias.map(|a| a.name).or_else(|| name.0.last()?.as_ident().cloned()),
         ast::TableFactor::Derived { alias, .. } => alias.map(|a| a.name),
         _ => None,

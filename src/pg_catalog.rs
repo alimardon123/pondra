@@ -3518,13 +3518,13 @@ fn aggregated(e: &ast::Expr) -> bool {
 
 fn expr(sql: &str) -> Option<ast::Expr> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    Parser::new(&PostgreSqlDialect {}).try_with_sql(sql).ok()?.parse_expr().ok()
+    crate::parsed::next_expression(&mut Parser::new(&PostgreSqlDialect {}).try_with_sql(sql).ok()?).ok()
 }
 
 /// One relation of a FROM, from its text (`(SELECT …) AS a`).
 fn factor(sql: &str) -> Option<ast::TableFactor> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let q = Parser::new(&PostgreSqlDialect {}).try_with_sql(&format!("SELECT * FROM {sql}")).ok()?.parse_query().ok()?;
+    let q = crate::parsed::next_query(&mut Parser::new(&PostgreSqlDialect {}).try_with_sql(&format!("SELECT * FROM {sql}")).ok()?).ok()?;
     match *q.body {
         ast::SetExpr::Select(s) => s.from.into_iter().next().map(|t| t.relation),
         _ => None,
