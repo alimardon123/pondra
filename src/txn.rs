@@ -2751,7 +2751,7 @@ pub async fn next(app: &crate::app::App, sql: &str) -> Result<Busy> {
 
 /// Runs `f` as a statement that began in transaction `id` (None: in none its client began): a statement that outlives it is
 /// refused (25000), never written into the next one (ADR-067 §1, `its_own`). `routines::guarded` wraps each statement with it.
-pub async fn began<F: Future>(id: Option<String>, f: F) -> F::Output { BEGAN.scope(id, f).await }
+pub fn began<F: Future>(id: Option<String>, f: F) -> impl Future<Output = F::Output> + use<F> { BEGAN.scope(id, f) } // (`f` held once)
 
 /// The transaction the current statement began in (`began`), if it began in one.
 fn began_id() -> Option<String> { BEGAN.try_with(|b| b.clone()).ok().flatten() }
