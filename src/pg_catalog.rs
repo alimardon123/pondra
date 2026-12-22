@@ -1037,11 +1037,13 @@ async fn others(lake: &Lake, here: &str, user: &str, columns: bool, scope: &crat
 /// A column's default as Postgres shows it, a string literal read as its column's type (`'a'` is `'a'::text`, an integer's `'18'`
 /// is 18, a bigint's `'18'::bigint`): a tool that compares a schema with its own sees no change. `held`: the type its Arrow type
 /// doesn't say (an enum, uuid, jsonb, VARCHAR(n)), whose literal is kept as the engine reads it (`'ok'::VARCHAR`, `pondra_jsonb('{}')`:
-/// `pg_casts::rewrite`). Anything else, a concatenation among them, is shown as written.
+/// `pg_casts::rewrite`). Anything else is shown as written, a concatenation among them, and a literal of another type: a VARCHAR(5)'s
+/// `'01'::INT` is 1, which `'01'::character varying` is not.
 fn shown_default(d: &str, t: &DataType, held: Option<String>) -> String {
-    static KEPT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)^(?:pondra_\w+\()?('(?:[^']|'')*')(?:\)|::\w+)?$").expect("a regex"));
+    static KEPT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)^(?:pondra_(\w+)\()?('(?:[^']|'')*')(?:\)|::(\w+))?$").expect("a regex"));
     if let Some(held) = held {
-        return KEPT.captures(d).map_or_else(|| d.to_string(), |c| format!("{}::{held}", &c[1]));
+        let same = |t: regex::Match| ["text", "varchar", held.as_str()].iter().any(|own| t.as_str().eq_ignore_ascii_case(own));
+        return KEPT.captures(d).filter(|c| c.get(1).or(c.get(3)).is_none_or(same)).map_or_else(|| d.to_string(), |c| format!("{}::{held}", &c[2]));
     }
     let inside = d.strip_prefix('\'').and_then(|x| x.strip_suffix('\''));
     let Some(value) = inside.filter(|x| !x.replace("''", "").contains('\'')).map(str::trim) else { return d.to_string() };
@@ -4191,7 +4193,11 @@ mod tests {
         }
         // (of a type its Arrow type doesn't say, however the lake keeps the literal: `pg_casts::rewrite`)
         for (written, held, shown) in [("'ok'::VARCHAR", "public.mood", "'ok'::public.mood"), ("'ok'", "\"Feel\"", "'ok'::\"Feel\""), (r#"pondra_jsonb('{"a": 1}')"#, "jsonb", r#"'{"a": 1}'::jsonb"#),
-            ("'[]'", "json", "'[]'::json"), ("'it''s'", "character varying", "'it''s'::character varying"), ("gen_random_uuid()", "uuid", "gen_random_uuid()"), ("'a' || 'b'", "character varying", "'a' || 'b'")] {
+            ("'[]'", "json", "'[]'::json"), ("'it''s'", "character varying", "'it''s'::character varying"), ("gen_random_uuid()", "uuid", "gen_random_uuid()"), ("'a' || 'b'", "character varying", "'a' || 'b'"),
+            ("'{}'::JSONB", "jsonb", "'{}'::jsonb"), ("'a'::TEXT", "character varying", "'a'::character varying"),
+            // (a literal of another type is that type's value: 1, true, and a jsonb's text with its one space, as Postgres 16 stores each)
+            ("'01'::INT", "character varying", "'01'::INT"), ("'yes'::BOOLEAN", "character varying", "'yes'::BOOLEAN"), (r#"'{"a":  1}'::JSONB"#, "json", r#"'{"a":  1}'::JSONB"#),
+            (r#"pondra_jsonb('{"a":  1}')"#, "character varying", r#"pondra_jsonb('{"a":  1}')"#)] {
             assert_eq!(shown_default(written, &DataType::Utf8, Some(held.into())), shown, "{written} of {held}");
         }
     }
