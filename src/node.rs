@@ -6784,6 +6784,7 @@ mod tests {
                 let out = match &stmt {
                     Stmt::AddKey(table, key, named) => Box::pin(crate::replace::add_key(&refusing, &app, table, (key, named), &first, &mut armed, &node)).await,
                     Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&refusing, &app, table, f, identity.as_ref(), *if_not_exists, &first, &mut armed, &node)).await,
+                    Stmt::Retype(table, r) => Box::pin(crate::replace::retyped(&refusing, &app, table, r, &first, &mut armed, &node)).await,
                     _ => unreachable!("{sql}"),
                 };
                 let e = out.expect_err("refused once its rows were copied");
@@ -6832,6 +6833,7 @@ mod tests {
                 let out = match &crate::write::parse(sql).unwrap() {
                     Stmt::AddKey(table, key, named) => Box::pin(crate::replace::add_key(&run, &app, table, (key, named), &job, &mut armed, &node)).await,
                     Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&run, &app, table, f, identity.as_ref(), *if_not_exists, &job, &mut armed, &node)).await,
+                    Stmt::Retype(table, r) => Box::pin(crate::replace::retyped(&run, &app, table, r, &job, &mut armed, &node)).await,
                     _ => unreachable!("{sql}"),
                 };
                 let e = out.expect_err("another table is there now");

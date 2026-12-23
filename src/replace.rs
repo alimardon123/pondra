@@ -206,6 +206,22 @@ where
     Box::pin(replacing_with(run, &app.lake, new, name, job, false, armed, &by.scope, fill)).await
 }
 
+/// `ALTER TABLE t ALTER COLUMN c TYPE type [USING expr]` whose rows are written again (`r`), as `add_filled` makes its table again:
+/// the table's entry and its refusals (`ddl::retypable`) first, then the copy. Until the copy is written, the statement refuses
+/// by name; a run that the job's earlier one already made is answered as a duplicate.
+pub(crate) async fn retyped<F>(_run: &F, app: &crate::app::App, name: &str, r: &crate::ddl::Retyped, job: &str, _armed: &mut (dyn FnMut(&str) + Send), _by: &crate::auth::Principal) -> Result<Value>
+where
+    F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
+{
+    let lake = &app.lake;
+    let (local, m) = entry_to_rewrite(lake, name, "ALTER COLUMN … TYPE").await?;
+    if made_again(&m, job) || crate::write::ran_apart(lake, statement_of(job)).await? {
+        return Ok(j!({"table": local, "duplicate": true})); // (sent again: a run of it wrote the rows)
+    }
+    crate::ddl::retypable(lake, &local, &m, r).await?;
+    Err(crate::codes::coded("0A000", format!("ALTER COLUMN {} TYPE to that type is written by the next piece", r.column)))
+}
+
 /// `ALTER TABLE t ADD [COLUMN] c type` with a value for the rows there (`f`): NOT NULL, a DEFAULT, or an identity
 /// (`identity`), ADR-090. Postgres keeps a constant beside the table and reads it in the rows from before; here a file without a
 /// column reads as NULL in it, everywhere it is read, so the value is written into the rows:

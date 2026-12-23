@@ -322,6 +322,9 @@ macro_rules! generic_methods {
 impl Dialect for Fallback {
     fn dialect(&self) -> std::any::TypeId { std::any::TypeId::of::<GenericDialect>() }
 
+    // (ALTER COLUMN … TYPE … USING expr: the expression is Pondra's to plan, as the copy of the rows reads it)
+    fn supports_alter_column_type_using(&self) -> bool { true }
+
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
         for (name, h) in &self.hooks {
             let Hook::Prefix(read) = h.hook else { continue };

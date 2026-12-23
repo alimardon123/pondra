@@ -1319,8 +1319,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 ///   `coalesce(NOT value IS NULL, false)`; `range()` and `generate_series()` name their column `value`): generic reads
 ///   `CASE VALUE …` there as a named argument, JSON's `key VALUE value`, and fails at what follows. Quoted, as the name
 ///   it is.
-/// - Postgres's `INSERT INTO t AS x …` (`insert_alias`), and its `ALTER COLUMN c TYPE type USING (c::type)`, which says what
-///   TYPE does by itself (`own_cast`): USING left out.
+/// - Postgres's `INSERT INTO t AS x …` (`insert_alias`).
 /// - A `MERGE`'s `WHEN … THEN DO NOTHING`, Postgres's and DuckDB's: `nothing_done`.
 ///
 /// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text. A statement
@@ -1428,12 +1427,6 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
         }
         if r.is(i, K::INSERT) && r.is(i + 1, K::INTO) {
             edits.extend(insert_alias(&r, i + 2));
-        }
-        if r.is(i, K::USING) && r.is(0, K::ALTER) && r.is(1, K::TABLE) {
-            let all: Vec<Token> = (0..r.len()).map(|k| r.token(k).clone()).collect();
-            if let Some(end) = own_cast(&all, i) {
-                edits.push(r.splice(i, end, vec![]));
-            }
         }
         // (`CASE value` and `NOT value`: the column, not a named argument's VALUE)
         if (r.is(i, K::CASE) || r.is(i, K::NOT)) && r.is(i + 1, K::VALUE) {
@@ -1557,45 +1550,6 @@ fn nothing_done(r: &Rest) -> Vec<Splice> {
         edits[last] = r.splice(whens[last].from, whens[last].then + 3, vec![Piece::Text("WHEN MATCHED AND false THEN DELETE".into())]);
     }
     edits
-}
-
-/// Where the value of `ALTER TABLE t ALTER COLUMN c TYPE type USING value` ends (a comma, or the statement's end), `using` the
-/// place of USING among the statement's tokens `s`, when the value is what TYPE makes by itself: the column, or its cast to that
-/// type (`("c"::type)`, which Knex writes on each). None: another one, which `dialect_stmts::clauses` refuses by name.
-pub(crate) fn own_cast(s: &[Token], using: usize) -> Option<usize> {
-    let word = |t: Option<&Token>, w: &str| matches!(t, Some(Token::Word(t)) if t.quote_style.is_none() && t.value.eq_ignore_ascii_case(w));
-    let alike = |a: &[Token], b: &[Token]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| if let Token::Word(_) = a { name_read(a) == name_read(b) } else { a == b });
-    let kind = (0..using).rev().find(|&i| word(s.get(i), "type"))?;
-    let column = if word(s.get(kind - 1), "data") && word(s.get(kind - 2), "set") { kind - 3 } else { kind - 1 };
-    let (column, kind) = (&s[column..=column], &s[kind + 1..using]);
-    let mut depth = 0i32;
-    let end = (using + 1..s.len()).find(|&i| {
-        depth += match s[i] { Token::LParen => 1, Token::RParen => -1, _ => 0 };
-        depth == 0 && s[i] == Token::Comma
-    }).unwrap_or(s.len());
-    let value = unwrapped(&s[using + 1..end]);
-    let cast = match value {
-        [f, Token::LParen, inside @ .., Token::RParen] if word(Some(f), "cast") => inside.iter().position(|t| word(Some(t), "as")).map(|a| (&inside[..a], &inside[a + 1..])),
-        _ => value.iter().rposition(|t| *t == Token::DoubleColon).map(|a| (&value[..a], &value[a + 1..])),
-    };
-    let own = alike(value, column) || cast.is_some_and(|(v, to)| alike(unwrapped(v), column) && alike(to, kind));
-    own.then_some(end)
-}
-
-/// `s` out of the parentheses that hold all of it (a few of them: a long value is left as it is).
-fn unwrapped(mut s: &[Token]) -> &[Token] {
-    while let (true, [Token::LParen, inside @ .., Token::RParen]) = (s.len() < 64, s) {
-        let mut depth = 0i32;
-        let whole = inside.iter().all(|t| {
-            depth += match t { Token::LParen => 1, Token::RParen => -1, _ => 0 };
-            depth >= 0
-        });
-        if !whole {
-            break;
-        }
-        s = inside;
-    }
-    s
 }
 
 /// Postgres's weaker row locks, `FOR NO KEY UPDATE` and `FOR KEY SHARE`, read as the `FOR UPDATE` and `FOR SHARE` generic
