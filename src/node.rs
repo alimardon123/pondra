@@ -1856,6 +1856,72 @@ mod tests {
         .await
     }
 
+    /// A kept view answers a jsonb as its query does after each write: its number compared by value (`2.0` is `2`), as the
+    /// table's scan reads it, whichever rows it was filled with and the rows written after.
+    #[tokio::test]
+    async fn a_kept_view_compares_a_jsonb_as_its_query_does() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT, doc JSONB)").await.unwrap();
+            run_sql(&app, &node, r#"INSERT INTO t VALUES (1, '{"n": 10, "k": 2}'), (2, '{"n": 3, "k": 2.0}'), (3, '{"n": 9.5, "k": 7}')"#).await.unwrap();
+            // (view, the rows it should hold as its query gives them: `k` as a number, which spelling of 2 a group shows is free)
+            let pairs = [
+                ("CREATE MATERIALIZED VIEW a AS SELECT id FROM t WHERE doc->'n' > '9'", "SELECT id FROM a ORDER BY id", "SELECT id FROM t WHERE doc->'n' > '9' ORDER BY id"),
+                ("CREATE MATERIALIZED VIEW b AS SELECT doc->'k' AS k, sum((doc->>'n')::numeric) AS n FROM t WHERE doc->'n' > '9' GROUP BY doc->'k'", "SELECT k::numeric, n FROM b ORDER BY 1", "SELECT (doc->'k')::numeric, sum((doc->>'n')::numeric) AS n FROM t WHERE doc->'n' > '9' GROUP BY doc->'k' ORDER BY 1"),
+                ("CREATE MATERIALIZED VIEW c AS SELECT DISTINCT doc->'k' AS k FROM t", "SELECT k::numeric FROM c ORDER BY 1", "SELECT DISTINCT (doc->'k')::numeric FROM t ORDER BY 1"),
+            ];
+            for (made, _, _) in pairs {
+                run_sql(&app, &node, made).await.unwrap();
+            }
+            let same = async |when: &str| {
+                for (_, view, query) in pairs {
+                    assert_eq!(run_sql(&app, &node, view).await.unwrap(), run_sql(&app, &node, query).await.unwrap(), "{when}: {view}");
+                }
+            };
+            same("filled").await;
+            for write in [
+                "INSERT INTO t VALUES (4, '{\"n\": 10, \"k\": 2.0}'), (5, '{\"n\": 100, \"k\": 3}')",
+                "UPDATE t SET doc = '{\"n\": 9.25, \"k\": 7}' WHERE id = 3",
+                "DELETE FROM t WHERE id = 1",
+            ] {
+                run_sql(&app, &node, write).await.unwrap();
+                same(write).await;
+            }
+        }
+        .await
+    }
+
+    /// A kept view of first rows puts them in its query's order as rows are added: a jsonb by its value (100 before 18, which its
+    /// text puts first), an interval by its length (36 hours past a day, which its fields put first).
+    #[tokio::test]
+    async fn a_kept_views_first_rows_come_in_its_querys_order() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT, k BIGINT, doc JSONB, took INTERVAL)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1, 1, '9.5', '1 day'), (2, 1, '100', '2 hours'), (3, 2, '3', '30 minutes')").await.unwrap();
+            let views = [
+                ("a", "SELECT id, doc FROM t ORDER BY doc DESC LIMIT 2"),
+                ("b", "SELECT id, took FROM t ORDER BY took DESC LIMIT 1"),
+                ("c", "SELECT k, id, doc FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY doc DESC) AS r FROM t) WHERE r = 1"),
+                ("d", "SELECT k, id, took, r FROM (SELECT *, rank() OVER (PARTITION BY k ORDER BY took DESC) AS r FROM t) WHERE r <= 2"),
+            ];
+            for (name, sql) in views {
+                run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await.unwrap();
+            }
+            for write in ["INSERT INTO t VALUES (4, 1, '18', '36 hours'), (5, 2, '20', '45 minutes')", "INSERT INTO t VALUES (6, 1, '101', '35 hours'), (7, 2, '4', '2700 seconds')"] {
+                run_sql(&app, &node, write).await.unwrap();
+                for (name, sql) in views {
+                    run_sql(&app, &node, &format!("REFRESH MATERIALIZED VIEW {name}")).await.unwrap();
+                    let of = |rows: &str| format!("SELECT * FROM {rows} ORDER BY id");
+                    assert_eq!(run_sql(&app, &node, &of(name)).await.unwrap(), run_sql(&app, &node, &of(&format!("({sql}) AS q"))).await.unwrap(), "{write}: {sql}");
+                }
+            }
+        }
+        .await
+    }
+
     /// A statement its client sends again with its job, when the first sending didn't end as done: a plain CREATE MATERIALIZED
     /// VIEW that a row refused left nothing, no mark either, so it is refused again and, the row mended, made; and a TRUNCATE …
     /// RESTART IDENTITY that did its work leaves the ids given since.

@@ -506,14 +506,17 @@ impl datafusion::common::tree_node::TreeNodeRewriter for Folding {
 /// Whether the analyzer's rules may answer `e`, an expression over `schema`, otherwise than planning it alone does
 /// (`create_physical_expr`, which coerces types as the analyzer's type coercion does): a cast (`casts::Rounds` rounds one to
 /// an integer, `casts::TextCasts` writes a timestamp's text), a float, a decimal or a timestamp among its columns and literals
-/// (`WiderWins`, `WholeLiterals`, `divide::Quotients`), or anything whose type comes from elsewhere (a function, a parameter, a subquery). An expression of none of these, `n + 1` over an integer or
-/// `excluded.v` over text, skips the analyzer (`rules::fit::evaluate_in`). A rule that rewrites anything else says so here.
+/// (`WiderWins`, `WholeLiterals`, `divide::Quotients`), a jsonb or an interval (`sql_order::SqlOrder`) among its columns and
+/// literals where it compares, or anything whose type comes from elsewhere (a function, a parameter, a subquery). An expression of
+/// none of these, `n + 1` over an integer or `excluded.v` over text, skips the analyzer (`rules::fit::evaluate_in`). A rule that
+/// rewrites anything else says so here.
 pub fn analyzed_alone(e: &Expr, schema: &DFSchema) -> bool {
     let typed = |t: &DataType| t.is_decimal() || wins(t);
+    // (a bare column or literal alone compares nothing: `SET doc = excluded.doc` skips the analyzer)
+    let compares = e.exists(|x| Ok(matches!(x, Expr::BinaryExpr(_)))).unwrap_or(true);
     !e.exists(|x| {
         Ok(match x {
-            Expr::Column(_) => x.get_type(schema).map_or(true, |t| typed(&t)),
-            Expr::Literal(v, _) => typed(&v.data_type()),
+            Expr::Column(_) | Expr::Literal(..) => x.to_field(schema).map_or(true, |(_, f)| typed(f.data_type()) || compares && crate::sql_order::keyed(&f)),
             Expr::BinaryExpr(_) | Expr::Not(_) | Expr::Negative(_) | Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::Alias(_) => false,
             _ => true,
         })
