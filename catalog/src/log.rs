@@ -2233,6 +2233,24 @@ mod tests {
         assert_eq!(decode(&piece).unwrap(), vec![batch]);
     }
 
+    /// Parts are encoded in their order, each with its own rows' count and bytes, on a thread that may block (more than a slice
+    /// of values: the first round) as in place: `send` takes a retried append out by its part's index.
+    #[tokio::test]
+    async fn parts_are_encoded_in_their_order_wherever_that_is() {
+        let of = |n: i64| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
+        for big in [SLICE as i64 / 8 + 1, 10] {
+            let part = |t: &str| Part { table: t.into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None, held: None };
+            let given = [("a", of(big)), ("b", of(0)), ("a", of(1))];
+            let made = encoded(given.iter().map(|(t, b)| (part(t), b.clone())).collect()).await.unwrap();
+            assert_eq!(made.len(), given.len());
+            for ((part, bytes), (table, rows)) in made.iter().zip(&given) {
+                assert_eq!((part.table.as_str(), part.rows as usize, bytes.is_empty()), (*table, rows.num_rows(), rows.num_rows() == 0));
+                let read: usize = if bytes.is_empty() { 0 } else { decode(bytes).unwrap().iter().map(|b| b.num_rows()).sum() };
+                assert_eq!(read, rows.num_rows());
+            }
+        }
+    }
+
     /// A leader knows what came since its first commit alone (`Written::since`): keys looked up before that meet it, under a
     /// lock or not (invariant 561). From then on a look under a lock is met by the rows no lock held, and one without by any.
     #[test]
