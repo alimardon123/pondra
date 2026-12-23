@@ -1,7 +1,7 @@
 //! The doors half of a node (`node.rs` is the lake half): the options a node is started with, its start and its stop,
 //! and the requests its router answers. Declared by `node.rs` under feature `doors`, as the doors' own code is.
 use crate::*;
-use super::{Guest, Start};
+use super::{late, Guest, Start};
 use crate::members::Members;
 use std::{sync::{Arc, OnceLock}, time::Duration};
 
@@ -38,6 +38,10 @@ pub struct Options {
     /// For one start only: its host sets it on the clone it starts, never on the options it keeps (a later restart in
     /// place would hand over again: a stale claim, a stale log, a halted lake). None for every other start.
     pub(crate) handover: Option<Arc<Handover>>,
+    /// The node may start late (ADR-105): where the lake was left whole, it answers at once and claims its term later
+    /// (`late::lead`). True from every constructor; cleared for every start after the first, so a node sent back by a lost race
+    /// claims as it starts (`kept::supervising`). Only a node that lives and is not handed over starts so (`start_body`).
+    pub(crate) late: bool,
 }
 
 /// What a node started beside its old node is handed by it (ADR-077 part 2): what it starts (`beside`: a node that leads the
@@ -137,7 +141,7 @@ impl Options {
     /// library opens (ADR-061 §2).
     pub fn local(dir: &str, listen: &str) -> Options {
         Options { dir: dir.into(), listen: listen.into(), advertise: None, start: Start::default(),
-                  pg: None, kafka: None, kafka_advertise: None, flight: None, attach: vec![], attach_found: None, guest: None, settings: crate::settings::Values::now(), move_failed: None, host: None, given: Default::default(), ports: None, handover: None }
+                  pg: None, kafka: None, kafka_advertise: None, flight: None, attach: vec![], attach_found: None, guest: None, settings: crate::settings::Values::now(), move_failed: None, host: None, given: Default::default(), ports: None, handover: None, late: true }
     }
 
     /// The sim's member `name` of the lake at `dir` (`sim::Cluster`): a node that lives, and what the sim gives it (`given`).
@@ -157,7 +161,7 @@ impl Options {
         let guest = if crate::memory_lake::in_memory(dir) { Guest::Writes } else { guest };
         let auth = auth::Auth::from_env().owned_by(Some(uuid::Uuid::new_v4().simple().to_string()));
         Options { dir: dir.into(), listen: String::new(), advertise: None, start: Start { tier_secs: 0.0, auth: Arc::new(auth), ..Start::default() },
-                  pg: None, kafka: None, kafka_advertise: None, flight: None, attach, attach_found: None, guest: Some(guest), settings: crate::settings::Values::now(), move_failed: None, host: None, given: Default::default(), ports: None, handover: None }
+                  pg: None, kafka: None, kafka_advertise: None, flight: None, attach, attach_found: None, guest: Some(guest), settings: crate::settings::Values::now(), move_failed: None, host: None, given: Default::default(), ports: None, handover: None, late: true }
     }
 
     /// Database `dir` of a folder of lakes (`pondra serve <folder>`, `dbserver.rs`): a node that lives in its server's
@@ -171,7 +175,7 @@ impl Options {
     pub(crate) fn database(dir: &str, advertise: String, folder: &str, start: Start, server: &str, host: crate::node::Host, kafka: Option<String>) -> Options {
         let settings = crate::settings::Values::now().with("PONDRA_SERVER_URL", format!("http://{server}")).without("PONDRA_IDLE_EXIT_SECS");
         Options { dir: dir.into(), listen: String::new(), advertise: Some(advertise), start, pg: None, kafka: None, kafka_advertise: kafka, flight: None,
-                  attach: vec![], attach_found: Some(folder.into()), guest: None, settings, move_failed: None, host: Some(host), given: Default::default(), ports: None, handover: None }
+                  attach: vec![], attach_found: Some(folder.into()), guest: None, settings, move_failed: None, host: Some(host), given: Default::default(), ports: None, handover: None, late: true }
     }
 }
 
@@ -359,7 +363,7 @@ impl Node {
 
     /// `start`'s body, as its box polls it.
     async fn start_body(o: Options, held: Arc<Held>) -> anyhow::Result<Node> {
-        let Options { dir, listen, advertise, start, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest, settings, move_failed, host, given, ports, handover } = o;
+        let Options { dir, listen, advertise, start, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest, settings, move_failed, host, given, ports, handover, late: may_late } = o;
         // (a guest answers one program's statements and ends: none of the loops and doors a node that lives keeps, so
         // every `lives` below keeps them for a node that lives only)
         let lives = guest.is_none();
@@ -426,33 +430,41 @@ impl Node {
         // the open are each requests to the bucket, and the start waits for the later of them, not for both in turn)
         let mut beside = Beside::start(&dir, guest, start.reader && handover.is_none(), &here);
         let found = handover.as_ref().is_some_and(|h| h.beside == crate::lifecycle::Beside::Follow);
+        // (a node that lives starts late where the lake was left whole: `cluster::alone`, ADR-105. Not one that is handed over, that
+        // another node starts beside, or that serves the folder's other lakes; and not one whose auth can't be told apart)
+        let starts_late = may_late && guest.is_none() && handover.is_none() && attach_found.is_none() && !(start.auth.network() && !start.auth.on());
+        // (a node that a program started for itself, with no door for others, leads once something needs it; any other is asked by
+        // others, so it leads at once: a folder's lakes, which their server's doors are for, never start late)
+        let host_only = start.auth.owner_key().is_some() && pg.is_none() && kafka.is_none() && flight.is_none();
         let (cluster, view) = match guest {
-            None => cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, found, here.clone()).await?,
+            None => cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, found, starts_late, here.clone()).await?,
             Some(g) => cluster::Cluster::guest(&store, &dir, g, !store::served(&dir), here.clone()).await.map_err(|e| e.context(dir.clone()))?,
         };
         // (a guest that reads is a reader from here on: no log, whose history and audit lines would go to a leader it doesn't have)
         let reader = start.reader || cluster.reader;
         let leader = cluster.is_leader();
         // (the node that serves its store leads it: its followers' store is in this process, invariant 299)
-        anyhow::ensure!(!serve_store || leader, "--serve-store: {dir} is led by the node at {}; the node that serves a lake's store leads it (stop that node first)", cluster.leader.addr);
-        // (a one-off writer that took no term gives none back, unless it claims one after all, and marks none until then)
+        anyhow::ensure!(!serve_store || leader, "--serve-store: {dir} is led by the node at {}; the node that serves a lake's store leads it (stop that node first)", cluster.leader().addr);
+        // (a one-off writer that took no term gives none back, unless it claims one after all, and marks none until then; a node
+        // that starts late has none to give back until it claims one, `late::lead`)
         let unled = cluster.unled().cloned();
+        let late = unled.as_ref().is_some_and(|u| u.lives());
         let behind = view.as_ref().map_or(0, |v| v.behind());
         if let Some(unled) = &unled {
             let _ = held.unled.set(unled.clone());
         }
         if leader && unled.is_none() {
             // (taken before the trace below, so a stop that follows the trace line finds it)
-            let _ = held.term.set((store.clone(), cluster.leader.n)); // (given back by a stop from here on: `Held::stop`)
+            let _ = held.term.set((store.clone(), cluster.leader().n)); // (given back by a stop from here on: `Held::stop`)
         }
         tr("the lease");
         if leader {
             // "Still here", in the bucket, from the start: for machines outside the cluster. (A guest marks its term
-            // as `write::lead` does: its task ends with the node.)
-            if lives {
+            // as `write::lead` does: its task ends with the node. A late node's is begun when it leads: `late::lead`.)
+            if lives && !late {
                 cluster.clone().keep_alive(store.clone(), &dir, &here); // (beside the catalog's opening, not before it: C5)
             } else if unled.is_none() {
-                let _ = terms::mark_every(&here.tasks, store.clone(), cluster.leader.n);
+                let _ = terms::mark_every(&here.tasks, store.clone(), cluster.leader().n);
             }
         }
         // Read-only nodes follow the leader's commit stream too (when a live one is there to ask),
@@ -460,7 +472,7 @@ impl Node {
         // (a guest's mode said whether its leader answers: a guest that follows one streams, and asks no more. A node started
         // beside to follow a term does too: its leader may answer a moment later, and what this node's reads show never goes
         // back from what the one before it showed)
-        let streamed = !leader && !cluster.leader.addr.is_empty() && (!reader || found || (lives && cluster.leader_alive().await));
+        let streamed = !leader && !cluster.leader().addr.is_empty() && (!reader || found || (lives && cluster.leader_alive().await));
         // (a guest that reads one snapshot for one statement never polls the bucket for newer manifests: `READER_ONE_SNAPSHOT`;
         // an inbox guest polls as a follower does: its `seen_there` waits for the leader's mark, which a snapshot never shows)
         // (a node that follows the commit stream answers from it, and polls less: `FOLLOWER_POLL`)
@@ -479,8 +491,8 @@ impl Node {
             // (a lake a newer Pondra wrote, or a place a move didn't finish: this binary must not lead or serve it,
             // nor hold the term; and a restart would find the same place again)
             Err(e) if e.downcast_ref::<format::Newer>().is_some() || crate::memory_lake::torn(&e) => {
-                if leader {
-                    terms::release(&store, cluster.leader.n, &here.claims).await;
+                if leader && unled.is_none() {
+                    terms::release(&store, cluster.leader().n, &here.claims).await;
                 }
                 return Err(e);
             }
@@ -530,8 +542,9 @@ impl Node {
         if leader && guest == Some(Guest::WritesOnce) {
             lake.cat.answer_staged(true);
         }
-        let snapshot = match unled {
-            Some(_) if behind >= SNAPSHOT_BEHIND => Some(lake.snapshot_beside(cluster.leader.n).await),
+        // (a late node writes no snapshot beside its statements before it leads: `late::lead`)
+        let snapshot = match &unled {
+            Some(u) if !u.lives() && behind >= SNAPSHOT_BEHIND => Some(lake.snapshot_beside(cluster.leader().n).await),
             _ => None,
         };
         for spec in &attached {
@@ -556,7 +569,7 @@ impl Node {
             runs::beside(&lake, h.from.clone(), cluster::follow_bound(&here));
         }
         // (a leader that lives has a file of its own in the log before it answers anything: `Catalog::begin`)
-        let begin = (leader && lives && store::place(&dir)? == store::Place::Bucket).then(|| lake.cat.begin());
+        let begin = (leader && lives && !late && store::place(&dir)? == store::Place::Bucket).then(|| lake.cat.begin());
         let (app, begun) = futures::join!(node::start_app(lake.clone(), cluster.clone(), replica.clone(), &start), futures::future::OptionFuture::from(begin));
         begun.transpose()?;
         let app = app?;
@@ -574,28 +587,41 @@ impl Node {
             Some(p) => p,
             None => Arc::new(Ports::of(Ports::doors(&pg, &kafka, &flight)?)),
         };
+        // (a late node's doors take connections once it rules the lake: `Unled::wait_ruled`)
         if let Some(l) = ports.taken(|b| &b.pg)? {
-            let (a, cancels) = (app.clone(), ports.pg_cancels.clone()); // (the registry every start's door shares: `Ports::pg_cancels`)
-            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { pg::serve(a, l, crate::tls::pg(), crate::tls::listening(), cancels).await.map_err(|e| eprintln!("postgres protocol: {e:#}")) });
+            let (a, cancels, ruled) = (app.clone(), ports.pg_cancels.clone(), unled.clone()); // (the registry every start's door shares: `Ports::pg_cancels`)
+            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { ruling(ruled).await; pg::serve(a, l, crate::tls::pg(), crate::tls::listening(), cancels).await.map_err(|e| eprintln!("postgres protocol: {e:#}")) });
         }
         if let (Some(kafka_addr), Some(l)) = (kafka, ports.taken(|b| &b.kafka)?) {
             let advertise = kafka::advertised(&kafka_addr, &addr, kafka_advertise.clone())?; // (the address clients are told: `--kafka-advertise`, else the host of `--addr` with this port; a database's node has no `kafka`)
-            let a = app.clone();
-            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { kafka::serve(a, l, advertise).await.map_err(|e| eprintln!("kafka protocol: {e:#}")) });
+            let (a, ruled) = (app.clone(), unled.clone());
+            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { ruling(ruled).await; kafka::serve(a, l, advertise).await.map_err(|e| eprintln!("kafka protocol: {e:#}")) });
         }
         if let Some(l) = ports.taken(|b| &b.flight)? {
-            let a = app.clone();
-            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { flight::serve(a, l).await.map_err(|e| eprintln!("flight: {e:#}")) });
+            let (a, ruled) = (app.clone(), unled.clone());
+            here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { ruling(ruled).await; flight::serve(a, l).await.map_err(|e| eprintln!("flight: {e:#}")) });
         }
-        if let (true, Some(seq)) = (lives, &app.seq) {
-            inbox::serve(lake.clone(), seq.clone(), app.lock.clone(), cluster.rings()); // writers that can't reach us
+        if let (true, Some(seq)) = (lives && !late, &app.seq) {
+            inbox::serve(lake.clone(), seq.clone(), app.lock.clone(), cluster.rings()); // writers that can't reach us (`late::lead` begins it for a late node)
+        }
+        if late {
+            // (a late node leads its lake when a request asks, a second write comes or five seconds pass: `late::lead`. Its host
+            // alone may ask it, when it has no door of its own, and then it waits for one of those: `host_only`)
+            if let Some(unled) = &unled {
+                if !host_only {
+                    unled.ask();
+                }
+            }
+            let Some(unled) = unled.clone() else { anyhow::bail!("a late node has its writer") };
+            let late_start = late::Late { unled, cluster: cluster.clone(), app: app.clone(), replica: replica.clone(), start: start.clone(), addr: addr.clone(), dir: dir.clone(), store: store.clone(), here: here.clone() };
+            here.tasks.spawn_node(crate::spawns::Vital::Stop, late::lead(late_start));
         }
         if !leader {
             if streamed {
                 if !lives {
                     crate::users::node_key_in_hand(&lake).await; // (a guest's calls to its leader are signed with the nodes' key, which it waits for, 10 s at most)
                 }
-                cluster::catch_up(lake.clone(), store.clone(), cluster.leader.clone()); // (answers wait until this node holds what the leader had; a view that replays the WAL has it)
+                cluster::catch_up(lake.clone(), store.clone(), cluster.leader().clone()); // (answers wait until this node holds what the leader had; a view that replays the WAL has it)
             }
             let down = Arc::new(std::sync::atomic::AtomicBool::new(false)); // (is the leader's commit stream down: the mirror says, a reader's watch reads)
             if lives {
@@ -607,7 +633,7 @@ impl Node {
                 }
             }
             if streamed {
-                cluster.mirroring(cluster::mirror(lake.clone(), cluster.leader.addr.clone(), Some(cluster.leader.n), addr.clone(), replica, down.clone()));
+                cluster.mirroring(cluster::mirror(lake.clone(), cluster.leader().addr.clone(), Some(cluster.leader().n), addr.clone(), replica, down.clone()));
                 if !lives {
                     // (a guest synced the lakes attached in SQL once, in `start_app`, from a view that skips the WAL, and
                     // syncs no more: an ATTACH its leader made in the last few seconds wasn't there yet, and `pondra sql`
@@ -617,9 +643,9 @@ impl Node {
                 }
             }
         }
-        if lives {
+        if lives && !late {
             let role = if reader { "reader" } else if leader { "leader" } else { "follower" };
-            here.life.say(&format!("pondra {role} (term {}) serving {dir} on {addr}", cluster.leader.n));
+            here.life.say(&format!("pondra {role} (term {}) serving {dir} on {addr}", cluster.leader().n));
         }
         // No Nagle: a small answer goes out at once, not after the client's delayed ACK (the
         // Postgres, Kafka and Flight ports do the same).
@@ -640,11 +666,17 @@ impl Node {
             (true, Some(a)) => Some(Arc::new(kafka::Door::new(app.clone(), a)?)),
             _ => None,
         };
-        node::keep(&app, &start);
+        if !late {
+            node::keep(&app, &start);
+        }
         let guest_app = (!lives).then(|| app.clone());
         let work = crate::idle::Work::of(&app);
-        // (the HTTP door, a loop the node can't do without: a panic in it aborts, as invariant 178 says; `serving` waits on it)
-        let router = server::router(app);
+        // (the HTTP door, a loop the node can't do without: a panic in it aborts, as invariant 178 says; `serving` waits on it.
+        // A late node's router asks for its lake to be led first, where a request needs it: `late::before`)
+        let router = match late {
+            true => server::router(app.clone()).layer(axum::middleware::from_fn_with_state(app, late::before)),
+            false => server::router(app),
+        };
         let served = listener.map(|listener| {
             let (door, here) = (router.clone(), here.clone());
             let node = here.clone();
@@ -715,6 +747,7 @@ impl Node {
     pub(crate) async fn rejoining(&self) {
         crate::drain::rejoin(self.here(), 0).await;
         crate::drain::close_door(self.here()).await;
+        let _ = self.held.led().await; // (a claim under way is known first: a late node's, which this start then keeps)
         super::coming_back(&self.here().claims);
     }
 
@@ -750,8 +783,9 @@ impl Node {
         use tower::ServiceExt;
         let req = request(method, path, &[], body, self.owner.as_deref())?;
         let answer = self.router.clone().oneshot(req);
+        // (a late node's requests wait for its claim in its router instead: `late::before`)
         let answer = match (self.held.unled.get(), self.held.lake.get()) {
-            (Some(unled), Some(lake)) => unled.beside(&lake.cat, answer).await,
+            (Some(unled), Some(lake)) if !unled.lives() => unled.beside(&lake.cat, answer).await,
             _ => answer.await,
         };
         Ok(answer.unwrap_or_else(|never| match never {}))
@@ -819,6 +853,9 @@ impl Node {
     /// (`Held::stop`), and its state goes with it (its lake's and its own: nothing of it is in a static), so the next node in this process
     /// starts as in a process of its own (ADR-061 §3, invariant 301).
     pub async fn stop(self) {
+        if let Some(unled) = self.held.unled.get() {
+            unled.end(); // (a claim not begun now is not begun: the writer's last lines go out without one)
+        }
         if let Some(lake) = self.held.lake.get() {
             history::end_writers(lake).await;
         }
@@ -826,6 +863,14 @@ impl Node {
         if let Some(node) = self.held.node.get() {
             node.claims.clear(); // (its claims' locks let go as it stops: `Claims`)
         }
+    }
+}
+
+/// Waits until a late node has ruled its lake (`Unled::wait_ruled`): the doors that take connections for it wait for that. A node
+/// that didn't start late has none, and doesn't wait.
+async fn ruling(unled: Option<Arc<crate::unled::Unled>>) {
+    if let Some(unled) = unled {
+        unled.wait_ruled().await;
     }
 }
 

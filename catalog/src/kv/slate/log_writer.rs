@@ -91,6 +91,11 @@ impl kv::Viewed for Seen {
 
     fn unled(&mut self, by: Arc<Unled>) { self.unled = Some(by) }
 
+    fn alone(&self) -> bool {
+        // (the members' list is JSON, as the catalog keeps every key: an unreadable one is none of a lone node's)
+        self.all.get(b"m".as_slice()).is_none_or(|m| serde_json::from_slice::<Vec<String>>(m).is_ok_and(|members| members.is_empty()))
+    }
+
     fn open(self: Box<Self>, store: Store, lake: String, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
         Box::pin(async move { open(*self, store, &lake, cache_dir, local, node).await })
     }
@@ -173,9 +178,7 @@ impl ObjectStore for Staged {
                 }
                 self.put.trying(id);
                 let put = self.lake.put_opts(&lake_at, body, opts).await;
-                if matches!(put, Ok(_) | Err(object_store::Error::AlreadyExists { .. })) {
-                    self.gate.after_a_file(id).await;
-                }
+                self.gate.after_a_file(id, &put).await;
                 let put = put?;
                 self.put.landed(id);
                 Ok(put)
@@ -302,14 +305,17 @@ impl LogWriter {
                 // flush has what was written before.)
                 if !self.shut.load(Relaxed) {
                     self.db.flush().await?;
+                }
+                // (a writer that lives claims its term before the store it opens whole writes its manifest: only a leader may)
+                if !self.staged.gate.opens(self.staged.put.last() + 1).await.map_err(|e| Error::new(false, e))? {
+                    return Err(Error::new(false, "this writer claims no term from here: the store can't be opened whole"));
+                }
+                if !self.shut.load(Relaxed) {
                     self.shut.store(true, Relaxed); // (closed or closing from here: a write that finds no store opens it)
                     self.db.close().await?;
                 }
                 let next = self.staged.put.last() + 1;
                 let passed = || Error::fenced(FENCED);
-                if !self.staged.gate.before_a_file(next).await.map_err(|e| Error::new(false, e))? {
-                    return Err(passed());
-                }
                 match self.store.head(&slate::wal_path(next)).await {
                     Err(object_store::Error::NotFound { .. }) => {}
                     Ok(_) => return Err(passed()),
@@ -363,6 +369,8 @@ impl Kv for LogWriter {
     }
 
     fn is_writer(&self) -> bool { true }
+
+    fn unled(&self) -> Option<Arc<Unled>> { self.staged.gate.unled().cloned() }
 
     async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<Arc<dyn Written>, Error> {
         let _turn = self.turn.lock().await;
