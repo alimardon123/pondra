@@ -318,6 +318,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `max(b)` of `BOOLEAN`s, `SELECT 1 UNION SELECT 'a'` | refused | `true`; `'1'`, `'a'` | DuckDB's |
 | `INTERVAL '1 day 1 day'` | refused | `2 days` | DuckDB's: a unit written twice adds up |
 | `extract(second FROM TIMESTAMP '… 00:00:01.5')` | `1.5` | `1` | `1.5`, Postgres's and Spark's (`date_part('second', ts)` too); DuckDB's `second(ts)` is `1` |
+| `array_agg(DISTINCT x)`, `string_agg(DISTINCT x, ',')` with no `ORDER BY` | from the least to the greatest, NULL last | in no order | Postgres's |
 | `date_trunc('century', DATE '2024-06-01')` | `2001-01-01` | `2000-01-01` | `2001-01-01`, Postgres's: a century and a millennium begin in their year 1, as `extract(century FROM d)` counts them in both |
 | `round(CAST(2.5 AS DOUBLE))` | `2`: a half to the even neighbour | `3`: a half away from zero | `3`, DuckDB's, as `round` of a `DECIMAL` is in all three; `round_even` takes a half to the even one |
 | `CAST(CAST(1 AS DOUBLE) AS VARCHAR)` | `'1'` | `'1.0'` | `'1.0'`, DuckDB's |

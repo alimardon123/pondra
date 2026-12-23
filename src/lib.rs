@@ -53,6 +53,7 @@ use pondra_base::grouping;
 use pondra_base::{array_query, balanced, extremes, interval_math, interval_text, order_keys, row_values, united};
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
+mod kept_order;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
 mod refusals;
 pub mod extension;
@@ -173,8 +174,11 @@ mod short_lists; // (an alias's or a WITH's list of names, shorter than what it 
 mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
+#[cfg(feature = "lake")] mod numbers_in_turn;
+#[cfg(feature = "lake")] mod numbers_in_order;
 mod set_all;
 mod checked;
+mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
 mod shown;
@@ -189,7 +193,6 @@ mod jsonb_order;
 mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)
-mod wrap_order;
 mod held;
 mod keys_below;
 mod same_names;

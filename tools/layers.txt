@@ -218,6 +218,7 @@ json_rows engine
 keys_below engine
 same_names engine
 kept engine
+kept_order engine
 refusals engine
 lateral engine
 tried engine
@@ -254,8 +255,11 @@ true_keys engine
 true_orders engine
 whole_groups engine
 whole_windows engine
+numbers_in_turn engine
+numbers_in_order engine
 oom engine
 checked engine
+undecided engine
 optimize engine
 or_ranges engine
 page_records engine
@@ -321,7 +325,6 @@ versions engine
 views engine
 view_clauses engine
 with_writes engine
-wrap_order engine
 write engine
 write_outside engine
 writer engine

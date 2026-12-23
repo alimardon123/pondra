@@ -37,6 +37,7 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
     let user = crate::env::get("PONDRA_SQL_OPTIONS").unwrap_or_default();
     let defaults = format!("datafusion.sql_parser.parse_float_as_decimal=true,\
         datafusion.sql_parser.collect_spans=true,\
+        datafusion.sql_parser.enable_subquery_sort_elimination=false,\
         datafusion.execution.time_zone=+00:00,\
         datafusion.optimizer.hash_join_single_partition_threshold=134217728,\
         datafusion.optimizer.hash_join_single_partition_threshold_rows=4194304,\
@@ -48,6 +49,7 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
     // ambiguous name or an unknown function says where the name stood (`engine::spot`), as its error for an unknown table
     // already did. TPC-DS's 99 planned in 4.74 s without it and 4.76 s with it, each the best of 14 EXPLAINs over HTTP; the
     // largest plan, q04, took 149 to 152 ms (+2%), the rest moved both ways within noise)
+    // (enable_subquery_sort_elimination: a subquery's ORDER BY is `kept_order`'s to keep or to drop)
     // (the perfect hash join's: a join on one integer key whose build side's keys span under 262,144
     // values looks them up in an array of that span, at most 1 MB, however few they are; DataFusion's
     // 1,024 kept TPC-H q17's 204 parts, spread over 200,000 keys, in a hash table, and its 6 M probes
@@ -347,19 +349,23 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::pg_regex::PgRegex), // (after SimilarTo: its regexp_like is made by then; a literal pattern is written in the regex crate's syntax)
         Arc::new(crate::column_sql::Casts), // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
         Arc::new(crate::sql_order::Peers), // (before type coercion, which refuses a window's RANGE frame over an interval or a struct)
+        Arc::new(crate::ordered_aggs::DistinctSorted), // (a DISTINCT list that says no order, from its least to its greatest)
         Arc::new(crate::divide::Quotients), // (just before: what reads a quotient is typed from its type)
         Arc::new(crate::correlated::Correlated), // (after OneRow, and after the rules that read a step's marks: a subquery that reads the outer row, one DataFusion makes no join of)
         Arc::new(crate::correlated::OuterTypes), // (last: type coercion reads the types it says of the outer row's columns, of a quotient too)
         Arc::new(SetMembers), // (last: type coercion then finds a grouping set's members typed)
     ];
     let added: Vec<Arc<dyn Looks>> = crate::registry::get().find::<Analyzers>().map_or(vec![], |a| a.0.clone()); // (none in a build without Spark SQL, the one that adds them)
-    let rest: Vec<Arc<dyn Looks>> = vec![
+    #[cfg_attr(not(feature = "lake"), allow(unused_mut))]
+    let mut rest: Vec<Arc<dyn Looks>> = vec![
         Arc::new(crate::casts::Rounds), // (after type coercion: the casts it adds round too)
         Arc::new(crate::sql_order::SqlOrder), // (after type coercion: what is compared is of one type, and is compared, sorted and grouped as SQL does)
         Arc::new(Runnable), // (after type coercion: a function's simplifier reads its arguments' types)
         Arc::new(FoldedCasts), // (after type coercion, whose casts it folds)
         Arc::new(crate::struct_nulls::StructNulls), // (after type coercion and the casts it folds: a struct's NULLs pushed into its fields before one is read)
     ];
+    #[cfg(feature = "lake")] // (a page has no sequences: its node's tables number their rows there)
+    rest.insert(0, Arc::new(crate::numbers_in_turn::NumbersInTurn)); // (after type coercion: how many numbers a row takes, and which of them each call reads)
     let after: Vec<Arc<dyn Looks>> = added.into_iter().chain(rest).collect();
     rules.insert(at, Arc::new(Looked::new("pondra_rules_before_coercion", before, check)));
     rules.insert(at + 2, Arc::new(Looked::new("pondra_rules_after_coercion", after, check))); // (just after type coercion)
@@ -1994,6 +2000,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     let looked = |r: Arc<dyn PhysicalLooks>| Arc::new(PhysicalLooked(r)) as Arc<dyn PhysicalOptimizerRule + Send + Sync>;
     let mut rules = PhysicalOptimizer::new().rules;
     rules.insert(0, Arc::new(crate::checked::Checked)); // (first: the rules after it move the checked `+`, `-` and `*`)
+    #[cfg(feature = "lake")]
+    rules.insert(1, looked(Arc::new(crate::numbers_in_order::NumbersInOrder))); // (before the exchanges and the sorts: it asks for its own)
     for r in rules.iter_mut() {
         match r.name() {
             "ProjectionPushdown" => *r = Arc::new(GuardedPushdown(r.clone())),
@@ -4872,6 +4880,7 @@ mod tests {
             r"SELECT 'a b' ~ '\mb' AS m",                                                                           // PgRegex
             r"SELECT substring('foo bar' FROM '\m(b..)') AS s",                                                     // PgRegex, a pattern substring plans
             "SELECT CAST('10.0.0.1' AS INET) AS ip",                                                               // column_types Casts
+            "SELECT array_agg(DISTINCT x) AS l FROM (VALUES (2), (1), (2)) v(x)",                                  // DistinctSorted
             "SELECT CAST(7 AS DECIMAL(10, 2)) / CAST(2 AS DECIMAL(10, 2)) AS q",                                   // Quotients
             "SELECT p.id, (SELECT max(c.price) FROM c WHERE c.id < p.id) AS v FROM p",                             // Correlated
             "SELECT p.id, l.n FROM p CROSS JOIN LATERAL (SELECT count(*) AS n FROM c WHERE c.id < p.id) l",         // Correlated, a LATERAL
