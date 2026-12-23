@@ -4622,8 +4622,7 @@ async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<S
             continue;
         }
         for (view, v) in &views {
-            // (one written with NATURAL runs as the USING it was then, `using`, but SHOW CREATE gives it as written)
-            let by = crate::rules::alter::by_position(&v.sql) || crate::rules::alter::natural(v.query());
+            let by = crate::rules::alter::by_position(&v.sql) || v.authored.as_ref().is_some_and(|a| a.joins_by_natural());
             if by && (v.source == t || v.from.contains(&t) || reads(lake, &v.sql, &t)) && !out.contains(view) {
                 out.push(view.clone());
             }
@@ -4690,6 +4689,8 @@ async fn keep_readers_body(lake: &Lake, name: &str, column: &str, was: Vec<(Stri
             let has: Vec<(String, String)> = m.described().into_columns().into_iter().filter(|(c, _)| !m.marker(c)).collect();
             let names: Vec<String> = has.iter().map(|(c, _)| c.clone()).collect();
             let written = v.written.is_some();
+            // (as its author wrote it, a column added would be joined on: SHOW CREATE gives the query it runs, its join's columns named)
+            v.authored.take_if(|a| a.joins_by_natural());
             if let Some(f) = crate::rules::alter::frozen(&v.sql, &is, &listed) {
                 // (proved: read as it was, after the move, its query gives what it gives now, before it, the columns it writes)
                 let ran = outputs_over(lake, &v.sql, &[]).await?;

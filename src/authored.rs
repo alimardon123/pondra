@@ -33,6 +33,11 @@ pub struct Authored {
 impl Authored {
     /// `a`'s text, while the view's query is still `query`.
     pub fn of<'a>(a: &'a Option<Authored>, query: &str) -> Option<&'a str> { a.as_ref().filter(|a| a.of == query).map(|a| a.text.as_str()) }
+
+    /// Does its text join by NATURAL? The view's query names the columns that joined on when it was made (`using.rs`), and
+    /// the text would join on one its tables both get later too: it is that query's until one of them gets a column.
+    #[cfg(feature = "lake")]
+    pub fn joins_by_natural(&self) -> bool { crate::rules::alter::natural(&self.text) }
 }
 
 tokio::task_local! {
