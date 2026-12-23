@@ -16,7 +16,7 @@ use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::prelude::DataFrame;
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 const KNOWN: &[&str] = &["format", "partition_by", "header", "delimiter", "delim", "sep", "compression", "row_group_size", "overwrite", "append", "overwrite_or_ignore", "key"];
 
@@ -30,7 +30,14 @@ pub struct Target {
     pub format: String,
     pub partition: Vec<String>,
     pub options: BTreeMap<String, String>,
+    /// What the names of its files begin with, in a folder: this try's own, on every node that writes a share of it
+    /// (`Named`), so a try that failed is taken away whole (`undo`), and no other statement's files with it.
+    #[serde(default)]
+    pub tag: String,
 }
+
+/// A new try's `Target::tag`.
+fn tag() -> String { format!("{}_", &uuid::Uuid::new_v4().simple().to_string()[..12]) }
 
 impl Target {
     /// A folder of files (a name ending in `/`, or folders by value), not one file.
@@ -122,16 +129,14 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         }
     }
     let partition: Vec<String> = options.get("partition_by").map(|p| crate::text::names(p)).unwrap_or_default();
-    let target = Target { to: to.into(), format, partition, options };
-    let mut kept = HashSet::new(); // (what the folder held before, and holds on)
+    let target = Target { to: to.into(), format, partition, options, tag: tag() };
+    let mut stopped: Vec<String> = vec![]; // (the tags of the tries that failed)
     if target.folder() {
         // What is there: kept and added to, replaced, or a mistake (Spark's and DuckDB's default).
         let there = listed(lake, to).await?;
         if !there.is_empty() && !on("append") && !on("overwrite_or_ignore") {
             ensure!(on("overwrite"), "COPY … TO {to}: the folder holds files already: OVERWRITE replaces them, APPEND adds to them");
             delete(lake, to, there).await?;
-        } else {
-            kept = there.into_iter().collect();
         }
         // A folder from a big table, on remote storage: every node writes its own share's files. Not for a scope with
         // grants, which is planned here only (`App::here_only_for`): a node plans its share as the node's own work, which
@@ -141,51 +146,52 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
                 Ok(Some(rows)) => return Ok(serde_json::json!({"copied": rows, "to": to})),
                 Ok(None) => {}
                 Err(e) => {
-                    // What the nodes wrote goes, and this node writes it all.
+                    // What the nodes wrote goes, and this node writes it all, unless one of them may be writing still.
+                    undo(lake, to, std::slice::from_ref(&target.tag)).await?;
+                    if crate::codes::of(&e) == "40003" {
+                        return Err(e);
+                    }
                     eprintln!("COPY … TO {to} across the nodes failed, writing it from here: {e:#}");
-                    undo(lake, to, &kept).await?;
+                    stopped.push(target.tag.clone());
                 }
             }
         }
     }
     let ctx = crate::query::session_for(lake, &query, "", None, scope).await?; // (made once: a try that runs out of memory retries on a copy of it)
     crate::ext_names::formats_into(lake, &ctx, &target.format).await?; // (an extension's format: its part, for `write`)
-    let stopped = std::sync::Mutex::new(HashSet::new()); // (the writes of the tries stopped: `write_of`)
+    let tries = std::sync::Mutex::new(stopped); // (each try's tag as it starts: the last one's files stay)
     let rows = crate::query::frugally(&lake.node, &ctx, |ctx| {
-        let (query, target, kept, stopped) = (&query, &target, &kept, &stopped);
+        let (query, tries, target) = (&query, &tries, Target { tag: tag(), ..target.clone() });
         async move {
-            if crate::query::retrying(&ctx) && target.folder() {
-                // (what the first try wrote goes, as after a spread COPY that failed, once a file it was putting has landed)
-                tokio::time::sleep(SETTLE).await;
-                let gone = undo(lake, &target.to, kept).await?;
-                stopped.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(gone.iter().filter_map(write_of));
+            let failed = {
+                let mut tries = tries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                tries.push(target.tag.clone());
+                tries[..tries.len() - 1].to_vec()
+            };
+            if target.folder() {
+                undo(lake, &target.to, &failed).await?; // (what a try before it wrote goes)
             }
-            write(crate::engine::sql(&ctx, query).await?, target).await
+            write(crate::engine::sql(&ctx, query).await?, &target).await
         }
     }).await?;
-    // A file of a stopped try that landed after its undo goes too (audit 11-02 L2: its rows were there twice).
-    let stopped = stopped.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !stopped.is_empty() {
-        let late = listed(lake, to).await?.into_iter().filter(|p| !kept.contains(p) && write_of(p).is_some_and(|w| stopped.contains(&w))).collect();
-        delete(lake, to, late).await?;
+    // A file of a try that failed that landed after its undo goes too (audit 11-02 L2: its rows were there twice).
+    let mut failed = tries.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    failed.pop();
+    if target.folder() {
+        undo(lake, to, &failed).await?;
     }
     Ok(serde_json::json!({"copied": rows, "to": to}))
 }
 
-/// How long a try stopped while it wrote is given for a file it was putting to land, before what it wrote is deleted.
-const SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// The write a file of a folder belongs to: DataFusion names each `{write}_{n}.{extension}`, `write` random for each try.
-fn write_of(p: &object_store_df::path::Path) -> Option<String> {
-    p.filename().and_then(|f| f.split_once('_')).map(|(w, _)| w.to_string())
-}
-
-/// Deletes what is listed under `to` now except `kept` (what the folder held before the statement, and keeps): what
-/// an attempt that failed wrote. Says what it deleted.
-async fn undo(lake: &Lake, to: &str, kept: &HashSet<object_store_df::path::Path>) -> Result<Vec<object_store_df::path::Path>> {
-    let written: Vec<_> = listed(lake, to).await?.into_iter().filter(|p| !kept.contains(p)).collect();
-    delete(lake, to, written.clone()).await?;
-    Ok(written)
+/// Deletes the files under `to` that tries of a statement which failed wrote, by their tags (`Target::tag`). By name, never by
+/// what the folder held before: a file another COPY put there meanwhile is its own (12-22 hunt D4: two at once into one
+/// folder, and the one that ran again took the other's files with it).
+async fn undo(lake: &Lake, to: &str, tags: &[String]) -> Result<()> {
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let written = listed(lake, to).await?.into_iter().filter(|p| p.filename().is_some_and(|f| tags.iter().any(|t| f.starts_with(t.as_str())))).collect();
+    delete(lake, to, written).await
 }
 
 /// The files under a folder (none if it isn't there).
@@ -221,6 +227,52 @@ fn own<T: datafusion::config::ConfigField>(mut o: T, format: &str, options: &BTr
     Ok(o)
 }
 
+/// `df`, whose writes name each file they put with `tag` before the name DataFusion gives it (`{random}_{n}.{extension}`).
+fn named(df: DataFrame, tag: &str) -> Result<DataFrame> {
+    let (state, plan) = df.into_parts();
+    let rt = state.runtime_env();
+    let stores = Named { inner: rt.object_store_registry.clone(), tag: tag.into() };
+    let rt = datafusion::execution::runtime_env::RuntimeEnv { object_store_registry: Arc::new(stores), ..rt.as_ref().clone() };
+    Ok(DataFrame::new(datafusion::execution::SessionStateBuilder::new_from_existing(state).with_runtime_env(Arc::new(rt)).build(), plan))
+}
+
+/// The stores of a statement whose files are put under names of its own, and each of its stores (`named`): reads go through
+/// as they are.
+#[derive(Debug)]
+struct Named<T: ?Sized> {
+    tag: String,
+    inner: Arc<T>,
+}
+
+impl<T: ?Sized> Named<T> {
+    // (its folder as it is: made again from its text, `Path::from` would escape `city=Z%C3%BCrich`'s own escapes)
+    fn name(&self, at: &object_store_df::path::Path) -> object_store_df::path::Path {
+        at.parent().unwrap_or_default().join(format!("{}{}", self.tag, at.filename().unwrap_or_default()))
+    }
+}
+
+impl datafusion::execution::object_store::ObjectStoreRegistry for Named<dyn datafusion::execution::object_store::ObjectStoreRegistry> {
+    fn register_store(&self, url: &url::Url, store: Arc<dyn object_store_df::ObjectStore>) -> Option<Arc<dyn object_store_df::ObjectStore>> { self.inner.register_store(url, store) }
+    fn deregister_store(&self, url: &url::Url) -> datafusion::common::Result<Arc<dyn object_store_df::ObjectStore>> { self.inner.deregister_store(url) }
+    fn get_store(&self, url: &url::Url) -> datafusion::common::Result<Arc<dyn object_store_df::ObjectStore>> { Ok(Arc::new(Named { inner: self.inner.get_store(url)?, tag: self.tag.clone() })) }
+}
+
+impl std::fmt::Display for Named<dyn object_store_df::ObjectStore> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.inner) }
+}
+
+#[async_trait::async_trait]
+impl object_store_df::ObjectStore for Named<dyn object_store_df::ObjectStore> {
+    async fn put_opts(&self, at: &object_store_df::path::Path, payload: object_store_df::PutPayload, options: object_store_df::PutOptions) -> object_store_df::Result<object_store_df::PutResult> { self.inner.put_opts(&self.name(at), payload, options).await }
+    async fn put_multipart_opts(&self, at: &object_store_df::path::Path, options: object_store_df::PutMultipartOptions) -> object_store_df::Result<Box<dyn object_store_df::MultipartUpload>> { self.inner.put_multipart_opts(&self.name(at), options).await }
+    async fn get_opts(&self, at: &object_store_df::path::Path, options: object_store_df::GetOptions) -> object_store_df::Result<object_store_df::GetResult> { self.inner.get_opts(at, options).await }
+    async fn get_ranges(&self, at: &object_store_df::path::Path, ranges: &[std::ops::Range<u64>]) -> object_store_df::Result<Vec<bytes::Bytes>> { self.inner.get_ranges(at, ranges).await }
+    fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store_df::Result<object_store_df::path::Path>>) -> futures::stream::BoxStream<'static, object_store_df::Result<object_store_df::path::Path>> { self.inner.delete_stream(at) }
+    fn list(&self, under: Option<&object_store_df::path::Path>) -> futures::stream::BoxStream<'static, object_store_df::Result<object_store_df::ObjectMeta>> { self.inner.list(under) }
+    async fn list_with_delimiter(&self, under: Option<&object_store_df::path::Path>) -> object_store_df::Result<object_store_df::ListResult> { self.inner.list_with_delimiter(under).await }
+    async fn copy_opts(&self, from: &object_store_df::path::Path, to: &object_store_df::path::Path, options: object_store_df::CopyOptions) -> object_store_df::Result<()> { self.inner.copy_opts(from, to, options).await }
+}
+
 /// A query's rows written to the target, from this node: how many.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 pub fn write<'a>(df: DataFrame, t: &'a Target) -> futures::future::BoxFuture<'a, Result<u64>> {
@@ -229,6 +281,9 @@ pub fn write<'a>(df: DataFrame, t: &'a Target) -> futures::future::BoxFuture<'a,
 
 /// `write`'s body, as its box polls it.
 async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
+    if t.folder() && !t.tag.is_empty() {
+        df = named(df, &t.tag)?;
+    }
     let options = &t.options;
     if !t.partition.is_empty() {
         // A folder a value, as text; NULL's folder as Hive and Spark name it (DataFusion's is empty).

@@ -299,3 +299,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    script's transaction `txn:job-{job}:` in its commit, or by itself when it changed nothing (`txn::begin`, `Txn::again`). A
    statement with no job, or a client's own `auto-…` one, pays nothing for it.
    `cargo test --lib a_script_sent_again_under_its_job_repeats_nothing`
+528. **Files written for a table are recorded into that table, or the write is refused (40001)** (`store::Itself`,
+   `write::Files::go_into`): an INSERT … SELECT, a COPY and an Iceberg append write their files outside the lake's lock, for
+   minutes, and a SWAP, a RENAME or a DROP and CREATE may give the name to another table meanwhile: the rows went into that
+   one, or their files lay in a folder of no table for the sweep. A table is itself while its making, its columns' marks and
+   its folder are the same; its rows and options may change. `cargo test --lib a_bulk_write_goes_into`.

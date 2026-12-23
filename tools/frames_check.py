@@ -140,6 +140,10 @@ def pipelines():
         col("item").str.starts_with("co").alias("co"), col("item").str.len_chars().alias("n"), col("item").str.slice(1, 2).alias("s"), col("item").str.replace_all("e", "E").alias("r")),
         lambda o, u, q: o.select("id", pl.col("item").str.to_uppercase().alias("up"), pl.col("item").str.contains("ea").alias("ea"),
         pl.col("item").str.starts_with("co").alias("co"), pl.col("item").str.len_chars().cast(pl.Int64).alias("n"), pl.col("item").str.slice(1, 2).alias("s"), pl.col("item").str.replace_all("e", "E").alias("r")))
+    add("str: a replacement's groups, a dollar sign, and one that is text", lambda c, o, u, q: o.select("id", col("item").str.replace(r"(\w)(\w+)", "$2${1}x$$").alias("a"),
+        col("item").str.replace_all("[ea]", r"<$0\1>").alias("b"), col("item").str.replace_all("e", r"$1\&", literal=True).alias("c")),
+        lambda o, u, q: o.select("id", pl.col("item").str.replace(r"(\w)(\w+)", "$2${1}x$$").alias("a"),
+        pl.col("item").str.replace_all("[ea]", r"<$0\1>").alias("b"), pl.col("item").str.replace_all("e", r"$1\&", literal=True).alias("c")))
     add("dt: year month day weekday hour, truncate, date", lambda c, o, u, q: o.select("id", col("ts").dt.year().alias("y"), col("ts").dt.month().alias("m"), col("ts").dt.day().alias("d"), col("ts").dt.weekday().alias("wd"),
         col("ts").dt.hour().alias("h"), col("ts").dt.truncate("1d").alias("day"), col("ts").dt.truncate("6h").alias("q"), col("ts").dt.date().alias("date")),
         lambda o, u, q: o.select("id", pl.col("ts").dt.year().cast(pl.Int64).alias("y"), pl.col("ts").dt.month().cast(pl.Int64).alias("m"), pl.col("ts").dt.day().cast(pl.Int64).alias("d"),

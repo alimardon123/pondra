@@ -178,7 +178,7 @@ impl AnalyzerRule for AsText {
         if !any {
             return Ok(plan);
         }
-        plan.transform_up_with_subqueries(|plan| {
+        crate::optimize::plans_told(plan, &mut |plan| {
             // (most plans cast nothing to text, and are left as they are)
             let mut any = false;
             plan.apply_expressions(|e| {
@@ -190,9 +190,9 @@ impl AnalyzerRule for AsText {
             }
             let schema = input_schema(&plan);
             let names = NamePreserver::new(&plan);
-            plan.map_expressions(|e| {
+            crate::optimize::exprs_mapped(plan, &mut |e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| Ok(unmarked(e, &schema)))?;
+                let e = crate::optimize::expr_up(e, &mut |e| Ok(unmarked(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
