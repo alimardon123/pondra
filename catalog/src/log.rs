@@ -2397,6 +2397,8 @@ mod tests {
 
         fn due(&self) -> bool { false }
 
+        fn led(&mut self, _: u64) {}
+
         fn unled(&mut self, _: Arc<crate::unled::Unled>) {}
 
         fn open(self: Box<Self>, store: crate::store::Store, lake: String, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> futures::future::BoxFuture<'static, Result<Arc<dyn kv::Kv>, kv::Error>> {

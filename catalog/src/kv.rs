@@ -58,6 +58,8 @@ pub trait Viewed: Send {
     fn behind(&self) -> u64;
     /// The writer of the log's next file has the store's upkeep to do (`Kv::crowded`).
     fn due(&self) -> bool;
+    /// Whoever opens it leads term `term`.
+    fn led(&mut self, term: u64);
     /// Whoever opens it takes no term: `by` says when a file of its may go out (ADR-098).
     fn unled(&mut self, by: Arc<crate::unled::Unled>);
     /// The store as a leader opens it, over this view of it.
@@ -103,7 +105,11 @@ pub async fn proven(seen: Option<View>, left: Option<u64>, store: &crate::store:
 pub async fn claimed(store: &crate::store::Store, before: u64, addr: &str, node: crate::node_state::At<'_>) -> anyhow::Result<Option<(crate::terms::Term, Option<View>)>> {
     let (claim, seen) = futures::join!(crate::terms::claim_beside(store, before + 1, addr, node, crate::terms::log_left_at(store, before)), view(store));
     let Some((term, left)) = claim? else { return Ok(None) };
-    Ok(Some((term, proven(seen, left, store).await)))
+    let mut view = proven(seen, left, store).await;
+    if let Some(view) = &mut view {
+        view.led(term.n);
+    }
+    Ok(Some((term, view)))
 }
 
 /// The store a lake's catalog is kept in: the first `STORES` names ("slatedb" on a node, "log" on a page).
