@@ -109,12 +109,13 @@ pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> 
     // (a staged table of a CREATE OR REPLACE TABLE is published once it has taken the old table's place: `replace::replace`)
     let tables: Vec<_> = tables.into_iter().filter(|(name, _)| crate::sys::staged_for(name).is_none()).collect();
     let mut held: Vec<(String, String)> = vec![]; // (the table, why it waits)
-    let mut whole = vec![];
+    let (mut whole, mut purged) = (vec![], false);
     for (name, meta) in tables {
         if meta.torn.is_none() || meta.publish.is_empty() {
             whole.push((name, meta)); // (a table no format publishes stays as it is: a door that serves it asks, `App::whole`)
             continue;
         }
+        purged = true;
         let read = match crate::tier::purge(lake, &name, &["here".to_string()], "here", u64::MAX, true).await {
             Ok(_) => lake.cat.get::<TableMeta>(&table_key(&name)).await,
             Err(e) => Err(e),
@@ -127,6 +128,9 @@ pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> 
         }
     }
     let tables = whole;
+    if purged {
+        lake.cat.wait_durable(lake.cat.committed()).await; // (the purges' commits too)
+    }
     // (the version of ours each table's new version stands for, the newest commit this node's reads include: read after
     // their entries, so every file they name was committed at or before it, and a version restored to it never loses a row
     // the copy showed, L1 12-02)
