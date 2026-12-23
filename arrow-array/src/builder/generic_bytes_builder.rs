@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use crate::builder::ArrayBuilder;
 use crate::types::{ByteArrayType, GenericBinaryType, GenericStringType};
@@ -198,6 +199,7 @@ impl<T: ByteArrayType> GenericByteBuilder<T> {
     }
 
     /// Builds the [`GenericByteArray`] and reset this builder.
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     pub fn finish(&mut self) -> GenericByteArray<T> {
         let array_type = T::DATA_TYPE;
         let array_builder = ArrayDataBuilder::new(array_type)
