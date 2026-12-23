@@ -2406,7 +2406,7 @@ pub async fn held(lake: &Lake, name: &str, rows: &RecordBatch, scope: &crate::ri
 fn values_typed<'a>(sql: &'a str, target: &datafusion::arrow::datatypes::Schema) -> std::borrow::Cow<'a, str> {
     let quoted = |s: String| ast::Expr::value(ast::Value::SingleQuotedString(s));
     values_read(sql, target, &measured, &|e, t| match t {
-        DataType::Float64 => crate::text::cast(e, ast::DataType::DoublePrecision), // (a cast as a query writes one: `casts::Rounds` refuses a text past its range)
+        DataType::Float64 => crate::text::cast(e, ast::DataType::DoublePrecision), // (a cast as a query writes one: `casts::Rounds` refuses a constant past its range)
         DataType::Float32 => crate::text::cast(e, ast::DataType::Real),
         t => crate::text::function("arrow_cast", vec![e, quoted(t.to_string())]),
     })

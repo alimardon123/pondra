@@ -33,7 +33,7 @@
 use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray, StringArray, StringBuilder};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
-use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, FieldRef, Float32Type, Float64Type};
+use datafusion::arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, FieldRef, Float32Type, Float64Type};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
@@ -103,46 +103,76 @@ pub fn into(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
     Ok(out)
 }
 
-/// Refuses the first of `c`, texts read as the floats `out`, that is past their type's range (`pg_numbers::past_range`), which
-/// Arrow read as an infinity or a zero: no other text is looked at. Any other cast has nothing to refuse.
+/// Whether a value of type `from` may be past the range of the float type `to`: none but a text's is past a DOUBLE's, and no
+/// integer's past a REAL's.
+fn may_pass(from: &DataType, to: &DataType) -> bool {
+    match to {
+        DataType::Float64 => from.is_string(),
+        DataType::Float32 => from.is_string() || from.is_numeric() && !from.is_integer(),
+        _ => false,
+    }
+}
+
+/// The places in `out`, a float column, that hold a zero or an infinity: what Arrow reads a value past the type's range as.
+/// (Most columns have none: nothing is made for them.)
+fn ends<T: ArrowPrimitiveType>(out: &ArrayRef) -> Vec<(usize, f64)>
+where
+    f64: From<T::Native>,
+{
+    let end = |(i, x): (usize, Option<T::Native>)| Some((i, f64::from(x?))).filter(|(_, x)| *x == 0.0 || x.is_infinite());
+    out.as_primitive::<T>().iter().enumerate().filter_map(end).collect()
+}
+
+/// Refuses the first value of `c`, cast to the floats `out`, that is past their type's range, which Arrow made an infinity or a
+/// zero: a text by what it writes (`pg_numbers::past_range`), a number where a DOUBLE holds it as another. Only a zero and an
+/// infinity are looked at again.
 fn in_range(c: &ArrayRef, out: &ArrayRef) -> Result<()> {
-    if !matches!(c.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) || !matches!(out.data_type(), DataType::Float32 | DataType::Float64) {
+    if !may_pass(c.data_type(), out.data_type()) {
         return Ok(());
     }
-    let read = cast(out, &DataType::Float64)?;
-    let read = read.as_primitive::<Float64Type>().values();
-    let odd = |x: f64| x == 0.0 || x.is_infinite();
-    if !read.iter().any(|x| odd(*x)) {
+    let ends = if *out.data_type() == DataType::Float32 { ends::<Float32Type>(out) } else { ends::<Float64Type>(out) };
+    if ends.is_empty() {
         return Ok(());
     }
-    let texts = cast(c, &DataType::Utf8)?;
-    let texts = texts.as_string::<i32>();
-    match (0..texts.len()).find(|&i| odd(read[i]) && texts.is_valid(i) && past_range(texts.value(i), read[i])) {
-        Some(i) => Err(past(texts.value(i), out.data_type())),
-        None => Ok(()),
-    }
+    let given = cast(c, if c.data_type().is_string() { &DataType::Utf8 } else { &DataType::Float64 })?;
+    let past = |i: usize, x: f64| match given.as_string_opt::<i32>() {
+        Some(texts) => past_range(texts.value(i), x),
+        None => given.as_primitive::<Float64Type>().value(i) != x,
+    };
+    let Some((i, _)) = ends.into_iter().find(|&(i, x)| past(i, x)) else { return Ok(()) };
+    let text = cast(&c.slice(i, 1), &DataType::Utf8)?;
+    Err(external(format!("\"{}\" is out of range for type {}", text.as_string::<i32>().value(0).trim(), pg_name(out.data_type()).unwrap_or_default()), "22003"))
 }
 
-/// The refusal of `text`, past the range of the float type `t`, in Postgres's words.
-fn past(text: &str, t: &DataType) -> DataFusionError {
-    external(format!("\"{}\" is out of range for type {}", text.trim(), pg_name(t).unwrap_or_default()), "22003")
-}
-
-/// The refusal of `e`, a literal's text cast to a float type whose range it is past: `'1e400'::float8`, and the cast a
-/// comparison or an INSERT's value gets.
+/// The refusal of `e`, a constant cast to a float type whose range it is past: `'1e400'::float8`, `1e40::real`, and the cast a
+/// comparison or an INSERT's value gets. (A text that is no number is the cast's own to refuse.)
 fn past_float(e: &Expr) -> Option<DataFusionError> {
     let (Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })) = e else { return None };
-    let Expr::Literal(v, _) = expr.as_ref() else { return None };
-    let (text, t) = (v.try_as_str().flatten()?, field.data_type());
-    let read = match t {
-        DataType::Float32 => f64::from(text.trim().parse::<f32>().ok()?),
-        DataType::Float64 => text.trim().parse::<f64>().ok()?,
-        _ => return None,
-    };
-    past_range(text, read).then(|| past(text, t))
+    if !field.data_type().is_floating() {
+        return None;
+    }
+    let v = constant(expr)?;
+    if !may_pass(&v.data_type(), field.data_type()) {
+        return None;
+    }
+    let c = v.to_array().ok()?;
+    let out = cast_with_options(&c, field.data_type(), &CastOptions { safe: false, ..Default::default() }).ok()?;
+    in_range(&c, &out).err()
 }
 
-/// `e`, refused where it is a float's text past its range (`past_float`), or NULL under a TRY_CAST.
+/// The value of a literal, or of a cast of one (`'1e300'::float8`, before it is a REAL).
+fn constant(e: &Expr) -> Option<Cow<'_, ScalarValue>> {
+    match e {
+        Expr::Literal(v, _) => Some(Cow::Borrowed(v)),
+        Expr::Cast(c) => {
+            let v = into(&constant(&c.expr)?.to_array().ok()?, c.field.data_type()).ok()?;
+            ScalarValue::try_from_array(&v, 0).ok().map(Cow::Owned)
+        }
+        _ => None,
+    }
+}
+
+/// `e`, refused where it is a constant past its float type's range (`past_float`), or NULL under a TRY_CAST.
 fn ranged(e: Expr) -> Result<Transformed<Expr>> {
     let Some(refusal) = past_float(&e) else { return Ok(Transformed::no(e)) };
     match matches!(e, Expr::TryCast(_)) {
@@ -1619,6 +1649,14 @@ mod tests {
             assert_eq!(refusal(&past, &t), ("22003", format!("\"{}\" is out of range for type {name}", text.trim())));
             assert_eq!(into(&past.slice(0, 3), &t).unwrap().null_count(), 1, "a zero, a NULL and an infinity are what they say");
         }
+        // (a number is refused as a text is, and a DOUBLE holds it)
+        for (text, t) in [(format!("9{}", "0".repeat(38)), DataType::Decimal256(76, 0)), (format!("0.{}1", "0".repeat(49)), DataType::Decimal256(76, 50)), ("1e300".to_string(), DataType::Float64)] {
+            let past = cast(&(Arc::new(StringArray::from(vec!["0", text.as_str()])) as ArrayRef), &t).unwrap();
+            assert_eq!(refusal(&past, &DataType::Float32), ("22003", format!("\"{text}\" is out of range for type real")));
+            assert!(into(&past, &DataType::Float64).is_ok());
+        }
+        let held: ArrayRef = Arc::new(Float64Array::from(vec![Some(-0.0), None, Some(f64::NEG_INFINITY), Some(f64::NAN), Some(1e-45)]));
+        assert_eq!(into(&held, &DataType::Float32).unwrap().null_count(), 1, "an infinity stays one, and the least REAL is one");
         let word: ArrayRef = Arc::new(StringArray::from(vec![Some("abc")]));
         assert_eq!(refusal(&word, &DataType::Decimal128(3, 1)), ("22P02", "invalid input syntax for type numeric: \"abc\"".to_string()));
         assert_eq!(refusal(&word, &DataType::Date32), ("22P02", "invalid input syntax for type date: \"abc\"".to_string()));
