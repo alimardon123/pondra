@@ -62,11 +62,23 @@ pub struct Disk {
     node: Arc<crate::node_state::NodeState>,          // whose fetches they are: its stop ends them
 }
 
+/// The tier's file that says which start of the machine wrote its newest files (`Machine::boot`).
+const BOOT: &str = ".boot";
+
+/// How long before the newest file one was surely on the disk itself: the system writes a file's bytes out within about 35 s.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(120);
+
 impl Disk {
-    /// Open (and index) the tier; what an earlier run left there is still good. Its limit is the disk's room (`tier_most`),
+    /// Open (and index) the tier; what an earlier run left there is still good. But a machine that lost its power may have
+    /// kept a file's name and not all its bytes (none is synced: the bucket has them all): at the first open after another
+    /// start, the files of the last `SETTLED` before it are let go, and an empty one always is. Its limit is the disk's room (`tier_most`),
     /// or `cap` (or 20 GB) where the disk's space can't be read.
-    pub fn open(dir: PathBuf, cap: Option<u64>, store: Arc<dyn object_store::ObjectStore>, node: Arc<crate::node_state::NodeState>) -> std::io::Result<Arc<Disk>> {
+    pub fn open(dir: PathBuf, cap: Option<u64>, store: Arc<dyn object_store::ObjectStore>, node: Arc<crate::node_state::NodeState>) -> std::io::Result<Arc<Disk>> { Self::open_in(dir, cap, store, node, crate::machine::process().boot()) }
+
+    /// `open`, in this start of the machine.
+    fn open_in(dir: PathBuf, cap: Option<u64>, store: Arc<dyn object_store::ObjectStore>, node: Arc<crate::node_state::NodeState>, boot: Option<String>) -> std::io::Result<Arc<Disk>> {
         std::fs::create_dir_all(&dir)?;
+        let boot = boot.filter(|b| !std::fs::read_to_string(dir.join(BOOT)).is_ok_and(|was| same_start(&was, b)));
         let mut found = vec![];
         let mut todo = vec![dir.clone()];
         while let Some(d) = todo.pop() {
@@ -80,11 +92,23 @@ impl Disk {
                             drop(std::fs::remove_file(path));
                         }
                     }
+                    false if path == dir.join(BOOT) => {}
                     false => found.push((meta.modified()?, path.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"), meta.len())),
                 }
             }
         }
         found.sort(); // oldest first, so they are evicted first
+        let sure = found.last().filter(|_| boot.is_some()).and_then(|(newest, ..)| newest.checked_sub(SETTLED));
+        found.retain(|(at, key, len)| {
+            let kept = *len > 0 && sure.is_none_or(|sure| *at <= sure);
+            if !kept {
+                drop(std::fs::remove_file(dir.join(key)));
+            }
+            kept
+        });
+        if let Some(boot) = boot {
+            drop(std::fs::write(dir.join(BOOT), boot)); // (once they are gone: an open cut short does it again)
+        }
         let index = Mutex::new(ByteLru::new(usize::MAX)); // (no limit until `resize` sets it, so no file found is let go early)
         let disk = Arc::new(Disk { dir, cap, most: AtomicU64::new(u64::MAX), index, store, busy: Default::default(), slots: Arc::new(tokio::sync::Semaphore::new(4)), node });
         found.into_iter().for_each(|(_, key, len)| disk.index_put(key, len));
@@ -213,9 +237,12 @@ impl Disk {
         fetched
     }
 
-    /// A byte range of a cached object.
+    /// A byte range of a cached object. One past its end is `UnexpectedEof`.
     pub async fn read(&self, path: PathBuf, range: Range<u64>) -> std::io::Result<Bytes> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        if range.start > range.end {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
         let mut f = tokio::fs::File::open(path).await?;
         f.seek(std::io::SeekFrom::Start(range.start)).await?;
         let mut buf = vec![0; (range.end - range.start) as usize];
@@ -520,8 +547,8 @@ impl CachedStore {
             false => match disk.read(file, range.clone()).await {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        disk.forget(&key); // (another node on this machine let it go: fetched again, not read through from here on)
+                    if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof) {
+                        disk.forget(&key); // (another node on this machine let it go, or it is short: fetched again, not read through from here on)
                     }
                     return None;
                 }
@@ -607,6 +634,15 @@ fn result((bytes, meta, range): Entry) -> GetResult {
     GetResult { payload, meta, range, attributes: Default::default() }
 }
 
+/// May this object of a lake's `data/` be written again under its name? A published table's Delta log and Iceberg's numbered
+/// metadata start over at 0 when it is published again, or dropped and brought back, and Iceberg's hint always is. Every other
+/// name there is one file's for good. Nothing keeps these by their names: each read is the bucket's.
+pub fn renewed(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let numbered = name.strip_prefix('v').and_then(|n| n.strip_suffix(".metadata.json")).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    path.contains("/_delta_log/") || numbered || name == "version-hint.text"
+}
+
 fn inside(lakes: &[String], location: &Path, sub: &str) -> bool { lakes.iter().any(|p| location.as_ref().starts_with(&format!("{p}{sub}"))) }
 
 /// An object's version: its e-tag and size, or (a store without e-tags) its time, to the second as
@@ -639,7 +675,7 @@ impl ObjectStore for CachedStore {
         if !self.in_lake(location, "") {
             return self.outside_get(location, options).await;
         }
-        if !self.in_lake(location, "data/") {
+        if !self.in_lake(location, "data/") || renewed(location.as_ref()) {
             return crate::bridge::Bridge(self.inner.clone()).get_opts(location, options).await; // (the lake's other objects: its own client's)
         }
         let key = format!("{location}|{:?}|{}", options.range, options.head);
@@ -697,6 +733,9 @@ pub struct DiskWrite {
     len: u64,
 }
 
+/// Are these two the same start of the machine (`Machine::boot`): its id, or its time, which a corrected clock moves a little?
+fn same_start(a: &str, b: &str) -> bool { a == b || a.parse::<i64>().ok().zip(b.parse::<i64>().ok()).is_some_and(|(a, b)| a.abs_diff(b) <= 10) }
+
 impl DiskWrite {
     /// More of the file. One that fails leaves the tier without it.
     pub fn write(&mut self, bytes: &[u8]) {
@@ -726,6 +765,17 @@ impl Drop for DiskWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name that a table published again takes again is never read from memory or disk: its new file is the bucket's alone.
+    #[test]
+    fn a_name_that_is_written_again_is_not_kept() {
+        for path in ["data/t/_delta_log/00000000000000000000.json", "data/t/_delta_log/00000000000000000010.checkpoint.parquet", "data/t/metadata/v3.metadata.json", "data/t/metadata/version-hint.text"] {
+            assert!(renewed(path), "{path}");
+        }
+        for path in ["data/t/0193-a.parquet", "data/t/metadata/snap-1-0193.avro", "data/t/metadata/00003-0193.metadata.json", "data/_delta_log.parquet"] {
+            assert!(!renewed(path), "{path}");
+        }
+    }
 
     #[test]
     fn the_tier_takes_the_disks_room_up_to_80_percent_and_yields_it_to_spills() {
@@ -757,6 +807,30 @@ mod tests {
         assert!(disk.get("a").is_none() && disk.get("b").is_some());
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(names, vec!["b"], "a's file is gone, and no temporary file of it is left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The files a loss of power may have left short are let go at the first open after it, an empty one at any; the rest, and
+    /// every one after a plain restart of the node, stay. A read past a short file's end is a miss, and the file is forgotten.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn files_written_just_before_the_machine_went_down_are_let_go() {
+        let dir = std::env::temp_dir().join(format!("pondra-boot-{}", uuid::Uuid::new_v4().simple()));
+        let open = |boot: &str| Disk::open_in(dir.clone(), Some(1 << 20), Arc::new(object_store::memory::InMemory::new()), crate::node_state::NodeState::unhosted(), Some(boot.into())).unwrap();
+        let held = |d: &Disk| ["old", "new", "empty"].map(|k| d.get(k).is_some());
+        let first = open("one");
+        first.put("old", &[1; 6]);
+        first.put("new", &[2; 6]);
+        let file = std::fs::File::options().append(true).open(dir.join("old")).unwrap();
+        file.set_modified(std::time::SystemTime::now() - 2 * SETTLED).unwrap();
+        std::fs::write(dir.join("empty"), []).unwrap();
+        assert_eq!(held(&open("one")), [true, true, false], "the node started again: all but the empty one");
+        assert_eq!(held(&open("two")), [true, false, false], "the machine did: what was settled before it");
+        let again = open("two");
+        again.put("new", &[3; 6]);
+        assert_eq!(held(&open("two")), [true, true, false]);
+        assert!(same_start("1766440000", "1766440003") && !same_start("1766440000", "1766440200") && !same_start("a1", "a2"));
+        let (path, _) = again.get("old").unwrap();
+        assert_eq!(again.read(path, Range { start: 9, end: 6 }).await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

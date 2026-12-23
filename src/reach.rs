@@ -3,7 +3,7 @@
 //! a page's are what its program gave it and the web.
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use datafusion::object_store::{path::Path, Error as StoreError, ObjectStore, ObjectStoreExt};
+use datafusion::object_store::{path::Path, Error as StoreError, ObjectMeta, ObjectStore, ObjectStoreExt};
 use datafusion::prelude::SessionContext;
 use std::future::Future;
 use std::sync::Arc;
@@ -28,10 +28,13 @@ pub trait Reach: Sync {
 }
 
 /// An object's bytes (a log's commit, a manifest), through its store. `Ok(None)`: no object there.
-pub async fn found(reach: &impl Reach, url: &str) -> Result<Option<Bytes>> {
+pub async fn found(reach: &impl Reach, url: &str) -> Result<Option<Bytes>> { Ok(found_as(reach, url).await?.map(|(_, bytes)| bytes)) }
+
+/// `found`, with what its store says of the object as it was read.
+pub async fn found_as(reach: &impl Reach, url: &str) -> Result<Option<(ObjectMeta, Bytes)>> {
     let (store, path) = reach.store(url).await?;
     match store.get(&path).await {
-        Ok(got) => Ok(Some(got.bytes().await.with_context(|| format!("reading {url}"))?)),
+        Ok(got) => Ok(Some((got.meta.clone(), got.bytes().await.with_context(|| format!("reading {url}"))?))),
         // (a missing object is an answer, not a failure: the caller decides what its absence means)
         Err(StoreError::NotFound { .. }) => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {url}")),
