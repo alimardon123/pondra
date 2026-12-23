@@ -27,8 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::BTreeMap;
 use crate::pg_casts::quoted;
-use crate::rules::create::{enum_labels, labelled, sql_type};
-use crate::rules::typed::length;
+use crate::rules::create::{enum_labels, labelled, plain_moment, sql_type};
 use crate::rules::types::{add_label, exists, in_use, label_skipping, missing, skipping};
 
 pub use crate::rules::types::Change;
@@ -174,7 +173,8 @@ pub async fn of_table(lake: &Lake, name: &str) -> (BTreeMap<String, Enum>, BTree
 }
 
 /// A table's declared columns with every enum's, uuid's and VARCHAR(n)'s type said as text (what its files
-/// hold), the enums by column, and the other SQL types by column (`sql_types`).
+/// hold), the enums by column, and the other SQL types by column (`sql_types`). A moment's (TIMESTAMP(p), TIME(p)) is
+/// said as its plain type, which its rows are stored in and rounded to its places (`rules::create::plain_moment`).
 pub async fn columns(lake: &Lake, cols: &[ast::ColumnDef]) -> Result<(Vec<ast::ColumnDef>, BTreeMap<String, Enum>, BTreeMap<String, String>)> {
     let (mut out, mut enums, mut sql_types) = (cols.to_vec(), BTreeMap::new(), BTreeMap::new());
     for c in out.iter_mut() {
@@ -182,20 +182,30 @@ pub async fn columns(lake: &Lake, cols: &[ast::ColumnDef]) -> Result<(Vec<ast::C
             enums.insert(crate::text::ident(&c.name), e);
             c.data_type = ast::DataType::Varchar(None);
         } else if let Some(t) = sql_type(&c.data_type)? {
+            c.data_type = plain_moment(&t).unwrap_or(ast::DataType::Varchar(None));
             sql_types.insert(crate::text::ident(&c.name), t);
-            c.data_type = ast::DataType::Varchar(None);
         }
     }
     Ok((out, enums, sql_types))
 }
 
-/// A column's type as SQL writes it (`SHOW CREATE`, `pondra.parts`): an enum's, `uuid`, or what its
-/// Arrow type is (`objects::sql_type`), in the one case every door gives a type in (`type_names`).
+/// A column's type as SQL writes it (`SHOW CREATE`, `pondra.parts`): an enum's, `uuid`, a moment's as SQL reads it back
+/// (`TIMESTAMP(3)`, `TIMESTAMP(2) WITH TIME ZONE`, `TIME(2)`), or what its Arrow type is (`objects::sql_type`), in the one
+/// case every door gives a type in (`type_names`).
 pub fn shown(c: &crate::store::Col) -> String {
     match (&c.labels, &c.held) {
         (Some(e), _) => e.sql(),
-        (None, Some(t)) => t.to_lowercase(),
+        (None, Some(t)) => written(t),
         (None, None) => crate::objects::sql_type(&c.dtype),
+    }
+}
+
+/// A held type (`Col::held`) as a statement writes it.
+pub(crate) fn written(held: &str) -> String {
+    match crate::type_names::places(held) {
+        Some(("timestamptz", p)) => format!("TIMESTAMP({p}) WITH TIME ZONE"),
+        Some((word, p)) => format!("{}({p})", word.to_uppercase()),
+        None => held.to_lowercase(),
     }
 }
 
@@ -244,12 +254,6 @@ pub fn declared(written: &str) -> Result<Option<String>> {
         Ok(t) => sql_type(&t),
         Err(_) => Ok(None),
     }
-}
-
-/// A column held as `had` (None: as plain text) may be declared `wanted` from now on: its rows were
-/// checked against that, or against a shorter length.
-pub fn grows(had: Option<&str>, wanted: &str) -> bool {
-    had == Some(wanted) || matches!((had.and_then(length), length(wanted)), (Some(k), Some(n)) if n >= k)
 }
 
 /// `CREATE TYPE name AS ENUM (…)`, as `SHOW CREATE TYPE` writes it.

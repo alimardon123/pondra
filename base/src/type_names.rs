@@ -108,6 +108,10 @@ pub fn format_type(oid: u32, typmod: i32) -> Option<String> {
         (1043, m) if m >= 4 => format!("character varying({})", m - 4), // (a VARCHAR(n) column: n + 4, as Postgres keeps it)
         (1042, m) if m >= 4 => format!("character({})", m - 4),
         (VECTOR | 1560, m) if m >= 1 => format!("{name}({m})"), // (pgvector keeps a vector's dimensions as they are, and bit(n) its n)
+        // (a moment's digits, as a held column's typmod keeps them: `TIMESTAMP(3)` reads back as `timestamp(3) without time zone`)
+        (1114, m) if (0..=6).contains(&m) => format!("timestamp({m}) without time zone"),
+        (1184, m) if (0..=6).contains(&m) => format!("timestamp({m}) with time zone"),
+        (1083, m) if (0..=6).contains(&m) => format!("time({m}) without time zone"),
         _ => name,
     })
 }
@@ -253,12 +257,53 @@ pub fn of_field(f: &datafusion::arrow::datatypes::Field) -> String {
 pub const ENUM_MARK: &str = "enum:";
 
 /// A held type's one name (`Col::held`, as SHOW CREATE writes it: `varchar(3)`, `uuid`): `format_type`'s words, so
-/// `varchar(n)` is `character varying(n)`; the column types' own names (`uuid`, `json`, `jsonb`, `inet`, `file`) as they are.
+/// `varchar(n)` is `character varying(n)`, `timestamp(3)` is `timestamp(3) without time zone`; the column types' own names
+/// (`uuid`, `json`, `jsonb`, `inet`, `file`) as they are.
 pub fn declared(held: &str) -> String {
-    match held.strip_prefix("varchar(").and_then(|n| n.strip_suffix(')')) {
+    if let Some((word, p)) = places(held) {
+        return match word {
+            "timestamptz" => format!("timestamp({p}) with time zone"),
+            "timestamp" => format!("timestamp({p}) without time zone"),
+            _ => format!("time({p}) without time zone"),
+        };
+    }
+    match length(held) {
         Some(n) => format!("character varying({n})"),
         None => held.to_lowercase(),
     }
+}
+
+/// A moment's held type, as `Col::held` keeps it: the plain type's word and its digits past the second (`timestamp(3)` is
+/// `("timestamp", 3)`, `timestamptz(2)` is `("timestamptz", 2)`, `time(2)` is `("time", 2)`). 0 to 6 digits are held so: 6 is
+/// said back as it was written (Rails writes it, and reads a plain TIMESTAMP as another type). None for any other name.
+pub fn places(held: &str) -> Option<(&str, u32)> {
+    let (word, rest) = held.split_once('(')?;
+    let p: u32 = rest.strip_suffix(')')?.parse().ok()?;
+    let word = match word {
+        "timestamp" | "timestamptz" | "time" => word,
+        _ => return None,
+    };
+    (p <= 6).then_some((word, p))
+}
+
+/// The word `places` says for a column stored as `t` (a TIMESTAMP is kept in microseconds): None for no moment.
+pub fn moment(t: &DataType) -> Option<&'static str> {
+    use datafusion::arrow::datatypes::TimeUnit;
+    match t {
+        DataType::Timestamp(TimeUnit::Microsecond, zone) => Some(if zone.is_some() { "timestamptz" } else { "timestamp" }),
+        DataType::Time64(_) => Some("time"),
+        _ => None,
+    }
+}
+
+/// The digits past the second a column held so rounds its values to as they are written. None where nothing is rounded: a
+/// timestamp of 6 digits is kept in microseconds, which hold no more (a TIME is kept in nanoseconds), and any other type.
+pub fn rounded_to(held: &str) -> Option<u32> { places(held).filter(|&(word, p)| p < 6 || word == "time").map(|(_, p)| p) }
+
+/// The most characters a `varchar(n)` column's values have (its held type's `n`), or None for any other type: the one place that
+/// reads a length, which the rules over a column's values and a table's entry (`TableMeta::held_to`) both use.
+pub fn length(t: &str) -> Option<usize> {
+    t.strip_prefix("varchar(")?.strip_suffix(')')?.parse().ok()
 }
 
 /// What lays the one names over DataFusion's tables of columns.
@@ -396,5 +441,26 @@ mod tests {
         for (held, named) in [("varchar(3)", "character varying(3)"), ("uuid", "uuid"), ("json", "json"), ("jsonb", "jsonb"), ("inet", "inet"), ("file", "file")] {
             assert_eq!(declared(held), named, "{held}");
         }
+        for (held, named) in [("timestamp(3)", "timestamp(3) without time zone"), ("timestamptz(2)", "timestamp(2) with time zone"), ("time(2)", "time(2) without time zone"), ("timestamp(0)", "timestamp(0) without time zone")] {
+            assert_eq!(declared(held), named, "{held}");
+        }
+    }
+
+    /// A moment's held type reads as its word and digits, and a name that isn't a moment's has none.
+    #[test]
+    fn a_moment_is_held_with_its_places() {
+        assert_eq!(places("timestamp(3)"), Some(("timestamp", 3)));
+        assert_eq!(places("timestamptz(2)"), Some(("timestamptz", 2)));
+        assert_eq!(places("time(2)"), Some(("time", 2)));
+        assert_eq!(places("timestamp(0)"), Some(("timestamp", 0)));
+        assert_eq!(places("time(5)"), Some(("time", 5)));
+        assert_eq!(places("timestamp(6)"), Some(("timestamp", 6)));
+        assert_eq!(["timestamp(6)", "timestamptz(6)", "time(6)", "timestamp(3)"].map(rounded_to), [None, None, Some(6), Some(3)], "a timestamp's storage is its six digits");
+        assert_eq!(places("timestamp(9)"), None, "nanoseconds are a type of their own");
+        assert_eq!(places("timestamp"), None);
+        assert_eq!(places("varchar(3)"), None);
+        assert_eq!(places("timestamp(x)"), None);
+        assert_eq!(places("timestamp(3"), None);
+        assert_eq!(places("date(3)"), None);
     }
 }

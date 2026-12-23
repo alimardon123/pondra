@@ -37,7 +37,7 @@ TYPES = {"int": "INT", "integer": "INT", "bigint": "BIGINT", "long": "BIGINT", "
 def _type(t):
     """A PySpark type (`"int"`, `IntegerType()`, `"decimal(10,2)"`) as SQL's."""
     t = t.simpleString() if hasattr(t, "simpleString") else str(t)
-    return TYPES.get(t.lower(), t.upper())
+    return TYPES.get(t.lower(), re.sub(r"\bFLOAT\b(?!\s*:)", "REAL", t.upper()))  # (Spark's FLOAT is 4 bytes: a REAL, inside a nested type too)
 
 
 _HEADER_TYPES = {"integer": "INT", "long": "BIGINT", "short": "SMALLINT", "byte": "TINYINT", "bool": "BOOLEAN", "decimal": "DECIMAL(10,0)"}

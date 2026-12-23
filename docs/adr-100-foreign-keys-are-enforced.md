@@ -49,6 +49,11 @@ lakehouse can do both better: one join for a statement's rows, whatever their nu
    `SET CONSTRAINTS … IMMEDIATE` looks at what waits at once. Outside a transaction it warns (25P01), and a deferred key is checked at
    its statement. A RESTRICT never waits, and an action runs at its statement, deferred or not. Django defers every key, so its COMMIT
    asks once for each, where an immediate one asks at each statement.
+   **`ALTER TABLE t DISABLE TRIGGER ALL` and `SET session_replication_role = replica`** switch keys off for a transaction (Rails'
+   fixtures, `pg_restore --disable-triggers --single-transaction`): its statements ask them nothing and run none of their actions
+   (`txn::switched_off`: a table's own keys, and those that name it, each as its table was switched). Its COMMIT says so
+   (`Commit::unasked`), and the leader asks every enforced key of its rows, as it does a DEFERRABLE one's: no key is left broken.
+   Postgres never looks, and keeps the orphan.
 7. **Isolation.** A check reads the transaction's own rows over the newest commit in `READ COMMITTED`, over its snapshot in
    `REPEATABLE READ`. The COMMIT looks past the snapshot in both, so 23503 can come there.
 
@@ -116,6 +121,10 @@ lakehouse can do both better: one join for a statement's rows, whatever their nu
 
 ## What still differs from Postgres
 
+- **A key switched off is looked at when the transaction commits** (23503), and `DISABLE TRIGGER ALL` ends with its transaction. By
+  itself, outside one, it switches nothing off and warns. No superuser is needed, as it lets nothing in. Rails' block that proves each
+  key again after its fixtures (`check_all_foreign_keys_valid!`, PL/pgSQL) is known by its text and asks what the transaction kept.
+  What a transaction runs at once (a `COPY` into a merge table, with a notice) is asked as ever.
 - **Nobody waits.** Where Postgres has a parent's `DELETE` wait for an open transaction that inserted a child, here the `DELETE`
   commits and the other's COMMIT says 23503. The data is as right; the loser is another.
 - **`NO ACTION` is looked at after every action of its statement.** Postgres checks in the order its triggers were made, and refuses a
@@ -139,8 +148,6 @@ lakehouse can do both better: one join for a statement's rows, whatever their nu
   whose rows expire (`ttl`); a table another format or another database keeps, either side; a column list after `SET NULL` or `SET
   DEFAULT`; a statement that takes many rows at once through another database's node and would need an action.
 - `UNDROP` brings a child back with its keys `NOT ENFORCED`, and says so: `ALTER CONSTRAINT … ENFORCED` proves them again.
-- `SET session_replication_role = replica` and `DISABLE TRIGGER ALL`, which switch the checks off in Postgres (`pg_restore
-  --disable-triggers`, Rails' fixtures), switch nothing off here.
 - `EXPLAIN DELETE` doesn't name the children it will read.
 - Waiting for another transaction's key, as Postgres does.
 

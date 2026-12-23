@@ -353,7 +353,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    commit it took its name in (`held`): swapped away and back while a change read, it is the same table, and the rows may be the
    other's. A transaction's rows as well (`txn::Read`). `cargo test --lib rows_go_into_no_table_that_took_its_name`.
 553. **Rows say every check they passed, and a check that says it holds, holds** (`TableMeta::against`, `Part::held`,
-   `write::Checked`, `constraints::held_from_now`): EXPECT's and links' ids, and one number for the CHECKs and NOT NULLs. The leader
+   `write::Checked`, `constraints::held_from_now`): EXPECT's and links' ids, and one number for the CHECKs, NOT NULLs and VARCHAR(n) lengths
+   (`held_to`, a length as `name\x01varchar(n)`). The leader
    refuses rows that passed others (40001). A check is put in the entry first, and the rows there are counted once the flushes before
    it are in; it comes off where they break it or the ALTER is stopped (`constraints::kept_while`).
    `cargo test --lib a_part_checked_before_a_check`, `a_check_added_beside_a_load`, `a_check_whose_alter_is_stopped`.
@@ -375,6 +376,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `cargo test --lib two_writes_of_one_new_key_one_is_refused`, `a_keyed_write_met_by_rows_after_its_look_is_not_written`,
    `a_locked_keyed_write_is_met_only_by_an_unlocked_row`, `a_big_insert_beside_others_never_waits_for_the_lakes_lock`,
    `a_write_landed_alone`, `a_flush_landed_alone_passes_its_hold_and_waits_for_a_pause`.
-564. **What a deferred FOREIGN KEY owes is worked out at COMMIT from the rows the transaction kept, for every DEFERRABLE key, whatever SET CONSTRAINTS said** (`links::again`, `LetGo::check`, `txn::waits`): the transaction keeps only which keys wait (`Txn::waits`), never what they owe, and a statement asks nothing of a key that waits (`Host::waits`). So a savepoint, a retry or a row moved since can't lose a check.
+564. **What a deferred FOREIGN KEY owes is worked out at COMMIT from the rows the transaction kept, for every DEFERRABLE key, whatever SET CONSTRAINTS said** (`links::again`, `LetGo::check`, `txn::waits`): the transaction keeps only which keys wait (`Txn::waits`), never what they owe, and a statement asks nothing of a key that waits (`Host::waits`). A transaction that switched keys off (`txn::switched_off`: DISABLE TRIGGER ALL, `session_replication_role = replica`) says so in its COMMIT (`Commit::unasked`), whose leader asks every enforced key of its rows, so none is left broken either. So a savepoint, a retry or a row moved since can't lose a check.
    `cargo test --lib a_deferred_key_is_checked_at_commit`, `what_a_deferred_key_owes_outlives_savepoints_and_races`,
    `set_constraints_immediate_looks_at_what_waits`.

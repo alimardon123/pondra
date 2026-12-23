@@ -31,7 +31,6 @@ use crate::pg_trace::placeholder;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Statement, VisitorMut};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser, tokenizer::Token};
 use serde::Deserialize;
@@ -347,16 +346,18 @@ fn spelled(mut r: Routine) -> Result<Routine> {
 /// A SQL type as DataFusion reads it (`VARCHAR` → Utf8, `DOUBLE` → Float64, `INT[]` → a list),
 /// strings as plain Utf8; `VARIANT` and `JSON` are JSON text, and so are the types the lake holds as
 /// checked text (`types::declared`: `UUID`, `JSON`, `JSONB`, `VARCHAR(n)`, whose length a parameter or
-/// a result ignores, as Postgres does). Worked out once per type.
+/// a result ignores, as Postgres does, and a moment's digits, `TIMESTAMP(3)`). Worked out once per type.
 pub async fn arrow_of(sql_type: &str) -> Result<DataType> {
     static SEEN: LazyLock<Mutex<HashMap<String, DataType>>> = LazyLock::new(Default::default);
     if let Some(t) = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(sql_type) {
         return Ok(t.clone());
     }
-    let t = match is_json_type(Some(sql_type)) || crate::types::declared(sql_type)?.is_some() {
+    let held = crate::types::declared(sql_type)?;
+    let moment = held.as_deref().and_then(crate::rules::create::plain_moment).map(|t| t.to_string());
+    let t = match is_json_type(Some(sql_type)) || (held.is_some() && moment.is_none()) {
         true => DataType::Utf8,
         false => {
-            let df = SessionContext::new().sql(&format!("SELECT CAST(NULL AS {sql_type}) AS v")).await?;
+            let df = crate::column_sql::reads_types(Default::default()).sql(&format!("SELECT CAST(NULL AS {}) AS v", moment.as_deref().unwrap_or(sql_type))).await?;
             plain(df.schema().field(0).data_type())
         }
     };
@@ -1509,6 +1510,10 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
         return Ok(called(start(app, &name, &args, &column, who, job).await?));
     }
     if let Some((language, body)) = do_of(sql) {
+        if language == "plpgsql" && crate::links::rails_asks(&body) {
+            Box::pin(crate::links::now(&app.lake, &|_, _| true, false)).await?;
+            return Ok(Answer::done(j!({"command": "DO"})).kinded(crate::answer::Kind::new("DO"), None));
+        }
         // A procedure made, called once and forgotten, as its caller: an admin's, as making one is.
         crate::rights::may(&who.asker(), crate::rights::Action::RunCode, crate::rights::Object::Lake)?; // (as making a procedure is)
         let r = match language.as_str() {
@@ -1532,6 +1537,10 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
             crate::set::Done::Lock { tables, nowait } => {
                 Box::pin(crate::txn::lock_tables(app, &tables, nowait)).await?;
                 Ok(Answer::done(j!({"command": "LOCK TABLE"})).kinded(crate::answer::Kind::new("LOCK TABLE"), None))
+            }
+            crate::set::Done::Triggers { table, off } => {
+                Box::pin(crate::txn::triggers_set(app, &table, off)).await?;
+                Ok(Answer::done(j!({"command": "ALTER TABLE"})).kinded(crate::answer::Kind::new("ALTER TABLE"), None))
             }
             crate::set::Done::Constraints { names, deferred } => {
                 Box::pin(crate::txn::constraints_set(app, &names, deferred, &who.scope)).await?;
@@ -1805,10 +1814,12 @@ async fn cascade_steps(lake: &Lake, sql: &str, again: bool) -> Result<Option<Vec
         let readers = match function {
             true => crate::ddl::callers(lake, &local).await?,
             false => {
-                // (a key this transaction took off is in the catalog still: the CASCADE must not drop it a second time, 42704)
+                // (a key this transaction took off is in the catalog still, and so is one of a table it dropped: the CASCADE must
+                // not drop either a second time, 42704 and 42P01)
                 let gone = crate::txn::unlinked(&local);
+                let dropped = |r: &str| crate::ddl::link_of(r).is_some_and(|(_, child)| matches!(crate::txn::own_in(lake, child), Some(None)));
                 let mut readers = crate::ddl::refusing_readers(lake, &local).await?;
-                readers.retain(|r| !gone.contains(r));
+                readers.retain(|r| !gone.contains(r) && !dropped(r));
                 readers.extend(crate::txn::links_to(&local).iter().map(|(child, link)| crate::ddl::link_label(link, child)).filter(|r| !gone.contains(r))); // (its transaction's own, which the catalog hasn't)
                 readers
             }
@@ -1916,8 +1927,8 @@ async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str,
     Ok(())
 }
 
-/// Runs the steps as one, all of them or none (`txn::kept_whole`). Where one of them can't be kept until a COMMIT (SET NOT NULL,
-/// a constraint, a view's DROP), one after another, each with its own job part (`part_of`), and the job's own mark once all have
+/// Runs the steps as one, all of them or none (`txn::kept_whole`). Where one of them can't be kept until a COMMIT (ADD PRIMARY
+/// KEY, a view's DROP), one after another, each with its own job part (`part_of`), and the job's own mark once all have
 /// run. Each has its notice. A key refused so takes the column added for it along (`added_for`).
 async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, job: Option<String>) -> Result<Answer> {
     let mut last = None;

@@ -1869,10 +1869,10 @@ Vectors you sort by distance, files kept beside the tables, your own functions o
 
 ### Vector columns and search
 
-A vector is a `FLOAT[]` column, and `cosine_similarity` says how close each one points to the one you have. There is no vector index yet, so a search reads every row. [Vectors, files and models](/pondra/guides/ai-and-files/#search-by-meaning)
+A vector is a `REAL[]` column, and `cosine_similarity` says how close each one points to the one you have. There is no vector index yet, so a search reads every row. [Vectors, files and models](/pondra/guides/ai-and-files/#search-by-meaning)
 
 ```sql
-CREATE TABLE chunks (id BIGINT, title VARCHAR, v FLOAT[]);
+CREATE TABLE chunks (id BIGINT, title VARCHAR, v REAL[]);
 INSERT INTO chunks VALUES (1, 'tea', [1.0, 0.0, 0.0]), (2, 'cake', [0.0, 1.0, 0.0]),
   (3, 'coffee', [0.9, 0.1, 0.0]);
 SELECT title, cosine_similarity(v, [1.0, 0.0, 0.0]) AS score FROM chunks
