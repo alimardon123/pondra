@@ -653,7 +653,7 @@ mod tests {
                 Arc::new(Float64Array::from_iter(n.map(|v| (v % 11 != 0).then_some(v as f64 * 0.5)))),
             ]).unwrap()
         };
-        let mut w = crate::file_formats::parquet::writer(schema.clone(), &[]).unwrap();
+        let mut w = crate::file_formats::parquet::writer(schema.clone(), &[], &[]).unwrap();
         for from in [0, 1000, 2000] {
             w.write(&batch(from)).unwrap();
             w.flush().unwrap();
@@ -688,7 +688,7 @@ mod tests {
             Arc::new(Int64Array::from_iter_values(from..from + 1000)) as ArrayRef,
             Arc::new(StringArray::from_iter((from..from + 1000).map(|v| Some(format!("s{}", v % 13))))),
         ]).unwrap();
-        let mut w = crate::file_formats::parquet::writer(schema.clone(), &[]).unwrap();
+        let mut w = crate::file_formats::parquet::writer(schema.clone(), &[], &[]).unwrap();
         for from in [0, 1000, 2000] {
             w.write(&batch(from)).unwrap();
             w.flush().unwrap();
@@ -706,7 +706,7 @@ mod tests {
 
         // What a written file of the same rows, stamped, reads as.
         let stamped: Vec<RecordBatch> = [0i64, 1000, 2000].iter().map(|&from| crate::row_stamps::stamp_new(&batch(from), sys.first + from, reserved).unwrap()).collect();
-        let mut w = crate::file_formats::parquet::writer(stamped[0].schema(), &[]).unwrap();
+        let mut w = crate::file_formats::parquet::writer(stamped[0].schema(), &[], &[]).unwrap();
         for b in &stamped {
             w.write(b).unwrap();
         }
@@ -1107,7 +1107,7 @@ mod tests {
     #[test]
     fn a_chunk_whose_first_page_header_is_zeroed_is_an_error() {
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true)]));
-        let mut w = crate::file_formats::parquet::writer(schema.clone(), &[]).unwrap();
+        let mut w = crate::file_formats::parquet::writer(schema.clone(), &[], &[]).unwrap();
         w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..5000))]).unwrap()).unwrap();
         let mut bytes = w.into_inner().unwrap();
         let md = footer_of(&Bytes::from(bytes.clone()));

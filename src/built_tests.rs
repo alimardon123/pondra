@@ -79,6 +79,9 @@ mod dialect {
         let mut read = 0;
         for sql in &corpus {
             let Ok(want) = generic(sql) else { continue };
+            if names_a_column(sql) || crate::parsed::refuses(sql) {
+                continue; // (which generic reads as an index; `FROM ONLY t`, which the front's parse leaves to the hook `friendly.only`)
+            }
             let (theirs, used) = parse(sql);
             assert_eq!(theirs.as_ref(), Ok(&want), "the fallback reads otherwise: {sql}");
             assert!(used.is_empty(), "a hook read a text generic reads: {used:?} in {sql}");
@@ -87,12 +90,21 @@ mod dialect {
         assert!(read > 4000, "the corpus's texts generic reads: {read}");
     }
 
+    /// Whether a CREATE TABLE or an ALTER TABLE of `sql` has a column named as MySQL's INDEX or KEY, or renames a constraint,
+    /// which the front's parse and the fallback read as Postgres does (`dialect::columns_named`): its own test holds what they read.
+    fn names_a_column(sql: &str) -> bool {
+        let one = regex::Regex::new(r#"(?i)[(,]\s*"(?:index|key|fulltext|spatial)"|\b(?:add|drop)\s+"(?:index|key|fulltext|spatial)""#).expect("a regex");
+        let renames = |s: &Statement| matches!(s, Statement::AlterTable(a) if a.operations.iter().any(|o| matches!(o, datafusion::sql::sqlparser::ast::AlterTableOperation::RenameConstraint { .. })));
+        let ddl = |s: &Statement| matches!(s, Statement::CreateTable(_) | Statement::AlterTable(_)) && (renames(s) || one.is_match(&crate::text::print(s)));
+        Parser::parse_sql(&Generic, sql).is_ok_and(|stmts| stmts.iter().any(ddl))
+    }
+
     /// The front's own parse (`Generic`: a literal read before its try as a type) reads every text of the repository's SQL
     /// (`passes::tests::corpus`) as GenericDialect does: the same statements, or the same error.
     #[test]
     fn the_fronts_generic_reads_every_text_as_generic_does() {
         let corpus = crate::passes::tests::corpus();
-        for sql in &corpus {
+        for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             assert_eq!(Parser::parse_sql(&Generic, sql), generic(sql), "Generic reads otherwise: {sql}");
         }
         assert!(corpus.len() > 4000, "the corpus: {}", corpus.len());
@@ -271,6 +283,14 @@ mod dialect {
             ("SELECT * SIMILAR TO '(id|k)' FROM t", "SELECT COLUMNS('(?:(id|k))') FROM t"),
             ("SELECT x, * NOT SIMILAR TO 'id' FROM t", "SELECT x, COLUMNS(pondra_unlike('(?:id)')) FROM t"),
             ("SELECT * SIMILAR TO '(' FROM t", "SELECT COLUMNS('(?:()') FROM t"),
+            // (Postgres's INSERT … AS x: its conflict's and RETURNING's `x.` the table's name; the rows' own names as they are)
+            ("INSERT INTO s.t AS x (id, x) SELECT y.id, 1 FROM y ON CONFLICT (id) DO UPDATE SET x = x.x + excluded.x WHERE X.x > 1 RETURNING x.*, id", "INSERT INTO s.t (id, x) SELECT y.id, 1 FROM y ON CONFLICT (id) DO UPDATE SET x = t.x + excluded.x WHERE t.x > 1 RETURNING t.*, id"),
+            ("INSERT INTO \"T t\" AS x VALUES (1) RETURNING x.id", "INSERT INTO \"T t\" VALUES (1) RETURNING \"T t\".id"),
+            ("INSERT INTO t AS x VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(u.n) FROM u WHERE u.id = x.id)", "INSERT INTO t VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(u.n) FROM u WHERE u.id = t.id)"),
+            // (its USING on a change of type, where it is TYPE's own cast: Knex writes one each time)
+            ("ALTER TABLE \"t\" ALTER COLUMN \"c\" TYPE bigint USING (\"c\"::bigint)", "ALTER TABLE \"t\" ALTER COLUMN \"c\" TYPE bigint"),
+            ("ALTER TABLE t ALTER c SET DATA TYPE NUMERIC(10, 2) USING CAST((c) AS numeric(10, 2))", "ALTER TABLE t ALTER c SET DATA TYPE NUMERIC(10, 2)"),
+            ("ALTER TABLE t ALTER COLUMN type TYPE INT USING ((type))", "ALTER TABLE t ALTER COLUMN type TYPE INT"),
             // (two forms in one, and SQL Server's TOP beside a name)
             ("SELECT count(*) FILTER (x > 1) AS n FROM t TABLESAMPLE 10% LIMIT 50%", "SELECT count(*) FILTER (WHERE x > 1) AS n FROM t TABLESAMPLE 10 PERCENT LIMIT pondra_limit_percent(50)"),
             ("SELECT DISTINCT TOP (2) top.x FROM t AS top TABLESAMPLE 10%", "SELECT DISTINCT TOP (2) \"top\".x FROM t AS \"top\" TABLESAMPLE 10 PERCENT"),
@@ -297,6 +317,13 @@ mod dialect {
             assert_eq!(parse(sql), (generic(sql), Vec::new()), "{sql}");
         }
         assert!(parse("ALTER TABLE t SET TBLPROPERTIES (a. b = 1)").0.is_err(), "a key with a space in it is no dotted key");
+        // (an alias a subquery of the conflict's could mean otherwise, `excluded`, and none after AS, are left for generic to refuse)
+        for sql in [
+            "INSERT INTO t AS x VALUES (1) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(x.n) FROM u AS x)", "INSERT INTO t AS x VALUES (1) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(t.n) FROM t WHERE t.id = x.id)",
+            "INSERT INTO t AS excluded VALUES (1) ON CONFLICT (id) DO UPDATE SET n = excluded.n", "INSERT INTO t AS SELECT 1", "INSERT INTO t x VALUES (1)", "ALTER TABLE t ALTER COLUMN c TYPE INT USING length(c)",
+        ] {
+            assert!(parse(sql).0.is_err(), "{sql}");
+        }
         assert!(parse("SELECT * LIKE 'a!%' ESCAPE '!' FROM t").0.is_err(), "a star's pattern with an ESCAPE is left for generic to refuse");
         // (an error stands in the text as sent: its BY at column 49, not 56 where the written `10 PERCENT` would put it)
         let e = crate::parsed::read("SELECT x FROM t TABLESAMPLE 10% WHERE x > ORDER BY 1").unwrap_err().to_string();
@@ -321,6 +348,38 @@ mod dialect {
         }
         let deep = format!("SELECT {}x * 2{} AS v", "[".repeat(16), " FOR x IN l]".repeat(16)); // (each one's body the next)
         assert!(parse(&deep).0.is_ok(), "{deep}");
+    }
+
+    /// `x IN ((SELECT …), y)`, one inside another's first subquery: each is read once, not once for the query and again for
+    /// the list, so the time grows with the text.
+    #[test]
+    fn a_lists_first_subquery_is_read_once() {
+        let nested = |depth: usize| format!("SELECT 1 WHERE {}1{}", "1 IN ((SELECT 1 WHERE ".repeat(depth), " = 1), 2)".repeat(depth));
+        assert!(parse(&nested(4)).0.is_ok());
+        let t = std::time::Instant::now();
+        let _ = parse(&nested(24)); // (past the depth a statement may have it is refused, as fast)
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+        // (what is one subquery stays one)
+        for one in ["(SELECT 1)", "((SELECT 1))", "(SELECT 1) UNION (SELECT 2)", "(SELECT 1) ORDER BY 1 LIMIT 1"] {
+            let with = format!("SELECT 1 IN ({one}), 1 IN ((SELECT 1), 2)");
+            let text = parse(&with).0.unwrap()[0].to_string();
+            assert!(text.contains(&format!("IN ({one})")) && text.contains("IN (coalesce((SELECT 1)), 2)"), "{text}");
+        }
+        // (and what generic reads as a list is left to it)
+        for list in ["((SELECT 1) + 1) * 2, 3", "(1, 2), (3, 4)", "(1), (SELECT 2)"] {
+            assert!(parse(&format!("SELECT 1 IN ({list})")).1.is_empty(), "{list}");
+        }
+    }
+
+    /// The parentheses of an `ALTER … USING (c::type)` are taken off in time that doesn't grow with them, however many there are:
+    /// past a few the statement is refused as it stands.
+    #[test]
+    fn a_usings_parentheses_are_taken_off_a_few_at_most() {
+        let using = |n: usize| format!("ALTER TABLE t ALTER COLUMN c TYPE INT USING {}c::INT{}", "(".repeat(n), ")".repeat(n));
+        assert!(parse(&using(20)).0.is_ok());
+        let t = std::time::Instant::now();
+        assert!(parse(&using(20_000)).0.is_err());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
     }
 
     /// When both refuse, the error is the one of the parse that read further: a missing `]` after a comprehension points
@@ -607,6 +666,19 @@ mod passes {
         });
     }
 
+    /// An INSERT fires the hook that reads its alias only where it has one: a hook that fired has the text parsed once more,
+    /// and a bulk INSERT's is megabytes.
+    #[test]
+    fn an_insert_fires_the_hook_of_its_alias_only_where_it_has_one() {
+        let s = get();
+        let hook = s.all().iter().position(|p| p.name == "friendly.spelled").expect("the hook");
+        let rows = vec!["(1, 'x')"; 10_000].join(", ");
+        for table in ["t", "s.t", "\"My t\"", "TABLE t"] {
+            assert!(!s.fired(&format!("INSERT INTO {table} (id, v) VALUES {rows}")).has(hook), "{table}");
+            assert!(s.fired(&format!("INSERT INTO {table} AS x (id, v) VALUES {rows} ON CONFLICT (id) DO UPDATE SET v = x.v")).has(hook), "{table}");
+        }
+    }
+
     /// This build's passes run in the order the front ran them when each was named in `front::expand`: the refusals, the
     /// text's rewrites, then the tree passes' looks. A new pass takes a place of its own (`Passes::add`).
     #[test]
@@ -629,13 +701,13 @@ mod passes {
                 (Phase::Wants, "friendly.marked"),
                 (Phase::Wants, "friendly.aliases"),
                 (Phase::Wants, "meant.forms"),
-                (Phase::Wants, "join_using.forms"),
                 (Phase::Wants, "sort_names.forms"), // (an ORDER BY key that reads the FROM's column beside an alias of its name)
                 (Phase::Wants, "friendly.methods"), // (DuckDB's dot call, `y.upper()`)
                 (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
                 (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
                 (Phase::Wants, "agent_checks.joins"), // (an aggregate across a join, told of its fan-out: semantic S3-7)
                 (Phase::Wants, "pattern.wanted"),
+                (Phase::Wants, "using.joins"), // (a join by its columns' names: the one column is written as the side's it is)
                 (Phase::Wants, "pg_casts.placed"), // (a compared placeholder, while a value sent with it would be read written there)
                 (Phase::Wants, "pg_casts.names_a_type"),
                 (Phase::Wants, "lateral.implicit"), // (DuckDB's LATERAL without the word: a FROM's subquery reading an earlier item)
@@ -649,6 +721,7 @@ mod passes {
                 (Phase::Parse, "pattern.hoist"),
                 (Phase::Parse, "friendly.spelled"),
                 (Phase::Parse, "pattern.spelled"),
+                (Phase::Parse, "friendly.only"),
                 (Phase::Parse, "friendly.comprehension"),
                 (Phase::Parse, "friendly.lambda"),
                 (Phase::Parse, "friendly.pivot"),
@@ -662,6 +735,7 @@ mod passes {
                 (Phase::Parse, "friendly.glob"),
                 (Phase::Parse, "friendly.xor"),
                 (Phase::Parse, "friendly.exclude"),
+                (Phase::Parse, "friendly.in_subquery"),
             ]
         );
     }
@@ -769,7 +843,7 @@ mod format {
         assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "FLOAT[3] keeps its size in the lake made here at once");
         alone(&new).await?;
         alone(&old).await?;
-        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (AUTHORS, 5), "the lake made here moves on, the other stays");
+        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (ZONES, 5), "the lake made here moves on, the other stays");
         for (lake, d) in [(new, here), (old, before)] {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(d);
@@ -961,7 +1035,7 @@ mod log {
     /// A table with a FOREIGN KEY checked on writes (`on` set), as an ALTER TABLE … ADD CONSTRAINT leaves it, whose rule is `id`.
     fn linked(id: &str) -> TableMeta {
         let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
-        m.constraints.push(crate::table_record::Constraint { name: "k".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["a".into()], references: Some(("p".into(), vec!["id".into()])), full: false, enforced: false, on: Some(crate::table_record::OnViolation::Fail), id: id.into() });
+        m.constraints.push(crate::table_record::Constraint { name: "k".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["a".into()], references: Some(("p".into(), vec!["id".into()])), full: false, index: false, enforced: false, on: Some(crate::table_record::OnViolation::Fail), id: id.into() });
         m
     }
 
@@ -1334,6 +1408,12 @@ mod log {
         f.checked = true;
         assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "a leader's checked flush is not checked again here");
         assert_eq!(mark(&lake, "leader").await, Some(1));
+        // (a column that gives each row a value came while the rows were on their way: they would read NULL in it for good, 535)
+        let mut filled = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        filled.filled = Some("c1".into());
+        lake.cat.commit(vec![(table_key("f"), json(&filled))], &[]).await?;
+        assert!(matches!(s.commit(pack(&lake, &[one_row("f", "without", Some(vec![]))]).await?).await, Outcome::Acks(a) if a[0].stale), "shaped before the column came");
+        assert!(matches!(s.commit(pack(&lake, &[one_row("f", "with", Some(vec!["c1".into()]))]).await?).await, Outcome::Acks(a) if !a[0].stale), "shaped with it");
         let mut derived = one_row("t", "derived", Some(vec![]));
         derived.also = vec![("pondra$expectations".into(), RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([2])) as ArrayRef)]).unwrap())]; // (a view's rows: `views::EXPECTED`)
         // (step 0 sends a flush whose derived part no view owes back to be packed again, before step 2 looks at the rows: so

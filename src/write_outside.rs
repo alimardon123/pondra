@@ -96,7 +96,8 @@ pub async fn copy_table(lake: &Lake, ctx: &datafusion::prelude::SessionContext, 
         true => ensure!(append || overwrite, "COPY … TO {to}: a {format} table is there already: APPEND adds to it, OVERWRITE replaces its rows"),
         false => {
             ensure!(there.is_empty(), "COPY … TO {to}: the folder holds files that aren't a {format} table");
-            let columns: Vec<(String, String)> = crate::query::run_schema(ctx, df.logical_plan())?.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(&crate::answer::stored(f.data_type())))).collect(); // (the types as the query runs, not as the planner first typed them)
+            let fields = crate::zones::kept(crate::query::run_schema(ctx, df.logical_plan())?.fields().to_vec(), crate::set::clock().as_deref());
+            let columns: Vec<(String, String)> = fields.iter().map(|f| (f.name().clone(), crate::answer::type_name(&crate::answer::stored(f.data_type())))).collect(); // (the types as the query runs, not as the planner first typed them)
             let name = root.rsplit('/').next().unwrap_or("table");
             let made = (write.make)(lake, root, name, &columns, scope).await.with_context(|| format!("COPY … TO {to}"))?;
             ensure!(made, "COPY … TO {to}: another writer made a table there at the same time");
@@ -217,17 +218,22 @@ pub struct Fit {
     not_null: Vec<Option<String>>, // (a NOT NULL column's name, as SQL names it)
     table: String,
     rules: Option<Arc<crate::rules::Table>>, // (an own table's: its held types and enum labels; another engine's table has none here)
+    zone: Option<String>, // (its statement's session's, where it isn't UTC: a text for a TIMESTAMPTZ is read there, `zones::given_in`)
 }
 
 impl Fit {
     pub(crate) fn new(df: &datafusion::prelude::DataFrame, target: &[Field], cast: Vec<DataType>, not_null: Vec<Option<String>>, table: &str, rules: Option<Arc<crate::rules::Table>>) -> Result<Fit> {
         let have = df.schema().fields().len();
         ensure!(have == target.len(), "INSERT into {table}: the query gives {have} columns, the table has {} ({})", target.len(), target.iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(", "));
-        Ok(Fit { target: Arc::new(Schema::new(target.to_vec())), cast, not_null, table: table.to_string(), rules })
+        Ok(Fit { target: Arc::new(Schema::new(target.to_vec())), cast, not_null, table: table.to_string(), rules, zone: crate::set::clock() })
     }
 
     pub(crate) fn fit(&self, b: RecordBatch) -> Result<RecordBatch> {
-        let cols = b.columns().iter().zip(&self.cast).zip(self.target.fields()).map(|((c, t), f)| Ok(crate::answer::relabeled(&crate::rules::fit::strict(c, t)?, f.data_type())?)).collect::<Result<Vec<_>>>()?;
+        let cast = |c: &datafusion::arrow::array::ArrayRef, t: &DataType| match &self.zone {
+            Some(z) => crate::rules::fit::strict(&crate::zones::given_in(c, z, t)?, t),
+            None => crate::rules::fit::strict(c, t),
+        };
+        let cols = b.columns().iter().zip(&self.cast).zip(self.target.fields()).map(|((c, t), f)| Ok(crate::answer::relabeled(&cast(c, t)?, f.data_type())?)).collect::<Result<Vec<_>>>()?;
         if let Some(name) = cols.iter().zip(&self.not_null).find_map(|(c, n)| n.as_ref().filter(|_| c.null_count() > 0)) {
             return Err(crate::codes::coded("23502", format!("{}: column {name} is NOT NULL, and a row gives it no value", self.table)));
         }

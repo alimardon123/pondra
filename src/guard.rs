@@ -79,7 +79,7 @@ impl std::fmt::Display for Why {
             Why::SpreadOff => write!(f, "?spread=0"),
             Why::Params => write!(f, "typed parameters: the members are sent its text, which doesn't carry them"),
             Why::Sent => write!(f, "rows sent with the request, which only this node has"),
-            Why::ListNow => write!(f, "it reads a list read now (pondra.metrics), gathered here from every member"),
+            Why::ListNow => write!(f, "it reads a list read now (pondra.metrics), gathered here from every member, or this node's settings (pondra.settings)"),
             Why::TempTable => write!(f, "it reads a temporary table or view of this session"),
             Why::TempCall(name) => write!(f, "it calls {name}, a temporary function of this session"),
             Why::Secrets => write!(f, "the session holds temporary secrets, which only this node has"),

@@ -6,12 +6,12 @@
 //! The rows are the ones the write worked out, answered from before it lands (`wrote`), never read back after it: other writes
 //! may have changed the table by then, and an item that fails on a row (`RETURNING CAST(s AS INT)`) refuses the write whole,
 //! as Postgres refuses it. Each path that works its rows out on this node hands them over: an INSERT through the log
-//! (`write::run_listed`), a keyed table's write on its own (`txn::autocommit`) and a statement in a transaction
-//! (`txn::statement`). A change the leader would work out (an append table's UPDATE or DELETE, a MERGE or ON CONFLICT that
-//! isn't a one-row upsert of one key, a table with a UNIQUE: `write::changes`) runs as a transaction of its own instead
-//! (`txn::alone`), so its rows are worked out here, where they can be returned, and still land in one commit. A job sent
-//! again writes nothing, and its first answer's rows aren't kept, so it is refused by name (55000) rather than answered
-//! with no rows.
+//! (`write::run_listed`), a keyed table's write on its own (`txn::autocommit`), a statement in a transaction
+//! (`txn::statement`) and a temporary table's write (`temp::statement`). A change the leader would work out (an append
+//! table's UPDATE or DELETE, a MERGE or ON CONFLICT that isn't a one-row upsert of one key, a table with a UNIQUE:
+//! `write::changes`) runs as a transaction of its own instead (`txn::alone`), so its rows are worked out here, where they
+//! can be returned, and still land in one commit. A job sent again writes nothing, and its first answer's rows aren't kept,
+//! so it is refused by name (55000) rather than answered with no rows.
 
 use crate::app::App;
 use crate::write::Stmt;
@@ -21,6 +21,7 @@ use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast::{self, Expr, SelectItem, Statement};
 use serde_json::Value;
+use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
@@ -35,6 +36,8 @@ pub struct Returning {
     /// What its items may call the table: its name's last parts as written (`t`, `public.t`), and its alias.
     names: Vec<Vec<String>>,
     kind: Kind,
+    /// Does it read a table beside its own, an UPDATE's FROM or a DELETE's USING?
+    joined: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -57,7 +60,22 @@ struct Waiting {
 tokio::task_local! {
     /// The RETURNING that waits for the rows of the write being run.
     static WAITING: Arc<Waiting>;
+    /// What the client of a prepared write was told its RETURNING answers (`promised`).
+    static PROMISED: Promise;
 }
+
+/// Are the columns a RETURNING would answer those its client was told?
+pub type Promise = Arc<dyn Fn(&Schema) -> bool + Send + Sync>;
+
+/// Runs `go`, a prepared write whose client was told its RETURNING's columns: one that would answer others now (its table
+/// altered since) is refused before it writes anything.
+pub fn promised<F: Future>(told: Promise, go: F) -> impl Future<Output = F::Output> { PROMISED.scope(told, go) }
+
+/// What the client of the prepared write being run was told, if it was (`with_writes::run` asks it of a whole WITH).
+pub fn promise() -> Option<Promise> { PROMISED.try_with(Clone::clone).ok() }
+
+/// The refusal of a prepared statement whose columns changed since its client was told them, in Postgres's words.
+pub fn changed() -> anyhow::Error { crate::codes::coded("0A000", "cached plan must not change result type") }
 
 /// Does a RETURNING wait for the rows of the write being run? (An INSERT then goes through the log: `write::run_listed`.)
 pub fn asked() -> bool { WAITING.try_with(|_| ()).is_ok() }
@@ -84,6 +102,7 @@ pub fn of(sql: &str) -> Option<Returning> {
     }
     let mut statement = crate::pg_types::one(sql)?; // (read as the port's traces read it: Postgres's JSON operators too)
     let alias = |a: &Option<ast::TableAlias>| a.as_ref().map(|a| vec![crate::text::ident(&a.name)]);
+    let joined = matches!(&statement, Statement::Update(ast::Update { from: Some(_), .. }) | Statement::Delete(ast::Delete { using: Some(_), .. }));
     let (kind, items, name, alias) = match &mut statement {
         Statement::Insert(i) => {
             let ast::TableObject::TableName(n) = &i.table else { return None };
@@ -104,7 +123,7 @@ pub fn of(sql: &str) -> Option<Returning> {
     let parts: Vec<String> = crate::text::object(&name).split('.').map(String::from).collect();
     let mut names: Vec<Vec<String>> = (0..parts.len()).map(|i| parts[i..].to_vec()).collect();
     names.extend(alias);
-    Some(Returning { write: crate::text::sql(&statement), items, names, kind })
+    Some(Returning { write: crate::text::sql(&statement), items, names, kind, joined })
 }
 
 impl Returning {
@@ -166,14 +185,22 @@ pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Princi
     crate::rights::may_write(by, &stmt)?;
     let (table, shown) = target(app, r, &stmt).await?;
     let items = r.items();
-    answer(app, &items, RecordBatch::new_empty(shown.clone()), &by.scope).await?; // (a wrong item refuses the write, as Postgres refuses it)
-    crate::rights::may_via(by, crate::rights::Action::SelectAll, crate::rights::Object::Table(&table), crate::rights::Via::Sql)?; // (RETURNING reads the rows it wrote: SELECT on every column, as Postgres asks; as SQL's own write, which MAX_ROWS doesn't refuse as a stream: `rights::uncut`)
+    let empty = answer(app, &items, RecordBatch::new_empty(shown.clone()), &by.scope).await?; // (a wrong item refuses the write, as Postgres refuses it)
+    if PROMISED.try_with(|told| !told(&empty.schema())).unwrap_or(false) {
+        return Err(changed());
+    }
+    // (RETURNING reads the rows it wrote: SELECT on every column, as Postgres asks; as SQL's own write, which MAX_ROWS doesn't
+    // refuse as a stream: `rights::uncut`. A session's own table is its session's to read)
+    if !crate::temp::own(&stmt) {
+        crate::rights::may_via(by, crate::rights::Action::SelectAll, crate::rights::Object::Table(&table), crate::rights::Via::Sql)?;
+    }
     let waiting = Arc::new(Waiting { app: app.clone(), items, shown, scope: by.scope.clone(), kind: r.kind, answer: Mutex::new(None) });
     let out = WAITING.scope(waiting.clone(), write(app, r, &table, stmt, job.clone(), files, by)).await?;
     if out["duplicate"] == true {
         // A job sent again writes nothing, and its first answer's rows aren't kept: no rows would read as nothing written.
         return Err(crate::codes::coded("55000", format!("{} … RETURNING with job {} {EARLIER}: its rows went with that answer and aren't kept, so read them with a SELECT", r.word(), job.unwrap_or_default())));
     }
+    crate::landing::ended(); // (its rows are all that is left: "canceled" would be said of a write that is in, however long its client takes to read them; nothing where a transaction holds it)
     let answered = waiting.answer.lock().unwrap().take();
     answered.with_context(|| format!("{} into {table} landed, but its rows weren't handed to its RETURNING: read them with a SELECT", r.word()))
 }
@@ -199,42 +226,52 @@ fn parsed(r: &Returning) -> Result<Stmt> {
 /// `locks::Wide`), as a transaction of its own (`txn::alone`).
 async fn write(app: &App, r: &Returning, table: &str, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let leaders = match &stmt {
+        s if crate::temp::own(s) => None, // (its session's own: worked out and kept here, `temp::statement`)
         Stmt::InsertInto(t, ..) => crate::write::changes(&app.lake, &Stmt::Insert(t.clone(), String::new()), &by.scope).await?, // (its columns don't decide it)
         s => crate::write::changes(&app.lake, s, &by.scope).await?,
     };
-    if leaders.is_none() || crate::txn::open() {
-        match crate::write::on_node_as(app, stmt, job.clone(), files, by).await {
-            Err(e) if e.is::<crate::locks::Wide>() => {} // (more rows than row locks are taken for: the leader's too)
-            out => return out,
-        }
+    // (sent with others and no BEGIN, whose transaction doesn't hold such a change: `write::together`)
+    if leaders.is_some() {
+        crate::txn::apart(app).await?;
     }
+    let stmt = match leaders.is_none() || crate::txn::open() {
+        true => match crate::write::on_node_as(app, stmt, job.clone(), files, by).await {
+            Err(e) if e.is::<crate::locks::Wide>() => parsed(r)?, // (more rows than row locks are taken for: the leader's too)
+            out => return out,
+        },
+        false => stmt,
+    };
     if let Some(j) = &job {
         if crate::txn::committed(&app.lake, j, table).await? {
             return Ok(serde_json::json!({"duplicate": true})); // (asked first: run again, a row it wrote may refuse it, a key it holds)
         }
     }
-    crate::txn::alone(app, &r.write, job, files, by).await
+    crate::txn::alone(app, &r.write, stmt, job, files, by).await
 }
 
 /// The table a write changes, as the lake names it, and its columns as RETURNING sees them: as SQL names them, with no
 /// system columns and no `_deleted`, as `*` reads them. What it can't answer for is refused by name.
 async fn target(app: &App, r: &Returning, stmt: &Stmt) -> Result<(String, SchemaRef)> {
     let table = stmt.table();
-    let refused = |what: &str| crate::codes::coded("0A000", format!("{} … RETURNING into {table}, {what}, isn't supported yet: read its rows with a SELECT after the write", r.word()));
+    if r.joined && r.items.iter().any(|i| matches!(i, SelectItem::Wildcard(_))) {
+        // (Postgres's `*` is both tables' columns, and the rows a write hands over (`wrote`) are its own table's alone)
+        return Err(crate::codes::coded("0A000", format!("{} … RETURNING * answers the other table's columns too, which isn't supported yet: write RETURNING {table}.* for {table}'s own", r.word())));
+    }
+    // (SQL's order)
+    let shown = |meta: &crate::store::TableMeta| -> Result<SchemaRef> { Ok(Arc::new(Schema::new(meta.sql_schema()?.fields().iter().filter(|f| f.name().as_str() != "_deleted").cloned().collect::<Vec<_>>()))) };
     if crate::temp::own(stmt) {
-        return Err(refused("a temporary table"));
+        let own = crate::temp::listed().0.into_iter().find(|(name, _)| *name == table).with_context(|| format!("no temporary table {table}"))?;
+        return Ok((table, shown(&own.1)?));
     }
     let (other, name) = crate::ddl::resolve(&app.lake, &table).await?;
     if other.is_some() {
-        return Err(refused("another database's table"));
+        return Err(crate::codes::coded("0A000", format!("{} … RETURNING into {table}, another database's table, isn't supported yet: read its rows with a SELECT after the write", r.word())));
     }
-    let Some(meta) = app.lake.cat.meta(&crate::store::table_key(&name)).await? else {
+    let Some(meta) = crate::write::entry_as_read(&app.lake, None, &name).await? else { // (one its transaction made too)
         return Err(crate::codes::coded("42P01", format!("no table {table} (RETURNING answers for this database's own tables)")));
     };
-    let fields: Vec<_> = meta.sql_schema()?.fields().iter().filter(|f| f.name().as_str() != "_deleted").cloned().collect(); // (SQL's order)
-    Ok((name, Arc::new(Schema::new(fields))))
+    Ok((name, shown(&meta)?))
 }
-
 
 /// `rows` as the items ask. Columns and `*` are picked from them; anything else is a query over them, run here and never
 /// remembered (`query::SENT`, beside the tables the request sent).

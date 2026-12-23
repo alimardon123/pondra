@@ -1005,6 +1005,7 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
     if c.query.is_some() {
         return Ok(vec![]); // (CREATE TABLE … AS: made once, from its query)
     }
+    let owing = |n: &str| c.columns.iter().find(|x| crate::text::ident(&x.name) == n && crate::rules::alter::fills_existing(x));
     let spec: Value = serde_json::from_str(&crate::write::create_spec(&c, lake, false, scope).await?)?;
     let pairs = |v: &Value| -> Vec<(String, String)> { serde_json::from_value(v.clone()).unwrap_or_default() };
     let (columns, opts) = match spec.is_array() {
@@ -1052,11 +1053,18 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
         }
     }
     for (c, _, written) in &declared[have.len()..] {
-        sql.push(format!("ALTER TABLE {} ADD COLUMN {} {written}", quoted(&d.name), ident(c)));
+        // (one that is NOT NULL, has a DEFAULT or counts, as the project says it: the rows there get its value, ADR-090)
+        let said = owing(c).map_or_else(|| format!("{} {written}", ident(c)), |x| x.to_string());
+        sql.push(format!("ALTER TABLE {} ADD COLUMN {said}", quoted(&d.name)));
     }
     let list = |v: &Value| -> Vec<String> { serde_json::from_value(v.clone()).unwrap_or_default() };
     let key: Vec<String> = list(&opts["key"]);
     ensure!(key == m.key, "its key is ({}) here and ({}) in the project: another key is another table (make it, and move the rows in a migration)", m.key.join(", "), key.join(", "));
+    // (by what it is called: `t_pkey` written out, as pg_dump and Prisma do, is the name a key given none has)
+    let called = m.key_called(&d.name);
+    if let Some(named) = opts["key_name"].as_str().filter(|n| *n != called) {
+        sql.push(format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", quoted(&d.name), ident(&called), ident(named)));
+    }
     let partition = opts["partition_by"].as_str().map(|p| crate::partition::renamed(p, |c| c.to_string())).filter(|p| !p.is_empty());
     let merge: BTreeMap<String, String> = serde_json::from_value(opts["merge"].clone()).unwrap_or_default();
     ensure!(merge == m.merge, "its merge functions can't change in place");
@@ -1657,6 +1665,48 @@ mod tests {
             assert_eq!(m.partition.as_deref(), Some("Region, month(order), bucket(2, id)"));
             let d = Declared { kind: Kind::named("table"), name: "p".into(), sql: sql.into(), file: String::new(), print: String::new() };
             assert_eq!(table_change(&lake, &d, &m, &scope).await.unwrap(), Vec::<String>::new());
+        }
+        .await
+    }
+
+    /// A key's name is compared as it is called: `k_pkey` written out changes nothing of a key that was given no name (a
+    /// rename to its own name is refused, on every apply), and another name is one RENAME CONSTRAINT.
+    #[tokio::test]
+    async fn a_keys_default_name_written_out_applies_as_no_change() {
+        async {
+            let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+            let scope = crate::rights::Scope::everything();
+            let made = "CREATE TABLE k (id bigint PRIMARY KEY, v text)";
+            let Some(crate::write::Stmt::Create(c)) = crate::write::parse(made) else { panic!("{made}") };
+            crate::write::create_table(&lake, "k", &crate::write::create_spec(&c, &lake, false, &scope).await.unwrap()).await.unwrap();
+            let m: TableMeta = lake.cat.get(&crate::store::table_key("k")).await.unwrap().expect("its entry");
+            for (name, changes) in [("k_pkey", vec![]), ("mine", vec!["ALTER TABLE k RENAME CONSTRAINT k_pkey TO mine".to_string()])] {
+                let sql = format!("CREATE TABLE k (id bigint, v text, CONSTRAINT {name} PRIMARY KEY (id))");
+                let d = Declared { kind: Kind::named("table"), name: "k".into(), sql, file: String::new(), print: String::new() };
+                assert_eq!(table_change(&lake, &d, &m, &scope).await.unwrap(), changes, "{name}");
+            }
+        }
+        .await
+    }
+
+    /// A column a project adds keeps what it says of it, its NOT NULL, its DEFAULT and its identity (they were left out, and the
+    /// next apply was refused, its DEFAULTs differing); and once added so, an apply has nothing to change.
+    #[tokio::test]
+    async fn an_added_column_keeps_what_the_project_says_of_it() {
+        async {
+            let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+            let scope = crate::rights::Scope::everything();
+            let sql = "CREATE TABLE t (a INT)";
+            let Some(crate::write::Stmt::Create(c)) = crate::write::parse(sql) else { panic!("{sql}") };
+            crate::write::create_table(&lake, "t", &crate::write::create_spec(&c, &lake, false, &scope).await.unwrap()).await.unwrap();
+            let mut m: TableMeta = lake.cat.get(&crate::store::table_key("t")).await.unwrap().expect("its entry");
+            let declared = |sql: &str| Declared { kind: Kind::named("table"), name: "t".into(), sql: sql.into(), file: String::new(), print: String::new() };
+            let steps = table_change(&lake, &declared("CREATE TABLE t (a INT, b BIGINT, c INT NOT NULL DEFAULT 0, d SERIAL)"), &m, &scope).await.unwrap();
+            let added: Vec<&str> = steps.iter().map(|s| s.split_once(" ADD COLUMN ").expect("a column added").1).collect();
+            assert_eq!(added, ["b bigint", "c INT NOT NULL DEFAULT 0", "d SERIAL"]);
+            let c = crate::ddl::Filled { column: "c".into(), sql_type: "INT".into(), not_null: true, default: Some("0".into()), place: None, id: "c1".into() };
+            crate::defaults::column_filled(&lake, "t", &mut m, &c).await.unwrap();
+            assert_eq!(table_change(&lake, &declared("CREATE TABLE t (a INT, c INT NOT NULL DEFAULT 0)"), &m, &scope).await.unwrap(), Vec::<String>::new());
         }
         .await
     }

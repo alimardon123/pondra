@@ -23,8 +23,10 @@ Postgres takes `abs(NULL)` as a DOUBLE (its numeric kind's preferred type, as Po
 whole division over one meant 0.40 to one and 0 to the other (12-20's closing run). Some queries order by all their output columns by
 position with a LIMIT, so their first rows are one bag whatever the ties. One query in six is a set operation of two
 (UNION, INTERSECT or EXCEPT, ALL or not), drawn apart from the rest so a seed's other queries stay as they were, and
-it has no ORDER BY. One in ten reads a table of its own (`Nested`: lists, structs, doubles with both zeros) by a join on
-those, a `min` beside a `max`, or a struct's field over a UNION ALL. A disagreement is kept with its query and both answers.
+it has no ORDER BY. Now and then a boolean or a date is one a bare text gives (`untyped`). One in ten reads a table of its
+own (`Nested`: lists, structs, doubles with both zeros) by a join on those, a `min` beside a `max`, or a struct's field over a
+UNION ALL; one in twelve of the rest joins tables of its own by their columns' names (`Named`: USING, NATURAL). A disagreement
+is kept with its query and both answers.
 """
 import argparse, datetime, decimal, io, json, os, random, re, sys, time
 
@@ -42,25 +44,26 @@ KNOWN = [
 
 TYPES = {"i": "INT", "b": "BIGINT", "d": "DECIMAL(10,2)", "f": "DOUBLE", "s": "VARCHAR", "t": "BOOLEAN", "dt": "DATE"}
 WORDS = ["a", "b", "ab", "ba", "", "abc", "Z", "zz"]
-DIV, NULLS = "⁄DIV⁄", "⁄NULLS⁄"  # (markers the generator writes: a whole-number `/`, and a sort key's NULLS placement)
+DIV, NULLS, ONLY, ROW = "⁄DIV⁄", "⁄NULLS⁄", "⁄ONLY⁄", "⁄ROW⁄"  # (markers the generator writes: a whole-number `/`, a sort key's NULLS placement, an `ONLY` before a table, its row's id)
 
 
 def render(sql, engine):
-    """A query's text for an engine: Pondra's (`/` between whole numbers, its NULLS defaults) or DuckDB's (`//`, NULLS written out)."""
+    """A query's text for an engine: Pondra's (`/` between whole numbers, its NULLS defaults, `_row_id`) or DuckDB's (`//`, NULLS written out, no ONLY, `rowid`)."""
     if engine == "duckdb":
-        sql = sql.replace(f" {DIV} ", " // ")
+        sql = sql.replace(f" {DIV} ", " // ").replace(f"{ONLY} ", "").replace(ROW, "rowid")
         return re.sub(rf"(ASC|DESC) {NULLS}", lambda m: f"{m[1]} NULLS {'LAST' if m[1] == 'ASC' else 'FIRST'}", sql)
-    return sql.replace(f" {DIV} ", " / ").replace(f" {NULLS}", "")
+    return sql.replace(f" {DIV} ", " / ").replace(f" {NULLS}", "").replace(ONLY, "ONLY").replace(ROW, "_row_id")
 
 
 class Gen:
     def __init__(self, rnd, extra, wide=None):
         self.r = rnd
         self.x = extra  # (its own draws, for the division and ORDER BY choices: the main stream's draws stay as they were)
+        self.o = extra and random.Random(repr(extra.getstate()))  # (likewise, for ONLY; a generator with tables of its own has neither)
         self.w = wide  # (its own draws too, for grouping sets, RIGHT and FULL joins, and tables cut by a key)
 
-    def literal(self, kind):
-        r = self.r
+    def literal(self, kind, r=None):
+        r = r or self.r
         if r.random() < 0.15:
             return "NULL"
         return {"i": lambda: str(r.randint(-5, 5)), "b": lambda: str(r.choice([r.randint(-5, 5), r.randint(-10**12, 10**12)])),
@@ -69,16 +72,26 @@ class Gen:
                 "dt": lambda: f"DATE '2026-0{r.randint(1, 9)}-{r.randint(10, 28)}'"}[kind]()
 
     def tables(self):
-        """Two or three tables: their columns, and the SQL that makes them."""
+        """Two or three tables: their columns, and the SQL that makes them. One in three gets its last column by an ALTER with a
+        DEFAULT, which the rows there take (ADR-090)."""
         out, sql = {}, []
         for n in range(self.r.randint(2, 3)):
             cols = [(f"c{i}", self.r.choice(list(TYPES))) for i in range(self.r.randint(3, 6))]
             name = f"t{n}"
             out[name] = cols
-            sql.append(f"CREATE TABLE {name} ({', '.join(f'{c} {TYPES[k]}' for c, k in cols)})")
-            rows = [f"({', '.join(self.literal(k) for _, k in cols)})" for _ in range(self.r.randint(0, 60))]
-            for i in range(0, len(rows), 30):
-                sql.append(f"INSERT INTO {name} VALUES {', '.join(rows[i:i + 30])}")
+            rows = [[self.literal(k) for _, k in cols] for _ in range(self.r.randint(0, 60))]
+            x = random.Random(repr(rows))  # (its own draws: a seed's queries stay as they were)
+            before = x.randint(0, len(rows)) if x.random() < 1 / 3 else None  # (the rows there when the ALTER comes)
+            first = cols if before is None else cols[:-1]
+            sql.append(f"CREATE TABLE {name} ({', '.join(f'{c} {TYPES[k]}' for c, k in first)})")
+            def insert(rows):
+                for i in range(0, len(rows), 30):
+                    sql.append(f"INSERT INTO {name} VALUES {', '.join('(' + ', '.join(row) + ')' for row in rows[i:i + 30])}")
+            insert([row[:len(first)] for row in rows[:before]])
+            if before is not None:
+                c, k = cols[-1]
+                sql.append(f"ALTER TABLE {name} ADD COLUMN {c} {TYPES[k]} DEFAULT {self.literal(k, x)}")
+                insert(rows[before:])
         return out, sql
 
     def expr(self, cols, kind, depth=0):
@@ -98,9 +111,17 @@ class Gen:
         if kind == "s":
             a, b = self.expr(cols, "s", depth + 1), self.expr(cols, "s", depth + 1)
             return r.choice([f"({a} || {b})", f"upper({a})", f"lower({a})", f"COALESCE({a}, {b})", f"CASE WHEN {self.pred(cols, depth + 1)} THEN {a} ELSE {b} END"])
+        pick = self.pred(cols, depth + 1) if kind == "t" else f"COALESCE({self.expr(cols, kind, depth + 1)}, {self.literal(kind)})"
+        return self.untyped(kind) if self.x.random() < 0.08 else pick
+
+    def untyped(self, kind):
+        """A boolean or a date that a text of no type yet gives, which its place gives its own (`untyped.rs`): a VALUES' column, a
+        CASE, a FROM's function. (Not a UNION's branch, which DuckDB keeps a text.)"""
+        x, day = self.x, f"2026-0{self.x.randint(1, 9)}-{self.x.randint(10, 28)}"
         if kind == "t":
-            return self.pred(cols, depth + 1)
-        return f"COALESCE({self.expr(cols, kind, depth + 1)}, {self.literal(kind)})"
+            return x.choice(["(SELECT max(v) FROM (VALUES (FALSE), ('t')) AS u(v))", f"(CASE WHEN DATE '{day}' > DATE '2026-05-15' THEN TRUE ELSE 'f' END)"])
+        return x.choice([f"(SELECT max(v) FROM (VALUES (DATE '2026-05-15'), ('{day}')) AS u(v))",
+                         f"(SELECT CAST(max(g) AS DATE) FROM generate_series('2026-01-01 00:00'::TIMESTAMP, '{day}', '1 day') AS u(g))"])
 
     def pred(self, cols, depth=0):
         r = self.r
@@ -143,7 +164,8 @@ class Gen:
         r = self.r
         names = r.sample(list(tables), r.randint(1, min(2, len(tables))))
         cols = [(f"{n}.{c}", k) for n in names for c, k in tables[n]]
-        src = names[0]
+        only = lambda name: f"{ONLY} {name}" if self.o.random() < 0.1 else name  # (Postgres's: the table itself)
+        src = only(names[0])
         if len(names) == 2:
             a, b = names
             ka = {k for _, k in tables[a]} & {k for _, k in tables[b]}
@@ -151,9 +173,9 @@ class Gen:
                 k = r.choice(sorted(ka))
                 ca, cb = r.choice([c for c, x in tables[a] if x == k]), r.choice([c for c, x in tables[b] if x == k])
                 how = r.choice(["JOIN", "LEFT JOIN"])
-                src = f"{a} {self.w.choice([how, how, 'RIGHT JOIN', 'FULL JOIN'])} {b} ON {a}.{ca} = {b}.{cb}"
+                src = f"{src} {self.w.choice([how, how, 'RIGHT JOIN', 'FULL JOIN'])} {only(b)} ON {a}.{ca} = {b}.{cb}"
             else:
-                src = f"{a} CROSS JOIN {b}"
+                src = f"{src} CROSS JOIN {only(b)}"
         if r.random() < 0.4:
             # grouped
             keys = r.sample(cols, r.randint(1, min(2, len(cols))))
@@ -229,6 +251,57 @@ class Nested(Gen):
         return f"SELECT q.s['a'] AS a, q.x, q.s['b'] AS b FROM (SELECT * FROM n WHERE {self.where()} UNION ALL SELECT * FROM n) q{outside}"
 
 
+class Named(Gen):
+    """One query in twelve a join of two to four tables by their columns' names (`using.rs`): USING or NATURAL, INNER, LEFT, RIGHT
+    or FULL, the key an INT, a BIGINT or a DECIMAL, two of the tables of one name in two schemas. The one column of the name is read
+    in each clause, in a `*`, a subquery or a CTE around the join, beside a function with no alias, and beside each side's own `t.k`
+    and row id. (A `*` is read by its columns' names: DuckDB puts the one column elsewhere in it. So is every answer's column.)"""
+
+    TABLES = {"ja": ("k INT", "a INT"), "jb": ("k DECIMAL(10,2)", "b INT"), "jc": ("k BIGINT", "m INT", "c INT"), "s1.jt": ("k INT", "m INT", "d INT"), "s2.jt": ("k INT", "e INT")}
+
+    def table(self):
+        few = lambda col: self.r.choice(["NULL", "0", "1", "2", "3", "4", "5"] + ["1.50", "2.50"] * ("DECIMAL" in col))
+        made = ["CREATE SCHEMA s1", "CREATE SCHEMA s2"]
+        for t, cols in self.TABLES.items():
+            rows = ", ".join(f"({', '.join(map(few, cols))})" for _ in range(self.r.randint(3, 9)))
+            made += [f"CREATE TABLE {t} ({', '.join(cols)})", f"INSERT INTO {t} VALUES {rows}"]
+        return made
+
+    def source(self):
+        """A FROM, its tables, and the names it has once, the first of them one a join shares."""
+        r = self.r
+        tables = r.sample(list(self.TABLES), r.choice([2, 2, 3, 4]))
+        have = {t: [c.split()[0] for c in self.TABLES[t]] for t in tables}
+        src, names = tables[0], have[tables[0]]
+        for t in tables[1:]:
+            both, how = [c for c in names if c in have[t]], r.choice(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"])
+            keys = r.choice([both, ["k"]])
+            src = f"{src} NATURAL {how} {t}" if keys == both and r.random() < 0.6 else f"{src} {how} {t} USING ({', '.join(keys)})"
+            names = keys + [c for c in names if c not in keys] + [c for c in have[t] if c not in keys]
+        return src, tables, [c for c in names if names.count(c) == 1]
+
+    def one(self):
+        """A query, or None: another generator's turn."""
+        r = self.r
+        if r.random() >= 1 / 12:
+            return None
+        src, tables, names = self.source()
+        src += r.choice(["", "", " CROSS JOIN generate_series(1, 2)", " CROSS JOIN unnest(ARRAY[7])", " CROSS JOIN LATERAL (SELECT k + 1 AS v) w"])
+        other, n = r.choice(names[1:]), r.randint(0, 4)
+        where = r.choice(["", f" WHERE k > {n}", " WHERE k IS NOT NULL", f" WHERE k IS NULL OR {other} < {n}", f" WHERE k IN ({n}, 2.5)", " WHERE EXISTS (SELECT 1 FROM (SELECT b AS o FROM jb) i WHERE o = k)"])
+        listed, whole = ", ".join(names), next((f"{t}.*" for t in tables if "." not in t), f"{tables[0]}.k")  # (DuckDB reads no `s1.jt.*`)
+        return r.choice([
+            f"SELECT {listed}, k + 1 AS p, COALESCE(k, -1) AS q FROM {src}{where}",
+            f"SELECT k, {', '.join(f'{t}.k AS k{i}, {t}.{ROW} IS NULL AS r{i}' for i, t in enumerate(tables))} FROM {src}{where}",
+            f"SELECT {listed} FROM (SELECT * FROM {src}{where}) q",
+            f"WITH q AS (SELECT * FROM {src}{where}), z AS (SELECT * FROM (SELECT * FROM q) y) SELECT z.k, count(z.{other}) AS n FROM z LEFT JOIN jb ON z.k = jb.k GROUP BY z.k",
+            f"SELECT k, count(*) AS n, max({other}) AS h FROM {src}{where} GROUP BY k HAVING count(*) > {r.randint(0, 1)}",
+            f"SELECT k + 1 AS p, row_number() OVER (PARTITION BY k ORDER BY {other}) AS n FROM {src}{where}",
+            f"SELECT k * 2 AS p FROM {src}{where} ORDER BY k {r.choice(['ASC', 'DESC'])} NULLS LAST LIMIT {r.randint(1, 4)}",
+            f"SELECT DISTINCT ON (k) k, {other} FROM {src}{where} ORDER BY k NULLS LAST, {other} NULLS LAST",
+            f"SELECT {whole}, k AS key FROM {src}{where}"])
+
+
 def value(v):
     if isinstance(v, (decimal.Decimal, float, int)) and not isinstance(v, bool):
         return round(float(v), 6)
@@ -250,21 +323,24 @@ def pondra(port, sql, spread=False):
 def main():
     rnd = random.Random(A.seed)
     g = Gen(rnd, random.Random(f"extra {A.seed}"), random.Random(f"wide {A.seed}"))
-    nested = Nested(random.Random(f"nested {A.seed}"), None)  # (its own draws, as `Sets`' below)
+    apart = {"nested": Nested(random.Random(f"nested {A.seed}"), None), "named": Named(random.Random(f"named {A.seed}"), None)}  # (each its own draws, as `Sets`' below)
+    def own():
+        """A query of a generator that has tables of its own, and that generator's name; or none, when it's another's turn."""
+        return next(((sql, kind) for kind, gen in apart.items() if (sql := gen.one()) is not None), (None, None))
     if A.texts:  # (the queries' texts alone, a JSON string a line: `parsed::tests::random_queries_print_as_they_mean`)
         made = 0
         while made < A.texts:
             tables, _ = g.tables()
             for _ in range(min(A.every, A.texts - made)):
                 head, tail, cols = g.query(tables)
-                sql = render(head + (f" WHERE {g.pred(cols)}" if rnd.random() < 0.5 else "") + tail, "pondra")
-                print(json.dumps(nested.one() or sql))
+                sql = head + (f" WHERE {g.pred(cols)}" if rnd.random() < 0.5 else "") + tail
+                print(json.dumps(render(own()[0] or sql, "pondra")))
                 made += 1
         return 0
     import duckdb
     harness.A = argparse.Namespace(s3=False, keep=False, port=A.port)
     sets = Sets(random.Random(f"sets {A.seed}"), random.Random(f"extra sets {A.seed}"))  # (its own draws: each seed's other queries are as they were)
-    stats = {"queries": 0, "sets": 0, "nested": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
+    stats = {"queries": 0, "sets": 0, "nested": 0, "named": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
     for k in KNOWN:  # (each entry whole: an id, a matcher that compiles, its evidence, a real date)
         assert {"id", "match", "evidence", "expires"} <= k.keys() and k["evidence"], k
         re.compile(k["match"]), datetime.date.fromisoformat(k["expires"])
@@ -282,7 +358,7 @@ def main():
                 while len(harness.call(A.port, "GET", "/stats").get("nodes", ())) < A.nodes:
                     time.sleep(0.1)
             tables, made = g.tables()
-            made += nested.table()
+            made += [s for gen in apart.values() for s in gen.table()]
             for s in made:
                 duck.execute(s)
             made = list(g.by_key(tables, made))
@@ -298,9 +374,10 @@ def main():
                 if op is not None:  # (a set operation: the query, then the same one with another WHERE)
                     sql = f"({sql}) {op} ({head} WHERE {sets.pred(cols)}{tail})"
                     stats["sets"] += 1
-                if (own := nested.one()) is not None:
-                    sql = own
-                    stats["nested"] += 1
+                apart_sql, kind = own()
+                if kind:
+                    sql = apart_sql
+                    stats[kind] += 1
                 stats["queries"] += 1
                 try:
                     theirs = duck.execute(render(sql, "duckdb")).fetchall()
@@ -339,7 +416,7 @@ def main():
                         continue
                     if bag(spread) != bag(mine):
                         found.append({"kind": "wrong", "tables": made, "oracle": "three nodes", "sql": render(sql, "pondra"), "one": str(bag(mine)[:5])[:400], "three": str(bag(spread)[:5])[:400]})
-                if not tail and "DISTINCT" not in head and not sql.startswith("(") and own is None:  # (ternary logic partitioning: a plain query's rows, split three ways)
+                if not tail and "DISTINCT" not in head and not sql.startswith("(") and kind is None:  # (ternary logic partitioning: a plain query's rows, split three ways)
                     p = g.pred(cols)
                     glue = " AND " if where else " WHERE "
                     try:

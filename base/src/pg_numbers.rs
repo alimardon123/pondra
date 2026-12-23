@@ -3,7 +3,8 @@
 //! zero of a `9`), or `#` when the number is too wide; a sign goes into the blank before the first digit, or into the sign
 //! slot before the number. A number stays its decimal text, so no integer or DECIMAL goes through an f64; a DOUBLE or REAL
 //! is formatted by printf's rules, as Postgres formats it. `to_number` reads what the text has, at the template's
-//! places (`Reading`); the digits after the point that the template has no room for are cut.
+//! places (`Reading`); the digits after the point that the template has no room for are cut. And whether a float's text is past
+//! its type's range (`past_range`).
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal256Array, Float32Array, Float64Array, StringBuilder};
 use datafusion::arrow::array::Decimal128Builder;
 use datafusion::arrow::compute::cast;
@@ -1012,6 +1013,13 @@ fn read(t: &Template, text: &str) -> Res<i128> {
 /// The scale of a `to_number` answer: the digits after the point, or after the `V` (0 when it has neither).
 fn number_scale(t: &Template) -> usize { if t.shift > 0 { t.shift } else { t.frac_cells } }
 
+/// Is `text`, which Rust reads as `read`, a number past the range of the float type it was read as (`1e400` and `1e-400` of a
+/// DOUBLE, `1e40` of a REAL), which Postgres refuses (22003)? An infinity its text doesn't name, or a zero it isn't.
+pub fn past_range(text: &str, read: f64) -> bool {
+    let digit = |s: &str, least: u8| s.bytes().any(|b| (least..=b'9').contains(&b));
+    read.is_infinite() && digit(text, b'0') || read == 0.0 && digit(text.split(['e', 'E']).next().unwrap_or_default(), b'1')
+}
+
 /// `to_number`'s scale, from the template as the planner sees it: a literal, which the answer's type takes its scale from.
 pub fn to_number() -> ScalarUDF { ScalarUDF::new_from_impl(ToNumber { signature: Signature::any(2, Volatility::Immutable) }) }
 
@@ -1103,6 +1111,14 @@ mod tests {
             "real" => Arc::new(Float32Array::from(vec![value.parse::<f32>().ok()?])),
             _ => return None,
         })
+    }
+
+    #[test]
+    fn a_floats_text_past_its_range_is_told_from_an_infinity_and_a_zero() {
+        for (text, past) in [("1e400", true), ("-1E+400", true), ("1e-400", true), ("0.0001e-330", true), ("0", false), ("-0.0", false), ("0e400", false), (" .0 ", false), ("inf", false), ("-Infinity", false), ("NaN", false), ("4.9e-324", false), ("1e308", false)] {
+            assert_eq!(past_range(text, text.trim().parse().unwrap()), past, "{text}");
+        }
+        assert!(past_range("1e40", f64::from("1e40".parse::<f32>().unwrap())) && !past_range("1e-45", f64::from("1e-45".parse::<f32>().unwrap())));
     }
 
     /// Our answer to one `to_char` case: its text, or the SQLSTATE and words of its error.

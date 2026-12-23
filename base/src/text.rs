@@ -39,6 +39,10 @@ pub fn sql_name(name: &str) -> String {
     name.split('.').map(quoted).collect::<Vec<_>>().join(".")
 }
 
+/// A name as a text names it (`nextval('sales."Order_id_seq"')`, read back by `object_of`): a part quoted only where SQL would read
+/// it otherwise.
+pub fn name_text(name: &str) -> String { name.split('.').map(|p| if plain(p) { p.to_string() } else { quoted(p) }).collect::<Vec<_>>().join(".") }
+
 /// The table a staged name (`sys::staged`: a replace's `t$new-…`, a transaction's CREATE TABLE … AS) is for, if the name is one.
 pub fn staged_for(name: &str) -> Option<&str> {
     let (table, h) = name.rsplit_once("$new-")?;
@@ -167,7 +171,10 @@ pub fn closing(s: &str) -> Option<usize> {
 /// The first `n` words of `sql` past its leading comments, upper-cased, with a `;` at its end taken off: the words
 /// `control` reads, so a word is whole (`merged` is not `MERGE`).
 pub fn first_words(sql: &str, n: usize) -> Vec<String> {
-    first_word(sql).trim_end_matches(';').split_whitespace().take(n).map(|w| w.to_uppercase()).collect()
+    let upper = |w: &str| if w.is_ascii() { w.to_ascii_uppercase() } else { w.to_uppercase() }; // (each statement's are asked for a few times)
+    let mut words = Vec::with_capacity(n.min(8));
+    words.extend(first_word(sql).trim_end_matches(';').split_whitespace().take(n).map(upper));
+    words
 }
 
 /// Whether `words` begin with `pattern`'s words (`first_words` gives them upper-cased, as a pattern is written).
@@ -184,6 +191,30 @@ fn to_point(words: &[String]) -> bool {
     at(1) == Some("TO") || (matches!(at(1), Some("WORK" | "TRANSACTION")) && at(2) == Some("TO"))
 }
 
+/// Does a COMMIT or a ROLLBACK say, past its first word, `AND CHAIN`, which begins the next transaction at once (true), or
+/// `AND NO CHAIN`, which is as it says neither (false)? None where it says another thing.
+fn chains(sql: &str) -> Option<bool> {
+    let words = bare_words(sql, 6);
+    let said: Vec<&str> = words.iter().skip(1).map(String::as_str).skip_while(|w| ["WORK", "TRANSACTION"].contains(w)).collect();
+    match said[..] {
+        ["AND", "CHAIN"] => Some(true),
+        ["AND", "NO", "CHAIN"] => Some(false),
+        _ => None,
+    }
+}
+
+/// `first_words`, past the comments between them and after them too (`COMMIT -- done`).
+fn bare_words(sql: &str, n: usize) -> Vec<String> {
+    let mut rest = first_word(sql).trim_end_matches(';');
+    let mut words = vec![];
+    while words.len() < n && !rest.is_empty() {
+        let (word, after) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+        words.push(word.to_uppercase());
+        rest = first_word(after);
+    }
+    words
+}
+
 /// Is a BEGIN's or COMMIT's first words SQL Server's `TRAN` (or `TRANSACTION` with a name after it)? (`words` holds at most three.)
 fn tsql_tran(words: &[String]) -> bool {
     match words.get(1).map(String::as_str) {
@@ -193,13 +224,18 @@ fn tsql_tran(words: &[String]) -> bool {
     }
 }
 
-/// `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, and the savepoint words: which, if `sql` is one.
-/// (`SET TRANSACTION` is `set.rs`'s.)
+/// `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, and the savepoint words: which, if `sql` is one, and
+/// `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN` for an end that begins the next transaction. (`SET TRANSACTION` is `set.rs`'s.)
 pub fn control(sql: &str) -> Option<&'static str> {
     // (past leading comments: dbt sends `/* {"app": "dbt"} */ commit;`)
-    let words = first_words(sql, 3);
-    let rest_ok = |from: usize| words.get(from..).unwrap_or(&[]).iter().all(|w| BEGIN_WORDS.contains(&w.as_str()) || w.starts_with("ISOLATION"));
+    let mut words = first_words(sql, 3);
+    if words.iter().skip(1).any(|w| w.starts_with("--") || w.starts_with("/*")) {
+        words = bare_words(sql, 3);
+    }
+    let rest_ok = |from: usize| words.get(from..).unwrap_or(&[]).iter().all(|w| BEGIN_WORDS.contains(&w.trim_end_matches(',')) || w.starts_with("ISOLATION")); // (its modes with commas or without)
     match words.first().map(String::as_str) {
+        Some("COMMIT" | "END") if words.iter().any(|w| w == "AND") => chains(sql).map(|chain| if chain { "COMMIT AND CHAIN" } else { "COMMIT" }),
+        Some("ROLLBACK" | "ABORT") if words.iter().any(|w| w == "AND") => chains(sql).map(|chain| if chain { "ROLLBACK AND CHAIN" } else { "ROLLBACK" }),
         // (SQL Server's `BEGIN TRAN [name]` and `BEGIN TRANSACTION name`: a transaction, its name labelling nothing here)
         Some("BEGIN") if rest_ok(1) || tsql_tran(&words) => Some("BEGIN"),
         Some("START") if words.get(1).map(String::as_str) == Some("TRANSACTION") => Some("BEGIN"),
@@ -412,13 +448,18 @@ pub fn contains_any_ci(hay: &str, needles: &[&str]) -> bool {
 
 /// Does `hay` spell one of `words` as a whole word, whatever its case (ASCII's)? A word stands where no letter, digit or `_`
 /// is beside it (anything not ASCII stands between words), so this is a superset of the tokens' unquoted word: a string's
-/// or a comment's counts too. Read once for all of them, as `contains_any_ci` reads a long text.
+/// or a comment's counts too. Read once for all of them: a short text a word of its own at a time, each measured against
+/// theirs by its length first; a long one as `contains_any_ci` reads it.
 pub fn has_word_ci(hay: &str, words: &[&str]) -> bool {
     let b = hay.as_bytes();
-    let word = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+    let of_word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
+    let word = |i: usize| b.get(i).is_some_and(of_word);
     let whole = |start: usize, end: usize| !(start > 0 && word(start - 1)) && !word(end);
     if hay.len() <= SCANNED_BY_BYTES {
-        return spelled_whole(hay, words, whole);
+        return match words.iter().all(|w| w.bytes().all(|c| of_word(&c))) {
+            true => b.split(|c| !of_word(c)).any(|own| !own.is_empty() && words.iter().any(|w| own.eq_ignore_ascii_case(w.as_bytes()))),
+            false => spelled_whole(hay, words, whole),
+        };
     }
     match aho_corasick::AhoCorasick::builder().ascii_case_insensitive(true).build(words) {
         Ok(ac) => ac.find_overlapping_iter(hay).any(|m| whole(m.start(), m.end())),
@@ -605,6 +646,11 @@ pub fn derived(q: Query, name: &str, columns: Vec<ast::Ident>) -> ast::TableWith
     ast::TableWithJoins { relation: ast::TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None }, joins: vec![] }
 }
 
+/// `CAST(value AS to)`.
+pub fn cast(value: ast::Expr, to: ast::DataType) -> ast::Expr {
+    ast::Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(value), data_type: to, array: false, format: None }
+}
+
 /// `s` is a uuid as Postgres writes one, the only way a uuid column holds it: 36 characters, lower
 /// case, hyphens after the 8th, 12th, 16th and 20th digits.
 pub fn is_uuid(s: &str) -> bool {
@@ -745,6 +791,8 @@ pub struct Tokens {
     /// Each token's place as the tokenizer said it: a parse of these tokens (`parsed`) places what it says as a parse of the
     /// text does.
     spans: Vec<Span>,
+    /// Whether one is the word ONLY, so that a text without it is never looked at for the table after it (`dialect::only_tables`).
+    pub(crate) only: bool,
 }
 
 /// A token that is neither whitespace nor a comment, with its bytes (`Tokens::solid`).
@@ -939,8 +987,9 @@ fn tokenized(sql: &str) -> Option<Tokens> {
     let spans = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location().ok()?;
     let at = Offsets::of(sql);
     let n = spans.len();
-    let mut t = Tokens { toks: Vec::with_capacity(n), start: Vec::with_capacity(n), end: Vec::with_capacity(n), spans: Vec::with_capacity(n) };
+    let mut t = Tokens { toks: Vec::with_capacity(n), start: Vec::with_capacity(n), end: Vec::with_capacity(n), spans: Vec::with_capacity(n), only: false };
     for s in spans {
+        t.only |= matches!(&s.token, Token::Word(w) if w.keyword == Keyword::ONLY);
         t.start.push(at.byte(&s.span.start));
         t.end.push(at.byte(&s.span.end)); // (a span's end is just past its token)
         t.toks.push(s.token);
@@ -1165,18 +1214,30 @@ pub fn numbered(sql: &str) -> Vec<(std::ops::Range<usize>, usize)> {
     out
 }
 
-/// `sql` with each edit `(start, end, with)` (byte ranges) made, applied from the end; None when two overlap.
+/// `sql` with each edit `(start, end, with)` (byte ranges) made, two at one place in the order given; None when two overlap.
+/// Written once from its start: an INSERT's 60,000 parameters are as many edits, and one after another moved the rest of
+/// the text for each.
 pub fn spliced(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<String> {
     edits.order_by_key(|e| e.0);
     if edits.windows(2).any(|w| w[0].1 > w[1].0) {
         return None;
     }
-    let mut out = sql.to_string();
-    for (a, b, with) in edits.into_iter().rev() {
-        out.replace_range(a..b, &with);
+    let (mut out, mut at) = (String::with_capacity(sql.len() + edits.iter().map(|e| e.2.len()).sum::<usize>()), 0);
+    for (a, b, with) in edits {
+        out.push_str(&sql[at..a]);
+        out.push_str(&with);
+        at = b;
     }
+    out.push_str(&sql[at..]);
     Some(out)
 }
+
+/// The regex of a look over a whole statement (`might it hold a FROM first?`), each `\b` in `pattern` between ASCII letters
+/// alone. In a text with one letter outside ASCII, a Unicode `\b` sends the regex crate to its slowest engine: a value of
+/// 1 MB with an emoji in it took 1.5 s, two thirds of it in four such looks. A look may then say yes where the word goes on
+/// in such a letter (`éfrom`), and what it stands before reads the text itself: no pattern whose match is the answer
+/// belongs here.
+pub fn look(pattern: &str) -> regex::Regex { regex::Regex::new(&pattern.replace(r"\b", r"(?-u:\b)")).expect("a regex") }
 
 /// Bytes for the places sqlparser gives tokens and nodes: lines from 1, columns from 1 counted in characters.
 pub struct Offsets<'a> {
@@ -1256,6 +1317,15 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name written into a text reads back as itself (`object_of`): quoted only where a capital or another sign needs it.
+    #[test]
+    fn a_name_in_a_text_reads_back_as_itself() {
+        for (name, text) in [("t_id_seq", "t_id_seq"), ("sales.Order_id_seq", "sales.\"Order_id_seq\""), ("a b.x\"y", "\"a b\".\"x\"\"y\"")] {
+            assert_eq!(name_text(name), text);
+            assert_eq!(object_of(text), name);
+        }
+    }
 
     /// A list of names reads back as it was written, whatever is in a name (12-21: `CLUSTER BY ("Reg,ion")` was cut in two).
     #[test]
@@ -1596,6 +1666,30 @@ mod tests {
         let sql = "SELECT $1, '$2', 'it''s $3', \"$4\", a$5, $6a, $$ $7 $$, $q$ $8 $q$ -- $9\n/* $10 */ $12+$13";
         let found: Vec<(&str, usize)> = numbered(sql).into_iter().map(|(r, n)| (&sql[r], n)).collect();
         assert_eq!(found, [("$1", 1), ("$12", 12), ("$13", 13)], "{sql}");
+    }
+
+    /// A text's edits are made in one pass, whatever order they come in, two at one place in the order given; 60,000 of them
+    /// in a text of 0.6 MB (an INSERT's parameters) take no time to speak of, where each moved all that stood behind it.
+    #[test]
+    fn a_texts_edits_are_made_in_one_pass() {
+        let edit = |a: usize, b: usize, with: &str| (a, b, with.to_string());
+        assert_eq!(spliced("SELECT $1, é$2", vec![edit(13, 15, "2"), edit(7, 9, "'one'"), edit(0, 0, "a"), edit(0, 0, "b")]).as_deref(), Some("abSELECT 'one', é2"));
+        assert_eq!(spliced("SELECT 1", vec![]).as_deref(), Some("SELECT 1"));
+        assert_eq!(spliced("SELECT 1", vec![edit(0, 4, ""), edit(3, 5, "")]), None, "two overlap");
+        let sql: String = (1..=60_000).map(|i| format!("(${i}),")).collect();
+        let edits = numbered(&sql).into_iter().map(|(r, n)| (r.start, r.end, format!("'{n} and more'"))).collect();
+        let t = std::time::Instant::now();
+        assert!(spliced(&sql, edits).is_some_and(|s| s.starts_with("('1 and more'),('2 and more')") && s.ends_with("('60000 and more'),")));
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+    }
+
+    /// A look finds its words in a text with letters outside ASCII, where they begin or end beside one too.
+    #[test]
+    fn a_look_reads_letters_outside_ascii_as_no_part_of_a_word() {
+        let from = look(r"(?i)\bfrom\b");
+        for (sql, seen) in [("SELECT 'é' FROM t", true), ("éfrom t", true), ("xfrom t", false), ("from_é", false), ("SELECT 'é🎉'", false)] {
+            assert_eq!(from.is_match(sql), seen, "{sql}");
+        }
     }
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 

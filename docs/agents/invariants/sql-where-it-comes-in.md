@@ -89,7 +89,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and `current_schema()` their values outside a view's body (invariant 286), so the result cache, a spread query, the leader's writes, a
    task's body, a view's stored SQL and history see full names and need no session. Stored SQL is
    read with `routines::expand_stored`, without the reader's path: a view made under `USE crm`
-   reads crm whoever reads it, one made in public reads public under `USE crm`. CTEs, temporary
+   reads crm whoever reads it, one made in public reads public under `USE crm`. CTEs (past their own
+   query, which reads the table of the name, as in Postgres; a recursive one throughout), temporary
    tables, tables sent along, files (`'x.csv'`), Postgres's catalog, and routines and types nothing
    on the path has stay as written; with no path the text is untouched. `harness.py use`: "the
    result cache isn't fooled…", "a view keeps its names…".
@@ -152,3 +153,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    does; a placeholder is one in every dialect (`set::read_in`: MySQL and Hive read `$1` as a name). Rollups print nothing for such a session, and `row_filter` and `once.rs` plan in their own dialect. Other
    planners of a text Pondra writes plan it in the session's dialect still (`Host::ask`, `measure_query`, `connect`,
    `objects`, `learned`, `diff`'s column names: 12-21 audit L2). `cargo test --lib text::`, `ast::value::tests` (the copy's own), `change::tests::a_relation_key_reads_back_as_the_relation`, `node::tests::a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect`, `node::tests::a_write_its_sessions_dialect_reads_otherwise_is_refused`, `set::tests::a_write_s_placeholders_are_placeholders_in_every_dialect`, `pg::tests::a_binds_value_the_sessions_dialect_reads_otherwise_is_refused`.
+536. **A session is in one database, and only a `USE` leaves it**, as Postgres's is in the one it connected to: a schema alone in
+   `search_path`, or a path of nothing, is that database's, however it is set (`SET`, `SET LOCAL`, `SET SCHEMA`, `set_config`, a
+   startup's `options`). The database is kept beside the settings (`set::DATABASE`), so what undoes a `SET` (a ROLLBACK, RESET,
+   DISCARD ALL) undoes a `USE`, back to the database the session began in: this lake, the attached one its client named, or its
+   branch (`path::home`). A name of two parts that the database hasn't the schema of is refused there, never this lake's, unless
+   the path names that schema of this lake (`lake.crm`); what a path of two databases finds here is said in full (`Path::prefix`), so
+   a text placed twice is as placed once (`path::tests::a_text_placed_twice_is_as_placed_once`).
+   Kept as `dev.public` in the path, the database was lost at the first `SET search_path`, which every pg_dump file begins with, and the
+   file's tables were made here. `path::tests::a_paths_schemas_are_the_sessions_databases`,
+   `node::tests::a_session_stays_in_the_database_it_connected_to`; `harness.py use`: "a dump restored with dbname=other…".
