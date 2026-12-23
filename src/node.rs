@@ -15079,6 +15079,9 @@ mod tests {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE big (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            // (where a table's columns come from is noted under the lake's lock, by the first write from there, once its rows are
+            // in: `column_lineage::note`. None of the writes below is the first)
+            run_sql(&app, &node, "INSERT INTO big SELECT i, 0 FROM generate_series(1, 0) g(i)").await.unwrap();
             let tiering = app.lock.lock().await; // (a tiering pass holds the lake's lock: nothing of the writes may wait for it)
             let (at, by) = (&app, &node);
             let bigs = (0..4i64).map(|k| async move { run_sql(at, by, &format!("INSERT INTO big SELECT i, {k} FROM generate_series({}, {}) g(i)", k * 100_000 + 1, k * 100_000 + 12_000)).await });
