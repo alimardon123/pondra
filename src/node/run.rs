@@ -464,7 +464,7 @@ impl Node {
         };
         let opened = match beside.keep(streamed).await {
             Some(lake) => lake,
-            // (a leader opens over the catalog it read beside its claim, or whole: `cluster::claimed`, ADR-096)
+            // (a leader opens over the catalog it read beside its claim, or whole: `kv::claimed`, ADR-096)
             None if leader => store::Lake::open_as(&dir, view, here.clone()).await,
             None => store::Lake::open_polled(&dir, leader, streamed, poll, here.clone()).await,
         };

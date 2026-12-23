@@ -28,7 +28,7 @@ use crate::lifecycle::{Beside, Guest};
 use crate::replica::ReplicaLog;
 use crate::store::{Frame, Lake, Store};
 use crate::unled::{Began, Unled};
-use crate::terms::{alive, claim, claim_beside, deaf, free, gone_here, held, holder, latest, led, listen, lock_dir, lock_path, log_left_at, log_left_at_by, mark_alive, newest, Newest, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Ear, Holder, Term, LEASE};
+use crate::terms::{alive, claim, deaf, free, gone_here, held, holder, latest, led, listen, lock_dir, lock_path, log_left_at_by, mark_alive, newest, Newest, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Ear, Holder, Term, LEASE};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -139,7 +139,7 @@ impl Cluster {
                         taken_back = true;
                         break (t, None);
                     }
-                    if let Some((t, view)) = claimed(store, t.n, addr, node.at(lake)).await? {
+                    if let Some((t, view)) = kv::claimed(store, t.n, addr, node.at(lake)).await? {
                         break (t, view); // (or someone else just did: look again)
                     }
                 }
@@ -157,7 +157,7 @@ impl Cluster {
                 Holder::Free(t) => {
                     let before = t.as_ref().map_or(0, |t| t.n);
                     let was_led = async { futures::future::OptionFuture::from(t.as_ref().map(|t| led(store, t))).await.unwrap_or(false) }; // (a one-off writer's term has no members)
-                    let (was_led, claim) = futures::join!(was_led, claimed(store, before, addr, node.at(lake)));
+                    let (was_led, claim) = futures::join!(was_led, kv::claimed(store, before, addr, node.at(lake)));
                     after_a_node = was_led;
                     if let Some((t, view)) = claim? {
                         break (t, view); // (or someone else just did: look again)
@@ -230,7 +230,7 @@ impl Cluster {
                         return Err(not_led());
                     }
                     let before = t.map_or(0, |t| t.n);
-                    if let Some((term, view)) = claimed(store, before, "", node.at(lake)).await? {
+                    if let Some((term, view)) = kv::claimed(store, before, "", node.at(lake)).await? {
                         return Ok((made("", term, false, true, false, (false, false), node.clone()), view));
                     }
                     // (someone else claimed it just now: look again)
@@ -756,16 +756,6 @@ async fn alone(store: &Store, lake: &str, node: &Arc<crate::node_state::NodeStat
         _ => None,
     };
     Ok((newest, alone))
-}
-
-/// Claims term `before + 1` for `addr` (empty for a one-off writer), and reads the catalog as it stands beside the claim
-/// (`kv::view`: three reads in turn, no longer than the claim's own two writes), with where the leader before said its log
-/// ends. The view comes with the term where the two agree, so the leader may go on from it without opening the store
-/// (`kv::proven`, ADR-094). None: someone else claimed the term first.
-pub(crate) async fn claimed(store: &Store, before: u64, addr: &str, node: crate::node_state::At<'_>) -> Result<Option<(Term, Option<kv::View>)>> {
-    let (claim, view) = futures::join!(claim_beside(store, before + 1, addr, node, log_left_at(store, before)), kv::view(store));
-    let Some((term, left)) = claim? else { return Ok(None) };
-    Ok(Some((term, kv::proven(view, left, store).await)))
 }
 
 /// A cluster as a node's start decided it (`Cluster::join`, `Cluster::guest`): the term it follows or leads, and what it is

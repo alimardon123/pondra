@@ -4784,7 +4784,7 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
             }
             Holder::Free(t) => {
                 let before = t.map_or(0, |t| t.n);
-                let Some((term, view)) = crate::cluster::claimed(&store, before, "", node.at(dir)).await? else { continue };
+                let Some((term, view)) = crate::kv::claimed(&store, before, "", node.at(dir)).await? else { continue };
                 return match Box::pin(lead(dir, &store, term.n, &mut req, node, view)).await { // (on the heap: 63 KB, a one-off writer's alone)
                     // Another one-off writer took the catalog while this one was leading (both
                     // found the lake idle). Start over with the same job: whoever wins records it
@@ -5097,7 +5097,7 @@ pub(crate) fn start_over(why: &str, job: &str, life: &dyn Lifecycle) -> ! {
 
 /// Nobody leads: record the write under our own term, and whatever waits in the inbox, then let go, however it ends.
 /// `req` None records nothing (`lead_only`); it is taken once the lake is ours (left for another leader if it isn't).
-/// `view`: the catalog's proven view the lake opens over (`cluster::claimed`, ADR-094); None opens the store whole.
+/// `view`: the catalog's proven view the lake opens over (`kv::claimed`, ADR-094); None opens the store whole.
 async fn lead(dir: &str, store: &Store, term: u64, req: &mut Option<Request>, node: &Arc<NodeState>, view: Option<crate::kv::View>) -> Result<Value> {
     let marks = crate::terms::mark_every(&node.tasks, store.clone(), term);
     let (out, lake) = led(dir, term, req, node, view).await;

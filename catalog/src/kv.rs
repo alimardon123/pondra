@@ -90,6 +90,16 @@ pub async fn proven(seen: Option<View>, left: Option<u64>, store: &crate::store:
     view(store).await.filter(|v| v.last() >= left)
 }
 
+/// Claims term `before + 1` for `addr` (empty for a one-off writer), and reads the catalog as it stands beside the claim
+/// (`view`: three reads in turn, no longer than the claim's own two writes), with where the leader before said its log
+/// ends. The view comes with the term where the two agree, so the leader may go on from it without opening the store
+/// (`proven`, ADR-094). None: someone else claimed the term first.
+pub async fn claimed(store: &crate::store::Store, before: u64, addr: &str, node: crate::node_state::At<'_>) -> anyhow::Result<Option<(crate::terms::Term, Option<View>)>> {
+    let (claim, seen) = futures::join!(crate::terms::claim_beside(store, before + 1, addr, node, crate::terms::log_left_at(store, before)), view(store));
+    let Some((term, left)) = claim? else { return Ok(None) };
+    Ok(Some((term, proven(seen, left, store).await)))
+}
+
 /// The store a lake's catalog is kept in: the first `STORES` names ("slatedb" on a node, "log" on a page).
 pub(crate) const DEFAULT: &str = STORES[0].name;
 

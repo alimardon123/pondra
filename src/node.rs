@@ -1030,7 +1030,7 @@ mod tests {
         let start = reads();
         let (again, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap();
         assert_eq!(again.leader.n, 2, "the next term, claimed");
-        // (then, beside its claim, where the log of the term before ended: `cluster::claimed`, no round trip more)
+        // (then, beside its claim, where the log of the term before ended: `kv::claimed`, no round trip more)
         assert!(reads() - start > 2, "the term's record and its mark, and `left` beside the claim: {}", reads() - start);
         let start = reads();
         let (back, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
