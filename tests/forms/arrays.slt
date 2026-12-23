@@ -8,9 +8,9 @@ a
 b
 
 query TTT
-SELECT array_to_string(('{1,2}')::int[], '+'), array_to_string(E'{a,b}'::text[], '+'), array_to_string($${a,b}$$::text[], '+')
+SELECT array_to_string(('{1,2}')::int[], '+'), array_to_string(E'{a,b}'::text[], '+'), array_to_string($${a,c}$$::text[], '+')
 ----
-1+2 a+b a+b
+1+2 a+b a+c
 
 query BBT
 SELECT 1 = ANY (('{1,2}')::int[]), 3 = ANY (('{1,2}')::int[]), encode(('\x00ff')::bytea, 'hex')

@@ -14817,8 +14817,10 @@ def users():
         and "item = 'tea'" in str({r.get("table_name"): r.get("view_definition") for r in rows(w50["boss_info_views"])}.get("v_orders")) \
         and [r.get("column_name") for r in rows(w50["columns"])] == ["id", "item"] and "card" not in str(w50["base_columns"]) \
         and "permission denied" in str(w50["select"]) and w50["mat_rows"] == [{"item": "cake", "n": 1}, {"item": "tea", "n": 1}]
+    # (refused at what the view reads, which its words don't name to a user it isn't shown to)
+    past_view = lambda r: "permission denied: SELECT on what a view here reads" in str(r) and "sales.orders" not in str(r) and "v_orders" not in str(r)
     checks["W50 and V4: a view read AT (…) reads its base table as a plain read of it does: refused there for a user granted the view alone, its rows for an admin"] = \
-        "permission denied" in str(w50["select_at"]) and "orders" in str(w50["select_at"]) and "v_orders" not in str(w50["select_at"]) \
+        past_view(w50["select_at"]) \
         and rows(w50["boss_select_at"]) == rows(w50["boss_select"]) != []
     checks["W50: over the Postgres port a granted view and materialized view are listed by information_schema.tables, the view's columns read, and its base table not"] = \
         w50["pg_info_tables"] == [("m_orders",), ("v_orders",)] and w50["pg_columns"] == [("id",), ("item",)]
@@ -14828,11 +14830,10 @@ def users():
                 "select": as_(A.port, vee, "SELECT * FROM sales.v_orders"),
                 "grants": as_(A.port, boss, "SELECT grantee, privilege, on_name FROM pondra.grants WHERE grantee = 'vee' ORDER BY on_name")}
     # (its rows too: a view reads its base table as the user, so vee's SELECT goes past the view, as before the replace,
-    # and is refused at `sales.orders`, which vee isn't granted; a grant lost for rows would refuse it at the view)
+    # and is refused at the table under it, which vee isn't granted; a grant lost for rows would refuse it at the view)
     checks["a view replaced (CREATE OR REPLACE VIEW) keeps its grants: the user granted it reads its columns, the new one too, its SELECT is refused at the base table as before, not at the view, and pondra.grants still lists the grant"] = \
         [r.get("column_name") for r in rows(replaced["columns"])] == ["id", "item", "one"] \
-        and "permission denied" in str(replaced["select"]) and "orders" in str(replaced["select"]) and "v_orders" not in str(replaced["select"]) \
-        and "v_orders" not in str(w50["select"]) \
+        and past_view(replaced["select"]) and past_view(w50["select"]) \
         and {"grantee": "vee", "privilege": "SELECT", "on_name": "sales.v_orders"} in rows(replaced["grants"])
     info = {"said": said, "wrote": wrote, "pg": pg_said, "kafka": kafka_said, "flight": flight_said[1:], "grants": grants, "revoked": [revoked, still, no_role, gone],
             "tokens": [by_token, expired, by_session, tampered, ended, dropped_token], "shown": shown_info}
@@ -24428,12 +24429,13 @@ def constraints():
         cur = conn.cursor()
         cur.execute("BEGIN")
         cur.execute("INSERT INTO users VALUES (200, 't@x', 'T')")
-        cur.execute("INSERT INTO users VALUES (201, 't@x', 'T again')")
         try:
-            cur.execute("COMMIT")
+            cur.execute("INSERT INTO users VALUES (201, 't@x', 'T again')")
             txn = None
         except psycopg.Error as e:
             txn = e.sqlstate
+        cur.execute("COMMIT")
+        txn = (txn, cur.statusmessage, [r["id"] for r in q("SELECT id FROM users WHERE id IN (200, 201)")])
         try:
             cur.execute("INSERT INTO users VALUES (202, 'a@x', 'over Postgres')")
             pgs = None
@@ -24457,8 +24459,8 @@ def constraints():
     appended_dup = [err('{"id": 800, "email": "copy@x"}\n', p, "/append/users") for p in ports]
     new_ids = [r["id"] for r in q("SELECT id FROM users WHERE id >= 700 ORDER BY id")]
     info["doors"] = [txn, pgs, copied, copy_dup, cli_ok.returncode, cli_ok.stderr[-200:], cli_dup.returncode, cli_dup.stderr[-200:], appended, appended_dup, new_ids]
-    checks["a transaction's two rows of one value refused at COMMIT (23505); Postgres's INSERT (23505); pondra sql checks too"] = \
-        txn == "23505" and pgs == "23505" and cli_ok.returncode == 0 and cli_dup.returncode != 0 and "unique constraint" in cli_dup.stderr
+    checks["a transaction's second row of one value refused at its INSERT (23505), and its COMMIT rolls the first back; Postgres's INSERT (23505); pondra sql checks too"] = \
+        txn == ("23505", "ROLLBACK", []) and pgs == "23505" and cli_ok.returncode == 0 and cli_dup.returncode != 0 and "unique constraint" in cli_dup.stderr
     checks["the loading doors take a table's rows, checked: an append on every node and COPY FROM STDIN add a new id and email (the rows are there); the same email again is refused by name (23505)"] = \
         all(a[0] == 200 for a in appended) and copied is None and copy_dup == "23505" and \
         all(d[1] == "23505" for d in appended_dup) and new_ids == [700, 701, 702]
@@ -29861,7 +29863,7 @@ def registry():
     checks["CREATE INDEX: an object with a notice, in pg_indexes, renamed, refused by name where it can't be, gone with its column and its table"] = \
         notice[0] == 200 and "nothing is built" in notice[1] and again == (200, 'relation "visits_page_idx" already exists, skipping') \
         and pg == [{"indexname": "visits_lower", "indexdef": "CREATE INDEX visits_lower ON public.visits USING brin (lower(path)) WHERE (path IS NOT NULL)"},
-                   {"indexname": "visits_page_idx", "indexdef": "CREATE INDEX visits_page_idx ON public.visits (path)"}] \
+                   {"indexname": "visits_page_idx", "indexdef": "CREATE INDEX visits_page_idx ON public.visits USING btree (path)"}] \
         and renamed == ["clicks_lower_page", "orders_region_at_idx", "visits_lower", "visits_path"] and [r[0] for r in refused_ix] == [400, 500, 500, 500, 409, 409] \
         and "hnsw" in refused_ix[2][1] and "a view" in refused_ix[0][1] and "an index has the name" in refused_ix[4][1] \
         and after_column == ["clicks_lower_page", "orders_region_at_idx"] and after_table == after_column \
@@ -30451,7 +30453,8 @@ def table_checks():
         info["task_rows"] == [{"id": 1}, {"id": 2}, {"id": 4}] \
         and [(r["rule"], r["on_violation"], r.get("failed_rows"), r.get("holds")) for r in info["task_checks"]] == [("balanced", "keep", None, False), ("big", "keep", 1, None), ("has_customer", "drop", 1, None)] \
         and [(r["rule"], json.loads(r["row"])["id"], r["run"]) for r in info["task_rejects"]] == [("has_customer", 3, "task:feed_out")]
-    # (rights: a reader of the whole table sees the counts and the rows left out; a reader of part of it, neither)
+    # (rights: a reader of the whole table sees the counts and the rows left out; a reader of one column of it, neither, and only
+    # the checks that name that column alone)
     basic = lambda u, p: "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()
     boss, ann, bob = basic("boss", "boss-password-1"), basic("ann", "ann-password-1"), basic("bob", "bob-password-1")
     def ask(auth, s):
@@ -30459,14 +30462,16 @@ def table_checks():
             return call(port, "POST", "/sql", s.encode(), headers={"Authorization": auth})
         except Exception as e:
             return f"ERROR {e}"
+    q("ALTER TABLE t ADD CONSTRAINT has_id EXPECT (id IS NOT NULL)")
+    counted = q("SELECT rule, failed_rows FROM pondra.checks WHERE object = 't' ORDER BY rule")
     q("CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER")
     for s in ["CREATE USER ann PASSWORD 'ann-password-1'", "CREATE USER bob PASSWORD 'bob-password-1'", "GRANT SELECT (id) ON t TO ann", "GRANT SELECT ON t TO bob"]:
         info.setdefault("users", []).append(ask(boss, s))
     seen = {u: (ask(auth, "SELECT rule, failed_rows FROM pondra.checks WHERE object = 't' ORDER BY rule"), ask(auth, "SELECT count(*) AS n FROM pondra.rejects WHERE object = 't'"))
             for u, auth in (("ann", ann), ("bob", bob))}
     info["seen"] = seen
-    checks["a reader of the whole table sees its counts and the rows left out; a reader of part of it, its checks but neither"] = \
-        seen["bob"] == (after, [{"n": n}]) and isinstance(seen["ann"][0], list) and [(r["rule"], r.get("failed_rows")) for r in seen["ann"][0]] == [(r["rule"], None) for r in after] and seen["ann"][1] == [{"n": 0}]
+    checks["a reader of the whole table sees its counts and the rows left out; a reader of one column of it, its checks of that column alone, and neither"] = \
+        seen["bob"] == (counted, [{"n": n}]) and seen["ann"] == ([{"rule": "has_id"}], [{"n": 0}])
     # (what they cost: COPY of 1,000,000 rows, a table with one EXPECT and one DROP ROW against one without; best of two each)
     data = "".join(f"{i}\t{i % 1000000}\n" for i in range(1_000_000)).encode()
     took = {"plain": [], "ruled": []}
@@ -37103,10 +37108,10 @@ def returning():
                 info["CREATE TEMP TABLE"] = "ok"
             except psycopg.Error as e:
                 info["CREATE TEMP TABLE"] = f"{e.sqlstate}: {str(e)[:300]}"
-            e = sqlstate_of(lambda: c.execute("INSERT INTO tt VALUES (1) RETURNING id"))
-            info["INSERT into the temp table: sqlstate"] = e
-            return e == "0A000"
-        check("a temporary table: INSERT ... RETURNING is refused with 0A000", temp_table)
+            got = c.execute("INSERT INTO tt VALUES (1) RETURNING id").fetchall()
+            info["INSERT into the temp table, RETURNING"] = got
+            return got == [(1,)] == c.execute("SELECT id FROM tt").fetchall()
+        check("a temporary table: INSERT ... RETURNING gives the row it wrote", temp_table)
 
         def from_temp():
             # (an append table's UPDATE runs as a transaction of its own, in the caller's session: its temporary tables are read)
@@ -38705,7 +38710,8 @@ def dialects():
     FROM, DELETE, INSERT … ON CONFLICT and MERGE, its own columns kept apart from the system ones
     (`change::select_as` named both `__o_created_at`, and every change of such a table failed)."""
     import dialects_check
-    FLOOR = {"postgres": 42, "duckdb": 35, "snowflake": 18, "spark": 13, "mysql": 21, "bigquery": 23, "sqlserver": 17}
+    FLOOR = {"postgres": 42, "duckdb": 35, "snowflake": 18, "spark": 13, "mysql": 20, "bigquery": 23, "sqlserver": 17}
+    # (mysql's was 21: `SET sql_safe_updates = 1` was taken and did nothing; a name no setting has is refused now, as Postgres refuses it)
     XX000 = 0  # (refusals that are internal errors: lower it as they get codes, never raise it)
     lake = new_lake()
     node = Node(lake, A.port, pg=f"127.0.0.1:{A.port + 10}").start()

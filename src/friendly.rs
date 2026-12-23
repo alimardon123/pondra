@@ -4832,15 +4832,30 @@ fn put(named: &HashMap<String, Expr>, e: &mut Expr) {
 
 /// Each name read alone in `node` that `is` knows, as what it is: not in a subquery, nor where a higher-order function's
 /// lambda names it (`list_reduce(l, (a, b) -> a + b) AS a, … AS b`: its `a` and `b` are the lambda's). Whether any was.
-fn read_as(node: &mut impl VisitMut, is: &dyn Fn(&Ident) -> Option<Expr>) -> bool {
-    let mut names = ReadAs { is, depth: 0, held: 0, any: false };
-    let _ = crate::walk::visit_mut(node, &mut names);
-    names.any
+fn read_as(node: &mut impl VisitMut, is: &dyn Fn(&Ident) -> Option<Expr>) -> bool { read_names(node, &mut &*is) }
+
+/// What `read_names` asks for each name read alone, and tells of each query in the expressions it reads (whose names it leaves).
+pub(crate) trait Names {
+    fn means(&mut self, name: &Ident) -> Option<Expr>;
+    fn query(&mut self, _: &mut Query) {}
 }
 
-/// `read_as`'s walk. `held` counts the higher-order calls it is in, whose arguments were done as it reached them.
+impl Names for &dyn Fn(&Ident) -> Option<Expr> {
+    fn means(&mut self, name: &Ident) -> Option<Expr> { self(name) }
+}
+
+/// `read_as`, by whoever answers for more than names.
+pub(crate) fn read_names(node: &mut impl VisitMut, names: &mut dyn Names) -> bool {
+    let mut walk = ReadAs { names, own: vec![], depth: 0, held: 0, any: false };
+    let _ = crate::walk::visit_mut(node, &mut walk);
+    walk.any
+}
+
+/// `read_names`'s walk. `own` holds the names of the lambdas it is in; `held` counts the higher-order calls it is in, whose
+/// arguments were done as it reached them.
 struct ReadAs<'a> {
-    is: &'a dyn Fn(&Ident) -> Option<Expr>,
+    names: &'a mut dyn Names,
+    own: Vec<String>,
     depth: usize,
     held: usize,
     any: bool,
@@ -4851,7 +4866,10 @@ fn higher(e: &Expr) -> bool { matches!(e, Expr::Function(f) if crate::grouping::
 
 impl VisitorMut for ReadAs<'_> {
     type Break = ();
-    fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        if (self.depth, self.held) == (0, 0) {
+            self.names.query(q);
+        }
         self.depth += 1;
         ControlFlow::Continue(())
     }
@@ -4868,11 +4886,13 @@ impl VisitorMut for ReadAs<'_> {
                 for (k, a) in l.args.iter_mut().enumerate() {
                     let (FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(x), .. }) = a else { continue };
                     // (its lambda may still be written as JSON's arrow)
-                    let own = match (k > 0).then(|| lambda(x)).flatten().as_ref().unwrap_or(x) {
-                        Expr::Lambda(l) => lambda_params(l),
-                        _ => vec![],
-                    };
-                    self.any |= read_as(x, &|i| if own.contains(&i.value.to_lowercase()) { None } else { (self.is)(i) });
+                    let mut own = self.own.clone();
+                    if let Expr::Lambda(l) = (k > 0).then(|| lambda(x)).flatten().as_ref().unwrap_or(x) {
+                        own.extend(lambda_params(l));
+                    }
+                    let mut within = ReadAs { names: &mut *self.names, own, depth: 0, held: 0, any: false };
+                    let _ = crate::walk::visit_mut(x, &mut within);
+                    self.any |= within.any;
                 }
             }
         }
@@ -4883,7 +4903,10 @@ impl VisitorMut for ReadAs<'_> {
         if higher(e) {
             self.held -= 1;
         } else if let (0, 0, Expr::Identifier(i)) = (self.depth, self.held, &*e) {
-            if let Some(x) = (self.is)(i) {
+            if self.own.contains(&i.value.to_lowercase()) {
+                return ControlFlow::Continue(());
+            }
+            if let Some(x) = self.names.means(i) {
                 (*e, self.any) = (x, true);
             }
         }

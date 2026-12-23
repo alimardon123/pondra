@@ -3005,14 +3005,15 @@ pub fn state_of(at: &crate::temp::Sessions, s: &str) -> (&'static str, Option<In
 pub fn marks(at: &crate::temp::Sessions, s: &str) -> usize { at.book.lock().unwrap().txns.get(s).map_or(0, |t| t.marks.len()) }
 
 /// The error session `s`'s suspended portal gets where its transaction takes nothing more but its end (`failing`): it failed
-/// (25P02), or it ended while idle (25P03, `Idle::ended`). The Postgres door asks before a portal goes on, since that Execute
-/// never reaches a statement's gate. None when the session's transaction is open, or it has none.
+/// (25P02, once its client was `told` of a failure), or it ended while idle (25P03, `Idle::ended`). The Postgres door asks
+/// before a portal goes on, since that Execute never reaches a statement's gate. None when the session's transaction is
+/// open, or it has none.
 #[cfg(feature = "doors")]
-pub fn stops_a_portal(at: &crate::temp::Sessions, s: &str) -> Option<anyhow::Error> {
+pub fn stops_a_portal(at: &crate::temp::Sessions, s: &str, told: bool) -> Option<anyhow::Error> {
     let book = at.book.lock().unwrap();
     let t = book.txns.get(s)?;
     match t.state {
-        State::Open => t.failed.as_deref().map(aborted),
+        State::Open => t.failed.as_deref().filter(|_| told).map(aborted),
         State::Ended(_) => Some(t.idle.ended()),
     }
 }

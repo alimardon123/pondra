@@ -3353,9 +3353,11 @@ impl Backend {
         let state = portal.state();
         let mut state = state.lock().await;
         // (one that ran already never reaches a statement's gate, so its transaction is asked here: a failed one, or one that
-        // ended while idle, reads no further. The portal is left as it is: a ROLLBACK TO a savepoint after it lets it go on)
+        // ended while idle, reads no further. The portal is left as it is: a ROLLBACK TO a savepoint after it lets it go on.
+        // One whose own rows stopped while it waited failed it unheard: those made come first, then why they stopped)
         if !matches!(*state, PortalExecutionState::Initial) {
-            if let Some(e) = self.sessions.as_ref().and_then(|at| crate::txn::stops_a_portal(at, &self.session)) {
+            let told = client.transaction_status() == TransactionStatus::Error;
+            if let Some(e) = self.sessions.as_ref().and_then(|at| crate::txn::stops_a_portal(at, &self.session, told)) {
                 return Err(self.err()(e));
             }
         }
@@ -3481,7 +3483,7 @@ impl Backend {
         if told != TransactionStatus::Error || says_nothing(sql) || crate::text::control(sql).is_some_and(|w| w.starts_with("COMMIT") || w.starts_with("ROLLBACK")) {
             return Ok(());
         }
-        match self.sessions.as_ref().and_then(|at| crate::txn::stops_a_portal(at, &self.session)) {
+        match self.sessions.as_ref().and_then(|at| crate::txn::stops_a_portal(at, &self.session, true)) {
             Some(e) => Err(self.err()(e)),
             None => Ok(()),
         }

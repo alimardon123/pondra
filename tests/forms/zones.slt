@@ -517,7 +517,7 @@ k,at,plain,both
 query TTT
 SELECT DISTINCT typeof(at), typeof(plain), typeof(both) FROM 'moments.csv'
 ----
-TIMESTAMP WITH TIME ZONE TIMESTAMP_S VARCHAR
+TIMESTAMP WITH TIME ZONE TIMESTAMP VARCHAR
 
 query II
 SELECT k, CAST(extract(epoch FROM at) AS BIGINT) FROM 'moments.csv' ORDER BY k

@@ -17,7 +17,6 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use crate::front::Front;
-use crate::friendly::lambda_params;
 use crate::pg_trace::{by_names, constraint_mut, excluded};
 use crate::rules::alter::ident_for;
 use crate::text::{ident, object, print};
@@ -510,7 +509,7 @@ struct Rewrite<'k> {
 impl Rewrite<'_> {
     /// Every bare name in `node` that a join of a FROM in scope shares, written as its column; a subquery as a query of its
     /// own (`query`).
-    fn reads<N: ast::VisitMut>(&mut self, node: &mut N) { let _ = crate::walk::visit_mut(node, &mut Reads { over: self, depth: 0, params: vec![] }); }
+    fn reads<N: ast::VisitMut>(&mut self, node: &mut N) { self.wrote.changed |= crate::friendly::read_names(node, self); }
 
     /// What the bare name `name` is here where a join shares it: in the innermost FROM that has it.
     fn read(&mut self, name: &str) -> Option<Expr> {
@@ -873,51 +872,10 @@ impl Rewrite<'_> {
     }
 }
 
-/// A walk that writes the shared names it meets as their columns (`Rewrite::reads`). A query in it is rewritten whole, over
-/// the scopes it stands in, so the walk leaves what is inside it alone.
-struct Reads<'r, 'k> {
-    over: &'r mut Rewrite<'k>,
-    depth: usize,
-    /// The parameters of the lambdas around this place, which no FROM has.
-    params: Vec<String>,
-}
-
-impl VisitorMut for Reads<'_, '_> {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-        if self.depth == 0 {
-            self.over.query(q);
-        }
-        self.depth += 1;
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-        self.depth -= 1;
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        if let Expr::Lambda(l) = e {
-            self.params.extend(lambda_params(l));
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        match e {
-            Expr::Lambda(l) => self.params.truncate(self.params.len().saturating_sub(lambda_params(l).len())),
-            Expr::Identifier(i) if self.depth == 0 && !self.params.contains(&i.value.to_lowercase()) => {
-                if let Some(column) = self.over.read(&ident(i)) {
-                    *e = column;
-                    self.over.wrote.changed = true;
-                }
-            }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    }
+/// The names of an expression, read where its query's FROMs are in scope; a query in it is read as one of its own.
+impl crate::friendly::Names for Rewrite<'_> {
+    fn means(&mut self, name: &Ident) -> Option<Expr> { self.read(&ident(name)) }
+    fn query(&mut self, q: &mut Query) { Rewrite::query(self, q); }
 }
 
 #[cfg(test)]
