@@ -67,7 +67,8 @@ def free_gb():
 def built(crate):
     """`crate`'s test program, built."""
     env = {**os.environ, "CARGO_TARGET_DIR": TARGET, "CARGO_INCREMENTAL": "1", "CARGO_PROFILE_DEV_DEBUG": "0", "RUSTC_WRAPPER": WRAPPER}
-    shutil.copy(__file__, WRAPPER)  # (not the tree's: an older worktree has none)
+    shutil.copyfile(__file__, WRAPPER)  # (not the tree's: an older worktree has none)
+    os.chmod(WRAPPER, 0o755)
     p = subprocess.Popen(["cargo", "test", "--lib", "--no-run", "--message-format=json-render-diagnostics", "-p", crate], cwd=TREE, env=env, stdout=subprocess.PIPE, text=True)
     program = None
     for line in p.stdout:
