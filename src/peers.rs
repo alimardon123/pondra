@@ -347,6 +347,10 @@ async fn feed(State(app): State<App>, who: Option<axum::Extension<crate::auth::P
     // follows, as its other requests are; the nodes' streams never end while a cluster runs, so they aren't: `idle.rs`, 11-03 audit M7)
     let page = (!headers.contains_key("x-pondra-format")).then(|| app.lake.node.idle.begin());
     let start = Frame::Start { term: app.members.leader().n, replicated: cat.replicas > 1 };
+    // (a node of the lake that follows the commit stream: a leader that started on the log opens its store whole for it, first)
+    if operator && page.is_none() {
+        cat.followed();
+    }
     let (recent, rx) = cat.subscribe();
     let live = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.ok().map(|f| (f, rx)) }); // a lagging follower reconnects
     // (a follower that asks hears the newest manifest too, now and as it changes, after `start`: `Frame::Published`)

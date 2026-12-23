@@ -789,20 +789,25 @@ pub fn writer<L: Send + Sync + 'static>(app: &App, table: &'static str, make: cr
 }
 
 /// A lake's log writers (its state, `lake_state.rs`: the history, the audit log, the run log): each one's task,
-/// whether its node is stopping (`end_writers`), and the node beside it that serves in its place, if one does (`hand`). A
+/// how near its node's stop is (`Ending`), and the node beside it that serves in its place, if one does (`hand`). A
 /// writer holds its lake until it ends: its node's stop ends it, or a stop with no drain aborts it (its node's list,
 /// `Tasks::abort_all`).
 pub struct Writers {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    ending: tokio::sync::watch::Sender<bool>,
+    ending: tokio::sync::watch::Sender<Ending>,
     heir: std::sync::OnceLock<App>,
 }
+
+/// How near a node's stop is, to its log writers. `Soon`: they write each line as it comes, without waiting for more
+/// (`hurry_writers`). `Now`: they write what they were sent, and end (`end_writers`).
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Ending { No, Soon, Now }
 
 impl crate::lake_state::LakeState for Writers {
     const NAME: &'static str = "log_writers";
     const ABOUT: &'static str = "the tasks that write its node's own tables (pondra.history, the audit log, the run log), and whether its node is stopping";
 
-    fn make() -> Self { Writers { tasks: Mutex::new(Vec::new()), ending: tokio::sync::watch::channel(false).0, heir: Default::default() } }
+    fn make() -> Self { Writers { tasks: Mutex::new(Vec::new()), ending: tokio::sync::watch::channel(Ending::No).0, heir: Default::default() } }
 }
 
 /// Starts one of `lake`'s log writers, kept for `end_writers`: the node's own work, whoever's lines
@@ -839,32 +844,40 @@ pub(crate) async fn next<L>(lake: &Lake, rx: &mut tokio::sync::mpsc::UnboundedRe
     tokio::select! {
         biased;
         line = rx.recv() => return line,
-        _ = stopped(&mut ending) => {}
+        _ = nearer(&mut ending, Ending::Now) => {}
     }
     rx.close(); // (what was sent before stays to be taken; nothing more comes)
     rx.recv().await
 }
 
-/// Is `lake`'s node stopping (a log writer writes what it has at once, without waiting for more)?
+/// Is `lake`'s node stopping, now or soon (a log writer writes what it has at once, without waiting for more)?
 pub(crate) fn ending(lake: &Lake) -> bool {
-    lake.state::<Writers>().is_ok_and(|w| *w.ending.borrow())
+    lake.state::<Writers>().is_ok_and(|w| *w.ending.borrow() >= Ending::Soon)
 }
 
-/// Waits until `lake`'s node is stopping.
+/// Waits until `lake`'s node is stopping (`ending`).
 async fn stopping(lake: &Lake) {
-    stopped(&mut watching(lake)).await
+    nearer(&mut watching(lake), Ending::Soon).await
 }
 
 /// What says when `lake`'s node is stopping: a writer waits on it holding no more of its lake than it did.
-fn watching(lake: &Lake) -> Option<tokio::sync::watch::Receiver<bool>> {
+fn watching(lake: &Lake) -> Option<tokio::sync::watch::Receiver<Ending>> {
     lake.state::<Writers>().ok().map(|w| w.ending.subscribe())
 }
 
-/// Waits until `ending` says its node is stopping: never, with nothing to say it.
-async fn stopped(ending: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+/// Waits until its node's stop is as near as `by`: never, with nothing to say it.
+async fn nearer(ending: &mut Option<tokio::sync::watch::Receiver<Ending>>, by: Ending) {
     match ending {
-        Some(e) => drop(e.wait_for(|e| *e).await), // (its guard isn't Send: dropped here)
+        Some(e) => drop(e.wait_for(|e| *e >= by).await), // (its guard isn't Send: dropped here)
         None => std::future::pending().await,
+    }
+}
+
+/// `lake`'s node stops soon: from here its log writers write each line as it comes, so their commit runs beside the node's
+/// last work (`Node::finish`) and not after it. More lines may come until `end_writers`.
+pub(crate) fn hurry_writers(lake: &Lake) {
+    if let Ok(w) = lake.state::<Writers>() {
+        w.ending.send_replace(Ending::Soon);
     }
 }
 
@@ -873,7 +886,7 @@ async fn stopped(ending: &mut Option<tokio::sync::watch::Receiver<bool>>) {
 /// (`through`). 5 s at most; what is left then is lost, as at a kill.
 pub(crate) async fn end_writers(lake: &Lake) {
     let Ok(w) = lake.state::<Writers>() else { return };
-    w.ending.send_replace(true);
+    w.ending.send_replace(Ending::Now);
     let all = std::mem::take(&mut *w.tasks.lock().unwrap_or_else(|e| e.into_inner()));
     drop(w);
     let _ = tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(all)).await;
