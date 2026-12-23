@@ -599,6 +599,53 @@ impl App {
         crate::write::record_pointer(&self.lake, seq, ps).await
     }
 
+    /// Table `table`'s entry once none of its changed rows waits in its files (`tier::whole`), as a door that hands its files to
+    /// other engines asks for it: on the leader, under the lake's lock, else asked of the leader (`/cluster/whole`). `null`: no
+    /// such table.
+    #[cfg(feature = "doors")]
+    pub async fn made_whole(&self, table: String) -> anyhow::Result<Value> {
+        if self.seq.is_none() {
+            return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Whole(table)).await;
+        }
+        let _upkeep = self.upkeep().await;
+        let nodes = self.workers();
+        Ok(serde_json::to_value(crate::tier::whole(&self.lake, &table, &nodes, self.members.me(), self.retain_ms).await?)?)
+    }
+
+    /// Table `table` of `lake` (this node's, or an attached one) as a door reads it when it hands the table's files to other
+    /// engines: its entry, if none of its changed rows waits in its files (`tier::unpurged`); else the leader's whole version
+    /// (`made_whole`), asked in a task of the node's own, so a client that hangs up leaves the purge to finish. An ask that
+    /// fails gives the entry as it is when its files are whole already (`torn` None: only older versions are whole); a torn
+    /// one has no whole version to give, so the failure is the answer. None: no such table.
+    #[cfg(feature = "doors")]
+    pub async fn whole(&self, lake: &Arc<Lake>, table: &str) -> anyhow::Result<Option<Arc<TableMeta>>> {
+        let Some(meta) = lake.table_meta_if(table).await? else { return Ok(None) };
+        if meta.torn.is_none() && !crate::tier::unpurged(lake, table, &meta).await? {
+            return Ok(Some(meta));
+        }
+        let asked = if Arc::ptr_eq(lake, &self.lake) {
+            let (me, node, owned) = (self.clone(), self.lake.node.clone(), table.to_string());
+            let task = node.tasks.spawn_node(crate::spawns::Vital::Own, crate::panics::door(&node, async move { me.made_whole(owned).await }));
+            match task.await {
+                Ok(Ok(answer)) => answer,
+                Ok(Err(panic)) => Err(anyhow::anyhow!(panic)),
+                Err(e) => Err(anyhow::anyhow!(e)),
+            }
+        } else {
+            crate::write::send(&lake.url, crate::write::Request::Whole(table.to_string()), &lake.node).await
+        };
+        let entry = match asked {
+            Ok(answer) => serde_json::from_value::<Option<TableMeta>>(answer)?,
+            Err(_) if meta.torn.is_none() => return Ok(Some(meta)),
+            Err(e) => return Err(e),
+        };
+        // (the answer's version is in this node's catalog too, so a plan that names it finds it here)
+        if let Some(m) = &entry {
+            let _ = crate::write::holds(lake, m.at, Duration::from_secs(5)).await;
+        }
+        Ok(entry.map(Arc::new))
+    }
+
     /// Where this node gets commit numbers (`log::To::reserve`): its own sequencer, or the leader's.
     pub fn to(&self) -> crate::log::To {
         match &self.seq {

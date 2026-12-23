@@ -4132,6 +4132,7 @@ pub enum Request {
     Change(String, String, crate::change::Sent, Option<crate::log::By>), // an UPDATE, DELETE or MERGE the leader carries out (`change.rs`): SQL, job, the rows it reads that the leader can't, and who made its rows (W1)
     Iceberg(Vec<crate::adopt::Commit>), // another engine's commit (ADR-028), or its transaction over several tables
     Pointer(Vec<crate::adopt::Pointer>), // own tables' metadata pointers moved (I9d; several: a REST transaction's): checked and committed by the leader
+    Whole(String), // a table's whole version asked for by a door that hands its files to other engines: its changed rows purged first (`tier::whole`)
     Txn(crate::txn::Commit),              // a transaction's writes, one commit (ADR-036 §5)
 }
 
@@ -4148,6 +4149,7 @@ impl Request {
             Request::Change(sql, job, sent, Some(by)) => ("/cluster/change".into(), serde_json::to_vec(&(sql, job, sent, by))?),
             Request::Iceberg(c) => ("/cluster/iceberg".into(), serde_json::to_vec(c)?),
             Request::Pointer(p) => ("/cluster/pointer".into(), serde_json::to_vec(p)?),
+            Request::Whole(t) => ("/cluster/whole".into(), serde_json::to_vec(t)?),
             Request::Txn(c) => {
                 let sent = serde_json::to_value(c)?;
                 (if crate::txn::Commit::kept(&sent) { "/cluster/txn/kept" } else { "/cluster/txn" }.into(), serde_json::to_vec(&sent)?)
@@ -4165,6 +4167,7 @@ impl Request {
             Request::Change(..) => ("change".into(), self.http()?.1),
             Request::Iceberg(_) => ("iceberg".into(), self.http()?.1),
             Request::Pointer(_) => ("pointer".into(), self.http()?.1),
+            Request::Whole(_) => ("whole".into(), self.http()?.1),
             Request::Txn(_) => {
                 let (route, body) = self.http()?;
                 (if route.ends_with("/kept") { "txn-kept" } else { "txn" }.into(), body)
@@ -4178,6 +4181,7 @@ impl Request {
             "flush" => Request::Flush(body),
             "iceberg" => Request::Iceberg(serde_json::from_slice(&body)?),
             "pointer" => Request::Pointer(serde_json::from_slice(&body)?),
+            "whole" => Request::Whole(serde_json::from_slice(&body)?),
             "ddl" => Request::Ddl(serde_json::from_slice(&body)?, None),
             "ddl-once" => {
                 let (job, d): (String, crate::ddl::Ddl) = serde_json::from_slice(&body)?;
@@ -4208,7 +4212,7 @@ impl Request {
             Request::Ddl(d, job) => job.clone().filter(|_| once_mark(job.as_deref(), d).is_some()),
             Request::Txn(c) => return c.producer(),
             Request::Flush(b) => return decode_flush(b.clone()).ok().and_then(|f| f.producer()).unwrap_or_default(),
-            Request::Table(..) | Request::Iceberg(_) | Request::Pointer(_) => None,
+            Request::Table(..) | Request::Iceberg(_) | Request::Pointer(_) | Request::Whole(_) => None,
         };
         job.map_or_else(|| "txn:".into(), |job| format!("sql:{job}"))
     }
@@ -4259,6 +4263,10 @@ async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::Lake
         Request::Pointer(p) => {
             let _guard = lock.lock().await;
             record_pointer(lake, seq, p).await
+        }
+        Request::Whole(table) => {
+            let _guard = lock.lock().await;
+            Ok(serde_json::to_value(crate::tier::whole(lake, &table, &[String::new()], "", 60_000).await?)?) // (as `Iceberg`: --retain-secs' default; the entry, or null for no table)
         }
     }
 }

@@ -507,11 +507,10 @@ fn column_of(spec: &str) -> Option<String> {
     }
 }
 
-/// Every file of `table` (current, and replaced but kept), by key, with its value of the column a share's partitions are
-/// of (`partitions_of`): the sharing door hands out a shared partition's files alone (`sharing::files`).
+/// Every file of the table whose entry is `meta` (current, and replaced but kept), by key, with its value of the column a
+/// share's partitions are of (`partitions_of`): the sharing door hands out a shared partition's files alone (`sharing::files`).
 #[cfg(feature = "doors")]
-pub async fn file_partitions(lake: &Lake, table: &str) -> Result<std::collections::HashMap<String, String>> {
-    let meta = lake.cat.meta(&table_key(table)).await?.unwrap_or_default();
+pub async fn file_partitions(lake: &Lake, meta: &TableMeta) -> Result<std::collections::HashMap<String, String>> {
     let mut all: Vec<crate::store::DataFile> = meta.files.iter().chain(&meta.replaced).cloned().collect();
     for m in crate::manifest::list(lake, &meta).await? {
         all.extend(crate::manifest::files(lake, &m).await?);
