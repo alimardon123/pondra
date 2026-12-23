@@ -374,11 +374,14 @@ mod tests {
         assert!(reads_back(&generic(sql).unwrap()[0]));
     }
 
-    /// A text without a long chain parses as sqlparser reads it, and `- -3` reads back as it means.
+    /// A text without a long chain parses as sqlparser reads it, and `- -3` and `~ ~5` read back as they mean (glued, a
+    /// comment and a LIKE).
     #[test]
     fn a_text_without_a_long_chain_parses_as_the_parser_reads_it() {
         assert_eq!(generic("SELECT 1 + 2").unwrap(), Parser::parse_sql(&GenericDialect {}, "SELECT 1 + 2").unwrap());
-        let stmts = generic("SELECT - -3").unwrap();
-        assert!(reads_back(&stmts[0]), "{}", stmts[0]);
+        for sql in ["SELECT - -3", "SELECT ~ ~5"] {
+            let stmts = generic(sql).unwrap();
+            assert!(reads_back(&stmts[0]), "{}", stmts[0]);
+        }
     }
 }

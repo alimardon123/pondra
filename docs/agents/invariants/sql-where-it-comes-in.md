@@ -139,7 +139,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    expression or a relation back as text for a later parse (a statement sent to the leader, a relation's key, a rewrite) writes its
    `to_string()`. Our copy of sqlparser (docs/adr-102) writes each tree so that it reads back as the same tree in the generic dialect:
    a string holding its quote is written with the quote doubled, one whose own quotes would end it early as a plain `'…'`, a quoted
-   name with its quotes doubled, a minus before a minus with a space, a set of one in its own parentheses (`ROLLUP ((a) || 'x')`)
+   name with its quotes doubled, an operator before an operator with a space (`- -3`, `~ ~5`), a set of one in its own parentheses (`ROLLUP ((a) || 'x')`)
    (12-15, 12-18 and 12-19 audit Highs: `'O''Neil'` as `'O'Neil'`). A statement or a name is never put together from unprinted
    parts. The print reads back in the generic dialect only. A session may plan in
    another dialect, which can read a printed value otherwise and then read what follows it as SQL (12-20 audit H1): a

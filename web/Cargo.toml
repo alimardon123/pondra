@@ -40,10 +40,10 @@ codegen-units = 1
 
 # The program's own changes to these crates (../Cargo.toml says why; tools/crates.py holds the two lists equal).
 [patch.crates-io]
-arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "4f9d035601e430d5673a5355edbaf6650fce4547" }
-arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "4f9d035601e430d5673a5355edbaf6650fce4547" }
-crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "4f9d035601e430d5673a5355edbaf6650fce4547" }
-datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "4f9d035601e430d5673a5355edbaf6650fce4547" }
-datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "4f9d035601e430d5673a5355edbaf6650fce4547" }
-datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "4f9d035601e430d5673a5355edbaf6650fce4547" }
-sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "4f9d035601e430d5673a5355edbaf6650fce4547" }
+arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
+arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
+crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
+datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
+datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
+datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
+sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }

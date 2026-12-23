@@ -214,7 +214,7 @@ dependencies = [
 [[package]]
 name = "arrow-array"
 version = "59.3.0"
-source = "git+https://github.com/alimardon123/pondra?rev=4f9d035601e430d5673a5355edbaf6650fce4547#4f9d035601e430d5673a5355edbaf6650fce4547"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -389,7 +389,7 @@ dependencies = [
 [[package]]
 name = "arrow-schema"
 version = "59.3.0"
-source = "git+https://github.com/alimardon123/pondra?rev=4f9d035601e430d5673a5355edbaf6650fce4547#4f9d035601e430d5673a5355edbaf6650fce4547"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "bitflags",
  "built-once",
@@ -903,7 +903,7 @@ dependencies = [
 [[package]]
 name = "built-once"
 version = "0.1.0"
-source = "git+https://github.com/alimardon123/pondra?rev=4f9d035601e430d5673a5355edbaf6650fce4547#4f9d035601e430d5673a5355edbaf6650fce4547"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1391,7 +1391,7 @@ checksum = "6f34b169b8cbbaed2b4995205f1d02d7eac4b2771df5479255fe5483e1334a39"
 [[package]]
 name = "crc-fast"
 version = "1.10.0"
-source = "git+https://github.com/alimardon123/pondra?rev=4f9d035601e430d5673a5355edbaf6650fce4547#4f9d035601e430d5673a5355edbaf6650fce4547"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "digest 0.10.7",
  "spin",
@@ -1636,7 +1636,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "55.1.0"
-source = "git+https://github.com/alimardon123/pondra?rev=4f9d035601e430d5673a5355edbaf6650fce4547#4f9d035601e430d5673a5355edbaf6650fce4547"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -1843,7 +1843,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "55.1.0"
-source = "git+https://github.com/alimardon123/pondra?rev=4f9d035601e430d5673a5355edbaf6650fce4547#4f9d035601e430d5673a5355edbaf6650fce4547"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2221,7 +2221,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "55.1.0"
-source = "git+https://github.com/alimardon123/pondra?rev=4f9d035601e430d5673a5355edbaf6650fce4547#4f9d035601e430d5673a5355edbaf6650fce4547"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "arrow",
  "bigdecimal",
@@ -5611,7 +5611,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.62.0"
-source = "git+https://github.com/alimardon123/pondra?rev=4f9d035601e430d5673a5355edbaf6650fce4547#4f9d035601e430d5673a5355edbaf6650fce4547"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "built-once",
  "log",

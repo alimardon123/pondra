@@ -13,8 +13,8 @@ a print of its own: a walk over a copy of the tree that put each string, name an
 that put a minus's operand in parentheses, a list of the names it didn't reach, and a check that counted direct prints.
 
 **The print is mended where it is, in the parser**: every quote doubled in every string and quoted name, a string whose own quotes
-would end early written as a plain one, a space between two minuses, a set of one in its own parentheses, a macro's `()` kept.
-So any tree's text is its `to_string()`, the names `print` couldn't reach (an ALTER TABLE's columns, COMMENT ON, GRANT, …) included.
+would end early written as a plain one, a space between two operators (`- -3`, `~ ~5`), a set of one in its own parentheses, a
+macro's `()` kept. So any tree's text is its `to_string()`, the names `print` couldn't reach (an ALTER TABLE's columns, COMMENT ON, GRANT, …) included.
 Pondra's own print, its walk of each parse and `tools/prints_check.py` are gone (900 lines), and a statement's print no longer
 copies its tree. Release 0.80 had this copy of the parser already.
 
