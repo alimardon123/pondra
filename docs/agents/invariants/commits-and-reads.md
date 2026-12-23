@@ -359,13 +359,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    Tests: `a_one_off_write_adds_to_the_log_and_opens_no_store`, `a_leader_that_starts_beside_a_one_off_write_answers_with_its_row`, `a_one_off_writer_that_slept_alone_writes_its_row_once`,
    `a_one_off_writer_that_slept_through_others_writes_its_row_once`, `one_off_writers_whose_clocks_are_apart_write_beside_each_other`, `one_off_writes_leave_a_snapshot_now_and_then`,
    `eight_one_off_writers_at_once_each_land_once`, `a_program_of_one_statement_puts_all_it_wrote_in_one_file_of_the_log`, `two_commits_over_a_taken_number_leave_nothing`, `a_bucket_keeps_a_wal_file_a_minute_at_least`,
-<<<<<<< HEAD
-   `a_first_file_long_after_the_look_goes_out_only_where_nobody_led_since`, `a_leader_that_slept_before_its_first_file_doesnt_take_a_deleted_files_number`.
+   `what_is_asked_after_the_look_is_asked_after_both_listings`, `a_first_file_long_after_the_look_goes_out_only_where_nobody_led_since`, `a_leader_that_slept_before_its_first_file_doesnt_take_a_deleted_files_number`.
 570. **A node that reads a lake by the bucket alone holds its catalog in memory and follows the log** (`slate::log_reader`, ADR-106): a `--reader` with nobody to stream from, any node with that lake attached. A look is one GET of
    the log's next file. "Not there" is proof of nothing new for 30 s after a listing was sent (`log_reader::FRESH`), as the collector leaves a bucket's log files a minute; both come from `slate::LOG_KEPT`, never made
    shorter while a lake has such readers. Past it the look lists from the last file it read, which must be there with the same ETag, and the numbers must run on from it; anything else and the state is read again from the
    snapshot, or from the store's files. `Kv::ahead` is a look now, not a wait for the poll. A snapshot over 16 MB, or a store over 64 MB, is read by SlateDB's reader as before.
    Tests: `a_reader_node_opens_a_lake_nobody_leads_in_few_requests`, `an_attached_lake_asks_little_while_idle`, and the tests of `log_reader.rs`.
-=======
-   `what_is_asked_after_the_look_is_asked_after_both_listings`, `a_first_file_long_after_the_look_goes_out_only_where_nobody_led_since`, `a_leader_that_slept_before_its_first_file_doesnt_take_a_deleted_files_number`.
->>>>>>> l2-one-put
