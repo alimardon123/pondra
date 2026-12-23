@@ -102,8 +102,10 @@ jobs:
           fi
       - name: Each .tar.gz as a .tar.xz too, a third smaller to download (install.sh takes it where tar can unpack one)
         run: |
-          for a in dist/pondra-{linux,macos}-*.tar.gz; do gzip -dc "$a" | xz -9 > "${a%.gz}.xz" & done; wait
-          xz -t dist/pondra-*.tar.xz && ls -l dist/pondra-*.tar.*
+          set -o pipefail
+          for a in dist/pondra-{linux,macos}-*.tar.gz; do gzip -dc "$a" | xz -9 > "${a%.gz}.xz" & jobs+=($!); done
+          for j in "${jobs[@]}"; do wait $j; done # (one that failed fails the step)
+          ls -l dist/pondra-*.tar.*
       - name: Every file's SHA-256 (install.sh and install.ps1 check the archive they download against it)
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - uses: actions/setup-node@v5
