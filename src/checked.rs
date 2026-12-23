@@ -11,16 +11,18 @@ use datafusion::arrow::compute::kernels::numeric;
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, Schema, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::{format_state_name, AggregateOrderSensitivity};
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Documentation, EmitTo, Expr, ExprSchemable, GroupsAccumulator, LogicalPlan, Operator,
+    Accumulator, AggregateUDF, AggregateUDFImpl, Case, ColumnarValue, Documentation, EmitTo, Expr, ExprSchemable, GroupsAccumulator, LogicalPlan, Operator,
     ReversedUDAF, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, SetMonotonicity, Signature, StatisticsArgs, Volatility,
 };
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::interval_arithmetic::Interval;
+use datafusion::logical_expr::logical_plan::Aggregate;
 use datafusion::logical_expr::sort_properties::ExprProperties;
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr_common::datum::apply;
@@ -28,7 +30,7 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, NegativeExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_expr::window::{PlainAggregateWindowExpr, StandardWindowExpr};
-use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion::physical_expr::{create_physical_expr, LexOrdering, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, PhysicalGroupBy};
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
@@ -38,6 +40,7 @@ use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec, WindowExpr};
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 type Exprs = Vec<Arc<dyn PhysicalExpr>>;
@@ -498,6 +501,142 @@ impl OptimizerRule for Constants {
     fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         crate::optimize::rewrite_typed(plan, arithmetic, overflowed)
     }
+}
+
+/// A value two aggregates share, each under its own FILTER, is worked out only for the rows one of those FILTERs keeps. With
+/// `100 / x` written twice, DataFusion's `common_sub_expression_eliminate` takes it into a projection below, for every row,
+/// and a row a FILTER drops refuses (x = 0). So each argument that holds such a value becomes `CASE WHEN f1 OR f2 THEN … END`,
+/// the same CASE in each aggregate, which is still worked out once. Only a division, a modulo, a cast or a scalar function is
+/// looked at: a `+`, `-` or `*` stays one product (a sum of products over twelve FILTERs stays one).
+#[derive(Debug)]
+pub struct SharedArguments;
+
+impl OptimizerRule for SharedArguments {
+    fn name(&self) -> &str {
+        "pondra_shared_arguments"
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        match plan {
+            LogicalPlan::Aggregate(a) => match shared_args(&a)? {
+                Some(aggr) => Ok(Transformed::yes(LogicalPlan::Aggregate(Aggregate::try_new(a.input, a.group_expr, aggr)?))),
+                None => Ok(Transformed::no(LogicalPlan::Aggregate(a))),
+            },
+            plan => Ok(Transformed::no(plan)),
+        }
+    }
+}
+
+/// The aggregate call `e` is, through an alias; None for any other expression.
+fn call(e: &Expr) -> Option<&AggregateFunction> {
+    match e {
+        Expr::Alias(a) => match a.expr.as_ref() {
+            Expr::AggregateFunction(f) => Some(f),
+            _ => None,
+        },
+        Expr::AggregateFunction(f) => Some(f),
+        _ => None,
+    }
+}
+
+/// `a`'s aggregates with each shared value in its CASE over the filters that want it; None where nothing changes.
+fn shared_args(a: &Aggregate) -> Result<Option<Vec<Expr>>> {
+    let calls: Vec<&AggregateFunction> = a.aggr_expr.iter().filter_map(call).collect();
+    if !calls.iter().any(|f| f.params.filter.is_some()) || calls.iter().any(|f| f.params.filter.as_deref().is_some_and(|w| w.is_volatile())) {
+        return Ok(None);
+    }
+    let schema = a.input.schema();
+    // (one `create_physical_expr` can't make isn't breakable)
+    let breakable = |e: &Expr| {
+        let kind = match e {
+            Expr::BinaryExpr(b) => matches!(b.op, Operator::Divide | Operator::Modulo),
+            Expr::Cast(_) => true,
+            Expr::ScalarFunction(f) => f.func.name() != "pondra_order_key",
+            _ => false,
+        };
+        kind && create_physical_expr(e, schema, &Default::default(), &Default::default()).is_ok_and(|p| crate::undecided::may_fail(&p, schema.as_arrow()))
+    };
+    // (each breakable value: the times it is written, and whether one of them is outside every FILTER)
+    let mut uses: HashMap<Expr, (usize, bool)> = HashMap::new();
+    let mut note = |e: &Expr, outside: bool| {
+        crate::optimize::expr_seen(e, &mut |x: &Expr| {
+            if breakable(x) {
+                let u = uses.entry(x.clone()).or_insert((0, false));
+                *u = (u.0 + 1, u.1 || outside);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .map(|_| ())
+    };
+    for g in &a.group_expr {
+        note(g, true)?;
+    }
+    for f in &calls {
+        let outside = f.params.filter.is_none();
+        for e in f.params.args.iter().chain(f.params.order_by.iter().map(|s| &s.expr)) {
+            note(e, outside)?;
+        }
+    }
+    let shared: HashSet<Expr> = uses.into_iter().filter(|(_, (n, outside))| *n > 1 && !*outside).map(|(e, _)| e).collect();
+    if shared.is_empty() {
+        return Ok(None);
+    }
+    let holds = |e: &Expr| crate::optimize::any_in(e, &mut |x| shared.contains(x));
+    // (the distinct filters of the calls that hold one, ORed: the rows that need it)
+    let mut filters: Vec<Expr> = vec![];
+    for f in &calls {
+        if let Some(w) = f.params.filter.as_deref() {
+            if f.params.args.iter().chain(f.params.order_by.iter().map(|s| &s.expr)).any(|e| holds(e)) && !filters.contains(w) {
+                filters.push(w.clone());
+            }
+        }
+    }
+    let Some(guard) = filters.into_iter().reduce(Expr::or) else { return Ok(None) };
+    let names = NamePreserver::new_for_projection();
+    let mut changed = false;
+    let mut aggr = Vec::with_capacity(a.aggr_expr.len());
+    for e in &a.aggr_expr {
+        let name = names.save(e);
+        let mut new = e.clone();
+        if let Expr::AggregateFunction(f) = match &mut new {
+            Expr::Alias(al) => &mut *al.expr,
+            other => other,
+        } {
+            for it in f.params.args.iter_mut() {
+                if let Some(c) = guarded(it, &guard, &shared, schema) {
+                    *it = c;
+                    changed = true;
+                }
+            }
+            for s in f.params.order_by.iter_mut() {
+                if let Some(c) = guarded(&s.expr, &guard, &shared, schema) {
+                    s.expr = c;
+                    changed = true;
+                }
+            }
+        }
+        aggr.push(name.restore(new));
+    }
+    Ok(changed.then_some(aggr))
+}
+
+/// `it` as a CASE over `guard` when it holds a shared value; None when it doesn't, is one already, or has metadata a CASE drops.
+fn guarded(it: &Expr, guard: &Expr, shared: &HashSet<Expr>, schema: &DFSchema) -> Option<Expr> {
+    if !crate::optimize::any_in(it, &mut |x| shared.contains(x)) {
+        return None;
+    }
+    if matches!(it, Expr::Case(c) if c.when_then_expr.first().is_some_and(|(w, _)| **w == *guard)) {
+        return None;
+    }
+    let (_, field) = it.to_field(schema).ok()?;
+    if !field.metadata().is_empty() {
+        return None;
+    }
+    Some(Expr::Case(Case { expr: None, when_then_expr: vec![(Box::new(guard.clone()), Box::new(it.clone()))], else_expr: None }))
 }
 
 /// An arithmetic expression with no column in it: the only ones `Constants` looks at.
@@ -1157,6 +1296,48 @@ mod tests {
             Err(e) if crate::codes::of(&e) == "22003" => {}
             got => wrong.push(format!("{sql}: {got:?}, not 22003")),
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A value two aggregates share, each under its own FILTER, is worked out for the rows one of those FILTERs keeps (Postgres
+    /// answers 30 and 15 for the first query); a share outside every FILTER, or under a FILTER that keeps the 0, still refuses
+    /// (22012). A `*` is not breakable, so `x * 2` in two FILTERs has no CASE. A window's `sum(s::int)` FILTER is worked out
+    /// for the rows its FILTER keeps too.
+    #[tokio::test]
+    async fn a_value_two_aggregates_share_is_worked_out_for_the_rows_their_filters_keep() {
+        let ctx = session();
+        let zero = "(VALUES (0), (5), (10)) v(x)";
+        let mut wrong = Vec::new(); // (every case's mismatch, at once)
+        for (sql, want) in [
+            (format!("SELECT sum(100 / x) FILTER (WHERE x <> 0) AS a, avg(100 / x) FILTER (WHERE x <> 0) AS b FROM {zero}"), "30,15"),
+            ("SELECT sum(100 / x) FILTER (WHERE x > 0), sum(100 / x) FILTER (WHERE x < 0) FROM (VALUES (0), (5), (-10)) v(x)".to_string(), "20,-10"),
+            (format!("SELECT count(DISTINCT 100 / x) FILTER (WHERE x <> 0), count(100 / x) FILTER (WHERE x <> 0) FROM {zero}"), "2,2"),
+            (format!("SELECT array_agg(100 / x ORDER BY 100 / x) FILTER (WHERE x <> 0) FROM {zero}"), "[10, 20]"),
+            ("SELECT sum(s::int) FILTER (WHERE s <> 'x'), max(s::int) FILTER (WHERE s <> 'x') FROM (VALUES ('x'), ('5')) v(s)".to_string(), "5,5"),
+            ("SELECT sum(s::int) FILTER (WHERE s <> 'x') OVER () FROM (VALUES ('x'), ('5')) v(s)".to_string(), "5;5"),
+        ] {
+            match rows(&ctx, &sql).await {
+                Ok(r) if r.join(";") == want => {}
+                got => wrong.push(format!("{sql}: {got:?}, not {want}")),
+            }
+        }
+        for sql in [
+            format!("SELECT sum(100 / x) FILTER (WHERE x >= 0), avg(100 / x) FILTER (WHERE x >= 0) FROM {zero}"),
+            format!("SELECT sum(100 / x) FILTER (WHERE x <> 0), max(100 / x) FROM {zero}"),
+        ] {
+            match rows(&ctx, &sql).await {
+                Err(e) if crate::codes::of(&e) == "22012" => {}
+                got => wrong.push(format!("{sql}: {got:?}, not 22012")),
+            }
+        }
+        // (the plans: the division once, under a CASE over the filter; `*` not at all)
+        let shared = crate::engine::sql(&ctx, &format!("SELECT sum(100 / x) FILTER (WHERE x <> 0), avg(100 / x) FILTER (WHERE x <> 0) FROM {zero}")).await.unwrap();
+        let shared = shared.into_optimized_plan().unwrap().display_indent().to_string();
+        assert_eq!(shared.matches(" / ").count(), 1, "{shared}");
+        assert!(shared.contains("CASE WHEN"), "{shared}");
+        let product = crate::engine::sql(&ctx, &format!("SELECT sum(x * 2) FILTER (WHERE x > 0), max(x * 2) FILTER (WHERE x > 1) FROM {zero}")).await.unwrap();
+        let product = product.into_optimized_plan().unwrap().display_indent().to_string();
+        assert!(!product.contains("CASE"), "{product}");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 

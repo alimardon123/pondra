@@ -168,6 +168,8 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let simplified = rules.iter().position(|r| r.name() == "simplify_expressions").unwrap_or(0);
     rules.insert(simplified, Arc::new(DecimalIdentities)); // (just before: the simplifier's `x * 0` and `x % 1` of a DECIMAL)
     rules.insert(simplified, Arc::new(crate::checked::Constants)); // (before the simplifier folds a constant's overflow wrapped)
+    let shared = rules.iter().position(|r| r.name() == "common_sub_expression_eliminate").unwrap_or(0);
+    rules.insert(shared, Arc::new(crate::checked::SharedArguments)); // (before it: it takes a value two FILTERs share into a projection, for every row)
     rules.push(Arc::new(ScaledLiterals)); // (after the simplifier folds a literal's cast)
     rules.push(Arc::new(MapKeys)); // (after the simplifier, which makes one read of two)
     rules.push(Arc::new(crate::zeros_in::ZerosIn)); // (after the simplifier, which makes ORed `=`s of a column one IN list)

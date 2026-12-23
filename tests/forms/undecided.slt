@@ -219,3 +219,9 @@ SELECT id, CASE WHEN i % 100 = 20 AND 10 / (id - 3) > 0 THEN 'a' ELSE 'b' END AS
 
 statement ok
 DROP TABLE un
+
+# A value two aggregates share, each under its own FILTER, is worked out for the rows the FILTERs keep: Postgres answers 30 and 15.
+query IR
+SELECT sum(100 / x) FILTER (WHERE x <> 0) AS a, avg(100 / x) FILTER (WHERE x <> 0) AS b FROM (VALUES (0), (5), (10)) v(x)
+----
+30 15
