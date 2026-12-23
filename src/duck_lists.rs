@@ -24,8 +24,9 @@ use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExp
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use crate::united::united;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
+use datafusion::functions_nested::expr_fn::{array_append, array_empty, array_prepend};
 use datafusion::logical_expr::{
-    lit, ColumnarValue, Documentation, Expr, ExprSchemable, GetFieldAccess, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress,
+    lit, when, ColumnarValue, Documentation, Expr, ExprSchemable, GetFieldAccess, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs, HigherOrderSignature, HigherOrderUDF, HigherOrderUDFImpl, LambdaParametersProgress,
     ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, ValueOrLambda,
 };
 use crate::codes::refused;
@@ -110,6 +111,16 @@ impl ExprPlanner for Operators {
             B::StringConcat if either && a.is_null() => e.right,
             B::StringConcat if flat(&a) && !listed(&b) => self.append.call(vec![e.left, e.right]),
             B::StringConcat if flat(&b) && !listed(&a) => self.prepend.call(vec![e.left, e.right]),
+            // (a flat list beside a list of lists takes the flat one as an item, and an empty or NULL one adds nothing: DataFusion's
+            // planner by the dimensions made `ARRAY[]::int[] || ARRAY[[1, 2]]` the list `[[], [1, 2]]`. Named as the call was.)
+            B::StringConcat if flat(&a) && item(&b).is_some_and(|f| flat(f.data_type())) => {
+                let name = array_prepend(e.left.clone(), e.right.clone()).schema_name().to_string();
+                when(array_empty(e.left.clone()).is_not_false(), e.right.clone()).otherwise(array_prepend(e.left, e.right))?.alias(name)
+            }
+            B::StringConcat if flat(&b) && item(&a).is_some_and(|f| flat(f.data_type())) => {
+                let name = array_append(e.left.clone(), e.right.clone()).schema_name().to_string();
+                when(array_empty(e.right.clone()).is_not_false(), e.left.clone()).otherwise(array_append(e.left, e.right))?.alias(name)
+            }
             // (`ip || ' is up'`: an address beside a text is its text)
             B::StringConcat if own(&a).is_some() && texted(&b) || own(&b).is_some() && texted(&a) => {
                 let (left, right) = (crate::column_sql::own_as_text(e.left, &a), crate::column_sql::own_as_text(e.right, &b));

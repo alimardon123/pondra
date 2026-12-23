@@ -3,9 +3,9 @@
 //! `md5_number_upper`, `regexp_escape`, `parse_formatted_bytes`; `path_join` and the `parse_path` family; `uuid_extract_version`
 //! and `uuid_extract_timestamp`; `normalized_interval`. And `sqrt` of a negative number: NaN, as DuckDB and Spark answer it, and
 //! as `ln(0)` is -inf and `x / 0.0` inf (Postgres refuses all three; DataFusion refused this one alone).
-use datafusion::arrow::array::{new_empty_array, ArrayRef, AsArray, Float64Array};
+use datafusion::arrow::array::{new_empty_array, ArrayRef, AsArray, Decimal128Array, Float64Array};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type, Int64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
@@ -311,11 +311,26 @@ impl ScalarUDFImpl for Sqrt {
 
 /// `trunc(x)` and `trunc(x, n)` over a DECIMAL, as DuckDB's: the precision stays, the scale is `n` places (at most the
 /// DECIMAL's own, at least 0, so `trunc(2.5)` is a DECIMAL(4, 0) 2), and the value is cut to it toward zero; a negative `n` cuts
-/// whole digits (`trunc(125.75, -1)` is 120). `n` is a constant that isn't NULL, as DuckDB needs it. Any other number is DataFusion's.
+/// whole digits (`trunc(125.75, -1)` is 120). `n` may be a column of whole numbers, as `round`'s is (DuckDB refuses one, Postgres
+/// answers it): each row is cut at its own places and keeps the DECIMAL's scale. A constant that is NULL is refused. Any other number
+/// is DataFusion's.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Trunc {
     inner: Arc<ScalarUDF>,
     signature: Signature,
+}
+
+/// `x`, a DECIMAL of scale `s` cut to `n` places: the digits past them cut toward zero, and a negative `n` cuts whole digits
+/// (0 where they are past the digits). It stays at the scale `s`.
+fn cut_at(x: i128, s: i8, n: i64) -> i128 {
+    let drop = i64::from(s) - n;
+    if drop <= 0 {
+        return x;
+    }
+    match u32::try_from(drop).ok().and_then(|k| 10i128.checked_pow(k)) {
+        Some(u) => x / u * u,
+        None => 0,
+    }
 }
 
 /// The places of `trunc` as a constant: a whole number, not NULL (DuckDB refuses the rest).
@@ -356,7 +371,11 @@ impl ScalarUDFImpl for Trunc {
             Some(DataType::Decimal128(p, s)) => {
                 let n = match args.scalar_arguments.get(1) {
                     None => 0,
-                    Some(None) => return plan_err!("The \"precision\" argument in function \"trunc\" must be a constant expression"),
+                    // (a column of places keeps the DECIMAL's own scale, and its places must be a whole number's)
+                    Some(None) => match args.arg_fields.get(1) {
+                        Some(f) if !f.data_type().is_integer() => return plan_err!("trunc of a DECIMAL takes an integer precision, not {}", f.data_type()),
+                        _ => return Ok(Arc::new(Field::new(self.name(), DataType::Decimal128(p, s), true))),
+                    },
                     Some(Some(v)) => places(v)?,
                 };
                 Ok(Arc::new(Field::new(self.name(), DataType::Decimal128(p, (n.max(0).min(s as i64)) as i8), true)))
@@ -372,7 +391,13 @@ impl ScalarUDFImpl for Trunc {
             let n = match args.args.get(1) {
                 None => 0,
                 Some(ColumnarValue::Scalar(v)) => places(v)?,
-                Some(ColumnarValue::Array(_)) => return exec_err!("The \"precision\" argument in function \"trunc\" must be a constant expression"),
+                Some(ColumnarValue::Array(places)) => {
+                    // (a column of places: each row cut at its own, and NULL where its value or its places are)
+                    let places = cast(places, &DataType::Int64)?;
+                    let dec = args.args[0].to_array(args.number_rows)?;
+                    let out: Decimal128Array = dec.as_primitive::<Decimal128Type>().iter().zip(places.as_primitive::<Int64Type>()).map(|(x, n)| Some(cut_at(x?, s, n?))).collect();
+                    return Ok(Arc::new(out.with_precision_and_scale(p, to)?));
+                }
             };
             let cut = move |v: i128| -> i128 {
                 if n >= 0 {
@@ -881,9 +906,10 @@ mod tests {
         assert_eq!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), 5), trunc(CAST(-2.75 AS DECIMAL(4,2)), 1), trunc(CAST(125.75 AS DECIMAL(5,2)), -1), trunc(CAST(125.75 AS DECIMAL(5,2)), -2)").await.unwrap(), ok(&["2.75", "-2.7", "120", "100"]));
         assert_eq!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), -1), arrow_typeof(trunc(CAST(2.75 AS DECIMAL(4,2)), -1)), trunc(CAST(NULL AS DECIMAL(4,2)), 1), arrow_typeof(trunc(CAST(NULL AS DECIMAL(4,2)), 1))").await.unwrap(), ok(&["0", "Decimal128(4, 0)", "NULL", "Decimal128(4, 1)"]));
         assert_eq!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), 0), trunc(CAST(999.99 AS DECIMAL(5,2)), 1)").await.unwrap(), ok(&["2", "999.9"]));
-        // (DuckDB refuses a NULL places, and one that isn't a constant)
+        // (DuckDB refuses a NULL places)
         assert!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), CAST(NULL AS INTEGER))").await.is_err());
-        assert!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), n) FROM (VALUES (1)) v(n)").await.is_err());
+        // (a column of places is each row's own, at the DECIMAL's scale: 2.70, 2.7 as a DOUBLE; DuckDB refuses it, Postgres answers it)
+        assert_eq!(row("SELECT CAST(CAST(trunc(CAST(2.75 AS DECIMAL(4,2)), n) AS DOUBLE) AS VARCHAR) FROM (VALUES (1)) v(n)").await.unwrap(), ok(&["2.7"]));
     }
 
     #[tokio::test]

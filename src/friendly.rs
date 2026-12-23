@@ -73,7 +73,7 @@ const CALLS: &[&str] = &[
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
     "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps", "count_if", "countif",
-    "make_interval",
+    "make_interval", "regr_avgx", "regr_avgy",
 ];
 
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
@@ -2111,6 +2111,28 @@ pub(crate) fn distinct_aliases(s: &mut Select) {
     }
 }
 
+/// Each item of a SELECT list that is no column, after the first such, named by its own text (in quotes, `_1`, `_2`… where the
+/// list has that name already): two calls of one function (`trim(both 'x' from s)` beside `btrim(s, 'x')`) plan to one name,
+/// which the planner refuses. Only a statement the planner refused is changed (`named_apart`).
+fn texts_apart(s: &mut Select) {
+    let mut taken: HashSet<String> = s.projection.iter().filter_map(|i| item_name(i).map(|(n, _)| n)).collect();
+    let mut first = true;
+    for item in s.projection.iter_mut() {
+        if item_name(item).is_some() {
+            continue;
+        }
+        let SelectItem::UnnamedExpr(expr) = item else { continue };
+        let text = crate::text::print(&*expr);
+        if std::mem::replace(&mut first, false) {
+            taken.insert(text); // (the first keeps the name the planner gives it, and no later one takes that text)
+            continue;
+        }
+        let fresh = std::iter::once(text.clone()).chain((1..).map(|k| format!("{text}_{k}"))).find(|n| !taken.contains(n)).expect("a free name");
+        taken.insert(fresh.clone());
+        *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias: Ident::with_quote('"', fresh) };
+    }
+}
+
 /// Did the planner refuse a statement (`said`) that `distinct_aliases` may have it take: one whose list names a column twice, a
 /// name given with no AS among them (`SELECT 1 a, 2 a`), which `alias_twice` doesn't look for? Every statement would pay for it.
 pub(crate) fn alike(said: &str) -> bool { said.contains("require unique expression names") || said.contains("which would be ambiguous") }
@@ -2123,6 +2145,7 @@ pub(crate) fn named_apart(stmt: &mut Statement) -> Result<bool> {
         type Break = ();
         fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
             distinct_aliases(s);
+            texts_apart(s);
             ControlFlow::Continue(())
         }
     }
@@ -3885,6 +3908,16 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("count_if" | "countif", 1) if f.name.0.len() == 1 => {
                     let case = expr(&format!("CASE WHEN {} THEN 1 END", crate::text::print(a[0])))?;
                     f.name = ObjectName::from(vec![Ident::new("count")]);
+                    if let FunctionArguments::List(l) = &mut f.args {
+                        l.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(case))];
+                    }
+                }
+                // (`regr_avgx(y, x)` is the mean of x over the rows where y is not NULL, and `regr_avgy` of y where x is: an `avg` of a CASE,
+                // so an infinity or a NaN is the average it is, as DOUBLE; DISTINCT stays DataFusion's, as the pairs are not values)
+                ("regr_avgx" | "regr_avgy", 2) if f.name.0.len() == 1 && matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment.is_none()) => {
+                    let (value, cond) = if n == "regr_avgx" { (a[1], a[0]) } else { (a[0], a[1]) };
+                    let case = expr(&format!("CASE WHEN ({}) IS NOT NULL THEN CAST(({}) AS DOUBLE) END", crate::text::print(cond), crate::text::print(value)))?;
+                    f.name = ObjectName::from(vec![Ident::new("avg")]);
                     if let FunctionArguments::List(l) = &mut f.args {
                         l.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(case))];
                     }
