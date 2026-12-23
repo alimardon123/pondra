@@ -28,6 +28,6 @@ Anything else claims as it starts: a killed leader, an older release's `left`, a
 
 ## Consequences
 
-A program that opens a lake, reads and ends writes nothing to the bucket. One that writes one row writes one file. A server claims beside its first answers, not before them.
+A program that opens a lake, reads and ends writes nothing to the bucket. One that writes one row writes one file. A server claims beside its first answers, not before them. In its first five seconds a health check waits for point 4's HEAD as any request does: about one round trip to the bucket.
 
 Not covered: a lake in a folder on disk, where a claim costs no round trip, and what ADR-098 doesn't cover.

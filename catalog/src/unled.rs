@@ -390,3 +390,32 @@ impl std::fmt::Debug for Gate {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    /// A read asked while this node's own file is on its way is current once that file has landed, whatever another writer put after it: the
+    /// read began before that one's answer. A read asked after it is not.
+    #[tokio::test]
+    async fn a_read_is_current_by_its_own_nodes_file_landed_since_it_was_asked() -> Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        let node = NodeState::unhosted();
+        let unled = Unled::new(&store, node.at("memory://t"), node.clone(), Began::now(), (1, 5), "here");
+        assert!(unled.before_a_file(6).await?, "its first file takes no term");
+        let asked = tokio::spawn({
+            let unled = unled.clone();
+            async move { unled.current().await }
+        });
+        tokio::task::yield_now().await; // (asked, and waiting for the file sent)
+        assert!(!asked.is_finished());
+        for id in [6, 7] {
+            store.put(&crate::kv::wal_path(id), object_store::PutPayload::new()).await?; // (its own, and another writer's after it)
+        }
+        unled.after_a_file(6, true, true).await;
+        assert!(asked.await??, "nobody else had its file's number");
+        assert!(!unled.current().await?, "another writer's file is there since");
+        Ok(())
+    }
+}
