@@ -48,7 +48,7 @@ impl TableFileFormat for Parquet {
     fn name(&self) -> &'static str { "parquet" }
     fn ending(&self) -> &'static str { "parquet" }
     fn about(&self) -> &'static str { "the default: columnar files, which other engines read too, that a table's data is written in unless it names another format" }
-    fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>> { Ok(Box::new(Writer { schema, keys: keys.to_vec(), first: vec![], w: None })) }
+    fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>> { Ok(Box::new(Writer { schema, keys: keys.to_vec(), first: vec![], waits: (0, 0), w: None })) }
     fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat> { Arc::new(ParquetFormat::default().with_options(state.default_table_options().parquet)) }
     /// (Parquet's row selection: the pages and row groups no selected row is in are skipped unread)
     fn select(&self, file: PartitionedFile, rows: &Rows) -> Option<PartitionedFile> {
@@ -411,6 +411,7 @@ struct Writer {
     schema: SchemaRef,
     keys: Vec<String>,
     first: Vec<RecordBatch>,
+    waits: (usize, usize), // their rows and bytes
     w: Option<ArrowWriter<Vec<u8>>>,
 }
 
@@ -433,12 +434,13 @@ impl TableWriter for Writer {
             return Ok(w.write(b)?);
         }
         self.first.push(b.clone());
-        if self.first.iter().map(|b| b.num_rows()).sum::<usize>() >= LOOKED {
+        self.waits = (self.waits.0 + b.num_rows(), self.waits.1 + crate::answer::size(b));
+        if self.waits.0 >= LOOKED {
             self.begin()?;
         }
         Ok(())
     }
-    fn bytes(&self) -> usize { self.w.as_ref().map_or(0, |w| w.bytes_written() + w.in_progress_size()) }
+    fn bytes(&self) -> usize { self.w.as_ref().map_or(self.waits.1, |w| w.bytes_written() + w.in_progress_size()) }
     // (the writer only appends, and counts what it wrote itself: what reached its sink is final; what its own buffer
     // still holds reaches the emptied sink after it)
     fn written(&mut self, at_least: usize) -> Vec<u8> {
