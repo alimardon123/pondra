@@ -93,6 +93,7 @@ Each names the check that holds it, or says it is judgment; the full rule is whe
 - `docs/agents/ab-bench.md`: an A/B measure that can say "no query slower".
 - `docs/agents/worker-brief.md`: a brief a coding agent can do alone.
 - `docs/agents/review-a-diff.md`: reviewing another agent's change.
+- `docs/agents/raise-datafusion.md`: raising DataFusion or Arrow, which we take with changes of our own.
 
 ## Invariants
 

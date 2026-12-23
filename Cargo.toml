@@ -236,3 +236,13 @@ comfy-table = { opt-level = "s" }
 serde_yaml = { opt-level = "s" }
 toml_edit = { opt-level = "s" }
 unsafe-libyaml = { opt-level = "s" }
+
+# Five crates taken with small changes of our own, so that the program holds their code once, not once for each crate that uses
+# it (ADR-099; docs/agents/raise-datafusion.md says how to raise one). The commit is whole, and on a branch of its own: what
+# Cargo fetches for it is these crates alone.
+[patch.crates-io]
+arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "164ba8005e22121124ebb70ee75ea5c69c6b873b" }
+crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "164ba8005e22121124ebb70ee75ea5c69c6b873b" }
+datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "164ba8005e22121124ebb70ee75ea5c69c6b873b" }
+datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "164ba8005e22121124ebb70ee75ea5c69c6b873b" }
+datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "164ba8005e22121124ebb70ee75ea5c69c6b873b" }
