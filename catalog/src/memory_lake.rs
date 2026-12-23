@@ -15,6 +15,7 @@
 //!
 //! A lake moves out of memory with `memory::set_location` (the host's: `ALTER DATABASE … SET LOCATION`,
 //! `db.save`), which is refused at a place a move didn't finish (`refuse_torn`).
+use pondra_base::sorts::Sorts;
 use crate::store::Store;
 use futures::future::ready;
 use futures::stream::BoxStream;
@@ -556,7 +557,7 @@ impl ObjectStore for Held {
             let more = disk.store.list_with_delimiter(prefix).await?;
             listed.objects.extend(more.objects.into_iter().filter(|m| !hidden(m)));
             listed.common_prefixes.extend(more.common_prefixes);
-            listed.objects.sort_by(|a, b| a.location.cmp(&b.location));
+            listed.objects.order_by(|a, b| a.location.cmp(&b.location));
             listed.common_prefixes.sort();
             listed.common_prefixes.dedup();
         }

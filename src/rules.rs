@@ -14,6 +14,7 @@ pub mod typed;
 pub mod types;
 pub mod whole;
 
+use pondra_base::sorts::Sorts;
 #[cfg(feature = "lake")]
 use crate::store::TableMeta;
 use anyhow::{bail, ensure, Context, Result};
@@ -263,7 +264,7 @@ pub fn checks(t: &Table, name: &str, rows: &RecordBatch, sql_names: bool, base: 
     }
     if !t.checks.is_empty() {
         let mut ordered: Vec<&(String, String)> = t.checks.iter().collect(); // (by name: Postgres's order, `strcmp` on the names)
-        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+        ordered.order_by(|a, b| a.0.cmp(&b.0));
         // (under SQL's names, every column there: one a write leaves out is NULL, which passes)
         let named = match sql_names || !t.mapped {
             true => rows.clone(),

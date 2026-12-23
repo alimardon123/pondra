@@ -10,6 +10,7 @@ answer base
 moment base
 nested base
 united base
+sorts base
 any_of base
 order_keys base
 extremes base
@@ -111,6 +112,12 @@ applies engine # (an apply's record, as the lake keeps it: the project extension
 apart engine
 app engine
 asof engine
+correlated engine
+pushed engine
+sifted engine
+outer_rows engine
+mixed engine
+steady engine
 audit engine
 auth engine
 origins engine
@@ -219,13 +226,14 @@ keys_below engine
 kept_keys engine
 same_names engine
 kept engine
+kept_order engine
 refusals engine
 lateral engine
-lateral_join engine
 tried engine
 list_reduce engine
 leaves engine
 narrowed engine
+quantified engine
 quoted engine
 sort_by engine
 late_rows engine
@@ -256,8 +264,11 @@ true_keys engine
 true_orders engine
 whole_groups engine
 whole_windows engine
+numbers_in_turn engine
+numbers_in_order engine
 oom engine
 checked engine
+undecided engine
 optimize engine
 or_ranges engine
 page_records engine
@@ -324,7 +335,6 @@ versions engine
 views engine
 view_clauses engine
 with_writes engine
-wrap_order engine
 write engine
 write_outside engine
 writer engine

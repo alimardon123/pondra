@@ -428,6 +428,27 @@ SELECT (d->'n')::int AS i, ('-2.5'::jsonb)::bigint AS r FROM texts_of WHERE id =
 ----
 2 -3
 
+# (jsonb before ANY and ALL of a list of them: by value, 2.0 being 2)
+query I
+SELECT id FROM texts_of WHERE d->'n' = ANY(ARRAY['2.0'::jsonb, '10'::jsonb, NULL]) ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM texts_of WHERE d->'n' <> ALL(ARRAY['2.0'::jsonb, '9'::jsonb]) ORDER BY id
+----
+3
+
+query IBB
+SELECT id, d->'n' < ANY(ARRAY['3'::jsonb, '9'::jsonb]) AS lt, d->'n' >= ALL(ARRAY[d->'n', '9'::jsonb]) AS ge FROM texts_of ORDER BY id
+----
+1 true false
+2 true false
+3 false true
+4 NULL NULL
+
 # (`->` and `->>` before ANY and ALL)
 query I
 SELECT id FROM texts_of WHERE d->>'n' = ANY(ARRAY['2', '10']) ORDER BY id

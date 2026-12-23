@@ -9,6 +9,7 @@
 //! rewritten. Pondra's Parquet files carry each column's Iceberg field id (`tier.rs`, `field_ids`);
 //! files written before round 26 carry none, so the metadata also maps columns by name
 //! (`schema.name-mapping.default`).
+use pondra_base::sorts::Sorts;
 use crate::outside::{columns, file_ranges, Column, Range};
 use crate::outside::{publishable, state_key, Parts};
 use crate::store::*;
@@ -682,7 +683,7 @@ fn named_at(st: &Published, k: u64) -> Vec<&Avro> {
         Dropped::Path(_) => None,
     });
     let mut all: Vec<&Avro> = now.chain(gone).filter(|a| a.seq <= k).collect();
-    all.sort_by(|a, b| a.path.cmp(&b.path));
+    all.order_by(|a, b| a.path.cmp(&b.path));
     all
 }
 

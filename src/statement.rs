@@ -3,6 +3,7 @@
 //! one rule for every door, `written`, or the rows), and sends the `answer::Answer` back. A plain query is answered by a key lookup, a remembered answer or a
 //! run; anything else is a script. The steps every `/sql` takes are here too (`sql`), for every door that reads one.
 
+use pondra_base::sorts::Sorts;
 use crate::audit;
 use crate::routines::{self};
 /// What a door asks a statement with, and the node handle it asks: re-exported here so a door names the path's own input,
@@ -994,7 +995,7 @@ fn bound_key(params: &crate::engine::Params) -> Option<String> {
         return None;
     }
     let mut bound: Vec<&(String, ScalarValue)> = params.iter().collect();
-    bound.sort_by(|a, b| a.0.cmp(&b.0));
+    bound.order_by(|a, b| a.0.cmp(&b.0));
     let key: String = bound.iter().map(|(name, value)| format!("${name:?}={:?}|", format!("{value:?}"))).collect();
     (key.len() <= KEY_VALUES).then_some(key)
 }

@@ -7,6 +7,7 @@
 //! but its next run (`frozen`); `RESTORE DATABASE` (or `pondra restore`) copies a run into a lake
 //! of its own.
 
+use pondra_base::sorts::Sorts;
 use crate::ddl::Ddl;
 use crate::store::{json, DataFile, Lake, Segment, Store, TableMeta};
 use crate::write::Request;
@@ -400,7 +401,7 @@ pub async fn take(lake: &Lake, t: Take) -> Result<Value> {
     target.put(&running, Bytes::new().into()).await?;
     // The log's objects first: tiering lets them go once their rows are in files, which a pin
     // doesn't hold back, so they are copied while they are surely there; files the pin keeps.
-    copying.sort_by_key(|(_, _, w)| !w.log);
+    copying.order_by_key(|(_, _, w)| !w.log);
     let (copied, copied_bytes) = copy_all(&source, &target, copying, resuming).await?;
     let (files_copied, files_bytes) = workspace(&source, &target).await?;
     // Each run's catalog, as an object: a restore of an earlier run reads it.
@@ -473,7 +474,7 @@ async fn restore_into(lake: &Lake, t: &Take) -> Result<Value> {
     let wanted = paths(&backup, &cat).await?;
     let target = lake.store.clone();
     let mut copying: Vec<(String, String, Wanted)> = wanted.into_iter().map(|(p, w)| (p.clone(), p, w)).collect();
-    copying.sort_by_key(|(_, _, w)| !w.log);
+    copying.order_by_key(|(_, _, w)| !w.log);
     let (copied, copied_bytes) = copy_all(&backup, &target, copying, false).await.with_context(|| format!("restoring {} (a run past the backup's retention lets its files go)", when(run.ms)))?;
     let (files, files_bytes) = workspace(&backup, &target).await?;
     let mut puts = carried(&cat);

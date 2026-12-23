@@ -53,6 +53,7 @@ use pondra_base::grouping;
 use pondra_base::{array_query, balanced, extremes, interval_math, interval_text, order_keys, row_values, united};
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
+mod kept_order;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
 mod refusals;
 pub mod extension;
@@ -68,6 +69,11 @@ use pondra_catalog::file_formats;
 pub use pondra_catalog::lake_files;
 pub use pondra_catalog::sketch;
 mod asof;
+mod correlated;
+mod outer_rows;
+mod pushed;
+mod sifted;
+mod steady;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
@@ -114,15 +120,16 @@ mod asks;
 mod friendly;
 mod join_using;
 mod sort_names;
+mod mixed;
 mod meant;
 mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
-mod lateral_join;
 mod leaves;
 mod narrowed;
+mod quantified;
 mod quoted;
 mod tried;
 mod list_reduce;
@@ -171,8 +178,11 @@ mod short_lists; // (an alias's or a WITH's list of names, shorter than what it 
 mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
+#[cfg(feature = "lake")] mod numbers_in_turn;
+#[cfg(feature = "lake")] mod numbers_in_order;
 mod set_all;
 mod checked;
+mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
 mod shown;
@@ -191,7 +201,6 @@ mod jsonb_order;
 mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)
-mod wrap_order;
 mod held;
 mod keys_below;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)

@@ -2976,8 +2976,7 @@ mod tests {
                 assert_eq!(rows(around).await, want, "a subquery reading the query's CTE, as of version {v}");
                 assert_eq!(rows(format!("SELECT id, s FROM (SELECT * FROM top) AT (VERSION => {v}) AS q ORDER BY id")).await, want, "a view in a subquery as of version {v}");
                 // (a door's wrap of a statement for its version, `SELECT * FROM (<q>) AT (…) AS q`: an ORDER BY with a LIMIT holds, its
-                // rows and their order; a bare ORDER BY in a derived table isn't kept, AT or not: DataFusion's
-                // `sql_parser.enable_subquery_sort_elimination`)
+                // rows and their order)
                 let then = written(&format!("VERSION => {v}")).replace("ORDER BY id", "ORDER BY id DESC LIMIT 2");
                 assert_eq!(rows(format!("SELECT * FROM ({joined} ORDER BY id DESC LIMIT 2) AT (VERSION => {v}) AS q")).await, rows(then).await, "a LIMIT in a subquery as of version {v}");
             }
@@ -2993,7 +2992,7 @@ mod tests {
             let inline = format!("SELECT q.id, q.s, a.v FROM ({}) AS q JOIN a AT (VERSION => {first}) AS a ON q.id = a.id ORDER BY q.id", written(&format!("VERSION => {first}")).replace(" ORDER BY id", ""));
             assert_eq!(rows(both).await, rows(inline).await);
             // (a query wrapped whole answers in its order, read at a moment or not, by a key it selects or one it doesn't, a
-            // LIMIT in it or not: `wrap_order`, the doors' `SELECT * FROM (<q>) AT (…) AS q`)
+            // LIMIT in it or not: `kept_order`, the doors' `SELECT * FROM (<q>) AT (…) AS q`)
             for tail in ["ORDER BY id DESC", "ORDER BY id DESC LIMIT 2", "ORDER BY a.v DESC, id"] {
                 let then = written(&format!("VERSION => {first}")).replace("ORDER BY id", tail);
                 assert_eq!(rows(format!("SELECT * FROM ({joined} {tail}) AT (VERSION => {first}) AS q")).await, rows(then).await, "{tail}, as of version {first}");
@@ -15147,6 +15146,9 @@ mod tests {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE big (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            // (where a table's columns come from is noted under the lake's lock, by the first write from there, once its rows are
+            // in: `column_lineage::note`. None of the writes below is the first)
+            run_sql(&app, &node, "INSERT INTO big SELECT i, 0 FROM generate_series(1, 0) g(i)").await.unwrap();
             let tiering = app.lock.lock().await; // (a tiering pass holds the lake's lock: nothing of the writes may wait for it)
             let (at, by) = (&app, &node);
             let bigs = (0..4i64).map(|k| async move { run_sql(at, by, &format!("INSERT INTO big SELECT i, {k} FROM generate_series({}, {}) g(i)", k * 100_000 + 1, k * 100_000 + 12_000)).await });

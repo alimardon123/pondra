@@ -7,6 +7,7 @@
 //! * The sequencer (the leader): skips retried batches (each producer's last seq: exactly-once),
 //!   numbers every flush as a log segment and commits them all, with the producers' seqs, in ONE
 //!   catalog write. Producers are acked only after that.
+use pondra_base::sorts::Sorts;
 use crate::calls;
 use crate::store::*;
 use anyhow::{anyhow, Context, Result};
@@ -1628,7 +1629,7 @@ impl Authors {
     fn fields(mut self) -> (Vec<By>, BTreeMap<String, Vec<Option<u32>>>) {
         self.by.retain(|_, v| v.iter().any(Option::is_some));
         let mut list: Vec<(u32, By)> = self.places.into_iter().map(|(by, at)| (at, by)).collect();
-        list.sort_by_key(|x| x.0);
+        list.order_by_key(|x| x.0);
         (list.into_iter().map(|x| x.1).collect(), self.by)
     }
 }

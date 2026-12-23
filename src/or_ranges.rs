@@ -10,6 +10,7 @@
 //! value does), against bounds of the column's own type. `RangesOnce` rewrites the filters' predicates where they
 //! will run, just before `in_turn::Turns`, which then works the range's comparisons out in turn with the rest.
 
+use pondra_base::sorts::Sorts;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
@@ -103,7 +104,7 @@ fn one_range(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<Arc<dyn Physi
         }
         ranges.push((low, high));
     }
-    ranges.sort_by(|a, b| lows(&a.0, &b.0));
+    ranges.order_by(|a, b| lows(&a.0, &b.0));
     let mut parts = ranges.into_iter();
     let (low, mut high) = parts.next()?;
     for (l, h) in parts {
