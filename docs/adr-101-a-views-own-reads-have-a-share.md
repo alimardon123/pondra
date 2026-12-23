@@ -50,6 +50,10 @@ thousand orders: 1.5 million at scale 10, 15 million at scale 100, on one thread
    log where that is enough, with no read (`Catalog::named_in_log`); a table with 100,000 rows in files is told by them.
 9. **A union has its inputs' values**, each column's added up by place, where it told its rows alone: a table with a few changed
    rows beside its files is read as one.
+10. **A change's keys are looked up by the block** (`kept_keys::among`). A changed supplier or customer asks a few keys of every
+   line item held, and that look was a third of the change's CPU. Rows beside each other mostly have keys beside each other, so
+   64 rows with none of the keys are told by a word or two of the join's bits. Where keys are scattered, a row's look takes half
+   the time it took (0.65 ns against 1.2): the mask is filled by shifts of one.
 
 ## What was weighed
 
@@ -70,4 +74,21 @@ thousand orders: 1.5 million at scale 10, 15 million at scale 100, on one thread
 
 ## What it gives
 
-NUMBERS
+Measured 12-23 on a machine of 4 cores and 16 GB, TPC-H Q5 kept, each answer compared with the query's own.
+
+| | Before | Now |
+|---|---|---|
+| Scale 10, a batch of 0.1% of every table | 0.84 s, 3.3 s of CPU (12-19, 8 cores and 64 GB) | 0.25 s, 0.54 s of CPU |
+| Scale 2, the same | 0.19 s, 0.50 s of CPU | 0.15 s, 0.36 s of CPU |
+| Scale 10, five batches of a tenth, both programs up and taking turns | 21.5 s, 48.7 s of CPU | 20.5 s, 46.4 s of CPU |
+| Scale 10, ten batches of a tenth: memory at its peak | 3.4 GB | 3.5 GB, 3.0 with half the share |
+| One row written into a table that kept joins follow | 1.2 to 4.5 ms | 1.2 to 4.6 ms |
+
+Right after a load, while its files are still being merged, the scale-10 batches of 0.1% took 0.51 s and 1.26 s of CPU: the
+prices, read from files, had no room in the share beside the keys. Feldera 0.392 took 0.49 s and 0.95 s for those batches on
+the 8-core machine, holding 6.5 GB.
+
+At scale 10 the peak is the load's own. What the share is for shows where the tables' columns outgrow it: scale 100.
+
+No query is slower: TPC-H from memory 0.99 of the time before, in doubles 0.98, from files 1.0; TPC-DS 0.99; a lookup by key
+0.87.
