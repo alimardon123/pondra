@@ -1,0 +1,457 @@
+//! A table's name as its row. Postgres and DuckDB read a relation's bare name as the row it stands for: `count(b)`, `b IS NULL`,
+//! `SELECT b FROM b`, `array_agg(b)`. DataFusion refuses those ("No field named b"), and `count(b.*)` after a LEFT JOIN, which it
+//! makes `count(1)`, counts the rows with no `b` where both databases count the rows with a `b`. Here the planner's refusal of
+//! `count(b.*)` (`counts`) is taken, and each statement the planner refuses for a name is written with the rows those names are
+//! (`written`, from `engine`'s `planned_in`): an ordinary statement pays nothing.
+
+use datafusion::execution::SessionState;
+use datafusion::common::TableReference;
+use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawAggregateExpr};
+use datafusion::logical_expr::Expr;
+use datafusion::sql::parser::Statement as DfStatement;
+use datafusion::sql::sqlparser::ast;
+use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
+use futures::future::BoxFuture;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use crate::text;
+
+/// Whether the planner's words refuse a name (`No field named X`), which `written` may answer.
+pub(crate) fn refused(said: &str) -> bool { said.contains("No field named ") }
+
+/// The planner's refusal of `count(b.*)` (`plan_aggregate`), before DataFusion's own planner counts it as `count(1)`: `written`
+/// then writes it. `count(*)` and every other call go on as they are.
+pub(crate) fn counts() -> Arc<dyn ExprPlanner> {
+    #[derive(Debug)]
+    struct Counts;
+    impl ExprPlanner for Counts {
+        #[expect(deprecated)]
+        fn plan_aggregate(&self, raw: RawAggregateExpr) -> datafusion::error::Result<PlannerResult<RawAggregateExpr>> {
+            // (a one-part name only: a relation of a schema's, `s.t.*`, is counted as it was)
+            if let ([Expr::Wildcard { qualifier: Some(q @ TableReference::Bare { .. }), .. }], "count") = (raw.args.as_slice(), raw.func.name()) {
+                return datafusion::common::plan_err!("No field named {q}.");
+            }
+            Ok(PlannerResult::Original(raw))
+        }
+    }
+    Arc::new(Counts)
+}
+
+/// A FROM item: the name the statement knows it by, its columns as the planner reads them (`None` where it can't say), and
+/// whether an outer join pads it with NULLs.
+struct Item {
+    name: String,
+    padded: bool,
+    /// The item as `SELECT * FROM <item> LIMIT 0`, under the WITH it sits in.
+    probe: ast::Query,
+    columns: Option<Vec<String>>,
+}
+
+/// One query's FROM items, and the names its SELECT lists give (a name of the query's own, which is an alias before it is a row).
+#[derive(Default)]
+struct Scope {
+    items: Vec<Item>,
+    aliases: Vec<String>,
+    /// A FROM item with no name of its own (an UNNEST, a table function's alias-less call): no name of the query is written.
+    opaque: bool,
+}
+
+/// Each query's scope, in the order the walk enters the queries (`Write` walks them in the same order).
+#[derive(Default)]
+struct Gather {
+    scopes: Vec<Scope>,
+    /// The CTEs of the queries around the one entered, and whether any of them is RECURSIVE.
+    ctes: Vec<ast::Cte>,
+    recursive: bool,
+    /// Each open query's CTE count and RECURSIVE flag before it: what leaving it puts back.
+    open: Vec<(usize, bool)>,
+}
+
+impl ast::Visitor for Gather {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<()> {
+        self.open.push((self.ctes.len(), self.recursive));
+        if let Some(with) = &q.with {
+            self.ctes.extend(with.cte_tables.iter().cloned());
+            self.recursive |= with.recursive;
+        }
+        let with = (!self.ctes.is_empty()).then(|| ast::With { with_token: AttachedToken::empty(), recursive: self.recursive, cte_tables: self.ctes.clone() });
+        self.scopes.push(scope_of(&q.body, with));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+        if let Some((n, recursive)) = self.open.pop() {
+            self.ctes.truncate(n);
+            self.recursive = recursive;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// The scope of a query whose body is `body`, under `with` (the CTEs its items are read in).
+fn scope_of(body: &ast::SetExpr, with: Option<ast::With>) -> Scope {
+    let mut from = vec![];
+    let mut scope = Scope::default();
+    selects(body, &mut from, &mut scope.aliases);
+    for (factor, padded) in from {
+        match (item_name(&factor), probe_of(with.clone(), factor)) {
+            (Some(name), Some(probe)) => scope.items.push(Item { name, padded, probe, columns: None }),
+            _ => scope.opaque = true,
+        }
+    }
+    scope
+}
+
+/// The FROM items of the SELECTs of `body` (a set operation's both sides, not a parenthesised query's: that one is its own), and the
+/// names their lists give.
+fn selects(body: &ast::SetExpr, from: &mut Vec<(ast::TableFactor, bool)>, aliases: &mut Vec<String>) {
+    match body {
+        ast::SetExpr::Select(s) => {
+            for twj in &s.from {
+                relations(twj, from);
+            }
+            aliases.extend(s.projection.iter().filter_map(|item| match item {
+                ast::SelectItem::ExprWithAlias { alias, .. } => Some(text::ident(alias)),
+                _ => None,
+            }));
+        }
+        ast::SetExpr::SetOperation { left, right, .. } => {
+            selects(left, from, aliases);
+            selects(right, from, aliases);
+        }
+        _ => {}
+    }
+}
+
+/// `twj`'s items, each with whether an outer join pads it: the right side of a LEFT, the left of a RIGHT, both of a FULL, and all
+/// that is inside a padded side. An operator not known to be inner pads both sides (the answer is the same, only slower).
+fn relations(twj: &ast::TableWithJoins, out: &mut Vec<(ast::TableFactor, bool)>) {
+    let start = out.len();
+    factor(&twj.relation, out);
+    for join in &twj.joins {
+        let (left, right) = pads(&join.join_operator);
+        if left {
+            out[start..].iter_mut().for_each(|(_, p)| *p = true);
+        }
+        let at = out.len();
+        factor(&join.relation, out);
+        if right {
+            out[at..].iter_mut().for_each(|(_, p)| *p = true);
+        }
+    }
+}
+
+/// `f` as items: a nested join's own, else `f` itself.
+fn factor(f: &ast::TableFactor, out: &mut Vec<(ast::TableFactor, bool)>) {
+    match f {
+        ast::TableFactor::NestedJoin { table_with_joins, .. } => relations(table_with_joins, out),
+        f => out.push((f.clone(), false)),
+    }
+}
+
+/// Which sides of a join an outer join pads: (left, right).
+fn pads(op: &ast::JoinOperator) -> (bool, bool) {
+    match op {
+        ast::JoinOperator::Join(_) | ast::JoinOperator::Inner(_) | ast::JoinOperator::CrossJoin(_) => (false, false),
+        ast::JoinOperator::Left(_) | ast::JoinOperator::LeftOuter(_) => (false, true),
+        ast::JoinOperator::Right(_) | ast::JoinOperator::RightOuter(_) => (true, false),
+        _ => (true, true),
+    }
+}
+
+/// The name a FROM item is known by in the statement, as the session folds it: its alias, or a table's last name.
+fn item_name(f: &ast::TableFactor) -> Option<String> {
+    match f {
+        ast::TableFactor::Table { alias: Some(a), .. } | ast::TableFactor::Derived { alias: Some(a), .. } | ast::TableFactor::UNNEST { alias: Some(a), .. } => Some(text::ident(&a.name)),
+        ast::TableFactor::Table { name, alias: None, .. } => match name.0.last()? {
+            ast::ObjectNamePart::Identifier(id) => Some(text::ident(id)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `SELECT * FROM <factor> LIMIT 0` under `with`: how the planner reads the item's columns.
+fn probe_of(with: Option<ast::With>, factor: ast::TableFactor) -> Option<ast::Query> {
+    let ast::Statement::Query(mut q) = Parser::new(&GenericDialect {}).try_with_sql("SELECT * FROM t LIMIT 0").ok()?.parse_statement().ok()? else { return None };
+    let ast::SetExpr::Select(select) = q.body.as_mut() else { return None };
+    select.from.first_mut()?.relation = factor;
+    q.with = with;
+    Some(*q)
+}
+
+/// The columns the planner gives `probe`'s rows (None for none, or a probe it refuses: an item that reads an outer row).
+async fn columns_of(state: &SessionState, probe: ast::Query) -> Option<Vec<String>> {
+    let plan = state.statement_to_plan(DfStatement::Statement(Box::new(ast::Statement::Query(Box::new(probe))))).await.ok()?;
+    let names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().to_string()).collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// Each statement's names of FROM items, written as the rows they are. `stmt` is changed where a name is written; the answer says
+/// whether any was. MERGE, UPDATE and DELETE are left as they are.
+pub fn written<'a>(state: &'a SessionState, stmt: &'a mut DfStatement) -> BoxFuture<'a, bool> { Box::pin(written_in(state, stmt)) }
+
+async fn written_in(state: &SessionState, stmt: &mut DfStatement) -> bool {
+    let Some(tree) = crate::untyped::tree(stmt) else { return false };
+    if matches!(tree, ast::Statement::Update(_) | ast::Statement::Delete(_) | ast::Statement::Merge(_)) {
+        return false;
+    }
+    let mut gather = Gather::default();
+    let _ = crate::walk::visit(&*tree, &mut gather);
+    let mut scopes = gather.scopes;
+    for item in scopes.iter_mut().flat_map(|s| s.items.iter_mut()) {
+        item.columns = columns_of(state, item.probe.clone()).await;
+    }
+    let mut write = Write { scopes, ..Write::default() };
+    let _ = crate::walk::visit_mut(tree, &mut write);
+    write.changed
+}
+
+/// The walk that writes the names: each query's scope is the one `Gather` made for it.
+#[derive(Default)]
+struct Write {
+    scopes: Vec<Scope>,
+    /// The index of the next query to be entered, and the indexes of those open, innermost last.
+    next: usize,
+    open: Vec<usize>,
+    /// The parameters of the lambdas open, and each lambda's count of them before it.
+    lambdas: Vec<String>,
+    lambda_marks: Vec<usize>,
+    changed: bool,
+}
+
+impl Write {
+    /// The item a qualifier names (`b.*`): the innermost query's item of that name, which a column of that name doesn't change.
+    fn relation(&self, name: &str) -> Option<&Item> {
+        for &i in self.open.iter().rev() {
+            let scope = self.scopes.get(i)?;
+            let mut named = scope.items.iter().filter(|it| it.name == name);
+            match (named.next(), named.next()) {
+                (None, _) => continue,
+                (Some(one), None) => return one.columns.is_some().then_some(one),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The FROM item a bare name stands for, if it is one: the innermost query with a column, an alias or a lambda's parameter of
+    /// that name decides it (a column wins), else the one item of that name it reads. Anything unclear is None.
+    fn item(&self, name: &str) -> Option<&Item> {
+        if self.lambdas.iter().any(|l| l == name) {
+            return None;
+        }
+        for &i in self.open.iter().rev() {
+            let scope = self.scopes.get(i)?;
+            let column = |it: &Item| it.columns.as_ref().map_or(true, |cs| cs.iter().any(|c| c == name));
+            if scope.opaque || scope.aliases.iter().any(|a| a == name) || scope.items.iter().any(column) {
+                return None;
+            }
+            let mut named = scope.items.iter().filter(|it| it.name == name);
+            match (named.next(), named.next()) {
+                (None, _) => continue,
+                (Some(one), None) => return Some(one),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// `count(b)` and `count(b.*)`, without DISTINCT, count the rows: `count(*)` for an item no join pads, else the rows with a value
+    /// in some column. With DISTINCT the row itself is counted (`row`). The call's FILTER, OVER and ORDER BY stay.
+    fn count(&self, f: &mut ast::Function) -> Option<()> {
+        let [ast::ObjectNamePart::Identifier(fname)] = f.name.0.as_slice() else { return None };
+        if text::ident(fname) != "count" {
+            return None;
+        }
+        let ast::FunctionArguments::List(list) = &mut f.args else { return None };
+        let [ast::FunctionArg::Unnamed(arg)] = list.args.as_slice() else { return None };
+        let item = match arg {
+            ast::FunctionArgExpr::Expr(ast::Expr::Identifier(id)) => self.item(&text::ident(id))?,
+            ast::FunctionArgExpr::QualifiedWildcard(ast::ObjectName(parts)) => match parts.as_slice() {
+                [ast::ObjectNamePart::Identifier(id)] => self.relation(&text::ident(id))?,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let distinct = matches!(list.duplicate_treatment, Some(ast::DuplicateTreatment::Distinct));
+        let new = match (distinct, item.padded) {
+            (false, false) => ast::FunctionArgExpr::Wildcard,
+            (false, true) => ast::FunctionArgExpr::Expr(parse(&format!("CASE WHEN {} THEN NULL ELSE 1 END", every(item, "IS NULL")))?),
+            (true, _) => ast::FunctionArgExpr::Expr(parse(&row(item))?),
+        };
+        list.args = vec![ast::FunctionArg::Unnamed(new)];
+        Some(())
+    }
+
+    /// `b IS NULL` and `b IS NOT NULL` read the row: every column NULL, or every column not.
+    fn test(&self, e: &ast::Expr) -> Option<ast::Expr> {
+        let (ast::Expr::IsNull(inner) | ast::Expr::IsNotNull(inner)) = e else { return None };
+        let null = matches!(e, ast::Expr::IsNull(_));
+        let ast::Expr::Identifier(id) = inner.as_ref() else { return None };
+        let item = self.item(&text::ident(id))?;
+        parse(&format!("({})", every(item, if null { "IS NULL" } else { "IS NOT NULL" })))
+    }
+}
+
+impl ast::VisitorMut for Write {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+        self.open.push(self.next);
+        self.next += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+        self.open.pop();
+        ControlFlow::Continue(())
+    }
+
+    /// A bare item in a list gets its name: `SELECT b FROM b` is a column named b.
+    fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
+        for item in s.projection.iter_mut() {
+            let fresh = match item {
+                ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(id)) if self.item(&text::ident(id)).is_some() => Some(id.clone()),
+                _ => None,
+            };
+            if let Some(id) = fresh {
+                *item = ast::SelectItem::ExprWithAlias { expr: ast::Expr::Identifier(id.clone()), alias: id };
+                self.changed = true;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+        if let ast::Expr::Lambda(l) = e {
+            self.lambda_marks.push(self.lambdas.len());
+            self.lambdas.extend(l.params.iter().map(|p| text::ident(&p.name)));
+        } else if let ast::Expr::Function(f) = e {
+            if self.count(f).is_some() {
+                self.changed = true;
+            }
+        } else if let Some(new) = self.test(e) {
+            *e = new;
+            self.changed = true;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// A bare name that is a row is the row: `named_struct` of its columns (`row`).
+    fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+        match e {
+            ast::Expr::Lambda(_) => {
+                if let Some(mark) = self.lambda_marks.pop() {
+                    self.lambdas.truncate(mark);
+                }
+            }
+            ast::Expr::Identifier(id) => {
+                let name = text::ident(id);
+                if let Some(new) = self.item(&name).and_then(|item| parse(&row(item))) {
+                    *e = new;
+                    self.changed = true;
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// `"item"."column"`.
+fn column(item: &Item, c: &str) -> String { format!("{}.{}", text::quoted(&item.name), text::quoted(c)) }
+
+/// Every column of `item` with `test` (`IS NULL` or `IS NOT NULL`), joined with AND.
+fn every(item: &Item, test: &str) -> String {
+    let columns = item.columns.as_deref().unwrap_or(&[]);
+    columns.iter().map(|c| format!("{} {test}", column(item, c))).collect::<Vec<_>>().join(" AND ")
+}
+
+/// The row of `item`: `named_struct` of its columns by name, and for a padded item NULL where no column has a value.
+fn row(item: &Item) -> String {
+    let fields: Vec<String> = item.columns.as_deref().unwrap_or(&[]).iter().map(|c| format!("{}, {}", text::plain_lit(c), column(item, c))).collect();
+    let row = format!("named_struct({})", fields.join(", "));
+    match item.padded {
+        true => format!("(CASE WHEN {} THEN NULL ELSE {row} END)", every(item, "IS NULL")),
+        false => row,
+    }
+}
+
+/// `text` as an expression, if it reads as one.
+fn parse(text: &str) -> Option<ast::Expr> { Parser::new(&GenericDialect {}).try_with_sql(text).ok()?.parse_expr().ok() }
+
+#[cfg(test)]
+mod tests {
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::prelude::SessionConfig;
+    use std::sync::Arc;
+
+    /// Each statement and the rows it answers, each row's cells joined by `|` (sorted). `a(k, v)` = (1,10),(2,20),(3,30);
+    /// `b(k, w)` = (1,5),(2,NULL),(9,7); `price(price)` = 1, NULL, 3; `total(v)` = 10, 20.
+    const CASES: [(&str, &[&str]); 19] = [
+        ("SELECT a.k, count(b.*) FROM a LEFT JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1", &["1|1", "2|1", "3|0"]),
+        ("SELECT a.k, count(b) FROM a LEFT JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1", &["1|1", "2|1", "3|0"]),
+        ("SELECT count(a.*), count(b.*), count(DISTINCT b.*) FROM a FULL JOIN b ON a.k = b.k", &["3|3|3"]),
+        ("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE b IS NULL", &["3"]),
+        ("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE b IS NOT NULL", &["1"]),
+        ("SELECT count(DISTINCT a) FROM a", &["3"]),
+        ("SELECT count(*) FROM (SELECT a FROM a ORDER BY a.k) s", &["3"]),
+        ("SELECT len(array_agg(a ORDER BY k)) FROM a", &["3"]),
+        ("SELECT count(*) FROM a x JOIN a y ON x.k = y.k WHERE x IS DISTINCT FROM y", &["0"]),
+        ("SELECT count(count_b) FROM (SELECT count(b) AS count_b FROM b) s", &["1"]),
+        ("WITH c AS (SELECT k FROM a) SELECT count(c) FROM c", &["3"]),
+        ("SELECT count(s) FROM (SELECT k FROM a) s", &["3"]),
+        ("SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.k = a.k AND a IS NOT NULL)", &["2"]),
+        ("SELECT count(price) FROM price", &["2"]),
+        ("SELECT sum(v) AS total FROM total ORDER BY total", &["30"]),
+        ("SELECT count(b.*) FROM b", &["3"]),
+        ("SELECT count(*) FROM a x LEFT JOIN b ON x.k = b.k WHERE b IS NULL", &["1"]),
+        ("SELECT len(array_agg(b ORDER BY k)) FROM b", &["3"]),
+        ("SELECT count(DISTINCT b) FROM b", &["3"]),
+    ];
+
+    /// The rows of one statement as the engine plans it, each row's cells joined by `|`, sorted.
+    async fn rows(sql: &str) -> anyhow::Result<Vec<String>> {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (name, sql) in [
+            ("a", "SELECT * FROM (VALUES (1, 10), (2, 20), (3, 30)) t(k, v)"),
+            ("b", "SELECT * FROM (VALUES (1, 5), (2, NULL), (9, 7)) t(k, w)"),
+            ("price", "SELECT * FROM (VALUES (1), (NULL), (3)) t(price)"),
+            ("total", "SELECT * FROM (VALUES (10), (20)) t(v)"),
+        ] {
+            let view = ctx.sql(sql).await?;
+            ctx.register_table(name, view.into_view())?;
+        }
+        let plan = crate::engine::planned(&ctx, sql).await?;
+        let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
+        let mut out = vec![];
+        for b in batches {
+            for r in 0..b.num_rows() {
+                let cells: Vec<String> = b.columns().iter().map(|c| datafusion::arrow::util::display::array_value_to_string(c, r).unwrap_or_default()).collect();
+                out.push(cells.join("|"));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn a_bare_name_or_a_joined_side_is_its_row() {
+        for (sql, want) in CASES {
+            let mut want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+            want.sort();
+            assert_eq!(rows(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")), want, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_no_relation_keeps_its_refusal() {
+        let err = rows("SELECT nope FROM a").await.expect_err("an unknown column");
+        assert!(err.to_string().contains("No field named nope"), "{err}");
+    }
+}

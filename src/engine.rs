@@ -70,6 +70,7 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::duck_lists::operators())); // (tags @> ARRAY['a'], tags && ARRAY['a'])
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::quoted::Quoted)); // (ok = 'yes', at + '1 day')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::duck_dates::extracts()); // (extract(second FROM x) with its fraction)
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::whole_rows::counts()); // (count(b.*): refused, so the statement is written, `planned_in`)
     let mut ctx = SessionContext::new_with_state(state.build());
     for set in &crate::registry::get().section::<Functions>().0 {
         if let Tier::Process(add) = set.tier {
@@ -893,6 +894,17 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
             Ok(stmt) => Box::pin(crate::untyped::values(state, stmt, refused)).await,
             Err(_) => Err(refused), // (it parsed before)
         },
+        // (a name the planner reads as a column, which a FROM item of that name is as a row: Postgres's, `whole_rows`)
+        Err(refused) if crate::whole_rows::refused(&refused.to_string()) => {
+            let mut stmt = whole(read().0)??;
+            match crate::whole_rows::written(state, &mut stmt).await {
+                true => match state.statement_to_plan(stmt).await {
+                    Ok(plan) => Ok(plan),
+                    Err(_) => Err(refused), // (the first refusal is the one given)
+                },
+                false => Err(refused),
+            }
+        }
         // (two columns of one name, one given with no AS: both answered, as Postgres does, their names apart in the plan)
         Err(refused) if crate::friendly::alike(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
