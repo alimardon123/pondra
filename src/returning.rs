@@ -251,7 +251,10 @@ async fn answer(app: &App, items: &[SelectItem], rows: RecordBatch, scope: &crat
     let batches = crate::query::SENT.scope(Arc::new(sent), app.query(&sql, None, scope)).await
         .map_err(|e| anyhow::anyhow!("RETURNING: {}", e.to_string().replace(&format!("{ROWS}."), "")))?; // (its errors name the table's columns, not ours)
     let Some(first) = batches.first() else { bail!("RETURNING over {schema:?}: no columns") };
-    Ok(concat_batches(&first.schema(), &batches)?)
+    let all = concat_batches(&first.schema(), &batches)?;
+    let ours = format!("{ROWS}."); // (nor does an unnamed item's column: `v + 1`)
+    let fields: Vec<_> = all.schema().fields().iter().map(|f| f.as_ref().clone().with_name(f.name().replace(&ours, ""))).collect();
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), all.columns().to_vec())?)
 }
 
 /// The columns `items` pick, by place in `shown`, and each one's name in the answer: when every item is a `*` or a column of
