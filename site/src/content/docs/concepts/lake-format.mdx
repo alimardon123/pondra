@@ -151,7 +151,7 @@ is recorded by the sales lake's leader.
 1. **Acknowledged.** The row is in the log: in `log/<ms>-<uuid>.seg`, or inside the catalog commit for
    a small write. With the default `--ack durable`, the acknowledgement comes once the commit is in
    the bucket, which is one object-store write. With `--ack replicated`, it comes once the leader and
-   a follower hold the write, and the bucket gets it a moment later.
+   a follower hold the write, and the bucket gets it within about a second.
 2. **Tiered.** Rows that have committed are folded into a Parquet file in `data/<table>/`, at most
    every `--tier-secs`. A table that publishes gets a new Delta version and Iceberg snapshot, written
    only from state already in the bucket.
