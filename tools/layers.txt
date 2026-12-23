@@ -162,6 +162,7 @@ duck_names engine
 redirect engine
 diff_steps engine
 divide engine
+shifts engine
 div engine
 jobs engine
 letter_case engine

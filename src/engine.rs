@@ -71,6 +71,7 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::quoted::Quoted)); // (ok = 'yes', at + '1 day')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::duck_dates::extracts()); // (extract(second FROM x) with its fraction)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::whole_rows::counts()); // (count(b.*): refused, so the statement is written, `planned_in`)
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::shifts::planner()); // (lead and lag with a default of the row: a CASE, `shifts.rs`)
     let mut ctx = SessionContext::new_with_state(state.build());
     for set in &crate::registry::get().section::<Functions>().0 {
         if let Tier::Process(add) = set.tier {
