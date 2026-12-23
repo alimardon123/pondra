@@ -2051,6 +2051,149 @@ async fn a_cold_read_opens_from_the_catalogs_snapshot_and_its_log_never_the_stor
     }
 }
 
+/// The ids of the rows of `answer`, in its order (a `SELECT id FROM t ORDER BY id`).
+fn ids_of(answer: &serde_json::Value) -> Vec<i64> { rows(answer).iter().filter_map(|r| r["id"].as_i64()).collect() }
+
+/// A one-off write (a guest that writes) adds its file to the catalog's log and opens no store: the writes after the first
+/// read no manifest and no compacted file (ADR-094). A node then starts, reads every row, writes and stops, and a guest
+/// writes again: every row is there.
+#[tokio::test(start_paused = true)]
+async fn a_one_off_write_adds_to_the_log_and_opens_no_store() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.guest(2, "INSERT INTO t VALUES (2)", "two").await.unwrap();
+        c.guest_faults(3).far(TRIP); // (each call listed: `Faults::trips`)
+        let began = crate::clock::now();
+        c.guest(3, "INSERT INTO t VALUES (3)", "three").await.unwrap();
+        let calls = c.guest_faults(3).trips(began);
+        let met = |calls: &[String]| format!("{}\n{}", calls.join("\n"), c.met());
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest") || t.contains("lake/catalog/compacted/")), "seed {seed}: the store's own files read\n{}", met(&calls));
+        println!("seed {seed}: a one-off write: {} bucket calls, none on the store's manifests", calls.len());
+        c.start(0).await.unwrap();
+        let all = c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap();
+        assert_eq!(ids_of(&all), vec![1, 2, 3], "seed {seed}: a node's read\n{}", c.met());
+        c.sql(0, "INSERT INTO t VALUES (4)").await.unwrap();
+        // (beside a node that leads, a write goes to it, and reads nothing of the catalog to lead with)
+        c.guest_faults(4).far(TRIP);
+        let began = crate::clock::now();
+        c.guest(4, "INSERT INTO t VALUES (5)", "beside").await.unwrap();
+        let calls = c.guest_faults(4).trips(began);
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/snapshot")), "seed {seed}: a write beside a node read the catalog's snapshot\n{}", met(&calls));
+        c.stop(0);
+        c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.guest(1, "INSERT INTO t VALUES (6)", "six").await.unwrap();
+        let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read all").await.unwrap();
+        assert_eq!(ids_of(&all), vec![1, 2, 3, 4, 5, 6], "seed {seed}: a guest's read after the node\n{}", c.met());
+    }
+}
+
+/// A node that committed and was killed left no `left` for its term, so the next one-off write can't prove the lake's state
+/// and opens the store whole, leaving an empty log file (the store's fence). That write's stop wrote the snapshot, so the
+/// write after it reads no manifest (ADR-094 points 1 and 2).
+#[tokio::test(start_paused = true)]
+async fn a_one_off_writer_after_a_killed_node_opens_the_store_whole() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.start(0).await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
+        c.kill(0);
+        c.guest_faults(1).far(TRIP);
+        c.guest_faults(2).far(TRIP);
+        let met = |calls: &[String]| format!("{}\n{}", calls.join("\n"), c.met());
+        let began = crate::clock::now();
+        c.guest(1, "INSERT INTO t VALUES (2)", "after the kill").await.unwrap();
+        let calls = c.guest_faults(1).trips(began);
+        assert!(calls.iter().any(|t| t.contains("lake/catalog/manifest")), "seed {seed}: the store opened whole after the kill\n{}", met(&calls));
+        let empty = c.bucket().sizes("lake/catalog/wal/").await.iter().filter(|e| e.1 == 0).count();
+        assert!(empty >= 1, "seed {seed}: an empty log file, the store's fence\n{}", c.met());
+        let began = crate::clock::now();
+        c.guest(2, "INSERT INTO t VALUES (3)", "third").await.unwrap();
+        let calls = c.guest_faults(2).trips(began);
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest")), "seed {seed}: the write after it read the store's manifests\n{}", met(&calls));
+        let all = c.guest(3, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        assert_eq!(ids_of(&all), vec![1, 2, 3], "seed {seed}: the rows\n{}", c.met());
+    }
+}
+
+/// Seventy one-off inserts: every row is there for a guest's read and for a node's, and the log folds into the store now and
+/// then (a whole open, where the log has grown past its fold, `crowded`), so the store gains manifests.
+#[tokio::test(start_paused = true)]
+async fn one_off_writers_fold_the_log_now_and_then() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        let manifests_at_start = c.bucket().paths("lake/catalog/manifest").await.len();
+        for i in 1..=70 {
+            c.guest(1, &format!("INSERT INTO t VALUES ({i})"), &format!("row {i}")).await.unwrap_or_else(|e| panic!("seed {seed}: row {i}: {e:#}"));
+        }
+        let want: Vec<i64> = (1..=70).collect();
+        let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        assert_eq!(ids_of(&all), want, "seed {seed}: a guest's read\n{}", c.met());
+        c.start(0).await.unwrap();
+        let all = c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap();
+        assert_eq!(ids_of(&all), want, "seed {seed}: a node's read\n{}", c.met());
+        let manifests = c.bucket().paths("lake/catalog/manifest").await.len();
+        assert!(manifests >= manifests_at_start + 2, "seed {seed}: {manifests} manifests, {manifests_at_start} at the start: the log never folded into the store\n{}", c.met());
+        println!("seed {seed}: 70 one-off inserts: {manifests} manifests, {manifests_at_start} at the start");
+    }
+}
+
+/// A one-off writer falls asleep once it leads, as it reads the catalog, has read it, or sends its first files, and others write
+/// meanwhile. It never said it left, so the next one opens the store whole, whose empty file takes the number the sleeper
+/// writes next: also once everything before is folded and collected, its commit is refused when it wakes, and its
+/// statement runs again. A CHECKPOINT, which opens the store whole itself, is refused the same way. Each row is there once.
+#[tokio::test(start_paused = true)]
+async fn a_one_off_writer_that_slept_through_others_writes_its_row_once() {
+    let cases = [("INSERT INTO t VALUES (1)", vec![1, 2, 3, 4]), ("CHECKPOINT", vec![2, 3, 4])];
+    for (seed, (slept_in, rows), trips) in seeds().into_iter().flat_map(|s| cases.iter().flat_map(move |case| (0..5).map(move |trips| (s, case.clone(), trips)))) {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        let sleeper = c.guest_faults(1);
+        sleeper.far(TRIP); // (its calls listed: `Faults::trips`)
+        let began = crate::clock::now();
+        let others = async {
+            c.until("the first leads", Duration::from_secs(20), || async { sleeper.trips(began).iter().any(|t| t.contains("cluster/left/")) }).await?;
+            tokio::time::sleep(TRIP * trips).await; // (so much further on: each of its next steps in turn)
+            sleeper.freeze();
+            c.guest(2, "INSERT INTO t VALUES (2)", "two").await?;
+            c.guest(3, "INSERT INTO t VALUES (3)", "three").await?;
+            tokio::time::sleep(Duration::from_secs(90)).await; // (past the collector's minute)
+            c.guest(2, "CHECKPOINT", "folded").await?;
+            c.guest(3, "INSERT INTO t VALUES (4)", "four").await?;
+            sleeper.thaw();
+            anyhow::Ok(())
+        };
+        let (slept, others) = tokio::join!(c.guest(1, slept_in, "one"), others);
+        others.unwrap_or_else(|e| panic!("seed {seed}, {trips} trips on: the others: {e:#}"));
+        slept.unwrap_or_else(|e| panic!("seed {seed}, {trips} trips on: the sleeper: {e:#}"));
+        let left: Vec<String> = c.bucket().sizes("lake/catalog/wal/").await.into_iter().map(|(at, size)| format!("{at} {size}")).collect();
+        let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        assert_eq!(ids_of(&all), rows, "seed {seed}, {trips} trips on: {slept_in}: each row once\n{}\n{}", left.join("\n"), c.met());
+        c.start(0).await.unwrap();
+        assert_eq!(ids_of(&c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap()), rows, "seed {seed}: {slept_in}: a node's read\n{}", c.met());
+    }
+}
+
+/// Two one-off writes at the same moment, and one while a node starts: each row is in the table exactly once.
+#[tokio::test(start_paused = true)]
+async fn one_off_writes_at_the_same_moment_each_land_once() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        let (a, b) = tokio::join!(c.guest(1, "INSERT INTO t VALUES (1)", "first"), c.guest(2, "INSERT INTO t VALUES (2)", "second"));
+        a.unwrap();
+        b.unwrap();
+        let (started, wrote) = tokio::join!(c.start(0), c.guest(1, "INSERT INTO t VALUES (3)", "third"));
+        started.unwrap();
+        wrote.unwrap();
+        let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        assert_eq!(ids_of(&all), vec![1, 2, 3], "seed {seed}: each row once\n{}", c.met());
+    }
+}
+
 /// A statement sent again in its transaction while its first send still waits for a lock: the holder's member is killed,
 /// a waiter's UPDATE through a follower gets no answer in 30 s and its client gives up, which ends it. It may have kept its
 /// rows by then, so it fails the transaction (`txn::Busy`): the same UPDATE sent again is refused (25P02), COMMIT rolls back,

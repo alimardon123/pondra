@@ -323,3 +323,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a file commit, that writes a table it holds; and a flush that waits for a pause has those behind it that share a table wait too.
    The shared segment was numbered last, over a later flush's rows of the same key.
    Test: `a_batchs_flushes_of_a_table_are_numbered_as_they_came`, `paused_flushes_go_in_as_they_came`.
+562. **A one-off writer adds its commit to the log, and opens no store, only where the leader before said the log ends** (`kv::slate::log_writer`, `kv::proven`,
+   `Cluster::guest`, `terms::step_down`, ADR-094). It reads the newest snapshot and the log after it beside its claim (`cluster::claimed`), as a read
+   does (485), claims its term, and goes on from what it read only when `cluster/left/{n}` of the term before holds the number of the last file it saw.
+   A leader writes that number only once its catalog closed whole in its time (`Kv::log_end`), so nothing of its term can come after. Anything
+   else (killed, an older release's empty `left`, no snapshot, a gap, a long log) opens the store whole: its empty fence file takes the number that a leader which
+   was cut off would write next, so the collector must never take fences (`slate::collector`). A log file is the lake's last number + 1, written if absent, whatever
+   the staged store calls it. The stop writes the snapshot, then `left`. Past a multiple of 32 files, or for a CHECKPOINT, it changes to the whole store for good.
+   Tests: `a_one_off_write_adds_to_the_log_and_opens_no_store`, `a_one_off_writer_after_a_killed_node_opens_the_store_whole`,
+   `one_off_writers_fold_the_log_now_and_then`, `one_off_writes_at_the_same_moment_each_land_once`, `a_one_off_writer_that_slept_through_others_writes_its_row_once`, `a_view_is_gone_on_from_only_where_the_leader_before_says_its_log_ends`,
+   `a_one_off_writer_commits_by_the_log_and_reads_what_a_model_holds`, `the_collector_keeps_every_fence`.

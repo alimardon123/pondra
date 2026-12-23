@@ -307,7 +307,7 @@ impl Cluster {
             };
             // (its host's end is kept while it runs: a node whose host is gone stops the process on a failure, and a guest
             // stopped at a point fails its own work)
-            let (host, _told) = crate::node::Host::beside();
+            let (host, mut told) = crate::node::Host::beside();
             let kind = if crate::statement::reads_only(sql) { crate::node::Guest::Reads } else { crate::node::Guest::Writes }; // (as `pondra sql` picks it)
             let mut options = crate::node::Options::guest(&dir, vec![], kind);
             (options.given, options.host) = (given, Some(host));
@@ -332,11 +332,17 @@ impl Cluster {
             *lock(&ran) = Some(run.abort_handle());
             let ended = run.await;
             life.end(); // (its process is over, whichever way it ended)
+            // (sent back to run again, by whichever of its tasks: the command runs itself again there and then, so what the rest
+            // of this run answered is never seen)
+            if let Some(why) = std::iter::from_fn(|| told.events.try_recv().ok()).find_map(|e| match e { crate::node::Event::Restart(why) => Some(why), _ => None }) {
+                last = anyhow!("{name} started over: {why}");
+                continue;
+            }
             match ended {
                 Ok(Ok(answer)) => return Ok(answer),
                 Ok(Err(e)) if crate::write::fenced(&e) => last = e,
                 Ok(Err(e)) => return Err(e.context(format!("{name}: {sql}"))),
-                // (stopped at a point, or sent back to run again: `Restarting`)
+                // (stopped at a point)
                 Err(e) => last = anyhow!("{name} stopped: {e}"),
             }
         }
