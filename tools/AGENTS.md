@@ -51,7 +51,7 @@ tools/    harness.py, cluster.py (tests), open_check.py (Delta + Iceberg readers
 
 - A new harness section, or one made 20 s or more longer: set its `SECS` entry in `tools/harness.py` to its measured
   time (`harness.py all --only X` prints "took N s"), in the same pull request. A missing one counts 5 s and the suite
-  parts drift (`tools/impact.py`'s `shards()`).
+  parts drift (`tools/impact.py`'s `machines()`).
 - What a change runs is `tools/impact.py`'s plan: a new check names the files it reads in its map, and a file no
   check reads is `INERT` (`tools/impact_test.py`).
 - The page's size: the gate is the page module's wasm bytes, a line that follows main (main's newest measured module,

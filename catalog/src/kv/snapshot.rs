@@ -79,6 +79,14 @@ pub(crate) async fn write<K: AsRef<[u8]>>(store: &Store, name: Name, all: &BTree
     }
 }
 
+/// The names that stay once `name` is written over `names`: the newest `KEPT` of them with it (`let_go` deletes the rest).
+pub(crate) fn kept(mut names: Vec<Name>, name: Name) -> Vec<Name> {
+    names.push(name);
+    names.sort_unstable();
+    let at = names.len().saturating_sub(KEPT);
+    names.split_off(at)
+}
+
 /// Deletes all of `names` but the newest `KEPT`.
 async fn let_go(store: &Store, mut names: Vec<Name>) {
     names.sort_unstable();
