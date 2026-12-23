@@ -4338,6 +4338,7 @@ dependencies = [
  "crc-fast",
  "csv-core",
  "datafusion",
+ "datafusion-datasource",
  "datafusion-functions-json",
  "datafusion-spark",
  "flate2",

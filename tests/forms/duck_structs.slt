@@ -123,3 +123,35 @@ query IIIIT
 SELECT len(list_zip([1, 2], [3, 4, 5], true)), len(list_zip([1, 2], [3, 4, 5], false)), len(list_zip([1, 2], NULL)), len(array_zip(NULL::INT[], NULL::INT[])), list_zip([1, 2], [3, 4, 5], true)
 ----
 2 3 2 0 [{1: 1, 2: 3}, {1: 2, 2: 4}]
+
+# A field's name with a quote or a backslash in it (12-22): a table's type is kept as Arrow's text, which writes the name with
+# Rust's escapes, and reads back as the name it was.
+statement ok
+CREATE TABLE dsq1 (id INT, c STRUCT("q""t" INT, b INT))
+
+statement ok
+INSERT INTO dsq1 VALUES (1, {'q"t': 2, 'b': 3})
+
+query II
+SELECT c['q"t'], c['b'] FROM dsq1
+----
+2 3
+
+statement ok
+CREATE TABLE dsq2 AS SELECT {'q"t': 2, 'b': 3} AS c
+
+query II
+SELECT c['q"t'], c['b'] FROM dsq2
+----
+2 3
+
+statement ok
+CREATE TABLE dsq3 (c STRUCT("a\b" INT))
+
+statement ok
+INSERT INTO dsq3 VALUES ({'a\b': 5})
+
+query I
+SELECT c['a\b'] FROM dsq3
+----
+5
