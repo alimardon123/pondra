@@ -287,7 +287,8 @@ impl ScalarUDFImpl for IntervalDiv {
 
 /// Spark's percentile and median of an interval column, where DataFusion's `percentile_cont` and `median` take numbers
 /// only: `Percentile` wraps DataFusion's as `spark_percentile_cont` and `spark_median` (the Spark door's names for them,
-/// `functions::names`, so Pondra's own SQL keeps DataFusion's untouched) and answers an interval column with `Gathered`,
+/// `functions::names`; Pondra's own `percentile_cont` and `median` answer intervals in `quantiles::Continuous`) and answers an
+/// interval column with `Gathered`,
 /// the rest as DataFusion does (its grouped accumulators and its simplification at 0 and 1 too). A column of month-only
 /// intervals (YEAR TO MONTH) interpolates their months, toward zero; one of day-time intervals (DAY TO SECOND) its span in
 /// microseconds. A column mixing the two kinds is refused by name.
@@ -639,8 +640,8 @@ mod tests {
         ] {
             assert_eq!(spark_text(&ctx, spark).await.unwrap(), want, "{spark}");
         }
-        // (numbers are DataFusion's, through Spark's names and grouped too; Pondra's own `median` and `percentile_cont` are
-        // DataFusion's functions themselves, untouched)
+        // (numbers are DataFusion's, through Spark's names and grouped too; Pondra's own `median` and `percentile_cont` answer
+        // numbers as DataFusion does, and are named as it names them: `quantiles::Continuous`)
         assert_eq!(text_of(&ctx, "SELECT spark_median(col) FROM VALUES (1.0), (2.0), (4.0) AS tab(col)").await.unwrap(), "2.0");
         assert_eq!(text_of(&ctx, "SELECT spark_percentile_cont(0.5) WITHIN GROUP (ORDER BY col) FROM VALUES (0.0), (10.0) AS tab(col)").await.unwrap(), "5.0");
         assert_eq!(text_of(&ctx, "SELECT spark_percentile_cont(1.0) WITHIN GROUP (ORDER BY col) FROM VALUES (0.0), (10.0) AS tab(col)").await.unwrap(), "10.0");
