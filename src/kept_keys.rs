@@ -70,6 +70,12 @@ const TRIAL: u64 = 1 << 15;
 /// The share of the rows looked up that, kept, makes them not worth looking up.
 const KEPT: f64 = 0.5;
 
+/// The values apart that the keys of 64 rows may lie to be looked up together, fewer than these.
+const NEAR: usize = 1 << 10;
+
+/// The blocks of 64 rows of a batch that may be looked at together in vain.
+const TRIES: usize = 8;
+
 /// Whether a column's type is one whose keys are looked up.
 pub(crate) fn told(of: &DataType) -> bool { matches!(of, DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Date32) }
 
@@ -167,17 +173,39 @@ impl KeptKeys {
 }
 
 /// The rows of `kept` whose key, `held` less `less`, has its bit. (A null's slot holds any number.)
-fn among<T: Copy + Into<i64>>(held: &[T], less: i64, bits: &[u64], nulls: Option<&NullBuffer>, kept: Kept) -> Kept {
-    let has = |i: usize| {
-        let at = Into::<i64>::into(held[i]).wrapping_sub(less) as usize;
-        bits.get(at / 64).is_none_or(|word| word >> (at % 64) & 1 == 1)
-    };
+///
+/// A table is mostly loaded in the order of its own keys, so 64 rows beside each other have keys beside each other, and a small
+/// change asks for few: that none of the 64 is asked for is a look at a word or two of the bits, not 64 looks (a customer's
+/// change reads all the line items by their order). Where most blocks do have one, or a block's keys are apart, no more are
+/// looked at so.
+fn among<T: Copy + Ord + Into<i64>>(held: &[T], less: i64, bits: &[u64], nulls: Option<&NullBuffer>, kept: Kept) -> Kept {
+    let at = |key: T| Into::<i64>::into(key).wrapping_sub(less) as usize;
+    let has = |key: T| bits.get(at(key) / 64).map_or(1, |word| word >> (at(key) % 64) & 1);
     let all = match kept {
-        Kept::At(at) => return Kept::At(at.values().iter().copied().filter(|&i| has(i as usize) && nulls.is_none_or(|n| n.is_valid(i as usize))).collect::<UInt32Array>()),
+        Kept::At(rows) => return Kept::At(rows.values().iter().copied().filter(|&i| has(held[i as usize]) == 1 && nulls.is_none_or(|n| n.is_valid(i as usize))).collect::<UInt32Array>()),
         Kept::Some(some) => Some(some),
         Kept::All => None,
     };
-    let mut mask = BooleanBuffer::collect_bool(held.len(), has);
+    let near = |a: usize, b: usize| a.abs_diff(b) < NEAR;
+    let none = |block: &[T]| {
+        let (Some(first), Some(last)) = (block.first(), block.last()) else { return true };
+        near(at(*first), at(*last)) && {
+            let (least, most) = block.iter().fold((*first, *first), |(least, most), &key| (least.min(key), most.max(key)));
+            near(at(least), at(most)) && bits.get(at(least) / 64..=at(most) / 64).is_some_and(|words| words.iter().all(|word| *word == 0))
+        }
+    };
+    let mut worth = TRIES; // (a block passed over pays for one looked at in vain)
+    let words = held.chunks(64).map(|block| {
+        if worth > 0 {
+            if none(block) {
+                worth += 1;
+                return 0;
+            }
+            worth -= 1;
+        }
+        block.iter().rev().fold(0, |word, &key| word << 1 | has(key)) // (from the last row: a shift by one takes a third of one by the row's place)
+    });
+    let mut mask = BooleanBuffer::new(words.collect::<Vec<u64>>().into(), 0, held.len());
     for also in [nulls.map(|n| n.inner()), all.as_ref()].into_iter().flatten() {
         mask = &mask & also;
     }
@@ -436,6 +464,28 @@ mod tests {
                     let known = least + (step as usize * 3000 + 1).next_multiple_of(64) as i64;
                     let up: Vec<u32> = (0..5000).filter(|i| has(i) || wide.is_valid(*i as usize) && wide.value(*i as usize) >= known).collect();
                     assert_eq!(picked(part.cut(&key, 5000, Kept::All), 5000), up, "{of} from {least} by {step}");
+                }
+            }
+        }
+    }
+
+    /// Rows in their keys' order, four a key, of which the join has few: whole blocks are passed over, and the rows left are those
+    /// whose key it has, wherever in a block they lie, with a key far from its neighbours, below the least or past the bits.
+    #[test]
+    fn rows_in_their_keys_order_are_passed_over_by_the_block() {
+        let least = 1000i64;
+        let ordered: Vec<i64> = (0..8200).map(|i| least + i / 4).collect();
+        let back: Vec<i64> = ordered.iter().rev().copied().collect();
+        let odd: Vec<i64> = ordered.iter().enumerate().map(|(i, &key)| match i { 30 => least + 2040, 1000 => least - 5, 2000 => least + 1_000_000, _ => key }).collect();
+        for asked in [vec![], vec![0, 15, 16, 700, 1023, 1024, 2040, 2049], (0..2050).step_by(20).collect::<Vec<i64>>()] {
+            for rows in [&ordered, &back, &odd] {
+                let wide = Int64Array::from(rows.clone());
+                let keys = KeptKeys::new(0, least, 2050);
+                tell(&keys, &(Arc::new(Int64Array::from_iter_values(asked.iter().map(|k| least + k))) as ArrayRef));
+                let has = |key: i64| asked.contains(&(key - least)) || !(least..least + 2112).contains(&key); // (past the bits' last word: it goes up)
+                let expected: Vec<u32> = (0..8200).filter(|&i| has(rows[i as usize])).collect();
+                for key in [held(Arc::new(wide.clone())), held(cast(&wide, &DataType::Int32).unwrap())] {
+                    assert_eq!(picked(keys.cut(&key, 8200, Kept::All), 8200), expected, "{} asked", asked.len());
                 }
             }
         }

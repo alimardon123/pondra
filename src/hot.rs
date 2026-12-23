@@ -55,7 +55,12 @@ use crate::clock::Instant;
 use std::time::Duration;
 
 const IDLE: Duration = Duration::from_secs(60); // unread this long: may make room for others
+const LATELY: Duration = Duration::from_secs(3600); // asked for within this: a new file keeps the column as a query's (`Hot::columns`)
 const BATCH: usize = 8192;
+/// The part of the budget (a sixteenth of the machine's memory) for what only the node's own work reads: a view kept
+/// current reads its tables' files at every change, nobody waits for it, and at TPC-H's scale 100 its columns took 14 GB of
+/// a node's memory to save it a few seconds a batch (ADR-101).
+const OWN: usize = 8;
 /// The most files `need` and `once` remember (paths): past it one is let go of, and is decoded again if read.
 const NEED: usize = 1 << 16;
 
@@ -72,6 +77,8 @@ struct State {
     cols: HashMap<(String, String), Col>, // (file, column) -> its arrays, a batch each
     rows: BTreeMap<String, Arc<Vec<usize>>>, // file -> rows per batch (the same for all its columns)
     used: usize,
+    own: usize,                      // of it, what only the node's own work reads (`Col::asked`), and `writing`'s part of the kind
+    share: usize,                    // the most `own` may be (`OWN`)
     loading: usize,                  // what the decode running now holds, about: its footer's estimate (`load`)
     writing: usize,                  // what the files being written keep for here, all of them together (`Keeping`)
     busy: HashSet<String>,           // files being loaded
@@ -83,6 +90,12 @@ struct State {
 struct Col {
     column: Arc<Column>,
     read: Instant,
+    asked: Option<Instant>, // when someone last waited for a query that read it (or it was loaded for one); None: only the node's own work read it (`Seen`)
+}
+
+impl Col {
+    /// Its bytes in the share of what only the node's own work reads (`State::own`).
+    fn own(&self) -> usize { if self.asked.is_none() { self.column.bytes() } else { 0 } }
 }
 
 /// A file's column as it is held: an array a batch, narrow where its numbers allow (`narrow`), which a scan reads as the
@@ -210,7 +223,7 @@ impl Piece {
             return Ok(Piece { held: Held::rows_only(total as u64), schema: schema.clone(), ends: Default::default() });
         }
         let columns: Vec<Vec<ArrayRef>> = (0..fields.len()).map(|c| rows.iter().map(|b| b.column(c).clone()).collect()).collect();
-        let (lens, columns) = made(fields, columns).context("a log's rows, held by column, cut into batches")?;
+        let (lens, columns) = made(fields.iter().zip(columns)).context("a log's rows, held by column, cut into batches")?;
         let ends = ends_of(fields, &columns);
         let held = Held::new(fields, Arc::new(lens), columns.into_iter().map(Arc::new).collect());
         Ok(Piece { held, schema: schema.clone(), ends: Arc::new(ends) })
@@ -326,7 +339,7 @@ impl Hot {
             (None, true) => queries,
             (None, false) => queries / 4,
         });
-        Hot { max, own: gb.is_some(), memory, state: Default::default(), slot: tokio::sync::Semaphore::new(1) }
+        Hot { max, own: gb.is_some(), memory, state: Mutex::new(State { share: max / OWN, ..Default::default() }), slot: tokio::sync::Semaphore::new(1) }
     }
 
     pub fn on(&self) -> bool { self.max > 0 }
@@ -359,11 +372,8 @@ impl Hot {
             if s.cols.get(&k).is_some_and(|c| held_elsewhere(&c.column)) {
                 continue;
             }
-            if let Some(c) = s.cols.remove(&k) {
-                (freed, s.used) = (freed + c.column.bytes(), s.used.saturating_sub(c.column.bytes()));
-                if !s.cols.keys().any(|(file, _)| *file == k.0) {
-                    s.rows.remove(&k.0);
-                }
+            if let Some(c) = s.let_go(&k) {
+                freed += c.column.bytes();
                 gone.push(c);
             }
         }
@@ -391,21 +401,24 @@ impl Hot {
         if gone.is_empty() {
             return; // (most commits: what they replaced went at an earlier one)
         }
-        let mut freed = 0;
-        s.cols.retain(|(k, _), c| {
-            let keep = !gone.contains(base(k));
-            freed += if keep { 0 } else { c.column.bytes() };
-            keep
+        let State { cols, rows, used, own, .. } = &mut *s;
+        cols.retain(|(k, _), c| {
+            let stays = !gone.contains(base(k));
+            if !stays {
+                (*used, *own) = (*used - c.column.bytes(), *own - c.own());
+            }
+            stays
         });
-        s.rows.retain(|k, _| !gone.contains(base(k)));
-        s.used = s.used.saturating_sub(freed);
+        rows.retain(|k, _| !gone.contains(base(k)));
     }
 
     /// `file`'s columns of `schema`, if all of them are here, as a `Held`. None when a column's arrays aren't of the
     /// field's type, or a field that can't be null holds one: the checks a batch's build made, made once here (all of
     /// a column's arrays share its type).
-    fn get(&self, file: &str, schema: &SchemaRef) -> Option<Held> {
-        let mut s = self.state.lock().unwrap();
+    /// `waited`: someone waits for the query that reads them (`Seen`).
+    fn get(&self, file: &str, schema: &SchemaRef, waited: bool) -> Option<Held> {
+        let mut guard = self.state.lock().unwrap();
+        let s = &mut *guard;
         let rows = s.rows.get(file)?.clone();
         let now = Instant::now();
         let mut columns = vec![];
@@ -415,6 +428,10 @@ impl Hot {
                 return None;
             }
             c.read = now;
+            if waited {
+                s.own -= c.own();
+                c.asked = Some(now);
+            }
             columns.push(c.column.clone());
         }
         Some(Held::new(schema.fields(), rows, columns))
@@ -423,9 +440,9 @@ impl Hot {
     /// Decode `file`'s columns among `fields` that aren't here yet, in the background, if they
     /// can fit in `room` (`room_for`, read once a scan: it reads the process's memory from the OS) (`deletes`: without its
     /// deleted rows). The decode waits for `gate` to open: the scan's query is over then (`gated`). Returns whether a load
-    /// was started.
+    /// was started. Of a scan nobody waits for (`waited`), within the share of such (`OWN`).
     #[allow(clippy::too_many_arguments)]
-    fn load(self: &Arc<Self>, lake: Arc<Lake>, file: DataFile, fields: Vec<FieldRef>, deletes: bool, gate: LoadGate, cut: Option<Vec<(u64, u64)>>, room: usize) -> bool {
+    fn load(self: &Arc<Self>, lake: Arc<Lake>, file: DataFile, fields: Vec<FieldRef>, deletes: bool, gate: LoadGate, cut: Option<Vec<(u64, u64)>>, room: usize, waited: bool) -> bool {
         let read = cut.as_ref().map_or(file.bytes, |c| c.iter().map(|(from, to)| to - from).sum());
         let guess = (read as usize).max(1 << 20) * 4; // decoded ZSTD Parquet: roughly 4x, LZ4's 3x (checked after)
         let key = cut.as_deref().map_or_else(|| key(&file, deletes), |c| cut_key(&file, c));
@@ -433,7 +450,7 @@ impl Hot {
         let fields: Vec<FieldRef> = {
             let mut s = self.state.lock().unwrap();
             let missing: Vec<FieldRef> = fields.into_iter().filter(|f| !s.cols.contains_key(&(key.clone(), f.name().clone()))).collect();
-            if missing.is_empty() || s.busy.contains(&key) || !s.tries(&key, guess, memory, room) {
+            if missing.is_empty() || s.busy.contains(&key) || !s.tries(&key, guess, memory, room, waited) {
                 return false;
             }
             s.busy.insert(key.clone());
@@ -454,7 +471,7 @@ impl Hot {
                 let (hot, line, held) = (hot.clone(), line.clone(), held.clone());
                 move |estimate: usize| {
                     let mut s = hot.state.lock().unwrap();
-                    let fits = s.room(estimate, room);
+                    let fits = s.room(estimate, if waited { 0 } else { estimate }, room);
                     if fits {
                         s.loading += estimate;
                         held.store(estimate, std::sync::atomic::Ordering::Relaxed);
@@ -483,12 +500,12 @@ impl Hot {
                 return; // (batches cut differently: can't be combined)
             }
             let bytes: usize = columns.iter().map(Column::bytes).sum();
-            if !s.room(bytes, room) {
+            if !s.room(bytes, if waited { 0 } else { bytes }, room) {
                 s.needs(key.clone(), bytes); // (the next scan waits for this much room before it decodes the file again)
                 return;
             }
             s.need.remove(&key);
-            s.hold(&key, &fields, rows, columns);
+            s.hold(&key, fields.iter().map(|f| (f, waited.then(Instant::now))), rows, columns);
             drop(s);
             if let Some(line) = &line {
                 line.cache_grew(bytes); // (the columns are the cache's now, until the watch's next look counts them)
@@ -531,10 +548,9 @@ impl Hot {
     /// (`tier::Encoding`): the columns the table is held with (`columns`). None when it is held with none, or the rows lack
     /// one of them: `load` reads the file later.
     pub fn keeping(self: &Arc<Self>, lake: &Lake, folder: &str, schema: &Schema) -> Option<Keeping> {
-        let columns: Vec<(usize, FieldRef)> = self.columns(folder, schema).into_iter().map(|f| Some((schema.index_of(f.name()).ok()?, f))).collect::<Option<_>>()?;
-        let arrays = vec![vec![]; columns.len()];
+        let columns: Vec<Kept> = self.columns(folder, schema).into_iter().map(|(of, asked)| Some(Kept { at: schema.index_of(of.name()).ok()?, of, asked, arrays: vec![], bytes: 0 })).collect::<Option<_>>()?;
         let line = lake.ledger().filter(|_| !self.own).cloned();
-        (!columns.is_empty()).then(|| Keeping { hot: self.clone(), line, room: self.room_for(lake), columns, arrays, bytes: 0 })
+        (!columns.is_empty()).then(|| Keeping { hot: self.clone(), line, room: self.room_for(lake), columns })
     }
 
     #[cfg(test)]
@@ -548,8 +564,9 @@ impl Hot {
     }
 
     /// The columns of `schema` (by name) that the table's files under `folder` are held with here,
-    /// each with the type it is held as. Empty when hot is off or none of the table is held.
-    fn columns(&self, folder: &str, schema: &Schema) -> Vec<FieldRef> {
+    /// each with the type it is held as and when it was last asked for, if lately (`Col::asked`, `LATELY`). Empty when hot is off or none of the
+    /// table is held.
+    fn columns(&self, folder: &str, schema: &Schema) -> Vec<(FieldRef, Option<Instant>)> {
         if !self.on() {
             return vec![];
         }
@@ -560,24 +577,29 @@ impl Hot {
             .fields()
             .iter()
             .filter_map(|f| {
-                let held = files.iter().find_map(|file| s.cols.get(&(file.to_string(), f.name().clone())).map(|c| c.column.of.clone()))?;
-                Some(Arc::new(Field::new(f.name(), held, true)))
+                let mut held = files.iter().filter_map(|file| s.cols.get(&(file.to_string(), f.name().clone()))).peekable();
+                let of = held.peek()?.column.of.clone();
+                Some((Arc::new(Field::new(f.name(), of, true)), held.filter_map(|c| c.asked).max().filter(|at| at.elapsed() < LATELY)))
             })
             .collect()
     }
 
     /// Holds the columns a write kept of the file at `path`, as `decode` would have them (`made`): how many bytes, or none.
     #[cfg(test)]
-    fn put(&self, path: &str, fields: &[FieldRef], columns: Vec<Vec<ArrayRef>>, room: usize) -> usize { made(fields, columns).map_or(0, |(rows, columns)| self.take(path, fields, rows, columns, room)) }
+    fn put(&self, path: &str, fields: &[FieldRef], columns: Vec<Vec<ArrayRef>>, room: usize) -> usize {
+        let asked: Vec<(FieldRef, Option<Instant>)> = fields.iter().map(|f| (f.clone(), Some(Instant::now()))).collect();
+        made(fields.iter().zip(columns)).map_or(0, |(rows, columns)| self.take(path, &asked, rows, columns, room))
+    }
 
     /// Holds a new file's columns, when there is `room` for them: how many bytes they take, or none.
-    fn take(&self, path: &str, fields: &[FieldRef], rows: Vec<usize>, columns: Vec<Column>, room: usize) -> usize {
+    fn take(&self, path: &str, fields: &[(FieldRef, Option<Instant>)], rows: Vec<usize>, columns: Vec<Column>, room: usize) -> usize {
         let total = columns.iter().map(Column::bytes).sum();
+        let own = columns.iter().zip(fields).filter(|(_, (_, asked))| asked.is_none()).map(|(c, _)| c.bytes()).sum();
         let mut s = self.state.lock().unwrap();
-        if s.rows.contains_key(path) || !s.room(total, room) {
+        if s.rows.contains_key(path) || !s.room(total, own, room) {
             return 0;
         }
-        s.hold(path, fields, rows, columns);
+        s.hold(path, fields.iter().map(|(f, asked)| (f, *asked)), rows, columns);
         drop(s);
         crate::oom::wake(); // (the columns are in: the watch may need to give some back)
         total
@@ -586,12 +608,12 @@ impl Hot {
 
 /// The columns a write kept of a file, `fields`' arrays in the order written, as `decode` would have them, and each batch's
 /// rows. None when they can't be cut so.
-fn made(fields: &[FieldRef], columns: Vec<Vec<ArrayRef>>) -> Option<(Vec<usize>, Vec<Column>)> {
+fn made<'a>(columns: impl Iterator<Item = (&'a FieldRef, Vec<ArrayRef>)>) -> Option<(Vec<usize>, Vec<Column>)> {
     // The Parquet reader cuts a file into batches of `BATCH` rows, whatever its writes were cut at:
     // a later `load` of more of its columns must find the same batches, or it gives up.
     // (a column at a time, each one's copies let go of before the next's are made)
-    let (mut held, mut rows) = (Vec::with_capacity(columns.len()), None::<Vec<usize>>);
-    for (f, arrays) in fields.iter().zip(columns) {
+    let (mut held, mut rows) = (vec![], None::<Vec<usize>>);
+    for (f, arrays) in columns {
         let cut = cut_batches(&arrays)?;
         drop(arrays);
         let lens: Vec<usize> = cut.iter().map(|a| a.len()).collect();
@@ -611,9 +633,17 @@ fn made(fields: &[FieldRef], columns: Vec<Vec<ArrayRef>>) -> Option<(Vec<usize>,
 pub struct Keeping {
     hot: Arc<Hot>,
     line: Option<Arc<crate::ledger::Ledger>>,
-    room: usize,                    // the cache's as the file was opened (`Hot::room_for`)
-    columns: Vec<(usize, FieldRef)>, // each one's place in the rows written, and the type it is held as
-    arrays: Vec<Vec<ArrayRef>>,
+    room: usize, // the cache's as the file was opened (`Hot::room_for`)
+    columns: Vec<Kept>,
+}
+
+/// A column a write keeps: its place in the rows written, the type it is held as, when it was last asked for (`Col::asked`),
+/// and what is kept of it.
+struct Kept {
+    at: usize,
+    of: FieldRef,
+    asked: Option<Instant>,
+    arrays: Vec<ArrayRef>,
     bytes: usize,
 }
 
@@ -624,24 +654,35 @@ impl Keeping {
     const SHARE: usize = 4;
 
     /// Keeps `b`'s hot columns. False when it keeps no more of the file, nor what it kept: no room, or a type that
-    /// doesn't cast.
+    /// doesn't cast. Where the share of what only the node's own work reads is full, it keeps the others.
     pub fn keep(&mut self, b: &RecordBatch) -> bool {
-        let cast = |(i, f): &(usize, FieldRef)| datafusion::arrow::compute::cast(b.column(*i), f.data_type()).ok();
-        let Some(columns) = self.columns.iter().map(cast).collect::<Option<Vec<ArrayRef>>>() else { return false };
+        let cast = |k: &Kept| datafusion::arrow::compute::cast(b.column(k.at), k.of.data_type()).ok();
+        let Some(new) = self.columns.iter().map(cast).collect::<Option<Vec<ArrayRef>>>() else { return false };
         // (its rows' own bytes: a batch is often a slice of a bigger one, whose whole buffers each slice would count again)
-        let bytes = columns.iter().map(crate::answer::values_size).sum();
-        {
+        let mut new: Vec<(ArrayRef, usize)> = new.into_iter().map(|a| { let bytes = crate::answer::values_size(&a); (a, bytes) }).collect();
+        let bytes = loop {
+            let bytes = new.iter().map(|(_, n)| n).sum::<usize>();
+            let own = self.columns.iter().zip(&new).filter(|(k, _)| k.asked.is_none()).map(|(_, (_, n))| n).sum::<usize>();
             let mut s = self.hot.state.lock().unwrap();
-            if s.writing + bytes > self.hot.max / Self::SHARE || !s.room(bytes, self.room) {
+            if s.writing + bytes <= self.hot.max / Self::SHARE && s.room(bytes, own, self.room) {
+                (s.writing, s.own) = (s.writing + bytes, s.own + own);
+                break bytes;
+            }
+            drop(s);
+            if own == 0 || self.columns.iter().all(|k| k.asked.is_none()) {
                 return false;
             }
-            s.writing += bytes;
-        }
-        self.bytes += bytes;
+            let mut asked = self.columns.iter().map(|k| k.asked.is_some()).collect::<Vec<_>>().into_iter();
+            new.retain(|_| asked.next() == Some(true));
+            self.let_go(|k| k.asked.is_none());
+        };
         if let Some(line) = &self.line {
             line.cache_grew(bytes);
         }
-        self.arrays.iter_mut().zip(columns).for_each(|(kept, c)| kept.push(c));
+        for (k, (a, bytes)) in self.columns.iter_mut().zip(new) {
+            k.arrays.push(a);
+            k.bytes += bytes;
+        }
         true
     }
 
@@ -649,26 +690,32 @@ impl Keeping {
     /// what it keeps is still counted). So a scan reads the file from here at once, and a merge's file takes the replaced
     /// files' place (`forget`), rather than each new file being read cold twice first.
     pub fn put(mut self, path: &str, room: usize) {
-        let fields: Vec<FieldRef> = self.columns.iter().map(|(_, f)| f.clone()).collect();
-        let made = made(&fields, std::mem::take(&mut self.arrays)); // (what was kept is counted still while the columns are made)
-        self.let_go();
+        let fields: Vec<(FieldRef, Option<Instant>)> = self.columns.iter().map(|k| (k.of.clone(), k.asked)).collect();
+        let made = made(self.columns.iter_mut().map(|k| (&k.of, std::mem::take(&mut k.arrays)))); // (what was kept is counted still while the columns are made)
+        self.let_go(|_| true);
         let held = made.map_or(0, |(rows, columns)| self.hot.take(path, &fields, rows, columns, room));
         if let Some(line) = &self.line {
             line.cache_grew(held); // (the columns are the cache's now, until the watch's next look counts them)
         }
     }
 
-    fn let_go(&mut self) {
-        let bytes = std::mem::take(&mut self.bytes);
-        self.hot.state.lock().unwrap().writing -= bytes;
+    /// Keeps no more of the columns `which` picks, nor counts them.
+    fn let_go(&mut self, which: impl Fn(&Kept) -> bool) {
+        let (gone, kept): (Vec<Kept>, Vec<Kept>) = std::mem::take(&mut self.columns).into_iter().partition(which);
+        self.columns = kept;
+        let bytes = |own: bool| gone.iter().filter(|k| !(own && k.asked.is_some())).map(|k| k.bytes).sum::<usize>();
+        {
+            let mut s = self.hot.state.lock().unwrap();
+            (s.writing, s.own) = (s.writing - bytes(false), s.own - bytes(true));
+        }
         if let Some(line) = &self.line {
-            line.cache_shrank(bytes);
+            line.cache_shrank(bytes(false));
         }
     }
 }
 
 impl Drop for Keeping {
-    fn drop(&mut self) { self.let_go() }
+    fn drop(&mut self) { self.let_go(|_| true) }
 }
 
 /// A column's arrays as batches of `BATCH` rows, the last one shorter: slices of one concatenated array.
@@ -684,9 +731,12 @@ impl State {
     /// too), and only when there is room for it: for a file that didn't fit before, the room its decoded size took, not a
     /// guess of it (`need`), so a cache with no room for it doesn't decode it on every read and throw it away (a lake in
     /// memory guesses nothing here: its load reads the file's footer and decodes it only if that fits).
-    fn tries(&mut self, key: &str, guess: usize, memory: bool, room: usize) -> bool {
-        let need = self.need.get(key).copied().unwrap_or(if memory { 0 } else { guess });
-        (memory || self.twice(key)) && self.room(need, room)
+    fn tries(&mut self, key: &str, guess: usize, memory: bool, room: usize, waited: bool) -> bool {
+        let need = self.need.get(key).copied();
+        // (the share is an eighth of the budget, and the guess is of a whole file, when a view may read two columns of sixteen: the
+        // footer says what those take, as the load reads it)
+        let own = if waited { 0 } else { need.unwrap_or(1) };
+        (memory || self.twice(key)) && self.room(need.unwrap_or(if memory { 0 } else { guess }), own, room)
     }
 
     /// Notes that `key` decodes to `bytes` (or its footer says it would), which didn't fit (`need`). Bounded as `once` is:
@@ -718,34 +768,48 @@ impl State {
         false
     }
 
-    /// The file under `key` is held: `rows` a batch, and `columns`, `fields`' in turn.
-    fn hold(&mut self, key: &str, fields: &[FieldRef], rows: Vec<usize>, columns: Vec<Column>) {
+    /// The file under `key` is held: `rows` a batch, and `columns`, `fields`' in turn, each with when it was last asked for (`Col::asked`).
+    fn hold<'a>(&mut self, key: &str, fields: impl Iterator<Item = (&'a FieldRef, Option<Instant>)>, rows: Vec<usize>, columns: Vec<Column>) {
         self.rows.insert(key.to_string(), Arc::new(rows));
-        for (f, column) in fields.iter().zip(columns) {
-            self.used += column.bytes();
-            self.cols.insert((key.to_string(), f.name().clone()), Col { column: Arc::new(column), read: Instant::now() });
+        for ((f, asked), column) in fields.zip(columns) {
+            let c = Col { column: Arc::new(column), read: Instant::now(), asked };
+            let (bytes, own) = (c.column.bytes(), c.own());
+            let was = self.cols.insert((key.to_string(), f.name().clone()), c).map_or((0, 0), |was| (was.column.bytes(), was.own())); // (loaded twice)
+            (self.used, self.own) = (self.used + bytes - was.0, self.own + own - was.1);
         }
     }
 
-    /// Is there room for `bytes` more, after dropping columns unread for a minute (oldest first)?
-    fn room(&mut self, bytes: usize, max: usize) -> bool {
+    /// The column under `key` is held no more.
+    fn let_go(&mut self, key: &(String, String)) -> Option<Col> {
+        let c = self.cols.remove(key)?;
+        (self.used, self.own) = (self.used.saturating_sub(c.column.bytes()), self.own.saturating_sub(c.own()));
+        if !self.cols.keys().any(|(file, _)| *file == key.0) {
+            self.rows.remove(&key.0);
+        }
+        Some(c)
+    }
+
+    /// Is there room for `bytes` more, `own` of them only the node's own work's, after dropping columns unread for a minute
+    /// (oldest first)? What the node's own work reads takes the place of its like alone, once that has its `share`.
+    fn room(&mut self, bytes: usize, own: usize, max: usize) -> bool {
         let max = max.saturating_sub(self.loading + self.writing); // (a decode running holds its estimate, `load`; a file being written what it keeps, `Keeping`)
-        if self.used + bytes <= max {
+        let over = |s: &State| (s.used + bytes > max, own > 0 && s.own + own > s.share);
+        if over(self) == (false, false) {
             return true;
         }
-        let mut idle: Vec<_> = self.cols.iter().filter(|(_, c)| c.read.elapsed() > IDLE).map(|(k, c)| (c.read, k.clone())).collect();
-        idle.sort();
-        for (_, k) in idle {
-            if self.used + bytes <= max {
-                break;
-            }
-            let c = self.cols.remove(&k).expect("listed");
-            self.used -= c.column.bytes();
-            if !self.cols.keys().any(|(file, _)| *file == k.0) {
-                self.rows.remove(&k.0);
-            }
+        if bytes > max || own > self.share {
+            return false; // (nothing it could let go of would do)
         }
-        self.used + bytes <= max
+        let mut idle: Vec<_> = self.cols.iter().filter(|(_, c)| c.read.elapsed() > IDLE).map(|(k, c)| (c.read, c.asked.is_some(), k.clone())).collect();
+        idle.sort();
+        for (_, asked, k) in idle {
+            match over(self) {
+                (false, false) => break,
+                (false, true) if asked => continue,
+                _ => self.let_go(&k),
+            };
+        }
+        over(self) == (false, false)
     }
 }
 
@@ -1032,6 +1096,8 @@ impl TableProvider for HotFiles {
         let mut held: Vec<Held> = self.log.iter().map(|p| p.read(&schema)).collect::<Result<_>>().map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
         let mut cold = vec![];
         let hot = of(&self.lake); // (once a scan, not once a file)
+        let seen = state.config().get_extension::<Seen>();
+        let waited = seen.as_ref().is_some_and(|s| s.waited);
         // (a share of files by byte ranges: this scan's, or its session's, given to the reader of its files, `query::Pruned`)
         let cuts = self.cuts.clone().or_else(|| state.config().get_extension::<crate::scan::Ranges>());
         if let Some(c) = &cuts {
@@ -1045,7 +1111,7 @@ impl TableProvider for HotFiles {
                 held.push(Held::rows_only(f.rows));
                 continue;
             }
-            match Seen::get(state, &hot, &cut(f).map_or_else(|| key(f, deletes), |c| cut_key(f, c)), &schema) {
+            match Seen::get(seen.as_deref(), &hot, &cut(f).map_or_else(|| key(f, deletes), |c| cut_key(f, c)), &schema) {
                 Some(h) => held.push(h),
                 None => cold.push(f),
             }
@@ -1094,7 +1160,7 @@ impl TableProvider for HotFiles {
             false => hot.room_for(&self.lake),
         };
         for f in cold {
-            hot.load(self.lake.clone(), f.clone(), schema.fields().to_vec(), deletes, gate.clone(), cut(f).cloned(), room); // (in the background: the next read has the file)
+            hot.load(self.lake.clone(), f.clone(), schema.fields().to_vec(), deletes, gate.clone(), cut(f).cloned(), room, waited); // (in the background: the next read has the file)
         }
         if !held.is_empty() {
             let known = widened(&self.known, &self.log, !self.files.is_empty());
@@ -1394,20 +1460,26 @@ impl HotSource {
 /// every node holds a copy alike: TPC-DS q14's `cross_items` and q27's rollup branches were held on one node and not on
 /// another, as a load of `store_sales` or `store` ended between two scans of it, the nodes planned the query apart, and
 /// it ran on one node (GCP 12-06, SF10 on 3 nodes, about once in every 10 runs while the tables loaded).
-#[derive(Default)]
-pub struct Seen(Mutex<HashMap<(String, Vec<String>), Option<Held>>>);
+///
+/// And whether someone waits for the statement (`waited`): what only the node's own work reads, a view kept current above
+/// all, is held within a share (`OWN`). A session of no statement is the node's own work too: a fold, a merge, a check. (A scan
+/// that plans a query of its own hands its statement's on: `query::Pruned::planned`.)
+pub struct Seen {
+    found: Mutex<HashMap<(String, Vec<String>), Option<Held>>>,
+    waited: bool,
+}
 
 impl Seen {
     /// A statement's session given its own (`query::session_for`).
-    pub fn onto(ctx: &datafusion::prelude::SessionContext) {
-        ctx.state_ref().write().config_mut().set_extension(Arc::new(Seen::default()));
+    pub fn onto(ctx: &datafusion::prelude::SessionContext, waited: bool) {
+        ctx.state_ref().write().config_mut().set_extension(Arc::new(Seen { found: Mutex::default(), waited }));
     }
 
     /// `file`'s columns of `schema` as the statement's first scan of them found them (a session of no statement: as now).
-    fn get(state: &dyn Session, hot: &Hot, file: &str, schema: &SchemaRef) -> Option<Held> {
-        let Some(seen) = state.config().get_extension::<Seen>() else { return hot.get(file, schema) };
+    fn get(seen: Option<&Seen>, hot: &Hot, file: &str, schema: &SchemaRef) -> Option<Held> {
+        let Some(seen) = seen else { return hot.get(file, schema, false) };
         let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
-        let found = seen.0.lock().unwrap().entry((file.to_string(), columns)).or_insert_with(|| hot.get(file, schema)).clone();
+        let found = seen.found.lock().unwrap().entry((file.to_string(), columns)).or_insert_with(|| hot.get(file, schema, seen.waited)).clone();
         found
     }
 }
@@ -1907,12 +1979,12 @@ pub(crate) mod tests {
         for memory in [false, true] {
             let mut s = State::default();
             if !memory {
-                assert!(!s.tries("f", 10, memory, 100), "the first read only notes the file");
+                assert!(!s.tries("f", 10, memory, 100, true), "the first read only notes the file");
             }
-            assert!(s.tries("f", 10, memory, 100), "then a guess that fits is tried");
+            assert!(s.tries("f", 10, memory, 100, true), "then a guess that fits is tried");
             s.need.insert("f".into(), 150); // (its load found it decodes to 150)
-            assert!(!s.tries("f", 10, memory, 100), "memory {memory}: no room for 150, so no decode");
-            assert!(s.tries("f", 10, memory, 200), "memory {memory}: room for it now");
+            assert!(!s.tries("f", 10, memory, 100, true), "memory {memory}: no room for 150, so no decode");
+            assert!(s.tries("f", 10, memory, 200, true), "memory {memory}: room for it now");
         }
     }
 
@@ -1920,9 +1992,9 @@ pub(crate) mod tests {
     #[test]
     fn a_running_decode_holds_its_estimate() {
         let mut s = State { loading: 60, ..Default::default() };
-        assert!(!s.room(50, 100) && s.room(40, 100));
+        assert!(!s.room(50, 0, 100) && s.room(40, 0, 100));
         s.loading = 0;
-        assert!(s.room(100, 100), "once it's over, the room is the cache's again");
+        assert!(s.room(100, 0, 100), "once it's over, the room is the cache's again");
     }
 
     /// A file that didn't fit was never held, so a commit that replaced it lets go of what was noted for it all the same
@@ -1951,7 +2023,7 @@ pub(crate) mod tests {
         hot.put("data/t/x.parquet", &fields, vec![ints, strings], 1 << 30);
 
         let schema = Arc::new(Schema::new(fields.iter().map(|f| f.as_ref().clone()).collect::<Vec<Field>>()));
-        let held = hot.get("data/t/x.parquet", &schema).expect("held");
+        let held = hot.get("data/t/x.parquet", &schema, true).expect("held");
         let batches: Vec<RecordBatch> = (0..held.rows.len()).map(|i| held.batch(&[0, 1], i).whole(&schema)).collect::<datafusion::error::Result<_>>().unwrap();
         assert_eq!(batches.iter().map(|b| b.num_rows()).collect::<Vec<_>>(), [8192, 8192, 8192, 427]);
         let values: Vec<i64> = batches.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
@@ -1962,9 +2034,65 @@ pub(crate) mod tests {
         assert!(held.ranges.get("s").is_none());
 
         // The table's folder holds them; another table whose name starts the same doesn't.
-        let held_fields = hot.columns("t", &schema);
+        let held_fields = hot.columns("t", &schema).into_iter().map(|(f, _)| f).collect();
         assert_eq!(names_and_types(held_fields), vec![("i".to_string(), DataType::Int64), ("s".to_string(), DataType::Utf8View)]);
         assert!(hot.columns("t2", &schema).is_empty());
+    }
+
+    fn kept(at: usize, of: &Field, asked: bool) -> Kept { Kept { at, of: Arc::new(of.clone()), asked: asked.then(Instant::now), arrays: vec![], bytes: 0 } }
+
+    /// What only the node's own work reads is held within a share of the cache (ADR-101): past it no such column comes in,
+    /// though the cache has room, and what a query asked for does. An idle one makes room for its like, and a query's
+    /// doesn't; one that a query reads is a query's from then on, and the share has its room again.
+    #[test]
+    fn what_nobody_waits_for_is_held_within_a_share() {
+        let field: FieldRef = Arc::new(Field::new("i", DataType::Int64, true));
+        let schema = Arc::new(Schema::new(vec![field.as_ref().clone()]));
+        let column = || Column::new(&DataType::Int64, vec![Arc::new(Int64Array::from_iter_values((0..1_000).map(|i| i << 40))) as ArrayRef]);
+        let (one, all) = (column().bytes(), 1 << 30);
+        let hot = Hot { max: all, own: false, memory: false, state: Mutex::new(State { share: 2 * one, ..Default::default() }), slot: tokio::sync::Semaphore::new(1) };
+        let hold = |file: &str, asked: bool| hot.state.lock().unwrap().hold(file, [(&field, asked.then(Instant::now))].into_iter(), vec![1_000], vec![column()]);
+        let own = || { let s = hot.state.lock().unwrap(); (s.used / one, s.own / one) };
+        let room = |own: usize| hot.state.lock().unwrap().room(one, own, all);
+        hold("data/t/q.parquet", true);
+        hold("data/t/a.parquet", false);
+        assert!(room(one), "the share has room for one more");
+        hold("data/t/b.parquet", false);
+        assert!(own() == (3, 2) && !room(one) && room(0), "the share is full, the cache isn't");
+        // (idle, both a query's column and one of the node's own)
+        let Some(old) = Instant::now().checked_sub(IDLE * 2) else { return };
+        for (_, c) in hot.state.lock().unwrap().cols.iter_mut().filter(|((f, _), _)| !f.ends_with("b.parquet")) {
+            c.read = old;
+        }
+        assert!(room(one) && own() == (2, 1), "its own idle column made the room");
+        assert!(hot.has("data/t/q.parquet") && !hot.has("data/t/a.parquet"));
+        hold("data/t/a.parquet", false);
+        assert!(hot.get("data/t/a.parquet", &schema, false).is_some() && own() == (3, 2), "read by the node's own work, it stays that");
+        assert!(hot.get("data/t/a.parquet", &schema, true).is_some() && own() == (3, 1) && room(one), "asked for by a query, it leaves the share");
+        hot.forget(&[("data/t/a.parquet".to_string(), 1), ("data/t/b.parquet".to_string(), 1)]);
+        assert_eq!(own(), (1, 0));
+        assert!(hot.trim(usize::MAX) >= one && own() == (0, 0));
+    }
+
+    /// A file being written keeps a table's columns as they are held: past the share of what only the node's own work reads
+    /// it keeps on with those queries asked for, and counts the others no more.
+    #[test]
+    fn a_file_written_past_the_share_keeps_the_columns_queries_read() {
+        let schema = Arc::new(Schema::new(vec![Field::new("q", DataType::Int64, true), Field::new("v", DataType::Int64, true)]));
+        let numbers = || Arc::new(Int64Array::from_iter_values(0..BATCH as i64)) as ArrayRef; // (64 KB)
+        let rows = RecordBatch::try_new(schema.clone(), vec![numbers(), numbers()]).unwrap();
+        let hot = Arc::new(Hot { max: 64 << 20, own: true, memory: false, state: Mutex::new(State { share: 100 << 10, ..Default::default() }), slot: tokio::sync::Semaphore::new(1) });
+        let file = |asked: bool| Keeping { hot: hot.clone(), line: None, room: 64 << 20, columns: vec![kept(0, schema.field(0), asked), kept(1, schema.field(1), false)] };
+        let mut a = file(true);
+        assert!(a.keep(&rows) && a.columns.len() == 2);
+        assert!(a.keep(&rows) && a.columns.len() == 1, "one batch of `v` is within the share, two aren't");
+        assert!({ let s = hot.state.lock().unwrap(); (s.writing, s.own) } == (128 << 10, 0));
+        a.put("data/t/a.parquet", 64 << 20);
+        let held: Vec<String> = hot.columns("t", &schema).iter().map(|(f, asked)| format!("{} {}", f.name(), asked.is_some())).collect();
+        assert_eq!(held, ["q true"]);
+        assert!(!file(false).keep(&rows), "with nothing asked for, it keeps none");
+        let s = hot.state.lock().unwrap();
+        assert!(s.writing == 0 && s.own == 0);
     }
 
     /// What the files being written keep counts as the cache's while they are written, a slice of a batch by its own rows:
@@ -1974,14 +2102,14 @@ pub(crate) mod tests {
         let hot = Arc::new(Hot { max: 64 << 20, own: true, memory: false, state: Default::default(), slot: tokio::sync::Semaphore::new(1) });
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true)]));
         let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..1 << 20)) as ArrayRef]).unwrap(); // (8 MB)
-        let file = || Keeping { hot: hot.clone(), line: None, room: 64 << 20, columns: vec![(0, Arc::new(schema.field(0).clone()))], arrays: vec![vec![]], bytes: 0 };
+        let file = || Keeping { hot: hot.clone(), line: None, room: 64 << 20, columns: vec![kept(0, schema.field(0), true)] };
         let written = |k: &mut Keeping| (0..rows.num_rows()).step_by(BATCH).all(|at| k.keep(&rows.slice(at, BATCH)));
         let (mut a, mut b, mut c) = (file(), file(), file());
         assert!(written(&mut a) && written(&mut b));
         assert_eq!(hot.usage().0, 16 << 20, "both files' rows, each once");
         assert!(!c.keep(&rows.slice(0, 1)), "a quarter of the budget is kept already");
         a.put("data/t/a.parquet", 64 << 20);
-        assert_eq!(hot.get("data/t/a.parquet", &schema).expect("held").rows.iter().sum::<usize>(), rows.num_rows());
+        assert_eq!(hot.get("data/t/a.parquet", &schema, true).expect("held").rows.iter().sum::<usize>(), rows.num_rows());
         assert!(c.keep(&rows.slice(0, 1)), "its share is the next file's");
         drop((b, c));
         let s = hot.state.lock().unwrap();
@@ -2004,10 +2132,10 @@ pub(crate) mod tests {
             let schema = Arc::new(Schema::new(vec![fields[0].as_ref().clone()]));
             let each = hot.usage().0 / 2;
             assert!(each > 0 && narrow == (each < 40_000), "{t}: two bytes a number held narrow, four a float: {each}");
-            let held = hot.get("data/t/a.parquet", &schema).expect("held"); // (a scan of a, running)
+            let held = hot.get("data/t/a.parquet", &schema, true).expect("held"); // (a scan of a, running)
             assert_eq!(hot.trim(usize::MAX), each, "{t}: b's column alone");
             assert_eq!(hot.usage().0, each);
-            assert!(hot.get("data/t/a.parquet", &schema).is_some(), "{t}: a's stays");
+            assert!(hot.get("data/t/a.parquet", &schema, true).is_some(), "{t}: a's stays");
             let batch = held.batch(&[0], 1).whole(&schema).unwrap();
             drop(held);
             assert_eq!(hot.trim(usize::MAX), if narrow { each } else { 0 }, "{t}: a batch of it a query still has");
@@ -2167,12 +2295,12 @@ pub(crate) mod tests {
             assert_eq!(read().await?, cold, "member {m}: read again (the share loads after it)");
             let key = cut_key(&file, &mine);
             let mut waited = 0;
-            while of(&lake).get(&key, &schema).is_none() {
+            while of(&lake).get(&key, &schema, true).is_none() {
                 assert!(waited < 200, "member {m}: its share loaded under {key}");
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 waited += 1;
             }
-            assert!(of(&lake).get(path, &schema).is_none(), "member {m}: not the whole file");
+            assert!(of(&lake).get(path, &schema, true).is_none(), "member {m}: not the whole file");
             assert_eq!(read().await?, cold, "member {m}: from memory as from the file");
             all.extend(cold);
         }
@@ -2201,7 +2329,7 @@ pub(crate) mod tests {
         let table = || Arc::new(HotFiles { lake: lake.arc(), files: vec![file.clone()], schema: schema.clone(), meta: TableMeta::default(), known: Default::default(), cuts: None, log: vec![] });
         let statement = || {
             let ctx = lake.session();
-            Seen::onto(&ctx);
+            Seen::onto(&ctx, true);
             ctx
         };
         let scan = |ctx: datafusion::prelude::SessionContext| {
@@ -2214,7 +2342,7 @@ pub(crate) mod tests {
         let first = scan(ctx.clone()).await?;
         drop(earlier);
         let mut waited = 0;
-        while of(&lake).get(path, &schema).is_none() {
+        while of(&lake).get(path, &schema, true).is_none() {
             assert!(waited < 200, "the file loaded once the earlier query was over");
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             waited += 1;
