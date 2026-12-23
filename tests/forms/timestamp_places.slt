@@ -1,0 +1,68 @@
+# A cast to a timestamp of fewer places rounds, as Postgres 16 rounds it (every answer here is Postgres 16.15's): to the
+# nearest, a half away from 2000-01-01. (`meant::rounded`, `interval_math::in_places`)
+
+statement ok
+CREATE TABLE places (id INT, ts TIMESTAMP, tz TIMESTAMPTZ, s TEXT)
+
+statement ok
+INSERT INTO places VALUES (1, '2000-01-01 00:00:00.5', '2000-01-01 00:00:00.5+00', '2000-01-01 00:00:00.5'), (2, '1999-12-31 23:59:59.5', '1999-12-31 23:59:59.5+00', '1999-12-31 23:59:59.5'), (3, '2024-01-01 10:11:12.0005', '2024-01-01 10:11:12.0005+00', '2024-01-01 10:11:12.0005'), (4, NULL, NULL, NULL)
+
+query ITTT
+SELECT id, CAST(ts::timestamp(0) AS VARCHAR), CAST(ts::timestamp(3) AS VARCHAR), CAST(s::timestamp(0) AS VARCHAR) FROM places ORDER BY id
+----
+1 2000-01-01 00:00:01 2000-01-01 00:00:00.5 2000-01-01 00:00:01
+2 1999-12-31 23:59:59 1999-12-31 23:59:59.5 1999-12-31 23:59:59
+3 2024-01-01 10:11:12 2024-01-01 10:11:12.001 2024-01-01 10:11:12
+4 NULL NULL NULL
+
+query IB
+SELECT id, tz::timestamptz(0) = '2000-01-01 00:00:01+00' FROM places ORDER BY id
+----
+1 true
+2 false
+3 false
+4 NULL
+
+query TTTT
+SELECT CAST('2024-01-01 10:11:12.55'::timestamp(1) AS VARCHAR), CAST('2024-01-01 10:11:12.555'::timestamp(2) AS VARCHAR), CAST('2024-01-01 10:11:12.55555'::timestamp(4) AS VARCHAR), CAST(timestamp(0) '2024-01-01 10:11:12.5' AS VARCHAR)
+----
+2024-01-01 10:11:12.6 2024-01-01 10:11:12.56 2024-01-01 10:11:12.5556 2024-01-01 10:11:13
+
+# A short one cast to a shorter rounds twice
+query TTT
+SELECT CAST('2024-01-01 10:11:12.55'::timestamp(1)::timestamp(0) AS VARCHAR), CAST('2024-01-01 10:11:12.55'::timestamp(1)::timestamp(1) AS VARCHAR), CAST('2024-01-01 10:11:12.555'::timestamp(2)::timestamp(1) AS VARCHAR)
+----
+2024-01-01 10:11:13 2024-01-01 10:11:12.6 2024-01-01 10:11:12.6
+
+# In a filter, a grouping and a write, and by the name its column has
+query I
+SELECT id FROM places WHERE ts::timestamp(3) = '2024-01-01 10:11:12.001'
+----
+3
+
+query TI
+SELECT CAST(ts::timestamp(0) AS VARCHAR), count(*) FROM places GROUP BY ts::timestamp(0) ORDER BY ts::timestamp(0) NULLS LAST
+----
+1999-12-31 23:59:59 1
+2000-01-01 00:00:01 1
+2024-01-01 10:11:12 1
+NULL 1
+
+query T
+SELECT CAST(x.ts AS VARCHAR) FROM (SELECT ts::timestamp(0) FROM places WHERE id = 1) AS x
+----
+2000-01-01 00:00:01
+
+statement ok
+UPDATE places SET ts = '2030-01-01 00:00:00.7'::timestamp(0) WHERE id = 4
+
+query T
+SELECT CAST(ts AS VARCHAR) FROM places WHERE id = 4
+----
+2030-01-01 00:00:01
+
+# DuckDB's names for two of them round too, as DuckDB 2 rounds them
+query TTT
+SELECT CAST('2024-01-01 10:11:12.5'::TIMESTAMP_S AS VARCHAR), CAST('2024-01-01 10:11:12.0005'::TIMESTAMP_MS AS VARCHAR), CAST(CAST('2024-01-01 10:11:12.4' AS TIMESTAMP_S) AS VARCHAR)
+----
+2024-01-01 10:11:13 2024-01-01 10:11:12.001 2024-01-01 10:11:12

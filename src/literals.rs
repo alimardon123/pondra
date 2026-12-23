@@ -154,13 +154,19 @@ fn fold(e: &Expr, ctx: &SimplifyContext, zoned: bool) -> Option<ScalarValue> {
                 (DataType::Timestamp(..), Some(s)) => ScalarValue::Utf8(Some(s)),
                 _ => v,
             };
-            // (`casts::into` rounds a fraction going into an integer, as the planned path's `casts::Rounds` does; a cast
-            // that fails is the planned path's error to report)
-            let cast = crate::casts::into(&v.to_array().ok()?, c.field.data_type()).ok()?;
-            ScalarValue::try_from_array(&cast, 0).ok()
+            cast(v, c.field.data_type())
         }
         _ => None,
     }
+}
+
+/// `v` as a constant of type `t`, cast as the planned path casts it (`casts::into`: a fraction going into an integer rounds, and a
+/// text or a number past a float's range is refused). None: a cast that fails, which is the planned path's error to report.
+fn cast(v: ScalarValue, t: &DataType) -> Option<ScalarValue> {
+    if v.data_type() == *t {
+        return Some(v);
+    }
+    ScalarValue::try_from_array(&crate::casts::into(&v.to_array().ok()?, t).ok()?, 0).ok()
 }
 
 /// The text of a string constant, of any of DataFusion's string types.
@@ -180,7 +186,7 @@ fn typed(mut rows: Vec<Vec<ScalarValue>>, target: &Schema) -> Option<Vec<Vec<Sca
         for (v, f) in row.iter_mut().zip(crate::write::by_position(target)) {
             let t = f.data_type();
             if t.is_floating() || t.is_decimal() {
-                *v = v.cast_to(t).ok()?;
+                *v = cast(std::mem::replace(v, ScalarValue::Null), t)?;
             }
         }
     }
@@ -330,7 +336,22 @@ mod tests {
         for sql in ["VALUES (1.5)", "VALUES (1e20)", "VALUES (1e-20)", "VALUES (-0.0)", "VALUES ('NaN')", "VALUES (CAST('1.5' AS DOUBLE))", "VALUES (1e20), (1e-20)"] {
             agree(&float, sql).await;
         }
-        agree(&[("v", "Float32")], "VALUES (3.4e39)").await;
+        for sql in ["VALUES ('Infinity')", "VALUES ('-inf')", "VALUES ('1e38')", "VALUES (' 5 ')", "VALUES ('0e400')", "VALUES (1e38), ('0'), (NULL)"] {
+            for t in ["Float64", "Float32"] {
+                agree(&[("v", t)], sql).await;
+            }
+        }
+    }
+
+    /// A text or a number past its column's range is no literal, and the planned path refuses it (an infinity or a zero was stored).
+    #[tokio::test]
+    async fn a_float_past_its_range_is_planned_and_refused_there() {
+        for (t, value) in [("Float64", "'1e400'"), ("Float64", "'-1e-400'"), ("Float32", "'1e40'"), ("Float32", "3.4e39"), ("Float32", "1e-50"), ("Float32", "'1e300'::double")] {
+            let (meta, sql) = (meta(&[("v", t)]), format!("VALUES (1), ({value})"));
+            assert!(literal_rows(&sql, &meta.schema().unwrap()).is_none(), "{t}: {value}");
+            let e = rows(&session(), &meta, &sql).await.expect_err(value);
+            assert_eq!(crate::codes::of(&e), "22003", "{t}: {value}: {e:#}");
+        }
     }
 
     #[tokio::test]

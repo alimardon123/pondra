@@ -4,7 +4,7 @@
 //! parameter stands beside what types it (`probes`): DataFusion plans no ON CONFLICT and no RETURNING, and its own
 //! typing (`Expr::infer_placeholder_types`) reads operators, not functions, a CASE or an INSERT's SELECT.
 
-use crate::pg_trace::{args, param};
+use crate::pg_trace::{args, first_arg, param};
 use crate::text::print;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -167,20 +167,31 @@ impl Visitor for Read {
         match e {
             Expr::Value(_) => self.mark(param(e), |s| s.places += 1),
             Expr::BinaryOp { left, op: Op::Divide, right } => self.mark([left, right].into_iter().filter_map(|e| param(e)), Stands::worked_out),
-            Expr::BinaryOp { left, op: Op::AtArrow | Op::ArrowAt | Op::QuestionPipe | Op::QuestionAnd | Op::HashArrow | Op::HashLongArrow | Op::HashMinus, right } => {
+            Expr::BinaryOp { left, op: Op::AtArrow | Op::ArrowAt | Op::QuestionPipe | Op::QuestionAnd | Op::HashArrow | Op::HashLongArrow | Op::HashMinus | Op::PGOverlap, right } => {
                 self.mark([left, right].into_iter().filter_map(|e| param(e)), |s| s.listed = true);
             }
             Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => self.mark(param(right), |s| s.listed = true),
+            Expr::Like { .. } | Expr::ILike { .. } => self.mark(patterns(e).and_then(|(_, list)| param(list)), |s| s.listed = true),
             _ => {}
         }
         ControlFlow::Continue(())
     }
 }
 
+/// What a `LIKE ANY (list)`, `SOME` or `ALL` matches, and its list of patterns: sqlparser reads the ANY into the LIKE, and the
+/// others as a call. None for a LIKE of one pattern.
+fn patterns(like: &Expr) -> Option<(&Expr, &Expr)> {
+    let (Expr::Like { any, expr, pattern, .. } | Expr::ILike { any, expr, pattern, .. }) = like else { return None };
+    match pattern.as_ref() {
+        Expr::Function(f) if ["all", "some"].iter().any(|n| f.name.to_string().eq_ignore_ascii_case(n)) => Some((expr.as_ref(), first_arg(f)?)),
+        list => any.then_some((expr.as_ref(), list)),
+    }
+}
+
 /// What is planned for the types of a statement's parameters.
 pub(crate) struct Probes {
     pub(crate) texts: Vec<String>,
-    /// The parameters that are lists (`x = ANY($1)`), each planned as one of its values.
+    /// The parameters that are lists (`x = ANY($1)`, `s LIKE ANY ($1)`), each planned as one of its values.
     pub(crate) lists: Vec<usize>,
     /// The operands of `+ - * / %`, with their operator, each planned as another of what it is worked out with
     /// (`coalesce(x, $1, NULL)`): DataFusion types it so too, but then plans no `timestamp + timestamp` (`Implied::operand`).
@@ -311,6 +322,10 @@ fn beside(statement: &mut Statement, probes: &mut Probes) -> bool {
             Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => param(right).map(|i| {
                 probes.lists.push(i);
                 compared(left, &Op::Eq, right)
+            }),
+            like @ (Expr::Like { .. } | Expr::ILike { .. }) => patterns(like).and_then(|(x, list)| {
+                probes.lists.push(param(list)?);
+                Some(compared(x, &Op::Eq, list))
             }),
             Expr::BinaryOp { left, op, right } if crate::pg::is_arithmetic(op) => {
                 let operands: Vec<usize> = [left, right].into_iter().filter_map(|e| param(e)).collect();
@@ -591,8 +606,17 @@ impl Implied<'_> {
             }
             ("coalesce" | "greatest" | "least" | "nullif" | "array_has_all" | "array_has_any" | "array_concat", _) => return self.alike(args.iter(), schema),
             ("array_has" | "array_append" | "array_remove" | "array_position" | "array_positions", [list, item, ..]) | ("array_prepend", [item, list]) => return self.holds(list, item, schema),
+            ("array_replace", [list, from, to]) => {
+                self.holds(list, from, schema);
+                return self.holds(list, to, schema);
+            }
             ("pondra_json_path" | "pondra_json_path_text" | "jsonb_exists_any" | "jsonb_exists_all" | "jsonb_delete_path", [_, path]) => {
                 return self.is(path, DataType::new_list(DataType::Utf8, true));
+            }
+            ("pondra_uuids" | "pondra_jsons" | "pondra_jsonbs", [list, ..]) => return self.is(list, DataType::new_list(DataType::Utf8, true)), // (`$1::uuid[]`)
+            ("make_interval", _) => {
+                args.get(6).into_iter().for_each(|secs| self.is(secs, DataType::Float64));
+                &[0, 1, 2, 3, 4, 5]
             }
             ("chr", _) => &[0],
             ("round" | "trunc" | "left" | "right" | "repeat" | "lpad" | "rpad" | "array_element", _) => &[1],
@@ -683,6 +707,7 @@ mod tests {
         assert_eq!(worked.worked, [(0, Op::Plus), (1, Op::Minus), (2, Op::Multiply), (3, Op::Multiply)]);
         assert_eq!(read("SELECT 1 FROM t WHERE a = ANY($2) AND b <> ALL($1)"), (vec!["SELECT 1 FROM t WHERE (a = $2) AND (b = $1)".to_string()], vec![1, 0]));
         assert_eq!(read("SELECT 1 FROM t WHERE a = ANY($1::int[])").1, Vec::<usize>::new(), "a cast says its own");
+        assert_eq!(read("SELECT 1 FROM t WHERE s LIKE ANY ($1) OR s NOT ILIKE ALL ($2) OR s LIKE $3"), (vec!["SELECT 1 FROM t WHERE (s = ($1)) OR (s = $2) OR s LIKE $3".to_string()], vec![0, 1]));
         assert_eq!(read("SELECT 1 FROM t WHERE (a, b) > ($1, $2)").0, ["SELECT 1 FROM t WHERE ((a > $1) AND (b > $2))"]);
         assert_eq!(read("SELECT 1 FROM t WHERE (a, b) IN (($1, 2), (3, $2))").0, ["SELECT 1 FROM t WHERE ((((a = $1) AND (b = 2)) AND (a = 3)) AND (b = $2))"]);
     }
@@ -715,7 +740,7 @@ mod tests {
         assert_eq!(read("INSERT INTO t (i) SELECT x FROM (VALUES ($1)) v (x)", computed), [0]);
         assert_eq!(read("INSERT INTO t (i) SELECT unnest($1)", shown), [0]);
         assert_eq!(read("SELECT * FROM t JOIN unnest($1, $2::INT[]) u (x, y) ON t.i = u.x WHERE y = $3", computed), [0], "a cast says its own type");
-        for sql in ["DELETE FROM t WHERE i = ANY($1)", "SELECT 1 FROM t WHERE tags @> $1"] {
+        for sql in ["DELETE FROM t WHERE i = ANY($1)", "SELECT 1 FROM t WHERE tags @> $1", "SELECT tags && $1 FROM t", "SELECT 1 FROM t WHERE s LIKE ANY ($1)", "SELECT 1 FROM t WHERE s NOT ILIKE ALL ($1)"] {
             assert_eq!(read(sql, listed), [0], "{sql}");
         }
         assert!(stands(&crate::pg_types::one("SELECT $4294967295").unwrap()).is_empty(), "past what a Bind has");

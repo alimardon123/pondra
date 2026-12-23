@@ -736,7 +736,8 @@ hello  5
 ```
 
 `CAST(x AS BYTEA)` (or `BLOB`) reads text as Postgres does: `'\x00ff'` is the two bytes 00 ff, and
-other text is its own bytes, with `\\` a backslash and `\377` a byte in octal. Text Postgres refuses
+other text is its own bytes, with `\\` a backslash and `\377` a byte in octal. An odd number of hex
+digits (`'\xabc'`) is refused, as Postgres refuses it (`22023`). Other text Postgres refuses
 and DuckDB reads is DuckDB's: `'\xAA\xBB'` and `'a\xAAb'`, each `\xHH` one byte. Where both read it,
 Postgres's answer stands: `'\xAABB'` is two bytes, where DuckDB's are four.
 
@@ -753,7 +754,7 @@ These answer as Postgres 16 answers them, NULLs, refusals and error codes includ
 | Patterns | `regexp_like`, `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_replace`, `regexp_match`, `regexp_split_to_array`, each with the start, the occurrence, the flags and the group Postgres lets a call name |
 | Numbers | `to_char(number, template)`, `to_number(text, template)`, `to_hex` |
 | Arrays | `array_remove`, `array_replace`, `array_append`, `array_prepend`, `array_length`, `array_ndims`, `array_dims`, `array_fill`, `trim_array`, `cardinality` |
-| Intervals | `justify_hours`, `justify_days`, `justify_interval`, `avg`, `sum`, and `*`, `/` and `-` of an interval |
+| Intervals | `make_interval(days => 5, hours => 2)` (its parts by name or in order, 0 where left out), `justify_hours`, `justify_days`, `justify_interval`, `avg`, `sum`, and `*`, `/` and `-` of an interval |
 
 ```sql
 SELECT regexp_substr('order A12, order B7', '[A-Z][0-9]+', 1, 2) AS code,

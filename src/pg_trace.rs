@@ -423,7 +423,7 @@ async fn traced<H: Host + ?Sized>(host: &H, name: &str, known: &mut Known, depth
 
 /// The lower-case names of the columns of the relations `stmt` names, for `pg_json_sets::sets`. None when a relation's
 /// columns aren't known here (a CTE, a file, a table function), or when a FROM item names no relation at all (a CTE, or a
-/// call of another kind): either may have a column of any name. A JSON call in a FROM is a call, not a relation, and is
+/// call of another kind): either may have a column of any name. A call of `pg_json_sets`' in a FROM is a call, not a relation, and is
 /// left out. A derived table's own columns are handled where it is in scope, by `pg_json_sets`' scopes.
 pub(crate) async fn columns_named<H: Host + ?Sized>(host: &H, stmt: &Statement) -> Option<HashSet<String>> {
     if !names_its_columns(stmt) {
@@ -775,7 +775,7 @@ impl<'a> Trace<'a> {
     fn operand(&self, e: &Expr, rels: &[Rel]) -> Side {
         match e {
             Expr::Value(v) => match &v.value {
-                Value::Null | Value::SingleQuotedString(_) => Side::Untyped,
+                Value::Null | Value::SingleQuotedString(_) | Value::EscapedStringLiteral(_) | Value::DollarQuotedString(_) => Side::Untyped,
                 Value::Boolean(_) => Side::Other("boolean"),
                 Value::Number(n, _) => Side::Other(number_type(n)),
                 _ => Side::Unknown,
@@ -1339,15 +1339,7 @@ pub(crate) fn read_placeholder(e: &Expr) -> bool {
 }
 
 /// A string literal's text.
-fn string(e: &Expr) -> Option<&str> {
-    match e {
-        Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) => Some(s),
-            _ => None,
-        },
-        _ => None,
-    }
-}
+fn string(e: &Expr) -> Option<&str> { crate::untyped::quoted(e) }
 
 fn null(e: &Expr) -> bool { matches!(e, Expr::Value(v) if v.value == Value::Null) }
 
