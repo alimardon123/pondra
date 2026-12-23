@@ -356,3 +356,91 @@ true
 
 statement ok
 DROP TABLE lists
+
+# (a DISTINCT ON's own ORDER BY is its rows' order, over more groups than come out in turn by luck)
+statement ok
+CREATE TABLE ko (id INT, g INT)
+
+statement ok
+INSERT INTO ko SELECT i, (i * 7919) % 211 FROM generate_series(1, 2000) AS s(i)
+
+query T
+SELECT md5(string_agg(id::text, ',')) FROM (SELECT DISTINCT ON (g) id, g FROM ko ORDER BY g DESC, id DESC) q
+----
+403e18d37f877315620b9ad801a50fa5
+
+query T
+SELECT md5(string_agg(g::text, ',')) FROM (SELECT DISTINCT ON (g) g, id FROM ko ORDER BY g, id) q
+----
+012acb65e1436a52f15ee1b49fa220c7
+
+query II
+SELECT id, g FROM (SELECT DISTINCT ON (g) id, g FROM ko ORDER BY g DESC, id DESC) q LIMIT 3
+----
+1980 210
+1850 209
+1931 208
+
+query III
+SELECT id, g, row_number() OVER () AS n FROM (SELECT DISTINCT ON (g) id, g FROM ko ORDER BY g DESC, id DESC) q LIMIT 3
+----
+1980 210 1
+1850 209 2
+1931 208 3
+
+query II
+SELECT DISTINCT ON (g) id, g FROM ko ORDER BY g DESC, id DESC LIMIT 3
+----
+1980 210
+1850 209
+1931 208
+
+# (an unnest over ordered rows, its answer the statement's own)
+statement ok
+CREATE TABLE kl (id INT, l INT[])
+
+statement ok
+INSERT INTO kl VALUES (1, ARRAY[1, 2]), (2, ARRAY[3]), (3, ARRAY[]::INT[]), (4, ARRAY[9, 7, 8]), (5, NULL), (6, ARRAY[4, 4])
+
+query I
+SELECT unnest(l) AS x FROM (SELECT * FROM kl ORDER BY id DESC) q
+----
+4
+4
+9
+7
+8
+3
+1
+2
+
+query II
+SELECT id, unnest(l) AS x FROM (SELECT * FROM kl ORDER BY id DESC) q WHERE id <> 2
+----
+6 4
+6 4
+4 9
+4 7
+4 8
+1 1
+1 2
+
+query I
+SELECT unnest(l) AS x FROM (SELECT * FROM kl ORDER BY id DESC) q LIMIT 4
+----
+4
+4
+9
+7
+
+query I
+SELECT x + 1 AS y FROM (SELECT unnest(l) AS x FROM (SELECT * FROM kl ORDER BY id DESC) q) z
+----
+5
+5
+10
+8
+9
+4
+2
+3

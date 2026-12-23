@@ -663,6 +663,20 @@ pub(crate) fn plans_told(plan: LogicalPlan, f: &mut PlanStep) -> Result<Transfor
     plan.transform_up_with_subqueries(f)
 }
 
+/// `plans_told` by an `f` that may give a step's columns other types: each step over one it did is typed again before `f` sees it,
+/// or it would read its columns, and a subquery the row outside it, by the types they had.
+pub(crate) fn plans_typed(plan: LogicalPlan, f: &mut PlanStep) -> Result<Transformed<LogicalPlan>> {
+    let mut retyped = false;
+    plans_told(plan, &mut |p| {
+        let p = if retyped { reschema(p)? } else { p };
+        let (before, again) = (p.schema().clone(), retyped);
+        let mut p = f(p)?;
+        retyped |= p.transformed && *p.data.schema() != before;
+        p.transformed |= again;
+        Ok(p)
+    })
+}
+
 /// `plan` rewritten top-down by `f`, each subquery's plan too, saying whether `f` changed anything.
 pub(crate) fn plans_down(plan: LogicalPlan, f: &mut PlanStep) -> Result<Transformed<LogicalPlan>> {
     plan.transform_down_with_subqueries(f)

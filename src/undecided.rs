@@ -100,7 +100,7 @@ fn all(parts: Exprs, op: Operator) -> Arc<dyn PhysicalExpr> {
 
 /// Whether `e` may fail on some row: whatever isn't known here to answer on every one (a division, a cast that not every value
 /// fits, a function).
-fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     use Operator::*;
     let itself = |e: &Arc<dyn PhysicalExpr>| match e.downcast_ref::<BinaryExpr>() {
         Some(b) => match b.op() {

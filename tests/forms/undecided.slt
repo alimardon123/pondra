@@ -66,7 +66,7 @@ SELECT id FROM g WHERE s ~ '^[0-9]+$' AND s::int > 10 ORDER BY id
 
 # (each of three on what the two others leave)
 query I
-SELECT id FROM g WHERE s ~ '^[0-9]+$' AND s::int > 2 AND 100 / (s::int - 7) > 1 ORDER BY id
+SELECT id FROM g WHERE s ~ '^[0-9]+$' AND s::int <> 7 AND 100 / (s::int - 7) > 1 ORDER BY id
 ----
 1
 

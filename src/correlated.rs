@@ -43,7 +43,8 @@ impl Looks for Correlated {
 
     fn analyze_told(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
         let names = Names::default();
-        plans_told(plan, &mut |p| {
+        let Transformed { data: plan, transformed: sifted, .. } = crate::sifted::sifted(plan)?;
+        let mut plan = plans_told(plan, &mut |p| {
             // (what a subquery reads of the outer row, told again where one inside it became a step of its own)
             if let LogicalPlan::Subquery(s) = &p {
                 let reads = s.subquery.all_out_ref_exprs();
@@ -56,7 +57,9 @@ impl Looks for Correlated {
                 Some(p) => Transformed::yes(p),
                 None => Transformed::no(p),
             })
-        })
+        })?;
+        plan.transformed |= sifted;
+        Ok(plan)
     }
 }
 
@@ -435,10 +438,12 @@ struct Values<'a> {
     done: Vec<(Expr, Expr)>,
     /// Whether they come to a CASE's arm, where a subquery that may fail runs for them alone.
     guarded: bool,
+    /// Whether they stand in a WHEN that such an arm goes by: each subquery's value is put beside the rows then, whoever's it is.
+    decides: bool,
 }
 
 impl<'a> Values<'a> {
-    fn new(outer: Outer, names: &'a Names) -> Self { Values { now: outer.plan.clone(), outer, names, done: vec![], guarded: false } }
+    fn new(outer: Outer, names: &'a Names) -> Self { Values { now: outer.plan.clone(), outer, names, done: vec![], guarded: false, decides: false } }
 
     /// `e`, which stands at `at`, with the value of each subquery of this rule's in its place; None where one stays as it was.
     fn of(&mut self, e: Expr, at: At) -> Result<Option<Expr>> {
@@ -449,7 +454,8 @@ impl<'a> Values<'a> {
             }
             let here = at;
             at = at.under(&e);
-            if !(matches!(e, Expr::Case(_)) && asks(&e)) && !mine(&e, &[self.outer.plan.schema()], here)? && !(self.guarded && may_fail(&e)?) {
+            let ours = matches!(e, Expr::Case(_)) && asks(&e) || mine(&e, &[self.outer.plan.schema()], here)? || self.guarded && may_fail(&e)?;
+            if !ours && !(self.decides && subquery(&e).is_some()) {
                 return Ok(Transformed::no(e));
             }
             let value = match &e {
@@ -458,6 +464,7 @@ impl<'a> Values<'a> {
             };
             Ok(match value {
                 Some(value) => Transformed::new(value, true, TreeNodeRecursion::Jump),
+                None if !ours => Transformed::no(e), // (DataFusion's to answer, as anywhere else)
                 None => {
                     stays = true;
                     Transformed::no(e)
@@ -489,8 +496,9 @@ impl<'a> Values<'a> {
     /// A CASE: a subquery in one of its parts runs for the rows that come to that part, as Postgres runs it: `CASE WHEN t.d
     /// <> 0 THEN (SELECT max(u.x / t.d) FROM u) END` divides by no zero.
     fn case(&mut self, c: &Case, at: At) -> Result<Option<Expr>> {
+        let guards = guards(c)?;
         let of = match &c.expr {
-            Some(e) => match self.of(e.as_ref().clone(), at)? {
+            Some(e) => match self.decided(guards, &mut |now| now.of(e.as_ref().clone(), at))? {
                 Some(e) => Some(Box::new(e)),
                 None => return Ok(None),
             },
@@ -500,7 +508,7 @@ impl<'a> Values<'a> {
         // Whether a WHEN before a part has a subquery of its own, whose value is beside the rows by then.
         let mut valued = c.expr.as_ref().is_some_and(|e| asks(e));
         for (when, then) in &c.when_then_expr {
-            let Some(when_is) = self.part(when, &of, &arms, None, valued, at)? else { return Ok(None) };
+            let Some(when_is) = self.decided(guards, &mut |now| now.part(when, &of, &arms, None, valued, at))? else { return Ok(None) };
             valued |= asks(when);
             let Some(then) = self.part(then, &of, &arms, Some(&when_is), valued, at)? else { return Ok(None) };
             arms.push((when_is, then));
@@ -515,6 +523,14 @@ impl<'a> Values<'a> {
         Ok(Some(Expr::Case(Case::new(of, arms, rest))))
     }
 
+    /// What `f` works out where a CASE's arms go by it, `guards`: some of them may fail for a row that doesn't come there.
+    fn decided<T>(&mut self, guards: bool, f: &mut dyn FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        let was = std::mem::replace(&mut self.decides, self.decides || guards);
+        let made = f(self);
+        self.decides = was;
+        made
+    }
+
     /// `e`, a part of a CASE of `of`, for the rows that none of `arms`, those before it, takes, and that `when`, its own
     /// WHEN where it is a THEN, does.
     fn part(&mut self, e: &Expr, of: &Option<Box<Expr>>, arms: &[(Box<Expr>, Box<Expr>)], when: Option<&Expr>, valued: bool, at: At) -> Result<Option<Box<Expr>>> {
@@ -526,7 +542,7 @@ impl<'a> Values<'a> {
         let by = Expr::Case(Case::new(of.clone(), come, Some(Box::new(lit(when.is_none())))));
         let read = Read::of([e], &self.outer.plan)?;
         let outer = self.outer.which(by, if valued { &self.now } else { &self.outer.plan }, &read)?;
-        let mut own = Values { outer, now: self.now.clone(), names: self.names, done: self.done.clone(), guarded: true };
+        let mut own = Values { outer, now: self.now.clone(), names: self.names, done: self.done.clone(), guarded: true, decides: self.decides };
         let e = own.of(e.clone(), at)?;
         self.now = own.now;
         Ok(e.map(Box::new))

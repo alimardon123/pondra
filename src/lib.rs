@@ -71,6 +71,7 @@ mod asof;
 mod correlated;
 mod outer_rows;
 mod pushed;
+mod sifted;
 mod steady;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;

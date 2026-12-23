@@ -350,17 +350,18 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
             .map(|(a, filter)| {
                 let mut here = false;
                 let parts = a.all_expressions();
-                // (an argument is worked out for the rows the FILTER keeps only, as Postgres works it out: `sum(x * 2) FILTER
-                // (WHERE x < 10)` refuses no row it leaves out; a volatile FILTER is drawn for each row, so its arguments stay as they are)
+                // (an argument that may fail is worked out for the rows the FILTER keeps only, as Postgres works each out: `sum(10 / x)
+                // FILTER (WHERE x <> 0)` refuses no row it leaves out; a volatile FILTER is drawn for each row, so its arguments stay as they are)
                 let args = parts
                     .args
                     .iter()
                     .map(|e| {
                         let t = checked(e, &input, false)?;
-                        here |= t.transformed;
-                        Ok(match filter {
-                            Some(f) if t.transformed && !is_volatile(f) => Arc::new(CaseExpr::try_new(None, vec![(Arc::clone(f), t.data)], None)?) as Arc<dyn PhysicalExpr>,
-                            _ => t.data,
+                        let kept = filter.as_ref().filter(|f| (t.transformed || crate::undecided::may_fail(&t.data, &input)) && !is_volatile(f));
+                        here |= t.transformed || kept.is_some();
+                        Ok(match kept {
+                            Some(f) => Arc::new(CaseExpr::try_new(None, vec![(Arc::clone(f), t.data)], None)?) as Arc<dyn PhysicalExpr>,
+                            None => t.data,
                         })
                     })
                     .collect::<Result<Exprs>>()?;
