@@ -151,8 +151,7 @@ impl Asked {
                         reads.insert(c.name.to_lowercase());
                         printed.insert(qualified(c));
                     }
-                    Expr::Column(_) | Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) => barred = true,
-                    _ => {}
+                    x => barred |= matches!(x, Expr::Column(_)) || crate::pushed::subquery(x).is_some(),
                 }
                 false
             });
