@@ -369,6 +369,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::column_sql::Casts), // (before type coercion: a cast to INET, a string beside one in IN or BETWEEN)
         Arc::new(crate::sql_order::Peers), // (before type coercion, which refuses a window's RANGE frame over an interval or a struct)
         Arc::new(crate::ordered_aggs::DistinctSorted), // (a DISTINCT list that says no order, from its least to its greatest)
+        Arc::new(crate::distinct::Distincts), // (an aggregate that doesn't heed DISTINCT gets each row once, in order)
         Arc::new(crate::divide::Quotients), // (just before: what reads a quotient is typed from its type)
         Arc::new(crate::mixed::Mixed), // (after Quotients, whose types a CASE's or a UNION's values may have, and before what goes by an outer row's types)
         Arc::new(crate::correlated::Correlated), // (after OneRow, and after the rules that read a step's marks: a subquery that reads the outer row, one DataFusion makes no join of)
@@ -5070,6 +5071,7 @@ mod tests {
             r"SELECT substring('foo bar' FROM '\m(b..)') AS s",                                                     // PgRegex, a pattern substring plans
             "SELECT CAST('10.0.0.1' AS INET) AS ip",                                                               // column_types Casts
             "SELECT array_agg(DISTINCT x) AS l FROM (VALUES (2), (1), (2)) v(x)",                                  // DistinctSorted
+            "SELECT product(DISTINCT x) AS l FROM (VALUES (2.0), (1.0), (2.0)) v(x)",                              // Distincts
             "SELECT CAST(7 AS DECIMAL(10, 2)) / CAST(2 AS DECIMAL(10, 2)) AS q",                                   // Quotients
             "SELECT p.id, (SELECT max(c.price) FROM c WHERE c.id < p.id) AS v FROM p",                             // Correlated
             "SELECT p.id, l.n FROM p CROSS JOIN LATERAL (SELECT count(*) AS n FROM c WHERE c.id < p.id) l",         // Correlated, a LATERAL

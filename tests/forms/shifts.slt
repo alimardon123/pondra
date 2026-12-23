@@ -8,9 +8,9 @@ CREATE TABLE shifts_t AS SELECT v AS x, v % 2 AS g FROM generate_series(1, 4) AS
 query T
 SELECT lead(x, 1, -1.4) OVER (ORDER BY x) FROM shifts_t ORDER BY x
 ----
-2.0
-3.0
-4.0
+2
+3
+4
 -1.4
 
 query T
@@ -40,10 +40,8 @@ NULL
 query TT
 SELECT g, lag(sum(x), 1, avg(x)) OVER (ORDER BY g) FROM shifts_t GROUP BY g ORDER BY g
 ----
-0
-3.0
-1
-6.0
+0 3
+1 6
 
 statement ok
 CREATE TABLE shifts_m (id INT, v INT)
@@ -63,19 +61,13 @@ REFRESH MATERIALIZED VIEW shifts_mv
 query TT
 SELECT id, p FROM shifts_mv ORDER BY id
 ----
-1
-0.5
-2
-10.0
-3
-20.0
+1 0.5
+2 10
+3 20
 
 query TT
 SELECT id, lag(v, 1, 0.5) OVER (ORDER BY id) FROM shifts_m ORDER BY id
 ----
-1
-0.5
-2
-10.0
-3
-20.0
+1 0.5
+2 10
+3 20

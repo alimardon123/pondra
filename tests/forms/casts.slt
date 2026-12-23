@@ -195,7 +195,7 @@ INTEGER[]
 query T
 SELECT [NULL]::int[][]
 ----
-[]
+[NULL]
 
 query T
 SELECT []::int[][]
