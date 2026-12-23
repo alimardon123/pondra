@@ -3102,7 +3102,7 @@ fn ranged(p: &Arc<dyn ExecutionPlan>, i: usize, sent: &[Exchange]) -> bool {
     }
     // (not through grouping sets, as `hashed_from`: their NULLs, and the `()` total, are made on every node)
     if let Some(a) = p.downcast_ref::<AggregateExec>() {
-        return in_every_set(a, i).is_some_and(|e| one(e, a.input()));
+        return a.group_expr().is_single() && a.group_expr().expr().get(i).is_some_and(|(e, _)| one(e, a.input()));
     }
     if let Some(j) = p.downcast_ref::<HashJoinExec>() {
         use datafusion::common::{JoinSide, JoinType::*};
@@ -3236,14 +3236,7 @@ fn one_set(p: &Arc<dyn ExecutionPlan>) -> bool { p.downcast_ref::<datafusion::ph
 
 fn group_keys(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
     let Some(a) = p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>() else { return vec![] };
-    (0..a.group_expr().expr().len()).filter_map(|i| in_every_set(a, i)).cloned().collect()
-}
-
-/// Aggregation `a`'s group column `i`, where every grouping set groups by it. A set that leaves it out (`ROLLUP (k)`'s total)
-/// makes one row of every key's rows, with a NULL in its place, on each node that has some: those rows are on no one node.
-fn in_every_set(a: &datafusion::physical_plan::aggregates::AggregateExec, i: usize) -> Option<&Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
-    let g = a.group_expr();
-    (!g.groups().iter().any(|left_out| left_out.get(i) == Some(&true))).then(|| g.expr().get(i)).flatten().map(|(e, _)| e)
+    a.group_expr().expr().iter().map(|(e, _)| e.clone()).collect()
 }
 
 /// A join that collects its left side, where that side is spread across the nodes (a small table
@@ -4541,7 +4534,7 @@ mod tests {
         assert!(sent.is_empty(), "met where they are");
     }
 
-    /// A table sliced by `k`'s ranges and grouped by sets: its groups stay where they are only where every set has `k`.
+    /// A table sliced by `k`'s ranges: its groups stay where they are, unless they are of several sets, some without `k`.
     #[test]
     fn a_set_that_leaves_the_range_key_out_is_shuffled() {
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -4552,7 +4545,7 @@ mod tests {
         let none = |name: &str| (lit(datafusion::common::ScalarValue::Int64(None)), name.to_string());
         let sent = |sets: Vec<Vec<bool>>| {
             let share = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), "p", 1000, Some("k".into()), None).unwrap());
-            let by = PhysicalGroupBy::new(vec![col("k", 0), col("v", 1)], vec![none("k"), none("v")], sets, true);
+            let by = PhysicalGroupBy::new(vec![col("k", 0), col("v", 1)], vec![none("k"), none("v")], sets.clone(), sets.len() > 1);
             let partial = Arc::new(AggregateExec::try_new(AggregateMode::Partial, by.clone(), vec![], vec![], share, schema.clone()).unwrap());
             let keys = partial.output_group_expr();
             let hashed = Arc::new(RepartitionExec::try_new(partial, Partitioning::Hash(keys, 2)).unwrap());
@@ -4560,7 +4553,7 @@ mod tests {
             let mut sent = vec![];
             (spread(&whole, &mut sent), sent.len())
         };
-        assert_eq!(sent(vec![vec![false, false], vec![false, true]]), (Some(Spread::Ranged), 0), "(k, v) and (k): both on k's node");
+        assert_eq!(sent(vec![vec![false, false]]), (Some(Spread::Ranged), 0), "(k, v): on k's node");
         assert_eq!(sent(vec![vec![false, true], vec![true, true]]), (Some(Spread::Keyed), 1), "ROLLUP (k): the total is on every node");
         assert_eq!(sent(vec![vec![false, true], vec![true, false]]), (Some(Spread::Keyed), 1), "(k) and (v)");
     }
