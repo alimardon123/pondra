@@ -4581,8 +4581,8 @@ fn staged_refusal(e: anyhow::Error) -> anyhow::Error {
 }
 
 /// The members a `COPY … TO` of `query` is written over: none but this one where the query reads what only this node has,
-/// as any query's and INSERT's (`App::here_only_for`): a member knows nothing of the session, so its share of the folder was
-/// written in UTC under `SET TimeZone`, and from the lake's table where a temporary one has its name.
+/// as any query's and INSERT's (`App::here_only_for`): a member has none of the session's temporary tables, so its share of the
+/// folder was written from the lake's table where a temporary one has its name.
 async fn copied_over(app: &crate::app::App, query: &str, scope: &crate::rights::Scope) -> Result<crate::spmd::Over> {
     match app.here_only_for(query, scope).await {
         true => Ok(crate::spmd::Over::here()),

@@ -7742,7 +7742,6 @@ mod tests {
             assert_eq!(std::fs::read_to_string(format!("{at}/v.tsv")).unwrap(), "k,s\n1,\"a,b\"\n", "v.tsv");
             assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT s FROM '{at}/t.tsv'"))).await.unwrap(), "a,b");
             // (a folder of partitions by k reads back as the rows)
-            // (a folder of partitions by k reads back as the rows)
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip FROM c WHERE k < 3) TO '{at}/p/' (FORMAT csv, PARTITION_BY (k))")))
                 .await
                 .unwrap();

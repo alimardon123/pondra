@@ -304,7 +304,7 @@ impl Lists {
         fits(&self.name, &args.args, n)?;
         self.inner.invoke_with_args(args)?.into_array(n)
     }
-    /// `inner`'s answer as the type given (a length, as DuckDB's BIGINT). `inner` is asked for its
+    /// `inner`'s answer as the type given (a length, DuckDB's BIGINT or Postgres's INTEGER). `inner` is asked for its
     /// own type (its UInt64), not this one's: a debug build checks that an answer is of the type its call was told.
     fn narrowed(&self, mut args: ScalarFunctionArgs, to: DataType) -> Result<ArrayRef> {
         let n = args.number_rows;
