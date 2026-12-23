@@ -38,6 +38,7 @@ The full guide, with each step: [Upgrading to 0.80](https://alimardon123.github.
 - A plain `INSERT` of a primary key the table already holds (23505), which 0.33.0 took as a replace. To replace a row, write `INSERT … ON CONFLICT (id) DO UPDATE`, `MERGE` or `INSERT OR REPLACE`.
 - A `MERGE` whose `ON` doesn't name the key, when its `WHEN NOT MATCHED THEN INSERT` inserts a key the table holds (23505).
 - An `INSERT … ON CONFLICT DO UPDATE` that gives one key twice (21000). `DO NOTHING` keeps the first.
+- A new `CHAR(n)` column refuses a longer text (22001), as a `VARCHAR(n)` does; a table made before keeps taking them.
 - A row with more values than the table has columns (42601). A keyed table's delete marker, `_deleted`, is given only by name.
 - A value for a `GENERATED ALWAYS` identity column (428C9), and a value longer than its `VARCHAR(n)` (22001).
 - An `INSERT INTO` a name no table has (42P01; `CREATE TABLE … AS SELECT` makes one), rows for a table dropped or renamed away (42P01), and a table with two primary keys (42P16).

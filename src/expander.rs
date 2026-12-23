@@ -923,7 +923,7 @@ fn cast(e: Expr, t: &str) -> Result<Expr> {
     let mut c = parse_expr(&format!("CAST(NULL AS {t})"))?;
     if let Expr::Cast { expr, data_type, .. } = &mut c {
         **expr = e;
-        if crate::text::length_of(data_type, true)?.is_some() {
+        if crate::text::length_of(data_type)?.is_some() {
             *data_type = ast::DataType::Varchar(None);
         }
     }

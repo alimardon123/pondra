@@ -29,7 +29,7 @@ Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an e
 | `REAL`, `DOUBLE` | `FLOAT`, `FLOAT(24)` and below; `FLOAT(25)` to `FLOAT(53)` | 32 and 64-bit floating point; a text past a type's range (`'1e400'::DOUBLE`) is refused (`22003`), as Postgres refuses it |
 | `DECIMAL(p, s)` | `NUMERIC(p, s)` | exact numbers of `p` digits (at most 38), `s` of them decimals; `0.07` in SQL is a decimal. With no `(p, s)` it is `DECIMAL(38, 10)`: a value of more decimals is rounded to 10, so name the scale where they count |
 | `VARCHAR` | `TEXT`, `STRING`, `BPCHAR` | text |
-| `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters |
+| `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters; a `CHAR(n)` column is a `VARCHAR(n)` with no blanks added |
 | `UUID` | | a uuid, kept as text written one way: lower case with hyphens; a cast to `UUID[]` reads each item as one (`id = ANY($1::UUID[])`), though no column holds such a list yet |
 | `INET` | | one IPv4 or IPv6 address, with no network's mask: `'10.0.0.1'`, `'2001:db8::1'`. Every IPv4 address sorts before every IPv6 one, and `ip::text` is the address alone, as in DuckDB (Postgres adds `/32`) |
 | `BOOLEAN` | `LOGICAL` | true or false |
@@ -74,7 +74,7 @@ query, a `CHECK` or a `GRANT … WHERE` after `SET TIME ZONE` is kept as the ins
 
 A value that doesn't cast to its column's type is refused, and the error names the value: `'abc'` into
 a `BIGINT` is an error, never a `NULL`. A value longer than its `VARCHAR(n)` is refused with Postgres's
-22001 at every door (spaces at its end past `n` are taken, and cut to `n`, as Postgres stores them). A length only grows: `ALTER TABLE t ALTER COLUMN c TYPE
+22001 at every door (spaces at its end past `n` are taken, and cut to `n`, as Postgres stores them). A `CHAR(n)` column is a `VARCHAR(n)` with no blanks added, so it refuses a longer text the same way. A length only grows: `ALTER TABLE t ALTER COLUMN c TYPE
 VARCHAR(m)` takes an `m` at least `n`, or `TEXT`, which drops it; a `TEXT` column never takes one, since
 its rows were never checked against it. `substr`, `substring(b FROM 2 FOR 1)` and `byte_length` work
 on bytes as they do on text. A `CAST` to bytes takes `BYTEA` only.

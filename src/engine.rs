@@ -602,6 +602,8 @@ impl ExprPlanner for Substrings {
     fn plan_field_access(&self, e: RawFieldAccessExpr, schema: &DFSchema) -> Result<PlannerResult<RawFieldAccessExpr>> {
         use datafusion::functions::unicode::expr_fn::character_length;
         use datafusion::logical_expr::{lit, when, GetFieldAccess};
+        // (a cast to `T[]` keeps the depth of what it casts, so `(ARRAY[[…]]::text[])[1][2]` subscripts the list first)
+        let e = RawFieldAccessExpr { expr: crate::casts::as_deep(e.expr, schema)?.data, field_access: e.field_access };
         let field = e.expr.to_field(schema).map(|(_, f)| f);
         match field.as_ref().map(|f| f.data_type()) {
             Ok(DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) => return Ok(crate::duck_lists::subscript(e)),
