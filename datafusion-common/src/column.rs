@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Column
 
@@ -26,6 +27,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 /// A named reference to a qualified field in a schema.
+#[built_once::built_once(Clone)]
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Column {
     /// relation/table reference.

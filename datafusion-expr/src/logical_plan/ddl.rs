@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use crate::{Expr, LogicalPlan, SortExpr, Volatility};
 use std::cmp::Ordering;
@@ -36,6 +37,7 @@ use datafusion_common::{
 use sqlparser::ast::Ident;
 
 /// Various types of DDL  (CREATE / DROP) catalog manipulation
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub enum DdlStatement {
     /// Creates an external table. Boxed to keep `LogicalPlan` enum size down
@@ -722,6 +724,7 @@ impl<'a> TreeNodeContainer<'a, Expr> for OperateFunctionArg {
 /// Part of the `CREATE FUNCTION` statement
 ///
 /// See [`CreateFunction`] for details
+#[built_once::built_once]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct CreateFunctionBody {
     /// LANGUAGE lang_name

@@ -67,6 +67,9 @@ name = "with_hashes"
 path = "benches/with_hashes.rs"
 harness = false
 
+[dependencies.built-once]
+path = "../built-once"
+
 [dependencies.arrow]
 version = "59.2.0"
 features = [

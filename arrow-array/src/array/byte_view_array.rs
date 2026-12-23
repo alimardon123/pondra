@@ -1070,6 +1070,7 @@ where
 }
 
 impl<T: ByteViewType + ?Sized> From<GenericByteViewArray<T>> for ArrayData {
+    #[inline(never)]
     fn from(array: GenericByteViewArray<T>) -> Self {
         let len = array.len();
 
