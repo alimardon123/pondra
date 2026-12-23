@@ -611,6 +611,25 @@ pub fn purge<'a>(lake: &'a Lake, table: &'a str, nodes: &'a [String], me: &'a st
     Box::pin(purge_body(lake, table, nodes, me, retain_ms, now_anyway))
 }
 
+/// Do changes of append table `table` (its entry `meta`) wait for a purge, their tombstones in `{t}$deleted`'s files?
+pub async fn unpurged(lake: &Lake, table: &str, meta: &TableMeta) -> Result<bool> {
+    if !meta.changed || !meta.key.is_empty() {
+        return Ok(false);
+    }
+    Ok(lake.cat.meta(&table_key(&crate::sys::deleted(table))).await?.is_some_and(|d| meta.purged() < d.tiered))
+}
+
+/// Leader, under the lake's lock: table `table`'s entry once no changed row waits in its files, as a door asks for it that
+/// hands them to other engines (`App::whole`). None: no such table.
+pub async fn whole(lake: &Lake, table: &str, nodes: &[String], me: &str, retain_ms: u64) -> Result<Option<TableMeta>> {
+    let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Ok(None) };
+    if meta.torn.is_none() && !unpurged(lake, table, &meta).await? {
+        return Ok(Some(meta));
+    }
+    purge(lake, table, nodes, me, retain_ms, true).await?;
+    lake.cat.get::<TableMeta>(&table_key(table)).await
+}
+
 /// `purge`'s body, as its box polls it.
 async fn purge_body(lake: &Lake, table: &str, nodes: &[String], me: &str, retain_ms: u64, now_anyway: bool) -> Result<bool> {
     use crate::sys::{deleted, with_sys};

@@ -1078,6 +1078,11 @@ pub struct TableMeta {
     /// The moments another engine's commit made, each with that engine's own id for the version (ADR-028).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named: Vec<crate::stamps::Name>,
+    /// The first commit since whose files hold rows that a change took out and no purge has yet (`tier::purge`): every
+    /// version from it on, until the purge, is none the table ever was, and no other engine is told of it (`stamps::stamp`).
+    /// 0: this write's own. None: its files are whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torn: Option<u64>,
     /// The rules made from this parse, once (`rules`): never in the catalog, and a clone starts without them.
     #[serde(skip)]
     pub rules: crate::memo::Memo<crate::table_record::Table>,
