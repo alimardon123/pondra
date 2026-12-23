@@ -12231,6 +12231,89 @@ mod tests {
         .await
     }
 
+    /// A view that finishes its answers as it is read (`finish.rs`) or keeps history is granted by the rows it answers, and
+    /// commented and indexed by the columns it answers: none it stores for itself (12-21 hunt, views 6).
+    #[tokio::test]
+    async fn a_finished_views_filter_comment_and_index_name_the_columns_it_answers() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE t (id BIGINT, k BIGINT, v BIGINT)",
+                "INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)",
+                "CREATE MATERIALIZED VIEW av AS SELECT k AS kk, avg(v) AS a FROM t GROUP BY k",
+                "CREATE MATERIALIZED VIEW past (PRIMARY KEY (k)) WITH (scd = 2, sequence_by = 'id') AS SELECT k, id, v FROM t",
+                "CREATE USER ann PASSWORD 'ann-password-1'",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for (view, filter, asks, rows) in [
+                ("av", "a > 16", "SELECT kk, a FROM av", "2 30"),
+                ("av", "kk = 1", "SELECT kk, a FROM av", "1 15"),
+                ("past", "__end_at IS NULL", "SELECT id FROM past ORDER BY id", "2\n3"),
+            ] {
+                run_sql(&app, &node, &format!("GRANT SELECT ON {view} TO ann WHERE {filter}")).await.unwrap_or_else(|e| panic!("{filter}: {e:#}"));
+                let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+                assert_eq!(run_sql(&app, &ann, asks).await.unwrap().replace(".0", ""), rows, "{filter}");
+                run_sql(&app, &node, &format!("REVOKE ALL ON {view} FROM ann")).await.unwrap();
+            }
+            let refused = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.map_err(|e| crate::codes::of(&e).to_string()).unwrap_err() }
+            };
+            for (sql, code) in [
+                ("GRANT SELECT ON av TO ann WHERE __count > 1", "42703"),
+                ("GRANT SELECT ON av TO ann WHERE k = 1", "42703"),
+                ("COMMENT ON COLUMN av.__count IS 'how many'", "42703"),
+                ("CREATE INDEX ON av (__count)", "42703"),
+                ("CREATE INDEX ON av (a)", "0A000"),
+            ] {
+                assert_eq!(refused(sql).await, code, "{sql}");
+            }
+            run_sql(&app, &node, "COMMENT ON COLUMN av.a IS 'the mean'").await.unwrap();
+            let made = run_sql(&app, &node, "SHOW CREATE MATERIALIZED VIEW av").await.unwrap();
+            assert!(made.contains("COMMENT ON COLUMN") && made.contains("'the mean'"), "{made}");
+        }
+        .await
+    }
+
+    /// A materialized view that joins by NATURAL goes on joining on the columns it was made with once a table gets one the
+    /// other has too, kept from each change or by key, with a `*` or without, and SHOW CREATE's text makes the same view (12-21 hunt, views 7).
+    #[tokio::test]
+    async fn a_natural_joins_view_keeps_the_columns_it_joined_on() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            for sql in [
+                "CREATE TABLE o (id BIGINT, k BIGINT)",
+                "CREATE TABLE p (k BIGINT, w TEXT)",
+                "INSERT INTO o VALUES (1, 1), (2, 2)",
+                "INSERT INTO p VALUES (1, 'a'), (2, 'b')",
+                "CREATE MATERIALIZED VIEW nat AS SELECT o.id AS oid, w FROM o NATURAL JOIN p",
+                "CREATE MATERIALIZED VIEW every AS SELECT * FROM o NATURAL JOIN p",
+                "CREATE MATERIALIZED VIEW distinct_w AS SELECT k, count(DISTINCT w) AS n FROM o NATURAL JOIN p GROUP BY k",
+                "ALTER TABLE p ADD COLUMN id BIGINT",
+                "INSERT INTO p (k, w) VALUES (2, 'c')",
+            ] {
+                run(sql.into()).await;
+            }
+            run("REFRESH MATERIALIZED VIEW distinct_w".into()).await; // (kept by key: its run comes after the commit)
+            for (view, columns, rows) in [("nat", "oid, w", "1 a\n2 b\n2 c"), ("every", "k, id, w", "1 1 a\n2 2 b\n2 2 c"), ("distinct_w", "k, n", "1 1\n2 2")] {
+                let read = |v: String| run(format!("SELECT {columns} FROM {v} ORDER BY ALL"));
+                assert_eq!(read(view.into()).await, rows, "{view}");
+                let made = run(format!("SHOW CREATE MATERIALIZED VIEW {view}")).await;
+                let query = made[made.find("SELECT").expect("its query")..].trim_end().trim_end_matches(';').replace("\\n", "\n");
+                run(format!("CREATE MATERIALIZED VIEW again_{view} AS {query}")).await;
+                assert_eq!(read(format!("again_{view}")).await, rows, "{view} made again: {query}");
+            }
+        }
+        .await
+    }
+
     /// 11-30 audit M2: a table made in place of one that publishes Delta goes on in the same log, as Delta's own replace
     /// keeps its history, under a Delta table id of its own, by which a share knows the versions before for another
     /// table's (`read_delta::shared_version`). The same table keeps its id from version to version.
