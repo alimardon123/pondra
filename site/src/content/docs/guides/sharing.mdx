@@ -134,7 +134,7 @@ kept (the node's `--retain-secs`) and to when the table was made.
 
 <Ways sql={`ALTER SHARE acme ADD TABLE orders AS public.orders_history WITH HISTORY;`} />
 
-Rows you update or delete reach the recipient as Delta's deletion vectors, which pandas (from
+Rows you update or delete reach the recipient at the next tiering round, old and new together, as Delta's deletion vectors, which pandas (from
 delta-sharing 1.1), Spark and Pondra read. A client that can't read them is refused that table by
 name, never given deleted rows.
 

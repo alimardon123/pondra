@@ -700,8 +700,7 @@ impl App {
     /// its ack (freshness.py). `leave`: a table being merged (`tier::being_merged`) is left to the next step where this one
     /// would let its merge go: not purged, and not folded where its folds shadow its older files or its purge is due (the
     /// paced `tiering` kind's). Without it (`tier_all`, the backlog kind) none is left out, and a merge it lets go goes
-    /// again. A table's tombstones are tiered with its rows (`tier_table`), so a step tiers `{t}$deleted` with `t` (or alone, past
-    /// `min_rows`). A backup tends its clones' pins instead (`backup::tend`). Returns the rows tiered, and how long the tiering
+    /// again. A backup tends its clones' pins instead (`backup::tend`). Returns the rows tiered, and how long the tiering
     /// and purges took and then the publish, for the slow lines.
     async fn tier_step(&self, min_rows: u64, leave: bool, failed: &mut Vec<String>) -> anyhow::Result<(u64, Duration, Duration)> {
         if crate::backup::frozen(&self.lake) {
@@ -719,6 +718,8 @@ impl App {
         };
         let nodes = &self.workers();
         let being = crate::tier::being_merged(&self.lake)?; // (read under the lock: a merge that swapped or was let go is out of it)
+        // (a table's tombstones, where the log holds some, are tiered with it, whatever `min_rows`, and before it: `tier_table`)
+        let olds = |t: &str| Some(crate::sys::deleted(t)).filter(|d| backlog.get(d).is_some_and(|rows| *rows > 0));
         let (busy, changed) = {
             let tables = self.tables.lock().await;
             // Up to 4 tables at once: on object storage each round is a few storage round trips, so
@@ -731,7 +732,8 @@ impl App {
             let now = crate::log::now_ms();
             let due = |t: &str, b: &crate::tier::Brief| {
                 let d = tables.get(&crate::sys::deleted(t));
-                busy.iter().any(|x| x == t) || busy.contains(&crate::sys::deleted(t)) // (its tombstones are tiered this step: with it, `tier_table`)
+                busy.contains(&crate::sys::deleted(t))
+                    || olds(t).is_some() && busy.iter().any(|b| b == t)
                     || d.is_some_and(|d| b.purged < d.tiered)
                     || b.settles.is_some_and(|at| now >= at + self.retain_ms)
                     || b.kept_until.is_some_and(|at| now >= at) && d.is_some_and(|d| d.inline + d.sealed > 0)
@@ -739,9 +741,9 @@ impl App {
             let due_now: Vec<String> = tables.iter().filter(|(t, b)| b.changed && due(t, b)).map(|(t, _)| t.clone()).collect();
             // (`leave`: a table being merged is left out where this step would let its merge go: its fold where its folds
             // shadow its older files or its purge is due, and its purge always, here, unless its fold is this step's)
-            let busy: Vec<String> = busy.into_iter().filter(|t| !(leave && being.contains(t) && (tables.get(t).is_some_and(|b| b.shadows) || due_now.contains(t)))).collect();
-            // (a table's tombstones are tiered with it (`tier_table`): its `{t}$deleted` in the step is left out, so it isn't folded twice at once)
-            let busy: Vec<String> = busy.iter().filter(|d| !d.strip_suffix("$deleted").is_some_and(|t| busy.iter().any(|x| x == t))).cloned().collect();
+            let mut busy: Vec<String> = busy.into_iter().filter(|t| !(leave && being.contains(t) && (tables.get(t).is_some_and(|b| b.shadows) || due_now.contains(t)))).collect();
+            let with: std::collections::HashSet<String> = busy.iter().filter_map(|t| olds(t)).collect();
+            busy.retain(|t| !with.contains(t)); // (tombstones that go with their table)
             let changed: Vec<String> = due_now.into_iter().filter(|t| !being.contains(t) || (!leave && busy.contains(t))).collect();
             (busy, changed)
         };
@@ -750,7 +752,7 @@ impl App {
         }
         // Each table's work is its own: one that fails (rows its files can't hold, say) is named
         // once the step is done, and stops no other table's.
-        let per_table: Vec<_> = busy.iter().map(|t| async move { (t, self.tier_one(t, hwm, nodes).await) }).collect();
+        let per_table: Vec<_> = busy.iter().map(|t| async move { (t, self.tier_one(olds(t), t, hwm, nodes).await) }).collect();
         let rows: u64 = each(per_table, failed).await.iter().sum();
         // Changed rows out of the files (published tables: before they are published).
         let purge: Vec<_> = changed.iter().map(|t| async move { (t, crate::tier::purge(&self.lake, t, nodes, self.members.me(), self.retain_ms, false).await) }).collect();
@@ -928,16 +930,19 @@ impl App {
         if self.members.nodes().is_empty() { vec![self.members.me().to_string()] } else { self.members.nodes() }
     }
 
-    /// One table's log up to `hwm`, a chunk at a time.
-    async fn tier_one(&self, table: &str, hwm: u64, nodes: &[String]) -> anyhow::Result<u64> {
+    /// One table's log up to `hwm`, a chunk at a time, once its tombstones' (`olds`, where the log holds some) is.
+    async fn tier_one(&self, olds: Option<String>, table: &str, hwm: u64, nodes: &[String]) -> anyhow::Result<u64> {
         let mut rows = 0;
-        loop {
-            let (n, done) = tier_table(&self.lake, table, hwm, nodes, self.members.me()).await?;
-            rows += n;
-            if done || n == 0 {
-                return Ok(rows);
+        for t in olds.as_deref().into_iter().chain([table]) {
+            loop {
+                let (n, done) = tier_table(&self.lake, t, hwm, nodes, self.members.me()).await?;
+                rows += n;
+                if done || n == 0 {
+                    break;
+                }
             }
         }
+        Ok(rows)
     }
 
     pub async fn run_tasks(&self) -> anyhow::Result<()> {

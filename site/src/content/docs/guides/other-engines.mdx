@@ -42,8 +42,9 @@ lake/data/events/
 
 Other engines see a table **as of the last tiering round**: about a second after a write on local
 disk, and a few seconds on object storage. `--tier-secs` (default 10) is how often a busy table is
-tiered at most; Pondra's own queries always see every commit at once. `CHECKPOINT` tiers every table
-now, so an engine sees the rows without waiting for the next round:
+tiered at most; Pondra's own queries always see every commit at once. What they see is always a whole
+version: never a row that an `UPDATE` changed beside its old self, or one that a `DELETE` took out.
+`CHECKPOINT` tiers every table now, so an engine sees the rows without waiting for the next round:
 
 ```sql
 CHECKPOINT;

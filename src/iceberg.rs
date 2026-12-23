@@ -2880,10 +2880,7 @@ async fn still_deleting(lake: &Lake, c: &Commit, meta: &TableMeta) -> Result<()>
 /// The table's log rows into its files, its changed rows out of them, and its next version
 /// published: what another engine reads is then the table as Pondra has it (ADR-029 §3).
 async fn up_to_date(lake: &Lake, table: &str, nodes: &[String], me: &str, retain_ms: u64) -> Result<()> {
-    let upto = lake.visible();
-    for t in [table.to_string(), crate::sys::deleted(table)] {
-        crate::tier::all_to_files(lake, &t, upto, nodes, me).await?;
-    }
+    crate::tier::all_to_files(lake, table, lake.visible(), nodes, me).await?;
     crate::tier::purge(lake, table, nodes, me, retain_ms, true).await?;
     crate::outside::publish_all(lake).await
 }

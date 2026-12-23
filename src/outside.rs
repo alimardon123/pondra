@@ -70,7 +70,7 @@ impl crate::lake_state::LakeState for Round {
 /// once both wrote an Iceberg table's next version, and the second failed (real R2, round 21).
 pub async fn publish_all(lake: &Lake) -> Result<()> { publish_named(lake, &[]).await }
 
-/// `publish_all`, and the version of `named`'s table carries that engine's snapshot id (ADR-028). A table whose changed rows
+/// `publish_all`, and the version of `named`'s table carries that engine's snapshot id (ADR-028). A published table whose changed rows
 /// wait in its files (`TableMeta::torn`) is purged whole first, so the version published is whole; one that still is torn
 /// after that, or whose purge fails, is left out and named among the failures, as one that fails to publish is.
 pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> Result<()> {
@@ -111,8 +111,8 @@ pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> 
     let mut held: Vec<(String, String)> = vec![]; // (the table, why it waits)
     let mut whole = vec![];
     for (name, meta) in tables {
-        if meta.torn.is_none() {
-            whole.push((name, meta));
+        if meta.torn.is_none() || meta.publish.is_empty() {
+            whole.push((name, meta)); // (a table no format publishes stays as it is: a door that serves it asks, `App::whole`)
             continue;
         }
         let read = match crate::tier::purge(lake, &name, &["here".to_string()], "here", u64::MAX, true).await {

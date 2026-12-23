@@ -172,3 +172,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 406. **A scope covers a URL whole or followed by `/`, `?` or `#`** (`ext::within`, wherever a secret's
    scope is matched): `http://127.0.0.1:979` isn't port 9790, `s3://data` isn't `s3://data-other`.
    `harness.py reached`, `cargo test --lib ext::`.
+560. **Another engine is told whole versions only** (ADR-093): a table without a key whose files hold a changed row's old
+   version beside its new one is torn (`TableMeta::torn`, set where its log is folded, `tier::unpurged`; cleared by the purge).
+   Whoever folds a table's log folds its `{t}$deleted` to the same commit first (`tier::all_to_files`, `App::tier_one`). A door
+   that hands out a table's files takes its entry from `App::whole`, never from `table_meta_if`, and derives everything it
+   answers from that one entry; `outside::publish_named` purges a torn table before its next version. `stamps::stamp` moves what
+   torn versions changed to the purge's commit, so no history lists one. `harness.py every_table` ("a change never read half"),
+   `a_torn_table_is_handed_out_whole`, `a_change_is_torn_until_its_purge_and_a_door_asking_whole_purges_it`.

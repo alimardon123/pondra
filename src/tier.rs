@@ -64,9 +64,9 @@ impl LogPass {
 /// caller repeats). The leader only decides and commits: the data work (reading the log and
 /// files, writing Parquet) is dealt out to the live `nodes` as jobs, SPMD style. Returns the
 /// rows tiered and whether it's done. A keyed table's log is folded no further than where a
-/// view still to be filled from it reads its rows (`views::fill_end`). An append table's tombstones (`{t}$deleted`) are tiered
-/// with it, up to the same segment, so every version of it tiered is in its files' tombstones as well; and the table is
-/// marked `torn` (`TableMeta::torn`) when its changed rows wait in its files for a purge (`unpurged`).
+/// view still to be filled from it reads its rows (`views::fill_end`). An append table's tombstones (`{t}$deleted`) go first:
+/// its callers tier them up to `hwm` before it (`all_to_files`, `App::tier_one`), so its files never hold a row changed by
+/// one no file says, and its entry can tell that changes wait for a purge (`unpurged`, `TableMeta::torn`).
 pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me: &str) -> Result<(u64, bool)> {
     const MAX_ROWS: u64 = 4_000_000;
     let Some(mut meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Ok((0, true)) };
@@ -80,12 +80,10 @@ pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me
     if hwm <= meta.tiered {
         return Ok((0, true));
     }
-    let (mut segs, mut n, mut first_ms, mut tombs) = (vec![], 0, None, false); // (segment, this table's rows in it), up to MAX_ROWS
-    let deleted = crate::sys::deleted(table);
+    let (mut segs, mut n, mut first_ms) = (vec![], 0, None); // (segment, this table's rows in it), up to MAX_ROWS
     for (key, seg) in lake.cat.segments(&seg_key(meta.tiered + 1), &seg_key(hwm + 1)).await? {
         first_ms.get_or_insert(seg.ts_ms);
         let rows = seg.parts.get(table).map_or(0, |p| p.iter().map(|p| p.2).sum());
-        tombs |= seg.parts.contains_key(&deleted);
         segs.push((key[2..].parse::<u64>()?, rows));
         n += rows;
         if n >= MAX_ROWS {
@@ -141,12 +139,8 @@ pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me
     // future while it waits, the commit lands all the same, and a count taken off after it was
     // never taken off, so the log looked forever undrained. Fewer counted is only a gauge's lag.)
     lake.backlog.fetch_sub(n.min(lake.backlog.load(std::sync::atomic::Ordering::Relaxed)), std::sync::atomic::Ordering::Relaxed);
-    if tombs && meta.key.is_empty() {
-        // (the tombstones of every version up to `upto` go with the table's rows, so `unpurged` reads them: read after they are tiered)
-        Box::pin(all_to_files(lake, &deleted, upto, nodes, me)).await?;
-    }
     if unpurged(lake, table, &meta).await? {
-        meta.torn.get_or_insert(0); // (0: this write's, `stamps::stamp` gives it the commit)
+        meta.torn.get_or_insert(0); // (this write's: `stamps::stamp` gives it the commit)
     }
     lake.cat.commit(vec![(table_key(table), json(&meta))], &[]).await?;
     Ok((rows, n < MAX_ROWS))
@@ -163,7 +157,10 @@ pub async fn all_to_files(lake: &Lake, table: &str, upto: u64, nodes: &[String],
             return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {view} is still being filled from {table}'s rows: try again once it is (in a moment)")));
         }
     }
-    while !tier_table(lake, table, upto, nodes, me).await?.1 {}
+    // (its tombstones first: `tier_table`)
+    for t in [&crate::sys::deleted(table), table] {
+        while !tier_table(lake, t, upto, nodes, me).await?.1 {}
+    }
     Ok(())
 }
 
@@ -618,11 +615,10 @@ fn mostly_deleted(f: &DataFile) -> bool { f.deleted > 0 && f.deleted * 10 >= f.r
 /// each file holding one gets an Iceberg position-delete file naming its rows' places
 /// (`DataFile::deletes`), which reads skip unread and other engines see (Iceberg as delete files,
 /// Delta as deletion vectors) — no file rewritten; a file mostly deleted is rewritten later
-/// (`maintain`). Every round for a table that is published (or was asked for whole lately), else once `PONDRA_PURGE_ROWS`
+/// (`maintain`). Every round for a table that is published, or that a door asked for whole lately (`Rounds::asked`), else once `PONDRA_PURGE_ROWS`
 /// (100,000) old rows or a tenth of the table wait. It covers the changes whose old rows are all
 /// in files and whose tombstones are too (commits up to both tables' `tiered`), and says so
-/// (`TableMeta::purges`). `now_anyway`: whatever waits (`CHECKPOINT`). A table another engine was asked for whole lately
-/// (`Rounds::asked`) is purged every round too, as a published one is.
+/// (`TableMeta::purges`). `now_anyway`: whatever waits (`CHECKPOINT`).
 /// A `{t}$deleted` file whose changes were all purged goes once every reader has passed that
 /// purge (`retain_ms` later: a reader with an older entry for the table still needs it).
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
@@ -631,7 +627,6 @@ pub fn purge<'a>(lake: &'a Lake, table: &'a str, nodes: &'a [String], me: &'a st
 }
 
 /// Do changes of append table `table` (its entry `meta`) wait for a purge, their tombstones in `{t}$deleted`'s files?
-/// (`stamps::stamp` says since when its files hold them, `TableMeta::torn`.)
 pub async fn unpurged(lake: &Lake, table: &str, meta: &TableMeta) -> Result<bool> {
     if !meta.changed || !meta.key.is_empty() {
         return Ok(false);
@@ -640,20 +635,25 @@ pub async fn unpurged(lake: &Lake, table: &str, meta: &TableMeta) -> Result<bool
 }
 
 /// Leader, under the lake's lock: table `table`'s entry once no changed row waits in its files, as a door asks for it that
-/// hands them to other engines (`App::whole`). None: no such table. Its entry as it is when it is whole already, or whole
-/// only older while it merges (`being_merged`); a backup's table holding changed rows is refused, as its files never change.
+/// hands them to other engines (`App::whole`): purged now, and every round for a while after (`Rounds::asked`), so the next
+/// asks find it so. While it merges, a table whose files are whole without the changes that wait is given as it is, only
+/// older, as a published one is then. A backup's, whose files never change, is refused by name. None: no such table.
 pub async fn whole(lake: &Lake, table: &str, nodes: &[String], me: &str, retain_ms: u64) -> Result<Option<TableMeta>> {
     let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Ok(None) };
-    let torn = meta.torn.is_some();
-    if !torn && !unpurged(lake, table, &meta).await? {
+    if meta.torn.is_none() && !unpurged(lake, table, &meta).await? {
         return Ok(Some(meta));
     }
-    lake.state::<Rounds>()?.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(table.to_string(), crate::log::now_ms()); // (its purges run every round for a while: `purge_body`)
-    if !torn && being_merged(lake)?.contains(table) {
-        return Ok(Some(meta)); // (whole, only older: as a published table's while it merges, `leave`)
+    let rounds = lake.state::<Rounds>()?;
+    {
+        let (mut asked, now) = (rounds.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner), crate::log::now_ms());
+        asked.retain(|_, at| now < *at + ASKED_MS);
+        asked.insert(table.to_string(), now);
+    }
+    if meta.torn.is_none() && being_merged(lake)?.contains(table) {
+        return Ok(Some(meta));
     }
     anyhow::ensure!(!crate::backup::frozen(lake), crate::codes::coded("0A000", format!("{table} holds changed rows still in its files, and a backup's tables never change: read it with Pondra, or CHECKPOINT the lake before it is backed up")));
-    all_to_files(lake, &crate::sys::deleted(table), meta.tiered, nodes, me).await?; // (a lake tiered before its tombstones were: `tier_table`)
+    all_to_files(lake, &crate::sys::deleted(table), meta.tiered, nodes, me).await?; // (a table tiered before its tombstones, by a node from before)
     purge(lake, table, nodes, me, retain_ms, true).await?;
     lake.cat.get::<TableMeta>(&table_key(table)).await
 }
@@ -684,8 +684,7 @@ async fn purge_body(lake: &Lake, table: &str, nodes: &[String], me: &str, retain
     let at_least = crate::env::value("PONDRA_PURGE_ROWS");
     let asked = lake.state::<Rounds>()?.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(table).is_some_and(|at| now < at + ASKED_MS);
     if upto <= after || (!now_anyway && meta.publish.is_empty() && !asked && waiting < at_least && waiting * 10 < rows) {
-        // (nothing to purge yet; the old rows past the table's retention may still go. Where none is left at all, the table is
-        // whole: its torn mark goes)
+        // (nothing to purge yet; the old rows past the table's retention may still go, and the mark of a table with none left)
         let whole = upto <= after && meta.torn.take().is_some();
         if settle(&mut meta, &mut dmeta, now, retain_ms) || whole {
             lake.cat.commit(vec![(table_key(table), json(&meta)), (table_key(&deleted(table)), json(&dmeta))], &[]).await?;
@@ -725,7 +724,7 @@ async fn purge_body(lake: &Lake, table: &str, nodes: &[String], me: &str, retain
         // (sealed again by `maintain`, once it has rewritten the files mostly deleted)
     }
     meta.purges.push((upto, now));
-    meta.torn = None; // (the files hold no changed row of the table that a purge hasn't taken out: `TableMeta::torn`)
+    meta.torn = None; // (`upto` covers every change its files hold rows of: the tombstones were tiered first)
     settle(&mut meta, &mut dmeta, now, retain_ms);
     lake.cat.commit(vec![(table_key(table), json(&meta)), (table_key(&deleted(table)), json(&dmeta))], &[]).await?;
     Ok(true)
@@ -3152,7 +3151,7 @@ mod tests {
     }
 
 
-    /// An UPDATE on an append table is tiered with its tombstones by `tier_table` alone, and leaves the table torn until a
+    /// An UPDATE on an append table is tiered after its tombstones, and leaves the table torn until a
     /// purge takes the old rows out. Below the purge's threshold a purge does nothing until a door asked for the table whole
     /// (`whole`); then each purge does, and clears the torn mark.
     #[tokio::test]
@@ -3170,7 +3169,7 @@ mod tests {
         run("torn-insert", format!("INSERT INTO t VALUES {}", (1..=100).map(|i| format!("({i}, 0)")).collect::<Vec<_>>().join(", "))).await?;
         run("torn-update", "UPDATE t SET n = 5 WHERE id = 1".into()).await?;
         let upto = lake.visible();
-        tier_table(&lake, "t", upto, &me, "me").await?;
+        all_to_files(&lake, "t", upto, &me, "me").await?;
         let t = lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap();
         let d = lake.cat.get::<TableMeta>(&table_key(&crate::sys::deleted("t"))).await?.unwrap();
         assert_eq!((t.tiered, d.tiered), (upto, upto), "its tombstones are tiered with it");
@@ -3180,7 +3179,7 @@ mod tests {
         let asked = whole(&lake, "t", &me, "me", 0).await?.expect("the table");
         assert!(asked.torn.is_none(), "asked whole: purged");
         run("torn-update-2", "UPDATE t SET n = 6 WHERE id = 2".into()).await?;
-        tier_table(&lake, "t", lake.visible(), &me, "me").await?;
+        all_to_files(&lake, "t", lake.visible(), &me, "me").await?;
         assert!(purge(&lake, "t", &me, "me", 0, false).await?, "asked in the last ten minutes: each purge does");
         assert!(lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap().torn.is_none());
         lake.cat.close().await?;

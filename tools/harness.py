@@ -9430,6 +9430,28 @@ def every_table():
         checks["DuckDB's DELETE, UPDATE and INSERT through the catalog on a table whose files Pondra wrote: Pondra and DuckDB read the same rows"] = \
             changed == [""] * 4 and until(lambda: q("SELECT count(*) AS n, sum(id) AS ids, sum(v) AS v FROM duck_rows"), total, 30) == total \
             and con.execute(f"SELECT count(*), sum(id), sum(v) FROM {at}").fetchone() == (17, 210, 26)
+    # (a change never read half, ADR-093: far fewer changed rows than a node purges a table for by itself, no CHECKPOINT, read
+    # through both nodes while the updates go on. Each UPDATE adds 1 to 50 rows of 1,000, so a whole version has 1,000 rows
+    # whose sum is a multiple of 50 that never falls)
+    q("CREATE TABLE halves (id BIGINT, v BIGINT)")
+    q("INSERT INTO halves SELECT value, 0 FROM range(0, 1000)")
+    q("CHECKPOINT")
+    def read_whole(cat):
+        t = cat.load_table("default.halves").scan().to_arrow()
+        return t.num_rows, sum(t["v"].to_pylist())
+    readers = {"PyIceberg, planning on the server": lambda: read_whole(server), "PyIceberg, on its own": lambda: read_whole(own),
+               "DuckDB": lambda: con.execute("SELECT count(*), CAST(sum(v) AS BIGINT) FROM rest.default.halves").fetchone()}
+    halves = {name: [] for name in readers}
+    for i in range(1, 13):
+        q(f"UPDATE halves SET v = v + 1 WHERE id % 20 = {i % 3}")
+        for name, read in readers.items():
+            halves[name].append(read())
+        time.sleep(0.25)
+    q("DELETE FROM halves WHERE id = 999")
+    ends = {name: until(read, (999, 600), 30) for name, read in readers.items()}
+    checks["a change never read half: rows updated and deleted, no CHECKPOINT, read by PyIceberg (its plan the server's, and its own) and DuckDB meanwhile: each version whole, and soon the newest"] = \
+        all(n == 1000 and s % 50 == 0 for got in halves.values() for n, s in got) and all([s for _, s in got] == sorted(s for _, s in got) for got in halves.values()) \
+        and all(tuple(e) == (999, 600) for e in ends.values())
     if not A.s3:
         names = meta("s")
         listed_at = os.path.basename(ts.metadata.snapshot_by_id(first).manifest_list)
@@ -9463,7 +9485,7 @@ def every_table():
     ok = all(checks.values())
     print(json.dumps({"every_table": checks, "ok": ok}, indent=1))
     if not ok:
-        print(listed, want, duck_n, keyed[:300], write[:300], meta("s") if not A.s3 else None)
+        print(listed, want, duck_n, keyed[:300], write[:300], halves, ends, meta("s") if not A.s3 else None)
         sys.exit(1)
     return f"every_table: the Iceberg catalog serves every table from its record: all {len(checks)} checks pass"
 

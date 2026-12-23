@@ -141,8 +141,8 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, n: u64, now: 
     // deleted, only rewrote them; else a file let go took its rows out)
     let mut rewound = false;
     if let Some(t) = whole {
-        // (the versions torn since `t` are the table's files as they were then, which the whole version holds: told from `c`, as
-        // the first version with them. Sealed files keep their numbers: their manifests are written once)
+        // (a version torn since `t` was told to nobody: what it changed counts as changed by `c`, the first whole version after
+        // it. A sealed file keeps its number: manifests are written once)
         let at = |x: &mut u64| if *x >= t { *x = c };
         for f in new.files.iter_mut().chain(new.replaced.iter_mut()) {
             at(&mut f.since);

@@ -55,7 +55,8 @@ Namespaces are schemas:
 
 Other engines read a table's files, so they see the rows the node has written to files. New rows
 sit in the log first and reach the files within `--tier-secs` (10 seconds by default). Pondra's own
-queries see every write at once.
+queries see every write at once. Each version is whole: a load that finds rows an `UPDATE` or `DELETE`
+changed still in the files has them deleted by position there first, and answers the version after that.
 
 <Aside type="caution">
 The table's Iceberg version follows its files: after an `INSERT`, another engine may see the old

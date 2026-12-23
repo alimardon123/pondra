@@ -79,7 +79,7 @@ def stub_provider():
 def sharing_check(bin, work, port, s3):
     import delta_sharing
     lake = f"s3://{os.environ['PONDRA_BUCKET']}/sharing-{uuid.uuid4().hex[:8]}" if s3 else os.path.join(work, "provider")
-    n = Node(bin, lake, port, work, "--retain-secs", "1", env={"PONDRA_PURGE_ROWS": "1"}).start()
+    n = Node(bin, lake, port, work, "--retain-secs", "1").start()
     q = n.q
 
     def rows(sql):
@@ -218,6 +218,13 @@ def sharing_check(bin, work, port, s3):
         frame(first[["id", "v"]]) == [(x, f"v{x}") for x in range(1, 501)] and frame(later[["id", "v"]]) == rows("SELECT id, v FROM plain") \
         and len(later) == 475 and pv[0] == pv[1] > 0 and pv2 not in (pv[0], -1) and st_pp == 400 and "deleted rows" in pp_said \
         and st_old == 400 and "history" in old_said and not any("plain" in d or "orders" in d for d in logged)
+    # (a few changed rows, far fewer than the node purges a table for by itself (`tier::purge`): the share's version is made whole
+    # as it is asked for, ADR-093)
+    q("UPDATE plain SET v = 'new' WHERE id IN (3, 5)")
+    q("DELETE FROM plain WHERE id = 7")
+    tier()
+    few = frame(delta_sharing.load_as_pandas(f"{path}#acme.public.plain")[["id", "v"]])
+    checks["a few rows changed: the recipient reads each once, as it is now"] = few == rows("SELECT id, v FROM plain") and len(few) == 474
     q("ALTER SHARE acme REMOVE TABLE plain")
     q("DROP TABLE plain")
 
