@@ -2,6 +2,7 @@
 //! block caches, and the upkeep (the compactor and the garbage collector) that runs beside the writer once the node
 //! serves. The only file that names SlateDB; `kv.rs` says what the catalog needs of any store.
 use super::snapshot::Changes;
+pub(super) use super::{wal_path, WAL};
 use super::{Error, Kv, Written};
 use crate::store::Store;
 use bytes::Bytes;
@@ -47,12 +48,6 @@ fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: D
         Ok(Arc::new(Reader::open(store, streamed, cache_dir, poll).await?) as Arc<dyn Kv>)
     })
 }
-
-/// The catalog's WAL: a file per flush of commits, and one per writer's open (its fence, which shuts out the writer before).
-pub(super) const WAL: &str = "catalog/wal";
-
-/// The path of WAL file `id`: `catalog/wal/{id:020}.sst`.
-pub(crate) fn wal_path(id: u64) -> object_store::path::Path { object_store::path::Path::from(format!("{WAL}/{id:020}.sst")) }
 
 /// The number of a WAL file, if `at` is one of the catalog's, by its name and its place.
 pub(super) fn wal_id(at: &object_store::path::Path) -> Option<u64> {

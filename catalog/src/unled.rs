@@ -127,7 +127,7 @@ impl Unled {
                 Led::Not => {}
             }
             let landed = self.landed().await;
-            match self.store.head(&crate::kv::slate::wal_path(landed + 1)).await {
+            match self.store.head(&crate::kv::wal_path(landed + 1)).await {
                 Ok(_) if self.files.borrow().0 > landed => continue, // (sent meanwhile: its own, once it has landed)
                 Ok(_) => return Ok(Claim::Lost("another writer was first")),
                 Err(object_store::Error::NotFound { .. }) => {}
@@ -224,7 +224,7 @@ impl Unled {
             if landed > before {
                 return Ok(true);
             }
-            match self.store.head(&crate::kv::slate::wal_path(landed + 1)).await {
+            match self.store.head(&crate::kv::wal_path(landed + 1)).await {
                 Ok(_) if self.files.borrow().0 > landed => continue, // (sent meanwhile: its own, once it has landed)
                 Ok(_) => return Ok(false),
                 Err(object_store::Error::NotFound { .. }) => {
