@@ -835,7 +835,7 @@ impl<'a> Runner<'a> {
         };
         // (a place in its plan is one in the script's text where nothing changed it from the text as written there, or
         // only its tree did and the text there names what the error does: E1)
-        let writes = crate::statement::is_write(&s);
+        let writes = crate::statement::writes(&s);
         self.wrote.fetch_add(usize::from(writes), Relaxed); // (from its start: one an ASYNC still runs may land as well)
         let ran = Box::pin(crate::routines::one(self.app, &s, self.who.clone(), job)).await;
         // (it wrote nothing: refused as never run, or kept by a transaction that is open still, which its COMMIT writes)
