@@ -263,8 +263,9 @@ impl Swap {
         serde_json::json!([m.key, m.merge, m.order, m.publish, m.shadows, keeps_past(m), m.columns().collect::<Vec<_>>()])
     }
 
-    /// Is `meta` still what it merged: every file it read there, its record as it was (but for its stamps: a purge that hit
-    /// none of its files moves none of them), and the table's shape the same?
+    /// Is `meta` still what it merged: every file it read there, its record as it was, and the table's shape the same? A file's
+    /// stamps are left out: a purge that makes the table whole moves them (`stamps::stamp`) on files it takes no row out of.
+    /// One it does take rows out of has other `deletes`, which are compared, so the merge goes.
     fn fits(&self, meta: &TableMeta) -> bool {
         let record = |f: &DataFile| -> Option<serde_json::Value> {
             let mut v = serde_json::to_value(f).ok()?;
