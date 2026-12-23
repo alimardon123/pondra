@@ -973,7 +973,7 @@ async fn workspace(base: &Lake) -> Result<Vec<String>> {
 
 /// `from`'s object at `path`, put at the same path of `to`. False: there is none.
 async fn copy(from: &Lake, to: &Lake, path: &str) -> Result<bool> {
-    let at = object_store::path::Path::from(path);
+    let at = object_store::path::Path::parse(path)?; // (a name the listing gave: already the store's spelling)
     let bytes = match from.store.get(&at).await {
         Ok(got) => got.bytes().await?,
         Err(object_store::Error::NotFound { .. }) => return Ok(false),

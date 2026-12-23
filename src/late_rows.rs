@@ -9,7 +9,8 @@
 //! hands them up in the top-N's order.
 //!
 //! Only a top-N right above a Parquet scan of `WIDE` columns or more, keeping at most `MOST` rows,
-//! with its keys at most half of the columns. The narrow scan reads the same files with the same
+//! with its keys at most half of the columns. A filter the scan doesn't take whole (a list's element, a
+//! map's key) may stand between: it runs over the narrow scan, which then reads its columns too. The narrow scan reads the same files with the same
 //! deletes, ranges and filters, so the rows it keeps are the rows the wide one would have kept; they
 //! are read again by their places alone (a filter evaluated again could drop one: `random()`).
 //! Off with `PONDRA_LATE_ROWS=0`.
@@ -25,9 +26,11 @@ use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::{CastExpr, Column};
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
+use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -91,24 +94,33 @@ fn late(p: &Arc<dyn ExecutionPlan>, config: &Arc<ConfigOptions>) -> Result<Optio
         _ => return Ok(None),
     };
     let Some(k) = sort.fetch().filter(|k| (1..=MOST).contains(k)) else { return Ok(None) };
-    let scan = sort.input();
+    // (a filter that stayed above its scan, and which of the scan's columns each of the top-N's is)
+    let filter = match sort.input().downcast_ref::<FilterExec>() {
+        Some(f) if f.fetch().is_some() => return Ok(None),
+        f => f,
+    };
+    let scan = filter.map_or(sort.input(), |f| f.input());
+    let of_scan = |i: usize| filter.and_then(|f| f.projection().as_ref()).map_or(i, |p| p[i]);
     // (a scan of a format that reads rows again by their places: its files, and the scan again with no filter)
     let Some((take, files, all)) = scan.downcast_ref::<DataSourceExec>().and_then(|s| crate::file_formats::all().find_map(|f| f.take().and_then(|t| t.again(s)).map(|(files, all)| (f.take().expect("a take"), files, all)))) else { return Ok(None) };
     let schema = scan.schema();
-    let width = schema.fields().len();
+    let width = sort.input().schema().fields().len();
     if width < WIDE || files.limit.is_some() || schema.fields().iter().any(|f| f.name() == ROW || f.name() == FILE) {
         return Ok(None);
     }
     let mut keys: Vec<usize> = vec![];
     for e in sort.expr().iter() {
         e.expr.apply(|n| {
-            if let Some(c) = n.downcast_ref::<Column>().filter(|c| !keys.contains(&c.index())) {
-                keys.push(c.index());
+            if let Some(i) = n.downcast_ref::<Column>().map(|c| of_scan(c.index())).filter(|i| !keys.contains(i)) {
+                keys.push(i);
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
     }
-    if keys.is_empty() || keys.len() * 2 > width {
+    // (what the narrow scan reads: the keys, then the filter's other columns)
+    let mut read = keys.clone();
+    read.extend(filter.iter().flat_map(|f| collect_columns(f.predicate())).map(|c| c.index()).filter(|i| !keys.contains(i)).collect::<std::collections::BTreeSet<_>>());
+    if keys.is_empty() || read.len() * 2 > width {
         return Ok(None);
     }
     let column = |i: usize| -> (Arc<dyn PhysicalExpr>, String) {
@@ -120,22 +132,26 @@ fn late(p: &Arc<dyn ExecutionPlan>, config: &Arc<ConfigOptions>) -> Result<Optio
     // (a file's name is one value for all its rows: a dictionary of it costs a key a row, not the name)
     let file: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(name, DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)), None));
 
-    // The narrow scan: the keys' columns and the rows' places.
-    let mut narrow: Vec<_> = keys.iter().map(|i| column(*i)).collect();
+    // The narrow scan: the keys' columns and the rows' places, through the filter.
+    let mut narrow: Vec<_> = read.iter().map(|i| column(*i)).collect();
     narrow.push((row.clone(), ROW.into()));
     narrow.push((file, FILE.into()));
     let Some(narrow) = scan.try_swapping_with_projection(&ProjectionExec::try_new(narrow, scan.clone())?)? else { return Ok(None) };
-    let ordering: Vec<PhysicalSortExpr> = sort
-        .expr()
-        .iter()
-        .map(|e| {
-            let expr = e.expr.clone().transform(|n| match n.downcast_ref::<Column>() {
-                Some(c) => Ok(Transformed::yes(Arc::new(Column::new(c.name(), keys.iter().position(|k| *k == c.index()).expect("a key"))) as Arc<dyn PhysicalExpr>)),
-                None => Ok(Transformed::no(n)),
-            });
-            Ok(PhysicalSortExpr { expr: expr.data()?, options: e.options })
-        })
-        .collect::<Result<_>>()?;
+    // (`e` over what the narrow scan reads: `of` says which of the scan's columns one of its columns is)
+    let over_narrow = |e: &Arc<dyn PhysicalExpr>, of: &dyn Fn(usize) -> usize| {
+        e.clone().transform(|n| match n.downcast_ref::<Column>() {
+            Some(c) => Ok(Transformed::yes(Arc::new(Column::new(c.name(), read.iter().position(|r| *r == of(c.index())).expect("a column it reads"))) as Arc<dyn PhysicalExpr>)),
+            None => Ok(Transformed::no(n)),
+        }).data()
+    };
+    let narrow = match filter {
+        Some(f) => Arc::new(FilterExecBuilder::new(over_narrow(f.predicate(), &|i| i)?, narrow)
+            .with_default_selectivity(f.default_selectivity())
+            .apply_projection(Some((0..keys.len()).chain([read.len(), read.len() + 1]).collect()))?
+            .build()?) as Arc<dyn ExecutionPlan>,
+        None => narrow,
+    };
+    let ordering: Vec<PhysicalSortExpr> = sort.expr().iter().map(|e| Ok(PhysicalSortExpr { expr: over_narrow(&e.expr, &of_scan)?, options: e.options })).collect::<Result<_>>()?;
     let ordering = LexOrdering::new(ordering).ok_or_else(|| internal_datafusion_err!("a top-N with no keys"))?;
     // (partitioned first: a top-N's dynamic filter counts the partitions that update it)
     let mut top: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(ordering.clone(), narrow).with_preserve_partitioning(sort.preserve_partitioning()).with_fetch(Some(k)));
@@ -144,7 +160,7 @@ fn late(p: &Arc<dyn ExecutionPlan>, config: &Arc<ConfigOptions>) -> Result<Optio
     }
 
     // The scan the rows are read again by: every column and the row's place, no filter.
-    let mut wide: Vec<_> = (0..width).map(column).collect();
+    let mut wide: Vec<_> = (0..width).map(|i| column(of_scan(i))).collect();
     wide.push((row, ROW.into()));
     let Some(wide) = all.try_swapping_with_projection(&ProjectionExec::try_new(wide, all.clone())?)? else { return Ok(None) };
     Ok(Some(Arc::new(LateRowsExec { input: top, wide, take, properties: p.properties().clone(), keys: keys.len(), k })))
@@ -278,7 +294,7 @@ async fn read_again(kept: SendableRecordBatchStream, wide: Arc<dyn ExecutionPlan
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+    use datafusion::arrow::array::{ArrayRef, Int64Array, ListArray, StringArray};
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::arrow::util::pretty::pretty_format_batches;
     use datafusion::execution::object_store::ObjectStoreUrl;
@@ -292,6 +308,7 @@ mod tests {
     fn write(path: &std::path::Path, first: i64, rows: i64) -> Arc<Schema> {
         let mut fields = vec![Field::new("id", DataType::Int64, false), Field::new("k", DataType::Int64, true), Field::new("s", DataType::Utf8, false)];
         fields.extend((3..20).map(|c| Field::new(format!("c{c}"), if c % 2 == 0 { DataType::Int64 } else { DataType::Utf8 }, true)));
+        fields.push(Field::new_list("l", Field::new_list_field(DataType::Int64, true), true)); // (`[k, id]`)
         let schema = Arc::new(Schema::new(fields));
         let props = WriterProperties::builder().set_max_row_group_row_count(Some(rows as usize / 2)).set_data_page_row_count_limit(50).set_write_batch_size(50).build();
         let mut w = ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema.clone(), Some(props)).unwrap();
@@ -307,6 +324,7 @@ mod tests {
                 _ => Arc::new(StringArray::from_iter(ids.iter().map(|i| (i % 7 != 0).then(|| format!("{c}-{i}"))))),
             });
         }
+        columns.push(Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(ids.iter().map(|i| Some([(i % 11 != 3).then_some(i * 7919 % 50), Some(*i)])))));
         w.write(&RecordBatch::try_new(schema.clone(), columns).unwrap()).unwrap();
         w.close().unwrap();
         schema
@@ -348,6 +366,11 @@ mod tests {
             ("SELECT id, c5, c18 FROM (SELECT * FROM t ORDER BY c3 LIMIT 4) ORDER BY id", false), // (its scan reads 4 columns)
             ("SELECT id, k FROM t ORDER BY k, id LIMIT 3", false),
             ("SELECT * FROM t ORDER BY k, id LIMIT 101", false),
+            // (a filter the reader refuses, a list's element: alone, beside one it takes, of columns the answer hasn't)
+            ("SELECT * FROM t WHERE l[1] > 30 ORDER BY id DESC LIMIT 10", true),
+            ("SELECT * FROM t WHERE l[1] > 30 AND s LIKE '%7%' ORDER BY k + id, id LIMIT 10", true),
+            ("SELECT * EXCLUDE (l, id) FROM t WHERE l[1] > 30 OR id = 3 ORDER BY s DESC, c3 LIMIT 10", true),
+            ("SELECT * FROM t WHERE l[1] < 0 ORDER BY id LIMIT 10", true),
         ] {
             let plan = shown(&late, &format!("EXPLAIN {sql}")).await?;
             assert_eq!(plan.contains("LateRowsExec"), read_late, "{sql}: {plan}");

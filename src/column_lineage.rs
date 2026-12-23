@@ -226,13 +226,14 @@ impl<'a> Around<'a> {
 }
 
 /// A plan's table as the lake names it, when it is in the session's own catalog (this lake). One read as it was (`t AT (…)`)
-/// is that table, whose columns' tags are today's.
+/// is that table, whose columns' tags are today's. Files read as a table (`ext:…`) are none of the lake's: they hold no tag to
+/// follow, and a table loaded from a new file each hour would list every one of them.
 fn local(r: &TableReference, catalog: &CatalogOptions) -> Option<String> {
     if let Some(then) = past(r) {
         return if then.query.is_some() { None } else { local(&TableReference::from(then.table.as_str()), catalog) };
     }
     let r = r.clone().resolve(&catalog.default_catalog, &catalog.default_schema);
-    (r.catalog.as_ref() == catalog.default_catalog.as_str()).then(|| crate::text::join(&r.schema, &r.table))
+    (r.catalog.as_ref() == catalog.default_catalog.as_str() && !crate::ext_names::is(&r.table)).then(|| crate::text::join(&r.schema, &r.table))
 }
 
 /// What a plan's table says of the past read it stands for, when it is one.
@@ -595,6 +596,7 @@ mod tests {
             let ctx = datafusion::prelude::SessionContext::new();
             ctx.sql("CREATE TABLE people (id BIGINT, email TEXT, name TEXT)").await.unwrap();
             ctx.sql("CREATE TABLE orders (id BIGINT, person BIGINT, amount DOUBLE)").await.unwrap();
+            ctx.sql("CREATE TABLE \"ext:abc\" (id BIGINT, email TEXT)").await.unwrap();
             ctx.sql("CREATE VIEW keyed AS SELECT id, name AS email, email AS name FROM people").await.unwrap(); // (a table that answers a plan)
             let df = ctx.sql(sql).await.unwrap();
             let names = df.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
@@ -658,5 +660,7 @@ mod tests {
         assert_eq!(got, [("contact".to_string(), vec!["people.email".to_string(), "people.name".to_string()])], "a union's column, from each side's");
         let got = origins_of("SELECT * FROM people WHERE id IN (SELECT person FROM orders)");
         assert_eq!(got.iter().map(|(_, s)| s.len()).collect::<Vec<_>>(), [1, 1, 1], "a filter's subquery feeds no column");
+        let got = origins_of("SELECT f.id, coalesce(f.email, p.email) AS mail FROM \"ext:abc\" f LEFT JOIN people p ON p.id = f.id");
+        assert_eq!(got, [("id".to_string(), vec![]), ("mail".into(), vec!["people.email".into()])], "a file is no table of the lake's");
     }
 }
