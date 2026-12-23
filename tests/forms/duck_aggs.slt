@@ -293,7 +293,8 @@ SELECT avg(tz) = TIMESTAMPTZ '2020-01-01 00:00:00.000001+00' FROM (VALUES (TIMES
 ----
 true
 
-# the same on a table's rows: a GROUP BY (a group of NULLs is NULL), a window whose frame slides, and a materialized view refused
+# the same on a table's rows: a GROUP BY (a group of NULLs is NULL), a window whose frame slides, and a materialized view,
+# whose query runs whole (an average is kept in parts of numbers alone)
 statement ok
 CREATE TABLE stamps (id INT, g TEXT, t TIMESTAMP, d DATE, tm TIME)
 
@@ -326,11 +327,17 @@ SELECT i, avg(t) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = CA
 2 true
 3 true
 
-statement error kept in parts of numbers alone
+statement ok
 CREATE MATERIALIZED VIEW stamp_means AS SELECT g, avg(t) AS a, count(*) AS n FROM stamps GROUP BY g
 
+query TBI rowsort
+SELECT g, a = TIMESTAMP '1960-01-01 00:00:00.000002', n FROM stamp_means WHERE g IN ('a', 'c')
+----
+a true 3
+c NULL 2
+
 statement ok
-DROP TABLE stamps
+DROP TABLE stamps CASCADE
 
 # DuckDB's histogram(x, bins) (dialect_fns.rs): each bin counts the values above the one before it and at or under it; the
 # values past the last bin count under the greatest value of the type; a bin list is cast to x's type, 1.5 an INTEGER's 2

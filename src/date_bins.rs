@@ -6,7 +6,7 @@ use datafusion::arrow::array::{ArrayRef, AsArray, PrimitiveArray};
 use datafusion::arrow::datatypes::{DataType, IntervalDayTimeType, IntervalMonthDayNanoType, IntervalUnit, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
-use datafusion::logical_expr::{ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, TIMEZONE_WILDCARD};
+use datafusion::logical_expr::{ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature};
 use datafusion::prelude::SessionContext;
 use pondra_base::columnar;
 use std::sync::Arc;
@@ -20,17 +20,14 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(ScalarUDF::new_from_impl(DateBin { inner, signature }));
 }
 
-/// DataFusion's signature of `date_bin`, and an origin of microseconds beside a time of microseconds: DataFusion casts every
-/// origin to nanoseconds, which one before 1677 or after 2262 doesn't fit.
+/// DataFusion's signature of `date_bin`, and one of its own for a time and an origin of microseconds (`coerce_types`): DataFusion
+/// casts every origin, and a TIMESTAMPTZ's time, to nanoseconds, which one before 1677 or after 2262 doesn't fit.
 fn with_micros(signature: &Signature) -> Signature {
-    let micros = |zone: Option<&str>| DataType::Timestamp(TimeUnit::Microsecond, zone.map(Arc::from));
-    let of = |zone| TypeSignature::Exact(vec![DataType::Interval(IntervalUnit::MonthDayNano), micros(zone), micros(zone)]);
-    let ours = vec![of(None), of(Some(TIMEZONE_WILDCARD))];
     let all = match signature.type_signature.clone() {
-        TypeSignature::OneOf(all) => all.into_iter().chain(ours).collect(), // (last: a call of other types is coerced as it was)
-        it => std::iter::once(it).chain(ours).collect(),
+        TypeSignature::OneOf(all) => all,
+        it => vec![it],
     };
-    Signature::one_of(all, signature.volatility)
+    Signature::one_of(all.into_iter().chain([TypeSignature::UserDefined]).collect(), signature.volatility)
 }
 
 /// `args` with an origin of microseconds as the nanoseconds DataFusion's `date_bin` takes.
@@ -53,6 +50,14 @@ struct DateBin {
 impl ScalarUDFImpl for DateBin {
     fn name(&self) -> &str { self.inner.name() }
     fn signature(&self) -> &Signature { &self.signature }
+    /// A stride with a time of microseconds, and an origin of the same type or none, stay as they are. Any other call is not
+    /// this signature's: DataFusion's read it.
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [DataType::Interval(IntervalUnit::MonthDayNano), DataType::Timestamp(TimeUnit::Microsecond, _), origin @ ..] if origin.iter().all(|o| *o == types[1]) => Ok(types.to_vec()),
+            _ => datafusion::common::plan_err!("not a time and an origin of microseconds"),
+        }
+    }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
     fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> { self.inner.output_ordering(inputs) }
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }

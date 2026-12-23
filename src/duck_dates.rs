@@ -803,11 +803,11 @@ mod tests {
     #[tokio::test]
     async fn a_part_whose_unit_is_a_column_is_answered_for_its_own_unit() {
         // (Postgres 16: the week of 2021-08-15 is the 32nd, its seconds keep their half, and a NULL unit is a NULL)
-        assert_eq!(row("SELECT date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') = 32 FROM (VALUES ('week')) AS t(u)").await.unwrap(), ["true"]);
-        assert_eq!(row("SELECT date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') = 30.5 FROM (VALUES ('second')) AS t(u)").await.unwrap(), ["true"]);
-        assert_eq!(row("SELECT date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') = 30500 FROM (VALUES ('milliseconds')) AS t(u)").await.unwrap(), ["true"]);
-        assert_eq!(row("SELECT date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') IS NULL FROM (VALUES (CAST(NULL AS VARCHAR))) AS t(u)").await.unwrap(), ["true"]);
-        assert_eq!(row("SELECT date_part(u, INTERVAL '3 years 4 months') = 3 FROM (VALUES ('year')) AS t(u)").await.unwrap(), ["true"]);
-        assert_eq!(row("SELECT arrow_typeof(date_part(u, DATE '2021-08-15')) FROM (VALUES ('year')) AS t(u)").await.unwrap(), ["Float64"]);
+        assert_eq!(row("SELECT pondra_date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') = 32 FROM (VALUES ('week')) AS t(u)").await.unwrap(), ["true"]);
+        assert_eq!(row("SELECT pondra_date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') = 30.5 FROM (VALUES ('second')) AS t(u)").await.unwrap(), ["true"]);
+        assert_eq!(row("SELECT pondra_date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') = 30500 FROM (VALUES ('milliseconds')) AS t(u)").await.unwrap(), ["true"]);
+        assert_eq!(row("SELECT pondra_date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') IS NULL FROM (VALUES (CAST(NULL AS VARCHAR))) AS t(u)").await.unwrap(), ["true"]);
+        assert_eq!(row("SELECT pondra_date_part(u, INTERVAL '3 years 4 months') = 3 FROM (VALUES ('year')) AS t(u)").await.unwrap(), ["true"]);
+        assert_eq!(row("SELECT arrow_typeof(pondra_date_part(u, DATE '2021-08-15')) FROM (VALUES ('year')) AS t(u)").await.unwrap(), ["Float64"]);
     }
 }

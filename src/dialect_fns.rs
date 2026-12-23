@@ -306,7 +306,6 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (a unit that is no literal, a column or an expression, is `pondra_date_part`: a DOUBLE whatever the unit, as `Seconds`
         // answers each text of it)
         ("date_part", 2) if string(a[0]).is_none() && !matches!(a[0], Expr::Array(_)) => format!("pondra_date_part({}, {})", t[0], t[1]),
-        ("datepart", 2) if string(a[0]).is_none() && matches!(part_word(a[0], name), Ok(None)) => format!("pondra_date_part({}, {})", t[0], t[1]),
         ("date_trunc" | "datetrunc", 2) if is_null(a[0]) => "CAST(NULL AS TIMESTAMP(6))".into(),
         // (Postgres's zone: the moment is a TIMESTAMPTZ and cut by the zone's local time. The guard keeps the written CAST from
         // matching this arm again, as the text a rewrite writes is read again where its nodes are)
@@ -316,7 +315,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("date_diff" | "datediff" | "date_sub" | "datesub", 3) if is_null(a[0]) => "CAST(NULL AS BIGINT)".into(),
         // (SQL Server's, the part a bare word; `datepart('month', d)` is Pondra's own)
         ("datepart", 2) => match word(a[0]).as_deref() {
-            None => return Ok(None),
+            None if string(a[0]).is_some() => return Ok(None),
+            None => format!("pondra_date_part({}, {})", t[0], t[1]),
             Some("weekday" | "dw") => format!("CAST(date_part('dow', {}) + 1 AS INT)", t[1]), // (1 is Sunday, as SQL Server's default)
             Some("dayofyear" | "dy") => format!("CAST(date_part('doy', {}) AS INT)", t[1]),
             Some("isowk" | "isoww" | "iso_week") => format!("CAST(date_part('week', {}) AS INT)", t[1]),
@@ -327,7 +327,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 Some("millisecond") => format!("CAST(CAST(date_part('millisecond', {}) AS BIGINT) % 1000 AS INT)", t[1]),
                 Some("microsecond") => format!("CAST(CAST(date_part('microsecond', {}) AS BIGINT) % 1000000 AS INT)", t[1]),
                 Some(p) => format!("CAST(date_part('{p}', {}) AS INT)", t[1]),
-                None => return Ok(None),
+                None => format!("pondra_date_part({}, {})", t[0], t[1]), // (no part: a column)
             },
         },
         ("curdate", 0) => "current_date".into(),
@@ -2274,9 +2274,9 @@ mod tests {
     /// value; a value that is NaN is in the first bin; no value at all is NULL.
     #[tokio::test]
     async fn histogram_counts_each_bin_and_the_values_past_them() {
-        // (DuckDB 2.0: {1=2, 2=1, 5=2, 2147483647=1})
+        // (DuckDB 2.0: {1=2, 2=1, 5=2, 2147483647=1}; the VALUES' plain numbers are BIGINTs here)
         let ints = "FROM (VALUES (CAST(0 AS INTEGER)), (1), (2), (3), (5), (6)) t(x)";
-        assert_eq!(first_text(&format!("SELECT map_keys(histogram(x, [1, 2, 5])) {ints}")).await, "[1, 2, 5, 2147483647]");
+        assert_eq!(first_text(&format!("SELECT map_keys(histogram(x, [1, 2, 5])) {ints}")).await, "[1, 2, 5, 9223372036854775807]");
         assert_eq!(first_text(&format!("SELECT map_values(histogram(x, [1, 2, 5])) {ints}")).await, "[2, 1, 2, 1]");
         // (DuckDB: {2=3, 5=2, 2147483647=1}: 1.5 is 2 for an INTEGER, and the repeat of 2 goes)
         assert_eq!(first_text(&format!("SELECT map_values(histogram(x, [1.5, 2, 5])) {ints}")).await, "[3, 2, 1]");

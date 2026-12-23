@@ -183,8 +183,8 @@ fn form(e: &mut ast::Expr) -> bool {
     let (number, from, to) = match e {
         ast::Expr::Ceil { expr, .. } | ast::Expr::Floor { expr, .. } => (Some(expr), None, None),
         ast::Expr::Overlay { overlay_from, overlay_for, .. } => (None, Some(overlay_from), overlay_for.as_mut()),
-        ast::Expr::Substring { substring_from: from, substring_for: Some(to), .. } => {
-            if quoted(to).is_some() && from.as_deref().is_some_and(|f| quoted(f).is_some()) {
+        ast::Expr::Substring { substring_from: from, substring_for: Some(to), shorthand, .. } => {
+            if !*shorthand && quoted(to).is_some() && from.as_deref().is_some_and(|f| quoted(f).is_some()) {
                 return false;
             }
             (None, from.as_mut(), Some(to))

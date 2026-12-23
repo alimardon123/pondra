@@ -13,7 +13,7 @@
 //! A materialized view's `avg` is finished from the sum and the count it keeps (`finish.rs`), by
 //! `pondra_avg_of(sum, count)`, which divides them the same way, so the view and the query agree.
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, IntervalMonthDayNanoArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+    Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, IntervalMonthDayNanoArray, Time64NanosecondArray, TimestampMicrosecondArray,
 };
 use datafusion::arrow::compute::{cast, cast_with_options, sum, CastOptions};
 use datafusion::arrow::datatypes::{
@@ -111,13 +111,13 @@ fn of_intervals(input: Option<&DataType>) -> Option<&'static AggregateUDF> {
 fn over_intervals(args: &AccumulatorArgs) -> Option<&'static AggregateUDF> { of_intervals(args.expr_fields.first().map(|f| f.data_type())) }
 
 /// The type of an average of a date, a timestamp or a time, as DuckDB has it: a TIMESTAMP(6) of a DATE or a TIMESTAMP, the
-/// same zone's TIMESTAMP of a TIMESTAMPTZ, a TIME(6) of a TIME. The values are summed as microseconds (`micros_of`). None for
+/// same zone's TIMESTAMP of a TIMESTAMPTZ, a TIME of a TIME, kept as a column keeps it. The values are summed as microseconds (`micros_of`). None for
 /// any other type.
 pub(crate) fn moment_type(input: &DataType) -> Option<DataType> {
     match input {
         DataType::Timestamp(_, zone) => Some(DataType::Timestamp(TimeUnit::Microsecond, zone.clone())),
         DataType::Date32 | DataType::Date64 => Some(DataType::Timestamp(TimeUnit::Microsecond, None)),
-        DataType::Time32(_) | DataType::Time64(_) => Some(DataType::Time64(TimeUnit::Microsecond)),
+        DataType::Time32(_) | DataType::Time64(_) => Some(DataType::Time64(TimeUnit::Nanosecond)),
         _ => None,
     }
 }
@@ -129,6 +129,7 @@ fn moment_of(args: &AccumulatorArgs) -> Option<DataType> { args.expr_fields.firs
 /// that doesn't fit, so a timestamp past the range is an error and not a NULL.
 fn micros_of(values: &ArrayRef, ty: &DataType) -> Result<ArrayRef> {
     let safe = CastOptions { safe: false, ..Default::default() };
+    let ty = if matches!(ty, DataType::Time64(_)) { &DataType::Time64(TimeUnit::Microsecond) } else { ty };
     let micros = cast_with_options(values, ty, &safe)?;
     Ok(cast_with_options(&micros, &DataType::Int64, &safe)?)
 }
@@ -137,7 +138,7 @@ fn micros_of(values: &ArrayRef, ty: &DataType) -> Result<ArrayRef> {
 fn micros_array(micros: Vec<Option<i64>>, ty: &DataType) -> Result<ArrayRef> {
     Ok(match ty {
         DataType::Timestamp(_, zone) => Arc::new(TimestampMicrosecondArray::from(micros).with_timezone_opt(zone.clone())) as ArrayRef,
-        DataType::Time64(_) => Arc::new(Time64MicrosecondArray::from(micros)) as ArrayRef,
+        DataType::Time64(_) => Arc::new(micros.into_iter().map(|m| m.map(|m| m * 1_000)).collect::<Time64NanosecondArray>()) as ArrayRef,
         t => return exec_err!("an average of dates or times is not {t}"),
     })
 }
@@ -203,7 +204,7 @@ impl Accumulator for Moment {
         let mean = (self.n > 0).then(|| mean_of(self.sum, self.n));
         Ok(match &self.ty {
             DataType::Timestamp(_, zone) => ScalarValue::TimestampMicrosecond(mean, zone.clone()),
-            _ => ScalarValue::Time64Microsecond(mean),
+            _ => ScalarValue::Time64Nanosecond(mean.map(|m| m * 1_000)),
         })
     }
 

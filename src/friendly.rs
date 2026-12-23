@@ -4128,6 +4128,9 @@ fn whole_number(e: &Expr) -> bool {
 fn json_call(name: &str, doc: &Expr, path: &Expr, duck: bool) -> Result<String> {
     let as_json = name == "json_extract";
     let (fast, run) = if as_json { ("json_get_json", "pondra_json_at") } else { ("json_as_text", "pondra_json_at_text") };
+    if matches!(doc, Expr::Value(ValueWithSpan { value: Value::Null, .. })) {
+        return Ok("CAST(NULL AS TEXT)".into()); // (a bare NULL has no type of its own, which the reads want)
+    }
     let at = |p: &Expr| format!("{run}({}, {})", Printed(doc), Printed(p));
     let refused = || anyhow!("{name}(json, path): the path is a literal, such as '$.a.b'; json_get(json, key, …) takes expressions");
     match path {
