@@ -653,7 +653,8 @@ impl App {
     /// its ack (freshness.py). `leave`: a table being merged (`tier::being_merged`) is left to the next step where this one
     /// would let its merge go: not purged, and not folded where its folds shadow its older files or its purge is due (the
     /// paced `tiering` kind's). Without it (`tier_all`, the backlog kind) none is left out, and a merge it lets go goes
-    /// again. A backup tends its clones' pins instead (`backup::tend`). Returns the rows tiered, and how long the tiering
+    /// again. A table's tombstones are tiered with its rows (`tier_table`), so a step tiers `{t}$deleted` with `t` (or alone, past
+    /// `min_rows`). A backup tends its clones' pins instead (`backup::tend`). Returns the rows tiered, and how long the tiering
     /// and purges took and then the publish, for the slow lines.
     async fn tier_step(&self, min_rows: u64, leave: bool, failed: &mut Vec<String>) -> anyhow::Result<(u64, Duration, Duration)> {
         if crate::backup::frozen(&self.lake) {
@@ -675,14 +676,7 @@ impl App {
             let tables = self.tables.lock().await;
             // Up to 4 tables at once: on object storage each round is a few storage round trips, so
             // tables side by side finish in the time of one (memory stays bounded: ≤4M rows a job).
-            let mut busy: Vec<String> = backlog.iter().filter(|(t, rows)| **rows >= min_rows && tables.contains_key(*t)).map(|(t, _)| t.clone()).collect();
-            // (a table's tombstones go with it: its purge needs them tiered, whatever `min_rows`)
-            for t in busy.clone() {
-                let d = crate::sys::deleted(&t);
-                if backlog.get(&d).is_some_and(|rows| *rows > 0) && tables.contains_key(&d) && !busy.contains(&d) {
-                    busy.push(d);
-                }
-            }
+            let busy: Vec<String> = backlog.iter().filter(|(t, rows)| **rows >= min_rows && tables.contains_key(*t)).map(|(t, _)| t.clone()).collect();
             // (tables whose changed rows may wait in files: `tier::purge` says whether it's time. Those whose tombstones were
             // tiered since their last purge, or are this round; one whose purges settle (`tier::Brief::settles`), or whose
             // purged tombstones' files are past its retention while it has some (`kept_until`). Not every changed table every
@@ -690,7 +684,7 @@ impl App {
             let now = crate::log::now_ms();
             let due = |t: &str, b: &crate::tier::Brief| {
                 let d = tables.get(&crate::sys::deleted(t));
-                busy.contains(&crate::sys::deleted(t))
+                busy.iter().any(|x| x == t) || busy.contains(&crate::sys::deleted(t)) // (its tombstones are tiered this step: with it, `tier_table`)
                     || d.is_some_and(|d| b.purged < d.tiered)
                     || b.settles.is_some_and(|at| now >= at + self.retain_ms)
                     || b.kept_until.is_some_and(|at| now >= at) && d.is_some_and(|d| d.inline + d.sealed > 0)
@@ -699,6 +693,8 @@ impl App {
             // (`leave`: a table being merged is left out where this step would let its merge go: its fold where its folds
             // shadow its older files or its purge is due, and its purge always, here, unless its fold is this step's)
             let busy: Vec<String> = busy.into_iter().filter(|t| !(leave && being.contains(t) && (tables.get(t).is_some_and(|b| b.shadows) || due_now.contains(t)))).collect();
+            // (a table's tombstones are tiered with it (`tier_table`): its `{t}$deleted` in the step is left out, so it isn't folded twice at once)
+            let busy: Vec<String> = busy.iter().filter(|d| !d.strip_suffix("$deleted").is_some_and(|t| busy.iter().any(|x| x == t))).cloned().collect();
             let changed: Vec<String> = due_now.into_iter().filter(|t| !being.contains(t) || (!leave && busy.contains(t))).collect();
             (busy, changed)
         };
