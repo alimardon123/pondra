@@ -3462,7 +3462,15 @@ impl Lake {
         }
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
         let bytes: Bytes = bytes.into(); // (a `Vec` or `Bytes` as it is: a page's 232 MB file was held twice while it was put)
-        self.store.put_opts(&self.user_file(path).await, bytes.clone().into(), opts).await?;
+        let at = self.user_file(path).await;
+        let put = self.store.put_opts(&at, bytes.clone().into(), opts).await;
+        // (a user's file whose create landed, its answer lost: the same bytes there are this save, not another's)
+        if let Err(object_store::Error::AlreadyExists { .. }) = put {
+            if replaceable(path) && self.landed(&at, &bytes).await.is_some() {
+                return Ok(());
+            }
+        }
+        put?;
         if let (Some(disk), false) = (&self.disk, published(path) || replaceable(path)) {
             disk.put(path, &bytes); // what a node writes, it keeps
         }
@@ -3530,6 +3538,17 @@ impl Lake {
         Ok((r.bytes().await?, v))
     }
 
+    /// The version of `at` if it holds `bytes` now: a save whose answer was lost (a 5xx) finds its own text there. One `get`,
+    /// its size compared before its body is read.
+    async fn landed(&self, at: &Path, bytes: &Bytes) -> Option<String> {
+        let r = self.store.get(at).await.ok()?;
+        if r.meta.size != bytes.len() as u64 {
+            return None;
+        }
+        let v = version_of(&r.meta);
+        (r.bytes().await.ok()? == *bytes).then_some(v)
+    }
+
     /// Replace a user's file (`files/`) that is still the version `expect` (ADR-034): a newer
     /// one, saved meanwhile, is refused (`Changed`), so two editors never overwrite each other
     /// blind. Where the store can, the check and the write are one request (a conditional put).
@@ -3554,7 +3573,8 @@ impl Lake {
         let update = PutMode::Update(object_store::UpdateVersion { e_tag: m.e_tag.clone(), version: m.version.clone() });
         let put = match self.store.put_opts(&at, bytes.clone().into(), opts(update)).await {
             Ok(r) => r,
-            Err(object_store::Error::Precondition { .. }) => return Err(Changed.into()),
+            // (the answer lost on this very save, which landed: its text there is this save's version; other text is a change)
+            Err(object_store::Error::Precondition { .. }) => return self.landed(&at, &bytes).await.ok_or_else(|| Changed.into()),
             Err(object_store::Error::NotImplemented { .. } | object_store::Error::NotSupported { .. }) => {
                 self.store.put_opts(&at, bytes.into(), opts(PutMode::Overwrite)).await? // (a store with no conditional put: checked just above)
             }
@@ -6731,6 +6751,88 @@ pub(crate) mod tests {
         store.put_opts(&at, bytes(b"9"), PutOptions::default()).await?;
         assert_eq!(store.get(&at).await?.bytes().await?, Bytes::from_static(b"9"), "an overwrite is as it was");
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The answer a `LostAnswer` gives in place of the bucket's.
+    #[derive(Debug, Clone, Copy)]
+    enum Lost {
+        Precondition,
+        Exists,
+    }
+
+    /// A store that answers the next put to a user's file (`files/`) once it is armed, as a lost answer would: after it lands
+    /// (`land`), or without writing, as a file another writer saved would have it.
+    #[derive(Debug)]
+    struct LostAnswer {
+        inner: Store,
+        arm: std::sync::Mutex<Option<(Lost, bool)>>,
+    }
+
+    impl std::fmt::Display for LostAnswer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} (answers lost)", self.inner) }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for LostAnswer {
+        async fn put_opts(&self, at: &Path, body: object_store::PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
+            let armed = if at.to_string().starts_with("files/") { self.arm.lock().unwrap().take() } else { None };
+            let Some((answer, land)) = armed else { return self.inner.put_opts(at, body, opts).await };
+            if land {
+                self.inner.put_opts(at, body, opts).await?;
+            }
+            let source: Box<dyn std::error::Error + Send + Sync> = "its answer was lost".into();
+            let path = at.to_string();
+            Err(match answer {
+                Lost::Precondition => object_store::Error::Precondition { path, source },
+                Lost::Exists => object_store::Error::AlreadyExists { path, source },
+            })
+        }
+        async fn put_multipart_opts(&self, at: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> { self.inner.put_multipart_opts(at, opts).await }
+        async fn get_opts(&self, at: &Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> { self.inner.get_opts(at, opts).await }
+        fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store::Result<Path>>) -> futures::stream::BoxStream<'static, object_store::Result<Path>> { self.inner.delete_stream(at) }
+        fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> { self.inner.list(prefix) }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> { self.inner.list_with_delimiter(prefix).await }
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: object_store::CopyOptions) -> object_store::Result<()> { self.inner.copy_opts(from, to, opts).await }
+    }
+
+    /// A save whose answer was lost (a 5xx after the bucket took it) is answered as the save it was: `replace` gives its own
+    /// version when its bytes are there and `Changed` when another's are (`landed`); `put` of a user's file is Ok on its own
+    /// bytes and refused on another's; a `data/` object's create over the same bytes is still refused.
+    #[tokio::test]
+    async fn a_lost_answer_to_a_save_is_answered_as_that_save() -> Result<()> {
+        let url = format!("memory://lost-{}", uuid::Uuid::new_v4().simple());
+        let lost = Arc::new(LostAnswer { inner: crate::memory_lake::store(&url), arm: std::sync::Mutex::new(None) });
+        crate::memory_lake::give(&url, lost.clone());
+        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        let arm = |answer: Option<(Lost, bool)>| *lost.arm.lock().unwrap() = answer;
+        let changed = |r: Result<String>| r.err().is_some_and(|e| e.downcast_ref::<Changed>().is_some());
+
+        lake.put("files/a.txt", "one").await?;
+        let (_, one) = lake.file("files/a.txt").await?;
+        arm(Some((Lost::Precondition, true)));
+        let two = lake.replace("files/a.txt", "two", &one).await?;
+        assert_eq!(two, lake.version("files/a.txt").await?, "a replace that landed, answer lost: the version it wrote");
+        assert_eq!(lake.file("files/a.txt").await?.0, Bytes::from_static(b"two"));
+
+        let theirs = lake.replace("files/a.txt", "other", &two).await?;
+        arm(Some((Lost::Precondition, false)));
+        assert!(changed(lake.replace("files/a.txt", "mine", &theirs).await), "a replace answered as lost over another writer's bytes: a change");
+        assert_eq!(lake.file("files/a.txt").await?.0, Bytes::from_static(b"other"), "and nothing was written");
+
+        arm(Some((Lost::Exists, true)));
+        lake.put("files/b.txt", "new").await?;
+        assert_eq!(lake.file("files/b.txt").await?.0, Bytes::from_static(b"new"), "a create that landed, answer lost: Ok");
+
+        arm(Some((Lost::Exists, false)));
+        assert!(lake.put("files/a.txt", "mine").await.is_err(), "a create answered as lost over another writer's bytes: refused");
+        assert_eq!(lake.file("files/a.txt").await?.0, Bytes::from_static(b"other"));
+
+        lake.put("data/x", "same").await?;
+        arm(Some((Lost::Exists, true)));
+        assert!(lake.put("data/x", "same").await.is_err(), "a data object is written once, its own bytes or not");
+        arm(None);
+        crate::memory_lake::forget_memory(&url);
         Ok(())
     }
 

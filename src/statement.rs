@@ -72,7 +72,7 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
 /// Postgres door's: 3c-2); the Postgres door's COPY and Flight's EndTransaction call `durably`.
 /// (12-02 audit H4: the Postgres door answered its writes, COMMIT and COPY without it, so two nodes lost could lose one.)
 async fn acked(app: &App, sql: &str, job: Option<&str>) -> Result<()> {
-    if crate::set::durable() && (is_write(sql) || crate::set::executed(sql).is_some_and(|run| is_write(&run))) {
+    if crate::set::durable() && writes(sql) {
         durably(app, job).await?;
     }
     Ok(())
@@ -907,6 +907,12 @@ pub(crate) async fn described_here(app: &App, read: &str, scope: &crate::rights:
 /// is called a read.)
 pub(crate) fn is_write(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| crate::seq::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some()))
+}
+
+/// `is_write`, or an EXECUTE of a statement this session prepared that is one (`set::executed`, which reads one statement, so
+/// each is asked by itself).
+pub(crate) fn writes(sql: &str) -> bool {
+    routines::split(sql).iter().any(|one| is_write(one) || crate::set::executed(one).is_some_and(|run| is_write(&run)))
 }
 
 /// Does `sql` move a sequence (`nextval`, `setval`: `seq::calls`)? Such a query is a write (`is_write`): a read door that
@@ -1993,6 +1999,24 @@ mod tests {
         assert!(crate::codes::words(&alter).contains("a token is never changed"), "{alter:#}");
         assert!(super::refused("INSERT INTO t VALUES (1)").is_none());
         assert!(super::is_write("INSERT INTO t VALUES (1)"));
+    }
+
+    /// `writes` asks each statement of a text, so an EXECUTE of a prepared write is a write wherever it stands in the text
+    /// (`EXECUTE p(1); SELECT 1` was missed when `set::executed` read only the last statement), and a text of queries and
+    /// settings stays none. A name the session didn't prepare is no write.
+    #[tokio::test] // (a session's end is a task's)
+    async fn an_execute_of_a_prepared_write_is_a_write_wherever_it_stands() {
+        let (s, at) = ("stmt-writes".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+            crate::temp::with(&s, false, |x| Ok(x.prepared.insert("put".into(), "PREPARE put AS INSERT INTO t VALUES ($1)".into()))).unwrap();
+            assert!(super::writes("EXECUTE put(1)"));
+            assert!(super::writes("EXECUTE put(1); SELECT 1"), "the EXECUTE first");
+            assert!(super::writes("SELECT 1; EXEC put(1)"), "EXEC is an EXECUTE too");
+            assert!(!super::writes("EXECUTE other(1); SELECT 1"), "not prepared");
+            assert!(!super::writes("SET x = 1; SELECT 1"));
+        });
+        at.end(&s);
+        assert!(!super::writes("EXECUTE put(1)"), "no session, nothing it runs");
     }
 
     #[test]

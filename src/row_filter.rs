@@ -153,7 +153,7 @@ fn parsed(text: &str) -> Result<Expr> {
     let said = |e: &dyn std::fmt::Display| coded("42601", format!("a filter on rows is one SQL condition: {e}"));
     let mut p = Parser::new(&dialect).try_with_sql(text).map_err(|e| said(&e))?;
     let mut e = crate::parsed::next_expression(&mut p).map_err(|e| said(&e))?;
-    ensure!(matches!(p.peek_token().token, Token::EOF), said(&format!("{text} goes on past {e}")));
+    ensure!(matches!(p.peek_token().token, Token::EOF), said(&format!("{text} goes on past {}", crate::text::print(&e))));
     let lower = |i: &mut Ident| {
         if i.quote_style.is_none() {
             i.value = i.value.to_lowercase();
