@@ -113,8 +113,8 @@ impl Top {
             true => (None, added),
             false => {
                 let keys = RowConverter::new(self.by.iter().map(|c| Ok(SortField::new(schema.field_with_name(c)?.data_type().clone()))).collect::<Result<Vec<_>>>()?)?;
-                // (one key as the view's query makes them, -0.0 as 0.0: `order_keys::one_spelling`)
-                let at = |b: &RecordBatch| -> Result<Rows> { Ok(keys.convert_columns(&self.by.iter().map(|c| Ok(crate::order_keys::one_spelling(b.column(schema.index_of(c)?))?)).collect::<Result<Vec<ArrayRef>>>()?)?) };
+                // (one key as the view's query makes them, -0.0 as 0.0, a jsonb's zeros cut: `sql_order::one_spelling` by the column's field)
+                let at = |b: &RecordBatch| -> Result<Rows> { Ok(keys.convert_columns(&self.by.iter().map(|c| Ok(spelled(schema, b, c)?)).collect::<Result<Vec<ArrayRef>>>()?)?) };
                 let (k, a) = (at(&kept)?, at(&added)?);
                 let held: HashSet<&[u8]> = (0..kept.num_rows()).map(|i| k.row(i).data()).collect();
                 let old: BooleanArray = (0..added.num_rows()).map(|i| Some(held.contains(a.row(i).data()))).collect();
@@ -132,16 +132,17 @@ impl Top {
     /// Each key's first n rows of `rows`, their rank column (if shown) counted again. Newest first by commit: each key's
     /// first row as `rows` has them (`rows` put them newest first).
     fn first(&self, schema: &SchemaRef, rows: &RecordBatch) -> Result<RecordBatch> {
-        // (the key and order columns with -0.0 as 0.0, as the query sorts them (`pondra_zero_key`): the rows taken keep theirs)
+        // (the key and order columns with -0.0 as 0.0, as the query sorts them (`pondra_zero_key`): the rows taken keep theirs; a
+        // key's columns as `=` has them, a jsonb's zeros cut: `spelled`)
         let col = |c: &str| -> Result<ArrayRef> { Ok(crate::order_keys::zeroed(rows.column(schema.index_of(c)?))) };
         if self.commit.is_some() {
             let keys = RowConverter::new(self.by.iter().map(|c| Ok(SortField::new(schema.field_with_name(c)?.data_type().clone()))).collect::<Result<Vec<_>>>()?)?;
-            let k = keys.convert_columns(&self.by.iter().map(|c| col(c)).collect::<Result<Vec<_>>>()?)?;
+            let k = keys.convert_columns(&self.by.iter().map(|c| spelled(schema, rows, c)).collect::<Result<Vec<_>>>()?)?;
             let mut seen = HashSet::new();
             let keep: Vec<u32> = (0..rows.num_rows()).filter(|&i| seen.insert(k.row(i).data().to_vec())).map(|i| i as u32).collect();
             return Ok(take_record_batch(rows, &UInt32Array::from(keep))?);
         }
-        let mut sort: Vec<SortColumn> = self.by.iter().map(|c| Ok(SortColumn { values: col(c)?, options: None })).collect::<Result<_>>()?;
+        let mut sort: Vec<SortColumn> = self.by.iter().map(|c| Ok(SortColumn { values: spelled(schema, rows, c)?, options: None })).collect::<Result<_>>()?;
         sort.extend(self.order.iter().map(|(c, o)| Ok(SortColumn { values: col(c)?, options: Some(*o) })).collect::<Result<Vec<_>>>()?);
         let sorted = lexsort_to_indices(&sort, None)?;
         // (the key and order columns in that order; the rows themselves are taken once, the kept ones only)
@@ -205,6 +206,13 @@ impl Top {
         };
         format!("{of} {rows} kept from the change (an added row goes in only ahead of {ord} {nth})")
     }
+}
+
+/// Column `c` of `b` (whose columns are `schema`'s), each value in the one spelling its `=` shares, by the column's field
+/// (`sql_order::one_spelling`): a key's jsonb compares by value.
+fn spelled(schema: &SchemaRef, b: &RecordBatch, c: &str) -> Result<ArrayRef> {
+    let i = schema.index_of(c)?;
+    Ok(crate::sql_order::one_spelling(schema.field(i), b.column(i))?)
 }
 
 /// `ORDER BY … LIMIT n` (no OFFSET) under the view's projections and aliases, over rows read row by row.

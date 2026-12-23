@@ -131,6 +131,13 @@ fn chosen(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }))
 }
 
+/// A jsonb key's text as the column stores it (`rules::typed::as_held`): `v` as jsonb writes it, its numbers' last zeros cut.
+/// A text that is no JSON is kept as it is, as a uuid's is.
+pub(crate) fn key_text(v: &str) -> Result<String> {
+    let Ok(written) = jsonb_text(v) else { return Ok(v.to_string()) };
+    Ok(same(&written)?.into_owned())
+}
+
 /// `pondra_jsonb_key` and `pondra_jsonb_same` (the module's doc).
 pub fn functions() -> [ScalarUDF; 2] {
     [("pondra_jsonb_key", true), ("pondra_jsonb_same", false)].map(|(name, orders)| ScalarUDF::new_from_impl(OfJsonb { name, orders, signature: Signature::any(1, Volatility::Immutable) }))
@@ -250,7 +257,7 @@ fn number_into(out: &mut Vec<u8>, n: &str) {
     }
 }
 
-fn sames(texts: &ArrayRef) -> Result<ArrayRef> { pointed(texts, same) }
+pub(crate) fn sames(texts: &ArrayRef) -> Result<ArrayRef> { pointed(texts, same) }
 
 /// Each of `texts` with a point in it as `read` has it, the others as they are.
 fn pointed(texts: &ArrayRef, read: fn(&str) -> Result<Cow<'_, str>>) -> Result<ArrayRef> {
@@ -267,7 +274,7 @@ fn pointed(texts: &ArrayRef, read: fn(&str) -> Result<Cow<'_, str>>) -> Result<A
     Ok(Arc::new(out.finish()))
 }
 
-fn same(text: &str) -> Result<Cow<'_, str>> {
+pub(crate) fn same(text: &str) -> Result<Cow<'_, str>> {
     let (mut node, mut out) = (parse(text)?, String::new());
     trimmed(&mut node);
     Ok(match write(&mut out, &node) {

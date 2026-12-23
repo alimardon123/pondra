@@ -710,8 +710,12 @@ fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
 /// conflict): what DO NOTHING keeps of rows that give a key twice (`merge`).
 fn first_of_each(rows: &RecordBatch, on: &[String]) -> Result<RecordBatch> {
     use datafusion::arrow::row::{RowConverter, SortField};
-    // (each value as `=` has it, -0.0 as 0.0 and 24 hours as a day: `order_keys::one_spelling`; the rows kept keep their own)
-    let columns = on.iter().map(|c| Ok(crate::order_keys::one_spelling(rows.column_by_name(c).with_context(|| format!("no column {c}"))?)?)).collect::<Result<Vec<_>>>()?;
+    // (each value as `=` has it, -0.0 as 0.0 and 24 hours as a day, a jsonb's zeros cut: `sql_order::one_spelling` by the column's
+    // field; the rows kept keep their own)
+    let columns = on.iter().map(|c| {
+        let i = rows.schema().index_of(c).with_context(|| format!("no column {c}"))?;
+        Ok(crate::sql_order::one_spelling(rows.schema().field(i), rows.column(i))?)
+    }).collect::<Result<Vec<_>>>()?;
     let keys = RowConverter::new(columns.iter().map(|c| SortField::new(c.data_type().clone())).collect())?.convert_columns(&columns)?;
     let mut seen = std::collections::HashSet::new();
     let keep: BooleanArray = (0..rows.num_rows()).map(|i| Some(columns.iter().any(|c| c.is_null(i)) || seen.insert(keys.row(i)))).collect();

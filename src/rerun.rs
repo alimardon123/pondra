@@ -2892,7 +2892,7 @@ fn kept_diff(meta: &TableMeta, r: &Rerun, work: &Work, none: bool, read: &[Recor
     if none {
         return diff(meta, &r.keys, read, new);
     }
-    let (fresh, first) = t.kept(&meta.schema()?, read, added)?;
+    let (fresh, first) = t.kept(&meta.typed_schema()?, read, added)?; // (marked: a jsonb key compares by value; `diff` gives the plain schema back)
     let (old, new) = diff(meta, &r.keys, read, &[first])?;
     let mut columns = fresh.columns().to_vec();
     for f in &new.schema().fields()[columns.len()..] {
@@ -3721,7 +3721,8 @@ pub(crate) async fn moved_rows(lake: &Lake, table: &str, done: u64, now: u64, sc
     }
     let by: Vec<String> = meta.key.iter().map(|c| meta.name_of(c).to_string()).collect(); // (SQL's names, as the log's rows have them)
     let written = crate::query::tail(lake, table, done, Some(now), false).await?;
-    let keys = written.iter().filter(|b| b.num_rows() > 0).map(|b| Ok(b.project(&by.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect::<Result<Vec<_>>>()?;
+    // (marked as the table holds them: the keys' jsonb compare by value with the table's rows, as `typed_rows` marks them)
+    let keys = written.iter().filter(|b| b.num_rows() > 0).map(|b| meta.typed_rows(b.project(&by.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect::<Result<Vec<_>>>()?;
     if keys.is_empty() {
         return Ok(Moved { added: vec![], gone: vec![] });
     }
@@ -4057,7 +4058,8 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
     };
     // (one converter per pair, so the rows of old and new compare)
     // (a key as `=` has it, -0.0 as 0.0 and 24 hours as a day; the rest of a row is another where an interval is written another way)
-    let spelled = |i: usize, c: &ArrayRef| if at.contains(&i) && !keys.is_empty() { crate::order_keys::one_spelling(c) } else { Ok(crate::order_keys::zeroed(c)) };
+    let typed = meta.typed_schema()?; // (a jsonb key compares by value: its field is marked)
+    let spelled = |i: usize, c: &ArrayRef| if at.contains(&i) && !keys.is_empty() { crate::sql_order::one_spelling(typed.field(i), c) } else { Ok(crate::order_keys::zeroed(c)) };
     let pair = |cols: &[usize], new: &RecordBatch| -> Result<(datafusion::arrow::row::Rows, datafusion::arrow::row::Rows)> {
         let c = RowConverter::new(cols.iter().map(|&i| SortField::new(s.field(i).data_type().clone())).collect())?;
         let get = |b: &RecordBatch| cols.iter().map(|&i| spelled(i, b.column(i))).collect::<datafusion::common::Result<Vec<ArrayRef>>>();
@@ -4293,9 +4295,10 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
         let sys = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(&w.table)), "", Some(at), scope).await?;
         let then = sys.table(table_ref(&w.table)).await?.alias("__then")?;
         let on = |by: &[String], other: &str| -> Vec<Expr> { by.iter().map(|c| same(Expr::Column(Column::new(Some("__then"), c)), Expr::Column(Column::new(Some(other), c)))).collect() };
-        // (batches' columns `by`, by name: a write's batches may differ in their other columns)
+        // (batches' columns `by`, by name: a write's batches may differ in their other columns; marked as the table holds them, so a
+        // jsonb key matches the table's rows by value)
         let cols = |bs: &[RecordBatch], by: &[String]| -> Result<Vec<RecordBatch>> {
-            bs.iter().map(|b| Ok(b.project(&by.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect()
+            bs.iter().map(|b| w.meta.typed_rows(b.project(&by.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect()
         };
         // (an append table's old rows are its write's, matched by id; a keyed table's write is its upserts, rows of its keys
         // with `_deleted` set on a key it deleted: its old rows are its rows of those keys as of `at`, matched by key)
