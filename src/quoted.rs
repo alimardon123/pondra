@@ -168,6 +168,7 @@ struct Beside {
 
 impl ScalarUDFImpl for Beside {
     fn name(&self) -> &str { self.inner.name() }
+    fn aliases(&self) -> &[String] { self.inner.aliases() }
     fn signature(&self) -> &Signature { &self.signature }
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
