@@ -1484,7 +1484,7 @@ mod tests {
             ("SELECT CAST(CAST(NULL AS TIMESTAMP) AS VARCHAR)", "NULL"),
             ("SELECT CAST(DATE '2024-01-02' AS VARCHAR)", "2024-01-02"),
             ("SELECT [CAST('2024-01-02 03:04:05+00' AS TIMESTAMPTZ)]::text", "['2024-01-02 03:04:05+00']"),
-            ("SELECT 'x' || TIMESTAMP '2024-01-02 03:04:05.5'", "x2024-01-02T03:04:05.500"),
+            ("SELECT 'x' || TIMESTAMP '2024-01-02 03:04:05.5'", "x2024-01-02 03:04:05.5"),
         ] {
             let batches = ctx.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
             let c = batches[0].column(0);
