@@ -2364,6 +2364,9 @@ async fn a_program_that_opens_a_lake_and_reads_takes_no_term() {
         let to_answer = c.faults(0).trips(began).len();
         assert_eq!(ids_of(&read), vec![1], "seed {seed}: the read\n{}", c.met());
         tokio::time::sleep(Duration::from_secs(4).saturating_sub(began.elapsed())).await;
+        // (as a client's connection closes: it says that its session is over)
+        let ended = c.ask(0, "DELETE", "/sessions/one", vec![]).await.unwrap_or_else(|e| panic!("seed {seed}: the session's end: {e:#}\n{}", c.met()));
+        assert_eq!(ended.0, 200, "seed {seed}: the session's end\n{}", c.met());
         c.stop(0);
         c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let calls = c.faults(0).trips(began);
