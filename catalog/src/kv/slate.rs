@@ -409,7 +409,7 @@ fn batch(puts: &[(String, Bytes)], deletes: &[String]) -> WriteBatch {
     batch
 }
 
-/// A one-off writer's SlateDB (`one_off`): a database whose files stay in memory, but whose log files its store writes
+/// A one-off writer's SlateDB (`log_writer`): a database whose files stay in memory, but whose log files its store writes
 /// to the lake as they are made. It is opened over the lake's store by `staged`, and holds what its statements wrote.
 pub(super) struct Staging {
     db: Db,

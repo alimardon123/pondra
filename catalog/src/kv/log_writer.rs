@@ -3,7 +3,7 @@
 //! (`view`: the newest snapshot and the log after it), and it commits by the log alone: each batch is a log file, which
 //! SlateDB writes in a staged database whose own files stay in memory (`Staged`). It may only where the leader before said
 //! that the log ends where the view does (`proven`). The store is opened whole once the log has grown long, or a tidy asks
-//! for it (`OneOff::grow`), and from then on the whole store answers every call. Whoever writes next finds the log: a
+//! for it (`LogWriter::grow`), and from then on the whole store answers every call. Whoever writes next finds the log: a
 //! writer that opens whole fences the log's next number, as it does any writer's.
 use super::slate::{self, Staging};
 use super::snapshot::{self, Name};
@@ -93,7 +93,7 @@ pub async fn open(view: View, store: Store, lake: &str, cache_dir: Option<PathBu
     memory.put(&slate::wal_path(1), seed.into()).await.map_err(|e| Error::new(false, e))?;
     let staged = Arc::new(Staged { memory, lake: store.clone(), last: AtomicU64::new(last), first: last + 1 });
     let db = slate::staged(staged.clone(), lake, &node).await?;
-    Ok(Arc::new(OneOff {
+    Ok(Arc::new(LogWriter {
         all: Mutex::new(all),
         db,
         staged,
@@ -193,7 +193,7 @@ impl ObjectStore for Staged {
 
 /// A one-off writer's catalog (`Kv`): its state, which each batch is applied to as it is written, and its staged database.
 /// Once `grow` has opened the whole store, `whole` holds it, and every call is answered by it.
-struct OneOff {
+struct LogWriter {
     all: Mutex<BTreeMap<Vec<u8>, Bytes>>,
     db: Staging,
     staged: Arc<Staged>,
@@ -208,7 +208,7 @@ struct OneOff {
     turn: tokio::sync::Mutex<()>, // held by each write, by `grow`, and by `close`: the store is changed by one at a time
 }
 
-impl OneOff {
+impl LogWriter {
     /// A read that is `remote` first makes what was written durable: the staged WAL is flushed, which puts it in the lake
     /// (`Kv::get`). Under the turn, so `grow` doesn't close the staged database meanwhile. Nothing to do once the whole
     /// store is there.
@@ -239,7 +239,7 @@ impl OneOff {
 }
 
 #[async_trait::async_trait]
-impl Kv for OneOff {
+impl Kv for LogWriter {
     async fn get(&self, key: &str, remote: bool) -> Result<Option<Bytes>, Error> {
         self.settle(remote).await?;
         match self.whole.get() {
@@ -344,7 +344,7 @@ impl Kv for OneOff {
     fn log_end(&self) -> Option<u64> { self.whole.get().map_or(Some(self.staged.last.load(Relaxed)), |whole| whole.log_end()) }
 }
 
-impl Charged for OneOff {
+impl Charged for LogWriter {
     fn held(&self) -> usize {
         match self.whole.get() {
             Some(whole) => whole.held(),

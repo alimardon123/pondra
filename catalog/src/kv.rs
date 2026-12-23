@@ -17,13 +17,13 @@ pub(crate) mod page;
 pub mod snapshot;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub mod one_off;
+pub mod log_writer;
 
-/// A one-off writer's proven view of the catalog (`one_off`). A page has no one-off writer, so there is none to hold.
+/// A one-off writer's proven view of the catalog (`log_writer`). A page has no one-off writer, so there is none to hold.
 #[cfg(not(target_arch = "wasm32"))]
-pub type OneOffView = one_off::View;
+pub type View = log_writer::View;
 #[cfg(target_arch = "wasm32")]
-pub type OneOffView = std::convert::Infallible;
+pub type View = std::convert::Infallible;
 
 pub mod remote;
 
@@ -60,12 +60,12 @@ pub(crate) async fn writer(store: crate::store::Store, lake: &str, cache_dir: Op
     (backend(DEFAULT)?.writer)(store, lake.to_string(), cache_dir, local, node).await
 }
 
-/// The catalog's store as a leader opens it: a one-off writer's over the view it proved (`one_off`), any other's whole
+/// The catalog's store as a leader opens it: a one-off writer's over the view it proved (`log_writer`), any other's whole
 /// (`writer`).
-pub(crate) async fn leader(view: Option<OneOffView>, store: crate::store::Store, lake: &str, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<dyn Kv>, Error> {
+pub(crate) async fn leader(view: Option<View>, store: crate::store::Store, lake: &str, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<dyn Kv>, Error> {
     match view {
         #[cfg(not(target_arch = "wasm32"))]
-        Some(view) => one_off::open(view, store, lake, cache_dir, local, node).await,
+        Some(view) => log_writer::open(view, store, lake, cache_dir, local, node).await,
         #[cfg(target_arch = "wasm32")]
         Some(view) => match view {},
         None => writer(store, lake, cache_dir, local, node).await,

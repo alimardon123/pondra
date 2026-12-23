@@ -61,7 +61,7 @@ async fn listed(store: &Store) -> Result<Vec<Name>, Error> {
 }
 
 /// Writes `all` (a read of the whole store at `name`'s commit) as `name`, and lets go of all but the newest `KEPT`. `known`:
-/// the snapshots there, when the writer knows them (a one-off writer listed them as it began, `one_off`): the old ones go
+/// the snapshots there, when the writer knows them (a one-off writer listed them as it began, `log_writer`): the old ones go
 /// beside the write, in one round trip. None: they are listed after it.
 pub(crate) async fn write<K: AsRef<[u8]>>(store: &Store, name: Name, all: &BTreeMap<K, Bytes>, known: Option<Vec<Name>>) -> Result<(), Error> {
     let (path, body) = (name.path(), encode(all).map_err(|e| Error::new(false, e))?);
@@ -161,7 +161,7 @@ impl Snapshot {
 fn text(k: &[u8]) -> String { String::from_utf8_lossy(k).into_owned() }
 
 /// The keys in `range` of `all`, in order, with their values, as `Kv::scan` gives them: a snapshot's, and a one-off
-/// writer's state, which is read the same way (`one_off`).
+/// writer's state, which is read the same way (`log_writer`).
 pub(super) fn scan_in(all: &BTreeMap<Vec<u8>, Bytes>, range: std::ops::Range<Vec<u8>>) -> BTreeMap<String, Bytes> {
     if range.start >= range.end {
         return BTreeMap::new();

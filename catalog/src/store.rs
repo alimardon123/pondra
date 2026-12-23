@@ -2928,8 +2928,8 @@ impl Lake {
     }
 
     /// The lake at `url` for a leader that lives for one statement: over the catalog's `view` it may go on from
-    /// (`kv::one_off::proven`), or with none as `open` opens it for a writer.
-    pub async fn open_as(url: &str, view: Option<kv::OneOffView>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
+    /// (`kv::log_writer::proven`), or with none as `open` opens it for a writer.
+    pub async fn open_as(url: &str, view: Option<kv::View>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
         Self::open_with(url, true, false, READER_POLL, None, view, node).await
     }
 
@@ -2942,12 +2942,12 @@ impl Lake {
 
     /// `open_polled`, `open_on` and `open_as`: a reader's catalog is `given` when one is, else `kv::reader` on the lake's
     /// store; a writer's is `kv::leader` over `view`. (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-    fn open_with<'a>(url: &'a str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, view: Option<kv::OneOffView>, node: Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Arc<Lake>>> {
+    fn open_with<'a>(url: &'a str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, view: Option<kv::View>, node: Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Arc<Lake>>> {
         Box::pin(Self::open_with_body(url, writer, streamed, poll, given, view, node))
     }
 
     /// `open_with`'s body, as its box polls it.
-    async fn open_with_body(url: &str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, view: Option<kv::OneOffView>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
+    async fn open_with_body(url: &str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, view: Option<kv::View>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
         let (url, store, bucket) = open_store(url, Some(&node.reaches))?;
         // (what the lake reads and writes, counted into its node's metrics: `Counted`)
         let (store, bucket) = (counted(store, &node.metrics), bucket.map(|(root, whole)| (root, counted(whole, &node.metrics))));
@@ -2977,7 +2977,7 @@ impl Lake {
         // The catalog's own files go on the SSD tier too (next to the lake's objects), so catalog
         // reads — the leader's, a new node's, a reader's without a live leader — are local.
         let cache_dir = disk.as_ref().map(|d| d.dir.with_extension("catalog"));
-        // (a view was checked for the torn move where it was made, `kv::one_off::view`)
+        // (a view was checked for the torn move where it was made, `kv::log_writer::view`)
         let check_torn = given.is_none() && view.is_none();
         let opening = async {
             Ok::<_, anyhow::Error>(match writer {

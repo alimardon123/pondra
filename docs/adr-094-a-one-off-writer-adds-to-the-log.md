@@ -12,7 +12,7 @@ needs the state, and one conditional write.
 
 ## Decision
 
-A one-off writer (a guest that leads: `Guest::Writes`) keeps its catalog so (`kv::one_off`):
+A one-off writer (a guest that leads: `Guest::Writes`) keeps its catalog so (`kv::log_writer`):
 
 1. **It reads the state as a reader does** (`view`): the newest snapshot and the log after its mark, beside its look at who holds the lake. It then has the records, the number of the log's
    last file, `last`, and the bytes of the last one that holds a commit, `seed`.
