@@ -60,6 +60,39 @@ SELECT t.a, l.k, l.d FROM sl t CROSS JOIN LATERAL (SELECT t.a + 1, t.b AS d) AS 
 1 2 2
 3 4 4
 
+# (a name the list gives another column: the one past the list is `b_1`)
+query IIT
+SELECT * FROM sl AS v (b) ORDER BY 1
+----
+1 2 x
+3 4 y
+
+query IIT
+SELECT v.b, b_1, v.c FROM sl AS v (b) ORDER BY 1
+----
+1 2 x
+3 4 y
+
+query I
+SELECT v.a FROM sl AS v (c, a) ORDER BY 1 DESC
+----
+4
+2
+
+query II
+WITH RECURSIVE w (x) AS (SELECT 1, 2 AS y UNION ALL SELECT x + 1, y * 2 FROM w WHERE x < 4) SELECT * FROM w ORDER BY x
+----
+1 2
+2 4
+3 8
+4 16
+
+query IIT
+WITH RECURSIVE w (x) AS (SELECT * FROM sl) SELECT x, b, c FROM w ORDER BY x
+----
+1 2 x
+3 4 y
+
 statement error 42P10 columns available
 SELECT * FROM sl AS v (x, y, z, w)
 
