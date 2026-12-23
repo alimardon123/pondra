@@ -103,3 +103,22 @@ query TTT
 SELECT name, refresh, reason FROM pondra.flows WHERE name = 'ch_now'
 ----
 ch_now full it reads ch AT (OFFSET => 0), not a table's rows as they come: the whole query is run again
+
+# A GROUP BY view's table keeps partial groups, which change as rows arrive, so it has no changes to read by name (0A000,
+# as a view has none); its table's changes are read as before (follow.rs `refuse_grouped`).
+statement ok
+CREATE TABLE chg_g (k INT, v INT)
+
+statement ok
+CREATE MATERIALIZED VIEW chg_gv AS SELECT k, sum(v) AS s FROM chg_g GROUP BY k
+
+statement ok
+INSERT INTO chg_g VALUES (1, 5)
+
+statement error 0A000
+SELECT * FROM changes(chg_gv)
+
+query I
+SELECT count(*) FROM changes(chg_g)
+----
+1

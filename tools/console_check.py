@@ -509,6 +509,7 @@ def files_checks(browser, port, show):
     put(port, "scripts/hello.py", b'import math\nprint("pi is", round(math.pi, 4))\ndb.sql("SELECT count(*) AS n FROM fx")')
     put(port, "data/q.csv", b'id,city,amount\r\n1,Oslo,10\r\n2,"Rome, IT",20\r\n')
     put(port, "data/e.jsonl", b'{"id":1,"tag":"a"}\n{"id":2,"tag":"b"}\n')
+    put(port, "data/long.jsonl", b'{"id":9007199254740993,"price":1.0}\n')
     out = io.BytesIO()
     pq.write_table(pa.table({"a": [1, 2], "b": ["x", "y"]}), out)
     put(port, "data/p.parquet", out.getvalue())
@@ -775,6 +776,12 @@ def files_checks(browser, port, show):
     p.keyboard.press("Control+s")
     lines = until(lambda: [json.loads(l) for l in get(port, "data/e.jsonl").decode().splitlines()], [{"id": 1, "tag": "z"}, {"id": 2, "tag": "b"}])
     checks["a JSONL file is edited and saved, a JSON object a line"] = lines == [{"id": 1, "tag": "z"}, {"id": 2, "tag": "b"}]
+
+    pg.workspace("data", "long.jsonl").click()
+    until(lambda: pg.tab()[0], "long.jsonl")
+    lost = '{"id":9007199254740993,"price":1.0}\n'
+    checks["a JSON file with an id past 2^53, which a page's numbers can't hold, opens as text (a grid would save it rounded)"] = \
+        until(lambda: p.locator(".filedoc:visible textarea").input_value(), lost) == lost
 
     pg.workspace("data", "p.parquet").click()
     doc = p.locator(".datadoc")
