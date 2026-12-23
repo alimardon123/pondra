@@ -4,6 +4,8 @@
 //! 6th (its date at UTC), and read `2024-01-05 10:30 EST` in a timestamp as an instant. Digits past the microsecond are cut, not rounded.
 
 use crate::zones;
+use datafusion::arrow::compute::kernels::cast_utils::Parser;
+use datafusion::arrow::datatypes::Date32Type;
 use std::borrow::Cow;
 
 const SEC: i64 = 1_000_000;
@@ -124,13 +126,28 @@ pub fn date(text: &str) -> Result<Cow<'_, str>, String> {
             return Ok(Cow::Borrowed(day));
         }
     }
-    let p = parse(text, "date")?;
+    let (year, month, day) = civil(i64::from(days(text)?));
+    Ok(Cow::Owned(date_text(year, month, day)))
+}
+
+/// The same as the days since 1970-01-01, a DATE's own value, in one pass over the text (a file's dates are loaded so: `copy::read_as`).
+#[inline]
+pub fn days(text: &str) -> Result<i32, String> {
+    let b = text.as_bytes();
+    let day = if b.len() > 10 && plain(b).is_some() { &b[..10] } else { b };
+    plain_day(day).map_or_else(|| spelled_days(text), Ok)
+}
+
+/// `days` of a text that is no plain day.
+fn spelled_days(text: &str) -> Result<i32, String> {
+    // (a year before 1 or past 9999 with its sign, as the CSV files Pondra writes have it: `-0043-03-15`, `+10000-01-05`)
+    let signed = text.starts_with(['+', '-']).then(|| Date32Type::parse(text)).flatten();
+    let day = match signed {
+        Some(day) => i64::from(day),
+        None => parse(text, "date").map(|p| days_from_civil(p.year, p.month, p.day))?,
+    };
     let (first, last) = (days_from_civil(-4713, 11, 24), days_from_civil(5_874_897, 12, 31));
-    let day = days_from_civil(p.year, p.month, p.day);
-    if !(first..=last).contains(&day) {
-        return Err(words(Fail::Beyond, "date", text));
-    }
-    Ok(Cow::Owned(date_text(p.year, p.month, p.day)))
+    i32::try_from(day).ok().filter(|_| (first..=last).contains(&day)).ok_or_else(|| words(Fail::Beyond, "date", text))
 }
 
 /// The same for a timestamp: the wall-clock time the text writes, the zone after it checked and dropped: `2024-01-05 10:30:15.5`.
@@ -214,6 +231,19 @@ fn parse(text: &str, kind: &str) -> Result<Parsed, String> {
     read(text.as_bytes()).map_err(|f| words(f, kind, text))
 }
 
+/// The days since 1970-01-01 of `YYYY-MM-DD` and nothing after it, when it is a day of the years 1 to 9999.
+fn plain_day(b: &[u8]) -> Option<i32> {
+    let &[y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] = b else { return None };
+    let digits = [y0, y1, y2, y3, m0, m1, d0, d1].map(|d| d.wrapping_sub(b'0'));
+    if digits.iter().any(|d| *d > 9) {
+        return None;
+    }
+    let [y0, y1, y2, y3, m0, m1, d0, d1] = digits.map(i64::from);
+    let (year, month, day) = (y0 * 1000 + y1 * 100 + y2 * 10 + y3, m0 * 10 + m1, d0 * 10 + d1);
+    let real = year > 0 && (1..=12).contains(&month) && day >= 1 && (day <= 28 || day <= days_in(year, month));
+    real.then(|| days_from_civil(year, month, day) as i32)
+}
+
 /// `text` as a canonical text needs no change: a date, optionally with a time, the time's seconds, an optional fraction of
 /// 1 to 9 digits (a type of microseconds cuts them itself), and an optional zone (`Z`, `+HH` or `+HH:MM`). Returns where the
 /// zone begins (or the end). A date alone is
@@ -223,14 +253,7 @@ fn plain(b: &[u8]) -> Option<usize> {
     let two = |i: usize| -> Option<i64> {
         (dig(i) && dig(i + 1)).then(|| i64::from(b[i] - b'0') * 10 + i64::from(b[i + 1] - b'0'))
     };
-    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' || !(0..4).all(dig) || two(5).is_none() || two(8).is_none() {
-        return None;
-    }
-    let year = (0..4).fold(0, |v, i| v * 10 + i64::from(b[i] - b'0'));
-    let (month, day) = (two(5)?, two(8)?);
-    if year == 0 || !(1..=12).contains(&month) || !(1..=days_in(year, month)).contains(&day) {
-        return None;
-    }
+    plain_day(b.get(..10)?)?;
     if b.len() == 10 {
         return Some(10);
     }
@@ -1020,12 +1043,27 @@ mod tests {
             ("2024-jan15", "2024-01-05", "2024-01-05 00:00:00", "2024-01-05 00:00:00"),
             ("0044-03-15 BC", "-0043-03-15", "", ""),
             ("10000-01-05", "+10000-01-05", "", ""),
+            ("+10000-01-05", "+10000-01-05", "", ""),
+            ("-0043-03-15", "-0043-03-15", "", ""),
         ] {
             assert_eq!(own(date(text)), Ok(day.to_string()), "date {text}");
+            let arrow = datafusion::arrow::compute::cast(&datafusion::arrow::array::StringArray::from(vec![day]), &datafusion::arrow::datatypes::DataType::Date32).unwrap();
+            let same = arrow.as_any().downcast_ref::<datafusion::arrow::array::Date32Array>().unwrap().value(0);
+            assert_eq!(days(text), Ok(same), "the days of {text}");
             if !local_text.is_empty() {
                 assert_eq!(own(local(text)), Ok(local_text.to_string()), "local {text}");
                 assert_eq!(own(zoned(text)), Ok(zoned_text.to_string()), "zoned {text}");
             }
+        }
+
+        for (text, want) in [("2024-13-45", "22008"), ("0000-01-01", "22008"), ("5874898-01-01", "22008"), ("+5874898-01-01", "22008"), ("soon", "22007")] {
+            assert_eq!(days(text).map_err(|why| code(&why)), Err(want), "{text}");
+        }
+        assert_eq!((days("5874897-12-31").is_ok(), days("4714-11-24 BC").is_ok(), days("4714-11-23 BC").is_ok()), (true, true, false));
+
+        for (year, month, day) in [1, 4, 100, 1900, 1970, 2000, 2023, 2024, 9999].into_iter().flat_map(|y| (0..=13).flat_map(move |m| (0..=32).map(move |d| (y, m, d)))) {
+            let text = format!("{year:04}-{month:02}-{day:02}");
+            assert_eq!(days(&text).ok(), Date32Type::parse(&text), "{text}, as Arrow reads a plain day");
         }
 
         // (text, SQLSTATE of its refusal from `local`)
