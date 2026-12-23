@@ -4052,7 +4052,6 @@ fn trace() -> bool {
 mod tests {
     use pondra_base::sorts::Sorts;
     use super::*;
-    use pondra_base::sorts::Sorts;
     use datafusion::arrow::datatypes::Field;
 
     /// A portal's texts, its values written into them, go with it: twenty Bind and Execute rounds of a long prepared INSERT,
