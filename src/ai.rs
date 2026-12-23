@@ -14,12 +14,13 @@
 //! or a lost connection. A row whose call still fails is null, so one bad row doesn't lose a query.
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float32Builder, Float64Array, Float64Builder, ListBuilder, StringBuilder};
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Float32Type, Float64Type};
-use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
+use datafusion::common::{exec_err, plan_err, Result};
 use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::common::config::ConfigOptions;
 use datafusion::prelude::SessionContext;
 use futures::StreamExt;
 use serde_json::{json, Value};
+use pondra_base::columnar;
 use std::collections::HashMap;
 use std::sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, OnceLock};
 use std::time::Duration;
@@ -441,20 +442,18 @@ impl ScalarUDFImpl for Distance {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let both = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-        let sides = args.args.iter().map(|a| match a {
-            ColumnarValue::Array(a) => Ok((a.clone(), false)),
-            ColumnarValue::Scalar(s) => Ok((s.to_array_of_size(1)?, true)),
-        }).collect::<Result<Vec<_>>>()?;
-        let rows = if both { 1 } else { args.number_rows };
-        let (out, floats): (ArrayRef, bool) = match sides[0].0.data_type() {
-            DataType::List(f) if f.data_type() == &DataType::Float32 => (Arc::new(over::<Float32Type>(self.name, &sides, rows, self.metric, self.duck)?) as ArrayRef, true),
-            _ => (Arc::new(over::<Float64Type>(self.name, &sides, rows, self.metric, self.duck)?) as ArrayRef, false),
-        };
-        let out = if self.duck && floats { datafusion::arrow::compute::cast(&out, &DataType::Float32)? } else { out };
-        Ok(match both {
-            true => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
-            false => ColumnarValue::Array(out),
+        columnar::answered(args, |args| {
+            let sides = args.args.iter().map(|a| match a {
+                ColumnarValue::Array(a) => Ok((a.clone(), false)),
+                ColumnarValue::Scalar(s) => Ok((s.to_array_of_size(1)?, true)),
+            }).collect::<Result<Vec<_>>>()?;
+            let rows = args.number_rows;
+            let (out, floats): (ArrayRef, bool) = match sides[0].0.data_type() {
+                DataType::List(f) if f.data_type() == &DataType::Float32 => (Arc::new(over::<Float32Type>(self.name, &sides, rows, self.metric, self.duck)?) as ArrayRef, true),
+                _ => (Arc::new(over::<Float64Type>(self.name, &sides, rows, self.metric, self.duck)?) as ArrayRef, false),
+            };
+            let out = if self.duck && floats { datafusion::arrow::compute::cast(&out, &DataType::Float32)? } else { out };
+            Ok(out)
         })
     }
 }

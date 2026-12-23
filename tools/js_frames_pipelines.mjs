@@ -65,6 +65,8 @@ const PIPELINES = [
   ["str: case, contains, starts_with, len, slice, replace_all", (o) => o.select("id", col("item").str.toUppercase().alias("up"), col("item").str.contains("ea").alias("ea"),
     col("item").str.startsWith("co").alias("co"), col("item").str.lenChars().alias("n"), col("item").str.slice(1, 2).alias("s"),
     col("item").str.replaceAll("e", "E").alias("r"))],
+  ["str: a replacement's groups, a dollar sign, and one that is text", (o) => o.select("id", col("item").str.replace("(\\w)(\\w+)", "$2${1}x$$").alias("a"),
+    col("item").str.replaceAll("[ea]", "<$0\\1>").alias("b"), col("item").str.replaceAll("e", "$1\\&", { literal: true }).alias("c"))],
   ["dt: year month day weekday hour, truncate, date", (o) => o.select("id", col("ts").dt.year().alias("y"), col("ts").dt.month().alias("m"), col("ts").dt.day().alias("d"),
     col("ts").dt.weekday().alias("wd"), col("ts").dt.hour().alias("h"), col("ts").dt.truncate("1d").alias("day"), col("ts").dt.truncate("6h").alias("q"),
     col("ts").dt.date().alias("date"))],

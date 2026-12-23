@@ -136,7 +136,7 @@ fn read(answer: &Value) -> Result<Value> {
 pub async fn drain(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLock, first_runs: bool) -> Result<()> {
     let store = &lake.store;
     let items: Vec<_> = store.list(Some(&Path::from("inbox"))).try_collect().await?;
-    let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64; // (the items' times are the bucket's, not this machine's clock's)
+    let bucket_now = lake.bucket_ms(); // (the items' times are the bucket's, not this machine's clock's)
     for o in items {
         let name = o.location.filename().unwrap_or_default().to_string();
         let Some((id, kind)) = name.split_once('.') else { continue }; // (the bell)

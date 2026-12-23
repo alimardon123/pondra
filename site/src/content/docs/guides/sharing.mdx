@@ -165,7 +165,8 @@ ALTER SHARE acme REMOVE TABLE orders_europe;            -- that table, for every
 
 `ALTER RECIPIENT acme_corp ROTATE TOKEN` answers a new profile and ends the old token;
 `DROP RECIPIENT` and `DROP SHARE` end everything they held. Links already handed out end within 15
-minutes (`PONDRA_SHARE_URL_SECS`).
+minutes (`PONDRA_SHARE_URL_SECS`). While a lake has a share, it keeps replaced files until such a
+link to them has ended.
 
 Every request at the sharing door is a row of `pondra.audit`, refusals too, with the recipient, the
 table and how it ended:

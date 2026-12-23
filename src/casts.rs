@@ -30,7 +30,7 @@ use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Float32Type, Float64Type, TimeUnit};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -706,6 +706,8 @@ fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
             let v = a.as_primitive::<IntervalDayTimeType>().value(i);
             IntervalMonthDayNano::new(0, v.days, i64::from(v.milliseconds) * 1_000_000)
         }
+        // (the difference of two timestamps: the interval Postgres and DuckDB make of it)
+        DataType::Duration(_) => crate::interval_math::of_duration(&a.slice(i, 1))?.as_primitive::<IntervalMonthDayNanoType>().value(0),
         _ => return Ok(leaf_text(a, f.value(i).try_to_string()?)),
     };
     Ok(crate::interval_text::write(interval))
@@ -894,16 +896,16 @@ impl AnalyzerRule for Rounds {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up_with_subqueries(|plan| {
+        crate::optimize::plans_told(plan, &mut |plan| {
             // (most plans cast nothing to an integer: their inputs' schemas aren't merged for nothing)
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
-            plan.map_expressions(|e| {
+            crate::optimize::exprs_mapped(plan, &mut |e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
+                let e = crate::optimize::expr_up(e, &mut |e| rounded(e, &schema)?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| localized(e, &schema))?.transform_data(|e| intervaled(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema)))?;
                 Ok(e.update_data(|e| name.restore(e)))
             })
         })
@@ -970,16 +972,16 @@ impl AnalyzerRule for TextCasts {
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         // (a session in UTC keeps Arrow's cast: a zoned timestamp's clock is UTC's already; another zone's is `zones`' clock)
         let wall = wall_on(config).then(|| crate::zones::udf(config));
-        plan.transform_up_with_subqueries(|plan| {
+        crate::optimize::plans_told(plan, &mut |plan| {
             // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
             let names = datafusion::logical_expr::expr_rewriter::NamePreserver::new(&plan);
-            plan.map_expressions(|e| {
+            crate::optimize::exprs_mapped(plan, &mut |e| {
                 let name = names.save(&e);
-                let e = e.transform_up(|e| {
+                let e = crate::optimize::expr_up(e, &mut |e| {
                     let e = match &wall {
                         Some(w) => wall_cast(e, &schema, w)?,
                         None => Transformed::no(e),
@@ -1015,12 +1017,12 @@ fn wall_cast(e: Expr, schema: &DFSchema, wall: &ScalarUDF) -> Result<Transformed
     }))
 }
 
-/// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float or an interval), not by Arrow's cast.
+/// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float, an interval or a Duration), not by Arrow's cast.
 pub(crate) fn leaf_written(t: &DataType) -> bool {
-    matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_))
+    matches!(t, DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_) | DataType::Duration(_))
 }
 
-/// A cast to text of a timestamp, a time, a float or an interval as a cast of its `pondra_leaf_text`.
+/// A cast to text of a timestamp, a time, a float, an interval or a difference of timestamps as a cast of its `pondra_leaf_text`.
 fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let value = match &e {
         Expr::Cast(c) if to_text(&e) => c.expr.as_ref(),

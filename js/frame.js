@@ -271,17 +271,26 @@ export class Expr {
   get dt() { return new DtNs(this); }
 }
 
-/** `.str`: text functions, with Polars' names. */
+// A replacement text as Polars writes it (`$1` or `${1}` is a group, `$0` the whole match, `$$` a `$`; all of it text where
+// `asText`), as `regexp_replace` reads one: `\\1`, `\\&`, and a backslash doubled. An expression stays as it is.
+const replacement = (value, asText) => (value instanceof Expr ? value : value.replace(asText ? /\\/g : /\\|\$\$|\$\{(\w+)\}|\$(\w+)/g, (m, braced, bare) => {
+  if (m === "\\" || m === "$$") return m === "$$" ? "$" : "\\\\";
+  const n = braced ?? bare;
+  if (!/^\d$/.test(n)) throw new Error(`replace: ${m} in ${JSON.stringify(value)} names a group by a word; write its number in braces, as \${1}`);
+  return n === "0" ? "\\&" : `\\${n}`;
+}));
+
+/** `.str`: text functions, with Polars' names. A pattern's `.` stops at a newline, as Polars' does (the flag `p`). */
 class StrNs {
   constructor(e) { this.e = e; }
   _f(f, ...args) { return this.e._fn(f, args.map((a) => (a instanceof Expr ? a : lit(a)))); }
 
   contains(pattern, { literal: asText = false } = {}) {
-    return asText ? new Expr(`(strpos(${this.e.sql}, ${literal(pattern)}) > 0)`, this.e.name) : this._f("regexp_like", pattern);
+    return asText ? new Expr(`(strpos(${this.e.sql}, ${literal(pattern)}) > 0)`, this.e.name) : this._f("regexp_like", pattern, "p");
   }
 
-  replace(pattern, value, { literal: asText = false } = {}) { return this._f("regexp_replace", asText ? pyEscape(pattern) : pattern, value); }
-  replaceAll(pattern, value, { literal: asText = false } = {}) { return this._f("regexp_replace", asText ? pyEscape(pattern) : pattern, value, "g"); }
+  replace(pattern, value, { literal: asText = false } = {}) { return this._f("regexp_replace", asText ? pyEscape(pattern) : pattern, replacement(value, asText), "p"); }
+  replaceAll(pattern, value, { literal: asText = false } = {}) { return this._f("regexp_replace", asText ? pyEscape(pattern) : pattern, replacement(value, asText), "gp"); }
 
   slice(offset, length = null) { return length == null ? this._f("substr", offset + 1) : this._f("substr", offset + 1, length); }
   stripChars(characters = null) { return characters == null ? this._f("trim") : new Expr(`btrim(${this.e.sql}, ${literal(characters)})`, this.e.name); }
