@@ -1848,9 +1848,10 @@ mod tests {
             assert_eq!(refused(n, "1").map(|c| c.0), Some(c), "{n}");
             assert_eq!(refused(n, "default").map(|c| c.0), Some(c), "RESET {n}");
         }
-        for n in ["extra_float_digits", "GEQO", "work_mem", "synchronous_commit", "session_replication_role", "my.tenant", "App.Current_User$1", "a.b.c"] {
+        for n in ["extra_float_digits", "GEQO", "work_mem", "synchronous_commit", "my.tenant", "App.Current_User$1", "a.b.c"] {
             assert!(refused(n, "1").is_none(), "{n}");
         }
+        assert!(refused("session_replication_role", "Replica").is_none() && refused("session_replication_role", "1").is_some_and(|c| c.0 == "22023"), "the one of Postgres's that does something here");
         assert!(known("Work_Mem") && known("server_version") && known("search_path") && known("cores") && !known("nosuch") && !known("my.tenant"));
     }
 
