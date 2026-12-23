@@ -14530,7 +14530,8 @@ mod tests {
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE big (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
             let tiering = app.lock.lock().await; // (a tiering pass holds the lake's lock: nothing of the writes may wait for it)
-            let bigs = (0..4i64).map(|k| run_sql(&app, &node, &format!("INSERT INTO big SELECT i, {k} FROM generate_series({}, {}) g(i)", k * 100_000 + 1, k * 100_000 + 12_000)));
+            let (at, by) = (&app, &node);
+            let bigs = (0..4i64).map(|k| async move { run_sql(at, by, &format!("INSERT INTO big SELECT i, {k} FROM generate_series({}, {}) g(i)", k * 100_000 + 1, k * 100_000 + 12_000)).await });
             let ones = async {
                 for n in 0..20 {
                     run_sql(&app, &node, &format!("INSERT INTO big VALUES ({}, 1)", 900_000 + n)).await.unwrap();
@@ -14557,6 +14558,7 @@ mod tests {
     async fn a_write_landed_alone() {
         use datafusion::arrow::array::{ArrayRef, Int64Array};
         use datafusion::arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
@@ -14578,7 +14580,7 @@ mod tests {
             assert!(send("alone-2", before, &[2, 3], Default::default()).await.unwrap().met, "key 2 came after its look");
             assert_eq!(rows_of_a(&app, &node).await, 2, "a met write writes nothing");
             // (rules its node checked against, which the table has not got: refused as stale, 40001)
-            let stale = send("alone-3", lake.visible(), &[5], crate::log::WorkedBy { rules: Some(vec!["gone".into()]), placed: None }).await.unwrap_err();
+            let stale = send("alone-3", lake.visible(), &[5], crate::log::WorkedBy { rules: Some(vec!["gone".into()]), placed: None }).await.err().expect("refused");
             assert_eq!(crate::codes::of(&stale), "40001", "{stale:#}");
             // (a DDL's hold sends the write back until it ends: it lands after, and not before)
             let hold = seq.hold(&["a".to_string()]).await.unwrap();
