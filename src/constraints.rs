@@ -530,7 +530,9 @@ async fn kept_then_settled(lake: &Lake, puts: Vec<(String, Vec<u8>)>) -> Result<
 /// `holds`, the entry is as it was again. So it is too when whoever asked goes away meanwhile (`Unproved`).
 async fn kept_while<T>(lake: &Lake, table: &str, (before, after): (&TableMeta, &TableMeta), off: impl Fn(&mut TableMeta) + Send + Sync + 'static, also: Vec<(String, Vec<u8>)>, look: impl std::future::Future<Output = Result<T>>, holds: impl Fn(&T) -> bool) -> Result<T> {
     let entry = |m: &TableMeta| (crate::store::table_key(table), crate::store::json(m));
-    let unproved = Unproved { lock: lock_of(lake), table: table.to_string(), of: after.itself(table), off: Box::new(off) };
+    // (a rule the entry had already isn't this ALTER's to take off: a SET NOT NULL of a column that is, stopped)
+    let had = crate::store::json(before) == crate::store::json(after);
+    let unproved = Unproved { lock: lock_of(lake).filter(|_| !had), table: table.to_string(), of: after.itself(table), off: Box::new(off) };
     let found = async {
         kept_then_settled(lake, also.into_iter().chain([entry(after)]).collect()).await?;
         look.await
@@ -564,20 +566,29 @@ impl Drop for Unproved {
         if tokio::runtime::Handle::try_current().is_err() {
             return; // (no runtime: the node is gone)
         }
-        let (table, of, off) = (self.table.clone(), self.of.clone(), std::mem::replace(&mut self.off, Box::new(|_| ())));
-        let node = lake.node.clone();
-        node.tasks.spawn_as(crate::auth::caller(), async move {
-            let _one = lock.lock().await;
-            let key = crate::store::table_key(&table);
-            let undone = async {
-                let Some(mut m) = lake.cat.get::<TableMeta>(&key).await?.filter(|m| m.itself(&table) == of) else { return Ok(()) }; // (dropped, or made anew)
-                off(&mut m);
-                lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await.map(|_| ())
-            };
-            if let Err(e) = undone.await {
-                eprintln!("{table} keeps a rule whose ALTER TABLE was stopped before its rows were looked at: {e:#}. Drop it, or add it again");
-            }
+        let (table, of) = (self.table.clone(), self.of.clone());
+        let off: Arc<dyn Fn(&mut TableMeta) + Send + Sync> = Arc::from(std::mem::replace(&mut self.off, Box::new(|_| ())));
+        // (owed to the lake's lock, whose next holder does it before anything else: an ALTER that waits for the lock already would
+        // find the rule there, be answered, and lose it to this undo. The stopped ALTER's guard is held further out than this, so
+        // it goes after: the next holder finds the undo owed)
+        let owed: crate::lake_lock::Owed = Arc::new(move |lake: Arc<Lake>| -> futures::future::BoxFuture<'static, ()> {
+            let (table, of, off) = (table.clone(), of.clone(), off.clone());
+            Box::pin(async move {
+                let key = crate::store::table_key(&table);
+                let undone = async {
+                    let Some(mut m) = lake.cat.get::<TableMeta>(&key).await?.filter(|m| m.itself(&table) == of) else { return Ok(()) }; // (dropped, or made anew)
+                    off(&mut m);
+                    lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await.map(|_| ())
+                };
+                if let Err(e) = undone.await {
+                    eprintln!("{table} keeps a rule whose ALTER TABLE was stopped before its rows were looked at: {e:#}. Drop it, or add it again");
+                }
+            })
         });
+        lock.owe(owed);
+        // (taken and let go: the rule goes though nobody else comes)
+        let node = lake.node.clone();
+        node.tasks.spawn_as(crate::auth::caller(), async move { drop(lock.lock().await) });
     }
 }
 
@@ -869,19 +880,29 @@ pub(crate) fn lock_of(lake: &Lake) -> Option<Arc<crate::lake_lock::LakeLock>> {
 pub fn queue(lake: Arc<Lake>, meta: Arc<TableMeta>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, by: WorkedBy) -> Result<impl Future<Output = Result<Ack>> + use<>> {
     crate::metrics::add(&lake.node.metrics.rows_in, batch.num_rows() as u64);
     let to = lake.to.get().cloned().ok_or_else(|| anyhow::anyhow!("no leader for {table} yet"))?;
+    let alone = src.keys.is_some_and(|k| k.alone);
     Ok(async move {
         match to {
             To::Local(seq) => {
                 // (in line for its turn from its first poll, as ever; its keys looked up meanwhile, while the batches ahead commit)
-                let (_turn, found) = futures::join!(TURN.lock(), crate::txn::found_in(&lake, &table, &meta, &batch)); // (held until the answer)
+                let (_turn, found) = futures::join!(turn(alone), crate::txn::found_in(&lake, &table, &meta, &batch)); // (held until the answer)
                 leader_with(lake, seq, table, src, batch, also, by, found).await
             }
             To::Leader(addr, _, _) => {
-                let _turn = TURN.lock().await; // (held until the answer)
+                let _turn = turn(alone).await; // (held until the answer)
                 send(&lake.node, &addr, &table, &src, &batch, &also, &by).await
             }
         }
     })
+}
+
+/// The turn `queue` takes for a door's batch. A statement's rows (`alone`) take none: they are not in a producer's order, and
+/// the leader lands them as they come (`landed_alone`), so one met and waiting here would hold up the producer's next batch.
+async fn turn(alone: bool) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    match alone {
+        true => None,
+        false => Some(TURN.lock().await),
+    }
 }
 
 /// `queue`, as the log hands it a routed write (`log::Checks::routed`).
@@ -899,11 +920,15 @@ pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Sr
 /// `leader`, with what the batch's keys found before the lock (`found`).
 #[allow(clippy::too_many_arguments)]
 async fn leader_with(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, by: WorkedBy, found: Option<crate::txn::Found>) -> Result<Ack> {
-    // (no lock yet: this process's router isn't made, so the node is still starting; a retry reaches it)
-    let lock = lock_of(&lake).ok_or_else(|| anyhow::anyhow!("{table}: the node is still starting, catching up with its leader: try again"))?;
     let node = lake.node.clone();
+    let alone = lands_alone(&lake, &table, &src).await?;
     // (the check is the node's own work, whoever's rows: a UNIQUE or a key reads every row, granted or not)
     let work = crate::landing::carried(async move { // (its statement waits for it: the commit in it is the statement's)
+        if alone {
+            return landed_alone(&lake, &seq, &table, src, batch, also, &by).await; // (no lake lock: a big INSERT's leader lands it itself)
+        }
+        // (no lock yet: this process's router isn't made, so the node is still starting; a retry reaches it)
+        let lock = lock_of(&lake).ok_or_else(|| anyhow::anyhow!("{table}: the node is still starting, catching up with its leader: try again"))?;
         let _one = lock.lock().await;
         crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src, batch, also, &by, found)).await // (its views' reworks: `views::derive`)
     });
@@ -912,6 +937,93 @@ async fn leader_with(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: S
         Ok(Ok(ack)) => ack,
         Ok(Err(panic)) => Err(anyhow::anyhow!(panic)),
         Err(e) => Err(anyhow::anyhow!(e)),
+    }
+}
+
+/// Whether the leader lands a checked append itself, without the lake's lock (`landed_alone`): a statement's rows that were met
+/// before (`Looked::alone`), into a table the log doesn't route (`log::routed`). A routed table's rows keep their lock.
+async fn lands_alone(lake: &Lake, table: &str, src: &Src) -> Result<bool> {
+    if !src.keys.is_some_and(|k| k.alone) {
+        return Ok(false);
+    }
+    Ok(!lake.cat.meta(&crate::store::table_key(table)).await?.is_some_and(|m| crate::log::routed(&m)))
+}
+
+/// A keyed write's rows, landed by the leader alone (`Looked::alone`): the keys are looked up again as of the commit they were
+/// last looked up at, and the rows are written only if no commit since wrote one of them. Under a hold of the table's appends
+/// (`Sequencer::alone`), so no other row of the table comes in meanwhile, and without the lake's lock, which a tiering pass that is
+/// behind holds through its folds: a big INSERT waits for no one. The sequencer refuses what its producer sent as stale, a duplicate or a
+/// move, as it does an unchecked flush. A DDL holding the table sends it back: it is tried again, after a pause that doubles.
+async fn landed_alone(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, by: &WorkedBy) -> Result<Ack> {
+    let mut waits: u32 = 0;
+    loop {
+        match land_once(lake, seq, table, src.clone(), batch.clone(), also.clone(), by).await? {
+            Some(ack) => return Ok(ack),
+            // (the hold is let go before this: a DDL that holds the table may be waiting for it)
+            None => {
+                tokio::time::sleep(std::time::Duration::from_millis(10 << waits.min(6))).await;
+                waits += 1;
+            }
+        }
+    }
+}
+
+/// One try of `landed_alone`, from the table's entry as it is now: `None` when the flush is sent back for a DDL (`Retry` with
+/// nothing to say), and the caller goes again. Packing uploads a big INSERT's rows, so it is done before the hold.
+async fn land_once(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, by: &WorkedBy) -> Result<Option<Ack>> {
+    let looked = src.keys.ok_or_else(|| anyhow::anyhow!("{table}: a write landed alone with no keys looked up"))?;
+    let to = lake.to.get().cloned().ok_or_else(|| anyhow::anyhow!("no leader for {table} yet"))?;
+    let meta = match lake.cat.meta(&crate::store::table_key(table)).await? {
+        Some(m) if src.takes(&m) => m,
+        None if src.for_table.is_none() => anyhow::bail!("no table {table}"),
+        _ => return Err(crate::codes::coded("40001", crate::log::gone(table))), // (made for another table that had the name, or for one dropped since)
+    };
+    let rules = meta.rules()?;
+    let logical = meta.logical_ref();
+    // (the rows are checked again, as `log::queued` checks them: the table may have changed since its node checked them)
+    let rows = crate::rules::logged(&rules, table, batch)?;
+    let mut a = crate::log::Append {
+        table: table.into(),
+        src: src.clone(),
+        batch: rows.clone(),
+        ack: tokio::sync::oneshot::channel().0,
+        placed: by.placed,
+        rules: by.rules.clone().map(|ids| crate::log::Against { ids, held: meta.held_to() }),
+        also,
+        followed: None,
+    };
+    crate::log::stamp(lake, &to, std::slice::from_mut(&mut a)).await?;
+    let mut f = crate::log::pack(lake, std::slice::from_ref(&a)).await?;
+    let _alone = seq.alone(&[table.to_string()]).await?;
+    let mut at = looked.at;
+    loop {
+        // (the look is as of `now`, read before the rows are looked at: a commit after it is met below, as the sequencer's look
+        // finds it, and looked up again from `now`)
+        let now = lake.visible();
+        if crate::txn::written_since(lake, table, &logical, at, std::iter::once(&rows)).await? || !crate::txn::log_since(lake, table, at).await? {
+            return Ok(Some(Ack { met: true, ..Default::default() }));
+        }
+        at = now;
+        set_looked_at(&mut f.parts, at);
+        // (the flush is sent again as it is: its upload is not made twice)
+        let sent = crate::log::Flush { path: f.path.clone(), parts: f.parts.clone(), data: f.data.clone(), packed: f.packed, alone: true, ..Default::default() };
+        let ack = match seq.submit(sent).await? {
+            Outcome::Acks(acks) => acks.first().copied().ok_or_else(|| anyhow::anyhow!("no answer from the sequencer for {table}"))?,
+            Outcome::Retry(list) if list.is_empty() => return Ok(None),
+            Outcome::Retry(list) => list.iter().find(|(i, _)| *i == 0).map(|(_, ack)| *ack).ok_or_else(|| anyhow::anyhow!("no answer from the sequencer for {table}"))?,
+            Outcome::Refused(why) => anyhow::bail!(why),
+        };
+        if ack.met {
+            continue; // (a row came in after `now` while the flush waited: looked up again from `now`, in the same hold)
+        }
+        return crate::log::answer(&a, ack).map(Some).map_err(|r| r.told(&src.producer));
+    }
+}
+
+/// Sets the keys' look of a flush's first part (a keyed write's, `landed_alone`) to `at`.
+fn set_looked_at(parts: &mut [crate::log::Part], at: u64) {
+    if let Some(keys) = parts.first_mut().and_then(|p| p.src.as_mut()).and_then(|s| s.keys.as_mut()) {
+        keys.at = at;
     }
 }
 
@@ -997,7 +1109,13 @@ async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src:
     }
     let code = res.sqlstate.as_deref().and_then(|c| ANSWERS.into_iter().find(|a| *a == c));
     let about = res.headers.get(crate::codes::ABOUT).cloned();
+    // (a leader whose answer to a statement's rows was lost, or who may have landed them: as a flush's answer lost is, so the
+    // statement's key locks wait for their lease, `log::unanswered`)
+    let lost = matches!(res.sqlstate.as_deref(), Some("40003" | "08006"));
     let text = res.text().await?;
+    if lost {
+        return Err(crate::log::Refusal { why: text, lost: true }.told(&src.producer));
+    }
     let e = match code {
         Some(code) => crate::codes::coded(code, text),
         None => anyhow::anyhow!(text),
@@ -1111,7 +1229,7 @@ mod tests {
     fn a_checked_append_sent_in_slices_reaches_the_leader_whole() -> Result<()> {
         // (audit 10-31 H2: a big batch goes in row slices, `log::encode_ipc`, and the leader took the first only)
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..1000)) as ArrayRef)])?;
-        let src = Src { producer: "p".into(), seq: 1, prev: None, door: false, for_table: None, by: None };
+        let src = Src { producer: "p".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
         for k in [1, 3] {
             let body = framed("s.t", &src, &[], &WorkedBy::default(), &crate::log::encode_sliced(std::slice::from_ref(&batch), |_| k)?)?;
             let (table, back, rows, also, _) = decode(body.into())?;
@@ -1127,7 +1245,7 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef)])?;
         let counts = RecordBatch::try_from_iter([("failed", Arc::new(Int64Array::from(vec![3])) as ArrayRef)])?;
         let rejects = RecordBatch::try_from_iter([("row", Arc::new(StringArray::from(vec!["{}", "{}"])) as ArrayRef)])?;
-        let src = Src { producer: "p".into(), seq: 2, prev: None, door: false, for_table: None, by: None };
+        let src = Src { producer: "p".into(), seq: 2, prev: None, door: false, for_table: None, by: None, keys: None };
         let also = vec![("pondra$expectations".to_string(), counts.clone()), ("pondra$rejects".to_string(), rejects.clone())];
         let body = encode("s.t", &src, &batch, &also, &WorkedBy::default())?;
         let (table, back, rows, got, _) = decode(body.clone().into())?;
@@ -1143,7 +1261,7 @@ mod tests {
     #[test]
     fn a_checked_appends_rule_ids_reach_the_leader_with_it() -> Result<()> {
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..3)) as ArrayRef)])?;
-        let src = Src { producer: "p".into(), seq: 3, prev: None, door: false, for_table: None, by: None };
+        let src = Src { producer: "p".into(), seq: 3, prev: None, door: false, for_table: None, by: None, keys: None };
         let ids = WorkedBy { rules: Some(vec!["e1".into(), "k1".into()]), placed: Some(7) };
         let empty = WorkedBy { rules: Some(vec![]), placed: None };
         let before = WorkedBy::default();

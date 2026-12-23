@@ -1543,6 +1543,10 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
                 // COMMITTED's newest commit, and a write word refused under READ ONLY or `default_transaction_read_only`, 25006,
                 // as the Postgres door's chain gated it; and a prepared locking read locks, `one_or_locked`: DataFusion's plan
                 // ignores FOR UPDATE)
+                if who.scope.reads_only_door() && crate::statement::is_write(&sql) {
+                    // (such a door asked `is_write` of the EXECUTE, which names no write)
+                    return Err(crate::statement::refused(&sql).unwrap_or_else(|| crate::codes::coded("25006", "this runs a prepared statement that changes data or a transaction, and it was sent as a query, which only reads: send it as a write")));
+                }
                 crate::txn::gate(&app.lake, &sql)?;
                 crate::pg_catalog::speaking_prepared(Box::pin(one_or_locked(app, &sql, who, job))).await
             }

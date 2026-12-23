@@ -1588,7 +1588,7 @@ impl Backend {
                 n
             }
             (Some(writer), None) => {
-                let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false, for_table: None, by: Some(author.clone()) };
+                let src = crate::log::Src { producer: format!("copy:{}", p.job), seq: p.seq + 1, prev: None, door: false, for_table: None, by: Some(author.clone()), keys: None };
                 let queued = crate::log::placed_as(placed, writer.put(rows, src)).await.map_err(|r| err(r.into()))?;
                 let n = queued.rows.rows().num_rows() as u64;
                 queued.ack.await.map_err(&err)?;

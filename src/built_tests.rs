@@ -992,7 +992,7 @@ mod log {
         /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
         async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
             at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None }), placed: None, rules: None, held: None }).collect();
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None, keys: None }), placed: None, rules: None, held: None }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
@@ -1046,7 +1046,7 @@ mod log {
     fn one_row(table: &str, producer: &str, ids: Option<Vec<String>>) -> Append {
         let rules = ids.map(|ids| crate::log::Against { ids, held: 0 });
         let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
-        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
+        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
     }
 
     #[test]
@@ -1150,6 +1150,37 @@ mod log {
         }
         assert!(n.is_sorted(), "{n:?}");
         assert!(other < n[2], "nothing of another table's waits: {n:?}");
+        Ok(())
+    }
+
+    /// A flush landed alone (`Flush::alone`) is made under its own hold (`Sequencer::alone`), so it passes that hold, but it waits for
+    /// a pause, as the flushes after it do. An ordinary flush waits for that hold as well as for a pause.
+    #[tokio::test]
+    async fn a_flush_landed_alone_passes_its_hold_and_waits_for_a_pause() -> Result<()> {
+        let lake = Lake::open(&format!("memory://alone-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        for t in ["t", "u"] {
+            lake.cat.commit(vec![(table_key(t), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        }
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let flush = async |table: &str, producer: &str| pack(&lake, &[one_row(table, producer, None)]).await;
+        let alone = |f: Flush| Flush { alone: true, ..f };
+        let (t, hold) = (["t".to_string()], seq.alone(&["t".to_string()]).await?);
+        let first = acked(&seq.submit(alone(flush("t", "1").await?)).await?); // (it passes the hold: its own)
+        let paused = seq.pause(&t).await?;
+        let mut waiting = Box::pin(seq.enqueue(alone(flush("t", "2").await?)).await?.outcome());
+        seq.submit(Flush::default()).await?; // (it was seen, and waits for the pause)
+        assert!(futures::poll!(waiting.as_mut()).is_pending(), "a flush landed alone waits for a pause");
+        let mut ordinary = Box::pin(seq.enqueue(flush("t", "3").await?).await?.outcome());
+        seq.submit(Flush::default()).await?;
+        assert!(futures::poll!(ordinary.as_mut()).is_pending(), "an ordinary flush waits for the pause and the hold");
+        drop(paused);
+        let second = acked(&waiting.await?);
+        assert!(first < second, "the first went in before the second: {first} {second}");
+        assert!(futures::poll!(ordinary.as_mut()).is_pending(), "the hold is left");
+        drop(hold);
+        seq.submit(Flush::default()).await?;
+        let third = acked(&ordinary.await?);
+        assert!(second < third, "the ordinary flush came after them: {second} {third}");
         Ok(())
     }
 
@@ -1272,7 +1303,7 @@ mod log {
         lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
         let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
         let counts = "pondra$expectations"; // (`views::EXPECTED`)
-        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], followed: None };
+        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], followed: None };
         let f = pack(&lake, &[append("a", 1), append("b", 2)]).await?;
         let parts: Vec<(&str, bool, u64)> = f.parts.iter().map(|p| (p.table.as_str(), p.src.is_some(), p.rows)).collect();
         assert_eq!(parts, [("t", true, 1), ("t", true, 1), (counts, false, 1), (counts, false, 2)]);
@@ -1283,6 +1314,78 @@ mod log {
             _ => panic!("a flush with derived rows and a duplicate goes back to be packed again"),
         }
         assert!(matches!(s.commit(pack(&lake, &[append("b", 2)]).await?).await, Outcome::Acks(_)), "the rest, packed again");
+        done(lake, dir).await
+    }
+
+    /// A `Src` with no `keys` is written as it was before the field: no `keys` in its JSON, and a text without one reads back as None.
+    /// A look as of 7 not under a lock says `at` alone: `unlocked` is left out when it is false.
+    #[test]
+    fn src_without_keys_is_written_as_before() {
+        use crate::log::Looked;
+        let src = |keys: Option<Looked>| Src { producer: "a".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys };
+        let text = serde_json::to_string(&src(None)).unwrap();
+        assert!(!text.contains("\"keys\""), "{text}");
+        assert_eq!(serde_json::from_str::<Src>(&text).unwrap().keys, None);
+        let looked = serde_json::to_string(&src(Some(Looked { at: 7, unlocked: false, alone: false }))).unwrap();
+        assert!(looked.contains(r#""keys":{"at":7}"#), "{looked}");
+    }
+
+    /// A keyed write whose rows came after its keys were looked up (`Src::keys`) is met, not written: `Ack::met`, and its mark stays,
+    /// so it is sent again with its keys looked up again. The same is so for a write met by a row of its own flush, and the other
+    /// parts of that flush go in.
+    #[tokio::test]
+    async fn a_keyed_write_met_by_rows_after_its_look_is_not_written() -> Result<()> {
+        use crate::log::Looked;
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
+        let append = |p: &str, keys: Option<Looked>| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+        let looked = |at: u64, unlocked: bool| Some(Looked { at, unlocked, alone: false });
+        let met = |o: &Outcome| match o {
+            Outcome::Acks(a) => a.iter().map(|a| a.met).collect::<Vec<_>>(),
+            _ => panic!("acks, not a retry or a refusal"),
+        };
+        let mut s = Seq::start(&lake, 0).await?;
+        // (the first commit is number 1: a row no key lock held, after `at` 0)
+        assert_eq!(met(&s.commit(pack(&lake, &[append("a", None)]).await?).await), [false]);
+        assert_eq!(s.next - 1, 1, "the commit a wrote");
+        // (looked up as of 0, an unlocked write meets the row of commit 1; its mark does not move)
+        assert_eq!(met(&s.commit(pack(&lake, &[append("b", looked(0, true))]).await?).await), [true], "met by a row after its look");
+        assert_eq!(met(&s.commit(pack(&lake, &[append("b", looked(0, true))]).await?).await), [true], "still met: its mark stayed at 0");
+        assert_eq!(met(&s.commit(pack(&lake, &[append("b", looked(1, true))]).await?).await), [false], "looked up as of 1, it goes in");
+        // (a met part goes beside its flush's others: the others go in)
+        assert_eq!(met(&s.commit(pack(&lake, &[append("c", looked(1, true)), append("d", None)]).await?).await), [true, false], "a met part goes beside its flush's others");
+        // (met by a row of its own flush: the look is as of now, so only the row before it in the flush can meet it)
+        let now = s.next - 1;
+        assert_eq!(met(&s.commit(pack(&lake, &[append("e", None), append("f", looked(now, true))]).await?).await), [false, true], "met by the row of the flush before it");
+        // (so does a row whose sender names no producer, which nothing else is asked of)
+        let now = s.next - 1;
+        assert_eq!(met(&s.commit(pack(&lake, &[append("", None), append("g", looked(now, true))]).await?).await), [false, true], "met by a nameless row of its flush");
+        done(lake, dir).await
+    }
+
+    /// A locked keyed write (`Looked::unlocked` false: under its key locks) is met only by unlocked rows after its look: the locks
+    /// order the rest.
+    #[tokio::test]
+    async fn a_locked_keyed_write_is_met_only_by_an_unlocked_row() -> Result<()> {
+        use crate::log::Looked;
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
+        let append = |p: &str, keys: Option<Looked>| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+        let met = |o: &Outcome| match o {
+            Outcome::Acks(a) => a[0].met,
+            _ => panic!("acks, not a retry or a refusal"),
+        };
+        let locked = |at: u64| Some(Looked { at, unlocked: false, alone: false });
+        let mut s = Seq::start(&lake, 0).await?;
+        assert!(!met(&s.commit(pack(&lake, &[append("a", None)]).await?).await));
+        assert!(!met(&s.commit(pack(&lake, &[append("b", locked(0))]).await?).await), "a row under a lock after its look doesn't meet a lock");
+        assert!(!met(&s.commit(pack(&lake, &[append("c", locked(0))]).await?).await), "nor a second one");
+        // (an unlocked row looked up as of now is written; a locked write looked up as of 0 then meets it, and no other row of a lock)
+        let now = s.next - 1;
+        assert!(!met(&s.commit(pack(&lake, &[append("u", Some(Looked { at: now, unlocked: true, alone: false }))]).await?).await), "unlocked, looked up as of now: in");
+        assert!(met(&s.commit(pack(&lake, &[append("d", locked(0))]).await?).await), "met by the unlocked row");
         done(lake, dir).await
     }
 
@@ -1369,7 +1472,7 @@ mod log {
             a.src = src;
             a
         };
-        let src = |seq: u64, prev: Option<u64>, for_table: Option<&str>| Src { producer: "task:x".into(), seq, prev, door: false, for_table: for_table.map(String::from), by: None };
+        let src = |seq: u64, prev: Option<u64>, for_table: Option<&str>| Src { producer: "task:x".into(), seq, prev, door: false, for_table: for_table.map(String::from), by: None, keys: None };
         assert!(matches!(s.commit(pack(&lake, &[batch(src(1, None, Some("one")))]).await?).await, Outcome::Acks(a) if !a[0].gone), "made for t's table: committed");
         assert_eq!(mark(&lake, "task:x").await, Some(1));
         lake.cat.commit(vec![made("two")], &[]).await?; // (a new table under the name: the old one was renamed away)
@@ -1438,7 +1541,7 @@ mod log {
         let mut s = Seq::start(&lake, 0).await?;
         const ROUND: u64 = 1 << 31;
         let batch = |producer: &str, prev: Option<u64>, seq: u64| {
-            let src = Src { producer: producer.into(), seq, prev, door: false, for_table: None, by: None };
+            let src = Src { producer: producer.into(), seq, prev, door: false, for_table: None, by: None, keys: None };
             Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None, held: None }], ..Default::default() }
         };
         let conflict = |o: &Outcome| matches!(o, Outcome::Acks(a) if a.iter().any(|a| a.conflict));
@@ -2288,11 +2391,13 @@ mod store {
     }
 
     /// A leader's snapshot of its catalog (`Catalog::snapshot`, `kv::snapshot`) holds what a read of the whole store finds
-    /// at its commit, byte for byte: entries flushed, in the WAL, changed and deleted, inline data too. A reader trusts it
-    /// while its term is the latest and nothing was written after it, and not once a commit or a newer term is there. One
-    /// is written only when the catalog changed, and the newest two are kept.
+    /// at its commit, byte for byte: entries flushed, in the WAL, changed and deleted, inline data too. A reader lays over it
+    /// the store's log after its mark (`kv::slate::log_after`): a commit, a flush or a writer's open, put, changed or
+    /// deleted, comes out the same as a whole read. A hole in that log, or more than `LOG_FILES` files of it, is not read
+    /// over the snapshot. One is written only when the catalog changed, and the newest two are kept.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_snapshot_holds_the_whole_catalog_and_is_trusted_only_while_nothing_is_newer() -> Result<()> {
+    async fn a_snapshot_and_the_log_after_it_are_the_whole_catalog() -> Result<()> {
+        use object_store::ObjectStoreExt;
         let dir = std::env::temp_dir().join(format!("pondra-snapshot-{}", uuid::Uuid::new_v4()));
         let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let commit = |puts: Vec<(&str, &str)>, deletes: &[&str]| {
@@ -2312,25 +2417,57 @@ mod store {
         assert!(writer.cat.snapshot(7).await?, "the leader's first");
         assert!(!writer.cat.snapshot(7).await?, "nothing changed since");
         let store = writer.store.clone();
-        let opened = |term: u64| crate::kv::snapshot::opened(&store, Box::pin(async move { Some(term) }), |mark| crate::kv::slate::written_after(store.clone(), mark));
+        let opened = || crate::kv::snapshot::opened(&store, |mark| crate::kv::slate::log_after(store.clone(), mark));
         let all = || b"".to_vec()..vec![0xff];
         let whole = writer.cat.kv.scan_whole(all()).await?;
         assert!(whole.contains_key("d/00000000000000000009") && !whole.contains_key("t/s0002"));
-        let read = opened(7).await.expect("trusted: nothing newer");
+        let read = opened().await.expect("trusted: nothing after its mark");
         assert_eq!(read.scan(all(), false).await?, whole, "what a whole read finds, byte for byte");
         assert_eq!(read.get("t/s0001", false).await?.as_deref(), Some(&b"{\"i\":-1}"[..]));
-        assert!(opened(8).await.is_none(), "a newer term");
-        commit(vec![("t/later", "{}")], &[]).await?;
-        assert!(opened(7).await.is_none(), "a commit after it");
+        // (a put, a change and a delete after the snapshot: the log's files laid over it)
+        commit(vec![("t/later", "{}"), ("t/s0003", "{\"i\":-3}")], &["t/s0004"]).await?;
+        let laid = opened().await.expect("the commits after it are laid over");
+        assert_eq!(laid.scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "a put, a change and a delete after it");
+        assert_eq!(laid.get("t/s0003", false).await?.as_deref(), Some(&b"{\"i\":-3}"[..]));
+        assert!(laid.get("t/s0004", false).await?.is_none(), "deleted after it");
+        writer.cat.checkpoint().await?; // (flushed: its log files still there)
+        assert_eq!(opened().await.expect("after a checkpoint").scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "flushed, its log still there");
+        // (a hole: the first of the log's two files after the mark gone, as the collector takes the older ones and never the
+        // last, so the log is not laid over the snapshot; back in place, it is)
+        commit(vec![("t/last", "{}")], &[]).await?;
+        let snapshots: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(store.list(Some(&object_store::path::Path::from(crate::kv::snapshot::DIR)))).await?;
+        let mark: u64 = snapshots[0].location.as_ref().rsplit('-').next().unwrap().parse()?; // (the only one yet)
+        let first = object_store::path::Path::from(format!("catalog/wal/{:020}.sst", mark + 1));
+        let kept_file = store.get(&first).await?.bytes().await?;
+        store.delete(&first).await?;
+        assert!(opened().await.is_none(), "a hole in the log after the mark");
+        store.put(&first, kept_file.into()).await?;
+        assert!(opened().await.is_some(), "the file back");
+        // (a second writer opens while the first still stands: its fence, an empty file, and its commit are laid over, also
+        // over a snapshot the first writes late, fenced out and not knowing it)
+        let second = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        assert_eq!(opened().await.expect("after a writer's open").scan(all(), false).await?, second.cat.kv.scan_whole(all()).await?, "a writer's open, its fence laid over");
+        second.cat.commit(vec![("t/seconds".to_string(), b"{}".to_vec())], &["t/s0005".to_string()]).await?;
+        second.cat.wait_durable(second.cat.committed()).await;
+        assert!(writer.cat.snapshot(7).await?, "the first's late one");
+        assert_eq!(opened().await.expect("over a late snapshot").scan(all(), false).await?, second.cat.kv.scan_whole(all()).await?, "the second's commit is laid over the first's late snapshot");
+        let _ = writer.cat.close().await; // (fenced out: its last flush is refused)
+        // (more than `LOG_FILES` commits after the snapshot: the store is opened, not the snapshot)
+        for i in 0..=crate::kv::slate::LOG_FILES {
+            second.cat.commit(vec![(format!("t/more{i:03}"), b"{}".to_vec())], &[]).await?;
+            second.cat.wait_durable(second.cat.committed()).await;
+        }
+        assert!(opened().await.is_none(), "more than {} log files after it", crate::kv::slate::LOG_FILES);
         for round in 0..2 {
-            commit(vec![("t/round", if round == 0 { "0" } else { "1" })], &[]).await?;
-            assert!(writer.cat.snapshot(7).await?, "round {round}: changed");
+            second.cat.commit(vec![("t/round".to_string(), format!("{round}").into_bytes())], &[]).await?;
+            second.cat.wait_durable(second.cat.committed()).await;
+            assert!(second.cat.snapshot(7).await?, "round {round}: changed");
         }
         let kept: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(store.list(Some(&object_store::path::Path::from(crate::kv::snapshot::DIR)))).await?;
         assert_eq!(kept.len(), 2, "the newest two: {kept:?}");
-        let read = opened(7).await.expect("the newest");
-        assert_eq!(read.scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "as it stands now");
-        writer.cat.close().await?;
+        let read = opened().await.expect("the newest");
+        assert_eq!(read.scan(all(), false).await?, second.cat.kv.scan_whole(all()).await?, "as it stands now");
+        second.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

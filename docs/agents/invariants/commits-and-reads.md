@@ -274,17 +274,18 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    same LRU as invariant 429 (`Parsed`), by key, a hit only for the bytes it was parsed from, bounded at 65,536
    segments and 64 MB charged raw and parsed (`segment_charge`); a pass over more entries than it keeps doesn't
    push the tail's out. A search for where the log starts reads keys only. `cargo test --lib store::tests::a_segment`
-485. **A `pondra sql` read opens the catalog from its snapshot only while the bucket shows nothing newer** (`kv::snapshot`,
+485. **A `pondra sql` read opens the catalog from its snapshot and the log after it, never from a stale one** (`kv::snapshot`,
    l1-wip/catalog-plan.md piece 2). A leader writes `catalog/snapshot/{commit}-{term}-{mark}` (every record a read of the
    whole store finds at that commit, zstd) only with nothing in flight, the commit turn held for a moment: at its clean
    stop once its tasks end (`Held::stop`), and a minute after the last try at most while its catalog changes (once after
    it starts, then never while idle). `mark` is the last WAL file its writer wrote (`kv::slate::WholeWal`): every write
-   it made is in it or before it. A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the
-   terms side by side, then reads the newest and lists the WAL after its mark side by side, and trusts it only when its
-   term is the latest and the WAL holds nothing after the mark: every commit, and every writer's open (its fence), adds
-   a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
-   Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
-   waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
+   it made is in it or before it. A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots, reads the
+   newest, and reads the WAL files after its mark (`kv::slate::log_after`) side by side, then lays their changes over it.
+   The WAL alone decides, whatever the term: every commit, and every writer's open (its fence), is a WAL file, numbered
+   one after another, so a one-off writer, an older release or a crashed leader's last commits are in the log whoever
+   wrote them. A gap after the mark, more than 32 files, or a merge in the log opens SlateDB as before, as does any
+   failure. The newest is the one with the greatest mark. The newest two are kept. Three requests, and one more a WAL
+   file, where SlateDB's open waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
 506. **What stops a statement never says "canceled" of what was written** (`landing`). From a commit handed over (queued in the
    log or for the sequencer, in the catalog's order, posted to the leader, put as another engine's next file) until its answer
    is in, a cancel request, a timeout and the memory watch wait, and the statement answers what the commit does, as in Postgres. Whatever hands a
@@ -308,7 +309,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A statement left before its end in a session's transaction fails that transaction (`txn::Busy`, 25P02 until it is rolled
    back, as a cancelled one's does): it may have kept its rows there, and its client sends it again.
    Test: `sim::tests::a_caller_gone_mid_commit_loses_nobodys_rows`, `lake_lock`'s, `a_write_left_halfway_is_whole_or_nothing`,
-   `a_statement_sent_again_in_its_transaction_fails_it_and_writes_nothing`.
+   `a_statement_sent_again_in_its_transaction_fails_it_and_writes_nothing`. What a stopped statement
+   has to undo under the lock is owed to it (`LakeLock::owe`), and done by its next holder before anything else: a rule taken off
+   later was one an ALTER had been answered for (`cargo test --lib a_rule_added_while_a_stopped_alter`).
 532. **A new leader recovers no follower's copy from before the term that last listed the members** (`mt`, written with `m`;
    `replica::recover`), its own folder's neither, and none at all where no member is listed: that leader took over whatever
    such a copy could be needed for. A node that was away for a term, then led, committed what it held of the one before over it.
