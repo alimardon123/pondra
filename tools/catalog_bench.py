@@ -213,6 +213,11 @@ def pondra(nodes):
         row(system, "open, cold: count(*)" if name == "count" else f"query, cold: {name}", req, took, own=own)
         own, req, took = asked(lambda: explained(at, q))
         row(system, f"query, warm: {name}", req, took, own=own)
+    # (a new process after the commits: the count over `c`, which the commits made; a commit from a new process is
+    # counted by another tool, since no node runs for it: a node's start is its own row)
+    at.cold()
+    own, req, took = asked(lambda: explained(at, "SELECT count(*) AS n FROM c"))
+    row(system, "open, cold: count(*) after the commits", req, took, own=own)
     for n in [leader, *followers]:
         n.stop()
 
@@ -321,6 +326,9 @@ def postgres():
     return f"postgres:dbname=dl host={data} port={PG} user={user}", lambda: subprocess.run([*as_user, f"{bins[-1]}/pg_ctl", "-D", data, "-m", "fast", "stop"], capture_output=True)
 
 
+NEW = 10  # commits, each from a process of its own (the `new process` rows)
+
+
 def ducklake(kind):
     system = f"ducklake, {kind} catalog"
     stop = None
@@ -349,11 +357,19 @@ def ducklake(kind):
         steps = [["open, cold: count(*)", attach, 1]]
         ran = duck(catalog, data, steps + [["open, cold: count(*)", "SELECT count(*) FROM dl.t", 1]])
         row(system, "open, cold: count(*)", {k: ran[0]["requests"][k] + ran[1]["requests"][k] for k in ran[0]["requests"]}, ran[0]["secs"] + ran[1]["secs"])
+        after = duck(catalog, data, [["attach", attach, 1], ["after the commits", "SELECT count(*) FROM dl.c", 1]])
+        row(system, "open, cold: count(*) after the commits", {k: after[0]["requests"][k] + after[1]["requests"][k] for k in after[0]["requests"]},
+            after[0]["secs"] + after[1]["secs"])
+        new = [duck(catalog, data, [["attach", attach, 1], ["commit", f"INSERT INTO dl.c VALUES ({1_000_000 + j}, 'new {j}')", 1]]) for j in range(NEW)]
+        secs = [r[0]["secs"] + r[1]["secs"] for r in new]
+        total = {k: sum(r[0]["requests"][k] + r[1]["requests"][k] for r in new) for k in new[0][0]["requests"]}
+        row(system, "commit, one row, a new process each", per(total, NEW), sum(secs) / NEW, p50_ms=pctl(secs, 50), p99_ms=pctl(secs, 99))
         for name, sql in QUERIES.items():
             sql = sql.replace("FROM t", "FROM dl.t")
             ran = duck(catalog, data, [["attach", attach, 1], ["cold", sql, 1], ["warm", sql, 1]])
-            if name != "count":
-                row(system, f"query, cold: {name}", ran[1]["requests"], ran[1]["secs"])
+            if name != "count":  # (the cold query counts its ATTACH, as the open row does)
+                row(system, f"query, cold: {name}", {k: ran[0]["requests"][k] + ran[1]["requests"][k] for k in ran[0]["requests"]},
+                    ran[0]["secs"] + ran[1]["secs"])
             row(system, f"query, warm: {name}", ran[2]["requests"], ran[2]["secs"])
     finally:
         if stop:
