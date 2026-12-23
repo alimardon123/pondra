@@ -521,6 +521,12 @@ pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut C
         if let Some(n) = merged(&child, &c.columns).or_else(|| merged(&p, &keys)) {
             return Err(coded("0A000", format!("{n} has a merge function, so a FOREIGN KEY on it isn't enforced yet: say NOT ENFORCED")));
         }
+        // (a merge table's rows add up as they're read: an action that changes the rows that name a parent would change rows no write
+        // wrote, and each delete of the parent would be refused by it)
+        let acting = [("ON DELETE", c.held.on_delete), ("ON UPDATE", c.held.on_update)].into_iter().find(|(_, a)| a.acts());
+        if let (Some((on, a)), false) = (acting, own.merge.is_empty()) {
+            return Err(coded("0A000", format!("{table} is a merge table, whose rows add up as they're read: {on} {} can't change them; leave it out", a.word())));
+        }
     }
     c.references = Some((parent, keys));
     if c.id.is_empty() {

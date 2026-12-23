@@ -3951,7 +3951,8 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, how: Emptied,
         crate::txn::apart(app).await?;
     }
     if let [table] = &tables[..] {
-        let out = on_node_listed(app, Stmt::Delete(table.clone(), None), job, files, by).await?; // (one table: its DELETE's own way, as without RESTART IDENTITY)
+        // (one table: its DELETE's own way, as without RESTART IDENTITY; a table that names itself goes the way it went, not through memory)
+        let out = crate::txn::emptied(on_node_listed(app, Stmt::Delete(table.clone(), None), job, files, by)).await?;
         return started_again(app, &out, counters, files, by).await.map(|()| out);
     }
     // (an own table's TRUNCATE is a snapshot of its own, which `txn::as_one` can't hold beside other tables' rows)
@@ -3970,7 +3971,9 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, how: Emptied,
             }
         }
     }
-    let out = crate::txn::as_one(app, job, false, all).await?.unwrap_or_else(|| j!({"duplicate": true}));
+    // (TRUNCATE runs no action of a FOREIGN KEY: the children it empties are emptied with the parent, as Postgres's TRUNCATE does. Without
+    // `emptied`, a `TRUNCATE p, c` outside a transaction would cascade into `c` first, and a RESTRICT of it would refuse it)
+    let out = crate::txn::as_one(app, job, false, || crate::txn::emptied(all())).await?.unwrap_or_else(|| j!({"duplicate": true}));
     started_again(app, &out, counters, files, by).await.map(|()| out)
 }
 
@@ -4429,6 +4432,15 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     }
     if let Stmt::AddKey(..) | Stmt::AddFilled(..) = &stmt {
         return Box::pin(rewritten_on_node(app, &stmt, &job, by)).await; // (the table made again, keyed, or with a value in each row)
+    }
+    // (a key that names the table says what its change does to the rows there: a transaction of its own, which holds those too, whatever
+    // the table's kind. Before `changes`, `narrow` and `autocommit`: the leader's changes run no action, `links::acts`)
+    if Box::pin(crate::links::acts(lake, &stmt)).await? {
+        if named && sent(lake, &job).await? {
+            return Ok(j!({"duplicate": true})); // (in already, before a key named the table)
+        }
+        let sql = stmt.change_sql().context("no SQL for the change")?;
+        return Box::pin(crate::txn::alone(app, &sql, stmt, named.then(|| job.clone()), files, by)).await;
     }
     // UPDATE and DELETE of an append table, and MERGE: the leader's (of the table's lake), from
     // one snapshot (`change.rs`). Another leader is sent what it can't read (ADR-028).

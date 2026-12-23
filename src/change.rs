@@ -1099,10 +1099,9 @@ async fn select(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, Stri
     select_as(lake, meta, Some(set).filter(|s| !s.is_empty()), None, rest, upto, &q(table.rsplit('.').next().unwrap_or(table)), scope, most).await
 }
 
-/// One query of a change: target rows (old versions: `a`'s columns), and their new versions
-/// (`set`) or new rows (`insert`: values for the table's columns). `most`: as `rows_of` says.
-#[allow(clippy::too_many_arguments)]
-async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, upto: u64, a: &str, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+/// The text of one query of a change: target rows (old versions: `a`'s columns), and their new versions (`set`) or new rows
+/// (`insert`: values for the table's columns), from `rest`.
+fn chosen(meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, a: &str) -> String {
     let cols: Vec<&str> = meta.columns().map(|(c, _)| c).collect();
     let mut items = vec![];
     if insert.is_none() {
@@ -1120,24 +1119,62 @@ async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)
     if let Some(values) = insert {
         items.extend(cols.iter().zip(values).map(|(c, v)| format!("({}) AS {}", crate::rules::rows::value(meta, c, v), q(&format!("__n_{c}")))));
     }
-    let sql = format!("SELECT {} {rest}", items.join(", "));
+    format!("SELECT {} {rest}", items.join(", "))
+}
+
+/// One query of a change: target rows (old versions: `a`'s columns), and their new versions
+/// (`set`) or new rows (`insert`: values for the table's columns). `most`: as `rows_of` says.
+#[allow(clippy::too_many_arguments)]
+async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, upto: u64, a: &str, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    let sql = chosen(meta, set, insert, rest, a);
     let ctx = session(lake, &sql, upto, scope).await?;
-    let planned = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?;
+    read_rows(&ctx, &sql, meta, (set.is_some(), insert.is_some()), most, None).await
+}
+
+/// A change read more than the room it was given (`named_rows`); its caller says it in its own words.
+#[derive(Debug)]
+pub(crate) struct Full;
+
+impl std::fmt::Display for Full {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "a change read more than the room it was given") }
+}
+
+impl std::error::Error for Full {}
+
+/// The rows of a query `sql` (as `chosen` wrote it) in `ctx`, as old and new versions. `most`: as `rows_of` says; `room`: the most
+/// bytes they may take in memory (`named_rows`: a cascade's rows wait in its transaction, so a cascade stops at the room it has).
+#[allow(clippy::too_many_arguments)]
+async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &TableMeta, (set, insert): (bool, bool), most: Option<usize>, room: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    let planned = crate::engine::sql(ctx, &crate::asof::as_of(sql)?).await?;
     draws_apart(planned.logical_plan())?;
-    let (mut found, mut batches, mut rows) = (planned.execute_stream().await?, vec![], 0);
+    let (mut found, mut batches, mut rows, mut held) = (planned.execute_stream().await?, vec![], 0, 0usize);
     while let Some(b) = found.next().await {
         batches.push(b?);
         rows += batches.last().map_or(0, RecordBatch::num_rows);
+        held += batches.last().map_or(0, RecordBatch::get_array_memory_size);
         if most.is_some_and(|most| rows > most) {
             return Err(crate::locks::Wide.into()); // (its query stops here, however many more rows it would find)
+        }
+        if room.is_some_and(|room| held > room) {
+            return Err(Full.into());
         }
     }
     let Some(first) = batches.first() else { return Ok((vec![], vec![])) };
     let all = concat_batches(&first.schema(), &batches)?;
-    let all = crate::zones::given(all, crate::write::zone_of(&ctx).as_deref())?; // (a SET's text for a TIMESTAMPTZ, in the session's zone)
-    let old = if insert.is_none() { vec![part(&all, meta, "__o_", true)?] } else { vec![] };
-    let new = if set.is_some() || insert.is_some() { vec![part(&all, meta, "__n_", insert.is_none())?] } else { vec![] };
+    let all = crate::zones::given(all, crate::write::zone_of(ctx).as_deref())?; // (a SET's text for a TIMESTAMPTZ, in the session's zone)
+    let old = if !insert { vec![part(&all, meta, "__o_", true)?] } else { vec![] };
+    let new = if set || insert { vec![part(&all, meta, "__n_", !insert)?] } else { vec![] };
     Ok((old, new))
+}
+
+/// The rows of `table` that name one of `keys` (`on`: the join of its rows `t` to them, `n`), and with `set` their new versions, as of
+/// `upto`: what an action of a FOREIGN KEY changes (`links::follow`). Every row, granted or not: the table's owner said the action.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn named_rows(lake: &Lake, table: &str, meta: &TableMeta, set: Option<&[(String, String)]>, on: &str, keys: &RecordBatch, upto: u64, room: usize) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::text::sql_name(table)), "t");
+    let ctx = crate::query::for_printed(crate::constraints::every_row(lake, &sql, upto).await?);
+    ctx.register_batch("__pondra_keys", keys.clone())?;
+    read_rows(&ctx, &sql, meta, (set.is_some(), false), None, Some(room)).await
 }
 
 /// The table's columns from the query's `prefix` ones, cast to their types as every write casts them

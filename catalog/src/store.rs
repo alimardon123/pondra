@@ -1715,6 +1715,7 @@ impl TableMeta {
                         keys,
                         full: c.full,
                         enforced: c.enforced,
+                        held: c.held,
                     })
                 })
                 .collect(),

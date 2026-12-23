@@ -76,7 +76,7 @@ struct Changes {
 }
 
 /// A statement of the open transaction `id` wrote rows of `table` whose checks found `found`: kept with its rows (`Changes::found`).
-fn kept_found(table: &str, id: &str, found: crate::rules::Expected) -> Result<()> {
+pub(crate) fn kept_found(table: &str, id: &str, found: crate::rules::Expected) -> Result<()> {
     if found.nothing() {
         return Ok(());
     }
@@ -1019,8 +1019,9 @@ tokio::task_local! {
     /// Set by `narrow`: a statement run as a transaction of its own because its COMMIT must check it (`links::takes`), whose rows
     /// are locked, or more of them are its leader's (`Wide`).
     static NARROW: ();
-    /// Set by `emptied` around the DELETEs of one TRUNCATE in a client's transaction: a parent's rows go before its children's, and all of them
-    /// are looked at together at COMMIT (the tables were asked first, `links::truncatable`).
+    /// Set by `emptied` around the DELETEs of one TRUNCATE, in a client's transaction or one of its own: a parent's rows go before its
+    /// children's, and in a transaction all of them are looked at together at COMMIT (the tables were asked first, `links::truncatable`).
+    /// No action runs for them (`empties`): a TRUNCATE empties what names it, as Postgres's does, and nothing else.
     static EMPTIED: ();
 }
 
@@ -3641,8 +3642,12 @@ pub fn at_once<F: Future>(f: F) -> impl Future<Output = F::Output> + use<F> { AT
 /// Is the statement coming in one that runs at once (`at_once`)?
 fn once() -> bool { AT_ONCE.try_with(|_| ()).is_ok() }
 
-/// Runs `work`, the DELETEs of one TRUNCATE in a client's transaction, with none of them checked by itself (`EMPTIED`).
+/// Runs `work`, the DELETEs of one TRUNCATE, in a client's transaction or one of its own, with none of them checked by itself
+/// (`EMPTIED`) and no action run for them (`empties`).
 pub async fn emptied<F: Future>(work: F) -> F::Output { EMPTIED.scope((), work).await }
+
+/// Is this a TRUNCATE's DELETE (`emptied`)? Its rows go with no action of a FOREIGN KEY that names them (`links::acting`, `links::acts`).
+pub(crate) fn empties() -> bool { EMPTIED.try_with(|_| ()).is_ok() }
 
 /// Runs `work` as a transaction of its own that its COMMIT checks (`links::takes`): a statement that takes a key from a table an
 /// enforced FOREIGN KEY names. Its rows are locked as any statement's, and more than the locks take are its leader's (`Wide`).
@@ -4079,6 +4084,56 @@ async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<Tabl
     Ok((changed, found))
 }
 
+/// Runs an action of an enforced FOREIGN KEY (`links::follow`) in the open transaction: `stmt`, an UPDATE or DELETE of table `child`,
+/// over its rows that name one of `keys` (`on`: `change::named_rows`). It is that statement but for its rows' choice: their locks, the
+/// child's own rules (23502, its CHECKs), its key and its UNIQUEs, what follows it. Its enforced FOREIGN KEYs are looked at once every
+/// action has run (`links::follow`'s end), as Postgres does; and it asks no right, as its owner said it.
+/// What it changed, with the child's entry, and whether no check of the child left a row as it was. None: no row names one.
+pub(crate) async fn acted(app: &crate::app::App, child: &str, stmt: &Stmt, on: &str, keys: &RecordBatch, room: &mut usize, by: &crate::auth::Principal) -> Result<Option<(Arc<TableMeta>, Vec<RecordBatch>, Vec<RecordBatch>, bool)>> {
+    let lake = &app.lake;
+    let (snapshot, id, rc) = with_own(|t| (t.snapshot, t.id.clone(), t.level == Level::Committed))?.ok_or_else(ended_since)?;
+    let stored = stored_table(lake, child).await?;
+    let meta = stored.logical_ref();
+    refuse_change(lake, child, &meta, stmt).await?;
+    let taken = AtomicBool::new(false);
+    let l = Locks { app, name: child, meta: &meta, owner: id.clone(), txn: true, locking: rc && !stored.enforced(), committed: rc, most: None, wait: lock_wait(), taken: &taken, scope: &by.scope };
+    let (set, limit, table) = (match stmt { Stmt::Update(_, set, _) => Some(set.as_slice()), _ => None }, *room, l.meta);
+    // (READ COMMITTED: as of now, not of the statement's start, as Postgres's own look is: a child committed meanwhile goes too)
+    let ((old, mut new), at, locked) = passes(&l, if rc { lake.visible() } else { snapshot }, |at| async move {
+        let (old, new) = crate::change::named_rows(lake, child, table, set, on, keys, at, limit).await?;
+        let locks = write_keys(table, &old, &new)?;
+        Ok(((old, new), locks))
+    })
+    .await?;
+    let count = |b: &[RecordBatch]| b.iter().map(RecordBatch::num_rows).sum::<usize>();
+    let named = count(&old);
+    if named == 0 {
+        return Ok(None);
+    }
+    if own_in(lake, child).is_none() {
+        crate::views::can_follow(lake, child).await?; // (a view that can't take rows back refuses it here, by name, before more is worked out)
+    }
+    let rules = stored.rules()?;
+    let mut now = (*rules).clone(); // (the rules asked now)
+    now.links.retain(|l| !l.enforced);
+    let writer = crate::writer::Writer::with(app, by.clone(), child, stored.clone(), Arc::new(now), crate::rules::How::Change, crate::writer::Ask::Sql(vec![]))?;
+    let mut found = shape_new(&writer, &mut new).await?;
+    let old = crate::change::kept_back(&stored, writer.rules(), old, &mut found)?;
+    if stored.key_checked() && sets_key(&meta, stmt) {
+        moved_keys(lake, child, &stored, &old, &new, true).await?;
+    }
+    if stored.enforced() {
+        Box::pin(unique_values(lake, child, &stored, stmt, &old, &new)).await?;
+    }
+    kept_found(child, &id, found)?;
+    let bytes = old.iter().chain(&new).map(RecordBatch::get_array_memory_size).sum::<usize>();
+    *room = room.saturating_sub(bytes);
+    with_own(|t| if let Some(i) = &mut t.implicit { i.held += bytes })?;
+    keep(child, &stored, old.clone(), new.clone(), &rules, at, locked, &id)?; // (made for the table's own rules: COMMIT compares them)
+    let all = count(&old) == named;
+    Ok(Some((stored.clone(), old, new, all)))
+}
+
 /// A change's new rows as the table holds them: each batch with rows through its writer (`Writer::shape`, `Change`), once; and
 /// what their checks that keep or leave out a row found. A self-referencing table's rows go through as one batch (`new` is then
 /// that one batch), so a parent in another batch of them is held.
@@ -4149,7 +4204,7 @@ pub async fn refuse_change(lake: &Lake, name: &str, meta: &TableMeta, stmt: &Stm
 pub fn sets_key(meta: &TableMeta, stmt: &Stmt) -> bool { sets_one(stmt, &meta.key) }
 
 /// Does the statement set one of `columns` (by SQL's names) in a row there is?
-fn sets_one(stmt: &Stmt, columns: &[String]) -> bool {
+pub(crate) fn sets_one(stmt: &Stmt, columns: &[String]) -> bool {
     match stmt {
         Stmt::Update(_, set, _) => set.iter().any(|(c, _)| columns.contains(c)),
         Stmt::Merge(m) => m.sets(columns),
@@ -4544,9 +4599,12 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     if stored.enforced() && with_txn(|t| !t.marks.is_empty() || (!t.alone && t.implicit.is_none())).unwrap_or(false) {
         Box::pin(unique_values(lake, &name, &stored, stmt, &old, &new)).await?;
     }
-    // (an enforced FOREIGN KEY's parent: a row or key it takes away is refused here, as Postgres refuses it, so a SAVEPOINT can take it back)
     // (a key this transaction keeps names it too: its entry isn't marked before COMMIT, so `kept_for` says nothing yet)
-    if (stored.kept_for.is_some() || names(&name)) && EMPTIED.try_with(|_| ()).is_err() && with_txn(|t| !t.marks.is_empty() || (!t.alone && t.implicit.is_none())).unwrap_or(false) {
+    let held = stored.kept_for.is_some() || names(&name);
+    // (an enforced FOREIGN KEY that names it says what its change does to the rows there: run below, once these rows are kept)
+    let acts = held && !empties() && Box::pin(crate::links::acting(lake, &name, &stored, &old, &new)).await?;
+    // (an enforced FOREIGN KEY's parent: a row or key it takes away is refused here, as Postgres refuses it, so a SAVEPOINT can take it back)
+    if !acts && held && !empties() && with_txn(|t| !t.marks.is_empty() || (!t.alone && t.implicit.is_none())).unwrap_or(false) {
         Box::pin(crate::links::after(lake, &name, &stored, &old, &new)).await?;
     }
     crate::returning::wrote(&old, &new).await?; // (before anything of it is kept: an item that fails on a row refuses it whole)
@@ -4562,12 +4620,21 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     .transpose()?;
     let out = tally(&old, &new);
     let chose = !inserts && new.iter().any(|b| b.num_rows() > 0) && own_in(lake, &name).is_none();
+    let kept = acts.then(|| (old.clone(), new.clone()));
     keep(&name, &stored, old, new, writer.rules(), at, keys, &id)?;
     if chose {
         // (a MERGE that only inserts chose its rows by the table's too, so they go into no other that takes its name: `Reads::of`)
         with_txn(|t| {
             t.reads.entry(name.clone()).or_default().of.get_or_insert_with(|| Read::of(&name, &stored));
         });
+    }
+    // (the actions of the FOREIGN KEYs that name it, in this transaction and this statement's commit: the rows above are kept, so
+    // `DELETE 1` answers for its own rows only, whatever went with them, and a failed action fails the statement whole)
+    if let Some((old, new)) = kept {
+        if let Err(e) = Box::pin(crate::links::follow(app, &name, &stored, old, new, &id, by)).await {
+            failed(&crate::codes::told(&e, false)); // (its own rows are kept by now: the transaction can't go on but from a savepoint, which has none of them)
+            return Err(e);
+        }
     }
     Ok(Some(out))
 }
@@ -6330,7 +6397,11 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             off.extend(was.links().filter(|l| l.enforced && !m.links().any(|n| n.id == l.id)).map(|l| crate::links::mark(name, &l.id)));
         }
     }
-    let let_go = Box::pin(crate::links::LetGo::of(lake, own, &with, &off)).await?;
+    let mut let_go = Box::pin(crate::links::LetGo::of(lake, own, &with, &off)).await?;
+    // (`ran`: the parents whose actions this transaction ran. A row the COMMIT finds that names one of them came since its action read
+    // the child, so the statement goes round again (40001). A COPY's rows that move a referenced UNIQUE's value ran no action: none of
+    // their parents is in it)
+    let_go.ran = let_go.parents().into_iter().filter(|p| !c.loads.contains_key(p) && !c.load_rows.contains_key(p)).collect();
     if let Some(turn) = turn.as_deref() {
         for child in let_go.children() {
             turn.wait_table(&child).await;
