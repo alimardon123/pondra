@@ -1661,6 +1661,12 @@ pub fn schema_of<'a>(columns: impl IntoIterator<Item = (&'a str, &'a str)>) -> R
     Ok(Arc::new(Schema::new(fields.collect::<Result<Vec<_>>>()?)))
 }
 
+/// `schema` with `more` columns after its own (a table's rows as a write reads them, their system columns last).
+pub fn schema_and(schema: &SchemaRef, more: &[(String, String)]) -> Result<SchemaRef> {
+    let more = more.iter().map(|(n, t)| Ok(Arc::new(Field::new(n, dtype(t)?, true)))).collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(Schema::new(schema.fields().iter().cloned().chain(more).collect::<Vec<_>>())))
+}
+
 /// `schema_of` as queries read it: strings as views (Utf8View), so scans don't copy them and string filters and joins
 /// take their fast paths (TPC-H runs about 8% faster). Tables store plain Utf8 (`query::read_schema`).
 pub fn read_schema_of<'a>(columns: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<SchemaRef> {

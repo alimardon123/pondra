@@ -756,8 +756,12 @@ fn first_of_each(rows: &RecordBatch, sets: &[Vec<String>]) -> Result<RecordBatch
     use datafusion::arrow::row::{RowConverter, SortField};
     let mut keys = vec![];
     for on in sets {
-        // (each value as `=` has it, -0.0 as 0.0 and 24 hours as a day: `order_keys::one_spelling`; the rows kept keep their own)
-        let columns = on.iter().map(|c| Ok(crate::order_keys::one_spelling(rows.column_by_name(c).with_context(|| format!("no column {c}"))?)?)).collect::<Result<Vec<_>>>()?;
+        // (each value as `=` has it, -0.0 as 0.0 and 24 hours as a day, a jsonb's zeros cut: `sql_order::one_spelling` by the
+        // column's field; the rows kept keep their own)
+        let columns = on.iter().map(|c| {
+            let i = rows.schema().index_of(c).with_context(|| format!("no column {c}"))?;
+            Ok(crate::sql_order::one_spelling(rows.schema().field(i), rows.column(i))?)
+        }).collect::<Result<Vec<_>>>()?;
         let texts = RowConverter::new(columns.iter().map(|c| SortField::new(c.data_type().clone())).collect())?.convert_columns(&columns)?;
         keys.push((columns, texts));
     }
@@ -970,7 +974,7 @@ pub enum Looked {
 async fn inserted(lake: &Lake, table: &str, stored: &std::sync::Arc<TableMeta>, query: &str, upto: u64, scope: &crate::rights::Scope) -> Result<(RecordBatch, Expected)> {
     let rules = stored.rules()?;
     let (rows, found) = crate::write::rows(lake, &session(lake, query, upto, scope).await?, &rules, table, query, crate::rules::How::Insert, scope).await?.into_parts();
-    crate::write::held(lake, table, &rows, scope).await?;
+    crate::write::held(lake, table, &rows, &rules.typed, scope).await?;
     Ok((rows, found))
 }
 
@@ -1065,7 +1069,8 @@ pub async fn rows_of(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<cra
     // carry no id: INSERT's)
     for (privilege, versions) in [(Privilege::Update, true), (Privilege::Select, true), (Privilege::Insert, false)] {
         if let Some(f) = scope.rows(&privilege, table) {
-            crate::row_filter::held(&lake.session_with(1), table, &new, &f, versions, &privilege.to_string()).await?;
+            let marked = new.iter().map(|b| meta.typed_rows(b.clone())).collect::<Result<Vec<_>>>()?; // (as the table's columns are marked: a filter compares a jsonb as one)
+            crate::row_filter::held(&lake.session_with(1), table, &marked, &f, versions, &privilege.to_string()).await?;
         }
     }
     Ok((old, new))
@@ -1317,7 +1322,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         Ok::<_, anyhow::Error>((old, new))
     };
     match proposed {
-        Some(rows) => PROPOSED.scope(Arc::new(rows), clauses).await,
+        Some(rows) => PROPOSED.scope(Arc::new(meta.typed_rows(rows)?), clauses).await,
         None => clauses.await,
     }
 }

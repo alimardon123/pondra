@@ -240,9 +240,13 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
         .collect();
     constraint_columns(&fields, &d.constraints).map_err(definition)?; // (create_table's refusals, as its block maps them)
     identity_types(&fields, &d.identity).map_err(definition)?;
-    let schema = crate::column_types::parsing(crate::answer::schema(&fields)?, |n| columns.iter().find(|c| c.name == n).and_then(|c| c.held.as_deref()));
+    let plain = crate::answer::schema(&fields)?;
+    let held = |n: &str| columns.iter().find(|c| c.name == n).and_then(|c| c.held.as_deref());
+    let schema = crate::column_types::parsing(plain.clone(), held);
+    let typed = crate::column_types::typed(plain, held);
     Ok(Table {
         schema,
+        typed,
         order: columns.iter().map(|c: &crate::rules::Column| c.name.clone()).collect(),
         columns,
         key: d.key.clone(),

@@ -674,7 +674,7 @@ impl Writer {
         // (the caller's: a door's COPY between its messages holds its caller in hand)
         if !matches!(self.how, How::Change) {
             let checked = self.who.scope.own(&name).unwrap_or(name); // (its branch's table: its grants here, `Scope::own`)
-            crate::write::held(&self.app.lake, &checked, shaped.rows(), &self.who.scope).await.map_err(Refused::Rights)?;
+            crate::write::held(&self.app.lake, &checked, shaped.rows(), &self.rules.typed, &self.who.scope).await.map_err(Refused::Rights)?;
         }
         Ok(shaped)
     }

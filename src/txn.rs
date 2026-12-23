@@ -4748,11 +4748,12 @@ fn keys_of(b: &RecordBatch, key: &[String]) -> Result<Keys> {
     Ok((0..b.num_rows()).map(|i| cols.iter().map(|c| c.as_string::<i32>().value(i).to_string()).collect()).collect())
 }
 
-/// A batch's key columns as text, -0.0 as 0.0, one key as `=` has it (`one_spelling`), and a bytea in hex: a cast reads its bytes as UTF-8, and
-/// made one NULL of every key that isn't.
+/// A batch's key columns as text, one key as `=` has it, -0.0 as 0.0 (`one_spelling`), a jsonb's by its own field
+/// (`sql_order::one_spelling`), and a bytea in hex: a cast reads its bytes as UTF-8, and made one NULL of every key that isn't.
 fn key_columns(b: &RecordBatch, key: &[String]) -> Result<Vec<ArrayRef>> {
     let text = |k: &String| -> Result<ArrayRef> {
-        let c = crate::order_keys::one_spelling(b.column_by_name(k).with_context(|| format!("no key column {k}"))?)?;
+        let i = b.schema().index_of(k).with_context(|| format!("no key column {k}"))?;
+        let c = crate::sql_order::one_spelling(b.schema().field(i), b.column(i))?;
         if !crate::engine::bytes(c.data_type()) {
             return Ok(datafusion::arrow::compute::cast(&c, &DataType::Utf8)?);
         }
@@ -6249,7 +6250,7 @@ enum Current {
 /// The schema of a row as `current` reads it: the table's columns (SQL's names), then `_row_id`, `_created_at` and `_version`.
 fn row_schema(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef> {
     use datafusion::arrow::datatypes::{Field, TimeUnit};
-    let mut fields: Vec<Arc<Field>> = crate::column_types::parsing(meta.schema()?, |n| meta.held_of(n)).fields().to_vec(); // (an INET column marked: a SET's text is read as one)
+    let mut fields: Vec<Arc<Field>> = meta.typed_schema()?.fields().to_vec(); // (an INET column marked: a SET's text is read as one; a jsonb compares as one)
     fields.push(Arc::new(Field::new(crate::text::ROW_ID, DataType::Int64, true)));
     fields.push(Arc::new(Field::new(crate::text::CREATED, DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true)));
     fields.push(Arc::new(Field::new(crate::text::VERSION, DataType::Int64, true)));
@@ -6341,7 +6342,10 @@ async fn change_one(lake: &Lake, name: &str, meta: &TableMeta, key: &[String], s
         Current::Changed => return Err(conflict(name)),
     };
     let both = match excluded {
-        Some((alias, proposed)) => Some(joined(alias, &row, proposed)?),
+        Some((alias, proposed)) => {
+            let proposed = proposed.clone().with_schema(crate::column_types::typed(proposed.schema(), |n| meta.held_of(n)))?; // (marked as the table's columns are)
+            Some(joined(alias, &row, &proposed)?)
+        }
         None => None,
     };
     let zone = crate::set::clock(); // (None in UTC, whose values are worked out here as SQL would)

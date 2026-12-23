@@ -15,7 +15,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::{DataFusionError, Result, Statistics};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::expressions::{cast, Column};
+use datafusion::physical_expr::expressions::{cast, CastExpr, Column};
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -157,17 +157,20 @@ fn reads_view(window: &BoundedWindowAggExec, input: &Schema) -> bool {
     })
 }
 
-/// `input` with each column cast to the type `types` gives it (names and nullability kept), or `input` itself when no
-/// type changes.
+/// `input` with each column cast to the type `types` gives it, or `input` itself when no type changes. A column keeps its
+/// name, its nullability and its mark: a cast by type alone takes a jsonb's extension name off it, and the plan is refused.
 fn recast(input: &Arc<dyn ExecutionPlan>, types: impl Fn(usize, &Field) -> DataType) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = input.schema();
     let mut exprs = vec![];
     let mut changed = false;
     for (i, f) in schema.fields().iter().enumerate() {
         let to = types(i, f);
-        changed |= to != *f.data_type();
-        let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(f.name(), i));
-        exprs.push((cast(column, &schema, to)?, f.name().clone()));
+        let mut column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(f.name(), i));
+        if to != *f.data_type() {
+            column = Arc::new(CastExpr::new_with_target_field(column, Arc::new(f.as_ref().clone().with_data_type(to)), None));
+            changed = true;
+        }
+        exprs.push((column, f.name().clone()));
     }
     if !changed {
         return Ok(Arc::clone(input));
