@@ -4,6 +4,7 @@
 //! in a `NOT NULL` column (a key's columns are) is refused, naming the column, whichever door the
 //! write came in by: SQL, append, Kafka, Flight, `COPY`, `UPDATE`, `MERGE`.
 use crate::ddl::{Change, Filled};
+use crate::constraints::Rule;
 use crate::store::{Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
@@ -256,7 +257,7 @@ pub(crate) fn owed(table: &str, f: &Filled) -> Result<()> {
 }
 
 /// The stored name of table `table`'s `column` (entry `m`), whose DEFAULT or NOT NULL changes: not an identity column's.
-fn column_of(table: &str, m: &TableMeta, column: &str) -> Result<String> {
+pub(crate) fn column_of(table: &str, m: &TableMeta, column: &str) -> Result<String> {
     let stored = m.stored(column).map(str::to_string).with_context(|| format!("column \"{column}\" of relation \"{table}\" does not exist"))?;
     ensure!(!m.col(&stored).is_some_and(|c| c.identity.is_some()), "{column} is an identity column: its values come from its sequence, not a DEFAULT or NULL");
     Ok(stored)
@@ -282,7 +283,8 @@ pub async fn changed(lake: &Lake, table: &str, m: &mut TableMeta, column: &str, 
             m.set_not_null(&stored, false);
             return crate::views::sums_nullable(lake, table).await;
         }
-        _ => unreachable!("alter_column sends only defaults and NOT NULL here (ddl.rs), and SET NOT NULL to `alter`"),
+        Change::NotNull(true) => crate::constraints::ruled(table, m, &crate::constraints::Rule::NotNull(column.to_string()))?,
+        _ => unreachable!("alter_column sends only defaults and NOT NULL here (ddl.rs), and Identity and Fill to their own arms"),
     }
     Ok(vec![])
 }
@@ -318,16 +320,12 @@ async fn numbered(lake: &Lake, table: &str, column: &str, mut m: TableMeta, mut 
 /// SET NOT NULL (`constraints::held_from_now`): refused with a NULL among the rows there.
 async fn set_not_null(lake: &Lake, table: &str, column: &str, stored: &str, mut m: TableMeta) -> Result<Value> {
     let before = m.clone();
-    m.set_not_null(stored, true);
-    // (every row, as the node's own reads them: a NOT NULL holds for the rows its asker may not read too)
-    let nulls = format!("SELECT count(*) AS n FROM {} WHERE \"{}\" IS NULL", crate::write::sql_name(table), column.replace('"', "\"\""));
+    let rule = Rule::NotNull(column.to_string()); // (every row, as the node's own reads them: `constraints::broken`)
+    crate::constraints::ruled(table, &mut m, &rule)?;
     let was = stored.to_string();
-    match crate::constraints::held_from_now(lake, table, (&before, &m), move |m| m.set_not_null(&was, false), &nulls).await? {
-        0 => Ok(json!({"table": table, "column": column, "not_null": true})),
-        n => {
-            let e = crate::codes::coded("23502", format!("column \"{column}\" of relation \"{table}\" contains null values ({n} rows): UPDATE {table} SET {column} = … WHERE {column} IS NULL first"));
-            Err(crate::codes::About::column(table, column).on(e))
-        }
+    match crate::constraints::held_rule(lake, table, (&before, &m), move |m| m.set_not_null(&was, false), &rule).await? {
+        None => Ok(json!({"table": table, "column": column, "not_null": true})),
+        Some(refused) => Err(refused),
     }
 }
 
