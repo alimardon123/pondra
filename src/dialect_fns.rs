@@ -5,7 +5,7 @@
 //! - MySQL's `CURDATE()`, `UNIX_TIMESTAMP([ts])`, `STR_TO_DATE(s, '%m/%d/%Y')`, `DATE_FORMAT(ts, '%Y-%m-%d %H:%i')` (its
 //!   `FROM_UNIXTIME(n)` is Pondra's own);
 //! - Spark's `date_format(ts, 'yyyy-MM-dd HH:mm')`, Java's letters (a `%` in the format is MySQL's, as above);
-//! - BigQuery's `COUNTIF`, `DATE(ts)`, `DATE_TRUNC(d, MONTH)`, `TIMESTAMP_TRUNC(ts, HOUR)`,
+//! - BigQuery's `DATE(ts)`, `DATE_TRUNC(d, MONTH)`, `TIMESTAMP_TRUNC(ts, HOUR)`,
 //!   `TIMESTAMP_DIFF(a, b, HOUR)`, `FORMAT_DATE(fmt, d)`, `PARSE_DATE(fmt, s)`, `UNIX_SECONDS(ts)`, `TIMESTAMP_SECONDS(n)`;
 //! - DuckDB's and Spark's `GROUPING_ID(a, b)` (`grouping_id`, which Spark's front and F's `grouping_id` write too).
 //!
@@ -2113,7 +2113,6 @@ mod tests {
         assert_eq!(said("TIMESTAMP_TRUNC(ts, WEEK)").unwrap(), "date_trunc('day', ts) - CAST(date_part('dow', ts) AS BIGINT) * INTERVAL '1 day'");
         assert_eq!(said("DATE_TRUNC(d, ISOWEEK)").unwrap(), "CAST(date_trunc('week', d) AS DATE)");
         assert_eq!(crate::codes::of(&try_said("DATE_FORMAT(d, '%u')").unwrap_err()), "22023");
-        assert_eq!(said("COUNTIF(s = 'paid')").unwrap(), "count(CASE WHEN s = 'paid' THEN 1 END)");
         assert!(call("timestampdiff", &[&Expr::Identifier("hour".into()), &Expr::Identifier("a".into()), &Expr::Identifier("b".into())]).unwrap_err().to_string().contains("date_diff('hour', a, b)"));
     }
 

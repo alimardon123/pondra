@@ -349,7 +349,7 @@ mod tests {
     fn an_unnamed_item_keeps_its_name() {
         let mut stmts = crate::parsed::generic("SELECT (1, 2) = (x, 3), ARRAY(SELECT y FROM u) AS l FROM t").expect("parses");
         assert!(rewrite(&mut stmts[0]).expect("rewritten"));
-        assert_eq!(crate::text::sql(&stmts[0]), "SELECT (1 = x AND 2 = 3) AS \"(1, 2) = (x, 3)\", coalesce((SELECT array_agg(y) FROM u), make_array()) AS l FROM t");
+        assert_eq!(crate::text::sql(&stmts[0]), "SELECT (1 = x AND 2 = 3) AS \"(1, 2) = (x, 3)\", coalesce((SELECT \"array_agg\"(y) FROM u), make_array()) AS l FROM t");
     }
 
     #[test]

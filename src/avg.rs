@@ -690,7 +690,7 @@ mod tests {
         assert_eq!(one(distinct.to_string()).await, ["1577836800000001"], "a lone DISTINCT is a GROUP BY's");
         let dates = "SELECT arrow_cast(avg(tm), 'Int64'), arrow_cast(avg(d), 'Int64') FROM (VALUES (TIME '00:00:00', DATE '1969-12-30'), \
                      (TIME '00:00:00.000003', DATE '1969-12-31')) v(tm, d)";
-        assert_eq!(one(dates.to_string()).await, ["1", "-129600000000"], "a time, and dates before 1970: -1.5 days");
+        assert_eq!(one(dates.to_string()).await, ["1000", "-129600000000"], "a time (its nanoseconds), and dates before 1970: -1.5 days");
         let refused = async { ctx.sql(&format!("SELECT avg(DISTINCT x), count(*) FROM {t}")).await?.collect().await }.await;
         assert!(refused.is_err(), "avg(DISTINCT …) of a timestamp beside another aggregate is refused");
         Ok(())

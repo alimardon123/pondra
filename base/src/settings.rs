@@ -515,7 +515,7 @@ pub const CORE: &[Setting] = &[
         .on(Topic::Access, r#"a key service in place of the master key: a command run with `wrap` or `unwrap` and a data key on its input, answering on its output (a script over `aws kms`, `gcloud kms`, `az keyvault key` or Vault's transit)"#),
     test("PONDRA_LATE_ROWS", Text, No),
     node("PONDRA_LANGUAGE", Text, No).session()
-        .on(Topic::Spread, r#"the language a session's statements are written in until it sets its own (`SET language = …`): `pondra`, Pondra's SQL, or `spark`, Spark SQL. `datafusion.sql_parser.dialect=spark` in `PONDRA_SQL_OPTIONS` names Spark SQL too. Another `datafusion.sql_parser.dialect` there stops the node at its start (`22023`)"#)
+        .on(Topic::Spread, r#"the language a session's statements are written in until it sets its own (`SET language = …`): `pondra`, Pondra's SQL, or `spark`, Spark SQL. `datafusion.sql_parser.dialect` in `PONDRA_SQL_OPTIONS` is the same setting; a name that is no language's stops the node at its start"#)
         .says_default(r#"`pondra`"#),
     node("PONDRA_LAUNCHER", Path, No)
         .on(Topic::SetByPondra, r#"set by `pondra.connect()`, for the node it opens in the process: the `pondra` executable the node starts its helpers with (a `pondra lead` of a lake nobody leads). A library has no executable of its own to start again"#),

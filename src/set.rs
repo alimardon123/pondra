@@ -1342,10 +1342,14 @@ pub fn type_name(t: &DataType) -> String {
 /// each is now (`pondra.settings`), and `SHOW name` of a node's own is its row's value there (`SHOW cores`), which its door
 /// refuses first to who may not examine it (`may_show`). `SHOW threads`
 /// is the threads a query runs on (DuckDB's name; DataFusion's `target_partitions`, which a session's `SET threads` sets).
-/// DataFusion's own (`datafusion.*`, `TIME ZONE`) and a name never set that no setting has are left to DataFusion's `SHOW`.
+/// DataFusion's own (`datafusion.*`, `TIME ZONE`) and a name never set that no setting has are left to DataFusion's `SHOW`,
+/// but for its dialect, another name of `language`.
 pub fn show(sql: &str) -> Option<String> {
     if crate::text::head(sql) != "show" {
         return None;
+    }
+    if sql.trim().trim_end_matches(';').split_whitespace().skip(1).eq([DIALECT]) {
+        return Some(format!("SELECT '{}' AS \"{DIALECT}\"", language()));
     }
     static SHOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*show\s+([a-z_][a-z0-9_]*)\s*;?\s*$").expect("a regex"));
     static DOTTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*show\s+([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\s*;?\s*$").expect("a regex"));
