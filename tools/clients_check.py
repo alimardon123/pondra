@@ -332,6 +332,14 @@ def psycopg_check(pg):
         except Exception as e:  # noqa: BLE001 (reported)
             checks[label] = False
             said[label] = str(e)[:800]
+        label = f"psycopg, {how}: a migration's transaction adds a column, fills it and gives it its rules; ROLLBACK leaves the table as it was, COMMIT holds the rules for other connections"
+        try:
+            checks[label] = (got := backfill_check(url, cursor)) == BACKFILLED
+            if not checks[label]:
+                said[label] = got
+        except Exception as e:  # noqa: BLE001 (reported)
+            checks[label] = False
+            said[label] = str(e)[:800]
     return checks, said
 
 
@@ -374,6 +382,44 @@ def migration_check(url, cursor):
             got.append((end, code, within, after, tables))
         for t in ("mig_teams CASCADE", "mig_people", "mig_notes"):
             other.execute(f"DROP TABLE {t}")
+    return got
+
+
+# A column every row must have, as Django, Rails and Alembic add it to a table with rows: added, filled, then given its rules.
+BACKFILL = ["ALTER TABLE fill_people ADD COLUMN code VARCHAR(20)",
+            "UPDATE fill_people SET code = 'p' || id",
+            "ALTER TABLE fill_people ALTER COLUMN code SET NOT NULL",
+            "ALTER TABLE fill_people ADD CONSTRAINT fill_people_code_check CHECK (code <> '')",
+            "ALTER TABLE fill_people ADD CONSTRAINT fill_people_code_key UNIQUE (code)"]
+BACKFILLED = [("rollback", ["23502", "23514", "23505"], (1, None), []),
+              ("commit", ["23502", "23514", "23505"], (1, "p1"), ["fill_people_code_check", "fill_people_code_key"])]
+
+
+def backfill_check(url, cursor):
+    """BACKFILL in a transaction that rolls back, then in one that commits: for each the codes of three rows its rules refuse (inside
+    it, or by another connection once it has committed), the first row as that connection reads it after, and the rules it lists."""
+    import psycopg
+    got = []
+    with psycopg.connect(url, cursor_factory=cursor) as c, psycopg.connect(url, autocommit=True) as other:
+        other.execute("CREATE TABLE fill_people (id BIGINT PRIMARY KEY)")
+        other.execute("INSERT INTO fill_people VALUES (1), (2)")
+        for end in ("rollback", "commit"):
+            for sql in BACKFILL:
+                c.execute(sql, binary=cursor is psycopg.Cursor)
+            if end == "commit":
+                c.commit()
+            codes = []
+            for row in ((3, None), (3, ""), (3, "p1")):
+                try:
+                    with c.transaction():  # (a savepoint while a transaction is open)
+                        (c if end == "rollback" else other).execute("INSERT INTO fill_people VALUES (%s, %s)", row)
+                except psycopg.errors.IntegrityError as e:
+                    codes.append(e.sqlstate)
+            c.rollback()
+            first = other.execute("SELECT * FROM fill_people ORDER BY id LIMIT 1").fetchone()
+            rules = other.execute("SELECT conname FROM pg_catalog.pg_constraint WHERE conname LIKE 'fill_people_code%' ORDER BY 1").fetchall()
+            got.append((end, codes, first if len(first) == 2 else (first[0], None), [r[0] for r in rules]))
+        other.execute("DROP TABLE fill_people")
     return got
 
 
