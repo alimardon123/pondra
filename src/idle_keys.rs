@@ -38,7 +38,7 @@ impl PhysicalLooks for IdleKeys {
 
 impl PhysicalOptimizerRule for IdleKeys {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        if !config.optimizer.enable_join_dynamic_filter_pushdown || config.execution.parquet.pushdown_filters || crate::optimize::spread(&plan)? {
+        if !config.optimizer.enable_join_dynamic_filter_pushdown || config.execution.parquet.pushdown_filters || crate::optimize::spread(&plan) {
             return Ok(plan);
         }
         plan.transform_up(|p| {

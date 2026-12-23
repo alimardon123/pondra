@@ -583,7 +583,7 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
                         Ok(()) => format!("{name} cuts sessions as they close"),
                     },
                 }), Step::Kept, e.clone()),
-                (None, _) => whole(e.split(": ").next().unwrap_or_default().to_string(), Step::Kept, e.clone()),
+                (None, _) => whole(e.trim_start_matches("Error during planning: ").split(": ").next().unwrap_or_default().to_string(), Step::Kept, e.clone()),
             };
         }
     };

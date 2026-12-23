@@ -27,3 +27,106 @@ a
 b
 e
 d
+
+# An interval's text is Postgres's, a difference of two timestamps and one inside a list too
+query TTTT
+SELECT INTERVAL '1 day 2 hours'::text, ('2024-03-01 12:00:00'::timestamp - '2024-02-28 10:30:00'::timestamp)::text, (INTERVAL '-1 mon' * 3)::text, ARRAY[INTERVAL '90 minutes', NULL]::text
+----
+1 day 02:00:00 2 days 01:30:00 -3 mons ['01:30:00', NULL]
+
+query T
+SELECT d::text FROM (SELECT x - y AS d FROM (VALUES ('2024-01-01'::timestamp, '2024-01-02 03:00'::timestamp), ('2024-01-05'::timestamp, NULL), ('2024-01-05'::timestamp, '2024-01-01'::timestamp)) v(x, y)) q ORDER BY d
+----
+-1 days -03:00:00
+4 days
+NULL
+
+query T
+SELECT (max(x) - min(x))::text FROM (VALUES ('2024-01-01'::timestamp), ('2024-01-02 03:00:00.5'::timestamp)) v(x)
+----
+1 day 03:00:00.5
+
+# ROLLUP, CUBE and GROUPING SETS over an interval: one group for '1 day' and '24 hours', and a NULL key apart from a rolled up one
+query RIIII
+SELECT extract(epoch FROM x) AS s, y, count(*) AS n, grouping(x) AS gx, grouping(y) AS gy FROM (VALUES (INTERVAL '1 day', 1), (INTERVAL '24 hours', 1), (INTERVAL '2 days', 2), (NULL, 2)) v(x, y) GROUP BY ROLLUP (x, y) ORDER BY 1, 2, 3, 4, 5
+----
+86400 1 2 0 0
+86400 NULL 2 0 1
+172800 2 1 0 0
+172800 NULL 1 0 1
+NULL 2 1 0 0
+NULL NULL 1 0 1
+NULL NULL 4 1 1
+
+query RIII
+SELECT extract(epoch FROM x) AS s, y, sum(y) AS n, grouping(x, y) AS g FROM (VALUES (INTERVAL '1 day', 1), (INTERVAL '24 hours', 1), (INTERVAL '2 days', 2), (NULL, 2)) v(x, y) GROUP BY GROUPING SETS ((x), (y), (x, y), ()) ORDER BY 1, 2, 3, 4
+----
+86400 1 2 0
+86400 NULL 2 1
+172800 2 2 0
+172800 NULL 2 1
+NULL 1 2 2
+NULL 2 2 0
+NULL 2 4 2
+NULL NULL 2 1
+NULL NULL 6 3
+
+query RRI
+SELECT extract(epoch FROM x) AS s, extract(epoch FROM z) AS t, count(*) AS n FROM (VALUES (INTERVAL '1 day', INTERVAL '1 hour'), (INTERVAL '24 hours', INTERVAL '60 minutes'), (INTERVAL '2 days', NULL)) v(x, z) GROUP BY CUBE (x, z) ORDER BY 1, 2, 3
+----
+86400 3600 2
+86400 NULL 2
+172800 NULL 1
+172800 NULL 1
+NULL 3600 2
+NULL NULL 1
+NULL NULL 3
+
+
+# a materialized view of an interval's sum and average, through writes that take a value back, a group's last row too
+statement ok
+CREATE TABLE spans (id INT, g TEXT, i INTERVAL)
+
+statement ok
+INSERT INTO spans VALUES (1, 'a', '1 month 2 days 03:00'), (2, 'a', '-5 days 01:00'), (3, 'b', '1 year'), (4, 'b', NULL), (5, 'c', NULL)
+
+statement ok
+CREATE MATERIALIZED VIEW span_sums AS SELECT g, sum(i) AS s, count(i) AS n FROM spans GROUP BY g
+
+statement ok
+CREATE MATERIALIZED VIEW span_means AS SELECT g, avg(i) AS a, count(*) AS n FROM spans GROUP BY g
+
+statement ok
+INSERT INTO spans VALUES (6, 'a', '40 days 25:00'), (7, 'd', '1 month')
+
+statement ok
+DELETE FROM spans WHERE id IN (1, 7)
+
+statement ok
+UPDATE spans SET i = '-1 month 3 days 00:00:01' WHERE id = 4
+
+statement ok
+CHECKPOINT
+
+statement ok
+DELETE FROM spans WHERE id = 3
+
+statement ok
+REFRESH MATERIALIZED VIEW span_sums
+
+statement ok
+REFRESH MATERIALIZED VIEW span_means
+
+query TTI
+SELECT g, s::text, n FROM span_sums ORDER BY g
+----
+a 35 days 26:00:00 2
+b -1 mons +3 days 00:00:01 1
+c NULL 0
+
+query TTI
+SELECT g, a::text, n FROM span_means ORDER BY g
+----
+a 17 days 25:00:00 2
+b -1 mons +3 days 00:00:01 1
+c NULL 1

@@ -965,7 +965,7 @@ fn layout_of(of: Of, t: &DataType) -> Result<Layout> {
         t if is_whole(t) => Layout::Wholes,
         &DataType::Decimal128(p, s) if of == Of::Mean => Layout::Decimal((p + 10).min(38), s),
         t if t.is_numeric() => Layout::Doubles,
-        t => return datafusion::common::plan_err!("{} takes numbers, not {t}", if of == Of::Mean { MEAN_PARTS } else { VAR_PARTS }),
+        t => return datafusion::common::plan_err!("{} is kept in parts of numbers alone, not of {}", if of == Of::Mean { "an average" } else { "a variance" }, crate::type_names::name(t)),
     })
 }
 

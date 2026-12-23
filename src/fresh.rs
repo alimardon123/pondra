@@ -168,7 +168,7 @@ fn steady(plan: &LogicalPlan) -> bool {
 /// `plan` over `rows`: its leaf holding them, every other operator's state reset, as DataFusion
 /// runs a recursive query's plan again (`reset_plan_states`).
 fn renew(plan: &Arc<dyn ExecutionPlan>, rows: &[RecordBatch]) -> Result<Arc<dyn ExecutionPlan>> {
-    let renewed = plan.clone().transform_up(|p| {
+    let renewed = crate::optimize::execs_up(plan.clone(), &mut |p| {
         Ok(Transformed::yes(match p.downcast_ref::<FreshExec>() {
             Some(f) => Arc::new(FreshExec { rows: rows.to_vec(), ..f.clone() }),
             None => p.reset_state()?,

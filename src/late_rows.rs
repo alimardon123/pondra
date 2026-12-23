@@ -67,7 +67,7 @@ impl PhysicalOptimizerRule for LateRows {
             return Ok(plan);
         }
         let config = Arc::new(config.clone());
-        plan.transform_down(|p| match late(&p, &config)? {
+        crate::optimize::execs_down(plan, &mut |p| match late(&p, &config)? {
             Some(late) => Ok(Transformed::new(late, true, TreeNodeRecursion::Jump)),
             None => Ok(Transformed::no(p)),
         })
@@ -139,10 +139,11 @@ fn late(p: &Arc<dyn ExecutionPlan>, config: &Arc<ConfigOptions>) -> Result<Optio
     let Some(narrow) = scan.try_swapping_with_projection(&ProjectionExec::try_new(narrow, scan.clone())?)? else { return Ok(None) };
     // (`e` over what the narrow scan reads: `of` says which of the scan's columns one of its columns is)
     let over_narrow = |e: &Arc<dyn PhysicalExpr>, of: &dyn Fn(usize) -> usize| {
-        e.clone().transform(|n| match n.downcast_ref::<Column>() {
+        crate::optimize::values_up(e.clone(), &mut |n| match n.downcast_ref::<Column>() {
             Some(c) => Ok(Transformed::yes(Arc::new(Column::new(c.name(), read.iter().position(|r| *r == of(c.index())).expect("a column it reads"))) as Arc<dyn PhysicalExpr>)),
             None => Ok(Transformed::no(n)),
-        }).data()
+        })
+        .data()
     };
     let narrow = match filter {
         Some(f) => Arc::new(FilterExecBuilder::new(over_narrow(f.predicate(), &|i| i)?, narrow)

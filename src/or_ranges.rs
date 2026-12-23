@@ -12,7 +12,7 @@
 
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
@@ -29,7 +29,7 @@ pub struct RangesOnce;
 
 impl PhysicalOptimizerRule for RangesOnce {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| {
+        crate::optimize::execs_up(plan, &mut |p| {
             let Some(f) = p.downcast_ref::<FilterExec>() else { return Ok(Transformed::no(p)) };
             let predicate = merged(f.predicate().clone(), &f.input().schema())?;
             if !predicate.transformed {
@@ -52,7 +52,7 @@ impl PhysicalOptimizerRule for RangesOnce {
 
 /// `e` with each OR in it that is one range written as several, as that range.
 pub(crate) fn merged(e: Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-    e.transform_up(|e| {
+    crate::optimize::values_up(e, &mut |e| {
         Ok(match one_range(&e, schema) {
             Some(range) => Transformed::yes(range),
             None => Transformed::no(e),

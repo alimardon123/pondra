@@ -844,6 +844,30 @@ fn printed(text: String) -> String {
     text
 }
 
+/// What Postgres's `UPDATE t … FROM` and `DELETE FROM t … USING` read beside their table, as the one relation a MERGE reads:
+/// several are joined as FROM joins them (`a, b`: each row of one with each of the other), in one relation's parentheses. SQL
+/// Server's form, whose FROM lists the table that changes too (`UPDATE o SET … FROM orders AS o JOIN …`), is refused by name.
+fn beside(target: &ast::TableFactor, from: &[ast::TableWithJoins], verb: &str) -> std::result::Result<ast::TableFactor, Stmt> {
+    let relations = || from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
+    if let ast::TableFactor::Table { name, alias: None, .. } = target {
+        let changed = relations().find_map(|r| match r {
+            ast::TableFactor::Table { name: table, alias: Some(a), .. } if object(name) == ident(&a.name) && object(table) != object(name) => Some(table),
+            _ => None,
+        });
+        if let Some(table) = changed {
+            return Err(Stmt::Refused("0A000", format!("{verb} {name} … {table} AS {name} is SQL Server's: write {verb} {}{table} AS {name}, and only the other tables after {}", if verb == "DELETE" { "FROM " } else { "" }, if verb == "DELETE" { "USING" } else { "SET … FROM" })));
+        }
+    }
+    let nested = |t: ast::TableWithJoins| match t.joins.is_empty() {
+        true => t.relation,
+        false => ast::TableFactor::NestedJoin { table_with_joins: Box::new(t), alias: None },
+    };
+    let Some((first, rest)) = from.split_first() else { return Err(Stmt::Invalid(format!("{verb}: and which table does it read?"))) };
+    let mut all = first.clone();
+    all.joins.extend(rest.iter().map(|t| ast::Join { relation: nested(t.clone()), global: false, join_operator: ast::JoinOperator::CrossJoin(ast::JoinConstraint::None) }));
+    Ok(nested(all))
+}
+
 /// A write statement, or None for a query.
 pub fn parse(sql: &str) -> Option<Stmt> {
     use datafusion::sql::sqlparser::parser::Parser;
@@ -966,11 +990,6 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     if let Err(e) = crate::rules::said::set_apart(&mut parsed).and_then(|()| crate::rules::said::unread(&parsed)) {
         return Some(Stmt::of_error(&e, format!("{e:#}")));
     }
-    // Postgres's UPDATE … FROM and DELETE … USING read one more relation: a table or a subquery.
-    let one = |f: &[ast::TableWithJoins], what: &str| match f {
-        [t] if t.joins.is_empty() => Ok(t.relation.clone()),
-        _ => Err(Stmt::Refused("0A000", format!("{what} takes one table or subquery: join several in a subquery, (SELECT … FROM a JOIN b ON …) AS s"))),
-    };
     // (the statement's print, which only an upsert's change, an UPDATE … FROM's and a DELETE … USING's carry (`Merge::sql`, the
     // leader's text), and RETURNING's refusal names: a plain INSERT's or UPDATE's isn't printed for nothing, its VALUES and all.
     // `text::sql`: as the leader's parse reads it back, a value's `''` and `\'` too)
@@ -1037,7 +1056,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Statement::Update(u) if u.from.is_some() => {
             let (Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)), true) = (&u.from, u.table.joins.is_empty()) else { return None };
             let set = u.assignments.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
-            match one(f, "UPDATE … FROM") {
+            match beside(&u.table.relation, f, "UPDATE") {
                 Ok(src) => Stmt::Merge(Box::new(crate::change::merge_from(&u.table.relation, &src, u.selection.as_ref(), &format!("UPDATE SET {set}"), false, printed(text))?)),
                 Err(e) => e,
             }
@@ -1106,7 +1125,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Statement::Delete(d) => {
             let (ast::FromTable::WithFromKeyword(t) | ast::FromTable::WithoutKeyword(t)) = &d.from;
             match &d.using {
-                Some(using) => match one(using, "DELETE … USING") {
+                Some(using) => match beside(&t.first()?.relation, using, "DELETE") {
                     Ok(src) => Stmt::Merge(Box::new(crate::change::merge_from(&t.first()?.relation, &src, d.selection.as_ref(), "DELETE", true, printed(text))?)),
                     Err(e) => e,
                 },
@@ -1257,7 +1276,7 @@ fn spelled_columns(cols: &str) -> Result<String> {
     let [Statement::CreateTable(c)] = &stmts[..] else { return Ok(cols.to_string()) };
     let mut out = vec![];
     for col in &c.columns {
-        let written = col.data_type.to_string();
+        let written = crate::text::print(&col.data_type);
         let ty = sql_type(&col.data_type);
         let ty = if ty == written { crate::friendly::spelled(&ty)? } else { ty };
         let options: String = col.options.iter().map(|o| format!(" {o}")).collect(); // (COLLATE is one of the options)
@@ -1481,7 +1500,10 @@ impl<'a> Takes<'a> {
 /// rather than cast wrongly at its first INSERT (12-13), by CREATE … USING (`kept_first`) and ALTER … SET USING (`ddl::given_refused`,
 /// 12-14 audit M2) alike.
 pub(crate) fn column_not_taken(meta: &TableMeta) -> Option<String> {
-    let held = meta.live().find_map(|(s, _, _)| meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some()))?;
+    let held = meta.live().find_map(|(s, _, t)| match meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some()) {
+        Some(held) => Some(held.to_string()),
+        None => crate::answer::dtype(t).ok().filter(crate::column_types::holds_own).map(|t| crate::type_names::name(&t)), // (INET[])
+    })?;
     Some(format!("a column of type {} isn't taken on it yet", held.to_uppercase()))
 }
 
