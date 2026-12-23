@@ -2053,6 +2053,8 @@ pub fn default_publish() -> Vec<String> {
 
 pub const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per node
 const AHEAD: u64 = 256; // replicated acks: commits acknowledged before the bucket has them, at most
+const HURRY: u64 = AHEAD / 4; // and how many before the log goes to the bucket at once, so a busy lake's acks never wait for it (`Kv::hurry`)
+const LATE: Duration = Duration::from_millis(20); // or a commit's wait for its followers before it does
 const SLOW_COMMIT: Duration = Duration::from_secs(2); // a commit waiting this long is named (`Lake::commits`)
 const MANY_LOGGED: u64 = 32; // files of its log since the last one that make the catalog's checkpoint due a second on (`Catalog::checkpoint_due`)
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(60); // a leader's catalog's snapshot, a minute after the last at most (`Catalog::snapshot_due`)
@@ -3025,8 +3027,8 @@ impl Lake {
 
     /// Leader: commits, in write order. A write is committed — acknowledged, visible here, and
     /// streamed as committed — once it is in the bucket, or (`--ack replicated`, and `auto` in a lake of 3 or more
-    /// nodes: `Catalog::need`) once `replicas - 1` member followers hold it, whichever comes first. It reaches the bucket a
-    /// moment later either way. A write that fails to reach the bucket (a newer leader fenced
+    /// nodes: `Catalog::need`) once `replicas - 1` member followers hold it, whichever comes first. It reaches the bucket within
+    /// about a second either way (`kv::slate::LOG_EVERY`), at once when something waits for that (`Kv::hurry`). A write that fails to reach the bucket (a newer leader fenced
     /// us out) has an unknown outcome: restart and rejoin; the restart reloads the state.
     /// Both loops hold the lake weakly: the writes' sender is the lake's own (`Catalog::writes`), so
     /// a strong hold would keep a lake opened in a process (a backup taken in it) for ever.
@@ -3056,7 +3058,13 @@ impl Lake {
             let mut acked = cat.acked.subscribe();
             // (At most AHEAD commits are acknowledged ahead of the bucket: if it stalls, acks wait
             // for it, so what a failover has to recover — and could lose — stays bounded.)
-            let close = *cat.durable.borrow() + AHEAD >= d.id;
+            let ahead = d.id.saturating_sub(*cat.durable.borrow());
+            let close = ahead <= AHEAD;
+            let mut hurried = need == 0 || ahead > HURRY;
+            if hurried {
+                cat.kv.hurry();
+            }
+            let mut late = std::pin::pin!(tokio::time::sleep(LATE));
             let mut by = "its followers";
             loop {
                 if need > 0 && close && cat.holders(d.id) >= need {
@@ -3069,6 +3077,10 @@ impl Lake {
                         }
                         by = "the bucket";
                         break;
+                    }
+                    _ = &mut late, if !hurried => {
+                        hurried = true;
+                        cat.kv.hurry(); // (a follower left, or is slow: the bucket's turn)
                     }
                     _ = acked.changed() => {}
                 }
@@ -4606,6 +4618,9 @@ impl Catalog {
 
     /// Leader: wait until write `id` is in the bucket.
     pub async fn wait_durable(&self, id: u64) {
+        if *self.durable.borrow() < id {
+            self.kv.hurry();
+        }
         let _ = self.durable.subscribe().wait_for(|&d| d >= id).await;
     }
 
@@ -5756,7 +5771,7 @@ impl Catalog {
 
     /// Every entry under `prefix`, for `keep_records` under the write order's lock (`next`: the next write's number): from
     /// the catalog in memory when it holds every write before that (a leader's, `open`: a write is in it before it is
-    /// `durable`), else from the store. At 100,000 tables the store's two reads were most of the records' time.
+    /// `committed`), else from the store. At 100,000 tables the store's two reads were most of the records' time.
     pub async fn entries_under(&self, prefix: &str, next: u64) -> Result<BTreeMap<String, Bytes>> {
         if self.in_memory(prefix, next) {
             let end = format!("{}0", prefix.strip_suffix('/').unwrap_or(prefix)); // (as `range_of`)
@@ -5769,7 +5784,7 @@ impl Catalog {
     /// Does the catalog in memory hold every entry under `prefix` as of every write before `next` (`entries_under`)? Not
     /// inline data, which a leader reads from its store.
     pub fn in_memory(&self, prefix: &str, next: u64) -> bool {
-        self.mirror.load(Relaxed) && !prefix.starts_with("d/") && *self.durable.borrow() + 1 >= next
+        self.mirror.load(Relaxed) && !prefix.starts_with("d/") && self.committed() + 1 >= next
     }
 
     /// Are the catalog hooks' records whole and durable here (`keep_records`), so a reader may take them for the entries

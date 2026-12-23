@@ -92,6 +92,9 @@ pub trait Kv: crate::ledger::Charged {
     /// Writes what the memtable holds into the bucket. (A store whose every write is in the bucket once it returns, as a
     /// page's log is, folds what it has logged when that is due, or does nothing.)
     async fn checkpoint(&self) -> Result<(), Error>;
+    /// What was written goes to the bucket now, not at the store's own pace: something waits for it there (a commit no follower's
+    /// copy acknowledges, `Lake::commits`; `Catalog::wait_durable`). A store whose every write is there once it returns has nothing to do.
+    fn hurry(&self) {}
     /// The log files written so far, by the newest one's number (0: a store whose log no one replays file by file). Those after a
     /// `checkpoint` are what the next leader reads, one by one.
     fn logged(&self) -> u64 { 0 }

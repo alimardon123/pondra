@@ -2050,6 +2050,7 @@ async fn a_steady_load_of_small_writes_costs_the_bucket_few_writes() {
         let (log, flushes, files) = (puts("catalog/wal/"), puts("catalog/compacted/"), puts("data/events/"));
         println!("seed {seed}: {commits} commits in {load:?}: {log} log files, {flushes} catalog files, {files} of the table's");
         assert!(commits as u64 > 32 * load.as_secs(), "seed {seed}: {commits} commits: fewer than would have flushed the catalog each second");
+        assert!((20..=60).contains(&log), "seed {seed}: {log} files of the catalog's log in {load:?}: about one a second\n{}", trips.join("\n"));
         assert!((1..=14).contains(&flushes), "seed {seed}: {flushes} catalog files in {load:?}: one in five seconds, and their merges\n{}", trips.join("\n"));
         assert!((1..=5).contains(&files), "seed {seed}: {files} files of the table in {load:?}: one a round\n{}", trips.join("\n"));
     }
