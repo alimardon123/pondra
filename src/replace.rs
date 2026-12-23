@@ -88,8 +88,7 @@ pub struct Rewrite {
     /// An ADD COLUMN's, or an ALTER COLUMN … TYPE's: the id its table's entry has of it from the replace on (`TableMeta::filled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filled: Option<String>,
-    /// An ALTER COLUMN … TYPE's, whose column's rows are written again (`retyped`): its `filled` is the marks of the replace too,
-    /// and the column gets a new id in the table made again (`replace`).
+    /// An ALTER COLUMN … TYPE's (`retyped`): `filled` too, so that rows shaped by the old type are sent back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retyped: bool,
 }
@@ -214,8 +213,7 @@ where
 
 /// `ALTER TABLE t ALTER COLUMN c TYPE type [USING expr]` whose rows are written again (`r`), as `add_filled` makes its table again:
 /// the table's entry and its refusals first (`ddl::retypable`, the USING's own, `using_checks`), then the copy. The new table is the
-/// old one with the column's type, held type and labels changed (as `rewrite_spec` takes them), and the column's id new (`replace`);
-/// its rows are copied with the column's value as `copied_value` gives it, and a keyed table's new keys are looked at first.
+/// old one with the column's type, held type and labels changed (as `rewrite_spec` takes them); its rows are copied with the column's value as `copied_value` gives it, and a keyed table's new keys are looked at first.
 #[allow(clippy::too_many_arguments)] // (`add_filled`'s, and what the column becomes)
 pub(crate) async fn retyped<F>(run: &F, app: &crate::app::App, name: &str, r: &crate::ddl::Retyped, job: &str, armed: &mut (dyn FnMut(&str) + Send), by: &crate::auth::Principal) -> Result<Value>
 where
@@ -236,16 +234,8 @@ where
     let m = m.logical(); // (as SQL names it)
     let stored = m.stored(c).map(str::to_string).ok_or_else(|| anyhow::anyhow!(crate::rules::alter::no_column(name, c)))?;
     let (planned, held, enumerated) = crate::write::column_type(lake, &r.sql_type).await?;
-    if r.using.is_none() {
-        // (without a USING the value is an assignment's, as Postgres takes it: 42804 where there is no such cast)
-        let (old, new) = (crate::answer::dtype(&m.col(&stored).expect("a live column").dtype)?, crate::answer::dtype(&planned)?);
-        let checked = matches!(held.as_deref(), Some("uuid" | "json" | "jsonb")) && m.col(&stored).and_then(|c| c.held.clone()) != held;
-        if enumerated.is_some() || checked || !assignable(&old, &new) {
-            return Err(crate::codes::coded("42804", format!("column \"{c}\" cannot be cast automatically to type {ty}: ALTER TABLE {name} ALTER COLUMN {c} TYPE {ty} USING {c}::{ty} says how", ty = r.sql_type)));
-        }
-    }
-    if !default_holds(&m, &stored, &planned).await? {
-        return Err(crate::codes::coded("42804", format!("default for column \"{c}\" cannot be cast automatically to type {}: DROP DEFAULT first", r.sql_type)));
+    if let Some(default) = m.col(&stored).filter(|c| c.identity.is_none()).and_then(|c| c.default.clone()) {
+        crate::defaults::validate(c, &planned, &default).await.map_err(|_| crate::codes::coded("42804", format!("default for column \"{c}\" cannot be cast automatically to type {}: ALTER TABLE {name} ALTER COLUMN {c} DROP DEFAULT first", r.sql_type)))?;
     }
     let mut to = m.clone(); // (the entry the table is made with: the column's type, held type and labels as the ALTER says)
     to.retype_column(&stored, planned);
@@ -306,29 +296,6 @@ async fn held_by_others(lake: &Lake, name: &str) -> Result<Option<String>> {
         Some(s) => Some(format!("is in share {s}, whose recipients read its files")),
         None => (!followers.is_empty()).then(|| format!("is followed by {}", followers.join(", "))),
     })
-}
-
-/// Does the DEFAULT of column `stored` (of `m`, not an identity's) still hold once the column is `planned`: its own type must go to
-/// that type by an assignment, as Postgres takes it (text is not a number's, a number is text's, a number widens). A DEFAULT that
-/// doesn't plan here is left to the table's own check (`defaults::definition`).
-async fn default_holds(m: &TableMeta, stored: &str, planned: &str) -> Result<bool> {
-    use datafusion::arrow::datatypes::DataType;
-    let Some(col) = m.col(stored).filter(|c| c.identity.is_none()) else { return Ok(true) };
-    let Some(expr) = col.default.clone() else { return Ok(true) };
-    let ctx = crate::column_sql::reads_types(Default::default());
-    let Ok(df) = ctx.sql(&format!("SELECT {expr} AS v")).await else { return Ok(true) };
-    let given = crate::answer::stored(df.schema().field(0).data_type());
-    let to = crate::answer::dtype(planned)?;
-    Ok(to == DataType::Utf8 || given == to || crate::ddl::widens(&given, &to))
-}
-
-/// Does a column of type `old` go to `new` with no USING, as Postgres takes it by an assignment cast: to itself, to text (any
-/// type's text goes into text), between numbers, between moments and dates. Text goes to nothing else (a number needs a USING).
-fn assignable(old: &datafusion::arrow::datatypes::DataType, new: &datafusion::arrow::datatypes::DataType) -> bool {
-    use datafusion::arrow::datatypes::DataType as T;
-    let numeric = |t: &T| matches!(t, T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 | T::Float32 | T::Float64 | T::Decimal128(..) | T::Decimal256(..));
-    let moment = |t: &T| matches!(t, T::Date32 | T::Date64 | T::Timestamp(..));
-    old == new || *new == T::Utf8 || (numeric(old) && numeric(new)) || (moment(old) && moment(new))
 }
 
 /// A name as SQL quotes it: in double quotes, a quote in it doubled.
@@ -549,8 +516,8 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, copied: &Copied,
             break;
         }
     }
-    if !writer.rules().key.is_empty() && rows > 0 {
-        // (a keyed table keeps one row of a key: rows that came out with one key fewer in the table made again were folded)
+    if copied.worked.as_ref().is_some_and(|(c, _)| writer.rules().key.contains(c)) {
+        // (a keyed table keeps one row of a key: two values given apart that are stored as one, a CHAR(n)'s, would lose a row)
         let kept = crate::constraints::counted(lake, &format!("SELECT count(*) FROM {}", crate::write::sql_name(to)), lake.visible()).await?;
         if kept < rows {
             return Err(crate::codes::coded("23505", format!("could not create unique index \"{to}\": {rows} rows give {kept} keys")));
@@ -710,23 +677,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
         Some(m) => set_aside(lake, name, &{ let mut entry = m.clone(); if !m.key.is_empty() && !m.publish.is_empty() { entry.past_from = None; } entry.publish = vec![]; entry.object_id = crate::store::ObjectId(uuid::Uuid::new_v4().simple().to_string()); entry }, kept, false, false, by).await?,
         None => (vec![], vec![], None),
     };
-    // (a column whose type the ALTER changed gets a new id in the table made again, as a DROP and an ADD give one: another engine's
-    // files, which hold the old field id, are not read under the new type; the table's uuid goes on)
-    let renumbered: Vec<String> = match (rewrite, &old) {
-        (Some(r), Some(old)) if r.retyped => new
-            .live()
-            .filter_map(|(stored, sql, _)| {
-                let (before, after) = (old.col(old.stored(sql)?)?, new.col(stored)?);
-                let changed = before.dtype != after.dtype || before.held != after.held || before.labels.is_some() != after.labels.is_some();
-                changed.then(|| stored.to_string())
-            })
-            .collect(),
-        _ => vec![],
-    };
     let stamp = |m: &mut TableMeta| {
-        for column in &renumbered {
-            m.renumber_column(column);
-        }
         m.tiered = mark;
         m.made = Some((at, now));
         m.past_from = (!crate::tier::upsert(m)).then_some((at, now)); // (a keyed one's begins at its first round: `tier::keeps_past`)

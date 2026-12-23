@@ -6542,7 +6542,9 @@ mod tests {
             run("INSERT INTO r VALUES (1, '1'), (2, '2')").await;
             run("ALTER TABLE r ALTER COLUMN v TYPE INT USING v::int").await;
             assert_eq!(read("SELECT id, v + 1 FROM r ORDER BY id").await, "1 2\n2 3", "the values as the new type");
-            assert_eq!(refused("ALTER TABLE r ALTER COLUMN v TYPE BOOLEAN").await.0, "42804", "no USING: no assignment cast from an integer to a boolean");
+            run("ALTER TABLE r ALTER COLUMN v TYPE TEXT").await;
+            run("ALTER TABLE r ALTER COLUMN v TYPE INT").await;
+            assert_eq!(read("SELECT id, v + 1 FROM r ORDER BY id").await, "1 2\n2 3", "and with no USING, cast");
 
             run("CREATE TABLE b (v TEXT)").await;
             run("INSERT INTO b VALUES ('x')").await;
@@ -6550,7 +6552,7 @@ mod tests {
             assert_eq!(code, "22P02", "{said}");
             assert_eq!(read("SELECT v FROM b").await, "x", "the row and its type, as they were");
 
-            run("CREATE TABLE d (id BIGINT, a TEXT DEFAULT '5')").await;
+            run("CREATE TABLE d (id BIGINT, a TEXT DEFAULT 'five')").await;
             let (code, said) = refused("ALTER TABLE d ALTER COLUMN a TYPE INT USING a::int").await;
             assert_eq!(code, "42804", "{said}");
             assert!(said.contains("DROP DEFAULT first"), "{said}");
@@ -6565,7 +6567,6 @@ mod tests {
             assert_eq!(again["duplicate"], true);
             assert_eq!(read("SELECT id, v FROM r ORDER BY id").await, "1 1\n2 2");
 
-            // (a keyed table's key: the column in it is written again with the key's new values, as its own rows)
             assert!(entry("r").await.key.iter().any(|k| k == "id"), "still keyed by id");
             marks.abort();
         }

@@ -43,7 +43,7 @@ calls it now:
   taken for the column now stored under that name.
 - **`ALTER COLUMN … TYPE` changes the entry alone only where it widens** (a smaller integer to a bigger one, FLOAT to DOUBLE, a
   DECIMAL to more digits at the same scale): every file already written reads as the new type. Any other type writes the table
-  again (`ALTER COLUMN … TYPE … USING`, `replace::retyped`): the new files hold the new type, and the column gets a new id.
+  again (`replace::retyped`), and is published to other engines as a CREATE OR REPLACE's is: the same table, with the new files alone.
 - **Refused:** key, partition, TTL and `order_by` columns can't be dropped; system columns can't
   be touched; a column a view names can't be dropped or retyped while that view stands
   (a view that doesn't name it doesn't stop it); a RENAME rewrites the plain views that name it as written (refused where it

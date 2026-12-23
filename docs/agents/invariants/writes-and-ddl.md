@@ -46,7 +46,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    in stored names (`ranges::named`).
 75. **A column's type changes in its entry alone only where it widens** (`ddl::widens`), or where its rows already read as the new
    type (`ddl::reads_as`): every file already written must read as the new type. Any other `ALTER COLUMN … TYPE` writes the table
-   again (`replace::retyped`), and its column gets a new id. Delta readers learn renamed columns from column mapping declared as the
+   again (`replace::retyped`): no file of the old type is in it. Delta readers learn renamed columns from column mapping declared as the
    `columnMapping` table feature (reader 3), never reader version 2 alone: delta-rs's pyarrow
    reader ignored version 2 and read renamed columns as null (`harness.py columns`).
 99. **Nothing writes into a lake but its own catalog's writers** (`copy::copy_to` refuses a target

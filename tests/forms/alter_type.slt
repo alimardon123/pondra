@@ -1,21 +1,23 @@
-# ALTER TABLE … ALTER COLUMN … TYPE with USING (L6 t7), each answer as Postgres 16 gives it, where DuckDB 2.0 answers
-# differently (the cases of /tmp/l6/reg/at.txt). A type that changes its rows writes the table again: the values, the checks,
+# ALTER TABLE … ALTER COLUMN … TYPE with USING: Postgres 16's answer where both databases give one, else the one that answers
+# (with no USING, DuckDB casts where Postgres asks for the USING). A type that changes its rows writes the table again: the values, the checks,
 # the key and the rows that get refused are the ones an INSERT of them would meet.
 
-# No USING: an assignment's cast only. Text goes to a number only with a USING (42804), a number widens or rounds.
+# No USING: each value is cast, text to a number too (Postgres asks for the USING, 42804; DuckDB casts).
 statement ok
 CREATE TABLE t1 (s TEXT)
 
 statement ok
 INSERT INTO t1 VALUES ('5'), (' 7 '), (NULL)
 
-statement error 42804
+statement ok
 ALTER TABLE t1 ALTER COLUMN s TYPE int
 
-query I
-SELECT count(*) FROM t1 WHERE s IS NOT NULL
+query II
+SELECT s, s + 1 FROM t1 ORDER BY s
 ----
-2
+5 6
+7 8
+NULL NULL
 
 statement ok
 DROP TABLE t1
@@ -125,24 +127,41 @@ ALTER TABLE t7 ALTER COLUMN a TYPE varchar(3)
 statement ok
 DROP TABLE t7
 
-# A DEFAULT that doesn't hold in the new type: 42804 with the DEFAULT named, and the rows stay.
+# A DEFAULT that casts to the new type stays (DuckDB; Postgres refuses it); one that doesn't: 42804, and the rows stay.
 statement ok
 CREATE TABLE t8 (a TEXT DEFAULT '5', b INT)
 
 statement ok
 INSERT INTO t8 (b) VALUES (1)
 
-statement error 42804 default for column "a" cannot be cast automatically to type int
+statement ok
 ALTER TABLE t8 ALTER COLUMN a TYPE int USING a::int
 
 statement ok
 INSERT INTO t8 (b) VALUES (2)
 
-query TI
-SELECT a, b FROM t8 ORDER BY b
+query II
+SELECT a + 1, b FROM t8 ORDER BY b
 ----
-5 1
-5 2
+6 1
+6 2
+
+statement ok
+CREATE TABLE t8x (a TEXT DEFAULT 'x', b INT)
+
+statement ok
+INSERT INTO t8x VALUES ('7', 1)
+
+statement error 42804 default for column "a" cannot be cast automatically to type int
+ALTER TABLE t8x ALTER COLUMN a TYPE int
+
+query TI
+SELECT a, b FROM t8x
+----
+7 1
+
+statement ok
+DROP TABLE t8x
 
 statement ok
 DROP TABLE t8
@@ -333,7 +352,7 @@ a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
 statement ok
 DROP TABLE t18
 
-# An integer to a boolean: a USING says how, and none is no assignment cast (42804).
+# An integer to a boolean, by a USING and by the cast.
 statement ok
 CREATE TABLE t19 (a INT)
 
@@ -359,8 +378,14 @@ CREATE TABLE t20 (a INT)
 statement ok
 INSERT INTO t20 VALUES (1), (0)
 
-statement error 42804
+statement ok
 ALTER TABLE t20 ALTER COLUMN a TYPE boolean
+
+query B
+SELECT a FROM t20 ORDER BY a
+----
+false
+true
 
 statement ok
 DROP TABLE t20
@@ -442,12 +467,20 @@ ALTER TABLE t24 ALTER COLUMN a TYPE numeric(4,1)
 statement ok
 DROP TABLE t24
 
-# An empty text column: the type without a USING is still refused (42804), with no row to look at.
+# A table with no row takes the type too.
 statement ok
 CREATE TABLE t25 (a TEXT)
 
-statement error 42804
+statement ok
 ALTER TABLE t25 ALTER COLUMN a SET DATA TYPE int
+
+statement ok
+INSERT INTO t25 VALUES (4)
+
+query I
+SELECT a + 1 FROM t25
+----
+5
 
 statement ok
 DROP TABLE t25
@@ -700,7 +733,7 @@ SELECT a FROM tu ORDER BY a
 statement ok
 DROP TABLE tu
 
-# An enum from text: no USING is no assignment cast (42804); a USING checks each value as it is written (22P02).
+# An enum from text: each value is checked as it is written (22P02), with a USING or none.
 statement ok
 CREATE TYPE mood_t AS ENUM ('sad', 'ok')
 
@@ -710,7 +743,7 @@ CREATE TABLE te (m TEXT)
 statement ok
 INSERT INTO te VALUES ('ok'), ('nope')
 
-statement error 42804
+statement error 22P02
 ALTER TABLE te ALTER COLUMN m TYPE mood_t
 
 statement error 22P02
