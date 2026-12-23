@@ -1338,7 +1338,6 @@ mod tests {
     use datafusion::arrow::array::{Decimal128Array, DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray, StringViewArray};
     use datafusion::arrow::datatypes::{Int32Type, Int64Type};
     use datafusion::arrow::util::display::array_value_to_string;
-    use datafusion::common::tree_node::TreeNode;
     use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::prelude::SessionConfig;
 

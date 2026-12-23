@@ -243,7 +243,7 @@ mod tests {
                 ("defaults", &["tableoid", "adnum", "adsrc"], &["2604|4|'north'::text"]),
                 ("checks", &["conname", "consrc"], &["customers_credit_check|CHECK ((credit >= 0))"]),
                 ("foreign keys", &["conname", "condef"], &["orders_customer_id_fkey|FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID"]),
-                ("comments", &["description", "objsubid"], &["the orders|0", "what was sold|3"]),
+                ("comments", &["description", "objsubid"], &["the orders|0", "what was sold|3", "standard public schema|0"]),
             ];
             for (call, columns, said) in calls {
                 assert_eq!(answers(app, &format!("pg_dump {call}"), columns).await, said, "{call}");

@@ -653,7 +653,7 @@ impl Backend {
             let one = Box::pin(async {
                 let read = &self.in_language(self.language(), q)?; // (each read in the language the session has when it comes to it: a SET language before it counts)
                 let out = match (Copy::of(read), self.names_portal(client, read)) {
-                    (Some(Ok(c)), _) if !c.to => self.copy_from(client, read, c).await,
+                    (Some(Ok(c)), _) if !c.to => Box::pin(self.copy_from(client, read, c)).await,
                     (_, Some((cmd, portal))) => Box::pin(self.by_name(client, cmd, &portal)).await,
                     _ => self.told(client, &user, read, Values::new(), &Format::UnifiedText, true).await,
                 };

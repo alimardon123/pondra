@@ -575,7 +575,7 @@ const DATABASE: &str = "(database)";
 /// (`path::current`).
 pub(crate) fn place() -> (Option<String>, Option<String>) {
     let kept = |x: &Session| Some((x.settings.get(DATABASE).cloned(), x.settings.get(PATH).cloned()));
-    crate::temp::here().and_then(|n| n.at.peek(&n.name, kept)).unwrap_or_default()
+    crate::temp::mine(kept).unwrap_or_default()
 }
 
 /// A setting's name as kept: lower case, a session setting's by its own name (`worker_threads` is `threads`), or the
@@ -1173,7 +1173,7 @@ pub fn of_node<F: std::future::Future>(work: F) -> impl std::future::Future<Outp
 /// The time zone the current session's queries are planned in, where it isn't the node's own (`zone_of`). What an answer is
 /// kept under and a query's parts carry; None in no session.
 pub fn zone() -> Option<String> {
-    IN_ZONE.try_with(Clone::clone).unwrap_or_else(|_| crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.zone.clone())))
+    IN_ZONE.try_with(Clone::clone).unwrap_or_else(|_| crate::temp::mine(|x| x.zone.clone()))
 }
 
 /// The current session's time zone where it isn't UTC (`zone`'s, or the node's own): the one a text that names no zone is read
@@ -1261,7 +1261,7 @@ pub fn dialect() -> Option<Box<dyn datafusion::sql::sqlparser::dialect::Dialect>
 
 /// The name of `dialect`'s: the session's setting, else the node's, unless it names a language.
 fn dialect_name() -> Option<String> {
-    let session = planning().and_then(|s| crate::temp::peek(&s, |x| x.settings.get(DIALECT).cloned()));
+    let session = crate::temp::mine(|x| x.settings.get(DIALECT).cloned()).filter(|_| OF_NODE.try_with(|_| ()).is_err()); // (`planning`'s)
     session.or_else(node_dialect).filter(|d| crate::languages::get().named(d).is_none())
 }
 
@@ -1600,17 +1600,17 @@ pub(crate) fn tell_checks(level: crate::users::Checks, found: impl IntoIterator<
 }
 
 /// A setting the current session set (`SHOW name`): one set `TO DEFAULT` is unset, as Postgres's is.
-pub fn shown(n: &str) -> Option<String> {
-    let here = crate::temp::here()?;
-    shown_by(&here.at, &here.name, n)
-}
+pub fn shown(n: &str) -> Option<String> { as_shown(n, crate::temp::mine(|x| x.settings.get(&*key(n)).cloned())) }
 
 /// A setting session `s` of `at` set (`shown`), read where it isn't the current session (a statement's end: `txn::Busy`).
-/// Postgres's time zone is said as a client can set it again (`zones::shown`); by DataFusion's own name, as it is kept.
-pub fn shown_by(at: &crate::temp::Sessions, s: &str, n: &str) -> Option<String> {
-    let kept = key(n);
-    let v = at.peek(s, |x| x.settings.get(&*kept).cloned()).filter(|v| !v.eq_ignore_ascii_case("default"))?; // (a peek: reading a setting makes no session)
-    Some(if &*kept == ZONE && !n.eq_ignore_ascii_case(ZONE) { crate::zones::shown(v) } else { v })
+/// (A peek: reading a setting makes no session.)
+pub fn shown_by(at: &crate::temp::Sessions, s: &str, n: &str) -> Option<String> { as_shown(n, at.peek(s, |x| x.settings.get(&*key(n)).cloned())) }
+
+/// What a session keeps of the setting `n`, as it is said: Postgres's time zone as a client can set it again (`zones::shown`), and
+/// by DataFusion's own name as it is kept.
+fn as_shown(n: &str, kept: Option<String>) -> Option<String> {
+    let v = kept.filter(|v| !v.eq_ignore_ascii_case("default"))?;
+    Some(if !n.eq_ignore_ascii_case(ZONE) && &*key(n) == ZONE { crate::zones::shown(v) } else { v })
 }
 
 /// `EXECUTE`'s arguments put where `$1`, `$2`, … are.

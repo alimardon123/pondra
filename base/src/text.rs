@@ -170,7 +170,10 @@ pub fn closing(s: &str) -> Option<usize> {
 /// The first `n` words of `sql` past its leading comments, upper-cased, with a `;` at its end taken off: the words
 /// `control` reads, so a word is whole (`merged` is not `MERGE`).
 pub fn first_words(sql: &str, n: usize) -> Vec<String> {
-    first_word(sql).trim_end_matches(';').split_whitespace().take(n).map(|w| w.to_uppercase()).collect()
+    let upper = |w: &str| if w.is_ascii() { w.to_ascii_uppercase() } else { w.to_uppercase() }; // (each statement's are asked for a few times)
+    let mut words = Vec::with_capacity(n.min(8));
+    words.extend(first_word(sql).trim_end_matches(';').split_whitespace().take(n).map(upper));
+    words
 }
 
 /// Whether `words` begin with `pattern`'s words (`first_words` gives them upper-cased, as a pattern is written).
@@ -862,13 +865,18 @@ pub fn contains_any_ci(hay: &str, needles: &[&str]) -> bool {
 
 /// Does `hay` spell one of `words` as a whole word, whatever its case (ASCII's)? A word stands where no letter, digit or `_`
 /// is beside it (anything not ASCII stands between words), so this is a superset of the tokens' unquoted word: a string's
-/// or a comment's counts too. Read once for all of them, as `contains_any_ci` reads a long text.
+/// or a comment's counts too. Read once for all of them: a short text a word of its own at a time, each measured against
+/// theirs by its length first; a long one as `contains_any_ci` reads it.
 pub fn has_word_ci(hay: &str, words: &[&str]) -> bool {
     let b = hay.as_bytes();
-    let word = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+    let of_word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
+    let word = |i: usize| b.get(i).is_some_and(of_word);
     let whole = |start: usize, end: usize| !(start > 0 && word(start - 1)) && !word(end);
     if hay.len() <= SCANNED_BY_BYTES {
-        return spelled_whole(hay, words, whole);
+        return match words.iter().all(|w| w.bytes().all(|c| of_word(&c))) {
+            true => b.split(|c| !of_word(c)).any(|own| !own.is_empty() && words.iter().any(|w| own.eq_ignore_ascii_case(w.as_bytes()))),
+            false => spelled_whole(hay, words, whole),
+        };
     }
     match aho_corasick::AhoCorasick::builder().ascii_case_insensitive(true).build(words) {
         Ok(ac) => ac.find_overlapping_iter(hay).any(|m| whole(m.start(), m.end())),

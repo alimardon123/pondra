@@ -6557,9 +6557,10 @@ mod tests {
                 run(sql).await;
             }
             while crate::views::filling(&app.lake, "orders").await.unwrap().is_some() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await; // (from then on each write keeps the view itself)
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            for sql in ["CREATE TEMP TABLE customers (id BIGINT, name TEXT)", "INSERT INTO customers VALUES (1, 'nobody')", "UPDATE orders SET n = 2 WHERE id = 1", "INSERT INTO orders VALUES (2, 1, 5)"] {
+            for sql in ["CREATE TEMP TABLE customers (id BIGINT, name TEXT)", "INSERT INTO customers VALUES (1, 'nobody')", "UPDATE orders SET n = 2 WHERE id = 1", "INSERT INTO orders VALUES (2, 1, 5)",
+                "REFRESH MATERIALIZED VIEW named"] { // (which waits for its turn at what was written: this node, a guest, takes the views' turns in what waits for one)
                 in_session(&app, "temps-2", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             assert_eq!(run("SELECT name, n FROM named ORDER BY id").await, "Ann 2\nAnn 5");

@@ -882,7 +882,7 @@ mod tests {
     #[tokio::test]
     async fn bare_texts_are_typed_however_deep() {
         let mut days = "SELECT k, d, b FROM (VALUES (1, DATE '2024-07-01', 'f'), (2, '2024-07-02', true)) AS v(k, d, b)".to_string();
-        for i in 0..25 {
+        for i in 0..12 { // (a dozen layers say what more would, which an unoptimised build takes minutes over)
             days = format!("WITH c{i} AS ({days}) SELECT k, d, CASE WHEN k > 0 THEN b ELSE 'f' END AS b FROM c{i}");
         }
         let series = "generate_series('2024-07-01 00:00'::timestamp, '2024-07-03 00:00', '1 day') AS g(s)";

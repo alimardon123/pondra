@@ -262,15 +262,22 @@ pub fn named(home: &crate::store::Lake, name: Option<String>) -> Option<Named> {
 /// The current request's session and its node's sessions (`SESSION`).
 pub fn here() -> Option<Named> { SESSION.try_with(Clone::clone).ok().flatten() }
 
+/// What `f` says of the current request's session, lent to it, not copied (`here`): each statement asks some twenty times. `f`
+/// looks at it and enters no session's scope, which borrows `SESSION` too.
+fn lent<T>(f: impl FnOnce(&Named) -> Option<T>) -> Option<T> { SESSION.try_with(|n| f(n.as_ref()?)).ok().flatten() }
+
+/// What `f` says of the current session's state (`peek`): None where it has none.
+pub(crate) fn mine<T>(f: impl FnOnce(&Session) -> Option<T>) -> Option<T> { lent(|n| n.at.peek(&n.name, f)) }
+
 /// A session's tables, views and settings, made on first use; its changes counted (in the request's node's sessions).
 pub fn with<T>(session: &str, change: bool, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
-    here().context("no session here")?.at.with(session, change, f)
+    lent(|n| Some(n.at.with(session, change, f))).context("no session here")?
 }
 
 /// Looks at a session's state without making it (in the request's node's sessions): a session that doesn't exist is None,
 /// and nothing is kept for it (a read of a setting must not start a session, as `with` does).
 pub fn peek<T>(session: &str, f: impl FnOnce(&Session) -> Option<T>) -> Option<T> {
-    here()?.at.peek(session, f)
+    lent(|n| n.at.peek(session, f))
 }
 
 impl Sessions {
@@ -445,20 +452,12 @@ pub fn secrets() -> Vec<(String, crate::ext::Secret)> {
 
 /// Does the session hold temporary secrets? Its queries then run on its node alone: the other nodes
 /// don't have them, and would read its files with secrets of their own, or none (S6, S37).
-pub fn holds_secrets() -> bool {
-    let Some(n) = here() else { return false };
-    let all = n.at.all.lock().unwrap();
-    all.get(&n.name).is_some_and(|x| !x.secrets.is_empty())
-}
+pub fn holds_secrets() -> bool { mine(|x| Some(!x.secrets.is_empty())).unwrap_or(false) }
 
 /// Does the session hold temporary tables or views? A name in its statements, or in a stored view they read
 /// (`columns_of`), may then stand for one of its own, so what is traced of them is the session's alone
 /// (`pg_types::columns_kept`).
-pub fn holds_relations() -> bool {
-    let Some(n) = here() else { return false };
-    let all = n.at.all.lock().unwrap();
-    all.get(&n.name).is_some_and(|x| !x.tables.is_empty() || !x.views.is_empty())
-}
+pub fn holds_relations() -> bool { mine(|x| Some(!x.tables.is_empty() || !x.views.is_empty())).unwrap_or(false) }
 
 /// `DISCARD TEMP`: the session's temporary tables, views, functions and secrets go, as Postgres's drops its temporary
 /// schema; its settings and the rest stay (`set::discard`).
@@ -489,8 +488,7 @@ pub fn routine_names() -> Vec<String> {
 
 /// One of the current session's temporary functions that `sql` calls (its name, unqualified, then `(`), if any.
 pub fn called(sql: &str) -> Option<String> {
-    let s = current()?;
-    peek(&s, |x| {
+    mine(|x| {
         if x.routines.is_empty() {
             return None; // (nearly every session has none: its text is lower-cased only for one that has)
         }
@@ -506,11 +504,7 @@ fn calls(text: &str, f: &str) -> bool {
 }
 
 /// Does `sql` read one of this session's temporary tables or views?
-pub fn mentioned(sql: &str) -> bool {
-    let Some(n) = here() else { return false };
-    let all = n.at.all.lock().unwrap();
-    all.get(&n.name).is_some_and(|x| x.tables.keys().chain(x.views.keys()).any(|t| mentions(sql, t)))
-}
+pub fn mentioned(sql: &str) -> bool { mine(|x| Some(x.tables.keys().chain(x.views.keys()).any(|t| mentions(sql, t)))).unwrap_or(false) }
 
 fn has(session: &str, name: &str, table: bool) -> bool {
     let Some(n) = here() else { return false };
@@ -599,7 +593,7 @@ pub fn register_as(ctx: &SessionContext, name: &str, as_name: &str) -> Result<()
 /// The session's temporary views `sql` names, and those they name. They are copied out of the sessions and looked for after
 /// it is let go, so one session's query never holds every other session's statements up.
 pub fn views(sql: &str) -> Vec<(String, String)> {
-    let Some(views) = current().filter(|_| !put_aside()).and_then(|s| peek(&s, |x| (!x.views.is_empty()).then(|| x.views.clone()))) else { return vec![] };
+    let Some(views) = mine(|x| (!x.views.is_empty()).then(|| x.views.clone())).filter(|_| !put_aside()) else { return vec![] };
     let (mut text, mut out) = (sql.to_string(), Vec::<(String, String)>::new());
     loop {
         let more: Vec<(String, String)> = views.iter().filter(|(n, _)| !out.iter().any(|(m, _)| m == *n) && mentions(&text, n)).map(|(n, v)| (n.clone(), v.clone())).collect();

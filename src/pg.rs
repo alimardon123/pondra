@@ -1143,7 +1143,7 @@ impl Backend {
             Ok(done) => done.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))),
             Err(answer) => {
                 // (its columns as the client wrote the statement, read in the statement's session and sign-in: `shape_of`)
-                let shape = crate::temp::SESSION.scope(self.named(), self.shape_of(sql)).await;
+                let shape = Box::pin(crate::temp::SESSION.scope(self.named(), self.shape_of(sql))).await;
                 let (rows, ended) = self.streamed(answer, &shape, format);
                 *self.ended.lock().unwrap() = Some(ended);
                 Ok(Response::Query(rows))
@@ -1726,7 +1726,8 @@ fn takes(sql: &str) -> Option<usize> {
     if !sql.contains('$') {
         return Some(0);
     }
-    let words = crate::text::first_words(sql, 5);
+    // (its first letter first: a pool's client sends each statement as a new one)
+    let words = if crate::text::first_word(sql).starts_with(['p', 'P', 'c', 'C']) { crate::text::first_words(sql, 5) } else { vec![] };
     let is = |w: &str| words.first().is_some_and(|first| first == w);
     let routine = |w: &String| ["FUNCTION", "PROCEDURE", "MACRO"].contains(&w.as_str());
     match is("PREPARE") || is("CREATE") && words.iter().any(routine) {
@@ -1917,6 +1918,10 @@ fn days_apart(c: &ArrayRef) -> Result<ArrayRef, datafusion::arrow::error::ArrowE
 /// named enum type's (`pg_types::typed` marks one; an enum by its type's oid, as `pg_type` lists it), an INET's (its
 /// bytes, `PgInet`), a catalog's `"char"`, else its Arrow type's. A `varchar(n)`'s length goes as its typmod (`typmod`).
 fn field_type(f: &datafusion::arrow::datatypes::Field, format: FieldFormat) -> (Type, DataType) {
+    // (nearly every column has no mark, and an answer's columns are asked of a few times: one look says so)
+    if f.metadata().get(crate::column_types::MARK).is_none() && crate::column_types::own(f.data_type()).is_none() {
+        return pg_type(f.data_type(), format);
+    }
     if crate::pg_types::is_char(f) {
         return (Type::CHAR, DataType::Utf8); // (a catalog's kind: `pg_catalog::CHARS`)
     }
@@ -2809,7 +2814,10 @@ impl Prepared {
 }
 
 /// Are `a`'s columns and `b`'s of the same Postgres types, one by one?
-fn alike(a: &Schema, b: &Schema) -> bool { paired(a, b, |a, b| typed_as(a) == typed_as(b)) }
+fn alike(a: &Schema, b: &Schema) -> bool {
+    let one_mark = |a: &Field, b: &Field| a.metadata().get(crate::column_types::MARK) == b.metadata().get(crate::column_types::MARK);
+    paired(a, b, |a, b| (a.data_type() == b.data_type() && one_mark(a, b)) || typed_as(a) == typed_as(b))
+}
 
 /// Does each of the columns `told` hold what `sent`'s has, or refuse it (`each_row`: a whole number past it)? One whose values
 /// go as text holds any, and a double any number; another cast would lose some of a value: a numeric's fraction, a timestamp's
@@ -3243,7 +3251,7 @@ impl ExtendedQueryHandler for Backend {
         let user = self.user_of(client);
         let statement = &portal.statement.statement;
         if let Some(Ok(c)) = Copy::of(&statement.sql).filter(|c| c.as_ref().is_ok_and(|c| !c.to)) {
-            return self.copy_from(client, &statement.sql, c).await;
+            return Box::pin(self.copy_from(client, &statement.sql, c)).await; // (a COPY's future is big, and every other run would hold and move its room)
         }
         self.signed().await?; // (a key lookup's and a plan's types, of what it may read: as whoever signed in, `scope`)
         // (its values go to the run as its request's (`piped`), which binds them typed in its plan or into its text by its
@@ -3253,21 +3261,23 @@ impl ExtendedQueryHandler for Backend {
         // (what is its statement's, whatever values it runs with, its statement's context keeps: its types, and its text
         // parsed once, where each portal's run finds it; not a key lookup's or a write's, whose run reads no tree of it:
         // `serve::point`'s plan is kept by its text, a write's values go in by place, `routines::bind_numbered`)
-        let inferred = crate::context::carried(statement.found.context.clone(), async {
+        // (awaited here, not in the run: a future held by another is moved with it)
+        let params = crate::context::carried(statement.found.context.clone(), async {
             if !crate::statement::writes_rows(&statement.sql) && !self.pointed(&statement.sql).await {
                 let _ = crate::parsed::read(&statement.sql);
             }
             crate::temp::SESSION.scope(self.named(), self.types(&portal.statement, untyped_binary(portal))).await
-        });
+        })
+        .await;
         let _told = self.telling(statement); // (its rows go as its Describe told them: `as_told`)
         self.fetched.store(most > 0, std::sync::atomic::Ordering::Relaxed);
         let run = Box::pin(async {
-            let params = inferred.await;
             let values = crate::temp::SESSION.sync_scope(self.named(), || values_of(portal, params, false))?; // (a timestamp's text with no zone is in the session's)
-            match written {
-                false => self.told(client, &user, &statement.sql, values, &portal.result_column_format, true).await,
-                true => self.told(client, &user, &bound(&statement.sql, &values).map_err(self.err())?, Values::new(), &portal.result_column_format, true).await,
-            }
+            let (sql, values) = match written {
+                false => (std::borrow::Cow::Borrowed(&*statement.sql), values),
+                true => (std::borrow::Cow::Owned(bound(&statement.sql, &values).map_err(self.err())?), Values::new()),
+            };
+            self.told(client, &user, &sql, values, &portal.result_column_format, true).await
         });
         // (a spot is one in its Parse's text, the client's, unless another language's read made that text
         // (`Prepared::translated`) or its values were written into it: E1)
@@ -3279,7 +3289,7 @@ impl ExtendedQueryHandler for Backend {
         match out {
             Response::Query(mut rows) if statement.answers_none() => {
                 let ended = self.ended.lock().unwrap().take();
-                unsent(client, &mut rows, ended, &statement.sql).await
+                Box::pin(unsent(client, &mut rows, ended, &statement.sql)).await
             }
             out => Ok(out), // (written by `executed`)
         }
@@ -3365,7 +3375,7 @@ impl Backend {
             PortalExecutionState::Initial => match self.do_query(client, &portal, most).await? {
                 Response::Query(rows) => (rows, self.ended.lock().unwrap().take()),
                 done => {
-                    if let Some(last) = self.answer(client, done, true).await? {
+                    if let Some(last) = Box::pin(self.answer(client, done, true)).await? {
                         client.feed(last).await?;
                     }
                     return Ok(());

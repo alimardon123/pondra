@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use crate::front::Front;
-use crate::pg_trace::{by_names, constraint_mut, excluded};
+use crate::pg_trace::{by_names, constraint_mut, excluded, Known};
 use crate::rules::alter::ident_for;
 use crate::text::{ident, object, print};
 
@@ -27,8 +27,8 @@ pub(crate) fn pass() -> crate::passes::Pass {
 }
 
 fn wanted(sql: &str) -> bool {
-    static BY_NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bnatural\b|\bjoin\b[\s\S]*\busing\b").expect("a regex"));
-    BY_NAMES.is_match(sql)
+    let word = |w: &str| crate::text::has_word_ci(sql, &[w]);
+    word("natural") || word("using") && word("join")
 }
 
 /// The front's tree pass (`front::Trees`): once the expander has put a view's and a macro's text in, and `friendly` has asked
@@ -61,7 +61,11 @@ fn looks(s: &Statement) -> bool {
 /// without the columns of one it hasn't (a file, a function's rows), over what that one answers too.
 async fn written(front: &(dyn Front + 'static), s: &mut Statement) -> Result<bool> {
     let mut told = Told::default();
-    for (name, cols) in crate::pg_trace::known(front, s).await {
+    let known = crate::pg_trace::known(front, s).await;
+    if stands(s, &known) {
+        return Ok(false);
+    }
+    for (name, cols) in known {
         // (the trace of a view has its columns as its query writes them: with one that has no name, `COLUMNS(…)` among them,
         // or two of one name, which the view names apart, it is as one the catalog hasn't)
         let mut seen = HashSet::new();
@@ -99,6 +103,64 @@ async fn written(front: &(dyn Front + 'static), s: &mut Statement) -> Result<boo
         crate::lateral_join::rewrite(s)?; // (a LATERAL's subquery that reads the name reads a column now, which it lifts)
     }
     Ok(wrote.changed)
+}
+
+/// Whether `s` is as a rewrite would leave it, told without one: that takes a copy of `s` and its columns' types, half of
+/// what a short query's front costs each time it runs. It has no WITH; each FROM that joins by names is of plain tables whose
+/// columns are known, by INNER and LEFT joins whose keys each side has once, under no `*`; and no name read alone, anywhere,
+/// is a key's.
+fn stands(s: &Statement, known: &Known) -> bool {
+    struct Keys<'k>(&'k Known, HashSet<String>);
+    impl Keys<'_> {
+        /// Whether the joins of `t` are such, their keys noted.
+        fn plain(&mut self, t: &TableWithJoins) -> bool {
+            let columns = |f: &TableFactor| match f {
+                TableFactor::Table { name, alias, args: None, .. } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => self.0.get(&object(name))?.as_ref(),
+                _ => None,
+            };
+            let Some(first) = columns(&t.relation) else { return false };
+            let mut left = vec![first];
+            for j in &t.joins {
+                let Some(right) = columns(&j.relation) else { return false };
+                match &j.join_operator {
+                    JoinOperator::Join(on) | JoinOperator::Inner(on) | JoinOperator::Left(on) | JoinOperator::LeftOuter(on) => match on {
+                        JoinConstraint::Using(names) => {
+                            for k in names {
+                                let once = |k: &str, of: &[&crate::pg_trace::Cols]| of.iter().flat_map(|cols| cols.iter()).filter(|(c, ..)| c == k).count() == 1;
+                                if !single(k).is_some_and(|k| once(&k, &left) && once(&k, &[right]) && self.1.insert(k)) {
+                                    return false;
+                                }
+                            }
+                        }
+                        JoinConstraint::On(_) => {}
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+                left.push(right);
+            }
+            true
+        }
+    }
+    impl Visitor for Keys<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> { if q.with.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) } }
+        fn pre_visit_select(&mut self, s: &Select) -> ControlFlow<()> {
+            let star = |i: &SelectItem| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..));
+            match s.from.iter().any(shares) && (s.projection.iter().any(star) || !s.from.iter().all(|t| self.plain(t))) {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        }
+    }
+    let mut keys = Keys(known, HashSet::new());
+    crate::walk::visit(s, &mut keys).is_continue()
+        && crate::walk::visit_expressions(s, |e| match e {
+            Expr::Identifier(i) if keys.1.contains(&ident(i)) => ControlFlow::Break(()),
+            Expr::CompoundIdentifier(parts) if parts.first().is_some_and(|i| keys.1.contains(&ident(i))) => ControlFlow::Break(()), // (`k.field`, a struct's)
+            _ => ControlFlow::Continue(()),
+        })
+        .is_continue()
 }
 
 /// A column of a relation: its name ("" for an expression, which has none here), and its type's (`type_names`; "" where it
@@ -898,7 +960,42 @@ mod tests {
         assert!(looks(&stmt) && wanted(sql), "{sql}: found");
         let (out, wrote) = rewrite(&stmt, told);
         assert_eq!(wrote.changed, out != stmt, "{sql}: said");
+        assert!(!stands(&stmt, &known(told)) || !wrote.changed && !wrote.wanting && wrote.refused.is_none(), "{sql}: told to stand as it is");
         (out, wrote)
+    }
+
+    /// What `told` has of the catalog, as `pg_trace` gives it.
+    fn known(told: &Told) -> Known { told.tables.iter().map(|(n, cols)| (n.clone(), Some(cols.iter().map(|(c, _)| (c.clone(), None, None)).collect()))).collect() }
+
+    /// A join by names that reads no key by its bare name is left as it is without a rewrite; and any that may need one isn't.
+    #[test]
+    fn a_join_that_stands_is_told_without_a_rewrite() {
+        let told = told();
+        for (sql, stand) in [
+            ("SELECT count(*), sum(x.b) FROM r x JOIN r y USING (k)", true),
+            ("SELECT a, l.k FROM l LEFT JOIN r USING (k) JOIN d ON m = l.k WHERE r.k > 1 AND EXISTS (SELECT 1 FROM c WHERE c.k = l.k) ORDER BY b", true),
+            ("SELECT * FROM (SELECT l.k, a FROM l INNER JOIN r USING (k)) AS q WHERE a > 1", true),
+            // (a key read by its bare name, in a list, a condition, a subquery, an ORDER BY, or as a struct)
+            ("SELECT k FROM l JOIN r USING (k)", false),
+            ("SELECT a FROM l JOIN r USING (k) WHERE K = 1", false),
+            ("SELECT a FROM l JOIN r USING (k) WHERE EXISTS (SELECT 1 FROM d WHERE m = k)", false),
+            ("SELECT a FROM l JOIN r USING (k) ORDER BY k", false),
+            ("SELECT k.f FROM l JOIN r USING (k)", false),
+            // (a `*`, another kind of join, a key two joins share, a WITH, a relation of no known columns, a key a side lacks)
+            ("SELECT * FROM l JOIN r USING (k)", false),
+            ("SELECT l.* FROM l JOIN r USING (k)", false),
+            ("SELECT a FROM l RIGHT JOIN r USING (k)", false),
+            ("SELECT a FROM l NATURAL JOIN r", false),
+            ("SELECT a FROM l JOIN r USING (k) JOIN c USING (k)", false),
+            ("WITH l AS (SELECT 1 AS k, 2 AS a) SELECT a FROM l JOIN r USING (k)", false),
+            ("SELECT a FROM l JOIN f USING (k)", false),
+            ("SELECT a FROM l JOIN r AS o(k, j) USING (k)", false),
+            ("SELECT a FROM l JOIN (SELECT k FROM r) AS q USING (k)", false),
+            ("SELECT a FROM l JOIN r USING (a)", false),
+        ] {
+            let (out, _) = written(sql, &told);
+            assert_eq!(stands(&crate::pg_trace::one(sql).unwrap(), &known(&told)), stand, "{sql}: {out}");
+        }
     }
 
     /// The one column a join by names makes is the side's Postgres reads, everywhere a query writes it; `l.k` and `r.k` stay
