@@ -12786,7 +12786,7 @@ mod tests {
             let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
             let app = super::start_app(lake.clone(), alone, None, &super::Start::default()).await.unwrap();
             let node = crate::auth::Principal::node();
-            crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"], ["_deleted", "Boolean"]], "key": ["id"]}"#).await.unwrap();
+            crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"], ["odd", "Boolean"], ["_deleted", "Boolean"]], "key": ["id"]}"#).await.unwrap();
             let run = |sql: String| {
                 let (app, node) = (&app, &node);
                 async move {
@@ -12806,16 +12806,16 @@ mod tests {
                 }
             };
             let (mut model, mut seen) = (BTreeMap::new(), vec![]);
-            run("INSERT INTO k (id, v) VALUES (1, 10), (2, 20), (3, 30)".into()).await;
+            run("INSERT INTO k (id, v, odd) VALUES (1, 10, false), (2, 20, false), (3, 30, false)".into()).await;
             model.extend([(1, 10), (2, 20), (3, 30)]);
             app.tier_all(0).await.unwrap(); // (its first round: its past is kept from here on)
             seen.push((lake.visible(), model.clone()));
             for round in 0..12i64 {
-                run(format!("UPDATE k SET v = {} WHERE id = 1", 100 + round)).await;
+                run(format!("UPDATE k SET v = {0}, odd = {0} % 2 = 1 WHERE id = 1", 100 + round)).await;
                 model.insert(1, 100 + round);
                 seen.push((lake.visible(), model.clone()));
                 if round % 3 == 0 {
-                    run(format!("UPDATE k SET v = {} WHERE id = 1", 200 + round)).await; // (twice in a round)
+                    run(format!("UPDATE k SET v = {0}, odd = {0} % 2 = 1 WHERE id = 1", 200 + round)).await; // (twice in a round)
                     model.insert(1, 200 + round);
                     seen.push((lake.visible(), model.clone()));
                 }
@@ -12825,7 +12825,7 @@ mod tests {
                     seen.push((lake.visible(), model.clone()));
                 }
                 if round == 7 {
-                    run("INSERT INTO k (id, v) VALUES (2, 77), (4, 40)".into()).await; // (2 comes back)
+                    run("INSERT INTO k (id, v, odd) VALUES (2, 77, true), (4, 40, false)".into()).await; // (2 comes back)
                     model.extend([(2, 77), (4, 40)]);
                     seen.push((lake.visible(), model.clone()));
                 }
@@ -12836,13 +12836,15 @@ mod tests {
                 }
                 app.tier_all(0).await.unwrap();
             }
-            run("UPDATE k SET v = 999 WHERE id = 4".into()).await; // (one in the log, not yet folded)
+            run("UPDATE k SET v = 999, odd = true WHERE id = 4".into()).await; // (one in the log, not yet folded)
             model.insert(4, 999);
             seen.push((lake.visible(), model.clone()));
             let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
             assert!(!meta.versions.is_empty() && meta.files.len() < 13, "it has a history, and a merge ran: {} files", meta.files.len());
             for (v, want) in &seen {
                 assert_eq!(&rows(format!("SELECT id, v FROM k AT (VERSION => {v}) ORDER BY id")).await, want, "as of version {v}");
+                // (a BOOLEAN's own newest too, which a fold and a read of the past take as a number: `query::newest`)
+                assert_eq!(rows(format!("SELECT id, v FROM k AT (VERSION => {v}) WHERE odd IS DISTINCT FROM (v % 2 = 1)")).await, BTreeMap::new(), "odd, as of version {v}");
             }
             // (as of a time: the newest change by then, and so the table as it was from it until the next)
             for (v, want) in seen.iter().step_by(5) {

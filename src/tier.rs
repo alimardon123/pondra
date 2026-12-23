@@ -1440,9 +1440,9 @@ async fn kept(lake: &Lake, table: &str, meta: &TableMeta, upto: u64, keep_delete
         // `latest`'s, counting each key's rows, gives the file, and only the keys that came twice go through the
         // versions' pass for what it lets go.
         let order = meta.cluster.iter().chain(&meta.key).map(|k| q(k)).collect::<Vec<_>>().join(", ");
-        let picked = meta.columns().map(|(c, _)| match meta.key.iter().any(|k| k == c) {
+        let picked = meta.columns().map(|(c, t)| match meta.key.iter().any(|k| k == c) {
             true => q(c),
-            false => format!("first_value({} ORDER BY \"_ord\" DESC) AS {}", q(c), q(c)),
+            false => crate::query::newest(c, t),
         }).collect::<Vec<_>>().join(", ");
         let key = meta.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");
         let once = ctx.sql(&format!("SELECT {picked}, count(*) AS __n FROM \"__raw\" GROUP BY {key} ORDER BY {order}")).await?.collect().await?;

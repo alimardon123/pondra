@@ -4017,7 +4017,7 @@ async fn changing(l: &Locks<'_>, rules: &Arc<crate::rules::Table>, stmt: &Stmt, 
     let (lake, name, meta) = (&l.app.lake, l.name, l.meta);
     let ((old, new), at, keys) = passes(l, snapshot, |at| async move {
         let (old, new) = crate::change::rows_of(lake, name, meta, rules, stmt, at, l.scope, l.most).await?;
-        let mut keys = write_keys(meta, &old, &new)?;
+        let mut keys = lock_keys(meta, &old, &new)?;
         if let (true, Stmt::Merge(m)) = (meta.key.is_empty(), stmt) {
             // (an INSERT … ON CONFLICT on an append table locks the values of its conflict target it writes: a second one for
             // the same value waits for the first, and then reads its row)
@@ -4163,7 +4163,7 @@ pub(crate) async fn acted(app: &crate::app::App, child: &str, stmt: &Stmt, on: &
     // (READ COMMITTED: as of now, not of the statement's start, as Postgres's own look is: a child committed meanwhile goes too)
     let ((old, mut new), at, locked) = passes(&l, if rc { lake.visible() } else { snapshot }, |at| async move {
         let (old, new) = crate::change::named_rows(lake, child, table, set, on, keys, at, limit).await?;
-        let locks = write_keys(table, &old, &new)?;
+        let locks = lock_keys(table, &old, &new)?;
         Ok(((old, new), locks))
     })
     .await?;
@@ -6659,13 +6659,35 @@ fn write_keys(meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Res
             keys.extend(ids.as_primitive::<Int64Type>().iter().flatten().filter(|i| *i >= 0).map(|i| vec![i.to_string()]));
         }
     } else {
-        for b in old.iter().chain(new) {
-            keys.extend(keys_of(&meta.to_logical(b).unwrap_or_else(|_| b.clone()), &meta.key)?);
+        let named = |b: &RecordBatch| meta.to_logical(b).unwrap_or_else(|_| b.clone());
+        let (old, new): (Vec<_>, Vec<_>) = (old.iter().map(named).collect(), new.iter().map(named).collect());
+        // (an UPDATE that sets no key: its new rows, a batch for each of its old ones, have those rows' keys, so none is made a text twice)
+        let kept = |(i, b): &(usize, &RecordBatch)| old.get(*i).is_some_and(|o| meta.key.iter().all(|k| o.column_by_name(k).is_some_and(|c| b.column_by_name(k) == Some(c))));
+        for b in old.iter().chain(new.iter().enumerate().filter(|n| !kept(n)).map(|(_, b)| b)) {
+            keys.extend(keys_of(b, &meta.key)?);
         }
     }
     keys.sort();
     keys.dedup();
     Ok(keys)
+}
+
+/// `write_keys`, to be locked (`locks::passes`): of a write that changes more rows than are, `LOCK_MAX` and one more, which says so, with no
+/// text made of the rest.
+fn lock_keys(meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Result<Keys> {
+    if old.iter().map(RecordBatch::num_rows).sum::<usize>() > LOCK_MAX {
+        let mut left = LOCK_MAX + 1;
+        let first: Vec<RecordBatch> = old.iter().map(|b| {
+            let n = b.num_rows().min(left);
+            left -= n;
+            b.slice(0, n)
+        }).collect();
+        let keys = write_keys(meta, &first, &[])?;
+        if keys.len() > LOCK_MAX {
+            return Ok(keys);
+        } // (some are rows of the transaction's own, which take no lock)
+    }
+    write_keys(meta, old, new)
 }
 
 /// The keys an INSERT … ON CONFLICT takes on an append table (ADR-067 §3, N7): its conflict target's values in the rows it writes,
