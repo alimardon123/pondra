@@ -359,6 +359,7 @@ query TTTTT
 SELECT quote_literal(true), quote_literal(false), quote_nullable(false), quote_nullable(CAST(NULL AS BOOLEAN)) = 'NULL', quote_literal(CAST(NULL AS BOOLEAN)) IS NULL
 ----
 'true' 'false' 'false' true true
+
 # trunc of a DECIMAL with its places a column, as round's: each row cut at its own places, at the DECIMAL's scale (1.2000 and
 # 1.2300, read as DOUBLEs here, which print 1.2 and 1.23); a negative place cuts whole digits, a NULL place is a NULL
 query T
