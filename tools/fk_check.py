@@ -25,8 +25,9 @@ statement it failed on. The report: seed, rounds, statements, how many of each k
 SQLSTATE on both, and the allowed cases below.
 
 Allowed, each named in the report and counted; anything else is a difference:
-  codes            both refuse, with different SQLSTATEs of class 23 (23502, 23503, 23505): a statement that breaks
-                   two rules is refused by whichever is looked at first.
+  codes            both refuse, with different SQLSTATEs of class 23 (23502, 23503, 23505) or 21000 (one row met twice
+                   by an ON CONFLICT DO UPDATE), or the right with 55006 (below): a statement that breaks two rules is
+                   refused by whichever is looked at first.
   no-action-late   the right side (Postgres) refuses a DELETE or UPDATE with 23503, the left side takes it, leaves no
                    orphan under its valid keys, and the table has a CASCADE, SET NULL or SET DEFAULT key to it: the
                    left looks at NO ACTION only once all of the statement's actions have run. The round ends there
@@ -34,6 +35,8 @@ Allowed, each named in the report and counted; anything else is a difference:
   pending          the right side refuses a statement on a table's definition (or a TRUNCATE) with 55006, as checks of
                    its rows still wait for COMMIT, and the left side takes it: COMMIT checks what is there then. The
                    round ends there, as above.
+  ddl-after-writes the left refuses a change of a table's definition with 0A000, as its transaction has written rows
+                   of the table that wait for COMMIT; the right takes it. Not a matter of keys. The round ends there.
   memory, 40001    none: an out-of-memory (53200) or a serialization failure (40001) on either side is a difference,
                    a 40001 with one session being a bug.
 
@@ -259,7 +262,7 @@ def execute(conn, sql):
 
 def judge(it, L, R):
     """The verdict on one statement's two answers: ok, refused (both, the same SQLSTATE), codes, late? and pending? (the
-    left took what the right refused with 23503 or 55006: the caller decides), or the name of a difference."""
+    left took what the right refused with 23503 or 55006: the caller decides), ddl-after-writes, or the name of a difference."""
     states = {L.get("state"), R.get("state")} - {None}
     if states & NEVER:
         return "40001/memory"
@@ -268,13 +271,15 @@ def judge(it, L, R):
     if not L["ok"] and not R["ok"]:
         if L["state"] == R["state"]:
             return "refused"
-        if {L["state"], R["state"]} <= CLASS23:
+        if {L["state"], R["state"]} <= CLASS23 | {"21000"} or R["state"] == "55006":
             return "codes"
         return "sqlstate"
     if L["ok"] and R.get("state") == "23503" and it.op in ("delete", "update"):
         return "late?"
     if L["ok"] and R.get("state") == "55006":
         return "pending?"
+    if R["ok"] and L.get("state") == "0A000" and "has writes pending in this transaction" in L["msg"]:
+        return "ddl-after-writes"
     return "outcome"
 
 
@@ -311,6 +316,9 @@ class Round:
                 self.rules["pending" if verdict == "pending?" else "no-action-late"] += 1
                 return "ends"
             verdict = "outcome"
+        if verdict == "ddl-after-writes":
+            self.rules[verdict] += 1
+            return "ends"
         if verdict not in ("ok", "refused", "codes"):
             return diff(verdict, sql, L, R)
         self.last_refused = verdict != "ok"
