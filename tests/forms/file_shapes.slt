@@ -175,3 +175,45 @@ SELECT * FROM 'broken.json'
 
 statement error format is auto, newline_delimited, array or unstructured
 SELECT * FROM read_json('list.json', format => 'xml')
+
+put lines.csv
+id,text
+1,"a
+b
+c"
+2,plain
+
+query IT
+SELECT id, replace(text, E'\n', '/') FROM 'lines.csv' ORDER BY id
+----
+1 a/b/c
+2 plain
+
+query IT
+SELECT id, replace(text, E'\n', '/') FROM read_csv('lines.csv', newlines_in_values => true) ORDER BY id
+----
+1 a/b/c
+2 plain
+
+put bars.csv
+id|note
+1|"two
+lines"
+2|one
+
+query IT
+SELECT id, replace(note, E'\n', '/') FROM read_csv('bars.csv', delim => '|', header => true) ORDER BY id
+----
+1 two/lines
+2 one
+
+put inch.csv
+id,size
+1,5" pipe
+2,3
+
+query IT
+SELECT id, size FROM 'inch.csv' ORDER BY id
+----
+1 5" pipe
+2 3

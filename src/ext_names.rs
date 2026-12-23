@@ -41,7 +41,7 @@ pub fn mentions(sql: &str) -> bool {
 
 /// The options `file_format` reads for CSV (DuckDB's names). `all_varchar` reads every column as text, with no type
 /// inference (`file_format`).
-pub(crate) const CSV_OPTIONS: &[&str] = &["header", "delim", "sep", "delimiter", "quote", "escape", "comment", "new_line", "all_varchar"];
+pub(crate) const CSV_OPTIONS: &[&str] = &["header", "delim", "sep", "delimiter", "quote", "escape", "comment", "new_line", "all_varchar", "newlines_in_values"];
 /// The options every listing of files takes, on a node.
 const LISTING_OPTIONS: &[&str] = &["hive_partitioning", "hive_types", "union_by_name", "columns"];
 
@@ -500,7 +500,10 @@ pub(crate) fn file_format(spec: &Spec, state: &dyn datafusion::catalog::Session)
                 Some("\r" | "\\r") => f = f.with_terminator(Some(b'\r')),
                 Some(t) => return Err(given(format!("new_line is \\n, \\r\\n or \\r, not {t:?}"))),
             }
-            Arc::new(f)
+            if let Some(n) = o("newlines_in_values") {
+                f = f.with_newlines_in_values(n != "false"); // (a value over lines: the file is read whole, no range of it cut)
+            }
+            Arc::new(crate::file_numbers::Csv { format: f })
         }
         f => match state.config().get_extension::<Formats>().and_then(|added| added.0.get(f).cloned()) {
             Some(added) => (added.make)(&spec.options.iter().filter(|(k, _)| added.options.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect())?,
@@ -736,7 +739,7 @@ pub async fn inferred(format: &dyn FileFormat, state: &dyn datafusion::catalog::
 
 /// The files' columns; files whose notes differ (pandas' metadata, each file's own) merged without them.
 async fn noted(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, files: &[ObjectMeta]) -> Result<SchemaRef> {
-    if let Some(csv) = format.downcast_ref::<CsvFormat>() {
+    if let Some(csv) = crate::file_numbers::csv_format(format) {
         return Ok(csv_schema(csv, state, store, files).await?);
     }
     let mut each = vec![];
@@ -774,7 +777,7 @@ async fn csv_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, s
     for f in files {
         let named = |e: DataFusionError| e.context(format!("Error when processing CSV file {}", f.location));
         let read = store.get(&f.location).await.map_err(|e| named(DataFusionError::ObjectStore(Box::new(e))))?;
-        let bytes = csv.read_to_delimited_chunks_from_stream(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed());
+        let bytes = crate::file_shape::record_pieces(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed(), &crate::file_shape::syntax_of(csv), true);
         let mut lines = vec![]; // (what was read of the file, kept to be looked at again: no second request)
         let (schema, records) = csv.infer_schema_from_stream(state, left, bytes.inspect_ok(|b| lines.push(b.clone()))).await.map_err(named)?;
         each.push(renamed(schema, header));
@@ -939,7 +942,7 @@ async fn headers(state: &SessionState, spec: &Spec, found: &[Found]) -> Result<V
         let (format, state, store, object) = (format.clone(), state.clone(), found[i].store.clone(), found[i].object.clone());
         async move {
             let s = format.infer_schema(&state, &store, std::slice::from_ref(&object)).await?;
-            let header = format.downcast_ref::<CsvFormat>().is_none_or(|c| c.options().has_header.unwrap_or(true));
+            let header = crate::file_numbers::csv_format(format.as_ref()).is_none_or(|c| c.options().has_header.unwrap_or(true));
             anyhow::Ok((i, csv_names(s.fields().iter().map(|f| f.name().clone()).collect(), header)))
         }
     }).collect();

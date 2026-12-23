@@ -518,7 +518,7 @@ pub enum Source {
 }
 
 /// The options `COPY INTO` takes: the reader's own (`read_*`'s names) and FORCE.
-const LOAD_KNOWN: &[&str] = &["format", "header", "delim", "sep", "delimiter", "quote", "escape", "comment", "new_line", "all_varchar", "compression", "force"];
+const LOAD_KNOWN: &[&str] = &["format", "header", "delim", "sep", "delimiter", "quote", "escape", "comment", "new_line", "all_varchar", "newlines_in_values", "compression", "force"];
 
 /// How long a file's load record is kept (a named job's mark, `store::retention_ms`), and so how old a file may be and
 /// still be loaded again without FORCE: a file last changed before this window is skipped, as its record may be gone.
