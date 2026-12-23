@@ -3568,7 +3568,7 @@ pub async fn constraints_set(app: &crate::app::App, names: &[ObjectName], deferr
         let rows = app.query(&format!("SELECT c.condeferrable, n.nspname, r.relname FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace WHERE c.conname = {} AND {within}", plain_lit(short)), None, scope).await?;
         let mut found = vec![];
         for b in &rows {
-            let (schemas, rels) = (crate::columnar::text_arg(b.column(1))?, crate::columnar::text_arg(b.column(2))?);
+            let (schemas, rels) = (pondra_base::columnar::text_arg(b.column(1))?, pondra_base::columnar::text_arg(b.column(2))?);
             found.extend(b.column(0).as_boolean().iter().zip(schemas).zip(rels).filter_map(|((d, s), r)| Some((d?, s?, r?))));
         }
         if found.is_empty() {
