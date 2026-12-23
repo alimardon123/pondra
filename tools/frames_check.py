@@ -23,7 +23,7 @@
 
   frames_check.py [--only name,…] [--port 8830]      (pondra.spark vs PySpark: spark_check.py)
 """
-import argparse, datetime as dt, json, math, os, random, shutil, subprocess, sys, tempfile
+import argparse, datetime as dt, io, json, math, os, random, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
@@ -385,6 +385,28 @@ def files(con, tmp):
     checks["sink_csv(separator='|'), sink_ndjson: Polars reads them back"] = (
         compare(want, sort(pl.read_csv(os.path.join(out, "big.csv"), separator="|", schema=pl.from_arrow(want).schema)), True)[0]
         and compare(want, sort(pl.read_ndjson(os.path.join(out, "big.ndjson"), schema=pl.from_arrow(want).schema)), True)[0])
+    few, marks = want.slice(0, 3).select(["id"]), {}  # (a name with a mark, as a path and as an address: the file of that very name, and no other touched)
+    ids = con.table("orders").filter(col("qty") > 4).sort("id").select("id").limit(3)
+    for at in (out, "file://" + out):
+        for name in ("m#1.csv", "m?2.csv", "m[3].csv", "m*4.csv"):
+            for near in ("m", "m1.csv", "m3.csv"):
+                with open(os.path.join(out, near), "w") as f:
+                    f.write("kept")
+            ids.sink_csv(f"{at}/{name}")
+            made = pl.read_csv(io.BytesIO(open(os.path.join(out, name), "rb").read())).to_arrow().equals(few)
+            read = con.sql(f"SELECT * FROM read_csv('{at}/{name}')").rows() if made and "#" in name else few.to_pylist()  # (the others are globs too, and take m1.csv or m3.csv in)
+            near = [open(os.path.join(out, n)).read() for n in ("m", "m1.csv", "m3.csv")]
+            marks[f"{at[:5]} {name}"] = made and read == few.to_pylist() and near == ["kept"] * 3
+            os.remove(os.path.join(out, name))
+    checks["a file named with #, ?, [ or *: written under that very name, by its path and by its address"] = all(marks.values())
+    if not all(marks.values()):
+        print("marks:", marks, file=sys.stderr)
+    con.sql(f"COPY (SELECT 1 AS id) TO 'file://{out}/kept#1/' (FORMAT csv)")
+    os.makedirs(os.path.join(out, "kept"), exist_ok=True)
+    open(os.path.join(out, "kept", "mine.csv"), "w").close()
+    con.sql(f"COPY (SELECT 2 AS id) TO 'file://{out}/kept#1/' (FORMAT csv, OVERWRITE)")
+    checks["COPY … OVERWRITE of the folder kept#1 leaves the folder kept as it was"] = (
+        os.listdir(os.path.join(out, "kept")) == ["mine.csv"] and con.sql(f"SELECT id FROM 'file://{out}/kept#1/*.csv'").rows() == [{"id": 2}])
     back = pl.scan_parquet(os.path.join(out, "by_region", "**", "*.parquet"), hive_partitioning=True).select(want.column_names).collect()
     checks["sink_parquet(partition_by=…): a folder a value, read back by Polars"] = (
         sorted(os.listdir(os.path.join(out, "by_region"))) == sorted({f"region={v}" for v in want.column("region").to_pylist() if v is not None} | {"region=__HIVE_DEFAULT_PARTITION__"} & set(os.listdir(os.path.join(out, "by_region"))))
@@ -526,6 +548,29 @@ def coalesce_(*xs):
     return pondra.coalesce(*xs)
 
 
+def addresses(con):
+    """An address (INET) read into Python is its text, as every other answer gives it, not the 17 bytes Arrow carries it in; a
+    table asked for as Arrow keeps the type, so it goes back into the lake as an INET."""
+    from pondra.dbapi import _tidy
+    con.sql("CREATE TABLE hosts (id INT, ip INET)")
+    con.sql("INSERT INTO hosts VALUES (1, '10.0.0.1'), (2, '::ffff:1.2.3.4'), (3, NULL), (4, '2001:db8::1')")
+    want, hosts = ["10.0.0.1", "::ffff:1.2.3.4", None, "2001:db8::1"], con.table("hosts").sort("id")
+    sent = hosts.to_arrow()
+    con.sql("CREATE TABLE hosts_back AS SELECT * FROM sent")
+    checks = {
+        "an address is its text in rows()": [r["ip"] for r in hosts.rows()] == want,
+        "an address is its text in item()": con.sql("SELECT ip FROM hosts WHERE id = 1").item() == want[0],
+        "an address is its text in to_pandas()": [None if pd.isna(v) else v for v in hosts.to_pandas()["ip"]] == want,
+        "an address is its text in to_polars()": hosts.to_polars()["ip"].to_list() == want,
+        "an address is its text in a cursor's rows": _tidy(sent).column("ip").to_pylist() == want,
+        "an address's column, sent back as Arrow, is an INET": [r["column_type"] for r in con.sql("DESCRIBE hosts_back").rows()] == ["integer", "inet"],
+        "fill_null of a text leaves an address's column": hosts.fill_null("none").rows()[2] == {"id": 3, "ip": None},
+    }
+    con.sql("DROP TABLE hosts_back")
+    con.sql("DROP TABLE hosts")
+    return checks
+
+
 def main():
     import frame_verbs  # (tools/frame_verbs.py: both frame files' generated verbs match the spec, or this stops here)
     frame_verbs.check_or_exit()
@@ -576,6 +621,9 @@ def main():
         valued = literals(con)
         print(json.dumps({"literals": valued}), flush=True)
         kept.update(valued)
+        shown = addresses(con)
+        print(json.dumps({"addresses": shown}), flush=True)
+        kept.update(shown)
         if not only:  # (PySpark's own examples, on a node of their own; its ratchet is in spark_golden/baseline.json)
             golden = subprocess.run([sys.executable, os.path.join(HERE, "spark_golden", "check.py"), "--port", str(A.port + 10)])
             kept["pyspark's docstring examples (spark_golden/check.py)"] = golden.returncode == 0

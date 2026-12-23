@@ -148,3 +148,736 @@ SELECT id, g FROM filed_rows ORDER BY id
 ----
 2 2
 8 9
+
+# a view whose key, filter or order is a system column: a change gives each row its own `_created_at`
+statement ok
+CREATE TABLE stamped (k INT, v INT)
+
+statement ok
+INSERT INTO stamped VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE MATERIALIZED VIEW stamped_key AS SELECT _created_at > TIMESTAMP '2000-01-01' AS recent, median(v) AS m FROM stamped GROUP BY 1
+
+statement ok
+CREATE MATERIALIZED VIEW stamped_since AS SELECT k, median(v) AS m FROM stamped WHERE _created_at >= TIMESTAMP '2000-01-01' GROUP BY k
+
+statement ok
+CREATE MATERIALIZED VIEW stamped_last AS SELECT k, v, _created_at AS at FROM stamped ORDER BY _created_at DESC, v DESC LIMIT 1
+
+statement ok
+CREATE MATERIALIZED VIEW stamped_shown AS SELECT k, median(v) AS m, max(_created_at) AS last FROM stamped GROUP BY k
+
+statement ok
+INSERT INTO stamped VALUES (1, 60), (1, 80)
+
+statement ok
+REFRESH MATERIALIZED VIEW stamped_key
+
+statement ok
+REFRESH MATERIALIZED VIEW stamped_since
+
+statement ok
+REFRESH MATERIALIZED VIEW stamped_last
+
+statement ok
+REFRESH MATERIALIZED VIEW stamped_shown
+
+query TR
+SELECT recent, m FROM stamped_key
+----
+true 40
+
+query IR rowsort
+SELECT k, m FROM stamped_since
+----
+1 60
+2 20
+
+query IIT
+SELECT k, v, at IS NOT NULL FROM stamped_last
+----
+1 80 true
+
+# (one that only shows it is still kept by key: the keys a change touches are read again from the table)
+query IRT rowsort
+SELECT k, m, last IS NOT NULL FROM stamped_shown
+----
+1 60 true
+2 20 true
+
+# (one by when a row last changed runs whole: a row taken away comes with the moment it was taken)
+statement ok
+CREATE MATERIALIZED VIEW stamped_changed AS SELECT _updated_at > TIMESTAMP '2000-01-01' AS recent, median(v) AS m FROM stamped GROUP BY 1
+
+query TT rowsort
+SELECT name, refresh FROM pondra.flows WHERE name LIKE 'stamped%'
+----
+stamped_changed full
+stamped_key by key
+stamped_last full
+stamped_shown by key
+stamped_since by key
+
+# (a changed row and a deleted one leave the groups their first moment put them in)
+statement ok
+UPDATE stamped SET v = 100 WHERE v = 60
+
+statement ok
+DELETE FROM stamped WHERE v = 80
+
+statement ok
+REFRESH MATERIALIZED VIEW stamped_key
+
+statement ok
+REFRESH MATERIALIZED VIEW stamped_changed
+
+query TR
+SELECT recent, m FROM stamped_key
+----
+true 20
+
+query TR
+SELECT recent, m FROM stamped_changed
+----
+true 20
+
+# each key's newest row where one commit wrote two of a key: the one inserted later, from a change and from a fill alike
+statement ok
+CREATE TABLE twice (k INT, v TEXT)
+
+statement ok
+INSERT INTO twice VALUES (1, 'a'), (1, 'b'), (2, 'c'), (1, 'd'), (2, 'e')
+
+statement ok
+CREATE MATERIALIZED VIEW twice_last (PRIMARY KEY (k)) AS SELECT k, v FROM twice
+
+query IT rowsort
+SELECT k, v FROM twice_last
+----
+1 d
+2 e
+
+statement ok
+INSERT INTO twice VALUES (2, 'f'), (3, 'g'), (2, 'h'), (3, 'i')
+
+statement ok
+REFRESH MATERIALIZED VIEW twice_last
+
+query IT rowsort
+SELECT k, v FROM twice_last
+----
+1 d
+2 h
+3 i
+
+statement ok
+CREATE OR REPLACE MATERIALIZED VIEW twice_last (PRIMARY KEY (k)) AS SELECT k, v FROM twice
+
+query IT rowsort
+SELECT k, v FROM twice_last
+----
+1 d
+2 h
+3 i
+
+# a table's own column whose name begins as the hidden one does is only a column: the newest is the one it says
+statement ok
+CREATE TABLE own_changed (k INT, v TEXT, __changed_at INT)
+
+statement ok
+INSERT INTO own_changed VALUES (1, 'new', 20)
+
+statement ok
+CREATE MATERIALIZED VIEW own_changed_last AS SELECT k, v FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY __changed_at DESC) AS r FROM own_changed) WHERE r = 1
+
+statement ok
+INSERT INTO own_changed VALUES (1, 'old', 10)
+
+statement ok
+REFRESH MATERIALIZED VIEW own_changed_last
+
+query IT
+SELECT k, v FROM own_changed_last
+----
+1 new
+
+# a table read at a moment still to come, and at one of the clock in another database's words: what is written until then shows
+statement ok
+CREATE TABLE ahead (id INT)
+
+statement ok
+INSERT INTO ahead VALUES (1)
+
+statement ok
+CREATE MATERIALIZED VIEW ahead_far AS SELECT id FROM ahead AT (TIMESTAMP => '2999-01-01')
+
+statement ok
+CREATE MATERIALIZED VIEW ahead_clock AS SELECT id FROM ahead AT (TIMESTAMP => DATEADD(hour, 1, GETDATE()))
+
+statement ok
+INSERT INTO ahead VALUES (2)
+
+statement ok
+REFRESH MATERIALIZED VIEW ahead_far
+
+statement ok
+REFRESH MATERIALIZED VIEW ahead_clock
+
+query TI rowsort
+SELECT 'far', id FROM ahead_far UNION ALL SELECT 'clock', id FROM ahead_clock
+----
+clock 1
+clock 2
+far 1
+far 2
+
+# by when a row last changed under the keys, beside an unnested column too: whole. Over them, a key's rows are read again: by key
+statement ok
+CREATE TABLE tagged (k INT, v INT, tags INT[])
+
+statement ok
+INSERT INTO tagged VALUES (1, 10, [1, 2]), (2, 20, [3])
+
+statement ok
+CREATE MATERIALIZED VIEW tagged_under AS SELECT k, median(v) AS m FROM (SELECT k, v, _updated_at AS at, unnest(tags) AS tag FROM tagged) AS s WHERE tag > 0 AND at > TIMESTAMP '2000-01-01' GROUP BY k
+
+statement ok
+CREATE MATERIALIZED VIEW tagged_over AS SELECT k, v FROM (SELECT k, v, _updated_at AS at, row_number() OVER (PARTITION BY k ORDER BY v DESC) AS r FROM tagged) AS s WHERE r = 1 AND at > TIMESTAMP '2000-01-01'
+
+query TT rowsort
+SELECT name, refresh FROM pondra.flows WHERE name LIKE 'tagged%'
+----
+tagged_over by key
+tagged_under full
+
+statement ok
+UPDATE tagged SET v = 30 WHERE k = 1
+
+statement ok
+REFRESH MATERIALIZED VIEW tagged_under
+
+statement ok
+REFRESH MATERIALIZED VIEW tagged_over
+
+query TIR rowsort
+SELECT 'under', k, m FROM tagged_under UNION ALL SELECT 'over', k, v FROM tagged_over
+----
+over 1 30
+over 2 20
+under 1 30
+under 2 20
+
+# (a GROUP BY by a boolean expression over a table whose rows the view reads without the column before it: the table
+# took every write as a type error, since the view's rows were narrowed to one column and given the table's whole schema)
+statement ok
+CREATE TABLE bools (id INT, b BOOLEAN)
+
+statement ok
+CREATE MATERIALIZED VIEW bool_is AS SELECT b IS TRUE AS g, count(*) AS n FROM bools GROUP BY 1
+
+statement ok
+CREATE MATERIALIZED VIEW bool_co AS SELECT coalesce(b, false) AS g, count(*) AS n FROM bools GROUP BY 1
+
+statement ok
+INSERT INTO bools VALUES (1, true), (2, NULL), (3, false)
+
+query TTI rowsort
+SELECT 'is', g, n FROM bool_is UNION ALL SELECT 'coalesce', g, n FROM bool_co
+----
+coalesce false 2
+coalesce true 1
+is false 2
+is true 1
+
+statement ok
+UPDATE bools SET b = true WHERE id = 2
+
+query TTI rowsort
+SELECT 'is', g, n FROM bool_is UNION ALL SELECT 'coalesce', g, n FROM bool_co
+----
+coalesce false 1
+coalesce true 2
+is false 1
+is true 2
+
+statement ok
+DELETE FROM bools WHERE id = 3
+
+query TTI rowsort
+SELECT 'is', g, n FROM bool_is UNION ALL SELECT 'coalesce', g, n FROM bool_co
+----
+coalesce true 2
+is true 2
+
+# (a GROUP BY of sums and counts over a view that runs again: a change of its source's rows that takes no row back must
+# reach it too, its sums and counts from the view that reworks the groups; before, the run failed for good and the rows stayed)
+statement ok
+CREATE TABLE raws (k INT, v DOUBLE)
+
+statement ok
+INSERT INTO raws VALUES (1, 1.0), (1, 2.0), (1, 3.0), (2, 10.0)
+
+statement ok
+CREATE MATERIALIZED VIEW lows AS SELECT k, median(v) AS m FROM raws GROUP BY k
+
+statement ok
+CREATE MATERIALIZED VIEW ups AS SELECT k % 2 AS p, sum(m) AS s, count(*) AS n FROM lows GROUP BY 1
+
+statement ok
+INSERT INTO raws VALUES (1, 4.0), (1, 5.0)
+
+statement ok
+REFRESH MATERIALIZED VIEW lows
+
+statement ok
+REFRESH MATERIALIZED VIEW ups
+
+query IR rowsort
+SELECT k, m FROM lows
+----
+1 3
+2 10
+
+query IRI rowsort
+SELECT p, s, n FROM ups
+----
+0 10 1
+1 3 1
+
+# (a DISTINCT that selects one expression twice keeps each value once: its repeats read the first one's column; one
+# column written two ways (`q, dv.q`) runs whole. Before, the partial table kept the value twice and every DELETE was refused)
+statement ok
+CREATE TABLE dv (q INT, w INT)
+
+statement ok
+CREATE MATERIALIZED VIEW d1 AS SELECT DISTINCT q AS c0, q AS c1, q + 1 AS a, q + 1 AS b, 1 AS c, 1 AS d FROM dv
+
+statement ok
+CREATE MATERIALIZED VIEW d2 AS SELECT DISTINCT q, dv.q AS r FROM dv
+
+statement ok
+INSERT INTO dv VALUES (3, 1), (3, 2), (4, 1)
+
+query IIIIII rowsort
+SELECT c0, c1, a, b, c, d FROM d1
+----
+3 3 4 4 1 1
+4 4 5 5 1 1
+
+statement ok
+REFRESH MATERIALIZED VIEW d2
+
+query II rowsort
+SELECT q, r FROM d2
+----
+3 3
+4 4
+
+statement ok
+DELETE FROM dv WHERE q = 4
+
+query IIIIII rowsort
+SELECT c0, c1, a, b, c, d FROM d1
+----
+3 3 4 4 1 1
+
+statement ok
+UPDATE dv SET q = 5 WHERE q = 3 AND w = 2
+
+query IIIIII rowsort
+SELECT c0, c1, a, b, c, d FROM d1
+----
+3 3 4 4 1 1
+5 5 6 6 1 1
+
+statement ok
+REFRESH MATERIALIZED VIEW d2
+
+query II rowsort
+SELECT q, r FROM d2
+----
+3 3
+5 5
+
+# (a view of a set operation follows its left side's table, and runs whole: the other side's rows are added at every write
+# by no rule of its own, and a view that refused them at CREATE (0A000) is what a query with no table gets)
+statement ok
+CREATE TABLE ta (x INT)
+
+statement ok
+CREATE TABLE tb (x INT)
+
+statement ok
+INSERT INTO ta VALUES (1), (2)
+
+statement ok
+INSERT INTO tb VALUES (2), (3)
+
+statement error 0A000 follows a table
+CREATE MATERIALIZED VIEW u_none AS SELECT 1 AS x
+
+statement ok
+CREATE MATERIALIZED VIEW u_all AS SELECT x FROM ta UNION ALL SELECT x FROM tb
+
+statement ok
+CREATE MATERIALIZED VIEW u_once AS SELECT x FROM ta UNION SELECT x FROM ta
+
+statement ok
+CREATE MATERIALIZED VIEW u_minus AS SELECT x FROM ta EXCEPT SELECT x FROM tb
+
+statement ok
+CREATE MATERIALIZED VIEW u_deep AS SELECT x FROM (SELECT x FROM ta UNION ALL SELECT 9) AS s
+
+statement ok
+SHOW CREATE MATERIALIZED VIEW u_all
+
+query TI rowsort
+SELECT 'all', x FROM u_all UNION ALL SELECT 'once', x FROM u_once UNION ALL SELECT 'minus', x FROM u_minus UNION ALL SELECT 'deep', x FROM u_deep
+----
+all 1
+all 2
+all 2
+all 3
+deep 1
+deep 2
+deep 9
+minus 1
+once 1
+once 2
+
+# (a change of the second table reaches the union's rows, and not those of the views that read the first alone)
+statement ok
+INSERT INTO tb VALUES (1)
+
+statement ok
+REFRESH MATERIALIZED VIEW u_all
+
+statement ok
+REFRESH MATERIALIZED VIEW u_once
+
+statement ok
+REFRESH MATERIALIZED VIEW u_minus
+
+statement ok
+REFRESH MATERIALIZED VIEW u_deep
+
+query TI rowsort
+SELECT 'all', x FROM u_all UNION ALL SELECT 'once', x FROM u_once UNION ALL SELECT 'minus', x FROM u_minus UNION ALL SELECT 'deep', x FROM u_deep
+----
+all 1
+all 1
+all 2
+all 2
+all 3
+deep 1
+deep 2
+deep 9
+once 1
+once 2
+
+statement ok
+INSERT INTO ta VALUES (5)
+
+statement ok
+SHOW CREATE MATERIALIZED VIEW u_minus
+
+statement ok
+REFRESH MATERIALIZED VIEW u_all
+
+statement ok
+REFRESH MATERIALIZED VIEW u_once
+
+statement ok
+REFRESH MATERIALIZED VIEW u_minus
+
+statement ok
+REFRESH MATERIALIZED VIEW u_deep
+
+query TI rowsort
+SELECT 'all', x FROM u_all UNION ALL SELECT 'once', x FROM u_once UNION ALL SELECT 'minus', x FROM u_minus UNION ALL SELECT 'deep', x FROM u_deep
+----
+all 1
+all 1
+all 2
+all 2
+all 3
+all 5
+deep 1
+deep 2
+deep 5
+deep 9
+minus 5
+once 1
+once 2
+once 5
+
+# (codes: a view that isn't there is 42P01 to SHOW CREATE, and INSERT OVERWRITE of a view is 0A000, said in words)
+statement error 42P01 no materialized view
+SHOW CREATE MATERIALIZED VIEW no_such_view
+
+statement error 0A000 INSERT OVERWRITE
+INSERT OVERWRITE TABLE bool_is VALUES (true, 1)
+
+# (a view that reads another table beside its source (a subquery, a SEMI JOIN, a derived table of GROUP BY) runs whole:
+# a write to that other table reaches its rows after REFRESH. Before, it stayed as it was, incremental (views-1.py, 12-22))
+statement ok
+CREATE TABLE sho (id INT, k INT, amt INT)
+
+statement ok
+CREATE TABLE shp (k INT, w INT)
+
+statement ok
+CREATE MATERIALIZED VIEW sh_in AS SELECT id, amt FROM sho WHERE k IN (SELECT k FROM shp)
+
+statement ok
+CREATE MATERIALIZED VIEW sh_notin AS SELECT id FROM sho WHERE k NOT IN (SELECT k FROM shp)
+
+statement ok
+CREATE MATERIALIZED VIEW sh_exists AS SELECT id FROM sho WHERE EXISTS (SELECT 1 FROM shp WHERE shp.k = sho.k)
+
+statement ok
+CREATE MATERIALIZED VIEW sh_join AS SELECT sho.id, d.s FROM sho JOIN (SELECT k, sum(w) AS s FROM shp GROUP BY k) AS d ON sho.k = d.k
+
+statement ok
+CREATE MATERIALIZED VIEW sh_plain AS SELECT sho.id, shp.w FROM sho JOIN shp ON sho.k = shp.k
+
+statement ok
+CREATE TABLE ashb (id INT, c INT, t INT)
+
+statement ok
+CREATE TABLE asht (c INT, since INT, tier TEXT)
+
+statement ok
+CREATE MATERIALIZED VIEW sh_asof AS SELECT ashb.id, asht.tier FROM ashb ASOF JOIN asht MATCH_CONDITION (ashb.t >= asht.since) ON ashb.c = asht.c
+
+statement ok
+INSERT INTO sho VALUES (1, 1, 10), (2, 2, 20)
+
+statement ok
+INSERT INTO shp VALUES (1, 5)
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_in
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_notin
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_exists
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_join
+
+query TI rowsort
+SELECT 'exists', id FROM sh_exists UNION ALL SELECT 'in', id FROM sh_in UNION ALL SELECT 'join', id FROM sh_join UNION ALL SELECT 'notin', id FROM sh_notin UNION ALL SELECT 'plain', id FROM sh_plain
+----
+exists 1
+in 1
+join 1
+notin 2
+plain 1
+
+statement ok
+INSERT INTO shp VALUES (2, 7)
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_in
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_notin
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_exists
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_join
+
+query TI rowsort
+SELECT 'exists', id FROM sh_exists UNION ALL SELECT 'in', id FROM sh_in UNION ALL SELECT 'join', id FROM sh_join UNION ALL SELECT 'notin', id FROM sh_notin UNION ALL SELECT 'plain', id FROM sh_plain
+----
+exists 1
+exists 2
+in 1
+in 2
+join 1
+join 2
+plain 1
+plain 2
+
+statement ok
+DELETE FROM shp WHERE k = 1
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_in
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_notin
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_exists
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_join
+
+query TI rowsort
+SELECT 'exists', id FROM sh_exists UNION ALL SELECT 'in', id FROM sh_in UNION ALL SELECT 'join', id FROM sh_join UNION ALL SELECT 'notin', id FROM sh_notin UNION ALL SELECT 'plain', id FROM sh_plain
+----
+exists 2
+in 2
+join 2
+notin 1
+plain 2
+
+statement ok
+UPDATE shp SET k = 3 WHERE k = 2
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_in
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_notin
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_exists
+
+statement ok
+REFRESH MATERIALIZED VIEW sh_join
+
+query TI rowsort
+SELECT 'exists', id FROM sh_exists UNION ALL SELECT 'in', id FROM sh_in UNION ALL SELECT 'join', id FROM sh_join UNION ALL SELECT 'notin', id FROM sh_notin UNION ALL SELECT 'plain', id FROM sh_plain
+----
+notin 1
+notin 2
+
+# (a joined materialized view is a view the join reads: the joined rows follow it after its own REFRESH)
+statement ok
+CREATE TABLE mo (id INT, k INT)
+
+statement ok
+CREATE TABLE mp (k INT, w INT)
+
+statement ok
+CREATE MATERIALIZED VIEW mvp AS SELECT k, w FROM mp WHERE w > 1
+
+statement ok
+CREATE MATERIALIZED VIEW mvj AS SELECT mo.id, m.w FROM mo JOIN mvp AS m ON mo.k = m.k
+
+statement ok
+INSERT INTO mo VALUES (1, 1), (2, 2)
+
+statement ok
+INSERT INTO mp VALUES (1, 5)
+
+statement ok
+REFRESH MATERIALIZED VIEW mvj
+
+query II rowsort
+SELECT id, w FROM mvj
+----
+1 5
+
+statement ok
+INSERT INTO mp VALUES (2, 7)
+
+statement ok
+REFRESH MATERIALIZED VIEW mvp
+
+statement ok
+REFRESH MATERIALIZED VIEW mvj
+
+query II rowsort
+SELECT id, w FROM mvj
+----
+1 5
+2 7
+
+statement ok
+DELETE FROM mp WHERE k = 1
+
+statement ok
+REFRESH MATERIALIZED VIEW mvp
+
+statement ok
+REFRESH MATERIALIZED VIEW mvj
+
+query II rowsort
+SELECT id, w FROM mvj
+----
+2 7
+
+# (how each is kept: the shapes that run whole, the joins of plain tables and the ASOF JOIN that stay incremental)
+query TT rowsort
+SELECT name, refresh FROM pondra.flows WHERE name LIKE 'sh%' OR name = 'mvj'
+----
+mvj full
+sh_asof incremental
+sh_exists full
+sh_in full
+sh_join full
+sh_notin full
+sh_plain incremental
+
+# A view over WITH RECURSIVE follows the tables its terms read, and runs whole when one changes (it was refused: no table reach)
+statement ok
+CREATE TABLE edges (src BIGINT, dst BIGINT)
+
+statement ok
+INSERT INTO edges VALUES (1, 2), (2, 3), (7, 8)
+
+statement ok
+CREATE MATERIALIZED VIEW reachable AS WITH RECURSIVE reach(node) AS (SELECT 1 UNION SELECT e.dst FROM reach r JOIN edges e ON e.src = r.node) SELECT node FROM reach
+
+statement ok
+CREATE MATERIALIZED VIEW hops AS WITH RECURSIVE hop AS (SELECT src, dst, 1 AS n FROM edges UNION ALL SELECT h.src, e.dst, h.n + 1 FROM hop h JOIN edges e ON e.src = h.dst WHERE h.n < 5) SELECT src, count(*) AS n, max(hop.n) AS far FROM hop GROUP BY src
+
+query I
+SELECT node FROM reachable ORDER BY node
+----
+1
+2
+3
+
+query III
+SELECT src, n, far FROM hops ORDER BY src
+----
+1 2 2
+2 1 1
+7 1 1
+
+statement ok
+INSERT INTO edges VALUES (3, 7)
+
+statement ok
+DELETE FROM edges WHERE src = 2
+
+statement ok
+INSERT INTO edges VALUES (2, 7)
+
+statement ok
+REFRESH MATERIALIZED VIEW reachable
+
+statement ok
+REFRESH MATERIALIZED VIEW hops
+
+query I
+SELECT node FROM reachable ORDER BY node
+----
+1
+2
+7
+8
+
+query III
+SELECT src, n, far FROM hops ORDER BY src
+----
+1 3 3
+2 2 2
+3 2 2
+7 1 1
+
+query TT
+SELECT name, refresh FROM pondra.flows WHERE name IN ('reachable', 'hops') ORDER BY name
+----
+hops full
+reachable full
