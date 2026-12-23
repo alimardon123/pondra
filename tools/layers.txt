@@ -265,6 +265,7 @@ true_keys engine
 true_orders engine
 whole_groups engine
 whole_windows engine
+whole_rows engine
 numbers_in_turn engine
 numbers_in_order engine
 oom engine
