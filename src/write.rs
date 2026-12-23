@@ -1493,7 +1493,7 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
     let table_format = kept_format(c, &d, &spec, from).await?; // (I11b, I9c)
     if !d.expect.is_empty() && !c.temporary {
         // (asked here too: a leader from before would take the definition without them, and its writes past them)
-        crate::format::require(from, crate::rules::whole::format(&d.expect), "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
+        crate::format::require_ahead(from, crate::rules::whole::format(&d.expect), "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
     }
     for k in d.constraints.iter().filter(|_| !c.temporary) {
         crate::links::permanent(k)?;

@@ -1614,7 +1614,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
     if !once() && crate::links::enforces(stmt) {
         // (a commit of its own: its parent's writes are held to it, and the rows there are looked at after it)
         if begun() && !whole() {
-            return Err(crate::codes::coded("0A000", "a FOREIGN KEY Pondra enforces is made outside a transaction for now: COMMIT first, or say NOT ENFORCED"));
+            return Err(crate::codes::coded("0A000", "a FOREIGN KEY Pondra enforces is made outside a transaction for now: COMMIT first, or write NOT ENFORCED"));
         }
         return Ok(None); // (None: sent with others and no BEGIN, its caller lands those before it first, `apart`)
     }
@@ -1805,7 +1805,7 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
     if matches!(alter, Alter::Rename { .. }) && crate::links::keyed_on(&m, &name, &column) {
         return match sent_together() || whole() {
             true => Ok(None),
-            false => Err(crate::codes::coded("0A000", format!("{column} is a column of a FOREIGN KEY Pondra enforces: rename it outside a transaction"))),
+            false => Err(crate::codes::coded("0A000", format!("{column} is a column of a FOREIGN KEY Pondra enforces: run the RENAME outside a transaction"))),
         };
     }
     let gone_column = m.stored(&column).map(str::to_string).filter(|_| matches!(alter, Alter::Drop { .. })); // (its stored name: a DROP takes the indexes on it)
@@ -2048,7 +2048,7 @@ async fn rename_kept(lake: &Lake, name: &str, to: &str, binding: Option<crate::d
         if meta.as_ref().is_some_and(|m| crate::links::holds(m)) {
             return match sent_together() {
                 true => Ok(None),
-                false => Err(crate::codes::coded("0A000", format!("{name} has a FOREIGN KEY Pondra enforces: rename it outside a transaction"))),
+                false => Err(crate::codes::coded("0A000", format!("{name} has a FOREIGN KEY Pondra enforces: run the RENAME outside a transaction"))),
             };
         }
     }

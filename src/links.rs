@@ -408,7 +408,7 @@ pub(crate) async fn may_be_named(lake: &Lake, child: &str, parent: &str, p: &Tab
         crate::ddl::table_only(lake, parent, "referenced").await.map_err(|e| coded("42809", format!("referenced relation \"{short}\" is not a table: {e:#}")))?;
     }
     if p.ttl.is_some() {
-        return Err(coded("0A000", format!("{short}'s TTL takes its rows away without asking who names them: say NOT ENFORCED, or ALTER TABLE {short} RESET (ttl) first")));
+        return Err(coded("0A000", format!("{short}'s TTL takes its rows away without asking who names them: write NOT ENFORCED, or ALTER TABLE {short} RESET (ttl) first")));
     }
     Ok(())
 }

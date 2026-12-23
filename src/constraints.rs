@@ -362,8 +362,8 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
 /// `rules::whole::format` is.
 pub(crate) async fn links_format(lake: &Lake, enforced: bool) -> Result<()> {
     match enforced {
-        true => crate::format::require(lake, crate::format::ENFORCED, "a FOREIGN KEY Pondra enforces").await,
-        false => crate::format::require(lake, crate::format::LINKS, "a table's FOREIGN KEY, checked on each write").await,
+        true => crate::format::require_ahead(lake, crate::format::ENFORCED, "a FOREIGN KEY Pondra enforces").await,
+        false => crate::format::require_ahead(lake, crate::format::LINKS, "a table's FOREIGN KEY, checked on each write").await,
     }
 }
 
@@ -444,7 +444,7 @@ pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut C
         // (a column with a merge function holds what its rows' values make together, which no look of one write's rows can see)
         let merged = |m: &TableMeta, of: &[String]| of.iter().find(|n| m.merge.contains_key(n.as_str())).cloned();
         if let Some(n) = merged(&child, &c.columns).or_else(|| merged(&p, &keys)) {
-            return Err(coded("0A000", format!("{n} has a merge function, so a FOREIGN KEY on it isn't enforced yet: say NOT ENFORCED")));
+            return Err(coded("0A000", format!("{n} has a merge function, so a FOREIGN KEY on it isn't enforced yet: write NOT ENFORCED")));
         }
     }
     c.references = Some((parent, keys));
@@ -1514,6 +1514,7 @@ mod tests {
         // its key: its rows would change under the child without asking who names them)
         let parent_with = |enforced: bool| {
             let mut m = TableMeta::with_columns(columns(&[("id", "Int64")]));
+            m.key = vec!["id".into()];
             m.constraints = vec![Constraint { name: "pkey".into(), kind: Kind::PrimaryKey, columns: vec!["id".into()], references: None, enforced, on: None, full: false, index: false, id: String::new(), held: Default::default() }];
             m
         };
