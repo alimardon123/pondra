@@ -525,7 +525,8 @@ impl<'a> Values<'a> {
 
     /// What `f` works out where a CASE's arms go by it, `guards`: some of them may fail for a row that doesn't come there.
     fn decided<T>(&mut self, guards: bool, f: &mut dyn FnMut(&mut Self) -> Result<T>) -> Result<T> {
-        let was = std::mem::replace(&mut self.decides, self.decides || guards);
+        let was = self.decides;
+        self.decides |= guards;
         let made = f(self);
         self.decides = was;
         made

@@ -25,7 +25,7 @@
 //! range, and keeps a FILTER where `checked` can't reach it. In the projection under it they refuse (22003), as a
 //! query's own columns do: `sum(x) FILTER (WHERE x * 2 > 10) OVER ()`.
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, Result};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{Aggregate, Projection, Sort, Window};

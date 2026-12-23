@@ -17,7 +17,7 @@
 //! they pick.
 use crate::optimize::{any_exec, any_step, expr_down, expr_up, exprs_mapped, inputs_mapped, plans_up, PhysicalLooks};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{Column, Result, ScalarValue};
 use datafusion::functions_nested::expr_fn::{array_length, gen_series};
 use datafusion::logical_expr::expr::{AggregateFunction, WindowFunction};
