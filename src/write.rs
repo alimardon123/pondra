@@ -1329,7 +1329,7 @@ fn added(table: &ast::ObjectName, c: &ast::ColumnDef, if_not_exists: bool, place
         ast::ColumnOption::Default(e) if !is_null(e) => Some(crate::text::print(e)),
         _ => None,
     });
-    Stmt::AddFilled(object(table), Box::new(crate::ddl::Filled { column, sql_type, not_null, default, place, id: String::new() }), identity, if_not_exists)
+    Stmt::AddFilled(object(table), Box::new(crate::ddl::Filled { column, sql_type, not_null, default, place, ..Default::default() }), identity, if_not_exists)
 }
 
 /// The type an ADD COLUMN passes on: a type the lake checks (uuid, JSON, VARCHAR(n)) keeps its own

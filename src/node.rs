@@ -6634,7 +6634,7 @@ mod tests {
     /// Rows shaped before an ADD COLUMN that gives each row a value came don't land without it (invariant 535): a transaction's
     /// INSERT into a table another session gave such a column meanwhile is 40001 at COMMIT. And an ALTER kept until COMMIT, as the
     /// table had no rows, is 40001 where one came meanwhile; with none, it lands with the transaction's own rows, and ROLLBACK
-    /// forgets it.
+    /// forgets it. Of a table with rows the transaction gives them the value, and COMMIT is 40001 where another write came since.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_added_columns_value_is_in_every_row_that_races_it() {
         async {
@@ -6672,6 +6672,71 @@ mod tests {
             steps(&["BEGIN", "ALTER TABLE t ADD COLUMN d INT NOT NULL DEFAULT 8", "INSERT INTO t (id) VALUES (2)", "CREATE TABLE made (id BIGINT)", "ALTER TABLE made ADD COLUMN c INT NOT NULL DEFAULT 4", "INSERT INTO made (id) VALUES (1)", "COMMIT"]).await;
             assert_eq!(run("SELECT * FROM t").await, "2 7 8");
             assert_eq!(run("SELECT * FROM made").await, "1 4");
+
+            // (a table with rows: the transaction gives them the value, and COMMIT finds no row it hasn't given it to)
+            for (other, left) in [("INSERT INTO t (id) VALUES (3)", "2"), ("UPDATE t SET c = 70 WHERE id = 2", "2"), ("DELETE FROM t WHERE id = 3", "1")] {
+                steps(&["BEGIN", "ALTER TABLE t ADD COLUMN e INT NOT NULL DEFAULT 9"]).await;
+                assert_eq!(in_session_rows(&app, "txn-1", "SELECT DISTINCT e FROM t").await.unwrap(), "9", "each row, before its COMMIT");
+                run(other).await;
+                let e = in_session(&app, "txn-1", "COMMIT").await.expect_err("a row came, changed or went");
+                assert_eq!(crate::codes::of(&e), "40001", "{other}: {e:#}");
+                assert_eq!(run("SELECT count(*) FROM t").await, left, "{other}");
+            }
+            assert_eq!(run("SELECT * FROM t").await, "2 70 8", "nothing of it landed");
+            // (a DDL that runs at once takes the column with it, its value in each row; not over rows the transaction changed since)
+            run("CREATE TABLE k (id BIGINT)").await;
+            steps(&["BEGIN", "ALTER TABLE t ADD COLUMN e INT NOT NULL DEFAULT 9", "UPDATE t SET e = 10"]).await;
+            let e = in_session(&app, "txn-1", "ALTER TABLE k ADD PRIMARY KEY (id)").await.expect_err("its rows changed since");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            steps(&["ROLLBACK", "BEGIN", "ALTER TABLE t ADD COLUMN e INT NOT NULL DEFAULT 9", "SAVEPOINT s", "ALTER TABLE k ADD PRIMARY KEY (id)"]).await;
+            assert_eq!(in_session_rows(&app, "txn-1", "SELECT * FROM t").await.unwrap(), "2 70 8 9");
+            steps(&["UPDATE t SET e = 11", "COMMIT"]).await;
+            assert_eq!(run("SELECT * FROM t").await, "2 70 8 11");
+            // (a key that leaves a row out: an UPDATE would take away the one whose parent went, so the table is made again at once)
+            for sql in ["CREATE TABLE p (id BIGINT PRIMARY KEY)", "INSERT INTO p VALUES (1), (2)", "CREATE TABLE left_out (p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION DROP ROW)", "INSERT INTO left_out VALUES (1), (2)", "DELETE FROM p WHERE id = 1"] {
+                run(sql).await;
+            }
+            steps(&["BEGIN", "ALTER TABLE left_out ADD COLUMN c INT NOT NULL DEFAULT 5", "COMMIT"]).await;
+            assert_eq!(run("SELECT count(*), sum(c) FROM left_out").await, "2 10");
+            run("ALTER TABLE left_out ADD PRIMARY KEY (p)").await; // (made again too, with every row it had)
+            assert_eq!(run("SELECT count(*), sum(c) FROM left_out").await, "2 10");
+            // (nothing ran at once before a refusal: the transaction's own table is not in the lake)
+            steps(&["BEGIN", "CREATE TABLE mine (p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION DROP ROW)", "INSERT INTO mine VALUES (2)"]).await;
+            let e = in_session(&app, "txn-1", "ALTER TABLE mine ADD COLUMN c INT DEFAULT 5").await.expect_err("its rows are the transaction's");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            steps(&["ROLLBACK"]).await;
+            let e = run_sql(&app, &node, "SELECT * FROM mine").await.expect_err("gone with its transaction");
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            // (a savepoint from before the column went in at once: its rows are read again, and the column stays)
+            steps(&["BEGIN", "SELECT * FROM t WHERE id = 2 FOR UPDATE", "SAVEPOINT s", "ALTER TABLE t ADD COLUMN f INT DEFAULT 1", "CREATE VIEW seen AS SELECT f FROM t", "ROLLBACK TO s", "UPDATE t SET c = 71 WHERE id = 2", "COMMIT"]).await;
+            assert_eq!(run("SELECT * FROM t").await, "2 71 8 11 1");
+            // (a key whose parent's row is the transaction's own: a DDL that runs at once would leave it in the lake, and a ROLLBACK take the row)
+            for sql in ["CREATE TABLE up (id BIGINT PRIMARY KEY)", "CREATE TABLE down (up BIGINT)", "INSERT INTO down VALUES (7)"] {
+                run(sql).await;
+            }
+            for (own, held) in [(&["BEGIN", "INSERT INTO up VALUES (7)"], false), (&["BEGIN", "UPDATE down SET up = NULL"], false), (&["BEGIN", "INSERT INTO up VALUES (8)"], true)] {
+                steps(own).await;
+                if held {
+                    run("INSERT INTO up VALUES (7)").await;
+                }
+                steps(&["ALTER TABLE down ADD CONSTRAINT k FOREIGN KEY (up) REFERENCES up"]).await;
+                let ran = in_session(&app, "txn-1", "CREATE VIEW w AS SELECT 1 AS one").await;
+                assert_eq!(ran.as_ref().err().map(|e| crate::codes::of(e)), (!held).then_some("0A000"), "{own:?}: {ran:?}");
+                steps(&["ROLLBACK"]).await;
+                assert_eq!(run("SELECT count(*) FROM pg_constraint WHERE conname = 'k'").await, if held { "1" } else { "0" }, "{own:?}");
+            }
+            // (a refusal once some of it is in: no savepoint brings back what ran, and only a ROLLBACK is left)
+            run("CREATE TABLE u (id BIGINT)").await;
+            run("INSERT INTO u VALUES (1)").await;
+            steps(&["BEGIN", "ALTER TABLE t ADD COLUMN g INT DEFAULT 1", "SAVEPOINT s", "ALTER TABLE u ADD COLUMN g INT DEFAULT 1"]).await;
+            run("INSERT INTO u VALUES (2)").await;
+            for (sql, code) in [("CREATE VIEW v AS SELECT 1 AS one", "40001"), ("ROLLBACK TO s", "3B001")] {
+                let e = in_session(&app, "txn-1", sql).await.expect_err("a row came into u");
+                assert_eq!(crate::codes::of(&e), code, "{sql}: {e:#}");
+            }
+            steps(&["ROLLBACK"]).await;
+            assert_eq!(run("SELECT g FROM t").await, "1");
+            assert_eq!(run("SELECT count(*) FROM u").await, "2");
             marks.abort();
         }
         .await

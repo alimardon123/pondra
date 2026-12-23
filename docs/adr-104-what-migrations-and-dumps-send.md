@@ -50,8 +50,8 @@ Postgres 16, and what each tool then read back was compared. What still stopped 
    nobody else reads (`txn::Alter`). The rows are looked at twice: by the statement, as the transaction has them, so a row it
    mended or deleted breaks nothing, and by COMMIT, only where a row came into the table since (`txn::rules_proved`, invariant 566).
    `DROP CONSTRAINT` is kept the same way. Every action of one `ALTER TABLE` is kept or none, in a transaction and in none.
-   - Still at once, or refused after a write of the table: `ADD COLUMN` with a `DEFAULT` (the refusal names the statements that do the
-     same and are kept), `ADD` and `DROP PRIMARY KEY`, `RENAME TO` of a table that was there, an `EXPECT` rule, another format's table.
+   - `ADD COLUMN` with a `DEFAULT` is kept with its value in each row, up to a million rows (ADR-090, decision 3).
+   - Still at once, or refused after a write of the table: `ADD` and `DROP PRIMARY KEY`, `RENAME TO` of a table that was there, an `EXPECT` rule, another format's table.
    - `RENAME TO` of a table the transaction made is kept, with the rows, keys and indexes it gave it (`Txn::moved`), so `CREATE TABLE
      t_new`, `INSERT … SELECT`, `DROP TABLE t`, `ALTER TABLE t_new RENAME TO t` is one change to everybody else.
    - Every other `ALTER` of a table the transaction made is kept too, with a key, an identity or rows in it, so a migration that
