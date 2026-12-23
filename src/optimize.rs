@@ -132,6 +132,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     // (the rules that mix up steps they shouldn't: joins whose NULLs match with others, a union's sides, `apart`)
     for r in rules.iter_mut() {
         match r.name() {
+            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(r.clone())), // (not into a `Once`: `named_once`)
             "eliminate_cross_join" => *r = Arc::new(crate::apart::CrossJoins(r.clone())),
             "extract_equijoin_predicate" => *r = Arc::new(crate::apart::Equals(r.clone())),
             "push_down_leaf_projections" => *r = Arc::new(crate::apart::Leaves(r.clone())),

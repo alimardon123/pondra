@@ -38,6 +38,7 @@ use datafusion::physical_plan::async_func::AsyncFuncExec;
 use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
+use crate::named_once::OnceExec;
 use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::execution_plan::{replace_children_if_necessary, CardinalityEffect};
 use datafusion::physical_plan::filter::FilterExec;
@@ -66,7 +67,7 @@ impl crate::optimize::PhysicalLooks for Reuse {
         let mut scans = 0;
         crate::optimize::any_exec(plan, &mut |p| {
             scans += usize::from(p.children().is_empty());
-            scans > 1
+            scans > 1 || p.is::<OnceExec>()
         })
     }
 }
@@ -76,6 +77,8 @@ impl PhysicalOptimizerRule for Reuse {
         if crate::optimize::any_exec(&plan, &mut |p| p.is::<ReuseExec>()) {
             return Ok(plan);
         }
+        // (a WITH query named more than once, held for its uses: `named_once`)
+        let plan = once_held(plan)?;
         // A spread query's slice holds a copy that splits over the nodes, and each node holds its own share of it from the
         // step that runs it to the steps that read it, as one node holds all of it: TPC-DS q27's and q36's `results`, named
         // once by each side of a union, each side grouped and shuffled in a step of its own, read `store_sales` three
@@ -268,6 +271,32 @@ impl Ids {
     }
 }
 
+/// `plan` with each `OnceExec` of one id made a use of one held copy (`ReuseExec`, `Held::once`), each use keeping its own input,
+/// and the copy's uses counted. An id with one use left is its input alone.
+fn once_held(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let mut uses: HashMap<u64, usize> = HashMap::new();
+    plan.apply(|p| {
+        if let Some(o) = p.downcast_ref::<OnceExec>() {
+            *uses.entry(o.id()).or_default() += 1;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if uses.is_empty() {
+        return Ok(plan);
+    }
+    let mut held: HashMap<u64, Arc<Held>> = HashMap::new();
+    crate::optimize::execs_up(plan, &mut |p| {
+        let Some(o) = p.downcast_ref::<OnceExec>() else { return Ok(Transformed::no(p)) };
+        let n = uses[&o.id()];
+        if n < 2 {
+            return Ok(Transformed::yes(o.input().clone()));
+        }
+        let once = held.entry(o.id()).or_insert_with(|| Arc::new(Held { once: true, uses: AtomicUsize::new(n), ..Held::default() })).clone();
+        Ok(Transformed::yes(Arc::new(ReuseExec { input: o.input().clone(), held: once }) as Arc<dyn ExecutionPlan>))
+    })
+    .data()
+}
+
 /// `plans` (a spread query's, then its subqueries') with every use of each copy held across exchanges one plan, the
 /// first use's. A node runs only the copy that runs first, whichever use asks (`Held::input`), so this changes nothing it
 /// runs; but the exchanges in the copy (`spmd::holds`) are then one plan wherever it is used, and `spmd::spread` adds
@@ -421,6 +450,9 @@ fn keyed(p: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>
 /// `keys_below` finds a grouping (through the same operators), and `build` holds no other use of it; None otherwise.
 fn unheld(plan: &Arc<dyn ExecutionPlan>, build: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(r) = plan.downcast_ref::<ReuseExec>() {
+        if r.held.once {
+            return Ok(None); // (a `Once`'s uses keep their own rows: the rows are one copy's, whatever a join above filters)
+        }
         let own = crate::optimize::any_exec(build, &mut |n| n.downcast_ref::<ReuseExec>().is_some_and(|b| Arc::ptr_eq(&b.held, &r.held)));
         return Ok((!own && grouped(&r.input)).then(|| r.input.clone()));
     }
@@ -478,6 +510,8 @@ struct Held {
     uses: AtomicUsize,
     /// For the reads past the uses counted: a fresh copy of the one that ran, held for every such read (`again`).
     again: Mutex<Option<Arc<Held>>>,
+    /// A `Once`'s copy (`named_once`): its rows are kept until the plan goes, and a read past the uses counted reads them too.
+    once: bool,
 }
 
 impl Held {
@@ -612,6 +646,13 @@ pub struct ReuseExec {
     held: Arc<Held>,
 }
 
+impl ReuseExec {
+    /// Whether this is one use of a `Once`'s copy (`named_once`).
+    pub(crate) fn once(&self) -> bool {
+        self.held.once
+    }
+}
+
 impl DisplayAs for ReuseExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "ReuseExec: uses={}", self.held.uses.load(Relaxed))
@@ -645,8 +686,13 @@ impl ExecutionPlan for ReuseExec {
 
     // A plan reset to run again runs each use's own copy (its input, reset), as it would without this: the rows held
     // for the run before are another run's, and the uses' copies reset one at a time share nothing to say they are one run.
+    // (a `Once`'s copy is held for the plan's life: the rows its uses read are the same in each run of the plan, as a
+    // WITH query's are in one run)
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(self.input.clone())
+        match self.held.once {
+            true => Ok(self),
+            false => Ok(self.input.clone()),
+        }
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -708,7 +754,7 @@ async fn take(own: Arc<dyn ExecutionPlan>, mut held: Arc<Held>, p: usize, ctx: A
             Part::Kept(rows, started) => {
                 *started += 1;
                 let rows = rows.clone();
-                if *started >= held.uses.load(Relaxed) {
+                if !held.once && *started >= held.uses.load(Relaxed) {
                     *slot = Part::Read;
                 }
                 break rows;

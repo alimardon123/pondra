@@ -14,7 +14,7 @@ use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::logical_plan::{Aggregate, Distinct, FetchType, SkipType, Window};
 use datafusion::logical_expr::{Expr, LogicalPlan, SortExpr, WindowFrameUnits, WindowFunctionDefinition};
 
-use crate::optimize::expr_seen;
+use crate::optimize::{any_expr, expr_seen};
 use crate::outer_rows::exactly;
 use crate::pushed::{open, subquery};
 use crate::sql_order::UNORDERED;
@@ -88,8 +88,37 @@ pub(crate) fn steady(plan: &LogicalPlan, cols: &Columns) -> Result<bool> {
             of(&j.left)? && of(&j.right)?
         }
         LogicalPlan::Unnest(u) => steady(&u.input, &all(u.input.schema()))?,
+        // (a `Once` holds its rows: the same at each read, as `named_once` makes it for a WITH query named more than once)
+        LogicalPlan::Extension(_) if crate::named_once::is_once(plan) => true,
         _ => false,
     })
+}
+
+/// Whether `step`, by itself (not its inputs), gives other rows, or other values for its rows, each time it is read: a
+/// volatile expression (`volatile`), a LIMIT whose order doesn't settle which of its tied rows it keeps, a DISTINCT ON whose
+/// ORDER BY doesn't pin the row each key keeps. A window function over ties (`row_number()`) is left out: it numbers a tie
+/// one way or the other, which a copy of the plan may do too, and the query's answer is the same either way.
+pub(crate) fn redrawn(step: &LogicalPlan) -> Result<bool> {
+    if volatile(step) {
+        return Ok(true);
+    }
+    Ok(match step {
+        LogicalPlan::Limit(l) => {
+            let unbounded = matches!((l.get_skip_type()?, l.get_fetch_type()?), (SkipType::Literal(0), FetchType::Literal(None)));
+            !unbounded && !settled(&l.input, &all(l.input.schema()))?
+        }
+        LogicalPlan::Distinct(Distinct::On(d)) => {
+            let (Some(on), Some(read)) = (reads(&d.on_expr)?, reads(&d.select_expr)?) else { return Ok(true) };
+            let by: Columns = on.union(&keys(d.sort_expr.iter().flatten())).cloned().collect();
+            !pins(&d.input, &by, &read)
+        }
+        _ => false,
+    })
+}
+
+/// Whether one of `step`'s own expressions calls a volatile function (`random()`, `uuidv7()`), anywhere in it.
+pub(crate) fn volatile(step: &LogicalPlan) -> bool {
+    any_expr(step, &mut |e| e.is_volatile_node())
 }
 
 pub(crate) fn all(schema: &DFSchema) -> Columns { schema.columns().into_iter().collect() }

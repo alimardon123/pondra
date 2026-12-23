@@ -2867,6 +2867,11 @@ enum Spread {
 /// Collects the exchanges, bottom-up.
 fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<Spread> {
     use Spread::*;
+    // (a WITH query named twice, held once: each node would draw its own rows, so the query runs whole on one node; `Whole`
+    // would give it to every node, and a step over whole inputs is `Whole` before its name is looked at)
+    if p.downcast_ref::<crate::reuse::ReuseExec>().is_some_and(|r| r.once()) {
+        return refused("a WITH query named twice, held once, runs whole on one node");
+    }
     match p.name() {
         "ShareExec" => return Some(if p.downcast_ref::<ShareExec>()?.range.is_some() { Ranged } else { Split }),
         "WholeExec" => return Some(Whole),

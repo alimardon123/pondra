@@ -155,7 +155,8 @@ fn registered_none(ctx: &SessionContext) -> bool {
 /// as it is made, and a kept plan would keep that time.
 fn steady(plan: &LogicalPlan) -> bool {
     let mut changing = |e: &Expr| matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable);
-    !crate::optimize::any_step(plan, &mut |p| crate::optimize::any_expr(p, &mut changing))
+    // (a `Once` holds the rows of its first run, which a kept plan would give again: `named_once`)
+    !crate::optimize::any_step(plan, &mut |p| crate::optimize::any_expr(p, &mut changing) || crate::named_once::is_once(p))
 }
 
 /// `plan` over `rows`: its leaf holding them, every other operator's state reset, as DataFusion

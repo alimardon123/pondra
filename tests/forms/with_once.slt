@@ -1,0 +1,85 @@
+# A WITH query named more than once is run once, and each use reads its rows: Postgres 16 and DuckDB answer so, and a draw made
+# at each use gave 0 for a self-join on the draw. Each count here is what one run of the query gives, so it is the same at
+# every run.
+
+statement ok
+CREATE TABLE once_o AS SELECT v AS u, v % 7 AS h FROM generate_series(1, 100) AS t(v)
+
+statement ok
+CREATE TABLE once_i AS SELECT v AS k FROM generate_series(1, 50) AS t(v)
+
+query I
+WITH q AS (SELECT u, random() AS x FROM once_o) SELECT count(*) FROM q a JOIN q b ON a.u = b.u WHERE a.x = b.x
+----
+100
+
+query I
+WITH q AS (SELECT u, random() AS x FROM once_o) SELECT count(*) FROM q a JOIN q b ON a.u = b.u JOIN q c ON c.u = a.u WHERE a.x = b.x AND b.x = c.x
+----
+100
+
+query I
+WITH q AS (SELECT u, gen_random_uuid() AS x FROM once_o) SELECT count(*) FROM q a JOIN q b ON a.u = b.u WHERE a.x = b.x
+----
+100
+
+query I
+WITH t AS (SELECT u FROM once_o ORDER BY random() LIMIT 5) SELECT count(*) FROM t a JOIN t b ON a.u = b.u
+----
+5
+
+query I
+WITH t AS (SELECT u, h FROM once_o ORDER BY h LIMIT 5) SELECT count(*) FROM t a JOIN t b ON a.u = b.u
+----
+5
+
+query I
+WITH d AS (SELECT DISTINCT ON (h) u, h FROM once_o) SELECT count(*) FROM d a JOIN d b ON a.h = b.h AND a.u = b.u
+----
+7
+
+query I
+WITH q AS (SELECT u, random() AS x FROM once_o) SELECT count(*) FROM q a WHERE a.x >= 0.5 AND a.u IN (SELECT b.u FROM q b WHERE b.x < 0.5)
+----
+0
+
+query I
+WITH q AS (SELECT u, random() x FROM once_o WHERE u < (SELECT max(k) + 2 FROM once_i)) SELECT count(*) FROM q WHERE x = (SELECT max(x) FROM q)
+----
+1
+
+query I
+WITH q AS (SELECT u, random() x FROM once_o) SELECT count(*) FROM q a JOIN q b USING (u) WHERE (SELECT max(k) FROM once_i) > 100
+----
+0
+
+query I
+WITH q AS (SELECT u, random() x FROM once_o) SELECT count(*) FROM q a JOIN q b USING (u) WHERE (SELECT max(k) FROM once_i) < 100
+----
+100
+
+query I
+WITH q AS (SELECT u, random() x FROM once_o LIMIT 5) SELECT count(*) FROM (SELECT * FROM q UNION SELECT * FROM q)
+----
+5
+
+query I
+WITH q AS (SELECT u, random() x FROM once_o), r AS (SELECT u, x FROM q) SELECT count(*) FROM r a JOIN r b ON a.u = b.u WHERE a.x = b.x
+----
+100
+
+# two WITH queries of one name, each named once, draw apart: a join on their draws finds none
+query I
+SELECT count(*) FROM (WITH q AS (SELECT u, random() x FROM once_o) SELECT * FROM q) a JOIN (WITH q AS (SELECT u, random() x FROM once_o) SELECT * FROM q) b ON a.x = b.x
+----
+0
+
+# the rows of a top-N come in the order of its ORDER BY, and its scalar subquery reads the same rows: h is 6 for each of the 5
+query II
+WITH top AS (SELECT u, h FROM once_o ORDER BY h DESC LIMIT 5) SELECT h, (SELECT sum(h) FROM top) FROM top
+----
+6 30
+6 30
+6 30
+6 30
+6 30

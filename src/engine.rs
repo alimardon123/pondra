@@ -54,7 +54,7 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
 pub fn typed(config: SessionConfig) -> SessionStateBuilder {
     let config = crate::optimize::config(config);
     let types = Arc::new(crate::column_sql::Named(config.options().clone()));
-    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types).with_relation_planners(vec![Arc::new(crate::true_keys::Relations)])
+    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types).with_relation_planners(vec![Arc::new(crate::true_keys::Relations)]).with_query_planner(Arc::new(crate::named_once::Planner)) // (a `Once` is planned as a held copy: `named_once`)
 }
 
 /// The session every query starts from: DataFusion's, with Pondra's rules and planners, and every function set of the
@@ -910,6 +910,11 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         let rewords = crate::registry::get().find::<Rewords>().map_or(&[][..], |r| &r.0[..]);
         rewords.iter().find_map(|r| r(&e, sql)).unwrap_or_else(|| anyhow::Error::new(e))
     })?;
+    // (a WITH query named more than once, held once for its uses: before the order is kept, which reads the plan's `Once`s)
+    let plan = match crate::named_once::wanted(sql) {
+        true => crate::named_once::marked(plan)?,
+        false => plan,
+    };
     let plan = crate::kept_order::kept(plan)?;
     // (read before the optimizer folds `now()` into the moment it planned at; and only for a run whose answer may be kept:
     // a write's or a transaction's plan isn't walked)

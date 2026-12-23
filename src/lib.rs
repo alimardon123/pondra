@@ -210,6 +210,7 @@ mod eager;
 mod morsels;
 mod median;
 mod reuse;
+mod named_once;
 use pondra_catalog::bounds;
 use pondra_catalog::data_file;
 use pondra_catalog::scan;
