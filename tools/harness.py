@@ -986,6 +986,21 @@ def loads():
     checks["17. values that first come after 1,000 rows load from CSV and JSON, a DEFAULT where the file has no such column; a decimal that isn't one is refused with its file and line"] = (
         late == [{"n": 4000, "a": 1000, "b": 28000}] and bad[1] == "22P02" and 'invalid input syntax for type numeric: "abc"' in bad[2] and "bad.csv, line 1502)" in bad[2])
 
+    # Check 18: a DATE column loads a day in each way an INSERT reads one, without its time and its zone, also where the first rows are plain days; one
+    # that is no day is refused with its file and line, and not taken for the same text in a text column before it
+    plain, days = "".join(f"{i},,2024-01-05\n" for i in range(1, 1501)), ["1/5/2024", "2024/01/05", "Jan 5 2024", "20240105", "2024-01-05 23:00:00-08", "2024-01-05 10:30 EST", ""]
+    ways = "".join(f'{i},,"{t}"\n' for i, t in enumerate(days, 1501))
+    write("days/ways.csv", "id,c,d\n" + ways)
+    write("days/late.csv", "id,c,d\n" + plain + ways)
+    write("days/bad.csv", "id,c,d\n" + plain + "1501,2024-13-45,2024-01-05\n1502,,2024-13-45\n")
+    run("CREATE TABLE days (id INT, c TEXT, d DATE)")
+    for f in ("ways", "late"):
+        run(f"COPY INTO days FROM '{d}/days/{f}.csv' (FORMAT csv, HEADER true)")
+    loaded, bad = run("SELECT d, count(*) AS n FROM days GROUP BY d ORDER BY d"), answer(f"COPY INTO days FROM '{d}/days/bad.csv' (FORMAT csv, HEADER true)")
+    checks["18. a DATE column loads a day in each way an INSERT reads one, without its time and its zone; one that is no day is refused with its file and line"] = (
+        [(str(r.get("d"))[:10], r["n"]) for r in loaded] == [("2024-01-05", 1512), ("None", 2)]
+        and bad[0] == 400 and bad[1] == "22008" and 'date/time field value out of range: "2024-13-45"' in bad[2] and "bad.csv, line 1503)" in bad[2])
+
     # Check 8: a node that keeps records for two seconds (PONDRA_LOAD_RETENTION_SECS, read once): past
     # it, a load's record goes, and its old file (last changed before the window) isn't loaded again
     lake8 = new_lake()
