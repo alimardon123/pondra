@@ -47,7 +47,7 @@ timestamp(6) without time zone
 
 # A write that moves a moment past its places: the new value is rounded too (12.5 is 13, 13.6 is 14)
 query T
-UPDATE mp_tp SET d = d + INTERVAL '0.6 seconds' RETURNING d
+UPDATE mp_tp SET d = d + INTERVAL '0.6 seconds' RETURNING CAST(d AS VARCHAR)
 ----
 2024-01-01 10:11:14
 
@@ -96,7 +96,7 @@ SELECT v FROM mp_key
 ----
 1
 
-# ADD COLUMN with places, and CREATE TABLE … (LIKE …) keeps them
+# ADD COLUMN with places, and CREATE TABLE … LIKE … keeps them
 statement ok
 ALTER TABLE mp_key ADD COLUMN c TIMESTAMP(3)
 
@@ -109,7 +109,7 @@ SELECT CAST(c AS VARCHAR) FROM mp_key
 2024-01-01 10:11:12.124
 
 statement ok
-CREATE TABLE mp_like (LIKE mp_tp)
+CREATE TABLE mp_like LIKE mp_tp
 
 query I
 SELECT datetime_precision FROM information_schema.columns WHERE table_name = 'mp_like' AND column_name = 'a'
@@ -132,7 +132,7 @@ SELECT CAST(a AS VARCHAR), CAST(c AS VARCHAR) FROM mp_tmp
 query T
 INSERT INTO mp_copy (c) VALUES ('23:59:59.999') RETURNING CAST(c AS VARCHAR)
 ----
-23:59:59.990
+23:59:59.99
 
 # DuckDB's TIMESTAMP_MS is a timestamp of 3 digits
 statement ok

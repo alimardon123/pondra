@@ -12,6 +12,7 @@ use crate::ledger::Charged;
 use crate::memory_lake::MOVING;
 use crate::node_state::NodeState;
 use crate::store::Store;
+use crate::unled::{Began, Gate, Unled};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -44,27 +45,30 @@ struct Seen {
     last: u64,
     seed: Bytes,
     names: Vec<Name>,
+    began: Began,              // before its first request
+    term: u64,                 // whoever opens it leads this term (`led`)
+    unled: Option<Arc<Unled>>, // or none (`unled`)
 }
 
 /// The catalog as a reader of one view sees it: the newest snapshot, with the log after its mark laid over it, and the
 /// bytes of the log's last commit. None when that can't be had (no snapshot, a gap in the log or too much of it, no
 /// commit to seed the staged database with) or the lake has a torn move, which is refused where the store is opened.
-/// The caller opens the store whole then.
-async fn view(store: &Store) -> Option<Seen> {
-    let (read, unmoved) = tokio::join!(
-        snapshot::read(store, |mark| {
-            let store = store.clone();
-            Box::pin(async move {
-                // (the bytes of the mark's own file are asked for beside the snapshot's read: the seed when the log has no
-                // commit after the mark)
-                let (log, at) = tokio::join!(slate::log_after(store.clone(), mark), file_at(&store, mark));
-                Ok::<_, Error>(log?.map(|log| slate::Log { seed: log.seed.or(at), ..log }))
-            })
-        }),
-        unmoved(store)
-    );
+/// The caller opens the store whole then. `told` is sent to once both are listed (`kv::view_then`).
+async fn view(store: &Store, told: Option<kv::Listed>) -> Option<Seen> {
+    let began = Began::now();
+    let read = snapshot::read(store, slate::log_files(store, told), |files, mark| {
+        let store = store.clone();
+        Box::pin(async move {
+            // (no commit after the mark: the seed is the mark's own file)
+            let go_on = files.go_on(mark);
+            let at = async { if go_on { None } else { file_at(&store, mark).await } };
+            let (log, at) = tokio::join!(slate::log_after(store.clone(), files, mark), at);
+            Ok::<_, Error>(log?.map(|log| slate::Log { seed: log.seed.or(at), ..log }))
+        })
+    });
+    let (read, unmoved) = tokio::join!(read, unmoved(store));
     let (names, _, all, log) = read.filter(|_| unmoved)?;
-    Some(Seen { all, last: log.last, seed: log.seed?, names })
+    Some(Seen { all, last: log.last, seed: log.seed?, names, began, term: 0, unled: None })
 }
 
 /// The lake has no torn move's mark (`MOVING`): a move to it that didn't finish leaves one.
@@ -79,23 +83,39 @@ async fn file_at(store: &Store, id: u64) -> Option<Bytes> {
 impl kv::Viewed for Seen {
     fn last(&self) -> u64 { self.last }
 
+    fn behind(&self) -> u64 { self.last.saturating_sub(newest(&self.names)) }
+
+    fn due(&self) -> bool { folds(self.last, self.last + 1) }
+
+    fn led(&mut self, term: u64) { self.term = term }
+
+    fn unled(&mut self, by: Arc<Unled>) { self.unled = Some(by) }
+
     fn open(self: Box<Self>, store: Store, lake: String, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
         Box::pin(async move { open(*self, store, &lake, cache_dir, local, node).await })
     }
 }
 
 /// `view`, as the catalog's store gives it (`kv::view`).
-pub(super) fn seen(store: Store) -> BoxFuture<'static, Option<kv::View>> { Box::pin(async move { view(&store).await.map(|v| Box::new(v) as kv::View) }) }
+pub(super) fn seen(store: Store, told: Option<kv::Listed>) -> BoxFuture<'static, Option<kv::View>> { Box::pin(async move { view(&store, told).await.map(|v| Box::new(v) as kv::View) }) }
+
+/// The mark of the newest of the snapshots `names`: 0 for none.
+fn newest(names: &[Name]) -> u64 { names.iter().map(|n| n.mark).max().unwrap_or(0) }
+
+/// Does a log that grows from file `from` to file `to` pass a multiple of `FOLD` (`LogWriter::crowded`)?
+fn folds(from: u64, to: u64) -> bool { from / FOLD != to / FOLD }
 
 /// The catalog for a one-off writer over `view` (ADR-094, point 4), which `kv::proven` returned. Its staged database replays the view's seed as its first log file, so its sequence numbers follow the lake's.
 async fn open(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> Result<Arc<dyn Kv>, Error> { Ok(open_log(view, store, lake, cache_dir, local, node).await? as Arc<dyn Kv>) }
 
 /// `open`, as the concrete log writer (the tests look into its state).
 async fn open_log(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> Result<Arc<LogWriter>, Error> {
-    let Seen { all, last, seed, names } = view;
+    let Seen { all, last, seed, names, began, term, unled } = view;
     let memory = InMemory::new();
     memory.put(&slate::wal_path(1), seed.into()).await.map_err(|e| Error::new(false, e))?;
-    let staged = Arc::new(Staged { memory, lake: store.clone(), put: Put::after(last), first: last + 1 });
+    let gate = unled.map_or_else(|| Gate::led(&store, &node, term, last + 1, began), Gate::Unled);
+    let staged = Arc::new(Staged { memory, lake: store.clone(), put: Put::after(last), first: last + 1, gate });
+    let snapshotted = newest(&names);
     let db = slate::staged(staged.clone(), lake, &node).await?;
     Ok(Arc::new(LogWriter {
         all: Mutex::new(Some(all)),
@@ -103,7 +123,7 @@ async fn open_log(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBu
         staged,
         names: Arc::new(Mutex::new(names)),
         mark: last,
-        snapshotted: Arc::new(AtomicU64::new(last)),
+        snapshotted: Arc::new(AtomicU64::new(snapshotted)),
         published: Arc::new(tokio::sync::watch::Sender::new(0)),
         followed: AtomicBool::new(false),
         store,
@@ -126,6 +146,7 @@ struct Staged {
     lake: Store,
     put: Put,
     first: u64,
+    gate: Gate, // when a log file may go out, and be believed
 }
 
 /// The lake's log file a path of the staged database is, with its number there; None for anything that stays in memory.
@@ -146,8 +167,16 @@ impl ObjectStore for Staged {
     async fn put_opts(&self, at: &Path, body: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
         match lake_file(self.first, at) {
             Some((lake_at, id)) => {
+                // (no claim is made any more, so the number may be another's by now: refused as one that is)
+                if !self.gate.before_a_file(id).await.map_err(|e| object_store::Error::Generic { store: "catalog", source: e.into() })? {
+                    return Err(object_store::Error::AlreadyExists { path: lake_at.to_string(), source: "this writer looked at the lake too long ago".into() });
+                }
                 self.put.trying(id);
-                let put = self.lake.put_opts(&lake_at, body, opts).await?;
+                let put = self.lake.put_opts(&lake_at, body, opts).await;
+                if matches!(put, Ok(_) | Err(object_store::Error::AlreadyExists { .. })) {
+                    self.gate.after_a_file(id).await;
+                }
+                let put = put?;
                 self.put.landed(id);
                 Ok(put)
             }
@@ -210,7 +239,7 @@ struct LogWriter {
     staged: Arc<Staged>,
     names: Arc<Mutex<Vec<Name>>>, // the snapshots there, by name, as this writer knows them (`snapshot`)
     mark: u64, // the view's last log file
-    snapshotted: Arc<AtomicU64>, // the log's last file at the last snapshot written (the view's last at first)
+    snapshotted: Arc<AtomicU64>, // the log's last file at the last snapshot written (at first, the newest there: `newest`)
     published: Arc<tokio::sync::watch::Sender<u64>>, // the newest manifest of the store; the whole store tells it too once it opens
     followed: AtomicBool, // a node follows this leader's commits (`followed`): the store opens at the next `tend`
     store: Store,
@@ -278,6 +307,9 @@ impl LogWriter {
                 }
                 let next = self.staged.put.last() + 1;
                 let passed = || Error::fenced(FENCED);
+                if !self.staged.gate.before_a_file(next).await.map_err(|e| Error::new(false, e))? {
+                    return Err(passed());
+                }
                 match self.store.head(&slate::wal_path(next)).await {
                     Err(object_store::Error::NotFound { .. }) => {}
                     Ok(_) => return Err(passed()),
@@ -362,7 +394,8 @@ impl Kv for LogWriter {
         }
     }
 
-    /// What was written goes to the lake now: by the whole store once it is open, else by the staged database's WAL. Not once `grow_held` has closed the staged database (`shut`): the store
+    /// What was written goes to the lake now: by the whole store once it is open, else by the staged database's WAL, which
+    /// is written only when asked (`slate::staged`). Not once `grow_held` has closed the staged database (`shut`): the store
     /// that replaces it takes what is written.
     fn hurry(&self) {
         if let Some(whole) = self.whole.get() {
@@ -379,7 +412,7 @@ impl Kv for LogWriter {
         match self.whole.get() {
             Some(whole) => whole.crowded(),
             // (or a node follows, and no `tend` came before this one stops: its view reads the store, not the log)
-            None => self.staged.put.last() / FOLD != self.mark / FOLD || self.followed.load(Relaxed),
+            None => folds(self.mark, self.staged.put.last()) || self.followed.load(Relaxed),
         }
     }
 
@@ -460,6 +493,8 @@ impl Charged for LogWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn view(store: &Store) -> Option<Seen> { super::view(store, None).await }
     use crate::terms;
 
     /// A lake whose catalog a leader wrote: `keys` committed, snapshotted at the log's last file, and closed.
@@ -485,7 +520,7 @@ mod tests {
     fn model(pairs: &[(&str, &str)]) -> BTreeMap<Vec<u8>, Bytes> { pairs.iter().map(|(k, v)| (k.as_bytes().to_vec(), Bytes::from(v.to_string()))).collect() }
 
     /// A write's durability, asked as a commit's wait asks it: the bucket is told to take what is written first (`Kv::hurry`),
-    /// since a staged database writes its WAL at once only when asked.
+    /// since a staged database writes its WAL only when asked.
     async fn durable_now(kv: &dyn Kv, write: Arc<dyn Written>) -> Result<(), Error> {
         kv.hurry();
         write.durable().await
@@ -662,6 +697,71 @@ mod tests {
         Ok(())
     }
 
+    /// A writer that leads a term and looked at the lake long ago sends its first file only while nobody led since: a leader since may
+    /// have folded and deleted a one-off writer's file of that number, and the store then never looks for one there again.
+    #[tokio::test]
+    async fn a_first_file_long_after_the_look_goes_out_only_where_nobody_led_since() -> anyhow::Result<()> {
+        for led_since in [false, true] {
+            let store: Store = Arc::new(InMemory::new());
+            leader(&store, &[("a", "1")]).await?;
+            let seen = Seen { term: 1, began: Began::ago(Duration::from_secs(90)), ..view(&store).await.expect("a view") };
+            let next = slate::wal_path(seen.last + 1);
+            for term in 1..=1 + led_since as u64 {
+                store.put(&Path::from(format!("cluster/term/{term:020}")), PutPayload::new()).await?;
+            }
+            let kv = open_log(seen, store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+            let wrote = async { durable_now(&*kv, kv.write(&puts(&[("b", "2")]), &[]).await?).await };
+            let wrote = tokio::time::timeout(Duration::from_secs(20), wrote).await.expect("answered, or refused");
+            assert_eq!((wrote.is_ok(), store.head(&next).await.is_ok()), (!led_since, !led_since), "led since: {led_since}");
+        }
+        Ok(())
+    }
+
+    /// A store whose listing of the snapshots takes a while longer, and says when it has answered.
+    #[derive(Debug)]
+    struct SlowNames(InMemory, Arc<AtomicBool>);
+
+    impl std::fmt::Display for SlowNames {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "a store slow to list the snapshots") }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowNames {
+        async fn put_opts(&self, at: &Path, body: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> { self.0.put_opts(at, body, opts).await }
+        async fn put_multipart_opts(&self, at: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> { self.0.put_multipart_opts(at, opts).await }
+        async fn get_opts(&self, at: &Path, opts: GetOptions) -> object_store::Result<GetResult> { self.0.get_opts(at, opts).await }
+        fn delete_stream(&self, at: BoxStream<'static, object_store::Result<Path>>) -> BoxStream<'static, object_store::Result<Path>> { self.0.delete_stream(at) }
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let (found, said) = (self.0.list(prefix), self.1.clone());
+            match prefix.is_some_and(|p| p.as_ref().starts_with("catalog/snapshot")) {
+                true => futures::stream::once(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    said.store(true, Relaxed);
+                    found
+                })
+                .flatten()
+                .boxed(),
+                false => found,
+            }
+        }
+        fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, object_store::Result<ObjectMeta>> { self.0.list_with_offset(prefix, offset) }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> { self.0.list_with_delimiter(prefix).await }
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> object_store::Result<()> { self.0.copy_opts(from, to, opts).await }
+    }
+
+    /// What is asked once a view's files are listed (is the next term still free?) is asked once the snapshots are listed too: one
+    /// listed later than the log may hold what a leader wrote since, and the view would then end in that leader's log.
+    #[tokio::test]
+    async fn what_is_asked_after_the_look_is_asked_after_both_listings() -> anyhow::Result<()> {
+        let listed = Arc::new(AtomicBool::new(false));
+        let store: Store = Arc::new(SlowNames(InMemory::new(), listed.clone()));
+        leader(&store, &[("a", "1")]).await?;
+        listed.store(false, Relaxed);
+        let (view, then) = kv::view_then(&store, async { listed.load(Relaxed) }).await;
+        assert_eq!((view.is_some(), then), (true, Some(true)));
+        Ok(())
+    }
+
     /// A leader that was cut off without a word and comes back finds its next number taken by the empty file of the writer
     /// that opened the store whole after it, however long it slept: the collector never takes that file.
     #[tokio::test]
@@ -707,25 +807,39 @@ mod tests {
         Ok(())
     }
 
-    /// What a writer on the log wrote is not in a view that skips the log, and a node reads it there all the same before it can follow
-    /// that writer (`Kv::logged`): the nodes' key. A writer that stops with a follower it never opened the store for opens it then.
+    /// What a writer on the log wrote is not in a view that skips the log. Such a view moves ahead to it (`Kv::ahead`), answers every read from
+    /// there, and goes on from the store once the store has as much. A writer that stops with a follower it never opened the store for opens it then.
     #[tokio::test]
-    async fn a_view_that_skips_the_log_is_told_what_the_log_holds() -> anyhow::Result<()> {
+    async fn a_view_that_skips_the_log_moves_ahead_to_it() -> anyhow::Result<()> {
         let store: Store = Arc::new(InMemory::new());
         leader(&store, &[("a", "1")]).await?;
         let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
-        durable_now(&*kv, kv.write(&puts(&[("key", "made")]), &[]).await?).await?;
+        durable_now(&*kv, kv.write(&puts(&[("c", "7"), ("key", "made")]), &[]).await?).await?;
         kv.tend().await?;
         kv.checkpoint().await?;
         assert!(kv.whole.get().is_none(), "on the log alone");
-        let r = slate::Reader::open(store.clone(), true, None, Duration::from_secs(3600)).await?;
+        let r = slate::Reader::open(store.clone(), true, None, Duration::from_millis(20)).await?;
         assert_eq!(r.get("key", false).await?, None, "the store's manifest doesn't have it");
-        assert_eq!(r.logged("key").await?, Some(Bytes::from_static(b"made")), "the log does");
-        assert_eq!(r.logged("none").await?, None);
-        r.close().await?;
+        r.ahead().await?;
+        assert_eq!(r.get("key", false).await?, Some(Bytes::from_static(b"made")), "the log does");
+        let all = kv.scan_whole(b"".to_vec()..vec![0xff]).await?;
+        assert_eq!((r.scan_whole(b"".to_vec()..vec![0xff]).await?, r.scan(b"".to_vec()..vec![0xff], false).await?), (all.clone(), all), "every read is of one view");
         assert!(!kv.crowded(), "nothing to fold");
         kv.followed();
         assert!(kv.crowded(), "a follower's view reads the store: folded by the next `tend`, or as this writer stops");
+        durable_now(&*kv, kv.write(&puts(&[("c", "8"), ("key", "again")]), &[]).await?).await?;
+        assert_eq!(r.get("key", false).await?, Some(Bytes::from_static(b"made")), "the view stays where it moved to");
+        kv.tend().await?;
+        for _ in 0..200 {
+            if r.ahead.lock().unwrap().is_none() {
+                break;
+            }
+            let key = r.get("key", false).await?;
+            assert!(key.as_deref() == Some(b"made") || key.as_deref() == Some(b"again"), "never back: {key:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!((r.get("key", false).await?, r.ahead.lock().unwrap().is_none()), (Some(Bytes::from_static(b"again")), true), "the store has it all now");
+        r.close().await?;
         kv.close().await?;
         Ok(())
     }

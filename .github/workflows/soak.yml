@@ -1,6 +1,6 @@
 # A soak (C4, ADR-039): a cluster on one runner under steady ingest for hours, a node stopped or
 # killed now and then, its memory, log, commits and objects on a timeline (tools/soak.py). Started
-# by hand (Actions → soak → Run workflow), or by the label `soak` on a pull request: a day on R2
+# by hand (Actions → soak → Run workflow), or by the label `soak` on a pull request (train.yml starts it): a day on R2
 # with the build of its head (five legs of 4.8 hours; the pull request's `ci` run must have
 # passed). A runner's job lasts 6 hours at most, so a longer soak is legs (soak-leg.yml), one after
 # another on one lake in the bucket: the lake lives the whole day, each node process a leg at most.
@@ -42,8 +42,6 @@ on:
       binary:
         description: "ci (the build workflow's, for this commit: what ships), build (from source), or heap (from source with jemalloc's heap profiling: no node stopped, each one's heap diffed over the leg)"
         default: "ci"
-  pull_request:
-    types: [labeled]
 
 permissions:
   actions: read # (the build workflow's runs)
@@ -51,7 +49,6 @@ permissions:
 
 jobs:
   plan:
-    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'soak'
     runs-on: ubuntu-24.04
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
@@ -60,13 +57,11 @@ jobs:
       - id: plan
         env:
           INPUTS: ${{ toJSON(inputs) }}
-          LABELLED: ${{ github.event_name == 'pull_request' }}
-          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SHA: ${{ github.sha }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
           import json, os
-          day = {"legs": "5", "hours": "4.8", "rate": "500", "batch": "200", "nodes": "3", "storage": "r2", "binary": "ci"}
-          p = {**(day if os.environ["LABELLED"] == "true" else json.loads(os.environ["INPUTS"])), "sha": os.environ["SHA"]}
+          p = {**json.loads(os.environ["INPUTS"]), "sha": os.environ["SHA"]}
           p["legs"] = str(max(1, min(5, int(p.get("legs") or 1))))
           if p["binary"] not in ("ci", "build", "heap"):
               raise SystemExit(f"::error::binary is ci, build or heap, not {p['binary']!r}")

@@ -16,7 +16,8 @@ gone=0
 for _ in $(seq ${WAIT_MINUTES:-75}); do
   # (the newest run that builds: one stopped by a newer push, or skipped for a label, has nothing; and how many were stopped)
   # (security pass 3: a fork's run never supplies what ships, so only runs whose head repository is this one)
-  read -r run status stopped branch < <(gh api "repos/$repo/actions/workflows/build.yml/runs?head_sha=$sha&per_page=10" --jq "[.workflow_runs[] | select(.head_repository.full_name == \"$repo\")] | ([.[] | select(.conclusion != \"cancelled\" and .conclusion != \"skipped\")][0]) as \$r | \"\(\$r.id) \(\$r.status) \([.[] | select(.conclusion == \"cancelled\")] | length) \(\$r.head_branch)\"" 2>/dev/null || true) || true
+  # (nor the night's, which builds macOS and Windows alone: `ci_build.sh` finds those by name)
+  read -r run status stopped branch < <(gh api "repos/$repo/actions/workflows/build.yml/runs?head_sha=$sha&per_page=10" --jq "[.workflow_runs[] | select(.head_repository.full_name == \"$repo\" and .event != \"schedule\")] | ([.[] | select(.conclusion != \"cancelled\" and .conclusion != \"skipped\")][0]) as \$r | \"\(\$r.id) \(\$r.status) \([.[] | select(.conclusion == \"cancelled\")] | length) \(\$r.head_branch)\"" 2>/dev/null || true) || true
   [ -n "${run:-}" ] && [ "$run" != null ] || { run=$(bash "$(dirname "$0")/ci_build.sh" "$sha" "pondra-$platform"); status=completed; branch=; }
   id=$([ -n "$run" ] && artifact "$run" || true)
   car=$run
@@ -41,10 +42,12 @@ for _ in $(seq ${WAIT_MINUTES:-75}); do
     exit 0
   fi
   # (a run that doesn't build this platform: a pull request's `ci` builds linux-x64 alone, its
-  # `full-ci` all but macOS Intel, and main builds macOS Intel only on a version commit or by hand.
+  # `full-ci` all but macOS Intel, and main Linux alone but on a version commit or by hand.
   # build.yml's `plan` has made its jobs, and not this one)
   jobs=$([ -n "$run" ] && gh api "repos/$repo/actions/runs/$run/jobs" --jq '.jobs[] | "\(.name) \(.status)"' 2>/dev/null || true)
   if grep -qx 'plan completed' <<< "$jobs" && grep -q '^linux-x64' <<< "$jobs" && ! grep -q "^$platform " <<< "$jobs"; then
+    # (a tag on a commit main built for Linux alone: release.yml starts a build of every platform on it, waited for here)
+    if [ "${GITHUB_REF_TYPE:-}" = tag ]; then sleep 60; continue; fi
     echo "::error::build run $run doesn't build $platform: a pull request's full-ci builds all but macos-x64, and the build workflow started by hand builds every platform" && exit 1
   fi
   if [ -n "$run" ] && [ "$status" = completed ]; then

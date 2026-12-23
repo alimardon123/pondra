@@ -672,6 +672,16 @@ pub(crate) fn reads_only(sql: &str) -> bool {
     single_statement(sql).is_some_and(|one| plain_statement(&one) && !crate::txn::may_lock(&one)) || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
 }
 
+/// What a program's guest is for, by the text it is given (`pondra sql`'s, and the sim's guest).
+pub(crate) fn guest_for(sql: &str) -> crate::lifecycle::Guest {
+    use crate::lifecycle::Guest;
+    match reads_only(sql) {
+        true => Guest::Reads,
+        false if single_statement(sql).is_some_and(|one| writes_rows(&one)) => Guest::WritesOnce,
+        false => Guest::Writes,
+    }
+}
+
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
 /// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
 /// Only where nothing the front writes in could change what it reads, and its door takes JSON or the Postgres door's rows (`takes_point`): no search path of the
@@ -815,7 +825,7 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
     let on = crate::serve::typed(&meta, &parts)?.into_iter().map(|(c, v)| Expr::Column(datafusion::common::Column::from_name(c)).eq(lit(v))).reduce(Expr::and).expect("(a key has a column)");
     let ctx = lake.session_with(1);
     ctx.register_table("__key", crate::query::raw(lake, &ctx, name, &meta, None, scope).await?.filter(on)?.into_view())?;
-    let named = |c: &str| crate::text::print_name(&datafusion::sql::sqlparser::ast::Ident::with_quote('"', c));
+    let named = |c: &str| datafusion::sql::sqlparser::ast::Ident::with_quote('"', c).to_string();
     let sql = match meta.merge.is_empty() {
         // Upsert table: the newest version of the key wins (no window over the whole table).
         true => {

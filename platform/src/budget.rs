@@ -240,7 +240,7 @@ impl HttpService for Turns {
         let turn = gate.take().await;
         let (method, path) = (req.method().to_string(), req.uri().path().to_string());
         let began = crate::clock::Instant::now(); // (web-time in a page)
-        let answer = self.inner.execute(req).await;
+        let answer = self.inner.execute(req).await.map(dated);
         let now = crate::clock::wall_ms();
         gate.slow(&self.root, &method, &path, began.elapsed(), &answer, now);
         gate.heard(&answer);
@@ -254,6 +254,15 @@ impl HttpService for Turns {
         }
         answer
     }
+}
+
+/// `answer` with the bucket's clock as it answered (its `Date`), which object_store hands on with what it read
+/// (`net::BucketTime`).
+fn dated(mut answer: HttpResponse) -> HttpResponse {
+    if let Some(time) = answer.headers().get("date").and_then(|d| crate::net::BucketTime::said(d.to_str().ok()?)) {
+        answer.extensions_mut().insert(time);
+    }
+    answer
 }
 
 #[cfg(test)]

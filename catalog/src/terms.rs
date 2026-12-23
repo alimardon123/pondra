@@ -37,6 +37,11 @@ pub struct Term {
     pub bell: bool,
 }
 
+impl Term {
+    /// Term `n`, of which nothing else is known or asked (0: no term yet).
+    pub fn unnamed(n: u64) -> Term { Term { n, addr: String::new(), lock: String::new(), bell: false } }
+}
+
 /// Is a claim's silence when rung its end (`Term::bell`)? Not a node's that replicates (`--ack replicated`): its followers
 /// hold acknowledged changes the bucket doesn't have yet, and only a leader that reaches them may commit past them
 /// (`replica::recover`). A writer that can't reach them waits for its mark to go stale, as its followers take over in a
@@ -67,15 +72,30 @@ pub async fn newer_claimed(store: &Store, n: u64) {
 
 /// The newest term, if any.
 pub async fn latest(store: &Store) -> Result<Option<Term>> {
-    let Some(newest) = newest_listed(store).await? else { return Ok(None) };
-    Ok(Some(record(store, &newest).await?))
+    let Some(newest) = newest(store).await? else { return Ok(None) };
+    Ok(Some(record(store, &newest.at).await?))
 }
 
-/// The newest term's record in the listing, which names it by its number (`cluster/term/{n:020}`).
-async fn newest_listed(store: &Store) -> Result<Option<Path>> {
-    let metas: Vec<_> = store.list(Some(&Path::from("cluster/term"))).try_collect().await?;
-    Ok(metas.into_iter().map(|m| m.location).max_by_key(|l| l.to_string()))
+/// The newest term as a listing of the lake's leadership records shows it, with no record read: `prune` keeps them few.
+pub struct Newest {
+    at: Path,              // its record, which names it by its number (`cluster/term/{n:020}`)
+    n: Option<u64>,        // None: a record not named so
+    pub over: Option<u64>, // its number, when its leader said that it is over (`step_down`): nobody leads
 }
+
+/// The newest term, if any.
+pub async fn newest(store: &Store) -> Result<Option<Newest>> {
+    let all: Vec<_> = store.list(Some(&Path::from("cluster"))).try_collect().await?;
+    let Some(at) = all.iter().map(|m| &m.location).filter(|l| l.as_ref().starts_with("cluster/term/")).max().cloned() else { return Ok(None) };
+    let n = at.filename().and_then(|n| n.parse().ok());
+    Ok(Some(Newest { over: n.filter(|n| all.iter().any(|m| m.location == left_by(*n))), at, n }))
+}
+
+/// Was `t` a node's, by its record (a one-off writer's names no address)? One that can't be read counts as one.
+pub async fn led(store: &Store, t: &Term) -> bool { !t.addr.is_empty() || record(store, &Path::from(format!("cluster/term/{:020}", t.n))).await.map_or(true, |t| !t.addr.is_empty()) }
+
+/// Is term `n` nobody's yet, for certain?
+pub async fn free(store: &Store, n: u64) -> bool { matches!(store.head(&Path::from(format!("cluster/term/{n:020}"))).await, Err(object_store::Error::NotFound { .. })) }
 
 async fn record(store: &Store, at: &Path) -> Result<Term> { Ok(serde_json::from_slice(&store.get(at).await?.bytes().await?)?) }
 
@@ -295,6 +315,12 @@ async fn prune(store: &Store, n: u64, terms: &[(u64, Path)]) {
     store.delete_stream(futures::stream::iter(gone).boxed()).collect::<Vec<_>>().await;
 }
 
+/// Is term `n` the newest still, for certain? The next one is nobody's, and its own record is there (`superseded`).
+pub(crate) async fn newest_still(store: &Store, n: u64) -> bool {
+    let (free, there) = futures::join!(free(store, n + 1), claimed(store, n));
+    free && there
+}
+
 /// Is the leader of term `m` superseded? A newer term exists, or its own record is gone: `prune` keeps
 /// the newest `KEEP`, so a term with `KEEP` newer ones after it has no record. Only a record that isn't
 /// there counts (NotFound): a bucket that can't be reached says nothing, and a leader isn't restarted for it.
@@ -474,15 +500,15 @@ pub async fn alive(store: &Store, t: &Term, node: Option<At<'_>>) -> bool {
     if gone_here(t, claims_of(node)) || deaf_here(store, t) {
         return false; // a claimer on this machine that ended can't be alive, whatever its mark says; nor one elsewhere that didn't answer
     }
-    marked(store, t, store.head(&mark_of(t.n)).await, node).await
+    // (a leader that stepped down isn't alive, whatever its mark says: its last mark, in flight
+    // as it stepped down, can land after `release` took it away)
+    marked(store, store.head(&mark_of(t.n)).await, node).await && !stepped_down(store, t.n).await
 }
 
-/// What term `t`'s mark, as read, says of its holder (`alive`, past the checks made here).
-async fn marked(store: &Store, t: &Term, mark: object_store::Result<object_store::ObjectMeta>, node: Option<At<'_>>) -> bool {
+/// Does a term's mark, as read, say that its holder is here (`alive`, past the checks made here, and `stepped_down`)?
+async fn marked(store: &Store, mark: object_store::Result<object_store::ObjectMeta>, node: Option<At<'_>>) -> bool {
     match mark {
-        // (a leader that stepped down isn't alive, whatever its mark says: its last mark, in flight
-        // as it stepped down, can land after `release` took it away)
-        Ok(m) => age(store, m.last_modified, node).await < 30_000 && !stepped_down(store, t.n).await,
+        Ok(m) => age(store, m.last_modified, node).await < 30_000,
         Err(object_store::Error::NotFound { .. }) => false,
         // (a mark that can't be read just now says nothing of its leader: a failed or lost read must not make a live
         // leader look gone, or a `pondra sql` writing beside it claims the next term and fences it out. The sim found it)
@@ -598,21 +624,25 @@ pub enum Holder {
     Free(Option<Term>),
 }
 
-/// The lake's holder now (`Holder`). The newest term's record and its mark are read side by side, one round trip and not
-/// two: the listing names the term by its number, and the mark is named by it too. (A node's start, a guest and a
-/// one-off writer each look here first.)
-pub async fn holder(store: &Store, node: Option<At<'_>>) -> Result<Holder> {
-    let Some(newest) = newest_listed(store).await? else { return Ok(Holder::Free(None)) };
-    let n = newest.filename().and_then(|f| f.parse::<u64>().ok());
-    let (t, mark) = futures::join!(record(store, &newest), async {
-        match n {
-            Some(n) => Some(store.head(&mark_of(n)).await),
-            None => None,
-        }
-    });
+/// The lake's holder now (`Holder`). (A node's start, a guest and a one-off writer each look here first.)
+pub async fn holder(store: &Store, node: Option<At<'_>>) -> Result<Holder> { held(store, newest(store).await?, node).await }
+
+/// `holder`, of the newest term as it was listed. A lake whose newest term is over is free, with that term's number and nothing
+/// else of it: its record isn't read (`led`).
+pub async fn held(store: &Store, newest: Option<Newest>, node: Option<At<'_>>) -> Result<Holder> {
+    let Some(newest) = newest else { return Ok(Holder::Free(None)) };
+    if let Some(n) = newest.over {
+        return Ok(Holder::Free(Some(Term::unnamed(n))));
+    }
+    // (its record, its mark, and whether it stepped down since it was listed: one round trip)
+    let of = |n: u64| async move {
+        let mark = mark_of(n);
+        futures::join!(store.head(&mark), stepped_down(store, n))
+    };
+    let (t, mark) = futures::join!(record(store, &newest.at), futures::future::OptionFuture::from(newest.n.map(of)));
     let t = t?;
     let alive = match mark {
-        Some(mark) if n == Some(t.n) => !gone_here(&t, claims_of(node)) && !deaf_here(store, &t) && marked(store, &t, mark, node).await,
+        Some((mark, over)) if newest.n == Some(t.n) => !over && !gone_here(&t, claims_of(node)) && !deaf_here(store, &t) && marked(store, mark, node).await,
         _ => alive(store, &t, node).await, // (a record not named by its number: its mark read after it)
     };
     Ok(match alive {
@@ -644,7 +674,22 @@ pub async fn stepped_down(store: &Store, n: u64) -> bool { store.head(&left_by(n
 
 /// The number of the log's last file as the leader of term `n` left it, if it said so (`step_down`): nothing of that term
 /// or of one before comes after it, now or later. None: it is still there, was killed, or didn't close whole.
-pub async fn log_left_at(store: &Store, n: u64) -> Option<u64> { std::str::from_utf8(&store.get(&left_by(n)).await.ok()?.bytes().await.ok()?).ok()?.parse().ok() }
+pub async fn log_left_at(store: &Store, n: u64) -> Option<u64> { log_end(store.get(&left_by(n)).await.ok()?).await }
+
+async fn log_end(left: object_store::GetResult) -> Option<u64> { std::str::from_utf8(&left.bytes().await.ok()?).ok()?.parse().ok() }
+
+/// `log_left_at`, which also reads the bucket's clock by its answer (`net::BucketTime`), for a writer that claims nothing to read it
+/// by (`read_clock`): its catalog ticks on the bucket's time all the same. None too where the answer tells no time.
+/// (The bucket answered between the two times this machine's clock had: only what is outside of them is a clock that is
+/// off, so an answer heard late is none.)
+pub async fn log_left_at_by(store: &Store, n: u64, node: At<'_>) -> Option<u64> {
+    let sent = chrono::DateTime::from_timestamp_micros(node.wall_us() as i64)?;
+    let left = store.get(&left_by(n)).await.ok()?;
+    let heard = chrono::DateTime::from_timestamp_micros(node.wall_us() as i64)?;
+    let crate::net::BucketTime(at) = *left.extensions.get()?;
+    read_clock(node, at, at.clamp(sent, heard.max(sent)).timestamp_micros() as u64);
+    log_end(left).await
+}
 
 #[cfg(test)]
 mod tests {
@@ -809,22 +854,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)] // (on paused time: a bucket 50 ms away, whose waits pass at once)
-    async fn the_holder_is_looked_up_in_two_round_trips_and_a_live_one_in_three() {
+    async fn the_holder_is_looked_up_in_two_round_trips_and_a_lake_left_in_one() {
         let trip = Duration::from_millis(50);
         let node = crate::node_state::NodeState::unhosted();
-        // (the listing, then the record and its mark side by side; a fresh mark, then whether its leader stepped down)
-        for (marked, trips) in [(false, 2u32), (true, 3)] {
+        // (the listing, then the record, its mark and whether its leader stepped down side by side; the listing alone shows a term that is over)
+        for (marked, over, trips) in [(false, false, 2u32), (true, false, 2), (true, true, 1)] {
             let store: Store = Arc::new(object_store::memory::InMemory::new());
             let term = Term { n: 7, addr: "10.0.0.1:9000".into(), lock: String::new(), bell: false };
             store.put(&Path::from(format!("cluster/term/{:020}", 7)), serde_json::to_vec(&term).unwrap().into()).await.unwrap();
             if marked {
                 mark_alive(&store, 7).await.unwrap();
             }
+            if over {
+                store.put(&Path::from(format!("cluster/left/{:020}", 7)), Vec::<u8>::new().into()).await.unwrap();
+            }
             let far: Store = Arc::new(object_store::throttle::ThrottledStore::new(store, object_store::throttle::ThrottleConfig { wait_get_per_call: trip, wait_list_per_call: trip, ..Default::default() }));
             let began = tokio::time::Instant::now();
             let found = holder(&far, Some(node.at("memory://t"))).await.unwrap();
-            assert_eq!(began.elapsed(), trip * trips, "marked {marked}: the holder took {:?}, {trips} round trips of {trip:?} wanted", began.elapsed());
-            match marked {
+            assert_eq!(began.elapsed(), trip * trips, "marked {marked}, over {over}: the holder took {:?}, {trips} round trips of {trip:?} wanted", began.elapsed());
+            match marked && !over {
                 true => assert!(matches!(found, Holder::Led(t) if t.n == 7)),
                 false => assert!(matches!(found, Holder::Free(Some(t)) if t.n == 7)),
             }
