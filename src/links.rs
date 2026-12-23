@@ -242,6 +242,14 @@ async fn first(ctx: &SessionContext, sql: &str) -> Result<Option<String>> {
 /// marks it, so the look for it (`again`) doesn't refuse rows for a key that is going.
 pub(crate) fn mark(child: &str, id: &str) -> String { format!("{child}:{id}") }
 
+/// A key's `mark` once its child `name` is called `to`.
+pub(crate) fn marked_as(key: String, name: &str, to: &str) -> String {
+    match key.rsplit_once(':') {
+        Some((child, id)) if child == name => mark(to, id),
+        _ => key,
+    }
+}
+
 /// The child's rows (as `meta` keeps them, `table` its rules) that a write takes away or replaces, by what tells them: an append
 /// table's `_row_id`, a keyed one's key. (A new row of a table with a SEQUENCE BY may lose to the one there: that one counts still.)
 fn taken(meta: &TableMeta, table: &Table, old: &[RecordBatch], new: &[RecordBatch]) -> Result<RecordBatch> {

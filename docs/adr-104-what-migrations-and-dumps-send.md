@@ -47,7 +47,9 @@ Postgres 16, and what each tool then read back was compared. What still stopped 
    mended or deleted breaks nothing, and by COMMIT, only where a row came into the table since (`txn::rules_proved`, invariant 566).
    `DROP CONSTRAINT` is kept the same way. Every action of one `ALTER TABLE` is kept or none, in a transaction and in none.
    - Still at once, or refused after a write of the table: `ADD COLUMN` with a `DEFAULT` (the refusal names the statements that do the
-     same and are kept), `ADD` and `DROP PRIMARY KEY`, `RENAME TO`, an `EXPECT` rule, another format's table.
+     same and are kept), `ADD` and `DROP PRIMARY KEY`, `RENAME TO` of a table that was there, an `EXPECT` rule, another format's table.
+   - `RENAME TO` of a table the transaction made is kept, with the rows, keys and indexes it gave it (`Txn::moved`), so `CREATE TABLE
+     t_new`, `INSERT … SELECT`, `DROP TABLE t`, `ALTER TABLE t_new RENAME TO t` is one change to everybody else.
    - DDL that can't be kept runs at once, and what the transaction kept before it. Where the rows there break a rule until the
      COMMIT that mends them, that is refused before any of it runs (`txn::rules_held_by_lake`).
 

@@ -675,6 +675,23 @@ impl Kept {
 }
 
 impl Txn {
+    /// A table it made, and maybe wrote, is `to` from now on: what it keeps by the table's name follows. Who holds a UNIQUE's value
+    /// is looked at again, as for a table made afresh.
+    fn moved(&mut self, name: &str, to: &str) {
+        fn follow<T>(kept: &mut BTreeMap<String, T>, name: &str, to: &str) {
+            if let Some(x) = kept.remove(name) {
+                kept.insert(to.to_string(), x);
+            }
+        }
+        follow(&mut self.tables, name, to);
+        follow(&mut self.by_key, name, to);
+        follow(&mut self.reads, name, to);
+        self.uniques.retain(|(table, _), _| table != name && table != to);
+        self.kept.indexes.iter_mut().filter(|i| i.index.table == name).for_each(|i| i.index.table = to.to_string());
+        self.kept.fed.iter_mut().filter(|(w, _)| w.target == name).for_each(|(w, _)| w.target = to.to_string());
+        self.waits.named = std::mem::take(&mut self.waits.named).into_iter().map(|(mark, waits)| (crate::links::marked_as(mark, name, to), waits)).collect();
+    }
+
     /// Takes out of its kept DDL, and every savepoint's, what `forget` takes (`made_at_once`: what ran at once is kept no more).
     fn ran(&mut self, forget: impl Fn(&mut Kept)) {
         forget(&mut self.kept);
@@ -1872,7 +1889,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
         }
         Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::RenameTable { .. }]) => {
             let [crate::ddl::Ddl::RenameTable { name, to, binding, .. }] = &ds[..] else { return Ok(None) };
-            rename_kept(lake, name, to, *binding).await
+            rename_kept(app, name, to, *binding, by).await
         }
         Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::Constraint { .. }]) => {
             use crate::constraints::Change;
@@ -2268,33 +2285,33 @@ async fn named_if_written(app: &crate::app::App, name: &str) -> Result<()> {
 /// An ALTER TABLE … RENAME TO kept until COMMIT (`kept_ddl`, step 10, T3c): of a table of this lake that was there before the
 /// transaction, which it hasn't written, made, altered or dropped (`Renamed`). Its checks run now as at once, the new name free
 /// as the transaction sees the lake (`ddl::renamable`), and again at COMMIT (`write_changes`). A table it renamed is renamed on
-/// (`a → b → c` keeps `a → c`; back to its own name, no rename). None: one that runs at once, as before: a view's, an attached
-/// lake's, a table it wrote, made or altered, and none at all (the RENAME's own refusal).
-async fn rename_kept(lake: &Lake, name: &str, to: &str, binding: Option<crate::ddl::Binding>) -> Result<Option<Value>> {
+/// (`a → b → c` keeps `a → c`; back to its own name, no rename). One it made goes by its new name with all it keeps for it
+/// (`Txn::moved`). None: one that runs at once, as before: a view's, an attached lake's, a table that was there and it wrote or
+/// altered, and none at all (the RENAME's own refusal).
+async fn rename_kept(app: &crate::app::App, name: &str, to: &str, binding: Option<crate::ddl::Binding>, by: &crate::auth::Principal) -> Result<Option<Value>> {
+    let lake = &app.lake;
     let (other, name) = crate::ddl::resolve(lake, name).await?;
     if other.is_some() {
         return Ok(None);
     }
     let (name, to) = crate::ddl::rename_names(lake, &name, to).await?;
-    if crate::ddl::materialized_entry(lake, &name).await?.is_some() {
+    let made = made_here(&name); // (nobody else knows a table it made, so its rows and its indexes only follow the name)
+    if made.is_none() && crate::ddl::materialized_entry(lake, &name).await?.is_some() {
         return Ok(None); // (a materialized view's rename runs at once, as a stored view's does: `ddl::rename_view`)
     }
-    if !crate::ddl::followed_by(lake, &name).await?.is_empty() {
+    if made.is_none() && !crate::ddl::followed_by(lake, &name).await?.is_empty() {
         return Ok(None); // (its materialized views and tasks follow it at once: carried only with `WITH (binding = 'object')`, else refused, `ddl::carried_readers`)
     }
-    if with_txn(|t| t.kept.indexes.iter().any(|i| i.index.table == name)).unwrap_or(false) {
+    if made.is_none() && with_txn(|t| t.kept.indexes.iter().any(|i| i.index.table == name)).unwrap_or(false) {
         return Ok(None); // (a table an index it kept is on: that index is made at once first, `made_at_once`, and this RENAME's followers move it)
     }
     let renamed_on = with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name)).context(NO_SESSION)?;
-    if renamed_on && written(&name) {
-        return Ok(None); // (one its CREATE TABLE made and it wrote, its rows kept under the name, T9: refused at once, `ddl_at_once`)
-    }
-    let meta = match renamed_on {
+    let meta = match renamed_on || made.is_some() {
         true => None,
         false => {
             let written = written(&name);
             match own_in(lake, &name) {
-                Some(Some(_)) => return Ok(None), // (one it made or altered: at once, as before, `made_at_once`)
+                Some(Some(_)) => return Ok(None), // (one it altered: at once, as before, `made_at_once`)
                 Some(None) => bail!("no table or view {name}"), // (one it dropped or renamed)
                 None if written => return Ok(None), // (one it wrote or read rows of: refused at once, `ddl_at_once`)
                 None => match lake.cat.meta(&table_key(&name)).await? {
@@ -2324,6 +2341,9 @@ async fn rename_kept(lake: &Lake, name: &str, to: &str, binding: Option<crate::d
             };
         }
     }
+    if let Some(Some(plain)) = &made {
+        hidden_now(app, &name, plain, by).await?;
+    }
     with_own(|t| match (t.kept.renamed.iter().position(|r| r.to == name), meta) {
         (Some(i), _) if t.kept.renamed[i].from == to => drop(t.kept.renamed.remove(i)),
         (Some(i), _) => {
@@ -2335,8 +2355,32 @@ async fn rename_kept(lake: &Lake, name: &str, to: &str, binding: Option<crate::d
         (None, None) => {}
     })?
     .context(NO_SESSION)?;
-    with_txn(|t| t.kept.follow(&name, &to));
+    with_txn(|t| {
+        t.kept.follow(&name, &to);
+        if made.is_some() {
+            t.moved(&name, &to);
+        }
+    });
     Ok(Some(j!({"table": name, "renamed": to})))
+}
+
+/// Did this session's transaction make table `name`? Some(None): under a hidden name (`made_as`); Some(Some): plain, by this
+/// definition (`Made`). None: no, or it altered it since.
+fn made_here(name: &str) -> Option<Option<String>> {
+    with_txn(|t| match t.kept.renamed.iter().any(|r| r.made && r.to == name) {
+        true => Some(None),
+        false => t.kept.made.iter().find(|m| m.name == name && !t.kept.altered.iter().any(|a| a.name == name)).map(|m| Some(m.spec.clone())),
+    })
+    .flatten()
+}
+
+/// A table this transaction made plain by `spec` is made under a hidden name now, its kept rows left as they are (`staged_as`):
+/// what a FOREIGN KEY on it (`link_added`) and its RENAME (`rename_kept`) need.
+async fn hidden_now(app: &crate::app::App, name: &str, spec: &str, by: &crate::auth::Principal) -> Result<()> {
+    let (staged, job) = stage(app, name, by)?;
+    let spec = crate::write::made_by_job(spec.to_string(), &job, false)?;
+    Box::pin(at_once(crate::write::define(app, &staged, &spec))).await.map_err(|e| crate::replace::named(e, &staged, name))?;
+    staged_as(&app.lake, &staged, name).await
 }
 
 /// CREATE TABLE … AS in a transaction (step 10, T8: l3/step10-t8-ctas-plan.md), and a CREATE TABLE `table_def` can't defer (a
@@ -2505,21 +2549,14 @@ async fn link_added(app: &crate::app::App, table: &str, link: &Constraint, by: &
     if link.enforced && !with_txn(|t| t.kept.renamed.iter().any(|r| r.made && r.to == name)).unwrap_or(false) {
         return key_added(app, &name, link).await; // (one there, or made plain here: kept as `Alter::Link`, its own table's entry)
     }
-    let (plain, made) = with_txn(|t| {
-        let altered = t.kept.altered.iter().any(|a| a.name == name);
-        (t.kept.made.iter().find(|m| m.name == name && !altered).map(|m| m.spec.clone()), t.kept.renamed.iter().any(|r| r.made && r.to == name))
-    })
-    .context(NO_SESSION)?;
-    if !(made || plain.is_some()) || links_sent(lake).await.is_err() {
+    let Some(plain) = made_here(&name) else { return Ok(None) };
+    if links_sent(lake).await.is_err() {
         return Ok(None);
     }
     writable("ALTER TABLE")?;
     crate::constraints::links_format(lake, link.enforced).await?;
     if let Some(spec) = plain {
-        let (staged, job) = stage(app, &name, by)?;
-        let spec = crate::write::made_by_job(spec, &job, false)?;
-        Box::pin(at_once(crate::write::define(app, &staged, &spec))).await.map_err(|e| crate::replace::named(e, &staged, &name))?;
-        staged_as(lake, &staged, &name).await?;
+        hidden_now(app, &name, &spec, by).await?;
     }
     let link = link_kept(lake, &name, None, link.clone()).await?;
     let mut out = j!({"table": name, "constraint": link.name});
@@ -2899,7 +2936,7 @@ fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let out = on_open(s, "ROLLBACK TO SAVEPOINT", "ROLLBACK", |t| {
         let i = mark_of(t, &name)?;
         let Mark { tables, reads, kept, keys, sets, waits, .. } = t.marks[i].clone();
-        let keys: BTreeMap<String, Vec<String>> = key_columns_of(t).into_iter().chain(keys).collect(); // (the savepoint's, where both have one)
+        // (the savepoint's tables alone: one of a name since may be another, with another key)
         t.by_key = keys.iter().map(|(name, key)| Ok((name.clone(), ByKey::of(key, tables.get(name))?))).collect::<Result<_>>()?;
         (t.tables, t.reads, t.kept, t.waits) = (tables, reads, kept, waits);
         t.turned += 1;
