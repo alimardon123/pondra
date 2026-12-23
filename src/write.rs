@@ -303,10 +303,6 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
         // (A new table reads the log from now on: a table of this name dropped earlier left rows
         // in segments that aren't expired yet.)
         None => {
-            // (a CREATE TABLE … AS whose rows are in already, in a table let go since: this one would stay empty)
-            if let Some(job) = made_by.as_deref().filter(|_| fills) {
-                ensure!(!wrote(lake, job).await?, rows_let_go(name));
-            }
             crate::ddl::unclaimed(lake, owner).await?;
             // (its FOREIGN KEYs' parents found, and each link its id, before anything is made for it: `constraints::link_to`)
             let mut own = TableMeta::with_columns(columns.clone());
@@ -485,6 +481,11 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
         return Ok(Def::Later(name.clone(), Box::new(meta), out)); // (written with its files: `in_one_commit`)
     }
     if fresh {
+        // (a CREATE TABLE … AS whose rows are in already, in a table let go since: made ahead of them, this one would stay empty.
+        // One made with its rows, returned above, is asked as they are written: `write_files_as`)
+        if let Some(job) = meta.made_by.as_deref().filter(|_| fills) {
+            ensure!(!wrote(lake, job).await?, rows_let_go(name));
+        }
         // (where its checks' and links' findings go: made with it)
         let rules = meta.to_rules()?;
         let found: Vec<crate::rules::Expect> = meta.expect.iter().cloned().chain(rules.links.iter().map(|l| l.rule.clone())).collect();
