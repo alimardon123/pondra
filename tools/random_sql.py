@@ -58,7 +58,7 @@ class Gen:
     def __init__(self, rnd, extra, wide=None):
         self.r = rnd
         self.x = extra  # (its own draws, for the division and ORDER BY choices: the main stream's draws stay as they were)
-        self.o = random.Random(repr(extra.getstate()))  # (likewise, for ONLY)
+        self.o = extra and random.Random(repr(extra.getstate()))  # (likewise, for ONLY; a generator with tables of its own has neither)
         self.w = wide  # (its own draws too, for grouping sets, RIGHT and FULL joins, and tables cut by a key)
 
     def literal(self, kind, r=None):
