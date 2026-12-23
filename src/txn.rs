@@ -3278,7 +3278,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
 /// `views::can_follow`, `views::filling`). `key_check` runs after the keys are looked up, and the keys' look is as of a commit
 /// (`Looked::at`, taken before `key_check` reads the table): the leader refuses the rows if a commit after it wrote one of their
 /// keys (`Tried::Met`). Over `LOCK_MAX` keys no lock is taken, so such rows are sent again, each time with the keys looked up
-/// again (`written_since`). Met the first time, they are sent again as they are; met again, they are sent `alone`: their leader
+/// again (`written_since`). Once met, they are sent `alone`: their leader
 /// looks the keys up and lands the rows itself, under a hold of the table's other appends and without the lake's lock (`constraints::landed_alone`,
 /// invariant 561), so what holds that lock (a tiering pass that is behind, a COMMIT) delays nothing. Met more than four times, the statement goes to its leader
 /// (`locks::Wide`).
@@ -3313,9 +3313,12 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str
             Tried::Met => met += 1,
             done => return Ok(done),
         }
-        // (met twice: its leader looks the keys up and lands the rows itself, `constraints::landed_alone`, without the lake's lock)
-        looked.alone |= met >= 2;
-        // (its rows are the same, as they were worked out: only the keys are looked up again, and the rows are sent again with them)
+        // (its rows are the same, as they were worked out: only the keys are looked up again, and the rows are sent again with them.
+        // From here on its leader looks the keys up, as of the same commit, and lands the rows itself, `constraints::landed_alone`,
+        // without the lake's lock. Met there, a row that came since has one of the keys, or the log no longer says: looked up here)
+        if !std::mem::replace(&mut looked.alone, true) {
+            continue;
+        }
         crate::write::seen_here(app).await; // (the commits that came in are here)
         if job.sent(lake).await? {
             return Ok(Tried::Done(j!({"duplicate": true})));
@@ -3553,11 +3556,8 @@ pub(crate) fn key_texts(b: &RecordBatch, key: &[String]) -> Result<Vec<String>> 
 /// Each row's key, as text.
 fn keys_of(b: &RecordBatch, key: &[String]) -> Result<Keys> {
     let cols = key_columns(b, key)?;
-    Ok((0..b.num_rows()).map(|i| key_at(&cols, i).into_iter().map(str::to_string).collect()).collect())
+    Ok((0..b.num_rows()).map(|i| cols.iter().map(|c| c.as_string::<i32>().value(i).to_string()).collect()).collect())
 }
-
-/// Row `i`'s key, of `key_columns`' texts: borrowed, as a big INSERT asks for every row's (`written_since`).
-fn key_at(cols: &[ArrayRef], i: usize) -> Vec<&str> { cols.iter().map(|c| c.as_string::<i32>().value(i)).collect() }
 
 /// A batch's key columns as text, one key as `=` has it, -0.0 as 0.0 (`one_spelling`), a jsonb's by its own field (`sql_order::one_spelling`).
 fn key_columns(b: &RecordBatch, key: &[String]) -> Result<Vec<ArrayRef>> {
@@ -4764,17 +4764,19 @@ pub(crate) async fn conflicts(lake: &Lake, table: &str, meta: &TableMeta, reads:
 /// Did a commit after `at` write a row of keyed `table` (`meta`, in SQL's names) whose key one of `rows` has (a change's, as they
 /// are appended)? Asked under the lake's lock, which `tier::expire` takes: the log still holds them. Without it, `log_since` is asked after.
 pub(crate) async fn written_since(lake: &Lake, table: &str, meta: &TableMeta, at: u64, rows: impl Iterator<Item = &RecordBatch>) -> Result<bool> {
-    let tail = crate::query::tail(lake, table, at, None, true).await?;
     // (each column marked as its type, so a jsonb key is met by value: `1.0` is `1.00`)
-    let keys = |b: RecordBatch| key_columns(&meta.typed_rows(b)?, &meta.key);
-    let came = tail.into_iter().map(keys).collect::<Result<Vec<_>>>()?;
-    let since: HashSet<Vec<&str>> = came.iter().flat_map(|cols| (0..cols.first().map_or(0, |c| c.len())).map(move |i| key_at(cols, i))).collect();
-    if since.is_empty() {
+    let came = crate::query::tail(lake, table, at, None, true).await?.into_iter().filter(|b| b.num_rows() > 0).map(|b| meta.typed_rows(b)).collect::<Result<Vec<_>>>()?;
+    if came.is_empty() {
         return Ok(false);
     }
+    let mut held = None;
     for b in rows {
-        let cols = keys(meta.to_logical(b).unwrap_or_else(|_| b.clone()))?;
-        if (0..b.num_rows()).any(|i| since.contains(&key_at(&cols, i))) {
+        let b = meta.typed_rows(meta.to_logical(b).unwrap_or_else(|_| b.clone()))?;
+        let held = match &held {
+            Some(held) => held,
+            None => held.insert(crate::rules::keys::Held::of(&came, &meta.key, &b)?),
+        };
+        if held.absent(&b)?.false_count() > 0 {
             return Ok(true);
         }
     }
