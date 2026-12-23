@@ -4361,8 +4361,8 @@ mod tests {
             ("SELECT 'a''''b'::text", "CAST("),
             ("SELECT 'a''''b'::regclass", "pondra_regclass("),
             ("SELECT CASE WHEN x IN (SELECT 'a''''b') THEN 0 END FROM t", "array_has("),
-            ("SELECT ARRAY(SELECT 'a''''b' FROM pg_class)", "array_agg("),
-            ("SELECT (SELECT 'a''''b' || relname FROM pg_class)", "max("),
+            ("SELECT ARRAY(SELECT 'a''''b' FROM pg_class)", "array_agg\"("),
+            ("SELECT (SELECT 'a''''b' || relname FROM pg_class)", "max\"("),
             ("SELECT generate_subscripts(ARRAY['a''''b'], 1)", "generate_series("),
             ("SELECT (pg_catalog._pg_expandarray(ARRAY['a''''b'])).x", "unnest("),
             ("SELECT * FROM string_to_array('a''''b', ',') s", "AS s) AS s"),
@@ -4413,10 +4413,10 @@ mod tests {
             "(SELECT c.name FROM customers c JOIN pg_catalog.pg_roles r ON r.rolname = c.owner)", "(SELECT x.name FROM (SELECT name FROM customers) AS x)", "(SELECT o.id + 1)"] {
             assert_eq!(r(&format!("SELECT {subquery} FROM orders o WHERE o.owner = current_user")), format!("SELECT {subquery} FROM orders o WHERE o.owner = 'ann'"));
         }
-        for (subquery, said) in [("(SELECT relname FROM pg_class)", "(SELECT max(relname) FROM pg_catalog.pg_class)"),
-            ("(SELECT t.table_name FROM information_schema.tables t)", "(SELECT max(t.table_name) FROM pg_information_schema.tables t)"),
-            ("(SELECT x.relname FROM (SELECT relname FROM pg_class) AS x)", "(SELECT max(x.relname) FROM (SELECT relname FROM pg_catalog.pg_class) AS x)"),
-            ("(SELECT a.attname FROM unnest(o.keys) k JOIN pg_attribute a ON a.attnum = k)", "(SELECT max(a.attname) FROM UNNEST(o.keys) k JOIN pg_catalog.pg_attribute a ON a.attnum = k)")] {
+        for (subquery, said) in [("(SELECT relname FROM pg_class)", r#"(SELECT "max"(relname) FROM pg_catalog.pg_class)"#),
+            ("(SELECT t.table_name FROM information_schema.tables t)", r#"(SELECT "max"(t.table_name) FROM pg_information_schema.tables t)"#),
+            ("(SELECT x.relname FROM (SELECT relname FROM pg_class) AS x)", r#"(SELECT "max"(x.relname) FROM (SELECT relname FROM pg_catalog.pg_class) AS x)"#),
+            ("(SELECT a.attname FROM unnest(o.keys) k JOIN pg_attribute a ON a.attnum = k)", r#"(SELECT "max"(a.attname) FROM UNNEST(o.keys) k JOIN pg_catalog.pg_attribute a ON a.attnum = k)"#)] {
             assert_eq!(r(&format!("SELECT {subquery} FROM orders o")), format!("SELECT {said} FROM orders o"));
         }
     }

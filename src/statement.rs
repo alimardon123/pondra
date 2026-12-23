@@ -1976,7 +1976,7 @@ mod tests {
         assert_eq!(read(r#"SELECT "x"; SET language = 'pondra'; SELECT "x"; CHECKPOINT"#).as_deref(), Some("SELECT 'x' AS \"x\";\nSET language = 'pondra';\nSELECT \"x\";\nCHECKPOINT"));
         assert_eq!(in_language("pondra", r#"SET language = 'spark'; SELECT "x""#).unwrap().as_deref(), Some("SET language = 'spark';\nSELECT 'x' AS \"x\""));
         assert_eq!(in_language("pondra", r#"SET datafusion.sql_parser.dialect = 'databricks'; SELECT "x"; RESET ALL; SELECT "x""#).unwrap().as_deref(), Some("SET datafusion.sql_parser.dialect = 'databricks';\nSELECT 'x' AS \"x\";\nRESET ALL;\nSELECT \"x\""));
-        assert_eq!(read(r#"SET datafusion.sql_parser.dialect = 'mysql'; SELECT "x""#), None, "a dialect that names no language is refused as it runs: what follows is Pondra's SQL, as before");
+        assert_eq!(read(r#"SET datafusion.sql_parser.dialect = 'mysql'; SELECT "x""#).as_deref(), Some("SET datafusion.sql_parser.dialect = 'mysql';\nSELECT 'x' AS \"x\""), "a name no language has changes nothing: its SET is refused as it runs");
         assert_eq!(read(r#"DISCARD ALL; SELECT "x""#), None);
         assert_eq!(in_language("pondra", r#"SET search_path = s; SELECT "x""#).unwrap(), None, "another setting: as written");
         // (a SET LOCAL's holds to its transaction's end, or the request's; what a ROLLBACK undoes is undone; each `?` is
