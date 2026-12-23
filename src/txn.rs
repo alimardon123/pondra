@@ -2340,6 +2340,23 @@ async fn rules_held_by_lake(lake: &Lake) -> Result<()> {
         if crate::temp::SESSION.scope(None, met).await?.is_some() {
             return Err(crate::rules::txn::rule_pending(&a.name));
         }
+        // (its FOREIGN KEYs too: a parent's row that is the transaction's goes with its ROLLBACK, and the key would stay)
+        let mut keys = vec![];
+        for link in a.meta.links().filter(|l| l.enforced && a.alters.iter().any(|x| matches!(x, Alter::Link { link } if link.id == l.id))) {
+            let Some((parent, _)) = &link.references else { continue };
+            let own = with_txn(|t| t.kept.altered.iter().find(|x| t.kept.lake_name(&x.name) == *parent).map(|x| x.meta.clone())).flatten();
+            let Some(of) = (match own {
+                Some(m) => Some(m),
+                None => lake.cat.meta(&table_key(parent)).await?,
+            }) else { continue };
+            let then = Some((a.meta.clone(), of));
+            keys.push(crate::links::Made { child: there.clone(), to: a.name.clone(), parent: parent.clone(), at: None, link: link.clone(), then });
+        }
+        let met = crate::links::proved(lake, &keys, &crate::links::Own::default(), lake.visible());
+        crate::temp::SESSION.scope(None, met).await.map_err(|e| match crate::codes::of(&e) {
+            "23503" => crate::rules::txn::rule_pending(&a.name),
+            _ => e,
+        })?;
     }
     Ok(())
 }
@@ -4375,7 +4392,8 @@ async fn kept_run(app: &crate::app::App, making: &[String]) -> Result<Option<Str
     // (their FOREIGN KEYs once every table has its columns and its UNIQUEs, which a key of another table may name)
     for a in &altered {
         for alter in a.alters.iter().filter(|x| matches!(x, Alter::Link { link } if a.meta.constraints.iter().any(|c| c.id == link.id))) {
-            Box::pin(at_once(alter.now(app, &a.name, &a.meta))).await?;
+            // (looked at out of the session, whose reads have the transaction's own rows)
+            Box::pin(crate::temp::SESSION.scope(None, alter.now(app, &a.name, &a.meta))).await?;
             crate::write::seen_there(&app.lake, Some(table_key(&a.name))).await;
         }
         with_txn(|t| t.ran(|k| k.altered.retain(|x| x.name != a.name)));
