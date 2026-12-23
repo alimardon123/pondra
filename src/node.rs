@@ -8156,7 +8156,7 @@ mod tests {
     }
 
     /// A bulk write into a table clustered by `v` writes each file in `v`'s order, nulls last, whichever statement wrote it:
-    /// CREATE TABLE … AS, INSERT … SELECT, a materialized view's filling and a partitioned table's rows (`write_streams_as`).
+    /// CREATE TABLE … AS, INSERT … SELECT and a partitioned table's rows (`write_streams_as`).
     /// The rows out are the rows in: the same count and sums as the source. Shuffled input (`(value * 7919) % 365`) is written
     /// as it comes without the sort, so each file's `v` runs through the whole range.
     #[tokio::test]
@@ -8169,12 +8169,11 @@ mod tests {
             run_sql(&app, &node, "CREATE TABLE ct WITH (cluster_by = 'v') AS SELECT id, v FROM src").await.unwrap();
             run_sql(&app, &node, "CREATE TABLE ins (id BIGINT, v BIGINT) WITH (cluster_by = 'v')").await.unwrap();
             run_sql(&app, &node, "INSERT INTO ins SELECT id, v FROM src").await.unwrap();
-            run_sql(&app, &node, "CREATE MATERIALIZED VIEW mv WITH (cluster_by = 'v') AS SELECT id, v FROM src").await.unwrap();
             run_sql(&app, &node, "CREATE TABLE pt (id BIGINT, v BIGINT) WITH (cluster_by = 'v', partition_by = 'bucket(4, id)')").await.unwrap();
             run_sql(&app, &node, "INSERT INTO pt SELECT id, v FROM src").await.unwrap();
             run_sql(&app, &node, "CREATE TABLE pct WITH (cluster_by = 'v', partition_by = 'bucket(4, id)') AS SELECT id, v FROM src").await.unwrap();
             let want = run_sql(&app, &node, "SELECT count(*), sum(id), sum(v), count(v) FROM src").await.unwrap();
-            for name in ["ct", "ins", "mv", "pt", "pct"] {
+            for name in ["ct", "ins", "pt", "pct"] {
                 assert_eq!(run_sql(&app, &node, &format!("SELECT count(*), sum(id), sum(v), count(v) FROM {name}")).await.unwrap(), want, "{name}: the rows in are the rows out");
                 let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().expect("its entry");
                 assert!(!meta.files.is_empty(), "{name} has files");

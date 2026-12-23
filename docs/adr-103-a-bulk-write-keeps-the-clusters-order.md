@@ -7,7 +7,7 @@ ADR-091 (memory holds what is read)
 
 A `CLUSTER BY` table promises that every file's rows are sorted by the cluster column, so each row group covers a narrow
 range of it and a filter on that column skips the rest. Folds and merges keep the promise. A bulk write did not: CREATE
-TABLE AS, INSERT … SELECT, COPY INTO, a spread write's share on each node, a view's first filling, a file rewritten by
+TABLE AS, INSERT … SELECT, COPY INTO, a spread write's share on each node, a file rewritten by
 an orphan check, a branch's REFRESH and a partitioned table's parts all wrote their rows as they arrived. Such a file is
 too big for a later merge to touch, so a filter on the cluster column skipped nothing, for good. A load of shuffled rows
 gave files whose every row group spanned the whole range: NUMBERS.
