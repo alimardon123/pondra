@@ -653,15 +653,15 @@ A `FOREIGN KEY` between tables the transaction makes belongs to it too, written 
 by `ALTER TABLE … ADD CONSTRAINT`, so two tables may each reference the other. The rows the transaction writes
 are checked against it at once, `COMMIT` writes it with the tables, and `ROLLBACK`, or a `ROLLBACK TO` before
 it, leaves none. A `CREATE TABLE … AS` takes no `FOREIGN KEY` to a table its transaction made or renamed
-(`0A000`): add it with the next statement. Inside a transaction the key says `NOT ENFORCED`, for now: an enforced one is refused there (`0A000`), and sent in one text without `BEGIN` the same tables are made with it enforced. The example:
+(`0A000`): add it with the next statement. A key between tables that were there is kept until `COMMIT` too, which proves it over both tables' rows: a migration that fails leaves none. Said `DEFERRABLE INITIALLY DEFERRED`, as Django writes each one, a key is looked at only by `COMMIT`, so rows may come in any order:
 
 ```sql
 BEGIN;
 CREATE TABLE authors (id BIGINT PRIMARY KEY);
 CREATE TABLE books (id BIGINT PRIMARY KEY, author BIGINT);
-ALTER TABLE books ADD CONSTRAINT books_author_fkey FOREIGN KEY (author) REFERENCES authors (id) NOT ENFORCED ON VIOLATION FAIL;
-INSERT INTO authors VALUES (1);
+ALTER TABLE books ADD CONSTRAINT books_author_fkey FOREIGN KEY (author) REFERENCES authors (id) DEFERRABLE INITIALLY DEFERRED;
 INSERT INTO books VALUES (10, 1);
+INSERT INTO authors VALUES (1);
 COMMIT;
 ```
 

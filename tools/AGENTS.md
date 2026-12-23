@@ -26,6 +26,7 @@ tools/    harness.py, cluster.py (tests), open_check.py (Delta + Iceberg readers
           cloud/ (a cluster on several machines; cloud/actions/ + .github/workflows/: on GitHub runners),
           bench/tpch-queries/ (the 22 TPC-H queries),
           r2_test.sh (run the suite against a real bucket), bench/ (vs Spark and Flink),
+          fk_check.py (random foreign keys and statements, every answer and row as Postgres 16's),
           clients_check.py (dbt against Postgres 16, psql, SQLAlchemy, pgjdbc, psqlODBC, ADBC and
           Npgsql on the Postgres port), console_check.py (the console in headless Chromium, in parts:
           node, files, grid, layout, budget, tokens, server, extensions), console_shots.py (the
