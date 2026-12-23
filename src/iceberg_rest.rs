@@ -2,7 +2,7 @@
 //! their handlers and the answers they give. What a commit means and how the leader records it is
 //! `iceberg.rs`'s, a lake module; this one is axum's, so it is a doors module.
 
-use crate::iceberg::{instead, loaded, prepare, prepare_as, requirements, rollback, Commit, Published, CONFLICT, REFUSED};
+use crate::iceberg::{instead, prepare, prepare_as, requirements, rollback, Commit, Published, CONFLICT, REFUSED};
 use crate::statement::Lake;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -15,6 +15,22 @@ fn door((code, body): crate::iceberg::Refusal) -> Refusal { (code, axum::Json(bo
 fn refused(code: u16, kind: &str, message: String) -> Refusal { door(crate::iceberg::refused(code, kind, message)) }
 
 fn bad(message: String) -> Refusal { door(crate::iceberg::bad(message)) }
+
+/// `App::whole`'s error as a door's answer: a refusal by name (0A000: a backup's tables never change) a 400 with its words,
+/// any other a 503 (the table can't be read now).
+fn whole_refusal(e: anyhow::Error) -> Refusal {
+    match crate::codes::of(&e) {
+        "0A000" => bad(crate::codes::said(&e)),
+        _ => refused(503, "ServiceUnavailableException", crate::codes::said(&e)),
+    }
+}
+
+/// A table's current version as the door answers it: its entry as `App::whole` gives it, the version built from that
+/// (`iceberg::loaded_of`), so a load and the commit that reads it see the same version.
+async fn loaded(app: &crate::statement::App, lake: &std::sync::Arc<Lake>, name: &str) -> anyhow::Result<Value> {
+    let meta = app.whole(lake, name).await?;
+    crate::iceberg::loaded_of(lake, name, meta).await
+}
 
 fn conflict(message: String) -> Refusal { door(crate::iceberg::conflict(message)) }
 
@@ -329,7 +345,7 @@ async fn create(axum::extract::State(app): axum::extract::State<crate::statement
     if asked["stage-create"].as_bool().unwrap_or(false) {
         // (a table made with its first commit, Spark's CREATE TABLE … AS SELECT: nothing made yet, the table as it will be
         // answered, so the engine writes its files where the table's go; its commit makes it, `made`)
-        if lake.table_meta_if(&name).await.ok().flatten().is_some() || loaded(&lake, &name).await.is_ok() {
+        if lake.table_meta_if(&name).await.ok().flatten().is_some() || loaded(&app, &lake, &name).await.is_ok() {
             return Err(refused(409, "AlreadyExistsException", format!("table {}.{table} exists", ns.replace('\u{1f}', "."))));
         }
         let folder = crate::statement::table_folder(&lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?; // (as CREATE TABLE picks it)
@@ -340,7 +356,7 @@ async fn create(axum::extract::State(app): axum::extract::State<crate::statement
     }
     as_caller(&app, &who, &sql, Doing::Other).await?;
     for _ in 0..600 {
-        if let Ok(mut v) = loaded(&lake, &name).await {
+        if let Ok(mut v) = loaded(&app, &lake, &name).await {
             signing(&mut v, &lake, &ns, table);
             return Ok(axum::Json(v)); // (its first version: published by the leader's next round)
         }
@@ -364,7 +380,7 @@ async fn register(axum::extract::State(app): axum::extract::State<crate::stateme
     let name = crate::text::join(&schema, table);
     let sql = format!("CREATE TABLE {} USING iceberg FROM {}", sql_name(&app, &parts, &lake, &schema, table), crate::text::plain_lit(at));
     as_caller(&app, &who, &sql, Doing::Other).await?;
-    let mut v = loaded(&lake, &name).await.map_err(|e| refused(500, "ServiceUnavailableException", format!("{name} was registered, and isn't loaded: load it again ({})", crate::codes::said(&e))))?;
+    let mut v = loaded(&app, &lake, &name).await.map_err(|e| refused(500, "ServiceUnavailableException", format!("{name} was registered, and isn't loaded: load it again ({})", crate::codes::said(&e))))?;
     signing(&mut v, &lake, &ns, table);
     Ok(axum::Json(v))
 }
@@ -437,7 +453,7 @@ async fn made(app: &crate::statement::App, who: &crate::auth::Principal, target:
     }
     let mut current = None;
     for _ in 0..600 {
-        if let Ok(v) = loaded(lake, name).await {
+        if let Ok(v) = loaded(app, lake, name).await {
             current = Some(v); // (its first version: published by the leader's next round)
             break;
         }
@@ -571,7 +587,7 @@ async fn replaced(app: &crate::statement::App, who: &crate::auth::Principal, tar
             None => exception(crate::codes::of(&e), crate::codes::said(&e), Doing::Commit),
         });
     }
-    published(lake, name, current, true).await
+    published(app, lake, name, current, true).await
 }
 
 /// An Iceberg field's type as Pondra's SQL says it.
@@ -821,7 +837,10 @@ async fn load(axum::extract::State(app): axum::extract::State<crate::statement::
     let (_, lake, schema) = space(&app, &ns, &who.scope).await.map_err(|_| no_table())?;
     may_read(&who, &crate::text::join(&schema, &table))?;
     let history = q.get("snapshots").is_none_or(|s| s != "refs");
-    let served = crate::iceberg::served(&lake, &crate::text::join(&schema, &table), app.retain_ms, history).await;
+    let name = crate::text::join(&schema, &table);
+    // (the table's entry, its changed rows out of its files first: `App::whole`; none is no such table)
+    let meta = app.whole(&lake, &name).await.map_err(whole_refusal)?.ok_or_else(|| no_table())?;
+    let served = crate::iceberg::served(&lake, &name, &meta, app.retain_ms, history).await;
     // (a table it doesn't serve from its record, refused saying why: `iceberg::unserved`)
     let mut out = served.map_err(|e| e.downcast_ref::<crate::iceberg::Unserved>().map_or_else(no_table, |u| bad(u.0.clone())))?;
     // (an own table's files aren't signed for yet: its engines read them with their own keys until the signer reads its
@@ -878,7 +897,13 @@ async fn plan(axum::extract::State(app): axum::extract::State<crate::statement::
         true => json!({}),
         false => serde_json::from_slice(&body).map_err(|e| bad(format!("the scan: {e}")))?,
     };
-    Ok(axum::Json(crate::iceberg::plan(&lake, &name, &asked).await.map_err(door)?))
+    // (a scan of the current version names no snapshot: its entry, whole, is the one it plans from: `App::whole`; a table
+    // that isn't there is planned as before, from its name)
+    let whole = match asked["snapshot-id"].is_null() {
+        true => app.whole(&lake, &name).await.map_err(whole_refusal)?,
+        false => None,
+    };
+    Ok(axum::Json(crate::iceberg::plan(&lake, &name, &asked, whole).await.map_err(door)?))
 }
 
 /// `POST …/tables/{table}/tasks`: a page of a big plan, by the token its answer gave (`iceberg::fetched`).
@@ -918,7 +943,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         return crate::iceberg_own::commit(&app, &name, &meta, &asked, &who).await.map(axum::Json).map_err(door);
     }
     let creates = asked["requirements"].as_array().into_iter().flatten().any(|r| r["type"] == "assert-create");
-    let current = match loaded(&lake, &name).await {
+    let current = match loaded(&app, &lake, &name).await {
         // (a staged create's commit sent again, its table made: its files still to take, or taken once)
         Ok(current) if creates && assigned(&asked).is_some_and(|u| current["metadata"]["table-uuid"] == u) => {
             return made(&app, &who, &sql_name(&app, &parts, &lake, &schema, &table), &lake, &name, &table, &asked, true).await;
@@ -942,7 +967,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         // (one engine's change at a time, as a definition's below: its requirements checked against the table as it is once
         // the lock is held, so two rollbacks from one snapshot can't both pass, audit 12-13 L8)
         let _held = defining(&app, &lake, &name).await?;
-        let current = loaded(&lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?;
+        let current = loaded(&app, &lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?;
         let Some(to) = rollback(&current["metadata"], &asked) else { return Err(conflict(format!("{name} changed while its rollback waited: send it again"))) };
         let (id, back) = to.map_err(door)?;
         requirements(&name, &current["metadata"], &asked).map_err(door)?;
@@ -954,7 +979,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         // (as the host reads it: RESTORE is a MERGE from the table AT (…), `past.rs`)
         let merge = crate::statement::expanded(&lake, &who.scope, &restore).await.map_err(|e| bad(crate::codes::said(&e)))?;
         as_caller(&app, &who, &merge, Doing::Commit).await?;
-        return published(&lake, &name, &current, true).await;
+        return published(&app, &lake, &name, &current, true).await;
     }
     let updates = asked["updates"].as_array().cloned().unwrap_or_default();
     let alters = |a: &str| ["add-schema", "set-properties", "remove-properties", "add-sort-order", "set-default-sort-order"].contains(&a);
@@ -962,7 +987,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
         // (one engine's change of a table's definition at a time, the cluster over: its requirements are checked against
         // the table as it is once the lock is held, so two changes made from one version can't both pass, audit 12-13 L8)
         let held = defining(&app, &lake, &name).await?;
-        let current = loaded(&lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?;
+        let current = loaded(&app, &lake, &name).await.map_err(|e| bad(crate::codes::said(&e)))?;
         requirements(&name, &current["metadata"], &asked).map_err(door)?;
         let target = sql_name(&app, &parts, &lake, &schema, &table);
         // (every statement worked out before any runs, each refusal its own; then the properties first, whose values
@@ -987,7 +1012,7 @@ async fn update(axum::extract::State(app): axum::extract::State<crate::statement
             }
             Ok::<_, Refusal>(())
         }).await?;
-        return published(&lake, &name, &current, changed).await;
+        return published(&app, &lake, &name, &current, changed).await;
     }
     match prepare(&lake, &name, &current, &asked, &who).await.map_err(door)? {
         Some(c) => commit(&app, &lake, vec![c]).await.map(axum::Json),
@@ -1007,15 +1032,15 @@ async fn defining(app: &crate::statement::App, lake: &Lake, name: &str) -> Resul
 
 /// The table as the catalog answers it once a change made with Pondra's SQL is published (on the leader: this node sees
 /// it a moment later), or as it is after ten seconds; `changed`: false, at once.
-async fn published(lake: &Lake, name: &str, current: &Value, changed: bool) -> Reply {
+async fn published(app: &crate::statement::App, lake: &std::sync::Arc<Lake>, name: &str, current: &Value, changed: bool) -> Reply {
     let version = current["metadata"]["last-sequence-number"].as_u64().unwrap_or(0);
     for _ in 0..200 {
-        match loaded(lake, name).await {
+        match loaded(app, lake, name).await {
             Ok(v) if !changed || v["metadata"]["last-sequence-number"].as_u64().unwrap_or(0) > version => return Ok(axum::Json(v)),
             _ => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
         }
     }
-    loaded(lake, name).await.map(axum::Json).map_err(|e| bad(crate::codes::said(&e)))
+    loaded(app, lake, name).await.map(axum::Json).map_err(|e| bad(crate::codes::said(&e)))
 }
 
 /// `POST /v1/transactions/commit`: another engine's changes to several tables of a database, as
@@ -1057,7 +1082,7 @@ async fn transaction(axum::extract::State(app): axum::extract::State<crate::stat
             at = Some(lake);
             continue;
         }
-        let current = match loaded(&lake, &name).await {
+        let current = match loaded(&app, &lake, &name).await {
             Ok(current) => current,
             Err(_) => return Err(unpublished(&lake, &name, &format!("{}.{table}", ns.join("."))).await),
         };

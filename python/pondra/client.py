@@ -20,7 +20,7 @@ import urllib.parse
 import uuid
 import warnings
 
-from .frame import _AS_IS, Frame, _literal, _plain, _quote, sql_type, trailing_order
+from .frame import _AS_IS, Frame, _literal, _plain, _quote, _shown, sql_type, trailing_order
 
 _names = itertools.count(1)
 _last = None  # the newest connection (what `%%sql` cells and `pondra.sql` use)
@@ -122,14 +122,14 @@ class Result:
     collect = to_arrow
 
     def to_pandas(self):
-        return self.to_arrow().to_pandas()
+        return _shown(self.to_arrow()).to_pandas()
 
     def to_polars(self):
         import polars as pl
-        return pl.from_arrow(self.to_arrow())
+        return pl.from_arrow(_shown(self.to_arrow()))
 
     def rows(self):
-        return self._rows if self._rows is not None else self.to_arrow().to_pylist()
+        return self._rows if self._rows is not None else _shown(self.to_arrow()).to_pylist()
 
     def __repr__(self):
         return repr(self._rows) if self._rows is not None else repr(self.to_arrow())

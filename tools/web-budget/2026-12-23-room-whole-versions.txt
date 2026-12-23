@@ -1,0 +1,8 @@
++110_000
+
+Room above main again, under the owner's standing yes (12-07 21:41 UTC: a feature PR that fits the wasm gate may add
++110 KB of brotli room). Measured on CI at brotli 11 as web_check.mjs runs it: main's module at f056cbeeb (#1999's, web
+job 158277975882) is 67,960,363 wasm bytes and 11,590,530 B brotli, 2,042 B under the line of 11,592,572: whatever comes
+next is over it. #2002 (other engines read whole versions of a table, ADR-093) on that main is 68,017,772 wasm bytes,
+3,326 under its wasm line (68,021,098), and 11,603,923 B brotli (web job 158299629493), 11,351 over. +110,000 puts the
+line 98,649 B above that module.

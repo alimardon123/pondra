@@ -342,9 +342,7 @@ fn schema_added(name: &str, meta: &Value, schema: &Value, record: &TableMeta) ->
         if f["id"].as_i64().is_none() || lowest_id(f) <= last {
             return Err(bad(format!("{name}: column {column}'s field ids must be above the table's last ({last})")));
         }
-        if crate::text::NAMES.contains(&column) || column == "_old_version" {
-            return Err(bad(format!("{name}: column {column}: {} and _old_version are system columns, every table has them", crate::text::NAMES.join(", "))));
-        }
+        crate::text::column_free(column, !record.key.is_empty()).map_err(|e| bad(format!("{name}: column {column}: {e}")))?;
         if !added.insert(column) {
             return Err(bad(format!("{name}: column {column} is added twice")));
         }
