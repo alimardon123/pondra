@@ -196,7 +196,7 @@ fn names(args: &ScalarFunctionArgs) -> DfResult<Vec<Option<String>>> {
     let t = if args.args.len() == 1 { DataType::Int64 } else { DataType::Int32 };
     let mut cols = vec![];
     for a in &args.args {
-        let c = crate::casts::into(&a.to_array(args.number_rows)?, &t).map_err(crate::codes::for_datafusion)?;
+        let c = crate::casts::into(&a.to_array(args.number_rows)?, &t)?;
         cols.push(datafusion::arrow::compute::cast(&c, &DataType::Utf8)?);
     }
     Ok((0..args.number_rows)
