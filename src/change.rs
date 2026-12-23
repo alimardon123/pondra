@@ -877,7 +877,7 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
 async fn inserted(lake: &Lake, table: &str, stored: &std::sync::Arc<TableMeta>, query: &str, upto: u64, scope: &crate::rights::Scope) -> Result<(RecordBatch, Expected)> {
     let rules = stored.rules()?;
     let (rows, found) = crate::write::rows(lake, &session(lake, query, upto, scope).await?, &rules, table, query, crate::rules::How::Insert, scope).await?.into_parts();
-    crate::write::held(lake, table, &rows, scope).await?;
+    crate::write::held(lake, table, &rows, &rules.typed, scope).await?;
     Ok((rows, found))
 }
 
@@ -972,7 +972,8 @@ pub async fn rows_of(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<cra
     // carry no id: INSERT's)
     for (privilege, versions) in [(Privilege::Update, true), (Privilege::Select, true), (Privilege::Insert, false)] {
         if let Some(f) = scope.rows(&privilege, table) {
-            crate::row_filter::held(&lake.session_with(1), table, &new, &f, versions, &privilege.to_string()).await?;
+            let marked = new.iter().map(|b| meta.typed_rows(b.clone())).collect::<Result<Vec<_>>>()?; // (as the table's columns are marked: a filter compares a jsonb as one)
+            crate::row_filter::held(&lake.session_with(1), table, &marked, &f, versions, &privilege.to_string()).await?;
         }
     }
     Ok((old, new))
@@ -1214,7 +1215,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         Ok::<_, anyhow::Error>((old, new))
     };
     match proposed {
-        Some(rows) => PROPOSED.scope(Arc::new(rows), clauses).await,
+        Some(rows) => PROPOSED.scope(Arc::new(meta.typed_rows(rows)?), clauses).await,
         None => clauses.await,
     }
 }

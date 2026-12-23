@@ -1289,8 +1289,8 @@ fn spelled_columns(cols: &str) -> Result<String> {
 /// The `sql_types` of a table made from `sql`, whose columns are `names`: the query's output columns in its order, as
 /// the table names them. Those the query takes from a uuid, json or jsonb (or a maker) keep their type, as `CREATE TABLE
 /// … AS` keeps them and a view's table does too (`pg_types::columns`). A query that gives another number of columns
-/// than `names` gives none: a type matched to the wrong name would be a guess. (A view kept as partial rows is no
-/// query's columns: its caller passes none, `finish.rs`.)
+/// than `names` gives none: a type matched to the wrong name would be a guess. (A view kept as partial rows is named by its
+/// partial query's columns: its caller passes that query, `views::create`.)
 pub async fn query_types(lake: &Lake, sql: &str, names: &[String], scope: &crate::rights::Scope) -> BTreeMap<String, String> {
     let shape = crate::pg_types::columns(lake, sql, scope).await;
     if shape.types.len() != names.len() {
@@ -2117,7 +2117,7 @@ pub async fn rows_of(lake: &Lake, home: &Lake, t: &Arc<crate::rules::Table>, nam
 pub(crate) async fn rows_from(lake: &Lake, home: &Lake, t: &Arc<crate::rules::Table>, name: &str, all: Option<RecordBatch>, how: crate::rules::How, scope: &crate::rights::Scope) -> Result<crate::rules::Shaped> {
     let rows = shaped(home, t, name, all, how, scope).await?;
     if std::ptr::eq(lake, home) {
-        held(lake, name, rows.rows(), scope).await?;
+        held(lake, name, rows.rows(), &t.typed, scope).await?;
     }
     Ok(rows)
 }
@@ -2143,9 +2143,12 @@ pub(crate) async fn rows_planned(lake: &Lake, t: &crate::rules::Table, sql: &str
 /// Rows a writer a grant's filter on `name`'s rows for INSERT holds may insert: each must meet it, or the write is refused,
 /// 42501 (`row_filter::holds`: Postgres's WITH CHECK). Every SQL path that works out an INSERT's rows asks it: `rows_of`,
 /// and a table with an enforced UNIQUE's, checked on its leader (`change::inserted`).
-pub async fn held(lake: &Lake, name: &str, rows: &RecordBatch, scope: &crate::rights::Scope) -> Result<()> {
+pub async fn held(lake: &Lake, name: &str, rows: &RecordBatch, typed: &datafusion::arrow::datatypes::SchemaRef, scope: &crate::rights::Scope) -> Result<()> {
     match scope.rows(&crate::rights::Privilege::Insert, name) {
-        Some(f) => crate::row_filter::holds(&lake.session_with(1), name, std::slice::from_ref(rows), &f, "INSERT").await,
+        Some(f) => {
+            let marked = rows.clone().with_schema(typed.clone())?; // (marked as the table's columns are: a filter compares a jsonb as one)
+            crate::row_filter::holds(&lake.session_with(1), name, std::slice::from_ref(&marked), &f, "INSERT").await
+        }
         None => Ok(()),
     }
 }
@@ -4827,7 +4830,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
             // (its keys are looked at below, after `sent`: `Load`)
             let rows = rows_of(query, target, &rules, table, sql, None, files, crate::rules::How::Load, scope).await?; // (a DEFAULT's sequence is the attached lake's)
             if let Some(own) = &held_here {
-                held(query, own, rows.rows(), scope).await?;
+                held(query, own, rows.rows(), &rules.typed, scope).await?;
             }
             if let Some(s) = stored.as_ref().filter(|s| s.key_checked()) {
                 if sent(target, job).await? {

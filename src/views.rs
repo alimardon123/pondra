@@ -1284,14 +1284,14 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         // (0.32 would read its partial rows as the view's: ADR-055)
         crate::format::require(lake, 2, "a materialized view that works its answers out as it is read (avg, stddev, HAVING, …)").await?;
     }
-    // (a uuid, json or jsonb column, as CREATE TABLE … AS keeps it; a view with a last step holds partial columns, which the query doesn't give)
-    let sql_types = if finish.is_none() {
+    // (a uuid, json or jsonb column, as CREATE TABLE … AS keeps it; a view with a last step (DISTINCT, avg, HAVING) keeps the
+    // columns of its partial query, `sql`, which its table names: their types are that query's, so its keys keep theirs too)
+    let sql_types = {
         let names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
-        let mut held = crate::write::query_types(lake, written, &names, scope).await;
+        let query = if finish.is_none() { written } else { sql };
+        let mut held = crate::write::query_types(lake, query, &names, scope).await;
         held.extend(crate::column_types::held_in(crate::query::run_schema(&ctx, &plan)?.fields())); // (an INET column's: its mark)
         held
-    } else {
-        Default::default()
     };
     let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry.null_sums = null_sums(&not_null_read(lake, &plan).await?); entry };
     meta.publish = meta.publish.iter().filter(|f| crate::outside::refused(&meta, f).is_none()).cloned().collect(); // (said by `ddl`: `outside::left_out`)
@@ -1734,7 +1734,7 @@ fn timestamp(meta: &TableMeta, column: &str) -> bool { meta.columns().any(|(c, t
 /// The source's columns and the two a session view's SQL also sees: `session_start`, `session_end`.
 fn extended(src: &TableMeta, time: &str) -> Result<datafusion::arrow::datatypes::SchemaRef> {
     use datafusion::arrow::datatypes::{Field, Schema};
-    let s = src.schema()?;
+    let s = src.typed_schema()?;
     let t = s.field_with_name(time)?.data_type().clone();
     let mut fields = s.fields().to_vec();
     fields.extend(["session_start", "session_end"].map(|n| std::sync::Arc::new(Field::new(n, t.clone(), true))));
@@ -2642,7 +2642,7 @@ async fn plan(lake: &Lake, v: &View) -> Result<LogicalPlan> {
 /// they are (`plan`'s reading).
 async fn over_plain(lake: &Lake, sql: &str, source: &str, src: &TableMeta, scope: &crate::rights::Scope) -> Result<LogicalPlan> {
     let planned = crate::sys::planned(sql)?;
-    let ctx = crate::query::over_ctx(lake, source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, scope).await?;
+    let ctx = crate::query::over_ctx(lake, source, src.sql_schema()?, vec![], &planned, scope).await?;
     Ok(crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan())
 }
 
@@ -3559,7 +3559,7 @@ async fn view_rows(lake: &Lake, v: &View, meta: &TableMeta, rows: &[RecordBatch]
     let src: TableMeta = lake.cat.get::<TableMeta>(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?.logical();
     let sql = crate::sys::planned(&v.sql)?;
     let names: Vec<&str> = ids.iter().map(|(c, _)| c.as_str()).collect();
-    let (_, batches) = crate::fresh::run(lake, &v.source, schema(&[src.to_columns(), ids.clone()].concat())?, rows, &sql, &names.join(","), |p| carry(p, &names, &v.source)).await?;
+    let (_, batches) = crate::fresh::run(lake, &v.source, crate::answer::schema_and(&src.typed_schema()?, &ids)?, rows, &sql, &names.join(","), |p| carry(p, &names, &v.source)).await?;
     let target = schema(&[meta.to_columns(), ids].concat())?;
     let Some(first) = batches.first() else { return Ok(RecordBatch::new_empty(target)) };
     let all = datafusion::arrow::compute::concat_batches(&first.schema(), &batches)?;

@@ -62,7 +62,7 @@ pub struct SqlOrder;
 fn float(t: &DataType) -> bool { matches!(t, DataType::Float32 | DataType::Float64) }
 
 /// Whether a value orders by a key of its own and not as it is.
-fn keyed(f: &Field) -> bool { jsonb_order::is(f) || order_keys::keyed(f.data_type()) }
+pub(crate) fn keyed(f: &Field) -> bool { jsonb_order::is(f) || order_keys::keyed(f.data_type()) }
 
 /// Whether two values may be one in SQL and not to DataFusion's `=`: a jsonb, an interval, or a nested type that holds a float
 /// or an interval.
