@@ -17,7 +17,7 @@ use crate::codes::coded;
 use crate::ddl::Ddl;
 use crate::rules::{keys, Expected, Link, Table};
 use crate::store::json;
-use crate::table_record::{Action, Constraint, Held, Kind};
+use crate::table_record::{Action, Constraint, Held};
 use crate::store::{table_key, DataFile, Lake, TableMeta};
 use crate::text::quoted;
 use crate::write::Stmt;

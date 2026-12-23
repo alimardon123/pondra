@@ -62,7 +62,7 @@ pub(crate) async fn tail_unfiled(lake: &Lake, table: &str, after: u64, upto: u64
 }
 
 /// `rows` of table `m` under the names SQL knows their columns by.
-fn logical(m: Option<&crate::table_record::TableMeta>, rows: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+fn logical(m: Option<&TableMeta>, rows: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
     match m {
         Some(m) if m.mapped() => rows.iter().map(|b| m.to_logical(b)).collect(),
         _ => Ok(rows),
