@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Logical Expressions: [`Expr`]
 
@@ -45,17 +46,14 @@ use datafusion_common::{
 };
 use datafusion_expr_common::placement::ExpressionPlacement;
 use datafusion_functions_window_common::field::WindowUDFFieldArgs;
+// (EXCLUDE's names and REPLACE's items are DataFusion's own small types whether or not the parser is built: the parser's hold
+// its whole syntax tree, a copy of whose clone, drop, eq and hash every crate that handles an `Expr` then got)
+pub use crate::sql::{ExcludeSelectItem, ReplaceSelectElement};
 #[cfg(feature = "sql")]
-pub use sqlparser::ast::{
-    ExceptSelectItem, ExcludeSelectItem, IlikeSelectItem, RenameSelectItem,
-    ReplaceSelectElement,
-};
+pub use sqlparser::ast::{ExceptSelectItem, IlikeSelectItem, RenameSelectItem};
 // Use shims for sqlparser types when the sql feature is disabled.
 #[cfg(not(feature = "sql"))]
-pub use crate::sql::{
-    ExceptSelectItem, ExcludeSelectItem, IlikeSelectItem, RenameSelectItem,
-    ReplaceSelectElement,
-};
+pub use crate::sql::{ExceptSelectItem, IlikeSelectItem, RenameSelectItem};
 
 // Moved in 51.0.0 to datafusion_common
 pub use datafusion_common::metadata::FieldMetadata;
@@ -4405,7 +4403,7 @@ mod test {
                     None,
                     Some(PlannedReplaceSelectItem {
                         items: vec![ReplaceSelectElement {
-                            expr: ast::Expr::Identifier(Ident::from("c1")),
+                            expr: ast::Expr::Identifier(Ident::from("c1")).to_string(),
                             column_name: Ident::from("a1"),
                             as_keyword: false
                         }],

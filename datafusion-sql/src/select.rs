@@ -14,12 +14,13 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use crate::planner::{PlannerContext, SqlToRel};
 use crate::query::to_order_by_exprs_with_select;
 use crate::utils::{
     CheckColumnsMustReferenceAggregatePurpose, CheckColumnsSatisfyExprsPurpose,
@@ -91,7 +92,7 @@ fn flatten_expr_groups(expr_groups: Vec<Vec<Expr>>) -> Vec<Expr> {
     expr_groups.into_iter().flatten().collect()
 }
 
-impl<S: ContextProvider> SqlToRel<'_, S> {
+impl SqlToRel<'_> {
     /// Generate a logic plan from an SQL select
     pub(super) fn select_to_plan(
         &self,
@@ -1091,7 +1092,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     ) -> Result<WildcardOptions> {
         let planned_option = WildcardOptions {
             ilike: options.opt_ilike,
-            exclude: options.opt_exclude,
+            exclude: options.opt_exclude.map(Into::into),
             except: options.opt_except,
             replace: None,
             rename: options.opt_rename,
@@ -1117,7 +1118,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 .collect::<Vec<_>>();
 
             let planned_replace = PlannedReplaceSelectItem {
-                items: replace.items.into_iter().map(|i| *i).collect(),
+                items: replace.items.into_iter().map(|i| (*i).into()).collect(),
                 planned_expressions: replace_expr,
             };
             Ok(planned_option.with_replace(planned_replace))

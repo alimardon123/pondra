@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Functionality used both on logical and physical plans
 
@@ -1081,6 +1082,7 @@ fn hash_run_array<R: RunEndIndexType>(
 /// Internal helper function that hashes a single array and either initializes or combines
 /// the hash values in the buffer.
 #[cfg(not(feature = "force_hash_collisions"))]
+#[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
 fn hash_single_array(
     array: &dyn Array,
     random_state: &impl HashState,
@@ -1183,6 +1185,7 @@ fn hash_single_array(
 
 /// Test version of `hash_single_array` that forces all hashes to collide to zero.
 #[cfg(feature = "force_hash_collisions")]
+#[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
 fn hash_single_array(
     _array: &dyn Array,
     _random_state: &impl HashState,

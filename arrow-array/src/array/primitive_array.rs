@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use crate::array::print_long_array;
 use crate::builder::{BooleanBufferBuilder, BufferBuilder, PrimitiveBuilder};
@@ -669,6 +670,7 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
     ///
     /// Errors if:
     /// - `values.len() != nulls.len()`
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     pub fn try_new(
         values: ScalarBuffer<T::Native>,
         nulls: Option<NullBuffer>,
@@ -1222,6 +1224,7 @@ unsafe impl<T: ArrowPrimitiveType> Array for PrimitiveArray<T> {
         &self.data_type
     }
 
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn slice(&self, offset: usize, length: usize) -> ArrayRef {
         Arc::new(self.slice(offset, length))
     }
@@ -1340,6 +1343,7 @@ where
 }
 
 impl<T: ArrowPrimitiveType> std::fmt::Debug for PrimitiveArray<T> {
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let data_type = self.data_type();
 
@@ -1614,6 +1618,7 @@ impl<T: ArrowTimestampType> PrimitiveArray<T> {
 
 /// Constructs a `PrimitiveArray` from an array data reference.
 impl<T: ArrowPrimitiveType> From<ArrayData> for PrimitiveArray<T> {
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn from(data: ArrayData) -> Self {
         let (data_type, len, nulls, offset, mut buffers, _child_data) = data.into_parts();
 
