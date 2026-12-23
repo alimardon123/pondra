@@ -4,7 +4,7 @@ statement ok
 CREATE TABLE p (id BIGINT, v BIGINT, k BIGINT) PARTITIONED BY (k)
 
 statement ok
-INSERT INTO p SELECT range, range % 3, range % 4 FROM range(40)
+INSERT INTO p SELECT i, i % 3, i % 4 FROM generate_series(0, 39) g(i)
 
 query II
 SELECT k, sum(v) FROM p GROUP BY ROLLUP (k) ORDER BY k NULLS LAST
@@ -54,7 +54,7 @@ v
 4
 
 query II
-SELECT k, sum(v) FROM 'sums/*/*.csv' GROUP BY GROUPING SETS ((k), ()) ORDER BY k NULLS LAST
+SELECT k, sum(v) FROM 'sums/**/*.csv' GROUP BY GROUPING SETS ((k), ()) ORDER BY k NULLS LAST
 ----
 1 3
 2 3
