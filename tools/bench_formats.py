@@ -260,3 +260,45 @@ def scan(tb, q):
     kw = {"row_filter": FILTERS[q]} if FILTERS[q] else {}
     return tb.scan(selected_fields=COLUMNS[q], **kw).to_arrow()
 '''
+FORMATS["lance"] = r'''
+import sys
+import lance
+import pyarrow as pa
+#--prelude--
+# Lance's own library (pylance). It has no catalog: a dataset is its directory in the bucket, its versions are its
+# manifests, and each commit is an append. Its object store is at the library's defaults (commits use the store's
+# own conditional write), path-style to the simulator. `count` is LanceDataset.count_rows(); `scan` is
+# LanceDataset.to_table() with the query's columns and filter (Lance's SQL filter), so the library reads only those.
+STORE = {"aws_endpoint": f"http://127.0.0.1:{PORT}", "aws_access_key_id": "k", "aws_secret_access_key": "s", "aws_region": "us-east-1",
+         "allow_http": "true", "aws_virtual_hosted_style_request": "false"}
+COLUMNS = {"group": ["k", "v"], "range": ["id", "v"]}
+FILTERS = {"group": None, "range": "id >= 1000 AND id <= 2000"}
+
+
+def make(name):
+    lance.write_dataset(empty(name), uri(name), mode="create", storage_options=STORE)
+
+
+def load(tbl):
+    lance.write_dataset(tbl, uri("t"), mode="append", storage_options=STORE)
+
+
+def writer(name):
+    return lance.dataset(uri(name), storage_options=STORE)
+
+
+def commit(ds, i):
+    return lance.write_dataset(one_row(i), ds, mode="append")
+
+
+def opener(name):
+    return lance.dataset(uri(name), storage_options=STORE)
+
+
+def count(ds):
+    return ds.count_rows()
+
+
+def scan(ds, q):
+    return ds.to_table(columns=COLUMNS[q], filter=FILTERS[q])
+'''
