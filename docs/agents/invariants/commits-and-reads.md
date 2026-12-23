@@ -316,14 +316,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A leader writes that number only once its catalog closed whole in its time (`Kv::log_end`), so nothing of its term can come after. Anything
    else (killed, an older release's empty `left`, no snapshot, a gap, a long log) opens the store whole: its empty fence file takes the number that a leader which
    was cut off would write next, so the collector must never take fences (`slate::collector`). A log file is the lake's last number + 1, written if absent, whatever
-   the staged store calls it. The stop writes the snapshot, then `left`. Past a multiple of 32 files, or for a CHECKPOINT, it changes to the whole store for good.
+   the staged store calls it. The stop writes the snapshot, then `left`. Past a multiple of 32 files (looked at after its last commit, `Catalog::checkpoint_last`), or for a CHECKPOINT, it changes to the whole store for good.
    Tests: `a_one_off_write_adds_to_the_log_and_opens_no_store`, `a_one_off_writer_after_a_killed_node_opens_the_store_whole`,
    `one_off_writers_fold_the_log_now_and_then`, `one_off_writes_at_the_same_moment_each_land_once`, `a_one_off_writer_that_slept_through_others_writes_its_row_once`, `a_view_is_gone_on_from_only_where_the_leader_before_says_its_log_ends`,
    `a_one_off_writer_commits_by_the_log_and_reads_what_a_model_holds`, `the_collector_keeps_every_fence`.
 563. **Every leader starts on the catalog's log, and opens the store whole only where a follower or a long log needs it** (`cluster::claimed`,
    `Cluster::join`, `write::lead`, `backup::take_here`, `Lake::open_as`, `Lake::leave`, `Catalog::tend`, `Catalog::followed`, ADR-096). A node that may lead reads
    the view beside its claim (`cluster::claimed`) and takes it with the term where it is `proven`, as a one-off writer does (562), so its start asks no store's manifest.
-   It opens the store whole once its log passes a multiple of 32 files (`tend`), once a node of the lake follows its stream (`followed`, in `peers::feed`, not for a page),
+   It opens the store whole once its log passes a multiple of 32 files (`tend`, or `Catalog::checkpoint_last` as a short program stops), once a node of the lake follows its stream (`followed`, in `peers::feed`, not for a page),
    and at a `CHECKPOINT` (`app::checkpoint` folds the catalog first). Its stop is `Lake::leave`: the snapshot, the close, and `left` with the log's end when the close returned in time; `left` goes out beside a
    snapshot whose store is done (`Kv::snapshot_apart`), as a reader finds that snapshot or the one before it with a longer log.
    A term taken back, a term followed, and a new or unproven lake open whole, as before.

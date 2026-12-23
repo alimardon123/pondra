@@ -223,9 +223,11 @@ impl Held {
             // memtable written out: the next leader replays no WAL, C5)
             if tokio::time::timeout(Duration::from_secs(10), l.cat.wait_durable(l.cat.committed())).await.is_ok() {
                 crate::replica::let_go(l).await; // (all in the bucket: no follower's copy counts, and the next leader asks none)
+                tr("durable");
+                if let Err(e) = l.cat.checkpoint_last().await {
+                    eprintln!("the catalog's log stays as it is for now: {e:#}");
+                }
             }
-            tr("durable");
-            let _ = tokio::time::timeout(Duration::from_secs(5), l.cat.checkpoint()).await;
             tr("checkpoint");
         }
         // (after the checkpoint, as a leader's followers may still call the door until then; before the tasks end, so
@@ -720,7 +722,7 @@ impl Node {
                 history::hurry_writers(&app.lake); // (its statement's line goes in beside the inbox's listing)
                 inbox::drain(&app.lake, seq, &app.lock, false).await?;
                 app.lake.cat.wait_durable(app.lake.cat.committed()).await; // (no cap: the answer is printed after this, and a leader's acks are durable already)
-                // (what it wrote is durable: a full catalog level 0 or a long log is tidied on the way out; one that fails is left to the next)
+                // (what it wrote is durable: a long log is tiered on the way out; one that fails is left to the next)
                 if let Err(e) = app.tidy_one_off().await {
                     eprintln!("the log stays untiered for now: {e:#}");
                 }

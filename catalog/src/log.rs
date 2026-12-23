@@ -2261,6 +2261,42 @@ mod tests {
         Ok(())
     }
 
+    /// A program folds its lake's log into the store as it stops, once the log is long (`Catalog::checkpoint_last`): a lake that
+    /// only short programs use has no node to do it. A short log stays as it is.
+    #[tokio::test]
+    async fn a_short_program_folds_a_long_log_as_it_stops() -> Result<()> {
+        use futures::StreamExt;
+        let url = format!("memory://folds-{}", uuid::Uuid::new_v4().simple());
+        let open = |view| Lake::open_as(&url, view, crate::node_state::NodeState::unhosted());
+        let write = |lake: Arc<Lake>, n: u64| async move {
+            lake.cat.commit(vec![(format!("x/{n:02}"), b"1".to_vec())], &[]).await?;
+            lake.cat.wait_durable(lake.cat.committed()).await; // (so each is a file of the log)
+            anyhow::Ok(())
+        };
+        let manifests = |lake: Arc<Lake>| async move { lake.store.list(Some(&"catalog/manifest".into())).count().await };
+        let first = open(None).await?;
+        write(first.clone(), 0).await?;
+        assert!(first.cat.snapshot(1).await?, "a snapshot, which a view needs");
+        first.cat.close().await?;
+        let view = kv::view(&first.store).await;
+        assert!(view.is_some(), "the lake's view");
+        let (lake, before) = (open(view).await?, manifests(first).await);
+        write(lake.clone(), 1).await?;
+        lake.cat.checkpoint_last().await?;
+        assert_eq!(manifests(lake.clone()).await, before, "a short log stays");
+        for n in 2..34 {
+            write(lake.clone(), n).await?;
+        }
+        lake.cat.checkpoint_last().await?;
+        assert!(manifests(lake.clone()).await > before, "a long one is folded");
+        lake.cat.close().await?;
+        let next = open(None).await?;
+        assert_eq!(next.cat.scan_raw("x/", "x0").await?.len(), 34, "every write is there");
+        next.cat.close().await?;
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
     /// The store as a leader opens it, whose next write fails once this says so: a leader goes on from an error that isn't its end.
     struct Flaky(Arc<std::sync::atomic::AtomicBool>);
 

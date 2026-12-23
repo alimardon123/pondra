@@ -224,7 +224,7 @@ impl Writer {
         let life = node.life.clone();
         // Poll object storage rarely when idle (that's an idle writer's request bill), but often
         // enough that compaction keeps up with the checkpoints. A one-off writer (a guest that leads) lives for
-        // its statement, and runs the compactor only when it tidies (`App::tidy_one_off`, a CHECKPOINT), and waits
+        // its statement, and runs the compactor only when it tidies (`Catalog::checkpoint_last`, a CHECKPOINT), and waits
         // for it: there each of a compaction's steps (scheduled, picked up by the worker, committed) is looked for
         // every 100 ms, not every 5 s, 5 s and 1 s, so a tidy takes about a second, not 20 (a few dozen more
         // requests, once in 32 writes).

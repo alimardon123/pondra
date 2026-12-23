@@ -136,7 +136,7 @@ pub trait Kv: crate::ledger::Charged {
     /// store whose log no one replays so).
     fn unfolded(&self) -> u64 { 0 }
     /// A one-off writer's catalog should be tidied (`compact`) before it lets go: SlateDB's once half the level-0 files a
-    /// flush waits at are there (`App::tidy_one_off`). A store without levels never is.
+    /// flush waits at are there (`Catalog::checkpoint_last`). A store without levels never is.
     fn crowded(&self) -> bool { false }
     /// A node follows this leader's commits (its stream was asked for): its view reads the store's manifests only, so a
     /// writer by the log alone opens the store (`tend`). Nothing to do for the others.

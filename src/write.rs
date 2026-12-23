@@ -5137,7 +5137,7 @@ async fn led_on(lake: Arc<Lake>, req: &mut Option<Request>) -> Result<Value> {
     };
     let after = async {
         crate::inbox::drain(&lake, &seq, &lock, true).await?; // others who couldn't reach a leader, and the first run its statement led here (`backup::sent`)
-        lake.cat.checkpoint().await // (so every node's view has it without replaying the WAL)
+        lake.cat.checkpoint_last().await // (so every node's view has it without replaying the WAL)
     };
     match (out, after.await) {
         (None, after) => after.map(|_| j!({"duplicate": true})),
