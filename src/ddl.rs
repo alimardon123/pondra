@@ -1889,6 +1889,7 @@ impl Dropping {
     /// go, under the names that commit gave them (`swaps`: `seq::again`). The drop's answer.
     pub(crate) async fn dropped(self, lake: &Lake, swaps: &[(String, String)]) -> Value {
         self.copies.delete(lake).await;
+        crate::links::let_off(lake, &self.meta).await; // (the tables its FOREIGN KEYs named)
         if !self.kept {
             // (a table kept to be undropped keeps its identity's sequences)
             crate::write::landed(&format!("dropping {}'s sequences", self.name), crate::seq::drop_owned(lake, &self.meta, swaps).await);
@@ -2386,7 +2387,7 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
     let mut kept = drops_of(lake, name).await?;
     let now = crate::log::now_ms();
     kept.retain(|(_, d)| !d.given && (d.meta.kept_by().is_none() || now < d.at_ms.saturating_add(d.keep_ms))); // (an own table's past its time: `tier::expire_with` deletes its folder, I9e; what a give-out kept aside is the live table's past, I12a)
-    let Some((key, d)) = kept.pop() else {
+    let Some((key, mut d)) = kept.pop() else {
         if crate::undrop::has(lake, "external table", name).await? {
             return Box::pin(crate::undrop::undrop(lake, "external table", name, by)).await; // (DROP TABLE drops one too)
         }
@@ -2402,6 +2403,13 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
             notes.push(format!("{name}'s constraint {} references {parent}, which isn't there: no row holds its keys until a table {parent} is made (or ALTER TABLE {name} DROP CONSTRAINT {})", c.name, c.name));
         }
     }
+    // (while it was gone nothing kept its rows' keys in their parents, nor its keys for those that named it: each comes back checked
+    // on its own writes alone)
+    for c in d.meta.constraints.iter_mut().filter(|c| c.is_link() && c.enforced) {
+        (c.enforced, c.held) = (false, Default::default());
+        notes.push(format!("{name}'s constraint {0} is back NOT ENFORCED: rows may name keys that went meanwhile (ALTER TABLE {name} ALTER CONSTRAINT {0} ENFORCED looks at them all, and enforces it again)", c.name));
+    }
+    d.meta.kept_for = None;
     let mut puts = vec![];
     for (t, meta) in [(name.to_string(), Some(d.meta)), (crate::sys::deleted(name), d.deleted)] {
         if let Some(mut meta) = meta {
@@ -2453,6 +2461,7 @@ async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
         m.in_place_of = None; // (a clone's past starts at the clone)
         m.marks = Some(crate::log::new_marks()); // (its producers start over: `log::mark_name`)
         m.object_id = Default::default(); // (a new object: the write gives it its own id, from its new marks)
+        m.kept_for = None; // (no key names the clone: its source's keys name its source; a clone of a child is one more child of parents already marked)
         if source == from {
             m.past_from = (!crate::tier::upsert(&m)).then_some((at, now)); // (a keyed one's past begins at its first round: `tier::keeps_past`)
             // (its checks are its own: counted under ids of their own, its whole-table rules' totals from the rows it starts with,
@@ -3059,6 +3068,7 @@ async fn swappable(lake: &Lake, n: &str) -> Result<()> {
     table_only(lake, n, "swapped").await?;
     ensure!(!crate::sys::hidden(n), "{n} is written by Pondra alone");
     let meta = lake.cat.get::<TableMeta>(&table_key(n)).await?.ok_or_else(|| anyhow::anyhow!("no table {n}"))?;
+    crate::links::in_no_key(lake, n, &meta, "swapped").await?;
     // (a stored view reads by name, so it keeps working after a swap; what keeps rows derived from the table does not)
     no_followers(lake, n, "they keep rows derived from what it holds").await?;
     // (a share publishes its table as Delta, so its share is named before its publishing)
@@ -3411,7 +3421,7 @@ pub(crate) async fn reader_keys(lake: &Lake, name: &str) -> Result<std::collecti
 }
 
 /// The tables whose links name `name` (the `t/` keys of `reader_keys`).
-async fn linked(lake: &Lake, name: &str) -> Result<Vec<String>> {
+pub(crate) async fn linked(lake: &Lake, name: &str) -> Result<Vec<String>> {
     Ok(reader_keys(lake, name).await?.iter().filter_map(|k| k.strip_prefix("t/")).map(str::to_string).collect())
 }
 
@@ -3703,6 +3713,7 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     if dropped {
         crate::seq::droppable(lake, &name, &m, column).await?;
     }
+    let was = (dropped && crate::links::holds(&m)).then(|| m.clone()); // (the tables its FOREIGN KEY named, let off once the DROP is in)
     let had = m.expect.clone();
     let Some((what, carried)) = column_changed(lake, &name, &mut m, column, change, true).await? else { return Ok(j!({"table": name, "unchanged": true})) };
     let mut puts = vec![(table_key(&name), json(&m))];
@@ -3711,6 +3722,9 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     lake.cat.commit(puts, &crate::rules::whole::gone(&had, &m.expect)).await?; // (a dropped column's whole-table rules' totals go with them)
     if dropped {
         crate::seq::drop_owned(lake, &m, &[]).await?; // (an identity's sequence goes with its column, as in Postgres)
+    }
+    if let Some(was) = &was {
+        crate::links::let_off(lake, was).await;
     }
     if !m.publish.is_empty() {
         crate::outside::publish_all(lake).await?; // (other engines see the new names at once: they write by them)

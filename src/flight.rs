@@ -758,9 +758,9 @@ async fn statement_info(app: &App, sql: &str, params: Option<Given>, txn: Option
 /// writer is opened again as it is now, so a REVOKE, a DROP USER or a token's end stops a load at its
 /// next batch (`writer.rs`), as it stops a COPY's next chunk and a Kafka client's next request. `who` is the call's caller.
 fn append(app: &App, who: crate::auth::Principal, table: String, producer: String, first: u64, batches: impl Stream<Item = Result<RecordBatch, Status>> + Send + 'static, again: Option<Again>) -> Result<Out<PutResult>, Status> {
-    let log = app.log.clone().ok_or_else(|| refused("25006", "read-only node"))?;
+    app.log.as_ref().ok_or_else(|| refused("25006", "read-only node"))?; // (the node pipelines its batches through its log: `writer::in_order`)
     crate::writer::first_seq(&producer, first).map_err(PLAIN.err())?; // (0 is "nothing yet": its batch would be taken for a retry)
-    let (app, log2, table2) = (app.clone(), log.clone(), table.clone());
+    let (app, app2, table2) = (app.clone(), app.clone(), table.clone());
     let mut load = crate::writer::Load::new(&app, who.clone(), "Flight DoPut", &table); // (its line in the audit log, as its acks end)
     let mut who = who; // (the caller, for its grants in the task below)
     // (each batch with whom it was sent for then, as its ack's error is told: `Scope::told`)
@@ -824,14 +824,14 @@ fn append(app: &App, who: crate::auth::Principal, table: String, producer: Strin
             i += 1;
         }
     });
-    let (log, table) = (log2, table2);
+    let (app, table) = (app2, table2);
     node.tasks.spawn_as(crate::auth::caller(), async move {
         while let Some(queued) = acks_rx.recv().await {
             let acked = match queued {
                 Ok((crate::writer::Queued { ack, src, rows: batch }, scope)) => {
-                    // (overtaken by the batch after it on the way to the leader, it goes again: `Log::sent_again`)
+                    // (overtaken by the batch after it on the way to the leader, it goes again: `writer::in_order`)
                     // (an ack's error is the log's, never a routine's: told as to anyone, as this task outlives the call)
-                    let ack = log.sent_again(ack.await, &table, &src, &batch).await.map_err(|e| PLAIN.status(scope.told(e)));
+                    let ack = crate::writer::in_order(&app, ack.await, &table, &src, &batch).await.map_err(|e| PLAIN.status(scope.told(e)));
                     ack.map(|a| {
                         let mut a = serde_json::to_value(a).unwrap_or_default();
                         a["rows"] = batch.rows().num_rows().into();
