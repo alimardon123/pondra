@@ -964,6 +964,29 @@ mod tests {
         .await
     }
 
+    /// A join by its columns' names of the catalog's tables answers alike at the port, which rewrites the catalog's names before the
+    /// front writes such a join out (`using.rs`), and at every other door, which rewrites them after: a `*` of it in a subquery is a
+    /// `t.* EXCLUDE (…)` by then, which Postgres's dialect doesn't read (`pg_catalog::parsed`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_join_by_names_of_the_catalogs_tables_answers_at_each_door() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            for (sql, answer) in [
+                ("SELECT relname, n FROM (SELECT * FROM (SELECT oid, relname FROM pg_class) c JOIN (SELECT oid, 1 AS n FROM pg_class WHERE relname = 'orders') x USING (oid)) q", &["orders|1"][..]),
+                ("SELECT relname, n FROM (SELECT * FROM pg_class JOIN (SELECT oid, 1 AS n FROM pg_catalog.pg_class WHERE relname = 'orders') x USING (oid)) q", &["orders|1"]),
+                ("SELECT table_name, column_name FROM information_schema.tables JOIN information_schema.columns USING (table_schema, table_name) WHERE table_name = 'orders' AND ordinal_position < 3 ORDER BY ordinal_position", &["orders|id", "orders|customer_id"]),
+                ("SELECT table_name, column_name FROM (SELECT * FROM information_schema.tables RIGHT JOIN information_schema.columns USING (table_schema, table_name)) q WHERE table_name = 'orders' AND ordinal_position < 3 ORDER BY ordinal_position", &["orders|id", "orders|customer_id"]),
+                // (a user's own, of a table by its name and of an alias)
+                ("SELECT c.* EXCLUDE (oid) FROM (SELECT oid, relname, relkind FROM pg_class WHERE relname = 'orders') c", &["orders|r"]),
+                ("SELECT relname FROM (SELECT pg_class.* EXCLUDE (relkind) FROM pg_class) q WHERE relname = 'orders'", &["orders"]),
+            ] {
+                assert_eq!(rows(app, sql, &[]).await, answer, "at the port: {sql}");
+                assert_eq!(texts(&run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")), &[]), answer, "at the other doors: {sql}");
+            }
+        })
+        .await
+    }
+
     /// An int2vector is shown as Postgres prints it, through a derived table too, and is a list inside a query, whose subscripts
     /// count from 0 under any name; an array's count from 1.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
