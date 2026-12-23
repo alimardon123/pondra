@@ -131,6 +131,13 @@ fn chosen(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }))
 }
 
+/// A jsonb key's text as the column stores it (`rules::typed::as_held`): `v` as jsonb writes it, its numbers' last zeros cut.
+/// A text that is no JSON is kept as it is, as a uuid's is.
+pub(crate) fn key_text(v: &str) -> Result<String> {
+    let Ok(written) = jsonb_text(v) else { return Ok(v.to_string()) };
+    Ok(same(&written)?.into_owned())
+}
+
 /// `pondra_jsonb_key` and `pondra_jsonb_same` (the module's doc).
 pub fn functions() -> [ScalarUDF; 2] {
     [("pondra_jsonb_key", true), ("pondra_jsonb_same", false)].map(|(name, orders)| ScalarUDF::new_from_impl(OfJsonb { name, orders, signature: Signature::any(1, Volatility::Immutable) }))
