@@ -285,10 +285,28 @@ INSERT INTO nt_w VALUES (nextval('nt_v'), 'a', '{1,2}', '{"a": 1}'), (nextval('n
 query ITTT
 SELECT n, word, xs, j::text AS j FROM nt_w ORDER BY n
 ----
-5 a [1, 2] ["a": 1]
+5 a [1, 2] {"a": 1}
 6 b NULL NULL
 7 c [] [1]
 8 d [3] 2
+
+# A subquery's rows are numbered in its order, whatever reads them.
+statement ok
+CREATE SEQUENCE nt_q
+
+query TI
+SELECT array_agg(n) AS given, sum(n) AS s FROM (SELECT nextval('nt_q') AS n FROM nt_u ORDER BY id) q
+----
+[1, 2, 3, 4, 5] 15
+
+query II
+SELECT u.id, q.n FROM nt_u u JOIN (SELECT id, nextval('nt_q') AS n FROM nt_u ORDER BY id DESC) q ON q.id = u.id ORDER BY u.id
+----
+1 10
+2 9
+3 8
+4 7
+5 6
 
 # As many rows as are read in parts.
 statement ok

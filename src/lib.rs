@@ -180,6 +180,7 @@ mod whole_windows; // (each window call's whole window, written out before DataF
 #[cfg(feature = "lake")] mod numbers_in_order;
 mod set_all;
 mod checked;
+mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
 mod shown;

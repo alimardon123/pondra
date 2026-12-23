@@ -164,6 +164,11 @@ fn takes(e: &Expr) -> bool {
     e.exists(|e| Ok(call(e, "nextval").is_some() || call(e, NUMBERS).is_some())).unwrap_or(false)
 }
 
+/// Whether the rows of `plan`, which a sort is about to order, are numbered in that order (`sorted_first`).
+pub(crate) fn numbered_after(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::Projection(p) if p.expr.iter().any(takes))
+}
+
 /// `e` with each `nextval` and `currval` the number of its row that it stands for, of what a row takes in all (`all`, and
 /// the plan's step; None: only count, `e` as it was).
 fn numbered(e: Expr, taken: &mut Taken, all: Option<(&Taken, usize)>) -> Result<Expr> {

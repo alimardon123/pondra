@@ -37,10 +37,11 @@ SELECT array_agg(x) FROM (SELECT x + 1 AS x FROM (SELECT points AS x FROM scores
 ----
 [24, 90, 59, 28, 94, 63, 32]
 
+# (Postgres 16 hands every aggregate the rows in the order the first asked for; DuckDB, and Postgres before 16, each its own)
 query TT
 SELECT array_agg(points ORDER BY id) AS own, array_agg(points) AS given FROM (SELECT id, points FROM scores WHERE id < 8 ORDER BY points) q
 ----
-[31, 62, 93, 27, 58, 89, 23] [31, 62, 93, 27, 58, 89, 23]
+[31, 62, 93, 27, 58, 89, 23] [23, 27, 31, 58, 62, 89, 93]
 
 query TT
 SELECT array_agg(DISTINCT team) AS d, string_agg(team, '' ORDER BY team, id) AS o FROM (SELECT * FROM scores WHERE id < 7 ORDER BY id DESC) q
@@ -271,6 +272,24 @@ query I
 SELECT (array_agg(DISTINCT n))[2] AS second FROM dd HAVING count(*) > 5
 ----
 1
+
+# (an item of an aggregated list: a DISTINCT one's own, and a place worked out from the group)
+query III
+SELECT (array_agg(DISTINCT n ORDER BY n))[4] AS a, (array_agg(DISTINCT n ORDER BY n DESC NULLS LAST) FILTER (WHERE n < 9))[3] AS b, (array_agg(n ORDER BY n, d))[2] AS c FROM dd
+----
+3 6 0
+
+query III
+SELECT g, (array_agg(DISTINCT n ORDER BY n))[g + 2] AS a, (array_agg(DISTINCT t ORDER BY t))[count(*) / 50] AS b FROM dd GROUP BY g ORDER BY g
+----
+0 1 v1
+1 2 v1
+2 3 v1
+
+query I
+SELECT (array_agg(n ORDER BY n))[0] AS none FROM dd
+----
+NULL
 
 statement ok
 DROP TABLE dd

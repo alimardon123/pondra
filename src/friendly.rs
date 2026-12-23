@@ -3604,7 +3604,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                     }
                 }
                 // (DuckDB's dates and patterns, and the part-first DATEDIFF and DATEADD of Snowflake and SQL Server: `dates`)
-                ("strftime" | "strptime" | "try_strptime" | "epoch" | "regexp_extract" | "date_diff" | "datediff" | "dateadd" | "date_add" | "date_sub" | "timestampadd" | "timeadd", _) => {
+                ("strftime" | "strptime" | "try_strptime" | "epoch" | "regexp_extract" | "date_diff" | "datediff" | "dateadd" | "date_add" | "date_sub" | "date_subtract" | "timestampadd" | "timeadd", _) => {
                     if let Some(text) = dates(&n, &a)? {
                         *e = grouped(expr(&text)?);
                     }

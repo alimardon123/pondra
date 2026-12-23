@@ -3,6 +3,9 @@
 //! each numbered as they come. So the steps from the one that numbers down to the sort are one operator, `InOrder`: it asks
 //! for its rows sorted and in one part, and runs the steps over them itself. How the rows are sorted stays DataFusion's:
 //! in parts put together again, or the first few that a LIMIT keeps.
+//!
+//! And an asynchronous call that a step's expressions make twice is made once (`made_once`): DataFusion makes both and reads
+//! the first one's answers for each, so a row's numbers were taken twice, and a call that costs money was paid twice.
 
 use crate::numbers_in_turn::NUMBERS;
 use datafusion::common::config::ConfigOptions;
@@ -11,6 +14,8 @@ use datafusion::common::{internal_err, Result};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, OrderingRequirements, ScalarFunctionExpr};
 use datafusion::physical_expr::async_scalar_function::AsyncFuncExpr;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::async_func::AsyncFuncExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
@@ -21,17 +26,40 @@ use datafusion::physical_plan::{
 };
 use std::sync::Arc;
 
-/// Whether `plan` runs a sequence's calls.
-fn numbers(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    let mut any = false;
-    if plan.downcast_ref::<AsyncFuncExec>().is_some() {
+/// The asynchronous calls `plan` makes itself.
+fn calls(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<AsyncFuncExpr>> {
+    let mut calls = vec![];
+    if plan.is::<AsyncFuncExec>() {
         let _ = plan.apply_expressions(&mut |e| {
-            let call = e.downcast_ref::<AsyncFuncExpr>().and_then(|a| a.func.downcast_ref::<ScalarFunctionExpr>());
-            any |= call.is_some_and(|f| matches!(f.fun().name(), "nextval" | NUMBERS));
+            calls.extend(e.downcast_ref::<AsyncFuncExpr>().cloned().map(Arc::new));
             Ok(TreeNodeRecursion::Continue)
         });
     }
-    any
+    calls
+}
+
+/// Whether `plan` runs a sequence's calls.
+fn numbers(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    calls(plan).iter().any(|c| c.func.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| matches!(f.fun().name(), "nextval" | NUMBERS)))
+}
+
+/// A step of asynchronous calls with each made once, its columns as they were: the step above reads the first of two equal
+/// calls for both (DataFusion's `AsyncMapper::map_expr`).
+fn made_once(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let calls = calls(&plan);
+    let (mut once, mut reads): (Vec<Arc<AsyncFuncExpr>>, Vec<usize>) = (vec![], vec![]);
+    for c in &calls {
+        reads.push(once.iter().position(|o| o.func.eq(&c.func)).unwrap_or_else(|| {
+            once.push(c.clone());
+            once.len() - 1
+        }));
+    }
+    let Some(input) = plan.children().first().copied().filter(|_| once.len() < calls.len()) else { return Ok(Transformed::no(plan)) };
+    let below = input.schema().fields().len();
+    let step = Arc::new(AsyncFuncExec::try_new(once, input.clone())?);
+    let (schema, was) = (step.schema(), plan.schema());
+    let columns = (0..below).chain(reads.into_iter().map(|at| below + at)).zip(was.fields()).map(|(at, f)| ProjectionExpr { expr: Arc::new(Column::new(schema.field(at).name(), at)), alias: f.name().clone() });
+    Ok(Transformed::yes(Arc::new(ProjectionExec::try_new(columns.collect::<Vec<_>>(), step)?)))
 }
 
 /// The steps from `plan`, which numbers its rows, down to the sort under it, and the sort; None where another operator
@@ -130,22 +158,26 @@ impl ExecutionPlan for InOrder {
     }
 }
 
-/// Each step that numbers rows sorted below it runs over them in that order (the module's doc).
+/// Each step that numbers rows sorted below it runs over them in that order, and makes each of its calls once (the
+/// module's doc).
 #[derive(Debug)]
 pub struct NumbersInOrder;
 
 impl crate::optimize::PhysicalLooks for NumbersInOrder {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
-        crate::optimize::any_exec(plan, &mut numbers)
+        crate::optimize::any_exec(plan, &mut |p| p.is::<AsyncFuncExec>())
     }
 }
 
 impl PhysicalOptimizerRule for NumbersInOrder {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        // (from the top: the projection over the numbers' step, which reads them, runs with it)
-        plan.transform_down(|p| {
-            let top = numbers(&p) || p.downcast_ref::<ProjectionExec>().is_some_and(|p| numbers(p.input()));
-            Ok(match top.then(|| over_a_sort(&p)).flatten() {
+        // (from the top: the projections over the numbers' step, which read them, run with it)
+        plan.transform_up(made_once).data()?.transform_down(|p| {
+            let mut at = &p;
+            while let Some(read) = at.downcast_ref::<ProjectionExec>() {
+                at = read.input();
+            }
+            Ok(match numbers(at).then(|| over_a_sort(&p)).flatten() {
                 Some((steps, order, sorted)) => Transformed::yes(Arc::new(InOrder::over(steps, order, sorted)) as Arc<dyn ExecutionPlan>),
                 None => Transformed::no(p),
             })
