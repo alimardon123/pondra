@@ -1,0 +1,48 @@
+# ADR-104: What migrations and dumps send is taken as they mean it
+
+**Date:** 2026-12-23 · **Status:** accepted and built (a `FLOAT` of 8 bytes is the owner's pick, 2026-12-23: "8 bytes, as Postgres")
+· **Builds on:** ADR-100 (foreign keys), ADR-057 (constraints), ADR-068 (what 1.0 keeps).
+
+## Context
+
+With foreign keys enforced, the migrations of Django, Rails, Alembic, Prisma, drizzle and knex were run unchanged, here and on
+Postgres 16, and what each tool then read back was compared. What still stopped them, or drifted:
+
+| Sent by | Statement | Before |
+|---|---|---|
+| Rails, `pg_dump`, Prisma | `CREATE EXTENSION IF NOT EXISTS plpgsql`, `pgcrypto`, `uuid-ossp`, `vector` | refused |
+| `pg_dump` | `ALTER TABLE … OWNER TO role`, and of views, schemas, sequences, types | refused |
+| Alembic's downgrades, Django | `ALTER COLUMN … TYPE VARCHAR(m)` with an `m` below the column's | refused |
+| Prisma, Rails | `TIMESTAMP(3)`, `TIMESTAMP(6)`, `TIME(2)` columns | the digits forgotten, so each tool saw a drift for ever |
+| Rails' `t.float`, SQLAlchemy's `Float` | `FLOAT` | 4 bytes, as in DuckDB: 1234.5678 came back as 1234.5677 |
+| Prisma's `push` on a list | `SET tags = tags \|\| $1` | `$1` described as a text, and left out of the plan |
+
+## Decision
+
+1. **A statement whose work is already done is a notice** (`built_in_already.rs`). `CREATE`, `DROP`, `ALTER` and `COMMENT ON EXTENSION`
+   of the four extensions whose functions are built in, and `OWNER TO` of every kind that has an owner. Any other extension's name is
+   refused as Postgres refuses one it hasn't (42704), so nothing is said to be there that isn't.
+2. **A type that holds less is taken once the rows fit it.** `ddl::narrowed` says what they must fit: a length, or a moment's digits.
+   The rows are looked at as SET NOT NULL's are (`constraints::held_from_now`), with no lock over the read. A row that doesn't fit
+   refuses the ALTER, with how many there are and the UPDATE that mends them; nothing is cut or rounded unasked. Postgres rounds a
+   moment's digits there instead: rewriting the rows is `USING`'s, and comes with it.
+3. **A column keeps the digits it was declared with** (`Col::held`: `timestamp(p)`, `timestamptz(p)`, `time(p)`, p from 0 to 6), and each
+   value is rounded to them as it is written, at every door, as Postgres does. Storage stays microseconds, so no file is another shape.
+4. **`FLOAT` is 8 bytes** and `FLOAT(1)` to `FLOAT(24)` are 4, as in Postgres; `REAL` and `FLOAT4` stay 4. Where Postgres and DuckDB both
+   answer and differ, Postgres's answer is taken (as elsewhere). A column made before keeps the type it has. Two things follow:
+   - An embedding is written `REAL[]`: `FLOAT[]` takes twice the bytes.
+   - `typeof` of a 4-byte number says `REAL`, where DuckDB says `FLOAT`: the name must read back as the type.
+   - Spark's own `FLOAT` stays 4 bytes at the Spark door, as Spark's is.
+5. **A quoted list or a parameter beside a list is a list** under `||`. `tags || '{b,c}'` adds two items (it added one, the text itself).
+
+## What it costs
+
+Nothing for a table with no such column: a write asks for a column's digits once a batch, and a batch with none keeps its arrays.
+An `ALTER` to less reads the column once; one to more changes the catalog alone, as before.
+
+## Left
+
+- `ALTER COLUMN … TYPE` with `USING`, and to a type whose values must be written again (an INT from a BIGINT): a change of its own.
+- A `TIMESTAMP(p)`'s digits aren't in a RowDescription's type modifier, though they are in `pg_attribute`.
+- `CREATE TABLE … AS SELECT` of such a column drops its digits, as it drops a `VARCHAR`'s length.
+- `pg_advisory_lock`: Rails, Prisma, Flyway and golang-migrate take one around their migrations, and each has a switch to go without.
