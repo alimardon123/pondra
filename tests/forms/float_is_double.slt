@@ -32,7 +32,7 @@ DOUBLE REAL DOUBLE[]
 
 # 0.1 as a FLOAT is the DOUBLE 0.1, and a sum of two keeps a DOUBLE's digits
 query TT
-SELECT 0.1::FLOAT = 0.1::DOUBLE, 0.1::FLOAT + 0.2::FLOAT
+SELECT 0.1::FLOAT = 0.1::DOUBLE, CAST(0.1::FLOAT + 0.2::FLOAT AS VARCHAR)
 ----
 true 0.30000000000000004
 
@@ -112,4 +112,4 @@ DOUBLE
 query T
 SELECT json_transform('{"a":0.1}', '{"a":"FLOAT"}')::text
 ----
-{"a":0.1}
+{'a': 0.1}
