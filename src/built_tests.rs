@@ -2249,7 +2249,9 @@ mod store {
         assert!(laid.get("t/s0004", false).await?.is_none(), "deleted after it");
         writer.cat.checkpoint().await?; // (flushed: its log files still there)
         assert_eq!(opened().await.expect("after a checkpoint").scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "flushed, its log still there");
-        // (a hole: the first log file after the mark gone, so the log is not laid over the snapshot; back in place, it is)
+        // (a hole: the first of the log's two files after the mark gone, as the collector takes the older ones and never the
+        // last, so the log is not laid over the snapshot; back in place, it is)
+        commit(vec![("t/last", "{}")], &[]).await?;
         let snapshots: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(store.list(Some(&object_store::path::Path::from(crate::kv::snapshot::DIR)))).await?;
         let mark: u64 = snapshots[0].location.as_ref().rsplit('-').next().unwrap().parse()?; // (the only one yet)
         let first = object_store::path::Path::from(format!("catalog/wal/{:020}.sst", mark + 1));
