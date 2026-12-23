@@ -2153,7 +2153,7 @@ mod tests {
             let runs = async |sql: &str| match statement(&lake, sql, &scope).await {
                 Ok(Done::Run(run)) => run,
                 Ok(Done::Said(kind)) => kind.words().to_string(),
-                Ok(Done::Lock { .. } | Done::Constraints { .. }) => unreachable!("a prepared statement's words alone"),
+                Ok(Done::Lock { .. } | Done::Constraints { .. } | Done::Triggers { .. }) => unreachable!("a prepared statement's words alone"),
                 Err(e) => crate::codes::of(&e).to_string(),
             };
             for (sql, does) in [
