@@ -138,8 +138,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    answer's rows. `harness.py found`, `console_check.py` (`grid`).
 187. **A key lookup isn't planned, on any door** (ADR-036 §6): `serve::point` recognises one (a
    literal or a parameter); Postgres answers it before anything else in `pg::run`, its `Describe`
-   and parameter types from it too; in a transaction `statement::lookup` (phase 0, every door); a one-key UPDATE of a keyed
-   table is `txn::point_change`, in a transaction or not.
+   and parameter types from it too; in a transaction `statement::lookup` (phase 0, every door); a one-key UPDATE or DELETE of a
+   keyed table is `txn::point_change`, in a transaction or not, for a writer who may read the whole table.
 199. **A query's session is a copy, and only its functions are shared** (`Lake::session_with`):
    the functions, planners and rules every session has are made once a partition count and
    copied; each copy gets catalogs of its own, so the tables, views and temporary tables a query

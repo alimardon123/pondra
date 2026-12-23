@@ -600,7 +600,7 @@ pub(crate) fn spelled(meta: &TableMeta, column: &str, v: String) -> String {
 }
 
 /// The key a write's `WHERE` names on `meta`'s table, as a key lookup's (`point`) would: from the condition alone, with no
-/// statement around it to parse (an UPDATE's, `txn::point_key`). None: not one key's, or a parameter in it.
+/// statement around it to parse (an UPDATE's or a DELETE's, `txn::point_change`). None: not one key's, or a parameter in it.
 pub fn key_where(meta: &TableMeta, cond: &str) -> Option<Vec<String>> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
     if !pointable(meta) {

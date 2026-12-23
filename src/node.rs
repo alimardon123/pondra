@@ -14888,6 +14888,49 @@ mod tests {
         .await
     }
 
+    /// An UPDATE and a DELETE of one key take its row without planning (`txn::point_change`), and only for a writer who may read the whole
+    /// table: the planned way asked for SELECT (42501, as Postgres does for a WHERE that reads the key), and an UPDATE by key asked for none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_keys_row_is_changed_unplanned_only_by_who_may_read_the_table() {
+        use crate::users::{Access, Grant, On};
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (id BIGINT PRIMARY KEY, c INT)", "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let user = |grants: &[(&str, Option<&str>)]| {
+                let grants = grants.iter().map(|(p, rows)| Grant { privilege: (*p).into(), on: On::Table("t".into()), columns: vec![], rows: rows.map(String::from) }).collect();
+                let scope = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(grants)));
+                crate::auth::Principal { name: "ann".into(), scope, ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking()
+            };
+            let (blind, sees) = (user(&[("update", None), ("delete", None)]), user(&[("select", None), ("update", None), ("delete", None)]));
+            let some = user(&[("select", None), ("update", None), ("delete", Some("c > 1"))]);
+            let meta = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
+            let unplanned = |sql: &str, who: &crate::auth::Principal| crate::txn::point_change("t", &meta, &crate::write::parse(sql).unwrap(), &who.scope).map(|(key, set)| (key, set.is_some()));
+            let (update, delete) = ("UPDATE t SET c = 9 WHERE id = 1", "DELETE FROM t WHERE id = 1");
+            for who in [&node, &sees] {
+                assert_eq!((unplanned(update, who), unplanned(delete, who)), (Some((vec!["1".to_string()], true)), Some((vec!["1".to_string()], false))));
+            }
+            for (who, sql) in [(&blind, update), (&blind, delete), (&some, update), (&some, delete), (&node, "DELETE FROM t WHERE id IN (1, 2)"), (&node, "DELETE FROM t"), (&node, "UPDATE t SET id = 5 WHERE id = 1")] {
+                assert_eq!(unplanned(sql, who), None, "{sql}");
+            }
+            for sql in [update, delete] {
+                let e = run_sql(&app, &blind, sql).await.unwrap_err();
+                assert!(crate::codes::of(&e) == "42501" && format!("{e:#}").contains("SELECT on t"), "{sql}: {e:#}");
+            }
+            run_sql(&app, &some, delete).await.unwrap(); // (its row isn't one it may delete)
+            run_sql(&app, &some, "DELETE FROM t WHERE id = 3").await.unwrap();
+            run_sql(&app, &sees, "UPDATE t SET c = 9 WHERE id = 2").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id || ':' || c FROM t ORDER BY id").await.unwrap(), "1:1\n2:9");
+            run_sql(&app, &sees, delete).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id FROM t").await.unwrap(), "2");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A write's column lineage is noted once it ran (`column_lineage::note`, under the writer's rights): a refused `INSERT …
     /// SELECT` (its writer may not read the source) notes none, a ROLLBACK forgets what its transaction's writes would
     /// note, and a COMMIT notes what `t`'s column came from.
