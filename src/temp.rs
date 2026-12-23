@@ -562,16 +562,16 @@ pub fn rules_of(name: &str) -> Result<Arc<crate::rules::Table>> {
 #[cfg(feature = "doors")]
 pub fn outlives_rollback(name: &str) -> bool { crate::txn::begun() && current().and_then(|s| peek(&s, |x| x.tables.get(name).map(|t| t.on_commit.is_none()))).unwrap_or(false) }
 
-/// The session's temporary tables `text` names, as tables of `ctx` (over the lake's of the same
+/// The session's temporary tables that are `named`, as tables of `ctx` (over the lake's of the same
 /// name), with their system columns if `sys` (the statement names one: `query::session_reading`). A keyed table's
 /// `_deleted` (`TableMeta::marker`) only if `deleted` (the statement names it), as a lake table's is read (`query::named`):
 /// `SELECT *` shows the table's own columns.
-pub fn register(ctx: &SessionContext, text: &str, sys: bool, deleted: bool) -> Result<()> {
+pub fn register(ctx: &SessionContext, named: impl Fn(&str) -> bool, sys: bool, deleted: bool) -> Result<()> {
     let Some(n) = here().filter(|_| !put_aside()) else { return Ok(()) };
     let mut all = n.at.all.lock().unwrap();
     let Some(x) = all.get_mut(&n.name) else { return Ok(()) };
     x.used = Some(Instant::now());
-    for (name, t) in x.tables.iter().filter(|(n, _)| mentions(text, n)) {
+    for (name, t) in x.tables.iter().filter(|(n, _)| named(n)) {
         let own = t.meta.columns().enumerate().filter(|(_, (c, _))| deleted || !t.meta.marker(c)).map(|(i, _)| i);
         let keep: Vec<usize> = own.chain(t.meta.columns().len()..t.meta.columns().len() + if sys { crate::text::NAMES.len() } else { 0 }).collect();
         let rows = t.rows.iter().map(|b| b.project(&keep)).collect::<Result<Vec<_>, _>>()?;

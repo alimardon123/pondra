@@ -6494,6 +6494,78 @@ mod tests {
         .await
     }
 
+    /// An ALTER that writes its table again is refused (40001) where another table took its place meanwhile, by a CREATE OR
+    /// REPLACE with the same columns, whose rows are in the log by its staged name: the replacing table stands
+    /// (`replace::Rewrite::of`, invariant 535).
+    #[test]
+    fn a_table_replaced_while_it_was_copied_stays_replaced() {
+        on_a_deep_stack(replaced_meanwhile_steps)
+    }
+
+    async fn replaced_meanwhile_steps() {
+        use crate::write::Stmt;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for (table, sql) in [("a", "ALTER TABLE a ADD COLUMN c INT NOT NULL DEFAULT 7"), ("k", "ALTER TABLE k ADD PRIMARY KEY (n)")] {
+                for made in [format!("CREATE TABLE {table} (n BIGINT)"), format!("INSERT INTO {table} VALUES (1), (2)")] {
+                    run_sql(&app, &node, &made).await.unwrap();
+                }
+                let (on, by, meanwhile) = (app.clone(), node.clone(), format!("CREATE OR REPLACE TABLE {table} (n BIGINT)"));
+                let run = move |s: Stmt| -> futures::future::BoxFuture<'static, anyhow::Result<serde_json::Value>> {
+                    let (on, by, meanwhile) = (on.clone(), by.clone(), meanwhile.clone());
+                    Box::pin(async move {
+                        if matches!(&s, Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::ReplaceTable { .. }])) {
+                            run_sql(&on, &by, &meanwhile).await?;
+                        }
+                        crate::write::on_node(&on, s, None, &by).await
+                    })
+                };
+                let mut armed = |_: &str| {};
+                let job = crate::replace::run_of(sql);
+                let out = match &crate::write::parse(sql).unwrap() {
+                    Stmt::AddKey(table, key, named) => Box::pin(crate::replace::add_key(&run, &app, table, (key, named), &job, &mut armed, &node)).await,
+                    Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&run, &app, table, f, identity.as_ref(), *if_not_exists, &job, &mut armed, &node)).await,
+                    _ => unreachable!("{sql}"),
+                };
+                let e = out.expect_err("another table is there now");
+                assert_eq!(crate::codes::of(&e), "40001", "{sql}: {e:#}");
+                assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM {table}")).await.unwrap(), "0", "{sql}: the rows before the replace stay gone");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A materialized view is made, and kept, over the lake's tables: never the temporary table of a session that makes it, or
+    /// that writes a table it follows, though it has the name of one the view reads (`set::of_node`).
+    #[test]
+    fn a_kept_view_reads_no_sessions_temporary_table() {
+        on_a_deep_stack(kept_over_the_lakes_steps)
+    }
+
+    async fn kept_over_the_lakes_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            for sql in ["CREATE TABLE customers (id BIGINT PRIMARY KEY, name TEXT)", "INSERT INTO customers VALUES (1, 'Ann')", "CREATE TABLE orders (id BIGINT PRIMARY KEY, who BIGINT, n BIGINT)", "INSERT INTO orders VALUES (1, 1, 1)",
+                "CREATE MATERIALIZED VIEW named AS SELECT o.id, c.name, o.n FROM orders o JOIN customers c ON c.id = o.who"] {
+                run(sql).await;
+            }
+            for sql in ["CREATE TEMP TABLE customers (id BIGINT, name TEXT)", "INSERT INTO customers VALUES (1, 'nobody')", "UPDATE orders SET n = 2 WHERE id = 1", "INSERT INTO orders VALUES (2, 1, 5)", "CREATE MATERIALIZED VIEW those AS SELECT id, name FROM customers"] {
+                in_session(&app, "temps-2", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert_eq!(run("SELECT name, n FROM named ORDER BY id").await, "Ann 2\nAnn 5");
+            assert_eq!(run("SELECT id, name FROM those").await, "1 Ann");
+            marks.abort();
+        }
+        .await
+    }
+
     /// What makes a view due without a commit wakes the views' look (`rerun::LOOK`; 12-22: a REFRESH waited for the runner's
     /// next look, up to a second, over a run of 18 ms): with an hour of quiet between looks, a REFRESH runs at once, one asked
     /// while a run goes at its end, a view that follows a task once the task has ended, a view let go by RESUME, a view just

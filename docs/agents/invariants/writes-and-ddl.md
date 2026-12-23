@@ -316,11 +316,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    under another is sent again or refused (40001), another engine's commit too (`adopt::Commit::filled`). The column goes into
    the entry alone only where the table has no row with its appends held (`defaults::unwritten`), at a transaction's COMMIT too.
    A table with rows is written again, as for `ADD PRIMARY KEY`, and none of them is lost: a row that came since the copy's
-   commit refuses the replace though the log let its segment go (`replace::written_since`); each run copies under a job of its
+   commit refuses the replace though the log let its segment go (`replace::written_since`), and so does another table in its place
+   (`Rewrite::of`); each run copies under a job of its
    own, so a statement sent again finds no set of its first run's "written already", in a table that is gone (`replace::run_of`);
    and the rows read are the lake's, not a session's temporary table's of the name (`temp::aside`).
    `cargo test --lib an_added_columns_value`, `a_part_checked_against_other_rules_is_stale`, `a_row_written_during_a_long_copy`,
-   `an_alter_sent_again_after_its_copy`, `a_table_made_again_keeps_its_own_rows`, `tests/forms/add_column.slt`
+   `an_alter_sent_again_after_its_copy`, `a_table_replaced_while_it_was_copied`, `a_table_made_again_keeps_its_own_rows`, `tests/forms/add_column.slt`
 528. **Files written for a table are recorded into that table, or the write is refused (40001)** (`store::Itself`,
    `write::Files::go_into`): an INSERT … SELECT, a COPY and an Iceberg append write their files outside the lake's lock, for
    minutes, and a SWAP, a RENAME or a DROP and CREATE may give the name to another table meanwhile: the rows went into that

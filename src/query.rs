@@ -2584,7 +2584,13 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         Some((_, views)) => views.clone(),
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
     };
-    views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n) && !crate::temp::tabled(n)); // (the session's own of a name stand over the lake's)
+    // (the session's own of a name stand over the lake's where the statement, or a view of its own, names it. A table or a view
+    // that only the lake's views read is the lake's)
+    let theirs: Vec<String> = match &found {
+        Some((tables, views)) => tables.keys().filter_map(|k| k.strip_prefix("t/")).chain(views.iter().map(|(n, _)| n.as_str())).filter(|n| !own_names.contains(*n)).map(str::to_string).collect(),
+        None => vec![],
+    };
+    views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n) && (theirs.contains(n) || !crate::temp::tabled(n)));
     let own: Vec<String> = temps.iter().map(|(n, _)| n.clone()).collect(); // (by these names, no lake's view is among `views` now)
     let temp_views = !own.is_empty();
     views.extend(temps);
@@ -2996,7 +3002,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             ctx.register_table(name.as_str(), Arc::new(MemTable::try_new(schema, vec![batches.clone()])?))?;
         }
     }
-    crate::temp::register(&ctx, &text, named_sys, deleted)?; // (the session's temporary tables, over the lake's, read as its tables are)
+    crate::temp::register(&ctx, |n| !theirs.iter().any(|t| t == n) && mentions(&text, n), named_sys, deleted)?; // (the session's temporary tables, over the lake's, read as its tables are)
     if let Some((t, ..)) = &target {
         crate::temp::register_as(&ctx, t, TARGET_NAME)?; // (a MERGE into one: its target, over a lake table of its name)
     }

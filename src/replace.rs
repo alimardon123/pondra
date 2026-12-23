@@ -44,11 +44,11 @@ where
 /// What the leader checks of a replace of `name` whose `query` reads `name` itself, by its name or through a view: that nothing
 /// landed in it since now. None: it reads other tables, or there is no such table yet.
 async fn rewrites_itself(lake: &Lake, name: &str, query: &str) -> Result<Option<Rewrite>> {
-    let read_at = lake.visible(); // (before the query is planned: a commit it reads too is refused then, never lost)
     let (other, local) = crate::ddl::resolve(lake, name).await?;
     let Some(m) = lake.cat.get::<TableMeta>(&table_key(&local)).await?.filter(|_| other.is_none()) else { return Ok(None) };
+    let read_at = lake.visible(); // (before the query is planned: a commit it reads too is refused then, never lost)
     let (reads, _) = crate::rerun::reads(lake, query, &local).await?;
-    Ok(reads.contains(&local).then(|| Rewrite { read_at, was: definition(&local, &m.logical()), anew: true, filled: None }))
+    Ok(reads.contains(&local).then(|| Rewrite { read_at, was: definition(&local, &m.logical()), of: Some(m.itself(&local)), anew: true, filled: None }))
 }
 
 /// What a replace makes in the table's place: a CREATE OR REPLACE TABLE's table, or the table itself made again with
@@ -77,6 +77,10 @@ impl New<'_> {
 pub struct Rewrite {
     pub read_at: u64,
     pub was: String,
+    /// Which table it read, asked before `read_at`: one put in its place since has the same definition, and its rows are in the
+    /// log by the name they were staged under. (None: from a node that didn't say.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<crate::store::Itself>,
     /// A CREATE OR REPLACE TABLE whose query reads the table it replaces: checked alike, and nothing of the old table is taken
     /// over, since the statement says all of the new one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -118,8 +122,8 @@ where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
     let lake = &app.lake;
-    let read_at = lake.visible(); // (the rows checked, and the rows copied: those of this commit)
     let (local, m) = entry_to_rewrite(lake, name, "ADD PRIMARY KEY").await?;
+    let read_at = lake.visible(); // (the rows checked, and the rows copied: those of this commit)
     let name = local.as_str();
     if made_again(&m, job) {
         return Ok(j!({"table": name, "duplicate": true})); // (sent again: a run of it made this table)
@@ -152,7 +156,7 @@ where
     }
     replaceable(lake, name).await?; // (a view, a hidden table, one followed: refused before any row is read)
     Box::pin(keyable(lake, name, key, &crate::table_record::pkey(named, name), read_at)).await?;
-    let rewrite = Rewrite { read_at, was: definition(name, &m), anew: false, filled: None };
+    let rewrite = Rewrite { read_at, was: definition(name, &m), of: Some(m.itself(name)), anew: false, filled: None };
     let mut out = rewritten(run, app, name, New::Rewrite(rewrite_spec(&m, key, named), rewrite), Copied { at: read_at, without: None, in_order: false }, job, armed, by).await?;
     if out["duplicate"] != true {
         out["key"] = j!(key);
@@ -235,8 +239,8 @@ where
             out => return out,
         }
     }
-    let read_at = lake.visible(); // (the rows copied: those of this commit)
     let (_, m) = entry_to_rewrite(lake, name, "ADD COLUMN").await?;
+    let read_at = lake.visible(); // (the rows copied: those of this commit)
     let mut to = m.clone();
     crate::defaults::column_filled(lake, name, &mut to, &f).await?; // (refused here as an empty table's is: its type, its DEFAULT, its place)
     if let (Some(i), Some(stored)) = (identity, to.stored(c).map(str::to_string)) {
@@ -254,7 +258,7 @@ where
     }
     replaceable(lake, name).await?; // (a view, a hidden table, one another format keeps: refused before any row is read)
     let (m, to) = (m.logical(), to.logical()); // (as SQL names them)
-    let rewrite = Rewrite { read_at, was: definition(name, &m), anew: false, filled: Some(f.id.clone()) };
+    let rewrite = Rewrite { read_at, was: definition(name, &m), of: Some(m.itself(name)), anew: false, filled: Some(f.id.clone()) };
     let counts = identity.is_some() || f.default.as_deref().is_some_and(crate::seq::calls);
     let copied = Copied { at: read_at, without: Some(c.to_string()), in_order: counts && m.ids };
     rewritten(run, app, name, New::Rewrite(rewrite_spec(&to, &to.key, &to.key_name), rewrite), copied, job, armed, by).await
@@ -530,7 +534,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     if let Some(r) = rewrite {
         // (after `still`: what was on its way into the table is in, and what comes now waits for this commit)
         let changed = match &old {
-            Some(m) => definition(name, m) != r.was || written_since(lake, name, m, r.read_at).await?,
+            Some(m) => definition(name, m) != r.was || r.of.as_ref().is_some_and(|of| *of != m.itself(name)) || written_since(lake, name, m, r.read_at).await?,
             None => true,
         };
         if changed {

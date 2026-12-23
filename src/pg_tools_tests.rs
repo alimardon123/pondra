@@ -484,16 +484,25 @@ mod tests {
     }
 
     /// A session's temporary table comes before public's of its name, as in Postgres: the lake's is said with its schema where that
-    /// session reads the catalog, in a view's query and by its own name.
+    /// session reads the catalog, in a view's query and by its own name; and a view of the lake's reads the lake's, a table or a
+    /// view, whatever the session has of the name.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_temporary_table_hides_publics_of_its_name() {
         over_the_lake(|app| async move {
             let app = &app;
+            run(app, "CREATE VIEW report AS SELECT count(*) AS n FROM big_orders").await.unwrap();
+            let reported = rows(app, "SELECT n FROM report", &[]).await;
+            assert_ne!(reported, ["0"]);
             crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("its own orders".into())), async {
                 run(app, "CREATE TEMP TABLE orders (id BIGINT)").await.unwrap();
                 for (sql, answer) in [("SELECT pg_get_viewdef('big_orders'::regclass::oid)", &["SELECT id, amount FROM public.orders WHERE amount > 10;"][..]),
                     ("SELECT oid::regclass, pg_table_is_visible(oid) FROM pg_class WHERE relname = 'orders' ORDER BY relnamespace = 2200", &["orders|true", "public.orders|false"][..])] {
                     assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+                }
+                assert_eq!(rows(app, "SELECT n FROM report", &[]).await, reported, "over the lake's orders");
+                run(app, "CREATE TEMP TABLE big_orders (id BIGINT)").await.unwrap();
+                for (sql, answer) in [("SELECT n FROM report", reported.concat()), ("SELECT count(*) FROM big_orders", "0".into()), ("SELECT count(*) FROM orders", "0".into())] {
+                    assert_eq!(rows(app, sql, &[]).await.concat(), answer, "{sql}");
                 }
             })
             .await;
