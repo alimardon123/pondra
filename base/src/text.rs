@@ -1021,9 +1021,10 @@ pub fn is_uuid(s: &str) -> bool {
 
 /// FNV-1a: a hash that is the same in every build and on every machine, so fingerprints, plan ids and folder names
 /// group a lake's rows and files across releases.
-pub fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))
-}
+pub fn fnv(bytes: &[u8]) -> u64 { fnv_of(bytes.iter().copied()) }
+
+/// `fnv` of bytes said one after another, never put together.
+pub fn fnv_of(bytes: impl Iterator<Item = u8>) -> u64 { bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) }
 
 /// The hex digits of `bytes`, two a byte, in lower case.
 pub fn hex(bytes: &[u8]) -> String {

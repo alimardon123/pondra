@@ -5116,7 +5116,7 @@ def schemas():
     A query over a view spreads with the view's tables sliced too; a dropped table's rows never
     come back with a new table of its name; names are checked; Postgres, Flight SQL and the Iceberg
     REST catalog list the schemas."""
-    import psycopg, adbc_driver_flightsql.dbapi as adbc, pyarrow as pa
+    import concurrent.futures, psycopg, adbc_driver_flightsql.dbapi as adbc, pyarrow as pa
     lake, other = new_lake(), new_lake()
     b = Node(other, A.port + 5).start()
     for s in ("CREATE TABLE sales (id BIGINT, amount DOUBLE)", "INSERT INTO sales VALUES (1, 10.0), (2, 20.0)",
@@ -5324,6 +5324,12 @@ def schemas():
     checks["FROM t is SELECT * FROM t (alone, a subquery, a view's); UPDATE on an attached lake, from any node, is its leader's"] = \
         from_first[0] == [{"id": 1, "qty": 100}, {"id": 2, "qty": 200}, {"id": 3, "qty": 300}] and from_first[1] == [{"n": 3}] and from_first[2] == from_first[0] \
         and change.get("updated") == 1 and until(lambda: sql(A.port + 6, "SELECT qty FROM stock WHERE id = 1"), [{"qty": 101}], 15) == [{"qty": 101}]
+    # (each was written from the rows its own node had read, over the other's: invariant 551)
+    with concurrent.futures.ThreadPoolExecutor() as ex:
+        mores = ex.map(lambda i: [_try(lambda: q("UPDATE warehouse.stock SET qty = qty + 1 WHERE id = 3", i)) for _ in range(6)], (0, 2))
+        counted = sum(isinstance(a, dict) and a.get("updated") == 1 for m in mores for a in m)
+    checks["UPDATEs of one row of an attached lake from two nodes at once: every one answered counts"] = \
+        counted >= 6 and until(lambda: sql(A.port + 6, "SELECT qty FROM stock WHERE id = 3"), [{"qty": 300 + counted}], 15) == [{"qty": 300 + counted}]
     # an attached lake's table read as it was (11-03 audit L7: "no table warehouse.stock"), by either name; a view over it
     # read at a time reads it then (V4), and by this lake's version is refused, naming it (0A000), not "no table"
     pasts = [until(lambda i=i, s=s: _try(lambda: q(f"SELECT qty FROM {s} AT (VERSION => {before_change}) WHERE id = 1", i)), [{"qty": 100}], 15)

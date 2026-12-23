@@ -124,22 +124,34 @@ pub trait Written: Send + Sync {
 
 /// A store's error. Its words are the source's: `source` is the store's own, and `Display` its words, after `FENCED`
 /// when a newer writer fenced this one out, so every log line and every check that greps one still finds them. `closed`
-/// is the store saying it was closed (fenced out, or closed under us): a writer that sees it restarts (`store::fatal`).
+/// is the store saying it was closed (fenced out, or closed under us): a writer that sees it restarts (`store::fatal`). `gone`
+/// is a store whose tasks ended with their runtime, unclosed: its node is ending with it, and nothing starts it again.
 #[derive(Debug)]
 pub struct Error {
     closed: bool,
     fenced: bool,
+    gone: bool,
     source: Box<dyn std::error::Error + Send + Sync>,
 }
 
 impl Error {
     pub fn new(closed: bool, source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
-        Error { closed, fenced: false, source: source.into() }
+        Error { closed, fenced: false, gone: false, source: source.into() }
     }
 
     /// A newer writer fenced this one out: it is closed, and says so in `FENCED`'s words.
     pub(crate) fn fenced(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
-        Error { closed: true, fenced: true, source: source.into() }
+        Error { closed: true, fenced: true, gone: false, source: source.into() }
+    }
+
+    /// The runtime the store's tasks ran on ended under it, with no close.
+    pub(crate) fn gone(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Error { closed: false, fenced: false, gone: true, source: source.into() }
+    }
+
+    /// Whether the store's runtime ended under it (`gone`).
+    pub fn is_gone(&self) -> bool {
+        self.gone
     }
 
     /// Whether the store was closed: fenced out by a newer writer, or closed under us.

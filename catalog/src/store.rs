@@ -1326,6 +1326,13 @@ impl TableMeta {
     /// renamed or retyped. A transaction's ALTER notes it of the table it read (`txn::Read`).
     pub fn order_placed(&self) -> u64 { self.placings().last().unwrap_or(PLACED_NONE) }
 
+    /// Would this entry fill an INSERT's rows as `other` did: the values in the same order (`order_placed`), and each column
+    /// left out with the same DEFAULT or the same identity's numbers?
+    pub fn fills_as(&self, other: &TableMeta) -> bool {
+        fn filled(m: &TableMeta) -> impl Iterator<Item = (&str, &Option<String>, &Option<crate::table_record::Identity>)> { m.in_order().map(|c| (c.stored_name(), &c.default, &c.identity)) }
+        filled(self).eq(filled(other))
+    }
+
     /// `placed` of the order's first column, of its first two, and on to all of them (FNV-1a over the stored names, each
     /// ended by a 0).
     fn placings(&self) -> impl Iterator<Item = u64> + '_ {
@@ -1526,6 +1533,20 @@ impl TableMeta {
 
     /// The ids of the rules that keep, leave out or count a row: EXPECT's, then each link's (`Table::rule_ids`).
     pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())) }
+
+    /// What a row must be to be written at all, as one number: the CHECKs' conditions and the columns that are NOT NULL, which
+    /// have no ids of their own (`rule_ids`). 0 with none.
+    pub fn held_to(&self) -> u64 {
+        let given = self.list().columns.iter().filter(|c| c.not_null && !c.dropped).map(|c| c.stored_name());
+        let mut said = self.checks.iter().map(|(_, cond)| cond.as_str()).chain(given).peekable();
+        match said.peek() {
+            None => 0,
+            Some(_) => crate::text::fnv_of(said.flat_map(|s| s.bytes().chain([0]))),
+        }
+    }
+
+    /// The rules a write's rows were checked against, when this entry is the one they were shaped for.
+    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to() } }
 
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
@@ -2948,8 +2969,7 @@ impl Lake {
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             while let Some((handle, id)) = in_bucket.recv().await {
                 if let Err(e) = handle.durable().await {
-                    eprintln!("catalog commit failed: {e}");
-                    lives.restart("a catalog commit failed", &[]);
+                    return unsure("a catalog commit", &e.into(), &*lives);
                 }
                 let Some(lake) = lake.upgrade() else { return };
                 lake.cat.durable.send_replace(id);
@@ -2978,8 +2998,7 @@ impl Lake {
                 tokio::select! {
                     r = handle.durable() => {
                         if let Err(e) = r {
-                            eprintln!("catalog commit failed: {e}");
-                            life.restart("a catalog commit failed", &[]);
+                            return unsure("a catalog commit", &e.into(), &*life);
                         }
                         by = "the bucket";
                         break;
@@ -5848,6 +5867,16 @@ pub(crate) fn fatal(e: kv::Error, life: &dyn crate::lifecycle::Lifecycle) -> any
     e.into()
 }
 
+/// `what` failed, and may have landed all the same: the node starts again, and reads what is there. Not where the store's own
+/// runtime has ended (`kv::Error::gone`): the node ends with it, and this returns, for the task that asks to end too. A test that
+/// ended with a write on its way restarted its process, which then ran every test over.
+pub(crate) fn unsure(what: &str, e: &anyhow::Error, life: &dyn crate::lifecycle::Lifecycle) {
+    eprintln!("{what} failed: {e:#}");
+    if !e.downcast_ref::<kv::Error>().is_some_and(kv::Error::is_gone) {
+        life.restart(&format!("{what} failed"), &[]);
+    }
+}
+
 /// Test hook: `PONDRA_CRASH=after_seg_put:0.05,after_parquet_put:0.2` aborts the process at
 /// that point with that probability, to prove crashes never lose or duplicate rows.
 pub fn maybe_crash(point: &str, node: &crate::node_state::NodeState) {
@@ -6578,6 +6607,19 @@ pub(crate) mod tests {
             std::fs::remove_dir_all(dir)?;
         }
         Ok(())
+    }
+
+    /// A write that failed restarts its node, whether it landed being unknown; but not one that failed as the store's runtime ended
+    /// (`kv::Error::gone`), even where its error was told more since: that restarted a test's process, whose tests all ran again.
+    #[test]
+    fn a_write_whose_store_went_with_its_runtime_restarts_no_one() {
+        let life = crate::lifecycle::Unhosted;
+        let failed = |e: kv::Error| {
+            let e = anyhow::Error::from(e).context("writing the log");
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsure("the sequencer", &e, &life))).is_ok()
+        };
+        assert!(failed(kv::Error::gone("its runtime ended")), "returns");
+        assert!(!failed(kv::Error::new(false, "the bucket didn't answer")), "starts the node again");
     }
 
     /// A folder's store takes the conditional overwrites SlateDB's collector makes (`Local`): an update with the
