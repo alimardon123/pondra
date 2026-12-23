@@ -311,4 +311,5 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 553. **Rows say every check they passed, and a check that says it holds, holds** (`TableMeta::against`, `Part::held`,
    `write::Checked`, `constraints::held_from_now`): EXPECT's and links' ids, and one number for the CHECKs and NOT NULLs. The leader
    refuses rows that passed others (40001). A check is put in the entry first, and the rows there are counted once the flushes before
-   it are in. `cargo test --lib a_part_checked_before_a_check`, `a_check_added_beside_a_load`.
+   it are in; it comes off where they break it or the ALTER is stopped (`constraints::kept_while`).
+   `cargo test --lib a_part_checked_before_a_check`, `a_check_added_beside_a_load`, `a_check_whose_alter_is_stopped`.

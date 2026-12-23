@@ -46,9 +46,11 @@ What a write was worked out from is said with its rows, and what can't be said i
 6. **What was read under the lake's lock holds until its rows are in** (`log::Flush::read`, invariant 558). A loading door (Kafka,
    Flight, HTTP, COPY) waits for no row lock and no gate, so its row could be sequenced after a COMMIT's checks, or after an UPDATE or
    MERGE the leader carries out had read the table, and before the flush, which went over it. The flush says which commit each keyed
-   table was read at, and the sequencer sends it back where a door's rows came in since. The doors' rows for those tables are then
-   held (`Sequencer::hold`, as for a RENAME) while a COMMIT checks its rows once more, or the change is worked out once more, so one
-   more try is enough however fast a door writes. A hold holds up the doors alone: whatever is made under the lake's lock goes through.
+   table was read at, and the sequencer sends it back where a door's rows came in since. The doors' rows for those tables then
+   wait at the sequencer, in the order they came (`Sequencer::pause`), while a COMMIT checks its rows once more, or a change looks
+   whether a row it wrote is one of theirs. Most often none is, and what was worked out goes in as it is; else the change is worked
+   out once more. So one more try is enough however fast a door writes, and a door that loads other keys costs a big UPDATE no
+   second run. A pause holds up the doors alone: whatever is made under the lake's lock goes through.
    This amends ADR-067's departure for the changes a leader carries out; an autocommitted write of up to 10,000 rows, worked out on any
    node and ordered by row locks no door takes, may still go over a row loaded as it ran.
 
@@ -57,8 +59,9 @@ What a write was worked out from is said with its rows, and what can't be said i
 A write that meets no other pays a comparison of two numbers a part, and COMMIT one look at whether the log's first commit is older
 than its read point, both in memory. An UPDATE of over 10,000 rows of a keyed table takes the lake's lock for as long as it takes,
 where it took none: it is slower beside other writers of the lake, and right. Inside a transaction it takes none, as before, and
-COMMIT checks its rows. A COMMIT that a door's rows overtook waits for two more commits of the log, and a change is worked out
-twice; the door's next rows for that table wait meanwhile. Neither pays anything where no door writes its table.
+COMMIT checks its rows. A COMMIT or a change that a door's rows overtook waits for two more commits of the log, and a change whose
+rows they wrote is worked out twice; the door's next rows for that table wait meanwhile, and so do those of other tables that came
+in one flush with them. Neither pays anything where no door writes its table.
 
 ## What an older node does
 
@@ -70,5 +73,11 @@ say nothing of them and are taken as they were.
 
 - Another engine's Iceberg commit without `assert-ref-snapshot-id` is held to the NOT NULLs its node read, not to one added since.
 - `TRUNCATE … RESTART IDENTITY` is two commits: an INSERT between them keeps an id that is given again.
-- An INSERT of over 10,000 rows takes no locks, and two INSERTs of one new key into another database's keyed table can both pass its
-  check: the later row stands, as a door's does.
+- An INSERT of over 10,000 rows takes no locks: two of them with a new key in common, and two INSERTs of one new key into another
+  database's keyed table, can both pass the key check, and the later row stands, as a door's does.
+- A change its leader carries out waits for the lake's lock and for no row's: beside a transaction that holds `SELECT … FOR UPDATE`
+  on a row, it goes first and that COMMIT is refused (40001), where Postgres has the change wait. It doesn't hear `lock_timeout`.
+- `UPDATE … RETURNING` of over 10,000 rows is worked out as in a transaction, with no locks: beside a steady writer of the same rows
+  it is refused (40001) after three tries.
+- A leader that dies between keeping a new CHECK and counting the rows leaves the check in place, though its ALTER was never answered.
+  An ALTER whose asker goes away, or that is stopped, takes it off again.

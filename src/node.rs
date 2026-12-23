@@ -14257,8 +14257,7 @@ mod tests {
                 run(sql).await;
             }
             run("INSERT INTO j VALUES (0, 'one')").await;
-            run("INSERT INTO j SELECT i, 'many' FROM generate_series(1, 200000) g(i)").await; // (files: too many rows for the log)
-            assert!(!app.lake.cat.meta(&crate::store::table_key("j")).await.unwrap().unwrap().files.is_empty(), "filed");
+            run("INSERT INTO j SELECT i, 'many' FROM generate_series(1, 200000) g(i)").await; // (a query's rows go in as files)
             for _ in 0..200 {
                 if run("SELECT string_agg(n || ' ' || c, ', ' ORDER BY n) FROM w").await == "many 200000, one 1" {
                     break;

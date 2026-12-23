@@ -72,6 +72,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 558. **What was read under the lake's lock holds until its rows are in** (`log::Flush::read`, `log::Ack::behind`, `change::Overtaken`,
    ADR-092): a loading door waits for no lock and no gate, so its rows may be sequenced between a COMMIT's checks, or a change's
    reading of a keyed table, and its own flush. The sequencer, which alone knows, sends such a flush back: the doors' rows for its
-   tables are held while a COMMIT's rows are checked again (40001 where a door wrote one) and a change is worked out again, and it goes
-   in next. An autocommitted write of up to `LOCK_MAX` rows isn't held to this (ADR-067's departures).
-   `cargo test --lib a_row_loaded_as_a_commit_is_checked`.
+   tables wait in their order (`Sequencer::pause`) while a COMMIT's rows are checked again (40001 where a door wrote one), or a
+   change's, which is worked out again where a door wrote one, and it goes in next. An autocommitted write of up to `LOCK_MAX` rows
+   isn't held to this (ADR-067's departures). `cargo test --lib a_row_loaded_as_a_commit_is_checked`, `paused_flushes_go_in`.
