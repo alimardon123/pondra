@@ -7,7 +7,8 @@
 //! It is lost, without its session knowing, if the leader restarts, or if the node can't reach the leader for a lease (60 s):
 //! nothing of it is written down. No COMMIT checks it, as one does for a row's, so a transaction that held one when it was
 //! lost still commits. A loop through a session-level lock and a transaction's rows isn't seen (their parties differ):
-//! `lock_timeout` ends such a wait (55P03).
+//! `lock_timeout` ends such a wait (55P03). A COMMIT on another node than the leader tells it that its locks are free without
+//! waiting for its answer, so a `pg_try_advisory_lock` in the same moment may still find one held; a wait only waits it out.
 use crate::locks::Place;
 use crate::store::Lake;
 use crate::temp::Named;
@@ -124,6 +125,7 @@ fn lock_key(k: &str) -> String { format!("{sep}advisory{sep}{k}", sep = crate::t
 struct Advisory {
     lake: Arc<Lake>,
     session: Option<Named>,
+    locked: bool, // for a change under the lake's lock (`views::LOCKED`), which no lock may be waited for behind, and whose session isn't the caller's where a follower sent it
     kind: Kind,
     signature: Signature,
 }
@@ -175,6 +177,10 @@ impl ScalarUDFImpl for Advisory {
 #[async_trait::async_trait]
 impl AsyncScalarUDFImpl for Advisory {
     async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        if self.locked {
+            let why = format!("{} can't be called inside this UPDATE, DELETE or MERGE, which has its lake to itself as it runs: call it in a SELECT of its own first", self.name());
+            return Err(crate::codes::for_datafusion(crate::codes::coded("0A000", why)));
+        }
         let rows = args.number_rows;
         let Some(session) = crate::temp::here().or(self.session.clone()) else {
             if self.kind == Kind::UnlockAll {
@@ -292,13 +298,13 @@ pub fn calls(sql: &str) -> bool {
 
 /// The advisory functions, for a session's context: `Kind`s, each with the arguments it takes.
 pub fn register(ctx: &SessionContext, lake: Arc<Lake>) {
-    let session = crate::temp::here();
+    let (session, locked) = (crate::temp::here(), crate::views::LOCKED.try_with(|l| *l).unwrap_or(false));
     for kind in [Kind::Lock, Kind::TryLock, Kind::Unlock, Kind::UnlockAll, Kind::XactLock, Kind::TryXactLock] {
         let signature = if kind == Kind::UnlockAll {
             Signature::nullary(Volatility::Volatile)
         } else {
             Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Volatile) // (one bigint, or two ints: no count to check by hand)
         };
-        ctx.register_udf(AsyncScalarUDF::new(Arc::new(Advisory { lake: lake.clone(), session: session.clone(), kind, signature })).into_scalar_udf());
+        ctx.register_udf(AsyncScalarUDF::new(Arc::new(Advisory { lake: lake.clone(), session: session.clone(), locked, kind, signature })).into_scalar_udf());
     }
 }

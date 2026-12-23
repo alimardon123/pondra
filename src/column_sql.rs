@@ -436,10 +436,10 @@ mod tests {
     use datafusion::prelude::SessionConfig;
 
     /// The arrow type each expression has in a node's session: FLOAT is a DOUBLE (Postgres's), FLOAT(1) to FLOAT(24) and REAL
-    /// a Float32; a list, a struct and a map keep the same with DOUBLE inside.
+    /// a Float32; a list and a struct keep the same with DOUBLE inside (a map: tests/forms/float_is_double.slt).
     #[tokio::test]
     async fn float_is_a_double_in_a_node_session() {
-        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let ctx = crate::engine::session(SessionConfig::new().set_str("datafusion.sql_parser.dialect", "duckdb"), Arc::new(RuntimeEnv::default()));
         // (each as its type's name, whatever the list or struct around it is called: the other width must not appear)
         let cases = [
             ("1::FLOAT", "Float64"),
@@ -448,7 +448,6 @@ mod tests {
             ("[1]::FLOAT[]", "Float64"),
             ("[1, 2]::FLOAT[2]", "Float64"),
             ("CAST({'a': 1} AS STRUCT(a FLOAT))", "Float64"),
-            ("CAST(MAP {'a': 1} AS MAP(VARCHAR, FLOAT))", "Float64"),
             ("1::REAL", "Float32"),
         ];
         for (expr, want) in cases {

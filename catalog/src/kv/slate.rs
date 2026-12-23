@@ -74,6 +74,9 @@ impl Put {
     /// `id` is on its way: it may land though its answer is lost.
     pub(super) fn trying(&self, id: u64) { self.tried.fetch_max(id, Relaxed); }
 
+    /// Has this writer tried to write `id`? One that it hasn't isn't there, as far as it knows.
+    pub(super) fn tried(&self, id: u64) -> bool { id <= self.tried.load(Relaxed) }
+
     /// `id` is in the bucket (said before SlateDB says the writes in it are durable).
     pub(super) fn landed(&self, id: u64) { self.last.fetch_max(id, Relaxed); }
 
@@ -96,10 +99,10 @@ pub struct Log {
 }
 
 /// Most WAL files `log_after` reads: past this many after a snapshot, a reader opens the store instead.
-pub const LOG_FILES: usize = 32;
+pub const LOG_FILES: usize = 64;
 
 /// How many WAL files `log_after` reads at once.
-const LOG_IN_FLIGHT: usize = 16;
+const LOG_IN_FLIGHT: usize = 32;
 
 /// What the catalog's log changed after WAL file `mark`, in order: each file a flush or a writer's open made, from the file
 /// after `mark` on, read whole (`WholeWal`). None when the log cannot be laid over the snapshot: a file after `mark` is
@@ -127,7 +130,7 @@ pub fn log_after(store: Store, mark: u64) -> BoxFuture<'static, Result<Option<Lo
         if files.iter().enumerate().any(|(i, (id, _))| *id != mark + 1 + i as u64) {
             return Ok(None);
         }
-        // (each file read whole, 16 at once, in order; a zero-byte one is a writer's fence, and is not read)
+        // (each file read whole, `LOG_IN_FLIGHT` at once, in order; a zero-byte one is a writer's fence, and is not read)
         let fetched: Vec<(u64, Bytes)> = futures::stream::iter(files)
             .map(|(id, size)| {
                 let store = store.clone();
@@ -212,10 +215,16 @@ impl Writer {
     /// compactor and garbage collector, started once the node serves, each ticking on the bucket's time of the lake at
     /// `lake` (`At::bucket_us`). `local`: a folder, where each write's WAL is flushed at once.
     pub(crate) async fn open(store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Writer, Error> {
+        Self::open_telling(store, lake, cache_dir, local, node, Arc::new(tokio::sync::watch::Sender::new(0))).await
+    }
+
+    /// `open`, with the newest manifest it writes told to `published` (`Kv::published`). A log writer that opens the store
+    /// whole hands over its own sender, so a receiver it gave out before hears the store's manifests too.
+    pub(crate) async fn open_telling(store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>, published: Arc<tokio::sync::watch::Sender<u64>>) -> Result<Writer, Error> {
         let life = node.life.clone();
         // Poll object storage rarely when idle (that's an idle writer's request bill), but often
         // enough that compaction keeps up with the checkpoints. A one-off writer (a guest that leads) lives for
-        // its statement, and runs the compactor only when it tidies (`App::tidy_one_off`, a CHECKPOINT), and waits
+        // its statement, and runs the compactor only when it tidies (`Catalog::checkpoint_last`, a CHECKPOINT), and waits
         // for it: there each of a compaction's steps (scheduled, picked up by the worker, committed) is looked for
         // every 100 ms, not every 5 s, 5 s and 1 s, so a tidy takes about a second, not 20 (a few dozen more
         // requests, once in 32 writes).
@@ -233,7 +242,7 @@ impl Writer {
         // (a flush's blocks stay out of the cache: everything committed is in the overlay already)
         let flushed = slatedb::BlockCachePolicy::default().with_flush_targets(&[slatedb::CacheTarget::Index, slatedb::CacheTarget::Filters]);
         let (cache, blocks) = caches();
-        let wal = WholeWal::over(store.clone());
+        let wal = WholeWal::over_telling(store.clone(), published);
         let db = Db::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache(cache).with_block_cache_policy(flushed).build().await?;
         wal.publish(db.manifest().id());
         wal.own.on.store(true, std::sync::atomic::Ordering::Release); // (its writes, and its upkeep's, all go through `wal`: `Own`)
@@ -291,11 +300,7 @@ impl Kv for Writer {
         Ok(handle)
     }
 
-    /// (One file at a time: what is written while one is on its way goes in the next, all of it, however often this is asked.)
-    fn hurry(&self) {
-        let db = self.db.clone();
-        self.node.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await; }); // (a node stopped in a process ends it: ADR-061)
-    }
+    fn hurry(&self) { flush_soon(self.db.clone(), &self.node) }
 
     async fn checkpoint(&self) -> Result<(), Error> {
         guarded(self.db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable })).await
@@ -363,6 +368,14 @@ impl crate::ledger::Charged for Writer {
 impl Kv for Reader {
     async fn get(&self, key: &str, _remote: bool) -> Result<Option<Bytes>, Error> {
         Ok(self.r.get(key).await?)
+    }
+
+    async fn logged(&self, key: &str) -> Result<Option<Bytes>, Error> {
+        let store = &self.wal.store;
+        match super::snapshot::opened(store, |mark| log_after(store.clone(), mark)).await {
+            Some(all) => all.get(key, false).await,
+            None => Ok(None),
+        }
     }
 
     async fn scan(&self, range: std::ops::Range<Vec<u8>>, _remote: bool) -> Result<BTreeMap<String, Bytes>, Error> {
@@ -454,11 +467,18 @@ pub(super) struct Staging {
     tasks: tokio::runtime::Handle, // the runtime SlateDB's tasks run on: the one it was opened on (`ended`)
 }
 
+/// Flushes `db`'s WAL now, in a task of the node's (`Kv::hurry`). One file at a time: what is written while one is on its way
+/// goes in the next, all of it, however often this is asked. Its error is dropped: whoever waits for a write hears it there.
+fn flush_soon(db: Db, node: &crate::node_state::NodeState) {
+    node.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await; }); // (a node stopped in a process ends it: ADR-061)
+}
+
 /// The staged database (`Staging`), over `store`, the store that holds its files: the clock as `Writer::open` has it, and
 /// no compactor, collector or cache, as a one-off writer never runs them. Its manifest is polled only hourly: nothing else
-/// writes the catalog while a one-off writer holds the lake.
+/// writes the catalog while a one-off writer holds the lake. Its WAL is written as `Writer`'s is: at
+/// once when someone waits for a write (`Kv::hurry`), and a second after the last where nobody does (`LOG_EVERY`).
 pub(super) async fn staged(store: Store, lake: &str, node: &Arc<crate::node_state::NodeState>) -> Result<Staging, Error> {
-    let settings = Settings { flush_interval: Some(Duration::from_millis(1)), manifest_poll_interval: Duration::from_secs(3600), l0_sst_size_bytes: 64 << 20, l0_max_ssts: 1_000, l0_max_ssts_per_key: 1_000, max_unflushed_bytes: 1 << 30, compactor_options: None, garbage_collector_options: None, ..Default::default() };
+    let settings = Settings { flush_interval: Some(LOG_EVERY), manifest_poll_interval: Duration::from_secs(3600), l0_sst_size_bytes: 64 << 20, l0_max_ssts: 1_000, l0_max_ssts_per_key: 1_000, max_unflushed_bytes: 1 << 30, compactor_options: None, garbage_collector_options: None, ..Default::default() };
     let db = Db::builder("catalog", store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache_disabled().build().await?;
     Ok(Staging { db, tasks: tokio::runtime::Handle::current() })
 }
@@ -468,6 +488,9 @@ impl Staging {
     pub(super) async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<WriteHandle, Error> {
         guarded(self.db.write(batch(puts, deletes))).await
     }
+
+    /// What was written goes to the lake now, without waiting for the caller (`Kv::hurry`): `flush`, in a task of the node's.
+    pub(super) fn hurry(&self, node: &Arc<crate::node_state::NodeState>) { flush_soon(self.db.clone(), node) }
 
     /// Writes the WAL it holds to its store now: everything written so far is in the lake when this returns.
     pub(super) async fn flush(&self) -> Result<(), Error> {
@@ -551,7 +574,7 @@ struct WholeWal {
     put: Put, // the WAL files written through it
     told: Told,
     own: Arc<Own>,
-    published: tokio::sync::watch::Sender<u64>,
+    published: Arc<tokio::sync::watch::Sender<u64>>, // (shared: a log writer keeps its own, and hands it to the store it opens)
 }
 
 /// A follower's reader polls the bucket every `store::FOLLOWER_POLL` for the manifest after its newest, and reads SlateDB's
@@ -707,8 +730,11 @@ const WHOLE_KEPT: usize = 8 << 20; // …those kept, this many bytes at most…
 const WHOLE_FOR: Duration = Duration::from_secs(30); // …each this long: a replay reads a file's parts within a second
 
 impl WholeWal {
-    fn over(store: Store) -> Arc<WholeWal> {
-        Arc::new(WholeWal { store, kept: Mutex::default(), put: Put::default(), told: Told::default(), own: Arc::default(), published: tokio::sync::watch::Sender::new(0) })
+    fn over(store: Store) -> Arc<WholeWal> { Self::over_telling(store, Arc::new(tokio::sync::watch::Sender::new(0))) }
+
+    /// `over`, telling `published` the newest manifest it writes.
+    fn over_telling(store: Store, published: Arc<tokio::sync::watch::Sender<u64>>) -> Arc<WholeWal> {
+        Arc::new(WholeWal { store, kept: Mutex::default(), put: Put::default(), told: Told::default(), own: Arc::default(), published })
     }
 
     /// One of SlateDB's manifests, `…/manifest/<id>.manifest`: its id.

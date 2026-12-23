@@ -655,11 +655,11 @@ const ASKED_AT_ONCE: usize = 32 << 20;
 /// `again`, for a bulk write's rows, which are in `files` of table `name`, whose entry is `m`: each distinct key its enforced
 /// FOREIGN KEYs name is asked of its parent, all in one join while they fit `ASKED_AT_ONCE`. It reads the keys' columns of those
 /// files alone. Each node asks for the files it wrote, as it has written them (`write::write_rows_as`), and the leader once more
-/// where a parent let a key go since. (No file goes into a table that names itself: the key it names is an enforced one, whose
-/// table's rows its leader checks, `constraints::door`.)
+/// where a parent let a key go since. A key of the table's own is not asked here: its parents may be in another node's files, so it
+/// is asked once every share is in (`write::settled`).
 pub(crate) async fn files_met(lake: &Lake, name: &str, m: &Arc<TableMeta>, files: &[DataFile]) -> Result<BTreeMap<String, u64>> {
     let (t, files, ctx, mut found) = (m.rules()?, files.iter().collect::<Vec<_>>(), lake.session(), Expected::default());
-    for l in t.links.iter().filter(|l| l.enforced) {
+    for l in t.links.iter().filter(|l| l.enforced && l.parent != name) {
         let (mut fields, mut columns) = (Vec::<Field>::new(), vec![]);
         for (i, n) in l.columns.iter().enumerate() {
             let stored = &t.column(n).with_context(|| format!("no column {n}"))?.stored; // (the files hold stored names)

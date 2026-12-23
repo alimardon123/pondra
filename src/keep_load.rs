@@ -561,7 +561,7 @@ mod tests {
             })
             .collect();
         // What the writer keeps as it goes (`tier::Encoding`), and its footer.
-        let (mut w, mut seen, mut sketches) = (crate::file_formats::parquet::writer(schema.clone(), &[]).unwrap(), Seen::new(schema.clone()), Sketches::new(&schema));
+        let (mut w, mut seen, mut sketches) = (crate::file_formats::parquet::writer(schema.clone(), &[], &[]).unwrap(), Seen::new(schema.clone()), Sketches::new(&schema));
         for b in &batches {
             seen.add(b).unwrap();
             sketches.add(b);
