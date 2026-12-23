@@ -1986,9 +1986,10 @@ async fn chain<T>(faults: &Faults, f: impl std::future::Future<Output = T>) -> (
 #[tokio::test(start_paused = true)]
 async fn a_cold_open_waits_on_few_bucket_calls_one_after_another() {
     // (the most each may wait on: the chains measured on 11-28, the cold SELECT's on 12-02, from the catalog's snapshot;
-    // a change that shortens one lowers its cap here)
+    // a change that shortens one lowers its cap here. A node that starts late, ADR-105, serves 15 calls sooner than one that
+    // claims its term first, and its reads each wait for one look at the log until it leads)
     // (`PONDRA_SIM_TRIPS=1` shows each chain's calls, each with when it went)
-    const CAPS: [(&str, u128); 4] = [("a cold pondra sql SELECT", 2), ("a node's start", 18), ("its first SELECT", 0), ("its second SELECT", 0)];
+    const CAPS: [(&str, u128); 4] = [("a cold pondra sql SELECT", 2), ("a node's start", 3), ("its first SELECT", 1), ("its second SELECT", 1)];
     for seed in seeds() {
         let c = Cluster::new(seed, 1);
         c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
@@ -2557,10 +2558,10 @@ async fn a_program_that_ends_while_another_leads_leaves_that_ones_term() {
         assert!(ids_of(&asked(&c, 0, "SELECT id FROM t ORDER BY id").await).is_empty(), "seed {seed}: member 0's read\n{}", c.met());
         c.start(1).await.unwrap_or_else(|e| panic!("seed {seed}: member 1's start: {e:#}\n{}", c.met()));
         asked(&c, 1, "CREATE TABLE u (id BIGINT)").await; // (member 1 leads: its claim is the lake's newest term)
-        let term = c.bucket().paths("cluster/term/").await.iter().filter_map(|p| number_of(p)).max().unwrap_or_else(|| panic!("seed {seed}: no term written\n{}", c.met()));
+        let term = c.bucket().paths("lake/cluster/term/").await.iter().filter_map(|p| number_of(p)).max().unwrap_or_else(|| panic!("seed {seed}: no term written\n{}", c.met()));
         c.stop(0);
         c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        let left = c.bucket().sizes("cluster/left/").await;
+        let left = c.bucket().sizes("lake/cluster/left/").await;
         assert!(!left.iter().any(|(p, _)| number_of(p) == Some(term)), "seed {seed}: a `left` mark for member 1's term {term}: {left:?}\n{}", c.met());
         println!("seed {seed}: `left` marks after member 0 ends: {left:?}");
         asked(&c, 1, "INSERT INTO u VALUES (1)").await;
