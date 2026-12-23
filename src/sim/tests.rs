@@ -4397,7 +4397,7 @@ async fn a_key_made_in_a_transaction_while_its_tables_are_written_leaves_no_orph
                 tokio::time::sleep(Duration::from_millis((r % 3) * 5)).await;
                 stands(cluster, seed, (seed + r) as usize % 3, &format!("keyed-round-{r:02}"), &key).await
             };
-            let (made, _, _) = futures::join!(
+            let (made, gone, put) = futures::join!(
                 made,
                 at(1, (seed + r + 1) as usize % 3, format!("DELETE FROM tp{r} WHERE id = 1")),
                 at(2, (seed + r + 2) as usize % 3, format!("INSERT INTO tc{r} VALUES (1)"))
@@ -4407,7 +4407,7 @@ async fn a_key_made_in_a_transaction_while_its_tables_are_written_leaves_no_orph
             }
             kept += 1;
             let orphans = format!("SELECT count(*) AS n FROM tc{r} LEFT ANTI JOIN tp{r} ON tp{r}.id = tc{r}.pid");
-            assert_eq!(c.sql(0, &orphans).await.ok().and_then(|a| rows(&a).first()?["n"].as_i64()), Some(0), "seed {seed}: round {r}\n{}", c.met());
+            assert_eq!(c.sql(0, &orphans).await.ok().and_then(|a| rows(&a).first()?["n"].as_i64()), Some(0), "seed {seed}: round {r}: the DELETE said {gone}, the INSERT {put}\n{}", c.met());
             // (after it: a row with its parent goes in on any member, and a parent named by a row, or a row with none, is refused)
             let (one, other) = (r as usize % 3, (r as usize + 1) % 3);
             for (m, sql, goes_in) in [(one, format!("INSERT INTO tc{r} VALUES (2)"), true), (other, format!("DELETE FROM tp{r} WHERE id = 2"), false), (other, format!("INSERT INTO tc{r} VALUES (3)"), false)] {
