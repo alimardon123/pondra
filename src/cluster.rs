@@ -22,11 +22,12 @@
 use crate::calls::Call;
 use crate::log::now_ms;
 use crate::needs::Need;
+use crate::kv::one_off;
 use crate::members::{self, Members};
 use crate::lifecycle::{Beside, Guest};
 use crate::replica::ReplicaLog;
 use crate::store::{Frame, Lake, Store};
-use crate::terms::{alive, claim, deaf, gone_here, holder, latest, listen, lock_dir, lock_path, mark_alive, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Ear, Holder, Term, LEASE};
+use crate::terms::{alive, claim, claim_beside, deaf, gone_here, holder, latest, listen, lock_dir, lock_path, log_left_at, mark_alive, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Ear, Holder, Term, LEASE};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -172,40 +173,46 @@ impl Cluster {
     /// reads, and a write claims the next term with no address and leads it (invariant 17). `may_lead` false is a store
     /// another node serves (`pondra://`): it is never led, so a write whose holder doesn't answer is an error, not a wait.
     /// A lake on a read-only reach (`write::across`) is refused by `Node::start` before this runs.
-    pub async fn guest(store: &Store, lake: &str, guest: Guest, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<Cluster>> {
+    /// A writer that leads comes with the catalog as it stands, read beside its look at the holder, when it may go on from it
+    /// without opening the store (`kv::one_off::proven`, ADR-094).
+    pub async fn guest(store: &Store, lake: &str, guest: Guest, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> Result<(Arc<Cluster>, Option<one_off::View>)> {
         let writes = guest == Guest::Writes;
         let not_led = || anyhow::anyhow!("the node that serves this store doesn't lead it or answer from here, and a write can't go another way: start it, or read");
         loop {
-            match holder(store, Some(node.at(lake))).await? {
+            let view = async { if writes && may_lead { one_off::view(store).await } else { None } };
+            let (held, view) = futures::join!(holder(store, Some(node.at(lake))), view);
+            match held? {
                 Holder::Led(t) => {
                     let follower = made("", t.clone(), false, false, false, (false, false), node.clone());
                     if (!writes || !crate::env::is_set("PONDRA_NO_DIRECT")) && follower.leader_alive().await {
                         crate::calls::follow(&node, &t.addr, t.n); // (a script's later statement, its leader started again meanwhile: `calls::TERM`)
-                        return Ok(follower);
+                        return Ok((follower, None));
                     }
                     return match (writes, may_lead) {
-                        (false, _) => Ok(made("", t, true, may_lead, false, (false, false), node.clone())),
+                        (false, _) => Ok((made("", t, true, may_lead, false, (false, false), node.clone()), None)),
                         (true, false) => Err(not_led()),
-                        (true, true) => Ok(inboxed(t, may_lead, node.clone())),
+                        (true, true) => Ok((inboxed(t, may_lead, node.clone()), None)),
                     };
                 }
                 // (another one-off writer is recording: a read reads beside it, a write waits for it to finish)
                 Holder::Recording(t) => {
                     if !writes {
-                        return Ok(made("", t, true, may_lead, false, (false, false), node.clone()));
+                        return Ok((made("", t, true, may_lead, false, (false, false), node.clone()), None));
                     }
                     wait_for(store, &t, Some(node.at(lake))).await;
                 }
                 // (nobody alive: a read reads what is there, and a write claims the next term and leads it)
                 Holder::Free(t) => {
                     if !writes {
-                        return Ok(made("", t.unwrap_or(Term { n: 0, addr: String::new(), lock: String::new(), bell: false }), true, may_lead, false, (false, false), node.clone()));
+                        return Ok((made("", t.unwrap_or(Term { n: 0, addr: String::new(), lock: String::new(), bell: false }), true, may_lead, false, (false, false), node.clone()), None));
                     }
                     if !may_lead {
                         return Err(not_led());
                     }
-                    if let Some(term) = claim(store, t.map_or(1, |t| t.n + 1), "", node.at(lake)).await? {
-                        return Ok(made("", term, false, true, false, (false, false), node.clone()));
+                    let before = t.map_or(0, |t| t.n);
+                    if let Some((term, left)) = claim_beside(store, before + 1, "", node.at(lake), log_left_at(store, before)).await? {
+                        let view = one_off::proven(view, left, store).await;
+                        return Ok((made("", term, false, true, false, (false, false), node.clone()), view));
                     }
                     // (someone else claimed it just now: look again)
                 }

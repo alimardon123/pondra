@@ -16,6 +16,15 @@ pub(crate) mod page;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod one_off;
+
+/// A one-off writer's proven view of the catalog (`one_off`). A page has no one-off writer, so there is none to hold.
+#[cfg(not(target_arch = "wasm32"))]
+pub type OneOffView = one_off::View;
+#[cfg(target_arch = "wasm32")]
+pub type OneOffView = std::convert::Infallible;
+
 pub mod remote;
 
 /// The catalog's stores, by name: "slatedb" on a node (`kv::slate`), "log" on a page (`kv::page`). A lake's catalog opens
@@ -49,6 +58,18 @@ fn backend(name: &str) -> Result<Backend, Error> {
 /// The catalog's store as its leader opens it.
 pub(crate) async fn writer(store: crate::store::Store, lake: &str, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<dyn Kv>, Error> {
     (backend(DEFAULT)?.writer)(store, lake.to_string(), cache_dir, local, node).await
+}
+
+/// The catalog's store as a leader opens it: a one-off writer's over the view it proved (`one_off`), any other's whole
+/// (`writer`).
+pub(crate) async fn leader(view: Option<OneOffView>, store: crate::store::Store, lake: &str, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<dyn Kv>, Error> {
+    match view {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(view) => one_off::open(view, store, lake, cache_dir, local, node).await,
+        #[cfg(target_arch = "wasm32")]
+        Some(view) => match view {},
+        None => writer(store, lake, cache_dir, local, node).await,
+    }
 }
 
 /// The catalog's store as a follower or a reader opens it.
@@ -108,6 +129,9 @@ pub trait Kv: crate::ledger::Charged {
     /// None: a store without (a page's catalog is its log, read whole already).
     async fn snapshot(&self, _c: u64, _term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> { Ok(None) }
     async fn close(&self) -> Result<(), Error>;
+    /// A writer: the number of the last file it wrote to its log. Once `close` has returned well, nothing of it comes
+    /// after that file (`terms::step_down` tells the next leader so). None: a store without a log of numbered files.
+    fn log_end(&self) -> Option<u64> { None }
     /// A writer: the number of the newest form of the store it left in the bucket (SlateDB's newest manifest, its own
     /// or its compactor's), which only grows. The leader's stream tells it to its followers (`Frame::Published`), so their
     /// readers ask the bucket only when it moved (`heard`). None: a store with nothing to tell.
