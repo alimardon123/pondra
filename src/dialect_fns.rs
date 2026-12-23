@@ -860,6 +860,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(duck::bit_not()); // pondra_bit_not(x): Postgres's and DuckDB's `~x` (`friendly`)
     ctx.register_udf(duck::like_pattern()); // pondra_like_pattern(p, esc): a column's LIKE pattern with its ESCAPE (`friendly`)
     crate::duck_math::register(ctx);
+    crate::date_bins::register(ctx); // date_bin of any year, in microseconds (`date_bins.rs`)
     crate::letter_case::register(ctx); // upper, lower and initcap: each letter on its own, as Postgres maps it
     ctx.register_udf(crate::div::udf()); // div(y, x): Postgres's whole quotient
     crate::radix::register(ctx); // pondra_whole_text(x): what `radix::WholeTexts` puts under a text's cast to an integer
@@ -886,7 +887,7 @@ mod duck {
     use datafusion::logical_expr::ReturnFieldArgs;
     use std::collections::HashMap;
     use datafusion::arrow::array::IntervalMonthDayNanoArray;
-    use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit, TimestampMicrosecondType};
+    use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Int64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit, TimestampMicrosecondType};
     use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
     use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
     use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -944,6 +945,16 @@ mod duck {
 
     pub(super) fn entropy() -> AggregateUDF { AggregateUDF::from(Entropy(Signature::any(1, Volatility::Immutable))) }
 
+    /// A stamp's microseconds as whole milliseconds, the nearest, a half away from zero: DuckDB's rounding, where a cut
+    /// would take `.999500` to `.999`.
+    fn nearest_ms(us: &ArrayRef) -> Result<ArrayRef> {
+        let ms = us.as_primitive::<Int64Type>().try_unary::<_, Int64Type, _>(|v| match v.checked_add(500 * v.signum()) {
+            Some(r) => Ok(r / 1000),
+            None => exec_err!("epoch_ms of {v} microseconds is out of range"),
+        })?;
+        Ok(Arc::new(ms))
+    }
+
     /// `epoch_ms(moment)`, its milliseconds since 1970 (a BIGINT), and `epoch_ms(n)`, the moment n milliseconds after
     /// (a TIMESTAMP), as DuckDB has both.
     #[derive(Debug, PartialEq, Eq, Hash)]
@@ -967,7 +978,8 @@ mod duck {
                 let [x] = &args.args[..] else { return exec_err!("epoch_ms takes one value") };
                 let ms = |zone| DataType::Timestamp(TimeUnit::Millisecond, zone);
                 match x.data_type() {
-                    DataType::Timestamp(_, zone) => x.cast_to(&ms(zone), None)?.cast_to(&DataType::Int64, None)?.into_array(args.number_rows),
+                    // (a stamp's microseconds, as a cast gives them, then the nearest millisecond: `nearest_ms`)
+                    DataType::Timestamp(_, zone) => nearest_ms(&x.cast_to(&DataType::Timestamp(TimeUnit::Microsecond, zone), None)?.cast_to(&DataType::Int64, None)?.into_array(args.number_rows)?),
                     // (a TIME's and an INTERVAL's milliseconds: `duck_dates::epoch_of`)
                     DataType::Time64(_) | DataType::Interval(_) => crate::duck_dates::epoch_of(x, args.number_rows, 1_000_000),
                     t if moment(&t) => x.cast_to(&ms(None), None)?.cast_to(&DataType::Int64, None)?.into_array(args.number_rows),
@@ -2092,6 +2104,23 @@ mod tests {
         assert_eq!(answer(super::duck::entropy(), DataType::Utf8, none), Some(0.0), "entropy of no value");
         assert_eq!(said("xor(5, 3)").unwrap(), "((5) XOR (3))");
         assert_eq!(said("XOR(-5, 3)").unwrap(), "((-5) XOR (3))");
+    }
+
+    #[tokio::test]
+    async fn epoch_ms_of_a_stamp_rounds_to_the_nearest_millisecond() {
+        // (DuckDB rounds a stamp's microseconds to the nearest millisecond, a half away from zero: 0.5 ms is 1, -0.5 ms is -1,
+        // -1.5 ms is -2; a stamp of 999999 microseconds is the next millisecond, not 999)
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        for (sql, want) in [
+            ("SELECT epoch_ms(TIMESTAMP '1999-12-31 23:59:59.999999')", "946684800000"),
+            ("SELECT epoch_ms(TIMESTAMP '1970-01-01 00:00:00.000500')", "1"),
+            ("SELECT epoch_ms(TIMESTAMP '1970-01-01 00:00:00.000499')", "0"),
+            ("SELECT epoch_ms(TIMESTAMP '1969-12-31 23:59:59.999500')", "-1"),
+            ("SELECT epoch_ms(TIMESTAMP '1969-12-31 23:59:59.998500')", "-2"),
+        ] {
+            let batches = crate::engine::sql(&ctx, sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), want, "{sql}");
+        }
     }
 
     #[tokio::test]

@@ -3,8 +3,9 @@
 //! `md5_number_upper`, `regexp_escape`, `parse_formatted_bytes`; `path_join` and the `parse_path` family; `uuid_extract_version`
 //! and `uuid_extract_timestamp`; `normalized_interval`. And `sqrt` of a negative number: NaN, as DuckDB and Spark answer it, and
 //! as `ln(0)` is -inf and `x / 0.0` inf (Postgres refuses all three; DataFusion refused this one alone).
-use datafusion::arrow::array::{new_empty_array, ArrayRef, AsArray};
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, IntervalMonthDayNano, IntervalUnit, TimeUnit};
+use datafusion::arrow::array::{new_empty_array, ArrayRef, AsArray, Float64Array};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
@@ -40,6 +41,7 @@ pub fn register(ctx: &SessionContext) {
     if let Ok(inner) = ctx.udf("sqrt") {
         ctx.register_udf(ScalarUDF::new_from_impl(Sqrt { inner }));
     }
+    ctx.register_udf(ScalarUDF::new_from_impl(Log { inner: datafusion::functions::math::log() }));
     ctx.register_udf(ScalarUDF::new_from_impl(BitCount(Signature::user_defined(Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(RoundEven(Signature::any(2, Volatility::Immutable))).with_aliases(["roundbankers"]));
     for upper in [false, true] {
@@ -178,6 +180,103 @@ impl ScalarUDFImpl for Whole {
             let out = a.as_primitive::<Decimal128Type>().unary::<_, Decimal128Type>(whole).with_precision_and_scale(p, 0)?;
             Ok(Arc::new(out))
         })
+    }
+}
+
+/// `log(x)` and `log(b, x)`: DataFusion's, with each answer worked out so that a whole power comes out whole (`log(1000)` is 3,
+/// where `ln(x) / ln(b)` gives 2.9999999999999996). Its types, NULLs and simplification are DataFusion's.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Log {
+    inner: Arc<ScalarUDF>,
+}
+
+impl ScalarUDFImpl for Log {
+    fn name(&self) -> &str { self.inner.name() }
+    fn aliases(&self) -> &[String] { self.inner.aliases() }
+    fn signature(&self) -> &Signature { self.inner.signature() }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> { self.inner.coerce_types(types) }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
+    fn is_strict(&self) -> bool { self.inner.is_strict() }
+    fn output_ordering(&self, inputs: &[datafusion::logical_expr::sort_properties::ExprProperties]) -> Result<datafusion::logical_expr::sort_properties::SortProperties> {
+        self.inner.output_ordering(inputs)
+    }
+    fn simplify(&self, args: Vec<datafusion::logical_expr::Expr>, info: &datafusion::logical_expr::simplify::SimplifyContext) -> Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
+        self.inner.simplify(args, info)
+    }
+    fn documentation(&self) -> Option<&datafusion::logical_expr::Documentation> { self.inner.documentation() }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if args.arg_fields.iter().any(|a| a.data_type().is_null()) {
+            return self.inner.invoke_with_args(args);
+        }
+        columnar::answered(args, |args| {
+            let (base, number) = match &args.args[..] {
+                [x] => (None, x),
+                [b, x] => (Some(b), x),
+                _ => return exec_err!("log takes a number, or a base and a number"),
+            };
+            let x = doubles(number, args.number_rows)?;
+            let out: Float64Array = match base {
+                None => x.unary(|x| Base::Ten.log(x)),
+                // (one base is one value: its way is chosen once for the whole column)
+                Some(ColumnarValue::Scalar(b)) => match doubles(&ColumnarValue::Scalar(b.clone()), 1)?.iter().next().flatten() {
+                    Some(b) => {
+                        let way = Base::of(b);
+                        x.unary(|x| way.log(x))
+                    }
+                    None => Float64Array::new_null(x.len()),
+                },
+                Some(b) => {
+                    let b = doubles(b, args.number_rows)?;
+                    x.iter().zip(b.iter()).map(|(x, b)| Some(Base::of(b?).log(x?))).collect()
+                }
+            };
+            Ok(cast(&out, args.return_type())?)
+        })
+    }
+}
+
+/// A value as a column of DOUBLEs, one value a row of the call (a DECIMAL's nearest).
+fn doubles(c: &ColumnarValue, rows: usize) -> Result<Float64Array> {
+    let a = crate::leaves::cast_as(&c.to_array(rows)?, &DataType::Float64, true)?;
+    Ok(a.as_primitive::<Float64Type>().clone())
+}
+
+/// How `log(b, x)` works out for one base: `log10` and `log2` themselves for their bases, and otherwise `x`'s log10 over
+/// `b`'s, with `b`'s own log10 worked out once (`log10_b`).
+#[derive(Clone, Copy)]
+enum Base {
+    Ten,
+    Two,
+    Other { b: f64, log10_b: f64 },
+}
+
+impl Base {
+    fn of(b: f64) -> Base {
+        if b == 10.0 {
+            Base::Ten
+        } else if b == 2.0 {
+            Base::Two
+        } else {
+            Base::Other { b, log10_b: b.log10() }
+        }
+    }
+
+    /// The logarithm of `x` to this base. A whole power comes out whole: a power's own rounding is a few units in its last
+    /// place, so a ratio that close to a whole number is that whole number.
+    fn log(self, x: f64) -> f64 {
+        match self {
+            Base::Ten => x.log10(),
+            Base::Two => x.log2(),
+            Base::Other { b, log10_b } => {
+                let r = x.log10() / log10_b;
+                let whole = r.round();
+                if (r - whole).abs() < 1e-9 && whole.abs() < 1100.0 && (b.powi(whole as i32) - x).abs() <= whole.abs() * f64::EPSILON * x {
+                    whole
+                } else {
+                    r
+                }
+            }
+        }
     }
 }
 
@@ -785,6 +884,34 @@ mod tests {
         // (DuckDB refuses a NULL places, and one that isn't a constant)
         assert!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), CAST(NULL AS INTEGER))").await.is_err());
         assert!(row("SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), n) FROM (VALUES (1)) v(n)").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn log_is_whole_for_a_whole_power() {
+        // (DuckDB and Postgres: log(1000) is 3, log(10, 1000) 3, log(3, 243) 5, log(1e15) 15; DataFusion's ln ratio gave 2.99…)
+        assert_eq!(row("SELECT log(1000) = 3, log(10, 1000) = 3, log(3, 243) = 5, log(1e15::float8) = 15, floor(log(1000)) = 3, log(5, 125) = 3, log(7, 343) = 3, log(0.5, 8) = -3, log(2, 1024) = 10, log(0.1) = -1, log(0.001) = -3").await.unwrap(), ok(&["true"; 11]));
+        assert_eq!(row("SELECT log(3, power(3, 7)) = 7, log(5, 17763568394002504646778106689453125::numeric(38,0)) = 49, log(CAST(1000.00 AS DECIMAL(10,2))) = 3").await.unwrap(), ok(&["true", "true", "true"]));
+        assert!(row("SELECT abs(log(2, 10) - 3.321928094887362) < 1e-15").await.unwrap()[0] == "true");
+        // (a REAL stays a REAL; 0 is -inf, a negative number NaN, NULL gives NULL)
+        assert_eq!(row("SELECT arrow_typeof(log(CAST(1000 AS REAL))), log(CAST(1000 AS REAL)) = 3").await.unwrap(), ok(&["Float32", "true"]));
+        assert_eq!(row("SELECT log(0) = CAST('-Infinity' AS DOUBLE), isnan(log(-1)), log(CAST(NULL AS DOUBLE)) IS NULL").await.unwrap(), ok(&["true", "true", "true"]));
+        // (a column of bases: one base a value, each base its own way)
+        assert_eq!(row("SELECT count(*) FILTER (WHERE log(b, x) = 5), count(log(b, x)) FROM (VALUES (3.0, 243.0), (5.0, 3125.0), (CAST(NULL AS DOUBLE), 243.0), (10.0, 1000.0)) t(b, x)").await.unwrap(), ok(&["2", "3"]));
+    }
+
+    #[test]
+    fn log_of_every_whole_power_is_that_power() {
+        // (a base's whole powers, as DOUBLEs below 1e38, come back as their power)
+        for b in 3..=50 {
+            let base = super::Base::of(b as f64);
+            for p in 0..=120 {
+                let x = (b as f64).powi(p);
+                if x >= 1e38 {
+                    break;
+                }
+                assert_eq!(base.log(x), p as f64, "log({b}, {x})");
+            }
+        }
     }
 
     #[tokio::test]

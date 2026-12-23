@@ -203,3 +203,14 @@ SELECT width_bucket(1, 2, 2, 5)
 
 statement error 22003
 SELECT width_bucket(11, 0, 10, 2147483647)
+
+# log: a whole power comes out whole (DuckDB and Postgres: 3, 3, 5, 15), and a base's power is found back
+query TTTTT
+SELECT log(1000) = 3, log(10, 1000) = 3, log(3, 243) = 5, log(1e15::float8) = 15, floor(log(1000)) = 3
+----
+true true true true true
+
+query TTT
+SELECT log(5, 125) = 3, log(0.5, 8) = -3, log(3, power(3, 7)) = 7
+----
+true true true

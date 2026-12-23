@@ -150,6 +150,7 @@ dialect_fns engine
 duck_dates engine
 duck_structs engine
 duck_math engine
+date_bins engine
 duck_aggs engine
 duck_lists engine
 duck_list_aggs engine
