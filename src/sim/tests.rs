@@ -2404,11 +2404,8 @@ async fn three_nodes_that_start_at_once_over_a_lake_left_whole_each_write_once()
             started.unwrap_or_else(|e| panic!("seed {seed}: member {m} start: {e:#}\n{}", c.met()));
         }
         for round in 0..2i64 {
-            let _ = tokio::join!(
-                asked(&c, 0, &format!("INSERT INTO t VALUES ({})", round * 3 + 1)),
-                asked(&c, 1, &format!("INSERT INTO t VALUES ({})", round * 3 + 2)),
-                asked(&c, 2, &format!("INSERT INTO t VALUES ({})", round * 3 + 3)),
-            );
+            let [one, two, three] = [1, 2, 3].map(|n| format!("INSERT INTO t VALUES ({})", round * 3 + n));
+            let _ = tokio::join!(asked(&c, 0, &one), asked(&c, 1, &two), asked(&c, 2, &three));
         }
         let want: Vec<i64> = (1..=6).collect();
         for m in 0..3 {

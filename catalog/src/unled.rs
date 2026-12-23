@@ -149,10 +149,8 @@ impl Unled {
     /// The number of the log's last file this writer sent, once every file it sent has landed.
     async fn landed(&self) -> u64 {
         let mut files = self.files.subscribe();
-        match files.wait_for(|&(sent, landed)| sent == landed).await {
-            Ok(f) => f.1,
-            Err(_) => self.last,
-        }
+        let landed = files.wait_for(|&(sent, landed)| sent == landed).await.map(|f| f.1);
+        landed.unwrap_or(self.last)
     }
 
     /// `statement` run, and once it has taken `LONG`, the next term claimed beside it, with a file of its own in the log.
