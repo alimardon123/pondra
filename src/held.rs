@@ -7,7 +7,7 @@
 //! or a function reads, which stay views).
 //! `LeanExec` is the other operator here: a sort's output of strings holds only its own rows' strings (`LeanSorts`), and so
 //! does a join's whose rows another join gathers (`LeanBuilds`).
-use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
@@ -63,16 +63,9 @@ pub struct HeldInExec {
     whole: bool,
 }
 
-/// The bytes a batch's rows hold in a window: their own slices (a slice of a bigger batch counts its own rows),
-/// the strings their views point to past 12 bytes (a view's slice size leaves those out), and the window's own
-/// columns for them.
-fn bytes(b: &RecordBatch, extra: usize) -> usize {
-    b.columns().iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or_else(|_| c.get_array_memory_size()) + match c.data_type() {
-        DataType::Utf8View => c.as_string_view().total_buffer_bytes_used(),
-        DataType::BinaryView => c.as_binary_view().total_buffer_bytes_used(),
-        _ => 0,
-    }).sum::<usize>() + b.num_rows() * extra
-}
+/// The bytes a batch's rows hold in a window: their own (a slice of a bigger batch counts its own rows: `answer::size`),
+/// and the window's own columns for them.
+fn bytes(b: &RecordBatch, extra: usize) -> usize { crate::answer::size(b) + b.num_rows() * extra }
 
 /// Lets go of the bytes of the oldest batches whose rows have come out: `rows` rows of them, in order.
 fn release(h: &mut Held, mut rows: usize) {
@@ -749,7 +742,7 @@ passing!(HeldValuesInExec, |ctx| ctx.session_config().get_extension::<QueryConte
 mod tests {
     use super::*;
     use anyhow::Result as AnyResult;
-    use datafusion::arrow::array::{ArrayRef, Int64Array, StringViewArray};
+    use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, StringViewArray};
     use datafusion::arrow::compute::cast;
     use datafusion::arrow::datatypes::{Field, Int64Type, Schema};
     use datafusion::datasource::MemTable;
@@ -844,12 +837,13 @@ mod tests {
         Ok(())
     }
 
-    /// Nothing after it moves a window: `few_groups::FewGroups` and `one_report::OneReport` each wrap a step where it is.
+    /// Nothing after it moves a window: `few_groups::FewGroups` and `one_report::OneReport` each wrap a step where it is, and
+    /// `nans::NanBounds` marks a scan's filter.
     #[test]
     fn the_window_rule_is_the_last_physical_rule() {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
-        assert_eq!(names[at + 1..], ["few_groups", "one_report"], "{names:?}");
+        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "one_report"], "{names:?}");
         assert!(["lean_sorts", "lean_builds"].iter().all(|r| names.iter().any(|n| n == r)), "{names:?}");
     }
 

@@ -101,7 +101,10 @@ pub fn params(args: &[String]) -> Result<serde_json::Map<String, serde_json::Val
             Some((n, v)) => (n.to_string(), v.to_string()),
             None => (name.to_string(), it.next().ok_or_else(|| anyhow::anyhow!("--{name} needs a value"))?.clone()),
         };
-        let v = serde_json::from_str::<serde_json::Value>(&value).ok().filter(|v| v.is_number() || v.is_boolean()).unwrap_or(serde_json::Value::String(value));
+        let v = match serde_json::from_str::<serde_json::Value>(&value) {
+            Ok(mut v) if v.is_number() || v.is_boolean() => { crate::routines::keep_digits(&mut v, &value); v }
+            _ => serde_json::Value::String(value),
+        };
         out.insert(name.replace('-', "_"), v);
     }
     Ok(out)

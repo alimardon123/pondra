@@ -19,7 +19,7 @@
 //! Bytes are `BINARY` columns: `byte_length`, `sha256`, `md5`, `encode(…, 'base64')`, `decode`
 //! and `substr` (`engine.rs`: DataFusion's own takes only text) work on them.
 use crate::lake_files::{self, under_files, Filed};
-use crate::store::{Changed, Lake};
+use crate::store::{missing, Changed, Lake};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::{MemTable, Session, TableFunctionImpl, TableProvider};
@@ -87,7 +87,9 @@ impl TableProvider for Files {
 
     async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> Result<Arc<dyn ExecutionPlan>> {
         let (mut paths, mut sizes, mut written) = (vec![], vec![], vec![]);
-        let mut list = self.lake.store.list(Some(&object_store::path::Path::from(self.prefix.as_str())));
+        let (now, before) = (crate::store::file_place(&self.prefix), object_store::path::Path::from(self.prefix.as_str()));
+        let old = if now == before { futures::stream::empty().boxed() } else { self.lake.store.list(Some(&before)) }; // (put before 12-22)
+        let mut list = self.lake.store.list(Some(&now)).chain(old);
         while let Some(o) = list.next().await {
             let o = o.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
             if [VERSIONS, APPLIES, DELETED].iter().any(|d| o.location.as_ref().starts_with(d) && !self.prefix.starts_with(d)) {
@@ -107,7 +109,7 @@ impl TableProvider for Files {
     }
 }
 
-/// `file_read(path)`: an object's bytes (null if it isn't there).
+/// `file_read(path)`: an object's bytes (null if it isn't there, or is over `BIGGEST`).
 #[derive(Debug)]
 struct FileRead {
     lake: std::sync::Weak<Lake>, // (as `Listing`)
@@ -144,8 +146,11 @@ impl AsyncScalarUDFImpl for FileRead {
                 return anyhow::Ok(None);
             }
             let path = under_files(paths.value(i))?; // (a path the workspace keeps is refused, not read as a missing file)
-            let bytes = lake.object(&path).await.ok();
-            anyhow::Ok(bytes.filter(|b| b.len() <= BIGGEST))
+            match lake.object(&path).await {
+                Ok(bytes) => Ok(Some(bytes).filter(|b| b.len() <= BIGGEST)),
+                Err(e) if missing(&e) => Ok(None),
+                Err(e) => Err(e.context(format!("file_read: {path}"))), // (a bucket that fails is no file that isn't there: 12-22)
+            }
         };
         let bytes: Vec<_> = futures::stream::iter((0..paths.len()).map(read)).buffered(FETCHES).try_collect().await.map_err(refusal)?;
         let mut out = BinaryBuilder::new();
@@ -158,9 +163,9 @@ impl AsyncScalarUDFImpl for FileRead {
 
 // ---------------------------------------------------------------- the four `/files` requests (ADR-061's contract)
 
-/// The name the store keeps `path` under (`object_store`'s `Path`: empty segments go, `.` and `..` are escaped). The
+/// The name the store keeps `path` under (`store::file_place`: empty segments go, `.` and `..` are escaped). The
 /// checks below decide on it, so `files//.versions/x` is `files/.versions/x`.
-fn stored_name(path: &str) -> String { String::from(object_store::path::Path::from(path)) }
+fn stored_name(path: &str) -> String { String::from(crate::store::file_place(path)) }
 
 /// Refuses a path a door may not write, restore or remove: a file's versions, each apply's files and deleted files'
 /// notes are kept by Pondra (`keep`, `apply::keep_files`, `note_deleted`). Case-blind, as a disk that ignores case
@@ -233,7 +238,7 @@ pub async fn get(lake: &Lake, path: &str, q: &std::collections::HashMap<String, 
     };
     let (body, tag) = match found {
         Ok(found) => found,
-        Err(e) if e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. })) => {
+        Err(e) if missing(&e) => {
             return Ok(Filed::text(404, lake_files::not_found(&path)));
         }
         Err(e) => return Err(e),
@@ -273,7 +278,7 @@ pub async fn remove(lake: &Lake, path: &str, by: &str) -> anyhow::Result<Filed> 
             crate::file_uses::removed(lake, &path).await;
             Ok(Filed::json(serde_json::json!({"removed": path})))
         }
-        Err(e) if e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. })) => {
+        Err(e) if missing(&e) => {
             Ok(Filed::text(404, lake_files::not_found(&path)))
         }
         Err(e) => Err(e),
@@ -472,8 +477,7 @@ pub async fn deleted(lake: &Lake) -> anyhow::Result<Vec<Deleted>> {
         let file = format!("files/{path}");
         let (there, note) = futures::join!(lake.version(&file), async { lake.store.get(&at).await?.bytes().await });
         // (gone only where the store says so: a request that failed says nothing, and a file's versions go by this)
-        let gone = |e: &anyhow::Error| e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. }));
-        if !there.as_ref().is_err_and(gone) {
+        if !there.as_ref().is_err_and(missing) {
             return None;
         }
         let note: Deletion = match note.map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
@@ -572,6 +576,33 @@ mod tests {
         keep(lake, &at, &bytes, "tester").await.unwrap();
     }
 
+    /// `file_read` of a file that isn't there is NULL; of one its store can't read, the statement's error: a `CREATE TABLE … AS`
+    /// over a bucket that failed once kept the NULLs (12-22).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_its_store_cannot_read_is_an_error_and_no_null() {
+        let dir = std::env::temp_dir().join(format!("pondra-unread-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        std::fs::write(dir.join("files/a.txt"), "one").unwrap();
+        std::os::unix::fs::symlink("loop", dir.join("files/loop")).unwrap(); // (a link to itself: there, and no one can open it)
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let read = |path: &'static str| {
+            let lake = lake.clone();
+            async move {
+                let sql = format!("SELECT file_read(p) IS NULL AS gone FROM (VALUES ('{path}')) AS v(p)");
+                let ctx = crate::query::session_for(&lake, &sql, "", None, &crate::rights::Scope::everything()).await?;
+                let rows = crate::engine::sql(&ctx, &sql).await?.collect().await?;
+                anyhow::Ok(rows[0].column(0).as_boolean().value(0))
+            }
+        };
+        assert!(!read("a.txt").await.unwrap());
+        assert!(read("none.txt").await.unwrap());
+        assert!(read("a.txt/b").await.unwrap());
+        assert!(format!("{:#}", read("loop").await.unwrap_err()).contains("files/loop"));
+        lake.cat.close().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_deleted_file_is_listed_until_undrop_file_brings_its_newest_version_back() {
         let lake = Lake::open(&format!("memory://undrop-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
@@ -628,5 +659,27 @@ mod tests {
         assert!(deleted(&lake).await.unwrap().is_empty() && noted().await == 0, "no note is left");
         assert!(kept("files/notes/a.txt").await.is_empty(), "nor a version of it");
         assert_eq!(kept("files/b.txt").await, ["later"], "one saved since is its next life's");
+    }
+
+    #[tokio::test]
+    async fn a_file_keeps_its_name_and_one_under_its_old_spelling_is_found() {
+        use object_store::ObjectStoreExt;
+        let lake = Lake::open(&format!("memory://names-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        lake.put("files/odd/é.csv", bytes::Bytes::from_static(b"1")).await.unwrap();
+        lake.put("files/odd/a%20b.csv", bytes::Bytes::from_static(b"2")).await.unwrap();
+        let mut names: Vec<String> = lake.store.list(Some(&object_store::path::Path::from("files"))).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+        names.sort();
+        assert_eq!(names, ["files/odd/a%20b.csv", "files/odd/é.csv"], "a name is kept as it was put, a letter and a `%` alike");
+        assert_eq!(get(&lake, "odd/é.csv", &Default::default()).await.unwrap().status, 200);
+
+        // (a file put before 12-22: escaped in the store, found by its name, and not put again under it)
+        lake.store.put(&object_store::path::Path::from("files/old é.csv"), bytes::Bytes::from_static(b"3").into()).await.unwrap();
+        assert_eq!(get(&lake, "old é.csv", &Default::default()).await.unwrap().status, 200);
+        assert!(lake.put("files/old é.csv", bytes::Bytes::from_static(b"4")).await.is_err(), "a PUT of that name is refused: it is there");
+        assert_eq!(remove(&lake, "old é.csv", "").await.unwrap().status, 200);
+        assert_eq!(get(&lake, "old é.csv", &Default::default()).await.unwrap().status, 404);
+
+        assert_eq!(stored_name("files//.versions/x"), "files/.versions/x");
+        assert_eq!(stored_name("files/a#b"), "files/a%23b");
     }
 }
