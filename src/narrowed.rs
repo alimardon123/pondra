@@ -13,8 +13,8 @@
 //! - A timestamp's time of day starts again each day. DataFusion reads any cast of one time to another as keeping the order,
 //!   so a file whose timestamps went from 22:00 to 01:00 of the next day was skipped for `ts::time > '23:00'`, and rows in
 //!   the order of a timestamp were taken for sorted by its time.
-use pondra_base::columnar::answered;
 use crate::file_numbers::units;
+use pondra_base::columnar::answered;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Float32Type, Float64Type};
@@ -53,7 +53,7 @@ const TENS: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
 /// nearest to (it is right where both the digits and the power of ten they are divided by are exact, and, for a REAL, their
 /// quotient's second rounding has no tie to miss), and a float to a decimal always (Arrow multiplies it in DOUBLEs).
 pub(crate) fn misses(from: &DataType, to: &DataType) -> bool {
-    if matches!(from, DataType::Float16 | DataType::Float32 | DataType::Float64) {
+    if from.is_floating() {
         return to.is_decimal();
     }
     let (DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) | DataType::Decimal256(p, s)) = from else { return false };
@@ -63,6 +63,10 @@ pub(crate) fn misses(from: &DataType, to: &DataType) -> bool {
         _ => false,
     }
 }
+
+/// A column of a type Arrow's cast to `to` `misses`, as `to`: a float's text at the decimal's scale (`decimals`), or the float
+/// nearest to a decimal (`nearest`).
+pub(crate) fn told(c: &ArrayRef, to: &DataType) -> Result<ArrayRef> { if to.is_decimal() { decimals(c, to) } else { nearest(c, to) } }
 
 /// The DOUBLE nearest to `digits` at scale `s`: one division where both are exact, else as the text is read.
 fn double(digits: i128, s: i8) -> f64 {
@@ -76,7 +80,7 @@ fn double(digits: i128, s: i8) -> f64 {
 fn read<F: std::str::FromStr<Err = std::num::ParseFloatError>>(digits: impl std::fmt::Display, s: i8) -> F { format!("{digits}e{}", -i32::from(s)).parse().expect("digits and an exponent") }
 
 /// A column of decimals as the floats nearest to them (`to`: DOUBLE or REAL).
-pub(crate) fn nearest(c: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
+fn nearest(c: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
     let real = *to == DataType::Float32;
     if let DataType::Decimal256(_, s) = *c.data_type() {
         let c = c.as_primitive::<Decimal256Type>();
@@ -97,17 +101,20 @@ fn scale(t: &DataType) -> Option<i8> {
 }
 
 /// A DOUBLE or a REAL, the floats a decimal is read from: what each holds, and how its quotients round.
-trait Float: Copy + PartialEq + std::fmt::LowerExp + std::str::FromStr<Err = std::num::ParseFloatError> {
+trait Float: Copy + PartialEq + std::fmt::LowerExp {
     /// The float as a DOUBLE (exact for a REAL).
     fn wide(self) -> f64;
     /// `d` over ten to the `k`, rounded as this float is: the float the decimal of `d` at `k` places is.
     fn over(d: f64, k: usize) -> Self;
     /// Whether this is a number (not NaN, not an infinity).
     fn finite(self) -> bool;
-    /// How close the quick way may come to a tie, as a share of the value.
+    /// How far a value may be from the number its text shows once it is multiplied, as a share of it (a little over the two
+    /// roundings, half a unit in the last place each).
     const EPS: f64;
-    /// Past this many digits the second way stops: a DOUBLE or a REAL holds no more of them exactly.
+    /// Digits below this, over ten to at most this many places, are divided exactly rounded: both are exact, and a REAL's
+    /// quotient rounds twice (as a DOUBLE, then as a REAL) without a tie to miss.
     const LIMIT: f64;
+    const PLACES: usize;
 }
 
 impl Float for f64 {
@@ -116,6 +123,7 @@ impl Float for f64 {
     fn finite(self) -> bool { self.is_finite() }
     const EPS: f64 = 5e-16;
     const LIMIT: f64 = 1e15;
+    const PLACES: usize = 22;
 }
 
 impl Float for f32 {
@@ -124,6 +132,7 @@ impl Float for f32 {
     fn finite(self) -> bool { self.is_finite() }
     const EPS: f64 = 1.3e-7;
     const LIMIT: f64 = 16_777_216.0;
+    const PLACES: usize = 10;
 }
 
 /// The decimal of `v` at scale `s`, half away from zero, by one of two quick ways to the float's own text. None where neither
@@ -137,7 +146,7 @@ fn at_scale<F: Float>(v: F, s: i8) -> Option<i128> {
         return Some(y.round() as i128);
     }
     // (the second: the first number of places k whose digits, divided back, are the float; those digits are the text's)
-    for k in 0..=s {
+    for k in 0..=s.min(F::PLACES) {
         let d = (x * TENS[k]).round();
         if d.abs() >= F::LIMIT {
             break;
@@ -151,7 +160,7 @@ fn at_scale<F: Float>(v: F, s: i8) -> Option<i128> {
 
 /// A Float32 or Float64 column (a Float16 goes through a Float32) as the decimal type `to`: each value the decimal its text shows
 /// at the scale, half away from zero (`at_scale`, else the text). NULL where a value isn't a number or doesn't fit.
-pub(crate) fn decimals(c: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
+fn decimals(c: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
     Ok(match (c.data_type(), to) {
         (DataType::Float16, _) => return decimals(&cast(c, &DataType::Float32)?, to),
         (DataType::Float32, DataType::Decimal32(p, s)) => column::<Float32Type, Decimal32Type>(c, *p, *s)?,
@@ -268,7 +277,7 @@ fn daily(from: &DataType, to: &DataType) -> bool { matches!((from, to), (DataTyp
 pub(crate) fn may_round(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, expr, .. }) | Expr::TryCast(TryCast { field, expr, .. })
         if matches!(field.data_type(), DataType::Float32 | DataType::Float64 | DataType::Time32(_) | DataType::Time64(_))
-            || field.data_type().is_decimal() && (!matches!(expr.as_ref(), Expr::Literal(..)) || matches!(expr.as_ref(), Expr::Literal(v, _) if matches!(v.data_type(), DataType::Float32 | DataType::Float64))))
+            || field.data_type().is_decimal() && !matches!(expr.as_ref(), Expr::Literal(v, _) if !v.data_type().is_floating()))
 }
 
 /// A cast of a decimal to one of fewer decimals, or to a float Arrow may miss, or of a float to a decimal, or of a timestamp to a

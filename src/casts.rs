@@ -88,33 +88,25 @@ pub fn truncated(c: &ArrayRef) -> Result<ArrayRef> {
 
 /// A column as type `t`, or the refusal of the first value that won't go (never a quiet NULL), with Postgres's words
 /// and SQLSTATE (`refused`). A value with a fraction going into an integer type is rounded first, as every other cast
-/// into an integer rounds it (`whole`, invariant 293); a float going into a decimal is its text's (`decimal_of`); the rest is
-/// Arrow's cast with `safe` off. Rows written into tables, setval's value, COPY's text and a constant folded at planning all
-/// come this way.
+/// into an integer rounds it (`whole`, invariant 293); a float going into a decimal is what its text shows and a decimal going into
+/// a float the one nearest to it (`narrowed::told`); the rest is Arrow's cast with `safe` off. Rows written into tables, setval's
+/// value, COPY's text and a constant folded at planning all come this way.
 pub fn into(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
     if c.data_type() == t {
         return Ok(c.clone());
     }
-    if t.is_decimal() && crate::narrowed::misses(c.data_type(), t) {
-        return decimal_of(c, t);
+    if crate::narrowed::misses(c.data_type(), t) {
+        let out = crate::narrowed::told(c, t)?;
+        if out.null_count() > c.null_count() {
+            let c = if *c.data_type() == DataType::Float16 { cast(c, &DataType::Float32)? } else { c.clone() }; // (its NaN is found as a REAL's)
+            return Err(refused(&c, t, ArrowError::CastError(format!("Cannot cast to {t}"))));
+        }
+        in_range(c, &out)?;
+        return Ok(out);
     }
     let c = if t.is_integer() && fractional(c.data_type()) { whole(c)? } else { c.clone() };
     let out = cast_with_options(&c, t, &CastOptions { safe: false, ..Default::default() }).map_err(|e| refused(&c, t, e))?;
     in_range(&c, &out)?;
-    Ok(out)
-}
-
-/// A float column as the decimal of type `t` (`narrowed::decimals`), or the refusal of the first value that won't go: a NULL the
-/// float didn't have is never a quiet answer. Both a cast (`cast_as`) and a write (`into`) take this one step.
-pub(crate) fn decimal_of(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
-    let out = crate::narrowed::decimals(c, t)?;
-    if out.null_count() > c.null_count() {
-        let source = match c.data_type() {
-            DataType::Float16 => cast(c, &DataType::Float32)?, // (a REAL's NaN is found as a REAL's)
-            _ => c.clone(),
-        };
-        return Err(refused(&source, t, ArrowError::CastError(format!("Cannot cast to {t}"))));
-    }
     Ok(out)
 }
 

@@ -86,11 +86,7 @@ pub fn cast_as(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
         t if is_text(from) && is_bytes(t) => bytes(c, lenient)?,
         t if is_text(from) && own(t).is_some() => return own(t).map_or_else(|| Ok(c.clone()), |t| crate::column_sql::into(t, c, lenient).map_err(crate::codes::for_datafusion)),
         t if is_text(from) && spelling(t).is_some() => spelling(t).map_or_else(|| Ok(c.clone()), |s| s.texts(c, lenient))?,
-        t if t.is_decimal() && crate::narrowed::misses(from, t) => return if lenient { crate::narrowed::decimals(c, t) } else { crate::casts::decimal_of(c, t) },
-        t if crate::narrowed::misses(from, t) => {
-            let near = crate::narrowed::nearest(c, t)?;
-            return if lenient { Ok(near) } else { crate::casts::in_range(c, &near).map(|()| near) };
-        }
+        t if lenient && crate::narrowed::misses(from, t) => return crate::narrowed::told(c, t), // (else `into` below does it)
         t if is_text(t) && crate::casts::own_text(from) => crate::casts::texts(c)?,
         _ => parts(c, to, lenient)?,
     };
