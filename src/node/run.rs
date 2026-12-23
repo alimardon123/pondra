@@ -1463,6 +1463,27 @@ mod tests {
         wire.close();
     }
 
+    /// The same text parsed again, prepared under no name, answers its table's columns as they are now, and is refused once the
+    /// table is gone: only its tree is the last one's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_text_parsed_again_sees_its_table_now() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE w (a INT)").await;
+        let (sql, int4) = ("SELECT * FROM w", "int4".to_string());
+        for _ in 0..2 {
+            assert_eq!(wire.described("", sql, &[]).await.1, [int4.clone()]);
+        }
+        wire.sql("ALTER TABLE w ADD COLUMN z INT").await;
+        assert_eq!(wire.described("", sql, &[]).await.1, [int4.clone(), int4.clone()]);
+        wire.sql("DROP TABLE w").await;
+        let said = wire.ask(&[parse("", sql, &[]), ('D', b"S\0".to_vec()), SYNC]).await;
+        assert!(line(&said).contains("E 42P01"), "{}", line(&said));
+        wire.sql("CREATE TABLE w (a BIGINT)").await;
+        assert_eq!(wire.described("", sql, &[]).await.1, ["int8"]);
+        wire.close();
+    }
+
     /// A WITH that writes, described and run many times, plans no more a run than one whose client asked for no Describe: whether
     /// it answers the columns told is asked of its answer.
     #[cfg(unix)]

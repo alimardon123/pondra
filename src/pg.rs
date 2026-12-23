@@ -2788,9 +2788,20 @@ enum Columns {
 }
 
 impl Prepared {
-    fn new(sql: String) -> Self {
-        let found = Arc::<Found>::default();
-        Prepared { sql, context: found.context.clone(), found, translated: false }
+    fn new(sql: String) -> Self { Self::read_in(Default::default(), sql) }
+
+    fn read_in(context: Arc<crate::context::Context>, sql: String) -> Self {
+        Prepared { sql, found: Arc::new(Found { context: context.clone(), ..Default::default() }), translated: false, context }
+    }
+
+    /// It, where `last` was the statement its Parse takes the place of. A driver that prepares nothing sends a Parse for each run,
+    /// and the same text again finds the tokens and the tree the last one was read as (`Context::beside`): they are the text's.
+    /// What its names stand for (its types, its columns, whether they are there) is found afresh.
+    fn after(self, last: &Prepared) -> Self {
+        match self.sql == last.sql {
+            true => Self::read_in(crate::context::Context::beside(&last.found.context), self.sql),
+            false => self,
+        }
     }
 
     /// It, as a portal Bind made of it runs it: in a context of its own, inside its statement's (`context`).
@@ -3168,6 +3179,9 @@ impl ExtendedQueryHandler for Backend {
         message.query = read;
         let kept = match StoredStatement::parse(client, &message, self.query_parser()).await? {
             Some(mut stmt) => {
+                if let Some(Entry::Value(last)) = client.portal_store().get_statement(&name) {
+                    stmt.statement = stmt.statement.after(&last.statement);
+                }
                 stmt.statement.translated = translated;
                 crate::pg_values::types(&mut stmt.parameter_types, &message.type_oids); // (pgvector's `vector` too)
                 let looked = Box::pin(self.analysed(&self.user_of(client), &stmt)).await;
@@ -4063,6 +4077,26 @@ mod tests {
             assert!(portal.context.holds() >= bound.len(), "its bound text, its portal's");
         }
         assert_eq!(statement.found.context.holds(), own, "its statement keeps its own text alone");
+    }
+
+    /// A Parse of the text its client parsed last finds that one's tree, however many come one after another, and nothing else of
+    /// it; another text finds nothing.
+    #[tokio::test]
+    async fn a_text_parsed_again_is_read_once() {
+        let sql = "SELECT a FROM t WHERE a = $1";
+        let read = |s: &Prepared, sql: &'static str| crate::context::carried(s.found.context.clone(), async move { crate::context::already(sql).is_some() });
+        let mut last = Prepared::new(sql.into());
+        crate::context::carried(last.found.context.clone(), async { crate::parsed::read(sql).unwrap() }).await;
+        last.keep(Columns::None);
+        for _ in 0..3 {
+            let again = Prepared::new(sql.into()).after(&last);
+            assert!(read(&again, sql).await, "its tree, read by the first");
+            assert!(!again.answers_none(), "its columns are found afresh");
+            assert_eq!(again.found.context.holds(), 0, "one context holds the text, and none is held for another run");
+            last = again;
+        }
+        let other = Prepared::new("SELECT b FROM t".into()).after(&last);
+        assert!(!read(&other, sql).await);
     }
 
     /// A text that reads its literals (a COPY's query) gets each value by its place, written as the run writes one
