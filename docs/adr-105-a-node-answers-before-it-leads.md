@@ -1,6 +1,6 @@
 # ADR-105: A node answers before it leads
 
-**Date:** 2026-12-23 · **Status:** accepted; written, not yet measured ·
+**Date:** 2026-12-23 · **Status:** accepted, built and measured ·
 **Builds on:** ADR-096 (every leader starts on the log), ADR-098 (a one-off write takes no term), invariant 17 (terms and marks).
 
 ## Context
@@ -31,3 +31,14 @@ Anything else claims as it starts: a killed leader, an older release's `left`, a
 A program that opens a lake, reads and ends writes nothing to the bucket. One that writes one row writes one file. A server claims beside its first answers, not before them. In its first five seconds a health check waits for point 4's HEAD as any request does: about one round trip to the bucket.
 
 Not covered: a lake in a folder on disk, where a claim costs no round trip, and what ADR-098 doesn't cover.
+
+## Numbers
+
+12-23, one machine, a simulated bucket (197 ms a write, 100 ms a read), medians of three; before is ADR-098 without this.
+
+| First answer, nobody leading | before | after |
+|---|---|---|
+| The library, a read | 1.05 s, 21 requests | 0.51 s, 13 requests |
+| The library, a one-row INSERT | 1.06 s, 22 requests | 0.53 s, 13 requests |
+| A server, a read | 1.02 s, 24 requests | 0.51 s, 15 requests |
+| A server, a one-row INSERT | 1.10 s, 26 requests | 0.61 s, 17 requests |
