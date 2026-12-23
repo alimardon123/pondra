@@ -22,6 +22,18 @@ SELECT id, qty FROM read_csv('orders.csv', header => true) ORDER BY id
 1 2
 2 5
 
+# (a file two of the names say is read for each, on every form: on one node a CSV's rows came once, and spread twice)
+query II
+SELECT id, count(*) FROM read_csv(['orders.csv', './orders.csv'], header => true) GROUP BY id ORDER BY id
+----
+1 2
+2 2
+
+query I
+SELECT count(*) FROM read_csv(['*.csv', 'orders.csv'], header => true)
+----
+4
+
 put events.json
 {"k": "a", "n": 1}
 {"k": "b", "n": 2}
@@ -30,6 +42,14 @@ query TI
 SELECT k, n FROM 'events.json' ORDER BY k
 ----
 a 1
+b 2
+
+query TI
+SELECT k, n FROM read_json(['events.json', 'events.json']) ORDER BY k
+----
+a 1
+a 1
+b 2
 b 2
 
 query TI
@@ -51,6 +71,13 @@ SELECT year, sum(amount) FROM 'sales/**/*.csv' GROUP BY year ORDER BY year
 ----
 2024 4
 2025 9
+
+# (a pattern goes by its own words, as in DuckDB: so do its columns in an unnamed column's name)
+query TI
+SELECT "sales/**/*.csv".item, sum("sales/**/*.csv".amount) FROM 'sales/**/*.csv' GROUP BY 1 ORDER BY 1
+----
+pie 10
+tea 3
 
 query T
 SELECT arrow_typeof(year) FROM read_csv('sales/**/*.csv', hive_types => {'year': 'INT'}) LIMIT 1

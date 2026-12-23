@@ -24,7 +24,7 @@
 //! range, and keeps a FILTER where `checked` can't reach it. In the projection under it they refuse (22003), as a
 //! query's own columns do: `sum(x) FILTER (WHERE x * 2 > 10) OVER ()`.
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{Column, Result};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{Aggregate, Projection, Sort, Window};
@@ -138,13 +138,13 @@ impl AnalyzerRule for Lifted {
 fn lifts(plan: &LogicalPlan) -> Result<bool> {
     let (exprs, scalar_only) = match plan {
         LogicalPlan::Aggregate(a) if !a.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_))) => (a.group_expr.iter().chain(&a.aggr_expr).collect::<Vec<_>>(), true),
-        LogicalPlan::Window(w) if w.window_expr.iter().any(|e| e.exists(|e| Ok(matches!(e, Expr::WindowFunction(f) if reckoned(f)))).unwrap_or(false)) => return Ok(true),
+        LogicalPlan::Window(w) if w.window_expr.iter().any(|e| crate::optimize::any_in(e, &mut |e| matches!(e, Expr::WindowFunction(f) if reckoned(f)))) => return Ok(true),
         LogicalPlan::Window(w) => (w.window_expr.iter().collect(), false),
         LogicalPlan::Sort(s) => (s.expr.iter().map(|o| &o.expr).collect(), false),
         _ => return Ok(false),
     };
     for e in exprs {
-        if e.exists(|e| Ok(correlated(e, scalar_only)))? {
+        if crate::optimize::any_in(e, &mut |e| correlated(e, scalar_only)) {
             return Ok(true);
         }
     }
@@ -165,8 +165,7 @@ fn correlated(e: &Expr, scalar_only: bool) -> bool {
 /// minus sign), which `checked` can't check in the window: `Lifted` works them out under it.
 fn reckoned(f: &WindowFunction) -> bool {
     let arithmetic = |e: &Expr| {
-        e.exists(|e| Ok(matches!(e, Expr::Negative(_)) || matches!(e, Expr::BinaryExpr(b) if matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide | Operator::Modulo))))
-            .unwrap_or(false)
+        crate::optimize::any_in(e, &mut |e| matches!(e, Expr::Negative(_)) || matches!(e, Expr::BinaryExpr(b) if matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide | Operator::Modulo)))
     };
     matches!(f.fun, WindowFunctionDefinition::AggregateUDF(_)) && f.params.filter.as_deref().is_some_and(|w| arithmetic(w) || f.params.args.iter().any(arithmetic))
 }

@@ -81,8 +81,39 @@ pub fn all() -> impl Iterator<Item = &'static ColumnType> { crate::registry::get
 /// The column type `name` names (a column record's `held`, a mark), if one does.
 pub fn named(name: &str) -> Option<&'static ColumnType> { all().find(|t| t.name == name) }
 
-/// The column type a field is marked with (`mark`), if any.
-pub fn of(field: &Field) -> Option<&'static ColumnType> { field.metadata().get(MARK).and_then(|n| named(n)) }
+/// The column type a field is of, if any: the one it is marked with (`mark`), or the one its storage says (`own`).
+pub fn of(field: &Field) -> Option<&'static ColumnType> { field.metadata().get(MARK).and_then(|n| named(n)).or_else(|| own(field.data_type())) }
+
+/// The column type that a value held as `t` is of, whatever its field says: INET, whose 17 bytes no other type has. So an
+/// address is one in a list, a struct or a map, and out of a function that keeps no mark: `max(ip)`, `array_agg(ip)`.
+pub fn own(t: &DataType) -> Option<&'static ColumnType> { matches!(t, DataType::FixedSizeBinary(crate::type_names::INET_BYTES)).then_some(&INET) }
+
+/// `field` marked (`mark`) as the type its storage says (`own`), where it has no mark.
+pub fn marked(field: &Field) -> Option<Field> { own(field.data_type()).filter(|_| field.metadata().get(MARK).is_none()).map(|t| mark(field.clone(), t)) }
+
+/// The columns of a file that isn't Pondra's, each of 17 fixed bytes that no mark says are an address (`own`) as the bytea it is.
+pub fn outside(schema: SchemaRef) -> SchemaRef {
+    fn as_read(f: &Field) -> bool {
+        f.metadata().get(MARK).is_none()
+            && match f.data_type() {
+                DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::Map(f, _) => as_read(f),
+                DataType::Struct(fields) => fields.iter().any(|f| as_read(f)),
+                t => own(t).is_some(),
+            }
+    }
+    let bytes = |t: &DataType| own(t).map(|_| DataType::Binary);
+    if !schema.fields().iter().any(|f| as_read(f)) {
+        return schema;
+    }
+    let fields = schema.fields().iter().map(|f| match as_read(f) {
+        true => Arc::new(f.as_ref().clone().with_data_type(crate::nested::retyped(f.data_type(), &bytes))),
+        false => f.clone(),
+    });
+    Arc::new(Schema::new_with_metadata(fields.collect::<Vec<_>>(), schema.metadata().clone()))
+}
+
+/// Whether `t` is a type `own` names, or holds one at any depth.
+pub fn holds_own(t: &DataType) -> bool { crate::nested::holds(t, &|t| own(t).is_some()) }
 
 /// What a column of the type `held` names keeps in its files, where that isn't its text (INET's FixedSizeBinary(17)): None
 /// for a type held as text (uuid, json, varchar(n)) and for a name that is no type's.
@@ -102,9 +133,25 @@ pub fn held_in(fields: &datafusion::arrow::datatypes::Fields) -> impl Iterator<I
     fields.iter().filter_map(|f| of(f).filter(|t| t.parse.is_some()).map(|t| (f.name().clone(), t.name.to_string())))
 }
 
-/// How a column of `field` shows as text, where it is marked with a type whose storage isn't text (`show`): what a text
-/// answer asks (`answer::Shown`).
-pub fn show_of(field: &Field) -> Option<fn(&ArrayRef) -> anyhow::Result<ArrayRef>> { of(field)?.show }
+/// How a column of `field` shows in a text answer (`answer::Shown`), where that isn't as it is: a type's own text where its
+/// storage isn't text (`show`), and a list, a struct or a map that holds addresses with each of them as its text (`shown`).
+pub fn show_of(field: &Field) -> Option<fn(&ArrayRef) -> anyhow::Result<ArrayRef>> {
+    match of(field) {
+        Some(t) => t.show,
+        None => (field.data_type().is_nested() && holds_own(field.data_type())).then_some(shown),
+    }
+}
+
+/// `a` with each value inside it of a type `own` names as its text.
+fn shown(a: &ArrayRef) -> anyhow::Result<ArrayRef> {
+    fn each(a: &ArrayRef, to: &DataType) -> datafusion::common::Result<ArrayRef> {
+        match own(a.data_type()).and_then(|t| t.show) {
+            Some(show) => show(a).map_err(crate::codes::for_datafusion),
+            None => crate::nested::rebuilt(a, to, &each),
+        }
+    }
+    Ok(each(a, &crate::nested::retyped(a.data_type(), &|t| own(t).map(|_| DataType::Utf8)))?)
+}
 
 /// `schema` with each column whose type `held` names (by the column's name) and whose storage isn't text marked as one
 /// (`mark`), so a write's rows are read into it from text (`parsed`, in `fit`); the same schema when it has none.

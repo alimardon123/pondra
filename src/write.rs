@@ -844,6 +844,30 @@ fn printed(text: String) -> String {
     text
 }
 
+/// What Postgres's `UPDATE t … FROM` and `DELETE FROM t … USING` read beside their table, as the one relation a MERGE reads:
+/// several are joined as FROM joins them (`a, b`: each row of one with each of the other), in one relation's parentheses. SQL
+/// Server's form, whose FROM lists the table that changes too (`UPDATE o SET … FROM orders AS o JOIN …`), is refused by name.
+fn beside(target: &ast::TableFactor, from: &[ast::TableWithJoins], verb: &str) -> std::result::Result<ast::TableFactor, Stmt> {
+    let relations = || from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
+    if let ast::TableFactor::Table { name, alias: None, .. } = target {
+        let changed = relations().find_map(|r| match r {
+            ast::TableFactor::Table { name: table, alias: Some(a), .. } if object(name) == ident(&a.name) && object(table) != object(name) => Some(table),
+            _ => None,
+        });
+        if let Some(table) = changed {
+            return Err(Stmt::Refused("0A000", format!("{verb} {name} … {table} AS {name} is SQL Server's: write {verb} {}{table} AS {name}, and only the other tables after {}", if verb == "DELETE" { "FROM " } else { "" }, if verb == "DELETE" { "USING" } else { "SET … FROM" })));
+        }
+    }
+    let nested = |t: ast::TableWithJoins| match t.joins.is_empty() {
+        true => t.relation,
+        false => ast::TableFactor::NestedJoin { table_with_joins: Box::new(t), alias: None },
+    };
+    let Some((first, rest)) = from.split_first() else { return Err(Stmt::Invalid(format!("{verb}: and which table does it read?"))) };
+    let mut all = first.clone();
+    all.joins.extend(rest.iter().map(|t| ast::Join { relation: nested(t.clone()), global: false, join_operator: ast::JoinOperator::CrossJoin(ast::JoinConstraint::None) }));
+    Ok(nested(all))
+}
+
 /// A write statement, or None for a query.
 pub fn parse(sql: &str) -> Option<Stmt> {
     use datafusion::sql::sqlparser::parser::Parser;
@@ -966,11 +990,6 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     if let Err(e) = crate::rules::said::set_apart(&mut parsed).and_then(|()| crate::rules::said::unread(&parsed)) {
         return Some(Stmt::of_error(&e, format!("{e:#}")));
     }
-    // Postgres's UPDATE … FROM and DELETE … USING read one more relation: a table or a subquery.
-    let one = |f: &[ast::TableWithJoins], what: &str| match f {
-        [t] if t.joins.is_empty() => Ok(t.relation.clone()),
-        _ => Err(Stmt::Refused("0A000", format!("{what} takes one table or subquery: join several in a subquery, (SELECT … FROM a JOIN b ON …) AS s"))),
-    };
     // (the statement's print, which only an upsert's change, an UPDATE … FROM's and a DELETE … USING's carry (`Merge::sql`, the
     // leader's text), and RETURNING's refusal names: a plain INSERT's or UPDATE's isn't printed for nothing, its VALUES and all.
     // `text::sql`: as the leader's parse reads it back, a value's `''` and `\'` too)
@@ -1037,7 +1056,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Statement::Update(u) if u.from.is_some() => {
             let (Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)), true) = (&u.from, u.table.joins.is_empty()) else { return None };
             let set = u.assignments.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
-            match one(f, "UPDATE … FROM") {
+            match beside(&u.table.relation, f, "UPDATE") {
                 Ok(src) => Stmt::Merge(Box::new(crate::change::merge_from(&u.table.relation, &src, u.selection.as_ref(), &format!("UPDATE SET {set}"), false, printed(text))?)),
                 Err(e) => e,
             }
@@ -1106,7 +1125,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Statement::Delete(d) => {
             let (ast::FromTable::WithFromKeyword(t) | ast::FromTable::WithoutKeyword(t)) = &d.from;
             match &d.using {
-                Some(using) => match one(using, "DELETE … USING") {
+                Some(using) => match beside(&t.first()?.relation, using, "DELETE") {
                     Ok(src) => Stmt::Merge(Box::new(crate::change::merge_from(&t.first()?.relation, &src, d.selection.as_ref(), "DELETE", true, printed(text))?)),
                     Err(e) => e,
                 },
@@ -1245,7 +1264,25 @@ async fn declared_of(columns: &[ast::ColumnDef]) -> Result<Vec<datafusion::arrow
 pub async fn declared(cols: &str) -> Result<Vec<datafusion::arrow::datatypes::FieldRef>> {
     let state = crate::engine::typed(datafusion::prelude::SessionConfig::new()).build(); // (TIMESTAMPTZ in UTC, DuckDB's MAP(K, V) as a query's cast reads it)
     let ctx = crate::set::apply(SessionContext::new_with_state(state)).await?; // (the session's dialect: DuckDB's STRUCT(a INT), …)
-    crate::ext_names::declared(ctx, cols).await
+    crate::ext_names::declared(ctx, &spelled_columns(cols)?).await
+}
+
+/// Declared columns in CREATE TABLE's spellings, written again as the reader takes them: each type as `sql_type` gives it and,
+/// where that leaves it as it was, as `friendly::spelled` reads it (`UBIGINT`, `NUMBER(10,2)`, `DATETIME`; a bare TIMESTAMP stays
+/// as written). The name and the options (`NOT NULL`) are as parsed. Text that is not exactly one column list goes on as it is.
+/// Only the outer type is read: `STRUCT(x UBIGINT)` and `UBIGINT[]` are refused as before.
+fn spelled_columns(cols: &str) -> Result<String> {
+    let Ok(stmts) = crate::parsed::read(&format!("CREATE TABLE t ({cols})")) else { return Ok(cols.to_string()) };
+    let [Statement::CreateTable(c)] = &stmts[..] else { return Ok(cols.to_string()) };
+    let mut out = vec![];
+    for col in &c.columns {
+        let written = crate::text::print(&col.data_type);
+        let ty = sql_type(&col.data_type);
+        let ty = if ty == written { crate::friendly::spelled(&ty)? } else { ty };
+        let options: String = col.options.iter().map(|o| format!(" {o}")).collect(); // (COLLATE is one of the options)
+        out.push(format!("{} {ty}{options}", col.name));
+    }
+    Ok(out.join(", "))
 }
 
 /// The `sql_types` of a table made from `sql`, whose columns are `names`: the query's output columns in its order, as
@@ -1463,7 +1500,10 @@ impl<'a> Takes<'a> {
 /// rather than cast wrongly at its first INSERT (12-13), by CREATE … USING (`kept_first`) and ALTER … SET USING (`ddl::given_refused`,
 /// 12-14 audit M2) alike.
 pub(crate) fn column_not_taken(meta: &TableMeta) -> Option<String> {
-    let held = meta.live().find_map(|(s, _, _)| meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some()))?;
+    let held = meta.live().find_map(|(s, _, t)| match meta.held_of(s).filter(|h| crate::column_types::stored(h).is_some()) {
+        Some(held) => Some(held.to_string()),
+        None => crate::answer::dtype(t).ok().filter(crate::column_types::holds_own).map(|t| crate::type_names::name(&t)), // (INET[])
+    })?;
     Some(format!("a column of type {} isn't taken on it yet", held.to_uppercase()))
 }
 
@@ -4259,6 +4299,7 @@ pub enum Request {
     Change(ChangeBody), // an UPDATE, DELETE or MERGE the leader carries out (`change.rs`)
     Iceberg(Vec<crate::adopt::Commit>), // another engine's commit (ADR-028), or its transaction over several tables
     Pointer(Vec<crate::adopt::Pointer>), // own tables' metadata pointers moved (I9d; several: a REST transaction's): checked and committed by the leader
+    Whole(String), // a table's whole version asked for by a door that hands its files to other engines: its changed rows purged first (`tier::whole`)
     Txn(crate::txn::Commit),              // a transaction's writes, one commit (ADR-036 §5)
 }
 
@@ -4274,6 +4315,7 @@ impl Request {
             Request::Change(c) => ("/cluster/change".into(), c.body()?),
             Request::Iceberg(c) => ("/cluster/iceberg".into(), serde_json::to_vec(c)?),
             Request::Pointer(p) => ("/cluster/pointer".into(), serde_json::to_vec(p)?),
+            Request::Whole(t) => ("/cluster/whole".into(), serde_json::to_vec(t)?),
             Request::Txn(c) => {
                 let sent = serde_json::to_value(c)?;
                 (if crate::txn::Commit::kept(&sent) { "/cluster/txn/kept" } else { "/cluster/txn" }.into(), serde_json::to_vec(&sent)?)
@@ -4291,6 +4333,7 @@ impl Request {
             Request::Change(..) => ("change".into(), self.http()?.1),
             Request::Iceberg(_) => ("iceberg".into(), self.http()?.1),
             Request::Pointer(_) => ("pointer".into(), self.http()?.1),
+            Request::Whole(_) => ("whole".into(), self.http()?.1),
             Request::Txn(_) => {
                 let (route, body) = self.http()?;
                 (if route.ends_with("/kept") { "txn-kept" } else { "txn" }.into(), body)
@@ -4304,6 +4347,7 @@ impl Request {
             "flush" => Request::Flush(body),
             "iceberg" => Request::Iceberg(serde_json::from_slice(&body)?),
             "pointer" => Request::Pointer(serde_json::from_slice(&body)?),
+            "whole" => Request::Whole(serde_json::from_slice(&body)?),
             "ddl" => Request::Ddl(serde_json::from_slice(&body)?, None),
             "ddl-once" => {
                 let (job, d): (String, crate::ddl::Ddl) = serde_json::from_slice(&body)?;
@@ -4331,7 +4375,7 @@ impl Request {
             Request::Ddl(d, job) => job.clone().filter(|_| once_mark(job.as_deref(), d).is_some()),
             Request::Txn(c) => return c.producer(),
             Request::Flush(b) => return decode_flush(b.clone()).ok().and_then(|f| f.producer()).unwrap_or_default(),
-            Request::Table(..) | Request::Iceberg(_) | Request::Pointer(_) => None,
+            Request::Table(..) | Request::Iceberg(_) | Request::Pointer(_) | Request::Whole(_) => None,
         };
         job.map_or_else(|| "txn:".into(), |job| format!("sql:{job}"))
     }
@@ -4382,6 +4426,10 @@ async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::Lake
         Request::Pointer(p) => {
             let _guard = lock.lock().await;
             record_pointer(lake, seq, p).await
+        }
+        Request::Whole(table) => {
+            let _guard = lock.lock().await;
+            Ok(serde_json::to_value(crate::tier::whole(lake, &table, &[String::new()], "", 60_000).await?)?) // (as `Iceberg`: --retain-secs' default; the entry, or null for no table)
         }
     }
 }
@@ -5201,6 +5249,19 @@ mod section {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A TIMESTAMP declared through `declared` is what `ext_names::declared` gives it (CREATE TABLE's spelling is no change to it);
+    /// NOT NULL stays not null, and UBIGINT is read as CREATE TABLE reads it.
+    #[tokio::test]
+    async fn declared_columns_take_create_table_s_spellings() -> Result<()> {
+        let ctx = crate::set::apply(SessionContext::new_with_state(crate::engine::typed(datafusion::prelude::SessionConfig::new()).build())).await?;
+        let want = crate::ext_names::declared(ctx, "\"t\" TIMESTAMP").await?;
+        assert_eq!(declared("\"t\" TIMESTAMP").await?, want);
+        let not_null = declared("\"a\" BIGINT NOT NULL").await?;
+        assert!(!not_null[0].is_nullable(), "NOT NULL stays");
+        assert!(declared("\"a\" UBIGINT").await.is_ok(), "UBIGINT is read as CREATE TABLE reads it");
+        Ok(())
+    }
 
     /// A request names who made its rows only once it has one (W1): a change's body is the three parts a leader from before
     /// reads, with a fourth when it names its author, which that leader refuses whole (so `to_leader` gates it). A file's

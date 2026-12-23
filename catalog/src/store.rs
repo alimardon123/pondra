@@ -42,6 +42,10 @@ pub fn file_place(path: &str) -> Path {
     plain.then(|| Path::parse(path).ok()).flatten().unwrap_or_else(|| Path::from(path)) // (an empty, `.` or `..` part, a control character: `parse` refuses it, `from` drops or escapes it, as before)
 }
 
+/// The two places a user's file may be kept under: where `file_place` puts it, and as an escaped name (`Path::from`), which
+/// names put before 12-22 are kept under. `Lake::user_file` looks under them, and so does the lake's listing (`ext.rs`).
+pub fn spellings(path: &str) -> (Path, Path) { (file_place(path), Path::from(path)) }
+
 pub use crate::store_wire::lake_file;
 
 fn version_of(m: &object_store::ObjectMeta) -> String {
@@ -1074,6 +1078,11 @@ pub struct TableMeta {
     /// The moments another engine's commit made, each with that engine's own id for the version (ADR-028).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named: Vec<crate::stamps::Name>,
+    /// The first commit since whose files hold rows that a change took out and no purge has yet (`tier::purge`): every
+    /// version from it on, until the purge, is none the table ever was, and no other engine is told of it (`stamps::stamp`).
+    /// 0: this write's own. None: its files are whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torn: Option<u64>,
     /// The rules made from this parse, once (`rules`): never in the catalog, and a clone starts without them.
     #[serde(skip)]
     pub rules: crate::memo::Memo<crate::table_record::Table>,
@@ -3469,7 +3478,7 @@ impl Lake {
     /// Where a user's file is: under its name, or, when it was put before 12-22 and holds such a letter, under its escaped one. A
     /// plain name has one spelling, and asks the store nothing.
     async fn user_file(&self, path: &str) -> Path {
-        let (now, before) = (file_place(path), Path::from(path));
+        let (now, before) = spellings(path);
         if now == before || self.store.head(&now).await.is_ok() || self.store.head(&before).await.is_err() {
             return now;
         }

@@ -1218,6 +1218,8 @@ class _Reader:
         args.update({known[k]: v for k, v in o.items() if known[k]})
         if self.fmt == "csv":
             args.setdefault("header", False)  # (Spark's: a CSV file's first line is a row)
+        if self.fmt == "json" and self._schema is not None:
+            args["union_by_name"] = True  # (a key the schema doesn't name is left out, as Spark does, wherever it first comes)
         fn = {"parquet": "read_parquet", "csv": "read_csv", "json": "read_json"}[self.fmt]
         where = _literal(paths[0]) if len(paths) == 1 else "[" + ", ".join(_literal(p) for p in paths) + "]"
         given = "".join(f", {k} => {_literal(v)}" for k, v in args.items())
@@ -2146,7 +2148,7 @@ class DataFrame:
 
     def toArrow(self):
         self._gather()
-        return self._shown().collect()
+        return _client._shown(self._shown().collect())  # (Spark has no type for an address: its text)
 
     def _shown(self):
         """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time

@@ -16,7 +16,6 @@ use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt3
 use datafusion::arrow::compute::{concat_batches, filter_record_batch, lexsort_to_indices, take_record_batch, SortColumn, SortOptions};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::row::{RowConverter, Rows, SortField};
-use datafusion::common::tree_node::TreeNode;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, LogicalPlan, Operator};
 use std::collections::HashSet;
@@ -114,8 +113,8 @@ impl Top {
             true => (None, added),
             false => {
                 let keys = RowConverter::new(self.by.iter().map(|c| Ok(SortField::new(schema.field_with_name(c)?.data_type().clone()))).collect::<Result<Vec<_>>>()?)?;
-                // (-0.0 as 0.0, the one key the view's query makes them: `zeros_in::zeroed`)
-                let at = |b: &RecordBatch| -> Result<Rows> { Ok(keys.convert_columns(&self.by.iter().map(|c| Ok(crate::zeros_in::zeroed(b.column(schema.index_of(c)?)))).collect::<Result<Vec<ArrayRef>>>()?)?) };
+                // (one key as the view's query makes them, -0.0 as 0.0: `order_keys::one_spelling`)
+                let at = |b: &RecordBatch| -> Result<Rows> { Ok(keys.convert_columns(&self.by.iter().map(|c| Ok(crate::order_keys::one_spelling(b.column(schema.index_of(c)?))?)).collect::<Result<Vec<ArrayRef>>>()?)?) };
                 let (k, a) = (at(&kept)?, at(&added)?);
                 let held: HashSet<&[u8]> = (0..kept.num_rows()).map(|i| k.row(i).data()).collect();
                 let old: BooleanArray = (0..added.num_rows()).map(|i| Some(held.contains(a.row(i).data()))).collect();
@@ -134,7 +133,7 @@ impl Top {
     /// first row as `rows` has them (`rows` put them newest first).
     fn first(&self, schema: &SchemaRef, rows: &RecordBatch) -> Result<RecordBatch> {
         // (the key and order columns with -0.0 as 0.0, as the query sorts them (`pondra_zero_key`): the rows taken keep theirs)
-        let col = |c: &str| -> Result<ArrayRef> { Ok(crate::zeros_in::zeroed(rows.column(schema.index_of(c)?))) };
+        let col = |c: &str| -> Result<ArrayRef> { Ok(crate::order_keys::zeroed(rows.column(schema.index_of(c)?))) };
         if self.commit.is_some() {
             let keys = RowConverter::new(self.by.iter().map(|c| Ok(SortField::new(schema.field_with_name(c)?.data_type().clone()))).collect::<Result<Vec<_>>>()?)?;
             let k = keys.convert_columns(&self.by.iter().map(|c| col(c)).collect::<Result<Vec<_>>>()?)?;
@@ -306,8 +305,8 @@ fn under(mut p: &LogicalPlan) -> Option<&LogicalPlan> {
 /// Whether an expression reads other rows than its own (a subquery, an outer reference, a window or an aggregate), or
 /// may answer otherwise with nothing else changing (`now()`, `random()`).
 fn other(e: &Expr) -> bool {
-    e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::OuterReferenceColumn(..) | Expr::WindowFunction(_) | Expr::AggregateFunction(_))
-        || matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != datafusion::logical_expr::Volatility::Immutable))).unwrap_or(true)
+    crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::OuterReferenceColumn(..) | Expr::WindowFunction(_) | Expr::AggregateFunction(_))
+        || matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != datafusion::logical_expr::Volatility::Immutable))
 }
 
 /// `column <= n` (or `< n + 1`, `= 1`, either way round): the column and n.

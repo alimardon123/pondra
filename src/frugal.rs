@@ -12,7 +12,7 @@
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::{ConfigExtension, ConfigOptions};
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{extensions_options, Column, NullEquality, Result};
 use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::functions_aggregate::sum::sum_udaf;
@@ -63,7 +63,7 @@ impl PhysicalOptimizerRule for SpillingJoins {
         if !is_on(config) || config.execution.target_partitions > 1 {
             return Ok(plan);
         }
-        Ok(plan.transform_up(|p| {
+        Ok(crate::optimize::execs_up(plan, &mut |p| {
             let Some(join) = p.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(p)) };
             if join.null_aware || join.projection.is_some() {
                 return Ok(Transformed::no(p));

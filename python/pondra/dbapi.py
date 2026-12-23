@@ -18,7 +18,7 @@ import json
 import re
 import time
 
-from .client import PondraError, _GONE, _code, _has_arrow, connect as _connect, _error_kind
+from .client import PondraError, _GONE, _code, _has_arrow, _shown, connect as _connect, _error_kind
 
 apilevel = "2.0"
 threadsafety = 1  # threads may share this module, not a connection
@@ -148,8 +148,9 @@ def _first_word(sql):
 
 def _tidy(table):
     """An Arrow answer as Python reads it: nanoseconds to microseconds (a datetime holds nothing finer, and
-    pyarrow would give pandas' Timestamp for them)."""
+    pyarrow would give pandas' Timestamp for them), an address as its text."""
     import pyarrow as pa
+    table = _shown(table)
     for i, field in enumerate(table.schema):
         t = field.type
         if pa.types.is_timestamp(t) and t.unit == "ns":
@@ -191,8 +192,8 @@ def _type_code(t):
 
 
 # Without pyarrow: the node's typed JSON names each column's Arrow type (`Int64`, `Decimal128(10, 2)`,
-# `Timestamp(µs, "UTC")`), and gives decimals, and integers past 2^53, as text.
-_KINDS = ((STRING, ("Utf8", "LargeUtf8")), (BINARY, ("Binary", "LargeBinary", "FixedSizeBinary")),
+# `Timestamp(µs, "UTC")`), and gives decimals, integers past 2^53 and an address (INET, 17 bytes in Arrow) as text.
+_KINDS = ((STRING, ("Utf8", "LargeUtf8", "FixedSizeBinary(17)")), (BINARY, ("Binary", "LargeBinary", "FixedSizeBinary")),
           (NUMBER, ("Boolean", "Int", "UInt", "Float", "Decimal")), (DATETIME, ("Date", "Time", "Duration", "Interval")))
 _FRACTION = re.compile(r"(\.\d{6})\d+")  # (a datetime holds microseconds; Python before 3.11 reads no more digits)
 

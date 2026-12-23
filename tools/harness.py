@@ -1886,7 +1886,7 @@ def tiering():
         call(A.port, "POST", "/tier", timeout=600)
     # (an interval's text as Postgres writes it: 12 months are `1 year`, the time `+hh:mm:ss.f`)
     year_mons = lambda r: " ".join(p for p in [f"{r // 12} year{'s' * (r // 12 != 1)}" * (r >= 12), f"{r % 12} mon{'s' * (r % 12 != 1)}" * (r % 12 != 0)] if p)
-    want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r} hours", None]} for r in range(1, rounds + 1)]
+    want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r:02d}:00:00", None]} for r in range(1, rounds + 1)]
     spans = sql(A.port, "SELECT k, CAST(i AS VARCHAR) AS i, l FROM spans ORDER BY k") == want
     out = subprocess.run([BIN, "catalog", "--dir", lake, "t/"], capture_output=True, text=True).stdout
     files = {l.split(" ", 1)[0][2:]: len(json.loads(l.split(" ", 1)[1])["files"]) for l in out.splitlines()}
@@ -5214,9 +5214,10 @@ def schemas():
     q("CREATE VIEW vc_all (a, b) AS SELECT * FROM vc")
     q("CREATE MATERIALIZED VIEW vc_m (key, total) AS SELECT k, sum(v) AS s FROM vc GROUP BY k", 2)
     want = [{"key": 1, "total": 3.0}, {"key": 2, "total": 5.0}]
-    checks["CREATE [MATERIALIZED] VIEW v (a, b): its columns named so, over * too; a count that differs refused"] = q("SELECT key, total FROM vc_sum ORDER BY key") == want \
+    checks["CREATE [MATERIALIZED] VIEW v (a, b): its columns named so, over * too; a shorter list names the first ones, as Postgres reads it, and a longer is refused"] = q("SELECT key, total FROM vc_sum ORDER BY key") == want \
         and q("SELECT key, total FROM vc_m ORDER BY key", 1) == want and q("SELECT sum(b) AS b FROM vc_all WHERE a = 1") == [{"b": 3.0}] \
-        and err("SELECT k FROM vc_sum") is not None and (err("CREATE VIEW vc_short (a) AS SELECT k, v FROM vc") is not None or err("SELECT a FROM vc_short") is not None)
+        and err("SELECT k FROM vc_sum") is not None and err("CREATE VIEW vc_short (a) AS SELECT k, v FROM vc") is None and q("SELECT sum(v) AS v FROM vc_short WHERE a = 1") == [{"v": 3.0}] \
+        and err("CREATE VIEW vc_long (a, b, c) AS SELECT k, v FROM vc") is not None
     # a query over a view, spread over the three nodes: the view reads each node's share
     spread = lambda s: (lambda before: (q(s, spread=0), q(s, spread=1), metrics_of(A.port)["pondra_spread_queries_total"] + metrics_of(A.port)["pondra_shuffled_queries_total"] - before))(
         metrics_of(A.port)["pondra_spread_queries_total"] + metrics_of(A.port)["pondra_shuffled_queries_total"])
@@ -8056,6 +8057,14 @@ $$""")
         state("CALL py_fail()") == (400, "38000") and state("SELECT py_raise(id) AS v FROM orders WHERE id < 3") == (400, "38000") \
         and "ZeroDivisionError" in err("SELECT py_raise(3) AS v") and state("DO LANGUAGE python $$\n1 / 0\n$$") == (400, "38000") \
         and state("CREATE FUNCTION py_unparsed(x BIGINT) RETURNS BIGINT LANGUAGE python AS $$\nreturn x +\n$$") == (400, "42601")
+    q("CREATE TABLE py_hosts (ip INET)")
+    q("INSERT INTO py_hosts VALUES ('10.0.0.1'), (NULL)")
+    q("""CREATE FUNCTION py_ip(ip INET, n BIGINT) RETURNS VARCHAR LANGUAGE python AS $$
+return f"{type(ip).__name__} {ip} {n}"
+$$""")
+    checks["a Python function takes an INET, a column's or a text, as its text; a text that isn't one is refused"] = \
+        q("SELECT py_ip(ip, 1) AS a, py_ip('10.0.0.2/32', 2) AS b FROM py_hosts ORDER BY ip") == [{"a": "str 10.0.0.1 1", "b": "str 10.0.0.2 2"}, {"a": "NoneType None 1", "b": "str 10.0.0.2 2"}] \
+        and state("SELECT py_ip('x', 1) AS a") == (400, "22P02")
     q("""CREATE PROCEDURE py_deep(n BIGINT) LANGUAGE python AS $$
 con.call("py_deep", n + 1)
 $$""")
@@ -9426,6 +9435,44 @@ def every_table():
         made = _raises_text(lambda: con.execute("CREATE TABLE rest.default.duck_ctas AS SELECT * FROM range(5) t(i)"))
         checks["DuckDB's CREATE TABLE … AS SELECT through the catalog, on a lake on disk: the table made with its rows"] = \
             made == "" and until(lambda: _try(lambda: q("SELECT count(*) AS n, sum(i) AS s FROM duck_ctas")), [{"n": 5, "s": 10}], 30) == [{"n": 5, "s": 10}]
+        # (it writes the position deletes of a file beside that file: Pondra's own are in the table's folder, not under its data/)
+        q("CREATE TABLE duck_rows (id BIGINT, v BIGINT) WITH (publish = 'iceberg')")
+        q("INSERT INTO duck_rows SELECT value, 0 FROM range(0, 20)")
+        q("CHECKPOINT")
+        at = "rest.default.duck_rows"
+        changed = [_raises_text(lambda: con.execute(s)) for s in (f"DELETE FROM {at} WHERE id < 3", f"UPDATE {at} SET v = 5 WHERE id >= 15", f"DELETE FROM {at} WHERE id = 7", f"INSERT INTO {at} VALUES (30, 1)")]
+        total = [{"n": 17, "ids": 210, "v": 26}]
+        checks["DuckDB's DELETE, UPDATE and INSERT through the catalog on a table whose files Pondra wrote: Pondra and DuckDB read the same rows"] = \
+            changed == [""] * 4 and until(lambda: q("SELECT count(*) AS n, sum(id) AS ids, sum(v) AS v FROM duck_rows"), total, 30) == total \
+            and con.execute(f"SELECT count(*), sum(id), sum(v) FROM {at}").fetchone() == (17, 210, 26)
+    # (a change never read half, ADR-093: far fewer changed rows than a node purges a table for by itself, no CHECKPOINT, read
+    # through both nodes while the updates go on. Each UPDATE adds 1 to 50 rows of 1,000, so a whole version has 1,000 rows
+    # whose sum is a multiple of 50 that never falls)
+    q("CREATE TABLE halves (id BIGINT, v BIGINT)")
+    q("INSERT INTO halves SELECT value, 0 FROM range(0, 1000)")
+    q("CHECKPOINT")
+    def read_whole(cat):
+        t = cat.load_table("default.halves").scan().to_arrow()
+        return t.num_rows, sum(t["v"].to_pylist())
+    def duck_whole():
+        for _ in range(8):  # (DuckDB refuses a table a round changed between its transaction's start and its load: it reads again)
+            try:
+                return con.execute("SELECT count(*), CAST(sum(v) AS BIGINT) FROM rest.default.halves").fetchone()
+            except duckdb.Error as e:
+                if "at the transaction start" not in str(e):
+                    raise
+    readers = {"PyIceberg, planning on the server": lambda: read_whole(server), "PyIceberg, on its own": lambda: read_whole(own), "DuckDB": duck_whole}
+    halves = {name: [] for name in readers}
+    for i in range(1, 13):
+        q(f"UPDATE halves SET v = v + 1 WHERE id % 20 = {i % 3}")
+        for name, read in readers.items():
+            halves[name].append(read())
+        time.sleep(0.25)
+    q("DELETE FROM halves WHERE id = 999")
+    ends = {name: until(read, (999, 600), 30) for name, read in readers.items()}
+    checks["a change never read half: rows updated and deleted, no CHECKPOINT, read by PyIceberg (its plan the server's, and its own) and DuckDB meanwhile: each version whole, and soon the newest"] = \
+        all(got and got[0] == 1000 and got[1] % 50 == 0 for reads in halves.values() for got in reads) and all([s for _, s in got] == sorted(s for _, s in got) for got in halves.values()) \
+        and all(tuple(e) == (999, 600) for e in ends.values())
     if not A.s3:
         names = meta("s")
         listed_at = os.path.basename(ts.metadata.snapshot_by_id(first).manifest_list)
@@ -9459,7 +9506,7 @@ def every_table():
     ok = all(checks.values())
     print(json.dumps({"every_table": checks, "ok": ok}, indent=1))
     if not ok:
-        print(listed, want, duck_n, keyed[:300], write[:300], meta("s") if not A.s3 else None)
+        print(listed, want, duck_n, keyed[:300], write[:300], halves, ends, meta("s") if not A.s3 else None)
         sys.exit(1)
     return f"every_table: the Iceberg catalog serves every table from its record: all {len(checks)} checks pass"
 
@@ -12170,7 +12217,7 @@ def found():
     zoned = q("SELECT to_timestamp(v) AS a, to_timestamp(d, '%Y-%m-%d') AS b, to_timestamp_millis(d, '%Y-%m-%d') AS c FROM (VALUES ('2020-09-09T00:00:00+02:00', '2020-09-08')) AS x(v, d)")
     checks["to_timestamp(column) and to_timestamp_millis(column, format): TIMESTAMP (no zone; UTC's time for text with one), as over a literal"] = zoned == [{"a": "2020-09-08T22:00:00", "b": "2020-09-08T00:00:00", "c": "2020-09-08T00:00:00"}]
     kinds = q("SELECT arrow_typeof(to_timestamp('2020-09-08 13:42:29')) AS a, arrow_typeof(to_timestamp_millis(d)) AS b, arrow_typeof(now()) AS c FROM (VALUES ('2020-09-08')) AS x(d)")
-    checks["to_timestamp answers TIMESTAMP (DataFusion's, Spark's), now() TIMESTAMPTZ in UTC"] = kinds == [{"a": "Timestamp(ns)", "b": "Timestamp(ms)", "c": 'Timestamp(ns, "+00:00")'}] or kinds == [{"a": "Timestamp(Nanosecond, None)", "b": "Timestamp(Millisecond, None)", "c": 'Timestamp(Nanosecond, Some("+00:00"))'}]
+    checks["to_timestamp answers TIMESTAMP (DataFusion's, Spark's), now() TIMESTAMPTZ in UTC, to the microsecond as Postgres's"] = kinds == [{"a": "Timestamp(ns)", "b": "Timestamp(ms)", "c": 'Timestamp(µs, "+00:00")'}] or kinds == [{"a": "Timestamp(Nanosecond, None)", "b": "Timestamp(Millisecond, None)", "c": 'Timestamp(Microsecond, Some("+00:00"))'}]
     listing = lambda: [r["path"] for r in q("SELECT path FROM files('listed/')")]
     first = listing()
     call(port, "PUT", "/files/listed/a.txt", b"a")
@@ -23956,7 +24003,7 @@ def objects():
                                      "MERGE INTO orders USING t ON orders.id = t.a WHEN MATCHED THEN UPDATE SET amount = 1, amount = 2",
                                      "MERGE INTO orders o USING t AS o ON o.id = o.a WHEN MATCHED THEN DELETE")]
     interval = q("SELECT 3 * INTERVAL '37 seconds' AS a, INTERVAL '1 month' * 2.5 AS b")
-    checks["MERGE's mistakes refused; n * INTERVAL as Postgres"] = refused == [500, 500, 500] and interval == [{"a": "1 mins 51.000000000 secs", "b": "2 mons 15 days"}]
+    checks["MERGE's mistakes refused; n * INTERVAL as Postgres"] = refused == [500, 500, 500] and interval == [{"a": "00:01:51", "b": "2 mons 15 days"}]
     # Other engines' spellings of what Pondra does, and what a write may say that it doesn't, refused
     # (each was read and then dropped: the table had no partitions, OR IGNORE replaced the row)
     q("CREATE TABLE laid (ts TIMESTAMP, user_id BIGINT, url VARCHAR) PARTITION BY days(ts) CLUSTER BY (user_id, url)")

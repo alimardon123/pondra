@@ -67,6 +67,7 @@ pub async fn register(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::
         let mut args = vec![];
         for p in &r.params {
             args.push(match &p.ty {
+                Some(t) if address(t) => Some(DataType::FixedSizeBinary(crate::type_names::INET_BYTES)),
                 Some(t) if !loose(Some(t)) => Some(crate::routines::arrow_of(t).await.with_context(|| format!("{name}: {t}"))?),
                 _ => None, // (any value)
             });
@@ -83,15 +84,32 @@ pub async fn register(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::
             _ => {
                 let returns = crate::routines::arrow_of(r.returns.as_deref().context("RETURNS")?).await?;
                 let signature = match args.iter().all(Option::is_some) {
-                    true => Signature::exact(args.iter().flatten().cloned().collect(), Volatility::Volatile),
+                    _ if args.is_empty() => Signature::nullary(Volatility::Volatile),
+                    true => Signature::one_of(taken(args.iter().flatten()), Volatility::Volatile),
                     false => Signature::new(TypeSignature::Any(args.len()), Volatility::Volatile),
                 };
-                let signature = if args.is_empty() { Signature::nullary(Volatility::Volatile) } else { signature };
                 ctx.register_udf(AsyncScalarUDF::new(Arc::new(Function { name: name.clone(), routine, returns, signature, answers: answers.clone(), workers: workers.clone(), shows })).into_scalar_udf());
             }
         }
     }
     Ok(())
+}
+
+/// Whether a parameter's type is INET, which a column of addresses isn't held as the text of.
+fn address(ty: &str) -> bool { crate::types::declared(ty).ok().flatten().as_deref() == Some(crate::column_types::INET.name) }
+
+fn is_address(t: &DataType) -> bool { crate::column_types::own(t).is_some() }
+
+/// The types a function of `params` takes: theirs, and a text for each INET (`batch` reads it), where DataFusion has no way from
+/// a text to an address.
+fn taken<'a>(params: impl Iterator<Item = &'a DataType>) -> Vec<TypeSignature> {
+    let mut all = vec![vec![]];
+    for t in params {
+        let texts: Vec<Vec<DataType>> = if is_address(t) { all.iter().map(|before| [before.as_slice(), &[DataType::Utf8]].concat()).collect() } else { vec![] };
+        all.iter_mut().for_each(|before| before.push(t.clone()));
+        all.extend(texts);
+    }
+    all.into_iter().map(TypeSignature::Exact).collect()
 }
 
 /// What a worker needs to run it: its body, parameters and options.
@@ -112,8 +130,18 @@ async fn ask(workers: &crate::python::Workers, name: &str, r: &Routine, table: b
     crate::query::read_ipc(parts.first().context("no rows back")?)
 }
 
-/// The arguments as a batch, a column per parameter (its name `_1`, `_2`… where it has none).
+/// The arguments as a batch, a column per parameter (its name `_1`, `_2`… where it has none). An address goes as its text, which
+/// Python has a type for (`ipaddress.ip_address`), and a text given for an INET is one: `'10.0.0.1/32'` is `10.0.0.1`, and
+/// what isn't an address is refused (22P02).
 fn batch(r: &Routine, arrays: Vec<ArrayRef>, rows: usize) -> Result<RecordBatch> {
+    let sent = |(p, a): (&crate::expander::Param, ArrayRef)| -> Result<ArrayRef> {
+        let a = match p.ty.as_deref().is_some_and(address) && !is_address(a.data_type()) {
+            true => crate::column_sql::into(&crate::column_types::INET, &a, false)?,
+            false => a,
+        };
+        crate::column_types::show_of(&Field::new("", a.data_type().clone(), true)).map_or(Ok(a.clone()), |show| show(&a))
+    };
+    let arrays = r.params.iter().zip(arrays).map(sent).collect::<Result<Vec<_>>>()?;
     let fields: Vec<Field> = r.params.iter().zip(&arrays).map(|(p, a)| Field::new(&p.name, a.data_type().clone(), true)).collect();
     Ok(RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), arrays, &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(rows)))?)
 }
@@ -238,7 +266,7 @@ impl TableFunctionImpl for TableFn {
                 e => return plan_err!("{}: its arguments are values (worked out once), not {e}", self.name),
             };
             values.push(match self.args.get(i).cloned().flatten() {
-                Some(t) if v.data_type() != t => v.cast_to(&t)?,
+                Some(t) if v.data_type() != t && !is_address(&t) => v.cast_to(&t)?, // (a text for an INET: `batch`)
                 _ => v,
             });
         }
