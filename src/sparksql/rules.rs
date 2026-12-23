@@ -18,6 +18,8 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
     ("spark_nullifzero", &[(1, "nullif($_1, 0)")]),
     ("spark_positive", &[(1, "$_1")]),
     ("spark_e", &[(0, "exp(1.0)")]),
+    // (Spark's log of one number is its natural logarithm; of a base and a number, the base's: Pondra's `log` is base 10 alone)
+    ("spark_log", &[(1, "ln($_1)"), (2, "log($_1, $_2)")]),
     // (Spark's functions of Pondra's own SQL: `levenshtein` past a threshold is -1, as pondra.spark's F writes it)
     ("spark_levenshtein", &[(2, "levenshtein($_1, $_2)"), (3, "(CASE WHEN levenshtein($_1, $_2) > $_3 THEN -1 ELSE levenshtein($_1, $_2) END)")]),
     // (the rank functions take no arguments: their window's ORDER BY is what they rank by, Spark ignores what is written)
@@ -499,6 +501,18 @@ mod tests {
         assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), "[2.5, 7.5]");
     }
 
+    /// Spark's `log(x)` is the natural logarithm, and `log(b, x)` the base-b one (both run through Pondra's SQL).
+    #[tokio::test]
+    async fn spark_log_of_one_number_is_the_natural_logarithm() {
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let mut stmts = crate::sparksql::statements("SELECT log(1000) AS a, log(10, 1000) = 3 AS b").unwrap();
+        written(&mut stmts).unwrap();
+        let sql = stmts.iter().map(|s| s.to_string()).collect::<String>();
+        let batches = crate::engine::sql(&ctx, &sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), "6.907755278982137");
+        assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(1), 0).unwrap(), "true");
+    }
+
     /// Spark's `array_sort` with a comparator sorts by the comparator's answers (a NULL first, a descending one, an element
     /// never compared with itself), each run through Pondra's SQL (a node's session: its lambdas read the outer one's
     /// parameter); a one-argument `array_sort` is the ascending sort it was.
@@ -526,6 +540,7 @@ mod tests {
         assert_eq!(w("SELECT spark_get_json_object(j, '$.a.b[0]') FROM t"), "SELECT spark_json_text(json_get_json(j, 'a', 'b', 0)) FROM t");
         assert_eq!(w("SELECT spark_get_json_object(j, '$') FROM t"), "SELECT spark_json_text(j) FROM t");
         assert_eq!(w("SELECT spark_count_if(a > 1) FROM t"), "SELECT count(CASE WHEN (a > 1) THEN 1 END) FROM t");
+        assert_eq!(w("SELECT spark_log(x), spark_log(b, x) FROM t"), "SELECT ln(x), log(b, x) FROM t");
         // (an argument's own call first; an OVER on the call goes on the SQL's call)
         assert_eq!(w("SELECT spark_lcase(spark_ucase(a)) FROM t"), "SELECT lower(CAST(upper(CAST(a AS VARCHAR)) AS VARCHAR)) FROM t");
         assert_eq!(w("SELECT spark_count_if(a) OVER (PARTITION BY b) FROM t"), "SELECT count(CASE WHEN a THEN 1 END) OVER (PARTITION BY b) FROM t");

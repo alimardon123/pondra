@@ -110,6 +110,7 @@ mod duck_json;
 mod duck_dates;
 mod duck_structs;
 mod duck_math;
+mod date_bins;
 mod quantiles;
 mod duck_aggs;
 mod duck_names;
