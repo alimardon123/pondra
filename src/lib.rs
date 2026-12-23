@@ -57,6 +57,7 @@ mod kept;
 mod refusals;
 pub mod extension;
 pub mod ext_names;
+mod file_numbers;
 use pondra_base::ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
 mod table_formats;
@@ -177,6 +178,7 @@ mod or_ranges;
 mod shown;
 mod in_turn;
 mod few_groups;
+mod nans;
 mod one_report;
 mod true_orders;
 mod struct_nulls;
