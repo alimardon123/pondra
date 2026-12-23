@@ -505,8 +505,8 @@ impl OptimizerRule for Constants {
 
 /// A value two aggregates share, each under its own FILTER, is worked out only for the rows one of those FILTERs keeps. With
 /// `100 / x` written twice, DataFusion's `common_sub_expression_eliminate` takes it into a projection below, for every row,
-/// and a row a FILTER drops refuses (x = 0). So each argument that holds such a value becomes `CASE WHEN f1 OR f2 THEN … END`,
-/// the same CASE in each aggregate, which is still worked out once. Only a division, a modulo, a cast or a scalar function is
+/// and a row every FILTER drops refuses (x = 0). So such a value becomes `CASE WHEN f1 OR f2 THEN 100 / x END` in each
+/// aggregate, one CASE that is still worked out once. Only a division, a modulo, a cast or a scalar function is
 /// looked at: a `+`, `-` or `*` stays one product (a sum of products over twelve FILTERs stays one).
 #[derive(Debug)]
 pub struct SharedArguments;
@@ -598,6 +598,20 @@ fn shared_args(a: &Aggregate) -> Result<Option<Vec<Expr>>> {
     let Some(guard) = filters.into_iter().reduce(Expr::or) else { return Ok(None) };
     let names = NamePreserver::new_for_projection();
     let mut changed = false;
+    // (the shared value alone goes in the CASE, not all of the argument: a `sum` and an `avg` of one division cast it apart)
+    let mut guarded = |e: Expr| -> Result<Expr> {
+        let t = crate::optimize::expr_down(e, &mut |x| match &x {
+            Expr::Case(c) if c.when_then_expr.first().is_some_and(|(w, _)| **w == guard) => Ok(Transformed::new(x, false, TreeNodeRecursion::Jump)), // (done in an earlier pass)
+            // (a CASE has no metadata: a jsonb would lose its mark)
+            _ if shared.contains(&x) && x.to_field(schema)?.1.metadata().is_empty() => {
+                let when = vec![(Box::new(guard.clone()), Box::new(x))];
+                Ok(Transformed::new(Expr::Case(Case { expr: None, when_then_expr: when, else_expr: None }), true, TreeNodeRecursion::Jump))
+            }
+            _ => Ok(Transformed::no(x)),
+        })?;
+        changed |= t.transformed;
+        Ok(t.data)
+    };
     let mut aggr = Vec::with_capacity(a.aggr_expr.len());
     for e in &a.aggr_expr {
         let name = names.save(e);
@@ -606,37 +620,13 @@ fn shared_args(a: &Aggregate) -> Result<Option<Vec<Expr>>> {
             Expr::Alias(al) => &mut *al.expr,
             other => other,
         } {
-            for it in f.params.args.iter_mut() {
-                if let Some(c) = guarded(it, &guard, &shared, schema) {
-                    *it = c;
-                    changed = true;
-                }
-            }
-            for s in f.params.order_by.iter_mut() {
-                if let Some(c) = guarded(&s.expr, &guard, &shared, schema) {
-                    s.expr = c;
-                    changed = true;
-                }
+            for it in f.params.args.iter_mut().chain(f.params.order_by.iter_mut().map(|s| &mut s.expr)) {
+                *it = guarded(std::mem::take(it))?;
             }
         }
         aggr.push(name.restore(new));
     }
     Ok(changed.then_some(aggr))
-}
-
-/// `it` as a CASE over `guard` when it holds a shared value; None when it doesn't, is one already, or has metadata a CASE drops.
-fn guarded(it: &Expr, guard: &Expr, shared: &HashSet<Expr>, schema: &DFSchema) -> Option<Expr> {
-    if !crate::optimize::any_in(it, &mut |x| shared.contains(x)) {
-        return None;
-    }
-    if matches!(it, Expr::Case(c) if c.when_then_expr.first().is_some_and(|(w, _)| **w == *guard)) {
-        return None;
-    }
-    let (_, field) = it.to_field(schema).ok()?;
-    if !field.metadata().is_empty() {
-        return None;
-    }
-    Some(Expr::Case(Case { expr: None, when_then_expr: vec![(Box::new(guard.clone()), Box::new(it.clone()))], else_expr: None }))
 }
 
 /// An arithmetic expression with no column in it: the only ones `Constants` looks at.
