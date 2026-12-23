@@ -1730,7 +1730,7 @@ mod tests {
         let state = ctx.state();
         let of = |at: &str| Spec { urls: vec![format!("mem:///{at}/*.csv")], format: "csv".to_string(), options: BTreeMap::new() };
         let types = async |at: &str| {
-            let found = listed(&state, &of(at), |_| None).await.unwrap();
+            let found = listed(&state, &of(at), &outside, |_| None).await.unwrap();
             schema_of(&state, &of(at), &found).await.unwrap()
         };
         let zoned = |unit| DataType::Timestamp(unit, Some("+00:00".into()));
