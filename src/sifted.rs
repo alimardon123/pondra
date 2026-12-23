@@ -6,14 +6,17 @@
 //! `Correlated` does this first. A term goes where Postgres takes it: to the side of a join, or through the select list, that
 //! gives all of its columns. One with a subquery of its own, with a value that is another each time, or that reads a row
 //! further out, stays, and so do all of them over a step that isn't one of those here (a GROUP BY, a LIMIT, a window).
+//!
+//! What each part of an OR asks is a term of its own first, where a subquery's WHERE reads the outer row (`shared`): `(u.k = t.k
+//! AND a) OR (u.k = t.k AND b)` joins by `k` (TPC-DS 41). DataFusion takes it out too, after `Correlated` has looked.
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{Column, JoinType, Result};
 use datafusion::logical_expr::logical_plan::SubqueryAlias;
-use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
-use datafusion::logical_expr::{Expr, Filter, LogicalPlan};
+use datafusion::logical_expr::utils::{conjunction, disjunction, split_binary, split_conjunction, split_conjunction_owned};
+use datafusion::logical_expr::{Expr, Filter, LogicalPlan, Operator};
 
 use crate::optimize::{any_expr, any_in, any_step, expr_up, plans_down};
 use crate::pushed::{lateral, subquery};
@@ -21,9 +24,12 @@ use crate::pushed::{lateral, subquery};
 /// `plan` as the module says, its subqueries' plans too.
 pub(crate) fn sifted(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     plans_down(plan, &mut |p| match p {
-        LogicalPlan::Filter(f) if asks(&f.input) => {
+        LogicalPlan::Filter(mut f) => {
             let mut moved = false;
-            let plan = down(LogicalPlan::Filter(f), vec![], &mut moved)?;
+            if let Some(by) = any_in(&f.predicate, &mut |e| matches!(e, Expr::OuterReferenceColumn(..))).then(|| shared(&f.predicate)).flatten() {
+                (f.predicate, moved) = (by, true);
+            }
+            let plan = if asks(&f.input) { down(LogicalPlan::Filter(f), vec![], &mut moved)? } else { LogicalPlan::Filter(f) };
             Ok(if moved { Transformed::yes(plan) } else { Transformed::no(plan) })
         }
         LogicalPlan::Join(mut j) if j.join_type == JoinType::Inner && j.filter.is_some() && lateral(&j.right).is_some() => {
@@ -84,6 +90,25 @@ fn down(plan: LogicalPlan, mut terms: Vec<Expr>, moved: &mut bool) -> Result<Log
     over(plan, rest)
 }
 
+/// `by` with what each part of an OR of its asks beside that OR, once: `(a AND b) OR (a AND c)` is `a AND (b OR c)`, and `a OR
+/// (a AND b)` is `a`. None where no OR of its shares a term.
+fn shared(by: &Expr) -> Option<Expr> {
+    let mut any = false;
+    let mut out = vec![];
+    for term in split_conjunction(by) {
+        let ors: Vec<_> = split_binary(term, Operator::Or).into_iter().map(split_conjunction).collect();
+        let all: Vec<&Expr> = ors[0].iter().copied().filter(|e| ors.len() > 1 && !e.is_volatile() && ors.iter().all(|or| or.contains(e))).collect();
+        if all.is_empty() {
+            out.push(term.clone());
+            continue;
+        }
+        let rest: Option<Vec<Expr>> = ors.iter().map(|or| conjunction(or.iter().filter(|e| !all.contains(e)).map(|e| (*e).clone()))).collect();
+        out.extend(all.into_iter().cloned().chain(rest.and_then(disjunction)));
+        any = true;
+    }
+    if any { conjunction(out) } else { None }
+}
+
 /// `plan` under a WHERE of `terms`; itself where there are none.
 fn over(plan: LogicalPlan, terms: Vec<Expr>) -> Result<LogicalPlan> {
     match conjunction(terms) {
@@ -104,4 +129,24 @@ fn parted(terms: Vec<Expr>, by: &HashMap<Column, Expr>) -> Result<(Vec<Expr>, Ve
         _ => Transformed::no(e),
     })).data();
     Ok((below.into_iter().map(read).collect::<Result<_>>()?, rest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::logical_expr::{col, lit};
+
+    #[test]
+    fn what_each_part_of_an_or_asks_stands_beside_it() {
+        let (a, b, c, d) = (|| col("a").eq(lit(1)), || col("b").gt(lit(2)), || col("c").lt(lit(3)), || col("d").eq(lit(4)));
+        for (by, wanted) in [
+            (a().and(b()).or(a().and(c())), Some(a().and(b().or(c())))),
+            (d().and(b().and(a()).or(a().and(c()).and(d())).or(a())), Some(d().and(a()))),
+            (a().or(a().and(b())), Some(a())),
+            (a().and(b()).or(c().and(d())), None),
+            (a().and(b()), None),
+        ] {
+            assert_eq!(shared(&by), wanted, "{by}");
+        }
+    }
 }

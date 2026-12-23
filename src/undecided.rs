@@ -19,6 +19,7 @@ use datafusion::common::cast::as_boolean_array;
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, Operator};
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, NotExpr, TryCastExpr};
+use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::PhysicalExpr;
 use crate::balanced;
@@ -99,7 +100,7 @@ fn all(parts: Exprs, op: Operator) -> Arc<dyn PhysicalExpr> {
 }
 
 /// Whether `e` may fail on some row: whatever isn't known here to answer on every one (a division, a cast that not every value
-/// fits, a function).
+/// fits, a function). A subquery's value is there before any row is read, and a scan skips files by it where it stands alone.
 pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     use Operator::*;
     let itself = |e: &Arc<dyn PhysicalExpr>| match e.downcast_ref::<BinaryExpr>() {
@@ -110,7 +111,7 @@ pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
         },
         None => match e.downcast_ref::<CastExpr>() {
             Some(c) => !c.expr().data_type(schema).is_ok_and(|from| answers(&from, c.cast_type())),
-            None => !(e.is::<Column>() || e.is::<Literal>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<NotExpr>() || e.is::<InListExpr>() || e.is::<LikeExpr>() || e.is::<CaseExpr>() || e.is::<TryCastExpr>()),
+            None => !(e.is::<Column>() || e.is::<Literal>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<ScalarSubqueryExpr>() || e.is::<NotExpr>() || e.is::<InListExpr>() || e.is::<LikeExpr>() || e.is::<CaseExpr>() || e.is::<TryCastExpr>()),
         },
     };
     e.exists(|e| Ok(itself(e))).unwrap_or(true)
@@ -245,6 +246,7 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, StringArray};
     use datafusion::arrow::datatypes::{Field, TimeUnit};
+    use datafusion::logical_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
     use datafusion::physical_expr::expressions::{cast, col, lit};
 
     fn op(l: Arc<dyn PhysicalExpr>, op: Operator, r: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> { Arc::new(BinaryExpr::new(l, op, r)) }
@@ -258,6 +260,19 @@ mod tests {
 
     fn said(e: &Arc<dyn PhysicalExpr>, batch: &RecordBatch) -> Result<Vec<Option<bool>>> {
         Ok(e.evaluate(batch)?.into_array(batch.num_rows())?.as_boolean().iter().collect())
+    }
+
+    /// `x > (SELECT max(y) FROM t)` beside a part that may fail stays as it is: a scan skips files by it.
+    #[test]
+    fn a_subquerys_value_doesnt_fail() -> Result<()> {
+        let schema = rows().schema();
+        let value = Arc::new(ScalarSubqueryExpr::new(DataType::Int64, true, SubqueryIndex::new(0), ScalarSubqueryResults::new(1))) as Arc<dyn PhysicalExpr>;
+        let more = op(col("d", &schema)?, Operator::Gt, value);
+        assert!(!may_fail(&more, &schema));
+        let number = op(cast(col("s", &schema)?, &schema, DataType::Int64)?, Operator::Gt, lit(10_i64));
+        let told = in_turn(op(number, Operator::And, Arc::clone(&more)), &schema, true)?;
+        assert!(told.transformed && parts(&told.data, Operator::And).iter().any(|p| p == &more));
+        Ok(())
     }
 
     /// Each part on the rows the others leave, whichever is written first; a row that none settles still fails; and a batch

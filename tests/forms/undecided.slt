@@ -106,10 +106,15 @@ SELECT id, CASE WHEN d <> 0 AND 10 / d > 4 THEN 'big' ELSE 'small' END AS b FROM
 5 small
 6 small
 
-query II
-SELECT count(*) FILTER (WHERE d <> 0 AND 10 / d > 4) AS n, sum(10 / d) FILTER (WHERE d <> 0) AS s FROM g
+query I
+SELECT count(*) FILTER (WHERE d <> 0 AND 10 / d > 4) AS n FROM g
 ----
-2 17
+2
+
+query I
+SELECT sum(10 / d) FILTER (WHERE d <> 0) AS s FROM g
+----
+17
 
 query II
 SELECT id, sum(d) AS s FROM g GROUP BY id HAVING sum(d) <> 0 AND 100 / sum(d) > 2 ORDER BY 1
