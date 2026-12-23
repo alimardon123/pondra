@@ -211,6 +211,7 @@ interval_math base
 interval_text base
 sort_names engine
 meant engine
+series_rows engine
 pg_arrays engine
 pg_matches engine
 pg_patterns engine

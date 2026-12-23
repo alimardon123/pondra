@@ -123,6 +123,7 @@ mod friendly;
 mod sort_names;
 mod mixed;
 mod meant;
+mod series_rows;
 mod matcher;
 mod pattern;
 mod lateral;
