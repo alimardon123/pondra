@@ -2214,7 +2214,7 @@ async fn filled_kept(app: &crate::app::App, table: &str, f: crate::ddl::Filled, 
         return Ok(None);
     }
     let (at, before, alone, held) = with_own(|t| {
-        let held: usize = t.tables.values().flat_map(|c| c.new.iter().chain(&c.old)).map(RecordBatch::get_array_memory_size).sum();
+        let held: usize = t.tables.values().flat_map(|c| c.new.iter().chain(&c.old)).map(crate::answer::size).sum();
         (t.snapshot, t.kept.altered.clone(), t.tables.get(&name).is_none_or(|c| c.filled || !pending(c)), held)
     })?
     .context(NO_SESSION)?;
@@ -2352,7 +2352,8 @@ async fn rules_held_by_lake(lake: &Lake) -> Result<()> {
             let then = Some((a.meta.clone(), of));
             keys.push(crate::links::Made { child: there.clone(), to: a.name.clone(), parent: parent.clone(), at: None, link: link.clone(), then });
         }
-        let met = crate::links::proved(lake, &keys, &crate::links::Own::default(), lake.visible());
+        let own = crate::links::Own::default();
+        let met = crate::links::proved(lake, &keys, &own, lake.visible());
         crate::temp::SESSION.scope(None, met).await.map_err(|e| match crate::codes::of(&e) {
             "23503" => crate::rules::txn::rule_pending(&a.name),
             _ => e,
@@ -4706,7 +4707,7 @@ pub(crate) async fn acted(app: &crate::app::App, child: &str, stmt: &Stmt, on: &
         Box::pin(unique_values(lake, child, &stored, Some(stmt), &old, &new)).await?;
     }
     kept_found(child, &id, found)?;
-    let bytes = old.iter().chain(&new).map(RecordBatch::get_array_memory_size).sum::<usize>();
+    let bytes = old.iter().chain(&new).map(crate::answer::size).sum::<usize>();
     *room = room.saturating_sub(bytes);
     with_own(|t| if let Some(i) = &mut t.implicit { i.held += bytes })?;
     keep(child, &stored, old.clone(), new.clone(), &rules, at, locked, &id)?; // (made for the table's own rules: COMMIT compares them)

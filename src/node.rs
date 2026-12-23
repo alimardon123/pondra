@@ -6714,16 +6714,16 @@ mod tests {
             for sql in ["CREATE TABLE up (id BIGINT PRIMARY KEY)", "CREATE TABLE down (up BIGINT)", "INSERT INTO down VALUES (7)"] {
                 run(sql).await;
             }
-            for (own, held) in [("INSERT INTO up VALUES (7)", false), ("UPDATE down SET up = NULL", false), ("INSERT INTO up VALUES (8)", true)] {
-                steps(&["BEGIN", own]).await;
+            for (own, held) in [(&["BEGIN", "INSERT INTO up VALUES (7)"], false), (&["BEGIN", "UPDATE down SET up = NULL"], false), (&["BEGIN", "INSERT INTO up VALUES (8)"], true)] {
+                steps(own).await;
                 if held {
                     run("INSERT INTO up VALUES (7)").await;
                 }
                 steps(&["ALTER TABLE down ADD CONSTRAINT k FOREIGN KEY (up) REFERENCES up"]).await;
                 let ran = in_session(&app, "txn-1", "CREATE VIEW w AS SELECT 1 AS one").await;
-                assert_eq!(ran.as_ref().err().map(|e| crate::codes::of(e)), (!held).then_some("0A000"), "{own}: {ran:?}");
+                assert_eq!(ran.as_ref().err().map(|e| crate::codes::of(e)), (!held).then_some("0A000"), "{own:?}: {ran:?}");
                 steps(&["ROLLBACK"]).await;
-                assert_eq!(run("SELECT count(*) FROM pg_constraint WHERE conname = 'k'").await, if held { "1" } else { "0" }, "{own}");
+                assert_eq!(run("SELECT count(*) FROM pg_constraint WHERE conname = 'k'").await, if held { "1" } else { "0" }, "{own:?}");
             }
             // (a refusal once some of it is in: no savepoint brings back what ran, and only a ROLLBACK is left)
             run("CREATE TABLE u (id BIGINT)").await;
