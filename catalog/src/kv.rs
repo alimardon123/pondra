@@ -92,9 +92,9 @@ pub trait Kv: crate::ledger::Charged {
     /// Writes what the memtable holds into the bucket. (A store whose every write is in the bucket once it returns, as a
     /// page's log is, folds what it has logged when that is due, or does nothing.)
     async fn checkpoint(&self) -> Result<(), Error>;
-    /// The log files written so far, by the newest one's number (0: a store whose log no one replays file by file). Those after a
-    /// `checkpoint` are what the next leader reads, one by one.
-    fn logged(&self) -> u64 { 0 }
+    /// The files of a writer's log since its last `checkpoint`, whoever's: what the next to open it replays, one by one (0: a
+    /// store whose log no one replays so).
+    fn unfolded(&self) -> u64 { 0 }
     /// A one-off writer's catalog should be tidied (`compact`) before it lets go: SlateDB's once half the level-0 files a
     /// flush waits at are there (`App::tidy_one_off`). A store without levels never is.
     fn crowded(&self) -> bool { false }

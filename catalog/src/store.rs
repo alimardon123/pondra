@@ -2054,7 +2054,7 @@ pub fn default_publish() -> Vec<String> {
 pub const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per node
 const AHEAD: u64 = 256; // replicated acks: commits acknowledged before the bucket has them, at most
 const SLOW_COMMIT: Duration = Duration::from_secs(2); // a commit waiting this long is named (`Lake::commits`)
-const MANY_LOGGED: u64 = 32; // files of its log since the last one that make the catalog's checkpoint due a second on (`Catalog::checkpoint_due`)
+const MANY_UNFOLDED: u64 = 32; // files of its log since the last one that make the catalog's checkpoint due a second on (`Catalog::checkpoint_due`)
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(60); // a leader's catalog's snapshot, a minute after the last at most (`Catalog::snapshot_due`)
 
 const RECENT: Duration = Duration::from_secs(30); // replayed to (re)connecting followers…
@@ -3834,7 +3834,6 @@ pub struct Catalog {
     sent: Arc<AtomicU64>,           // leader: the last commit id written, on its way to commit (`settled`)
     pub left: Arc<crate::lake_lock::Left>, // leader: the writes whose asker went away before they were committed (`settled`)
     flushed: AtomicU64,             // leader: `order` at the last memtable flush
-    logged: AtomicU64,              // leader: the newest file of its log then (`Kv::logged`)
     flushed_at: Mutex<Instant>,     // leader: when the catalog last had nothing unflushed (`checkpoint`)
     snapshotted: Mutex<(Option<(u64, u64)>, Instant)>, // leader: its last snapshot's commit and term, and when it was last tried (`snapshot`)
     writes: Option<mpsc::UnboundedSender<Write>>, // leader: writes waiting to commit, in order
@@ -4502,9 +4501,9 @@ impl Catalog {
     fn new(kv: Arc<dyn Kv>, node: &NodeState) -> Self {
         let life = node.life.clone();
         let (feed, order, sent, left) = (broadcast::channel(4096).0, Arc::new(tokio::sync::Mutex::new(1)), Default::default(), Default::default());
-        let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, logged, committed, loud, rights) = Default::default();
+        let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, logged, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -5340,7 +5339,6 @@ impl Catalog {
         let next = *self.order.lock().await; // every commit before it is in the memtable
         let flushed = self.flushed.load(Relaxed);
         if flushed != next {
-            let logged = self.kv.logged(); // (a file written while the memtable is counts as one after it: never the other way)
             let flush = self.kv.checkpoint();
             tokio::pin!(flush);
             // (a flush that takes 30 s is still waited for, not dropped: the line says why it is slow)
@@ -5349,7 +5347,6 @@ impl Catalog {
                 flush.await?;
             }
             self.flushed.store(next, Relaxed);
-            self.logged.store(logged, Relaxed);
         }
         // (a catalog with nothing unflushed counts from here, so a commit after a quiet spell isn't seen as one that waited all of it)
         *self.flushed_at.lock().unwrap() = Instant::now();
@@ -5357,14 +5354,14 @@ impl Catalog {
     }
 
     /// Leader: persist the memtable when it is due: five seconds after the last time when anything was committed since, or
-    /// one second after it once `MANY_LOGGED` files of its WAL were written since. A restart, a new leader, a reader or `pondra sql`
+    /// one second after it once `MANY_UNFOLDED` files of its WAL were written since (`Kv::unfolded`). A restart, a new leader, a reader or `pondra sql`
     /// replays those files, so under a steady load a takeover waited on up to five seconds of them (11-30, the sim with the bucket 50 ms away: 7.7 to 9.8 s at 20 commits a second, by where in the five
     /// seconds the kill fell; `sim::tests::a_takeover_under_a_steady_load_replays_little_of_the_catalogs_log`). Files, not commits: on a
     /// bucket the commits made during one PUT share the next, a few files a second at any load. Never more than once a second: each is a level-0 file that SlateDB's
     /// compactor has to keep up with, and writes stall when too many pile up.
     pub async fn checkpoint_due(&self) -> Result<()> {
         let since = self.flushed_at.lock().unwrap().elapsed();
-        match since >= Duration::from_secs(5) || (since >= Duration::from_secs(1) && self.kv.logged().saturating_sub(self.logged.load(Relaxed)) >= MANY_LOGGED) {
+        match since >= Duration::from_secs(5) || (since >= Duration::from_secs(1) && self.kv.unfolded() >= MANY_UNFOLDED) {
             true => self.checkpoint().await,
             false => Ok(()),
         }
