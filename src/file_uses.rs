@@ -18,7 +18,7 @@
 //! depends hook reads the entry as it reads a view's (`ddl::read_by`), so `pondra.depends`, `pondra.lineage` and the readers a
 //! DROP or a rename refuses for name the file with no walk of their own. A file written straight into the bucket says
 //! nothing until it is saved through Pondra, as its versions aren't kept either.
-use crate::store::Lake;
+use crate::store::{missing, Lake};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as J;
@@ -234,7 +234,7 @@ async fn send(lake: &Lake, path: &str, uses: Vec<Used>, version: &str) -> Result
 pub(crate) async fn carry_out(lake: &Lake, path: &str, uses: Vec<Used>, version: String) -> Result<J> {
     let now = match lake.version(path).await {
         Ok(now) => Some(now),
-        Err(e) if matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::NotFound { .. })) => None,
+        Err(e) if missing(&e) => None,
         Err(e) => return Err(e),
     };
     if now.as_ref().is_some_and(|now| *now != version) {

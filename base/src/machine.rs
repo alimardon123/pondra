@@ -42,6 +42,11 @@ pub trait Machine: Send + Sync {
     /// The cores this process has: every count of threads, turns or partitions starts from it.
     fn cores(&self) -> usize;
 
+    /// Which start of the machine this is: another after a restart or a loss of power. None where the platform has none.
+    fn boot(&self) -> Option<String> {
+        None
+    }
+
     /// The free and the whole bytes of the disk that holds `dir` (its nearest ancestor that exists), if the OS says.
     fn space(&self, dir: &Path) -> Option<(u64, u64)>;
 

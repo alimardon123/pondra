@@ -1328,8 +1328,12 @@ pub async fn lakes_in(folder: &str, reaches: Option<&crate::reaches::Reaches>) -
 pub async fn lakes_found(folder: &str, reaches: Option<&crate::reaches::Reaches>) -> Result<Vec<(String, String)>> {
     let folder = folder.trim_end_matches('/');
     let names: Vec<String> = match folder.contains("://") {
-        false => std::fs::read_dir(folder).into_iter().flatten().flatten().filter(|e| e.path().join("catalog").is_dir())
-            .filter_map(|e| e.file_name().to_str().map(str::to_string)).collect(),
+        false => match std::fs::read_dir(folder) {
+            Ok(entries) => entries.collect::<std::io::Result<Vec<_>>>().with_context(|| format!("listing {folder}"))?
+                .into_iter().filter(|e| e.path().join("catalog").is_dir()).filter_map(|e| e.file_name().to_str().map(str::to_string)).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![], // (a folder not made yet)
+            Err(e) => return Err(e).with_context(|| format!("listing {folder}")),
+        },
         true => {
             let store = crate::store::open_store(folder, reaches)?.1;
             let listed = store.list_with_delimiter(None).await?;
