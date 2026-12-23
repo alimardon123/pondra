@@ -296,18 +296,18 @@ pub async fn shared(reach: &impl Reach, root: &str, version: Option<i64>, record
     }
 }
 
-/// A shared table at `version` (its newest if none), as the sharing door hands it out (`objects::shared_version`): its
-/// entry read at once, then that version (`shared`), and for a past one the newest too. A past version of another Delta
+/// A shared table at `version` (its newest if none), as the sharing door hands it out (`objects::shared_version`): from its
+/// entry `meta` as the door has it, then that version (`shared`), and for a past one the newest too. A past version of another Delta
 /// table id than the newest's is of the table this one was made in place of (CREATE OR REPLACE: `delta::Said::made`),
 /// another table, which the share, granted on the one there now, doesn't serve.
 #[cfg(feature = "doors")]
-fn shared_version<'a>(lake: &'a crate::store::Lake, table: &'a str, version: Option<i64>) -> futures::future::BoxFuture<'a, Result<Arc<dyn crate::objects::SharedVersion>, crate::objects::Unshared>> {
+fn shared_version<'a>(lake: &'a crate::store::Lake, table: &'a str, meta: Option<Arc<crate::store::TableMeta>>, version: Option<i64>) -> futures::future::BoxFuture<'a, Result<Arc<dyn crate::objects::SharedVersion>, crate::objects::Unshared>> {
     use crate::objects::Unshared;
     Box::pin(async move {
         // (a recipient is no one here: a share's tables are the lake's own, whose files its own store reads, no
         // secret asked)
         let reach = crate::ext::Asking { lake, scope: &crate::auth::Scope::nothing() };
-        let meta = crate::objects::table_entry(lake, table).await.map_err(Unshared::Failed)?.ok_or(Unshared::Gone)?;
+        let meta = meta.ok_or(Unshared::Gone)?;
         let folder = format!("data/{}", meta.folder(table));
         let root = format!("{}/{folder}", lake.url.trim_end_matches('/'));
         // (a table that publishes no Delta log is served from its record as a recipient asks, nothing written: its

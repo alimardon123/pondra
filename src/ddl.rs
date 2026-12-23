@@ -2505,8 +2505,7 @@ async fn give_read(lake: &Lake, name: &str, format: &str) -> Result<std::ops::Co
         Continue(meta) => meta,
         Break(out) => return Ok(Break(out)),
     };
-    let purged = lake.cat.get::<TableMeta>(&table_key(&deleted)).await?.is_none_or(|d| !meta.changed || meta.purged() >= d.tiered);
-    ensure!(purged, crate::codes::coded("40001", format!("{name}'s changes are still being written as delete files: run ALTER TABLE {name} SET USING {format} again")));
+    ensure!(!crate::tier::unpurged(lake, name, &meta).await?, crate::codes::coded("40001", format!("{name}'s changes are still being written as delete files: run ALTER TABLE {name} SET USING {format} again")));
     Ok(Continue(Giving { meta, raw, raw_deleted }))
 }
 

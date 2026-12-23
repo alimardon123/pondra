@@ -19749,6 +19749,43 @@ mod tests {
 
     fn texts_of(v: Vec<&str>) -> datafusion::arrow::array::ArrayRef { std::sync::Arc::new(datafusion::arrow::array::StringArray::from(v)) }
 
+    /// A table without `publish` whose changed rows are tiered after their tombstones and wait in its files, too few for a purge
+    /// (`tier::purge`): its record says it is torn. The entry a door reads (`App::whole`) is whole, purged as it is asked for, and
+    /// the rows its load and its plan name, less the rows the plan deletes, are the rows Pondra counts. Asked for lately, it is
+    /// purged in each round after.
+    #[cfg(feature = "doors")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_torn_table_is_handed_out_whole() {
+        use serde_json::json;
+        async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            run_sql(&app, &node, "CREATE TABLE torn (a BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO torn SELECT value FROM generate_series(1, 100)").await.unwrap();
+            app.tier_all(0).await.unwrap(); // (its rows in its files)
+            run_sql(&app, &node, "UPDATE torn SET a = 200 WHERE a = 2").await.unwrap();
+            run_sql(&app, &node, "DELETE FROM torn WHERE a = 6").await.unwrap();
+            app.tier_all(0).await.unwrap(); // (the changes tiered: their old rows still in its files)
+            let (torn, olds) = (lake.table_meta("torn").await.unwrap(), lake.table_meta(&crate::sys::deleted("torn")).await.unwrap());
+            assert!(torn.torn.is_some() && torn.tiered <= olds.tiered, "torn, its tombstones in files up to its own mark: {} {}", torn.tiered, olds.tiered);
+            let whole = app.whole(&lake, "torn").await.unwrap_or_else(|e| panic!("{e:?}")).expect("a table");
+            assert!(whole.torn.is_none() && !crate::tier::unpurged(&lake, "torn", &whole).await.unwrap(), "whole: its changed rows out of its files");
+            crate::iceberg::served(&lake, "torn", &whole, 60_000, true).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let plan = crate::iceberg::plan(&lake, "torn", &json!({}), Some(whole.clone())).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let rows: u64 = plan["file-scan-tasks"].as_array().unwrap().iter().map(|t| {
+                let deleted: u64 = t["delete-file-references"].as_array().into_iter().flatten().map(|r| plan["delete-files"][r.as_u64().unwrap() as usize]["record-count"].as_u64().unwrap()).sum();
+                t["data-file"]["record-count"].as_u64().unwrap() - deleted
+            }).sum();
+            let counted = run_sql(&app, &node, "SELECT count(*) FROM torn").await.unwrap();
+            assert_eq!((rows, counted.as_str()), (99, "99"), "the plan's rows less its deletes are Pondra's count");
+            run_sql(&app, &node, "UPDATE torn SET a = 300 WHERE a = 3").await.unwrap();
+            app.tier_all(0).await.unwrap();
+            assert!(lake.table_meta("torn").await.unwrap().torn.is_none(), "asked for lately: purged in its round");
+            marks.abort();
+        }
+        .await
+    }
+
     /// An engine's commits to an own table through the REST door (I9 piece 10): an append is its next snapshot, which SELECT
     /// and a server-planned scan read; a merge-on-read delete by position is read by Pondra's SELECT (count and sum); a commit
     /// on a main that moved is 409, and the same commit again once it is in is answered as the table is (its mark gone too); an update it doesn't
@@ -19796,15 +19833,16 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "4");
             assert_eq!(run_sql(&app, &node, "SELECT sum(a) FROM ice").await.unwrap(), "123");
             // (a server-planned scan: main's files, e1's naming its delete; the first snapshot's, as it was)
-            let plan = crate::iceberg::plan(&app.lake, "ice", &json!({})).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let plan = crate::iceberg::plan(&app.lake, "ice", &json!({}), None).await.unwrap_or_else(|e| panic!("{e:?}"));
             let tasks = plan["file-scan-tasks"].as_array().unwrap();
             assert_eq!(tasks.len(), 3, "{plan}");
             let task = tasks.iter().find(|t| t["data-file"]["file-path"] == e1.as_str()).expect("e1's task");
             assert_eq!(plan["delete-files"][task["delete-file-references"][0].as_u64().unwrap() as usize]["file-path"], d1.as_str());
-            let then = crate::iceberg::plan(&app.lake, "ice", &json!({"snapshot-id": first})).await.unwrap_or_else(|e| panic!("{e:?}"));
+            let then = crate::iceberg::plan(&app.lake, "ice", &json!({"snapshot-id": first}), None).await.unwrap_or_else(|e| panic!("{e:?}"));
             assert_eq!(then["file-scan-tasks"].as_array().unwrap().len(), 2, "{then}");
             assert!(then["delete-files"].as_array().unwrap().is_empty(), "{then}");
-            assert_eq!(crate::iceberg::served(&app.lake, "ice", 60_000, true).await.unwrap()["metadata"]["current-snapshot-id"], delete["updates"][1]["snapshot-id"]);
+            let ice = app.lake.table_meta("ice").await.unwrap();
+            assert_eq!(crate::iceberg::served(&app.lake, "ice", &ice, 60_000, true).await.unwrap()["metadata"]["current-snapshot-id"], delete["updates"][1]["snapshot-id"]);
             // (updates an own table doesn't take, by name)
             for (update, words) in [
                 (json!({"action": "add-spec", "spec": {"fields": []}}), "partitioning"),
