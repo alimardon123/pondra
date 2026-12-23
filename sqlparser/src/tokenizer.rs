@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! SQL Tokenizer
 //!
@@ -290,28 +291,33 @@ pub enum Token {
 
 impl fmt::Display for Token {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        // (Pondra: a quote in one is doubled, as `ast::Value` prints it)
+        use crate::ast::{
+            escape_double_quote_string as double, escape_escaped_string,
+            escape_single_quote_string as single, escape_unicode_string,
+        };
         match self {
             Token::EOF => f.write_str("EOF"),
             Token::Word(ref w) => write!(f, "{w}"),
             Token::Number(ref n, l) => write!(f, "{}{long}", n, long = if *l { "L" } else { "" }),
             Token::Char(ref c) => write!(f, "{c}"),
-            Token::SingleQuotedString(ref s) => write!(f, "'{s}'"),
+            Token::SingleQuotedString(ref s) => write!(f, "'{}'", single(s)),
             Token::TripleSingleQuotedString(ref s) => write!(f, "'''{s}'''"),
-            Token::DoubleQuotedString(ref s) => write!(f, "\"{s}\""),
+            Token::DoubleQuotedString(ref s) => write!(f, "\"{}\"", double(s)),
             Token::TripleDoubleQuotedString(ref s) => write!(f, "\"\"\"{s}\"\"\""),
             Token::DollarQuotedString(ref s) => write!(f, "{s}"),
-            Token::NationalStringLiteral(ref s) => write!(f, "N'{s}'"),
+            Token::NationalStringLiteral(ref s) => write!(f, "N'{}'", single(s)),
             Token::QuoteDelimitedStringLiteral(ref s) => s.fmt(f),
             Token::NationalQuoteDelimitedStringLiteral(ref s) => write!(f, "N{s}"),
-            Token::EscapedStringLiteral(ref s) => write!(f, "E'{s}'"),
-            Token::UnicodeStringLiteral(ref s) => write!(f, "U&'{s}'"),
-            Token::HexStringLiteral(ref s) => write!(f, "X'{s}'"),
-            Token::SingleQuotedByteStringLiteral(ref s) => write!(f, "B'{s}'"),
+            Token::EscapedStringLiteral(ref s) => write!(f, "E'{}'", escape_escaped_string(s)),
+            Token::UnicodeStringLiteral(ref s) => write!(f, "U&'{}'", escape_unicode_string(s)),
+            Token::HexStringLiteral(ref s) => write!(f, "X'{}'", escape_escaped_string(s)),
+            Token::SingleQuotedByteStringLiteral(ref s) => write!(f, "B'{}'", single(s)),
             Token::TripleSingleQuotedByteStringLiteral(ref s) => write!(f, "B'''{s}'''"),
-            Token::DoubleQuotedByteStringLiteral(ref s) => write!(f, "B\"{s}\""),
+            Token::DoubleQuotedByteStringLiteral(ref s) => write!(f, "B\"{}\"", double(s)),
             Token::TripleDoubleQuotedByteStringLiteral(ref s) => write!(f, "B\"\"\"{s}\"\"\""),
-            Token::SingleQuotedRawStringLiteral(ref s) => write!(f, "R'{s}'"),
-            Token::DoubleQuotedRawStringLiteral(ref s) => write!(f, "R\"{s}\""),
+            Token::SingleQuotedRawStringLiteral(ref s) => write!(f, "R'{}'", single(s)),
+            Token::DoubleQuotedRawStringLiteral(ref s) => write!(f, "R\"{}\"", double(s)),
             Token::TripleSingleQuotedRawStringLiteral(ref s) => write!(f, "R'''{s}'''"),
             Token::TripleDoubleQuotedRawStringLiteral(ref s) => write!(f, "R\"\"\"{s}\"\"\""),
             Token::Comma => f.write_str(","),
@@ -472,7 +478,8 @@ impl fmt::Display for Word {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.quote_style {
             Some(s) if s == '"' || s == '[' || s == '`' => {
-                write!(f, "{}{}{}", s, self.value, Word::matching_end_quote(s))
+                let end = Word::matching_end_quote(s);
+                write!(f, "{s}{}{end}", crate::ast::escape_quoted_string(&self.value, end))
             }
             None => f.write_str(&self.value),
             _ => panic!("Unexpected quote_style!"),
