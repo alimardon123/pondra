@@ -1112,8 +1112,13 @@ def outside():
     q("CREATE SECRET ext_s3 (TYPE s3, KEY_ID 'k', SECRET 'pondra-sealed-7f3a', ENDPOINT 'http://127.0.0.1:%d', SCOPE 's3://ext')" % s3p)
     q("CREATE SECRET web (TYPE http, SCOPE 'http://127.0.0.1:%d')" % webp)
     sealed = not any(b"pondra-sealed-7f3a" in open(os.path.join(d, f), "rb").read() for d, _, fs in os.walk(lake) for f in fs)
-    checks["CREATE SECRET: listed by secrets() without its values, sealed in the catalog"] = sealed and q("SELECT * FROM secrets() ORDER BY name", 1) == [
-        {"name": "ext_s3", "type": "s3", "scope": "s3://ext"}, {"name": "web", "type": "http", "scope": "http://127.0.0.1:%d" % webp}]
+    checks["CREATE SECRET: sealed in the catalog, its value in no file of the lake"] = sealed
+    # (on node 1, which follows node 0's commits as they come: asked until it has both. The first ask alone failed on PR 2003's run)
+    listed = [{"name": "ext_s3", "type": "s3", "scope": "s3://ext"}, {"name": "web", "type": "http", "scope": "http://127.0.0.1:%d" % webp}]
+    seen = until(lambda: q("SELECT * FROM secrets() ORDER BY name", 1), listed, 10)
+    checks["CREATE SECRET: listed by another node's secrets() without its values"] = seen == listed
+    if seen != listed:
+        print(f"node 1's secrets() after 10 s: {seen}", file=sys.stderr)
     checks["one secret a bucket: another scope in it, or the same one, refused"] = all("a bucket is read with one secret" in refused(
         f"CREATE SECRET s{i} (TYPE s3, KEY_ID 'x', SECRET 'y', SCOPE '{s}')", owner=True) for i, s in enumerate(["s3://ext/sales", "s3://ext"]))
     checks["a Parquet glob, a folder, a list of files == pyarrow"] = (q(by_region, 1) == want and q(by_region.replace(glob, "read_parquet('s3://ext/sales/2026/')"), 2) == want
