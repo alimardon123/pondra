@@ -50,7 +50,8 @@ Turning a format off deletes its metadata, so nobody reads a stale copy.
 │   ├── <id>.files | .flush | .table   a request: a bulk INSERT's files, a log flush, a new table
 │   └── <id>.out                the leader's answer (deleted by the writer, or after an hour)
 ├── log/<uuid>-<ms>.seg         the log tail: flushes over 64 KB (1 MB with --ack replicated),
-│                               Arrow IPC stream + ZSTD; smaller ones ride inside the catalog commit
+│                               Arrow IPC stream + ZSTD (a batch of 1,024 rows or more: its numbers packed as distances,
+│                               ADR-108, from format 37); smaller ones ride inside the catalog commit
 ├── files/                      objects put there with PUT /files/<path>: images, PDFs, models —
 │                               what a table's rows point at (files('…'), file_read(path));
 │                               `.versions/` keeps each file's earlier saves
@@ -88,7 +89,7 @@ Turning a format off deletes its metadata, so nobody reads a stale copy.
 | `cluster/alive/` | empty; its timestamp is what counts | Pondra | rewritten every 10 s by the leader; a one-off writer deletes its own when done |
 | `cluster/left/` | the number of the last file in `catalog/wal/` as this term's leader left it, as text; empty when its catalog didn't close whole, and from releases before (which read only that it is there) | Pondra: followers take over at once; a `pondra sql` write goes on from that file without opening the store (ADR-094) | written once, as a leader stops |
 | `inbox/` | JSON requests (a flush as its binary body), JSON answers | the leader | each request deleted once answered; answers deleted by the writer (unclaimed ones after an hour) |
-| `log/` | Arrow IPC stream + ZSTD, one per large flush (rows of any tables) | Pondra | immutable; deleted once tiered and older than `--retain-secs`, or `--changelog-secs` if longer (the change feed) |
+| `log/` | Arrow IPC stream + ZSTD, one per large flush (rows of any tables); a batch of 1,024 rows or more has its numbers packed as distances (ADR-108, format 37) | Pondra | immutable; deleted once tiered and older than `--retain-secs`, or `--changelog-secs` if longer (the change feed) |
 | `data/<table>/*.parquet` | Parquet, ZSTD level 1 (`PONDRA_CODEC=lz4\|snappy\|none`) | anyone | immutable; replaced files deleted after `--retain-secs` |
 | `files/` | whatever was put there (notebooks, SQL and Python files, data files, images, PDFs, models) | anyone | the one part that changes in place: a file is replaced only by its version (`If-Match`), never blind, so it is never cached (ADR-034) |
 | `data/<table>/_manifests/` | zstd JSON: manifests (a list of `DataFile`s) and manifest lists (each manifest's path, files, rows, bytes, column ranges) | Pondra | immutable; a replaced list and merged manifests go to the table's garbage, deleted after `--retain-secs` |

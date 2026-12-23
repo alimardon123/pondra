@@ -24,6 +24,8 @@ pub mod bounds;
 pub mod data_file;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (another engine's files: a page reads them from step 4i-3)
 pub mod scan;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a column held in fewer bytes: `unread` and the hot columns hold it on a page too)
+pub mod narrow;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the parts of a table's record the rules read: every form has them)
 pub mod table_record;
 #[cfg(feature = "lake")] pub mod bridge;
@@ -37,6 +39,7 @@ pub mod table_record;
 #[cfg(feature = "lake")] pub mod lake_lock;
 #[cfg(feature = "lake")] pub mod landing; // (a statement's commits on their way: what a cancel or a timeout waits for)
 #[cfg(feature = "lake")] pub mod log;
+#[cfg(feature = "lake")] pub mod packed_rows; // (a logged batch's numbers as distances: `log::encoded` packs them, `decode_part` makes them wide)
 #[cfg(feature = "lake")] pub mod manifest;
 #[cfg(feature = "lake")] pub mod memory_lake;
 #[cfg(feature = "lake")] pub mod members;
