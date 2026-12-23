@@ -52,7 +52,9 @@ round, so another engine may see the later of two such writes a round before the
 
 ## Consequences
 
-- The first load after a change waits for the purge: MEASURED_NOW. Nothing else waits longer: a statement, a commit and a table
-  no door serves cost what they did.
+- The first load after a change waits for the purge. Measured on a table of 20 million rows, 4 cores, a local disk, the load of a
+  whole table being 0.6 ms: 74 ms after an UPDATE of 1 row, 4 to 5 ms where a round had purged it already, and 629 ms after one of
+  50,000 rows spread over every file. The next load took 1 to 4 ms. An INSERT run beside it took 16 ms at the longest: it goes to
+  the log and waits for no purge. Statements, commits and tables no door serves cost what they did.
 - A node of a release before drops `torn` when it writes the entry, and is as wrong as it was; no lake format of its own.
 - A leader of a release before refuses the ask by name. The door then gives the entry where its files are whole, else the error.
