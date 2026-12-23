@@ -2272,3 +2272,36 @@ DROP TABLE ot
 
 statement ok
 DROP TABLE oc
+
+# a VALUES whose rows are of the outer row's, one of whole numbers and decimals: never rounded
+statement ok
+CREATE TABLE mx (id INT, x BIGINT)
+
+statement ok
+INSERT INTO mx VALUES (1, 3), (2, 5000000000), (7, 2)
+
+statement error 0A000.*o.k, whose values are of several types
+SELECT o.id, v.c FROM (SELECT id, CASE WHEN id > 5 THEN id ELSE 1.5 END AS k, x FROM mx) o, LATERAL (VALUES (o.x), (o.k)) v(c) ORDER BY 1, 2
+
+query IR
+SELECT o.id, v.c FROM (SELECT id, CAST(CASE WHEN id > 5 THEN id ELSE 1.5 END AS NUMERIC(20, 1)) AS k, x FROM mx) o, LATERAL (VALUES (o.x), (o.k)) v(c) ORDER BY 1, 2
+----
+1 1.5
+1 3
+2 1.5
+2 5000000000
+7 2
+7 7
+
+query IR
+SELECT o.id, v.c FROM (SELECT id, CASE WHEN id > 5 THEN id ELSE 1.5 END AS k FROM mx) o, LATERAL (VALUES (o.id), (o.k)) v(c) ORDER BY 1, 2
+----
+1 1
+1 1.5
+2 1.5
+2 2
+7 7
+7 7
+
+statement ok
+DROP TABLE mx

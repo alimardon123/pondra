@@ -437,6 +437,32 @@ DROP TABLE rv
 statement ok
 DROP TABLE rf
 
+# what each part of an OR asks of the outer row is asked once
+query II
+SELECT id, (SELECT count(*) FROM rb WHERE (rb.k = ra.k AND rb.y > 3) OR (rb.k = ra.k AND rb.id < 2)) AS n FROM ra ORDER BY id
+----
+1 2
+3 2
+4 1
+6 0
+7 0
+
+query I
+SELECT id FROM ra WHERE EXISTS (SELECT 1 FROM rb WHERE (rb.k = ra.k AND rb.y > ra.x) OR (rb.k = ra.k AND rb.id = 1) OR (rb.k = ra.k AND ra.x IS NULL)) ORDER BY id
+----
+1
+3
+4
+
+query II
+SELECT id, (SELECT max(rb.y) FROM rb WHERE rb.k = ra.k OR (rb.k = ra.k AND rb.y > ra.x)) AS y FROM ra ORDER BY id
+----
+1 6
+3 6
+4 8
+6 NULL
+7 NULL
+
 statement ok
 DROP TABLE ra
 
@@ -662,29 +688,3 @@ query III
 SELECT count(*) FILTER (WHERE x <> 0) AS n, sum(10 / x) FILTER (WHERE x <> 0) AS s, max(10 % x) FILTER (WHERE x > 0) AS m FROM sa
 ----
 3 17 2
-
-# what each part of an OR asks of the outer row is asked once
-query II
-SELECT id, (SELECT count(*) FROM rb WHERE (rb.k = ra.k AND rb.y > 3) OR (rb.k = ra.k AND rb.id < 2)) AS n FROM ra ORDER BY id
-----
-1 2
-3 2
-4 1
-6 0
-7 0
-
-query I
-SELECT id FROM ra WHERE EXISTS (SELECT 1 FROM rb WHERE (rb.k = ra.k AND rb.y > ra.x) OR (rb.k = ra.k AND rb.id = 1) OR (rb.k = ra.k AND ra.x IS NULL)) ORDER BY id
-----
-1
-3
-4
-
-query II
-SELECT id, (SELECT max(rb.y) FROM rb WHERE rb.k = ra.k OR (rb.k = ra.k AND rb.y > ra.x)) AS y FROM ra ORDER BY id
-----
-1 6
-3 6
-4 8
-6 NULL
-7 NULL
