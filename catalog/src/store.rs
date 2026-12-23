@@ -2315,6 +2315,14 @@ impl crate::registry::Section for Published {
 /// Is this one of a lake's published open-format files (`Published`)?
 pub fn published(path: &str) -> bool { crate::registry::get().find::<Published>().is_some_and(|p| p.0.iter().any(|(_, is)| is(path))) }
 
+/// Does an error say that no object is there, and not that its bucket couldn't answer? (In a folder, a path under a file and a
+/// name longer than a file's may be, too: nothing is there.)
+pub fn missing(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{InvalidFilename, NotADirectory};
+    e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. }))
+        || e.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), NotADirectory | InvalidFilename)))
+}
+
 /// `_base/<id>/rest` as (id, rest): a branch's path to a file of its base, which the lake reads there (`Lake::full`,
 /// ADR-047; `rebase` makes one).
 pub fn base_path(path: &str) -> Option<(&str, &str)> { path.strip_prefix("_base/")?.split_once('/') }

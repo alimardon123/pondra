@@ -19,7 +19,7 @@
 //! Bytes are `BINARY` columns: `byte_length`, `sha256`, `md5`, `encode(…, 'base64')`, `decode`
 //! and `substr` (`engine.rs`: DataFusion's own takes only text) work on them.
 use crate::lake_files::{self, under_files, Filed};
-use crate::store::{Changed, Lake};
+use crate::store::{missing, Changed, Lake};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::{MemTable, Session, TableFunctionImpl, TableProvider};
@@ -105,14 +105,6 @@ impl TableProvider for Files {
         let batch = RecordBatch::try_new(self.schema.clone(), columns)?;
         MemTable::try_new(self.schema.clone(), vec![vec![batch]])?.scan(state, projection, &[], None).await
     }
-}
-
-/// Does an error say that no object is there, and not that its bucket couldn't answer? (In a folder, a path under a file and a
-/// name longer than a file's may be, too: nothing is there.)
-fn missing(e: &anyhow::Error) -> bool {
-    use std::io::ErrorKind::{InvalidFilename, NotADirectory};
-    e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. }))
-        || e.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), NotADirectory | InvalidFilename)))
 }
 
 /// `file_read(path)`: an object's bytes (null if it isn't there, or is over `BIGGEST`).
