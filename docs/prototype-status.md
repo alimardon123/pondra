@@ -1699,6 +1699,29 @@ it doesn't yet, and the plan — is `docs/comparison-spark-flink-fluss.md`.
 R2" below. Everything also still runs on local disk and on a local S3 server with R2-like latency
 (PUT p50 197 ms, GET p50 100 ms); `tools/r2_test.sh` runs the main tests against any bucket.
 
+## What a small commit asks of the bucket, beside the other formats
+
+Counted 2026-12-23 on one simulated bucket with R2's delays (`tools/catalog_bench.py --latency r2`, each format through its own
+Python library, at its defaults, one writer): one-row commits one after another, beside a table of 1,000,000 rows. The price is R2's
+($4.50 a million writes and lists, $0.36 a million reads); S3's is about a tenth more.
+
+| | requests a commit | a commit's median time | $ a million commits | first `count(*)` after 100 of them |
+|---|---|---|---|---|
+| Pondra, 3 nodes | 0.03 | 3 ms | 0.1 | 5 |
+| DuckLake, its catalog in Postgres | 0 | 12 ms | 0 | 0 |
+| Pondra, 1 node | 2.5 | 242 ms | 7 | 2 |
+| Lance | 4 | 746 ms | 18 | 2 |
+| Delta | 9 | 1.06 s | 24 | 15 |
+| Iceberg, its catalog in SQLite | 20 | 3.46 s | 61 | 204 |
+| Paimon | 74 | 11.5 s | 194 | 60 (after 20) |
+
+- Pondra asks for more than its commits: an idle node's own requests are about $4 a month, and its commits came one at a time here
+  (many at once share a log file). DuckLake keeps small commits in its database, which is a server or a file to run and back up, not in
+  the bucket. No other format here has a node, and none of them compacted.
+- PyIceberg and pypaimon send each file, however small, in three requests; with one each, Iceberg is about $25 and Paimon $121.
+- Iceberg reads two files for each small commit until something compacts them. Hudi's Python package only reads, so it isn't here.
+- Three Pondra nodes at a steady 500 rows a second: 3.3 writes and 17 reads a second, about $54 a month (ADR-095; $144 before).
+
 ## The old limit, in plain words
 
 Round 3's report said "one leader commits all writes, so write capacity grows with a bigger machine, not with more machines."

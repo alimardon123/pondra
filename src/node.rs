@@ -18096,6 +18096,51 @@ mod tests {
         .await
     }
 
+    /// A bulk INSERT whose table a materialized view began to follow while its files were written writes them again (`write::again`)
+    /// as the job it is: sent again it is the duplicate it is, by SQL and by `/insert`, and a COPY's file is noted as loaded. The
+    /// second try was once another job, and the client's resend put every row in twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_insert_written_again_for_a_view_made_meanwhile_lands_once() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (app, node) = (&app, &node);
+            let outside = std::env::temp_dir().join(format!("pondra-again-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("rows.csv"), "a\n1\n2\n3\n").unwrap();
+            const SLOW: &str = "SELECT CAST(i AS BIGINT) FROM generate_series(1, 3) g(i) WHERE pg_sleep(1) IS NOT NULL";
+            let copy = format!("COPY INTO t FROM (SELECT a FROM '{}' WHERE pg_sleep(1) IS NOT NULL)", outside.join("rows.csv").display());
+            for way in ["sql", "insert", "copy"] {
+                let send = || async {
+                    match way {
+                        "sql" => crate::write::on_node(app, crate::write::parse(&format!("INSERT INTO t {SLOW}")).unwrap(), Some("nightly-sql".into()), node).await,
+                        "insert" => crate::writer::insert_rows(app, "t", "nightly-insert".into(), SLOW.into(), node).await,
+                        _ => crate::ext::scope(true, crate::write::on_node(app, crate::write::parse(&copy).unwrap(), None, node)).await,
+                    }
+                };
+                run_sql(app, node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+                let view = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    run_sql(app, node, "CREATE MATERIALIZED VIEW v AS SELECT count(*) AS n FROM t").await.unwrap();
+                };
+                let (first, ()) = tokio::join!(send(), view);
+                assert_eq!(first.unwrap_or_else(|e| panic!("{way}: {e:#}"))["rows"], 3, "{way}");
+                let t = app.lake.table_meta("t").await.unwrap();
+                assert!(!t.files.is_empty() && t.files.iter().all(|f| !f.sys), "{way}: its files were written again, without system columns");
+                let again = send().await.unwrap_or_else(|e| panic!("{way}: {e:#}"));
+                assert!(again["duplicate"] == true || again["rows"] == 0, "{way}, sent again: {again}");
+                assert_eq!(run_sql(app, node, "SELECT count(*) FROM t").await.unwrap(), "3", "{way}, sent again");
+                for sql in ["DROP MATERIALIZED VIEW v", "DROP TABLE t"] {
+                    run_sql(app, node, sql).await.unwrap();
+                }
+            }
+            std::fs::remove_dir_all(&outside).ok();
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// TRUNCATE of an own Iceberg table is a snapshot of no files (operation delete) answering the rows it removed, a DELETE with no
     /// WHERE the same; CREATE … AS makes an own table with its rows (I9d).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
