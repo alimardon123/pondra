@@ -188,7 +188,6 @@ SELECT sum(x > 1) FROM (VALUES (1)) t(x) WHERE x > 5
 ----
 NULL
 
-
 # count_if with DISTINCT, FILTER and OVER: count of a CASE that is 1 where the test is true
 query I
 SELECT count_if(DISTINCT x > 1) FROM (VALUES (1), (2), (3)) t(x)
@@ -207,7 +206,6 @@ SELECT x, count_if(x > 1) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT 
 2 1
 3 2
 4 2
-
 
 # avg of a TIMESTAMP is a TIMESTAMP(6), a DATE's a TIMESTAMP(6) and a TIME's a TIME(6): each mean rounded once, to the microsecond
 query B
@@ -303,8 +301,13 @@ b true
 c NULL
 d true
 
-
 # the same on a table's rows: a GROUP BY (a group of NULLs is NULL), a window whose frame slides, and a materialized view refused
+statement ok
+CREATE TABLE stamps (id INT, g TEXT, t TIMESTAMP, d DATE, tm TIME)
+
+statement ok
+INSERT INTO stamps VALUES (1, 'a', TIMESTAMP '1960-01-01 00:00:00', DATE '1960-01-01', TIME '01:00:00.000001'), (2, 'a', TIMESTAMP '1960-01-01 00:00:00.000003', DATE '1960-01-02', TIME '01:00:00.000002'), (3, 'a', NULL, NULL, NULL), (4, 'b', TIMESTAMP '2020-01-01 00:00:00', DATE '1969-12-30', TIME '00:00:00'), (5, 'b', TIMESTAMP '2020-01-01 00:00:00.000003', DATE '1969-12-31', TIME '00:00:00.000003'), (6, 'b', TIMESTAMP '2020-01-01 00:00:00.000003', DATE '1969-12-31', NULL), (7, 'c', NULL, NULL, NULL), (8, 'c', NULL, NULL, NULL), (9, 'd', TIMESTAMP '2021-06-01 12:00:00', DATE '2021-06-01', TIME '12:00:00'), (10, 'd', TIMESTAMP '2021-06-01 12:00:00.000001', DATE '2021-06-02', TIME '12:00:00.000001')
+
 query BB
 SELECT avg(d) = TIMESTAMP '1969-12-30 16:00:00', avg(tm) = TIME '00:00:00.000001' FROM stamps WHERE g = 'b'
 ----
@@ -322,13 +325,6 @@ SELECT i, avg(t) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = CA
 1 true
 2 true
 3 true
-
-# a table of dates, timestamps and times; a materialized view of their averages is refused, as a view keeps a number's
-statement ok
-CREATE TABLE stamps (id INT, g TEXT, t TIMESTAMP, d DATE, tm TIME)
-
-statement ok
-INSERT INTO stamps VALUES (1, 'a', TIMESTAMP '1960-01-01 00:00:00', DATE '1960-01-01', TIME '01:00:00.000001'), (2, 'a', TIMESTAMP '1960-01-01 00:00:00.000003', DATE '1960-01-02', TIME '01:00:00.000002'), (3, 'a', NULL, NULL, NULL), (4, 'b', TIMESTAMP '2020-01-01 00:00:00', DATE '1969-12-30', TIME '00:00:00'), (5, 'b', TIMESTAMP '2020-01-01 00:00:00.000003', DATE '1969-12-31', TIME '00:00:00.000003'), (6, 'b', TIMESTAMP '2020-01-01 00:00:00.000003', DATE '1969-12-31', NULL), (7, 'c', NULL, NULL, NULL), (8, 'c', NULL, NULL, NULL), (9, 'd', TIMESTAMP '2021-06-01 12:00:00', DATE '2021-06-01', TIME '12:00:00'), (10, 'd', TIMESTAMP '2021-06-01 12:00:00.000001', DATE '2021-06-02', TIME '12:00:00.000001')
 
 statement error kept in parts of numbers alone
 CREATE MATERIALIZED VIEW stamp_means AS SELECT g, avg(t) AS a, count(*) AS n FROM stamps GROUP BY g
