@@ -4,33 +4,50 @@
 //! so the same text comes out for the same input. tests/text_cases.json holds
 //! 612 cases written by gen.py from Postgres 16.15, and every one matches (see NOTES.md).
 
+use crate::untyped::{quoted, text_of};
 use datafusion::sql::sqlparser::ast;
 use std::ops::ControlFlow;
 
 /// Every keyword that quote_ident must quote: the words pg_get_keywords() gives a category
-/// other than unreserved (column name, type or function name, and reserved), as PG 16 reads them.
-/// Read from the server (gen.py checks each one), so `json` (unreserved) stays bare.
-const QUOTED_KEYWORDS: &[&str] = &[
-    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric",
-    "authorization", "between", "bigint", "binary", "bit", "boolean", "both", "case", "cast",
-    "char", "character", "check", "coalesce", "collate", "collation", "column",
-    "concurrently", "constraint", "create", "cross", "current_catalog", "current_date",
-    "current_role", "current_schema", "current_time", "current_timestamp", "current_user",
-    "dec", "decimal", "default", "deferrable", "desc", "distinct", "do", "else", "end",
-    "except", "exists", "extract", "false", "fetch", "float", "for", "foreign", "freeze",
-    "from", "full", "grant", "greatest", "group", "grouping", "having", "ilike", "in",
-    "initially", "inner", "inout", "int", "integer", "intersect", "interval", "into", "is",
-    "isnull", "join", "json_array", "json_arrayagg", "json_object", "json_objectagg",
-    "lateral", "leading", "least", "left", "like", "limit", "localtime", "localtimestamp",
-    "national", "natural", "nchar", "none", "normalize", "not", "notnull", "null", "nullif",
-    "numeric", "offset", "on", "only", "or", "order", "out", "outer", "overlaps", "overlay",
-    "placing", "position", "precision", "primary", "real", "references", "returning", "right",
-    "row", "select", "session_user", "setof", "similar", "smallint", "some", "substring",
-    "symmetric", "system_user", "table", "tablesample", "then", "time", "timestamp", "to",
-    "trailing", "treat", "trim", "true", "union", "unique", "user", "using", "values",
-    "varchar", "variadic", "verbose", "when", "where", "window", "with", "xmlattributes",
-    "xmlconcat", "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi",
-    "xmlroot", "xmlserialize", "xmltable",
+/// other than unreserved, as PG 16 reads them, by that category (`C` a column's name but no function's
+/// or type's, `R` reserved, `T` a function's or type's name) and by whether one is a column's label
+/// with no AS. Read from the server (gen.py checks each one), so `json` (unreserved) stays bare.
+pub const QUOTED_KEYWORDS: &[(&str, bool, &[&str])] = &[
+    ("C", false, &[
+        "char", "character", "precision",
+    ]),
+    ("C", true, &[
+        "between", "bigint", "bit", "boolean", "coalesce", "dec", "decimal", "exists", "extract",
+        "float", "greatest", "grouping", "inout", "int", "integer", "interval", "json_array",
+        "json_arrayagg", "json_object", "json_objectagg", "least", "national", "nchar", "none",
+        "normalize", "nullif", "numeric", "out", "overlay", "position", "real", "row", "setof",
+        "smallint", "substring", "time", "timestamp", "treat", "trim", "values", "varchar",
+        "xmlattributes", "xmlconcat", "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces",
+        "xmlparse", "xmlpi", "xmlroot", "xmlserialize", "xmltable",
+    ]),
+    ("R", false, &[
+        "array", "as", "create", "except", "fetch", "for", "from", "grant", "group", "having",
+        "intersect", "into", "limit", "offset", "on", "order", "returning", "to", "union",
+        "where", "window", "with",
+    ]),
+    ("R", true, &[
+        "all", "analyse", "analyze", "and", "any", "asc", "asymmetric", "both", "case", "cast",
+        "check", "collate", "column", "constraint", "current_catalog", "current_date",
+        "current_role", "current_time", "current_timestamp", "current_user", "default",
+        "deferrable", "desc", "distinct", "do", "else", "end", "false", "foreign", "in",
+        "initially", "lateral", "leading", "localtime", "localtimestamp", "not", "null", "only",
+        "or", "placing", "primary", "references", "select", "session_user", "some", "symmetric",
+        "system_user", "table", "then", "trailing", "true", "unique", "user", "using", "variadic",
+        "when",
+    ]),
+    ("T", false, &[
+        "isnull", "notnull", "overlaps",
+    ]),
+    ("T", true, &[
+        "authorization", "binary", "collation", "concurrently", "cross", "current_schema",
+        "freeze", "full", "ilike", "inner", "is", "join", "left", "like", "natural", "outer",
+        "right", "similar", "tablesample", "verbose",
+    ]),
 ];
 
 /// quote_ident: the identifier as is when a bare name would read back the same,
@@ -50,7 +67,7 @@ fn plain_ident(s: &str) -> bool {
     let first_ok = matches!(s.chars().next(), Some(c) if c.is_ascii_lowercase() || c == '_');
     first_ok
         && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        && !QUOTED_KEYWORDS.contains(&s)
+        && !QUOTED_KEYWORDS.iter().any(|(.., words)| words.contains(&s))
 }
 
 /// quote_literal: `text::literal`, the one way a text is written as an SQL literal.
@@ -388,8 +405,8 @@ impl ast::VisitorMut for ArrayLiterals {
 /// The text of a string literal cast to an array type, and that type (`'…'::t[]`, `CAST('…' AS t[])`, `t[] '…'`).
 fn array_text(e: &ast::Expr) -> Option<(String, ast::DataType)> {
     match e {
-        ast::Expr::Cast { kind: ast::CastKind::Cast | ast::CastKind::DoubleColon, expr, data_type, .. } if is_array(data_type) => Some((string_of(expr)?, data_type.clone())),
-        ast::Expr::TypedString(typed) if is_array(&typed.data_type) => Some((string_value(&typed.value.value)?, typed.data_type.clone())),
+        ast::Expr::Cast { kind: ast::CastKind::Cast | ast::CastKind::DoubleColon, expr, data_type, .. } if is_array(data_type) => Some((quoted(expr)?.to_string(), data_type.clone())),
+        ast::Expr::TypedString(typed) if is_array(&typed.data_type) => Some((text_of(&typed.value.value)?.to_string(), typed.data_type.clone())),
         _ => None,
     }
 }
@@ -403,25 +420,10 @@ fn is_array(t: &ast::DataType) -> bool {
     }
 }
 
-fn string_of(e: &ast::Expr) -> Option<String> {
-    match e {
-        ast::Expr::Value(v) => string_value(&v.value),
-        _ => None,
-    }
-}
-
-fn string_value(v: &ast::Value) -> Option<String> {
-    match v {
-        ast::Value::SingleQuotedString(s) => Some(s.clone()),
-        _ => None,
-    }
-}
-
 /// `CAST(make_array(…) AS t)` for an array literal's elements: each a string, NULL where the literal has NULL.
-fn array_of(text: &str, data_type: &ast::DataType) -> anyhow::Result<ast::Expr> {
+pub(crate) fn array_of(text: &str, data_type: &ast::DataType) -> anyhow::Result<ast::Expr> {
     let items = array_literal(text)?.into_iter().map(|item| ast::Expr::value(item.map_or(ast::Value::Null, ast::Value::SingleQuotedString))).collect();
-    let made = crate::text::function("make_array", items);
-    Ok(ast::Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(made), data_type: data_type.clone(), array: false, format: None })
+    Ok(crate::text::cast(crate::text::function("make_array", items), data_type.clone()))
 }
 
 #[cfg(test)]
@@ -467,6 +469,16 @@ mod tests {
         assert_eq!(rewritten("SELECT '[1, 2,3]'::real[3]"), Ok((true, "SELECT CAST(make_array('1', '2', '3') AS REAL[3])".to_string())), "pgvector's and DuckDB's form");
         assert_eq!(rewritten("SELECT '[1,2,3]'::vector(3)"), Ok((true, "SELECT CAST(make_array('1', '2', '3') AS vector(3))".to_string())), "a VECTOR's");
         assert_eq!(rewritten("SELECT '{it''s,\"x\\\"y\"}'::text[]"), Ok((true, "SELECT CAST(make_array('it''s', 'x\"y') AS TEXT[])".to_string())), "quotes and escapes");
+    }
+
+    /// A literal in brackets is the literal (Django's bulk_create writes `UNNEST(('{a,b}')::varchar[])`), and so is one written
+    /// `E'…'` or `$$…$$`: each was a list of the one text.
+    #[test]
+    fn array_literals_are_read_through_their_brackets() {
+        for sql in ["SELECT ('{a,b}')::text[]", "SELECT ((('{a,b}')))::text[]", "SELECT CAST(('{a,b}') AS TEXT[])", "SELECT E'{a,b}'::text[]", "SELECT ($${a,b}$$)::text[]"] {
+            assert_eq!(rewritten(sql), Ok((true, "SELECT CAST(make_array('a', 'b') AS TEXT[])".to_string())), "{sql}");
+        }
+        assert_eq!(rewritten("SELECT 1 = ANY (('{1,2}')::int[])").map(|r| r.0), Ok(true));
     }
 
     #[test]

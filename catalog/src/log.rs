@@ -9,6 +9,7 @@
 //!   catalog write. Producers are acked only after that.
 use pondra_base::sorts::Sorts;
 use crate::calls;
+use crate::lake_lock::Answer;
 use crate::store::*;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -319,6 +320,10 @@ pub struct Flush {
     pub puts: Vec<(String, Vec<u8>)>,
     #[serde(skip)]
     pub deletes: Vec<String>,
+    /// Sequences that exchange their names in this commit, by pairs (`sequencer::Held::swap`): a table made again takes the
+    /// sequence's name of the one the commit drops (`seq::again`). Their acks come after the parts', in order. Never sent.
+    #[serde(skip)]
+    pub swaps: Vec<(String, String)>,
     /// The commit its views' rows were derived as of (`Lake::visible` as it was packed): what they read of the tables a view
     /// joins is that commit's (M18b2). 0: not said (a node from before).
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -350,7 +355,14 @@ impl Flush {
     /// Asks nothing of a commit: no rows, files, numbers, blocks or sequence (`Sequencer::hold`). Alone in its batch, it
     /// writes no commit: it is answered once the commit before it is (`commit`).
     fn barrier(&self) -> bool {
-        self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty()
+        self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty() && self.swaps.is_empty()
+    }
+
+    /// Does it write something a statement answers for (`landing`)? Not where it only takes numbers, ids or a sequence's
+    /// values, or is a barrier, which a stopped statement leaves behind unused.
+    fn answered_for(&self) -> bool {
+        let takes = self.sequence.as_ref().is_none_or(|op| matches!(op, crate::sequencer::Op::Take { .. }));
+        !(takes && self.parts.is_empty() && self.filed.is_empty() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty() && self.swaps.is_empty())
     }
 }
 
@@ -421,6 +433,17 @@ pub enum Outcome {
     Acks(Vec<Ack>),
     Retry(Vec<(usize, Ack)>),
     Refused(String), // (a sequence's op that can't be: `seq::Held`)
+}
+
+impl Outcome {
+    /// What a flush that moves a sequence's counter alone was answered: its ack, or why not.
+    pub fn sequence(self) -> Result<Ack> {
+        match self {
+            Outcome::Acks(a) if !a.is_empty() => Ok(a[0]),
+            Outcome::Refused(e) => Err(anyhow!("{e}")),
+            _ => Err(anyhow!("no answer from the sequencer")),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- the batcher (every node)
@@ -501,10 +524,11 @@ impl Refusal {
 /// A write sent to the node that leads its lake (`to`), and that leader's whole answer. When none came to a call that may
 /// have reached it (its connection broke, its answer broke off, or a proxy between them answered for it), the write may
 /// have landed: the error is what `producer` hears of an answer lost (`Refusal::told`), never one that says to send it
-/// again (audit 12-22 H2). A leader that was never reached wrote nothing, and the call's own error says so.
+/// again (audit 12-22 H2). A leader that was never reached wrote nothing, and the call's own error says so. It is on its way
+/// until then (`landing::post`): no cancel or timeout says it was stopped.
 pub async fn ask_leader(node: &crate::node_state::NodeState, to: &str, write: calls::Call, producer: impl FnOnce() -> String) -> Result<calls::Reply> {
-    let answer = match calls::call(node, to, write).await {
-        Err(e) if calls::unsent(node, &e) => return Err(e),
+    let answer = match crate::landing::post(node, to, write).await {
+        Err(e) if calls::unsent(node, &e) || crate::landing::stopped(&e) => return Err(e),
         Err(e) => Err(e),
         // (a node's own refusal names its SQLSTATE, or is a 503 made before the write ran; 502 and 504 are a proxy's)
         Ok(r) if matches!(r.status, 502 | 504) && r.sqlstate.is_none() => Err(anyhow!("HTTP status {}", r.status)),
@@ -585,20 +609,20 @@ impl To {
 
     /// Move a sequence's counter (`seq.rs`): the sequencer's ack, or why not.
     pub async fn sequence(&self, op: crate::sequencer::Op) -> Result<Ack> {
-        match self.outcome(Flush { sequence: Some(op), ..Default::default() }).await? {
-            Outcome::Acks(a) if !a.is_empty() => Ok(a[0]),
-            Outcome::Refused(e) => Err(anyhow!("{e}")),
-            _ => Err(anyhow!("no answer from the sequencer")),
-        }
+        self.outcome(Flush { sequence: Some(op), ..Default::default() }).await?.sequence()
     }
 
     async fn ask(&self, f: Flush) -> Result<Reserved> { reserved(self.outcome(f).await?) }
 
     async fn outcome(&self, f: Flush) -> Result<Outcome> {
-        Ok(match self {
-            To::Local(seq) => seq.submit(f).await?,
-            To::Leader(addr, untaken, node) => led(addr, calls::call(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?)).await.inspect_err(|_| untaken.notify_one())?)?.checked()?.json().await?,
-        })
+        match self {
+            To::Local(seq) => seq.submit(f).await,
+            To::Leader(addr, untaken, node) => {
+                let call = calls::Call::post("/cluster/commit", encode_flush(&f)?);
+                let reply = if f.answered_for() { crate::landing::post(node, addr, call).await } else { calls::call(node, addr, call).await };
+                led(addr, reply.inspect_err(|_| untaken.notify_one())?)?.checked()?.json().await
+            }
+        }
     }
 }
 
@@ -720,8 +744,9 @@ impl Log {
                 let rules = m.rules()?;
                 let batch = match &made_for {
                     Some(t) if crate::table_record::Table::same(t, &rules) => batch,
-                    // (checks that keep or leave out a row changed: what they found is the old ones'. Sent again, they are shaped anew)
-                    Some(t) if t.expect != rules.expect || t.links != rules.links => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks changed while its rows were on their way. Send them again"))),
+                    // (checks that keep or leave out a row changed: what they found is the old ones'; or a column came with a value for
+                    // every row, which these lack. Sent again, they are shaped anew)
+                    Some(t) if t.expect != rules.expect || t.links != rules.links || t.filled != rules.filled => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks or columns changed while its rows were on their way. Send them again"))),
                     // (rows nothing shaped, as a door and a streaming task shape theirs: what checks that keep or leave out a row find has no commit to go with here)
                     None if rules.decides() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach this way of writing yet"))),
                     _ => checks(|c| c.rows)?(&rules, &table, batch)?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
@@ -733,6 +758,7 @@ impl Log {
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2; a keyed table views kept from each
                     // change follow: the rows its batch replaces handed back to them there, B3)
+                    // (its commit is marked on its way where it is made: `landing`)
                     return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), m, table, src, batch, also, by)?));
                 }
                 (batch, against)
@@ -743,10 +769,15 @@ impl Log {
         crate::metrics::add(&self.lake.node.metrics.rows_in, batch.num_rows() as u64);
         let placed = placed_for(&table);
         let producer = src.producer.clone(); // (what its producer hears of an answer lost: `Refusal::told`)
-        self.tx.send(Append { table, src, batch, ack, placed, rules: Some(against), also, followed: None }).await.map_err(|_| anyhow!("log closed"))?;
+        let place = self.tx.reserve().await.map_err(|_| anyhow!("log closed"))?;
+        let way = crate::landing::under_way()?; // (once queued, it lands whoever waits for it)
+        place.send(Append { table, src, batch, ack, placed, rules: Some(against), also, followed: None });
         Ok(Either::Left(async move {
             match rx.await {
-                Ok(answer) => answer.map_err(|r| r.told(&producer)),
+                Ok(answer) => {
+                    way.landed();
+                    answer.map_err(|r| r.told(&producer))
+                }
                 // (the batcher ended before it answered: the append may have gone to the sequencer. A follower that restarts in
                 // place as its leader comes back at its own address ends its flushes so: L3, #1929's resilience run, 12-20)
                 Err(_) => Err(Refusal { why: "the answer to the append was lost".into(), lost: true }.told(&producer)),
@@ -900,10 +931,10 @@ pub fn moved(table: &str) -> String {
 }
 
 /// What the leader says of rows a node packed before their checks changed or views joined their table (`Ack::stale`,
-/// `Part::rules`: an EXPECT or a FOREIGN KEY added, dropped or changed while they were written; or a GROUP BY view that
-/// joined the table since): 40001, so they are written again, now.
+/// `Part::rules`: an EXPECT or a FOREIGN KEY added, dropped or changed while they were written, or a column added with a value
+/// for each row; or a GROUP BY view that joined the table since): 40001, so they are written again, now.
 pub fn stale(table: &str) -> String {
-    format!("could not serialize the write into {table}: its checks or the views that join it changed while its rows were written. Run it again")
+    format!("could not serialize the write into {table}: its columns, its checks or the views that join it changed while its rows were written. Run it again")
 }
 
 /// What the leader says of rows made for one table (`Src::for_table`) whose name is no table's now, or another's (a DROP, a
@@ -1274,16 +1305,18 @@ impl Sequencer {
 
     /// Queue a flush; its outcome comes once it's committed.
     pub async fn enqueue(&self, f: Flush) -> Result<Queued> {
-        let (tx, reply) = oneshot::channel();
+        let (reply, said) = oneshot::channel();
+        let place = self.tx.reserve().await.map_err(|_| anyhow!("sequencer stopped"))?;
         let producer = f.producer();
-        self.tx.send((f, tx)).await.map_err(|_| anyhow!("sequencer stopped"))?;
-        Ok(Queued { reply: self.left.answer(reply), producer })
+        let way = f.answered_for().then(crate::landing::under_way).transpose()?;
+        place.send((f, reply)); // (once queued, it lands whoever waits for it)
+        Ok(Queued { reply: self.left.answer(said).on_its_way(way.unwrap_or_default()), producer })
     }
 }
 
 /// A flush in the sequencer's queue (`Sequencer::enqueue`).
 pub struct Queued {
-    reply: crate::lake_lock::Answer<Outcome>,
+    reply: Answer<Outcome>,
     producer: Option<String>,
 }
 
@@ -1561,7 +1594,7 @@ impl Producers {
 /// carries only its own marks, where it carried other producers' expiries too, up to PER_COMMIT of them (141 reads and
 /// 267 writes in one INSERT's commit after 100,000 tables were made: step 5, piece 10g).
 /// Returns what fires once its commit is (None: nothing to write); the sequencer doesn't wait for it.
-pub async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<crate::lake_lock::Answer<()>>> {
+pub async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<Answer<()>>> {
     if crate::frozen::frozen(lake) {
         producers.rest(); // (a backup takes none of its sequencer's commits: `commit`)
         return Ok(None);
@@ -1878,7 +1911,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             }
             bad.push(i);
         }
-        if !bad.is_empty() && (f.checked || !f.filed.is_empty() || !f.defined.is_empty() || !f.puts.is_empty() || !f.deletes.is_empty()) {
+        if !bad.is_empty() && (f.checked || !f.filed.is_empty() || !f.defined.is_empty() || !f.puts.is_empty() || !f.deletes.is_empty() || !f.swaps.is_empty()) {
             replies.push((reply, Outcome::Acks(acks))); // (a change; a file commit already in: its job's seq; new tables and their rows, or drops: neither)
             continue;
         }
@@ -1909,6 +1942,12 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         // (and its drops' records: `txn::write_changes`)
         puts.append(&mut f.puts);
         lost.append(&mut f.deletes);
+        let mut swapped = vec![];
+        for (a, b) in std::mem::take(&mut f.swaps) {
+            takes = Some(false); // (what a read sees changed)
+            swapped.push(sequences.swap(lake, &a, &b, *next).await?);
+            *next += 1; // (a number of its own, as a sequence's op above)
+        }
         // 4. An object flush becomes the next segment, and so does a file commit; inline flushes
         // all go into one (below). A segment's number says which row of a key is the newest, so the flushes of a table are
         // numbered in the order they came: the inline ones before this get theirs first where it writes a table of theirs.
@@ -1959,6 +1998,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             }
         };
         acks.iter_mut().enumerate().filter(|(i, _)| !bad.contains(i)).for_each(|(_, a)| a.seg = seg);
+        acks.append(&mut swapped);
         replies.push((reply, Outcome::Acks(acks)));
     }
     inline.seal(next, &mut puts, &mut replies);

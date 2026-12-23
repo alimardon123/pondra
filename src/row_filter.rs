@@ -40,7 +40,7 @@ pub fn check(ctx: &SessionContext, table: &str, schema: &Schema, text: &str) -> 
     }
     // (its type, planned over the table's columns as no one's reading: a condition, or NULL)
     let df = DFSchema::try_from(schema.clone())?;
-    let planned = ctx.parse_sql_expr(&crate::text::print(&filled_expr(e.clone(), None)), &df)?;
+    let planned = ctx.parse_sql_expr(&read_by_none(text)?, &df)?;
     let t = planned.get_type(&df)?;
     ensure!(matches!(t, DataType::Boolean | DataType::Null), coded("42804", format!("a filter on rows is a condition: {text} is a {t}")));
     Ok(crate::text::print(&e))
@@ -63,6 +63,9 @@ pub fn filled(text: &str, reader: Option<&Reader>) -> String {
         Err(_) => "FALSE".into(),
     }
 }
+
+/// The filter `text` with no one reading, its reader's words as NULLs: to plan it for the types in it (`write::condition_told`).
+pub(crate) fn read_by_none(text: &str) -> Result<String> { Ok(crate::text::print(&filled_expr(parsed(text)?, None))) }
 
 /// Does `e` name what isn't known of its reader: a reader when no one reads, or any claim? It shows no row then, as a
 /// whole: filled in as NULL, `owner IS DISTINCT FROM current_user` or `current_claim('dept') IS NULL` would show every

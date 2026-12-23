@@ -1,0 +1,3 @@
++280000
+The Postgres door's change: tools/web-wasm/2026-12-23-postgres-door.txt says what it buys. Allowed by the owner on 12-23 (11.5 to 11.8 MB,
+for this one change). Measured 270,825 bytes over main with #1999 in both; the size pass after the redesign takes it back.
