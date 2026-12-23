@@ -408,7 +408,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
             None => true,
         };
         if changed {
-            return Err(crate::codes::coded("40001", format!("could not serialize access due to concurrent update of {name}: it changed while {} ran (try again)", said(r.anew))));
+            return Err(crate::codes::coded("40001", format!("could not serialize access due to concurrent update of {name}: it changed while {} ran. Run it again, and pause what loads {name} if it is loaded all the time", said(r.anew))));
         }
     }
     let rewrite = rewrite.filter(|r| !r.anew);
