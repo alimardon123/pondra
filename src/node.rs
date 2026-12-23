@@ -22820,7 +22820,6 @@ mod tests {
             ("ALTER TABLE IF EXISTS nope ADD CONSTRAINT x FOREIGN KEY (a) REFERENCES b (c)", "ALTER TABLE"),
             ("ALTER TABLE IF EXISTS nosuch.nope RENAME TO other", "ALTER TABLE"),
             ("ALTER TABLE IF EXISTS nope RENAME CONSTRAINT a TO b", "ALTER TABLE"),
-            ("ALTER TABLE IF EXISTS nope OWNER TO ann", "ALTER TABLE"),
             ("/* a dump */ alter table if exists nope alter column a type bigint;", "ALTER TABLE"),
             ("ALTER VIEW IF EXISTS nope RENAME TO other", "ALTER VIEW"),
             ("ALTER INDEX IF EXISTS nope RENAME TO other", "ALTER INDEX"),
@@ -22829,6 +22828,9 @@ mod tests {
             assert_eq!(client.ask(sql).await, [nope.to_string(), format!("C {tag}"), "Z I".into()], "{sql}");
             assert!(client.prepared(sql).await.iter().any(|m| m == nope), "{sql}, prepared");
         }
+        // (an owner is Pondra's notice, not the missing relation's: Pondra keeps no owners, so the statement changes nothing)
+        let owner = "N 00000 Pondra keeps no owners: ALTER TABLE IF EXISTS nope OWNER TO ann changes nothing (what a role may do is what GRANT gave it)";
+        assert_eq!(client.ask("ALTER TABLE IF EXISTS nope OWNER TO ann").await, [owner, "C ALTER TABLE".to_string(), "Z I".into()]);
         assert!(client.ask("ALTER TABLE IF EXISTS nope FROBNICATE").await[0].starts_with("E 42601 "));
         assert!(client.ask("ALTER TABLE nope ADD COLUMN c INT").await[0].starts_with("E 42P01 "));
         for sql in ["CREATE TABLE there (a INT)", "ALTER TABLE IF EXISTS there ADD COLUMN b INT", "BEGIN"] {

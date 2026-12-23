@@ -338,7 +338,7 @@ fn one_way(to: &str, text: &str) -> Result<String> {
 pub fn register(ctx: &datafusion::prelude::SessionContext) {
     use datafusion::logical_expr::{Signature, TypeSignature, Volatility};
     let uuid = datafusion::functions::string::uuid();
-    ctx.register_udf(uuid.as_ref().clone().with_aliases(["gen_random_uuid", "uuidv4"]));
+    ctx.register_udf(uuid.as_ref().clone().with_aliases(["gen_random_uuid", "uuidv4", "uuid_generate_v4"]));
     ctx.register_udf(made("uuidv7", Signature::nullary(Volatility::Volatile), |_, n| {
         Ok(std::sync::Arc::new(datafusion::arrow::array::StringArray::from_iter_values((0..n).map(|_| uuid::Uuid::now_v7().hyphenated().to_string()))))
     }));

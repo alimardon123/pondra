@@ -1367,6 +1367,9 @@ const PUBLIC_ACL: &[&str] = &["pg_database_owner=UC/pg_database_owner", "=U/pg_d
 /// client, so nothing in a dump needs pgvector where it is restored.
 const VECTOR_EXTENSION: u32 = 14_000;
 
+/// `plpgsql`'s oid, beside `VECTOR_EXTENSION`'s: a Rails schema dump writes `enable_extension "plpgsql"` for its row.
+const PLPGSQL_EXTENSION: u32 = 13_999;
+
 /// The roles `pg_roles` lists, as (oid, name, superuser, login): the session's user first, which may be no user of the
 /// lake's (a token's, such as `admin`), then the lake's other users and roles the caller may see, and `DATABASE_OWNER`.
 fn role_rows(l: &Lakes) -> Vec<(u32, String, bool, bool)> {
@@ -1679,8 +1682,13 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         out.push((KEYWORDS, table(&[("word", TEXT), ("catcode", TEXT), ("barelabel", BOOL), ("catdesc", TEXT), ("baredesc", TEXT)],
             words.into_iter().map(|(w, c, label)| vec![s(w), s(c), b(label), class(c), bare(label)]).collect())?));
     }
-    add!("pg_extension", &[("oid", OID), ("extname", TEXT), ("extowner", OID), ("extnamespace", OID), ("extrelocatable", BOOL), ("extversion", TEXT), ("extconfig", list(OID)), ("extcondition", list(TEXT))],
-        vec![vec![o(VECTOR_EXTENSION), s("vector"), o(owner), o(2200), b(true), s(env!("CARGO_PKG_VERSION")), n(), n()]]);
+    // (pgcrypto and uuid-ossp are not listed: a dump would write an `enable_extension` for each, and their functions are there all the same)
+    let listed = [("plpgsql", PLPGSQL_EXTENSION, 11, false), ("vector", VECTOR_EXTENSION, 2200, true)];
+    let extensions = listed.into_iter().filter_map(|(name, id, schema, moves)| Some(vec![o(id), s(name), o(owner), o(schema), b(moves), s(crate::built_in_already::get(name)?.version), n(), n()]));
+    add!("pg_extension", &[("oid", OID), ("extname", TEXT), ("extowner", OID), ("extnamespace", OID), ("extrelocatable", BOOL), ("extversion", TEXT), ("extconfig", list(OID)), ("extcondition", list(TEXT))], extensions.collect());
+    // (the built-in extensions, from their one list: the installed version is the default, as nothing is installed from a file here)
+    add!("pg_available_extensions", &[("name", TEXT), ("default_version", TEXT), ("installed_version", TEXT), ("comment", TEXT)],
+        crate::built_in_already::EXTENSIONS.iter().map(|e| vec![s(e.name), s(e.version), s(e.version), s(e.comment)]).collect());
     // Present, and empty: nothing in Pondra is one of these.
     for (name, cols) in [
         ("pg_shdescription", vec![("objoid", OID), ("classoid", OID), ("description", TEXT)]),
@@ -1707,7 +1715,6 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("pg_conversion", vec![("oid", OID), ("conname", TEXT), ("connamespace", OID), ("conowner", OID), ("conforencoding", INT4), ("contoencoding", INT4), ("conproc", TEXT), ("condefault", BOOL)]),
         ("pg_foreign_data_wrapper", vec![("oid", OID), ("fdwname", TEXT), ("fdwowner", OID), ("fdwhandler", OID), ("fdwvalidator", OID), ("fdwacl", list(TEXT)), ("fdwoptions", list(TEXT))]),
         ("pg_foreign_server", vec![("oid", OID), ("srvname", TEXT), ("srvowner", OID), ("srvfdw", OID), ("srvtype", TEXT), ("srvversion", TEXT), ("srvacl", list(TEXT)), ("srvoptions", list(TEXT))]),
-        ("pg_available_extensions", vec![("name", TEXT), ("default_version", TEXT), ("installed_version", TEXT), ("comment", TEXT)]),
         // (the built-in operators and text search configurations of Postgres are not listed: psql's `\do` and `\dF` show none)
         ("pg_operator", vec![("oid", OID), ("oprname", TEXT), ("oprnamespace", OID), ("oprowner", OID), ("oprkind", TEXT), ("oprcanmerge", BOOL), ("oprcanhash", BOOL), ("oprleft", OID), ("oprright", OID),
             ("oprresult", OID), ("oprcom", OID), ("oprnegate", OID), ("oprcode", TEXT), ("oprrest", TEXT), ("oprjoin", TEXT)]),
