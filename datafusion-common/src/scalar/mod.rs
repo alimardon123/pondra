@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`ScalarValue`]: stores single  values
 
@@ -1123,6 +1124,7 @@ fn dict_from_scalar<K: ArrowDictionaryKeyType>(
 ///   keys:   [0, 1, 2, 3, 4],
 ///   values: ["alice", "bob", "alice", null, "carol"]
 /// }
+#[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
 pub fn dict_from_values<K: ArrowDictionaryKeyType>(
     values_array: ArrayRef,
 ) -> Result<ArrayRef> {
@@ -2815,6 +2817,7 @@ impl ScalarValue {
     ///
     /// assert_eq!(&array, &expected);
     /// ```
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     pub fn iter_to_array(
         scalars: impl IntoIterator<Item = ScalarValue>,
     ) -> Result<ArrayRef> {
@@ -3067,6 +3070,7 @@ impl ScalarValue {
                 }
             }
             DataType::RunEndEncoded(run_ends_field, value_field) => {
+                #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
                 fn make_run_array<R: RunEndIndexType>(
                     scalars: impl IntoIterator<Item = ScalarValue>,
                     run_ends_field: &FieldRef,
@@ -3772,6 +3776,7 @@ impl ScalarValue {
                 }
             }
             ScalarValue::RunEndEncoded(run_ends_field, values_field, value) => {
+                #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
                 fn make_run_array<R: RunEndIndexType>(
                     run_ends_field: &Arc<Field>,
                     values_field: &Arc<Field>,

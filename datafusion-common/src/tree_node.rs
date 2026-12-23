@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`TreeNode`] for visiting and rewriting expression and plan trees
 
@@ -232,10 +233,11 @@ pub trait TreeNode: Sized {
         self,
         mut f: F,
     ) -> Result<Transformed<Self>> {
+        #[inline(never)] // (as `transform_up`'s)
         #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-        fn transform_down_impl<N: TreeNode, F: FnMut(N) -> Result<Transformed<N>>>(
+        fn transform_down_impl<N: TreeNode>(
             node: N,
-            f: &mut F,
+            f: &mut dyn FnMut(N) -> Result<Transformed<N>>,
         ) -> Result<Transformed<N>> {
             f(node)?.transform_children(|n| n.map_children(|c| transform_down_impl(c, f)))
         }
@@ -256,10 +258,13 @@ pub trait TreeNode: Sized {
         self,
         mut f: F,
     ) -> Result<Transformed<Self>> {
+        // (its closure is called through one type, and the walk is shared by every crate: built for each closure, the walk
+        // with all it calls was in the program 90 times)
+        #[inline(never)]
         #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-        fn transform_up_impl<N: TreeNode, F: FnMut(N) -> Result<Transformed<N>>>(
+        fn transform_up_impl<N: TreeNode>(
             node: N,
-            f: &mut F,
+            f: &mut dyn FnMut(N) -> Result<Transformed<N>>,
         ) -> Result<Transformed<N>> {
             node.map_children(|c| transform_up_impl(c, f))?
                 .transform_parent(f)
@@ -371,15 +376,12 @@ pub trait TreeNode: Sized {
         mut f_down: FD,
         mut f_up: FU,
     ) -> Result<Transformed<Self>> {
+        #[inline(never)] // (as `transform_up`'s)
         #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-        fn transform_down_up_impl<
-            N: TreeNode,
-            FD: FnMut(N) -> Result<Transformed<N>>,
-            FU: FnMut(N) -> Result<Transformed<N>>,
-        >(
+        fn transform_down_up_impl<N: TreeNode>(
             node: N,
-            f_down: &mut FD,
-            f_up: &mut FU,
+            f_down: &mut dyn FnMut(N) -> Result<Transformed<N>>,
+            f_up: &mut dyn FnMut(N) -> Result<Transformed<N>>,
         ) -> Result<Transformed<N>> {
             handle_transform_recursion!(
                 f_down(node),

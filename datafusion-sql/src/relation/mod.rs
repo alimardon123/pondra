@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use std::sync::Arc;
 
@@ -33,15 +34,13 @@ use sqlparser::ast::{FunctionArg, FunctionArgExpr, Spanned, TableFactor};
 
 mod join;
 
-struct SqlToRelRelationContext<'a, 'b, S: ContextProvider> {
-    planner: &'a SqlToRel<'b, S>,
+struct SqlToRelRelationContext<'a, 'b> {
+    planner: &'a SqlToRel<'b>,
     planner_context: &'a mut PlannerContext,
 }
 
 // Implement RelationPlannerContext
-impl<'a, 'b, S: ContextProvider> RelationPlannerContext
-    for SqlToRelRelationContext<'a, 'b, S>
-{
+impl RelationPlannerContext for SqlToRelRelationContext<'_, '_> {
     fn context_provider(&self) -> &dyn ContextProvider {
         self.planner.context_provider
     }
@@ -79,7 +78,7 @@ impl<'a, 'b, S: ContextProvider> RelationPlannerContext
     }
 }
 
-impl<S: ContextProvider> SqlToRel<'_, S> {
+impl SqlToRel<'_> {
     /// Create a `LogicalPlan` that scans the named relation.
     ///
     /// First tries any registered extension planners. If no extension handles
