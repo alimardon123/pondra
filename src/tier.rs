@@ -732,6 +732,15 @@ pub async fn unpurged(lake: &Lake, table: &str, meta: &TableMeta) -> Result<bool
     Ok(lake.cat.meta(&table_key(&crate::sys::deleted(table))).await?.is_some_and(|d| meta.purged() < d.tiered))
 }
 
+/// A door asks for `table` whole: its purges run every round for a while (`ASKED_MS`).
+pub fn ask(lake: &Lake, table: &str) -> Result<()> {
+    let rounds = lake.state::<Rounds>()?;
+    let (mut asked, now) = (rounds.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner), crate::log::now_ms());
+    asked.retain(|_, at| now < *at + ASKED_MS);
+    asked.insert(table.to_string(), now);
+    Ok(())
+}
+
 /// Leader, under the lake's lock: table `table`'s entry once no changed row waits in its files, as a door asks for it that
 /// hands them to other engines (`App::whole`): purged now, and every round for a while after (`Rounds::asked`), so the next
 /// asks find it so. While it merges, a table whose files are whole without the changes that wait is given as it is, only
@@ -741,12 +750,7 @@ pub async fn whole(lake: &Lake, table: &str, nodes: &[String], me: &str, retain_
     if meta.torn.is_none() && !unpurged(lake, table, &meta).await? {
         return Ok(Some(meta));
     }
-    let rounds = lake.state::<Rounds>()?;
-    {
-        let (mut asked, now) = (rounds.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner), crate::log::now_ms());
-        asked.retain(|_, at| now < *at + ASKED_MS);
-        asked.insert(table.to_string(), now);
-    }
+    ask(lake, table)?;
     if meta.torn.is_none() && being_merged(lake)?.contains(table) {
         return Ok(Some(meta));
     }

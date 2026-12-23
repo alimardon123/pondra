@@ -29,7 +29,7 @@ items in the log cost each of the view's small changes 0.9 s and 650 MB, for fou
    before anything else of it is read. Only where that pays: a key of whole numbers with eight rows or more a value, a small side of a
    quarter of the values or fewer. A filter that keeps more than half is let go, and a scan's batch that loses no row is handed up as it
    is, never copied. A key of more values than that (an order's number among the line items) is asked of the join's filter by each row's
-   own, where the join is expected to keep an eighth of the rows or fewer: the lookup the join would do, done before the row's other
+   own, where the join is expected to keep a row in sixteen or fewer: the lookup the join would do, done before the row's other
    numbers are made wide.
 5. **The planner is told the wide size.** What a side of a join takes in memory is what it takes once read, so plans don't change.
 6. **A log too big to keep whole is read in the columns the scan asks for** (`query::tail_bounded`), and those are what is kept of it.

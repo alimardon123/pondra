@@ -1344,16 +1344,17 @@ pub(crate) fn unread(plan: &Arc<dyn ExecutionPlan>, partition: usize) -> Option<
     Some((Box::new(s.unread(partition).inspect(move |b| output.add(b.rows))), s.lookups()))
 }
 
-/// `plan` as a hot scan that looks up the keys of `join` with its `column`, `left` of its rows past the filters above it; None
-/// for another step, or where it doesn't pay (`kept_keys`).
-pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &crate::kept_keys::Asks, left: usize) -> Option<Arc<dyn ExecutionPlan>> {
+/// `plan`, `under` the last filter above it, as a hot scan that looks up the keys of `join` with its `column`; None for
+/// another step, or where it doesn't pay (`kept_keys`).
+pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &crate::kept_keys::Asks, under: Option<&Arc<dyn ExecutionPlan>>) -> Option<Arc<dyn ExecutionPlan>> {
     let s = plan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<HotSource>().filter(|s| s.fetch.is_none())?;
     let read = s.projection_indices();
     let mut values = s.values(*read.get(column)?)?;
     if s.asked.iter().any(|a| a.column == values.column) {
         return None;
     }
-    values.way = values.way(s.rows(), left, read.len() - 1, join)?;
+    let beside = read.iter().any(|&c| c != values.column && s.files.iter().any(|f| f.columns.get(c).is_some_and(|c| c.narrow())));
+    values.way = values.way(s.rows(), under, beside, join)?;
     let asked = s.asked.iter().cloned().chain([values]).collect();
     Some(DataSourceExec::from_data_source(HotSource { asked: Arc::new(asked), ..s.clone() }))
 }

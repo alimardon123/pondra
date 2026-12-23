@@ -21,8 +21,8 @@
 //! Where a key's values are too many for that (an order's number, among the line items), the scan asks the filter of each
 //! row's own key instead (`Way::Rows`). That lookup is the join's, made before it, so it costs nothing but for the rows it
 //! keeps, which the join looks up again; and the other columns of the rows it drops are never made wide. TPC-H q5 keeps a
-//! line item in 33 so. It is asked where the join is expected to keep an eighth of its rows or fewer (`ROWS`) and the scan
-//! reads a column beside the key, and let go at half of `KEPT`.
+//! line item in 33 so. It is asked where the join is expected to keep a row in `HARDLY` or fewer and the scan reads another
+//! column held narrow, and let go at a fourth of `KEPT`: a lookup in a big join's table takes longer than widening a number.
 //!
 //! No row a join would keep is dropped, since the filter is the join's own; an error in working it out (a key that is an
 //! expression, for a value no row has) lets it go, and one that would come out another way for the same value (`random()`)
@@ -62,6 +62,9 @@ const ROWS: usize = 8;
 
 /// The values a key may hold for each row the join's build side is expected to have, at least.
 const FEW: usize = 4;
+
+/// The rows of its probe side for each a join is expected to keep, at least, for a lookup by each row's own key.
+const HARDLY: usize = 16;
 
 /// The rows of a scan it is asked of, at least: fewer take no time.
 const LONG: usize = 1 << 17;
@@ -115,10 +118,10 @@ impl<'a> Asks<'a> {
     /// The rows of its build side.
     fn build(&self) -> Option<usize> { *self.build.get_or_init(|| crate::optimize::rows(self.join.children()[0])) }
 
-    /// Whether it keeps a row of its probe side in `ROWS`, or fewer.
-    fn few(&self) -> bool {
+    /// Whether it keeps a row of its probe side in `HARDLY`, or fewer.
+    fn hardly(&self) -> bool {
         let rows = |p| crate::optimize::rows(p);
-        *self.kept.get_or_init(|| rows(self.join).zip(rows(self.join.children()[1])).is_some_and(|(kept, of)| kept.saturating_mul(ROWS) <= of))
+        *self.kept.get_or_init(|| rows(self.join).zip(rows(self.join.children()[1])).is_some_and(|(kept, of)| kept.saturating_mul(HARDLY) <= of))
     }
 }
 
@@ -126,16 +129,17 @@ impl Values {
     /// Whether a column's type is one a filter is worked out for.
     pub fn told(of: &DataType) -> bool { matches!(of, DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Date32) }
 
-    /// How looking a join's keys up pays (the module's doc) in a scan of `rows` rows, `left` of them past the filters above
-    /// it, that reads `beside` columns but the key; None where it doesn't.
-    pub fn way(&self, rows: usize, left: usize, beside: usize, join: &Asks) -> Option<Way> {
+    /// How looking a join's keys up pays (the module's doc) in a scan of `rows` rows, `under` the filter right above it, if
+    /// any, that reads other columns held narrow, or none (`beside`); None where it doesn't.
+    pub fn way(&self, rows: usize, under: Option<&Arc<dyn ExecutionPlan>>, beside: bool, join: &Asks) -> Option<Way> {
         if rows < LONG {
             return None;
         }
-        if self.span.saturating_mul(ROWS) <= rows && self.span.saturating_mul(LEFT) <= left && join.build().is_some_and(|b| b.saturating_mul(FEW) <= self.span) {
+        let left = || under.and_then(crate::optimize::rows).unwrap_or(rows);
+        if self.span.saturating_mul(ROWS) <= rows && join.build().is_some_and(|b| b.saturating_mul(FEW) <= self.span) && self.span.saturating_mul(LEFT) <= left() {
             return Some(Way::Bits);
         }
-        (beside > 0 && join.few()).then_some(Way::Rows)
+        (beside && join.hardly()).then_some(Way::Rows)
     }
 }
 
@@ -207,6 +211,7 @@ impl KeptKeys {
     fn cut(&self, key: &Cell, rows: usize, kept: Kept) -> Kept {
         let Some(bits) = self.bits() else { return kept };
         let kept = match kept {
+            Kept::Some(mask) if self.values.way == Way::Rows => Kept::At(mask.set_indices().map(|i| i as u32).collect()),
             Kept::Some(mask) => Kept::of(mask),
             kept => kept,
         };
@@ -214,7 +219,7 @@ impl KeptKeys {
         let (kept, most) = match self.values.way {
             Way::Bits => (self.among(bits, key, rows, kept), KEPT),
             Way::Rows => match bits.asked(key, &kept) {
-                Ok(kept) => (kept, KEPT / 2.0),
+                Ok(kept) => (kept, KEPT / 4.0),
                 Err(_) => {
                     self.off.store(true, Relaxed);
                     return kept;
@@ -351,7 +356,7 @@ impl PhysicalOptimizerRule for KeysInScan {
             let Some(j) = p.downcast_ref::<HashJoinExec>().filter(asks) else { return Ok(Transformed::no(p)) };
             let [(_, key)] = j.on() else { return Ok(Transformed::no(p)) };
             let Some(column) = only(key).map(|c| c.index()) else { return Ok(Transformed::no(p)) };
-            match asked(j.right(), column, &Asks::of(&p), usize::MAX)? {
+            match asked(j.right(), column, &Asks::of(&p), None)? {
                 Some(probe) => Ok(Transformed::yes(replace_children_if_necessary(p.clone(), vec![j.left().clone(), probe])?)),
                 None => Ok(Transformed::no(p)),
             }
@@ -370,11 +375,11 @@ pub(crate) fn only(e: &Arc<dyn PhysicalExpr>) -> Option<Column> {
     (columns.len() == 1 && !is_volatile(e)).then(|| columns.into_iter().next()).flatten()
 }
 
-/// `plan` with the scans its `column` comes from asked to look up the keys of `join`, `left` of whose rows the filters between
-/// are expected to leave; None where none is, or where a step between counts its rows (a LIMIT's). (Which rows go is the
-/// filter's say, that DataFusion pushes down as it will: this only tells where one is wanted.)
-fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &Asks, mut left: usize) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    if let Some(scan) = crate::unread::asked(plan, column, join, left) {
+/// `plan` with the scans its `column` comes from asked to look up the keys of `join`; None where none is, or where a step
+/// between counts its rows (a LIMIT's). `under`: the last filter between. (Which rows go is the filter's say, that
+/// DataFusion pushes down as it will: this only tells where one is wanted.)
+fn asked<'p>(plan: &'p Arc<dyn ExecutionPlan>, column: usize, join: &Asks, mut under: Option<&'p Arc<dyn ExecutionPlan>>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(scan) = crate::unread::asked(plan, column, join, under) {
         return Ok(Some(scan));
     }
     if plan.fetch().is_some() {
@@ -383,7 +388,7 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &Asks, mut left: us
     let below = if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
         p.expr().get(column).and_then(|e| only(&e.expr)).map(|c| c.index())
     } else if let Some(f) = plan.downcast_ref::<FilterExec>() {
-        left = left.min(crate::optimize::rows(plan).unwrap_or(left));
+        under = Some(plan);
         f.projection().as_ref().map_or(Some(column), |p| p.get(column).copied())
     } else if let Some(a) = plan.downcast_ref::<AggregateExec>().filter(|a| a.group_expr().is_single() && a.limit_options().is_none()) {
         a.group_expr().expr().get(column).and_then(|(e, _)| only(e)).map(|c| c.index())
@@ -396,7 +401,7 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &Asks, mut left: us
             _ => None,
         };
         let Some(probe) = probe else { return Ok(None) };
-        let Some(right) = asked(j.right(), probe, join, left)? else { return Ok(None) };
+        let Some(right) = asked(j.right(), probe, join, under)? else { return Ok(None) };
         return Ok(Some(replace_children_if_necessary(plan.clone(), vec![j.left().clone(), right])?));
     } else if plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<UnionExec>()
         || plan.is::<crate::spmd::ShareExec>() || plan.is::<crate::keys_below::KeysExec>() {
@@ -408,7 +413,7 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &Asks, mut left: us
     let mut any = false;
     let mut inputs = vec![];
     for c in plan.children() {
-        let scan = asked(c, below, join, left)?;
+        let scan = asked(c, below, join, under)?;
         any |= scan.is_some();
         inputs.push(scan.unwrap_or_else(|| c.clone()));
     }
@@ -513,10 +518,10 @@ mod tests {
         assert_eq!(left(&fails, 1), 8192, "7 is no row's, and 1000 / 0 fails");
         let null = |k: Arc<dyn PhysicalExpr>, s: &Schema| binary(math(k.clone(), Operator::Eq, 4, s), Operator::Or, datafusion::physical_expr::expressions::is_null(k).unwrap(), s).unwrap();
         assert_eq!(left(&null, 1), 8192, "a NULL key is kept");
-        // (each row's own key: a third of the rows is too many, no value but a row's is worked out, and one that fails lets it go)
+        // (each row's own key: a third of the rows is too many, a tenth is not, no value but a row's is worked out, and one that fails lets it go)
         let few = (0..8192).filter(|i| i % 1000 < 100).count();
         assert_eq!((by(Way::Rows, &|k, s| math(k, Operator::Lt, 200, s), 9), by(Way::Rows, &null, 1)), (few, 8192));
-        assert_eq!(by(Way::Rows, &|k, s| math(k, Operator::Lt, 667, s), 9), 8192, "one in three");
+        assert_eq!(by(Way::Rows, &|k, s| math(k, Operator::Lt, 667, s), 9), 8192, "one in three: more than an eighth");
         assert_eq!(by(Way::Rows, &fails, 1), (0..8192).filter(|i| (1..10).contains(&(i % 1000 * 2 - 7))).count(), "1000 over it, less 7, is over 100");
         let fails = |k: Arc<dyn PhysicalExpr>, s: &Schema| math(binary(lit(1000i64), Operator::Divide, math(k, Operator::Minus, 8, s), s).unwrap(), Operator::Gt, 100, s);
         assert_eq!(by(Way::Rows, &fails, 1), 8192, "8 is a row's");

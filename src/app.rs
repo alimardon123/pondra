@@ -608,12 +608,19 @@ impl App {
     }
 
     /// Table `table`'s entry once none of its changed rows waits in its files (`tier::whole`), as a door that hands its files to
-    /// other engines asks for it: on the leader, under the lake's lock, else asked of the leader (`/cluster/whole`). `null`: no
-    /// such table.
+    /// other engines asks for it: on the leader, under the lake's lock, else asked of the leader (`/cluster/whole`). While a tier
+    /// step folds, a table whose files are whole yet is given as it is, only older, and is purged each step from then on
+    /// (`tier::ask`): an ask that folded it too, under the lock, would throw the step's fold away. `null`: no such table.
     #[cfg(feature = "doors")]
     pub async fn made_whole(&self, table: String) -> anyhow::Result<Value> {
         if self.seq.is_none() {
             return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Whole(table)).await;
+        }
+        if self.folding.try_lock().is_err() {
+            if let Some(meta) = self.lake.cat.get::<TableMeta>(&crate::store::table_key(&table)).await?.filter(|m| m.torn.is_none()) {
+                crate::tier::ask(&self.lake, &table)?;
+                return Ok(serde_json::to_value(meta)?);
+            }
         }
         let _upkeep = self.upkeep().await;
         let nodes = self.workers();
