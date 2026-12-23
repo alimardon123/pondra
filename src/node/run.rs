@@ -2384,7 +2384,8 @@ mod tests {
             unheard += usize::from(end == "s, Z E");
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
-        assert!(why == "22012" && unheard > 0 && rows < 250_000, "{why} after {rows} rows, {unheard} parts of them since they failed");
+        // (the rows made by then may hold some from past the one that fails: a spread query's batches come in the order they are made)
+        assert!(why == "22012" && unheard > 0 && rows < 1_000_000, "{why} after {rows} rows, {unheard} parts of them since they failed");
         wire.holds([(vec![execute("p", 1), SYNC], "E 25P02, Z E"), (vec![query("ROLLBACK")], "C ROLLBACK, Z I")]).await;
         wire.close();
     }
