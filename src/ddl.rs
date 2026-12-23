@@ -1505,14 +1505,8 @@ async fn filled(lake: &Lake, name: &str) -> Result<()> {
     for _ in 0..12_000 {
         let view = lake.cat.get::<crate::views::View>(&crate::views::view_key(&name)).await?;
         let Some(view) = view else { break };
-        let job = crate::views::job_id(&name, &view);
-        let (filled, worked) = (crate::store::producer_key(&format!("fill:{job}")), crate::store::producer_key(&crate::rerun::producer(job)));
-        let ready = match (&view.fill, &view.rerun) {
-            (Some(_), _) => &filled,
-            (None, Some(_)) => &worked, // (kept by key: its first run works every group out)
-            (None, None) => break,
-        };
-        if lake.cat.get::<u64>(ready).await?.is_some() {
+        let Some(ready) = crate::views::first_mark(&name, &view) else { break };
+        if lake.cat.get::<u64>(&ready).await?.is_some() {
             break;
         }
         if let Some(e) = view.rerun.as_ref().and_then(|_| crate::rerun::failing(lake, &name, crate::views::identity(&view))) {
