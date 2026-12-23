@@ -122,7 +122,7 @@ const PAGE: usize = 1000;
 /// The catalog's log files as they were listed beside its snapshots (`log_files`), for `log_after`.
 pub struct Files {
     found: Vec<object_store::ObjectMeta>,
-    told: Option<super::Listed>, // not told yet: these are a long log's first files, not all of them
+    told: Option<super::Listed>,
 }
 
 impl Files {
@@ -130,16 +130,11 @@ impl Files {
     pub(super) fn go_on(&self, mark: u64) -> bool { self.found.iter().any(|m| m.size > 0 && wal_id(&m.location).is_some_and(|id| id > mark)) }
 }
 
-/// Lists the catalog's log beside its snapshots, so that a reader waits for both at once: `told` is sent to once that is done
-/// (`kv::view_then`).
-pub async fn log_files(store: &Store, mut told: Option<super::Listed>) -> Result<Files, Error> {
+/// Lists the catalog's log beside its snapshots, so that a reader waits for both at once. `told` is sent to by `log_after`, so once both are
+/// in (`kv::view_then`): a snapshot listed later than the log may hold more than the log's listing shows.
+pub async fn log_files(store: &Store, told: Option<super::Listed>) -> Result<Files, Error> {
     use futures::{StreamExt, TryStreamExt};
-    let found: Vec<_> = store.list(Some(&object_store::path::Path::from(WAL))).take(PAGE).try_collect().await.map_err(|e| Error::new(false, e))?;
-    if found.len() < PAGE {
-        if let Some(told) = told.take() {
-            let _ = told.send(()); // (nobody waits any more: as well)
-        }
-    }
+    let found = store.list(Some(&object_store::path::Path::from(WAL))).take(PAGE).try_collect().await.map_err(|e| Error::new(false, e))?;
     Ok(Files { found, told })
 }
 
@@ -162,7 +157,7 @@ pub fn log_after(store: Store, files: Files, mark: u64, capped: bool) -> BoxFutu
             false => store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &wal_path(mark)).take(if capped { LOG_FILES + 1 } else { usize::MAX }).try_collect().await.map_err(|e| Error::new(false, e))?,
         };
         if let Some(told) = told {
-            let _ = told.send(());
+            let _ = told.send(()); // (nobody waits any more: as well)
         }
         // (a file's id is in its name; anything else in the folder means the log is not what it should be)
         let mut files = Vec::with_capacity(listed.len());

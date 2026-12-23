@@ -66,14 +66,14 @@ pub trait Viewed: Send {
     fn open(self: Box<Self>, store: crate::store::Store, lake: String, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>;
 }
 
-/// Told once the log's files are listed (`view_then`).
+/// Told once the snapshots and the log's files are listed (`view_then`).
 pub(crate) type Listed = tokio::sync::oneshot::Sender<()>;
 
 /// The catalog as it stands in `store`. None where that can't be had: whoever leads opens the store whole then.
 pub async fn view(store: &crate::store::Store) -> Option<View> { (backend(DEFAULT).ok()?.view)(store.clone(), None).await }
 
-/// `view`, with `then` begun once the log's files are listed, beside the reading of them: what `then` finds is newer than
-/// every file in the view (ADR-098, point 1). None for either that can't be had.
+/// `view`, with `then` begun once the snapshots and the log's files are listed, beside the reading of them: what `then` finds is newer
+/// than every file in the view (ADR-098, point 1). None for either that can't be had.
 pub async fn view_then<T>(store: &crate::store::Store, then: impl std::future::Future<Output = T>) -> (Option<View>, Option<T>) {
     let Ok(backend) = backend(DEFAULT) else { return (None, None) };
     let (listed, heard) = tokio::sync::oneshot::channel();
