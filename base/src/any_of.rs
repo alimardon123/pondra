@@ -46,6 +46,11 @@ impl ScalarUDFImpl for Of {
             },
         };
         let of = |t: &DataType| vec![t.clone(), DataType::new_list(t.clone(), true), DataType::Utf8];
+        let address = |t: &DataType| matches!(t, DataType::FixedSizeBinary(crate::type_names::INET_BYTES));
+        // (an INET beside a text: `column_sql::among` reads the text, which no cast of DataFusion's does)
+        if address(x) && (text(list) || text(&item)) || text(x) && address(&item) {
+            return Ok(types.to_vec());
+        }
         Ok(match (text(x), text(&item)) {
             (true, true) => of(&DataType::Utf8),
             (true, false) if !item.is_null() => of(&item),

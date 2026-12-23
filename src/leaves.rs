@@ -1,6 +1,6 @@
 //! A value cast to a type, each leaf of it read as a cast of that leaf alone reads it (`cast_as`): text given for a TIMESTAMP
 //! is the wall-clock time it writes, an INTERVAL's, a DATE's and a TIME's too are read as Postgres reads them (`'5'` is 5
-//! seconds), a bytea's by its form (`\x00ff`) and a list's by its own (`{a,b}`, `[a, 'b,c']`), and a fraction going into an
+//! seconds), a bytea's by its form (`\x00ff`), an INET's as its address and a list's by its own (`{a,b}`, `[a, 'b,c']`), and a fraction going into an
 //! integer rounds, a decimal is the float nearest to it (`narrowed::nearest`), and a value going into text is the text a query's
 //! cast writes (`casts::texts`: `1 day 02:00:00`, `1e+20`). Arrow's cast reads `'5'` as 5 months, a bytea's text as its own bytes, any text as a list of itself, and
 //! drops a fraction.
@@ -9,13 +9,14 @@
 //! map, or a text is to be a list (`read`, in `casts::Rounds`): `CAST(['5'] AS INTERVAL[])` holds what `CAST('5' AS INTERVAL)`
 //! is. A query's cast of a value that has no parts keeps its own function (`spelled`).
 use crate::casts::{external, fractional, into};
+use crate::column_types::own;
 use crate::stamp_text;
 use pondra_base::columnar::function;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, ListBuilder, StringArray, StringBuilder};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Fields};
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchema, Result, ScalarValue};
+use datafusion::common::{plan_err, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::{Expr, ExprSchemable, ScalarUDF, Signature, Volatility};
 use datafusion::prelude::SessionContext;
@@ -31,7 +32,7 @@ fn is_list(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::Lar
 /// Whether Arrow's cast of a `from` to a `to` reads another value than Postgres's and DuckDB's do.
 fn misread(from: &DataType, to: &DataType) -> bool {
     match is_text(from) {
-        true => spelling(to).is_some() || is_bytes(to) || is_list(to),
+        true => spelling(to).is_some() || is_bytes(to) || is_list(to) || own(to).is_some(),
         false => to.is_integer() && fractional(from) || crate::narrowed::misses(from, to) || is_text(to) && crate::casts::own_text(from),
     }
 }
@@ -83,6 +84,7 @@ pub fn cast_as(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
     let ready = match to {
         t if is_text(from) && is_list(t) => return cast_as(&lists(c, lenient)?, to, lenient),
         t if is_text(from) && is_bytes(t) => bytes(c, lenient)?,
+        t if is_text(from) && own(t).is_some() => return own(t).map_or_else(|| Ok(c.clone()), |t| crate::column_sql::into(t, c, lenient).map_err(crate::codes::for_datafusion)),
         t if is_text(from) && spelling(t).is_some() => spelling(t).map_or_else(|| Ok(c.clone()), |s| s.texts(c, lenient))?,
         t if crate::narrowed::misses(from, t) => return crate::narrowed::nearest(c, t),
         t if is_text(t) && crate::casts::own_text(from) => crate::casts::texts(c)?,
@@ -162,7 +164,8 @@ impl Spelling {
         match c.data_type() {
             DataType::Utf8 => self.read(c, c.as_string::<i32>().iter(), lenient),
             DataType::LargeUtf8 => self.read(c, c.as_string::<i64>().iter(), lenient),
-            _ => self.read(c, c.as_string_view().iter(), lenient),
+            DataType::Utf8View => self.read(c, c.as_string_view().iter(), lenient),
+            t => plan_err!("{} reads a text, and is given a {t}", self.names[usize::from(lenient)]),
         }
     }
 

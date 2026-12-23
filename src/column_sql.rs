@@ -6,7 +6,7 @@
 //! `pondra_<type>(x)` (TRY_CAST: `pondra_<type>(x, true)`, NULL for what isn't one), and `x::text` is
 //! `pondra_<type>_text(x)`. Every session has both functions for each such type (`register`), so a plan spread over the
 //! nodes names them.
-use crate::column_types::{mark, named, of, ColumnType};
+use crate::column_types::{holds_own, mark, named, of, own, ColumnType};
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::config::ConfigOptions;
@@ -41,13 +41,13 @@ fn is_text(t: &DataType) -> bool { matches!(t, DataType::Utf8 | DataType::Utf8Vi
 /// Each type's two functions, in a session: `pondra_<type>(text[, trying])` and `pondra_<type>_text(value)`.
 pub fn register(ctx: &SessionContext) {
     for t in typed() {
-        ctx.register_udf(read(t));
+        ctx.register_udf(reader(t));
         ctx.register_udf(text(t));
     }
 }
 
 /// `pondra_<type>(text[, trying])`: text read as the type, its answer marked as one.
-fn read(t: &'static ColumnType) -> ScalarUDF {
+fn reader(t: &'static ColumnType) -> ScalarUDF {
     let signature = Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable);
     ScalarUDF::new_from_impl(Of { name: format!("pondra_{}", t.name), of: t.name, text: false, signature })
 }
@@ -55,6 +55,15 @@ fn read(t: &'static ColumnType) -> ScalarUDF {
 /// `pondra_<type>_text(value)`: the type's values as their text.
 fn text(t: &'static ColumnType) -> ScalarUDF {
     ScalarUDF::new_from_impl(Of { name: format!("pondra_{}_text", t.name), of: t.name, text: true, signature: Signature::any(1, Volatility::Immutable) })
+}
+
+/// `e`, a value of type `t`, as its text where that is a type `own` names: beside a text under `||`, which DataFusion finds no
+/// type for.
+pub(crate) fn own_as_text(e: Expr, t: &DataType) -> Expr {
+    match own(t) {
+        Some(t) => text(t).call(vec![e]),
+        None => e,
+    }
 }
 
 /// One of a type's functions: into the type from text, or out of it (`text`).
@@ -100,7 +109,7 @@ impl ScalarUDFImpl for Of {
 fn trying(args: &[ColumnarValue]) -> bool { matches!(args.get(1), Some(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))) }
 
 /// `given` (text, or NULLs) read as `t`, or refused (42846 for a type that isn't text); trying, each value it refuses is NULL.
-fn into(t: &ColumnType, given: &ArrayRef, trying: bool) -> anyhow::Result<ArrayRef> {
+pub(crate) fn into(t: &ColumnType, given: &ArrayRef, trying: bool) -> anyhow::Result<ArrayRef> {
     let parse = t.parse.expect("a type read from text");
     if !is_text(given.data_type()) && !given.data_type().is_null() {
         return Err(crate::codes::coded("42846", format!("cannot cast type {} to {}", crate::type_names::name(given.data_type()), t.name)));
@@ -147,8 +156,14 @@ pub struct Named(pub Arc<ConfigOptions>);
 
 impl TypePlanner for Named {
     fn plan_type_field(&self, t: &ast::DataType) -> Result<Option<FieldRef>> {
+        use ast::ArrayElemTypeDef::{AngleBracket, Parenthesis, SquareBracket};
         if let ast::DataType::Map(k, v) = t {
             return map(k, v, &self.0).map(Some);
+        }
+        // (`inet[]` is a list of addresses with no mark, as every other list of them is: `own`)
+        if let ast::DataType::Array(AngleBracket(item) | SquareBracket(item, None) | Parenthesis(item)) = t {
+            let item = self.plan_type_field(item)?.filter(|f| own(f.data_type()).is_some());
+            return Ok(item.map(|f| Arc::new(Field::new("", DataType::new_list(f.data_type().clone(), true), true))));
         }
         let ast::DataType::Custom(name, args) = t else { return Ok(None) };
         if !args.is_empty() || name.0.len() != 1 {
@@ -240,33 +255,34 @@ pub struct Compared;
 impl ExprPlanner for Compared {
     fn plan_binary_op(&self, mut e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
         use ast::BinaryOperator as B;
-        if matches!(e.op, B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship) {
-            compared(&mut e.left, &mut e.right, schema)?;
+        let literal = |e: &Expr| matches!(e, Expr::Literal(..));
+        if literal(&e.left) != literal(&e.right) && matches!(e.op, B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship) {
+            alike(vec![&mut e.left, &mut e.right], schema, false)?;
         }
         Ok(PlannerResult::Original(e))
     }
 }
 
-/// Of two sides compared, a string meeting a value of a type whose storage isn't text, read as one.
-fn compared(left: &mut Expr, right: &mut Expr, schema: &DFSchema) -> Result<bool> {
-    let literal = |e: &Expr| matches!(e, Expr::Literal(..));
-    match (literal(left), literal(right)) {
-        (false, true) => match typed_expr(left, schema) {
-            Some(t) => as_typed(t, right),
-            None => Ok(false),
-        },
-        (true, false) => match typed_expr(right, schema) {
-            Some(t) => as_typed(t, left),
-            None => Ok(false),
-        },
-        _ => Ok(false),
-    }
+/// Values that are of one type with each other (two sides compared, COALESCE's), where one's storage isn't text: a string literal
+/// or a NULL among them read as one of that type, and where `columns` any other text too. Whether any was.
+fn alike(es: Vec<&mut Expr>, schema: &DFSchema, columns: bool) -> Result<bool> {
+    let Some(t) = es.iter().find_map(|e| typed_expr(e, schema)) else { return Ok(false) };
+    es.into_iter().try_fold(false, |any, e| {
+        if as_typed(t, e)? {
+            return Ok(true);
+        }
+        let read = columns && is_text(&e.get_type(schema)?);
+        if read {
+            *e = reader(t).call(vec![std::mem::take(e)]);
+        }
+        Ok(read | any)
+    })
 }
 
 /// What DataFusion can't plan for a type whose storage isn't text, made what it can, before type coercion: a cast to the type
 /// (a read of its text: `pondra_<type>`), a cast of a value of one to text (`pondra_<type>_text`), and the strings an IN list,
-/// a BETWEEN or a comparison sets beside a value of one (read as the type). A plan with no such type in it is handed back as
-/// it came.
+/// a BETWEEN, a comparison, a CASE or COALESCE and its kind set beside a value of one (read as the type). A plan with no such
+/// type in it is handed back as it came.
 #[derive(Debug)]
 pub struct Casts;
 
@@ -295,9 +311,10 @@ fn touches(plan: &LogicalPlan) -> Result<bool> {
     Ok(found)
 }
 
-/// Whether a plan node's schema has a column of a type whose storage isn't text: the step part of `Casts`' look.
+/// Whether a plan node's schema has a column of a type whose storage isn't text, or one that holds addresses: the step part of
+/// `Casts`' look.
 pub fn typed_in_schema(p: &LogicalPlan) -> bool {
-    p.schema().fields().iter().any(|f| typed_field(f).is_some())
+    p.schema().fields().iter().any(|f| typed_field(f).is_some() || f.data_type().is_nested() && holds_own(f.data_type()))
 }
 
 /// Whether an expression is a cast to a type whose storage isn't text: the expression part of `Casts`' look.
@@ -335,33 +352,53 @@ fn input_schema(plan: &LogicalPlan) -> DFSchemaRef {
     }
 }
 
-fn rewrite(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
-    Ok(match e {
-        Expr::Cast(Cast { expr, field }) => cast(*expr, field, false, schema)?,
-        Expr::TryCast(TryCast { expr, field }) => cast(*expr, field, true, schema)?,
-        Expr::InList(mut l) => match typed_expr(&l.expr, schema) {
-            Some(t) => {
-                let mut any = false;
-                for x in l.list.iter_mut() {
-                    any |= as_typed(t, x)?;
-                }
-                Transformed::new_transformed(Expr::InList(l), any)
-            }
-            None => Transformed::no(Expr::InList(l)),
-        },
-        Expr::Between(mut b) => match typed_expr(&b.expr, schema) {
-            Some(t) => {
-                let any = as_typed(t, &mut b.low)? | as_typed(t, &mut b.high)?;
-                Transformed::new_transformed(Expr::Between(b), any)
-            }
-            None => Transformed::no(Expr::Between(b)),
-        },
-        Expr::BinaryExpr(mut b) if matches!(b.op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) => {
-            let any = compared(&mut b.left, &mut b.right, schema)?;
-            Transformed::new_transformed(Expr::BinaryExpr(b), any)
+fn rewrite(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let call = matches!(e, Expr::ScalarFunction(_));
+    let met = match &mut e {
+        Expr::Cast(_) | Expr::TryCast(_) => return read(e, schema),
+        Expr::BinaryExpr(b) if !matches!(b.op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) => vec![],
+        Expr::ScalarFunction(f) if matches!(f.func.name(), "pondra_any" | "pondra_all") => {
+            let any = among(&mut f.args, schema)?;
+            return Ok(Transformed::new_transformed(e, any));
         }
-        e => Transformed::no(e),
-    })
+        Expr::ScalarFunction(f) if !crate::quoted::ALIKE.contains(&f.func.name()) => vec![],
+        // (`lag(ip, 1, '10.0.0.1')`: the value and what stands in for it)
+        Expr::WindowFunction(w) if matches!(w.fun.name(), "lag" | "lead") => match &mut w.params.args[..] {
+            [value, _, missing] => vec![vec![value, missing]],
+            _ => vec![],
+        },
+        e => crate::quoted::alike(e),
+    };
+    let mut any = false;
+    for es in met {
+        any |= alike(es, schema, call)?;
+    }
+    Ok(Transformed::new_transformed(e, any))
+}
+
+/// `x op ANY(list)` or ALL, a text on one side read as the other side's type where that is one `own` names: `'10.0.0.1' =
+/// ANY(ips)`, `ip = ANY('{10.0.0.1,::1}')`. Whether one was.
+fn among(args: &mut [Expr], schema: &DFSchema) -> Result<bool> {
+    let [x, list, ..] = args else { return Ok(false) };
+    let (one, many) = (x.get_type(schema)?, list.get_type(schema)?);
+    let item = crate::united::items(&many).map_or(&many, |f| f.data_type());
+    match (own(&one), own(item)) {
+        (None, Some(t)) => as_typed(t, x),
+        (Some(_), None) if is_text(item) => {
+            *list = datafusion::logical_expr::cast(std::mem::take(list), DataType::new_list(one, true));
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// A cast that is one of a type whose storage isn't text's (`cast`), in a rule's walk; any other expression as it was.
+pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    match e {
+        Expr::Cast(Cast { expr, field }) => cast(*expr, field, false, schema),
+        Expr::TryCast(TryCast { expr, field }) => cast(*expr, field, true, schema),
+        e => Ok(Transformed::no(e)),
+    }
 }
 
 /// A cast to a type whose storage isn't text, or of a value of one to text, as the functions that do it; any other cast as it was.
@@ -372,8 +409,8 @@ fn cast(expr: Expr, field: FieldRef, trying: bool, schema: &DFSchema) -> Result<
         return Ok(Transformed::yes(match (given, expr) {
             (Some(g), expr) if g.name == t.name => expr,
             (_, Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::Utf8View(Some(s)) | ScalarValue::LargeUtf8(Some(s)), _)) if !trying => literal(t, &s)?,
-            (_, expr) if trying => call(read(t), vec![expr, Expr::Literal(ScalarValue::Boolean(Some(true)), None)]),
-            (_, expr) => call(read(t), vec![expr]),
+            (_, expr) if trying => call(reader(t), vec![expr, Expr::Literal(ScalarValue::Boolean(Some(true)), None)]),
+            (_, expr) => call(reader(t), vec![expr]),
         }));
     }
     let undone = |expr: Expr| match trying {

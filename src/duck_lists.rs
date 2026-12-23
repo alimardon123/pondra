@@ -28,6 +28,7 @@ use datafusion::logical_expr::{
     ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, ValueOrLambda,
 };
 use crate::codes::refused;
+use crate::column_types::own;
 use pondra_base::columnar;
 use pondra_base::pg_arrays::normal;
 use std::sync::Arc;
@@ -39,6 +40,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(named(chars.clone(), Kind::Items, "character_length", vec!["char_length".into()]));
     ctx.register_udf(named(chars, Kind::Items, "length", vec![]));
     ctx.register_udf(wrapped(datafusion::functions::string::concat().as_ref().clone(), Kind::Joined));
+    ctx.register_udf(wrapped(datafusion::functions::string::concat_ws().as_ref().clone(), Kind::Written));
     let distinct = datafusion::functions_nested::set_ops::array_distinct_udf();
     ctx.register_udf(named(distinct.clone(), Kind::Same, "array_distinct", vec![]));
     ctx.register_udf(named(distinct, Kind::NoNulls, "list_distinct", vec![]));
@@ -105,6 +107,11 @@ impl ExprPlanner for Operators {
             B::StringConcat if either && a.is_null() => e.right,
             B::StringConcat if flat(&a) && !listed(&b) => self.append.call(vec![e.left, e.right]),
             B::StringConcat if flat(&b) && !listed(&a) => self.prepend.call(vec![e.left, e.right]),
+            // (`ip || ' is up'`: an address beside a text is its text)
+            B::StringConcat if own(&a).is_some() && texted(&b) || own(&b).is_some() && texted(&a) => {
+                let (left, right) = (crate::column_sql::own_as_text(e.left, &a), crate::column_sql::own_as_text(e.right, &b));
+                return Ok(PlannerResult::Original(RawBinaryExpr { op: e.op, left, right }));
+            }
             _ => return Ok(PlannerResult::Original(e)),
         }))
     }
@@ -194,6 +201,8 @@ enum Kind {
     /// Postgres's concat when a list is an argument: each argument's text joined in order, a list's as its array text
     /// (`{1,2}`), a NULL argument left out; never NULL itself.
     Joined,
+    /// `inner`'s answer over the texts of what it is given (`concat_ws`; `casts::joined` writes them before type coercion).
+    Written,
     /// `inner`'s answer without its NULL items.
     NoNulls,
     /// `inner`'s answer.
@@ -271,12 +280,18 @@ impl Lists {
             Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
             Kind::Hex => types.first().is_some_and(|t| texted(t) || t.is_integer() || matches!(t, DataType::Binary)),
             Kind::Cat => types.iter().any(|t| t.is_null()) && types.iter().any(listed),
-            Kind::NoNulls | Kind::Same | Kind::Sized | Kind::Has | Kind::Slice => false,
+            Kind::NoNulls | Kind::Same | Kind::Written | Kind::Sized | Kind::Has | Kind::Slice => false,
         }
     }
     /// `inner`'s argument types for these types: where it looks for an item or for another list's (`Has`, `HasAll`,
     /// `HasAny`), both of the type they unite as (`united::listed`), as in Postgres and DuckDB: `0.5` in a DOUBLE[].
     fn inner_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        // (an INET stays one: it is written as its text before the types are settled (`casts::joined`), as DataFusion finds no way to)
+        if matches!(self.kind, Kind::Joined | Kind::Written) && types.iter().any(|t| own(t).is_some()) {
+            let written: Vec<DataType> = types.iter().map(|t| if own(t).is_some() { DataType::Utf8 } else { t.clone() }).collect();
+            let met = coerced(self.inner.as_ref(), &written)?;
+            return Ok(types.iter().zip(met).map(|(t, met)| if own(t).is_some() { t.clone() } else { met }).collect());
+        }
         let met = match (self.kind, types) {
             (Kind::Has, [list, item]) if !item.is_null() => crate::united::listed(list, item).map(|t| t.to_vec()),
             (Kind::HasAll | Kind::Holds | Kind::HasAny, [a, b]) => united(types).filter(|_| listed(a) && listed(b)).map(|t| vec![t; 2]),

@@ -844,7 +844,10 @@ pub(crate) fn arrow_type(t: &Value) -> Result<DataType> {
                 let (p, s) = d[8..d.len() - 1].split_once(',').context("decimal(p, s)")?;
                 DataType::Decimal128(p.trim().parse()?, s.trim().parse()?)
             }
-            d if d.starts_with("fixed[") => DataType::FixedSizeBinary(d[6..d.len() - 1].parse()?),
+            d if d.starts_with("fixed[") => match d[6..d.len() - 1].parse()? {
+                crate::type_names::INET_BYTES => DataType::Binary, // (no address here: `column_types::own`)
+                n => DataType::FixedSizeBinary(n),
+            },
             other => bail!("the type {other} isn't read yet"),
         },
         Value::Object(o) => match o.get("type").and_then(Value::as_str) {

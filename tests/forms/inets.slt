@@ -170,3 +170,237 @@ SELECT k, ip FROM leases ORDER BY k
 1 10.0.0.11
 2 10.0.0.2
 3 ::3
+
+# An address inside a list, a struct or JSON, and out of a function that keeps no mark, is an address as a column's is: its 17
+# bytes say so. They were shown as bytes (`0400…0001`), and a list of one beside a NULL, COALESCE beside a text and more refused
+statement ok
+CREATE TABLE ipt (id INT, v INET)
+
+statement ok
+INSERT INTO ipt VALUES (1, '10.0.0.1'), (2, '9.0.0.1'), (3, NULL), (4, '::1')
+
+query T
+SELECT ARRAY[v] FROM ipt ORDER BY id
+----
+[10.0.0.1]
+[9.0.0.1]
+[NULL]
+[::1]
+
+query T
+SELECT ARRAY[v, NULL] FROM ipt ORDER BY id
+----
+[10.0.0.1, NULL]
+[9.0.0.1, NULL]
+[NULL, NULL]
+[::1, NULL]
+
+query T
+SELECT ARRAY[v, '1.1.1.1'] FROM ipt ORDER BY id
+----
+[10.0.0.1, 1.1.1.1]
+[9.0.0.1, 1.1.1.1]
+[NULL, 1.1.1.1]
+[::1, 1.1.1.1]
+
+query TT
+SELECT array_agg(v ORDER BY v), array_agg(DISTINCT v ORDER BY v) FROM ipt
+----
+[9.0.0.1, 10.0.0.1, ::1, NULL] [9.0.0.1, 10.0.0.1, ::1, NULL]
+
+query TI
+SELECT (array_agg(v ORDER BY id))[1], array_position(array_agg(v ORDER BY id), '9.0.0.1'::inet) FROM ipt
+----
+10.0.0.1 2
+
+query T
+SELECT array_append(ARRAY[v], '7.7.7.7'::inet) FROM ipt ORDER BY id
+----
+[10.0.0.1, 7.7.7.7]
+[9.0.0.1, 7.7.7.7]
+[NULL, 7.7.7.7]
+[::1, 7.7.7.7]
+
+query T
+SELECT unnest(ARRAY[v, '1.1.1.1']) AS u FROM ipt WHERE id < 3 ORDER BY u
+----
+1.1.1.1
+1.1.1.1
+9.0.0.1
+10.0.0.1
+
+query T
+SELECT array_to_string(array_agg(v ORDER BY id), ',') FROM ipt
+----
+10.0.0.1,9.0.0.1,::1
+
+query TT
+SELECT '{10.0.0.1,9.0.0.1,NULL}'::inet[], ARRAY['10.0.0.1', '9.0.0.1']::inet[]
+----
+[10.0.0.1, 9.0.0.1, NULL] [10.0.0.1, 9.0.0.1]
+
+statement error 22P02 invalid input syntax for type inet: "x"
+SELECT '{10.0.0.1,x}'::inet[]
+
+query I
+SELECT id FROM ipt WHERE v = ANY ('{10.0.0.1,9.0.0.1}'::inet[]) ORDER BY id
+----
+1
+2
+
+query B
+SELECT v = ANY (ARRAY['10.0.0.1', '9.0.0.1']::inet[]) FROM ipt ORDER BY id
+----
+true
+true
+NULL
+false
+
+query TTT
+SELECT to_json(v)::text, to_json(ARRAY[v])::text, to_jsonb(v)::text FROM ipt ORDER BY id
+----
+"10.0.0.1" ["10.0.0.1"] "10.0.0.1"
+"9.0.0.1" ["9.0.0.1"] "9.0.0.1"
+NULL [null] NULL
+"::1" ["::1"] "::1"
+
+query T
+SELECT row_to_json(ipt)::text FROM ipt ORDER BY id
+----
+{"id":1,"v":"10.0.0.1"}
+{"id":2,"v":"9.0.0.1"}
+{"id":3,"v":null}
+{"id":4,"v":"::1"}
+
+query TT
+SELECT json_agg(v ORDER BY id)::text, json_object_agg(id, v ORDER BY id)::text FROM ipt
+----
+["10.0.0.1", "9.0.0.1", null, "::1"] { "1" : "10.0.0.1", "2" : "9.0.0.1", "3" : null, "4" : "::1" }
+
+query TT
+SELECT jsonb_build_object('v', v)::text, json_build_array(v, id)::text FROM ipt ORDER BY id
+----
+{"v": "10.0.0.1"} ["10.0.0.1", 1]
+{"v": "9.0.0.1"} ["9.0.0.1", 2]
+{"v": null} [null, 3]
+{"v": "::1"} ["::1", 4]
+
+# The largest, the first, a CASE's
+query TTII
+SELECT max(v), min(v), count(v), count(DISTINCT v) FROM ipt
+----
+::1 9.0.0.1 3 3
+
+query ITTT
+SELECT id, first_value(v) OVER (ORDER BY id), lag(v) OVER (ORDER BY id), lag(v, 1, '3.3.3.3') OVER (ORDER BY id) FROM ipt ORDER BY id
+----
+1 10.0.0.1 NULL 3.3.3.3
+2 10.0.0.1 10.0.0.1 10.0.0.1
+3 10.0.0.1 9.0.0.1 9.0.0.1
+4 10.0.0.1 NULL NULL
+
+query TTT
+SELECT CASE WHEN id = 1 THEN v END, CASE WHEN id = 1 THEN v ELSE '2.2.2.2' END, CASE v WHEN '10.0.0.1' THEN 'a' ELSE 'b' END FROM ipt ORDER BY id
+----
+10.0.0.1 10.0.0.1 a
+NULL 2.2.2.2 b
+NULL 2.2.2.2 b
+NULL 2.2.2.2 b
+
+query TTTT
+SELECT coalesce(v, '1.1.1.1'), coalesce(NULL, v), nullif(v, '10.0.0.1'), nullif(v, '10.0.0.1'::inet) FROM ipt ORDER BY id
+----
+10.0.0.1 10.0.0.1 NULL NULL
+9.0.0.1 9.0.0.1 9.0.0.1 9.0.0.1
+1.1.1.1 NULL NULL NULL
+::1 ::1 ::1 ::1
+
+query TT
+SELECT greatest(v, '10.0.0.2'), least(v, '10.0.0.2'::inet) FROM ipt ORDER BY id
+----
+10.0.0.2 10.0.0.1
+10.0.0.2 9.0.0.1
+10.0.0.2 10.0.0.2
+::1 10.0.0.2
+
+statement error 22P02 invalid input syntax for type inet: "x"
+SELECT coalesce(v, 'x') FROM ipt
+
+query T
+SELECT x FROM (SELECT v AS x FROM ipt WHERE id = 1 UNION ALL SELECT NULL) q ORDER BY x
+----
+10.0.0.1
+NULL
+
+query TI
+SELECT x, count(*) FROM (SELECT v AS x FROM ipt UNION ALL SELECT v FROM ipt) q GROUP BY x ORDER BY x
+----
+9.0.0.1 2
+10.0.0.1 2
+::1 2
+NULL 2
+
+# Its text joined to others
+query TTT
+SELECT concat(v, ' is up'), concat_ws('-', id, v), format('%s!', v) FROM ipt ORDER BY id
+----
+10.0.0.1 is up 1-10.0.0.1 10.0.0.1!
+9.0.0.1 is up 2-9.0.0.1 9.0.0.1!
+ is up 3 !
+::1 is up 4-::1 ::1!
+
+# A list of a bytea with a NULL, which DataFusion finds no type for either
+query I
+SELECT array_length(ARRAY['\x00ff'::bytea, NULL], 1)
+----
+2
+
+# format's values are the texts a cast gives, as concat's are
+query T
+SELECT format('%s | %s | %s', INTERVAL '1 day 2 hours', 1e20::float8, TIMESTAMP '2024-01-02 03:04:05.5')
+----
+1 day 02:00:00 | 1e+20 | 2024-01-02 03:04:05.5
+
+# A column of a list of them is written, read and shown as one of any other type
+statement ok
+CREATE TABLE nets (id INT, ips INET[])
+
+statement ok
+INSERT INTO nets VALUES (1, '{10.0.0.1,10.0.0.2}'), (2, ARRAY['::1'::inet]), (3, NULL)
+
+query ITTI
+SELECT id, ips, ips[1], cardinality(ips) FROM nets ORDER BY id
+----
+1 [10.0.0.1, 10.0.0.2] 10.0.0.1 2
+2 [::1] ::1 1
+3 NULL NULL NULL
+
+query I
+SELECT id FROM nets WHERE '10.0.0.2'::inet = ANY (ips)
+----
+1
+
+query IT
+SELECT n.id, i.v FROM nets n JOIN ipt i ON i.v = ANY (n.ips) ORDER BY n.id, i.v
+----
+1 10.0.0.1
+2 ::1
+
+query T
+SELECT replace(definition, chr(10), ' ') FROM pondra.objects WHERE name = 'nets'
+----
+CREATE TABLE nets ( id integer, ips inet[] )
+
+# (a quoted text is read as the other side's type)
+query I
+SELECT id FROM nets WHERE '10.0.0.2' = ANY (ips)
+----
+1
+
+query IBB
+SELECT id, v = ANY ('{10.0.0.1,::1}'), v <> ALL ('{10.0.0.1,::1}') FROM ipt ORDER BY id
+----
+1 true false
+2 false true
+3 NULL NULL
+4 true false

@@ -1462,10 +1462,11 @@ fn info(f: &datafusion::arrow::datatypes::Field, t: Type, format: FieldFormat) -
 }
 
 /// `row(columns, i)` for each row of `b`, its columns cast to `types` first: a column of a type sent as text whose storage
-/// isn't its text (FILE's struct, as its object) shown as its type shows it (`column_types::show_of`), by its field in `fields`.
+/// isn't its text (FILE's struct, as its object), or that holds such values (a struct's addresses), as `column_types::show_of`
+/// shows it, by its field in `fields`.
 fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: impl FnMut(&[ArrayRef], usize) -> PgWireResult<T>) -> Vec<PgWireResult<T>> {
     let sent = |(c, (f, t)): (&ArrayRef, (&FieldRef, &DataType))| match crate::column_types::show_of(f) {
-        Some(show) if *t == DataType::Utf8 => show(c),
+        Some(show) if *t == DataType::Utf8 => show(c).and_then(|shown| Ok(cast(&shown, t)?)),
         // (a value as kept, as every door sends it: a `varchar(n)` row written before writes cut trailing spaces to `n` is sent
         // as written, not cut here alone. 12-11 audit L6)
         // (`ts - ts`, an Arrow Duration, as the interval Postgres's is)
@@ -1551,6 +1552,7 @@ pub(crate) fn pg_type(t: &DataType, format: FieldFormat) -> (Type, DataType) {
                 DataType::Float16 | DataType::Float32 => (Type::FLOAT4_ARRAY, of(DataType::Float32)),
                 DataType::Float64 => (Type::FLOAT8_ARRAY, of(DataType::Float64)),
                 DataType::Boolean => (Type::BOOL_ARRAY, of(DataType::Boolean)),
+                DataType::FixedSizeBinary(crate::type_names::INET_BYTES) => (Type::INET_ARRAY, of(f.data_type().clone())),
                 _ => (Type::VARCHAR, DataType::Utf8),
             }
         }
@@ -1591,6 +1593,7 @@ macro_rules! encode {
                 DataType::Float32 => row.encode_field(&items::<Float32Type>(c, i)),
                 DataType::Float64 => row.encode_field(&items::<Float64Type>(c, i)),
                 DataType::Boolean => row.encode_field(&c.as_list::<i32>().value(i).as_boolean().iter().collect::<Vec<_>>()),
+                DataType::FixedSizeBinary(_) => row.encode_field(&c.as_list::<i32>().value(i).as_fixed_size_binary().iter().map(|v| v.map(|b| PgInet(b.to_vec()))).collect::<Vec<_>>()),
                 _ => row.encode_field(&None::<i32>),
             },
             DataType::Decimal128(..) => row.encode_field(&Numeric(c.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>().value_as_string(i))),
