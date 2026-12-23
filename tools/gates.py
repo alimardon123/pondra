@@ -36,9 +36,9 @@ TPCH = os.path.expanduser("~/tpch/sf1")
 DF_VERSION = "55.1.0"
 
 
-def sh(*args, **kw):
+def sh(*args, check=True, **kw):
     print("$", " ".join(args), flush=True)
-    return subprocess.run(args, check=True, **kw)
+    return subprocess.run(args, check=check, **kw)
 
 
 # ---------------------------------------------------------------- inputs
@@ -76,7 +76,7 @@ def tpch(a, day):
     with open(os.path.join(LOGS, f"{day}-tpch-sf1.txt"), "w") as log:
         sh(sys.executable, os.path.join(HERE, "bench", "singlenode.py"), "run", "--data", data, "--sf", "1", "--engines", "pondra,pondra-cold,duckdb,duckdb-native",
            "--queries", os.path.join(HERE, "bench", "tpch-queries"), "--repos", os.path.join(tempfile.gettempdir(), "pondra-gates-repos"), "--out", out,
-           stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "PONDRA_BIN": a.bin})
+           check=False, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "PONDRA_BIN": a.bin})
     t = json.load(open(out))["results"]
     total = lambda e: t.get(e, {}).get("total_hot")
     return {"memory_s": total("pondra"), "files_s": total("pondra-cold"), "duckdb_own_s": total("duckdb-native"), "duckdb_files_s": total("duckdb"),
