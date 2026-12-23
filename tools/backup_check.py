@@ -32,7 +32,7 @@ only what is new; then the source is deleted, and only the backup is read:
 Prints the checks as JSON (progress goes to standard error) and exits 1 if one fails; the lakes and
 node logs are then kept in --work.
 """
-import argparse, base64, contextlib, glob, itertools, json, os, shutil, signal, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import argparse, base64, contextlib, datetime, glob, itertools, json, os, shutil, signal, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -156,6 +156,20 @@ def folder_bytes(path):
 
 # ---------------------------------------------------------------- the chain: one backup and what reads it
 
+def model(n, v, ids=None):
+    """`ask`'s answers and ids, and when they were asked, as `_created_at` is written."""
+    at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:23] + "Z"
+    return *ask(n, v, ids), at
+
+
+def since_model(old, got, at):
+    """`differences`, but for the rows pondra.runs gained after the model was asked: a job's runs of one minute are written
+    as a row once the minute is over (`runs.rs` `fold_due`), and a minute that ends between the model and the backup puts
+    rows in the backup that the model can't have (the train of 12-19 and PR 2003's run of 12-23 failed on them)."""
+    runs = "rows of pondra.runs"
+    return differences(old, {**got, runs: [r for r in got.get(runs, []) if json.loads(r)["_created_at"] <= at]})
+
+
 def chain(bin, work, ports, checks):
     """The source is built and backed up twice; it is deleted; the backup is served, refused, restored
     (its newest run, then its first) and cloned. Each check needs the one before it."""
@@ -165,7 +179,7 @@ def chain(bin, work, ports, checks):
     n = Node(bin, src, next(ports), work, tier_secs=2).start()
     build(n, V, work)
     settle(n, V)
-    m1, ids = ask(n, V)
+    m1, ids, at1 = model(n, V)
     with check(checks, "a first backup copies the lake", halt=True) as c:
         raw = n.q(f"BACKUP DATABASE TO '{bk}'")
         say("the first backup answered:", repr(raw)[:600])
@@ -175,7 +189,7 @@ def chain(bin, work, ports, checks):
     # More is written, then backed up again: only what is new is copied.
     carry_on(n, V)
     settle(n, V)
-    m2, _ = ask(n, V, dict(ids))
+    m2, _, at2 = model(n, V, dict(ids))
     with check(checks, "a second backup copies only what is new", halt=True) as c:
         raw = n.q(f"BACKUP DATABASE TO '{bk}'")
         say("the second backup answered:", repr(raw)[:600])
@@ -195,7 +209,7 @@ def chain(bin, work, ports, checks):
     with check(checks, "the backup served answers as the newest run") as c:
         settle(bn, V)
         got, _ = ask(bn, V, dict(ids))
-        diff = differences(m2, got)
+        diff = since_model(m2, got, at2)
         c.update(ok=diff == {}, differences=diff)
     with check(checks, "writes to the backup are refused by name (25006) at every door") as c:
         ev_row = {"id": 9001, "who": "refused", "amount": 1.0, "ts": "2026-01-05T00:00:00", "n": 9}
@@ -221,7 +235,7 @@ def chain(bin, work, ports, checks):
         rn = Node(bin, r2, next(ports), work, tier_secs=2).start()
         settle(rn, V)
         got2, _ = ask(rn, V, dict(ids))
-        diff = differences(m2, got2)
+        diff = since_model(m2, got2, at2)
         c.update(ok=rc == 0 and diff == {} and restored.get("run") == second["run"], exit=rc, run=restored.get("run"), differences=diff,
                  said=err[-400:] if rc else "")
     with check(checks, "restored as the first run (--at): every answer as the first backup's model", halt=True) as c:
@@ -230,7 +244,7 @@ def chain(bin, work, ports, checks):
         r1n = Node(bin, r1, next(ports), work, tier_secs=2).start()
         settle(r1n, V)
         got1, _ = ask(r1n, V, dict(ids))
-        diff = differences(m1, got1)
+        diff = since_model(m1, got1, at1)
         r1n.stop()
         c.update(ok=rc == 0 and diff == {} and restored.get("run") == first["run"], exit=rc, run=restored.get("run"), differences=diff,
                  said=err[-400:] if rc else "")

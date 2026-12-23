@@ -1,0 +1,153 @@
+name: outside
+
+# What others' programs see of a node, each against the real one, on the binary the build workflow made for this commit
+# (nothing is compiled here), one after another on one machine:
+# - dbt: the dbt adapter (python/dbt-pondra) under dbt's own adapter suite, on Python 3.10, the oldest its pyproject.toml
+#   claims: the claim tried, not assumed;
+# - sharing: tables shared with another company (ADR-046, tools/sharing_check.py): the delta-sharing client (pandas, in
+#   Parquet's and Delta's forms) and another Pondra read what the provider's SQL answers, through deletes, a renamed
+#   column, partitions and history; refusals and the audit log. Once on a lake on disk (links to the node) and once in a
+#   bucket (tools/sim_r2.py: the bucket's own signed URLs);
+# - sso: single sign-on (ADR-074) against what a company runs: a real Keycloak in a container, and psql 18 from
+#   Postgres's own repository. tools/harness.py keycloak signs people in at every door with Keycloak's tokens, through
+#   the console's flow, `pondra login` and psql 18's device flow; harness.py sso_pg runs psql 18's device flow against
+#   the stand-in provider too (the suite runs it without psql).
+#
+# build.yml calls it once linux-x64 is built, with the checks what changed can reach. By hand too, every one. (A job each
+# to 12-23, of 1 to 2 minutes. Each has Python packages of its own, since delta-sharing pins pandas < 3.)
+on:
+  workflow_call:
+    inputs:
+      artifact: # (build.yml's packages of linux-x64: pondra-linux-x64, or pr-linux-x64 for a pull request's release-profile build)
+        type: string
+        default: pondra-linux-x64
+      checks: # (those to run, each between spaces)
+        type: string
+        default: " dbt sharing sso "
+  workflow_dispatch:
+
+permissions:
+  actions: read # (the build run's packages)
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  CHECKS: ${{ inputs.checks || ' dbt sharing sso ' }}
+
+jobs:
+  check:
+    name: dbt, sharing, sign-in
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env: # (each check runs though one before it failed)
+      PONDRA_BIN: ${{ github.workspace }}/bin/pondra
+    steps:
+      - uses: actions/checkout@v5
+      # (Called from build.yml: its run's own packages, with no API call, whatever started that run. By hand: a build run's.)
+      - uses: actions/download-artifact@v7
+        if: inputs.artifact
+        with:
+          name: ${{ inputs.artifact }}
+          path: dist
+      - name: This commit's Linux binary (the build workflow's)
+        id: bin
+        run: |
+          [ -f dist/pondra-linux-x64.tar.gz ] || bash tools/ci_artifact.sh linux-x64 "$SHA"
+          mkdir -p bin && tar xzf dist/pondra-linux-x64.tar.gz -C bin && ls -l bin
+      - name: Keycloak, started before the other checks (it takes half a minute)
+        if: ${{ !cancelled() && steps.bin.outcome == 'success' && contains(env.CHECKS, ' sso ') }}
+        run: |
+          docker run -d --name keycloak -p 127.0.0.1:8180:8080 \
+            -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+            quay.io/keycloak/keycloak:26.8.1 start-dev
+      - uses: actions/setup-python@v6
+        if: ${{ !cancelled() && steps.bin.outcome == 'success' && contains(env.CHECKS, ' dbt ') }}
+        with:
+          python-version: "3.10"
+      # (dbt-core 2's parser is an sdist whose build downloads its wheel from github.com's release
+      # downloads, which answered 502 and 504 for hours on 11-08 while the API's route to the same
+      # asset answered: the wheel comes that way first, and pip, finding it installed, builds nothing.
+      # Where that fails, pip still builds it from the sdist)
+      - name: dbt's parser, through GitHub's API
+        if: ${{ !cancelled() && steps.bin.outcome == 'success' && contains(env.CHECKS, ' dbt ') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(curl -fsS https://pypi.org/pypi/dbt-core-experimental-parser/json | python -c 'import json, sys; print(json.load(sys.stdin)["info"]["version"])') &&
+            gh release download "v$v" -R dbt-labs/dbt -p "dbt_core_experimental_parser-$v-py3-none-manylinux_2_28_x86_64.whl" -D parser &&
+            pip install parser/*.whl ||
+            echo "::notice::dbt's parser wasn't fetched through the API: pip builds it from its sdist"
+      - name: dbt's adapter suite on a node
+        if: ${{ !cancelled() && steps.bin.outcome == 'success' && contains(env.CHECKS, ' dbt ') }}
+        run: |
+          pip install ./python/dbt-pondra dbt-tests-adapter pytest && pip list | grep -i '^dbt'
+          cd python/dbt-pondra && python -m pytest -q tests
+      - uses: actions/setup-python@v6
+        if: ${{ !cancelled() }}
+        with:
+          python-version: "3.11"
+      - name: The check's Python packages (delta-sharing pins pandas < 3, so not requirements.txt's), a folder of their own
+        if: ${{ !cancelled() && steps.bin.outcome == 'success' && contains(env.CHECKS, ' sharing ') }}
+        run: python -m venv ../sharing && ../sharing/bin/pip install delta-sharing==1.4.2 "moto[server]==5.2.3" boto3
+      - name: A lake on disk
+        if: ${{ !cancelled() && steps.bin.outcome == 'success' && contains(env.CHECKS, ' sharing ') }}
+        run: ../sharing/bin/python tools/sharing_check.py --bin bin/pondra
+      - name: A lake in a bucket (simulated R2)
+        if: ${{ !cancelled() && steps.bin.outcome == 'success' && contains(env.CHECKS, ' sharing ') }}
+        env:
+          AWS_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_REGION: auto
+          AWS_ALLOW_HTTP: "true"
+          PONDRA_BUCKET: testbucket
+        run: |
+          ../sharing/bin/python tools/sim_r2.py --port 9000 --zero > sim_r2.log 2>&1 &
+          ../sharing/bin/python - <<'EOF'
+          import time, boto3
+          for _ in range(60):
+              try:
+                  boto3.client("s3", endpoint_url="http://127.0.0.1:9000", region_name="us-east-1").create_bucket(Bucket="testbucket")
+                  break
+              except Exception:
+                  time.sleep(0.5)
+          EOF
+          ../sharing/bin/python tools/sharing_check.py --bin bin/pondra --s3
+      - name: Sign-in's Python packages, psql 18 and its OAuth module
+        if: ${{ !cancelled() && steps.bin.outcome == 'success' && contains(env.CHECKS, ' sso ') }}
+        run: |
+          pip install -r tools/requirements.txt
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client-18 libpq-oauth > /dev/null
+      - name: Keycloak answering
+        if: ${{ !cancelled() && steps.bin.outcome == 'success' && contains(env.CHECKS, ' sso ') }}
+        run: |
+          for _ in $(seq 120); do
+            curl -sf http://127.0.0.1:8180/realms/master/.well-known/openid-configuration > /dev/null && exit 0
+            sleep 1
+          done
+          docker logs keycloak | tail -40
+          exit 1
+      - name: Against Keycloak, and psql 18 against the stand-in
+        if: ${{ !cancelled() && steps.bin.outcome == 'success' && contains(env.CHECKS, ' sso ') }}
+        env:
+          PONDRA_PSQL: /usr/lib/postgresql/18/bin/psql
+        run: |
+          python3 tools/harness.py keycloak
+          python3 tools/harness.py sso_pg
+      - name: The nodes' and Keycloak's logs, when a check failed
+        if: failure()
+        run: docker logs keycloak > keycloak.log 2>&1 || true
+      - if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: outside-logs
+          path: |
+            /tmp/pondra-*.stderr
+            /tmp/pondra-sharing-*/*.log
+            sim_r2.log
+            keycloak.log
+          if-no-files-found: ignore
