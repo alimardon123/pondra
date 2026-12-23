@@ -1669,10 +1669,6 @@ pub struct Written {
     /// Each table's last commit with rows no key lock held (a write over `LOCK_MAX` rows, `Looked::unlocked`), since `since`:
     /// what a keyed write looked up as of before it must meet (`met`).
     wide: HashMap<String, u64>,
-    /// The entries that commits on their way make or change (`Flush::defined`), each with its commit (`issued`): the catalog answers
-    /// with what is committed alone, and rows sequenced after one are held to it (`Part::outdated`), or a row that never met a key
-    /// a COMMIT just made went in behind it.
-    coming: HashMap<String, (u64, Arc<TableMeta>)>,
     since: u64,
 }
 
@@ -1681,6 +1677,11 @@ pub struct Written {
 struct Acked {
     upto: u64,
     barriers: Vec<(u64, oneshot::Sender<Outcome>)>,
+    /// The entries that commits on their way make or change (`Flush::defined`), each with its commit (`issued`): the catalog answers
+    /// with what is committed alone, and rows sequenced after one are held to it (`Part::outdated`), or a row that never met a key
+    /// a COMMIT just made went in behind it. Each commit lets go of its own as it ends, in the catalog or not, before anyone hears
+    /// of it: who changes that entry next writes the catalog alone.
+    coming: HashMap<String, (u64, Arc<TableMeta>)>,
 }
 
 /// A segment's authors as its parts are added (`Segment::authors`, `by`): each author once, in the order first named,
@@ -1779,10 +1780,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
     lake.cat.settled().await;
     written.issued += 1;
     let (this, acked) = (written.issued, written.acked.clone());
-    if !written.coming.is_empty() {
-        let upto = acked.lock().unwrap().upto;
-        written.coming.retain(|_, (at, _)| *at > upto); // (committed: the catalog has it)
-    }
+    let mut made: HashMap<String, Arc<TableMeta>> = HashMap::new(); // (the entries this commit's own flushes make: `coming`, once it is on its way)
     let (mut puts, mut seqs, mut replies) = (vec![], HashMap::<String, u64>::new(), vec![]);
     let mut lost: Vec<String> = vec![]; // (keys the filings of this commit delete: `Filing::gone`)
     let mut inline = Inline::default(); // (the inline flushes: one segment, but for the tables an object flush writes too, step 4)
@@ -1890,8 +1888,11 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         // the rows they replace (`constraints::append`, `write::changes_in`). Rows made for one table (`Src::for_table`) go into no other that took its name since.
         let (mut acks, mut bad, mut mine) = (vec![Ack::default(); f.parts.len()], vec![], HashMap::new());
         let mut metas = HashMap::new(); // (each written part's table, for its producer's mark: `mark_name`)
-        // (a table this flush makes is its own entry, `defined`; one that a flush before it makes isn't in the catalog yet, `coming`)
-        let entry = |t: &str| f.defined.iter().find(|(n, _)| n == t).map(|(_, m)| m.clone()).or_else(|| written.coming.get(t).map(|(_, m)| m.clone()));
+        // (a table this flush makes is its own entry, `defined`; one that a flush before it makes isn't in the catalog yet: `made`, `coming`)
+        let entry = |t: &str| {
+            let own = f.defined.iter().find(|(n, _)| n == t).map(|(_, m)| m).or_else(|| made.get(t));
+            own.cloned().or_else(|| acked.lock().unwrap().coming.get(t).map(|(_, m)| m.clone()))
+        };
         for (i, p) in f.parts.iter().enumerate().filter(|(_, p)| carries(p)) {
             let meta = match entry(&p.table) {
                 Some(m) => Some(m),
@@ -1995,7 +1996,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         // (new tables' entries, in the commit that appends their first rows: `txn::write_changes`)
         for (table, meta) in std::mem::take(&mut f.defined) {
             puts.push((table_key(&table), json(&*meta)));
-            written.coming.insert(table, (this, meta));
+            made.insert(table, meta);
         }
         // (and its drops' records: `txn::write_changes`)
         puts.append(&mut f.puts);
@@ -2082,6 +2083,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         Some(durable) => durable,
         None => lake.cat.left.answered(()), // (nothing to write: durable already)
     };
+    acked.lock().unwrap().coming.extend(made.into_iter().map(|(t, m)| (t, (this, m))));
     // (the job marks this commit deleted: forgotten once the delete is written, so the cache holds
     // them until then; `copy::entries`)
     forget_producers(lake, dropped.iter().filter_map(|k| k.strip_prefix("p/job:").map(|j| format!("job:{j}"))));
@@ -2089,7 +2091,9 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
     let (lake, ms, hwm) = (lake.clone(), ms.clone(), *next - 1);
     let node = lake.node.clone();
     node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-        if durable.await.is_ok() {
+        let done = durable.await.is_ok();
+        acked.lock().unwrap().coming.retain(|_, (at, _)| *at != this);
+        if done {
             let mut ms = ms.lock().unwrap();
             if ms.len() >= 10_000 {
                 ms.drain(..5_000); // keep recent samples only
