@@ -100,6 +100,10 @@ jobs:
           else
             echo "::warning::build run ${{ steps.build.outputs.run }} has no web-pkg, so this release has no pondra-web.tar.gz"
           fi
+      - name: Each .tar.gz as a .tar.xz too, a third smaller to download (install.sh takes it where tar can unpack one)
+        run: |
+          for a in dist/pondra-{linux,macos}-*.tar.gz; do gzip -dc "$a" | xz -9 > "${a%.gz}.xz" & done; wait
+          xz -t dist/pondra-*.tar.xz && ls -l dist/pondra-*.tar.*
       - name: Every file's SHA-256 (install.sh and install.ps1 check the archive they download against it)
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - uses: actions/setup-node@v5
