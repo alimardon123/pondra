@@ -147,6 +147,9 @@ pub trait Kv: crate::ledger::Charged {
     /// A key's value. `remote`: only what the bucket holds (a writer's memtable left out, as `DurabilityLevel::Remote`; a
     /// store whose every write is in the bucket once it returns reads the same either way).
     async fn get(&self, key: &str, remote: bool) -> Result<Option<Bytes>, Error>;
+    /// A key's value as the bucket has it now, the store's log too, for a reader whose view leaves the log out (`reader`'s `streamed`):
+    /// what a node needs before its leader's stream opens. None: any other store, whose view has the log.
+    async fn logged(&self, _key: &str) -> Result<Option<Bytes>, Error> { Ok(None) }
     /// The keys in `range`, in order, with their values; `remote` as for `get`.
     async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, Error>;
     /// The keys in `range` as `scan` reads them, for a read of most of the store at once (a node's catalog in memory as
@@ -170,8 +173,9 @@ pub trait Kv: crate::ledger::Charged {
     /// A one-off writer's catalog should be tidied (`compact`) before it lets go: SlateDB's once half the level-0 files a
     /// flush waits at are there (`Catalog::checkpoint_last`). A store without levels never is.
     fn crowded(&self) -> bool { false }
-    /// A node follows this leader's commits (its stream was asked for): its view reads the store's manifests only, so a
-    /// writer by the log alone opens the store (`tend`). Nothing to do for the others.
+    /// A node follows this leader's commits (its stream was asked for), or will find in its own view what it can't follow without
+    /// (new keys: `users::seal_keys`): that view reads the store's manifests only, so a
+    /// writer by the log alone opens the store (`tend`, or as it stops). Nothing to do for the others.
     fn followed(&self) {}
     /// Leader, each second: what the store must do for itself. A writer by the log alone opens the store whole once its log
     /// is long or a node follows it (`log_writer`). Nothing to do for the others.

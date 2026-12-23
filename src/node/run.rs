@@ -263,7 +263,7 @@ impl Held {
         if let (Some((store, n)), Some(node)) = (term.filter(|_| lake.is_none() || self.detach.get().is_some()), self.node.get()) {
             terms::step_down(store, *n, &node.claims, None).await; // (the node's claims: `Claims`)
         }
-        tr("catalog and term");
+        tr("term"); // (the catalog closed and the term given back: `resilience_check.py` reads this line)
     }
 }
 

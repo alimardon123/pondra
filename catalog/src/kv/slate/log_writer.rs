@@ -251,11 +251,17 @@ impl LogWriter {
     async fn settle(&self, remote: bool) -> Result<(), Error> {
         if remote {
             let _turn = self.turn.lock().await;
-            match self.whole.get() {
-                Some(_) => {}
-                None if self.shut.load(Relaxed) => drop(self.grow_held().await?),
-                None => self.db.flush().await?,
-            }
+            self.settle_held().await?;
+        }
+        Ok(())
+    }
+
+    /// `settle`, by whoever holds the turn.
+    async fn settle_held(&self) -> Result<(), Error> {
+        match self.whole.get() {
+            Some(_) => {}
+            None if self.shut.load(Relaxed) => drop(self.grow_held().await?),
+            None => self.db.flush().await?,
         }
         Ok(())
     }
@@ -394,7 +400,8 @@ impl Kv for LogWriter {
     fn crowded(&self) -> bool {
         match self.whole.get() {
             Some(whole) => whole.crowded(),
-            None => folds(self.mark, self.staged.put.last()),
+            // (or a node follows, and no `tend` came before this one stops: its view reads the store, not the log)
+            None => folds(self.mark, self.staged.put.last()) || self.followed.load(Relaxed),
         }
     }
 
@@ -403,7 +410,7 @@ impl Kv for LogWriter {
     async fn tend(&self) -> Result<(), Error> {
         // (the store opens once the log is long, or a node follows: its manifest then holds the log, which a follower's view
         // reads, and the store's own writes take over from here)
-        if self.whole.get().is_some() || !(self.crowded() || self.followed.load(Relaxed)) {
+        if self.whole.get().is_some() || !self.crowded() {
             return Ok(());
         }
         self.grow().await?.checkpoint().await
@@ -424,10 +431,10 @@ impl Kv for LogWriter {
         if let Some(whole) = self.whole.get() {
             return whole.snapshot(c, term).await;
         }
-        // (what was written is in the lake first: a snapshot never holds a commit that the log doesn't)
-        self.settle(true).await?;
-        // (the turn is held while the state is copied, so `grow` can't let it go meanwhile)
+        // (the turn is held from the flush to the copy: what was written is in the lake first, so a snapshot never holds a commit that
+        // the log doesn't, and `grow` can't let the state go meanwhile)
         let _turn = self.turn.lock().await;
+        self.settle_held().await?;
         if let Some(whole) = self.whole.get() {
             return whole.snapshot(c, term).await;
         }
@@ -595,8 +602,8 @@ mod tests {
         Ok(())
     }
 
-    /// Two writes of one statement are in the staged database, not yet in the lake, when a newer writer's file takes the next
-    /// number. The statement's one file is refused whole: its durability fails, and the lake has no file after the taken one.
+    /// A newer writer's file takes the next number before two writes of one statement go out. Neither is in the lake, whichever way the
+    /// staged database puts them in files: both are refused, and the lake has no file after the taken one.
     #[tokio::test]
     async fn two_commits_over_a_taken_number_leave_nothing() -> anyhow::Result<()> {
         let store: Store = Arc::new(InMemory::new());
@@ -604,14 +611,16 @@ mod tests {
         let v = view(&store).await.expect("a view");
         let last = v.last;
         let kv = open(v, store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
-        let first = kv.write(&puts(&[("b", "2")]), &[]).await?;
-        let second = kv.write(&puts(&[("c", "3")]), &[]).await?;
         store.put(&slate::wal_path(last + 1), PutPayload::from_static(b"a newer writer's")).await?;
+        let first = kv.write(&puts(&[("b", "2")]), &[]).await?;
+        let second = kv.write(&puts(&[("c", "3")]), &[]).await; // (refused at once where the first one's file went out meanwhile)
         let refused = tokio::time::timeout(Duration::from_secs(10), durable_now(&*kv, first)).await.expect("an answer, not a wait");
-        let e = refused.expect_err("the statement's file is refused");
+        let e = refused.expect_err("the statement's first commit is refused");
         assert!(e.closed(), "{e}");
-        let also = tokio::time::timeout(Duration::from_secs(10), durable_now(&*kv, second)).await.expect("an answer, not a wait");
-        assert!(also.is_err(), "the second commit of the same file is refused too");
+        if let Ok(second) = second {
+            let also = tokio::time::timeout(Duration::from_secs(10), durable_now(&*kv, second)).await.expect("an answer, not a wait");
+            assert!(also.is_err(), "and its second");
+        }
         let ids = log(&store).await;
         assert!(!ids.contains(&(last + 2)), "no file after the taken one: {ids:?}");
         assert_eq!(ids.last(), Some(&(last + 1)), "the newer writer's file is the last: {ids:?}");
@@ -719,6 +728,29 @@ mod tests {
         let whole = slate::Writer::open(store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
         assert_model(&whole, &want).await?;
         whole.close().await?;
+        Ok(())
+    }
+
+    /// What a writer on the log wrote is not in a view that skips the log, and a node reads it there all the same before it can follow
+    /// that writer (`Kv::logged`): the nodes' key. A writer that stops with a follower it never opened the store for opens it then.
+    #[tokio::test]
+    async fn a_view_that_skips_the_log_is_told_what_the_log_holds() -> anyhow::Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        leader(&store, &[("a", "1")]).await?;
+        let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        durable_now(&*kv, kv.write(&puts(&[("key", "made")]), &[]).await?).await?;
+        kv.tend().await?;
+        kv.checkpoint().await?;
+        assert!(kv.whole.get().is_none(), "on the log alone");
+        let r = slate::Reader::open(store.clone(), true, None, Duration::from_secs(3600)).await?;
+        assert_eq!(r.get("key", false).await?, None, "the store's manifest doesn't have it");
+        assert_eq!(r.logged("key").await?, Some(Bytes::from_static(b"made")), "the log does");
+        assert_eq!(r.logged("none").await?, None);
+        r.close().await?;
+        assert!(!kv.crowded(), "nothing to fold");
+        kv.followed();
+        assert!(kv.crowded(), "a follower's view reads the store: folded by the next `tend`, or as this writer stops");
+        kv.close().await?;
         Ok(())
     }
 

@@ -1400,6 +1400,7 @@ pub async fn seal_keys(lake: &Lake) -> Result<()> {
             // which last, still renew their pins with the old sessions' key, and let none go: `branch::keyed`)
             let k = Keys { session: new_session_key()?, node: new_node_key()?, branches: k.branches.or(Some(k.session)) };
             lake.cat.commit(vec![(KEYS.to_string(), json(&sealed(&k)?))], &[]).await?;
+            lake.cat.followed(); // (its other nodes find the new keys in their own view, `sealed_node_key`: a leader on the log opens its store for it)
             if let Some(s) = sign_ins(lake) {
                 *s.keys.lock().unwrap() = Some(k.clone());
             }
@@ -1409,6 +1410,7 @@ pub async fn seal_keys(lake: &Lake) -> Result<()> {
         Some(Kept::Sealed { sealed, key }) => {
             if let Some(key) = crate::ext::rewrapped(&key)? {
                 lake.cat.commit(vec![(KEYS.to_string(), json(&Kept::Sealed { sealed, key }))], &[]).await?;
+                lake.cat.followed(); // (as above)
                 eprintln!("the lake's own keys rewrapped with the master key in use now");
             }
         }
