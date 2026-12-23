@@ -17978,6 +17978,26 @@ mod tests {
             in_session(&app, s, "BEGIN").await.unwrap();
             in_session(&app, s, "COMMIT").await.unwrap(); // (the session goes on: an empty transaction commits)
 
+            // (a MATCH FULL key's half NULL waits with it: mended before the COMMIT it goes in, and left so it is 23503 there; and a
+            // failed transaction takes no BEGIN)
+            run("CREATE TABLE pp (x BIGINT, y BIGINT, PRIMARY KEY (x, y))").await.unwrap();
+            run("INSERT INTO pp VALUES (1, 1)").await.unwrap();
+            run("CREATE TABLE cc (id BIGINT PRIMARY KEY, x BIGINT, y BIGINT, FOREIGN KEY (x, y) REFERENCES pp MATCH FULL DEFERRABLE INITIALLY DEFERRED)").await.unwrap();
+            for (mended, left) in [(true, "1"), (false, "1")] {
+                in_session(&app, s, "BEGIN").await.unwrap();
+                in_session(&app, s, "INSERT INTO cc VALUES (2, NULL, 1)").await.unwrap();
+                if mended {
+                    in_session(&app, s, "UPDATE cc SET id = 1, x = 1 WHERE id = 2").await.unwrap();
+                }
+                let end = in_session(&app, s, "COMMIT").await;
+                assert_eq!(end.as_ref().map_err(crate::codes::of).err(), (!mended).then_some("23503"), "{:?}", end.err());
+                assert_eq!(count_of(&app, "cc").await, left);
+            }
+            in_session(&app, s, "BEGIN").await.unwrap();
+            assert!(in_session(&app, s, "SELECT * FROM nowhere").await.is_err());
+            assert_eq!(crate::codes::of(&in_session(&app, s, "BEGIN").await.unwrap_err()), "25P02");
+            in_session(&app, s, "ROLLBACK").await.unwrap();
+
             // (an orphan mended by UPDATE, and one deleted, before the COMMIT: both go in)
             in_session(&app, s, "BEGIN").await.unwrap();
             in_session(&app, s, "INSERT INTO c VALUES (3, 8)").await.unwrap();

@@ -124,7 +124,7 @@ lakehouse can do both better: one join for a statement's rows, whatever their nu
 - **One statement's cascade fits in a transaction's memory** (a quarter of the node's memory for queries), or is 53200 and leaves
   nothing. `TRUNCATE … CASCADE` has no such bound.
 - **An index on the child's column doesn't speed a parent's delete**; its layout does.
-- `MATCH FULL`'s half `NULL` is refused at the statement though its key waits. A `UNIQUE` or a `PRIMARY KEY` is never DEFERRABLE.
+- A `UNIQUE` or a `PRIMARY KEY` is never DEFERRABLE.
 - An `ALTER TABLE` or a `TRUNCATE` with checks still waiting is taken (55006 in Postgres); the COMMIT checks what is there then.
 - A `date` and a `timestamp`, two time zones' kinds, or two `NUMERIC`s of other sizes don't make a key together (42804), and a `JSONB`
   column makes none yet (0A000: equal values have many spellings).

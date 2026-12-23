@@ -612,15 +612,19 @@ fn given(t: &Table, on: &[String], old: &[RecordBatch], new: &[RecordBatch]) -> 
 /// since (`Ack::stale`). Refused as the first look refuses a row (23503); else, per table, the commit each parent was read as of.
 /// `which` (table, link) says which links to ask: a COMMIT that takes keys off must not refuse a row for one of them, which the
 /// lake's entries still have until it is in (`mark`). Also the rows of a DEFERRABLE key that its transaction never looked up, as
-/// its key waits for COMMIT (`Host::waits`): the rows it kept are looked at here, whatever the statements said.
+/// its key waits for COMMIT (`Host::waits`): the rows it kept are looked at here, a MATCH FULL's half NULL too, whatever the
+/// statements said.
 pub(crate) async fn again(lake: &Lake, own: &Own, which: &(dyn Fn(&str, &Link) -> bool + Sync)) -> Result<BTreeMap<String, BTreeMap<String, u64>>> {
     let mut out = BTreeMap::new();
     for (name, (old, new)) in own {
         let Some(m) = entry(lake, name).await?.filter(|m| holds(m)) else { continue };
         let (t, mut found) = (m.rules()?, Expected::default());
         for l in t.links.iter().filter(|l| l.enforced && which(name.as_str(), l)) {
-            let given = given(&t, &l.columns, old, new)?;
-            let mut asked = crate::rules::links::named(&l.keys, tuples(columns_of(&t, &l.columns, &given)?)?.columns().to_vec())?;
+            let keys = columns_of(&t, &l.columns, &given(&t, &l.columns, old, new)?)?;
+            if l.full && (0..keys.num_rows()).any(|i| crate::rules::links::half(keys.columns(), i)) {
+                return Err(crate::rules::links::half_null(name, l));
+            }
+            let mut asked = crate::rules::links::named(&l.keys, tuples(keys)?.columns().to_vec())?;
             // (a parent row the same write puts in holds its key)
             if let (Some((_, theirs)), Some(p)) = (own.get(&l.parent), entry(lake, &l.parent).await?) {
                 let p = p.rules()?;

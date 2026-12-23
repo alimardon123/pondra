@@ -2822,6 +2822,7 @@ fn leader_needed(app: &crate::app::App) -> Result<()> {
 async fn begin(app: &crate::app::App, s: &str, sql: &str, protocol: bool, job: Option<&str>) -> Result<(&'static str, Option<String>)> {
     leader_needed(app)?;
     let (level, read_only) = plan(&begin_modes(sql)?)?;
+    at(s, |t| t.failed.as_ref().map_or(Ok(()), |why| Err(aborted(why)))).unwrap_or(Ok(()))?; // (a failed transaction takes its end alone)
     // (what the statements sent before it wrote is the client's transaction's from here, at the level it was written at)
     let joined = at(s, |t| {
         if t.implicit.is_none() {

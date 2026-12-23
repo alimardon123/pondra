@@ -426,6 +426,45 @@ DROP TABLE ftx_c
 statement ok
 DROP TABLE ftx_p
 
+# A MATCH FULL key's half NULL waits for COMMIT with the rest of a deferred key: mended by then it is taken, else 23503
+statement ok
+CREATE TABLE fm_p (x INT, y INT, PRIMARY KEY (x, y))
+
+statement ok
+CREATE TABLE fm_c (id INT PRIMARY KEY, x INT, y INT, FOREIGN KEY (x, y) REFERENCES fm_p (x, y) MATCH FULL DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+INSERT INTO fm_p VALUES (1, 1)
+
+statement error 23503 MATCH FULL does not allow mixing of null and nonnull key values
+INSERT INTO fm_c VALUES (1, NULL, 1)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO fm_c VALUES (1, NULL, 1)
+
+statement ok
+UPDATE fm_c SET x = 1 WHERE id = 1
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO fm_c VALUES (2, NULL, 1)
+
+statement error 23503 MATCH FULL does not allow mixing of null and nonnull key values
+COMMIT
+
+query III
+SELECT * FROM fm_c
+----
+1 1 1
+
 # A DEFERRABLE key that is INITIALLY DEFERRED waits for COMMIT inside a transaction: a child put in before its parent is fine when both are in
 # by COMMIT, and a child still naming a missing parent is refused at COMMIT (23503), not at its INSERT. Outside a transaction it is checked
 # at once, and a delete of a named parent in a transaction is refused at COMMIT too.
