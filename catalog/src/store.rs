@@ -5137,6 +5137,17 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Does a segment of the log after `after`, up to `upto`, name `table`, by what this node noted (`Touched::log`), with no read?
+    /// None: it can't tell.
+    pub fn named_in_log(&self, table: &str, after: u64, upto: u64) -> Option<bool> {
+        let t = self.touched.lock().unwrap();
+        let (from, noted) = t.log?;
+        match t.tables.get(table).map_or(0, |e| e.2) {
+            last if last > after => (last <= upto).then_some(true),
+            _ => (from <= after && noted >= upto).then_some(false),
+        }
+    }
+
     /// Whether nothing `s` names has changed since.
     pub fn still(&self, s: &Seen) -> bool {
         let t = self.touched.lock().unwrap();

@@ -1277,7 +1277,8 @@ pub async fn aside_view(lake: &Lake, name: &str, meta: &Arc<TableMeta>, deleted:
         false => Arc::new({ let mut entry = (*meta).clone(); entry.changed = changed; entry }), // (set aside before any change made its `$deleted`)
     };
     let deleted = Some(deleted.unwrap_or_default()); // (none: no row of it is an old one)
-    Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted, splits: None }))
+    let logged = mostly_logged(lake, name, &meta, &facts, upto).await?;
+    Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted, splits: None, logged }))
 }
 
 pub async fn table_view_once(lake: &Lake, ctx: &SessionContext, name: &str, meta: Arc<TableMeta>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
@@ -1304,7 +1305,8 @@ async fn view_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<Tab
         return upsert_view(lake, ctx, name, &meta, upto, scope).await; // (by event time: every source's rows grouped by key, below)
     }
     if let Some(facts) = facts {
-        return Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted: None, splits: None }));
+        let logged = mostly_logged(lake, name, &meta, &facts, upto).await?;
+        return Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted: None, splits: None, logged }));
     }
     let (tail, files) = sources(lake, ctx, name, &meta, upto, scope).await?;
     let logged = tail.is_some(); // (rows in the log after its files: the mark of a table with none stays where it was, `tier::expire`)
@@ -1499,6 +1501,27 @@ pub struct Pruned {
     pub scope: crate::rights::Scope, // whom it is planned for: the external files a scan reads are theirs to read (`ext`)
     pub deleted: Option<Arc<TableMeta>>, // its `{t}$deleted`, when it isn't the catalog's under its name: a table set aside, kept with it (`past::was`)
     pub splits: Option<Vec<crate::table_formats::Split>>, // a spread query's share of its files, by split (11.9); None: its files whole
+    pub logged: bool, // its rows are mostly in the log (`mostly_logged`): `statistics` can't tell its size
+}
+
+/// Has a table more rows in the log, up to segment `upto`, than in its files? What its entry says is then of the few: neither how
+/// many it has nor which of its columns hold few values. (Told by the log and the entry alone, so every node of a spread query
+/// says the same. A table with `FILED` rows in files, as nearly any big one has, is told by those, and costs no look; nor does one the log doesn't name, or with no file.)
+pub(crate) async fn mostly_logged(lake: &Lake, name: &str, meta: &TableMeta, facts: &Facts, upto: Option<u64>) -> Result<bool> {
+    const FILED: u64 = 100_000;
+    let filed = facts.count.num_rows.get_value().map_or(0, |n| *n as u64);
+    if filed >= FILED || meta.ext.is_some() {
+        return Ok(false);
+    }
+    let upto = upto.unwrap_or_else(|| lake.visible());
+    match lake.cat.named_in_log(name, meta.tiered, upto) {
+        Some(false) => return Ok(false),
+        Some(true) if filed == 0 => return Ok(true),
+        _ => {}
+    }
+    let segments = lake.cat.segments_naming(name, meta.tiered, &crate::store::seg_key(upto.saturating_add(1))).await?;
+    let logged: u64 = segments.iter().filter_map(|(_, s)| s.parts.get(name)).flatten().map(|part| part.2).sum();
+    Ok(logged > filed)
 }
 
 impl std::fmt::Debug for Pruned {
@@ -1529,8 +1552,8 @@ impl Pruned {
         }
     }
 
-    /// Any other table's rows, planned as a query of their own.
-    async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+    /// Any other table's rows, planned as a query of their own: the statement's still, by what its scans found held (`seen`).
+    async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope, seen: Option<Arc<crate::hot::Seen>>) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         let e = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
         let ctx = self.lake.session();
         // (a share of its files by range: given to the reader of its files, `scan::Ranges`)
@@ -1539,6 +1562,9 @@ impl Pruned {
             ctx.state_ref().write().config_mut().set_extension(r.clone());
         }
         ctx.state_ref().write().config_mut().set_extension(self.sized().1); // (`known_in`)
+        if let Some(seen) = seen {
+            ctx.state_ref().write().config_mut().set_extension(seen);
+        }
         if meta.changed {
             // (the query this scan is part of may still swap the anti-join's sides: DataFusion
             // refuses once a join has built its dynamic filter)
@@ -1575,9 +1601,11 @@ impl TableProvider for Pruned {
     /// plus the sealed manifests' totals (`manifest.rs`), without opening a single footer. A
     /// distributed query's slice reports the whole table (`share`), so every node orders its joins
     /// alike. The log tail isn't counted — it is bounded by a tiering round, and this is for
-    /// choosing a join order (`optimize::JoinOrder`), not for counting rows.
+    /// choosing a join order (`optimize::JoinOrder`), not for counting rows. But a table whose rows are mostly there is
+    /// told as unknown, not as empty: an order chosen by its no rows joined 300,000 customers to every supplier of their
+    /// nation, 235 million rows, before the lines they were to meet.
     fn statistics(&self) -> Option<datafusion::common::Statistics> {
-        Some(self.sized().0)
+        (!self.logged).then(|| self.sized().0)
     }
 
     async fn scan(&self, state: &dyn datafusion::catalog::Session, projection: Option<&Vec<usize>>, filters: &[Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -1607,7 +1635,7 @@ impl TableProvider for Pruned {
             }
             false => {
                 let meta = { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry.changed = changed; entry };
-                self.planned(&meta, range, projection.unwrap_or(&all), upto, &self.scope).await?
+                self.planned(&meta, range, projection.unwrap_or(&all), upto, &self.scope, state.config().get_extension::<crate::hot::Seen>()).await?
             }
         };
         let Some((rows, _)) = self.share else { return Ok(plan) };
@@ -2730,7 +2758,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     let session = crate::users::capped_session(lake, scope).unwrap_or_else(|| lake.session());
     let ctx = crate::set::apply(session).await?; // (the session's `SET datafusion.…`)
     ctx.state_ref().write().config_mut().set_extension(Arc::new(reading)); // (held by the session, and by every task planned from it)
-    crate::hot::Seen::onto(&ctx); // (its scans of a file read it alike, from memory or not)
+    crate::hot::Seen::onto(&ctx, !scope.nodes_own()); // (its scans of a file read it alike, from memory or not)
     scope.onto(&ctx); // (whose it is, for everything planned in it: `Scope::of_session`)
     let asked = if scope.whole() { Arc::from("") } else { crate::script::asked() }; // (what a refusal of a column may name: `Guarded`)
     let mut temps = crate::temp::views(sql); // (the session's own: over the lake's of the same name)
