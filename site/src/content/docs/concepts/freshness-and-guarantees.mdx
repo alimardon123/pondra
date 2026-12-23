@@ -217,8 +217,8 @@ and `--ack replicated`. The local disk column was measured on 2026-10-11 on a 4-
   the acknowledgement (9 ms at the median on local disk).
 - **`pondra sql`** sees every write already in the bucket, so it is fresh, but it is not fast on
   far-away storage: it spends about 20 sequential requests opening the catalog. For reads that are
-  fast and fresh, join with `pondra serve --reader`. With `--ack replicated`, `pondra sql` can be up
-  to a second and one bucket write behind the acknowledgements.
+  fast and fresh, join with `pondra serve --reader`. With `--ack replicated`, `pondra sql`, and
+  another cluster that attached the lake, can be up to a second and one bucket write behind the acknowledgements.
 - **Delta and Iceberg readers** see the table as of the last tiering round: a few sequential round
   trips to the bucket, and Iceberg needs two more than Delta. A plain keyed table shows as of its last
   tiering round. A keyed table with `order_by` or merge columns shows as of its last full compaction. At the

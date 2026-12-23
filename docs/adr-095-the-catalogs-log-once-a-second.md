@@ -26,7 +26,9 @@ prices. With the decision below: 1.41 log files, 3.26 writes, $54.
 
 Rows acknowledged by two nodes and not yet in the bucket are up to about 1.2 s old, where they were up to 0.4 s. They are lost only if
 the leader and every follower that holds them die within that time. One node's death, the leader's included, loses nothing, as before:
-the next leader collects them from the others (`replica::recover`). `pondra sql` with no node sees a write up to a second later.
+the next leader collects them from the others (`replica::recover`). Whoever reads the bucket and
+not a node sees a write up to a second later: `pondra sql` with no node, a lake attached from another cluster, a read-only node that no
+leader streams to.
 `--ack durable`, and a session's `SET ack = 'durable'`, wait for the bucket as they did.
 
 ## What was not done
