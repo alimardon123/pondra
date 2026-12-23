@@ -58,6 +58,11 @@ Postgres 16, and what each tool then read back was compared. What still stopped 
      fails halfway leaves no table (it ran at once, and a ROLLBACK left the table without a word but a notice).
    - DDL that can't be kept runs at once, and what the transaction kept before it. Where the rows there break a rule until the
      COMMIT that mends them, that is refused before any of it runs (`txn::rules_held_by_lake`).
+8. **A `COPY` into a table with a `UNIQUE` is the transaction's**, as one into any other table (ADR-067). It ran at once with a notice,
+   so a driver that opens a transaction by itself (psycopg) could not roll it back. Each chunk's values are checked as it comes, as an
+   INSERT's are at its statement, so a duplicate is refused (23505) by the `COPY` and a savepoint takes it back. Into a keyed table a
+   row replaces its key's, as outside a transaction, and the replaced row's value is free. COMMIT checks them again on the leader.
+   A merge table's rows add up by key as they are read, so a `COPY` into one still runs at once.
 
 ## What it costs
 

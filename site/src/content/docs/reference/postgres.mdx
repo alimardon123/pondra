@@ -287,6 +287,11 @@ whole or not at all, as in Postgres. A longer one that is refused partway (a val
 fit, a row your grant doesn't let you write) keeps the rows before that chunk, and the error's
 detail says how many.
 
+In a transaction, a `COPY`'s rows are the transaction's: nobody else sees them before `COMMIT`, and `ROLLBACK`
+drops them. They wait in memory, so a `COPY` past a quarter of the node's memory for queries is refused (`53200`):
+run one that long outside a transaction. Into a table that merges its rows by key, a `COPY` runs at once,
+and a notice says so.
+
 The default `NULL` is `\N` in text and empty in CSV. `COPY` into a lake you attached is refused:
 `INSERT INTO` it instead. A column you leave out takes its default. `COPY … TO 'url'` (with a quoted URL, not
 `STDOUT`) is not this: it is the [files statement](/pondra/sql/statements/#files-and-secrets).

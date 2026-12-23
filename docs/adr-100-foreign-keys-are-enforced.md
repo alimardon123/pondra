@@ -124,7 +124,7 @@ lakehouse can do both better: one join for a statement's rows, whatever their nu
 - **A key switched off is looked at when the transaction commits** (23503), and `DISABLE TRIGGER ALL` ends with its transaction. By
   itself, outside one, it switches nothing off and warns. No superuser is needed, as it lets nothing in. Rails' block that proves each
   key again after its fixtures (`check_all_foreign_keys_valid!`, PL/pgSQL) is known by its text and asks what the transaction kept.
-  What a transaction runs at once (a `COPY` into a table with an enforced `UNIQUE`, with a notice) is asked as ever.
+  What a transaction runs at once (a `COPY` into a merge table, with a notice) is asked as ever.
 - **Nobody waits.** Where Postgres has a parent's `DELETE` wait for an open transaction that inserted a child, here the `DELETE`
   commits and the other's COMMIT says 23503. The data is as right; the loser is another.
 - **`NO ACTION` is looked at after every action of its statement.** Postgres checks in the order its triggers were made, and refuses a

@@ -1361,9 +1361,8 @@ pub fn own_tables_in(lake: &Lake) -> (Vec<String>, Vec<String>) {
 
 /// Does a COPY FROM STDIN into `table` keep its rows in this session's open transaction (step 10, T4: `copied`), as an
 /// INSERT's are, or a keyed table's as the rows they replace (`copied`)? For a table with row ids (as an INSERT in a
-/// transaction asks: `stored_table`), not a merge table and with no enforced UNIQUE. Then the transaction's id, which each
-/// chunk's rows are kept under. None: no transaction open (or `at_once`), or another table, whose COPY runs at once as before,
-/// its notice saying so.
+/// transaction asks: `stored_table`) that isn't a merge table. Then the transaction's id, which each chunk's rows are kept
+/// under. None: no transaction open (or `at_once`), or another table, whose COPY runs at once as before, its notice saying so.
 pub async fn copy_kept(lake: &Lake, table: &str) -> Result<Option<String>> {
     if once() {
         return Ok(None);
@@ -1377,8 +1376,7 @@ pub async fn copy_kept(lake: &Lake, table: &str) -> Result<Option<String>> {
             None => return Ok(None), // (no table: the COPY's own refusal says so)
         },
     };
-    let kept = stored.ids && stored.merge.is_empty() && !stored.enforced();
-    Ok(kept.then_some(id))
+    Ok((stored.ids && stored.merge.is_empty()).then_some(id))
 }
 
 /// A COPY's rows kept in memory until COMMIT may take a quarter of the node's memory for queries (`kept`: its bytes so far);
@@ -1416,7 +1414,9 @@ fn insert_room(t: &mut Txn, more: usize, room: impl FnOnce() -> usize) -> Result
 /// are (`keep`), so its COMMIT writes them with the rest and ROLLBACK drops them (`copy_kept` says which COPY's). They wait in
 /// memory, so the COPY's (`kept`: its bytes so far) may hold a quarter of the node's memory for queries; past it the COPY is
 /// refused (53200), naming what streams instead. Into a keyed table (step 10, T7) each row replaces its key's, as the COPY
-/// outside a transaction writes it (`keep_load`), and a key the chunk gives twice keeps its last row.
+/// outside a transaction writes it (`keep_load`), and a key the chunk gives twice keeps its last row. An enforced UNIQUE's values
+/// are checked as each chunk comes, as an INSERT's are at its statement (`unique_values`): those of the rows a keyed table's
+/// replaces, read as the transaction sees them, are free.
 pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_for: &Arc<crate::rules::Table>, id: &str, kept: &mut usize, by: &crate::log::By) -> Result<()> {
     *kept += rows.rows().get_array_memory_size();
     copy_room(*kept)?;
@@ -1424,15 +1424,28 @@ pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_f
     let key = stored.sql_key();
     let (rows, found) = rows.into_parts();
     if key.is_empty() {
+        if stored.enforced() {
+            Box::pin(unique_values(lake, table, &stored, None, &[], std::slice::from_ref(&rows))).await?;
+        }
         let at = snapshot().context(NO_SESSION)?;
         keep(table, &stored, vec![], vec![rows], made_for, at, Some(vec![]), id)?; // (it read no row)
     } else {
         let (rows, texts) = last_of_each(&rows, key_texts(&rows, &key)?)?;
+        if stored.enforced() && rows.num_rows() > 0 {
+            let keys = columns_of(&rows, &key)?;
+            let replaced = Box::pin(by_query(lake, table, &stored.logical_ref(), &keys, lake.visible())).await?;
+            Box::pin(unique_values(lake, table, &stored, None, &replaced, std::slice::from_ref(&rows))).await?;
+        }
         keep_load(table, &key, rows, texts, made_for, id)?;
     }
     kept_found(table, id, found)?; // (its checks' counts and rows left out, with its rows)
     first_author(|| by.clone());
     Ok(())
+}
+
+/// The columns `names` of `rows`, in that order.
+fn columns_of(rows: &RecordBatch, names: &[String]) -> Result<RecordBatch> {
+    Ok(rows.project(&names.iter().map(|n| rows.schema().index_of(n)).collect::<std::result::Result<Vec<_>, _>>()?)?)
 }
 
 /// A keyed COPY's chunk `rows` (each key once: `last_of_each`) kept in transaction `id` (`copied`). Nothing is read: each row
@@ -1445,7 +1458,7 @@ fn keep_load(table: &str, key: &[String], rows: RecordBatch, texts: Vec<String>,
     if rows.num_rows() == 0 {
         return Ok(());
     }
-    let keys = rows.project(&key.iter().map(|k| rows.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?;
+    let keys = columns_of(&rows, key)?;
     let n = crate::temp::here().context(NO_SESSION)?;
     let mut book = n.at.book.lock().unwrap();
     let t = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open).context("no transaction in progress")?;
@@ -1469,6 +1482,7 @@ fn keep_load(table: &str, key: &[String], rows: RecordBatch, texts: Vec<String>,
             }
         }
         drop_rows(&mut c.new, &mine, Some(&mut *by))?;
+        t.turned += 1;
     }
     by.gone.extend(texts.iter().cloned());
     c.loads.push(keys);
@@ -1516,7 +1530,7 @@ pub(crate) fn replaced_by<'a>(lake: &'a Lake, table: &'a str, meta: &'a TableMet
 /// `replaced_by`'s body, as its box polls it.
 async fn replaced_by_body(lake: &Lake, table: &str, meta: &TableMeta, rows: &RecordBatch, at: u64) -> Result<Vec<RecordBatch>> {
     let (rows, _) = last_of_each(rows, key_texts(rows, &meta.key)?)?;
-    let keys = rows.project(&meta.key.iter().map(|k| rows.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?;
+    let keys = columns_of(&rows, &meta.key)?;
     if !(point_table(table, meta) && crate::constraints::pointable(meta, keys.num_rows())) {
         return by_query(lake, table, meta, &keys, at).await;
     }
@@ -4529,7 +4543,7 @@ pub(crate) async fn acted(app: &crate::app::App, child: &str, stmt: &Stmt, on: &
         moved_keys(lake, child, &stored, &old, &new, true).await?;
     }
     if stored.enforced() {
-        Box::pin(unique_values(lake, child, &stored, stmt, &old, &new)).await?;
+        Box::pin(unique_values(lake, child, &stored, Some(stmt), &old, &new)).await?;
     }
     kept_found(child, &id, found)?;
     let bytes = old.iter().chain(&new).map(RecordBatch::get_array_memory_size).sum::<usize>();
@@ -4636,7 +4650,7 @@ fn gives(meta: &TableMeta, stmt: &Stmt, columns: &[String]) -> bool {
 /// new keys are its locks by now (`write_keys`), so a key another writer committed while it waited is held.
 async fn moved_keys(lake: &Lake, name: &str, stored: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], in_txn: bool) -> Result<()> {
     let key: Vec<String> = stored.key.iter().map(|c| stored.name_of(c).to_string()).collect(); // (SQL's names)
-    let parts = new.iter().filter(|b| b.num_rows() > 0).map(|b| Ok(b.project(&key.iter().map(|k| b.schema().index_of(k)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect::<Result<Vec<RecordBatch>>>()?;
+    let parts = new.iter().filter(|b| b.num_rows() > 0).map(|b| columns_of(b, &key)).collect::<Result<Vec<RecordBatch>>>()?;
     let Some(schema) = parts.first().map(|b| b.schema()) else { return Ok(()) };
     let all = datafusion::arrow::compute::concat_batches(&schema, &parts.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()?)?;
     let mut freed = HashSet::new();
@@ -4790,10 +4804,11 @@ impl Unique {
 /// `moved_keys`), so a program that takes the refusal and goes on (ROLLBACK TO a SAVEPOINT) keeps its transaction. No two of the
 /// statement's `new` rows may give one, nor may a row hold one that the transaction keeps or the table has now; one that the
 /// statement's `old` rows had, or that the transaction took away, is free. COMMIT checks them again on the leader
-/// (`constraints::check`): what another transaction gave at the same time is seen there alone.
-async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: &Stmt, old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
+/// (`constraints::check`): what another transaction gave at the same time is seen there alone. `stmt`: None, a COPY's rows, which
+/// may give each.
+async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: Option<&Stmt>, old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
     let meta = stored.logical_ref();
-    for c in meta.constraints.iter().filter(|c| c.is_checked_unique() && gives(&meta, stmt, &c.columns)) {
+    for c in meta.constraints.iter().filter(|c| c.is_checked_unique() && stmt.is_none_or(|s| gives(&meta, s, &c.columns))) {
         let values = |b: &RecordBatch| picked(b, &c.columns, &meta).and_then(|b| valued(&b));
         let parts = new.iter().map(values).collect::<Result<Vec<_>>>()?;
         let Some(schema) = parts.iter().find(|b| b.num_rows() > 0).map(|b| b.schema()) else { continue }; // (NULL in each)
@@ -5003,7 +5018,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     };
     // (where its refusal can be taken and the transaction go on: one of a statement's own, or a pipeline's, ends with it, and is checked there)
     if stored.enforced() && with_txn(|t| !t.marks.is_empty() || (!t.alone && t.implicit.is_none())).unwrap_or(false) {
-        Box::pin(unique_values(lake, &name, &stored, stmt, &old, &new)).await?;
+        Box::pin(unique_values(lake, &name, &stored, Some(stmt), &old, &new)).await?;
     }
     // (a key this transaction keeps names it too: its entry isn't marked before COMMIT, so `kept_for` says nothing yet)
     let held = stored.kept_for.is_some() || names(&name);

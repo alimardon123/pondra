@@ -21449,11 +21449,50 @@ def begin():
             c.execute("COMMIT")
             ident = {r[0]: r[1] for r in o.execute(f"SELECT id, v FROM {i_}").fetchall()}
             keyed = (*keyed, ident)
+            # (into a table with a UNIQUE: its values are checked by the COPY, a savepoint takes a refusal back, and a value whose
+            # row the COPY replaces is free, in the same COPY and after it)
+            u_, w_ = f"tru_{door}_{tag}", f"trw_{door}_{tag}"
+            q(f"CREATE TABLE {u_} (id INT PRIMARY KEY, code TEXT UNIQUE)", hp); q(f"CREATE TABLE {w_} (code TEXT UNIQUE)", hp)
+            q(f"INSERT INTO {u_} VALUES (1, 'a'), (2, 'b')", hp)
+            codes = lambda conn: {r[0]: r[1] for r in conn.execute(f"SELECT id, code FROM {u_}").fetchall()}
+
+            def sent(table, *rows):
+                try:
+                    with c.cursor().copy(f"COPY {table} FROM STDIN") as cp:
+                        for row in rows:
+                            cp.write_row(row)
+                    return "copied"
+                except psycopg.Error as e:
+                    return e.sqlstate
+            heard, said = len(notes), []
+            c.execute("BEGIN")
+            c.execute("SAVEPOINT s")
+            said.append(sent(u_, (3, "a")))  # (row 1 holds it)
+            c.execute("ROLLBACK TO s")
+            said.append(sent(u_, (3, "c"), (1, "d")))  # (row 1 gives 'a' up)
+            c.execute(f"INSERT INTO {u_} VALUES (4, 'a')")
+            c.execute("SAVEPOINT s")
+            said.append(sent(u_, (5, "d")))  # (the transaction's own row 1 holds it now)
+            c.execute("ROLLBACK TO s")
+            said.append(sent(u_, (3, "d"), (1, "c")))  # (the two change places)
+            u_seen = (codes(c), codes(o))
+            c.execute("COMMIT")
+            u_after = codes(o)
+            c.execute("BEGIN")
+            said.append(sent(u_, (2, "z")))
+            said.append(sent(w_, ("x",)))
+            c.execute("ROLLBACK")
+            c.execute("BEGIN")
+            said.append(sent(w_, ("x",), ("x",)))
+            c.execute("ROLLBACK")
+            unique = (said, u_seen, u_after, codes(o), o.execute(f"SELECT count(*) FROM {w_}").fetchone()[0], any("ran at once" in m for m in notes[heard:]))
         t4[door] = {"mid": mid, "undone": undone, "truncated": truncated, "typo": typo, "alone": alone, "during": during, "rolled": rolled,
-                    "copied": copied, "quiet": kept_quiet, "bad": bad, "after": after_bad, "word": word, "left": left, "keyed": keyed}
+                    "copied": copied, "quiet": kept_quiet, "bad": bad, "after": after_bad, "word": word, "left": left, "keyed": keyed, "unique": unique}
     want = {"mid": ((0, 0), (2, 1)), "undone": (2, 1), "truncated": (0, 0), "typo": ("42P01", (2, 1)), "alone": (0, 0), "during": (3, 0), "rolled": 0,
             "copied": [7, 9], "quiet": True, "bad": "22P02", "after": "25P02", "word": "ROLLBACK", "left": 0,
-            "keyed": (({1: 1, 2: 20, 3: 33}, {1: 10, 2: 20}), {1: 10, 2: 20}, {1: None, 2: 22, 4: 5}, {1: None, 4: 41, 7: 7}, False, {1: 70, 5: 50, 6: 60})}
+            "keyed": (({1: 1, 2: 20, 3: 33}, {1: 10, 2: 20}), {1: 10, 2: 20}, {1: None, 2: 22, 4: 5}, {1: None, 4: 41, 7: 7}, False, {1: 70, 5: 50, 6: 60}),
+            "unique": (["23505", "copied", "23505", "copied", "copied", "copied", "23505"], ({1: "c", 2: "b", 3: "d", 4: "a"}, {1: "a", 2: "b"}),
+                       {1: "c", 2: "b", 3: "d", 4: "a"}, {1: "c", 2: "b", 3: "d", 4: "a"}, 0, False)}
     info["t4"] = t4
     checks["TRUNCATE of two tables in a transaction (leader and follower): both empty to it, untouched to another session until COMMIT, ROLLBACK undoes both; out of one, both emptied, and one naming no table (42P01) empties none"] = \
         all({k: t4[d][k] for k in ("mid", "undone", "truncated", "typo", "alone")} == {k: want[k] for k in ("mid", "undone", "truncated", "typo", "alone")} for d in ("leader", "follower"))
@@ -21463,6 +21502,8 @@ def begin():
         all({k: t4[d][k] for k in ("bad", "after", "word", "left")} == {k: want[k] for k in ("bad", "after", "word", "left")} for d in ("leader", "follower"))
     checks["… a COPY into a keyed table in a transaction is kept until COMMIT as an upsert (T7, no notice): seen there and not elsewhere, undone by ROLLBACK, a key given twice keeping its last row, a column it doesn't give taking its DEFAULT, later statements changing its rows (a key it gave then deleted is gone, and free for an INSERT), an ALWAYS identity key given as COPY gives it"] = \
         all(t4[d]["keyed"] == want["keyed"] for d in ("leader", "follower"))
+    checks["… a COPY into a table with a UNIQUE in a transaction is kept until COMMIT too (no notice), and undone by ROLLBACK: a value there or in the COPY twice is refused (23505) by the COPY, which a savepoint takes back; one whose row it replaces is free"] = \
+        all(t4[d]["unique"] == want["unique"] for d in ("leader", "follower"))
     # (step 10, T2) DROP TABLE in a transaction is its own until COMMIT: it reads no such table (42P01) and lists none, another
     # session reads it as it was; a CREATE TABLE of the name then is its own new table, which COMMIT puts in its place in one
     # commit. ROLLBACK, and ROLLBACK TO a savepoint before it, forget the drop (a keyed table's kept UPDATE back with it).

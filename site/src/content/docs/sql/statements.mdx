@@ -1666,7 +1666,7 @@ follow this table, as the node lists them.
 | a change to a table a window, session, join or min/max view follows | refused, with the view's name, because such a view cannot take a row back |
 | `UNIQUE NULLS NOT DISTINCT` | a parser error: `Expected: ',' or ')' after column definition, found: NULLS` |
 | `DEFERRABLE` on a `UNIQUE`, a `PRIMARY KEY` or a key said `NOT ENFORCED`; a column list after `ON DELETE SET NULL` or `SET DEFAULT` (`ON DELETE SET NULL (a)`) or after `ON UPDATE` `SET NULL` or `SET DEFAULT` | refused (`0A000`), by name: leave it out. Only a `FOREIGN KEY` that Pondra enforces can wait for `COMMIT`, and a key's action sets every column of the key |
-| `POST /append`, `COPY … FROM STDIN`, Kafka, Flight or another engine's commit into a table with a `UNIQUE` | refused, by name: only SQL's writes are checked on the leader |
+| another engine's commit into a table with a `UNIQUE` | refused, by name: its files are not checked on the leader, as every other door's rows are |
 | `CREATE UNIQUE INDEX` on an expression, or with `WHERE` or `INCLUDE`; `CREATE INDEX … USING hnsw \| ivfflat \| bm25` | refused by name ([Indexes](#indexes): a unique index on columns is a `UNIQUE` constraint; any other index is kept, nothing is built) |
 | `SAVEPOINT` or `RELEASE` outside a transaction | refused (`25P01`): `SAVEPOINT can only be used in transaction blocks` |
 | `ROLLBACK TO` an unknown savepoint | refused (`3B001`) and the transaction fails until its `ROLLBACK` |
