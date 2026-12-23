@@ -970,8 +970,15 @@ pub(crate) fn topic(sql: &str) -> Option<String> {
 /// `explain_view::plans`): a call to nextval or setval, or a read of files outside the lake (a topic's feed is read
 /// before this, `feeds::create`).
 pub(crate) fn followable(sql: &str) -> Result<()> {
-    ensure!(!crate::seq::calls(sql), "a materialized view can't call nextval or setval: its rows are worked out again as its tables change, and would be numbered again (number the rows where they are written: an identity column, or DEFAULT nextval('s'))");
+    numbers_nothing(sql)?;
     ensure!(crate::ext_names::names(sql).is_empty(), "a materialized view follows the rows its tables take in, and files outside the lake take none: read them into a table (CREATE TABLE … AS, INSERT … SELECT) and follow that, or make a stored view (CREATE VIEW)");
+    Ok(())
+}
+
+/// No call to nextval or setval in a materialized view's query, nor in a plain view it reads (`create`, once those are written in):
+/// the node works its rows out as itself, so it would move a sequence its maker may not.
+fn numbers_nothing(sql: &str) -> Result<()> {
+    ensure!(!crate::seq::calls(sql), "a materialized view can't call nextval or setval: its rows are worked out again as its tables change, and would be numbered again (number the rows where they are written: an identity column, or DEFAULT nextval('s'))");
     Ok(())
 }
 
@@ -993,10 +1000,12 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, mut o: Options, scope: &
         o.defined = Some(sql.to_string());
     }
     let sql = kept.as_deref().unwrap_or(sql);
-    let (written_in, from) = writing_in(lake, sql, scope).await?; // (its CTEs and the plain views it reads, as subqueries: a view follows a table)
+    // (planned in the node's time zone, as its rows are worked out: `derive_hook`)
+    let (written_in, from) = crate::set::of_node(Box::pin(writing_in(lake, sql, scope))).await?; // (its CTEs and the plain views it reads, as subqueries: a view follows a table)
+    numbers_nothing(&written_in)?;
     o.from = from.clone(); // (made with what `as_written` sets after it, so the view is whole in its first commit)
     o.written = (written_in != sql).then(|| sql.to_string());
-    made(lake, name, &written_in, sql, o, scope).await?;
+    crate::set::of_node(Box::pin(made(lake, name, &written_in, sql, o, scope))).await?;
     if written_in != sql {
         as_written(lake, name, sql, from).await?;
     }
@@ -1619,7 +1628,7 @@ async fn expectations(lake: &Lake, name: &str, source: &str, planned: &str, meta
 }
 
 /// Was this error a row refused by a CHECK or an expectation?
-fn refused(e: &anyhow::Error) -> bool { e.chain().any(|c| c.is::<crate::codes::Violation>()) }
+fn refused(e: &anyhow::Error) -> bool { crate::codes::violates(e) }
 
 /// A row-by-row view's rows taken back (`{view}$deleted`), less those its expectations never let
 /// in: a view that adds them up must not take back what it never had.
@@ -1954,8 +1963,11 @@ fn slots(lake: &Lake) -> std::sync::Arc<tokio::sync::Semaphore> {
 /// A background view run, stopped as a statement is once it has run `PONDRA_VIEW_RUN_SECS` (3600; 0: none): its future
 /// dropped, its stop flag set (`audit::stoppable`), so a MATCH_RECOGNIZE search still running ends too; 57014. A panic in it
 /// is its error (`spawns::erring`): the view shows why it stands still, and a CREATE or a REFRESH says it instead of waiting.
-pub(crate) async fn bounded<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    bounded_by(crate::env::secs("PONDRA_VIEW_RUN_SECS"), f).await
+/// The run goes on the heap here: it is a future of 100s of KB, and its time, its row in the run log and its task each held
+/// it twice, so starting one took more than a page's 1 MB stack (`memory access out of bounds`, 12-23).
+pub(crate) fn bounded<T>(f: impl std::future::Future<Output = Result<T>>) -> impl std::future::Future<Output = Result<T>> {
+    let f = Box::pin(f);
+    async move { bounded_by(crate::env::secs("PONDRA_VIEW_RUN_SECS"), f).await }
 }
 
 async fn bounded_by<T>(most: std::time::Duration, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -3120,7 +3132,9 @@ pub fn hook() -> crate::log::CommitHook {
 }
 
 /// Every flush's: `derive`'s future, big and moved into its box whole, is made only for a flush whose rows feed an inline view,
-/// directly (a view of a view takes only what one fed this way derives: `derive`'s `made`).
+/// directly (a view of a view takes only what one fed this way derives: `derive`'s `made`). A view's rows are the node's work,
+/// planned by its settings, in its time zone and over the lake's tables whoever's write brings them (`set::of_node`): a writer in another zone would put
+/// its days in the view, and in the plans kept for the next writer (`fresh::Plans`).
 fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, by: &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<Vec<(String, RecordBatch)>>> {
     Box::pin(async move {
         let views = in_order(VIEWS.all(&lake.cat).await?);
@@ -3942,6 +3956,14 @@ fn span(rows: &[RecordBatch], c: &str, within_secs: u64) -> Option<(i64, i64)> {
     Some((lo? - w, hi? + w))
 }
 
+/// The columns of `table` that `scope`, granted some of them, may not read, by SQL's names (`shown`: the table's, as a grant
+/// names it).
+async fn unread(lake: &Lake, table: &str, shown: &str, scope: &crate::rights::Scope) -> Result<Vec<String>> {
+    let Some(these) = scope.columns(shown).flatten() else { return Ok(vec![]) };
+    let columns = lake.cat.meta(&table_key(table)).await?.map_or_else(Vec::new, |m| m.sql_columns());
+    Ok(columns.into_iter().map(|(c, _)| c).filter(|c| !these.contains(c)).collect())
+}
+
 /// `pondra.flows` (a row per materialized view: what it follows, its kind, what else it reads,
 /// its checks, and `error`: the last error of its runs on the node that runs them, once two
 /// in a row failed; NULL while they work; `why`: its newest run's pick (by key, whole, a span…) on the node that paces
@@ -3996,7 +4018,7 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
         ("follows", s(&|_, (_, v)| code_for_caller(scope, || v.join.as_ref().map_or_else(|| crate::rerun::follows(v).join(", "), |j| j.tables.join(", "))))),
         ("kind", s(&|i, _| Some(kinds[i].to_string()))),
         ("refresh", s(&|_, (_, v)| Some(v.rerun.as_ref().map_or("incremental", |r| if r.full.is_some() { "full" } else { "by key" }).to_string()))),
-        ("reason", s(&|_, (_, v)| v.rerun.as_ref().map(|b| b.reason.clone()))),
+        ("reason", s(&|_, (_, v)| code_for_caller(scope, || v.rerun.as_ref().map(|b| b.reason.clone())).flatten())), // (it names what the query reads, as `how` does)
         ("how", { // (G1f: each node of its plan, top down, with its rule; NULL for a view with none, and for a reader who can't see its code: the plan's shape is its code's, 12-11 audit L7)
             let mut how = datafusion::arrow::array::ListBuilder::new(datafusion::arrow::array::StringBuilder::new());
             for (_, v) in &views {
@@ -4022,7 +4044,8 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
     type Row = (String, Expect, Option<i64>, Option<bool>, &'static str);
     let mut all: Vec<Row> = vec![];
     for (n, v) in &views {
-        for x in &v.expect {
+        let gone = unread(lake, n, v.shown(n), scope).await?;
+        for x in v.expect.iter().filter(|x| !crate::rights::names_any(&x.check, &gone)) {
             let whole = !x.id.is_empty(); // (a view's whole-table rules alone have ids: its other checks count under its filling's)
             let holds = match whole && counted(n, v) {
                 true => whole_holds(lake, n, x, upto, scope).await?,
@@ -4036,8 +4059,13 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
     let tables = crate::store::TABLES.all(&lake.cat).await?.into_iter().filter(|(_, m)| !m.expect.is_empty() || !m.checks.is_empty() || m.constraints.iter().any(|c| c.kind == crate::constraints::Kind::ForeignKey));
     for (n, m) in tables.filter(|(n, _)| !crate::sys::hidden(n) && scope.sees(crate::rights::Object::Table(n))) {
         let counts = scope.whole() || scope.reads_all(&n);
+        // (one that names a column its reader may not read, or a table they may not, is in no listing: its name says it too)
+        let gone = unread(lake, &n, &n, scope).await?;
+        let reads = |t: &str| scope.sees(crate::rights::Object::Table(&crate::text::join(crate::text::split(t).0, crate::text::split(t).1)));
+        let unseen: Vec<&str> = m.constraints.iter().filter(|c| c.references.as_ref().is_some_and(|(parent, _)| !reads(parent))).map(|c| c.name.as_str()).collect();
+        let told = |x: &Expect| !crate::rights::names_any(&x.check, &gone) && !unseen.contains(&x.name.as_str());
         let must = m.checks.iter().map(|(name, check)| (Expect { name: name.clone(), check: check.clone(), on: OnViolation::Fail, id: String::new() }, 0));
-        for (x, c) in must.chain(m.expect.iter().map(|x| (x.clone(), count(&x.id, x)))) {
+        for (x, c) in must.chain(m.expect.iter().map(|x| (x.clone(), count(&x.id, x)))).filter(|(x, _)| told(x)) {
             let whole = crate::rules::whole::is_whole(&x);
             let holds = match whole && counts {
                 true => whole_holds(lake, &n, &x, upto, scope).await?,
@@ -4048,14 +4076,14 @@ pub async fn system(lake: &Lake, counts: Vec<RecordBatch>, upto: Option<u64>, sc
         }
         // (its links, each counted under its own id, its condition its clause: as a write sees them, `to_rules`)
         if m.links().next().is_some() {
-            for x in m.to_rules()?.links.into_iter().map(|l| l.rule) {
+            for x in m.to_rules()?.links.into_iter().map(|l| l.rule).filter(&told) {
                 let (c, on) = (count(&x.id, &x), x.on.word());
                 all.push((n.clone(), x, counts.then_some(c), None, on));
             }
         }
         // (a FOREIGN KEY made before links (`on` None, Q1): 'unchecked', no count; a materialized view's are its facts,
         // never checked by design, and not listed)
-        let unchecked: Vec<Expect> = m.constraints.iter().filter(|c| c.kind == crate::constraints::Kind::ForeignKey && c.on.is_none()).map(|c| Expect { name: c.name.clone(), check: m.clause_of(c), on: OnViolation::Keep, id: String::new() }).collect();
+        let unchecked: Vec<Expect> = m.constraints.iter().filter(|c| c.kind == crate::constraints::Kind::ForeignKey && c.on.is_none()).map(|c| Expect { name: c.name.clone(), check: m.clause_of(c), on: OnViolation::Keep, id: String::new() }).filter(&told).collect();
         if !unchecked.is_empty() && !crate::facts::is_view(lake, &n).await? {
             all.extend(unchecked.into_iter().map(|x| (n.clone(), x, None, None, "unchecked")));
         }
@@ -4425,6 +4453,19 @@ mod tests {
         let query = |who: Principal| code_for_caller(&who.scope, || "SELECT id FROM t WHERE region = 'EU'".to_string());
         assert_eq!(query(reader), None);
         assert_eq!(query(Principal::of(Role::Admin)).as_deref(), Some("SELECT id FROM t WHERE region = 'EU'"));
+    }
+
+    /// What wraps a view's run (its time, its row, its task) holds a pointer to it, not the run: starting one takes little stack.
+    #[test]
+    fn a_views_run_is_held_on_the_heap() {
+        let run = async {
+            let held = std::hint::black_box([0u8; 100_000]);
+            tokio::task::yield_now().await;
+            Ok(held.len())
+        };
+        assert!(std::mem::size_of_val(&run) > 100_000);
+        let bounded = bounded(run);
+        assert!(std::mem::size_of_val(&bounded) < 4096, "{} bytes", std::mem::size_of_val(&bounded));
     }
 
     #[tokio::test]

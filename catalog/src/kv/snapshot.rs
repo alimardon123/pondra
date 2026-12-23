@@ -9,6 +9,7 @@
 //! A gap in the log, or too much of it, sends the reader to open the store as before. Nothing in it is new: it is the
 //! store's own records, as a read of the whole store gives them at that commit.
 
+use super::slate::Log;
 use super::{Error, Kv, Written};
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -59,39 +60,72 @@ async fn listed(store: &Store) -> Result<Vec<Name>, Error> {
     Ok(metas.iter().filter_map(|m| Name::parse(&m.location)).collect())
 }
 
-/// Writes `all` (a read of the whole store at `name`'s commit) as `name`, then lets go of all but the newest `KEPT`.
-pub(crate) async fn write(store: &Store, name: Name, all: &BTreeMap<String, Bytes>) -> Result<(), Error> {
-    store.put(&name.path(), encode(all).map_err(|e| Error::new(false, e))?.into()).await.map_err(|e| Error::new(false, e))?;
-    let mut names = listed(store).await?;
+/// Writes `all` (a read of the whole store at `name`'s commit) as `name`, and lets go of all but the newest `KEPT`. `known`:
+/// the snapshots there, when the writer knows them (a one-off writer listed them as it began, `log_writer`): the old ones go
+/// beside the write, in one round trip. None: they are listed after it.
+pub(crate) async fn write<K: AsRef<[u8]>>(store: &Store, name: Name, all: &BTreeMap<K, Bytes>, known: Option<Vec<Name>>) -> Result<(), Error> {
+    let (path, body) = (name.path(), encode(all).map_err(|e| Error::new(false, e))?);
+    let put = async { store.put(&path, body.into()).await.map(drop).map_err(|e| Error::new(false, e)) };
+    match known {
+        Some(mut names) => {
+            names.push(name);
+            tokio::join!(put, let_go(store, names)).0
+        }
+        None => {
+            put.await?;
+            let_go(store, listed(store).await?).await;
+            Ok(())
+        }
+    }
+}
+
+/// The names that stay once `name` is written over `names`: the newest `KEPT` of them with it (`let_go` deletes the rest).
+pub(crate) fn kept(mut names: Vec<Name>, name: Name) -> Vec<Name> {
+    names.push(name);
+    names.sort_unstable();
+    let at = names.len().saturating_sub(KEPT);
+    names.split_off(at)
+}
+
+/// Deletes all of `names` but the newest `KEPT`.
+async fn let_go(store: &Store, mut names: Vec<Name>) {
     names.sort_unstable();
     let old: Vec<object_store::Result<Path>> = names[..names.len().saturating_sub(KEPT)].iter().map(|n| Ok(n.path())).collect();
     // (one that won't go stays for the next: a reader never trusts an old one)
     let _ = store.delete_stream(futures::stream::iter(old).boxed()).collect::<Vec<_>>().await;
-    Ok(())
 }
 
-/// The catalog as the newest snapshot holds it, with the store's log after its mark laid over it: `log_after` gives the
-/// changes the log's files made since, in order (None when the log has a gap after the mark, or too much of it). None
-/// otherwise, or when anything about it fails: the caller opens the store. Three requests, or one more a log file.
-pub async fn opened(store: &Store, log_after: impl FnOnce(u64) -> BoxFuture<'static, Result<Option<Changes>, Error>>) -> Option<Arc<dyn Kv>> {
-    let name = listed(store).await.ok()?.into_iter().max()?;
+/// The newest snapshot with the store's log after its mark laid over it: its names as they were listed, the newest of
+/// them, the records (`BTreeMap` by key), and the log (`log_after` of the newest's mark; None when it can't be had, or the
+/// snapshot can't be read). None otherwise: the caller opens the store. Three requests, or one more a log file.
+pub(super) async fn read(store: &Store, log_after: impl FnOnce(u64) -> BoxFuture<'static, Result<Option<Log>, Error>>) -> Option<(Vec<Name>, Name, BTreeMap<Vec<u8>, Bytes>, Log)> {
+    let names = listed(store).await.ok()?;
+    let name = names.iter().copied().max()?;
     let (got, log) = tokio::join!(async { store.get(&name.path()).await?.bytes().await }, log_after(name.mark));
     let mut all = decode(&got.ok()?)?;
-    for (k, v) in log.ok()?? {
+    let log = log.ok()??;
+    for (k, v) in &log.changes {
         // (a key is text, as `decode` checks each one of the snapshot's)
-        std::str::from_utf8(&k).ok()?;
+        std::str::from_utf8(k).ok()?;
         match v {
-            Some(v) => all.insert(k.to_vec(), v),
+            Some(v) => all.insert(k.to_vec(), v.clone()),
             None => all.remove(&k[..]),
         };
     }
+    Some((names, name, all, log))
+}
+
+/// The catalog as the newest snapshot holds it, with the store's log after its mark laid over it (`read`); None when
+/// `read` has none, and the caller opens the store.
+pub async fn opened(store: &Store, log_after: impl FnOnce(u64) -> BoxFuture<'static, Result<Option<Log>, Error>>) -> Option<Arc<dyn Kv>> {
+    let (_, _, all, _) = read(store, log_after).await?;
     Some(Arc::new(Snapshot::new(all)))
 }
 
-fn encode(all: &BTreeMap<String, Bytes>) -> std::io::Result<Vec<u8>> {
-    let mut body = Vec::with_capacity(all.iter().map(|(k, v)| 8 + k.len() + v.len()).sum());
+fn encode<K: AsRef<[u8]>>(all: &BTreeMap<K, Bytes>) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(all.iter().map(|(k, v)| 8 + k.as_ref().len() + v.len()).sum());
     for (k, v) in all {
-        for piece in [k.as_bytes(), &v[..]] {
+        for piece in [k.as_ref(), &v[..]] {
             body.extend((piece.len() as u32).to_le_bytes());
             body.extend(piece);
         }
@@ -134,16 +168,20 @@ impl Snapshot {
 // (keys went in as text: `decode` checked each)
 fn text(k: &[u8]) -> String { String::from_utf8_lossy(k).into_owned() }
 
+/// The keys in `range` of `all`, in order, with their values, as `Kv::scan` gives them: a snapshot's, and a one-off
+/// writer's state, which is read the same way (`log_writer`).
+pub(super) fn scan_in(all: &BTreeMap<Vec<u8>, Bytes>, range: std::ops::Range<Vec<u8>>) -> BTreeMap<String, Bytes> {
+    if range.start >= range.end {
+        return BTreeMap::new();
+    }
+    all.range(range).map(|(k, v)| (text(k), v.clone())).collect()
+}
+
 #[async_trait::async_trait]
 impl Kv for Snapshot {
     async fn get(&self, key: &str, _remote: bool) -> Result<Option<Bytes>, Error> { Ok(self.all.get(key.as_bytes()).cloned()) }
 
-    async fn scan(&self, range: std::ops::Range<Vec<u8>>, _remote: bool) -> Result<BTreeMap<String, Bytes>, Error> {
-        if range.start >= range.end {
-            return Ok(BTreeMap::new());
-        }
-        Ok(self.all.range(range).map(|(k, v)| (text(k), v.clone())).collect())
-    }
+    async fn scan(&self, range: std::ops::Range<Vec<u8>>, _remote: bool) -> Result<BTreeMap<String, Bytes>, Error> { Ok(scan_in(&self.all, range)) }
 
     fn is_writer(&self) -> bool { false }
 

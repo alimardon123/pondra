@@ -118,7 +118,6 @@ mod duck_text;
 mod duck_types;
 mod asks;
 mod friendly;
-mod join_using;
 mod sort_names;
 mod mixed;
 mod meant;
@@ -126,6 +125,8 @@ mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
+mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
+mod untyped; // (texts of no type yet, where Postgres gives them one: a FROM's function's arguments, VALUES, CASE, UNION)
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
 mod leaves;
 mod narrowed;
@@ -259,6 +260,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod follow; // (one follow reader for /watch, Flight and MCP: step 13-3)
 #[cfg(feature = "lake")] mod copy;
 #[cfg(feature = "lake")] pub use pondra_platform::crypto;
+#[cfg(feature = "lake")] mod backends;
 #[cfg(feature = "lake")] mod cursors;
 #[cfg(feature = "lake")] mod guard;
 #[cfg(feature = "lake")] use pondra_catalog::hilbert;
@@ -333,6 +335,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "doors")] mod dbserver;
 #[cfg(feature = "lake")] mod drain;
 #[cfg(feature = "lake")] mod idle;
+#[cfg(feature = "lake")] use pondra_catalog::landing;
 #[cfg(feature = "lake")] use pondra_catalog::log;
 #[cfg(feature = "lake")] use pondra_catalog::manifest;
 #[cfg(feature = "lake")] pub mod memory;
@@ -373,6 +376,8 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod pg_catalog;
 #[cfg(feature = "lake")] mod pg_names;
 #[cfg(feature = "lake")] mod pg_types;
+#[cfg(all(feature = "doors", test))] mod pg_tools_tests;
+#[cfg(feature = "doors")] mod pg_params;
 #[cfg(feature = "doors")] mod pg_values;
 #[cfg(feature = "lake")] mod pg_copy;
 #[cfg(feature = "lake")] mod literals;
@@ -442,6 +447,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod write_iceberg; // (the Iceberg part's writer of its tables and of own tables, on write_outside's rows and files)
 #[cfg(feature = "lake")] mod workspace;
 mod window_exclude; // (a window frame's EXCLUDE: the marker and the call it makes)
+mod ranks; // (row_number, rank and dense_rank as bigints, ntile as an integer)
 
 /// The extensions this build has, in the order the registry adds them (`registry::get`): the host decides, so the
 /// floors below never name one. The node's own settings come first, so an extension's may build on them. A session gets

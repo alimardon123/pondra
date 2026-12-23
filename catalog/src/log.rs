@@ -9,6 +9,7 @@
 //!   catalog write. Producers are acked only after that.
 use pondra_base::sorts::Sorts;
 use crate::calls;
+use crate::lake_lock::Answer;
 use crate::store::*;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -292,6 +293,10 @@ pub struct Flush {
     pub reserve: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub block: bool,
+    /// With `block`: for rows this process stamps itself (`Sequencer::block`), which only its own later commits carry. No commit
+    /// of its own: the counter's move goes in with the catalog's next write (`Catalog::along`). Never sent.
+    #[serde(skip)]
+    pub own: bool,
     /// Row ids' blocks nobody takes: a branch's counters moved past its base's (`branch::refresh`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub blocks: u64,
@@ -319,6 +324,10 @@ pub struct Flush {
     pub puts: Vec<(String, Vec<u8>)>,
     #[serde(skip)]
     pub deletes: Vec<String>,
+    /// Sequences that exchange their names in this commit, by pairs (`sequencer::Held::swap`): a table made again takes the
+    /// sequence's name of the one the commit drops (`seq::again`). Their acks come after the parts', in order. Never sent.
+    #[serde(skip)]
+    pub swaps: Vec<(String, String)>,
     /// The commit its views' rows were derived as of (`Lake::visible` as it was packed): what they read of the tables a view
     /// joins is that commit's (M18b2). 0: not said (a node from before).
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -350,7 +359,14 @@ impl Flush {
     /// Asks nothing of a commit: no rows, files, numbers, blocks or sequence (`Sequencer::hold`). Alone in its batch, it
     /// writes no commit: it is answered once the commit before it is (`commit`).
     fn barrier(&self) -> bool {
-        self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty()
+        self.parts.is_empty() && self.path.is_empty() && self.data.is_empty() && self.reserve == 0 && !self.block && self.blocks == 0 && self.filed.is_empty() && self.sequence.is_none() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty() && self.swaps.is_empty()
+    }
+
+    /// Does it write something a statement answers for (`landing`)? Not where it only takes numbers, ids or a sequence's
+    /// values, or is a barrier, which a stopped statement leaves behind unused.
+    fn answered_for(&self) -> bool {
+        let takes = self.sequence.as_ref().is_none_or(|op| matches!(op, crate::sequencer::Op::Take { .. }));
+        !(takes && self.parts.is_empty() && self.filed.is_empty() && self.defined.is_empty() && self.puts.is_empty() && self.deletes.is_empty() && self.swaps.is_empty())
     }
 }
 
@@ -421,6 +437,17 @@ pub enum Outcome {
     Acks(Vec<Ack>),
     Retry(Vec<(usize, Ack)>),
     Refused(String), // (a sequence's op that can't be: `seq::Held`)
+}
+
+impl Outcome {
+    /// What a flush that moves a sequence's counter alone was answered: its ack, or why not.
+    pub fn sequence(self) -> Result<Ack> {
+        match self {
+            Outcome::Acks(a) if !a.is_empty() => Ok(a[0]),
+            Outcome::Refused(e) => Err(anyhow!("{e}")),
+            _ => Err(anyhow!("no answer from the sequencer")),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- the batcher (every node)
@@ -501,10 +528,11 @@ impl Refusal {
 /// A write sent to the node that leads its lake (`to`), and that leader's whole answer. When none came to a call that may
 /// have reached it (its connection broke, its answer broke off, or a proxy between them answered for it), the write may
 /// have landed: the error is what `producer` hears of an answer lost (`Refusal::told`), never one that says to send it
-/// again (audit 12-22 H2). A leader that was never reached wrote nothing, and the call's own error says so.
+/// again (audit 12-22 H2). A leader that was never reached wrote nothing, and the call's own error says so. It is on its way
+/// until then (`landing::post`): no cancel or timeout says it was stopped.
 pub async fn ask_leader(node: &crate::node_state::NodeState, to: &str, write: calls::Call, producer: impl FnOnce() -> String) -> Result<calls::Reply> {
-    let answer = match calls::call(node, to, write).await {
-        Err(e) if calls::unsent(node, &e) => return Err(e),
+    let answer = match crate::landing::post(node, to, write).await {
+        Err(e) if calls::unsent(node, &e) || crate::landing::stopped(&e) => return Err(e),
         Err(e) => Err(e),
         // (a node's own refusal names its SQLSTATE, or is a 503 made before the write ran; 502 and 504 are a proxy's)
         Ok(r) if matches!(r.status, 502 | 504) && r.sqlstate.is_none() => Err(anyhow!("HTTP status {}", r.status)),
@@ -585,20 +613,20 @@ impl To {
 
     /// Move a sequence's counter (`seq.rs`): the sequencer's ack, or why not.
     pub async fn sequence(&self, op: crate::sequencer::Op) -> Result<Ack> {
-        match self.outcome(Flush { sequence: Some(op), ..Default::default() }).await? {
-            Outcome::Acks(a) if !a.is_empty() => Ok(a[0]),
-            Outcome::Refused(e) => Err(anyhow!("{e}")),
-            _ => Err(anyhow!("no answer from the sequencer")),
-        }
+        self.outcome(Flush { sequence: Some(op), ..Default::default() }).await?.sequence()
     }
 
     async fn ask(&self, f: Flush) -> Result<Reserved> { reserved(self.outcome(f).await?) }
 
     async fn outcome(&self, f: Flush) -> Result<Outcome> {
-        Ok(match self {
-            To::Local(seq) => seq.submit(f).await?,
-            To::Leader(addr, untaken, node) => led(addr, calls::call(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?)).await.inspect_err(|_| untaken.notify_one())?)?.checked()?.json().await?,
-        })
+        match self {
+            To::Local(seq) => seq.submit(f).await,
+            To::Leader(addr, untaken, node) => {
+                let call = calls::Call::post("/cluster/commit", encode_flush(&f)?);
+                let reply = if f.answered_for() { crate::landing::post(node, addr, call).await } else { calls::call(node, addr, call).await };
+                led(addr, reply.inspect_err(|_| untaken.notify_one())?)?.checked()?.json().await
+            }
+        }
     }
 }
 
@@ -618,13 +646,17 @@ fn reserved(o: Outcome) -> Result<Reserved> {
     }
 }
 
-/// `rows` new row ids for rows this process stamps (a new block from `to` when its own runs out).
+/// `rows` new row ids for rows this process stamps (a new block from `to` when its own runs out: a leader's own costs no
+/// commit, `Sequencer::block`).
 pub async fn ids(lake: &Lake, to: &To, rows: u64) -> Result<i64> {
     loop {
         if let Some(first) = lake.ids.take(rows) {
             return Ok(first);
         }
-        lake.ids.refill(to.block().await?);
+        lake.ids.refill(match to {
+            To::Local(seq) => seq.block().await?,
+            To::Leader(..) => to.block().await?,
+        });
     }
 }
 
@@ -720,8 +752,9 @@ impl Log {
                 let rules = m.rules()?;
                 let batch = match &made_for {
                     Some(t) if crate::table_record::Table::same(t, &rules) => batch,
-                    // (checks that keep or leave out a row changed: what they found is the old ones'. Sent again, they are shaped anew)
-                    Some(t) if t.expect != rules.expect || t.links != rules.links => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks changed while its rows were on their way. Send them again"))),
+                    // (checks that keep or leave out a row changed: what they found is the old ones'; or a column came with a value for
+                    // every row, which these lack. Sent again, they are shaped anew)
+                    Some(t) if t.expect != rules.expect || t.links != rules.links || t.filled != rules.filled => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks or columns changed while its rows were on their way. Send them again"))),
                     // (rows nothing shaped, as a door and a streaming task shape theirs: what checks that keep or leave out a row find has no commit to go with here)
                     None if rules.decides() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach this way of writing yet"))),
                     _ => checks(|c| c.rows)?(&rules, &table, batch)?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
@@ -733,6 +766,7 @@ impl Log {
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2; a keyed table views kept from each
                     // change follow: the rows its batch replaces handed back to them there, B3)
+                    // (its commit is marked on its way where it is made: `landing`)
                     return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), m, table, src, batch, also, by)?));
                 }
                 (batch, against)
@@ -743,10 +777,15 @@ impl Log {
         crate::metrics::add(&self.lake.node.metrics.rows_in, batch.num_rows() as u64);
         let placed = placed_for(&table);
         let producer = src.producer.clone(); // (what its producer hears of an answer lost: `Refusal::told`)
-        self.tx.send(Append { table, src, batch, ack, placed, rules: Some(against), also, followed: None }).await.map_err(|_| anyhow!("log closed"))?;
+        let place = self.tx.reserve().await.map_err(|_| anyhow!("log closed"))?;
+        let way = crate::landing::under_way()?; // (once queued, it lands whoever waits for it)
+        place.send(Append { table, src, batch, ack, placed, rules: Some(against), also, followed: None });
         Ok(Either::Left(async move {
             match rx.await {
-                Ok(answer) => answer.map_err(|r| r.told(&producer)),
+                Ok(answer) => {
+                    way.landed();
+                    answer.map_err(|r| r.told(&producer))
+                }
                 // (the batcher ended before it answered: the append may have gone to the sequencer. A follower that restarts in
                 // place as its leader comes back at its own address ends its flushes so: L3, #1929's resilience run, 12-20)
                 Err(_) => Err(Refusal { why: "the answer to the append was lost".into(), lost: true }.told(&producer)),
@@ -900,10 +939,10 @@ pub fn moved(table: &str) -> String {
 }
 
 /// What the leader says of rows a node packed before their checks changed or views joined their table (`Ack::stale`,
-/// `Part::rules`: an EXPECT or a FOREIGN KEY added, dropped or changed while they were written; or a GROUP BY view that
-/// joined the table since): 40001, so they are written again, now.
+/// `Part::rules`: an EXPECT or a FOREIGN KEY added, dropped or changed while they were written, or a column added with a value
+/// for each row; or a GROUP BY view that joined the table since): 40001, so they are written again, now.
 pub fn stale(table: &str) -> String {
-    format!("could not serialize the write into {table}: its checks or the views that join it changed while its rows were written. Run it again")
+    format!("could not serialize the write into {table}: its columns, its checks or the views that join it changed while its rows were written. Run it again")
 }
 
 /// What the leader says of rows made for one table (`Src::for_table`) whose name is no table's now, or another's (a DROP, a
@@ -1109,7 +1148,9 @@ impl Sequencer {
         let mut next: u64 = lake.cat.get("n").await?.unwrap_or(1);
         // Row ids' blocks (ADR-029 §11): a counter of their own, which starts above every commit
         // number (the blocks before it had), and moves only as blocks are taken.
-        let mut block: u64 = lake.cat.get("b").await?.unwrap_or(next);
+        // (one that a sequencer before this one left waiting for a write is newer: `Catalog::along`)
+        let waits = lake.cat.waits_along("b").map(|b| serde_json::from_slice(&b)).transpose()?;
+        let mut block: u64 = waits.or(lake.cat.get("b").await?).unwrap_or(next);
         for h in hooks() {
             (h.led)(&lake); // (the views as this leader finds them)
         }
@@ -1212,8 +1253,10 @@ impl Sequencer {
     /// A commit number of its own and its time, here (no block of ids: `block`).
     pub async fn number(&self) -> Result<Reserved> { reserved(self.submit(Flush { reserve: 1, ..Default::default() }).await?) }
 
-    /// `To::block`, here.
-    pub async fn block(&self) -> Result<u64> { Ok(reserved(self.submit(Flush { block: true, ..Default::default() }).await?)?.block) }
+    /// A block of row ids for rows this process stamps and commits itself: answered with no commit (`Flush::own`). Its ids stay
+    /// with this lake as this process opened it (`Lake::ids`), which leads for as long as it lives and never sends a leader a row
+    /// (`Lake::to` is set once): a process that lost the lead opens the lake again.
+    pub async fn block(&self) -> Result<u64> { Ok(reserved(self.submit(Flush { block: true, own: true, ..Default::default() }).await?)?.block) }
 
     /// Hold `tables`' appends while a DDL moves their entries (`ddl::still`): from now on a flush with
     /// rows for one goes back to its node, which sends it again, until the hold is dropped (a flush's rows derived for a held
@@ -1274,16 +1317,18 @@ impl Sequencer {
 
     /// Queue a flush; its outcome comes once it's committed.
     pub async fn enqueue(&self, f: Flush) -> Result<Queued> {
-        let (tx, reply) = oneshot::channel();
+        let (reply, said) = oneshot::channel();
+        let place = self.tx.reserve().await.map_err(|_| anyhow!("sequencer stopped"))?;
         let producer = f.producer();
-        self.tx.send((f, tx)).await.map_err(|_| anyhow!("sequencer stopped"))?;
-        Ok(Queued { reply: self.left.answer(reply), producer })
+        let way = f.answered_for().then(crate::landing::under_way).transpose()?;
+        place.send((f, reply)); // (once queued, it lands whoever waits for it)
+        Ok(Queued { reply: self.left.answer(said).on_its_way(way.unwrap_or_default()), producer })
     }
 }
 
 /// A flush in the sequencer's queue (`Sequencer::enqueue`).
 pub struct Queued {
-    reply: crate::lake_lock::Answer<Outcome>,
+    reply: Answer<Outcome>,
     producer: Option<String>,
 }
 
@@ -1561,7 +1606,7 @@ impl Producers {
 /// carries only its own marks, where it carried other producers' expiries too, up to PER_COMMIT of them (141 reads and
 /// 267 writes in one INSERT's commit after 100,000 tables were made: step 5, piece 10g).
 /// Returns what fires once its commit is (None: nothing to write); the sequencer doesn't wait for it.
-pub async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<crate::lake_lock::Answer<()>>> {
+pub async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<Answer<()>>> {
     if crate::frozen::frozen(lake) {
         producers.rest(); // (a backup takes none of its sequencer's commits: `commit`)
         return Ok(None);
@@ -1683,7 +1728,7 @@ impl Inline {
 /// Sequence a batch of flushes and write them as one catalog commit. Without waiting for it to
 /// be committed, the next batch can follow; acks go out once this one is.
 #[allow(clippy::too_many_arguments)]
-pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &mut Producers, sequences: &mut crate::sequencer::Held, held: &Held, written: &mut Written, batch: Vec<(Flush, oneshot::Sender<Outcome>)>, ms: &Arc<Mutex<Vec<f64>>>, slot: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
+pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &mut Producers, sequences: &mut crate::sequencer::Held, held: &Held, written: &mut Written, mut batch: Vec<(Flush, oneshot::Sender<Outcome>)>, ms: &Arc<Mutex<Vec<f64>>>, slot: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
     let start = Instant::now();
     if crate::frozen::frozen(lake) {
         // (a backup takes no rows, blocks or sequences' values: only its runs write it, ADR-070)
@@ -1692,6 +1737,21 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             let _ = reply.send(Outcome::Refused(why.clone()));
         }
         return Ok(());
+    }
+    if batch.iter().any(|(f, _)| f.own) {
+        // (this process's own blocks, handed out here. A row that has one of their ids is in a later write of this catalog, which
+        // takes the counter's move along or comes after the one that did; no row has one if this process ends before that)
+        let (own, others): (Vec<_>, Vec<_>) = batch.into_iter().partition(|(f, _)| f.own);
+        for (_, reply) in own {
+            let taken = *block;
+            *block += 1;
+            lake.cat.along("b", json(block));
+            let _ = reply.send(Outcome::Acks(vec![Ack { block: taken, ..Default::default() }]));
+        }
+        if others.is_empty() {
+            return Ok(());
+        }
+        batch = others;
     }
     if batch.iter().all(|(f, _)| f.barrier()) {
         // (nothing to write: answered once the last commit before it is, whose ack comes after every one before it; its
@@ -1878,7 +1938,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             }
             bad.push(i);
         }
-        if !bad.is_empty() && (f.checked || !f.filed.is_empty() || !f.defined.is_empty() || !f.puts.is_empty() || !f.deletes.is_empty()) {
+        if !bad.is_empty() && (f.checked || !f.filed.is_empty() || !f.defined.is_empty() || !f.puts.is_empty() || !f.deletes.is_empty() || !f.swaps.is_empty()) {
             replies.push((reply, Outcome::Acks(acks))); // (a change; a file commit already in: its job's seq; new tables and their rows, or drops: neither)
             continue;
         }
@@ -1909,6 +1969,12 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         // (and its drops' records: `txn::write_changes`)
         puts.append(&mut f.puts);
         lost.append(&mut f.deletes);
+        let mut swapped = vec![];
+        for (a, b) in std::mem::take(&mut f.swaps) {
+            takes = Some(false); // (what a read sees changed)
+            swapped.push(sequences.swap(lake, &a, &b, *next).await?);
+            *next += 1; // (a number of its own, as a sequence's op above)
+        }
         // 4. An object flush becomes the next segment, and so does a file commit; inline flushes
         // all go into one (below). A segment's number says which row of a key is the newest, so the flushes of a table are
         // numbered in the order they came: the inline ones before this get theirs first where it writes a table of theirs.
@@ -1959,6 +2025,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             }
         };
         acks.iter_mut().enumerate().filter(|(i, _)| !bad.contains(i)).for_each(|(_, a)| a.seg = seg);
+        acks.append(&mut swapped);
         replies.push((reply, Outcome::Acks(acks)));
     }
     inline.seal(next, &mut puts, &mut replies);
@@ -2216,9 +2283,110 @@ pub async fn waiting(lake: &Lake, after: u64, upto: Option<u64>, mark: impl Fn(&
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv;
     use datafusion::arrow::array::{ArrayRef, DictionaryArray, Int64Array, StringArray};
     use datafusion::arrow::datatypes::Int32Type;
     use datafusion::arrow::ipc::writer::StreamWriter;
+
+    /// A process's own block of row ids costs no commit: the counter goes in with the catalog's next write, whoever's, so with or
+    /// before every row that has one of its ids, and a write that fails leaves it to the next. A block another node asks for is in
+    /// before it is answered. A block that no write followed is the next leader's to give, and never the same process's twice.
+    #[tokio::test]
+    async fn a_leaders_own_block_of_row_ids_goes_in_with_the_next_write() -> Result<()> {
+        let url = format!("memory://ids-{}", uuid::Uuid::new_v4().simple());
+        let open = |view| Lake::open_as(&url, view, crate::node_state::NodeState::unhosted());
+        let fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lake = open(Some(Box::new(Flaky(fails.clone())) as kv::View)).await?;
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let (before, put) = (lake.cat.committed(), || vec![("x/any".to_string(), b"1".to_vec())]);
+        let first = seq.block().await?;
+        assert_eq!((seq.block().await?, lake.cat.committed(), lake.cat.get::<u64>("b").await?), (first + 1, before, None), "two blocks, no commit");
+        fails.store(true, Ordering::Relaxed);
+        assert!(lake.cat.commit(put(), &[]).await.is_err(), "a write that fails");
+        lake.cat.commit(put(), &[]).await?;
+        assert_eq!((lake.cat.committed(), lake.cat.get::<u64>("b").await?), (before + 1, Some(first + 2)), "in with the next, which isn't the log's");
+        let own = seq.block().await?;
+        assert_eq!((To::Local(seq.clone()).block().await?, lake.cat.get::<u64>("b").await?), (own + 1, Some(own + 2)), "one asked for by another node is in");
+        assert_eq!(seq.block().await?, own + 2);
+        assert_eq!(Sequencer::start(lake.clone(), None).await?.block().await?, own + 3, "a sequencer after it, over the same lake");
+        // (what led never follows: its ids go to no other leader)
+        assert!(lake.to.set(To::leader(&lake, "10.0.0.2:8080".into())).is_err());
+        lake.cat.close().await?;
+        let next = open(None).await?;
+        assert_eq!(Sequencer::start(next.clone(), None).await?.block().await?, own + 2, "no write followed them, so no row has an id of theirs");
+        next.cat.close().await?;
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
+    /// A program folds its lake's log into the store as it stops, once the log is long (`Catalog::checkpoint_last`): a lake that
+    /// only short programs use has no node to do it. A short log stays as it is.
+    #[tokio::test]
+    async fn a_short_program_folds_a_long_log_as_it_stops() -> Result<()> {
+        use futures::StreamExt;
+        let url = format!("memory://folds-{}", uuid::Uuid::new_v4().simple());
+        let open = |view| Lake::open_as(&url, view, crate::node_state::NodeState::unhosted());
+        let write = |lake: Arc<Lake>, n: u64| async move {
+            lake.cat.commit(vec![(format!("x/{n:02}"), b"1".to_vec())], &[]).await?;
+            lake.cat.wait_durable(lake.cat.committed()).await; // (so each is a file of the log)
+            anyhow::Ok(())
+        };
+        let manifests = |lake: Arc<Lake>| async move { lake.store.list(Some(&"catalog/manifest".into())).count().await };
+        let first = open(None).await?;
+        write(first.clone(), 0).await?;
+        assert!(first.cat.snapshot(1).await?, "a snapshot, which a view needs");
+        first.cat.close().await?;
+        let view = kv::view(&first.store).await;
+        assert!(view.is_some(), "the lake's view");
+        let (lake, before) = (open(view).await?, manifests(first).await);
+        write(lake.clone(), 1).await?;
+        lake.cat.checkpoint_last().await?;
+        assert_eq!(manifests(lake.clone()).await, before, "a short log stays");
+        for n in 2..34 {
+            write(lake.clone(), n).await?;
+        }
+        lake.cat.checkpoint_last().await?;
+        assert!(manifests(lake.clone()).await > before, "a long one is folded");
+        lake.cat.close().await?;
+        let next = open(None).await?;
+        assert_eq!(next.cat.scan_raw("x/", "x0").await?.len(), 34, "every write is there");
+        next.cat.close().await?;
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
+    /// The store as a leader opens it, whose next write fails once this says so: a leader goes on from an error that isn't its end.
+    struct Flaky(Arc<std::sync::atomic::AtomicBool>);
+
+    impl kv::Viewed for Flaky {
+        fn last(&self) -> u64 { 0 }
+
+        fn open(self: Box<Self>, store: crate::store::Store, lake: String, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> futures::future::BoxFuture<'static, Result<Arc<dyn kv::Kv>, kv::Error>> {
+            Box::pin(async move { Ok(Arc::new(Once(kv::writer(store, &lake, cache_dir, local, node).await?, self.0)) as Arc<dyn kv::Kv>) })
+        }
+    }
+
+    struct Once(Arc<dyn kv::Kv>, Arc<std::sync::atomic::AtomicBool>);
+
+    impl crate::ledger::Charged for Once {
+        fn held(&self) -> usize { self.0.held() }
+    }
+
+    #[async_trait::async_trait]
+    impl kv::Kv for Once {
+        async fn get(&self, key: &str, remote: bool) -> Result<Option<Bytes>, kv::Error> { self.0.get(key, remote).await }
+        async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, kv::Error> { self.0.scan(range, remote).await }
+        fn is_writer(&self) -> bool { true }
+        async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<Arc<dyn kv::Written>, kv::Error> {
+            match self.1.swap(false, Ordering::Relaxed) {
+                true => Err(kv::Error::new(false, "this write fails")),
+                false => self.0.write(puts, deletes).await,
+            }
+        }
+        async fn checkpoint(&self) -> Result<(), kv::Error> { self.0.checkpoint().await }
+        fn hurry(&self) { self.0.hurry() }
+        async fn close(&self) -> Result<(), kv::Error> { self.0.close().await }
+    }
 
     /// The log calls its commit hooks and names none (step 5 piece 6): this build's views are one, and two of one name
     /// stop the registry's build.

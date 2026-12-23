@@ -5,7 +5,7 @@
 //! moment it is durable, and they lay those changes over their own (slightly behind) view of the
 //! catalog: every node sees a commit within milliseconds, while the bucket stays the source of truth.
 use anyhow::{bail, Context, Result};
-use crate::table_record::{Enum, Finish, Identity};
+use crate::table_record::{identity_default, Enum, Finish, Identity};
 use bytes::Bytes;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -669,12 +669,20 @@ impl Record {
     /// The list, written as it or not.
     fn new(list: Stored, listed: bool) -> Record { Record { list, listed, ..Default::default() } }
 
-    /// A decoded entry's: the list it was written as, or the list of its format 5's fields.
+    /// A decoded entry's: the list it was written as, or the list of its format 5's fields. An identity column's DEFAULT is made
+    /// from the sequence it counts in, whatever text the entry keeps: older builds left a name with capitals unquoted there
+    /// (`nextval('Mx_id_seq')`), which SQL reads as another sequence's.
     fn read(list: Option<Stored>, m: Made) -> Record {
-        match list {
+        let mut r = match list {
             Some(list) => Record::new(list, true),
             None => Record::of(m),
+        };
+        for c in &mut r.list.columns {
+            if let (Some(i), Some(default)) = (c.identity.as_ref().filter(|i| !i.sequence.is_empty()), &mut c.default) {
+                *default = identity_default(&i.sequence);
+            }
         }
+        r
     }
 
     /// The column stored as `stored`: looked through, or found by its index on a wide table.
@@ -871,6 +879,11 @@ pub struct TableMeta {
     pub object_id: ObjectId,
     #[serde(default)]
     pub key: Vec<String>, // primary key: non-empty = upsert table (latest row per key wins)
+    /// The name the key's statement gave it (`CONSTRAINT pk PRIMARY KEY (…)`, `RENAME CONSTRAINT`), which a renamed table keeps, as in
+    /// Postgres; empty when it gave none: `{table}_pkey` then (`key_called`). (A node from before that writes the entry again
+    /// drops it, and the key goes by that name.)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_name: String,
     #[serde(default)]
     pub merge: BTreeMap<String, String>, // merge table: rows per key combine (column -> sum|min|max)
     pub files: Vec<DataFile>, // the recent files; older ones of append tables are sealed (`manifest.rs`)
@@ -977,6 +990,12 @@ pub struct TableMeta {
     /// (`constraints.rs`, ADR-057): an enforced UNIQUE has every write checked on the leader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<crate::table_record::Constraint>,
+    /// The id of the last ADD COLUMN that gave the rows there a value (NOT NULL, a DEFAULT, an identity: `ddl::Filled`,
+    /// ADR-090). One of the ids a write's rows are held to (`rule_ids`): rows shaped before the column came have no value for
+    /// it, and would read as NULL in it for good, so their write is sent again (invariant 535). (A node from before that writes
+    /// the entry again drops it: in a rolling upgrade's mix, rows on their way through the ALTER may land without the value.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled: Option<String>,
     /// Not the lake's: files outside it a query reads as a table (`ext.rs`). In the catalog, a table whose versions another
     /// table format keeps (I9: `CREATE TABLE … USING iceberg`): the format's current metadata, its `urls[0]`; such an entry
     /// has no files and no log rows of its own (`kept_by`).
@@ -1546,6 +1565,32 @@ impl TableMeta {
     /// SET or DROP DEFAULT.
     pub fn set_default(&mut self, stored: &str, expr: Option<String>) { self.edit(|f| f.set_default(stored, expr)) }
 
+    /// Its identity columns that count in the sequence `a` count in `b` from now on, and those in `b` in `a`, as the two
+    /// exchange their names (`seq::again`, `seq::make_way`). Whether one did.
+    pub fn renumber(&mut self, a: &str, b: &str) -> bool {
+        let mut found = false;
+        self.edit(|l| {
+            for c in l.columns.iter_mut() {
+                if let Some(i) = c.identity.as_mut().filter(|i| i.sequence == a || i.sequence == b) {
+                    i.sequence = if i.sequence == a { b } else { a }.to_string();
+                    c.default = Some(identity_default(&i.sequence));
+                    found = true;
+                }
+            }
+        });
+        found
+    }
+
+    /// ADD GENERATED … AS IDENTITY: the column is `identity`, its DEFAULT its sequence's next value.
+    pub fn set_identity(&mut self, stored: &str, identity: Identity) {
+        self.edit(|l| {
+            if let Some(c) = l.at(stored) {
+                c.default = Some(identity_default(&identity.sequence));
+                c.identity = Some(identity);
+            }
+        })
+    }
+
     /// SET or DROP NOT NULL.
     pub fn set_not_null(&mut self, stored: &str, not_null: bool) { self.edit(|f| f.set_not_null(stored, not_null)) }
 
@@ -1585,12 +1630,15 @@ impl TableMeta {
     /// key's rows by design, so it has no such refusal.
     pub fn key_checked(&self) -> bool { !self.key.is_empty() && self.merge.is_empty() }
 
+    /// What the key of this table, called `table`, is called (`table_record::pkey`): asked of a table with a key.
+    pub fn key_called(&self, table: &str) -> String { crate::table_record::pkey(&self.key_name, table) }
+
     /// The FOREIGN KEYs checked on writes: kind ForeignKey, `on` set, `references` set with as many columns as the key
     /// has. The one place that says which constraints are checked links.
     pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> { self.constraints.iter().filter(|c| c.is_link()) }
 
-    /// The ids of the rules that keep, leave out or count a row: EXPECT's, then each link's (`Table::rule_ids`).
-    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())) }
+    /// The ids a write's rows are held to: EXPECT's, then each link's, then its last filled column's (`Table::rule_ids`).
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())).chain(self.filled.as_deref()) }
 
     /// What a row must be to be written at all, as one number: the CHECKs' conditions and the columns that are NOT NULL, which
     /// have no ids of their own (`rule_ids`). 0 with none.
@@ -1635,6 +1683,7 @@ impl TableMeta {
             typed,
             columns,
             key: self.key.iter().map(|c| self.name_of(c).to_string()).collect(),
+            key_name: self.key_name.clone(),
             key_checked: self.key_checked(),
             unique: self
                 .constraints
@@ -1662,6 +1711,7 @@ impl TableMeta {
                     })
                 })
                 .collect(),
+            filled: self.filled.clone(),
         })
     }
 
@@ -2915,6 +2965,41 @@ pub const FOLLOWER_POLL: Duration = Duration::from_secs(1);
 pub const READER_ONE_SNAPSHOT: Duration = Duration::from_secs(3600);
 
 impl Lake {
+    /// What a node gives back as it stops, in this order: the catalog's snapshot (of a leader, its term `term`; 10 s at most, an
+    /// error printed), its close (5 s at most), and the term with where the log ends (`terms::step_down`), once the close
+    /// returned in time: nothing of this writer's comes after that file. A snapshot that its store is done with is written
+    /// beside the term's (`Kv::snapshot_apart`): whoever leads next finds this one, or the one before it and a longer log.
+    pub async fn leave(&self, term: Option<u64>) {
+        let failed = |e: anyhow::Error| eprintln!("the catalog's snapshot at the stop: {e:#}");
+        let taken = match term.filter(|_| !crate::memory_lake::in_memory(&self.url)) {
+            Some(n) => {
+                // (its loops may have committed until a moment ago, and a snapshot is taken only with every commit in the bucket:
+                // one that is written apart sees to that itself)
+                if !self.cat.kv.snapshot_apart() {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), self.cat.wait_durable(self.cat.committed())).await;
+                }
+                tokio::time::timeout(Duration::from_secs(10), self.cat.snapshot_taken(n, true)).await.unwrap_or(Ok(None)).unwrap_or_else(|e| { failed(e); None })
+            }
+            None => None,
+        };
+        let mut write = taken.map(|write| Box::pin(async move { if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(10), write).await { failed(e) } }));
+        if !self.cat.kv.snapshot_apart() {
+            if let Some(write) = write.take() {
+                write.await;
+            }
+        }
+        let end = match tokio::time::timeout(Duration::from_secs(5), self.cat.close()).await {
+            Ok(Ok(())) => self.cat.log_end(),
+            _ => None,
+        };
+        let let_go = async {
+            if let Some(n) = term {
+                crate::terms::step_down(&self.store, n, &self.node.claims, end).await;
+            }
+        };
+        futures::join!(futures::future::OptionFuture::from(write), let_go);
+    }
+
     /// `writer`: the leader. `streamed`: a follower, which also gets every commit streamed from
     /// the leader, so its own catalog view only needs the leader's checkpoints (no log replay).
     /// What opening a folder with no catalog says (a follower of a leader still making one waits).
@@ -2926,24 +3011,30 @@ impl Lake {
 
     /// `open`, a reader polling the bucket every `poll` (`READER_POLL`, or `READER_ONE_SNAPSHOT` for a guest's one statement).
     pub async fn open_polled(url: &str, writer: bool, streamed: bool, poll: Duration, node: Arc<NodeState>) -> Result<Arc<Lake>> {
-        Self::open_with(url, writer, streamed, poll, None, node).await
+        Self::open_with(url, writer, streamed, poll, None, None, node).await
+    }
+
+    /// The lake at `url` for a leader: over the catalog's `view` it may go on from
+    /// (`kv::proven`), or with none as `open` opens it for a writer.
+    pub async fn open_as(url: &str, view: Option<kv::View>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
+        Self::open_with(url, true, false, READER_POLL, None, view, node).await
     }
 
     /// A reader of the lake at `url` (a memory URL whose store is given: `memory_lake::give`) whose catalog is `kv`, a node's
     /// over `kv::remote` for a joined page (designs/l2-page-joins-cluster.md, J5). Nothing polls `kv`, and the lake's torn
     /// move is not checked here: the node that serves the catalog checks it.
     pub async fn open_on(url: &str, streamed: bool, kv: Arc<dyn Kv>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
-        Self::open_with(url, false, streamed, READER_POLL, Some(kv), node).await
+        Self::open_with(url, false, streamed, READER_POLL, Some(kv), None, node).await
     }
 
-    /// `open_polled` and `open_on`: a reader's catalog is `given` when one is, else `kv::reader` on the lake's store.
-    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-    fn open_with<'a>(url: &'a str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, node: Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Arc<Lake>>> {
-        Box::pin(Self::open_with_body(url, writer, streamed, poll, given, node))
+    /// `open_polled`, `open_on` and `open_as`: a reader's catalog is `given` when one is, else `kv::reader` on the lake's
+    /// store; a writer's is `kv::leader` over `view`. (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    fn open_with<'a>(url: &'a str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, view: Option<kv::View>, node: Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Arc<Lake>>> {
+        Box::pin(Self::open_with_body(url, writer, streamed, poll, given, view, node))
     }
 
     /// `open_with`'s body, as its box polls it.
-    async fn open_with_body(url: &str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
+    async fn open_with_body(url: &str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, view: Option<kv::View>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
         let (url, store, bucket) = open_store(url, Some(&node.reaches))?;
         // (what the lake reads and writes, counted into its node's metrics: `Counted`)
         let (store, bucket) = (counted(store, &node.metrics), bucket.map(|(root, whole)| (root, counted(whole, &node.metrics))));
@@ -2973,12 +3064,13 @@ impl Lake {
         // The catalog's own files go on the SSD tier too (next to the lake's objects), so catalog
         // reads — the leader's, a new node's, a reader's without a live leader — are local.
         let cache_dir = disk.as_ref().map(|d| d.dir.with_extension("catalog"));
-        let check_torn = given.is_none();
+        // (a view was checked for the torn move where it was made, `kv::view`)
+        let check_torn = given.is_none() && view.is_none();
         let opening = async {
             Ok::<_, anyhow::Error>(match writer {
                 true => {
                     let t0 = Instant::now();
-                    let kv = kv::writer(store.clone(), &url, cache_dir, local, node.clone()).await?;
+                    let kv = kv::leader(view, store.clone(), &url, cache_dir, local, node.clone()).await?;
                     trace_since("the catalog's writer open", t0);
                     Catalog::writer(kv, t0, &node).await?
                 }
@@ -3868,6 +3960,7 @@ pub struct Catalog {
     flushed: AtomicU64,             // leader: `order` at the last memtable flush
     flushed_at: Mutex<Instant>,     // leader: when the catalog last had nothing unflushed (`checkpoint`)
     snapshotted: Mutex<(Option<(u64, u64)>, Instant)>, // leader: its last snapshot's commit and term, and when it was last tried (`snapshot`)
+    along: Arc<Mutex<Option<(&'static str, Vec<u8>)>>>, // leader: a record the next write takes with it (`along`)
     writes: Option<mpsc::UnboundedSender<Write>>, // leader: writes waiting to commit, in order
     unstarted: Mutex<Option<mpsc::UnboundedReceiver<Write>>>, // (until `Lake::open` starts `commits`)
     committed: AtomicU64,           // leader: the last committed write (what reads see)
@@ -4535,7 +4628,7 @@ impl Catalog {
         let (feed, order, sent, left) = (broadcast::channel(4096).0, Arc::new(tokio::sync::Mutex::new(1)), Default::default(), Default::default());
         let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -5094,7 +5187,11 @@ impl Catalog {
     pub async fn from_view(&self, key: &str) -> Result<Option<Bytes>> {
         match self.kv.is_writer() {
             true => self.get_raw(key).await,
-            false => Ok(self.kv.get(key, false).await?),
+            // (a leader on the catalog's log writes it to that log alone until a node follows it, which takes this key: ADR-096)
+            false => Ok(match self.kv.get(key, false).await? {
+                None => self.kv.logged(key).await?,
+                found => found,
+            }),
         }
     }
 
@@ -5408,25 +5505,38 @@ impl Catalog {
     /// this leader's last (`term`: its own). Whether one was written. The commit turn is held for a moment: the store's own
     /// snapshot taken, and where its log ends; the read and the write come after (l1-wip/catalog-plan.md, piece 2).
     pub async fn snapshot(&self, term: u64) -> Result<bool> {
+        match self.snapshot_taken(term, false).await? {
+            Some(write) => write.await.map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// `snapshot`, its object still to be written: by what this returns, None when there is nothing to write. `last`: this leader's
+    /// loops have ended, so what one of them had on its way as it ended stops nothing where the store copies its state with the log
+    /// written out (`Kv::snapshot_apart`): it is in both, or in neither.
+    async fn snapshot_taken(&self, term: u64, last: bool) -> Result<Option<impl std::future::Future<Output = Result<()>> + Send + '_>> {
         if !self.kv.is_writer() {
-            return Ok(false);
+            return Ok(None);
         }
         let (write, c) = {
             let id = self.order.lock().await;
-            let c = *id - 1;
-            let quiet = self.committed.load(Relaxed) >= c && *self.durable.borrow() >= c;
+            let (done, last) = (self.committed.load(Relaxed), last && self.kv.snapshot_apart());
+            let c = if last { done } else { *id - 1 };
+            let quiet = last || (done >= c && *self.durable.borrow() >= c);
             if !quiet || self.snapshotted.lock().unwrap().0 == Some((c, term)) {
-                return Ok(false);
+                return Ok(None);
             }
             self.snapshotted.lock().unwrap().1 = Instant::now(); // (tried: a minute to the next, whatever comes of it)
             match self.kv.snapshot(c, term).await.map_err(|e| self.fenced(e))? {
                 Some(write) => (write, c),
-                None => return Ok(false),
+                None => return Ok(None),
             }
         };
-        write.await?;
-        self.snapshotted.lock().unwrap().0 = Some((c, term));
-        Ok(true)
+        Ok(Some(async move {
+            write.await?;
+            self.snapshotted.lock().unwrap().0 = Some((c, term));
+            Ok(())
+        }))
     }
 
     /// Leader: `snapshot` when it is due, a minute after the last try (or the catalog's open) at most: once after a leader
@@ -5440,6 +5550,17 @@ impl Catalog {
 
     /// Leader: the catalog's level-0 files waiting for compaction.
     pub fn crowded(&self) -> bool { self.kv.crowded() }
+
+    /// Leader, its last writes made: the memtable written out as it stops (5 s at most). One that may be too short-lived for a
+    /// node's loops, a one-off writer or a program still on its log alone, first does for the store what they would once that is due
+    /// (`crowded`): the log folded into it, its level 0 compacted, and the log's files that a minute passed over cleared. So
+    /// every 32nd file or so one program pays about two seconds, and no lake needs a node for it.
+    pub async fn checkpoint_last(&self) -> Result<()> {
+        match self.crowded() && (self.life.one_off() || self.kv.snapshot_apart()) {
+            true => self.tidy(8, Duration::from_secs(60), true).await,
+            false => tokio::time::timeout(Duration::from_secs(5), self.checkpoint()).await.unwrap_or(Ok(())),
+        }
+    }
 
     /// A leader that lives for one statement (`pondra sql`): runs the compactor until fewer than `below` level-0 files
     /// wait (`cap` at most), so a flush doesn't wait on it. Each one-off writer's stop leaves one level-0 file, and none
@@ -5473,6 +5594,16 @@ impl Catalog {
         self.closing.store(true, Relaxed);
         Ok(self.kv.close().await?)
     }
+
+    /// The number of its log's last file (`Kv::log_end`).
+    pub fn log_end(&self) -> Option<u64> { self.kv.log_end() }
+
+    /// A node follows this leader's commits (`Kv::followed`).
+    pub fn followed(&self) { self.kv.followed() }
+
+    /// Leader, each second: what the store does for itself (`Kv::tend`); nothing for a reader. An error is returned as
+    /// `checkpoint` returns one, for the caller's loop to say.
+    pub async fn tend(&self) -> Result<()> { Ok(self.kv.tend().await?) }
 
     /// Has its own node's stop closed it (`close`)? Then a read or write that fails was cut by the stop, not gone wrong.
     pub fn closed(&self) -> bool { self.closing.load(Relaxed) }
@@ -5583,7 +5714,8 @@ impl Catalog {
         if self.kept.load(Relaxed) {
             self.hooked(&mut puts, &mut deletes, &mut olds).await?; // (in the write order: each entry's old value is the one this replaces)
         }
-        Ok(Some(self.ordered(id, writes, puts, deletes, t1).await?.0))
+        let way = crate::landing::under_way()?; // (once in the order, it lands whoever waits for it)
+        Ok(Some(self.ordered(id, writes, puts, deletes, t1).await?.0.on_its_way(way)))
     }
 
     /// One record changed in the write order (`write_with`): `change` gives the record's new value from the one there, or None
@@ -5657,18 +5789,38 @@ impl Catalog {
         Ok(())
     }
 
+    /// Leader: `key`'s record goes in with the next write, whoever's, unless that write puts it too (a later value). For a
+    /// record that says nothing until something written after it does (`log::commit`: the row ids' counter), so that it costs
+    /// no write; lost with this process if none comes. A write that fails leaves it to the next. One key at a time: a second replaces it.
+    pub fn along(&self, key: &'static str, value: Vec<u8>) { *self.along.lock().unwrap() = Some((key, value)); }
+
+    /// The record that waits to go along, if it is `key`'s: newer than what the catalog says.
+    pub(crate) fn waits_along(&self, key: &str) -> Option<Vec<u8>> { self.along.lock().unwrap().as_ref().filter(|(k, _)| *k == key).map(|(_, value)| value.clone()) }
+
     /// A write, in its place in the order (`id`, the order's lock held, which it gives back): numbered, written, and sent on
     /// to commit. All of it, though its caller goes away meanwhile (invariant 531): left between the store's write and the
     /// rest, the store held a write that no catalog in memory was told of, this node's or a follower's, and the next write
     /// took its number.
     async fn ordered(&self, mut id: OwnedMutexGuard<u64>, writes: &mpsc::UnboundedSender<Write>, mut puts: Vec<(String, Bytes)>, deletes: Vec<String>, t1: Instant) -> Result<(Answer<()>, OwnedMutexGuard<u64>)> {
+        let taken = self.along.lock().unwrap().take();
+        if let Some((key, value)) = taken.as_ref().filter(|(key, _)| !puts.iter().any(|(k, _)| k == key)) {
+            puts.push((key.to_string(), value.clone().into()));
+        }
         // The commit number is the last put: the store takes the puts as they are, and the `Delta` keeps the same list.
         puts.push(("c".to_string(), Bytes::from(json(&*id))));
         let n: Option<u64> = puts.iter().find(|(k, _)| k == "n").map(|(_, v)| serde_json::from_slice(v)).transpose()?;
         let (kv, writes, stages) = (self.kv.clone(), writes.clone(), self.stages.clone());
-        let (sent, last_n, left) = (self.sent.clone(), self.last_n.clone(), self.left.clone());
+        let (sent, last_n, left, along) = (self.sent.clone(), self.last_n.clone(), self.left.clone(), self.along.clone());
         let write = async move {
-            let handle = kv.write(&puts, &deletes).await?;
+            let handle = match kv.write(&puts, &deletes).await {
+                Ok(handle) => handle,
+                Err(e) => {
+                    // (a store that failed once may go on, as one still opening does: the next write takes the record, or a newer one)
+                    let mut waits = along.lock().unwrap();
+                    *waits = waits.take().or(taken);
+                    return Err(e);
+                }
+            };
             let t2 = stages.stage("kv write", t1);
             if let Some(n) = n {
                 last_n.store(n, Relaxed);
@@ -7153,8 +7305,8 @@ pub(crate) mod tests {
     fn with_rules() -> TableMeta {
         let col = |c: &str, t: &str| (c.to_string(), t.to_string());
         let set = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
-        let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into() };
-        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, id: String::new() };
+        let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into(), serial: false };
+        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, index: false, id: String::new() };
         let mut t = TableMeta::made(Made {
             columns: vec![col("id", "Int64"), col("seq_no", "Int64"), col("c_code", "Utf8"), col("c_status", "Utf8"), col("owner", "Utf8"), col("total", "Int64"), col("doc", "Utf8"), col("gone", "Utf8"), col("_deleted", "Boolean")],
             names: set(&[("c_code", "code"), ("c_status", "status")]),
@@ -7177,7 +7329,7 @@ pub(crate) mod tests {
     #[test]
     fn a_constraint_link_round_trips() -> Result<()> {
         use crate::table_record::{Constraint, Kind, OnViolation};
-        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, id: id.into() };
+        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, index: false, id: id.into() };
         let linked = fk(Some(OnViolation::Drop), "fk_1");
         assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&linked)?)?, linked);
         let plain = serde_json::to_value(fk(None, ""))?;
@@ -7876,6 +8028,23 @@ pub(crate) mod tests {
         }
         println!("{entries} entries of {} releases: {releases:?}", releases.len());
         assert!(releases.contains("0.22.0") && releases.len() >= 10 && entries >= 100, "{releases:?}, {entries} entries");
+    }
+
+    /// An identity column's DEFAULT is read from the sequence it counts in, whichever shape the entry has (`Record::read`): an
+    /// older build left a name with capitals unquoted there, which SQL reads as another's. A DEFAULT of one's own stays as written.
+    #[test]
+    fn an_identitys_default_is_read_from_its_sequence() {
+        let own = "nextval('Mx_Id_seq')".to_string();
+        let made = Made {
+            columns: vec![("Id".into(), "Int64".into()), ("n".into(), "Int64".into())],
+            defaults: [("Id".to_string(), own.clone()), ("n".to_string(), own)].into(),
+            identity: [("Id".to_string(), Identity { sequence: "Mx_Id_seq".into(), ..Default::default() })].into(),
+            ..Default::default()
+        };
+        for r in [Record::read(None, made.clone()), Record::read(Some(Stored::of(&made)), Made::default())] {
+            let defaults: Vec<Option<&str>> = r.list.columns.iter().map(|c| c.default.as_deref()).collect();
+            assert_eq!(defaults, [Some("nextval('\"Mx_Id_seq\"')"), Some("nextval('Mx_Id_seq')")]);
+        }
     }
 
     fn old_entry_reads_as_before(at: &str, raw: &serde_json::Value) {

@@ -41,7 +41,7 @@ node tier.rs 1
 node txn.rs 1
 node users.rs 2
 node views.rs 9  # (views::taken: a window's or a session's run the leader hands a member is the node's own work there, as on the leader: `aside`)
-node write.rs 2  # (write::holds_rows: before a keyed table's SEQUENCE BY changes, the leader asks whether it has any row, granted or not, as constraints.rs's checks do)
+node write.rs 1  # (a request through the bucket: its own node planned it for its asker)
 node writer.rs 1  # (`Unstage`: a staged INSERT stopped before it answered leaves its page's files to the node's own task, which deletes them)
 whole apply.rs 1
 whole auth.rs 1

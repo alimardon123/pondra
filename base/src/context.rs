@@ -2,7 +2,8 @@
 //! its door through the binder, the front and the planner, and gone with it. Each text the statement is read as (as sent,
 //! its language's print, the front's print) is parsed once (`parsed::generic`, or a tree kept as a text's parse,
 //! `parsed::keep`) and tokenized once (`text::tokens`) while the statement runs, and the engine plans from the front's
-//! parse (`parsed::already`). Nothing in it is another statement's: before it, a process's last few texts were kept for
+//! parse (`parsed::already`). Nothing in it is another statement's, but for the same text sent again by the same client
+//! (`Context::beside`): before it, a process's last few texts were kept for
 //! whichever statement asked next (`parsed::LAST`, `text::TOKENS`), so two statements running at once pushed each other's
 //! out, and a text was kept past its statement's end.
 //!
@@ -75,6 +76,10 @@ impl Context {
     /// A context inside `of`, for what runs apart from it but finds what it keeps: a prepared statement's portal (its
     /// texts with its values written in go with it, not with its statement).
     pub fn inside(of: &Arc<Context>) -> Arc<Context> { Arc::new(Context { within: Some(of.clone()), ..Default::default() }) }
+
+    /// A context for the same text again: it finds what `of` was read as, and holds nothing else of it. However many come one
+    /// after another, each is inside the first, not inside the one before it.
+    pub fn beside(of: &Arc<Context>) -> Arc<Context> { Self::inside(of.within.as_ref().unwrap_or(of)) }
 
     /// The bytes of the texts this context keeps itself (not the ones it runs inside).
     pub fn holds(&self) -> usize {
@@ -318,6 +323,9 @@ mod tests {
             parse("SELECT 1", parsed(&n));
             assert_eq!(count(), 1, "one parse in a statement");
             assert!(already("SELECT 1").is_some());
+            let again = Context::beside(&Context::beside(&current().unwrap()));
+            assert!(THIS.sync_scope(again.clone(), || already("SELECT 1").is_some()), "the same text sent again finds it");
+            assert_eq!(again.chain().count(), 2, "inside the first, however many came between");
             sync_scope(|| {
                 assert!(already("SELECT 1").is_some(), "a statement inside it reads what it read");
                 parse("SELECT 4", parsed(&n));

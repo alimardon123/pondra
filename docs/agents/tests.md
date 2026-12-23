@@ -112,7 +112,7 @@ python3 tools/harness.py guard                 # a query spreads only when it pa
 python3 tools/harness.py files                 # one-row INSERTs: one Parquet file, one object write each; the catalog's WAL cleared; pondra sql INSERTs not rewritten
 python3 tools/harness.py layouts               # PRIMARY KEY + partition_by + cluster_by: rows moving between days vs a model; delta-rs
 python3 tools/harness.py clusters              # cluster_by over two columns: row groups narrow in both (Hilbert order)
-python3 tools/harness.py copies                # COPY FROM STDIN (text, CSV), TO STDOUT (text, CSV, binary); the ADBC Postgres driver
+python3 tools/harness.py copies                # COPY FROM STDIN (text, CSV, binary), TO STDOUT (text, CSV, binary); the ADBC Postgres driver
 python3 tools/harness.py streams               # a stream join over two nodes and a restart vs a model; sliding windows vs a model
 python3 tools/harness.py columns               # RENAME/DROP COLUMN, a name added again, widened types under streaming vs a model; 4 outside readers
 python3 tools/harness.py fills                 # views filled from existing rows while rows stream in, made again, through a leader restart
@@ -183,8 +183,8 @@ train (`tools/train.py`, `train.yml`) merges up to six of them onto the branch `
 for all, and moves main to its tip when that is green (merge commits); a red train runs its failed
 jobs again, then is halved until the pull request that broke it is sent back with a comment. One
 that changes `.github/workflows/` or the version takes `ci`. A pull request's linux-x64 is built in
-the release profile (packages `pr-linux-x64`), its unit tests also compile the crate without
-`server` as the page builds it, and what ships is built on main. Main builds every platform but macOS Intel on its newest commit (a push waits while a run goes,
+the release profile (packages `pr-linux-x64`), the page's module compiles the crate without
+`server`, and what ships is built on main. Main builds every platform but macOS Intel on its newest commit (a push waits while a run goes,
 and drops one that waited before it; macOS Intel on a version commit, which a release tags, or by
 hand), with deploy.yml when what it tries changes; a platform that
 fails there is commented on the pull request it came from, and that lane fixes it at once. Never

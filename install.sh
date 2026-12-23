@@ -18,7 +18,6 @@ case "$(uname -s)-$(uname -m)" in
 esac
 releases=https://github.com/alimardon123/pondra/releases
 if [ -n "${PONDRA_VERSION:-}" ]; then at=download/v$PONDRA_VERSION; else at=latest/download; fi
-archive=${PONDRA_ARCHIVE:-$releases/$at/pondra-$p.tar.gz}
 dir=${PONDRA_INSTALL:-$HOME/.local/bin}
 
 # fetch URL FILE: a download with curl, or with wget where there is no curl
@@ -28,10 +27,18 @@ fetch() {
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-case "$archive" in
-  http*://*) fetch "$archive" "$tmp/p.tar.gz" ;;
-  *) cp "$archive" "$tmp/p.tar.gz" ;;
-esac
+# The release's .tar.xz is a third smaller to download than its .tar.gz: taken where tar can unpack one (macOS's can, GNU's
+# with `xz` beside it) and the release has one (0.90.0 on), unless what to install or its hash was given
+archive=${PONDRA_ARCHIVE:-$releases/$at/pondra-$p.tar.gz}
+if [ -z "${PONDRA_ARCHIVE:-}${PONDRA_SHA256:-}${PONDRA_SUMS:-}" ] && { [ "$(uname -s)" = Darwin ] || command -v xz > /dev/null; } && fetch "${archive%.gz}.xz" "$tmp/p.tar" 2> /dev/null; then
+  archive=${archive%.gz}.xz
+else
+  case "$archive" in
+    http*://*) fetch "$archive" "$tmp/p.tar" ;;
+    *) cp "$archive" "$tmp/p.tar" ;;
+  esac
+fi
+name=${archive##*/}
 
 # The SHA-256 the archive must have: PONDRA_SHA256; or its line of PONDRA_SUMS, by the archive's file name; or
 # else the release's own line of its SHA256SUMS (release.yml makes the file). An archive of your own, with no hash
@@ -42,13 +49,12 @@ if [ -z "$want" ] && [ -n "${PONDRA_SUMS:-}" ]; then
     http*://*) fetch "$PONDRA_SUMS" "$tmp/sums" ;;
     *) cp "$PONDRA_SUMS" "$tmp/sums" ;;
   esac
-  name=${archive##*/}
   want=$(awk -v f="$name" '$2 == f || $2 == "*" f {print $1; exit}' "$tmp/sums")
   [ -n "$want" ] || { echo "pondra: $PONDRA_SUMS lists no $name: not installed" >&2; exit 1; }
 elif [ -z "$want" ] && [ -z "${PONDRA_ARCHIVE:-}" ]; then
   if fetch "$releases/$at/SHA256SUMS" "$tmp/sums" 2> /dev/null; then
-    want=$(awk -v f="pondra-$p.tar.gz" '$2 == f {print $1}' "$tmp/sums")
-    [ -n "$want" ] || { echo "pondra: SHA256SUMS lists no pondra-$p.tar.gz" >&2; exit 1; }
+    want=$(awk -v f="$name" '$2 == f {print $1}' "$tmp/sums")
+    [ -n "$want" ] || { echo "pondra: SHA256SUMS lists no $name" >&2; exit 1; }
   elif [ -n "${PONDRA_VERSION:-}" ]; then
     echo "pondra: v$PONDRA_VERSION has no SHA256SUMS (releases before 0.34.0 carry none): not checked" >&2
   else
@@ -56,13 +62,13 @@ elif [ -z "$want" ] && [ -z "${PONDRA_ARCHIVE:-}" ]; then
   fi
 fi
 if [ -n "$want" ]; then
-  if command -v sha256sum > /dev/null; then got=$(sha256sum "$tmp/p.tar.gz" | cut -d' ' -f1)
-  elif command -v shasum > /dev/null; then got=$(shasum -a 256 "$tmp/p.tar.gz" | cut -d' ' -f1)
+  if command -v sha256sum > /dev/null; then got=$(sha256sum "$tmp/p.tar" | cut -d' ' -f1)
+  elif command -v shasum > /dev/null; then got=$(shasum -a 256 "$tmp/p.tar" | cut -d' ' -f1)
   else echo "pondra: no sha256sum or shasum to check the download with" >&2; exit 1
   fi
   [ "$got" = "$want" ] || { echo "pondra: the download's SHA-256 is $got, not $want: not installed" >&2; exit 1; }
 fi
-tar -xzf "$tmp/p.tar.gz" -C "$tmp"
+case "$name" in *.xz) tar -xJf "$tmp/p.tar" -C "$tmp" ;; *) tar -xzf "$tmp/p.tar" -C "$tmp" ;; esac
 mkdir -p "$dir"
 mv -f "$tmp/pondra" "$dir/pondra"
 chmod +x "$dir/pondra"
