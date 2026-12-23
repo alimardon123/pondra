@@ -765,3 +765,76 @@ DROP TABLE te
 
 statement ok
 DROP TYPE mood_t
+# A column that a grant's row filter reads is not written again (0A000); another column of the same table is.
+statement ok
+CREATE TABLE gf (id INT, note TEXT, v INT)
+
+statement ok
+INSERT INTO gf VALUES (1, 'a', 10), (2, 'x', 20)
+
+statement ok
+CREATE ROLE gf_reader
+
+statement ok
+GRANT SELECT ON gf TO gf_reader WHERE note <> 'x'
+
+statement error 0A000
+ALTER TABLE gf ALTER COLUMN note TYPE TEXT USING upper(note)
+
+statement ok
+ALTER TABLE gf ALTER COLUMN v TYPE BIGINT USING v * 2
+
+query ITI
+SELECT id, note, v FROM gf ORDER BY id
+----
+1 a 20
+2 x 40
+
+statement ok
+DROP TABLE gf
+
+# A two-column key, one column retyped by its USING: the rows stay apart by the other column.
+statement ok
+CREATE TABLE tk (a INT, b TEXT, v INT, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO tk VALUES (1, 'x', 10), (1, 'y', 20), (2, 'x', 30)
+
+statement ok
+ALTER TABLE tk ALTER COLUMN a TYPE TEXT USING a::text
+
+query TTI
+SELECT a, b, v FROM tk ORDER BY a, b
+----
+1 x 10
+1 y 20
+2 x 30
+
+statement ok
+DROP TABLE tk
+
+# A quoted, mixed-case column named in its USING, a column named by a word of SQL, and a table in a schema.
+statement ok
+CREATE SCHEMA sx
+
+statement ok
+CREATE TABLE sx.tq ("Mixed" INT, "order" INT, v TEXT)
+
+statement ok
+INSERT INTO sx.tq VALUES (1, 5, 'a'), (2, 6, 'b')
+
+statement ok
+ALTER TABLE sx.tq ALTER COLUMN "Mixed" TYPE TEXT USING "Mixed"::text || '!'
+
+statement ok
+ALTER TABLE sx.tq ALTER COLUMN "order" TYPE BIGINT USING "order" * 2
+
+query TIT
+SELECT "Mixed", "order", v FROM sx.tq ORDER BY "order"
+----
+1! 10 a
+2! 12 b
+
+statement ok
+DROP SCHEMA sx CASCADE
+
