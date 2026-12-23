@@ -287,11 +287,10 @@ impl ScalarUDFImpl for IntervalDiv {
 
 /// Spark's percentile and median of an interval column, where DataFusion's `percentile_cont` and `median` take numbers
 /// only: `Percentile` wraps DataFusion's as `spark_percentile_cont` and `spark_median` (the Spark door's names for them,
-/// `functions::names`; Pondra's own `percentile_cont` and `median` answer intervals in `quantiles::Continuous`) and answers an
-/// interval column with `Gathered`,
-/// the rest as DataFusion does (its grouped accumulators and its simplification at 0 and 1 too). A column of month-only
-/// intervals (YEAR TO MONTH) interpolates their months, toward zero; one of day-time intervals (DAY TO SECOND) its span in
-/// microseconds. A column mixing the two kinds is refused by name.
+/// `functions::names`; Pondra's own answer intervals as Postgres does, `quantiles::Continuous`) and answers an interval column
+/// with `Gathered`, the rest as DataFusion does (its grouped accumulators and its simplification at 0 and 1 too). A column of
+/// month-only intervals (YEAR TO MONTH) interpolates their months, toward zero; one of day-time intervals (DAY TO SECOND) its
+/// span in microseconds. A column mixing the two kinds is refused by name.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct Percentile {
     name: String,
