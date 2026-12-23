@@ -12,7 +12,7 @@ use crate::casts::{external, fractional, into};
 use crate::column_types::own;
 use crate::stamp_text;
 use pondra_base::columnar::function;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, ListBuilder, StringArray, StringBuilder};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, Date32Array, ListBuilder, StringArray, StringBuilder};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Fields};
 use datafusion::common::tree_node::Transformed;
@@ -143,23 +143,25 @@ struct Spelling {
     names: [&'static str; 2],
     /// A text as the one Arrow's cast reads as the value Postgres reads there, or Postgres's refusal.
     canonical: fn(&str) -> Result<Cow<'_, str>, String>,
+    /// A DATE's texts as its values, which its function then gives in place of a text that Arrow's cast would read once more.
+    days: Option<fn(&str) -> Result<i32, String>>,
     /// A refusal's SQLSTATE.
     code: fn(&str) -> &'static str,
 }
 
 const SPELLINGS: &[Spelling] = &[
-    Spelling { of: |t| matches!(t, DataType::Interval(_)), names: ["pondra_interval_text", "pondra_try_interval_text"], canonical: |s| crate::interval_text::canonical(s).map(Cow::Owned), code: crate::interval_text::code },
-    Spelling { of: |t| matches!(t, DataType::Time32(_) | DataType::Time64(_)), names: ["pondra_time_text", "pondra_try_time_text"], canonical: |s| crate::time_text::canonical(s).map(Cow::Owned), code: stamp_text::code },
-    Spelling { of: |t| matches!(t, DataType::Date32 | DataType::Date64), names: ["pondra_date_text", "pondra_try_date_text"], canonical: stamp_text::date, code: stamp_text::code },
-    Spelling { of: |t| matches!(t, DataType::Timestamp(_, None)), names: ["pondra_local_text", "pondra_try_local_text"], canonical: stamp_text::local, code: stamp_text::code },
-    Spelling { of: |t| matches!(t, DataType::Timestamp(_, Some(_))), names: ["pondra_zoned_text", "pondra_try_zoned_text"], canonical: stamp_text::zoned, code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Interval(_)), names: ["pondra_interval_text", "pondra_try_interval_text"], canonical: |s| crate::interval_text::canonical(s).map(Cow::Owned), days: None, code: crate::interval_text::code },
+    Spelling { of: |t| matches!(t, DataType::Time32(_) | DataType::Time64(_)), names: ["pondra_time_text", "pondra_try_time_text"], canonical: |s| crate::time_text::canonical(s).map(Cow::Owned), days: None, code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Date32 | DataType::Date64), names: ["pondra_date_text", "pondra_try_date_text"], canonical: stamp_text::date, days: Some(stamp_text::days), code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Timestamp(_, None)), names: ["pondra_local_text", "pondra_try_local_text"], canonical: stamp_text::local, days: None, code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Timestamp(_, Some(_))), names: ["pondra_zoned_text", "pondra_try_zoned_text"], canonical: stamp_text::zoned, days: None, code: stamp_text::code },
 ];
 
 fn spelling(t: &DataType) -> Option<&'static Spelling> { SPELLINGS.iter().find(|s| (s.of)(t)) }
 
 impl Spelling {
-    /// Each text of `c` as `canonical` writes it (`c` itself where every one is written so); a text it refuses is an error,
-    /// or NULL when `lenient`.
+    /// Each text of `c` as `canonical` writes it (`c` itself where every one is written so), or as `days` has it; a text it
+    /// refuses is an error, or NULL when `lenient`.
     fn texts(&self, c: &ArrayRef, lenient: bool) -> Result<ArrayRef> {
         match c.data_type() {
             DataType::Utf8 => self.read(c, c.as_string::<i32>().iter(), lenient),
@@ -170,14 +172,21 @@ impl Spelling {
     }
 
     fn read<'a>(&self, c: &ArrayRef, texts: impl Iterator<Item = Option<&'a str>> + Clone, lenient: bool) -> Result<ArrayRef> {
+        if let Some(days) = self.days {
+            return Ok(Arc::new(texts.map(|s| self.one(s.map(days), lenient)).collect::<Result<Date32Array>>()?));
+        }
         if texts.clone().flatten().all(|s| self.is_canonical(s)) {
             return Ok(c.clone());
         }
-        let read = |s: Option<&'a str>| match s.map(self.canonical) {
+        Ok(cast(&texts.map(|s| self.one(s.map(self.canonical), lenient)).collect::<Result<StringArray>>()?, c.data_type())?)
+    }
+
+    /// One text as it was read: its refusal an error, or NULL when `lenient`.
+    fn one<T>(&self, read: Option<Result<T, String>>, lenient: bool) -> Result<Option<T>> {
+        match read {
             Some(Err(why)) if !lenient => Err(external(why.clone(), (self.code)(&why))),
-            s => Ok(s.and_then(std::result::Result::ok)),
-        };
-        Ok(cast(&texts.map(read).collect::<Result<StringArray>>()?, c.data_type())?)
+            read => Ok(read.and_then(std::result::Result::ok)),
+        }
     }
 
     fn is_canonical(&self, s: &str) -> bool { (self.canonical)(s).is_ok_and(|t| t == s) }
@@ -232,7 +241,10 @@ static LEAVES: LazyLock<Vec<[Arc<ScalarUDF>; 2]>> = LazyLock::new(|| {
         };
         Arc::new(function(name, Signature::any(2, Volatility::Immutable), |t| towards(&t[0], &t[1]), body))
     };
-    let texts = |s: &'static Spelling| [false, true].map(|lenient| Arc::new(function(s.names[usize::from(lenient)], Signature::any(1, Volatility::Immutable), |t| t[0].clone(), move |a: &[ArrayRef], _| s.texts(&a[0], lenient))));
+    let texts = |s: &'static Spelling| {
+        let gives: fn(&[DataType]) -> DataType = if s.days.is_some() { |_| DataType::Date32 } else { |t| t[0].clone() };
+        [false, true].map(|lenient| Arc::new(function(s.names[usize::from(lenient)], Signature::any(1, Volatility::Immutable), gives, move |a: &[ArrayRef], _| s.texts(&a[0], lenient))))
+    };
     std::iter::once([made("pondra_leaves", false), made("pondra_try_leaves", true)]).chain(SPELLINGS.iter().map(texts)).collect()
 });
 

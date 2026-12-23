@@ -124,13 +124,21 @@ pub fn date(text: &str) -> Result<Cow<'_, str>, String> {
             return Ok(Cow::Borrowed(day));
         }
     }
+    let (year, month, day) = civil(i64::from(days(text)?));
+    Ok(Cow::Owned(date_text(year, month, day)))
+}
+
+/// The same as the days since 1970-01-01, a DATE's own value, in one pass over the text (a file's dates are loaded so: `copy::read_as`).
+pub fn days(text: &str) -> Result<i32, String> {
+    let b = text.as_bytes();
+    if plain(b).is_some() {
+        let number = |of: &[u8]| of.iter().fold(0, |v, d| v * 10 + i64::from(d - b'0'));
+        return Ok(days_from_civil(number(&b[..4]), number(&b[5..7]), number(&b[8..10])) as i32); // (years 1 to 9999)
+    }
     let p = parse(text, "date")?;
     let (first, last) = (days_from_civil(-4713, 11, 24), days_from_civil(5_874_897, 12, 31));
     let day = days_from_civil(p.year, p.month, p.day);
-    if !(first..=last).contains(&day) {
-        return Err(words(Fail::Beyond, "date", text));
-    }
-    Ok(Cow::Owned(date_text(p.year, p.month, p.day)))
+    i32::try_from(day).ok().filter(|_| (first..=last).contains(&day)).ok_or_else(|| words(Fail::Beyond, "date", text))
 }
 
 /// The same for a timestamp: the wall-clock time the text writes, the zone after it checked and dropped: `2024-01-05 10:30:15.5`.
@@ -1022,6 +1030,9 @@ mod tests {
             ("10000-01-05", "+10000-01-05", "", ""),
         ] {
             assert_eq!(own(date(text)), Ok(day.to_string()), "date {text}");
+            let arrow = datafusion::arrow::compute::cast(&datafusion::arrow::array::StringArray::from(vec![day]), &datafusion::arrow::datatypes::DataType::Date32).unwrap();
+            let same = arrow.as_any().downcast_ref::<datafusion::arrow::array::Date32Array>().unwrap().value(0);
+            assert_eq!(days(text), Ok(same), "the days of {text}");
             if !local_text.is_empty() {
                 assert_eq!(own(local(text)), Ok(local_text.to_string()), "local {text}");
                 assert_eq!(own(zoned(text)), Ok(zoned_text.to_string()), "zoned {text}");
