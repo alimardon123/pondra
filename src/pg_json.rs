@@ -8,6 +8,7 @@
 //! `grouping::text` groups the operators the way Postgres does, where SQL comes in (`path::door`).
 use crate::pg_functions::{follows_json, function, marked, text_arg, texts_out, MARK};
 use crate::pg_json_make::{self, as_text, depth_check, fail, is_null_at, jsonb_text, parse, refuse, same_in_every_row, text_at, Node};
+use crate::friendly::{json_steps, PathStep};
 use crate::pg_text::array_literal;
 use datafusion::arrow::array::{Array, ArrayAccessor, ArrayRef, AsArray, BooleanArray, Int32Array, StringArray};
 use datafusion::arrow::compute::cast;
@@ -21,6 +22,7 @@ use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use jiter::{Jiter, Peek};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 /// The engine's session (`engine::session`) with Postgres's JSON in every session: its operators (`#>`, `#>>`,
@@ -209,6 +211,8 @@ static FUNCTIONS: LazyLock<Vec<Arc<ScalarUDF>>> = LazyLock::new(|| {
         Arc::new(follows_json("json_object_field", two(), |_| DataType::Utf8, |a, n| field(a, n).map_err(fail)).with_aliases(["jsonb_object_field", "json_array_element", "jsonb_array_element"])),
         Arc::new(follows_json("pondra_json_path", two(), |_| DataType::Utf8, |a, n| path(a, n, false).map_err(fail))),
         Arc::new(function("pondra_json_path_text", two(), |_| DataType::Utf8, |a, n| path(a, n, true).map_err(fail))),
+        Arc::new(marked("pondra_json_at", two(), |_| DataType::Utf8, Some("json"), |a, n| json_at(a, n, false).map_err(fail))),
+        Arc::new(function("pondra_json_at_text", two(), |_| DataType::Utf8, |a, n| json_at(a, n, true).map_err(fail))),
         Arc::new(function("jsonb_contains", two(), |_| DataType::Boolean, |a, n| contains_all(a, n).map_err(fail))),
         Arc::new(function("jsonb_contained", two(), |_| DataType::Boolean, |a, n| contained(a, n).map_err(fail))),
         Arc::new(function("jsonb_exists", two(), |_| DataType::Boolean, |a, n| exists(a, n).map_err(fail))),
@@ -292,6 +296,8 @@ enum Step<'a> {
     Key(&'a str),
     Index(i64),
     Path(&'a str),
+    /// A pointer's digit part: an object's member, or an array's element when the digits spell an index (`pointer_index`).
+    Digits(&'a str),
 }
 
 /// `#>` (`text` false) and `#>>` (true): what the path reaches in each document, NULL where it reaches nothing.
@@ -437,6 +443,83 @@ pub(crate) fn is_integer(d: &DataType) -> bool {
     matches!(d, DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64)
 }
 
+/// `pondra_json_at(doc, path)` and `pondra_json_at_text`: what a JSON path reaches in each document, as `json_extract` and
+/// `json_extract_string` answer it (DuckDB's grammar, `friendly::json_steps`). The path is a text, or an integer (an index).
+fn json_at(a: &[ArrayRef], n: usize, text: bool) -> anyhow::Result<ArrayRef> {
+    let docs = as_text(&a[0])?;
+    let (paths, rows) = path_rows(&a[1], n)?;
+    let out = (0..n).map(|i| -> anyhow::Result<Option<String>> {
+        if is_null_at(&docs, i) {
+            return Ok(None);
+        }
+        let Some(at) = rows[i] else { return Ok(None) };
+        let steps: Vec<Step> = paths[at].iter().map(walk_step).collect();
+        match find(text_at(&docs, i), &steps) {
+            Some(raw) => answer(raw, text, false),
+            None => Ok(None),
+        }
+    });
+    Ok(texts_out(out.collect::<anyhow::Result<Vec<_>>>()?))
+}
+
+/// Each row's path for `json_at`: `paths[rows[i]]` is its steps, None where the path is NULL. A text path is parsed once for
+/// each distinct text; an integer path is an index.
+fn path_rows(a: &ArrayRef, n: usize) -> anyhow::Result<(Vec<Vec<PathStep>>, Vec<Option<usize>>)> {
+    let mut paths = Vec::new();
+    if is_integer(a.data_type()) {
+        let ints = cast(a, &DataType::Int64)?;
+        let ints = ints.as_primitive::<Int64Type>();
+        let rows: Vec<Option<usize>> = (0..n)
+            .map(|i| {
+                ints.is_valid(i).then(|| {
+                    paths.push(vec![PathStep::Index(ints.value(i))]);
+                    paths.len() - 1
+                })
+            })
+            .collect();
+        return Ok((paths, rows));
+    }
+    let texts = as_text(a)?;
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let mut rows = Vec::with_capacity(n);
+    for i in 0..n {
+        if is_null_at(&texts, i) {
+            rows.push(None);
+            continue;
+        }
+        let path = text_at(&texts, i);
+        let at = match seen.get(path) {
+            Some(&at) => at,
+            None => {
+                paths.push(json_steps(path, true)?);
+                seen.insert(path, paths.len() - 1);
+                paths.len() - 1
+            }
+        };
+        rows.push(Some(at));
+    }
+    Ok((paths, rows))
+}
+
+/// A path step as the walker reads it.
+fn walk_step(s: &PathStep) -> Step<'_> {
+    match s {
+        PathStep::Key(k) => Step::Key(k.as_str()),
+        PathStep::Index(n) => Step::Index(*n),
+        PathStep::Digits(d) => Step::Digits(d.as_str()),
+    }
+}
+
+/// The index a JSON pointer's digit part spells: `0`, or digits with no leading zero (`01` and `+1` spell none).
+fn pointer_index(text: &str) -> Option<i64> {
+    let spelled = text == "0" || (text.starts_with(|c: char| ('1'..='9').contains(&c)) && text.bytes().all(|b| b.is_ascii_digit()));
+    if spelled {
+        text.parse::<i64>().ok()
+    } else {
+        None
+    }
+}
+
 /// The value a path reaches in `doc`, as written. An empty path is the document itself, which must be JSON; any other
 /// path is read a step at a time, and text that isn't JSON where a step looks answers None without being validated.
 fn find<'a>(doc: &'a str, steps: &[Step]) -> Option<&'a str> {
@@ -463,6 +546,11 @@ fn child<'a>(doc: &'a str, step: Step) -> Option<&'a str> {
         Step::Path(text) => match doc.trim_start_matches(JSON_SPACE).as_bytes().first()? {
             b'{' => member(doc, text),
             b'[' => element(doc, index_of(text)?),
+            _ => None,
+        },
+        Step::Digits(text) => match doc.trim_start_matches(JSON_SPACE).as_bytes().first()? {
+            b'{' => member(doc, text),
+            b'[' => element(doc, pointer_index(text)?),
             _ => None,
         },
     }

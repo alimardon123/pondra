@@ -117,3 +117,60 @@ SELECT sum(v) AS total FROM total ORDER BY total
 
 statement error 42703
 SELECT nope FROM a
+
+# A VALUES list in a FROM names its columns column1, column2, … (or its alias's names), so its rows are whole rows.
+# The answers are Postgres 16's.
+query T
+SELECT row_to_json(t) FROM (VALUES (1, 'a')) t(x, y)
+----
+{"x":1,"y":"a"}
+
+query T
+SELECT row_to_json(t) FROM (VALUES (1, 'a')) t(x)
+----
+{"x":1,"column2":"a"}
+
+query T
+SELECT row_to_json(t) FROM (VALUES (1, 'a')) t
+----
+{"column1":1,"column2":"a"}
+
+query T
+SELECT to_json(t) FROM (VALUES (NULL, 'a')) t(x, y)
+----
+{"x":null,"y":"a"}
+
+query T
+SELECT row_to_json(t) FROM (VALUES (NULL, 'b'), (NULL, NULL)) t(x, y) WHERE y IS NULL
+----
+{"x":null,"y":null}
+
+query T
+SELECT json_agg(t) FROM (VALUES (1, 'a')) t(x, y)
+----
+[{"x":1,"y":"a"}]
+
+query T
+WITH t(x, y) AS (VALUES (1, 'a')) SELECT json_agg(t) FROM t
+----
+[{"x":1,"y":"a"}]
+
+query T
+SELECT row_to_json(t) FROM (VALUES (1, 'a', true, NULL::json, '{"k":1}'::json)) t(a, b, c, d, e)
+----
+{"a":1,"b":"a","c":true,"d":null,"e":{"k":1}}
+
+query T
+SELECT json_agg(t) FROM (VALUES (1, '{"a":1}'::json)) t(x, j)
+----
+[{"x":1,"j":{"a":1}}]
+
+query T
+SELECT row_to_json(t) FROM (VALUES (NULL), ('{"a":1}'::json)) t(j) WHERE j IS NOT NULL
+----
+{"j":{"a":1}}
+
+query I
+SELECT count(t.*) FROM (VALUES (1, 'a')) t(x, y)
+----
+1
