@@ -2397,6 +2397,8 @@ mod tests {
 
         fn due(&self) -> bool { false }
 
+        fn led(&mut self, _: u64) {}
+
         fn unled(&mut self, _: Arc<crate::unled::Unled>) {}
 
         fn alone(&self) -> bool { true }

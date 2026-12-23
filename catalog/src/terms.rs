@@ -315,6 +315,12 @@ async fn prune(store: &Store, n: u64, terms: &[(u64, Path)]) {
     store.delete_stream(futures::stream::iter(gone).boxed()).collect::<Vec<_>>().await;
 }
 
+/// Is term `n` the newest still, for certain? The next one is nobody's, and its own record is there (`superseded`).
+pub(crate) async fn newest_still(store: &Store, n: u64) -> bool {
+    let (free, there) = futures::join!(free(store, n + 1), claimed(store, n));
+    free && there
+}
+
 /// Is the leader of term `m` superseded? A newer term exists, or its own record is gone: `prune` keeps
 /// the newest `KEEP`, so a term with `KEEP` newer ones after it has no record. Only a record that isn't
 /// there counts (NotFound): a bucket that can't be reached says nothing, and a leader isn't restarted for it.
