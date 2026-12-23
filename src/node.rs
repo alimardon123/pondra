@@ -1021,7 +1021,7 @@ mod tests {
         let store = crate::store::counted(Arc::new(object_store::memory::InMemory::new()), &after.metrics);
         let (addr, reads) = ("127.0.0.1:9", || after.metrics.object_reads.load(Relaxed));
         let first = crate::terms::claim(&store, 1, addr, before.at("memory://r")).await.unwrap().expect("term 1");
-        crate::terms::step_down(&store, first.n, &before.claims).await;
+        crate::terms::step_down(&store, first.n, &before.claims, None).await;
         drop(before); // (the process that led it ended)
         let start = reads();
         let again = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap();
