@@ -123,7 +123,7 @@ fn foreign(name: Option<String>, columns: Vec<String>, f: &ast::ForeignKeyConstr
     let refs = format!("REFERENCES {}", f.foreign_table);
     let told = informational(&f.characteristics); // (said NOT ENFORCED)
     if links.is_none() && !told {
-        return Err(coded("0A000", format!("{} {refs}: a view's FOREIGN KEY is a fact: say NOT ENFORCED", columns.join(", "))));
+        return Err(coded("0A000", format!("{} {refs}: a view's FOREIGN KEY is a fact: write NOT ENFORCED", columns.join(", "))));
     }
     if told {
         deferred(&f.characteristics)?;
@@ -246,7 +246,7 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
     }
     if let Some(k) = d.constraints.iter().find(|k| k.kind == Kind::ForeignKey && k.enforced) {
         // (its writes look in no other table)
-        return Err(crate::codes::coded("0A000", format!("{}: a FOREIGN KEY Pondra enforces is a node's table's for now: write it on a node, or say NOT ENFORCED, which keeps {} as a fact", c.name, k.name)));
+        return Err(crate::codes::coded("0A000", format!("{}: a FOREIGN KEY Pondra enforces is a node's table's for now: write it on a node, or write NOT ENFORCED, which keeps {} as a fact", c.name, k.name)));
     }
     if let Some(k) = d.constraints.iter().find(|k| matches!(k.on, Some(crate::rules::OnViolation::Drop | crate::rules::OnViolation::Fail))) {
         // (a page's writes check no link: `links` stays empty below; NOT ENFORCED alone is a fact a page takes)

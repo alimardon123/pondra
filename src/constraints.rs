@@ -437,8 +437,8 @@ fn alter_options(p: &mut datafusion::sql::sqlparser::parser::Parser, name: &data
 /// `rules::whole::format` is.
 pub(crate) async fn links_format(lake: &Lake, enforced: bool) -> Result<()> {
     match enforced {
-        true => crate::format::require(lake, crate::format::ENFORCED, "a FOREIGN KEY Pondra enforces").await,
-        false => crate::format::require(lake, crate::format::LINKS, "a table's FOREIGN KEY, checked on each write").await,
+        true => crate::format::require_ahead(lake, crate::format::ENFORCED, "a FOREIGN KEY Pondra enforces").await,
+        false => crate::format::require_ahead(lake, crate::format::LINKS, "a table's FOREIGN KEY, checked on each write").await,
     }
 }
 
@@ -519,7 +519,7 @@ pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut C
         // (a column with a merge function holds what its rows' values make together, which no look of one write's rows can see)
         let merged = |m: &TableMeta, of: &[String]| of.iter().find(|n| m.merge.contains_key(n.as_str())).cloned();
         if let Some(n) = merged(&child, &c.columns).or_else(|| merged(&p, &keys)) {
-            return Err(coded("0A000", format!("{n} has a merge function, so a FOREIGN KEY on it isn't enforced yet: say NOT ENFORCED")));
+            return Err(coded("0A000", format!("{n} has a merge function, so a FOREIGN KEY on it isn't enforced yet: write NOT ENFORCED")));
         }
         // (a merge table's rows add up as they're read: an action that changes the rows that name a parent would change rows no write
         // wrote, and each delete of the parent would be refused by it)
@@ -546,7 +546,7 @@ fn primary_key(p: &TableMeta, enforced: bool) -> &[String] {
 
 /// Are `keys` what a FOREIGN KEY may name of table `p` (by SQL's names): its PRIMARY KEY's columns or a UNIQUE's, in any order?
 /// For an `enforced` key, one Pondra keeps.
-fn keyed_by(p: &TableMeta, keys: &[String], enforced: bool) -> bool {
+pub(crate) fn keyed_by(p: &TableMeta, keys: &[String], enforced: bool) -> bool {
     let same = |set: &[String]| set.len() == keys.len() && keys.iter().all(|k| set.contains(k));
     same(primary_key(p, enforced)) || p.constraints.iter().any(|k| (k.is_checked_unique() || (!enforced && matches!(k.kind, Kind::Unique | Kind::PrimaryKey))) && same(&k.columns))
 }
@@ -1729,6 +1729,7 @@ mod tests {
         // its key: its rows would change under the child without asking who names them)
         let parent_with = |enforced: bool| {
             let mut m = TableMeta::with_columns(columns(&[("id", "Int64")]));
+            m.key = vec!["id".into()];
             m.constraints = vec![Constraint { name: "pkey".into(), kind: Kind::PrimaryKey, columns: vec!["id".into()], references: None, enforced, on: None, full: false, index: false, id: String::new(), held: Default::default() }];
             m
         };

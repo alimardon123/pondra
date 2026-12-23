@@ -281,7 +281,7 @@ where
     replaceable(lake, name).await?; // (refused before any query runs)
     if let New::Create(c, _) = &new {
         if crate::links::enforced_in(c) {
-            return Err(crate::codes::coded("0A000", format!("CREATE OR REPLACE TABLE {name}: a FOREIGN KEY Pondra enforces isn't taken there yet: ALTER TABLE {name} ADD it after, or say NOT ENFORCED")));
+            return Err(crate::codes::coded("0A000", format!("CREATE OR REPLACE TABLE {name}: a FOREIGN KEY Pondra enforces isn't taken there yet: ALTER TABLE {name} ADD it after, or write NOT ENFORCED")));
         }
         if let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? {
             crate::links::in_no_key(lake, name, &m, "replaced").await?; // (before its query runs; the leader asks again: `replace`)

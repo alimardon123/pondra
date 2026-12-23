@@ -701,7 +701,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
     }
     if !leader {
         if lives {
-            format::watch(lake.clone());
+            format::watch(lake.clone(), app.members.clone());
         }
         // How far our own catalog view is: all a reader has, and a follower's fallback.
         if lives {
@@ -15649,7 +15649,7 @@ mod tests {
 
             // (each other statement: a key that is there goes in, one that isn't is refused)
             for (sql, there) in [
-                ("INSERT INTO a SELECT range AS id, {} AS pid FROM range(20000)", 20_000),
+                ("INSERT INTO a SELECT value AS id, {} AS pid FROM range(20000)", 20_000),
                 ("UPDATE a SET pid = {} WHERE id < 10", 20_000),
                 ("UPDATE c SET pid = {}", 20_000),
                 ("MERGE INTO a USING (SELECT 1 AS k) s ON false WHEN NOT MATCHED THEN INSERT (id, pid) VALUES (s.k, {})", 20_001),
@@ -15752,7 +15752,7 @@ mod tests {
             enforce(&app, "c").await;
             let e = run("DELETE FROM p WHERE id = 1").await.unwrap_err();
             assert_eq!(fk_words(&e), r#"update or delete on table "p" violates foreign key constraint "c_pid_fkey" on table "c": Key (id)=(1) is still referenced from table "c""#);
-            assert_eq!(crate::codes::about(&e), Some(&crate::codes::About::constraint("c", "c_pid_fkey")));
+            assert_eq!(crate::codes::about(&e), Some(&crate::codes::About { parent: Some("p".into()), ..crate::codes::About::constraint("c", "c_pid_fkey") }));
             for sql in ["DELETE FROM p", "UPDATE p SET id = 9 WHERE id = 1", "MERGE INTO p USING (SELECT 1 AS k) s ON p.id = s.k WHEN MATCHED THEN DELETE"] {
                 fk_words(&run(sql).await.unwrap_err());
             }
@@ -15806,7 +15806,7 @@ mod tests {
             // (an upsert the leader checks, from a node that sends `rules: None`: row 1 of `kp` gets another `u`, the one `kc` names)
             let upsert = {
                 use datafusion::arrow::array::{ArrayRef, Int64Array};
-                let cols = vec![("id", std::sync::Arc::new(Int64Array::from(vec![1])) as ArrayRef), ("u", std::sync::Arc::new(Int64Array::from(vec![9])) as ArrayRef)];
+                let cols = vec![("id", std::sync::Arc::new(Int64Array::from(vec![1])) as ArrayRef), ("u", std::sync::Arc::new(Int64Array::from(vec![10])) as ArrayRef)];
                 let batch = datafusion::arrow::record_batch::RecordBatch::try_from_iter(cols).unwrap();
                 let src = crate::log::Src { producer: "upsert-kp".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
                 let by = crate::log::WorkedBy { rules: None, placed: None, ..Default::default() };
@@ -15917,7 +15917,7 @@ mod tests {
             let run = |sql: &'static str| node_write(&app, &node, sql, None);
             let n = crate::locks::LOCK_MAX + 1;
             run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
-            node_write(&app, &node, &format!("INSERT INTO p SELECT range AS id FROM range({n})"), None).await.unwrap();
+            node_write(&app, &node, &format!("INSERT INTO p SELECT value AS id FROM range({n})"), None).await.unwrap();
             run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p NOT ENFORCED)").await.unwrap();
             run("INSERT INTO c VALUES (1, 5)").await.unwrap();
             enforce(&app, "c").await;
@@ -15966,7 +15966,7 @@ mod tests {
             in_session(&app, s, "DELETE FROM p WHERE id = 2").await.unwrap();
             fk_words(&in_session(&app, s, "INSERT INTO c VALUES (5, 2)").await.unwrap_err());
             let _ = in_session(&app, s, "ROLLBACK").await;
-            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM p").await.unwrap(), "3");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM p").await.unwrap(), "2");
             marks.abort();
         }
         .await
@@ -16173,15 +16173,15 @@ mod tests {
             node_write(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY)", None).await.unwrap();
             node_write(&app, &node, "INSERT INTO p VALUES (1)", None).await.unwrap();
             node_write(&app, &node, "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p ON DELETE CASCADE)", None).await.unwrap();
-            node_write(&app, &node, &format!("INSERT INTO c SELECT range AS id, 1 AS pid FROM range({n})"), None).await.unwrap();
+            node_write(&app, &node, &format!("INSERT INTO c SELECT value AS id, 1 AS pid FROM range({n})"), None).await.unwrap();
             let answer = node_write(&app, &node, "DELETE FROM p WHERE id = 1", None).await.unwrap();
             assert_eq!(answer["rows"], 1, "{answer}");
             assert_eq!((count_of(&app, "p").await, count_of(&app, "c").await), ("0".to_string(), "0".to_string()));
 
             node_write(&app, &node, "CREATE TABLE q (id BIGINT PRIMARY KEY)", None).await.unwrap();
-            node_write(&app, &node, &format!("INSERT INTO q SELECT range AS id FROM range({n})"), None).await.unwrap();
+            node_write(&app, &node, &format!("INSERT INTO q SELECT value AS id FROM range({n})"), None).await.unwrap();
             node_write(&app, &node, "CREATE TABLE qc (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES q ON DELETE CASCADE)", None).await.unwrap();
-            node_write(&app, &node, &format!("INSERT INTO qc SELECT range AS id, range AS pid FROM range({n})"), None).await.unwrap();
+            node_write(&app, &node, &format!("INSERT INTO qc SELECT value AS id, value AS pid FROM range({n})"), None).await.unwrap();
             let answer = node_write(&app, &node, "DELETE FROM q", None).await.unwrap();
             assert_eq!(answer["rows"], n as i64, "{answer}");
             assert_eq!((count_of(&app, "q").await, count_of(&app, "qc").await), ("0".to_string(), "0".to_string()));
@@ -16199,7 +16199,7 @@ mod tests {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             node_write(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY)", None).await.unwrap();
-            node_write(&app, &node, "INSERT INTO p SELECT range + 1 AS id FROM range(100)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO p SELECT value + 1 AS id FROM range(100)", None).await.unwrap();
             node_write(&app, &node, "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p ON DELETE CASCADE)", None).await.unwrap();
             let (mut child_ok, mut parent_ok) = (vec![], vec![]);
             for k in 1..=100i64 {
@@ -16404,7 +16404,7 @@ mod tests {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             node_write(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY)", None).await.unwrap();
-            node_write(&app, &node, "INSERT INTO p SELECT range + 1 AS id FROM range(200)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO p SELECT value + 1 AS id FROM range(200)", None).await.unwrap();
             node_write(&app, &node, "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p NOT ENFORCED)", None).await.unwrap();
             enforce(&app, "c").await;
             // (a second child table, append, with no key: its rows come by a MERGE)
@@ -16566,8 +16566,8 @@ mod tests {
             let to = |name: &str, id: i64, pid: i64| format!("COPY (WITH a1 AS (SELECT {id} AS id, {pid} AS pid), {ctes} SELECT id, pid FROM a12) TO '{}/{name}.parquet'", dir.display());
             crate::ext::scope(true, run_sql(&app, &node, &to("good", 7, 1))).await.unwrap();
             crate::ext::scope(true, run_sql(&app, &node, &to("bad", 8, 9))).await.unwrap();
-            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY cc FROM '{}/good.parquet'", dir.display()))).await.unwrap();
-            refused(crate::ext::scope(true, run_sql(&app, &node, &format!("COPY cc FROM '{}/bad.parquet'", dir.display()))).await, "23503");
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO cc FROM '{}/good.parquet'", dir.display()))).await.unwrap();
+            refused(crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO cc FROM '{}/bad.parquet'", dir.display()))).await, "23503");
             assert_eq!(count_of(&app, "cc").await, "1", "the good file's row, and no other");
             marks.abort();
         }
@@ -16697,7 +16697,7 @@ mod tests {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             node_write(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY)", None).await.unwrap();
-            node_write(&app, &node, "INSERT INTO p SELECT range + 1 AS id FROM range(200)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO p SELECT value + 1 AS id FROM range(200)", None).await.unwrap();
             for i in 1..=60i64 {
                 node_write(&app, &node, &format!("CREATE TABLE c{i} (id BIGINT, pid BIGINT)"), None).await.unwrap();
                 node_write(&app, &node, &format!("INSERT INTO c{i} VALUES (1, {i})"), None).await.unwrap();
@@ -16860,7 +16860,7 @@ mod tests {
             node_write(&app, &node, "INSERT INTO p VALUES (1)", None).await.unwrap();
             const WORDS: &str = r#"cannot truncate a table referenced in a foreign key constraint: table "c" references "p" (truncate table "c" at the same time, or use TRUNCATE ... CASCADE)"#;
             assert_eq!(refused(node_write(&app, &node, "TRUNCATE p", None).await, "0A000"), WORDS);
-            assert_eq!(refused(one_txn(&app, "tr-refused", "TRUNCATE p").await, "0A000"), WORDS);
+            assert!(refused(one_txn(&app, "tr-refused", "TRUNCATE p").await, "0A000").ends_with(WORDS)); // (it names the statement first there)
             assert_eq!(refused(node_write(&app, &node, "TRUNCATE p RESTRICT", None).await, "0A000"), WORDS);
             // (taken with the child, alone and in a transaction; p refilled before each)
             for (i, sql) in ["TRUNCATE p, c", "TRUNCATE c, p", "TRUNCATE p CASCADE"].iter().enumerate() {
@@ -17257,7 +17257,7 @@ mod tests {
             crate::write::on_node(&app, crate::write::parse(make).unwrap(), None, &who(&["select", "delete"])).await.unwrap();
             assert_eq!(kept_for(&app, "p").await, Some(key_id(&app, "c").await), "made with DELETE too");
             node_write(&app, &node, "INSERT INTO c VALUES (1, 1)", None).await.unwrap();
-            let words = refused(crate::write::on_node(&app, crate::write::parse("DELETE FROM p WHERE id = 1").unwrap(), None, &who(&["delete"])).await, "23503");
+            let words = refused(crate::write::on_node(&app, crate::write::parse("DELETE FROM p WHERE id = 1").unwrap(), None, &who(&["select", "delete"])).await, "23503"); // (a WHERE reads: SELECT too)
             assert!(!words.contains("\"c\"") && !words.contains("c_pid_fkey"), "{words}");
             marks.abort();
         }

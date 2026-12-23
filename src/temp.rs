@@ -726,7 +726,7 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     let keys: Vec<crate::table_record::Constraint> = serde_json::from_value(spec["constraints"].clone()).unwrap_or_default();
     if let Some((parent, _)) = keys.iter().filter(|k| k.kind == crate::table_record::Kind::ForeignKey && k.enforced).find_map(|k| k.references.as_ref()) {
         return Err(match *parent == name || made(parent).is_some() {
-            true => crate::codes::coded("0A000", format!("{name}: a temporary table's FOREIGN KEY isn't enforced yet: say NOT ENFORCED (it is taken, and kept nowhere)")),
+            true => crate::codes::coded("0A000", format!("{name}: a temporary table's FOREIGN KEY isn't enforced yet: write NOT ENFORCED (it is taken, and kept nowhere)")),
             false => crate::codes::coded("42P16", "constraints on temporary tables may reference only temporary tables"),
         });
     }
