@@ -1,6 +1,6 @@
 # ADR-106: a reader follows the catalog's log
 
-Status: accepted 12-23 (read by L1 and L7), coded, not yet measured.
+Status: accepted 12-23 (read by L1 and L7), built and measured.
 
 ## Why
 A node that reads a lake by the bucket alone is a `--reader` server with no leader to stream from, or any node with that lake attached.
@@ -42,4 +42,13 @@ The poll stays at 250 ms for a lake that nobody reads just now (4 GETs a second 
 state go. A follower's own view could follow the log the same way.
 
 ## Numbers
-(to be measured)
+12-23, one machine, a simulated bucket (197 ms a write, 100 ms a read); before is main with ADR-098.
+
+| | before | after |
+|---|---|---|
+| A `--reader` server with nobody leading, idle | 27.6 requests a second | 2.9 |
+| A server with such a lake attached, idle | 29.1 | 7.2 (2.8 for the attached lake, the rest for its own) |
+| First answer of a `--reader` server | 1.6 to 2.0 s, 34 to 44 requests | 0.55 s, 9 requests |
+| Rows of an attached lake whose leader commits ten times a second, seen after | 255 ms (median), 635 ms (p99) | 90 ms, 311 ms |
+| A one-row write into the attached lake | 0.79 s | 0.67 s |
+| Memory of that `--reader` (300 tables of 60 columns) | 120 to 126 MB | 124 to 125 MB |
