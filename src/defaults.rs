@@ -102,7 +102,9 @@ impl crate::rules::Host for Node<'_> {
 
     fn spans(&self) -> bool { self.spans }
 
-    fn waits(&self, name: &str, link: &crate::rules::Link) -> bool { link.enforced && crate::txn::waits(&crate::links::mark(name, &link.rule.id), link.held.defer) }
+    fn waits(&self, name: &str, link: &crate::rules::Link) -> bool {
+        link.enforced && (crate::txn::waits(&crate::links::mark(name, &link.rule.id), link.held.defer) || crate::txn::switched_off(name))
+    }
 
     // (the smaller: the snapshot is the session's lake's, `lake` may be another database's)
     fn reads_at(&self) -> u64 { let now = self.lake.visible(); crate::txn::snapshot().map_or(now, |s| s.min(now)) }

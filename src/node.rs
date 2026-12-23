@@ -18634,6 +18634,80 @@ mod tests {
         .await
     }
 
+    /// Keys a transaction switches off (DISABLE TRIGGER ALL, `session_replication_role = replica`): its statements ask them nothing and
+    /// run no action, and its COMMIT looks at what it kept, so an orphan Postgres would let in is refused there (23503), whichever side's
+    /// row left it, and nothing of the transaction is written. A parent that goes in another session between a row and its COMMIT is seen
+    /// too. The switch ends with its transaction; alone, a statement is asked as ever, with a warning. Rails' block that proves each
+    /// key again asks what the transaction keeps.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keys_switched_off_wait_for_their_commit() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1), (2), (3)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT k REFERENCES p ON DELETE CASCADE)").await.unwrap();
+            run("INSERT INTO c VALUES (1, 1)").await.unwrap();
+            const RAILS: &str = "do $$\n  declare r record;\nBEGIN\nFOR r IN (\n  SELECT FORMAT(\n    'UPDATE pg_catalog.pg_constraint SET convalidated=false WHERE conname = ''%1$I'' AND connamespace::regnamespace = ''%2$I''::regnamespace; ALTER TABLE %2$I.%3$I VALIDATE CONSTRAINT %1$I;',\n    constraint_name,\n    table_schema,\n    table_name\n  ) AS constraint_check\n  FROM information_schema.table_constraints WHERE constraint_type = 'FOREIGN KEY'\n)\n  LOOP\n    EXECUTE (r.constraint_check);\n  END LOOP;\nEND;\n$$;";
+            // (a child's orphan: each way to switch off, refused at COMMIT; and Rails' block says so before it)
+            for (s, off) in [("o1", "ALTER TABLE c DISABLE TRIGGER ALL"), ("o2", "SET LOCAL session_replication_role = 'replica'")] {
+                in_session(&app, s, "BEGIN").await.unwrap();
+                in_session(&app, s, off).await.unwrap();
+                in_session(&app, s, "INSERT INTO c VALUES (2, 9)").await.unwrap();
+                in_session(&app, s, "SAVEPOINT a").await.unwrap();
+                let words = refused(in_session(&app, s, RAILS).await, "23503");
+                assert!(words.contains(r#"insert or update on table "c" violates foreign key constraint "k""#), "{words}");
+                in_session(&app, s, "ROLLBACK TO SAVEPOINT a").await.unwrap();
+                let words = refused(in_session(&app, s, "COMMIT").await, "23503");
+                assert!(words.contains(r#"insert or update on table "c" violates foreign key constraint "k""#), "{words}");
+                assert_eq!(count_of(&app, "c").await, "1", "{off}: nothing of it is in");
+            }
+            in_session(&app, "o1", RAILS).await.unwrap(); // (out of a transaction there is nothing left to ask)
+            // (a parent's row gone with no CASCADE run: its child still names it, and COMMIT says so; with the child gone too, it goes through)
+            in_session(&app, "o3", "BEGIN").await.unwrap();
+            in_session(&app, "o3", "ALTER TABLE p DISABLE TRIGGER ALL").await.unwrap();
+            in_session(&app, "o3", "DELETE FROM p WHERE id = 1").await.unwrap();
+            let words = refused(in_session(&app, "o3", "COMMIT").await, "23503");
+            assert!(words.contains(r#"update or delete on table "p" violates foreign key constraint "k" on table "c""#), "{words}");
+            assert_eq!((count_of(&app, "p").await, count_of(&app, "c").await), ("3".into(), "1".into()), "both rows are as they were");
+            in_session(&app, "o3", "BEGIN").await.unwrap();
+            in_session(&app, "o3", "ALTER TABLE p DISABLE TRIGGER ALL").await.unwrap();
+            in_session(&app, "o3", "DELETE FROM p WHERE id = 1").await.unwrap();
+            in_session(&app, "o3", "DELETE FROM c WHERE pid = 1").await.unwrap();
+            in_session(&app, "o3", "COMMIT").await.unwrap();
+            // (a parent another session deletes after the row that names it went in unasked)
+            in_session(&app, "o4", "BEGIN").await.unwrap();
+            in_session(&app, "o4", "ALTER TABLE c DISABLE TRIGGER ALL").await.unwrap();
+            in_session(&app, "o4", "INSERT INTO c VALUES (3, 2)").await.unwrap();
+            run("DELETE FROM p WHERE id = 2").await.unwrap();
+            refused(in_session(&app, "o4", "COMMIT").await, "23503");
+            // (the switch went with its transaction, and the next is asked at its statement)
+            in_session(&app, "o4", "BEGIN").await.unwrap();
+            fk_words(&in_session(&app, "o4", "INSERT INTO c VALUES (3, 2)").await.unwrap_err());
+            in_session(&app, "o4", "ROLLBACK").await.unwrap();
+            // (sent as one text with no BEGIN, they are one transaction: a child, then its parent)
+            let told = by_postgres(&app, "ALTER TABLE c DISABLE TRIGGER ALL; INSERT INTO c VALUES (4, 7); INSERT INTO p VALUES (7); ALTER TABLE c ENABLE TRIGGER ALL").await;
+            assert!(!told.iter().any(|m| m.starts_with("E ")), "{told:?}");
+            assert!(told.iter().any(|m| m.contains("are looked at when this transaction commits")), "{told:?}");
+            let told = by_postgres(&app, "ALTER TABLE c DISABLE TRIGGER ALL; INSERT INTO c VALUES (5, 8)").await;
+            assert!(told.iter().any(|m| m.starts_with("E 23503")), "{told:?}");
+            // (alone, nothing is switched off, which a warning says; under the setting, a CASCADE that isn't run is refused)
+            let told = by_postgres(&app, "ALTER TABLE c DISABLE TRIGGER ALL").await;
+            assert!(told.iter().any(|m| m.contains("25P01") && m.contains("stay on")), "{told:?}");
+            fk_words(&in_session(&app, "o5", "INSERT INTO c VALUES (5, 8)").await.unwrap_err());
+            in_session(&app, "o5", "SET session_replication_role = replica").await.unwrap();
+            fk_words(&in_session(&app, "o5", "INSERT INTO c VALUES (5, 8)").await.unwrap_err());
+            fk_words(&in_session(&app, "o5", "DELETE FROM p WHERE id = 7").await.unwrap_err());
+            in_session(&app, "o5", "RESET session_replication_role").await.unwrap();
+            in_session(&app, "o5", "DELETE FROM p WHERE id = 7").await.unwrap();
+            assert_eq!(count_of(&app, "c").await, "0", "its CASCADE ran");
+            marks.abort();
+        }
+        .await
+    }
+
     /// SET CONSTRAINTS IMMEDIATE looks at what waits now, as a statement would have. An orphan it finds is refused (23503), and every
     /// statement after that is 25P02 until ROLLBACK. A parent put in first passes, and the orphan after it is refused at its own statement.
     /// A parent a committed row names, deleted in the transaction, is refused about the parent. SET CONSTRAINTS kd DEFERRED makes only

@@ -438,6 +438,9 @@ pub(crate) async fn after(lake: &Lake, name: &str, stored: &TableMeta, old: &[Re
     if old.iter().all(|b| b.num_rows() == 0) {
         return Ok(()); // (an INSERT takes no key away)
     }
+    if crate::txn::switched_off(name) {
+        return Ok(()); // (its COMMIT looks, `txn::left_unasked`: a RESTRICT waits too, as Postgres asks it no more than the others)
+    }
     let mut let_go = LetGo::of(lake, [(name.to_string(), as_kept(stored, old, new)?)].into(), &[], &Default::default()).await?;
     // (a key that waits for COMMIT isn't asked now, but for its RESTRICT, which never waits, as in Postgres)
     if let_go.keys.iter().any(|(_, k, ..)| crate::txn::waits(&k.mark(), k.link.held.defer)) {
@@ -468,7 +471,7 @@ pub(crate) async fn acts(lake: &Lake, stmt: &Stmt) -> Result<bool> {
 
 /// `acts`, of the rows a statement of a transaction changed: is there an action to run for them?
 pub(crate) async fn acting(lake: &Lake, name: &str, stored: &Arc<TableMeta>, old: &[RecordBatch], new: &[RecordBatch]) -> Result<bool> {
-    if old.iter().all(|b| b.num_rows() == 0) {
+    if old.iter().all(|b| b.num_rows() == 0) || crate::txn::switched_off(name) {
         return Ok(false);
     }
     let (old, new) = as_kept(stored, old, new)?; // (SEQUENCE BY: an UPDATE to an earlier one changes nothing in the table)
@@ -501,6 +504,9 @@ pub(crate) async fn follow(app: &crate::app::App, name: &str, stored: &Arc<Table
         for (parent, p, old, new) in std::mem::take(&mut level) {
             if p.kept_for.is_none() && !crate::txn::names(&parent) {
                 continue; // (no key names it: its keys' entries aren't read)
+            }
+            if crate::txn::switched_off(&parent) {
+                continue; // (an action goes no further than a table whose keys are off: its COMMIT looks at the rows that still name these)
             }
             let (old, new) = as_kept(&p, &old, &new)?;
             let (t, (stay, gone)) = (p.rules()?, parted(&old, &new)?);
@@ -581,9 +587,11 @@ pub(crate) async fn looked(lake: &Lake, rows: Vec<(&str, &[RecordBatch], &[Recor
     Ok(out)
 }
 
-/// SET CONSTRAINTS … IMMEDIATE: what this session's transaction owes the keys `chosen` picks, asked now of the rows it keeps, as a
-/// statement would have asked it: its new rows' parents, then the rows that name what it took away. 23503 as at a statement.
-pub(crate) async fn now(lake: &Lake, chosen: &(dyn Fn(&str, crate::table_record::Defer) -> bool + Sync)) -> Result<()> {
+/// SET CONSTRAINTS … IMMEDIATE, and the COMMIT of a transaction that switched keys off (`txn::left_unasked`): what this session's
+/// transaction owes the keys `chosen` picks, asked now of the rows it keeps, as a statement would have asked it: its new rows' parents,
+/// then the rows that name what it took away. 23503 as at a statement. `ran`: its statements ran the keys' actions. The commit each
+/// child's parents were read as of (`again`).
+pub(crate) async fn now(lake: &Lake, chosen: &(dyn Fn(&str, crate::table_record::Defer) -> bool + Sync), ran: bool) -> Result<BTreeMap<String, BTreeMap<String, u64>>> {
     let mut own = Own::new();
     for (name, old, new) in crate::txn::kept_rows() {
         let Some(m) = entry(lake, &name).await?.filter(|m| m.kept_for.is_some() || holds(m) || crate::txn::names(&name)) else { continue };
@@ -591,11 +599,28 @@ pub(crate) async fn now(lake: &Lake, chosen: &(dyn Fn(&str, crate::table_record:
     }
     // (`again` reads the parents as this session's statements do: `Node::held` takes the transaction's snapshot, and lays its rows over
     // the parent, so a key it deleted isn't held)
-    again(lake, &own, &|child, l| chosen(&mark(child, &l.rule.id), l.held.defer)).await?;
+    let parents = again(lake, &own, &|child, l| chosen(&mark(child, &l.rule.id), l.held.defer)).await?;
     let mut let_go = LetGo::of(lake, own, &[], &Default::default()).await?;
     let_go.keys.retain(|(_, k, ..)| chosen(&k.mark(), k.link.held.defer));
-    let_go.ran = let_go.parents().into_iter().collect(); // (each statement ran its actions)
-    let_go.check(lake, crate::txn::snapshot().unwrap_or_else(|| lake.visible()), &Default::default()).await
+    match ran {
+        true => let_go.ran = let_go.parents().into_iter().collect(), // (each statement ran its actions)
+        false => let_go.keys.iter_mut().for_each(|(.., acts)| *acts = false), // (none ran: a row that still names one is refused as under any key)
+    }
+    let_go.check(lake, crate::txn::snapshot().unwrap_or_else(|| lake.visible()), &Default::default()).await?;
+    Ok(parents)
+}
+
+/// Is `body` the DO block Rails sends once its fixtures are in (`check_all_foreign_keys_valid!`, on by default in a new application)?
+/// It marks every FOREIGN KEY unproven in Postgres's catalog and has each proved again, as Postgres never asked the rows put in while
+/// triggers were off. Here a row in the lake has been asked, whatever was switched off, so what is left to ask is what this
+/// transaction keeps (`now`). Read as that one block and nothing else: PL/pgSQL isn't run here.
+pub(crate) fn rails_asks(body: &str) -> bool {
+    let body = body.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let inner = body.strip_prefix("declare r record; begin for r in ( select format( '").and_then(|b| b.strip_suffix(") loop execute (r.constraint_check); end loop; end;"));
+    inner.is_some_and(|b| {
+        let proves = b.starts_with("update pg_constraint set convalidated=false where ") || b.starts_with("update pg_catalog.pg_constraint set convalidated=false where ");
+        proves && b.contains(" validate constraint ") && b.trim_end().ends_with("as constraint_check from information_schema.table_constraints where constraint_type = 'foreign key'")
+    })
 }
 
 /// Of a change's new rows, those whose key `on` it gave them: the inserted ones, and those whose old version (its `_row_id`'s, in `old`)
