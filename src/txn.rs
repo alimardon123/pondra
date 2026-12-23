@@ -397,7 +397,8 @@ pub(crate) fn switched_off(table: &str) -> bool {
 /// reads as its statements do; refused, it ends as any COMMIT refused does (its caller's).
 async fn left_unasked(app: &crate::app::App) -> Result<()> {
     let Some(id) = with_txn(|t| (t.waits.unasked && t.failed.is_none()).then(|| t.id.clone())).flatten() else { return Ok(()) };
-    for (child, parents) in crate::links::now(&app.lake, &|_, _| true, false).await? {
+    // (boxed here, so a COMMIT that owes nothing holds none of it)
+    for (child, parents) in Box::pin(crate::links::now(&app.lake, &|_, _| true, false)).await? {
         kept_found(&child, &id, crate::rules::Expected { parents, ..Default::default() })?;
     }
     Ok(())
@@ -3372,7 +3373,7 @@ pub async fn together(app: &crate::app::App) -> Result<()> {
 /// them, and before one of them that commits by itself (`apart`). Whether there was anything. An error is the commit's, and
 /// nothing of it is written: refused, or ended while it sat idle.
 pub async fn land(app: &crate::app::App) -> Result<bool> {
-    let looked = Box::pin(left_unasked(app)).await;
+    let looked = left_unasked(app).await;
     let taken = crate::temp::here().and_then(|n| n.block.as_ref()?.taken(&n.at, &n.name));
     let Some(mut t) = taken else { return Ok(false) };
     if t.state != State::Open {
@@ -6009,7 +6010,7 @@ fn loaded(c: &Changes, by: &ByKey) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>
 async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<String>, Value)> {
     let none = || Ok(("COMMIT", Some(crate::rules::txn::NONE_OPEN.into()), j!({})));
     let Some(at) = crate::temp::sessions(&app.lake) else { return none() };
-    let looked = Box::pin(left_unasked(app)).await;
+    let looked = left_unasked(app).await;
     let Some(mut t) = take(&at, s) else {
         crate::statement::durably(app, None).await?; // (as below: what came before it in its script is written)
         settled(true);
