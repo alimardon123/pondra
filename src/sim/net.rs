@@ -45,7 +45,8 @@ impl Door {
         }
     }
 
-    /// `req` answered by `router` on a task this member's kill ends (`Net::down`).
+    /// `req` answered by `router` on a task this member's kill ends (`Net::down`), as its caller going away does: hyper drops
+    /// what a closed connection asked for.
     async fn answered(&self, router: axum::Router, req: http::Request<axum::body::Body>) -> Result<axum::response::Response, tokio::task::JoinError> {
         let answered = crate::spawns::untracked(async move {
             use tower::ServiceExt;
@@ -56,8 +57,16 @@ impl Door {
             answering.retain(|a| !a.is_finished());
             answering.push(answered.abort_handle());
         }
+        let _asking = Asking(answered.abort_handle());
         answered.await
     }
+}
+
+/// A request being answered, which ends as its caller goes away (`Door::answered`).
+struct Asking(tokio::task::AbortHandle);
+
+impl Drop for Asking {
+    fn drop(&mut self) { self.0.abort(); }
 }
 
 /// A sim cluster's network.

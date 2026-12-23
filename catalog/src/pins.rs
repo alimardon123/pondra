@@ -10,9 +10,10 @@ use crate::store::Lake;
 use anyhow::Result;
 use futures::future::BoxFuture;
 
-/// The oldest and the newest version (commit time, ms) a kind's readers still read in a lake: None when none does. Files
-/// let go of since the oldest stay; objects older than the newest stay from the orphan sweep, since a reader may read one
-/// nothing lists any more (a branch's), and a kind whose readers read only what the catalog lists says 0.
+/// The oldest version (commit time, ms) a kind's readers still read in a lake, and when one last listed what was there: None
+/// when none reads. Files let go of since the oldest stay; objects from before that listing stay from the orphan sweep, since
+/// a reader may read one nothing lists any more (a branch's), and a kind whose readers read only what the catalog lists
+/// says 0.
 pub type Held = for<'a> fn(&'a Lake) -> BoxFuture<'a, Result<Option<(u64, u64)>>>;
 
 /// A kind's readers that are gone let go, before the rest are counted.

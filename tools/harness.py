@@ -1142,7 +1142,7 @@ def outside():
     folders = sorted({k.split("/")[2] for k in keys("out/by_region/")})
     checks["…a folder of files by PARTITION_BY, read back as one table"] = (folders == [f"region={g}" for g in per(sales)]
         and q("SELECT region, count(*) AS n, sum(amount) AS s FROM read_parquet('s3://ext/out/by_region/', hive_partitioning => true) GROUP BY region ORDER BY region", 1) == want)
-    names = lambda prefix: {k.rsplit("/", 1)[1].split("_")[0] for k in keys(prefix)}  # (one write's files share the first part of their names)
+    names = lambda prefix: {k.rsplit("/", 1)[1].split(".")[0].split("_")[1] for k in keys(prefix)}  # (`{the statement's tag}_{a node's write}…`: a name a node that wrote)
     checks["…written by every node at once, each its own share's files"] = len(names("out/by_region/")) == 3
     q("CREATE TABLE spread_me (id BIGINT, amount BIGINT)")
     for i in range(3):
@@ -3060,7 +3060,7 @@ def retries():
 def clients():
     """SQL writes, the Python client, the Postgres protocol, tokens, the bucket inbox and attached
     lakes, all against one small cluster."""
-    import asyncio, asyncpg, pandas as pd, polars as pl, psycopg, psycopg2, sqlalchemy as sa
+    import asyncio, asyncpg, concurrent.futures, pathlib, pandas as pd, polars as pl, psycopg, psycopg2, sqlalchemy as sa
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
     import pondra
     tokens = {"read_token": "r-tok", "write_token": "w-tok", "admin_token": "a-tok"}
@@ -3087,6 +3087,28 @@ def clients():
     checks["lookup"] = reader.lookup("users", 3)["name"] == "cy"
     feed = list(itertools.islice(reader.watch("users", after=0), 5))
     checks["change feed replay (upserts + delete)"] = len(feed) == 5 and any(r.get("_deleted") for r in feed)
+    # appends at once through one connection: from threads, from a forked process beside its parent, and a page of JavaScript
+    # promises. They shared one producer's numbers, and a batch that came after a later one was answered as one sent again.
+    admin.sql("CREATE TABLE at_once (who VARCHAR, n BIGINT)")
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda n: writer.append("at_once", [{"who": "threads", "n": n}]), range(200)))
+    twenty = lambda first: [writer.append("at_once", [{"who": "fork", "n": n}]) for n in range(first, first + 20)]
+    child = os.fork()
+    if not child:
+        try:
+            twenty(20)
+        finally:
+            os._exit(0)  # (the forked harness ends here, whatever its appends did: its rows are counted below)
+    twenty(0)
+    os.waitpid(child, 0)
+    js = "import { connect } from " + json.dumps(pathlib.Path(__file__).resolve().parent.parent.joinpath("js", "index.js").as_uri()) + "; " \
+        f"const db = await connect('http://127.0.0.1:{A.port}', {{ token: 'w-tok' }}); " \
+        "await Promise.all(Array.from({ length: 100 }, (_, n) => db.append('at_once', [{ who: 'js', n }]))); await db.close();"
+    ran = subprocess.run(["node", "--input-type=module", "-e", js], capture_output=True, text=True, timeout=60)
+    landed = {r["who"]: (r["rows"], r["each"]) for r in reader.sql("SELECT who, count(*) AS rows, count(DISTINCT n) AS each FROM at_once GROUP BY who").rows()}
+    checks["appends at once each land once (threads, a fork, promises)"] = landed == {"threads": (200, 200), "fork": (40, 40), "js": (100, 100)}
+    if not checks["appends at once each land once (threads, a fork, promises)"]:
+        print("at once:", landed, ran.stderr[-300:])
     # Postgres protocol: psycopg 3 (extended, text and binary), psycopg2, SQLAlchemy + pandas, asyncpg
     dsn = f"host=127.0.0.1 port={A.port + 10} dbname=pondra user=writer password=w-tok"
     with psycopg.connect(dsn, autocommit=True) as c:
@@ -13653,7 +13675,20 @@ def server():
     call(port, "POST", "/db/hr/sql", b"CREATE TABLE people AS SELECT 1 AS id")  # (a new database's first write: its node starts, takes the lease, writes)
     first_write = round(time.time() - t0, 1)
     missing = _raises_text(lambda: pq("nope", "SELECT 1"))
-    pq("sales", "DROP DATABASE crm")  # (kept to be undropped: its folder stays, marked, and it is out of every listing)
+    # (its clients ask on meanwhile: their next request had it led again as its node ended, and the drop was refused)
+    dropped, asking = threading.Event(), threading.Barrier(5)
+    def asks():
+        asking.wait()
+        while not dropped.is_set():
+            _raises_text(lambda: call(port, "POST", "/db/crm/sql", b"SELECT 1 AS n"))
+    askers = [threading.Thread(target=asks, daemon=True) for _ in range(4)]
+    [t.start() for t in askers]
+    asking.wait()
+    time.sleep(0.3)
+    kept = _raises_text(lambda: pq("sales", "DROP DATABASE crm"))  # (kept to be undropped: its folder stays, marked, and it is out of every listing)
+    dropped.set()
+    [t.join(30) for t in askers]
+    checks["DROP DATABASE of one its clients keep asking is answered"] = not kept or kept
     checks["CREATE DATABASE makes one, and an unknown one is said so"] = "hr" in running() and 'database "nope" does not exist' in missing
     checks["DROP DATABASE keeps crm: out of the listing, its folder kept with dropped.json, pondra.dropped says it can be undropped, and opening it is refused saying so"] = \
         "crm" not in running() and "crm/dropped.json" in lake_objects(folder, "crm/") \
@@ -17074,7 +17109,7 @@ def safety():
     here = tempfile.mkdtemp(prefix="pondra-tls-")
     ca_key, ca, key, csr, crt, ext = [os.path.join(here, n) for n in ("ca.key", "ca.pem", "node.key", "node.csr", "node.pem", "ext.cnf")]
     sh = lambda *a: subprocess.run(a, check=True, capture_output=True)
-    sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca, "-days", "2", "-subj", "/CN=pondra test authority")
+    sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca, "-days", "2", "-subj", "/CN=pondra test authority", "-addext", "keyUsage=critical,keyCertSign")
     sh("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", csr, "-subj", "/CN=pondra node")
     open(ext, "w").write("subjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth,clientAuth\n")
     sh("openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-out", crt, "-days", "2", "-extfile", ext)
@@ -18046,6 +18081,21 @@ def served():
         r = answer(port, f"SELECT count(*) AS n FROM {table}")
         return r[0]["n"] if isinstance(r, list) else r
 
+    def written(port, q):  # (a write as the clients send it: refused as never run, 57P03, or its door shut, it is sent again)
+        for again in itertools.count():
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                c.request("POST", "/sql", q.encode(), H)
+                r = c.getresponse()
+                said, code = r.read(), r.getheader("x-pondra-sqlstate")
+            except ConnectionRefusedError as e:
+                said, code, r = str(e), "57P03", None
+            if r and r.status == 200:
+                return again
+            if code != "57P03" or again == 100:
+                raise RuntimeError(f"{code}: {said[:3000]!r}")
+            time.sleep(0.2)
+
     def door_of(port, token=None):  # (the store's door, read with http.client: its listing is NDJSON)
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         c.request("GET", "/cluster/store?prefix=", b"", {"Authorization": f"Bearer {token}"} if token else {})
@@ -18127,7 +18177,8 @@ def served():
         call(pa, "GET", "/stats", headers=H)["role"] == "leader" and until(lambda: count(pb), 2000, 60) == 2000 and until(lambda: count(pc), 2000, 60) == 2000
     checks["the follower that waited started once its holder answered"] = until(lambda: bool(box), True, 30) and isinstance(box[0], Node)
     C_node = box[0] if box and isinstance(box[0], Node) else C_node
-    sqlt(pb, "INSERT INTO t VALUES (2000, 'b')")
+    # (the holder leads a new term, and a follower that hasn't followed it yet, a second at most, writes nothing in it)
+    info["a write on a follower as its holder is back was sent again"] = written(pb, "INSERT INTO t VALUES (2000, 'b')")
     checks["a write on a follower after that goes through the holder: 2,001 on every node"] = all(until(lambda p=p: count(p), 2001, 20) == 2001 for p in (pa, pb, pc))
     # A follower whose holder goes away as it opens the lake (its door answers the follower's join, then nothing: the holder
     # stopping, or starting again) waits for it, as its start does, and opens the lake once it answers again.
