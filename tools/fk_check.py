@@ -12,7 +12,8 @@ ALTER TABLE), then up to 8 rows a table in one transaction with SET CONSTRAINTS 
 INSERT (one in three with ON CONFLICT), DELETE, UPDATE, rarely TRUNCATE, DROP TABLE and CREATE it again, ADD, DROP,
 VALIDATE and ALTER CONSTRAINT, SET NOT NULL, a CHECK, a UNIQUE or a unique index added and dropped again (more of them in
 transactions, where writes of the same table come before and after), and in transactions of 1 to 6 statements (one in five
-ending in ROLLBACK) SAVEPOINT, ROLLBACK TO, RELEASE and SET CONSTRAINTS. A refusal inside a transaction is followed by ROLLBACK, or ROLLBACK TO a
+ending in ROLLBACK) SAVEPOINT, ROLLBACK TO, RELEASE, SET CONSTRAINTS, and a table's keys or all of them switched off and on
+(DISABLE and ENABLE TRIGGER ALL, session_replication_role; on again before the COMMIT, as Postgres keeps the first). A refusal inside a transaction is followed by ROLLBACK, or ROLLBACK TO a
 savepoint that is there; that statement is in the script too.
 
 Both servers get each statement over the Postgres protocol (psycopg 3), one at a time, in autocommit mode with the
@@ -41,6 +42,9 @@ Allowed, each named in the report and counted; anything else is a difference:
   at-once          the left ran a change of a table's definition in a transaction at once (its notice says so), and the
                    transaction then ended without a COMMIT, or went back to a savepoint: the left keeps the change. The
                    round ends there.
+  switched-off     the left refuses a COMMIT, or a SET CONSTRAINTS ... IMMEDIATE, with 23503 in a transaction that switched keys
+                   off, the right takes it, and holds an orphan then. (The left holding one is the difference it always is,
+                   and a refusal where the right holds none is one too.) The round ends there.
   memory, 40001    none: an out-of-memory (53200) or a serialization failure (40001) on either side is a difference,
                    a 40001 with one session being a bug.
 
@@ -146,6 +150,12 @@ def r_set(a):
     return f"SET CONSTRAINTS {names} {a['mode']}"
 
 
+def r_switch(a):
+    if a["table"] is None:
+        return f"SET LOCAL session_replication_role = {'replica' if a['off'] else 'origin'}"
+    return f"ALTER TABLE {a['table']} {'DISABLE' if a['off'] else 'ENABLE'} TRIGGER ALL"
+
+
 def r_add_rule(a):
     t, kind, what = a["table"], a["kind"], a["what"]
     return {"not_null": f"ALTER TABLE {t} ALTER COLUMN {what} SET NOT NULL",
@@ -162,7 +172,7 @@ def r_drop_rule(a):
 
 RENDER = {
     "create": r_create, "alter": r_alter, "insert": r_insert, "delete": r_delete, "update": r_update,
-    "truncate": r_truncate, "set": r_set,
+    "truncate": r_truncate, "set": r_set, "switch": r_switch,
     "begin": lambda a: "BEGIN", "commit": lambda a: "COMMIT", "rollback": lambda a: "ROLLBACK",
     "savepoint": lambda a: "SAVEPOINT s", "rollback_to": lambda a: "ROLLBACK TO s", "release": lambda a: "RELEASE s",
     "drop_constraint": lambda a: f"ALTER TABLE {a['child']} DROP CONSTRAINT {a['name']}",
@@ -193,7 +203,7 @@ class Item:
             return {a["key"]["child"], a["key"]["parent"]}
         if self.op == "truncate":
             return set(a["tables"])
-        if "table" in a:
+        if a.get("table"):
             return {a["table"]}
         if "child" in a:
             return {a["child"]}
@@ -219,18 +229,19 @@ def orphan_sql(k):
 
 class Model:
     """What the tool knows the servers hold, as far as both agreed: the tables' specs (each with the rules added to it since,
-    a kind by its name, a NOT NULL's its column), the keys by (child, name) and whether a transaction is open with its savepoints. Changes made in a transaction or after a savepoint are undone
+    a kind by its name, a NOT NULL's its column), the keys by (child, name), the tables whose keys are off (None: all of them) and
+    whether a transaction is open with its savepoints. Changes made in a transaction or after a savepoint are undone
     here as the servers undo them."""
 
     def __init__(self):
-        self.tables, self.keys = {}, {}
+        self.tables, self.keys, self.off = {}, {}, set()
         self.in_tx, self.start, self.savepoints = False, None, []
 
     def snap(self):
-        return copy.deepcopy((self.tables, self.keys))
+        return copy.deepcopy((self.tables, self.keys, self.off))
 
     def restore(self, snap):
-        self.tables, self.keys = copy.deepcopy(snap)
+        self.tables, self.keys, self.off = copy.deepcopy(snap)
 
     def apply(self, it, ok):
         """The effect of `it` once both servers agreed: ok (both succeeded) or refused (both refused)."""
@@ -240,7 +251,7 @@ class Model:
         elif op in ("commit", "rollback"):
             if self.start is not None and (op == "rollback" or not ok):
                 self.restore(self.start)
-            self.in_tx, self.start, self.savepoints = False, None, []
+            self.in_tx, self.start, self.savepoints, self.off = False, None, [], set()
         elif op == "savepoint" and ok:
             self.savepoints.append(self.snap())
         elif op == "rollback_to" and ok:
@@ -258,6 +269,8 @@ class Model:
             self.keys[(a["child"], a["name"])]["valid"] = True
         elif op == "drop_constraint" and ok:
             self.keys.pop((a["child"], a["name"]), None)
+        elif op == "switch" and ok:
+            (self.off.add if a["off"] else self.off.discard)(a["table"])
         elif op == "add_rule" and ok:
             self.tables[a["table"]].setdefault("rules", {})[a["name"]] = a["kind"]
         elif op == "drop_rule" and ok:
@@ -266,6 +279,7 @@ class Model:
                 spec["u_unique"] = False  # (the UNIQUE its CREATE TABLE wrote)
         elif op == "drop_table" and ok:
             self.tables.pop(a["table"], None)
+            self.off.discard(a["table"])
             self.keys = {n: k for n, k in self.keys.items() if a["table"] not in (k["child"], k["parent"])}
 
 
@@ -301,6 +315,8 @@ def judge(it, L, R):
         return "sqlstate"
     if L["ok"] and R.get("state") == "23503" and it.op in ("delete", "update"):
         return "late?"
+    if R["ok"] and L.get("state") == "23503" and it.op in ("commit", "set"):
+        return "switched-off?"
     if L["ok"] and R.get("state") == "55006":
         return "pending?"
     if R["ok"] and L.get("state") == "0A000" and ("has writes pending in this transaction" in L["msg"] or "this DDL runs at once, and before it" in L["msg"]):
@@ -326,7 +342,7 @@ class Round:
         self.conns, self.names, self.rnd, self.auto = conns, names, rnd, auto
         self.m, self.script = Model(), []
         self.counts, self.refused, self.rules = collections.Counter(), collections.Counter(), collections.Counter()
-        self.tx_n, self.last_refused, self.at_once = 0, False, False
+        self.tx_n, self.last_refused, self.at_once, self.switched = 0, False, False, False
 
     def do(self, it):
         """Runs `it` on both servers, judges the answers and applies the agreed effect. Returns None, "ends" (the round
@@ -337,7 +353,13 @@ class Round:
         NOTES.clear()
         L, R = [execute(c, sql) for c in self.conns]
         self.at_once = was_tx and (self.at_once or any("ran at once" in n for n in NOTES))
+        self.switched = (was_tx and self.switched) or it.op == "switch"
         verdict = judge(it, L, R)
+        if verdict == "switched-off?":
+            if self.switched and self.orphans(right=True):
+                self.rules["switched-off"] += 1
+                return "ends"
+            verdict = "outcome"
         if verdict in ("late?", "pending?"):
             if self.allowed(it, verdict, was_tx):
                 self.rules["pending" if verdict == "pending?" else "no-action-late"] += 1
@@ -407,12 +429,13 @@ class Round:
                 return diff("rows", sql, L, R)
         return None
 
-    def orphans(self):
-        """The left side's orphans under its valid keys; None when there are none."""
+    def orphans(self, right=False):
+        """The left side's orphans under its valid keys; None when there are none. `right`: the right side's, under any key, as
+        a NOT VALID one is asked of new rows too."""
         for k in sorted(self.m.keys.values(), key=lambda k: (k["child"], k["name"])):
-            if k["valid"]:
+            if k["valid"] or right:
                 sql = orphan_sql(k)
-                ans = execute(self.conns[0], sql)
+                ans = execute(self.conns[1 if right else 0], sql)
                 if not ans["ok"] or ans["rows"][0][0]:
                     return diff("orphan", sql, ans, {"ok": None})
         return None
@@ -575,14 +598,21 @@ def mk_set(rnd, m, names):
     return [Item("set", names=chosen, mode=rnd.choice(["DEFERRED", "IMMEDIATE"]))]
 
 
+def mk_switch(rnd, m, names):
+    here = [None] + [t for t in names if t in m.tables]
+    on = [t for t in here if t not in m.off]
+    off = rnd.random() < 0.7 or not m.off
+    return [Item("switch", table=rnd.choice(on if off else sorted(m.off, key=str)), off=off)] if on or not off else None
+
+
 MAKERS = {"insert": mk_insert, "upsert": mk_upsert, "delete": mk_delete, "update_rows": mk_update_rows,
           "update_key": mk_update_key, "truncate": mk_truncate, "drop_create": mk_drop_create,
           "add_key": mk_add_key, "drop_key": mk_drop_key, "validate": mk_validate,
           "alter_constraint": mk_alter_constraint, "add_rule": mk_add_rule, "drop_rule": mk_drop_rule,
-          "savepoint": mk_savepoint, "set": mk_set}
+          "savepoint": mk_savepoint, "set": mk_set, "switch": mk_switch}
 WEIGHTS = {"insert": 16, "upsert": 8, "delete": 8, "update_rows": 16, "update_key": 8, "truncate": 1,
            "drop_create": 1, "add_key": 1, "drop_key": 1, "validate": 1, "alter_constraint": 1, "add_rule": 1, "drop_rule": 1}
-IN_TX = {"savepoint": 5, "set": 4, "add_rule": 6, "drop_rule": 3}
+IN_TX = {"savepoint": 5, "set": 4, "switch": 4, "add_rule": 6, "drop_rule": 3}
 
 
 def draw(rnd, m, names, in_tx):
@@ -658,8 +688,9 @@ def build_statements(R, rnd):
                     break
             if not R.m.in_tx:
                 break
-        if R.m.in_tx:
-            v = R.step(Item("rollback" if rnd.random() < 0.2 else "commit"))
+        end = Item("rollback" if rnd.random() < 0.2 else "commit")
+        for it in [Item("switch", table=t, off=False) for t in sorted(R.m.off, key=str) if end.op == "commit"] + [end]:
+            v = R.step(it) if R.m.in_tx else None
             if v:
                 return v
     return None
@@ -688,6 +719,8 @@ def replay(conns, script, names):
     reset(conns)
     R = Round(conns, names, None, auto=False)
     for it in script:
+        if it.op == "commit" and R.m.off:
+            return None  # (an ENABLE left out: Postgres keeps a table's switch after the COMMIT, the left doesn't)
         v = R.step(it)
         if v:
             return v
