@@ -1,0 +1,15 @@
+[package]
+name = "built-once"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Clone, Debug and PartialEq of a type built once, in the type's own crate (Pondra, ADR-099)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

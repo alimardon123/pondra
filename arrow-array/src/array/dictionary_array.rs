@@ -630,6 +630,7 @@ impl<T: ArrowDictionaryKeyType> From<ArrayData> for DictionaryArray<T> {
 }
 
 impl<T: ArrowDictionaryKeyType> From<DictionaryArray<T>> for ArrayData {
+    #[inline(never)]
     fn from(array: DictionaryArray<T>) -> Self {
         let builder = array
             .keys
