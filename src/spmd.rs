@@ -1018,16 +1018,22 @@ pub async fn reads_sql(lake: &Lake, sql: &str, tree: Option<&crate::context::Par
     }
 }
 
-/// A table's (files, bytes): its inline files and its sealed manifests.
+/// A table's (files, bytes): its inline files and its sealed manifests. No fewer bytes than `ROW` a row: numbers in order pack
+/// to almost nothing (ADR-097), and a hundred million of them in 10 MB of files are no small table to read on one node, nor
+/// one for every node to read whole and join.
 fn size(meta: &TableMeta) -> (usize, u64) {
-    let sealed = meta.sealed.clone().unwrap_or_default();
-    (sealed.files as usize + meta.files.len(), sealed.bytes + meta.files.iter().map(|f| f.bytes).sum::<u64>())
+    let (sealed, (rows, bytes)) = (meta.sealed.clone().unwrap_or_default(), totals(meta));
+    (sealed.files as usize + meta.files.len(), bytes.max(rows * ROW))
 }
+
+/// The bytes a row counts for at least (`size`): a number, decoded.
+const ROW: u64 = 8;
 
 /// A table's (rows, bytes) as the catalog has them (the log tail not counted).
 fn totals(meta: &TableMeta) -> (u64, u64) {
     let sealed = meta.sealed.clone().unwrap_or_default();
-    (sealed.rows + meta.files.iter().map(|f| f.rows).sum::<u64>(), size(meta).1)
+    let of = |sealed: u64, each: fn(&DataFile) -> u64| sealed + meta.files.iter().map(each).sum::<u64>();
+    (of(sealed.rows, |f| f.rows), of(sealed.bytes, |f| f.bytes))
 }
 
 /// A table's manifests and files dealt over `n` nodes, oldest first (so a time range spreads over
