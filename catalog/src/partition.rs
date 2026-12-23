@@ -8,9 +8,14 @@ use anyhow::{anyhow, bail, ensure, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, RecordBatch, UInt32Array};
 use datafusion::arrow::compute::{cast, concat_batches, take_record_batch};
 use datafusion::arrow::datatypes::{DataType, Int32Type, Int64Type, Schema, TimeUnit};
-use datafusion::common::ScalarValue;
-use datafusion::logical_expr::Expr;
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::common::{Column, DFSchema, ScalarValue};
+use datafusion::functions::datetime::expr_fn::date_trunc;
+use datafusion::functions::unicode::expr_fn::substring;
+use datafusion::logical_expr::execution_props::ExecutionProps;
+use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::logical_expr::{lit, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::physical_expr::create_physical_expr;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use crate::text::{items, listed, unquoted};
@@ -120,24 +125,38 @@ pub fn text_of(f: &Field) -> String {
     }
 }
 
-/// A field as SQL over a table of its column of type `t`.
-fn expr(f: &Field, t: &DataType) -> String {
-    let c = format!("\"{}\"", f.column.replace('"', "\"\""));
-    match (&f.transform, t) {
+/// A field as an expression over a table of its column of type `t`: the operation each transform names, over the column.
+fn expr(f: &Field, t: &DataType) -> Result<Expr> {
+    let c = Expr::Column(Column::new_unqualified(&f.column)); // (not `col`: that parses dots and lowers case)
+    Ok(match (&f.transform, t) {
         (Transform::Identity, _) => c,
-        (Transform::Time(unit), _) => format!("date_trunc('{unit}', {c})"),
-        (Transform::Bucket(n), _) => format!("pondra_bucket({n}, {c})"),
-        (Transform::Truncate(w), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => format!("substr({c}, 1, {w})"),
+        (Transform::Time(unit), _) => date_trunc(lit(*unit), c),
+        (Transform::Bucket(n), _) => bucket(*n, c),
+        (Transform::Truncate(w), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => substring(c, lit(1i64), lit(*w as i64)),
         (Transform::Truncate(w), DataType::Decimal128(p, s)) => {
-            // (Iceberg's width is of the unscaled value: 50 at two places is 0.50)
-            let s = (*s).max(0) as u32;
-            let (whole, part) = (*w as u128 / 10u128.pow(s), *w as u128 % 10u128.pow(s));
-            let w = if s == 0 { format!("{whole}") } else { format!("{whole}.{part:0width$}", width = s as usize) };
-            let w = format!("CAST('{w}' AS DECIMAL({p}, {s}))");
-            format!("({c} - ((({c} % {w}) + {w}) % {w}))")
+            // (Iceberg's width is of the unscaled value: 50 at two places is 0.50; a negative scale is taken as none)
+            truncate(c, width_at(*w, *p, (*s).max(0))?)
         }
-        (Transform::Truncate(w), _) => format!("({c} - ((({c} % {w}) + {w}) % {w}))"),
-    }
+        (Transform::Truncate(w), _) => truncate(c, lit(*w as i64)),
+    })
+}
+
+/// `pondra_bucket(n, c)`: Iceberg's bucket of `c`, with `n` an Int64 literal (what the SQL text's `16` planned as).
+fn bucket(n: u32, c: Expr) -> Expr {
+    ScalarUDF::new_from_impl(Bucket { signature: Signature::any(2, Volatility::Immutable) }).call(vec![lit(n as i64), c])
+}
+
+/// `c` less its remainder by `w`, with the remainder taken non-negative so a negative value rounds down.
+fn truncate(c: Expr, w: Expr) -> Expr {
+    let remainder = ((c.clone() % w.clone()) + w.clone()) % w;
+    c - remainder
+}
+
+/// A width as a literal of a decimal column's type (precision `p`, scale `s`). The width is the unscaled value, so it has
+/// to fit `p` digits: a wider one was an error of the CAST the SQL text made.
+fn width_at(w: u32, p: u8, s: i8) -> Result<Expr> {
+    ensure!((w as i128) < 10i128.pow(p as u32), "truncate({w}) is wider than DECIMAL({p}, {s})");
+    Ok(Expr::Literal(ScalarValue::Decimal128(Some(w as i128), p, s), None))
 }
 
 /// A file's part: its fields' values as text, several joined by `/` with `%` and `/` escaped.
@@ -161,30 +180,39 @@ pub async fn split(spec: &str, batches: Vec<RecordBatch>) -> Result<Vec<(String,
     let Some(first) = batches.first() else { return Ok(vec![]) };
     let spec = Spec::parse(spec)?;
     let all = concat_batches(&first.schema(), &batches)?;
-    let ctx = datafusion::prelude::SessionContext::new();
-    ctx.register_udf(ScalarUDF::new_from_impl(Bucket { signature: Signature::any(2, Volatility::Immutable) }));
-    ctx.register_batch("t", all.clone())?;
-    let exprs = spec.fields.iter().map(|f| Ok(expr(f, all.schema().field_with_name(&f.column)?.data_type()))).collect::<Result<Vec<_>>>()?;
-    let values = ctx.sql(&format!("SELECT {} FROM t", exprs.join(", "))).await?.collect().await?;
+    group(&spec, &all, &field_values(&spec, &all)?)
+}
+
+/// Each field's value over `all`, one array of its rows. The expression is coerced to its columns' types as a planned
+/// query coerces it, then evaluated on the batch: no SQL, and no session.
+fn field_values(spec: &Spec, all: &RecordBatch) -> Result<Vec<ArrayRef>> {
+    let df = DFSchema::try_from(all.schema().as_ref().clone())?;
+    let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(Arc::new(df.clone())).build());
+    spec.fields.iter().map(|f: &Field| -> Result<ArrayRef> {
+        let t = all.schema().field_with_name(&f.column)?.data_type().clone();
+        let e = simplifier.coerce(expr(f, &t)?, &df)?;
+        let physical = create_physical_expr(&e, &df, &ExecutionProps::new(), &Default::default())?;
+        Ok(physical.evaluate(all)?.into_array(all.num_rows())?)
+    }).collect()
+}
+
+/// `all`'s rows in groups by their parts, each field's value (`values`, one array per field) as its text.
+fn group(spec: &Spec, all: &RecordBatch, values: &[ArrayRef]) -> Result<Vec<(String, Vec<RecordBatch>)>> {
     // (a value whose storage isn't its text, an INET's bytes, is its part as its type shows it: `column_types::show_of`)
     let shows: Vec<_> = spec.fields.iter().map(|f| match f.transform {
         Transform::Identity => all.schema().field_with_name(&f.column).ok().and_then(crate::column_types::show_of),
         _ => None,
     }).collect();
+    let texts = values.iter().zip(&shows).map(|(c, show)| match show {
+        Some(show) => show(c),
+        None => Ok(cast(c, &DataType::Utf8)?),
+    }).collect::<Result<Vec<_>>>()?;
     let mut groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-    let mut i = 0u32;
-    for b in &values {
-        let texts = b.columns().iter().zip(&shows).map(|(c, show)| match show {
-            Some(show) => show(c),
-            None => Ok(cast(c, &DataType::Utf8)?),
-        }).collect::<Result<Vec<_>>>()?;
-        for row in 0..b.num_rows() {
-            let each: Vec<&str> = texts.iter().map(|t| { let t = t.as_string::<i32>(); if t.is_null(row) { "null" } else { t.value(row) } }).collect();
-            groups.entry(part(&each)).or_default().push(i);
-            i += 1;
-        }
+    for row in 0..all.num_rows() {
+        let each: Vec<&str> = texts.iter().map(|t| { let t = t.as_string::<i32>(); if t.is_null(row) { "null" } else { t.value(row) } }).collect();
+        groups.entry(part(&each)).or_default().push(row as u32);
     }
-    groups.into_iter().map(|(p, rows)| Ok((p, vec![take_record_batch(&all, &UInt32Array::from(rows))?]))).collect()
+    groups.into_iter().map(|(p, rows)| Ok((p, vec![take_record_batch(all, &UInt32Array::from(rows))?]))).collect()
 }
 
 /// Which parts a scan with `filters` may read, as a test of a file's part. A bucket field whose column the filters pin
@@ -370,4 +398,101 @@ mod tests {
         }
     }
 
+    /// Today's SQL text of a field over a table of its column of type `t`: the old way, kept here to compare against.
+    fn expr_sql(f: &Field, t: &DataType) -> String {
+        let c = format!("\"{}\"", f.column.replace('"', "\"\""));
+        match (&f.transform, t) {
+            (Transform::Identity, _) => c,
+            (Transform::Time(unit), _) => format!("date_trunc('{unit}', {c})"),
+            (Transform::Bucket(n), _) => format!("pondra_bucket({n}, {c})"),
+            (Transform::Truncate(w), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => format!("substr({c}, 1, {w})"),
+            (Transform::Truncate(w), DataType::Decimal128(p, s)) => {
+                let s = (*s).max(0) as u32;
+                let (whole, part) = (*w as u128 / 10u128.pow(s), *w as u128 % 10u128.pow(s));
+                let w = if s == 0 { format!("{whole}") } else { format!("{whole}.{part:0width$}", width = s as usize) };
+                let w = format!("CAST('{w}' AS DECIMAL({p}, {s}))");
+                format!("({c} - ((({c} % {w}) + {w}) % {w}))")
+            }
+            (Transform::Truncate(w), _) => format!("({c} - ((({c} % {w}) + {w}) % {w}))"),
+        }
+    }
+
+    /// `spec`'s field values over `all` the old way: the SQL text planned and run in a session of its own.
+    async fn by_sql(spec: &Spec, all: &RecordBatch) -> Result<Vec<ArrayRef>> {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.register_udf(ScalarUDF::new_from_impl(Bucket { signature: Signature::any(2, Volatility::Immutable) }));
+        ctx.register_batch("t", all.clone())?;
+        let exprs = spec.fields.iter().map(|f| Ok(expr_sql(f, all.schema().field_with_name(&f.column)?.data_type()))).collect::<Result<Vec<_>>>()?;
+        let batches = ctx.sql(&format!("SELECT {} FROM t", exprs.join(", "))).await?.collect().await?;
+        (0..spec.fields.len()).map(|i| -> Result<ArrayRef> {
+            let cols: Vec<&dyn Array> = batches.iter().map(|b| b.column(i).as_ref()).collect();
+            Ok(datafusion::arrow::compute::concat(&cols)?)
+        }).collect()
+    }
+
+    /// A few values of column type `t`: a null, and negatives where the type takes them.
+    fn sample(t: &DataType) -> ArrayRef {
+        use datafusion::arrow::array::{BinaryArray, Date32Array, Date64Array, Decimal128Array, StringArray, Time64MicrosecondArray, TimestampMicrosecondArray};
+        let ints = vec![Some(-1i64), Some(0), Some(34), None, Some(100)];
+        let texts = vec![Some("ab/c"), Some("a%d"), Some(""), None, Some("héllo")];
+        let micros = vec![Some(1_709_251_199_123_456i64), Some(-1_000_001), Some(0), None, Some(-2_208_988_800_000_000)];
+        match t {
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => cast(&Int64Array::from(ints), t).unwrap(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => cast(&StringArray::from(texts), t).unwrap(),
+            DataType::Date32 => Arc::new(Date32Array::from(vec![Some(19_782), Some(-1), Some(0), None, Some(-25_567)])),
+            DataType::Date64 => Arc::new(Date64Array::from(vec![Some(1_709_164_800_000), Some(-86_400_000), Some(0), None, Some(-2_208_988_800_000)])),
+            DataType::Timestamp(_, tz) => cast(&TimestampMicrosecondArray::from(micros).with_timezone_opt(tz.clone()), t).unwrap(),
+            DataType::Decimal128(p, s) => Arc::new(Decimal128Array::from(vec![Some(-1234i128), Some(50), Some(0), None, Some(99_999)]).with_precision_and_scale(*p, *s).unwrap()),
+            DataType::Time64(_) => Arc::new(Time64MicrosecondArray::from(vec![Some(0i64), Some(45_296_000_000), Some(86_399_999_999), None, Some(1)])),
+            DataType::Binary => Arc::new(BinaryArray::from_opt_vec(vec![Some(&b"ab/c"[..]), None, Some(&[0u8, 255, 128][..]), Some(&b""[..]), Some(&b"x"[..])])),
+            t => panic!("no sample of {t:?}"),
+        }
+    }
+
+    /// The types the brief names, each with every transform `Spec::check` lets it take (widths 1, 7, 50; buckets 1, 16):
+    /// the parts and their rows from `split` equal the old way's, and so do the values' types and their values.
+    #[tokio::test]
+    async fn a_part_is_what_the_sql_named() {
+        use datafusion::arrow::datatypes::{Field as ArrowField, Schema, TimeUnit};
+        let utc: Option<std::sync::Arc<str>> = Some("UTC".into());
+        let tokyo: Option<std::sync::Arc<str>> = Some("Asia/Tokyo".into());
+        let types = [
+            DataType::Int8, DataType::Int16, DataType::Int32, DataType::Int64, DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View,
+            DataType::Date32, DataType::Date64,
+            DataType::Timestamp(TimeUnit::Second, None), DataType::Timestamp(TimeUnit::Millisecond, None),
+            DataType::Timestamp(TimeUnit::Microsecond, None), DataType::Timestamp(TimeUnit::Nanosecond, None),
+            DataType::Timestamp(TimeUnit::Microsecond, utc), DataType::Timestamp(TimeUnit::Microsecond, tokyo),
+            DataType::Decimal128(10, 2), DataType::Decimal128(38, 0), DataType::Decimal128(5, 3),
+            DataType::Time64(TimeUnit::Microsecond), DataType::Binary,
+        ];
+        let candidates = [
+            Transform::Identity, Transform::Time("year"), Transform::Time("month"), Transform::Time("day"), Transform::Time("hour"),
+            Transform::Bucket(1), Transform::Bucket(16), Transform::Truncate(1), Transform::Truncate(7), Transform::Truncate(50),
+        ];
+        for t in types {
+            let name = format!("{t:?}");
+            let all = RecordBatch::try_new(Arc::new(Schema::new(vec![ArrowField::new("c", t.clone(), true)])), vec![sample(&t)]).unwrap();
+            for transform in candidates.iter().cloned() {
+                let spec = Spec { fields: vec![Field { transform, column: "c".into() }] };
+                if spec.check(&[("c".into(), name.clone())]).is_err() {
+                    continue;
+                }
+                let text = text_of(&spec.fields[0]);
+                let new = split(&text, vec![all.clone()]).await;
+                let old = by_sql(&spec, &all).await.and_then(|v| group(&spec, &all, &v));
+                match (new, old) {
+                    (Ok(new), Ok(old)) => {
+                        assert_eq!(new, old, "{text} over {name}");
+                        assert_eq!(new.iter().map(|(_, b)| b[0].num_rows()).sum::<usize>(), 5, "{text} over {name}: every row");
+                        let (nv, ov) = (field_values(&spec, &all).unwrap(), by_sql(&spec, &all).await.unwrap());
+                        assert_eq!(nv[0].data_type(), ov[0].data_type(), "{text} over {name}: the value's type");
+                        let scalars = |a: &ArrayRef| (0..a.len()).map(|r| ScalarValue::try_from_array(a, r).unwrap()).collect::<Vec<_>>();
+                        assert_eq!(scalars(&nv[0]), scalars(&ov[0]), "{text} over {name}: the values");
+                    }
+                    (Err(_), Err(_)) => {} // (both refuse)
+                    (new, old) => panic!("{text} over {name}: new {:?}, old {:?}", new.map(|_| ()), old.map(|_| ())),
+                }
+            }
+        }
+    }
 }
