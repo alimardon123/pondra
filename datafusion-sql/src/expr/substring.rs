@@ -14,15 +14,16 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
-use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use crate::planner::{PlannerContext, SqlToRel};
 use datafusion_common::{DFSchema, Result, ScalarValue};
 use datafusion_common::{not_impl_err, plan_err};
 use datafusion_expr::{Expr, planner::PlannerResult};
 
 use sqlparser::ast::Expr as SQLExpr;
 
-impl<S: ContextProvider> SqlToRel<'_, S> {
+impl SqlToRel<'_> {
     pub(super) fn sql_substring_to_expr(
         &self,
         expr: Box<SQLExpr>,

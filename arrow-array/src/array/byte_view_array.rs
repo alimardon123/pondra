@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use crate::array::print_long_array;
 use crate::builder::{ArrayBuilder, GenericByteViewBuilder};
@@ -867,6 +868,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
 }
 
 impl<T: ByteViewType + ?Sized> Debug for GenericByteViewArray<T> {
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}ViewArray\n[\n", T::PREFIX)?;
         print_long_array(self, f, |array, index, f| {
@@ -894,6 +896,7 @@ unsafe impl<T: ByteViewType + ?Sized> Array for GenericByteViewArray<T> {
         &self.data_type
     }
 
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn slice(&self, offset: usize, length: usize) -> ArrayRef {
         Arc::new(self.slice(offset, length))
     }
@@ -988,6 +991,7 @@ impl<'a, T: ByteViewType + ?Sized> IntoIterator for &'a GenericByteViewArray<T> 
 }
 
 impl<T: ByteViewType + ?Sized> From<ArrayData> for GenericByteViewArray<T> {
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn from(data: ArrayData) -> Self {
         let (data_type, len, nulls, offset, buffers, _child_data) = data.into_parts();
         assert_eq!(
