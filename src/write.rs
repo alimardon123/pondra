@@ -1833,12 +1833,17 @@ fn alter_spec<'a>(lake: &'a Lake, table: &'a str, stmt: &'a Stmt) -> futures::fu
     Box::pin(alter_spec_body(lake, table, stmt))
 }
 
+/// A table's definition as `create_table` takes it: what an ALTER starts from, whatever its rows are.
+fn spec_of(m: &TableMeta) -> Value {
+    let ttl = m.ttl.as_ref().map(|(c, s)| format!("{c}:{s}"));
+    j!({"columns": m.to_columns(), "key": m.key, "merge": m.merge, "publish": m.publish, "cluster_by": m.cluster, "ttl": ttl, "partition_by": m.partition, "order_by": m.order, "not_null": crate::objects::not_null_columns(m), "defaults": crate::objects::column_defaults(m), "properties": m.properties, "checks": m.checks, "retention": m.retention_secs.map(|s| format!("{s} seconds")), "file_format": (!m.file_format.is_empty()).then_some(&m.file_format)})
+}
+
 /// `alter_spec`'s body, as its box polls it.
 async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<String>> {
     let table = table.to_string();
     let m: TableMeta = (*lake.table_meta(&table).await?).clone().logical(); // (as SQL names it)
-    let ttl = m.ttl.as_ref().map(|(c, s)| format!("{c}:{s}"));
-    let mut spec = j!({"columns": m.to_columns(), "key": m.key, "merge": m.merge, "publish": m.publish, "cluster_by": m.cluster, "ttl": ttl, "partition_by": m.partition, "order_by": m.order, "not_null": crate::objects::not_null_columns(&m), "defaults": crate::objects::column_defaults(&m), "properties": m.properties, "checks": m.checks, "retention": m.retention_secs.map(|s| format!("{s} seconds")), "file_format": (!m.file_format.is_empty()).then_some(&m.file_format)});
+    let mut spec = spec_of(&m);
     match stmt {
         Stmt::AddColumn(_, column, sql_type, if_not_exists, place) => {
             if m.columns().any(|(c, _)| c == column) {
@@ -5259,8 +5264,8 @@ async fn through_bucket_one(lake: &Arc<Lake>, stmt: Stmt, statement_job: &str, f
 enum Mark {
     /// A key that is there once the request is in.
     Key(String),
-    /// A change of an entry that was there before (ADD COLUMN, SET (…)): the catalog past the commit our view was at.
-    Past(u64),
+    /// A table that was there before (ADD COLUMN, SET (…)), by its entry's key: defined another way than it was.
+    Changed(String, Value),
 }
 
 /// The mark `req`, about to be sent to `lake`'s leader, leaves: the job's files, the flush's or change's `sql:{job}`, the table
@@ -5270,7 +5275,7 @@ async fn request_mark(lake: &Lake, req: &Request, job: &str) -> Option<Mark> {
         Request::Files(f) => producer_key(&format!("job:{}", f.job)),
         Request::Flush(_) | Request::Change(..) => producer_key(&format!("sql:{job}")),
         Request::Table(name, _) => match lake.cat.meta(&table_key(name)).await {
-            Ok(Some(_)) => return lake.cat.view_now().await.ok().map(Mark::Past),
+            Ok(Some(m)) => return Some(Mark::Changed(table_key(name), spec_of(&m))),
             _ => table_key(name),
         },
         Request::Ddl(d, job, _) => producer_key(&once_mark(job.as_deref(), d)?),
@@ -5279,13 +5284,17 @@ async fn request_mark(lake: &Lake, req: &Request, job: &str) -> Option<Mark> {
     Some(Mark::Key(key))
 }
 
-/// `seen_there`, for the mark of a request that is in. (A changed entry is waited for a second at most: a change to what it was
-/// already commits nothing.)
+/// `seen_there`, for the mark of a request that is in. (A changed table is waited for a second at most: a change to what it was
+/// already leaves it as it was.)
 async fn seen_mark(lake: &Lake, mark: Option<Mark>) {
     match mark {
         Some(Mark::Key(key)) => seen_from(lake, &key, 0).await,
-        Some(Mark::Past(c)) => {
-            holds(lake, c + 1, std::time::Duration::from_secs(1)).await;
+        Some(Mark::Changed(key, was)) => {
+            let deadline = crate::clock::Instant::now() + std::time::Duration::from_secs(1);
+            while lake.cat.meta(&key).await.is_ok_and(|m| m.is_some_and(|m| spec_of(&m) == was)) && crate::clock::Instant::now() < deadline {
+                let _ = lake.cat.look().await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
             let _ = lake.refresh().await;
         }
         None => {}
