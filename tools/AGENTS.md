@@ -8,7 +8,7 @@ tools/    harness.py, cluster.py (tests), open_check.py (Delta + Iceberg readers
           newuser_bench.py (first reads, new nodes), demo_lake.py (one of everything + the tree),
           serve_bench.py + loadgen.go (serving), bench/tpch.py (TPC-H vs DuckDB and Spark),
           sizes.py, sim_r2.py (local S3 with R2 latency), udf_server.py (a function of your own,
-          in Python, over Arrow Flight), bench/singlenode.py (TPC-H and ClickBench vs DuckDB, Polars, Daft, Bodo; bench/clickbench_ties.py: its answers that differ are ties),
+          in Python, over Arrow Flight), bench/singlenode.py (TPC-H and ClickBench vs DuckDB, Polars, Daft, Bodo), answers.py (an answer against DuckDB's: the same, a proven tie or rounding, or wrong),
           metadata_bench.py (a table with a million files), plan_bench.py (Iceberg scan plans of 100,000 files), flight_bench.py (Arrow Flight),
           shuffle_spill.py (a shuffle bigger than memory, and one that loses a node),
           join_order.py (the same queries written badly: same answers, no slower),

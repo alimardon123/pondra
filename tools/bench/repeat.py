@@ -24,7 +24,7 @@ ap.add_argument("--runs", type=int, default=20)
 ap.add_argument("--hot", action="store_true")
 ap.add_argument("--port", type=int, default=8150)
 A = singlenode.A = ap.parse_args()
-A.hot_gb, A.flag = 3, []
+A.hot_gb, A.flag, A.suite = 3, [], "tpch"
 
 sql = queries(A.queries)[A.query]
 con = duckdb.connect()
@@ -42,7 +42,7 @@ for run in range(A.runs):
     answers.append([tuple(r.values()) for r in rows])
 node.kill()
 shutil.rmtree(lake, ignore_errors=True)
-wrong = sum(not singlenode.same(a, want) for a in answers)
+wrong = sum(not singlenode.answers.same(a, want) for a in answers)
 print(json.dumps({"query": A.query, "runs": A.runs, "hot": A.hot, "wrong": wrong, "rows": len(want),
                   "best_s": round(min(times), 3), "ok": wrong == 0}))
 sys.exit(0 if wrong == 0 else 1)

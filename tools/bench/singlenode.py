@@ -28,8 +28,11 @@ DECIMAL alike) and 122,880-row row groups. Two ways to run, compared like with l
   node's own budget, half of RAM: ClickBench's 10 million rows take 7.3 GB decoded, which a third of RAM,
   the budget before 11-01, didn't hold on a 15 GB machine; `--hot-gb` sets another). Neither load is in the times.
 
-Each query runs `--runs` times: the best time is "hot", the first "first". Answers are checked
-against DuckDB's (row count, and every value; numbers to a relative 1e-6).
+Each query runs `--runs` times: the best time is "hot", the first "first". Each answer is held
+against DuckDB's (`tools/answers.py`): the same, a tie at a LIMIT proven to be another right choice,
+Postgres's where the two databases read a query differently (`AS_POSTGRES`), or wrong. A wrong or
+failed query of Pondra's ends the run with exit code 1, once the results are written. Without `duckdb`
+among the engines no answer is checked.
 
 ClickHouse is `clickhouse local` (`--clickhouse`, the one binary), a process per query running
 it `--runs` times; its times are its own (`--time`), so starting the process isn't in them. It
@@ -38,16 +41,22 @@ names are case-sensitive), inferred columns not nullable (none holds a NULL) and
 `join_use_nulls` (SQL's outer joins). Its answers that differ are its own: `0.06 - 0.01` is a
 float, not a decimal (TPC-H q6), a sum of doubles depends on its order (q15's `= max(…)` finds
 no row now and then), `length` counts bytes (ClickBench q28, q29) and `avg` of a BIGINT wraps
-(q4); the rest are ties at a LIMIT, as DuckDB's tables' are (`clickbench_ties.py`).
+(q4); the rest are ties at a LIMIT, as DuckDB's tables' are.
 
 The queries are each project's own: SQL (DataFusion's q1-q22, the same text) for Pondra,
 DuckDB and ClickHouse (ClickBench's 43 are ClickHouse's own `clickhouse-parquet` text too); pola-rs/tpch for Polars (its in-memory and streaming engines, whichever is faster); Daft's
 benchmarking/tpch (SQL, q21 in DataFrames); Bodo's benchmarks/tpch (bodo.pandas DataFrames).
 `--repos` holds those three repositories (git clone; see ensure_repos).
 """
-import argparse, json, os, shutil, subprocess, sys, tempfile, threading, time
+import argparse, collections, json, os, shutil, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+import answers
+
+# ClickBench's q29 for DuckDB to read as Postgres (and so Pondra) does: `.` takes a line's end too. In the first 10
+# million rows 266 have one in their Referer.
+AS_POSTGRES = {("clickbench", 29): ("'^https", "'(?s)^https")}
 TABLES = ["region", "nation", "supplier", "customer", "part", "partsupp", "orders", "lineitem"]
 A = None
 tables = lambda: ["hits"] if A.suite == "clickbench" else TABLES
@@ -113,15 +122,11 @@ def ensure_repos(repos, engines=("polars", "daft", "bodo")):
 # ---------------------------------------------------------------- one engine, in its own process
 
 RUNNER = r'''
-import json, os, sys, time, datetime, decimal
+import json, os, sys, time
 engine, data, sf, runs, repos, queries, T = sys.argv[1], sys.argv[2], float(sys.argv[3]), int(sys.argv[4]), sys.argv[5], json.loads(sys.argv[6]), json.loads(sys.argv[7])
 path = lambda t: os.path.join(data, t + ".parquet")
-
-def cell(v):
-    if isinstance(v, (datetime.date, datetime.datetime)): return str(v)[:10]
-    if isinstance(v, decimal.Decimal): return float(v)
-    if hasattr(v, "item"): return v.item()
-    return v
+sys.path.insert(0, sys.argv[8])
+from answers import cell
 
 def rows_of(table):  # a pyarrow Table -> rows of plain values
     return [[cell(v) for v in r.values()] for r in table.to_pylist()]
@@ -243,30 +248,12 @@ elif engine == "bodo":
 '''
 
 
-def same(a, b):
-    """Rows equal as multisets: numbers to a relative 1e-6, the rest exactly."""
-    if len(a) != len(b):
-        return False
-    def key(r):
-        return [round(v, 2) if isinstance(v, float) else v for v in r]
-    for x, y in zip(sorted(a, key=lambda r: json.dumps(key(r), default=str)), sorted(b, key=lambda r: json.dumps(key(r), default=str))):
-        if len(x) != len(y):
-            return False
-        for u, v in zip(x, y):
-            if isinstance(u, (int, float)) and isinstance(v, (int, float)):
-                if abs(u - v) > 1e-6 * max(1, abs(u), abs(v)) + 0.01:
-                    return False
-            elif str(u).strip() != str(v).strip():
-                return False
-    return True
-
-
 def run_engine(engine, python, qs_left, env):
     """Run the queries in one process; a query that kills it (out of memory, a crash) is recorded
     and the rest go on in a new process."""
     out, left = {}, list(qs_left)
     while left:
-        cmd = [python, "-c", RUNNER, engine, A.data, str(A.sf), str(A.runs), A.repos, json.dumps(left), json.dumps(tables())]
+        cmd = [python, "-c", RUNNER, engine, A.data, str(A.sf), str(A.runs), A.repos, json.dumps(left), json.dumps(tables()), os.path.dirname(HERE)]
         if engine == "bodo":  # (Bodo spawns its MPI workers; here that needs a process manager to start from)
             cmd = [os.path.join(os.path.dirname(python), "mpiexec"), "-n", "1"] + cmd
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
@@ -296,6 +283,15 @@ def run_engine(engine, python, qs_left, env):
             print(f"  {engine:17} q{left[0]:<2} FAILED: {out[left[0]]['error'][:120]}", flush=True)
             left = left[1:]
     return out
+
+
+def duckdb_views():
+    """DuckDB over the files, to hold the answers against."""
+    import duckdb
+    con = duckdb.connect()
+    for t in tables():
+        con.execute(f"CREATE VIEW {t} AS SELECT * FROM read_parquet('{os.path.join(A.data, t)}.parquet')")
+    return con
 
 
 def pondra_lake():
@@ -361,8 +357,8 @@ def run():
             node.kill()
     if lake:
         subprocess.run(["rm", "-rf", lake])
-    ref = results.get("duckdb", {})
-    table = {}
+    table, told = {}, sql_queries(A.queries)
+    con = duckdb_views() if "duckdb" in engines else None
     for engine, rs in results.items():
         row = {}
         for q in qs:
@@ -370,11 +366,13 @@ def run():
             if "times" not in r:
                 row[q] = {"error": r.get("error", "not run")}
                 continue
-            ok = q not in ref or "rows" not in ref[q] or same(r["rows"], ref[q]["rows"])
-            row[q] = {"hot": round(min(r["times"]), 3), "first": round(r["times"][0], 3), "times": [round(t, 3) for t in r["times"]], "same_as_duckdb": ok}
+            word, why = ("same", "") if engine == "duckdb" else ("unchecked", "")
+            if con and engine != "duckdb":
+                word, why = answers.verdict(con, told[q], r["rows"], postgres=told[q].replace(*AS_POSTGRES[A.suite, q]) if (A.suite, q) in AS_POSTGRES else None)
+            row[q] = {"hot": round(min(r["times"]), 3), "first": round(r["times"][0], 3), "times": [round(t, 3) for t in r["times"]], "answer": word, "same_as_duckdb": word in answers.RIGHT, **({"why": why} if why else {})}
         good = [v for v in row.values() if "hot" in v]
         row["total_hot"] = round(sum(v["hot"] for v in good), 2) if len(good) == len(qs) else None
-        row["answers_match"] = sum(1 for v in good if v["same_as_duckdb"])
+        row["answers_match"] = sum(1 for v in good if v["same_as_duckdb"])  # (a proven tie is right too)
         table[engine] = row
     out = {"suite": A.suite, "data": A.data, "sf": A.sf, "cores": os.cpu_count(), "runs": A.runs, "info": info, "results": table}
     json.dump(out, open(A.out, "w"), indent=1)
@@ -383,10 +381,18 @@ def run():
         cells = []
         for e in table:
             v = table[e][q]
-            cells.append(f"{v['hot']:>11.3f}{'' if v['same_as_duckdb'] else '!'}" if "hot" in v else f"{'FAIL':>12}")
+            cells.append(f"{v['hot']:>11.3f}{ {'same': ' ', 'unchecked': ' ', 'wrong': '!'}.get(v['answer'], '~')}" if "hot" in v else f"{'FAIL':>12}")
         print(f"q{q:<5}" + "".join(cells))
     print(f"{'total':6}" + "".join(f"{(table[e]['total_hot'] or float('nan')):>12.2f}" for e in table))
     print(json.dumps(info))
+    bad = False
+    for e in table if con else ():
+        by = collections.defaultdict(list)
+        [by[table[e][q].get("answer", "failed")].append(q) for q in qs]
+        print(f"{e}: {len(by['same'])} of {len(qs)} answers are DuckDB's" + "".join(f", {len(some)} {word} ({', '.join(f'q{q}' for q in some)})" for word, some in by.items() if word != "same" and some))
+        [print(f"  q{q}: {table[e][q].get('why') or table[e][q].get('error')}") for q in (*by["wrong"], *by["failed"])]
+        bad |= e.startswith("pondra") and bool(by["wrong"] or by["failed"])
+    sys.exit(1 if bad else 0)
 
 
 if __name__ == "__main__":
