@@ -360,11 +360,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `a_one_off_writer_that_slept_through_others_writes_its_row_once`, `one_off_writers_whose_clocks_are_apart_write_beside_each_other`, `one_off_writes_leave_a_snapshot_now_and_then`,
    `eight_one_off_writers_at_once_each_land_once`, `a_program_of_one_statement_puts_all_it_wrote_in_one_file_of_the_log`, `two_commits_over_a_taken_number_leave_nothing`, `a_bucket_keeps_a_wal_file_a_minute_at_least`,
    `what_is_asked_after_the_look_is_asked_after_both_listings`, `a_first_file_long_after_the_look_goes_out_only_where_nobody_led_since`, `a_leader_that_slept_before_its_first_file_doesnt_take_a_deleted_files_number`.
-570. **A node that reads a lake by the bucket alone holds its catalog in memory and follows the log** (`slate::log_reader`, ADR-106): a `--reader` with nobody to stream from, any node with that lake attached. A look is one GET of
-   the log's next file. "Not there" is proof of nothing new for 30 s after a listing was sent (`log_reader::FRESH`), as the collector leaves a bucket's log files a minute; both come from `slate::LOG_KEPT`, never made
-   shorter while a lake has such readers. Past it the look lists from the last file it read, which must be there with the same ETag, and the numbers must run on from it; anything else and the state is read again from the
-   snapshot, or from the store's files. `Kv::ahead` is a look now, not a wait for the poll. A snapshot over 16 MB, or a store over 64 MB, is read by SlateDB's reader as before.
-   Tests: `a_reader_node_opens_a_lake_nobody_leads_in_few_requests`, `an_attached_lake_asks_little_while_idle`, and the tests of `log_reader.rs`.
 568. **A node that finds its lake left whole and led by nobody answers before it leads** (`cluster::join` with `late`, `node/late.rs`, `Unled`, ADR-105). It claims its term when something needs a leader, at the second file it writes, once its reads have waited 0.2 s
    for their look alone, or after 5 s; at once where it has a door for others. Until it rules the lake (`Unled::rule`) it has no term: `Cluster::leader()` is the term that was left, it marks nothing alive, runs no loop of a leader's and answers nothing
    under `/cluster/`. A read is current only if the log's next file isn't there (`Unled::current`) and the look is young: otherwise the node starts again in place, and claims as it starts (`Options::late` is for a node's first start alone).
@@ -373,3 +368,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    Tests: `a_program_that_opens_a_lake_and_reads_takes_no_term`, `a_program_that_writes_one_row_takes_no_term_and_leads_at_its_second`, `a_program_leads_after_five_seconds_and_what_needs_a_leader_leads_first`,
    `a_program_that_reads_after_others_wrote_reads_their_rows`, `a_program_that_slept_reads_what_others_wrote_and_folded`, `three_nodes_that_start_at_once_over_a_lake_left_whole_each_write_once`,
    `a_program_that_ends_while_another_leads_leaves_that_ones_term`.
+570. **A node that reads a lake by the bucket alone holds its catalog in memory and follows the log** (`slate::log_reader`, ADR-106): a `--reader` with nobody to stream from, any node with that lake attached. A look is one GET of
+   the log's next file. "Not there" is proof of nothing new for 30 s after a listing was sent (`log_reader::FRESH`), as the collector leaves a bucket's log files a minute; both come from `slate::LOG_KEPT`, never made
+   shorter while a lake has such readers. Past it the look lists from the last file it read, which must be there with the same ETag, and the numbers must run on from it; anything else and the state is read again from the
+   snapshot, or from the store's files. `Kv::ahead` is a look now, not a wait for the poll. A snapshot over 16 MB, or a store over 64 MB, is read by SlateDB's reader as before.
+   Tests: `a_reader_node_opens_a_lake_nobody_leads_in_few_requests`, `an_attached_lake_asks_little_while_idle`, and the tests of `log_reader.rs`.
