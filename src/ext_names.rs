@@ -93,7 +93,7 @@ pub fn table(t: &TableFactor, formats: &[FormatAdded]) -> Result<Option<String>>
     }
     let known: Vec<&str> = match (format, added) {
         ("csv", _) => [CSV_OPTIONS, LISTING_OPTIONS, &["types", "compression"][..]].concat(),
-        ("json", _) => [LISTING_OPTIONS, &["types", "compression"][..]].concat(),
+        ("json", _) => [LISTING_OPTIONS, &["types", "compression", "format"][..]].concat(),
         (_, Some(a)) => LISTING_OPTIONS.iter().copied().chain(a.options.iter().map(String::as_str)).collect(),
         (f, None) => crate::table_formats::named(f).map_or_else(|| LISTING_OPTIONS.to_vec(), |t| t.options.to_vec()),
     };
@@ -474,7 +474,8 @@ pub(crate) fn file_format(spec: &Spec, state: &dyn datafusion::catalog::Session)
         // `types`, which may leave fields out on purpose: the reader is strict at every depth or at none)
         "json" => {
             let guessed = !spec.options.contains_key("columns") && o("union_by_name").is_none_or(|v| v == "false") && o("types").is_none_or(|t| !["STRUCT(", "STRUCT<"].iter().any(|s| t.to_uppercase().contains(s)));
-            Arc::new(crate::file_numbers::Json { format: JsonFormat::default().with_file_compression_type(compression(spec)?), guessed })
+            let whole = whole_json(spec)?;
+            Arc::new(crate::file_numbers::Json { format: JsonFormat::default().with_file_compression_type(compression(spec)?), guessed, whole })
         }
         "arrow" => Arc::new(datafusion::datasource::file_format::arrow::ArrowFormat),
         "csv" => {
@@ -506,6 +507,16 @@ pub(crate) fn file_format(spec: &Spec, state: &dyn datafusion::catalog::Session)
             None => return Err(given(format!("files as {f}: parquet, csv, json, arrow, or a format an installed extension adds"))),
         },
     })
+}
+
+/// Whether a JSON spec's files are read whole, for their objects aren't one a line: DuckDB's `format` names it. `array` and
+/// `unstructured` are; `newline_delimited` is not; `auto` (or none) is not either, until a sniff of each file's start says so.
+fn whole_json(spec: &Spec) -> Result<bool> {
+    match spec.options.get("format").map(String::as_str) {
+        None | Some("auto" | "newline_delimited") => Ok(false),
+        Some("array" | "unstructured") => Ok(true),
+        Some(t) => Err(given(format!("format is auto, newline_delimited, array or unstructured, not {t:?}"))),
+    }
 }
 
 /// A file format an installed extension adds (step 15-6): its name (`read_<name>(…)` and `STORED AS <name>` read it), the
@@ -1820,6 +1831,111 @@ mod tests {
         assert!(parquet.to_string().contains("compressed inside the file"), "{parquet}");
         let option = table(&table_of("read_parquet('a.parquet', compression => 'gzip')"), &[]).unwrap_err();
         assert!(option.to_string().contains("no option compression"), "{option}");
+    }
+
+    /// `text`, as a JSON file `key` of a memory store, read as a query reads it, with the spec's `options` and `types`.
+    async fn read_json_text(key: &str, text: Vec<u8>, options: &[(&str, &str)], types: Option<&[(String, DataType)]>) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        store.put(&Path::from(key), PutPayload::from(bytes::Bytes::from(text))).await.unwrap();
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
+        let options = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let spec = Spec { urls: vec![format!("mem:///{key}")], format: "json".to_string(), options };
+        let (columns, files) = files_table(&ctx.state(), &spec, None, &[], types, &outside, |_| None).await?;
+        let schema = crate::answer::schema(&columns)?;
+        Ok(read(&ctx, &files.iter().collect::<Vec<_>>(), &schema, &spec).await?.collect().await?)
+    }
+
+    /// Each row of a read as its columns' texts joined by `|` (`NULL` for a null), whatever the columns' types.
+    fn rows_text(batches: &[datafusion::arrow::record_batch::RecordBatch]) -> Vec<String> {
+        use datafusion::arrow::util::display::array_value_to_string;
+        let mut rows = vec![];
+        for b in batches {
+            for i in 0..b.num_rows() {
+                let cells: Vec<String> = b.columns().iter().map(|c| if c.is_null(i) { "NULL".to_string() } else { array_value_to_string(c, i).unwrap() }).collect();
+                rows.push(cells.join("|"));
+            }
+        }
+        rows
+    }
+
+    /// A list of objects, and objects over several lines, read as the same rows as objects a line do: a text with brackets, quotes
+    /// and a null in it reads as it did.
+    #[tokio::test]
+    async fn a_list_and_objects_over_lines_read_as_objects_a_line_do() {
+        let lines = "{\"id\": 1, \"s\": \"[x, {y}]\"}\n{\"id\": 2, \"s\": \"q\\\"}\"}\n{\"id\": 3, \"s\": null}\n";
+        let list = "[{\"id\": 1, \"s\": \"[x, {y}]\"},\n {\"id\": 2, \"s\": \"q\\\"}\"},\n {\"id\": 3, \"s\": null}]";
+        let over = "{\n \"id\": 1,\n \"s\": \"[x, {y}]\"\n}\n{\n \"id\": 2, \"s\": \"q\\\"}\"\n}\n{\"id\": 3, \"s\": null}";
+        let want = ["1|[x, {y}]", "2|q\"}", "3|NULL"];
+        let one_a_line = read_json_text("l/lines.json", lines.as_bytes().to_vec(), &[], None).await.unwrap();
+        assert_eq!(rows_text(&one_a_line), want);
+        let as_list = read_json_text("l/list.json", list.as_bytes().to_vec(), &[("format", "array")], None).await.unwrap();
+        assert_eq!(rows_text(&as_list), want);
+        let as_over = read_json_text("l/over.json", over.as_bytes().to_vec(), &[("format", "unstructured")], None).await.unwrap();
+        assert_eq!(rows_text(&as_over), want);
+    }
+
+    /// A gzip-ed list is read as its rows: its compression is the spec's, and the list is read after it is decompressed.
+    #[tokio::test]
+    async fn a_gzip_list_reads_its_rows() {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+        gz.write_all(b"[{\"id\": 1, \"s\": \"a\"}, {\"id\": 2, \"s\": \"b\"}]").unwrap();
+        let body = gz.finish().unwrap();
+        let batches = read_json_text("l/list.json.gz", body, &[("format", "array"), ("compression", "gzip")], None).await.unwrap();
+        assert_eq!(rows_text(&batches), ["1|a", "2|b"]);
+    }
+
+    /// A list's numbers of many digits are exact when the column is declared a DECIMAL, as a file of objects a line gives them.
+    #[tokio::test]
+    async fn a_list_s_long_numbers_are_exact_as_a_declared_decimal() {
+        let text = b"[{\"n\": 12345678901234567890123}, {\"n\": -7}]".to_vec();
+        let types = [("n".to_string(), DataType::Decimal128(30, 0))];
+        let batches = read_json_text("l/digits.json", text, &[("format", "array")], Some(&types[..])).await.unwrap();
+        assert_eq!(rows_text(&batches), ["12345678901234567890123", "-7"]);
+    }
+
+    /// A list over 10 MB, which DataFusion would cut into ranges of its bytes, is read once and whole: each object is one row.
+    #[tokio::test]
+    async fn a_list_over_10_mb_is_read_once_and_whole() {
+        let pad = "x".repeat(100);
+        let mut text = String::from("[");
+        for i in 0..110_000 {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!("{{\"id\": {i}, \"s\": \"{pad}\"}}"));
+        }
+        text.push(']');
+        assert!(text.len() > 10 << 20, "the list is over 10 MB: {}", text.len());
+        let batches = read_json_text("l/big.json", text.into_bytes(), &[("format", "array")], None).await.unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 110_000);
+    }
+
+    /// A key that comes after the sample (its first 1,000 objects) is refused by name, as it is for objects a line.
+    #[tokio::test]
+    async fn a_list_s_key_the_sample_lacked_is_refused_by_name() {
+        let mut text = String::from("[");
+        for i in 1..=1500 {
+            text.push_str(&format!("{{\"id\": {i}}}, "));
+        }
+        text.push_str("{\"id\": 1500, \"late\": \"zz\"}]");
+        let err = read_json_text("l/late.json", text.into_bytes(), &[("format", "array")], None).await.err().expect("a key no column has is refused");
+        assert!(err.to_string().contains("late: a key the first rows don't have"), "{err}");
+    }
+
+    /// `format` is a read_json option, and its values are the forms it names; another value is refused as `new_line`'s is.
+    #[tokio::test]
+    async fn read_json_takes_a_format_that_names_its_form() {
+        let read = |sql: &str| spec(&table(&table_of(sql), &[]).unwrap().unwrap()).unwrap();
+        assert_eq!(read("read_json('a.json', format => 'array')").options["format"], "array");
+        assert!(table(&table_of("read_csv('a.csv', format => 'array')"), &[]).is_err(), "CSV has no format option");
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let spec_of = |format: &str| Spec { urls: vec!["mem:///x.json".into()], format: "json".into(), options: BTreeMap::from([("format".to_string(), format.to_string())]) };
+        assert!(file_format(&spec_of("array"), &state).is_ok());
+        let err = file_format(&spec_of("arrow"), &state).err().expect("refused");
+        assert!(err.to_string().contains("format is auto, newline_delimited, array or unstructured, not \"arrow\""), "{err}");
     }
 
     /// A folder of gzip-ed CSV files is listed by its `.csv.gz` files (not its plain `.csv` ones) and read as a table of CSV.

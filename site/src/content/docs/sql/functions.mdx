@@ -812,7 +812,7 @@ the same, are on the [names page](/pondra/reference/names/).
 |---|---|
 | `read_parquet(url…)` | Parquet files |
 | `read_csv(url…)` | CSV files |
-| `read_json(url…)` | newline-delimited JSON |
+| `read_json(url…)` | JSON: objects a line (newline-delimited), one list of objects (`format => 'array'`), or objects over several lines (`format => 'unstructured'`) |
 | `read_delta(url)` | a Delta Lake table |
 | `read_iceberg(url)` | an Iceberg table |
 
@@ -822,7 +822,7 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
 | Function | Options |
 |---|---|
 | `read_parquet` | `hive_partitioning`, `union_by_name`, `columns`, `hive_types` |
-| `read_json` | `hive_partitioning`, `union_by_name`, `columns`, `hive_types`, `types` |
+| `read_json` | `format` (`auto`, `newline_delimited`, `array` or `unstructured`), `hive_partitioning`, `union_by_name`, `columns`, `hive_types`, `types` |
 | `read_csv` | `header` (default `true`: the first line names the columns), `delim` (or `sep`, `delimiter`), `quote`, `escape`, `comment`, `new_line`, `all_varchar`, `hive_partitioning`, `union_by_name`, `columns`, `types`, `hive_types` |
 | `read_delta` | `version` |
 | `read_iceberg` | `version`, `snapshot_from_id`, `snapshot_from_timestamp`, `allow_moved_paths` |

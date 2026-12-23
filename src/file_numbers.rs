@@ -6,13 +6,15 @@
 //! JSON scan refuses a number where text is asked for, so a JSON file is read by `Json`: the same scan, with Arrow's reader told to give it.
 use bytes::Bytes;
 use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveBuilder, StringArray};
-use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, SchemaRef};
+use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Schema, SchemaRef};
 use datafusion::arrow::error::ArrowError;
+use datafusion::arrow::json::reader::infer_json_schema;
 use datafusion::arrow::json::ReaderBuilder;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::Statistics;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+use datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
 use datafusion::datasource::file_format::json::{JsonDecoder, JsonFormat};
 use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::listing::PartitionedFile;
@@ -28,6 +30,7 @@ use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::decoder::{deserialize_stream, DecoderDeserializer};
+use crate::json_lines::lines;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use std::sync::Arc;
@@ -130,10 +133,12 @@ fn power(text: &str) -> Option<i64> {
 
 /// DataFusion's JSON format (a row a line), its files read by `JsonText`. `guessed`: its columns come from a sample of its
 /// first rows, not from what the query or the table declares, so a key the sample lacked is refused when every column is read.
+/// `whole`: the files' objects aren't one a line (a list, or objects over lines), so each is read through `json_lines::lines`.
 #[derive(Debug)]
 pub struct Json {
     pub format: JsonFormat,
     pub guessed: bool,
+    pub whole: bool,
 }
 
 #[async_trait::async_trait]
@@ -144,14 +149,24 @@ impl FileFormat for Json {
 
     fn compression_type(&self) -> Option<FileCompressionType> { self.format.compression_type() }
 
-    async fn infer_schema(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, objects: &[ObjectMeta]) -> Result<SchemaRef> { self.format.infer_schema(state, store, objects).await }
+    async fn infer_schema(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, objects: &[ObjectMeta]) -> Result<SchemaRef> {
+        if !self.whole {
+            return self.format.infer_schema(state, store, objects).await;
+        }
+        let compression = self.format.compression_type().unwrap_or(FileCompressionType::UNCOMPRESSED);
+        let mut schemas = vec![];
+        for object in objects {
+            schemas.push(whole_schema(store, object, compression).await?);
+        }
+        Ok(Arc::new(Schema::try_merge(schemas)?)) // (merged as DataFusion's format merges a file's)
+    }
 
     async fn infer_stats(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, schema: SchemaRef, object: &ObjectMeta) -> Result<Statistics> { self.format.infer_stats(state, store, schema, object).await }
 
     async fn create_physical_plan(&self, state: &dyn Session, conf: FileScanConfig) -> Result<Arc<dyn ExecutionPlan>> { self.format.create_physical_plan(state, conf).await }
 
     fn file_source(&self, table: TableSchema) -> Arc<dyn FileSource> {
-        Arc::new(JsonText { projection: SplitProjection::unprojected(&table), table, rows: 8192, metrics: ExecutionPlanMetricsSet::new(), guessed: self.guessed })
+        Arc::new(JsonText { projection: SplitProjection::unprojected(&table), table, rows: 8192, metrics: ExecutionPlanMetricsSet::new(), guessed: self.guessed, whole: self.whole })
     }
 }
 
@@ -163,6 +178,7 @@ struct JsonText {
     rows: usize,
     metrics: ExecutionPlanMetricsSet,
     guessed: bool,
+    whole: bool,
 }
 
 impl FileSource for JsonText {
@@ -172,11 +188,14 @@ impl FileSource for JsonText {
         // is never refused for a key it doesn't read, and a declared table leaves out what it leaves out on purpose)
         let strict = self.guessed && !file.fields().is_empty() && self.projection.file_indices.len() == file.fields().len();
         let columns = Arc::new(file.project(&self.projection.file_indices)?);
-        let opener = Arc::new(Opener { store, columns, rows: self.rows, compression: conf.file_compression_type, strict });
+        let opener = Arc::new(Opener { store, columns, rows: self.rows, compression: conf.file_compression_type, strict, whole: self.whole });
         ProjectionOpener::try_new(self.projection.clone(), opener, file)
     }
 
     fn table_schema(&self) -> &TableSchema { &self.table }
+
+    /// A file read whole is never cut into ranges of its bytes: a range's first object can't be found from its start.
+    fn supports_repartitioning(&self) -> bool { !self.whole }
 
     fn with_batch_size(&self, rows: usize) -> Arc<dyn FileSource> { Arc::new(JsonText { rows, ..self.clone() }) }
 
@@ -202,26 +221,51 @@ struct Opener {
     rows: usize,
     compression: FileCompressionType,
     strict: bool,
+    whole: bool,
 }
 
 impl FileOpener for Opener {
-    /// A file, or the lines that start in a range of its bytes.
+    /// A file, or the lines that start in a range of its bytes (never a range of a file read whole).
     fn open(&self, file: PartitionedFile) -> Result<FileOpenFuture> {
-        let (store, compression) = (self.store.clone(), self.compression);
+        if self.whole && file.range.is_some() {
+            return Err(DataFusionError::Internal("a JSON file read whole is never read by a range of its bytes".to_string()));
+        }
+        let (store, compression, whole) = (self.store.clone(), self.compression, self.whole);
         let reader = ReaderBuilder::new(self.columns.clone()).with_coerce_primitive(true).with_strict_mode(self.strict).with_batch_size(self.rows);
         Ok(Box::pin(async move {
             let (at, size) = (file.object_meta.location, file.object_meta.size);
             let bytes = match file.range {
                 Some(r) => AlignedBoundaryStream::new(store, at, r.start as u64, r.end as u64, size, b'\n').await?.boxed(),
-                None => match store.get(&at).await? {
-                    got if matches!(got.payload, GetResultPayload::Stream(_)) => got.into_stream(),
-                    _ => pieces(store, at, size), // (a local file: its own stream comes 8 KB a step)
-                },
+                None => file_bytes(store, at, size).await?,
             };
-            let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?.fuse();
+            let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?;
+            let bytes = (if whole { lines(bytes) } else { bytes }).fuse();
             Ok(deserialize_stream(bytes, DecoderDeserializer::new(JsonDecoder::new(reader.build_decoder()?))).map_err(late_key).boxed())
         }))
     }
+}
+
+/// A file's columns from its first objects, read whole: as many as DataFusion samples of a file (1,000), merged by the caller.
+async fn whole_schema(store: &Arc<dyn ObjectStore>, object: &ObjectMeta, compression: FileCompressionType) -> Result<Schema> {
+    let bytes = file_bytes(store.clone(), object.location.clone(), object.size).await?;
+    let mut rows = lines(compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?);
+    let (mut head, mut objects) = (vec![], 0);
+    while objects < DEFAULT_SCHEMA_INFER_MAX_RECORD {
+        let Some(piece) = rows.next().await else { break };
+        let piece = piece?;
+        objects += piece.iter().filter(|&&b| b == b'\n').count(); // (a row a line: each object ends with one)
+        head.extend_from_slice(&piece);
+    }
+    let (schema, _) = infer_json_schema(head.as_slice(), Some(DEFAULT_SCHEMA_INFER_MAX_RECORD))?;
+    Ok(schema)
+}
+
+/// A file's bytes from its start: the store's own stream, or a local file's 4 MB at a time.
+async fn file_bytes(store: Arc<dyn ObjectStore>, at: Path, size: u64) -> datafusion::object_store::Result<BoxStream<'static, datafusion::object_store::Result<Bytes>>> {
+    Ok(match store.get(&at).await? {
+        got if matches!(got.payload, GetResultPayload::Stream(_)) => got.into_stream(),
+        _ => pieces(store, at, size), // (a local file: its own stream comes 8 KB a step)
+    })
 }
 
 /// A key no column has, which the strict reader refuses (`column 'k' missing from schema`, with `whilst decoding field 'o': `

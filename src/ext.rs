@@ -137,7 +137,7 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
         "arrow" => ("arrow", "read_arrow".to_string()),
         // (a format an installed extension adds, read by its `read_<format>(…)`, which names it when none does: step 15-6)
         f if crate::ext_names::word_ok(f) && !["delta", "iceberg", "kafka", "share"].contains(&f) => (f, format!("read_{f}")),
-        f => bail!("files stored as {f}: Pondra reads Parquet, CSV, JSON (a value a line), Arrow, and the formats installed extensions add"),
+        f => bail!("files stored as {f}: Pondra reads Parquet, CSV, JSON (objects a line, a list of them, or objects over lines), Arrow, and the formats installed extensions add"),
     };
     let added = !["parquet", "csv", "json", "arrow"].contains(&format);
     let text = |s: &str| format!("'{}'", s.replace('\'', "''"));
@@ -159,6 +159,7 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
             ("csv", "terminator") => args.push(format!("new_line => {}", text(&v))),
             ("csv", "double_quote") => {} // (how quotes inside quotes are written: read either way)
             ("json", "newline_delimited") if yes => {} // (as Pondra reads them)
+            ("json", "newline_delimited") => args.push("format => 'array'".to_string()), // (not one a line: a list, or objects over lines, read whole)
             ("csv" | "json", "compression" | "file_compression_type") => args.push(format!("compression => {}", text(&v))), // (read as its reader reads: `ext_names::compression`)
             (_, k) if added && crate::ext_names::word_ok(k) => args.push(format!("{k} => {}", text(&v))), // (the extension's format's own: checked as `read_<format>(…)` is read)
             (_, k) if WRITING.contains(&k) || (format == "parquet" && (PARQUET_WRITING.contains(&k) || k.starts_with("content_defined_chunking") || PARQUET_TUNING.contains(&k))) => {} // (how files are written, or read faster: not what is read)

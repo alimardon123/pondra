@@ -1,0 +1,430 @@
+//! JSON files read a row a line. Arrow's reader takes a row from each line, so a file of objects over several lines, or of one
+//! list of objects (`[{…}, {…}]`), is first written here with each object on a line of its own. Only the brackets that open and
+//! close an object, and the strings they hold, are followed: no value is parsed into a tree, and the reader still checks the
+//! text of each object.
+use bytes::Bytes;
+use datafusion::error::DataFusionError;
+use futures::stream::BoxStream;
+use futures::StreamExt;
+
+/// The bytes of a byte-order mark, which a file may start with.
+const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+/// Where the reader is, outside an object.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    /// Before the first value: `bom` bytes of a mark are seen (all three once the file is past it).
+    Start { bom: usize },
+    /// Objects one after another, with no list around them.
+    Lines,
+    /// Inside a list's `[ … ]`: what comes next is `Gap`'s.
+    List(Gap),
+    /// After the list's `]`: only white space.
+    Ended,
+}
+
+/// What a list takes next: an object or `]` after `[`, a comma or `]` after an object, an object after a comma.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gap {
+    Open,
+    Object,
+    Comma,
+}
+
+/// JSON text pushed in pieces of any size, and what it writes of each object: a line of its own.
+#[derive(Debug)]
+pub struct Rows {
+    mode: Mode,
+    /// The `{` and `[` still open in the object being read: 0 between objects.
+    depth: usize,
+    in_string: bool,
+    /// The byte before was a backslash in a string, so this one is part of an escape.
+    escaped: bool,
+}
+
+impl Rows {
+    pub fn new() -> Rows { Rows { mode: Mode::Start { bom: 0 }, depth: 0, in_string: false, escaped: false } }
+
+    /// The next piece of the text. Each object it ends is written to `out` on a line of its own. A line's end outside a string
+    /// is a space, so `{"a": 1⏎2}` is `{"a": 1 2}` and the reader refuses it, where `12` would be read. Refused text is named.
+    pub fn push(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+        let mut at = 0;
+        while at < bytes.len() {
+            if self.depth > 0 {
+                at = self.inside(bytes, at, out);
+            } else {
+                self.outside(bytes[at], out)?;
+                at += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// The end of the file: no object or list may be left open.
+    pub fn finish(&self) -> Result<(), String> {
+        match self.mode {
+            _ if self.depth > 0 => Err("the file ends inside an object: its { or [ is never closed".to_string()),
+            Mode::List(_) => Err("the file ends inside its list: the ] that closes it is missing".to_string()),
+            Mode::Start { bom: 1 | 2 } => Err("the file starts with part of a byte-order mark".to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The bytes of an object from `at` on, copied to `out` in runs. The bracket that closes the object ends it, with a line's end
+    /// after it. Returns where the bytes it used end.
+    fn inside(&mut self, bytes: &[u8], at: usize, out: &mut Vec<u8>) -> usize {
+        let mut run = at; // (the first byte not yet written)
+        let mut i = at;
+        while i < bytes.len() {
+            let b = bytes[i];
+            i += 1;
+            if self.in_string {
+                self.string_byte(b);
+                continue;
+            }
+            match b {
+                b'"' => self.in_string = true,
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        out.extend_from_slice(&bytes[run..i]);
+                        out.push(b'\n');
+                        self.close_object();
+                        return i;
+                    }
+                }
+                b'\n' | b'\r' => {
+                    out.extend_from_slice(&bytes[run..i - 1]);
+                    out.push(b' ');
+                    run = i;
+                }
+                _ => {}
+            }
+        }
+        out.extend_from_slice(&bytes[run..i]);
+        i
+    }
+
+    /// A byte in a string. A quote ends the string, unless a backslash before it escapes it.
+    fn string_byte(&mut self, b: u8) {
+        if self.escaped {
+            self.escaped = false;
+        } else if b == b'\\' {
+            self.escaped = true;
+        } else if b == b'"' {
+            self.in_string = false;
+        }
+    }
+
+    /// An object closed: in a list, a comma or the `]` comes next.
+    fn close_object(&mut self) {
+        if matches!(self.mode, Mode::List(_)) {
+            self.mode = Mode::List(Gap::Object);
+        }
+    }
+
+    /// An object starts: its `{` is written, and the bytes after it are the object's.
+    fn open(&mut self, out: &mut Vec<u8>) {
+        self.depth = 1;
+        out.push(b'{');
+    }
+
+    /// A byte outside any object: white space, the start of an object, or what the list or the text around it allows. Refused
+    /// as its words say.
+    fn outside(&mut self, b: u8, out: &mut Vec<u8>) -> Result<(), String> {
+        if let Mode::Start { bom } = self.mode {
+            return self.start(b, bom, out);
+        }
+        if is_space(b) {
+            return Ok(());
+        }
+        match (self.mode, b) {
+            (Mode::Ended, _) => Err(format!("text after the list's ]: found {}", found(b))),
+            (Mode::Lines | Mode::List(Gap::Open | Gap::Comma), b'{') => Ok(self.open(out)),
+            (Mode::List(Gap::Object), b'{') => Err(format!("a list's objects need a comma between them: found {}", found(b))),
+            (Mode::List(Gap::Object), b',') => {
+                self.mode = Mode::List(Gap::Comma);
+                Ok(())
+            }
+            (Mode::List(Gap::Open | Gap::Object), b']') => {
+                self.mode = Mode::Ended;
+                Ok(())
+            }
+            (Mode::List(Gap::Comma), b']') => Err("a comma with no object after it, before the ]".to_string()),
+            (Mode::List(Gap::Open | Gap::Comma), b',') => Err(format!("a comma with no object before it: found {}", found(b))),
+            (Mode::List(Gap::Open | Gap::Comma), _) => Err(format!("a list holds objects, {{…}}: found {}", found(b))),
+            (Mode::List(Gap::Object), _) => Err(format!("after an object comes a comma or the list's ]: found {}", found(b))),
+            _ => Err(format!("text between objects: found {}, and a list of objects goes in [ ]", found(b))),
+        }
+    }
+
+    /// The file's first bytes: a byte-order mark is skipped (a second one is not), white space is too, and the first value says
+    /// whether the file is a list.
+    fn start(&mut self, b: u8, bom: usize, out: &mut Vec<u8>) -> Result<(), String> {
+        if BOM.get(bom) == Some(&b) {
+            self.mode = Mode::Start { bom: bom + 1 };
+            return Ok(());
+        }
+        if bom == 1 || bom == 2 {
+            return Err("the file starts with part of a byte-order mark".to_string());
+        }
+        self.mode = Mode::Start { bom: BOM.len() }; // (past the mark: no later one is skipped)
+        if is_space(b) {
+            return Ok(());
+        }
+        match b {
+            b'[' => {
+                self.mode = Mode::List(Gap::Open);
+                Ok(())
+            }
+            b'{' => {
+                self.mode = Mode::Lines;
+                self.open(out);
+                Ok(())
+            }
+            _ => Err(format!("a row is an object, {{…}}, or a list of them ([…]): found {}", found(b))),
+        }
+    }
+}
+
+fn is_space(b: u8) -> bool { matches!(b, b' ' | b'\t' | b'\n' | b'\r') }
+
+/// A byte as a message shows it.
+fn found(b: u8) -> String { format!("{:?}", char::from(b)) }
+
+/// What a file's start shows of its form: `array` for a list, `unstructured` for an object that runs over lines or for two on one
+/// line, and None for one object a line, or for anything else the reader takes as it does now. `whole`: `head` is the whole file,
+/// so a first line with no end is all of it.
+#[allow(dead_code)] // (the sniff of `format => 'auto'` is a later step's; it reads each file's first bytes with this)
+pub fn form(head: &[u8], whole: bool) -> Option<&'static str> {
+    let body = skip_start(head);
+    match body.first()? {
+        b'[' => Some("array"),
+        b'{' => {
+            let line = match body.iter().position(|&b| b == b'\n') {
+                Some(end) => &body[..end],
+                None if whole => body,
+                None => return None,
+            };
+            let (mut out, mut rows) = (vec![], Rows::new());
+            if rows.push(line, &mut out).is_err() {
+                return None;
+            }
+            if rows.finish().is_err() {
+                return Some("unstructured");
+            }
+            (out.iter().filter(|&&b| b == b'\n').count() > 1).then_some("unstructured")
+        }
+        _ => None,
+    }
+}
+
+/// `head` past a byte-order mark and the white space before its first value.
+fn skip_start(head: &[u8]) -> &[u8] {
+    let head = head.strip_prefix(&BOM[..]).unwrap_or(head);
+    let at = head.iter().position(|&b| !is_space(b)).unwrap_or(head.len());
+    &head[at..]
+}
+
+/// A file's pieces through `Rows`: the same bytes, each object a line of its own, or the refusal at the first text it can't take.
+pub fn lines(bytes: BoxStream<'static, datafusion::error::Result<Bytes>>) -> BoxStream<'static, datafusion::error::Result<Bytes>> {
+    let state = Lines { input: bytes, rows: Rows::new(), done: false };
+    futures::stream::unfold(state, |mut s| async move {
+        loop {
+            if s.done {
+                return None;
+            }
+            match s.input.next().await {
+                Some(Ok(chunk)) => {
+                    let mut out = vec![];
+                    if let Err(words) = s.rows.push(&chunk, &mut out) {
+                        s.done = true;
+                        return Some((Err(refused(words)), s));
+                    }
+                    if !out.is_empty() {
+                        return Some((Ok(Bytes::from(out)), s));
+                    }
+                }
+                Some(Err(e)) => {
+                    s.done = true;
+                    return Some((Err(e), s));
+                }
+                None => {
+                    s.done = true;
+                    return s.rows.finish().err().map(|words| (Err(refused(words)), s));
+                }
+            }
+        }
+    })
+    .boxed()
+}
+
+/// The state `lines` carries from one piece to the next.
+struct Lines {
+    input: BoxStream<'static, datafusion::error::Result<Bytes>>,
+    rows: Rows,
+    done: bool,
+}
+
+/// A refused text, as a read refuses it: its words, with the code `file_numbers::late_key` gives its own refusals.
+fn refused(words: String) -> DataFusionError { DataFusionError::External(Box::new(crate::codes::Violation(words, "22P02"))) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::TryStreamExt;
+
+    /// The text `Rows` writes of `text`, pushed in pieces of `size` bytes (0: whole), or the words that refuse it.
+    fn rows_of(text: &[u8], size: usize) -> Result<String, String> {
+        let mut rows = Rows::new();
+        let mut out = vec![];
+        let pieces: Vec<&[u8]> = if size == 0 { vec![text] } else { text.chunks(size).collect() };
+        for piece in pieces {
+            rows.push(piece, &mut out)?;
+        }
+        rows.finish()?;
+        Ok(String::from_utf8(out).expect("the text was UTF-8, and its copy is"))
+    }
+
+    /// `text` gives `want` however it is pushed: whole, a byte at a time, and in pieces of 7.
+    fn reads(text: &str, want: &str) {
+        for size in [0, 1, 7] {
+            assert_eq!(rows_of(text.as_bytes(), size), Ok(want.to_string()), "{text:?} pushed in pieces of {size}");
+        }
+    }
+
+    /// `text` is refused however it is pushed.
+    fn refuses(text: &str) {
+        for size in [0, 1, 7] {
+            assert!(rows_of(text.as_bytes(), size).is_err(), "{text:?} pushed in pieces of {size}");
+        }
+    }
+
+    /// A list of objects is one object a line, its commas and brackets left out.
+    #[test]
+    fn a_list_of_objects_is_one_object_a_line() {
+        reads(r#"[{"a":1},{"a":2}]"#, "{\"a\":1}\n{\"a\":2}\n");
+        reads(" [ {\"a\": 1} ,\n {\"a\": 2} ] \n", "{\"a\": 1}\n{\"a\": 2}\n");
+    }
+
+    /// Objects over several lines, or several on one, are one object a line each.
+    #[test]
+    fn objects_over_several_lines_are_one_object_a_line_each() {
+        reads("{\n  \"a\": 1\n}\n{\n  \"a\": 2\n}\n", "{   \"a\": 1 }\n{   \"a\": 2 }\n");
+        reads("{\"a\":1} {\"a\":2}", "{\"a\":1}\n{\"a\":2}\n");
+    }
+
+    /// Brackets, commas, quotes and backslashes inside a string do not end or open an object.
+    #[test]
+    fn strings_hold_brackets_commas_quotes_and_backslashes() {
+        reads(r#"[{"s": "[x, {y}]"}, {"t": "q\"}\\"}]"#, "{\"s\": \"[x, {y}]\"}\n{\"t\": \"q\\\"}\\\\\"}\n");
+    }
+
+    /// A line's end outside a string is a space, so two numbers never run together; inside a string it is kept as it is.
+    #[test]
+    fn a_line_end_inside_an_object_is_a_space_and_inside_a_string_is_kept() {
+        reads("{\"a\": 1\n2}", "{\"a\": 1 2}\n");
+        reads("[{\"a\":\n1}]", "{\"a\": 1}\n");
+        reads("{\"s\": \"x\ny\"}", "{\"s\": \"x\ny\"}\n");
+    }
+
+    /// Nested lists and objects stay in the object they are in, however deep.
+    #[test]
+    fn nested_objects_and_lists_stay_inside_their_object() {
+        reads(r#"[{"a": {"b": [1, {"c": []}]}}, {"d": [[]]}]"#, "{\"a\": {\"b\": [1, {\"c\": []}]}}\n{\"d\": [[]]}\n");
+    }
+
+    /// A byte-order mark and the white space before the first value are skipped; a second mark is not.
+    #[test]
+    fn a_byte_order_mark_and_white_space_before_the_first_value_are_skipped() {
+        reads("\u{feff}\n  [{\"a\":1}]", "{\"a\":1}\n");
+        reads("\u{feff}{\"a\":1}", "{\"a\":1}\n");
+        assert!(rows_of(&[0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF, b'{', b'}'], 0).is_err(), "a second mark is not a file's start");
+        assert!(rows_of(b"\xEF\xBB [", 0).is_err(), "part of a mark is refused");
+    }
+
+    /// An empty list, and no text at all, have no rows and no refusal.
+    #[test]
+    fn an_empty_list_and_no_text_at_all_have_no_rows() {
+        reads("[]", "");
+        reads(" [ \n ] ", "");
+        reads("", "");
+        reads(" \n\n", "");
+    }
+
+    /// A value in a list that isn't an object is refused, and says what it found.
+    #[test]
+    fn a_value_that_is_not_an_object_is_refused_by_name() {
+        for text in ["[1]", "[\"a\"]", "[[{}]]", "1", "\"a\"", "[{}, 2]"] {
+            refuses(text);
+        }
+        assert_eq!(rows_of(b"[1]", 0), Err("a list holds objects, {…}: found '1'".to_string()));
+    }
+
+    /// A missing comma, a doubled one, a leading one and a trailing one are each refused.
+    #[test]
+    fn a_missing_or_doubled_comma_is_refused() {
+        for text in ["[{\"a\":1}{\"a\":2}]", "[{\"a\":1},,{\"a\":2}]", "[,{\"a\":1}]", "[{\"a\":1},]", "[{\"a\":1} 2]"] {
+            refuses(text);
+        }
+    }
+
+    /// Text after a list's `]`, or between objects that are not in a list, is refused.
+    #[test]
+    fn text_after_the_list_or_between_objects_is_refused() {
+        refuses("[{\"a\":1}] {\"a\":2}");
+        refuses("[{\"a\":1}] x");
+        refuses("{\"a\":1},{\"a\":2}");
+        refuses("{\"a\":1} x {\"a\":2}");
+    }
+
+    /// A file that ends inside an object, or inside its list, is refused.
+    #[test]
+    fn a_file_that_ends_inside_an_object_or_a_list_is_refused() {
+        refuses("{\"a\": 1");
+        refuses("{\"a\": \"unclosed");
+        refuses("[{\"a\": 1}");
+        refuses("[{\"a\": 1}, ");
+        refuses("[");
+    }
+
+    /// What a file's start shows: a list, one object a line, objects over lines, two on a line; a BOM and blank lines are skipped
+    /// first, and a whole file with no line's end is its one line.
+    #[test]
+    fn a_files_start_says_its_form() {
+        let form_of = |head: &str, whole: bool| form(head.as_bytes(), whole);
+        assert_eq!(form_of("[{\"a\":1}]", false), Some("array"));
+        assert_eq!(form_of("\u{feff}\n\n  [", false), Some("array"), "a BOM and blank lines first");
+        assert_eq!(form_of("\n{\"a\": 1}\n{\"a\": 2}\n", false), None, "one a line");
+        assert_eq!(form_of("{\n \"a\": 1\n}\n", false), Some("unstructured"), "a first line that ends inside an object");
+        assert_eq!(form_of("{\"a\": 1} {\"a\": 2}\n", false), Some("unstructured"), "two on a line");
+        assert_eq!(form_of("\u{feff}\n  {\n\"a\"", false), Some("unstructured"), "a BOM and blank lines first");
+        assert_eq!(form_of("{\"a\": 1}", true), None, "the whole file is one object");
+        assert_eq!(form_of("{\"a\": 1} {\"a\": 2}", true), Some("unstructured"));
+        assert_eq!(form_of("{\"a\": 1}", false), None, "no line's end, and not the whole file: as it is");
+        assert_eq!(form_of("1 2\n", false), None);
+        assert_eq!(form_of("", true), None);
+    }
+
+    /// A stream is read as its rows, however its pieces cut them.
+    #[tokio::test]
+    async fn a_stream_is_read_as_its_rows_however_it_is_cut() {
+        let pieces = ["[{\"a\": ", "1}, {\"a\": 2", "}]"];
+        let input = futures::stream::iter(pieces.map(|p| -> datafusion::error::Result<Bytes> { Ok(Bytes::from(p)) })).boxed();
+        let got: Vec<Bytes> = lines(input).try_collect().await.unwrap();
+        let text: Vec<u8> = got.iter().flat_map(|b| b.iter().copied()).collect();
+        assert_eq!(text, b"{\"a\": 1}\n{\"a\": 2}\n");
+    }
+
+    /// A stream that is refused ends with the refusal, its code 22P02, and nothing after it.
+    #[tokio::test]
+    async fn a_refused_stream_ends_with_its_refusal() {
+        let input = futures::stream::iter(vec![Ok::<Bytes, DataFusionError>(Bytes::from("[1]"))]).boxed();
+        let mut rows = lines(input);
+        let Some(Err(DataFusionError::External(e))) = rows.next().await else { panic!("the text is refused") };
+        let v = e.downcast_ref::<crate::codes::Violation>().expect("a violation");
+        assert_eq!((v.1, v.0.as_str()), ("22P02", "a list holds objects, {…}: found '1'"));
+        assert!(rows.next().await.is_none(), "nothing comes after a refusal");
+    }
+}
