@@ -811,7 +811,7 @@ pub async fn load(app: &App, name: &str, rows: crate::rules::Rows, scope: &crate
 async fn change(app: &App, s: &str, name: &str, stmt: &Stmt, scope: &crate::rights::Scope) -> Result<Value> {
     let h = here().context("no session here")?;
     let (meta, rules) = h.at.all.lock().unwrap().get(s).and_then(|x| x.tables.get(name)).map(|t| (t.meta.clone(), t.rules.clone())).with_context(|| format!("no temporary table {name}"))?; // (its key: an ON CONFLICT without a column list is on it)
-    let (old, new) = crate::change::rows_of(&app.lake, name, &meta, &rules, stmt, app.lake.visible(), scope).await?;
+    let (old, new) = crate::change::rows_of(&app.lake, name, &meta, &rules, stmt, app.lake.visible(), scope, None).await?;
     let count = |b: &[RecordBatch]| b.iter().map(|b| b.num_rows()).sum::<usize>();
     let inserted: usize = new.iter().map(|b| b.column_by_name(crate::text::ROW_ID).map_or(b.num_rows(), |c| c.null_count())).sum();
     let (replaced, added) = (count(&old), count(&new));

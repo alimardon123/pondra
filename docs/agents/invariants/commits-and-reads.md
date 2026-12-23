@@ -313,3 +313,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `replica::recover`), its own folder's neither, and none at all where no member is listed: that leader took over whatever
    such a copy could be needed for. A node that was away for a term, then led, committed what it held of the one before over it.
    Test: `replica::tests::a_copy_from_before_the_last_leader_is_not_recovered`.
+559. **A table's rows are numbered in the order its flushes came** (`log::Inline::seal`, `log::parted`, ADR-092): a key's newest row
+   is the one with the highest number. The small flushes of a batch share one segment, which ends before a flush of its own segment, or
+   a file commit, that writes a table it holds; and a flush that waits for a pause has those behind it that share a table wait too.
+   The shared segment was numbered last, over a later flush's rows of the same key.
+   Test: `a_batchs_flushes_of_a_table_are_numbered_as_they_came`, `paused_flushes_go_in_as_they_came`.

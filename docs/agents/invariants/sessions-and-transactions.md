@@ -44,8 +44,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    would change and runs again from the commit its locks were granted at, for as long as a pass
    locks a row it hadn't held (`LOCK_MAX`); under REPEATABLE READ the first changed row is 40001,
    and its snapshot is taken at its first statement that isn't a setting. SERIALIZABLE is refused by
-   name (0A000), never run as less. A statement over 10,000 rows locks none (COMMIT's check keeps it
-   right), and a `FOR UPDATE` over that many is refused. A key is named by its stored type's text
+   name (0A000), never run as less. A transaction's statement over 10,000 rows locks none (COMMIT's check
+   keeps it right), one outside a transaction is its leader's (invariant 551), and a `FOR UPDATE` over that many is refused. A key is named by its stored type's text
    (`key_text`), so two spellings of one key lock one row. `harness.py waits`, `begin`, `round7`.
 324. **An autocommitted UPDATE or DELETE of a keyed table never lands over a change made under the
    lake's lock** (`txn::autocommit`, `locks::take`, `locks::close`, ADR-067 §7): it registers as
@@ -87,3 +87,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    one a client names goes idle (`temp::idles`), never while it answers; and a transaction that a statement begins for
    itself ends with it (`txn::as_one`). `cargo test --lib a_session_its_node_lost_is_refused_not_run`, `harness.py temps`,
    `resilience_check.py clients`.
+554. **COMMIT's check doesn't end where the log does** (`txn::log_since`, `txn::forgotten`, ADR-092): the log is kept a minute past its
+   rows' move into files, a transaction may be open for ten. Where it no longer reaches back to a row's read point, the table's rows
+   say what changed: `_version`, and a row read that is gone. An autocommitted write whose locks waited that long works its rows
+   out again. `cargo test --lib a_commit_sees_the_changes_the_log_forgot`, `a_write_reads_again_what_the_log_forgot`.
+558. **What was read under the lake's lock holds until its rows are in** (`log::Flush::read`, `log::Ack::behind`, `change::Overtaken`,
+   ADR-092): a loading door waits for no lock and no gate, so its rows may be sequenced between a COMMIT's checks, or a change's
+   reading of a keyed table, and its own flush. The sequencer, which alone knows, sends such a flush back: the doors' rows for its
+   tables wait in their order (`Sequencer::pause`) while a COMMIT's rows are checked again (40001 where a door wrote one), or a
+   change's, which is worked out again where a door wrote one, and it goes in next. An autocommitted write of up to `LOCK_MAX` rows
+   isn't held to this (ADR-067's departures). `cargo test --lib a_row_loaded_as_a_commit_is_checked`, `paused_flushes_go_in`.

@@ -6,7 +6,7 @@
 use crate::ddl::{Change, Filled};
 use crate::store::{Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
-use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch};
+use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::prelude::SessionContext;
 use serde_json::{json, Value};
 
@@ -297,43 +297,26 @@ async fn numbered(lake: &Lake, table: &str, column: &str, mut m: TableMeta, mut 
     Ok(json!({"table": table, "column": column, "sequence": counts}))
 }
 
-/// SET NOT NULL, as `constraints.rs` adds an enforced UNIQUE: the column is NOT NULL from now on,
-/// committed first, then one flush through the sequencer so the writes before it are in; then the
-/// rows there are counted, and a NULL among them puts the entry back and refuses.
+/// SET NOT NULL (`constraints::held_from_now`): refused with a NULL among the rows there.
 async fn set_not_null(lake: &Lake, table: &str, column: &str, stored: &str, mut m: TableMeta) -> Result<Value> {
-    let (key, before) = (crate::store::table_key(table), m.clone());
+    let before = m.clone();
     m.set_not_null(stored, true);
-    lake.cat.commit(vec![(key.clone(), crate::store::json(&m))], &[]).await?;
-    if let Some(to) = lake.to.get() {
-        to.block().await?; // (a flush through the sequencer: those before it are in)
-    }
-    let nulls = match count_nulls(lake, table, column).await {
-        Ok(n) => n,
-        Err(e) => {
-            lake.cat.commit(vec![(key, crate::store::json(&before))], &[]).await?;
-            return Err(e);
+    // (every row, as the node's own reads them: a NOT NULL holds for the rows its asker may not read too)
+    let nulls = format!("SELECT count(*) AS n FROM {} WHERE \"{}\" IS NULL", crate::write::sql_name(table), column.replace('"', "\"\""));
+    let was = stored.to_string();
+    match crate::constraints::held_from_now(lake, table, (&before, &m), move |m| m.set_not_null(&was, false), &nulls).await? {
+        0 => Ok(json!({"table": table, "column": column, "not_null": true})),
+        n => {
+            let e = crate::codes::coded("23502", format!("column \"{column}\" of relation \"{table}\" contains null values ({n} rows): UPDATE {table} SET {column} = … WHERE {column} IS NULL first"));
+            Err(crate::codes::About::column(table, column).on(e))
         }
-    };
-    if nulls > 0 {
-        lake.cat.commit(vec![(key, crate::store::json(&before))], &[]).await?;
-        let e = crate::codes::coded("23502", format!("column \"{column}\" of relation \"{table}\" contains null values ({nulls} rows): UPDATE {table} SET {column} = … WHERE {column} IS NULL first"));
-        return Err(crate::codes::About::column(table, column).on(e));
     }
-    Ok(json!({"table": table, "column": column, "not_null": true}))
-}
-
-/// The rows of `table` whose `column` is NULL, at the lake's visible commit: every row, as the node's own reads them (a NOT
-/// NULL holds for the rows its asker may not read too, as a UNIQUE's check reads them: `constraints.rs`).
-async fn count_nulls(lake: &Lake, table: &str, column: &str) -> Result<i64> {
-    let sql = format!("SELECT count(*) AS n FROM {} WHERE \"{}\" IS NULL", crate::write::sql_name(table), column.replace('"', "\"\""));
-    let ctx = crate::constraints::every_row(lake, &sql, lake.visible()).await?;
-    let found = crate::engine::sql(&ctx, &sql).await?.collect().await?;
-    Ok(found.first().and_then(|b| b.column(0).as_any().downcast_ref::<Int64Array>()).map_or(0, |a| a.value(0)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::{Array, Int64Array};
     use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser};
 
     fn expr(sql: &str) -> ast::Expr { Parser::new(&GenericDialect {}).try_with_sql(sql).unwrap().parse_expr().unwrap() }
