@@ -1319,7 +1319,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
 /// `Change::Type`, as a widening has always been. Any other stays `Stmt::Retype`, whose rows are written again
 /// (`replace::retyped`). A table or column this node doesn't see is looked for at the leader first (`seen_here`); when it is still
 /// not there, the entry's change is taken, and its refusals are the ALTER's own. A transaction keeps the entry's change, as DDL.
-async fn entry_alone(app: &crate::app::App, stmt: Stmt) -> Result<Stmt> {
+/// One sent again under the `job` that wrote the rows stays the ALTER it was, answered as a duplicate.
+async fn entry_alone(app: &crate::app::App, stmt: Stmt, job: Option<&str>) -> Result<Stmt> {
     let Stmt::Retype(table, r) = &stmt else { return Ok(stmt) };
     let lake = &app.lake;
     if r.using.as_deref().is_some_and(|u| !own_cast(u, &r.column, &r.sql_type)) {
@@ -1332,6 +1333,7 @@ async fn entry_alone(app: &crate::app::App, stmt: Stmt) -> Result<Stmt> {
     }
     let alone = match &entry {
         None => true,
+        Some(m) if job.is_some_and(|j| crate::replace::made_again(m, j)) => false,
         Some(m) if m.stored(&r.column).is_none() => true,
         Some(m) => {
             let rows_read = crate::ddl::reads_as(lake, m, &r.column, &r.sql_type).await?;
@@ -4282,7 +4284,7 @@ async fn analyzed_view(lake: &Lake, sql: String, scope: &crate::rights::Scope) -
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
     let stmt = constants_told(&app.lake, stmt, by).await?;
-    let stmt = entry_alone(app, stmt).await?; // (an ALTER of a type the entry carries alone is a DDL, kept by a transaction as one)
+    let stmt = entry_alone(app, stmt, job.as_deref()).await?; // (an ALTER of a type the entry carries alone is a DDL, kept by a transaction as one)
     // DDL in an open transaction runs at once, as a commit of its own (ADR-067 §7); the notice follows its success. A
     // CREATE TABLE … AS's steps run at once too (`at_once`), so they are not kept.
     // (a CREATE TABLE in a transaction, and the DROP TABLE of one it made: the transaction's own until COMMIT)

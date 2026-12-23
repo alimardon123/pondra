@@ -3895,10 +3895,9 @@ pub(crate) async fn retypable(lake: &Lake, name: &str, m: &TableMeta, r: &Retype
     if !m.merge.is_empty() {
         return Err(crate::codes::coded("0A000", format!("{name} merges its columns by key: a table that merges can't have {column}'s type changed by a copy: change the table's merge first")));
     }
-    let identity = m.col(&stored).is_some_and(|c| c.identity.is_some());
-    let new = stored_type(&r.sql_type).await?;
     use datafusion::arrow::datatypes::DataType as Arrow;
-    if identity && !matches!(new, Arrow::Int16 | Arrow::Int32 | Arrow::Int64) {
+    // (only its own type is asked: an enum's name plans none)
+    if m.col(&stored).is_some_and(|c| c.identity.is_some()) && !matches!(stored_type(&r.sql_type).await, Ok(Arrow::Int16 | Arrow::Int32 | Arrow::Int64)) {
         return Err(crate::codes::coded("22023", "identity column type must be smallint, integer, or bigint"));
     }
     Ok(())

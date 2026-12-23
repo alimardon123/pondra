@@ -179,7 +179,7 @@ pub(crate) fn run_of(job: &str) -> String { format!("{job}:run-{}", crate::log::
 fn statement_of(run: &str) -> &str { run.rsplit_once(":run-").map_or(run, |(job, _)| job) }
 
 /// Did a run of the statement that `run` is one of make the table `m` is? Then it is done, and was sent again.
-fn made_again(m: &TableMeta, run: &str) -> bool { m.made_by.as_deref().is_some_and(|by| statement_of(by) == statement_of(run)) }
+pub(crate) fn made_again(m: &TableMeta, run: &str) -> bool { m.made_by.as_deref().is_some_and(|by| statement_of(by) == statement_of(run)) }
 
 /// The table an ALTER (`what`) makes again, `add_key`'s or `add_filled`'s: its name as its lake keeps it (`public.t` is `t`,
 /// with any search_path), and its entry now.

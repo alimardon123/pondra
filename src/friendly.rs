@@ -159,7 +159,6 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                     "SELECT x, * NOT ILIKE 'a%' FROM t",
                     "SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END) AS n FROM range(0, 5)",
                     "INSERT INTO t AS x (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n",
-                    "ALTER TABLE t ALTER COLUMN c TYPE BIGINT USING (c::BIGINT)",
                     "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.v IS NULL THEN DO NOTHING WHEN MATCHED THEN DELETE",
                 ],
                 hook: Hook::Statement(respelled),

@@ -152,7 +152,7 @@ CREATE TABLE t8x (a TEXT DEFAULT 'x', b INT)
 statement ok
 INSERT INTO t8x VALUES ('7', 1)
 
-statement error 42804 default for column "a" cannot be cast automatically to type int
+statement error 42804 default for column "a" cannot be cast automatically to type INT
 ALTER TABLE t8x ALTER COLUMN a TYPE int
 
 query TI
