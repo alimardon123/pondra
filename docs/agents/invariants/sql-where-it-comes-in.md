@@ -136,12 +136,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    was planned at create: a task made after `ALTER COLUMN b FIRST` wrote each value into the other column (H5); what
    read the table before a move reads it by name since (`ddl::keep_readers`). `cargo test --lib
    friendly::tests::a_call_written`; `harness.py friendly`, `movereaders`
-495. **A tree printed back to SQL reads back as the same tree** (`text::print`): what writes a parsed statement, an
-   expression or a relation back as text for a later parse (a statement sent to the leader, a relation's key, a rewrite)
-   prints it through `text::print`, never through sqlparser's `Display` alone, which writes a string's value as it holds
-   it (`'O''Neil'` as `'O'Neil'`: 12-15, 12-18 and 12-19 audit Highs). One rule per string kind (`own`): a kind that
-   sqlparser's generic dialect reads back as itself is kept, with its quotes doubled; any other is written as a plain
-   `'…'`; a quoted relation part keeps its quote. The print reads back in the generic dialect only. A session may plan in
+495. **A tree's text reads back as the same tree** (`text::sql`, `text::print`, `to_string()`): what writes a parsed statement, an
+   expression or a relation back as text for a later parse (a statement sent to the leader, a relation's key, a rewrite) writes its
+   `to_string()`. Our copy of sqlparser (docs/adr-102) writes each tree so that it reads back as the same tree in the generic dialect:
+   a string holding its quote is written with the quote doubled, one whose own quotes would end it early as a plain `'…'`, a quoted
+   name with its quotes doubled, an operator before an operator with a space (`- -3`, `~ ~5`), a set of one in its own parentheses (`ROLLUP ((a) || 'x')`)
+   (12-15, 12-18 and 12-19 audit Highs: `'O''Neil'` as `'O'Neil'`). A statement or a name is never put together from unprinted
+   parts. The print reads back in the generic dialect only. A session may plan in
    another dialect, which can read a printed value otherwise and then read what follows it as SQL (12-20 audit H1): a
    `\` where it reads backslash escapes (MySQL, BigQuery, Snowflake, ClickHouse, Redshift), a leading `'` where `'''`
    opens a string (BigQuery). So such a value is refused (0A000) wherever a value is written into a text
@@ -151,9 +152,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    refused (0A000, `set::written_as_read`: MySQL's `"a"`, its `'a\\b'`), so a write's condition picks the rows a query's
    does; a placeholder is one in every dialect (`set::read_in`: MySQL and Hive read `$1` as a name). Rollups print nothing for such a session, and `row_filter` and `once.rs` plan in their own dialect. Other
    planners of a text Pondra writes plan it in the session's dialect still (`Host::ask`, `measure_query`, `connect`,
-   `objects`, `learned`, `diff`'s column names: 12-21 audit L2). Quoted names go the same way (`own_ident`): in expressions, select and table aliases, CTE
-   names, and a CTE or a name printed alone (`print_cte`, `print_name`); `print`'s doc lists the names it doesn't
-   reach. `cargo test --lib text::`, `change::tests::a_relation_key_reads_back_as_the_relation`, `node::tests::a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect`, `node::tests::a_write_its_sessions_dialect_reads_otherwise_is_refused`, `set::tests::a_write_s_placeholders_are_placeholders_in_every_dialect`, `pg::tests::a_binds_value_the_sessions_dialect_reads_otherwise_is_refused`. `tools/prints_check.py` counts the direct prints left (`--baseline` in CI; a new one fails there).
+   `objects`, `learned`, `diff`'s column names: 12-21 audit L2). `cargo test --lib text::`, `ast::value::tests` (the copy's own), `change::tests::a_relation_key_reads_back_as_the_relation`, `node::tests::a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect`, `node::tests::a_write_its_sessions_dialect_reads_otherwise_is_refused`, `set::tests::a_write_s_placeholders_are_placeholders_in_every_dialect`, `pg::tests::a_binds_value_the_sessions_dialect_reads_otherwise_is_refused`.
 536. **A session is in one database, and only a `USE` leaves it**, as Postgres's is in the one it connected to: a schema alone in
    `search_path`, or a path of nothing, is that database's, however it is set (`SET`, `SET LOCAL`, `SET SCHEMA`, `set_config`, a
    startup's `options`). The database is kept beside the settings (`set::DATABASE`), so what undoes a `SET` (a ROLLBACK, RESET,
