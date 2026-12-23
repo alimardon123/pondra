@@ -90,6 +90,15 @@ pub(crate) fn lateral(right: &LogicalPlan) -> Option<&LogicalPlan> {
     }
 }
 
+/// Whether a sort orders `plan`'s rows, through steps that keep them so.
+fn sorted(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Sort(_) => true,
+        LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Limit(_) => plan.inputs().into_iter().all(sorted),
+        _ => false,
+    }
+}
+
 /// The columns `plan` reads of the queries around it, each once: not those a step of its own gives a subquery inside it.
 pub(crate) fn open(plan: &LogicalPlan) -> Result<Vec<(Column, FieldRef)>> {
     fn walk<'a>(plan: &'a LogicalPlan, inside: &mut Vec<&'a LogicalPlan>, out: &mut Vec<(Column, FieldRef)>) -> Result<()> {
@@ -286,7 +295,8 @@ impl Rows<'_> {
 
     /// `plan`, once for all of the outer rows.
     pub fn push(&self, plan: &LogicalPlan) -> Result<Option<Pushed>> {
-        if !self.reads_any(plan)? {
+        // (rows sorted are taken apart though no step of theirs reads the outer row: a LIMIT over them may, and needs their order)
+        if !self.reads_any(plan)? && !sorted(plan) {
             return Ok(Some(Pushed::closed(plan.clone())));
         }
         // (a step's one input, written so)
@@ -623,6 +633,17 @@ impl Rows<'_> {
     fn numbered(&self, p: Pushed, skip: Option<Expr>, fetch: Option<Expr>) -> Result<Pushed> {
         if skip.is_none() && fetch.is_none() {
             return Ok(p);
+        }
+        // (nothing below read the outer row, nor do they: the first few of one order)
+        let count = |n: &Option<Expr>| match n {
+            None => Some(None),
+            Some(Expr::Literal(ScalarValue::UInt64(Some(n)), _)) => usize::try_from(*n).ok().map(Some),
+            Some(_) => None,
+        };
+        if let (true, Some(skip), Some(fetch)) = (p.keys.is_empty(), count(&skip), count(&fetch)) {
+            let rows = LogicalPlanBuilder::from(p.plan);
+            let rows = if p.order.is_empty() { rows } else { rows.sort(p.order.clone())? };
+            return Ok(Pushed { plan: rows.limit(skip.unwrap_or(0), fetch)?.build()?, ..p });
         }
         let named = name(self.names, "row");
         let number = row_number().partition_by(p.key_columns());

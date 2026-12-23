@@ -104,7 +104,10 @@ impl Looks for OuterTypes {
                     j.right = Arc::new(right.data);
                     LogicalPlan::Join(j).recompute_schema().map(Transformed::yes)
                 }
-                p => subqueries_mapped(p, &mut |s| read(s))?.map_data(settled_step),
+                p => {
+                    let t = subqueries_mapped(p, &mut |s| read(s))?;
+                    if t.transformed { t.map_data(settled_step) } else { Ok(t) }
+                }
             }
         })
     }
@@ -213,7 +216,7 @@ fn step(p: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
     let mut any = false;
     p.apply_expressions(|e| {
         any = match p {
-            LogicalPlan::Filter(_) => split_conjunction(e).into_iter().try_fold(false, |any, e| Ok::<_, DataFusionError>(any || ours(e, &scope, At::Term(false))?))?,
+            LogicalPlan::Filter(_) => terms(e).iter().try_fold(false, |any, e| Ok::<_, DataFusionError>(any || ours(e, &scope, At::Term(false))?))?,
             p => ours(e, &scope, value_at(p))?,
         };
         Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
@@ -236,6 +239,21 @@ fn filtered(j: &Join) -> Result<Option<Join>> {
     let keys = j.on.iter().map(|(l, r)| matched(l.clone(), r.clone(), strict));
     let filter = conjunction(keys.chain(j.filter.clone()));
     Join::try_new(j.left.clone(), j.right.clone(), vec![], filter, j.join_type, j.join_constraint, j.null_equality, j.null_aware).map(Some)
+}
+
+/// The terms of a WHERE that must each hold: `NOT (a OR b)` is two, as DataFusion's simplifier makes them before it plans a
+/// subquery among them.
+fn terms(by: &Expr) -> Vec<Expr> {
+    fn walk(e: &Expr, negated: bool, out: &mut Vec<Expr>) {
+        match e {
+            Expr::Not(e) => walk(e, !negated, out),
+            Expr::BinaryExpr(b) if b.op == if negated { Operator::Or } else { Operator::And } => [&b.left, &b.right].into_iter().for_each(|e| walk(e, negated, out)),
+            e => out.push(if negated { not(e.clone()) } else { e.clone() }),
+        }
+    }
+    let mut out = vec![];
+    walk(by, false, &mut out);
+    out
 }
 
 /// Where the expressions of `p`, a step that isn't a WHERE, stand.
@@ -633,11 +651,11 @@ fn valued(p: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
 fn kept(f: &Filter, names: &Names) -> Result<Option<LogicalPlan>> {
     let scope = [f.input.schema().as_ref()];
     let (mut plain, mut mine, mut rest) = (vec![], vec![], vec![]);
-    for c in split_conjunction(&f.predicate) {
+    for c in terms(&f.predicate) {
         match c {
-            c if ours(c, &scope, At::Term(false))? => mine.push(c),
-            c if c.exists(|e| Ok(subquery(e).is_some()))? || c.is_volatile() => rest.push(c.clone()),
-            c => plain.push(c.clone()),
+            c if ours(&c, &scope, At::Term(false))? => mine.push(c),
+            c if c.exists(|e| Ok(subquery(e).is_some()))? || c.is_volatile() => rest.push(c),
+            c => plain.push(c),
         }
     }
     let base = match conjunction(plain) {
@@ -646,11 +664,11 @@ fn kept(f: &Filter, names: &Names) -> Result<Option<LogicalPlan>> {
     };
     let mut values = Values::new(&base, names);
     for c in mine {
-        if let Some(now) = matching(&values.now, &base, c, names)? {
+        if let Some(now) = matching(&values.now, &base, &c, names)? {
             values.now = now;
             continue;
         }
-        let Some(c) = values.of(c.clone(), At::Term(false))? else { return Ok(None) };
+        let Some(c) = values.of(c, At::Term(false))? else { return Ok(None) };
         rest.push(c);
     }
     let plan = match conjunction(rest) {
