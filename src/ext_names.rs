@@ -758,6 +758,7 @@ async fn csv_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, s
     use datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
     use datafusion::object_store::ObjectStoreExt;
     let mut left = csv.options().schema_infer_max_rec.unwrap_or(DEFAULT_SCHEMA_INFER_MAX_RECORD);
+    let header = csv.options().has_header.unwrap_or(true);
     let (mut each, mut samples) = (vec![], vec![]);
     for f in files {
         let named = |e: DataFusionError| e.context(format!("Error when processing CSV file {}", f.location));
@@ -765,14 +766,14 @@ async fn csv_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, s
         let bytes = csv.read_to_delimited_chunks_from_stream(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed());
         let mut lines = vec![]; // (what was read of the file, kept to be looked at again: no second request)
         let (schema, records) = csv.infer_schema_from_stream(state, left, bytes.inspect_ok(|b| lines.push(b.clone()))).await.map_err(named)?;
-        each.push(schema);
+        each.push(renamed(schema, header));
         samples.push(Sample { lines, records: left });
         left -= records;
         if left == 0 {
             break;
         }
     }
-    let schema = Schema::try_merge(each)?;
+    let schema = zeros_as_text(csv, state, &samples, Schema::try_merge(each)?).await?;
     if !schema.fields().iter().any(|f| matches!(f.data_type(), DataType::Timestamp(_, None))) {
         return Ok(Arc::new(schema));
     }
@@ -804,9 +805,60 @@ async fn valued(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, sampl
     for s in samples {
         let lines: Vec<datafusion::error::Result<bytes::Bytes>> = s.lines.iter().cloned().map(Ok).collect();
         let (schema, _) = csv.infer_schema_from_stream(state, s.records, futures::stream::iter(lines)).await?;
+        let schema = renamed(schema, csv.options().has_header.unwrap_or(true)); // (named as `csv_schema` names them)
         out.extend(schema.fields().iter().filter(|f| !f.data_type().is_null()).map(|f| f.name().clone()));
     }
     Ok(out)
+}
+
+/// `schema` with its columns named as `csv_names` names a CSV's (`header`: its first line is a header).
+fn renamed(schema: Schema, header: bool) -> Schema {
+    let names = csv_names(schema.fields().iter().map(|f| f.name().clone()).collect(), header);
+    let fields: Vec<FieldRef> = schema.fields().iter().zip(names).map(|(f, n)| Arc::new(f.as_ref().clone().with_name(n))).collect();
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+/// A CSV's column names as DuckDB names them: `column0`, `column1`, … with no header line, the number padded with zeros to the width of
+/// the last (`column00` to `column11`). With one, the names trimmed, a blank one `column<i>` the same way, and a name an earlier column
+/// has (letters' case aside) gets `_1`, `_2`, … (the first not taken), so `a,a,a_1` is `a, a_1, a_1_1`.
+pub(crate) fn csv_names(names: Vec<String>, header: bool) -> Vec<String> {
+    let width = names.len().saturating_sub(1).to_string().len();
+    let mut out: Vec<String> = vec![];
+    for (i, n) in names.into_iter().enumerate() {
+        let base = Some(n.trim().to_string()).filter(|n| header && !n.is_empty()).unwrap_or_else(|| format!("column{i:0width$}"));
+        let mut name = base.clone();
+        let mut k = 0;
+        while out.iter().any(|o| o.to_lowercase() == name.to_lowercase()) {
+            k += 1;
+            name = format!("{base}_{k}");
+        }
+        out.push(name);
+    }
+    out
+}
+
+/// The columns a CSV's samples show as text, not numbers, when a sampled cell starts with a `0` that a digit follows (`01234`, `00012`:
+/// as numbers, 1234 and 12). `0.5`, `0` and `-012` stay numbers.
+async fn zeros_as_text(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, samples: &[Sample], schema: Schema) -> datafusion::error::Result<Schema> {
+    let number = |f: &FieldRef| matches!(f.data_type(), DataType::Int64 | DataType::Float64);
+    if !schema.fields().iter().any(number) {
+        return Ok(schema);
+    }
+    let (delim, quote) = (csv.options().delimiter, csv.options().quote);
+    if !samples.iter().flat_map(|s| &s.lines).any(|l| zero_cell(l, delim, quote)) {
+        return Ok(schema); // (one pass over the bytes: most files stop here)
+    }
+    let zeros = valued(csv, state, samples, r"^(0([^0-9].*)?|[^0].*)?$").await?;
+    let fields: Vec<FieldRef> = schema.fields().iter().map(|f| match number(f) && zeros.contains(f.name()) {
+        true => Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8)),
+        false => f.clone(),
+    }).collect();
+    Ok(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// Whether a `0` that a digit follows starts a cell of `text`: at its start, or after a delimiter, a quote or a line's end.
+fn zero_cell(text: &[u8], delim: u8, quote: u8) -> bool {
+    text.windows(2).enumerate().any(|(i, w)| (i == 0 || [delim, quote, b'\n'].contains(&text[i - 1])) && w[0] == b'0' && w[1].is_ascii_digit())
 }
 
 /// Schemas merged; when their notes differ, merged without them.
@@ -876,7 +928,8 @@ async fn headers(state: &SessionState, spec: &Spec, found: &[Found]) -> Result<V
         let (format, state, store, object) = (format.clone(), state.clone(), found[i].store.clone(), found[i].object.clone());
         async move {
             let s = format.infer_schema(&state, &store, std::slice::from_ref(&object)).await?;
-            anyhow::Ok((i, s.fields().iter().map(|f| f.name().clone()).collect::<Vec<String>>()))
+            let header = format.downcast_ref::<CsvFormat>().is_none_or(|c| c.options().has_header.unwrap_or(true));
+            anyhow::Ok((i, csv_names(s.fields().iter().map(|f| f.name().clone()).collect(), header)))
         }
     }).collect();
     let own: HashMap<usize, Vec<String>> = futures::stream::iter(each).buffered(32).try_collect().await?;
@@ -1251,12 +1304,16 @@ pub(crate) fn named(fields: &[FieldRef]) -> Vec<(String, String)> { fields.iter(
 /// data files. A node's `resolve` and a page's `register` both call it, so the same files are read the same way on
 /// either. Declared columns are the table's: CSV and JSON read their files by them (by position, and by name), Parquet
 /// by name. With no file yet, declared columns make an empty table; without them, `none` says what no file is (and
-/// gives None when columns are declared, as the caller's words for it). `places` is `listed`'s.
-pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec<FieldRef>>, hive_types: &[FieldRef], types: Option<&[(String, DataType)]>, places: &(dyn Fn(&str) -> Vec<Path> + Sync), none: impl Fn(&str) -> Option<anyhow::Error>) -> Result<(Vec<(String, String)>, Vec<DataFile>)> {
+/// gives None when columns are declared, as the caller's words for it). `places` is `listed`'s. The spec returned is
+/// `spec` with what its files show (`file_shape::settled`: a CSV's delimiter, comment mark and header line, when not given):
+/// the one the rows are read with.
+pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec<FieldRef>>, hive_types: &[FieldRef], types: Option<&[(String, DataType)]>, places: &(dyn Fn(&str) -> Vec<Path> + Sync), none: impl Fn(&str) -> Option<anyhow::Error>) -> Result<(Vec<(String, String)>, Vec<DataFile>, Spec)> {
     let found = listed(state, spec, places, &none).await?; // (declared: none yet is an empty table)
     if found.is_empty() {
-        return Ok(([named(declared.as_deref().unwrap_or_default()), named(hive_types)].concat(), vec![]));
+        return Ok(([named(declared.as_deref().unwrap_or_default()), named(hive_types)].concat(), vec![], spec.clone()));
     }
+    let settled = crate::file_shape::settled(state, spec, &found).await?;
+    let spec = &settled;
     // (several CSV files with headers: each file's columns are where its own header puts them)
     let named_columns = declared.is_none() && found.len() > 1 && spec.format == "csv" && spec.options.get("header").is_none_or(|h| h != "false");
     let own = if named_columns { one_spelling(headers(state, spec, &found).await?) } else { vec![] };
@@ -1297,7 +1354,7 @@ pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec
             f.outside.get_or_insert_with(Default::default).columns = own;
         }
     }
-    Ok((columns, files))
+    Ok((columns, files, settled))
 }
 
 /// The rows of `files` of a spec, as `schema`: Parquet by `scan::read` (the footers' rows and ranges, the folders'
@@ -1366,9 +1423,34 @@ mod tests {
 
     /// The rows of a spec's files, planned and read as a query does.
     async fn read_all(ctx: &SessionContext, spec: &Spec) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
-        let (columns, files) = files_table(&ctx.state(), spec, None, &[], None, &outside, |_| None).await?;
+        let (columns, files, settled) = files_table(&ctx.state(), spec, None, &[], None, &outside, |_| None).await?;
         let schema = crate::answer::schema(&columns)?;
-        Ok(read(ctx, &files.iter().collect::<Vec<_>>(), &schema, spec).await?.collect().await?)
+        Ok(read(ctx, &files.iter().collect::<Vec<_>>(), &schema, &settled).await?.collect().await?)
+    }
+
+    /// A CSV without a header line names its columns `column0`, `column1`, …, padded to the last one's width; with a header, its names
+    /// trimmed, a blank one `column<i>`, and a repeat (letters' case aside) `_1`, `_2`, … (the first not taken).
+    #[test]
+    fn a_csv_s_names_are_the_ones_duckdb_gives_them() {
+        let names = |v: &[&str], header: bool| csv_names(v.iter().map(|s| s.to_string()).collect(), header);
+        assert_eq!(names(&["a", "b"], false), ["column0", "column1"]);
+        assert_eq!(names(&["a", "a", "a", "A"], true), ["a", "a_1", "a_2", "A_3"]);
+        assert_eq!(names(&["a", "a", "a_1"], true), ["a", "a_1", "a_1_1"]);
+        assert_eq!(names(&["a", "", "c"], true), ["a", "column1", "c"]);
+        assert_eq!(names(&[" a ", " b "], true), ["a", "b"], "trimmed");
+        assert_eq!(names(&["x"; 12], false)[11], "column11");
+        assert_eq!(names(&["x"; 12], false)[0], "column00", "padded to the last one's width");
+    }
+
+    /// A `0` that a digit follows starts a cell at the start, or after a delimiter, a quote or a line's end: `01234` and `"012"` are
+    /// leading zeros; `0.5`, `0`, `-012` and `10` are not.
+    #[test]
+    fn a_leading_zero_is_a_zero_that_starts_a_cell_before_a_digit() {
+        assert!(zero_cell(b"01234\n", b',', b'"'));
+        assert!(zero_cell(b"1,012\n", b',', b'"'));
+        assert!(zero_cell(b"\"012\"\n", b',', b'"'));
+        assert!(zero_cell(b"1\n00\n", b',', b'"'));
+        assert!(!zero_cell(b"0.5,0,-012,10,1;012\n", b',', b'"'));
     }
 
     /// A column the sample found only blanks (CSV) or nulls (JSON) in is text, so a value after the sample is read, not NULL.
@@ -1411,9 +1493,9 @@ mod tests {
         ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
         let spec = Spec { urls: vec!["mem:///l/key.json".to_string()], format: "json".to_string(), options: BTreeMap::new() };
         let types = [("late".to_string(), DataType::Utf8)];
-        let (columns, files) = files_table(&ctx.state(), &spec, None, &[], Some(&types[..]), &outside, |_| None).await.unwrap();
+        let (columns, files, settled) = files_table(&ctx.state(), &spec, None, &[], Some(&types[..]), &outside, |_| None).await.unwrap();
         let schema = crate::answer::schema(&columns).unwrap();
-        let batches = read(&ctx, &files.iter().collect::<Vec<_>>(), &schema, &spec).await.unwrap().collect().await.unwrap();
+        let batches = read(&ctx, &files.iter().collect::<Vec<_>>(), &schema, &settled).await.unwrap().collect().await.unwrap();
         let mut seen: Vec<String> = vec![];
         for b in &batches {
             let late = b.column_by_name("late").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
@@ -1525,7 +1607,7 @@ mod tests {
         ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
         let spec = Spec { urls: vec!["mem:///p/*.parquet".to_string()], format: "parquet".to_string(), options: BTreeMap::new() };
         for _ in 0..2 {
-            let (_, files) = files_table(&ctx.state(), &spec, None, &[], None, &outside, |_| None).await.unwrap(); // (a query's planning)
+            let (_, files, _) = files_table(&ctx.state(), &spec, None, &[], None, &outside, |_| None).await.unwrap(); // (a query's planning)
             assert_eq!(files[0].modified, listed_at.timestamp_nanos_opt());
             let found = listed(&ctx.state(), &spec, &outside, |_| None).await.unwrap();
             let schema = schema_of(&ctx.state(), &spec, &found).await.unwrap();

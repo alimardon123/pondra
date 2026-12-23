@@ -238,9 +238,14 @@ pub async fn view_write(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::r
     if let Some(c) = spec.options.get("compression") {
         options.insert("compression".into(), c.clone()); // (a folder of compressed files gets compressed ones: named as they are read)
     }
-    if spec.format == "csv" {
-        options.insert("header".into(), spec.options.get("header").cloned().unwrap_or_else(|| "true".into()));
-        if let Some(d) = spec.options.get("delim").or(spec.options.get("sep")).or(spec.options.get("delimiter")) {
+    // (the header and delimiter the folder's files are read with, as they show: a folder with no files has the spec's own)
+    let read_as = match meta(lake, &crate::ext_names::name(&spec), scope).await? {
+        Some(m) if !m.files.is_empty() => m.ext.unwrap_or_else(|| spec.clone()),
+        _ => spec.clone(),
+    };
+    if read_as.format == "csv" {
+        options.insert("header".into(), read_as.options.get("header").cloned().unwrap_or_else(|| "true".into()));
+        if let Some(d) = read_as.options.get("delim").or(read_as.options.get("sep")).or(read_as.options.get("delimiter")) {
             options.insert("delimiter".into(), d.clone());
         }
     }
@@ -540,7 +545,10 @@ async fn retyped_meta(spec: &Spec) -> Result<Option<TableMeta>> {
     }
     let Ok(schema) = listed.schema() else { return Ok(None) };
     let schema = crate::ext_names::retyped(&schema, &types, spec.format == "json")?;
-    Ok(Some({ let mut entry = TableMeta::with_columns(crate::ext_names::named(schema.fields())); entry.files = listed.files; entry.ext = Some(spec.clone()); entry }))
+    // (the plain listing's options as the files are read, with the types: what `resolve` gives them)
+    let mut ext = listed.ext.clone().unwrap_or_else(|| plain.clone());
+    ext.options.insert("types".to_string(), spec.options.get("types").cloned().unwrap_or_default());
+    Ok(Some({ let mut entry = TableMeta::with_columns(crate::ext_names::named(schema.fields())); entry.files = listed.files; entry.ext = Some(ext); entry }))
 }
 
 /// What an `ext:` table reads that is neither files nor another engine's table, under its connection type's name: a Kafka
@@ -628,8 +636,8 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
         register(lake, u, scope).await?;
     }
     let undeclared = declared.is_none();
-    let (columns, files) = crate::ext_names::files_table(&state, spec, declared, &hive_types, types_of(spec).await?.as_deref(), &lake_places(lake), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?; // (declared: none yet is an empty table)
-    Ok({ let mut entry = TableMeta::with_columns(columns); entry.files = files; entry.ext = Some(spec.clone()); entry })
+    let (columns, files, settled) = crate::ext_names::files_table(&state, spec, declared, &hive_types, types_of(spec).await?.as_deref(), &lake_places(lake), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?; // (declared: none yet is an empty table)
+    Ok({ let mut entry = TableMeta::with_columns(columns); entry.files = files; entry.ext = Some(settled); entry }) // (what the files show: the rows are read with it)
 }
 
 /// The files a spec's path names, as `resolve` lists them (a glob, or a folder's files of the

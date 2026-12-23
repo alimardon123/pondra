@@ -683,6 +683,13 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
                 reader.insert("union_by_name".to_string(), "true".to_string());
             }
             reader.extend(options.iter().filter(|(k, _)| !matches!(k.as_str(), "format" | "force")).map(|(k, v)| (k.clone(), v.clone())));
+            if format == "csv" {
+                // (COPY INTO's own reading: a header and a comma unless given, so no file's shape is found behind its back)
+                reader.entry("header".to_string()).or_insert_with(|| "true".to_string());
+                if !["delim", "sep", "delimiter"].iter().any(|k| reader.contains_key(*k)) {
+                    reader.insert("delim".to_string(), ",".to_string());
+                }
+            }
             let dialect = (format == "csv").then(|| dialect_of(&reader)).flatten();
             let query_of = (format.clone(), reader.clone());
             (p.clone(), crate::ext_names::Spec { urls: vec![p], format, options: reader }, Some(query_of), dialect)
@@ -716,9 +723,22 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
         };
         let query = crate::routines::expand(lake, &query, scope).await?;
         let version = o.e_tag.clone().unwrap_or_else(|| format!("{}-{}", o.size, o.last_modified.timestamp_millis()));
+        // (a query's own file is read as its shape shows: the dialect of its settled options, not those written)
+        let dialect = match (&query_of, from) {
+            (None, Source::Query(_)) if dialect.is_some() => piece_dialect(lake, &url, &spec, scope).await,
+            _ => dialect,
+        };
         pieces.push(Piece { url, version, modified: o.last_modified.timestamp_millis().max(0) as u64, query, reader: query_of.clone(), dialect });
     }
     Ok((shown, positional, pieces))
+}
+
+/// The dialect of one file of `spec`'s format, read as its options settle from the file's shape (`ext::meta`'s): None when no options
+/// are settled, or they name no dialect.
+async fn piece_dialect(lake: &Lake, url: &str, spec: &crate::ext_names::Spec, scope: &crate::rights::Scope) -> Option<Dialect> {
+    let one = crate::ext_names::Spec { urls: vec![url.to_string()], ..spec.clone() };
+    let m = crate::ext::meta(lake, &crate::ext_names::name(&one), scope).await.ok()??;
+    dialect_of(&m.ext?.options)
 }
 
 /// `SELECT * FROM read_csv('file', header => true)`: one file, read as a table's reader reads it, with the columns `types`

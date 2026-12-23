@@ -823,7 +823,7 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
 |---|---|
 | `read_parquet` | `hive_partitioning`, `union_by_name`, `columns`, `hive_types` |
 | `read_json` | `hive_partitioning`, `union_by_name`, `columns`, `hive_types`, `types` |
-| `read_csv` | `header` (default `true`: the first line names the columns), `delim` (or `sep`, `delimiter`), `quote`, `escape`, `comment`, `new_line`, `all_varchar`, `hive_partitioning`, `union_by_name`, `columns`, `types`, `hive_types` |
+| `read_csv` | `header` (default: found from the file, see below), `delim` (or `sep`, `delimiter`, default: found from the file), `quote`, `escape`, `comment`, `new_line`, `all_varchar`, `hive_partitioning`, `union_by_name`, `columns`, `types`, `hive_types` |
 | `read_delta` | `version` |
 | `read_iceberg` | `version`, `snapshot_from_id`, `snapshot_from_timestamp`, `allow_moved_paths` |
 
@@ -835,6 +835,7 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
 - `hive_types => {'day': 'DATE'}` names the keys of the `key=value` folders and their types. It turns on
   `hive_partitioning`.
 - `comment => '#'` (`read_csv`) skips the lines that start with it.
+- What is not given is found from the first file with bytes, as DuckDB finds it: the delimiter (`,`, `|`, `;` or a tab, the one that reads the most columns), a `#` comment mark, and whether the first line is a header (a line of text over numbers is one; a first line with a blank cell is not, unless it is pandas' index column). Names come out as `column0`, `column1`, …, a repeat as `a_1`. A CSV file's leading zeros (`01234`) are text.
 - `new_line => '\r'` (`read_csv`) is only needed for files whose lines end in `\r`.
 - `all_varchar => true` (`read_csv`) reads every column as text, with no type inference.
 

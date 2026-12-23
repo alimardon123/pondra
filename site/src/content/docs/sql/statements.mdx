@@ -1380,7 +1380,7 @@ copied, and `information_schema` lists the table as a `VIEW`.
   files yet is an empty table. Without columns, no files is an error: `no files at …`.
 - **`PARTITIONED BY (day)`,** with `day` among the declared columns: the folders `day=…/` give it, typed as
   declared.
-- **`OPTIONS`.** CSV reads `'format.has_header'`, `'format.delimiter'`, `'format.quote'`, `'format.escape'`,
+- **`OPTIONS`.** CSV reads `'format.has_header'` (found from the file when not given), `'format.delimiter'` (found when not given), `'format.quote'`, `'format.escape'`,
   `'format.comment'` and `'format.terminator'`. Options about how files are written, such as Parquet's
   `'format.compression'` and `'format.max_row_group_size'`, are accepted and ignored. Any other option is
   refused by name.

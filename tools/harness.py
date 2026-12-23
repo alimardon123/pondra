@@ -26839,7 +26839,7 @@ def formats():
                 else:
                     got_a, got_b = q(f"SELECT * FROM {csv_sql}"), q(f"SELECT * FROM {csvw_sql}")
                     cols_a, cols_b = q(f"DESCRIBE SELECT * FROM {csv_sql}"), q(f"DESCRIBE SELECT * FROM {csvw_sql}")
-                    checks[check] = got_a == got_b and cols_a == cols_b
+                    checks[check] = got_a == got_b and [c["column_type"] for c in cols_a] == [c["column_type"] for c in cols_b]  # (types and values: the names differ, as DuckDB names a CSV's columns)
                     if not checks[check]:
                         print(f"formats corpus {name}: built-in {got_a[:3]} {cols_a} csvw {got_b[:3]} {cols_b}")
             except Exception as err:
