@@ -1371,6 +1371,9 @@ impl TableMeta {
     /// A stored column's name in SQL.
     pub fn name_of<'a>(&'a self, stored: &'a str) -> &'a str { self.record.among(&self.record.marked().renamed, stored).map_or(stored, |c| &c.name) }
 
+    /// Which table the entry under `name` is (`Itself`).
+    pub fn itself(&self, name: &str) -> Itself { Itself { made: self.made, marks: self.marks.clone(), folder: self.folder(name).to_string() } }
+
     /// The folder under `data/` its files are in (`name`'s, unless it was renamed).
     pub fn folder<'a>(&'a self, name: &'a str) -> &'a str { self.folder.as_deref().unwrap_or(name) }
 
@@ -1803,6 +1806,17 @@ impl TableMeta {
         self.garbage_deletes.extend(files.iter().flat_map(|f| f.delete_files()).map(|p| (p.clone(), now)));
         self.replaced.extend(files.iter().map(|f| DataFile { stats: Default::default(), sketch: Default::default(), nulls: None, ..f.clone() }));
     }
+}
+
+/// Which table an entry is, whatever its rows and columns are by now: when it was made, its marks' own name and its folder. An
+/// ALTER, or rows added, leave it the same table; a drop, a rename, a swap or a table made again under the name don't.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Itself {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<String>,
+    pub folder: String,
 }
 
 /// One log segment = one node's flush, holding rows for many tables. Small segments are stored
@@ -2381,6 +2395,14 @@ impl crate::registry::Section for Published {
 
 /// Is this one of a lake's published open-format files (`Published`)?
 pub fn published(path: &str) -> bool { crate::registry::get().find::<Published>().is_some_and(|p| p.0.iter().any(|(_, is)| is(path))) }
+
+/// Does an error say that no object is there, and not that its bucket couldn't answer? (In a folder, a path under a file and a
+/// name longer than a file's may be, too: nothing is there.)
+pub fn missing(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{InvalidFilename, NotADirectory};
+    e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. }))
+        || e.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), NotADirectory | InvalidFilename)))
+}
 
 /// `_base/<id>/rest` as (id, rest): a branch's path to a file of its base, which the lake reads there (`Lake::full`,
 /// ADR-047; `rebase` makes one).
@@ -3316,6 +3338,9 @@ impl Lake {
         lake.upgrade().ok_or_else(|| datafusion::error::DataFusionError::Execution("the lake this session queried is closed".into()))
     }
 
+    /// The time (ms) by the lake's bucket's clock, as its node reckons it: what its objects' times are compared with.
+    pub fn bucket_ms(&self) -> i64 { (self.node.at(&self.url).bucket_us() / 1000) as i64 }
+
     /// Full URL of an object, for DataFusion.
     pub fn full(&self, path: &str) -> String {
         if path.contains("://") {
@@ -3423,7 +3448,7 @@ impl Lake {
     /// A whole lake object: from the SSD tier if it's there, else from the bucket (and kept). A
     /// user's file (`files/`) may be replaced, so it is always the bucket's (ADR-034).
     pub async fn object(&self, path: &str) -> Result<Bytes> {
-        let disk = self.disk.as_ref().filter(|_| !replaceable(path));
+        let disk = self.disk.as_ref().filter(|_| !(crate::cache::renewed(path) || replaceable(path)));
         if let Some((file, _)) = disk.and_then(|d| d.get(path)) {
             if let Ok(bytes) = tokio::fs::read(file).await {
                 return Ok(bytes.into());

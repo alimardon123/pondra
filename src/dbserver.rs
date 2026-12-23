@@ -110,7 +110,9 @@ struct Server {
     auth: Arc<Auth>,
     kafka: Option<String>, // (the Kafka address clients are told, if the server serves Kafka: each database's node is given it)
     nodes: Mutex<HashMap<String, Node>>,
+    listed: std::sync::Mutex<Vec<String>>, // (the folder's databases when it was last listed: at its start, or by `databases`)
     starting: Mutex<()>, // (one database's node started at a time: two requests don't start two)
+    leaving: std::sync::Mutex<std::collections::HashSet<String>>, // (the databases being dropped or undropped now: `leave`)
     tasks: crate::spawns::Tasks, // (the server's own loops and connections, ended as it stops; a database's node has its own)
 }
 
@@ -119,9 +121,10 @@ type Shared = Arc<Server>;
 fn idle() -> Duration { crate::env::secs("PONDRA_DATABASE_IDLE_SECS") }
 
 /// Does `path` hold lakes rather than be one (`pondra serve data`: each a database)? Not when it
-/// holds one itself, or is new or empty (it becomes a lake).
+/// holds one itself, or is new or empty (it becomes a lake). A folder that can't be listed is an error, never an empty one: a
+/// lake made in it would hide its databases for good.
 pub async fn holds_lakes(path: &str) -> anyhow::Result<bool> {
-    Ok(!is_lake(path).await? && !crate::ddl::lakes_found(path, None).await.unwrap_or_default().is_empty()) // (dropped ones too: kept, they are still its)
+    Ok(!is_lake(path).await? && !crate::ddl::lakes_found(path, None).await?.is_empty()) // (dropped ones too: kept, they are still its)
 }
 
 /// Is there a lake at `dir` (a folder, or a bucket's prefix)? One being made counts: its first
@@ -146,28 +149,34 @@ pub async fn is_lake(dir: &str) -> Result<bool> {
 /// Where database `name` is: a subfolder, or a prefix under the bucket's.
 fn place(folder: &str, name: &str) -> String { format!("{}/{name}", folder.trim_end_matches('/')) }
 
-/// The lakes in the folder: its subfolders that hold one, by name.
-async fn databases(folder: &str) -> Vec<String> {
-    match crate::ddl::lakes_in(folder, None).await {
-        Ok(all) => all.into_iter().map(|(n, _)| n).collect(),
-        Err(e) => {
-            eprintln!("listing the databases in {folder}: {e:#}");
-            vec![]
-        }
-    }
-}
+/// The databases in the folder `folder`, by name.
+async fn names(folder: &str) -> Result<Vec<String>> { Ok(crate::ddl::lakes_in(folder, None).await?.into_iter().map(|(n, _)| n).collect()) }
 
 impl Server {
+    /// The lakes in the folder: its subfolders that hold one, by name. Where it can't be listed, those of the last time it was.
+    async fn databases(&self) -> Vec<String> {
+        match names(&self.folder).await {
+            Ok(all) => {
+                self.listed.lock().unwrap().clone_from(&all);
+                all
+            }
+            Err(e) => {
+                eprintln!("listing the databases in {}: {e:#}", self.folder);
+                self.listed.lock().unwrap().clone()
+            }
+        }
+    }
+
     /// The database a request without `/db/` means.
     async fn default_db(&self) -> String {
-        let all = databases(&self.folder).await;
+        let all = self.databases().await;
         self.default.clone().or_else(|| all.iter().find(|d| *d == "lake").cloned()).or_else(|| (all.len() == 1).then(|| all[0].clone())).unwrap_or_else(|| "lake".into())
     }
 
     /// Is database `name` made when a client names it and it isn't there: the default database, on first use of a folder
-    /// that holds no lake (`CREATE DATABASE` makes the others).
+    /// that holds no lake (`CREATE DATABASE` makes the others). Not where the folder can't be listed: it may hold some.
     async fn makes(&self, name: &str) -> bool {
-        name == self.default.as_deref().unwrap_or("lake") && databases(&self.folder).await.is_empty() // (with none there, `default_db`'s answer)
+        name == self.default.as_deref().unwrap_or("lake") && names(&self.folder).await.is_ok_and(|all| all.is_empty()) // (with none there, `default_db`'s answer)
     }
 
     /// A cancel request, as a client sends it (the number of a connection, then its key): it names no database, so each
@@ -200,6 +209,9 @@ impl Server {
         };
         if let Some(n) = gone {
             n.close().await;
+        }
+        if self.leaving.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(name) {
+            return Err(being_dropped(name)); // (looked at with `starting` held, as `leave` adds it: no node starts once it is there)
         }
         let dir = place(&self.folder, name);
         if let Some(k) = crate::undrop::lake_kept(&dir, None).await? {
@@ -256,6 +268,7 @@ impl Server {
     /// process leads that lake.
     async fn drop_db(&self, name: &str, if_exists: bool, purge: bool, by: &str) -> Result<Value> {
         crate::ddl::check(name)?;
+        let _leaves = self.leave(name).await?;
         let dir = place(&self.folder, name);
         if !is_lake(&dir).await? || crate::undrop::lake_kept(&dir, None).await?.is_some() {
             anyhow::ensure!(if_exists, "database \"{name}\" does not exist");
@@ -273,10 +286,22 @@ impl Server {
         Ok(j!({"database": name, "dropped": true, "kept_until": kept.until()}))
     }
 
+    /// Database `name` held while it is dropped, or undropped: no node of it starts, and no other DROP or UNDROP of it runs,
+    /// until this is let go. A client that kept asking for it had it led again as its node ended, and the drop was refused,
+    /// however often it was asked (12-22 hunt G3). The others start and stop as ever: a big one's PURGE takes minutes.
+    async fn leave(&self, name: &str) -> Result<Leaves<'_>> {
+        let _one = self.starting.lock().await; // (a start of it under way ends first)
+        match self.leaving.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_string()) {
+            true => Ok(Leaves(self, name.to_string())),
+            false => Err(being_dropped(name)),
+        }
+    }
+
     /// `UNDROP DATABASE name`: the mark taken off its folder, a database again as it was dropped; its node starts as
     /// the next request for it comes.
     async fn undrop_db(&self, name: &str) -> Result<Value> {
         crate::ddl::check(name)?;
+        let _leaves = self.leave(name).await?;
         let dir = place(&self.folder, name);
         if crate::undrop::lake_kept(&dir, None).await?.is_none() {
             return Err(crate::codes::coded("3D000", format!("no dropped database {name} is kept (pondra.dropped lists those that are)")));
@@ -285,6 +310,16 @@ impl Server {
         Ok(j!({"database": name, "undropped": true, "dir": dir}))
     }
 }
+
+/// A database being dropped or undropped (`Server::leave`).
+struct Leaves<'a>(&'a Server, String);
+
+impl Drop for Leaves<'_> {
+    fn drop(&mut self) { self.0.leaving.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.1); }
+}
+
+/// What a request for a database is told while it is dropped, or undropped (`object_in_use`).
+fn being_dropped(name: &str) -> anyhow::Error { crate::codes::coded("55006", format!("database \"{name}\" is being dropped, or brought back: ask again in a moment")) }
 
 /// How many of a database's rows aren't tiered yet, as its `/stats` says (asked in this process, from this machine).
 async fn untiered_rows(router: axum::Router) -> u64 {
@@ -308,7 +343,8 @@ pub async fn serve(folder: String, addr: String, pg: Option<String>, flight: Opt
         }
     };
     let tasks = crate::spawns::Tasks::new(crate::node::native(false).life.clone()); // (a panic in a loop of its own stops the process, as a node's)
-    let server: Shared = Arc::new(Server { folder: folder.clone(), addr: addr.clone(), default, start, auth, kafka: kafka_at, nodes: Default::default(), starting: Default::default(), tasks });
+    let listed = std::sync::Mutex::new(names(&folder).await?); // (not listed, it doesn't start: it would say its databases aren't there)
+    let server: Shared = Arc::new(Server { folder: folder.clone(), addr: addr.clone(), default, start, auth, kafka: kafka_at, nodes: Default::default(), listed, starting: Default::default(), leaving: Default::default(), tasks });
     let s = server.clone();
     server.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         for round in 0u64.. {
@@ -409,7 +445,7 @@ async fn list(State(s): State<Shared>, req: Request) -> Response {
     }
     let running: Vec<String> = s.nodes.lock().await.keys().cloned().collect();
     let default = s.default_db().await;
-    Json(databases(&s.folder).await.into_iter().map(|d| j!({"name": d, "running": running.contains(&d), "default": d == default})).collect::<Vec<_>>()).into_response()
+    Json(s.databases().await.into_iter().map(|d| j!({"name": d, "running": running.contains(&d), "default": d == default})).collect::<Vec<_>>()).into_response()
 }
 
 /// `POST /databases` `{"name": "x"}`: a new, empty lake in the folder (what `CREATE DATABASE x` does).
@@ -506,14 +542,12 @@ impl tower::Service<axum::http::Request<tonic::body::Body>> for Flights {
     fn call(&mut self, req: axum::http::Request<tonic::body::Body>) -> Self::Future {
         let s = self.0.clone();
         Box::pin(async move {
-            let default = s.default_db().await;
             let name = match req.headers().get("database").map(|v| v.to_str()) {
                 Some(Ok(named)) => named.to_lowercase(),
                 Some(Err(_)) => return Ok(crate::flight::refused("22023", "the database header is not text").into_http()),
-                None => default.clone(),
+                None => s.default_db().await,
             };
-            let create = name == default && databases(&s.folder).await.is_empty();
-            let (door, busy) = match s.node(&name, create).await {
+            let (door, busy) = match s.node(&name, s.makes(&name).await).await {
                 Ok((Ok(d), busy)) => (d.flight, busy),
                 Ok((Err(why), _)) => return Ok(crate::flight::refused("57P03", why).into_http()), // (starting again in place)
                 Err(e) => {
@@ -680,5 +714,19 @@ async fn handed(door: &crate::pg::Door, peer: crate::pg::Peer) -> Result<tokio::
             door.take_handed(theirs, peer);
             return Ok(ours);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A folder that can't be listed is an error, and none that isn't there is empty: `serve` made a lake at the root of a
+    /// folder of databases whose listing failed once, and hid them all.
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_listed_is_not_an_empty_one() {
+        let at = std::env::temp_dir().join(format!("pondra-unlisted-{}", uuid::Uuid::new_v4().simple()));
+        assert!(!super::holds_lakes(at.to_str().unwrap()).await.unwrap(), "not made yet");
+        std::fs::write(&at, "no folder").unwrap(); // (listing a file fails, as a folder nobody may read does)
+        assert!(super::holds_lakes(at.to_str().unwrap()).await.is_err());
+        std::fs::remove_file(&at).unwrap();
     }
 }

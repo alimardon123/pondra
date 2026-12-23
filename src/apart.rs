@@ -286,6 +286,7 @@ fn set_apart(e: Expr) -> Result<Transformed<Expr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::tree_node::TreeNode;
     use datafusion::common::JoinConstraint;

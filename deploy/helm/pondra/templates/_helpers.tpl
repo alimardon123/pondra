@@ -53,7 +53,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and (gt (int (include "pondra.replicas" .)) 1) (not $shared) -}}
 {{- fail "Several nodes share one lake: give lake (s3://bucket/prefix, gs://…, az://…) or sharedStorage.existingClaim (a ReadWriteMany claim), or replicas=1." -}}
 {{- end -}}
-{{- if and (gt (int .Values.readers.replicas) 0) (not $shared) -}}
+{{- if and (or (gt (int .Values.readers.replicas) 0) .Values.readers.autoscaling.enabled) (not $shared) -}}
 {{- fail "Readers read the nodes' lake: give lake (a bucket) or sharedStorage.existingClaim." -}}
 {{- end -}}
 {{- if and (not $shared) (not .Values.persistence.enabled) -}}
@@ -212,3 +212,9 @@ tolerations: {{- toYaml . | nindent 2 }}
 {{ $k }}: {{ $v | toString | quote }}
 {{- end }}
 {{- end -}}
+
+{{/* The checksum of the keys the chart's Secrets hold, on every pod: one that changes starts them again, and only that (not a
+     label, nor a key made anew at each reading, which made the first upgrade restart them all). */}}
+{{- define "pondra.secretsSum" -}}
+{{ regexFindAll "PONDRA_[A-Z_]+: .*" (include (print .Template.BasePath "/secrets.yaml") .) -1 | join "\n" | sha256sum | trunc 16 }}
+{{- end }}

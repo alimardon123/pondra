@@ -223,6 +223,20 @@ pub async fn declared_of(lake: &Lake, name: &str) -> std::collections::HashMap<S
     }
 }
 
+/// The type of each of `name`'s columns by the one name of its Arrow type (`type_names::named`), of the tables `declared_of`
+/// tells of.
+pub async fn types_of(lake: &Lake, name: &str) -> std::collections::HashMap<String, String> {
+    let types = |m: &TableMeta| m.list().columns.iter().filter(|c| !c.dropped).map(|c| (c.name.clone(), crate::type_names::named(c.sql_type()))).collect();
+    if let Some(of) = crate::temp::entry(name, types) {
+        return of;
+    }
+    let Ok((other, local)) = crate::ddl::resolve(lake, name).await else { return Default::default() };
+    match other.as_deref().unwrap_or(lake).cat.meta(&table_key(&local)).await {
+        Ok(Some(m)) => types(&m),
+        _ => Default::default(),
+    }
+}
+
 /// A type as `ALTER COLUMN … TYPE` writes it, as `sql_type` keeps it (None for one it doesn't, or
 /// one it can't read).
 pub fn declared(written: &str) -> Result<Option<String>> {

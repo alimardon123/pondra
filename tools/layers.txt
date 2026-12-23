@@ -203,7 +203,6 @@ asks engine
 columnar base
 interval_math base
 interval_text base
-join_using engine
 sort_names engine
 meant engine
 pg_arrays engine
@@ -225,6 +224,7 @@ kept engine
 kept_order engine
 refusals engine
 lateral engine
+using engine
 tried engine
 list_reduce engine
 leaves engine

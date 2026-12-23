@@ -316,7 +316,22 @@ mod tests {
         for sql in ["VALUES (1.5)", "VALUES (1e20)", "VALUES (1e-20)", "VALUES (-0.0)", "VALUES ('NaN')", "VALUES (CAST('1.5' AS DOUBLE))", "VALUES (1e20), (1e-20)"] {
             agree(&float, sql).await;
         }
-        agree(&[("v", "Float32")], "VALUES (3.4e39)").await;
+        for sql in ["VALUES ('Infinity')", "VALUES ('-inf')", "VALUES ('1e38')", "VALUES (' 5 ')", "VALUES ('0e400')", "VALUES (1e38), ('0'), (NULL)"] {
+            for t in ["Float64", "Float32"] {
+                agree(&[("v", t)], sql).await;
+            }
+        }
+    }
+
+    /// A text or a number past its column's range is no literal, and the planned path refuses it (an infinity or a zero was stored).
+    #[tokio::test]
+    async fn a_float_past_its_range_is_planned_and_refused_there() {
+        for (t, value) in [("Float64", "'1e400'"), ("Float64", "'-1e-400'"), ("Float32", "'1e40'"), ("Float32", "3.4e39"), ("Float32", "1e-50"), ("Float32", "'1e300'::double")] {
+            let (meta, sql) = (meta(&[("v", t)]), format!("VALUES (1), ({value})"));
+            assert!(literal_rows(&sql, &meta.schema().unwrap()).is_none(), "{t}: {value}");
+            let e = rows(&session(), &meta, &sql).await.expect_err(value);
+            assert_eq!(crate::codes::of(&e), "22003", "{t}: {value}: {e:#}");
+        }
     }
 
     #[tokio::test]

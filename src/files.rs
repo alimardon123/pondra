@@ -19,7 +19,7 @@
 //! Bytes are `BINARY` columns: `byte_length`, `sha256`, `md5`, `encode(…, 'base64')`, `decode`
 //! and `substr` (`engine.rs`: DataFusion's own takes only text) work on them.
 use crate::lake_files::{self, under_files, Filed};
-use crate::store::{Changed, Lake};
+use crate::store::{missing, Changed, Lake};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::{MemTable, Session, TableFunctionImpl, TableProvider};
@@ -109,7 +109,7 @@ impl TableProvider for Files {
     }
 }
 
-/// `file_read(path)`: an object's bytes (null if it isn't there).
+/// `file_read(path)`: an object's bytes (null if it isn't there, or is over `BIGGEST`).
 #[derive(Debug)]
 struct FileRead {
     lake: std::sync::Weak<Lake>, // (as `Listing`)
@@ -146,8 +146,11 @@ impl AsyncScalarUDFImpl for FileRead {
                 return anyhow::Ok(None);
             }
             let path = under_files(paths.value(i))?; // (a path the workspace keeps is refused, not read as a missing file)
-            let bytes = lake.object(&path).await.ok();
-            anyhow::Ok(bytes.filter(|b| b.len() <= BIGGEST))
+            match lake.object(&path).await {
+                Ok(bytes) => Ok(Some(bytes).filter(|b| b.len() <= BIGGEST)),
+                Err(e) if missing(&e) => Ok(None),
+                Err(e) => Err(e.context(format!("file_read: {path}"))), // (a bucket that fails is no file that isn't there: 12-22)
+            }
         };
         let bytes: Vec<_> = futures::stream::iter((0..paths.len()).map(read)).buffered(FETCHES).try_collect().await.map_err(refusal)?;
         let mut out = BinaryBuilder::new();
@@ -235,7 +238,7 @@ pub async fn get(lake: &Lake, path: &str, q: &std::collections::HashMap<String, 
     };
     let (body, tag) = match found {
         Ok(found) => found,
-        Err(e) if e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. })) => {
+        Err(e) if missing(&e) => {
             return Ok(Filed::text(404, lake_files::not_found(&path)));
         }
         Err(e) => return Err(e),
@@ -275,7 +278,7 @@ pub async fn remove(lake: &Lake, path: &str, by: &str) -> anyhow::Result<Filed> 
             crate::file_uses::removed(lake, &path).await;
             Ok(Filed::json(serde_json::json!({"removed": path})))
         }
-        Err(e) if e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. })) => {
+        Err(e) if missing(&e) => {
             Ok(Filed::text(404, lake_files::not_found(&path)))
         }
         Err(e) => Err(e),
@@ -327,6 +330,9 @@ pub async fn keep(lake: &Lake, path: &str, bytes: &bytes::Bytes, by: &str) -> an
             if let Err(e) = forget_deleted(&lake, &path, &kept).await {
                 eprintln!("{path}: saved again, but its deletion's note not let go: {e:#}"); // (`deleted` passes a file that is there by)
             }
+        }
+        if let Err(e) = let_go_in_time(&lake).await {
+            eprintln!("the files deleted long ago not let go: {e:#}");
         }
     });
     Ok(())
@@ -443,6 +449,7 @@ pub struct Deleted {
     pub at_ms: u64,
     pub by: String,
     pub bytes: u64, // (its newest version's, which UNDROP FILE brings back)
+    version: String, // (that version's id, its note's name)
 }
 
 impl Deleted {
@@ -465,11 +472,12 @@ pub async fn deleted(lake: &Lake) -> anyhow::Result<Vec<Deleted>> {
             }
         }
     }
-    let read = |(path, (_, at)): (String, (String, object_store::path::Path))| async move {
+    let read = |(path, (version, at)): (String, (String, object_store::path::Path))| async move {
         use object_store::ObjectStoreExt;
         let file = format!("files/{path}");
         let (there, note) = futures::join!(lake.version(&file), async { lake.store.get(&at).await?.bytes().await });
-        if there.is_ok() {
+        // (gone only where the store says so: a request that failed says nothing, and a file's versions go by this)
+        if !there.as_ref().is_err_and(missing) {
             return None;
         }
         let note: Deletion = match note.map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
@@ -479,11 +487,49 @@ pub async fn deleted(lake: &Lake) -> anyhow::Result<Vec<Deleted>> {
                 return None;
             }
         };
-        Some(Deleted { path, at_ms: note.at, by: note.by, bytes: note.bytes })
+        Some(Deleted { path, at_ms: note.at, by: note.by, bytes: note.bytes, version })
     };
     let mut out: Vec<Deleted> = futures::stream::iter(newest).map(read).buffer_unordered(16).filter_map(|d| async { d }).collect().await;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
+}
+
+/// When this node last looked for a lake's deleted files whose time is up (`let_go_in_time`).
+#[derive(Default)]
+pub(crate) struct Looked(std::sync::atomic::AtomicU64);
+
+impl crate::lake_state::LakeState for Looked {
+    const NAME: &'static str = "deleted_files";
+    const ABOUT: &'static str = "when its deleted files were last looked through for those kept long enough (after a save, hourly at most)";
+    fn make() -> Self { Looked::default() }
+}
+
+/// The deleted files kept long enough go after a save (`keep`), as a file's oldest versions do, looked for once an hour at
+/// most: nothing lists the notes on a schedule (principle 7).
+async fn let_go_in_time(lake: &Lake) -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = crate::log::now_ms();
+    if lake.state::<Looked>()?.0.fetch_update(Relaxed, Relaxed, |was| (was + 3_600_000 <= now).then_some(now)).is_ok() {
+        let_go_deleted(lake, now).await?;
+    }
+    Ok(())
+}
+
+/// The deleted files whose time is up at `now` (`Deleted::kept_until`) let go: every version up to the one the note names,
+/// then the note. A version saved since is the file's next life, and stays. It answers which went.
+async fn let_go_deleted(lake: &Lake, now: u64) -> anyhow::Result<Vec<String>> {
+    use object_store::ObjectStoreExt;
+    let mut gone = vec![];
+    for d in deleted(lake).await?.into_iter().filter(|d| d.kept_until() <= now) {
+        let path = format!("files/{}", d.path);
+        for v in versions(lake, &path).await?.iter().filter(|v| !v.id.contains('/') && v.id <= d.version) {
+            lake.store.delete(&object_store::path::Path::from(format!("{}{}", kept_at(&path), v.id))).await?;
+        }
+        lake.store.delete(&object_store::path::Path::from(format!("{}{}", noted_at(&path), d.version))).await?;
+        forget_deleted(lake, &path, &d.version).await?; // (and its earlier deletions')
+        gone.push(d.path);
+    }
+    Ok(gone)
 }
 
 /// `UNDROP FILE 'path'`: a deleted file's newest version made the file again (kept as its newest save, as `?restore=`
@@ -530,6 +576,33 @@ mod tests {
         keep(lake, &at, &bytes, "tester").await.unwrap();
     }
 
+    /// `file_read` of a file that isn't there is NULL; of one its store can't read, the statement's error: a `CREATE TABLE … AS`
+    /// over a bucket that failed once kept the NULLs (12-22).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_its_store_cannot_read_is_an_error_and_no_null() {
+        let dir = std::env::temp_dir().join(format!("pondra-unread-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        std::fs::write(dir.join("files/a.txt"), "one").unwrap();
+        std::os::unix::fs::symlink("loop", dir.join("files/loop")).unwrap(); // (a link to itself: there, and no one can open it)
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let read = |path: &'static str| {
+            let lake = lake.clone();
+            async move {
+                let sql = format!("SELECT file_read(p) IS NULL AS gone FROM (VALUES ('{path}')) AS v(p)");
+                let ctx = crate::query::session_for(&lake, &sql, "", None, &crate::rights::Scope::everything()).await?;
+                let rows = crate::engine::sql(&ctx, &sql).await?.collect().await?;
+                anyhow::Ok(rows[0].column(0).as_boolean().value(0))
+            }
+        };
+        assert!(!read("a.txt").await.unwrap());
+        assert!(read("none.txt").await.unwrap());
+        assert!(read("a.txt/b").await.unwrap());
+        assert!(format!("{:#}", read("loop").await.unwrap_err()).contains("files/loop"));
+        lake.cat.close().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_deleted_file_is_listed_until_undrop_file_brings_its_newest_version_back() {
         let lake = Lake::open(&format!("memory://undrop-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
@@ -573,6 +646,19 @@ mod tests {
         forget_deleted(&lake, "files/notes/a.txt", &second).await.unwrap();
         let gone = deleted(&lake).await.unwrap();
         assert_eq!((gone.len(), gone[0].bytes), (1, 5), "the later deletion's note, of the third version (5 bytes)");
+
+        // (12-22 hunt G4: kept for its days, then let go with every version, but for one saved since)
+        remove(&lake, "b.txt", by).await.unwrap();
+        let until = deleted(&lake).await.unwrap().iter().map(Deleted::kept_until).max().unwrap();
+        let kept = |path: &'static str| { let lake = &lake; async move { versions(lake, path).await.unwrap().into_iter().map(|v| v.who).collect::<Vec<_>>() } };
+        assert_eq!(let_go_deleted(&lake, gone[0].kept_until() - 1).await.unwrap(), Vec::<String>::new());
+        let since = format!("{}{:013}.later", kept_at("files/b.txt"), crate::log::now_ms() + 1_000);
+        use object_store::ObjectStoreExt;
+        lake.store.put(&object_store::path::Path::from(since), bytes::Bytes::from_static(b"again").into()).await.unwrap();
+        assert_eq!(let_go_deleted(&lake, until).await.unwrap(), ["b.txt", "notes/a.txt"]);
+        assert!(deleted(&lake).await.unwrap().is_empty() && noted().await == 0, "no note is left");
+        assert!(kept("files/notes/a.txt").await.is_empty(), "nor a version of it");
+        assert_eq!(kept("files/b.txt").await, ["later"], "one saved since is its next life's");
     }
 
     #[tokio::test]

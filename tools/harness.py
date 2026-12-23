@@ -1168,7 +1168,7 @@ def outside():
     folders = sorted({k.split("/")[2] for k in keys("out/by_region/")})
     checks["…a folder of files by PARTITION_BY, read back as one table"] = (folders == [f"region={g}" for g in per(sales)]
         and q("SELECT region, count(*) AS n, sum(amount) AS s FROM read_parquet('s3://ext/out/by_region/', hive_partitioning => true) GROUP BY region ORDER BY region", 1) == want)
-    names = lambda prefix: {k.rsplit("/", 1)[1].split("_")[0] for k in keys(prefix)}  # (one write's files share the first part of their names)
+    names = lambda prefix: {k.rsplit("/", 1)[1].split(".")[0].split("_")[1] for k in keys(prefix)}  # (`{the statement's tag}_{a node's write}…`: a name a node that wrote)
     checks["…written by every node at once, each its own share's files"] = len(names("out/by_region/")) == 3
     q("CREATE TABLE spread_me (id BIGINT, amount BIGINT)")
     for i in range(3):
@@ -13769,7 +13769,20 @@ def server():
     call(port, "POST", "/db/hr/sql", b"CREATE TABLE people AS SELECT 1 AS id")  # (a new database's first write: its node starts, takes the lease, writes)
     first_write = round(time.time() - t0, 1)
     missing = _raises_text(lambda: pq("nope", "SELECT 1"))
-    pq("sales", "DROP DATABASE crm")  # (kept to be undropped: its folder stays, marked, and it is out of every listing)
+    # (its clients ask on meanwhile: their next request had it led again as its node ended, and the drop was refused)
+    dropped, asking = threading.Event(), threading.Barrier(5)
+    def asks():
+        asking.wait()
+        while not dropped.is_set():
+            _raises_text(lambda: call(port, "POST", "/db/crm/sql", b"SELECT 1 AS n"))
+    askers = [threading.Thread(target=asks, daemon=True) for _ in range(4)]
+    [t.start() for t in askers]
+    asking.wait()
+    time.sleep(0.3)
+    kept = _raises_text(lambda: pq("sales", "DROP DATABASE crm"))  # (kept to be undropped: its folder stays, marked, and it is out of every listing)
+    dropped.set()
+    [t.join(30) for t in askers]
+    checks["DROP DATABASE of one its clients keep asking is answered"] = not kept or kept
     checks["CREATE DATABASE makes one, and an unknown one is said so"] = "hr" in running() and 'database "nope" does not exist' in missing
     checks["DROP DATABASE keeps crm: out of the listing, its folder kept with dropped.json, pondra.dropped says it can be undropped, and opening it is refused saying so"] = \
         "crm" not in running() and "crm/dropped.json" in lake_objects(folder, "crm/") \
@@ -17242,7 +17255,7 @@ def safety():
     here = tempfile.mkdtemp(prefix="pondra-tls-")
     ca_key, ca, key, csr, crt, ext = [os.path.join(here, n) for n in ("ca.key", "ca.pem", "node.key", "node.csr", "node.pem", "ext.cnf")]
     sh = lambda *a: subprocess.run(a, check=True, capture_output=True)
-    sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca, "-days", "2", "-subj", "/CN=pondra test authority")
+    sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca, "-days", "2", "-subj", "/CN=pondra test authority", "-addext", "keyUsage=critical,keyCertSign")
     sh("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", csr, "-subj", "/CN=pondra node")
     open(ext, "w").write("subjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth,clientAuth\n")
     sh("openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-out", crt, "-days", "2", "-extfile", ext)

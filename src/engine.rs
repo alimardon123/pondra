@@ -277,11 +277,11 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of, crate::column_types::marked); // (a JSON or CSV answer shows it as text, an Arrow one says its type)
         r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
-        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::meant::pass(), crate::join_using::pass(), crate::sort_names::pass()].into_iter().chain(crate::friendly::passes()) {
+        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::meant::pass(), crate::using::pass(), crate::sort_names::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
         let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: `pondra.diff`, inline meaning's place, the expander, DuckDB's forms, a query wrapped whole keeping its order, a subquery AT (…))
-        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::meant::tree_pass(), crate::join_using::tree_pass(), crate::sort_names::tree_pass(), crate::friendly::tree_pass(), crate::past_names::tree_pass()] {
+        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::meant::tree_pass(), crate::sort_names::tree_pass(), crate::friendly::tree_pass(), crate::using::tree_pass(), crate::past_names::tree_pass()] {
             trees.add(p);
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
@@ -354,6 +354,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::auth::Guesses>();
             states.add::<crate::app::Retention>();
             states.add::<crate::backup::Tended>();
+            states.add::<crate::files::Looked>();
             states.add::<crate::host::MeasureViews>();
             states.add::<crate::ddl::Attached>();
             states.add::<crate::audit::Audit>();
@@ -378,7 +379,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "lake")]
         r.section_mut::<crate::records::Rights>().add(crate::protect::RIGHTS);
         #[cfg(feature = "lake")] // (who still reads a lake's old files: `pins`)
-        for p in [crate::branch::readers(), crate::tasks::readers(), crate::rerun::readers(), crate::readings::readers()] {
+        for p in [crate::branch::readers(), crate::tasks::readers(), crate::rerun::readers(), crate::readings::readers(), crate::shares::readers()] {
             r.section_mut::<crate::pins::Pins>().add(p);
         }
         #[cfg(feature = "lake")] // (what the catalog keeps with its entries: the folders each table uses)
@@ -810,11 +811,26 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
     Ok(planned_with(ctx, sql, tree, true).await?.0)
 }
 
+/// When a statement began, in the settings of a session that runs a part of it: another node's, whose own start is later.
+/// Every part's `now()` is this one, as one node's is: each member's own gave an INSERT … SELECT now() a time per node, a
+/// `WHERE day = current_date` at midnight two days' halves, and a stand-in's rows other partitions than the first try's.
+pub struct Began(pub chrono::DateTime<chrono::Utc>);
+
+/// A copy of `ctx`'s state to plan a statement with: its `now()` is this moment, or the statement's start where the session
+/// says one (`Began`).
+pub(crate) fn state_of(ctx: &SessionContext) -> datafusion::execution::SessionState {
+    let mut state = ctx.state();
+    if let Some(at) = state.config().get_extension::<Began>() {
+        state.execution_props_mut().query_execution_start_time = Some(at.0);
+    }
+    state
+}
+
 /// `planned_from`'s plan with the state it was planned with: the one copy of the session's state this statement takes
 /// (a clone of all of it, about 0.3M instructions with its drop), so `run_planned` runs a query on it rather than copy
 /// it again. The copy is taken here, so a query's `now()` is the statement's start.
 async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, again: bool) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
-    let mut state = ctx.state();
+    let mut state = state_of(ctx);
     crate::untyped::listen(&mut state, [sql])?; // (a FROM's function's arguments, read as a statement's own expressions are)
     #[cfg(feature = "lake")]
     crate::telemetry::carry(&mut state); // (the statement's open span, if it has one, for the plan's tasks: a model call's child span)

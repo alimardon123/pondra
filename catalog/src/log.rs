@@ -1888,7 +1888,7 @@ pub fn encode_piece(batches: &[RecordBatch]) -> Result<Vec<u8>> {
 }
 
 fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: CompressionType) -> Result<Vec<u8>> {
-    let values: usize = batches.iter().map(values_of).fold(0, usize::saturating_add);
+    let values: usize = batches.iter().map(crate::answer::size).fold(0, usize::saturating_add);
     // (compressed only where a usize is 8 bytes: arrow-ipc 59 writes a compressed buffer's length as a `usize`, 4 bytes on a
     // page's wasm32, and reads it back as 8, so a page's log couldn't be read ("Invalid uncompressed length"); 60 fixes it,
     // as for a page's spill, `optimize.rs`)
@@ -1902,7 +1902,7 @@ fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: Co
     write_message(&mut buf, generator.schema_to_bytes_with_dictionary_tracker(&schema, &mut tracker, &opts), &opts)?;
     for b in batches {
         let b = crate::answer::compact(b.clone());
-        let n = if dictionaries { 1 } else { slices(values_of(&b)).min(b.num_rows()) };
+        let n = if dictionaries { 1 } else { slices(crate::answer::size(&b)).min(b.num_rows()) };
         if n <= 1 {
             let (dicts, batch) = generator.encode(&b, &mut tracker, &opts, &mut ctx)?;
             for m in dicts.into_iter().chain(std::iter::once(batch)) {
@@ -1946,11 +1946,6 @@ fn encode_slice(part: &RecordBatch, opts: &IpcWriteOptions) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The bytes of a batch's values, as a batch's size is counted: each column's slice, not the buffers it shares.
-fn values_of(b: &RecordBatch) -> usize {
-    b.columns().iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or(usize::MAX)).fold(0, usize::saturating_add)
-}
-
 /// Whether a type holds a dictionary anywhere in it.
 fn has_dictionary(dt: &DataType) -> bool {
     match dt {
@@ -1992,6 +1987,10 @@ pub fn now_us() -> u64 { crate::clock::wall_us() }
 pub async fn backlog(lake: &Lake, after: u64, upto: Option<u64>) -> Result<BTreeMap<String, u64>> {
     waiting(lake, after, upto, |_| None).await
 }
+
+/// Does segment `n` hold rows that a table hasn't tiered past (`mark`: a table's; None: there is no such table)? The log
+/// keeps every such segment (`tier::expire`); any other may go at any moment, though an idle table's old mark is before it.
+pub fn holds_rows(seg: &Segment, n: u64, mark: impl Fn(&str) -> Option<u64>) -> bool { seg.parts.keys().any(|t| mark(t).is_some_and(|m| n > m)) }
 
 /// `backlog`, each table's from its own mark (`mark`: its `tiered`, the segment its files hold the log to): the rows
 /// still to tier. A table's rows at or below its mark are in its files already, so a table whose mark is above `after`

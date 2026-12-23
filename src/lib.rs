@@ -116,13 +116,13 @@ mod duck_text;
 mod duck_types;
 mod asks;
 mod friendly;
-mod join_using;
 mod sort_names;
 mod meant;
 mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
+mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
 mod untyped; // (texts of no type yet, where Postgres gives them one: a FROM's function's arguments, VALUES, CASE, UNION)
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
 mod leaves;

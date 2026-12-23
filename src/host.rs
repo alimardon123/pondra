@@ -134,6 +134,13 @@ impl Host for Asking {
         }
     }
 
+    async fn types(&self, name: &str) -> HashMap<String, String> {
+        match (self.sees())(name) {
+            true => crate::types::types_of(&self.lake, name).await,
+            false => HashMap::new(),
+        }
+    }
+
     fn rollups(&self, sql: &str) -> impl Future<Output = Result<Arc<HashMap<String, crate::front::Rolled>>>> + Send { rollups(&self.lake, &self.scope, self.stored, sql) }
 
     // (The one below wraps a free function for the same reason as `own`: its pass asks queries.)

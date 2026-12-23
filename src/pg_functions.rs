@@ -544,10 +544,10 @@ impl TableFunctionImpl for PartitionTree {
     }
 }
 
-/// The set functions of Postgres's that `from_calls` writes (JSON's are `pg_json_sets`'): the one list of them.
+/// The set functions of Postgres's that `from_calls` writes (JSON's and a text's are `pg_json_sets`'): the one list of them.
 pub(crate) const FROM_CALLS: &[&str] = &["generate_series", "unnest", "generate_subscripts", "pg_options_to_table", "pg_partition_tree"];
 
-/// Whether a function of Postgres's set (a JSON set function, or one of the FROM calls `from_calls` writes) is named `n`.
+/// Whether a function of Postgres's set (one of `pg_json_sets`', or of the FROM calls `from_calls` writes) is named `n`.
 fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_CALLS.iter().any(|f| f.eq_ignore_ascii_case(n)) }
 
 /// Rewrites the calls in a statement's FROM that DataFusion would plan under other names, or refuse, into the forms it plans,
@@ -562,7 +562,8 @@ fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_C
 ///    numbers its rows as it numbers unnest's lists (`lateral::functions`), in a column named `ordinality`.
 /// 5. `generate_subscripts(x, 1)` is the places of `x`'s elements (`subscripts`).
 ///
-/// Another argument count stays as written. Whether anything changed.
+/// Another argument count stays as written. A lambda's `regexp_matches` is no set (`friendly::lambda_matches`), which
+/// `pg_json_sets`, next, would read it as. Whether anything changed.
 pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
     struct FromCalls {
         changed: bool,
@@ -575,6 +576,11 @@ pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
                 *f = new;
                 self.changed = true;
             }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+            self.changed |= crate::friendly::lambda_matches(e);
             ControlFlow::Continue(())
         }
     }
@@ -800,6 +806,15 @@ mod tests {
         assert!(changed && s.contains("LEFT JOIN UNNEST(pondra_options(t.opts, 'name'), pondra_options(t.opts, 'value')) AS o (option_name, option_value) ON true"), "{s}");
         let (s, changed) = from_sql("SELECT * FROM pg_options_to_table(ARRAY['a=1']) WITH ORDINALITY");
         assert!(changed && s.contains("pondra_options(ARRAY['a=1'], 'value')) WITH ORDINALITY AS pg_options_to_table (option_name, option_value)"), "{s}");
+        assert_eq!(from_sql("SELECT m[1] FROM t, pg_catalog.regexp_matches(t.s, '(a)', 'g') AS m"), ("SELECT m[1] FROM t, regexp_matches(t.s, '(a)', 'g') AS m".to_string(), true));
+    }
+
+    /// In a lambda, DuckDB's, `regexp_matches` is DuckDB's: a condition. Its body takes the ANDs after it, which come beside it.
+    #[test]
+    fn a_lambdas_regexp_matches_is_a_condition() {
+        assert_eq!(from_sql("SELECT min(COLUMNS(c -> regexp_matches(c, 'a') AND NOT regexp_matches(c, 'b'))) FROM t").0, "SELECT min(COLUMNS(c -> regexp_like(c, 'a') AND NOT regexp_like(c, 'b'))) FROM t");
+        assert_eq!(from_sql("SELECT regexp_matches(s, 'a'), list_filter(l, x -> regexp_matches(x, s)) FROM t").0, "SELECT regexp_matches(s, 'a'), list_filter(l, x -> regexp_like(x, s)) FROM t");
+        assert!(!from_sql("SELECT upper(regexp_matches(s, 'a')), doc -> 'a' FROM t").1);
     }
 
     #[tokio::test]

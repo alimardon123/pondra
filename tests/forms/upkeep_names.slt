@@ -50,3 +50,66 @@ DROP TABLE un.un_orders
 
 statement ok
 DROP TABLE public.un_public
+
+# A session's temporary table stands over a stored view of its name, until it is dropped
+statement ok
+CREATE TABLE un_base (x INT)
+
+statement ok
+INSERT INTO un_base VALUES (1)
+
+statement ok
+CREATE VIEW un_over AS SELECT x FROM un_base
+
+statement ok
+CREATE TEMP TABLE un_over (x INT)
+
+statement ok
+INSERT INTO un_over VALUES (7), (8)
+
+query I
+SELECT x FROM un_over ORDER BY x
+----
+7
+8
+
+statement ok
+DROP TABLE un_over
+
+query I
+SELECT x FROM un_over
+----
+1
+
+statement ok
+DROP VIEW un_over
+
+statement ok
+DROP TABLE un_base
+
+# A session's own view whose table is gone is refused where it is read, and stops no statement that only says its name
+
+statement ok
+CREATE TEMP TABLE un_gone (x INT)
+
+statement ok
+CREATE TEMP VIEW un_left AS SELECT x FROM un_gone
+
+statement ok
+DROP TABLE un_gone
+
+query T
+SELECT 'un_left'
+----
+un_left
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'un_left'
+----
+0
+
+statement error
+SELECT * FROM un_left
+
+statement ok
+DROP VIEW un_left

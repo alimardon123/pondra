@@ -72,6 +72,7 @@ const CALLS: &[&str] = &[
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
     "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps",
+    "make_interval",
 ];
 
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
@@ -1234,7 +1235,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 /// - DuckDB's `agg(…) FILTER (cond)`, the WHERE left out: `FILTER (WHERE cond)`.
 /// - Spark's `TBLPROPERTIES (write.delete.mode = 'merge-on-read')`: a dotted key written bare, which the parser reads only
 ///   quoted, quoted, so the property is refused or kept by its name as the quoted one is.
-/// - SQL Server's `TOP` where it is a name generic refuses (`SELECT top.amount`, `) top ON true`, `x top`): quoted, so the
+/// - SQL Server's `TOP` where it is a name generic refuses (`SELECT top.amount`, `SELECT top()`, `) top ON true`, `x top`): quoted, so the
 ///   parser reads an alias, a column or a table. After SELECT, DISTINCT, ALL, UPDATE, DELETE or INSERT, a `TOP` before a
 ///   number or a parenthesis is SQL Server's own (`SELECT TOP 3`, `TOP (3)`, `TOP 10 PERCENT`), and stays.
 /// - DuckDB's `SELECT * [NOT] LIKE | NOT ILIKE | [NOT] SIMILAR TO 'p'`, a select's columns whose names match: `COLUMNS('…')`
@@ -1369,7 +1370,8 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
         // (`top` as a name, not SQL Server's TOP n)
         if r.named(i, "top") {
             let after_select = i > 0 && matches!(r.token(i - 1), Token::Word(p) if p.quote_style.is_none() && matches!(p.keyword, K::SELECT | K::DISTINCT | K::ALL | K::UPDATE | K::DELETE | K::INSERT));
-            if !(after_select && matches!(r.token(i + 1), Token::Number(..) | Token::LParen)) {
+            let call = matches!((r.token(i + 1), r.token(i + 2)), (Token::LParen, Token::RParen)); // (`SELECT top()`, a function's)
+            if call || !(after_select && matches!(r.token(i + 1), Token::Number(..) | Token::LParen)) {
                 edits.push(r.splice(i, i + 1, vec![Piece::Text("\"top\"".into())]));
             }
         }
@@ -2007,7 +2009,7 @@ fn or_break(r: Result<()>) -> ControlFlow<anyhow::Error> { r.map_or_else(Control
 /// Postgres and Spark answer both columns, where DataFusion refuses the list. The later one gets a name of its own, the
 /// next free `a_1`, `a_2`…, as DataFusion names a second bare `x` itself. The Postgres port still sends Postgres's names,
 /// read from the statement as written (`pg_names`); a reference to the name is refused (`names_twice`), as Postgres's is.
-fn distinct_aliases(s: &mut Select) {
+pub(crate) fn distinct_aliases(s: &mut Select) {
     let names: Vec<Option<(String, bool)>> = s
         .projection
         .iter()
@@ -2206,25 +2208,19 @@ struct Twice {
 }
 
 impl Twice {
-    /// The names each item of a SELECT's FROM gives twice, by the name a reference qualifies them with: a subquery's
-    /// alias, or a CTE's alias or its own name.
-    fn froms(&self, s: &Select) -> Vec<(Option<String>, Vec<String>)> {
-        let mut out = Vec::new();
-        for r in s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))) {
-            let (alias, names) = match r {
-                TableFactor::Derived { subquery, alias, .. } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => (alias.as_ref().map(|a| ident(&a.name)), twice(subquery)),
-                TableFactor::Table { name, alias, .. } if name.0.len() == 1 && alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
-                    let Some(called) = name.0[0].as_ident().map(ident) else { continue };
-                    let Some(names) = self.ctes.iter().rev().flatten().find(|(c, _)| *c == called).map(|(_, n)| n.clone()) else { continue };
-                    (Some(alias.as_ref().map_or(called, |a| ident(&a.name))), names)
-                }
-                _ => continue,
-            };
-            if !names.is_empty() {
-                out.push((alias, names));
+    /// The names an item of a FROM gives twice, by the name a reference qualifies them with: a subquery's alias, or a CTE's
+    /// alias or its own name.
+    fn given(&self, r: &TableFactor) -> Option<(Option<String>, Vec<String>)> {
+        let (alias, names) = match r {
+            TableFactor::Derived { subquery, alias, .. } if alias.as_ref().is_none_or(|a| a.columns.is_empty()) => (alias.as_ref().map(|a| ident(&a.name)), twice(subquery)),
+            TableFactor::Table { name, alias, .. } if name.0.len() == 1 && alias.as_ref().is_none_or(|a| a.columns.is_empty()) => {
+                let called = name.0[0].as_ident().map(ident)?;
+                let names = self.ctes.iter().rev().flatten().find(|(c, _)| *c == called).map(|(_, n)| n.clone())?;
+                (Some(alias.as_ref().map_or(called, |a| ident(&a.name))), names)
             }
-        }
-        out
+            _ => return None,
+        };
+        (!names.is_empty()).then_some((alias, names))
     }
 }
 
@@ -2257,20 +2253,26 @@ impl Visitor for Twice {
     }
 
     fn pre_visit_select(&mut self, s: &Select) -> ControlFlow<anyhow::Error> {
-        let froms = self.froms(s);
+        let froms: Vec<_> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).filter_map(|r| self.given(r)).collect();
         if froms.is_empty() {
             return ControlFlow::Continue(());
         }
         let ambiguous = |name: &str| crate::codes::coded("42702", format!("column reference \"{name}\" is ambiguous"));
-        // (a USING that names it)
-        for j in s.from.iter().flat_map(|t| &t.joins) {
-            let (JoinOperator::Join(JoinConstraint::Using(names)) | JoinOperator::Inner(JoinConstraint::Using(names)) | JoinOperator::Left(JoinConstraint::Using(names))
-            | JoinOperator::LeftOuter(JoinConstraint::Using(names)) | JoinOperator::Right(JoinConstraint::Using(names)) | JoinOperator::RightOuter(JoinConstraint::Using(names))
-            | JoinOperator::FullOuter(JoinConstraint::Using(names))) = &j.join_operator else { continue };
-            for n in names.iter().filter_map(|n| n.0.last()?.as_ident().map(ident)) {
-                if froms.iter().any(|(_, twice)| twice.contains(&n)) {
-                    return ControlFlow::Break(ambiguous(&n).into());
+        // (a USING that names it, of the items its join joins)
+        for t in &s.from {
+            let mut left: Vec<String> = self.given(&t.relation).map(|(_, twice)| twice).unwrap_or_default();
+            for j in &t.joins {
+                let right = self.given(&j.relation).map(|(_, twice)| twice).unwrap_or_default();
+                if let Some(JoinConstraint::Using(names)) = crate::pg_trace::constraint(&j.join_operator) {
+                    for n in names.iter().filter_map(|n| n.0.last()?.as_ident().map(ident)) {
+                        for (side, twice) in [("left", &left), ("right", &right)] {
+                            if twice.contains(&n) {
+                                return ControlFlow::Break(crate::using::given_twice(&n, side));
+                            }
+                        }
+                    }
                 }
+                left.extend(right);
             }
         }
         // (a reference in this SELECT's own expressions, not in a query inside them, which has a FROM of its own)
@@ -2472,6 +2474,12 @@ const DUCKDB_TYPES: &[(&str, &str)] = &[("datetime", "TIMESTAMP(6)"), ("bpchar",
     ("timestamp_s", "TIMESTAMP(0)"), ("timestamp_ms", "TIMESTAMP(3)"), ("timestamp_ns", "TIMESTAMP(9)"), ("blob", "BYTEA"),
     ("varbinary", "BYTEA"), ("binary", "BYTEA")];
 
+/// The type that DuckDB's `name` is here (`DUCKDB_TYPES`).
+pub(crate) fn duckdbs(name: &str) -> Option<DataType> {
+    let (_, ours) = DUCKDB_TYPES.iter().find(|(n, _)| name.eq_ignore_ascii_case(n))?;
+    datatype(ours).ok()
+}
+
 /// Types Pondra doesn't have, each refused by name (0A000) with what to write (`{}` the name), and listed by the refusals
 /// section.
 pub(crate) static OTHER_TYPES: &[RefusedName] = &[
@@ -2506,14 +2514,10 @@ const fn other(name: &'static str, says: &'static str) -> RefusedName {
 /// Snowflake's, and DuckDB's own aliases, `DUCKDB_TYPES`); a type Pondra doesn't have is refused by name (`OTHER_TYPES`).
 fn spell(t: &mut DataType) -> Result<()> {
     let named = |name: &str| -> Result<Option<DataType>> {
-        let lower = name.to_lowercase();
-        if let Some((_, ours)) = DUCKDB_TYPES.iter().find(|(n, _)| *n == lower) {
-            return Ok(Some(datatype(ours)?));
+        match OTHER_TYPES.iter().find(|t| name.eq_ignore_ascii_case(t.name)) {
+            Some(refused) => Err(refused.error()),
+            None => Ok(duckdbs(name)),
         }
-        if let Some(refused) = OTHER_TYPES.iter().find(|t| t.name == lower) {
-            return Err(refused.error());
-        }
-        Ok(None)
     };
     let spelled = match t {
         DataType::CharacterVarying(n) | DataType::CharVarying(n) => Some(DataType::Varchar(n.take())),
@@ -2595,28 +2599,38 @@ fn datatype(sql: &str) -> Result<DataType> { Ok(Parser::new(&GenericDialect {}).
 /// Arrow reads `±HH`, `±HHMM` and `±HH:MM` only; a NUMERIC's exponent is written out (`1E-7` is
 /// `0.0000001`); a bytea literal in either of Postgres's forms (`\xff00`, or `a\\b` with its escapes) is
 /// its `X'…'` (`pg_bytea`); an INTERVAL's text is the one Arrow reads as the interval Postgres reads
-/// (`interval_text::canonical`). Some(text): the whole literal is `text` instead.
-fn literal(t: &DataType, s: &mut String) -> Result<Option<String>> {
-    match t {
+/// (`interval_text::canonical`).
+fn literal(t: &DataType, s: &str) -> Result<Read> {
+    Ok(match t {
         DataType::Timestamp(..) => {
             static ZONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.*\d:\d{2}(?::\d{2}(?:\.\d+)?)?)([+-])(\d)$").expect("a regex"));
-            let fixed = ZONE.captures(s).map(|c| format!("{}{}0{}:00", &c[1], &c[2], &c[3]));
-            if let Some(f) = fixed {
-                *s = f;
-            }
+            ZONE.captures(s).map_or(Read::Same, |c| Read::Text(format!("{}{}0{}:00", &c[1], &c[2], &c[3])))
         }
-        DataType::Interval { fields: None, .. } => *s = crate::interval_text::canonical(s).map_err(|e| crate::codes::coded(crate::interval_text::code(&e), e))?,
-        DataType::Bytea => {
-            return crate::pg_bytea::parse(s).map(|b| Some(crate::pg_bytea::sql(&b))).map_err(|e| crate::codes::coded(e.code, e.message));
+        DataType::Interval { fields: None, .. } => Read::Text(crate::interval_text::canonical(s).map_err(|e| crate::codes::coded(crate::interval_text::code(&e), e))?),
+        DataType::Bytea => Read::Whole(crate::pg_bytea::parse(s).map(|b| crate::pg_bytea::sql(&b)).map_err(|e| crate::codes::coded(e.code, e.message))?),
+        _ if numeric(t) => plain_decimal(s)?.map_or(Read::Same, Read::Text),
+        _ => Read::Same,
+    })
+}
+
+/// What `literal` makes of a literal: it stays as it is, another text stands in its place, or the whole cast is this SQL.
+enum Read {
+    Same,
+    Text(String),
+    Whole(String),
+}
+
+/// `e`, a text literal (in brackets or not) read as a `t`, as `literal` reads it. Some(text): the cast is `text` instead.
+fn read_literal(e: &mut Expr, t: &DataType) -> Result<Option<String>> {
+    let Some(s) = string_of(e) else { return Ok(None) };
+    match literal(t, s)? {
+        Read::Same => Ok(None),
+        Read::Text(s) => {
+            *e = Expr::value(Value::SingleQuotedString(s));
+            Ok(None)
         }
-        _ if numeric(t) => {
-            if let Some(plain) = plain_decimal(s)? {
-                *s = plain;
-            }
-        }
-        _ => {}
+        Read::Whole(text) => Ok(Some(text)),
     }
-    Ok(None)
 }
 
 /// NUMERIC or DECIMAL, with or without its precision and scale.
@@ -2628,13 +2642,8 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
     match e {
         Expr::Cast { kind, data_type, expr: inner, .. } => {
             spell(data_type)?;
-            let lenient = matches!(kind, CastKind::TryCast | CastKind::SafeCast) && matches!(data_type, DataType::Interval { .. });
+            let lenient = matches!(kind, CastKind::TryCast | CastKind::SafeCast) && matches!(data_type, DataType::Interval { .. } | DataType::Bytea);
             match inner.as_mut() {
-                // (`TRY_CAST('abc' AS INTERVAL)`: a text that is no interval is left to the cast, which makes it NULL)
-                Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => match literal(data_type, s) {
-                    Err(_) if lenient => Ok(None),
-                    r => r,
-                },
                 // (`1E-7::numeric`: the number itself, as its plain digits)
                 Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) if numeric(data_type) => {
                     if let Some(plain) = plain_decimal(n)? {
@@ -2642,19 +2651,26 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
                     }
                     Ok(None)
                 }
-                _ => Ok(None),
+                e => match read_literal(e, data_type) {
+                    Err(_) if lenient => Ok(None), // (`TRY_CAST('abc' AS INTERVAL)`: a text that is no interval, or no bytea, is left to the cast, which makes it NULL)
+                    r => r,
+                },
             }
         }
         Expr::TypedString(TypedString { data_type, value, .. }) => {
             spell(data_type)?;
-            let Value::SingleQuotedString(s) = &mut value.value else { return Ok(None) };
-            literal(data_type, s)
+            let Some(s) = crate::untyped::text_of(&value.value) else { return Ok(None) };
+            match literal(data_type, s)? {
+                Read::Same => Ok(None),
+                Read::Text(s) => {
+                    value.value = Value::SingleQuotedString(s);
+                    Ok(None)
+                }
+                Read::Whole(text) => Ok(Some(text)),
+            }
         }
         // (`INTERVAL '…'` with no field after it: its text as Postgres reads it, `interval_text`)
-        Expr::Interval(Interval { value, leading_field: None, leading_precision: None, last_field: None, fractional_seconds_precision: None }) => match value.as_mut() {
-            Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => literal(&DataType::Interval { fields: None, precision: None }, s),
-            _ => Ok(None),
-        },
+        Expr::Interval(Interval { value, leading_field: None, leading_precision: None, last_field: None, fractional_seconds_precision: None }) => read_literal(value, &DataType::Interval { fields: None, precision: None }),
         _ => Ok(None),
     }
 }
@@ -3114,12 +3130,7 @@ fn literal_texts(e: &Expr) -> Option<Vec<String>> {
     items.into_iter().map(|i| string_of(i).map(str::to_string)).collect()
 }
 
-pub(crate) fn string_of(e: &Expr) -> Option<&str> {
-    match e {
-        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => Some(s),
-        _ => None,
-    }
-}
+pub(crate) fn string_of(e: &Expr) -> Option<&str> { crate::untyped::quoted(e) }
 
 /// A date part as DuckDB, Snowflake and SQL Server spell it (`'day'`, `dd`, `HOURS`): its name in `date_trunc`, or
 /// None for any other expression (a column holding the part is DuckDB's, not taken). A string that isn't a part is
@@ -3590,6 +3601,32 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("last", 1) => f.name = ObjectName::from(vec![Ident::new("last_value")]),
                 ("approx_count_distinct", 1) => f.name = ObjectName::from(vec![Ident::new("approx_distinct")]),
                 ("mode", 1) => f.name = ObjectName::from(vec![Ident::new("spark_mode")]), // (the most frequent value, the least of a tie)
+                // (Postgres's `make_interval(days => 5, hours => 2)`: each part in its place, 0 where it is left out)
+                ("make_interval", _) if matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|x| matches!(x, FunctionArg::Named { .. }))) => {
+                    const PARTS: [&str; 7] = ["years", "months", "weeks", "days", "hours", "mins", "secs"];
+                    let FunctionArguments::List(l) = &mut f.args else { unreachable!() };
+                    let (mut parts, mut names): ([Option<FunctionArgExpr>; 7], Vec<String>) = Default::default();
+                    for (i, x) in std::mem::take(&mut l.args).into_iter().enumerate() {
+                        let (place, value) = match x {
+                            FunctionArg::Named { name, arg, .. } => {
+                                let name = ident(&name);
+                                if names.contains(&name) {
+                                    return Err(crate::codes::coded("42601", format!("argument name \"{name}\" used more than once")));
+                                }
+                                names.push(name);
+                                (PARTS.iter().position(|p| Some(*p) == names.last().map(String::as_str)), arg)
+                            }
+                            FunctionArg::Unnamed(arg) if names.is_empty() => (Some(i), arg),
+                            FunctionArg::Unnamed(_) => return Err(crate::codes::coded("42601", "positional argument cannot follow named argument")),
+                            _ => (None, FunctionArgExpr::Wildcard),
+                        };
+                        match place.and_then(|i| parts.get_mut(i)).filter(|part| part.is_none()) {
+                            Some(part) => *part = Some(value),
+                            None => return Err(crate::codes::coded("42883", format!("make_interval takes its parts in order, then by name, each once: {}", PARTS.join(", ")))),
+                        }
+                    }
+                    l.args = parts.into_iter().map(|p| FunctionArg::Unnamed(p.unwrap_or_else(|| FunctionArgExpr::Expr(number(0))))).collect();
+                }
                 ("list_value" | "list_pack", _) => f.name = ObjectName::from(vec![Ident::new("make_array")]),
                 ("list_min" | "list_avg" | "list_product", 1) => f.name = ObjectName::from(vec![Ident::new(n.replacen("list_", "array_", 1))]),
                 // (DuckDB's sum and mean in floating point, a DOUBLE answer: its FILTER, OVER and DISTINCT kept)
@@ -3674,7 +3711,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                 // arity: `sha256('\x01')` hashes the byte 0x01, and `encode('\x01', 'hex')` is `01`, as Postgres does;
                 // a column or any other expression is left as it is)
                 (fname, _) if TAKES_BYTEA.contains(&fname) => {
-                    if let Some(Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. })) = a.first() {
+                    if let Some(s) = a.first().and_then(|e| string_of(e)) {
                         let bytes = crate::pg_bytea::parse(s).map_err(|e| crate::codes::coded(e.code, e.message))?;
                         let lit = expr(&crate::pg_bytea::sql(&bytes))?;
                         if let FunctionArguments::List(l) = &mut f.args {
@@ -4220,7 +4257,8 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
                     ("starts_with" | "prefix" | "startswith", 2) => Held::Bool(t(0)?.starts_with(&t(1)?)),
                     ("ends_with" | "suffix" | "endswith", 2) => Held::Bool(t(0)?.ends_with(&t(1)?)),
                     ("contains", 2) => Held::Bool(t(0)?.contains(&t(1)?)),
-                    ("regexp_matches", 2) => matched(a[0], t(1)?, false)?,
+                    // (as written, or both as a regexp_like by the time they are read: `lambda_matches`, `dialect_fns::call`)
+                    ("regexp_matches" | "regexp_like", 2) => matched(a[0], t(1)?, false)?,
                     ("regexp_full_match", 2) => matched(a[0], full_match(&t(1)?), false)?,
                     _ => bail!(refused_body(e)),
                 }
@@ -4349,9 +4387,6 @@ fn positional(s: &Select) -> bool {
     s.projection.iter().any(|i| matches!(i, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if found(e))) || s.selection.as_ref().is_some_and(found)
         || crate::walk::visit_expressions(&s.group_by, |e| if position(e).is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
-
-/// Does a select name columns by the place its FROM has them in: `COLUMNS(…)`, `#n`?
-pub(crate) fn by_place(s: &Select) -> bool { has_columns(s) || positional(s) }
 
 /// Each `#n` of a select's list, WHERE and GROUP BY (not of its subqueries, whose FROMs are their own) as its FROM's n-th
 /// column, named as it is (DuckDB 2.0: `SELECT #2, count(*) FROM t GROUP BY #2` groups by the second column, 12-06 audit L12).
@@ -4571,7 +4606,7 @@ fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
 
 /// The items `*` stands for, with what is written after it (EXCLUDE, EXCEPT, REPLACE, RENAME): `cols`, each its name and
 /// what it is, in their order, under their names.
-pub(crate) fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, Expr)>) -> Result<Vec<SelectItem>> {
+fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, Expr)>) -> Result<Vec<SelectItem>> {
     if o.opt_ilike.is_some() || o.opt_alias.is_some() {
         bail!(crate::codes::coded("0A000", format!("*{o} isn't supported here; name the columns")));
     }
@@ -4726,7 +4761,7 @@ fn put(named: &HashMap<String, Expr>, e: &mut Expr) {
 
 /// Each name read alone in `node` that `is` knows, as what it is: not in a subquery, nor where a higher-order function's
 /// lambda names it (`list_reduce(l, (a, b) -> a + b) AS a, … AS b`: its `a` and `b` are the lambda's). Whether any was.
-pub(crate) fn read_as(node: &mut impl VisitMut, is: &dyn Fn(&Ident) -> Option<Expr>) -> bool {
+fn read_as(node: &mut impl VisitMut, is: &dyn Fn(&Ident) -> Option<Expr>) -> bool {
     let mut names = ReadAs { is, depth: 0, held: 0, any: false };
     let _ = crate::walk::visit_mut(node, &mut names);
     names.any
@@ -5044,6 +5079,43 @@ fn indexed(f: &Function) -> Option<Expr> {
     })
 }
 
+/// `regexp_matches` in a call's lambda (`COLUMNS(c -> …)`, `list_filter(l, x -> …)`) is DuckDB's, as the lambda is: whether the
+/// text matches, `regexp_like` here. Anywhere else it is Postgres's set of rows (`pg_json_sets`). Whether `e` had one.
+pub(crate) fn lambda_matches(e: &mut Expr) -> bool {
+    let mut any = false;
+    let Expr::Function(Function { args: FunctionArguments::List(list), .. }) = e else { return false };
+    for a in &mut list.args {
+        let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a else { continue };
+        if !is_lambda(x) {
+            continue;
+        }
+        let _ = crate::walk::visit_expressions_mut(x, |e| {
+            if let Expr::Function(f) = e {
+                if function_name(f) == "regexp_matches" {
+                    f.name = ObjectName::from(vec![Ident::new("regexp_like")]);
+                    any = true;
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    any
+}
+
+/// Whether an argument is a lambda, or one that came as JSON's arrow (`lambda`), whose body takes the ANDs and ORs after it.
+/// (A loop, as a condition may be a chain of thousands.)
+fn is_lambda(e: &Expr) -> bool {
+    let mut first = e;
+    while let Expr::BinaryOp { left, op: BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor, .. } = first {
+        first = left;
+    }
+    match first {
+        Expr::Lambda(_) => true,
+        Expr::BinaryOp { left, op: BinaryOperator::Arrow, .. } => matches!(**left, Expr::Identifier(_) | Expr::Nested(_) | Expr::Tuple(_)),
+        _ => false,
+    }
+}
+
 /// `x -> body` (or `(x, y) -> body`) read as JSON's arrow, as a lambda. The arrow binds tighter
 /// than AND and OR, so `x -> a AND b` came as `(x -> a) AND b`: the body takes what follows.
 pub(crate) fn lambda(e: &Expr) -> Option<Expr> {
@@ -5128,6 +5200,7 @@ mod tests {
         assert_eq!(held("c -> NOT c IN ('id', 'y')"), ["idx", "Name"]);
         assert_eq!(held("c -> length(c) > 2 AND lower(c) <> 'name'"), ["idx"]);
         assert_eq!(held("c -> regexp_matches(c, 'd')"), ["id", "idx"]);
+        assert_eq!(held(r"c -> (regexp_like(c, '\A(?:id|y)\z'))"), ["id", "y"]); // (`regexp_full_match(c, 'id|y')`, written so too)
         // (a lambda's SIMILAR TO matches the whole name, as DuckDB 2.0 answers it: `'i'` takes none of these, 12-06 audit M2)
         assert_eq!(held("c -> c SIMILAR TO 'id|y'"), ["id", "y"]);
         assert_eq!(held("c -> c SIMILAR TO 'i'"), Vec::<&str>::new());
@@ -5400,6 +5473,7 @@ mod tests {
         let generic = |sql: &str| Parser::parse_sql(&GenericDialect {}, sql).unwrap();
         let lateral = "SELECT c.name, top.amount FROM customers c LEFT JOIN LATERAL (SELECT o.amount FROM orders o WHERE o.customer_id = c.id ORDER BY o.amount DESC LIMIT 1) top ON true";
         assert_eq!(crate::parsed::read(lateral).unwrap(), generic(&lateral.replace("top", "\"top\"")));
+        assert_eq!(crate::parsed::read("SELECT top(), 1").unwrap(), generic("SELECT \"top\"(), 1")); // (a function of one's own)
         for kept in ["SELECT TOP 3 * FROM t", "SELECT DISTINCT TOP (2) x FROM t", "SELECT TOP 10 PERCENT x FROM t"] {
             assert_eq!(crate::parsed::read(kept).unwrap(), generic(kept), "{kept}");
         }
@@ -5505,6 +5579,16 @@ mod tests {
         assert_eq!(call("strptime('01/03/2026', '%d/%m/%Y')").unwrap(), "duck_strptime('01/03/2026', '%d/%m/%Y')");
         assert_eq!(call("epoch(ts)").unwrap(), "date_part('epoch', ts)");
         assert_eq!(call("split(tags, ',')").unwrap(), "string_split(tags, ',')");
+        assert_eq!(call("make_interval(1, days => 5, \"secs\" := x)").unwrap(), "make_interval(1, 0, 0, 5, 0, 0, x)");
+        assert_eq!(call("make_interval(1, 2)").unwrap(), "make_interval(1, 2)");
+        for (wrong, why) in [
+            ("make_interval(dayz => 5)", "make_interval takes its parts"),
+            ("make_interval(1, years => 5)", "make_interval takes its parts"),
+            ("make_interval(days => 5, DAYS => 6)", "argument name \"days\" used more than once"),
+            ("make_interval(days => 5, 3)", "positional argument cannot follow named argument"),
+        ] {
+            assert!(call(wrong).unwrap_err().to_string().contains(why), "{wrong}");
+        }
         assert_eq!(call("regexp_extract(email, '@(.+)$', 1)").unwrap(), "coalesce(regexp_match(email, '(@(.+)$)')[2], CASE WHEN (email) IS NOT NULL THEN '' END)");
         assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_match(email, ('(' || p || ')'))[1], CASE WHEN (email) IS NOT NULL AND (p) IS NOT NULL THEN '' END)");
         // (DuckDB's options in the third place, and its names of groups for a struct)
@@ -5617,7 +5701,7 @@ mod tests {
         assert_eq!(call("fdiv(7, 2)").unwrap(), "(FLOOR(CAST(7 AS DOUBLE) / CAST(2 AS DOUBLE)))");
         assert_eq!(call("add(a, b)").unwrap(), "(a + b)");
         assert_eq!(call("map_contains_value(m, 1)").unwrap(), "array_has(map_values(m), 1)");
-        assert!(wanted("SELECT dayofyear(d), from_hex(h) FROM t") && wanted("SELECT regexp_split_to_table(s, ',') FROM t"));
+        assert!(wanted("SELECT dayofyear(d), from_hex(h) FROM t") && wanted("SELECT date_diff('day', a, b) FROM t"));
         assert!(wanted("SELECT max(x, 2) FROM t") && wanted("SELECT first(x) FROM t") && !wanted("SELECT max(x), min(y) FROM t") && !wanted("SELECT x FROM t ORDER BY x NULLS FIRST"));
     }
 
@@ -5819,6 +5903,7 @@ mod tests {
         };
         let given = |n: &str| format!("column \"{n}\" specified more than once");
         let ambiguous = |n: &str| format!("column reference \"{n}\" is ambiguous");
+        let shared = |side: &str| format!("common column name \"a\" appears more than once in {side} table");
         for (sql, want) in [
             ("CREATE TABLE t2 AS SELECT 1 AS a, 2 AS a", ("42701", given("a"))),
             ("CREATE VIEW v AS SELECT x, 1 AS x FROM t", ("42701", given("x"))),
@@ -5833,7 +5918,8 @@ mod tests {
             ("SELECT 1 FROM (SELECT 1 AS a, 2 AS a) AS s WHERE a > 0", ("42702", ambiguous("a"))),
             ("SELECT count(*) FROM (SELECT 1 AS a, 2 AS a) s GROUP BY a", ("42702", ambiguous("a"))),
             ("WITH c AS (SELECT 1 AS a, 2 AS a) SELECT x.a FROM c AS x", ("42702", ambiguous("a"))),
-            ("SELECT * FROM t JOIN (SELECT 1 AS a, 2 AS a) s USING (a)", ("42702", ambiguous("a"))),
+            ("SELECT * FROM t JOIN (SELECT 1 AS a, 2 AS a) s USING (a)", ("42702", shared("right"))),
+            ("WITH s AS (SELECT 1 AS a, 2 AS a) SELECT * FROM t JOIN s ON true FULL JOIN u USING (a)", ("42702", shared("left"))),
             ("SELECT x, 1 AS x FROM t ORDER BY x", ("42702", "ORDER BY \"x\" is ambiguous".into())),
         ] {
             assert_eq!(refused(sql), Some((want.0.to_string(), want.1)), "{sql}");
@@ -5846,6 +5932,7 @@ mod tests {
             "SELECT b FROM (SELECT 1 AS a, 2 AS a, 3 AS b) s",
             "SELECT x, x FROM t ORDER BY x",
             "SELECT t.a FROM t, (SELECT 1 AS a, 2 AS a) s",
+            "SELECT b FROM t JOIN u USING (a) JOIN (SELECT 1 AS a, 2 AS a) s ON true",
             "SELECT (SELECT max(a) FROM u) FROM (SELECT 1 AS a, 2 AS a) s",
             "CREATE VIEW v (p, q) AS SELECT 1 AS a, 2 AS a",
             "INSERT INTO t SELECT 1 AS a, 2 AS a",
@@ -5988,6 +6075,8 @@ mod tests {
         let bytea = |sql: &str| typed_literal(&mut expr(sql).unwrap()).unwrap();
         assert_eq!((bytea("CAST('\\xff00' AS BYTEA)"), bytea("CAST('a\\\\b' AS BYTEA)")), (Some("X'ff00'".to_string()), Some("X'615c62'".to_string())));
         assert_eq!(typed_literal(&mut expr("CAST('a\\b' AS BYTEA)").unwrap()).unwrap_err().to_string(), "invalid input syntax for type bytea");
+        // (a literal in brackets is the literal: `('\xff00')::bytea` was the text's own six bytes)
+        assert_eq!((bytea("CAST(('\\xff00') AS BYTEA)"), bytea("(('a'))::BYTEA")), (Some("X'ff00'".to_string()), Some("X'61'".to_string())));
         assert!(wanted("SELECT 'a\\\\b'::bytea"));
         // (LIKE's pattern with `/` as the escape, as backslash: `/%` is a literal %, `//` a literal /)
         assert_eq!(backslash_pattern("a/%b", Some('/')).unwrap(), "a\\%b");

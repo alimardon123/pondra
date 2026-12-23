@@ -170,6 +170,16 @@ pub struct Pin {
     pub by: Option<String>, // (the limited user who made it, a CLONE grant's: it renews only its own pins; none for the cluster's, an admin's, a superuser's)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>, // (the release the server holding it said it runs at its last pin or renewal: a base names who an older release would leave behind before it raises its format, N1; none: this server's own, or a pin from before)
+    /// When its branch last listed this lake (CLONE, REFRESH), once a renewal has moved `at_ms` on (`newest`). None: at `at_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listed_ms: Option<u64>,
+}
+
+impl Pin {
+    /// When its branch last listed what is here. Its `ms` is before that: a branch made or refreshed lists what is there then,
+    /// not what was at `ms`, and the sweep took a file it listed that this lake had let go of unlisted, a purged table's
+    /// (12-22 hunt C1).
+    fn newest(&self) -> u64 { self.listed_ms.unwrap_or(self.at_ms).max(self.ms) }
 }
 
 /// `CLONE a [WITH (schemas = (x, y))] [WITH NO DATA]`.
@@ -331,9 +341,9 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
     let made = match made {
         Ok(v) => v,
         Err(e) => {
-            // (nothing half made stays: the lake made for it, and the pins)
-            let _ = crate::ddl::delete_lake(&dir, Some(&lake.node.reaches)).await;
-            for (b, key) in pinned {
+            // (nothing half made stays, neither the lake nor its pins; of one that may stand, both do)
+            let (e, gone) = crate::ddl::never_was(&dir, Some(&lake.node.reaches), e).await;
+            for (b, key) in pinned.into_iter().filter(|_| gone) {
                 let _ = unpin_in(lake, &b, &dir, key.as_deref()).await;
             }
             return Err(e.context(format!("cloning {}", of.from)));
@@ -396,11 +406,12 @@ struct Pinned {
 
 /// Pin `branch` in the lake at `at`: here, or through its own leader (invariant 20), with `key` when
 /// it has one (a branch's renewal, `keyed`). `lease`: the branch is on another server (`pin`). `asker`: who asks for it
-/// (None: the node's own).
+/// (None: the node's own renewal, `renew`, which lists nothing).
 async fn pin_in(lake: &Lake, at: &str, branch: &str, ms: Option<u64>, key: Option<&str>, lease: bool, asker: Option<&crate::auth::Principal>) -> Result<Pinned> {
+    let renewed = asker.is_none();
     let v = match at == lake.url {
-        true => pin(lake, branch, ms, lease, None, asker).await?,
-        false => Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Pin { lake: branch.into(), ms, lease, release: None }, None, None), key, &lake.node)).await?, // (the receiver stamps its release)
+        true => pin(lake, branch, ms, lease, None, renewed, asker).await?,
+        false => Box::pin(crate::write::send_as(at, Request::Ddl(Ddl::Pin { lake: branch.into(), ms, lease, release: None, renewed }, None, None), key, &lake.node)).await?, // (the receiver stamps its release)
     };
     Ok(Pinned {
         ms: v["ms"].as_u64().context("a pin's time")?,
@@ -421,8 +432,9 @@ async fn unpin_in(lake: &Lake, at: &str, branch: &str, key: Option<&str>) -> Res
 /// A base's leader: keep every file live at `ms` (now, less a margin, unless a branch of a branch
 /// carries its own base's on) while `branch` is there. A lease (a branch on another server) goes when
 /// it isn't renewed (`lapse`). `release`: what the asking server said it runs (`said_release`), None for this server's own.
-/// `asker`: who asks for it (None: the node's own renewal, `renew`).
-pub async fn pin(lake: &Lake, branch: &str, ms: Option<u64>, lease: bool, release: Option<String>, asker: Option<&crate::auth::Principal>) -> Result<Value> {
+/// `renewed`: the pin is kept on, by a branch that lists nothing now (`Pin::listed_ms`; an older server's renewal doesn't say
+/// so, and holds more). `asker`: who asks for it (None: the node's own renewal, `renew`).
+pub async fn pin(lake: &Lake, branch: &str, ms: Option<u64>, lease: bool, release: Option<String>, renewed: bool, asker: Option<&crate::auth::Principal>) -> Result<Value> {
     let (key, now) = (pin_key(branch), crate::log::now_ms());
     let mut release = release;
     let mut ms = ms.unwrap_or(now.saturating_sub(MARGIN_MS));
@@ -436,7 +448,9 @@ pub async fn pin(lake: &Lake, branch: &str, ms: Option<u64>, lease: bool, releas
         false => None,
     };
     let mut by = me.clone();
+    let mut listed_ms = None;
     if let Some(p) = lake.cat.get::<Pin>(&key).await? {
+        listed_ms = renewed.then(|| p.listed_ms.unwrap_or(p.at_ms));
         ensure!(!limited || p.by == me, crate::codes::coded("42501", format!("permission denied: {branch} is pinned by another; a CLONE grant renews only the pins it made")));
         ms = ms.min(p.ms);
         lease |= p.lease;
@@ -445,7 +459,7 @@ pub async fn pin(lake: &Lake, branch: &str, ms: Option<u64>, lease: bool, releas
             by = p.by; // (a cluster's or an admin's renewal keeps who made the pin)
         }
     }
-    lake.cat.commit(vec![(key, json(&Pin { lake: branch.into(), ms, at_ms: now, lease, by, release }))], &[]).await?;
+    lake.cat.commit(vec![(key, json(&Pin { lake: branch.into(), ms, at_ms: now, lease, by, release, listed_ms }))], &[]).await?;
     let mut out = j!({"pinned": branch, "ms": ms, "at_ms": now, "key": key_for(lake, branch).await?});
     // (a user granted CLONE on some schemas only: the branch takes only those, and says so here)
     if let Some(s) = asker.and_then(|a| a.scope.clones()).filter(|s| !s.is_empty()) {
@@ -613,10 +627,11 @@ pub fn readers() -> crate::pins::Pin {
     crate::pins::Pin { name: "branches", held: |l| Box::pin(pins(l)), lapse: Some(|l| Box::pin(lapse(l))), sweep: Some(|l| Box::pin(sweep(l))), floor: None }
 }
 
-/// The pins clean-up keeps files for: the oldest and the newest (None: no branch reads this lake).
+/// The pins clean-up keeps files for: the oldest, and when a branch last listed what is here (`Pin::newest`; None: no
+/// branch reads this lake).
 pub async fn pins(lake: &Lake) -> Result<Option<(u64, u64)>> {
     let all = lake.cat.scan::<Pin>("pn/", "pn0").await?;
-    Ok(all.iter().map(|(_, p)| p.ms).min().zip(all.iter().map(|(_, p)| p.ms).max()))
+    Ok(all.iter().map(|(_, p)| p.ms).min().zip(all.iter().map(|(_, p)| p.newest()).max()))
 }
 
 /// Hourly, on a base's leader: a pin whose branch is gone (its lake deleted without a DROP
@@ -627,11 +642,9 @@ pub async fn pins(lake: &Lake) -> Result<Option<(u64, u64)>> {
 pub async fn sweep(lake: &Lake) -> Result<()> {
     let now = crate::log::now_ms();
     for (key, p) in lake.cat.scan::<Pin>("pn/", "pn0").await? {
-        if crate::undrop::lake_kept(&p.lake, Some(&lake.node.reaches)).await.ok().flatten().is_some_and(|k| now >= k.until()) {
-            if let Err(e) = crate::ddl::delete_lake(&p.lake, Some(&lake.node.reaches)).await {
-                eprintln!("letting dropped branch {} go: {e:#}", p.lake);
-                continue;
-            }
+        if let Err(e) = crate::undrop::let_go_if_due(&p.lake, now, Some(&lake.node.reaches)).await {
+            eprintln!("letting dropped branch {} go: {e:#}", p.lake);
+            continue;
         }
         if p.at_ms + 3_600_000 < now && !crate::ddl::has_catalog(&p.lake, Some(&lake.node.reaches)).await.unwrap_or(true) {
             lake.cat.commit(vec![], &[key]).await?;
@@ -706,10 +719,14 @@ pub async fn seal_keys(lake: &Lake) -> Result<()> {
 /// and what the branch writes numbers after them.
 pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<Value> {
     if let Some(b) = lake.cat.get::<Bases>(BASES).await? {
-        ensure!(b.base == m.base, "{} is a branch of {} already", lake.url, b.base);
+        if b.base != m.base {
+            return Err(crate::codes::coded(crate::ddl::TAKEN, format!("{} is a branch of {} already", lake.url, b.base)));
+        }
         return Ok(j!({"branch": lake.url, "of": m.base, "unchanged": true})); // (asked again: done)
     }
-    ensure!(lake.cat.scan_raw("t/", "t0").await?.is_empty(), "{} holds tables: a branch is made into a new database", lake.url);
+    if !lake.cat.scan_raw("t/", "t0").await?.is_empty() {
+        return Err(crate::codes::coded(crate::ddl::TAKEN, format!("{} holds tables: a branch is made into a new database", lake.url)));
+    }
     for b in m.lakes.values().filter(|b| b.read_only) {
         crate::ext::reach_base(&lake.node.reaches, &m.secrets, &b.url, b.endpoint.as_deref(), scope)?; // (its key and its leader, before it is read)
     }
@@ -751,7 +768,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         };
         Some(crate::rules::whole::tables_of(&rules)) // (one that won't read fails below)
     }).flatten().collect();
-    let (mut tables, mut tiered) = (0, end);
+    let (mut tables, mut tiered, mut marks) = (0, end, BTreeMap::new());
     for (k, v) in &snap {
         let (prefix, name) = k.split_once('/').map_or((k.as_str(), ""), |(p, n)| (p, n));
         match prefix {
@@ -767,11 +784,15 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 }
                 match m.data {
                     true => listed(&mut meta, &id),
-                    false => (meta.files, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at) = (vec![], None, end, vec![], false, Default::default(), 0),
+                    false => {
+                        (meta.files, meta.versions, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at) = (vec![], vec![], None, end, vec![], false, Default::default(), 0);
+                        meta.past_from = (!crate::tier::upsert(&meta)).then_some((end, crate::log::now_ms())); // (empty, its past is its own: a keyed one's begins at its first round, `tier::keeps_past`)
+                    }
                 }
                 // (what the base deletes, publishes and shares is the base's: never the branch's)
                 (meta.garbage, meta.garbage_deletes, meta.replaced, meta.shares, meta.publish) = Default::default();
                 tiered = tiered.min(meta.tiered);
+                marks.insert(name, meta.tiered);
                 tables += usize::from(!totals.contains(k));
                 puts.push((k.clone(), json(&meta)));
             }
@@ -795,31 +816,47 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         puts.push((key, json(&crate::users::User { superuser: true, ..record.clone() })));
     }
     // The base's log after the oldest table's files, copied with its segment numbers: rows not
-    // yet in any file (seconds of them), with their ids and versions.
-    let mut objects = vec![];
+    // yet in any file (seconds of them), with their ids and versions. First: a pin doesn't keep the log, which lets a segment
+    // go once its rows are in files. One with none of these tables' rows left (`log::holds_rows`) may be gone already: then
+    // the branch's log starts after it. (One before it that does hold some was put in files as this ran, and goes next: kept
+    // alone, it would leave a hole that whoever reads the log from there passes over without a word.)
+    let (mut segments, mut log) = (vec![], vec![]);
     if m.data {
         for (k, v) in snap.range(crate::store::seg_key(tiered + 1)..crate::store::seg_key(next)) {
             let mut seg: crate::store::Segment = serde_json::from_slice(v).with_context(|| k.clone())?;
+            let n: u64 = k[2..].parse()?;
+            let needed = crate::log::holds_rows(&seg, n, |t| marks.get(t).copied());
             seg.files.values_mut().for_each(|f| f.added.iter_mut().chain(f.removed.iter_mut()).chain(f.deleted.iter_mut().map(|(d, _)| d)).for_each(|d| rebase_file(d, &id)));
             match seg.path.is_empty() {
                 true => {
                     // (inline rows in the catalog; a file commit has none)
-                    let data = crate::store::data_key(k[2..].parse()?);
+                    let data = crate::store::data_key(n);
                     match snap.get(&data) {
-                        Some(v) => puts.push((data, v.to_vec())),
+                        Some(v) => segments.push((n, needed, data, v.to_vec())),
                         None => ensure!(seg.parts.is_empty(), "{data} of {} is missing", m.base),
                     }
                 }
-                false => objects.push(seg.path.clone()),
+                false => log.push((seg.path.clone(), n, needed)),
             }
-            puts.push((k.clone(), json(&seg)));
+            segments.push((n, needed, k.clone(), json(&seg)));
         }
     }
-    // The workspace's files (their current versions): a project's code, as the base has it.
-    objects.extend(workspace(&base).await?);
-    objects.extend(crate::extension::files(&snap)); // (and each installed extension's file, as its record names it)
     use futures::{StreamExt, TryStreamExt};
-    futures::stream::iter(objects).map(|p| copy(&base, lake, p)).buffer_unordered(16).try_collect::<Vec<_>>().await?;
+    // (each object with its segment, if it is one's, and whether the branch can do without it)
+    let copy_all = |objects: Vec<(String, u64, bool)>| {
+        let base = &base;
+        futures::stream::iter(objects).map(move |(path, n, needed)| async move {
+            let there = copy(base, lake, &path).await?;
+            ensure!(there || !needed, "{path} of {} went as it was copied: make the branch again", base.url);
+            Ok::<_, anyhow::Error>(if there { 0 } else { n })
+        }).buffer_unordered(16).try_fold(0, |gone: u64, n| async move { Ok(gone.max(n)) })
+    };
+    let from = copy_all(log).await?;
+    ensure!(!segments.iter().any(|(n, needed, _, _)| *needed && *n <= from), "log segment {from} of {} went as its log was copied: make the branch again", base.url);
+    puts.extend(segments.into_iter().filter(|(n, _, _, _)| *n > from).map(|(_, _, k, v)| (k, v)));
+    // The workspace's files (their current versions): a project's code, as the base has it. One deleted since is left out.
+    let files = workspace(&base).await?.into_iter().map(|p| (p, 0, false));
+    copy_all(files.chain(crate::extension::files(&snap).into_iter().map(|p| (p, 0, true))).collect()).await?; // (and each installed extension's file, as its record names it)
     let n = next.max(lake.cat.get::<u64>("n").await?.unwrap_or(0));
     puts.push(("n".into(), json(&n)));
     puts.push(("b".into(), json(&block.max(lake.cat.get::<u64>("b").await?.unwrap_or(0)))));
@@ -920,7 +957,7 @@ pub(crate) async fn snapshot(base: &Lake, pin: &str, at_ms: u64) -> Result<BTree
 /// A base's table as a branch lists it: its files where they are, and nothing the base alone does
 /// with them (deletes, publishes, shares).
 fn listed(meta: &mut TableMeta, id: &str) {
-    meta.files.iter_mut().for_each(|f| rebase_file(f, id));
+    meta.files.iter_mut().chain(&mut meta.versions).for_each(|f| rebase_file(f, id)); // (a keyed table's past with it: 12-22 hunt C4)
     if let Some(s) = &mut meta.sealed {
         s.list = rebase(&s.list, id);
     }
@@ -934,13 +971,16 @@ async fn workspace(base: &Lake) -> Result<Vec<String>> {
     Ok(all.into_iter().map(|o| o.location.to_string()).filter(|p| ![crate::files::VERSIONS, crate::files::DELETED].iter().any(|d| p.starts_with(d))).collect())
 }
 
-async fn copy(from: &Lake, to: &Lake, path: String) -> Result<()> {
-    let at = object_store::path::Path::parse(path.as_str())?; // (a name the listing gave: already the store's spelling)
-    let bytes = from.store.get(&at).await?.bytes().await?;
-    match to.store.put(&at, bytes.into()).await {
-        Ok(_) => Ok(()),
-        Err(e) => Err(anyhow::Error::new(e).context(format!("copying {path}"))),
-    }
+/// `from`'s object at `path`, put at the same path of `to`. False: there is none.
+async fn copy(from: &Lake, to: &Lake, path: &str) -> Result<bool> {
+    let at = object_store::path::Path::parse(path)?; // (a name the listing gave: already the store's spelling)
+    let bytes = match from.store.get(&at).await {
+        Ok(got) => got.bytes().await?,
+        Err(object_store::Error::NotFound { .. }) => return Ok(false),
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("reading {path}"))),
+    };
+    to.store.put(&at, bytes.into()).await.with_context(|| format!("copying {path}"))?;
+    Ok(true)
 }
 
 /// `DROP DATABASE` of a branch: its pins in its bases go once its lake has.
@@ -1151,7 +1191,7 @@ mod tests {
 
     #[test]
     fn a_pin_with_no_maker_has_no_by_key_and_old_pins_read_back() {
-        let p = Pin { lake: "_base/x".into(), ms: 1, at_ms: 2, lease: false, by: None, release: None };
+        let p = Pin { lake: "_base/x".into(), ms: 1, at_ms: 2, lease: false, by: None, release: None, listed_ms: None };
         let v = serde_json::to_value(&p).unwrap();
         assert!(v.get("by").is_none(), "{v}");
         let old: Pin = serde_json::from_str(r#"{"lake":"_base/x","ms":1,"at_ms":2}"#).unwrap();
@@ -1191,7 +1231,7 @@ mod tests {
 
     #[test]
     fn said_release_fills_only_a_pin_with_none() {
-        let pin = |release: Option<String>| Ddl::Pin { lake: "b".into(), ms: None, lease: true, release };
+        let pin = |release: Option<String>| Ddl::Pin { lake: "b".into(), ms: None, lease: true, release, renewed: false };
         let fill = |mut d: Ddl, s: &str| {
             said_release(&mut d, s.into());
             d
@@ -1230,11 +1270,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pondra-branch-pin-{}", uuid::Uuid::new_v4().simple()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let said = |p: Option<Pin>| p.and_then(|p| p.release);
-        pin(&lake, "b", None, true, Some("0.40.0".into()), None).await?;
+        pin(&lake, "b", None, true, Some("0.40.0".into()), false, None).await?;
         assert_eq!(said(lake.cat.get::<Pin>(&pin_key("b")).await?).as_deref(), Some("0.40.0"));
-        pin(&lake, "b", None, true, None, None).await?;
+        pin(&lake, "b", None, true, None, true, None).await?;
         assert_eq!(said(lake.cat.get::<Pin>(&pin_key("b")).await?).as_deref(), Some("0.40.0"), "a renewal that says nothing keeps it");
-        pin(&lake, "b", None, true, Some("0.41.0".into()), None).await?;
+        pin(&lake, "b", None, true, Some("0.41.0".into()), true, None).await?;
         assert_eq!(said(lake.cat.get::<Pin>(&pin_key("b")).await?).as_deref(), Some("0.41.0"), "a renewal that says more makes it so");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);

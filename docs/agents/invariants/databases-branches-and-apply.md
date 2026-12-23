@@ -178,7 +178,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 290. **A backup run copies one snapshot, and its commit names nothing it hasn't copied** (`backup::take`,
    ADR-070): the database is pinned and its catalog read at a version that holds the pin
    (`branch::snapshot`); every object that version names (files, delete files, manifests, the log's
-   segments, kept dropped tables') is in the backup before the one commit that writes the catalog,
+   segments, kept dropped tables', and the past versions a keyed table keeps) is in the backup before the one commit that writes the catalog,
    the log's first (tiering lets them go; the pin holds files). A run stopped half way leaves the
    previous run whole; its mark (`_backups/running`) has the next look before it copies. A branch's
    base's files go under `data/_bases/<id>/`, its manifests sealed again under the backup's paths, so
@@ -193,3 +193,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    past `retention_days` and once no clone of the backup is pinned before it; a run past the
    retention goes with its catalog (`_backups/{ms}-{commit}.json.zst`). A restore copies one run into
    an empty place, suspends its tasks and takes away what it made if it fails. `tools/backup_check.py`.
+557. **A store that didn't answer is never read as "nothing is there"** (`ddl::lakes_found`, `dbserver::Server::databases`,
+   `store::missing`): a folder of databases that can't be listed is an error at the start, and later the last list that was read, so
+   no lake is made at its root or as its default. `file_read` is NULL for a file that isn't there, and an error for one its store
+   can't read. `cargo test --lib a_folder_that_cannot_be_listed`, `a_file_its_store_cannot_read`.

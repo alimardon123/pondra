@@ -380,7 +380,7 @@ impl Lists {
         fits(&self.name, &args.args, n)?;
         self.inner.invoke_with_args(args)?.into_array(n)
     }
-    /// `inner`'s answer as the type given (a length, as DuckDB's BIGINT). `inner` is asked for its
+    /// `inner`'s answer as the type given (a length, DuckDB's BIGINT or Postgres's INTEGER). `inner` is asked for its
     /// own type (its UInt64), not this one's: a debug build checks that an answer is of the type its call was told.
     fn narrowed(&self, mut args: ScalarFunctionArgs, to: DataType) -> Result<ArrayRef> {
         let n = args.number_rows;
@@ -430,7 +430,7 @@ impl Lists {
         let l = l.as_list::<i32>();
         let data = l.values().to_data();
         for i in (0..n).filter(|&i| l.is_valid(i)) {
-            take(bytes_of(&l.value(i)) as usize, times(i).unwrap_or(0))?;
+            take(crate::answer::values_size(&l.value(i)), times(i).unwrap_or(0))?;
         }
         let mut out = MutableArrayData::new(vec![&data], true, 0);
         let mut offsets = vec![0i32];
@@ -579,7 +579,7 @@ pub(crate) fn fits(name: &str, args: &[ColumnarValue], n: usize) -> Result<()> {
             let bytes = cast(&datafusion::arrow::compute::kernels::length::length(&a[0])?, &DataType::Int64)?;
             bytes.as_primitive::<Int64Type>().iter().zip(int(1)?).map(|(b, k)| (b.unwrap_or(0) as u64).saturating_mul(k as u64)).collect()
         }
-        "array_repeat" | "spark_array_repeat" => int(1)?.into_iter().enumerate().map(|(i, k)| (bytes_of(&a[0].slice(i, 1)) + 8).saturating_mul(k as u64)).collect(), // (and an index of 8 bytes each, as it builds them)
+        "array_repeat" | "spark_array_repeat" => int(1)?.into_iter().enumerate().map(|(i, k)| (crate::answer::values_size(&a[0].slice(i, 1)) as u64 + 8).saturating_mul(k as u64)).collect(), // (and an index of 8 bytes each, as it builds them)
         "array_resize" => {
             let width = item(a[0].data_type()).and_then(|f| f.data_type().primitive_width()).unwrap_or(8) as u64;
             int(1)?.into_iter().map(|k| (k as u64).saturating_mul(width)).collect()
@@ -647,17 +647,6 @@ fn steps(a: &[ArrayRef]) -> Result<Vec<u64>> {
         _ => u64::try_from((t - f).abs() / s.abs() + 1).unwrap_or(u64::MAX),
     };
     Ok(from.into_iter().zip(to).zip(step).map(count).collect())
-}
-
-/// `a`'s own bytes, about: a list's offsets and the items its rows hold (counted the same way), else its buffers' slice.
-fn bytes_of(a: &ArrayRef) -> u64 {
-    let held = |s: i64, e: i64, values: &ArrayRef| 8 * a.len() as u64 + bytes_of(&values.slice(s as usize, (e - s) as usize));
-    match a.data_type() {
-        DataType::List(_) => { let l = a.as_list::<i32>(); held(l.value_offsets()[0].into(), l.value_offsets()[l.len()].into(), l.values()) }
-        DataType::LargeList(_) => { let l = a.as_list::<i64>(); held(l.value_offsets()[0], l.value_offsets()[l.len()], l.values()) }
-        DataType::FixedSizeList(..) => bytes_of(a.as_fixed_size_list().values()),
-        _ => a.to_data().get_slice_memory_size().map_or(16, |b| b as u64),
-    }
 }
 
 /// `text`'s n-th character for each row, counted from 1 (a negative n from the end, -1 the last): '' where n is 0 or past

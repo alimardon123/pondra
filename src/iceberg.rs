@@ -625,9 +625,14 @@ async fn folder(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
     let c = metadata["last-sequence-number"].as_u64().context("a version's sequence number")?;
     let dir = metadata_dir(meta.folder(table));
     let (hint, file) = (format!("{dir}/version-hint.text"), |v: u64| format!("{dir}/v{v}.metadata.json"));
-    let before = lake.object(&hint).await.ok().and_then(|b| std::str::from_utf8(&b).ok().and_then(|t| t.trim().parse::<u64>().ok()));
+    // (no version yet is one thing, a bucket that couldn't say another: then this fails, and the next publish writes it)
+    let read = async |f: &str| match lake.object(f).await {
+        Err(e) if missing(&e) => Ok(None),
+        read => read.map(Some),
+    };
+    let before = read(&hint).await?.and_then(|b| std::str::from_utf8(&b).ok().and_then(|t| t.trim().parse::<u64>().ok()));
     let then: Value = match before {
-        Some(b) => lake.object(&file(b)).await.ok().and_then(|x| serde_json::from_slice(&x).ok()).unwrap_or_default(),
+        Some(b) => read(&file(b)).await?.and_then(|x| serde_json::from_slice(&x).ok()).unwrap_or_default(),
         None => Value::Null,
     };
     // (a lake moved, its files with it (`ALTER DATABASE … SET LOCATION`): the metadata there names where it was, so the
@@ -2809,12 +2814,15 @@ pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commi
             crate::views::can_follow(lake, &c.table).await.map_err(|e| anyhow::anyhow!("{REFUSED}: {e:#}"))?;
         }
         still_deleting(lake, c, &meta).await?;
+        if let Some(w) = &c.written {
+            w.go_into(Some(&meta))?;
+        }
         let (added, also) = match (&c.written, c.adopt) {
             (_, true) => (c.incoming.clone(), vec![]),
             (Some(w), _) => (w.files.clone(), w.findings(&meta)?), // (copied through the table's checks: what they found, with them)
             (None, _) => (vec![], vec![]),
         };
-        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None, producer: None, name: Some((c.snapshot, c.summary.clone())), also, pointer: None, columns: vec![], rows: None, by: None });
+        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None, producer: None, name: Some((c.snapshot, c.summary.clone())), also, pointer: None, columns: vec![], rows: None, by: None, began: c.written.as_ref().and_then(|w| w.began) });
     }
     if !files.is_empty() {
         crate::adopt::file(lake, seq, &files).await?;

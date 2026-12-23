@@ -2356,8 +2356,7 @@ const PRIVILEGE_CALLS: [(&str, &str, usize); 10] = [("has_table_privilege", "tab
 /// The roles `sql` asks of by them, where it writes each as a string; None where one is anything else (a column, an oid, a
 /// parameter), which may be any role.
 fn roles_asked(sql: &str) -> Option<BTreeSet<String>> {
-    use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled).ok()?;
+    let stmts = parsed(sql)?;
     let mut roles = BTreeSet::new();
     let all_written = crate::walk::visit_expressions(&stmts, |e| {
         let ast::Expr::Function(ast::Function { name, args: ast::FunctionArguments::List(given), .. }) = e else { return ControlFlow::Continue(()) };
@@ -3219,12 +3218,18 @@ pub(crate) fn driver_query(sql: &str) -> Option<String> {
     Some(ASYNCPG_TYPES.replace("$1", list.trim()))
 }
 
+/// A catalog query's text parsed as Postgres's, and one that dialect refuses as Pondra's own: a `t.* EXCLUDE (k)`, which a user
+/// may write, and which the front writes for the `*` of a join by names (`using.rs`) before a door but the port reads the text.
+fn parsed(sql: &str) -> Option<Vec<ast::Statement>> {
+    use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
+    Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled).or_else(|_| crate::parsed::generic(&crate::grouping::text(sql))).ok()
+}
+
 /// `sql` with what only Postgres says said so DataFusion takes it: catalog tables by their
 /// schema, `OPERATOR(pg_catalog.~)` as `~`, `::regclass` and its kin as functions, `COLLATE`
-/// dropped, `current_user` as the user. Unchanged if it doesn't parse as Postgres's.
+/// dropped, `current_user` as the user. Unchanged if it doesn't parse (`parsed`).
 pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
-    use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, &plain_any(sql)).and_then(crate::parsed::settled) else { return sql.to_string() };
+    let Some(mut stmts) = parsed(&plain_any(sql)) else { return sql.to_string() };
     let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, aliases: Aliases::default(), tableoids: crate::text::contains_ci(sql, "tableoid") };
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit(&*s, &mut r.aliases);
@@ -3302,6 +3307,8 @@ fn tableoids(from: &[ast::TableWithJoins]) -> Vec<(String, String)> {
 struct Aliases {
     vectors: Vec<String>,
     expanded: Vec<String>,
+    /// The names its FROMs give their relations, which a `t.*` may be of (`pg_class.*` of `mine AS pg_class`).
+    relations: Vec<String>,
 }
 
 impl Aliases {
@@ -3311,6 +3318,13 @@ impl Aliases {
 
 impl ast::Visitor for Aliases {
     type Break = ();
+
+    fn pre_visit_table_factor(&mut self, f: &ast::TableFactor) -> ControlFlow<()> {
+        if let ast::TableFactor::Table { alias: Some(a), .. } | ast::TableFactor::Derived { alias: Some(a), .. } = f {
+            self.relations.push(a.name.value.to_lowercase());
+        }
+        ControlFlow::Continue(())
+    }
 
     // (a query's after those it reads from: a name given to a name is one too)
     fn post_visit_select(&mut self, select: &ast::Select) -> ControlFlow<()> {
@@ -3328,6 +3342,17 @@ impl ast::Visitor for Aliases {
 }
 
 fn is_pg_table(name: &str) -> bool { CATALOG.iter().any(|(n, _)| *n == name) }
+
+/// The name a session has a catalog's table by, where `name` is another of its names: `pg_class`, `information_schema.tables`.
+fn catalogs_name<'a>(name: impl Iterator<Item = &'a ast::Ident>) -> Option<Vec<ast::Ident>> {
+    let parts: Vec<String> = name.map(|i| i.value.to_lowercase()).collect();
+    let (schema, t) = match parts.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [t] | [_, "pg_catalog", t] if is_pg_table(t) => ("pg_catalog", t),
+        ["information_schema", t] | [_, "information_schema", t] if INFO_TABLES.contains(&t) => (PG_INFO, t),
+        _ => return None,
+    };
+    Some(vec![ast::Ident::new(schema), ast::Ident::new(t)])
+}
 
 /// A column that names a function (Postgres's `regproc`), kept here as its name.
 fn regproc(e: &ast::Expr) -> bool {
@@ -3736,8 +3761,7 @@ fn split_and(e: ast::Expr, out: &mut Vec<ast::Expr>) {
 /// A query whose FROM gives no row (`reads_nothing`: psql's policies, publications…), whose SQL
 /// DataFusion may not plan: its columns' names, for an empty answer.
 pub fn empty_answer(sql: &str) -> Option<Vec<String>> {
-    use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled).ok()?;
+    let stmts = parsed(sql)?;
     let [ast::Statement::Query(q)] = &stmts[..] else { return None };
     fn over_empty(body: &ast::SetExpr) -> Option<&ast::Select> {
         match body {
@@ -3803,15 +3827,8 @@ impl VisitorMut for Rewriter<'_> {
     type Break = ();
 
     fn pre_visit_relation(&mut self, name: &mut ast::ObjectName) -> ControlFlow<()> {
-        let parts: Vec<String> = name.0.iter().filter_map(|p| p.as_ident().map(|i| i.value.to_lowercase())).collect();
-        let fixed = match parts.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            [t] if is_pg_table(t) => Some(vec!["pg_catalog".to_string(), t.to_string()]),
-            [_, "pg_catalog", t] if is_pg_table(t) => Some(vec!["pg_catalog".to_string(), t.to_string()]),
-            ["information_schema", t] | [_, "information_schema", t] if INFO_TABLES.contains(&t) => Some(vec![PG_INFO.to_string(), t.to_string()]),
-            _ => None,
-        };
-        if let Some(parts) = fixed {
-            *name = ast::ObjectName::from(parts.into_iter().map(ast::Ident::new).collect::<Vec<_>>());
+        if let Some(theirs) = catalogs_name(name.0.iter().filter_map(|p| p.as_ident())) {
+            *name = ast::ObjectName::from(theirs);
         }
         ControlFlow::Continue(())
     }
@@ -3858,6 +3875,13 @@ impl VisitorMut for Rewriter<'_> {
 
     fn pre_visit_select(&mut self, select: &mut ast::Select) -> ControlFlow<()> {
         for item in select.projection.iter_mut() {
+            // (`pg_class.*`: by the whole name its FROM has the table by, which is how the planner finds a `*`'s)
+            if let ast::SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(name), _) = item {
+                let named = name.0.len() == 1 && self.aliases.relations.contains(&last_name(name));
+                if let Some(theirs) = catalogs_name(name.0.iter().filter_map(|p| p.as_ident())).filter(|_| !named) {
+                    *name = ast::ObjectName::from(theirs);
+                }
+            }
             // (`SELECT session_user, current_role`: each named by its word, as Postgres names them, once they are the
             // same literal)
             if let ast::SelectItem::UnnamedExpr(e) = item {
@@ -3905,6 +3929,13 @@ impl VisitorMut for Rewriter<'_> {
     }
 
     fn pre_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+        // (`information_schema.tables.table_name`: its table by the name its FROM has it by here; a name of one part may be an alias)
+        if let ast::Expr::CompoundIdentifier(parts) = e {
+            let of = parts.len().saturating_sub(1);
+            if let Some(theirs) = catalogs_name(parts[..of].iter()).filter(|_| of > 1) {
+                parts.splice(..of, theirs);
+            }
+        }
         let ast::Expr::CompoundFieldAccess { root, access_chain } = e else { return ControlFlow::Continue(()) };
         // (a name's characters count from 0: pg_dump tells an array's type by `typname[0] = '_'`)
         let one = match access_chain.as_slice() {
@@ -4281,6 +4312,22 @@ mod tests {
         assert!(c.contains("WHEN array_has((SELECT array_agg(pondra_in) FROM (SELECT 'public') AS pondra_in_q (pondra_in)), table_schema)"), "{c}");
         let e = r("SELECT (aclexplode(relacl)).grantee AS g FROM pg_class");
         assert!(e.contains("CAST(NULL AS INT UNSIGNED) AS g") && !e.contains("aclexplode"), "{e}");
+    }
+
+    /// What Postgres's dialect doesn't read, a `* EXCLUDE (…)`, is rewritten too: a user's own, and what the front writes for a
+    /// `*` over a join by names (`using.rs`), which every door but the port rewrites after it. Each table is then named by the name
+    /// the session has it by, wherever the text names it; an alias stays the alias it is.
+    #[test]
+    fn a_star_without_a_column_reads_the_catalog() {
+        let r = |s: &str| rewrite(s, "ann", "public");
+        assert_eq!(r("SELECT c.oid, c.* EXCLUDE (oid) FROM pg_class c JOIN (SELECT oid FROM pg_type) x USING (oid)"),
+            "SELECT c.oid, c.* EXCLUDE (oid) FROM pg_catalog.pg_class c JOIN (SELECT oid FROM pg_catalog.pg_type) x USING(oid)");
+        assert_eq!(r("SELECT pg_class.oid, pg_class.* EXCLUDE (oid) FROM pg_class JOIN pg_type USING (oid)"),
+            "SELECT pg_class.oid, pg_catalog.pg_class.* EXCLUDE (oid) FROM pg_catalog.pg_class JOIN pg_catalog.pg_type USING(oid)");
+        assert_eq!(r("SELECT information_schema.tables.table_name, information_schema.tables.* EXCLUDE (table_name) FROM information_schema.tables"),
+            "SELECT pg_information_schema.tables.table_name, pg_information_schema.tables.* EXCLUDE (table_name) FROM pg_information_schema.tables");
+        assert_eq!(r("SELECT pg_class.* EXCLUDE (a), current_user FROM mine AS pg_class"), "SELECT pg_class.* EXCLUDE (a), 'ann' AS current_user FROM mine AS pg_class");
+        assert_eq!(empty_answer("SELECT polname, p.* EXCLUDE (polname) FROM pg_policy p"), Some(vec!["polname".to_string(), "?column?".to_string()]));
     }
 
     /// A form the rewrite builds again from text keeps a literal holding `''` as it was written: what goes into that text is

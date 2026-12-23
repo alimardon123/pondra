@@ -4,6 +4,7 @@
 //! so the same text comes out for the same input. tests/text_cases.json holds
 //! 612 cases written by gen.py from Postgres 16.15, and every one matches (see NOTES.md).
 
+use crate::untyped::{quoted, text_of};
 use datafusion::sql::sqlparser::ast;
 use std::ops::ControlFlow;
 
@@ -404,8 +405,8 @@ impl ast::VisitorMut for ArrayLiterals {
 /// The text of a string literal cast to an array type, and that type (`'…'::t[]`, `CAST('…' AS t[])`, `t[] '…'`).
 fn array_text(e: &ast::Expr) -> Option<(String, ast::DataType)> {
     match e {
-        ast::Expr::Cast { kind: ast::CastKind::Cast | ast::CastKind::DoubleColon, expr, data_type, .. } if is_array(data_type) => Some((string_of(expr)?, data_type.clone())),
-        ast::Expr::TypedString(typed) if is_array(&typed.data_type) => Some((string_value(&typed.value.value)?, typed.data_type.clone())),
+        ast::Expr::Cast { kind: ast::CastKind::Cast | ast::CastKind::DoubleColon, expr, data_type, .. } if is_array(data_type) => Some((quoted(expr)?.to_string(), data_type.clone())),
+        ast::Expr::TypedString(typed) if is_array(&typed.data_type) => Some((text_of(&typed.value.value)?.to_string(), typed.data_type.clone())),
         _ => None,
     }
 }
@@ -416,20 +417,6 @@ fn is_array(t: &ast::DataType) -> bool {
         ast::DataType::Array(_) => true,
         ast::DataType::Custom(name, _) => name.to_string().eq_ignore_ascii_case("vector"),
         _ => false,
-    }
-}
-
-fn string_of(e: &ast::Expr) -> Option<String> {
-    match e {
-        ast::Expr::Value(v) => string_value(&v.value),
-        _ => None,
-    }
-}
-
-fn string_value(v: &ast::Value) -> Option<String> {
-    match v {
-        ast::Value::SingleQuotedString(s) => Some(s.clone()),
-        _ => None,
     }
 }
 
@@ -482,6 +469,16 @@ mod tests {
         assert_eq!(rewritten("SELECT '[1, 2,3]'::real[3]"), Ok((true, "SELECT CAST(make_array('1', '2', '3') AS REAL[3])".to_string())), "pgvector's and DuckDB's form");
         assert_eq!(rewritten("SELECT '[1,2,3]'::vector(3)"), Ok((true, "SELECT CAST(make_array('1', '2', '3') AS vector(3))".to_string())), "a VECTOR's");
         assert_eq!(rewritten("SELECT '{it''s,\"x\\\"y\"}'::text[]"), Ok((true, "SELECT CAST(make_array('it''s', 'x\"y') AS TEXT[])".to_string())), "quotes and escapes");
+    }
+
+    /// A literal in brackets is the literal (Django's bulk_create writes `UNNEST(('{a,b}')::varchar[])`), and so is one written
+    /// `E'…'` or `$$…$$`: each was a list of the one text.
+    #[test]
+    fn array_literals_are_read_through_their_brackets() {
+        for sql in ["SELECT ('{a,b}')::text[]", "SELECT ((('{a,b}')))::text[]", "SELECT CAST(('{a,b}') AS TEXT[])", "SELECT E'{a,b}'::text[]", "SELECT ($${a,b}$$)::text[]"] {
+            assert_eq!(rewritten(sql), Ok((true, "SELECT CAST(make_array('a', 'b') AS TEXT[])".to_string())), "{sql}");
+        }
+        assert_eq!(rewritten("SELECT 1 = ANY (('{1,2}')::int[])").map(|r| r.0), Ok(true));
     }
 
     #[test]

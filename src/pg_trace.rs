@@ -14,6 +14,7 @@ use crate::codes::coded;
 use crate::front::{Host, Relation};
 use crate::text::{at, ident, names_kept, object};
 use crate::type_names::ENUM_MARK as ENUM; // (what a field's mark says before an enum type's name: `Ty::mark`)
+use crate::using::{whose, Whose};
 
 // The JSON makers: the functions that make JSON from values (`pg_json_make.rs`). A statement that calls one has its
 // arguments changed where SQL comes in (`rewritten`): a JSON argument is marked as its type prints it, a whole row is
@@ -60,7 +61,7 @@ struct Whole {
 
 /// The first character of an item's name when the item has no name of its own (an expression, which Postgres names by
 /// its function or gives `?column?`). No identifier holds a NUL, so a lookup never finds such a name; the text follows it.
-const UNNAMED: char = '\0';
+pub(crate) const UNNAMED: char = '\0';
 
 /// A Postgres type the lake holds as text, which the port names: the `sql_types` a table keeps ("uuid", "json", "jsonb",
 /// "varchar(n)"), and a named enum type a column is of. A column of one is sent as that type, so drivers hand its values
@@ -422,7 +423,7 @@ async fn traced<H: Host + ?Sized>(host: &H, name: &str, known: &mut Known, depth
 
 /// The lower-case names of the columns of the relations `stmt` names, for `pg_json_sets::sets`. None when a relation's
 /// columns aren't known here (a CTE, a file, a table function), or when a FROM item names no relation at all (a CTE, or a
-/// call of another kind): either may have a column of any name. A JSON call in a FROM is a call, not a relation, and is
+/// call of another kind): either may have a column of any name. A call of `pg_json_sets`' in a FROM is a call, not a relation, and is
 /// left out. A derived table's own columns are handled where it is in scope, by `pg_json_sets`' scopes.
 pub(crate) async fn columns_named<H: Host + ?Sized>(host: &H, stmt: &Statement) -> Option<HashSet<String>> {
     if !names_its_columns(stmt) {
@@ -468,12 +469,24 @@ fn names_its_columns(stmt: &Statement) -> bool {
     crate::walk::visit(stmt, &mut Named).is_continue()
 }
 
-/// One relation of a FROM: the names its columns may be qualified by, its columns, and whether an outer join pads it
-/// with NULLs (`padding`).
+/// One relation of a FROM: the names its columns may be qualified by, its columns, whether an outer join pads it
+/// with NULLs (`padding`), and which of its columns a join by names made one with another's (`share`): those are its own only
+/// by its name.
 struct Rel {
     names: Vec<String>,
     cols: Option<Cols>,
     padded: bool,
+    shared: Vec<String>,
+    /// Whether it is the side a SEMI or ANTI join only looks in: its ON reads its columns, and `*` has none of them.
+    hidden: bool,
+}
+
+impl Rel {
+    /// What `*` shows of it, in order.
+    fn shown(&self) -> Option<impl Iterator<Item = &(String, Option<Ty>, Option<Place>)>> {
+        let cols: &[_] = if self.hidden { &[] } else { self.cols.as_ref()? };
+        Some(cols.iter().filter(move |(c, ..)| !self.shared.contains(c)))
+    }
 }
 
 /// Which relations a join pads with NULLs, as Postgres's outer joins do: the joined relation (LEFT), every relation before
@@ -535,7 +548,7 @@ impl<'a> Trace<'a> {
             Statement::Insert(i) => {
                 let ast::TableObject::TableName(n) = &i.table else { return None };
                 let (names, cols) = self.table(n);
-                let into = Rel { names: i.table_alias.as_ref().map_or(names, |a| vec![ident(&a.alias)]), cols, padded: false };
+                let into = Rel { names: i.table_alias.as_ref().map_or(names, |a| vec![ident(&a.alias)]), cols, padded: false, shared: vec![], hidden: false };
                 if let Some(source) = &i.source {
                     self.inserted(source, &i.columns, &into);
                 }
@@ -642,7 +655,8 @@ impl<'a> Trace<'a> {
 
     /// The relations of a FROM, each with whether an outer join pads it (`padding`): the joined relation of a LEFT join, the
     /// relations before it in the same FROM for a RIGHT one, both sides of a FULL one. A nested join passes its own padding
-    /// down to the relations inside it.
+    /// down to the relations inside it. The columns a join by names makes one of two come before its sides (`share`), and the side
+    /// a SEMI or ANTI join only looks in is hidden.
     fn from(&self, from: &[TableWithJoins]) -> Vec<Rel> {
         let mut rels = vec![];
         for t in from {
@@ -653,7 +667,13 @@ impl<'a> Trace<'a> {
                 if before {
                     rels[start..].iter_mut().for_each(|r| r.padded = true);
                 }
+                let at = rels.len();
                 self.factor(&j.relation, joined, &mut rels);
+                match whose(&j.join_operator) {
+                    Whose::LeftAlone => rels[at..].iter_mut().for_each(|r| r.hidden = true),
+                    Whose::RightAlone => rels[start..at].iter_mut().for_each(|r| r.hidden = true),
+                    _ => share(&j.join_operator, start, at, &mut rels),
+                }
             }
         }
         rels
@@ -675,8 +695,8 @@ impl<'a> Trace<'a> {
             _ => (vec![], None, &None),
         };
         rels.push(match alias {
-            Some(a) => Rel { names: vec![ident(&a.name)], cols: cols.map(|c| renamed(c, &a.columns)), padded },
-            None => Rel { names, cols, padded },
+            Some(a) => Rel { names: vec![ident(&a.name)], cols: cols.map(|c| renamed(c, &a.columns)), padded, shared: vec![], hidden: false },
+            None => Rel { names, cols, padded, shared: vec![], hidden: false },
         });
     }
 
@@ -698,11 +718,14 @@ impl<'a> Trace<'a> {
                 SelectItem::ExprWithAlias { expr, alias } => out.push((ident(alias), self.expr(expr, rels), place(expr, rels))),
                 SelectItem::Wildcard(o) if plain(o) => {
                     for r in rels {
-                        out.extend(r.cols.clone()?);
+                        out.extend(r.shown()?.cloned());
                     }
                 }
-                SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), o) if plain(o) => {
-                    out.extend(rels.iter().find(|r| r.names.contains(&object(n)))?.cols.clone()?)
+                // (`t.* EXCLUDE (k)` is what the front writes for a join's `*`: `using.rs`)
+                SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), o) if plain(&WildcardAdditionalOptions { opt_exclude: None, ..o.clone() }) => {
+                    let without = excluded(o);
+                    let cols = rels.iter().find(|r| r.names.contains(&object(n)))?.cols.as_ref()?;
+                    out.extend(cols.iter().filter(|(c, ..)| !without.contains(c)).cloned())
                 }
                 _ => return None, // (`* EXCLUDE …` and the like: its columns aren't counted here)
             }
@@ -752,7 +775,7 @@ impl<'a> Trace<'a> {
     fn operand(&self, e: &Expr, rels: &[Rel]) -> Side {
         match e {
             Expr::Value(v) => match &v.value {
-                Value::Null | Value::SingleQuotedString(_) => Side::Untyped,
+                Value::Null | Value::SingleQuotedString(_) | Value::EscapedStringLiteral(_) | Value::DollarQuotedString(_) => Side::Untyped,
                 Value::Boolean(_) => Side::Other("boolean"),
                 Value::Number(n, _) => Side::Other(number_type(n)),
                 _ => Side::Unknown,
@@ -1151,14 +1174,64 @@ fn on_conditions(from: &[TableWithJoins]) -> Vec<&Expr> {
 
 /// The conditions a join operator carries.
 fn join_conditions(op: &ast::JoinOperator) -> Vec<&Expr> {
-    use ast::JoinOperator as J;
-    let constraint = match op {
-        J::AsOf { match_condition, constraint } => return std::iter::once(match_condition).chain(on_constraint(constraint)).collect(),
-        J::Join(c) | J::Inner(c) | J::Left(c) | J::LeftOuter(c) | J::Right(c) | J::RightOuter(c) | J::FullOuter(c) | J::CrossJoin(c) | J::Semi(c)
-        | J::LeftSemi(c) | J::RightSemi(c) | J::Anti(c) | J::LeftAnti(c) | J::RightAnti(c) | J::StraightJoin(c) => c,
-        _ => return vec![],
+    if let ast::JoinOperator::AsOf { match_condition, constraint } = op {
+        return std::iter::once(match_condition).chain(on_constraint(constraint)).collect();
+    }
+    constraint(op).and_then(on_constraint).into_iter().collect()
+}
+
+/// The constraint in a join operator (`&` or `&mut`): one list of the joins that have one, read and written.
+macro_rules! constraint_in {
+    ($op:expr) => {{
+        use ast::JoinOperator as J;
+        match $op {
+            J::Join(c) | J::Inner(c) | J::Left(c) | J::LeftOuter(c) | J::Right(c) | J::RightOuter(c) | J::FullOuter(c) | J::CrossJoin(c) | J::Semi(c)
+            | J::LeftSemi(c) | J::RightSemi(c) | J::Anti(c) | J::LeftAnti(c) | J::RightAnti(c) | J::StraightJoin(c) => Some(c),
+            _ => None,
+        }
+    }};
+}
+
+/// How a join's rows are matched. None: an as-of join's, which has rules of its own, or a join that says nothing.
+pub(crate) fn constraint(op: &ast::JoinOperator) -> Option<&ast::JoinConstraint> { constraint_in!(op) }
+
+pub(crate) fn constraint_mut(op: &mut ast::JoinOperator) -> Option<&mut ast::JoinConstraint> { constraint_in!(op) }
+
+/// Whether a join is by its columns' names (`USING (k)`, NATURAL), so makes one column of two.
+pub(crate) fn by_names(op: &ast::JoinOperator) -> bool { matches!(constraint(op), Some(ast::JoinConstraint::Using(_) | ast::JoinConstraint::Natural)) }
+
+/// The columns a join by names makes one of two, put before its sides (`rels` from `start`, and from `at`) as a relation
+/// with no name, as Postgres shows them: each of its two sides' type where they have one, and the table's column it is, the
+/// right side's for a RIGHT join and none's for a FULL one. A key that either side isn't known to have is left out.
+fn share(op: &ast::JoinOperator, start: usize, at: usize, rels: &mut Vec<Rel>) {
+    let shown = |side: &[Rel]| side.iter().filter_map(Rel::shown).flatten().map(|(c, ..)| c.clone()).collect::<Vec<_>>();
+    let keys: Vec<String> = match constraint(op) {
+        Some(ast::JoinConstraint::Using(names)) => names.iter().map(object).collect(),
+        Some(ast::JoinConstraint::Natural) => {
+            let right = shown(&rels[at..]);
+            shown(&rels[start..at]).into_iter().filter(|c| right.contains(c)).collect()
+        }
+        _ => return,
     };
-    on_constraint(constraint).into_iter().collect()
+    let mut one: Cols = vec![];
+    for k in keys {
+        let (Some((i, (_, l, from_left))), Some((j, (_, r, from_right)))) = (only(&rels[start..at], &k), only(&rels[at..], &k)) else { continue };
+        rels[start + i].shared.push(k.clone());
+        rels[at + j].shared.push(k.clone());
+        let place = match whose(op) {
+            Whose::Both => None,
+            Whose::Right => from_right,
+            _ => from_left,
+        };
+        one.push((k, if l == r { l } else { None }, place));
+    }
+    rels.insert(start, Rel { names: vec![], cols: Some(one), padded: false, shared: vec![], hidden: false });
+}
+
+/// The one column of `side` that is `name`, and which of its relations shows it.
+fn only(side: &[Rel], name: &str) -> Option<(usize, (String, Option<Ty>, Option<Place>))> {
+    let mut found = side.iter().enumerate().filter_map(|(i, r)| r.shown()?.find(|(c, ..)| c == name).map(|c| (i, c.clone())));
+    found.next().filter(|_| found.next().is_none())
 }
 
 /// The columns a `*` is without (`EXCLUDE k`, `EXCLUDE (k, v)`).
@@ -1266,15 +1339,7 @@ pub(crate) fn read_placeholder(e: &Expr) -> bool {
 }
 
 /// A string literal's text.
-fn string(e: &Expr) -> Option<&str> {
-    match e {
-        Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) => Some(s),
-            _ => None,
-        },
-        _ => None,
-    }
-}
+fn string(e: &Expr) -> Option<&str> { crate::untyped::quoted(e) }
 
 fn null(e: &Expr) -> bool { matches!(e, Expr::Value(v) if v.value == Value::Null) }
 
@@ -1310,14 +1375,14 @@ fn column_name(e: &Expr) -> Option<(Option<String>, String)> {
     }
 }
 
-/// Each of `rels` that has a column `c` (qualified by `q`), with that column.
+/// Each of `rels` that has a column `c` (qualified by `q`), with that column. A bare name isn't a side's of a join that made
+/// it one column (`share`).
 fn holding<'r>(q: Option<&'r str>, c: &'r str, rels: &'r [Rel]) -> impl Iterator<Item = (&'r Rel, &'r (String, Option<Ty>, Option<Place>))> + 'r {
-    let named = move |r: &&Rel| q.is_none_or(|q| r.names.iter().any(|n| n == q));
+    let named = move |r: &&Rel| q.map_or_else(|| !r.shared.iter().any(|s| s == c), |q| r.names.iter().any(|n| n == q));
     rels.iter().filter(named).filter_map(move |r| Some((r, r.cols.as_ref()?.iter().find(|(n, ..)| n == c)?)))
 }
 
-/// Which table's column `e` is, where it is one as it stands: no expression's is. A join's USING names one on both sides, and it
-/// is the first's that the join doesn't pad, as in Postgres.
+/// Which table's column `e` is, where it is one as it stands: no expression's is.
 fn place(e: &Expr, rels: &[Rel]) -> Option<Place> {
     if let Expr::Nested(e) = e {
         return place(e, rels);
@@ -1364,12 +1429,40 @@ mod tests {
             ("SELECT id, name, ref FROM t JOIN s.o USING (id)", [Some((1, 1)), Some((1, 2)), Some((2, 2))]),
             ("SELECT id, name, ref FROM t RIGHT JOIN s.o USING (id)", [Some((2, 1)), Some((1, 2)), Some((2, 2))]),
             ("SELECT id, name, ref FROM t FULL JOIN s.o USING (id)", [None, Some((1, 2)), Some((2, 2))]),
+            ("SELECT t.name, o.* EXCLUDE (id) FROM t JOIN s.o USING (id)", [Some((1, 2)), Some((2, 2)), Some((2, 3))]),
             ("SELECT id, name, parent FROM t UNION ALL SELECT id, name, parent FROM t", [None; 3]),
             ("SELECT * FROM s.o", [Some((2, 1)), Some((2, 2)), Some((2, 3))]),
             ("INSERT INTO s.o VALUES (1) RETURNING b, id, id + 1", [Some((2, 3)), Some((2, 1)), None]),
         ] {
             assert_eq!(places(sql), want, "{sql}");
         }
+    }
+
+    /// A join by names shows its one column first, once, in `*` (USING's in its order, a later join's before), so what an
+    /// alias's list names by place, and a view's columns, are the answer's own; `t.*` has it as before.
+    #[test]
+    fn a_join_by_names_shows_its_column_once() {
+        let k = known();
+        let shown = |sql: &str| Trace::new(&k).statement(&one(sql).unwrap()).unwrap().into_iter().map(|(c, _, at)| (c, at.map_or(0, |(t, _)| t))).collect::<Vec<_>>();
+        let list = |names: &str| names.split(' ').map(|n| n.split_once(':').map(|(c, t)| (c.to_string(), t.parse::<u32>().unwrap())).unwrap()).collect::<Vec<_>>();
+        for (sql, want) in [
+            ("SELECT * FROM t JOIN s.o USING (id)", "id:1 name:1 parent:1 doc:1 ref:2 b:2"),
+            ("SELECT * FROM t NATURAL RIGHT JOIN s.o", "id:2 name:1 parent:1 doc:1 ref:2 b:2"),
+            ("SELECT * FROM t FULL JOIN s.o USING (id)", "id:0 name:1 parent:1 doc:1 ref:2 b:2"),
+            ("SELECT * FROM t JOIN s.o USING (id) JOIN t u USING (id, name)", "id:1 name:1 parent:1 doc:1 ref:2 b:2 parent:1 doc:1"),
+            ("SELECT * FROM t JOIN s.o USING (id) JOIN t u USING (name)", "name:1 id:1 parent:1 doc:1 ref:2 b:2 id:1 parent:1 doc:1"),
+            ("SELECT o.* FROM t JOIN s.o USING (id)", "id:2 ref:2 b:2"),
+            ("SELECT q.b, q.a FROM (SELECT * FROM s.o JOIN (SELECT name, id FROM t) t USING (id)) q(a, r, b, n)", "b:2 a:2"),
+            // (a SEMI or ANTI join shows the one side it keeps, whose `id` is that side's own, first or not)
+            ("SELECT * FROM t LEFT SEMI JOIN s.o USING (id)", "id:1 name:1 parent:1 doc:1"),
+            ("SELECT * FROM (SELECT name, id FROM t) t LEFT ANTI JOIN s.o USING (id) JOIN s.o u ON true", "name:1 id:1 id:2 ref:2 b:2"),
+            ("SELECT * FROM t RIGHT ANTI JOIN s.o ON t.id = o.ref", "id:2 ref:2 b:2"),
+        ] {
+            assert_eq!(shown(sql), list(want), "{sql}");
+        }
+        // (its ON still reads the side it doesn't show)
+        assert_eq!(params("SELECT * FROM s.o LEFT SEMI JOIN t ON t.id = $1"), [0]);
+        assert_eq!(cols("SELECT * FROM t x JOIN t y USING (id, doc)"), [Some(Ty::Uuid), Some(Ty::Json), None, Some(Ty::Uuid), None, Some(Ty::Uuid)]);
     }
 
     fn params(sql: &str) -> Vec<usize> { traced(sql).0 }

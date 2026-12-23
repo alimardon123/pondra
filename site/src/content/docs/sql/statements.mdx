@@ -26,14 +26,14 @@ Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an e
 |---|---|---|
 | `TINYINT`, `SMALLINT`, `INT`, `BIGINT` | `INT1`, `SHORT`, `LONG` | 8, 16, 32 and 64-bit integers |
 | `TINYINT UNSIGNED`, …, `BIGINT UNSIGNED` | `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | integers of no sign |
-| `REAL`, `DOUBLE` | `FLOAT`, `FLOAT(24)` and below; `FLOAT(25)` to `FLOAT(53)` | 32 and 64-bit floating point |
+| `REAL`, `DOUBLE` | `FLOAT`, `FLOAT(24)` and below; `FLOAT(25)` to `FLOAT(53)` | 32 and 64-bit floating point; a text past a type's range (`'1e400'::DOUBLE`) is refused (`22003`), as Postgres refuses it |
 | `DECIMAL(p, s)` | `NUMERIC(p, s)` | exact numbers of `p` digits (at most 38), `s` of them decimals; `0.07` in SQL is a decimal. With no `(p, s)` it is `DECIMAL(38, 10)`: a value of more decimals is rounded to 10, so name the scale where they count |
 | `VARCHAR` | `TEXT`, `STRING`, `BPCHAR` | text |
 | `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters |
-| `UUID` | | a uuid, kept as text written one way: lower case with hyphens |
+| `UUID` | | a uuid, kept as text written one way: lower case with hyphens; a cast to `UUID[]` reads each item as one (`id = ANY($1::UUID[])`), though no column holds such a list yet |
 | `INET` | | one IPv4 or IPv6 address, with no network's mask: `'10.0.0.1'`, `'2001:db8::1'`. Every IPv4 address sorts before every IPv6 one, and `ip::text` is the address alone, as in DuckDB (Postgres adds `/32`) |
 | `BOOLEAN` | `LOGICAL` | true or false |
-| `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262) |
+| `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262). A cast to `TIMESTAMP(0)` to `(5)` rounds to that many digits past the second, as Postgres's does; a column of one keeps the microseconds it is given |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | an instant, kept and shown in UTC with its zone: `2026-09-29T05:00:00Z` |
 | `BYTEA` | `BINARY`, `VARBINARY`, `BLOB` | bytes |
 | `JSON` | `VARIANT` | JSON text, read with `json_get` and `->` (see [functions](/pondra/sql/functions/)) |
@@ -165,6 +165,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `date_diff('day', a, b)`, `DATEDIFF(day, a, b)`, `DATEADD(day, 7, ts)`, `date_add(ts, INTERVAL 7 DAY)` | the part boundaries from `a` to `b`, as DuckDB counts them (a week is 7 of the days between, whole ones), and a date moved by `n` parts. A part is `year`, `quarter`, `month`, `week`, `day`, `hour`, `minute`, `second`, `millisecond` or `microsecond`, or a short name (`dd`, `hh`, `mi`); `m`, `y` and `w` alone are refused (`22023`), since DuckDB and SQL Server read them apart (`m` is DuckDB's minute and SQL Server's month). So is `DATEDIFF(week, a, b)`, the part a bare word: SQL Server counts Sundays crossed and Snowflake Mondays. `date_diff('week', a, b)` counts whole weeks |
 | `d + INTERVAL '1 hour'`, `d - n * INTERVAL '30 minutes'` | a `DATE` plus hours, minutes or seconds is a `TIMESTAMP` (the date's midnight plus them), as Postgres and DuckDB answer it; a `DATE` plus days or months is still a `DATE`. An interval times or over a number is scaled as Postgres scales one |
 | `json_extract(j, '$.a.b[0]')`, `json_extract_string(…)`, `x::JSON` | JSON as text: a path written as a literal |
+| `string_to_table(s, ',')`, `regexp_split_to_table(s, re)`, `regexp_matches(s, re, 'g')` | Postgres's sets of rows, in a select's list or a `FROM` (`FROM string_to_table(t.s, ',') AS part`): a row for each part, and for each match its groups as a list. `regexp_matches` without `'g'` gives the first match alone, and no row where nothing matches |
 | `string_agg(x, ', ') WITHIN GROUP (ORDER BY y)`, `listagg(x, ', ') WITHIN GROUP (ORDER BY y)` | SQL Server's and Snowflake's spelling of `string_agg(x, ', ' ORDER BY y)` |
 | `mode() WITHIN GROUP (ORDER BY x)`, `every(x > 0)`, `num_nulls(a, b, …)`, `num_nonnulls(a, b, …)`, `(a, b) OVERLAPS (c, d)` | Postgres's: DuckDB's `mode(x)`, `bool_and`, how many of the values are `NULL` or aren't, and whether two spans of time share a moment (a span is two dates, times or timestamps, or a start and an interval) |
 | `SELECT TOP 3 …`, `GROUP_CONCAT(x ORDER BY y SEPARATOR ', ')`, `ARRAY_AGG(x ORDER BY y LIMIT 2)` | SQL Server's `LIMIT 3`, MySQL's `string_agg` (its separator `,` when none is given), BigQuery's first 2 of `array_agg` |
@@ -320,6 +321,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `upper('straße')` | `'STRAßE'`: `ß` has no capital of its own | `'STRAẞE'`, the capital `ẞ` | Postgres's. Each letter maps on its own in all three (`lower('İ')` is `'i'`); Spark SQL's door keeps Java's `'STRASSE'` |
 | `CAST('on' AS BOOLEAN)`, `CAST(' true ' AS BOOLEAN)` | true | refused | true, Postgres's |
 | `sign(x)` | a `DOUBLE` (a `NUMERIC` for one) | a `TINYINT` | Postgres's: `sign(-2.5) / 2` is `-0.5`, where a `TINYINT` divided as a whole number gave `0` |
+| `regexp_matches('abc', '(b)')` | a set of rows: each match's groups, `{b}` | `true` | Postgres's; `regexp_like(s, re)` says whether a text matches, and in a lambda (`COLUMNS(c -> …)`, `list_filter(l, x -> …)`) it is DuckDB's |
 | `concat(ARRAY[1, 2], NULL, ARRAY[3])` | `'{1,2}{3}'`: each argument's text | `[1, 2, 3]` | Postgres's; `list_concat` and `\|\|` join lists |
 | `json_object('{a,1,b,2}')`, `json_object(keys, values)` of two arrays | `{"a" : "1", "b" : "2"}` | refused | Postgres's; `json_object('a', 1)` is DuckDB's `{"a":1}` |
 | `TRUE \|\| FALSE`, `1 \|\| 2` | refused | `'truefalse'`, `'12'` | DuckDB's: each side's text, joined |

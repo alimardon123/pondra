@@ -1,5 +1,5 @@
 //! Postgres's interval arithmetic over `(months, days, nanoseconds)`: `justify_interval` and its two halves, `extract` of
-//! a field (`part`), a Duration's difference as an interval (`of_duration`: `timestamp - timestamp` is `30 days 10:00:00`),
+//! a field (`part`), a timestamp rounded to its type's places (`in_places`), a Duration's difference as an interval (`of_duration`: `timestamp - timestamp` is `30 days 10:00:00`),
 //! `interval * float` and `interval / float` as `interval_mul` and `interval_div` do them (`scale`, `divided`: a fraction of
 //! a month goes to days at 30 a month, a fraction of a day to time at 24 hours a day, each rounded to six places as
 //! Postgres rounds), and `avg(interval)`, the sum of each field over the count. Pondra keeps nanoseconds where Postgres
@@ -221,6 +221,30 @@ pub fn apart(v: i64, unit: &TimeUnit) -> Result<IntervalMonthDayNano> {
         TimeUnit::Nanosecond => 1,
     };
     split(i128::from(v) * per)
+}
+
+/// Timestamps rounded to `places` digits past the second, of the type they were, as Postgres rounds one into a TIMESTAMP(p):
+/// to the nearest, a half away from its first day, 2000-01-01. (Arrow's cast cuts the digits, toward 1970.)
+pub fn in_places(a: &ArrayRef, places: u32) -> Result<ArrayRef> {
+    let DataType::Timestamp(unit, _) = a.data_type() else { return plan_err!("a timestamp is needed, not {}", a.data_type()) };
+    let second: i64 = match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => 1_000_000_000,
+    };
+    let step = second / 10_i64.saturating_pow(places);
+    if step <= 1 {
+        return Ok(a.clone()); // (it holds no more digits than those)
+    }
+    let first = 946_684_800 * second; // (2000-01-01, counted from 1970)
+    let nearest = |x: i64| {
+        let at = x.saturating_sub(first);
+        at.saturating_add(if at < 0 { -step / 2 } else { step / 2 }) / step * step + first
+    };
+    let counts = cast(a, &DataType::Int64)?;
+    let rounded: ArrayRef = Arc::new(counts.as_primitive::<Int64Type>().unary::<_, Int64Type>(nearest));
+    Ok(cast(&rounded, a.data_type())?)
 }
 
 /// `pondra_elapsed(duration)`: `of_duration`, as a function.
@@ -569,7 +593,8 @@ impl GroupsAccumulator for Totals {
 }
 
 /// The functions of this module, for the engine: `justify_hours`, `justify_days` and `justify_interval` of an interval, a
-/// Duration (as `of_duration`), or any other type Arrow casts to an interval (text, as the engine's casts do not reach here).
+/// Duration (as `of_duration`), or any other type Arrow casts to an interval (text, as the engine's casts do not reach here);
+/// and `pondra_in_places(timestamp, places)` (`in_places`), what the front makes of a cast to a TIMESTAMP(p) (`meant::rounded`).
 pub fn functions() -> Vec<ScalarUDF> {
     let justified = |name: &'static str, f: fn(IntervalMonthDayNano) -> Result<IntervalMonthDayNano>| {
         columnar::function(name, Signature::any(1, Volatility::Immutable), |_| interval_type(), move |args, _| {
@@ -578,13 +603,17 @@ pub fn functions() -> Vec<ScalarUDF> {
             Ok(Arc::new(out))
         })
     };
-    vec![justified("justify_hours", justify_hours), justified("justify_days", justify_days), justified("justify_interval", justify_interval)]
+    let placed = columnar::function("pondra_in_places", Signature::any(2, Volatility::Immutable), |t| t[0].clone(), |args, _| match columnar::int_arg(&args[1])?.first() {
+        Some(Some(places)) => in_places(&args[0], u32::try_from(*places).unwrap_or(0)),
+        _ => Ok(args[0].clone()), // (no rows)
+    });
+    vec![justified("justify_hours", justify_hours), justified("justify_days", justify_days), justified("justify_interval", justify_interval), placed]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{DurationMicrosecondArray, RecordBatch};
+    use datafusion::arrow::array::{DurationMicrosecondArray, RecordBatch, StringArray};
     use datafusion::logical_expr::{lit, Expr};
     use datafusion::prelude::SessionContext;
 
@@ -743,6 +772,31 @@ mod tests {
         assert_eq!(d(24 * H + 10 * H), iv(0, 1, 10 * H)); // '1 day 10:00:00': 2001-03-01 10:00 less 2001-02-28
         assert_eq!(d(-(26 * H)), iv(0, -1, -2 * H)); // '-1 days -02:00:00': 2000-01-01 less 2000-01-02 02:00
         assert_eq!(d(0), iv(0, 0, 0));
+    }
+
+    /// A timestamp in fewer places is the nearest of them, a half away from 2000-01-01; one of no more digits is as it was.
+    #[test]
+    fn a_timestamp_is_rounded_to_its_places_as_postgres_rounds_it() {
+        let us = |text: &str, unit: TimeUnit| cast(&(Arc::new(StringArray::from(vec![text])) as ArrayRef), &DataType::Timestamp(unit, None)).unwrap();
+        for (text, places, rounded) in [
+            ("2000-01-01T00:00:00.5", 0, "2000-01-01T00:00:01"),
+            ("1999-12-31T23:59:59.5", 0, "1999-12-31T23:59:59"),
+            ("1980-01-01T00:00:00.500001", 0, "1980-01-01T00:00:01"),
+            ("1969-12-31T23:59:58.5", 0, "1969-12-31T23:59:58"),
+            ("2024-01-01T10:11:12.499999", 0, "2024-01-01T10:11:12"),
+            ("2024-01-01T10:11:12.55", 1, "2024-01-01T10:11:12.6"),
+            ("2024-01-01T10:11:12.555", 2, "2024-01-01T10:11:12.56"),
+            ("2024-01-01T10:11:12.0005", 3, "2024-01-01T10:11:12.001"),
+            ("1980-01-01T00:00:00.0005", 3, "1980-01-01T00:00:00"),
+            ("2024-01-01T10:11:12.555555", 5, "2024-01-01T10:11:12.55556"),
+            ("2024-01-01T10:11:12.555555", 6, "2024-01-01T10:11:12.555555"),
+        ] {
+            for unit in [TimeUnit::Microsecond, TimeUnit::Nanosecond] {
+                assert_eq!(&in_places(&us(text, unit), places).unwrap(), &us(rounded, unit), "{text} in {places}");
+            }
+        }
+        let seconds = us("2024-01-01T10:11:12", TimeUnit::Second);
+        assert_eq!(&in_places(&seconds, 3).unwrap(), &seconds);
     }
 
     #[test]

@@ -4293,6 +4293,39 @@ mod tests {
         Ok(())
     }
 
+    /// A parameter that is a list, one that an array's items or an interval's parts are made of, and one of a subquery whose rows
+    /// an array lists, have the types Postgres 16 describes them with, read as the front writes them: asyncpg sends a list only
+    /// for a list's type, and a number only for a number's.
+    #[tokio::test]
+    async fn a_lists_and_an_intervals_parameters_are_typed_by_what_they_meet() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-params-{}", uuid::Uuid::new_v4()));
+        let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "notes", r#"{"columns": [["id", "Int32"], ["title", "Utf8"]]}"#).await?;
+        let scope = crate::rights::Scope::everything();
+        for (sql, wanted) in [
+            ("SELECT id FROM notes WHERE title LIKE ANY ($1)", "_text"),
+            ("SELECT id FROM notes WHERE title NOT ILIKE ALL ($1)", "_text"),
+            ("SELECT array_replace(make_array(id), $1, $2) FROM notes", "int4,int4"),
+            ("SELECT now() - make_interval(days => $1, secs => $2)", "int4,float8"),
+            ("SELECT ARRAY(SELECT title FROM notes WHERE id = $1)", "int4"),
+            ("SELECT id FROM notes WHERE title = ANY ($1::uuid[])", "_text"),
+        ] {
+            let probes = crate::pg_params::probes(sql, crate::pg_types::one(sql).as_ref());
+            let mut types = std::collections::BTreeMap::new();
+            for probe in &probes.texts {
+                let text = crate::routines::expand(&lake, probe, &scope).await?;
+                let ctx = crate::query::session_for(&lake, &text, "", None, &scope).await?;
+                for (i, f) in planned_parameters(&ctx, &text, &probes.worked).await.unwrap_or_default() {
+                    let t = pg_type(f.data_type(), FieldFormat::Text).0;
+                    types.insert(i, if probes.lists.contains(&i) { crate::pg_values::list_of(&t).unwrap() } else { t });
+                }
+            }
+            assert_eq!(types.values().map(|t| t.name()).collect::<Vec<_>>().join(","), wanted, "{sql}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// A catalog query is described with every parameter its client wrote, those its rewrite leaves out too, by their casts:
     /// SQLAlchemy's asyncpg dialect sends a value for each (it was told 2 of the 21 of its columns' query).
     #[test]
