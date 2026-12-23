@@ -357,3 +357,68 @@ DROP TABLE fx_c
 
 statement ok
 DROP TABLE fx_p
+
+# A key made in a transaction (BEGIN, the two CREATEs, rows, COMMIT) is kept until its COMMIT, which proves it: an orphan after it is
+# refused (23503), and so is a delete of a parent's row that a child names. A ROLLBACK leaves neither the key nor the table behind.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE ftx_p (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE ftx_c (id INT PRIMARY KEY, p INT REFERENCES ftx_p (id))
+
+statement ok
+INSERT INTO ftx_p VALUES (1), (2)
+
+statement ok
+INSERT INTO ftx_c VALUES (1, 1)
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM pg_constraint WHERE conname = 'ftx_c_p_fkey'
+----
+1
+
+statement error 23503
+INSERT INTO ftx_c VALUES (2, 9)
+
+statement error 23503
+DELETE FROM ftx_p WHERE id = 1
+
+statement ok
+DELETE FROM ftx_p WHERE id = 2
+
+query I
+SELECT count(*) FROM ftx_p
+----
+1
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE ftx_r (id INT PRIMARY KEY, p INT REFERENCES ftx_p (id))
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM pg_constraint WHERE conname = 'ftx_r_p_fkey'
+----
+0
+
+statement ok
+CREATE TABLE ftx_r (id INT PRIMARY KEY, p INT)
+
+statement ok
+DROP TABLE ftx_r
+
+statement ok
+DROP TABLE ftx_c
+
+statement ok
+DROP TABLE ftx_p

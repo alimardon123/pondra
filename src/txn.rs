@@ -7009,6 +7009,32 @@ mod tests {
         Ok(())
     }
 
+    /// A FOREIGN KEY a transaction adds and drops (`Alter::Link`, `Alter::Unlink`) goes in a commit a leader is sent, and back out of
+    /// it: `Commit::sent` reads both kinds of ALTER within an altered table, as the leader does, and each comes back as it went (the
+    /// link's name, columns, parent and id, and the dropped key's name and parent).
+    #[test]
+    fn alter_link_and_unlink_go_there_and_back() -> Result<()> {
+        let link = crate::table_record::Constraint {
+            name: "k".into(),
+            kind: crate::table_record::Kind::ForeignKey,
+            columns: vec!["pid".into()],
+            references: Some(("p".into(), vec!["id".into()])),
+            full: false,
+            index: false,
+            enforced: true,
+            on: Some(crate::table_record::OnViolation::Fail),
+            id: "k1".into(),
+            held: Default::default(),
+        };
+        let alters = vec![Alter::Link { link: link.clone() }, Alter::Unlink { name: "k0".into(), parent: "p".into() }];
+        let altered = Altered { name: "c".into(), read: None, alters, meta: Arc::new(TableMeta::with_columns(vec![("pid".into(), "Int64".into())])), seen: None };
+        let sent = serde_json::json!({"id": "a", "tables": [], "altered": [serde_json::to_value(&altered)?]});
+        let back = Commit::sent(&serde_json::to_vec(&sent)?)?;
+        let [a] = &back.altered[..] else { panic!("one altered table, read back") };
+        assert!(matches!(&a.alters[..], [Alter::Link { link: l }, Alter::Unlink { name, parent }] if *l == link && name == "k0" && parent == "p"), "its ALTERs, in order, as they went");
+        Ok(())
+    }
+
     /// A key's text is one for -0.0 and 0.0, as `=` has them and the table's own check does: a transaction that deleted 0.0 may
     /// insert -0.0 (audit 12-22 L5).
     #[test]

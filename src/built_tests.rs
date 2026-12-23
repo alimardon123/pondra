@@ -1119,6 +1119,28 @@ mod log {
         done(lake, dir).await
     }
 
+    /// A flush of a commit that makes table `c` (`Flush::defined`) is what a later flush of the same commit checks its rows of `c`
+    /// against: the catalog has no `c` until the commit writes it, so `log::commit` reads the made entry (its `made`, Part 0 of piece 4).
+    /// Rows checked against rules `c` doesn't have are stale and not in; rows checked against the made rule are in. A table made in an
+    /// earlier commit alone is read from the catalog as before.
+    #[tokio::test]
+    async fn a_flush_of_a_commit_checks_against_the_table_an_earlier_flush_of_it_made() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let made = Flush { defined: vec![("c".into(), Arc::new(linked("k1")))], ..Default::default() };
+        let stale = pack(&lake, &[one_row("c", "old", Some(vec![]))]).await?;
+        let answers = s.commit_all(vec![made, stale]).await;
+        assert!(matches!(&answers[1], Outcome::Acks(a) if a[0].stale && !a[0].gone), "checked against no rule of the table the flush before made: stale, not gone");
+        assert_eq!(mark(&lake, "old").await, None, "the stale rows are not in");
+        // (the same with the rule the made table has: in, in the same commit)
+        let made = Flush { defined: vec![("d".into(), Arc::new(linked("k2")))], ..Default::default() };
+        let fresh_rows = pack(&lake, &[one_row("d", "fresh", Some(vec!["k2".into()]))]).await?;
+        let answers = s.commit_all(vec![made, fresh_rows]).await;
+        assert!(matches!(&answers[1], Outcome::Acks(a) if !a[0].stale && !a[0].gone), "checked against the made table's rule: in");
+        assert_eq!(mark(&lake, "fresh").await, Some(1), "in once");
+        done(lake, dir).await
+    }
+
     /// While a table's appends are paused (`Sequencer::pause`), a flush with rows for it waits in its place, and so does a later one
     /// for a table it writes: they go in as they came once the pause ends. One made under the lake's lock goes in at once, and so
     /// does one of other tables. (A hold sent them back, and each came again when its own wait was over: a later one first.)

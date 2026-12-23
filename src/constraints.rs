@@ -1364,7 +1364,7 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     table_append.rules = crate::log::Against::read_at(by.parents.clone()); // (as of which commits its node read them: `Part::parents`)
     // (the keys it takes from a table that enforced FOREIGN KEYs name: refused while a row names one; a child's rows that came
     // since send it back to look again, as a flush's `children` says)
-    let let_go = crate::links::LetGo::of(lake, own, &[]).await?;
+    let let_go = crate::links::LetGo::of(lake, own, &[], &Default::default()).await?;
     let seen = lake.visible();
     let_go.check(lake, seen, &Default::default()).await?;
     let with = |seen: u64| crate::change::With { children: let_go.read(seen), lets_go: let_go.parents(), ..Default::default() };

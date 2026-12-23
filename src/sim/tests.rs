@@ -4311,6 +4311,58 @@ async fn a_key_made_while_its_tables_are_written_leaves_no_orphan() {
     }
 }
 
+/// Invariant 537, for a key made in a transaction: BEGIN, the key, COMMIT, while its parent loses a row through another member and its
+/// child takes one that names that row through the third. The key lands whole or not at all (its COMMIT is refused 23503, or sent back
+/// 40001 and run again); when it lands no orphan is there, and from then on each member holds both sides to it.
+#[tokio::test(start_paused = true)]
+async fn a_key_made_in_a_transaction_while_its_tables_are_written_leaves_no_orphan() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        let mut kept = 0;
+        for r in 0..12u64 {
+            for sql in [format!("CREATE TABLE tp{r} (id BIGINT PRIMARY KEY)"), format!("CREATE TABLE tc{r} (pid BIGINT)"), format!("INSERT INTO tp{r} VALUES (1), (2)")] {
+                c.sql(0, &sql).await.unwrap_or_else(|e| panic!("seed {seed}: {sql}: {e}"));
+            }
+            for m in 0..3 {
+                c.until(&format!("member {m} sees round {r}"), Duration::from_secs(30), || async { count(&c, m, &format!("tp{r}")).await == Some(2) && count(&c, m, &format!("tc{r}")).await == Some(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+                c.faults(m).far(Duration::from_millis(2));
+                c.faults(m).set(super::faults::Op::Call, Odds { slow: Duration::from_millis(6), ..Default::default() });
+            }
+            let cluster = &c;
+            // (the key's transaction: its statements in one session, which a 40001 or a kill sends again, `stands`)
+            let key = ["BEGIN".to_string(), format!("ALTER TABLE tc{r} ADD CONSTRAINT k FOREIGN KEY (pid) REFERENCES tp{r} (id)"), "COMMIT".to_string()];
+            let at = |n: u64, m: usize, sql: String| async move {
+                tokio::time::sleep(Duration::from_millis((r + n) % 3 * 5)).await;
+                let said = cluster.code_in(m, &format!("round-{r:02}-on-member-{m}"), &sql).await;
+                assert!(["ok", "23503", "40001"].contains(&said.as_str()), "seed {seed}: {sql} said {said}\n{}", cluster.met());
+                said
+            };
+            // (the key goes first in a third of the rounds, as the others do)
+            let made = async {
+                tokio::time::sleep(Duration::from_millis((r % 3) * 5)).await;
+                stands(cluster, seed, (seed + r) as usize % 3, &format!("keyed-round-{r:02}"), &key).await
+            };
+            let (made, _, _) = futures::join!(
+                made,
+                at(1, (seed + r + 1) as usize % 3, format!("DELETE FROM tp{r} WHERE id = 1")),
+                at(2, (seed + r + 2) as usize % 3, format!("INSERT INTO tc{r} VALUES (1)"))
+            );
+            if !made {
+                continue; // (the COMMIT found the orphan, or it was refused 23503 at the key's own statement)
+            }
+            kept += 1;
+            let orphans = format!("SELECT count(*) AS n FROM tc{r} LEFT ANTI JOIN tp{r} ON tp{r}.id = tc{r}.pid");
+            assert_eq!(c.sql(0, &orphans).await.ok().and_then(|a| rows(&a).first()?["n"].as_i64()), Some(0), "seed {seed}: round {r}\n{}", c.met());
+            // (after it: a row with its parent goes in on any member, and a parent named by a row, or a row with none, is refused)
+            let (one, other) = (r as usize % 3, (r as usize + 1) % 3);
+            for (m, sql, goes_in) in [(one, format!("INSERT INTO tc{r} VALUES (2)"), true), (other, format!("DELETE FROM tp{r} WHERE id = 2"), false), (other, format!("INSERT INTO tc{r} VALUES (3)"), false)] {
+                assert_eq!(stands(&c, seed, m, &format!("after-tx-round-{r:02}"), std::slice::from_ref(&sql)).await, goes_in, "seed {seed}: {sql} through member {m}\n{}", c.met());
+            }
+        }
+        assert!(kept > 0, "seed {seed}: no round kept its key");
+    }
+}
+
 /// What a parent that loses other keys all the time costs its children's doors: a batch sent back is looked up again by its node
 /// (`writer::looked_again`), and past that its client sends it again (40001). Each batch is in once. How many came back to their client
 /// is printed, with how many keys went meanwhile: no bound is asserted (`let_go` is a table's, not a key's).
