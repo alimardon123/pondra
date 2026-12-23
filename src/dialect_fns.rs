@@ -129,7 +129,7 @@ pub const NAMES: &[&str] = &[
     "object_construct", "isnull", "ifnull", "nvl", "nvl2", "charindex", "try_convert", "getdate", "sysdatetime", "eomonth", "date_part",
     "datepart", "date_trunc", "datetrunc", "date_diff", "datediff", "date_sub", "datesub", "curdate",
     "unix_timestamp", "unix_seconds", "timestamp_seconds", "str_to_date", "date_format", "format", "timestampdiff",
-    "countif", "count_if", "isodow", "regexp_full_match", "make_timestamp", "time_bucket", "list_aggregate",
+    "isodow", "regexp_full_match", "make_timestamp", "time_bucket", "list_aggregate",
     "list_aggr", "array_aggregate", "array_aggr", "aggregate", "list_count", "json_group_structure", "list_unique",
     "array_unique", "list_reverse_sort", "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape",
     "not_ilike_escape", "constant_or_null", "array_slice", "list_slice", "list_first", "list_last", "array_push_front", "list_string_agg",
@@ -360,7 +360,6 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("timestampdiff", 3) => {
             return Err(crate::codes::coded("42883", format!("TIMESTAMPDIFF counts whole units in MySQL and part boundaries in Snowflake, so it isn't taken: date_diff('{}', {}, {}) counts the boundaries, as DuckDB does", a[0].to_string().to_lowercase(), a[1], a[2])));
         }
-        ("countif" | "count_if", 1) => format!("count(CASE WHEN {} THEN 1 END)", t[0]),
         // (DuckDB's: ISO's day of the week, Monday 1 to Sunday 7; a whole match of a pattern; a moment from its parts,
         // the seconds with a fraction, or from microseconds since 1970)
         ("isodow", 1) => format!("CAST((CAST(date_part('dow', {}) AS BIGINT) + 6) % 7 + 1 AS BIGINT)", t[0]),
