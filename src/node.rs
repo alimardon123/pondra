@@ -17202,7 +17202,8 @@ mod tests {
                 in_session(&app, &s, "BEGIN").await.unwrap();
                 in_session(&app, &s, &format!("INSERT INTO {t} VALUES (2, 2)")).await.unwrap();
                 in_session(&app, &s, &format!("ALTER TABLE {t} {adds}")).await.unwrap();
-                let (commit, bad) = tokio::join!(in_session(&app, &s, "COMMIT"), node_write(&app, &node, &format!("INSERT INTO {t} VALUES (3, {breaks})"), None));
+                let breaking = format!("INSERT INTO {t} VALUES (3, {breaks})");
+                let (commit, bad) = tokio::join!(in_session(&app, &s, "COMMIT"), node_write(&app, &node, &breaking, None));
                 assert!(!(commit.is_ok() && bad.is_ok()), "round {r}, {adds}: a COMMIT that went in and a row that breaks its rule");
                 for said in [code_of(&commit), code_of(&bad)].into_iter().flatten() {
                     assert!(said == code || said == "40001", "round {r}, {adds}: refused {said}");
@@ -17233,7 +17234,9 @@ mod tests {
             in_session(&app, s, "ALTER TABLE u ADD CONSTRAINT cu UNIQUE (c)").await.unwrap(); // (its rows are distinct now)
             match in_session(&app, s, "INSERT INTO u VALUES (3, 5)").await {
                 Err(e) => assert_eq!(crate::codes::of(&e), "23505", "{e:#}"),
-                Ok(_) => refused(in_session(&app, s, "COMMIT").await, "23505"),
+                Ok(()) => {
+                    refused(in_session(&app, s, "COMMIT").await, "23505");
+                }
             }
             assert_eq!(in_session_rows(&app, "uq-chk", "SELECT count(*) FROM u WHERE id = 3").await.unwrap(), "0", "the second row is in no table");
             marks.abort();
