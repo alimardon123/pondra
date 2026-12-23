@@ -168,6 +168,7 @@ const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 /// stays in it, and an escape skips the byte after it inside one; anywhere else both are plain bytes, and so are a comment line's. A
 /// line's end outside a value ends a record. It looks at the quotes and at the bytes before them, so a file without quotes is read as
 /// fast as they are looked for.
+#[derive(Debug)]
 pub struct Records {
     syntax: Syntax,
     /// How much of a byte order mark has come, while the file's start may hold one.
@@ -255,6 +256,7 @@ fn next(bytes: &[u8], b: u8) -> Option<usize> {
 /// The bytes a range of a file is read by, checked as they pass: a range ends at the first line's end from its last byte on
 /// (`AlignedBoundaryStream`), and where that is inside a value the range's last row and the next one's first would be halves of one row.
 /// A range starts right where the one before it ended right, so the first wrong end is always seen.
+#[derive(Debug)]
 pub struct Cut {
     records: Records,
     /// The place of the next byte, and whether the range's first record has begun (it does after the first line's end).

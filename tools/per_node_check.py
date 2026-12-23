@@ -133,6 +133,7 @@ PROCESS = {
     "scratch.rs:UNINSTALLED": "this machine's folders, for a process whose host installed no space (`scratch::process`): no state of its own",
     "node.rs:PAGED": "a page's member is open in this process (`node::open_page`): the module's one member, which end_page sets back last, once the one before has let go of everything",
     "oom.rs:WATCH": "the process's memory watch (redesign step 2): what it read last, whether it waits or runs, and its wake, for the memory of the whole process; started once at the first node's start, it lives as long as the process",
+    "named_once.rs:NEXT": COUNTER,
     "optimize.rs:NEXT": COUNTER,
     "true_keys.rs:ASKED": "set and cleared within one call of DataFusion's planner, on the thread that makes it: nothing of a node's",
     "origins.rs:ORIGINS": SETTING + " (PONDRA_WEB_ORIGINS)",

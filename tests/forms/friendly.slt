@@ -872,7 +872,23 @@ SELECT regexp_extract_all('abc', 'a', 1)
 statement error 22023 Unrecognized Regex option e
 SELECT regexp_extract_all('abc', 'a', 0, 'e')
 
-# DuckDB 2.0's options: s lets . take a newline; m, n and p change nothing; g is regexp_replace's (12-06 audit L15)
+# A pattern reads one way in every function, from a column too: . takes a line's end, as Postgres's does (DuckDB's stops there)
+query BTTITIT
+SELECT s ~ p, regexp_replace(s, p, 'x'), replace(regexp_extract(s, p), chr(10), '/'), len(regexp_extract_all(s, p)), array_to_string(string_split_regex(s, p), '|'), regexp_count(s, p), array_to_string(regexp_split_to_array(s, p), '|') FROM (VALUES ('1a' || chr(10) || 'b2', 'a.b')) v(s, p)
+----
+true 1x2 a/b 1 1|2 1 1|2
+
+query BTTITIT
+SELECT s ~ 'a.b', regexp_replace(s, 'a.b', 'x'), replace(regexp_extract(s, 'a.b'), chr(10), '/'), len(regexp_extract_all(s, 'a.b')), array_to_string(string_split_regex(s, 'a.b'), '|'), regexp_count(s, 'a.b'), array_to_string(regexp_split_to_array(s, 'a.b'), '|') FROM (VALUES ('1a' || chr(10) || 'b2')) v(s)
+----
+true 1x2 a/b 1 1|2 1 1|2
+
+query IT
+SELECT len(regexp_extract_all('a cat', p)), array_to_string(string_split_regex('a cat', p), '|') FROM (VALUES ('\mcat')) v(p)
+----
+1 a |
+
+# DuckDB's options: s lets . take a line's end, m, n and p don't; g is regexp_replace's (12-06 audit L15)
 query III
 SELECT len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 's')), len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 'm')), len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 'p'))
 ----

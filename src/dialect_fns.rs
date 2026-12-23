@@ -887,7 +887,7 @@ mod duck {
     use std::collections::HashMap;
     use datafusion::arrow::array::IntervalMonthDayNanoArray;
     use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit, TimestampMicrosecondType};
-    use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
+    use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
     use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
     use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
     use std::sync::Arc;
@@ -1012,7 +1012,7 @@ mod duck {
                         (_, Some(pattern)) => {
                             let re = match compiled.take() {
                                 Some((q, re)) if q == pattern => re,
-                                _ => regex::Regex::new(pattern).map_err(|e| DataFusionError::Execution(format!("{}: the pattern {pattern:?}: {e}", self.name())))?,
+                                _ => pondra_base::pg_matches::regex(pattern, "")?,
                             };
                             let cut = pieces(&re, text, self.how == How::Regex);
                             compiled = Some((pattern.to_string(), re));

@@ -1,7 +1,7 @@
-//! Postgres's regular expressions where they are not compiled by `pg_matches`: the operators `~`, `~*`, `!~` and `!~*`, and the
-//! functions `regexp_extract_all` and `string_split_regex` (`PATTERN_AT_1`). Their patterns are translated by `pg_patterns`
-//! (Postgres's escapes, classes and brackets, in the `regex` crate's syntax), and `.` matches a newline as in Postgres: an
-//! operator's literal pattern is written translated with `(?s)` in front where it has a `.`, and any other pattern becomes
+//! Postgres's regular expressions where they are not compiled by `pg_matches`: the operators `~`, `~*`, `!~` and `!~*`.
+//! Their patterns are translated by `pg_patterns` (Postgres's escapes, classes and brackets, in the `regex` crate's
+//! syntax), and `.` matches a newline as in Postgres: a literal pattern is written translated, with `(?s)` in front where it
+//! has a `.`, and any other pattern becomes
 //! `regexp_like(x, p)`, which `pg_matches` compiles. `PgRegex`, an analyzer rule, makes these. `substring(x FROM p)` is
 //! planned in engine.rs to `pondra_substring` (`substring`): the first group of the first match, else the whole match, and
 //! NULL where nothing matches or the group took no part.
@@ -10,15 +10,12 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Result, ScalarValue};
-use datafusion::logical_expr::expr::{BinaryExpr, ScalarFunction};
+use datafusion::logical_expr::expr::BinaryExpr;
 use datafusion::logical_expr::{lit, ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
 use pondra_base::{columnar, pg_matches, pg_patterns};
 use std::sync::Arc;
-
-/// The functions whose second argument (index 1) is a pattern and that `pg_matches` and `pondra_substring` don't compile.
-const PATTERN_AT_1: &[&str] = &["regexp_extract_all", "string_split_regex"];
 
 /// `pondra_substring(x, p)`: Postgres's `substring(x FROM p)` with a text `p`, a regular expression compiled as `pg_matches`
 /// compiles one (engine.rs's
@@ -59,7 +56,7 @@ impl ScalarUDFImpl for Substring {
                 let pattern = p.value(i);
                 let re = match compiled.take() {
                     Some((at, re)) if at == pattern => re,
-                    _ => pg_matches::default_regex(pattern)?,
+                    _ => pg_matches::regex(pattern, "")?,
                 };
                 let group = usize::from(re.captures_len() > 1); // (group 1 where there is one, else the whole match)
                 out.append_option(re.captures(s.value(i)).and_then(|c| c.get(group)).map(|m| m.as_str()));
@@ -82,14 +79,10 @@ fn is_regex_op(op: Operator) -> bool {
     matches!(op, Operator::RegexMatch | Operator::RegexIMatch | Operator::RegexNotMatch | Operator::RegexNotIMatch)
 }
 
-fn is_pattern_fn(f: &ScalarFunction) -> bool {
-    PATTERN_AT_1.contains(&f.func.name())
-}
-
-/// The literal `e` with its text `pattern` gives (None where it gives none), keeping its ScalarValue kind and metadata.
-fn translated_literal(e: &Expr, pattern: fn(&str) -> Option<String>) -> Option<Expr> {
+/// The literal `e` with the text `operator_pattern` gives (None where it gives none), keeping its ScalarValue kind and metadata.
+fn translated_literal(e: &Expr) -> Option<Expr> {
     let Expr::Literal(v, meta) = e else { return None };
-    let out = pattern(text_of(e)?)?;
+    let out = operator_pattern(text_of(e)?)?;
     let v = match v {
         ScalarValue::LargeUtf8(_) => ScalarValue::LargeUtf8(Some(out)),
         ScalarValue::Utf8View(_) => ScalarValue::Utf8View(Some(out)),
@@ -110,15 +103,14 @@ fn operator_pattern(p: &str) -> Option<String> {
     Some(if dot { format!("(?s){body}") } else { body })
 }
 
-/// What `PgRegex` rewrites in `e`: an operator whose literal pattern `operator_pattern` changes, an operator with a pattern
-/// that is not a literal, and a function of `PATTERN_AT_1` whose literal pattern translates.
+/// What `PgRegex` rewrites in `e`: an operator whose literal pattern `operator_pattern` changes, and one with a pattern
+/// that is not a literal.
 fn rewrites(e: &Expr) -> bool {
     match e {
         Expr::BinaryExpr(BinaryExpr { op, right, .. }) if is_regex_op(*op) => match text_of(right) {
             Some(p) => operator_pattern(p).is_some(),
             None => true, // (a pattern from a column or an expression: `regexp_like`)
         },
-        Expr::ScalarFunction(f) if is_pattern_fn(f) => f.args.get(1).and_then(|a| translated_literal(a, pg_patterns::translated)).is_some(),
         _ => false,
     }
 }
@@ -160,22 +152,13 @@ impl AnalyzerRule for PgRegex {
                 expr_up(e, &mut |e| match e {
                     Expr::BinaryExpr(mut b) if is_regex_op(b.op) => {
                         let literal = text_of(&b.right).is_some();
-                        match translated_literal(&b.right, operator_pattern) {
+                        match translated_literal(&b.right) {
                             Some(lit) => {
                                 b.right = Box::new(lit);
                                 Ok(Transformed::yes(Expr::BinaryExpr(b)))
                             }
                             None if literal => Ok(Transformed::no(Expr::BinaryExpr(b))),
                             None => Ok(Transformed::yes(like_call(b))),
-                        }
-                    }
-                    Expr::ScalarFunction(mut f) if is_pattern_fn(&f) => {
-                        match f.args.get(1).and_then(|a| translated_literal(a, pg_patterns::translated)) {
-                            Some(lit) => {
-                                f.args[1] = lit;
-                                Ok(Transformed::yes(Expr::ScalarFunction(f)))
-                            }
-                            None => Ok(Transformed::no(Expr::ScalarFunction(f))),
                         }
                     }
                     e => Ok(Transformed::no(e)),
