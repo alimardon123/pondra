@@ -217,3 +217,22 @@ codegen-units = 1
 opt-level = 3
 incremental = false
 strip = true
+
+# What no query runs is built for size, not speed (12-23, two builds of Wasmtime alone, side by side): the parts of the
+# extensions' compiler that don't set its pace, 815 KB less of the program and 401 KB of its download, a 1 MB extension
+# compiled in 0.41-0.47 s either way (once a machine: its code is kept, `wasm.rs`). cranelift-codegen and regalloc2 stay
+# at 3: at "s" they took 1.9 MB more off, and a quarter longer to compile. Below them, what reads a command line and a file
+# of settings, and draws a table in a terminal.
+[profile.dist.package]
+cranelift-assembler-x64 = { opt-level = "s" }
+cranelift-native = { opt-level = "s" }
+pulley-interpreter = { opt-level = "s" }
+wasmparser = { opt-level = "s" }
+wasmprinter = { opt-level = "s" }
+wasmtime-environ = { opt-level = "s" }
+wasmtime-internal-cranelift = { opt-level = "s" }
+clap_builder = { opt-level = "s" }
+comfy-table = { opt-level = "s" }
+serde_yaml = { opt-level = "s" }
+toml_edit = { opt-level = "s" }
+unsafe-libyaml = { opt-level = "s" }
