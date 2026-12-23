@@ -6529,7 +6529,7 @@ $$""")
     if "HexStringLiteral" not in said or q("SELECT count(*) AS n FROM words") != [{"n": 1}]:
         wrong["X'…'"] = said
     # (a string that holds SQL holds doubled quotes: its readers take it as they take any other)
-    for spark, s in [("SELECT '' AS s", ""), ("SELECT 'it\\'s' AS s", "it's"), ("SELECT '\\\\\\' OR' AS s", "\\' OR")]:
+    for spark, s in [("SELECT '' AS s", ""), ("SELECT 'it''s' AS s", "it's"), ("SELECT '\\'' OR' AS s", "\\' OR")]:
         if (got := q(f"SELECT s FROM spark_sql({quoted(spark)})")) != [{"s": s}]:
             wrong[("spark_sql", spark)] = got
     checks["a value holding a quote after a backslash is itself at every door, what follows it text"] = not wrong
