@@ -12,6 +12,7 @@
 //! each distinct text once, embeddings `EMBEDS` to a request; a node has at most
 //! `PONDRA_AI_CALLS` requests in flight, whatever its queries, and tries again after a 429, a 5xx
 //! or a lost connection. A row whose call still fails is null, so one bad row doesn't lose a query.
+use pondra_base::sorts::Sorts;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float32Builder, Float64Array, Float64Builder, ListBuilder, StringBuilder};
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Float32Type, Float64Type};
 use datafusion::common::{exec_err, plan_err, Result};
@@ -353,7 +354,7 @@ async fn call(embed: bool, inputs: &[&str], model: &str) -> anyhow::Result<(Vec<
         let answers: Vec<Value> = match embed {
             true => {
                 let mut data = out["data"].as_array().cloned().unwrap_or_default();
-                data.sort_by_key(|d| d["index"].as_u64().unwrap_or(0)); // (in the inputs' order, whatever order they come in)
+                data.order_by_key(|d| d["index"].as_u64().unwrap_or(0)); // (in the inputs' order, whatever order they come in)
                 data.into_iter().map(|d| d["embedding"].clone()).collect()
             }
             false => vec![out["choices"][0]["message"]["content"].clone()],

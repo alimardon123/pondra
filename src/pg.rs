@@ -10,6 +10,7 @@
 //! role's token. A user with no password sends an identity provider's token as its password, or, when
 //! the provider says `POSTGRES 'oauth'`, through OAUTHBEARER, which psql 18 fetches itself (ADR-074).
 //! Each statement runs as whoever signed in (`Backend::signed`).
+use pondra_base::sorts::Sorts;
 use crate::pg_types::Ty;
 use crate::answer::Kind;
 use crate::app::App;
@@ -3187,7 +3188,7 @@ mod tests {
         let types = async |sql: &str| -> anyhow::Result<Vec<String>> {
             let ctx = crate::query::session_for(&lake, sql, "", None, &crate::rights::Scope::everything()).await?;
             let mut fields: Vec<_> = planned_parameters(&ctx, sql, crate::write::parse(sql).is_some()).await.unwrap_or_default().into_iter().collect();
-            fields.sort_by(|a, b| a.0.cmp(&b.0));
+            fields.order_by(|a, b| a.0.cmp(&b.0));
             Ok(fields.into_iter().map(|(n, f)| format!("{n}:{}", f.map_or("?".into(), |f| f.data_type().to_string()))).collect())
         };
         assert_eq!(types("INSERT INTO users VALUES ($1, $2, $3)").await?, ["$1:Int64", "$2:Utf8View", "$3:Float64"]);

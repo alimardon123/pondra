@@ -25,6 +25,7 @@
 //! - **One owner per object**: an apply refuses to change an object another project's apply made.
 //!   In a branch, the tasks an apply makes start suspended, as the branch's own did (ADR-047 §3).
 
+use pondra_base::sorts::Sorts;
 use crate::objects::{ident, name_sql as quoted, sql_type}; // (`SHOW CREATE`'s statements: an export reads as it does)
 use crate::answer::Answer;
 use crate::routines::Who;
@@ -441,7 +442,7 @@ pub(crate) fn fingerprint(sql: &str, values: &HashMap<String, Value>, secrets: &
 /// Each kind in its turn; tables after the tables they reference, and views and materialized views after those they read
 /// (as written when they don't name each other).
 fn ordered(mut all: Vec<Declared>) -> Vec<Declared> {
-    all.sort_by_key(|d| d.kind.rank()); // (stable: as written within a kind)
+    all.order_by_key(|d| d.kind.rank()); // (stable: as written within a kind)
     after_what_it_mentions(after_what_it_mentions(all, "table"), "view")
 }
 
@@ -972,7 +973,7 @@ async fn followers<'a>(lake: &Lake, objects: &'a [Declared], name: &str) -> Resu
             None => other.push(n.clone()),
         }
     }
-    out.sort_by_key(|d| objects.iter().position(|o| std::ptr::eq(o, *d)));
+    out.order_by_key(|d| objects.iter().position(|o| std::ptr::eq(o, *d)));
     Ok((out, other))
 }
 
@@ -1028,7 +1029,7 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
                 });
             }
             let by: Vec<String> = order.iter().map(|c| c.to_string()).collect();
-            have.sort_by_key(|(c, _)| by.iter().position(|o| o == c));
+            have.order_by_key(|(c, _)| by.iter().position(|o| o == c));
         }
     }
     let names = |v: &mut dyn Iterator<Item = &String>| v.cloned().collect::<Vec<_>>().join(", ");

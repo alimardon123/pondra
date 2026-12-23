@@ -19,6 +19,7 @@
 //! lake's tables; keyed tables and history views are read whole, at the coordinator's snapshot. Whether a plan may
 //! be split is decided operator by operator (`spread`): only what stays correct run this way runs
 //! this way, and anything else runs on one node.
+use pondra_base::sorts::Sorts;
 use crate::manifest::Manifest;
 use crate::query::{session_parsed, table_ref, Pruned};
 use crate::node_state::NodeState;
@@ -1764,7 +1765,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     let out = run.await;
     // (EXPLAIN ANALYZE: the finish, then what every part ran, steps in order, members in order, as each came)
     let mut ran_by = held(lake, |h| h.ran.remove(&id)).ok().flatten().unwrap_or_default();
-    ran_by.sort_by_key(|(step, member, ..)| (*step, *member));
+    ran_by.order_by_key(|(step, member, ..)| (*step, *member));
     let out = out.and_then(|(out, finish)| match (out, finish) {
         (Out::Rows(_), Some(finish)) if slices[mine].analyze => explained(&finish, ran_by.into_iter().map(|(.., by, plan)| (by, plan)).collect()).map(Out::Rows),
         (out, _) => Ok(out),
@@ -2394,7 +2395,7 @@ impl crate::ledger::Charged for Kept {
             }
         }
         let mut kept: Vec<Vec<&mut Spill>> = kept.into_values().collect();
-        kept.sort_by_key(|copies| std::cmp::Reverse(copies[0].in_memory()));
+        kept.order_by_key(|copies| std::cmp::Reverse(copies[0].in_memory()));
         let mut freed = 0;
         for mut copies in kept {
             if freed >= bytes {

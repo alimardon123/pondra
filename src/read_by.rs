@@ -6,6 +6,7 @@
 //! named (`rules::alter::used_by`). A `deprecated` tag holding a date
 //! that has passed, on the column or on its table, lifts it: its readers were told (`about::deprecated`), and had until
 //! then. A branch (`CREATE DATABASE dev CLONE prod`) is never protected: there they are told of, and it goes ahead.
+use pondra_base::sorts::Sorts;
 use crate::ddl::Change;
 use crate::store::{Lake, TableMeta};
 use anyhow::Result;
@@ -65,7 +66,7 @@ async fn readers_in(ctx: &datafusion::prelude::SessionContext, history: std::syn
         let counts = datafusion::arrow::array::AsArray::as_primitive::<datafusion::arrow::datatypes::Int64Type>(&counts);
         seen.extend((0..b.num_rows()).map(|i| (users.value(i).to_string(), counts.value(i))));
     }
-    seen.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    seen.order_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(seen)
 }
 
