@@ -75,7 +75,7 @@ impl Spec {
             let fits = match f.transform {
                 Transform::Identity => !t.starts_with("Struct(") && !t.starts_with("Map("), // (a part is named by its value's text: a FILE's struct has none to name it by)
                 Transform::Time(_) => time,
-                Transform::Bucket(_) => int || time || clock || text || bytes || decimal,
+                Transform::Bucket(_) => int || (time && t != "Date64") || clock || text || bytes || decimal, // (a date in milliseconds has no bucket in Iceberg)
                 Transform::Truncate(_) => int || text || decimal,
             };
             ensure!(fits, "{WORDS}: {} is a {t}", f.column);

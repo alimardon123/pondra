@@ -37,3 +37,11 @@ lto = true
 codegen-units = 1
 
 [workspace]
+
+# The program's own changes to five crates (../Cargo.toml says why; tools/crates.py holds the two lists equal).
+[patch.crates-io]
+arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "164ba8005e22121124ebb70ee75ea5c69c6b873b" }
+crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "164ba8005e22121124ebb70ee75ea5c69c6b873b" }
+datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "164ba8005e22121124ebb70ee75ea5c69c6b873b" }
+datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "164ba8005e22121124ebb70ee75ea5c69c6b873b" }
+datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "164ba8005e22121124ebb70ee75ea5c69c6b873b" }

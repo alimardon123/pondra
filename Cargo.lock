@@ -214,8 +214,7 @@ dependencies = [
 [[package]]
 name = "arrow-array"
 version = "59.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e5f6adeffdf587d7a31db5d2266189624b526730cd3627f9ff9fedae97ad584"
+source = "git+https://github.com/alimardon123/pondra?rev=164ba8005e22121124ebb70ee75ea5c69c6b873b#164ba8005e22121124ebb70ee75ea5c69c6b873b"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -1382,8 +1381,7 @@ checksum = "6f34b169b8cbbaed2b4995205f1d02d7eac4b2771df5479255fe5483e1334a39"
 [[package]]
 name = "crc-fast"
 version = "1.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e75b2483e97a5a7da73ac68a05b629f9c53cff58d8ed1c77866079e18b00dba5"
+source = "git+https://github.com/alimardon123/pondra?rev=164ba8005e22121124ebb70ee75ea5c69c6b873b#164ba8005e22121124ebb70ee75ea5c69c6b873b"
 dependencies = [
  "digest 0.10.7",
  "spin",
@@ -1628,8 +1626,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "55.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6e06fe711ff815c8cf3143158547aea599702fd43f76f5866c70d5a5b3693a0"
+source = "git+https://github.com/alimardon123/pondra?rev=164ba8005e22121124ebb70ee75ea5c69c6b873b#164ba8005e22121124ebb70ee75ea5c69c6b873b"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -1835,8 +1832,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "55.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea229af8b73e566fc6ebb1c8dd42ab250f8855c5304bd173f4b50ead78b64304"
+source = "git+https://github.com/alimardon123/pondra?rev=164ba8005e22121124ebb70ee75ea5c69c6b873b#164ba8005e22121124ebb70ee75ea5c69c6b873b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2213,8 +2209,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "55.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b4848be66dd008d55adbe1dbc8cbd6a2502588ad0c0b8483bab0f43fd4495d0"
+source = "git+https://github.com/alimardon123/pondra?rev=164ba8005e22121124ebb70ee75ea5c69c6b873b#164ba8005e22121124ebb70ee75ea5c69c6b873b"
 dependencies = [
  "arrow",
  "bigdecimal",

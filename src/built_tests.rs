@@ -1820,6 +1820,7 @@ mod partition {
         assert!(Spec::parse("bucket(0, id)").is_err() && Spec::parse("bucket(id)").is_err() && Spec::parse("week(ts)").is_err() && Spec::parse("day(ts").is_err());
         assert!(Spec::parse("id, id").unwrap().check(&cols("Utf8")).is_err(), "a field twice");
         assert!(Spec::parse("day(id)").unwrap().check(&cols("Utf8")).is_err(), "day of a number");
+        assert!(Spec::parse("bucket(4, Name)").unwrap().check(&cols("Date64")).is_err(), "a bucket no write could work out");
         let file = crate::column_types::stored("file").map(|t| crate::answer::type_name(&t)).expect("FILE's struct");
         assert!(Spec::parse("Name").unwrap().check(&cols(&file)).is_err(), "a FILE's struct names no part");
     }
