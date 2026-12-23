@@ -723,6 +723,16 @@ CREATE MATERIALIZED VIEW uf AS SELECT * FROM ul FULL JOIN ur USING (k)
 statement ok
 INSERT INTO ur VALUES (100, 1, 'r1'), (500, 5, 'r5')
 
+# (a view filled as the rows come reads them once it is: REFRESH waits for it)
+statement ok
+REFRESH MATERIALIZED VIEW ui
+
+statement ok
+REFRESH MATERIALIZED VIEW ug
+
+statement ok
+REFRESH MATERIALIZED VIEW uf
+
 query III rowsort
 SELECT k, a, b FROM ui
 ----

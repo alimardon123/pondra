@@ -23,8 +23,27 @@ pub fn uuid_of(s: &str) -> Result<String> {
 
 /// `uuid_of`'s uuid, or None where `s` spells none: what a look at a statement's strings asks (`pg_trace::rewrite`), which
 /// makes no error to drop (with `RUST_BACKTRACE` set, each took a backtrace: 0.3 ms a TPC-H query).
+///
+/// Postgres's own rule: 32 digits, a hyphen after any four of them, in braces or none (the uuid crate wants the hyphens all or
+/// none, braces only beside them, and takes `urn:uuid:` too).
 pub fn uuid_spelled(s: &str) -> Option<String> {
-    uuid::Uuid::try_parse(s).ok().map(|u| u.hyphenated().to_string())
+    let bare = match s.strip_prefix('{') {
+        Some(rest) => rest.strip_suffix('}')?,
+        None => s,
+    };
+    let (mut digits, mut n, mut hyphen) = ([0; 32], 0, true);
+    for b in bare.bytes() {
+        match b {
+            b'-' if !hyphen && n % 4 == 0 => hyphen = true,
+            _ if n < 32 && b.is_ascii_hexdigit() => {
+                digits[n] = b;
+                (n, hyphen) = (n + 1, false);
+            }
+            _ => return None,
+        }
+    }
+    let read = (n == 32 && !hyphen).then(|| uuid::Uuid::try_parse_ascii(&digits))?;
+    read.ok().map(|u| u.hyphenated().to_string())
 }
 
 pub(crate) struct Casts {
@@ -801,7 +820,13 @@ mod tests {
         for s in ["A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}", "a0eebc999c0b4ef8bb6d6bb9bd380a11", "x", "", "a0eebc99-9c0b"] {
             assert_eq!(uuid_spelled(s), uuid_of(s).ok(), "{s}");
         }
-        assert_eq!(uuid_spelled("A0EEBC999C0B4EF8BB6D6BB9BD380A11").as_deref(), Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"));
+        // (each shape Postgres 16 takes, and near ones it refuses)
+        for s in ["A0EEBC999C0B4EF8BB6D6BB9BD380A11", "{a0eebc999c0b4ef8bb6d6bb9bd380a11}", "a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11", "{a0eebc99-9c0b4ef8-bb6d6bb9-bd380a11}"] {
+            assert_eq!(uuid_spelled(s).as_deref(), Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), "{s}");
+        }
+        for s in ["{a0eebc999c0b4ef8bb6d6bb9bd380a11", "a0eebc999c0b4ef8bb6d6bb9bd380a11}", "a0eebc9-99c0b4ef8bb6d6bb9bd380a11", "a0ee--bc999c0b4ef8bb6d6bb9bd380a11", "a0eebc999c0b4ef8bb6d6bb9bd380a11-", "-a0eebc999c0b4ef8bb6d6bb9bd380a11", "urn:uuid:a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"] {
+            assert_eq!(uuid_spelled(s), None, "{s}");
+        }
     }
 
     /// A uuid's text written otherwise than as `uuid` writes it is read, in any shape `uuid_of` takes; one written as `uuid`
