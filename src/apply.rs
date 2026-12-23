@@ -938,19 +938,19 @@ fn labels(sql: &str) -> Vec<String> {
 /// alone refuses for; then all that follow it, the plain views that read it too (`refusing_readers`).
 async fn followers<'a>(lake: &Lake, objects: &'a [Declared], name: &str) -> Result<(Vec<&'a Declared>, Vec<String>)> {
     // (each by its own name, an EMIT FINAL view's too, whose entry is `{name}$open`, with the tables it keeps)
-    let views: BTreeMap<String, (Vec<String>, crate::views::View)> = lake.cat.scan::<crate::views::View>("v/", "v0").await?.into_iter()
-        .map(|(k, v)| (k[2..].trim_end_matches("$open").to_string(), (crate::ddl::view_tables(&k[2..], &v), v))).collect();
+    let views: BTreeMap<String, Vec<String>> = lake.cat.scan::<crate::views::View>("v/", "v0").await?.into_iter()
+        .map(|(k, v)| (k[2..].trim_end_matches("$open").to_string(), crate::ddl::view_tables(&k[2..], &v))).collect();
     let mut set = vec![name.to_string()];
     loop {
         let mut more: Vec<String> = vec![];
         for s in &set {
-            let mut kept: Vec<&String> = views.get(s).map(|(tables, _)| tables.iter().collect()).unwrap_or_default();
+            let mut kept: Vec<&String> = views.get(s).map(|tables| tables.iter().collect()).unwrap_or_default();
             kept.extend((!kept.contains(&s)).then_some(s));
-            let mut found: Vec<String> = views.iter().filter(|(_, (_, v))| kept.iter().any(|t| v.follows(t))).map(|(n, _)| n.clone()).collect();
+            let mut found: Vec<String> = vec![];
             for t in kept {
-                let plain = crate::ddl::refusing_readers(lake, t).await?.into_iter().filter(|r| r.starts_with("view "));
-                let said: Vec<String> = plain.chain(crate::views::made_from(lake, t).await?).collect();
-                found.extend(said.iter().filter_map(|r| Some(crate::ddl::view_label(r)?.1.to_string())));
+                // (every reader a replace refuses for, however it reads: by a plain view, or run whole over all its tables)
+                let said: Vec<String> = crate::ddl::refusing_readers(lake, t).await?.into_iter().chain(crate::views::made_from(lake, t).await?).collect();
+                found.extend(said.iter().filter_map(|r| Some(crate::ddl::view_label(r)?.1.trim_end_matches("$open").to_string())));
             }
             more.extend(found.into_iter().filter(|n| !set.contains(n)));
         }
