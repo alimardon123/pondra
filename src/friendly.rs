@@ -1234,7 +1234,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 /// - DuckDB's `agg(…) FILTER (cond)`, the WHERE left out: `FILTER (WHERE cond)`.
 /// - Spark's `TBLPROPERTIES (write.delete.mode = 'merge-on-read')`: a dotted key written bare, which the parser reads only
 ///   quoted, quoted, so the property is refused or kept by its name as the quoted one is.
-/// - SQL Server's `TOP` where it is a name generic refuses (`SELECT top.amount`, `) top ON true`, `x top`): quoted, so the
+/// - SQL Server's `TOP` where it is a name generic refuses (`SELECT top.amount`, `SELECT top()`, `) top ON true`, `x top`): quoted, so the
 ///   parser reads an alias, a column or a table. After SELECT, DISTINCT, ALL, UPDATE, DELETE or INSERT, a `TOP` before a
 ///   number or a parenthesis is SQL Server's own (`SELECT TOP 3`, `TOP (3)`, `TOP 10 PERCENT`), and stays.
 /// - DuckDB's `SELECT * [NOT] LIKE | NOT ILIKE | [NOT] SIMILAR TO 'p'`, a select's columns whose names match: `COLUMNS('…')`
@@ -1368,7 +1368,8 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
         // (`top` as a name, not SQL Server's TOP n)
         if r.named(i, "top") {
             let after_select = i > 0 && matches!(r.token(i - 1), Token::Word(p) if p.quote_style.is_none() && matches!(p.keyword, K::SELECT | K::DISTINCT | K::ALL | K::UPDATE | K::DELETE | K::INSERT));
-            if !(after_select && matches!(r.token(i + 1), Token::Number(..) | Token::LParen)) {
+            let call = matches!((r.token(i + 1), r.token(i + 2)), (Token::LParen, Token::RParen)); // (`SELECT top()`, a function's)
+            if call || !(after_select && matches!(r.token(i + 1), Token::Number(..) | Token::LParen)) {
                 edits.push(r.splice(i, i + 1, vec![Piece::Text("\"top\"".into())]));
             }
         }
@@ -5340,6 +5341,7 @@ mod tests {
         let generic = |sql: &str| Parser::parse_sql(&GenericDialect {}, sql).unwrap();
         let lateral = "SELECT c.name, top.amount FROM customers c LEFT JOIN LATERAL (SELECT o.amount FROM orders o WHERE o.customer_id = c.id ORDER BY o.amount DESC LIMIT 1) top ON true";
         assert_eq!(crate::parsed::read(lateral).unwrap(), generic(&lateral.replace("top", "\"top\"")));
+        assert_eq!(crate::parsed::read("SELECT top(), 1").unwrap(), generic("SELECT \"top\"(), 1")); // (a function of one's own)
         for kept in ["SELECT TOP 3 * FROM t", "SELECT DISTINCT TOP (2) x FROM t", "SELECT TOP 10 PERCENT x FROM t"] {
             assert_eq!(crate::parsed::read(kept).unwrap(), generic(kept), "{kept}");
         }

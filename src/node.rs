@@ -6039,11 +6039,12 @@ mod tests {
             used("USE shop").await.unwrap();
             used("INSERT INTO t (v) VALUES (24)").await.unwrap_or_else(|e| panic!("{e:#}"));
             assert_eq!(used("SELECT id, lastval(), currval('t_id_seq') FROM t WHERE v = 24").await.unwrap(), "515 515 515");
-            for (who, session, may) in [(&theirs, "s3", "true false"), (&ours, "s4", "false false")] {
+            // (one who holds nothing on the table it numbers is told of no such sequence, as of no such table)
+            for (who, session, may) in [(&theirs, "s3", Ok("true false".to_string())), (&ours, "s4", Err("42P01"))] {
                 Box::pin(in_session_as(&here, session, who, "USE shop")).await.unwrap();
                 let asked = run_sql(&here, who, "SELECT has_sequence_privilege('t_id_seq', 'USAGE'), has_sequence_privilege('t_id_seq', 'UPDATE')");
                 let asked = crate::pg_catalog::speaking_as(&who.name, true, asked); // (as the Postgres port asks it)
-                assert_eq!(Box::pin(crate::temp::SESSION.scope(crate::temp::named(&here.lake, Some(session.into())), asked)).await.unwrap(), may);
+                assert_eq!(code(Box::pin(crate::temp::SESSION.scope(crate::temp::named(&here.lake, Some(session.into())), asked)).await), may);
             }
 
             // Attached as a node reads it, by its bucket: the numbers come from its leader, over the network, or through the bucket's inbox
@@ -6368,15 +6369,19 @@ mod tests {
             assert!(!since("t", at).await && !since("quiet", at).await);
             run("INSERT INTO t VALUES (2)").await;
             assert!(since("t", at).await && !since("quiet", at).await, "in the log");
-            run("CHECKPOINT").await;
-            for _ in 0..400 {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await; // (a floor counts once it has held for the grace: here none)
+            // (until the log holds none of the copy's commits, nor any row of `t`. A few rounds: what the node writes of its own
+            // accord meanwhile, a statement's history, holds the log at its own rows until they are in files too)
+            let mut gone = false;
+            for _ in 0..100 {
+                run("CHECKPOINT").await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await; // (a floor counts once it has held for the grace: here none)
                 crate::tier::expire(&app.lake, 0).await.unwrap();
-                if app.lake.segments_after(at).await.unwrap().is_empty() {
-                    break; // (a round or a few: what a node commits of its own accord meanwhile goes the same way)
+                gone = app.lake.segments_after(0).await.unwrap().iter().all(|(n, s)| *n > at && s.rows_of("t") == 0);
+                if gone {
+                    break;
                 }
             }
-            assert!(app.lake.segments_after(at).await.unwrap().is_empty(), "the log let it go");
+            assert!(gone, "the log let it go");
             assert!(since("t", at).await, "its row 2 is in none of the copy's");
             assert!(!since("quiet", at).await);
             marks.abort();

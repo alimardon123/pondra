@@ -2577,6 +2577,9 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         _ => (None, None, Default::default()),
     };
     let checks = crate::set::measure_checks(scope.limits().as_ref()); // (how it is told of an object tagged deprecated: semantic S3-7)
+    // (one of the session's own that only a word of the text is, `SELECT 'v'`, a catalog's listing `WHERE relname = 'v'`: none is
+    // read, so none is planned. The tables beneath it may be gone, and the statement would be refused for it)
+    temps.retain(|(n, _)| found.is_none() || own_names.contains(n));
     let mut views = match &found {
         Some((_, views)) => views.clone(),
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
