@@ -550,7 +550,7 @@ fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
         ast::DiscardObject::ALL => {
             let (start, tuned, names) = at.peek(session, |x| Some((x.start.clone(), x.tuned, x.placeholders.clone()))).unwrap_or_default();
             at.end(session);
-            crate::txn::forgotten(); // (nothing set before it in its Query or pipeline comes back at their end)
+            crate::txn::owes_nothing(); // (nothing set before it in its Query or pipeline comes back at their end)
             if !(start.is_empty() && names.is_empty()) {
                 at.with(session, false, |_| Ok(()))?;
             }

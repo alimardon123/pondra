@@ -2734,7 +2734,7 @@ pub fn changed(at: &crate::temp::Sessions, s: &str) {
 }
 
 /// The current request's implicit block owes nothing more: what it kept went with all its session held (DISCARD ALL).
-pub fn forgotten() {
+pub fn owes_nothing() {
     if let Some(b) = block() {
         drop(b.take());
     }
