@@ -49,6 +49,10 @@ pub(crate) fn not_present(name: &str, link: &Link, shown: &str) -> anyhow::Error
     broken(name, link, &format!("Key ({})=({shown}) is not present in table \"{}\"", link.columns.join(", "), crate::text::split(&link.parent).1))
 }
 
+/// The 23503 for a MATCH FULL key that mixes NULL and non-NULL values, in Postgres's words. Also the COMMIT's proof of its keys
+/// (`links::proved`) says it: no parent can fix such a row, so it is refused the same way.
+pub(crate) fn half_null(name: &str, link: &Link) -> anyhow::Error { broken(name, link, "MATCH FULL does not allow mixing of null and nonnull key values.") }
+
 /// The 23503 a row of the table `name` that breaks `link` gives, in Postgres's words, which name a table with no schema (that is in
 /// a field of its own: `About`): `why`, its DETAIL.
 fn broken(name: &str, link: &Link, why: &str) -> anyhow::Error {
@@ -103,7 +107,7 @@ pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch,
         // (MATCH FULL: a live row whose key is part NULL breaks the link, asked of no one; all NULL passes)
         let mut bad: Vec<bool> = (0..n).map(|i| link.full && !deleted(i) && !candidate[i] && key_columns.iter().any(|c| c.is_valid(i))).collect();
         if link.rule.on == OnViolation::Fail && bad.contains(&true) {
-            return Err(broken(name, link, "MATCH FULL does not allow mixing of null and nonnull key values."));
+            return Err(half_null(name, link));
         }
         // (a self-reference of a write that spans batches waits for `write::settled`: its parent may be in another batch)
         let waits = host.spans() && link.parent == name;

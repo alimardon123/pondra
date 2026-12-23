@@ -312,6 +312,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             (own.key, own.constraints, own.ttl, own.merge) = (key.clone(), constraints.clone(), ttl.clone(), merge.clone());
             for c in constraints.iter_mut() {
                 crate::constraints::link_to(lake, owner, &own, c).await.map_err(definition)?;
+                c.held.unproven = false; // (a new table's rows all meet it: nothing is NOT VALID in a CREATE)
                 // (a transaction's table names itself by its hidden name, so its link follows each name it is given: `ddl::follow`)
                 if let Some((parent, _)) = c.references.as_mut().filter(|(p, _)| p == owner && c.on.is_some() && crate::sys::staged_in_txn(name, made_by.as_deref())) {
                     *parent = name.to_string();
@@ -974,6 +975,12 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     if let Some(sql) = matches!(head.as_str(), "create" | "alter").then(|| crate::seq::in_order(sql)).flatten() {
         return parse(&sql); // (an identity's options as the parser takes them)
     }
+    // ALTER TABLE t ALTER CONSTRAINT k …, which the parser doesn't take either (`constraints::altered`), read before the rest
+    if head == "alter" {
+        if let Some(s) = crate::constraints::altered(sql) {
+            return Some(s);
+        }
+    }
     // ALTER VIEW … ADD | DROP CONSTRAINT (ADR-065 §2), which the parser doesn't take. (A view's clauses that it doesn't take
     // either, its list's facts and checks, SCHEDULE or AFTER, and EMIT FINAL, are a hook's: `view_clauses.rs`)
     if let Some(s) = crate::facts::parse(sql) {
@@ -1173,7 +1180,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                     _ => Stmt::Invalid("ADD PRIMARY KEY: a key is on columns, named".into()),
                 }
             }
-            [op @ (ast::AlterTableOperation::AddConstraint { .. } | ast::AlterTableOperation::RenameConstraint { .. } | ast::AlterTableOperation::DropConstraint { .. })] => match crate::constraints::change(op, &object(&a.name)) {
+            [op @ (ast::AlterTableOperation::AddConstraint { .. } | ast::AlterTableOperation::ValidateConstraint { .. } | ast::AlterTableOperation::RenameConstraint { .. } | ast::AlterTableOperation::DropConstraint { .. })] => match crate::constraints::change(op, &object(&a.name)) {
                 Some(Ok(change)) => Stmt::Ddl(vec![Ddl::Constraint { table: object(&a.name), change }]),
                 Some(Err(e)) => Stmt::of_error(&e, format!("{e:#}")),
                 None => return None,

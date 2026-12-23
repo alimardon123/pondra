@@ -1637,7 +1637,7 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
     if pending.is_empty() {
         return Ok(j!({"rows": 0}));
     }
-    let let_go = crate::links::LetGo::of(lake, own, &[]).await?;
+    let let_go = crate::links::LetGo::of(lake, own, &[], &Default::default()).await?;
     let seen = lake.visible();
     let_go.check(lake, seen, &Default::default()).await?;
     let as_of = |at: Option<u64>, seen: u64| With { read: at.map(|at| (table.to_string(), at)).into_iter().collect(), children: let_go.read(seen), lets_go: let_go.parents(), ..Default::default() };

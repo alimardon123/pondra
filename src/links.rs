@@ -29,6 +29,14 @@ use std::sync::Arc;
 /// The rows one write takes away from each table and those it puts there (old, new), as the tables keep them (`as_kept`).
 pub(crate) type Own = BTreeMap<String, (Vec<RecordBatch>, Vec<RecordBatch>)>;
 
+/// An enforced key a transaction made, as its COMMIT keeps it. `child` and `link`'s parent are the lake's names now (a hidden one for a
+/// table made here); `to` and `parent` are their names once it is in, `then` both entries as it writes them, child first (`keyed`).
+pub(crate) struct Made { pub child: String, pub to: String, pub parent: String, pub at: Option<usize>, pub link: Constraint, pub then: Option<(Arc<TableMeta>, Arc<TableMeta>)> } // (at: its place in a hidden table's entry, which hasn't got it)
+
+/// The entries a COMMIT is about to write: its renames' puts, the tables it makes, and those it alters. One COMMIT writes each table
+/// once, so a key's two entries are found here, wherever the commit put them.
+pub(crate) struct Entries<'a> { pub moved: &'a mut Vec<(String, Vec<u8>)>, pub defined: &'a mut Vec<(String, Arc<TableMeta>)>, pub altered: &'a mut Vec<(String, Arc<TableMeta>)> }
+
 /// An enforced key that names a parent: its child, and what a look for the parent's values there needs.
 pub(crate) struct Kept {
     child: String,
@@ -69,8 +77,12 @@ async fn entry(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> {
 /// have no record. (The parent's own is last, so a key to itself is looked for after the rest.)
 async fn children(lake: &Lake, parent: &str, p: &Arc<TableMeta>) -> Result<Vec<Kept>> {
     let (of, mut out) = (p.rules()?, vec![]);
+    // (the tables this transaction keeps a key to are children too: their key isn't in the catalog's records before COMMIT)
     let mut names = crate::ddl::linked(lake, parent).await?;
+    names.extend(crate::txn::links_to(parent).into_iter().map(|(t, _)| t));
     names.retain(|n| n != parent);
+    names.sort();
+    names.dedup();
     names.push(parent.to_string());
     for child in names {
         let Some(meta) = (if child == parent { Some(p.clone()) } else { entry(lake, &child).await? }) else { continue }; // (dropped since)
@@ -154,25 +166,29 @@ async fn first(ctx: &SessionContext, sql: &str) -> Result<Option<String>> {
     Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| keys::shown(b.columns(), 0)))
 }
 
+/// What tells a key from every other: its child's name and its id, as a clone keeps its source's ids. A COMMIT that takes a key off
+/// marks it, so the look for it (`again`) doesn't refuse rows for a key that is going.
+pub(crate) fn mark(child: &str, id: &str) -> String { format!("{child}:{id}") }
+
+/// The child's rows (as `meta` keeps them, `table` its rules) that a write takes away or replaces, by what tells them: an append
+/// table's `_row_id`, a keyed one's key. (A new row of a table with a SEQUENCE BY may lose to the one there: that one counts still.)
+fn taken(meta: &TableMeta, table: &Table, old: &[RecordBatch], new: &[RecordBatch]) -> Result<RecordBatch> {
+    let append = meta.key.is_empty();
+    let key = if append { vec![crate::text::ROW_ID.to_string()] } else { meta.sql_key() };
+    let rows = match append || meta.order.is_some() {
+        true => old.to_vec(),
+        false => [old, new].concat(),
+    };
+    columns_of(table, &key, &rows)
+}
+
 impl Kept {
-    /// What tells this key from every other: its id with its child's name, as a clone keeps its source's ids.
-    fn mark(&self) -> String { format!("{}:{}", self.child, self.link.rule.id) }
+    /// What tells this key from every other (`mark`).
+    fn mark(&self) -> String { mark(&self.child, &self.link.rule.id) }
 
     /// Its child's rows `t` that name a value `n` (the parent's names), as `=` compares them; and those values.
     fn same(&self) -> String { self.link.columns.iter().zip(&self.link.keys).map(|(c, k)| format!("t.{} = n.{}", quoted(c), quoted(k))).collect::<Vec<_>>().join(" AND ") }
     fn shows(&self) -> String { self.link.keys.iter().map(|k| format!("n.{}", quoted(k))).collect::<Vec<_>>().join(", ") }
-
-    /// The child's rows in the lake that the same write takes away or replaces, by what tells them: an append table's `_row_id`, a
-    /// keyed one's key. (A new row of a table with a SEQUENCE BY may lose to the one there: that one counts still.)
-    fn taken(&self, old: &[RecordBatch], new: &[RecordBatch]) -> Result<RecordBatch> {
-        let append = self.meta.key.is_empty();
-        let key = if append { vec![crate::text::ROW_ID.to_string()] } else { self.meta.sql_key() };
-        let rows = match append || self.meta.order.is_some() {
-            true => old.to_vec(),
-            false => [old, new].concat(),
-        };
-        columns_of(&self.table, &key, &rows)
-    }
 
     /// A value of `keys` that one of `rows`, the child's, names.
     async fn named_by(&self, lake: &Lake, keys: &RecordBatch, rows: &[RecordBatch]) -> Result<Option<String>> {
@@ -196,7 +212,7 @@ impl Kept {
         };
         let near = near.map(|n| format!(" AND {n}")).unwrap_or_default();
         let taken = match own.get(&self.child) {
-            Some((old, new)) => Some(self.taken(old, new)?).filter(|b| b.num_rows() > 0),
+            Some((old, new)) => Some(taken(&self.meta, &self.table, old, new)?).filter(|b| b.num_rows() > 0),
             None => None,
         };
         let less = taken.as_ref().map(|b| format!(" LEFT ANTI JOIN __pondra_own AS o ON {}", b.schema().fields().iter().map(|f| format!("o.{0} = t.{0}", quoted(f.name()))).collect::<Vec<_>>().join(" AND "))).unwrap_or_default();
@@ -229,12 +245,14 @@ impl Kept {
 
 impl LetGo {
     /// What `own` takes away from the tables that enforced keys name. `gone`: the tables the same write drops, whose keys go with them.
-    pub(crate) async fn of(lake: &Lake, own: Own, gone: &[String]) -> Result<LetGo> {
+    /// `off`: the marks (`mark`) of the keys the same COMMIT takes off, which name nothing once it is in, so they're left out too.
+    /// A parent a transaction keeps a key to is looked at even with no key in its entry yet (`txn::names`).
+    pub(crate) async fn of(lake: &Lake, own: Own, gone: &[String], off: &BTreeSet<String>) -> Result<LetGo> {
         let mut keys = vec![];
         for (name, (old, new)) in own.iter().filter(|(_, (old, _))| !old.is_empty()) {
-            let Some(p) = entry(lake, name).await?.filter(|p| p.kept_for.is_some()) else { continue };
+            let Some(p) = entry(lake, name).await?.filter(|p| p.kept_for.is_some() || crate::txn::names(name)) else { continue };
             let t = p.rules()?;
-            for k in children(lake, name, &p).await?.into_iter().filter(|k| !gone.contains(&k.child)) {
+            for k in children(lake, name, &p).await?.into_iter().filter(|k| !gone.contains(&k.child) && !off.contains(&mark(&k.child, &k.link.rule.id))) {
                 if let Some(values) = let_go(&t, &k.link.keys, old, new)? {
                     keys.push((name.clone(), k, values));
                 }
@@ -281,7 +299,7 @@ impl LetGo {
 /// A statement of an open transaction took rows `old` of table `name` (its entry `stored`) away and put `new` there: refused where
 /// Postgres refuses it, at the statement, so a SAVEPOINT can take that back. COMMIT looks again.
 pub(crate) async fn after(lake: &Lake, name: &str, stored: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
-    let let_go = LetGo::of(lake, [(name.to_string(), as_kept(stored, old, new)?)].into(), &[]).await?;
+    let let_go = LetGo::of(lake, [(name.to_string(), as_kept(stored, old, new)?)].into(), &[], &Default::default()).await?;
     let_go.check(lake, crate::txn::snapshot().unwrap_or_else(|| lake.visible()), &Default::default()).await
 }
 
@@ -301,7 +319,7 @@ pub(crate) async fn looked(lake: &Lake, rows: Vec<(String, Vec<RecordBatch>, Vec
             own.insert(name, as_kept(&m, &old, &new)?);
         }
     }
-    let (let_go, at, mut out) = (LetGo::of(lake, own, &[]).await?, lake.visible(), BTreeMap::new());
+    let (let_go, at, mut out) = (LetGo::of(lake, own, &[], &Default::default()).await?, lake.visible(), BTreeMap::new());
     for (_, k, keys) in &let_go.keys {
         if k.referred(lake, keys, &let_go.own, at).await?.is_none() {
             out.insert(k.mark(), at);
@@ -312,12 +330,14 @@ pub(crate) async fn looked(lake: &Lake, rows: Vec<(String, Vec<RecordBatch>, Vec
 
 /// The rows `own` puts in tables with enforced keys, looked up again in their parents: they were sent back, as one let a key go
 /// since (`Ack::stale`). Refused as the first look refuses a row (23503); else, per table, the commit each parent was read as of.
-pub(crate) async fn again(lake: &Lake, own: &Own) -> Result<BTreeMap<String, BTreeMap<String, u64>>> {
+/// `which` (table, link) says which links to ask: a COMMIT that takes keys off must not refuse a row for one of them, which the
+/// lake's entries still have until it is in (`mark`).
+pub(crate) async fn again(lake: &Lake, own: &Own, which: &(dyn Fn(&str, &Link) -> bool + Sync)) -> Result<BTreeMap<String, BTreeMap<String, u64>>> {
     let mut out = BTreeMap::new();
     for (name, (_, new)) in own {
         let Some(m) = entry(lake, name).await?.filter(|m| holds(m)) else { continue };
         let (t, mut found) = (m.rules()?, Expected::default());
-        for l in t.links.iter().filter(|l| l.enforced) {
+        for l in t.links.iter().filter(|l| l.enforced && which(name.as_str(), l)) {
             let mut asked = crate::rules::links::named(&l.keys, tuples(columns_of(&t, &l.columns, new)?)?.columns().to_vec())?;
             // (a parent row the same write puts in holds its key)
             if let (Some((_, theirs)), Some(p)) = (own.get(&l.parent), entry(lake, &l.parent).await?) {
@@ -369,6 +389,157 @@ pub(crate) async fn files_met(lake: &Lake, name: &str, files: &[DataFile]) -> Re
     Ok(found.parents)
 }
 
+impl Entries<'_> {
+    /// Table `name`'s entry as this COMMIT writes it, changed by `f`: in `moved` (by its key), else in `defined`, else in `altered`;
+    /// else the lake's, which is changed into `altered`. `name` is the table's name after the commit.
+    pub(crate) async fn change(&mut self, lake: &Lake, name: &str, f: impl FnOnce(&mut TableMeta)) -> Result<()> {
+        if let Some((_, bytes)) = self.moved.iter_mut().find(|(k, _)| *k == table_key(name)) {
+            let mut m = serde_json::from_slice::<TableMeta>(bytes.as_slice())?;
+            f(&mut m);
+            *bytes = json(&m);
+            return Ok(());
+        }
+        if let Some((_, m)) = self.defined.iter_mut().chain(self.altered.iter_mut()).find(|(n, _)| n.as_str() == name) {
+            f(Arc::make_mut(m));
+            return Ok(());
+        }
+        let Some(meta) = lake.cat.meta(&table_key(name)).await? else { return Err(coded("40001", format!("relation \"{name}\" was dropped meanwhile"))) };
+        let mut m = (*meta).clone();
+        f(&mut m);
+        self.altered.push((name.to_string(), Arc::new(m)));
+        Ok(())
+    }
+
+    /// The entry `name` has as this COMMIT writes it so far (`change`'s order), else the lake's.
+    pub(crate) async fn get(&self, lake: &Lake, name: &str) -> Result<Arc<TableMeta>> {
+        if let Some((_, bytes)) = self.moved.iter().find(|(k, _)| *k == table_key(name)) {
+            return Ok(Arc::new(serde_json::from_slice::<TableMeta>(bytes.as_slice())?));
+        }
+        if let Some((_, m)) = self.defined.iter().chain(self.altered.iter()).find(|(n, _)| n.as_str() == name) {
+            return Ok(m.clone());
+        }
+        match lake.cat.meta(&table_key(name)).await? {
+            Some(m) => Ok(m),
+            None => Err(coded("40001", format!("relation \"{name}\" was dropped meanwhile"))),
+        }
+    }
+}
+
+/// Puts each key in its child's entry (at its place, `at`, a hidden table's not having it yet) and marks its parent's `kept_for`, in
+/// the entries this COMMIT writes (`e`), with the renames of `renames` followed (`ddl::follow`). Once every key is in, each key's
+/// `then` (child, then parent) is read from `e`: `proved` looks at those, after `moved` and `defined` are given away.
+pub(crate) async fn keyed(lake: &Lake, keys: &mut [Made], renames: &[(&str, &str)], e: &mut Entries<'_>) -> Result<()> {
+    for k in keys.iter() {
+        let (at, link) = (k.at, k.link.clone());
+        e.change(lake, &k.to, |m| {
+            if let Some(at) = at {
+                let n = at.min(m.constraints.len());
+                m.constraints.insert(n, link.clone());
+            }
+            crate::ddl::follow(m, renames);
+        })
+        .await?;
+        e.change(lake, &k.parent, |m| m.kept_for = Some(link.id.clone())).await?;
+    }
+    for k in keys.iter_mut() {
+        k.then = Some((e.get(lake, &k.to).await?, e.get(lake, &k.parent).await?));
+    }
+    Ok(())
+}
+
+/// One side of a key, as a SELECT of `k0, k1, …` (the key's values): the rows of `name` now (`now`, the lake's entry, None for a
+/// table made here) that the commit leaves (`then` says the key's columns `cols`, SQL names in `then`; `own` the rows it takes away
+/// and puts), with `gone` anti-joined on the key. A column `now` hasn't (one the commit added) is NULL with `full`, else no row there
+/// names anything. None: the side has no row that names a value. Its batches (`__pondra_gone_{tag}`, `__pondra_new_{tag}`) are returned to register.
+fn side_of(name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>, cols: &[String], full: bool, own: Option<&(Vec<RecordBatch>, Vec<RecordBatch>)>, tag: &str) -> Result<Option<(String, Vec<(String, RecordBatch)>)>> {
+    let table = then.rules()?;
+    let stored = cols.iter().map(|c| then.stored(c).map(str::to_string).with_context(|| format!("no column {c}"))).collect::<Result<Vec<String>>>()?;
+    let (mut parts, mut batches) = (vec![], vec![]);
+    if let Some(now) = now {
+        let sel: Option<Vec<String>> = stored.iter().enumerate().map(|(i, s)| match now.live().any(|(x, _, _)| x == s.as_str()) {
+            true => Some(format!("t.{} AS k{i}", quoted(now.name_of(s)))),
+            false => full.then(|| format!("NULL AS k{i}")),
+        }).collect();
+        if let Some(sel) = sel {
+            // (the rows the commit takes away, by the key they had: what tells them is `then`'s, as `own` has them)
+            let gone = own.map(|(old, new)| taken(then, &table, old, new)).transpose()?.filter(|b| b.num_rows() > 0);
+            let key = match now.key.is_empty() {
+                true => vec![crate::text::ROW_ID.to_string()],
+                false => now.sql_key(),
+            };
+            let anti = match gone {
+                Some(g) => {
+                    let on = g.schema().fields().iter().zip(&key).map(|(f, k)| format!("o.{} = t.{}", quoted(f.name()), quoted(k))).collect::<Vec<_>>().join(" AND ");
+                    batches.push((format!("__pondra_gone_{tag}"), g));
+                    format!(" LEFT ANTI JOIN __pondra_gone_{tag} AS o ON {on}")
+                }
+                None => String::new(),
+            };
+            parts.push(format!("SELECT {} FROM {} AS t{anti}", sel.join(", "), crate::text::sql_name(name)));
+        }
+    }
+    if let Some((_, new)) = own {
+        let rows = columns_of(&table, cols, new)?;
+        if rows.num_rows() > 0 {
+            let sel = cols.iter().enumerate().map(|(i, c)| format!("{} AS k{i}", quoted(c))).collect::<Vec<_>>().join(", ");
+            parts.push(format!("SELECT {sel} FROM __pondra_new_{tag}"));
+            batches.push((format!("__pondra_new_{tag}"), rows));
+        }
+    }
+    Ok(match parts.is_empty() {
+        true => None,
+        false => Some((parts.join(" UNION ALL "), batches)),
+    })
+}
+
+/// Refused (23503) unless every row that names a parent by one of `keys` has it once this commit is in: the child's rows as of `at` but
+/// those it takes away, and those it puts there (`own`, by the lake's names now), against the parent's the same way. Of an
+/// `unproven` key's child the lake's rows aren't asked, but for a hidden table's.
+pub(crate) async fn proved(lake: &Lake, keys: &[Made], own: &Own, at: u64) -> Result<()> {
+    for k in keys {
+        let (then_c, then_p) = k.then.as_ref().context("a key not yet in its entries")?;
+        let parent_now = &k.link.references.as_ref().context("a key names no parent")?.0;
+        let table_c = then_c.rules()?;
+        let Some(link) = table_c.links.iter().find(|l| l.rule.id == k.link.id) else { continue }; // (dropped since)
+        let now_c = match k.link.held.unproven && !crate::sys::hidden(&k.child) {
+            true => None,
+            false => lake.cat.meta(&table_key(&k.child)).await?,
+        };
+        let now_p = lake.cat.meta(&table_key(parent_now)).await?;
+        let Some((child_sql, mut batches)) = side_of(&k.child, now_c.as_deref(), then_c, &link.columns, link.full, own.get(k.child.as_str()), "c")? else { continue };
+        let (parent_sql, parent_batches) = match side_of(parent_now, now_p.as_deref(), then_p, &link.keys, link.full, own.get(parent_now.as_str()), "p")? {
+            Some(side) => side,
+            None => (format!("SELECT * FROM ({child_sql}) AS x WHERE false"), vec![]), // (a parent with no row names nothing)
+        };
+        batches.extend(parent_batches);
+        let n = link.columns.len();
+        let on = (0..n).map(|i| format!("p.k{i} = c.k{i}")).collect::<Vec<_>>().join(" AND ");
+        let some = (0..n).map(|i| format!("c.k{i} IS NOT NULL")).collect::<Vec<_>>().join(match link.full { true => " OR ", false => " AND " });
+        let cols = (0..n).map(|i| format!("c.k{i}")).collect::<Vec<_>>().join(", ");
+        let sql = format!("SELECT {cols} FROM ({child_sql}) AS c LEFT ANTI JOIN ({parent_sql}) AS p ON {on} WHERE {some} LIMIT 1");
+        let ctx = crate::query::for_printed(crate::constraints::every_row(lake, &sql, at).await?);
+        for (name, b) in batches {
+            ctx.register_batch(&name, b)?;
+        }
+        let found = crate::engine::sql(&ctx, &sql).await?.collect().await?;
+        if let Some(b) = found.iter().find(|b| b.num_rows() > 0) {
+            // (a row with a NULL among its key's values is a MATCH FULL breach, which no parent can fix)
+            return Err(match b.columns().iter().any(|c| !c.is_valid(0)) {
+                true => crate::rules::links::half_null(&k.to, link),
+                false => crate::rules::links::not_present(&k.to, link, &keys::shown(b.columns(), 0)),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The tables the keys stand on, by their names now, and each one's deleted rows table (`sys::deleted`): what the COMMIT's flush says
+/// it read whole (`Flush::children`), so a write to any of them that came meanwhile is sent back (`Ack::behind`).
+pub(crate) fn sides(keys: &[Made]) -> Vec<String> {
+    let names: BTreeSet<String> = keys.iter().flat_map(|k| [Some(k.child.clone()), k.link.references.as_ref().map(|(p, _)| p.clone())]).flatten().flat_map(|n| [crate::sys::deleted(&n), n]).collect();
+    names.into_iter().collect()
+}
+
 /// Does `stmt` make an enforced FOREIGN KEY: a CREATE TABLE that says one, or an ALTER TABLE that adds one?
 pub(crate) fn enforces(stmt: &Stmt) -> bool {
     match stmt {
@@ -378,6 +549,7 @@ pub(crate) fn enforces(stmt: &Stmt) -> bool {
             while let Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } = d { d = &**then; } // (IF EXISTS wraps it)
             match d {
                 Ddl::Constraint { change: crate::constraints::Change::Add(k, _), .. } => k.kind == Kind::ForeignKey && k.enforced,
+                Ddl::Constraint { change: crate::constraints::Change::Alter { enforced: Some(true), .. }, .. } => true,
                 Ddl::Object(crate::objects::Op::OrAlterTable { sql, .. }) => crate::write::parse(sql).is_some_and(|made| enforces(&made)),
                 _ => false,
             }
@@ -592,6 +764,31 @@ mod tests {
         let (old_out, new_out) = as_kept(&m, &[old], &[marked])?;
         assert_eq!(old_out.iter().map(|b| b.num_rows()).sum::<usize>(), 1, "the old row goes back");
         assert_eq!(new_out.iter().map(|b| b.num_rows()).sum::<usize>(), 0, "the marked row lands nowhere");
+        Ok(())
+    }
+
+    /// `Entries::change` finds a table where this COMMIT put it (`moved`, `defined`, `altered`), and else reads the lake's entry and puts
+    /// the change in `altered`, once: a COMMIT's writes of one table are never split across two of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn entries_change_finds_a_table_where_the_commit_put_it() -> Result<()> {
+        let lake = Lake::open(&format!("memory://links-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        lake.cat.commit(vec![(table_key("lake"), json(&*table(&["id"], &["id"])))], &[]).await?;
+        let mut moved = vec![(table_key("m"), json(&*table(&["a"], &[])))];
+        let mut defined = vec![("d".to_string(), table(&["b"], &[]))];
+        let mut altered = vec![];
+        {
+            let mut e = Entries { moved: &mut moved, defined: &mut defined, altered: &mut altered };
+            e.change(&lake, "m", |m| m.order = Some("m1".into())).await?;
+            assert_eq!(e.get(&lake, "m").await?.order.as_deref(), Some("m1"), "found in moved");
+            e.change(&lake, "d", |m| m.order = Some("d1".into())).await?;
+            assert_eq!(e.get(&lake, "d").await?.order.as_deref(), Some("d1"), "found in defined");
+            e.change(&lake, "lake", |m| m.order = Some("l1".into())).await?;
+            assert_eq!(e.get(&lake, "lake").await?.order.as_deref(), Some("l1"), "read from the lake and put in altered");
+            e.change(&lake, "lake", |m| m.order = Some("l2".into())).await?;
+            assert_eq!(e.get(&lake, "lake").await?.order.as_deref(), Some("l2"), "found in altered");
+        }
+        assert_eq!((moved.len(), defined.len(), altered.len()), (1, 1, 1), "no table is put twice");
+        assert_eq!(defined[0].1.order.as_deref(), Some("d1"));
         Ok(())
     }
 

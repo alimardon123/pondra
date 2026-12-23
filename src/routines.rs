@@ -1720,7 +1720,7 @@ pub fn several(sql: &str) -> bool {
         return false;
     }
     match crate::parsed::once(sql).as_deref() {
-        Ok([Statement::AlterTable(a)]) => a.operations.len() > 1 || a.if_exists,
+        Ok([Statement::AlterTable(a)]) => a.operations.len() > 1 || a.if_exists || a.operations.iter().any(adds_reference),
         Ok([Statement::Drop { cascade, .. }]) => *cascade,
         Ok([Statement::DropFunction(f)]) => f.drop_behavior == Some(ast::DropBehavior::Cascade),
         Ok([Statement::DropProcedure { drop_behavior, .. }]) => *drop_behavior == Some(ast::DropBehavior::Cascade),
@@ -1728,15 +1728,40 @@ pub fn several(sql: &str) -> bool {
     }
 }
 
-/// `ALTER TABLE t a1, a2, …` as one statement per action, when there is more than one.
+/// `ADD [COLUMN] c … REFERENCES p`: the column names a key the statement also makes (`split_reference`).
+fn adds_reference(op: &ast::AlterTableOperation) -> bool {
+    matches!(op, ast::AlterTableOperation::AddColumn { if_not_exists: false, column_def, .. }
+        if column_def.options.iter().any(|o| matches!(o.option, ast::ColumnOption::ForeignKey(_))))
+}
+
+/// `ADD c … REFERENCES p` as two operations: the column without its key, then the key on that column, named by the column's own
+/// `CONSTRAINT n` (Postgres reads a column's REFERENCES as a table constraint on that one column). Two steps that `kept_whole`
+/// makes one commit, so a refused key leaves no column. Any other operation is itself, and so is `IF NOT EXISTS`.
+fn split_reference(op: ast::AlterTableOperation) -> Vec<ast::AlterTableOperation> {
+    if !adds_reference(&op) {
+        return vec![op];
+    }
+    let ast::AlterTableOperation::AddColumn { column_def, .. } = &op else { return vec![op] };
+    let Some(at) = column_def.options.iter().position(|o| matches!(o.option, ast::ColumnOption::ForeignKey(_))) else { return vec![op] };
+    let ast::ColumnOption::ForeignKey(f) = column_def.options[at].option.clone() else { return vec![op] };
+    let name = f.name.clone().or(column_def.options[at].name.clone());
+    let key = ast::ForeignKeyConstraint { name, columns: vec![column_def.name.clone()], ..f };
+    let mut column = op.clone();
+    if let ast::AlterTableOperation::AddColumn { column_def, .. } = &mut column {
+        column_def.options.remove(at);
+    }
+    vec![column, ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::ForeignKey(key), not_valid: false }]
+}
+
+/// `ALTER TABLE t a1, a2, …` as one statement per action, when there is more than one (or one that adds a column's reference).
 fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
     let Ok(mut stmts) = crate::parsed::once(sql) else { return None };
     let [Statement::AlterTable(a)] = &mut stmts[..] else { return None };
-    if a.operations.len() < 2 {
+    if a.operations.len() < 2 && !a.operations.iter().any(adds_reference) {
         return None;
     }
     let ops = std::mem::take(&mut a.operations);
-    Some(ops.into_iter().map(|op| {
+    Some(ops.into_iter().flat_map(split_reference).map(|op| {
         let mut one = a.clone();
         one.operations = vec![op];
         (crate::text::sql(&Statement::AlterTable(one)), None) // (`sql`: a default of `- -3` would otherwise read back as a comment)
@@ -1780,8 +1805,11 @@ async fn cascade_steps(lake: &Lake, sql: &str, again: bool) -> Result<Option<Vec
         let readers = match function {
             true => crate::ddl::callers(lake, &local).await?,
             false => {
+                // (a key this transaction took off is in the catalog still: the CASCADE must not drop it a second time, 42704)
+                let gone = crate::txn::unlinked(&local);
                 let mut readers = crate::ddl::refusing_readers(lake, &local).await?;
-                readers.extend(crate::txn::links_to(&local).iter().map(|(child, link)| crate::ddl::link_label(link, child))); // (its transaction's own, which the catalog hasn't)
+                readers.retain(|r| !gone.contains(r));
+                readers.extend(crate::txn::links_to(&local).iter().map(|(child, link)| crate::ddl::link_label(link, child)).filter(|r| !gone.contains(r))); // (its transaction's own, which the catalog hasn't)
                 readers
             }
         };

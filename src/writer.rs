@@ -468,7 +468,7 @@ async fn looked_again(app: &App, table: &str, src: &Src, rows: &Shaped, placed: 
             return said;
         }
         let own: crate::links::Own = [(table.to_string(), crate::links::as_kept(&m, &[], std::slice::from_ref(rows.rows()))?)].into();
-        let parents = Box::pin(crate::links::again(&app.lake, &own)).await?.remove(table).unwrap_or_default();
+        let parents = Box::pin(crate::links::again(&app.lake, &own, &|_, _| true)).await?.remove(table).unwrap_or_default();
         let again = rows.into_owned().read_at(parents);
         said = crate::log::placed_as(placed.clone(), app.log()?.append_shaped(table.to_string(), src.clone(), again.clone())).await;
         rows = std::borrow::Cow::Owned(again);
