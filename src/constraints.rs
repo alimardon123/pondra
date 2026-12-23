@@ -165,7 +165,7 @@ pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch
     let Some(now) = read_as(lake, table, meta).await? else { return Ok(None) };
     let Some(lake_cols) = lake_names(&now, meta, &names)? else { return Ok(None) };
     let found = holders(lake, table, &meta.typed_rows(keys.clone())?, lake.visible(), "", " LIMIT 1", &lake_cols).await?;
-    Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)))
+    Ok(found.first().map(|i| shown(keys.columns(), *i)))
 }
 
 /// The entry a query reads `table` by here, when it is the table `stored` is: a session's transaction's own at its statement, the lake's
@@ -251,13 +251,10 @@ pub async fn held_of(lake: &Lake, table: &str, rows: &RecordBatch, on: &[String]
     }
     let keys = typed_keys(lake, table, RecordBatch::try_from_iter(columns)?).await?;
     let near = own.then(|| crate::change::narrowed(&keys, on, "t")).flatten().map(|near| format!(" AND {near}")).unwrap_or_default();
-    let found = holders(lake, table, &keys, upto, &near, "", on).await?;
-    let found = match found.first() {
-        Some(f) => datafusion::arrow::compute::concat_batches(&f.schema(), &found)?,
-        None => return Ok(datafusion::arrow::array::BooleanArray::from(vec![false; keys.num_rows()])),
-    };
-    // (the join's rows hold no NULL: `=` matches none)
-    Ok(datafusion::arrow::compute::not(&absent(&keys, &found, on)?)?)
+    // (a row with a NULL is held by none: `=` matches none)
+    let mut held = vec![false; keys.num_rows()];
+    holders(lake, table, &keys, upto, &near, "", on).await?.into_iter().for_each(|i| held[i] = true);
+    Ok(datafusion::arrow::array::BooleanArray::from(held))
 }
 
 /// The session a check reads `sql` in, as of commit `at`: every row, granted or not, the node's own scope (a key's or a
@@ -320,18 +317,22 @@ pub async fn violations(lake: &Lake, object: &str, c: &Constraint, at: u64) -> R
     }
 }
 
-/// The rows of `table` as of `upto` that hold one of `keys` (columns as SQL names them, one row per key, marked as the table
-/// holds them: `typed_keys`), in one query, the keys as a table of their own, so the files' key ranges prune; `near` is more
-/// for its ON to ask, `limit` ends it. The leader's check: every row, granted or not.
-async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, near: &str, limit: &str, lake_cols: &[String]) -> Result<Vec<RecordBatch>> {
-    let names: Vec<String> = keys.schema().fields().iter().map(|f| f.name().clone()).collect();
-    // (`lake_cols`: the names the lake's table has each key column under, in `keys`' order; the output keeps `keys`' names)
-    let cols = names.iter().zip(lake_cols).map(|(c, l)| column_as(l, c)).collect::<Vec<_>>().join(", ");
-    let on = names.iter().zip(lake_cols).map(|(c, l)| format!("t.{} = n.{}", quoted(l), quoted(c))).collect::<Vec<_>>().join(" AND ");
-    let sql = format!("SELECT {cols} FROM {} AS t JOIN __pondra_keys AS n ON {on}{near}{limit}", crate::write::sql_name(table));
+/// Which of `keys` (columns as SQL names them, one row per key, marked as the table holds them: `typed_keys`) a row of `table` holds as
+/// of `upto`, by their places, in no order, one for each row that does. One query, the keys as a table of their own, so the files'
+/// key ranges prune; `lake_cols` are the names `t` has `keys`' columns under, in their order, `near` is more for its ON to ask, `limit`
+/// ends it. The leader's check: every row, granted or not.
+async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, near: &str, limit: &str, lake_cols: &[String]) -> Result<Vec<usize>> {
+    use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array};
+    use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+    const AT: &str = "__pondra_at"; // (a key's place, so no key's value is read back and looked for again)
+    let on = keys.schema().fields().iter().zip(lake_cols).map(|(f, l)| format!("t.{} = n.{}", quoted(l), quoted(f.name()))).collect::<Vec<_>>().join(" AND ");
+    let sql = format!("SELECT n.{AT} FROM {} AS t JOIN __pondra_keys AS n ON {on}{near}{limit}", crate::write::sql_name(table));
     let ctx = crate::query::for_printed(every_row(lake, &sql, upto).await?); // (`near`'s texts, as `text::literal` writes them)
-    ctx.register_batch("__pondra_keys", keys.clone())?;
-    Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?)
+    let fields: Vec<_> = keys.schema().fields().iter().cloned().chain([Arc::new(Field::new(AT, DataType::Int64, false))]).collect();
+    let at = Arc::new(Int64Array::from_iter_values(0..keys.num_rows() as i64)) as ArrayRef;
+    ctx.register_batch("__pondra_keys", RecordBatch::try_new(Arc::new(Schema::new(fields)), keys.columns().iter().cloned().chain([at]).collect())?)?;
+    let found = crate::engine::sql(&ctx, &sql).await?.collect().await?;
+    Ok(found.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().iter().map(|i| *i as usize)).collect())
 }
 
 /// The types `serve::lookup_versioned` turns a key's text back into.
