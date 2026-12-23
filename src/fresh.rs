@@ -4,10 +4,10 @@
 //! rows keeps its physical plan, and each flush puts its rows in it (invariant 200).
 use crate::store::Lake;
 use anyhow::Result;
-use datafusion::arrow::{datatypes::{Fields, SchemaRef}, record_batch::RecordBatch};
+use datafusion::arrow::{array::ArrayRef, datatypes::{Fields, Schema, SchemaRef}, record_batch::{RecordBatch, RecordBatchOptions}};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::datasource::{MemTable, TableType};
+use datafusion::datasource::{memory::MemorySourceConfig, TableType};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, LogicalPlan, Volatility};
 use datafusion::physical_plan::{execution_plan::*, memory::MemoryStream, ExecutionPlan, Partitioning, PlanProperties, PhysicalExpr};
@@ -52,7 +52,8 @@ impl Charged for Plans {
 /// plan first (a row-by-row view carries its ids through it; `kind` names what it does). Another
 /// table it reads, or a function that may answer otherwise next time (`now()`), plans it afresh.
 pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], sql: &str, kind: &str, prepare: impl FnOnce(LogicalPlan) -> Result<LogicalPlan>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let rows = rows.iter().map(|b| crate::query::conform(b, &s)).collect::<Result<Vec<_>>>()?;
+    // (the rows are converted only in the columns the plan reads: a value that can't be read in a column nobody reads goes
+    // unseen. The rows passed their table's rules before (`rules::fit`), so a query that does read it refuses it, as the table would)
     let parts = if rows.iter().map(|b| b.num_rows()).sum::<usize>() < 1 << 17 { 1 } else { lake.partitions() }; // (a flush's rows: one; a view's filling: every core)
     let functions = lake.cat.scan_raw("f/", "f0").await?; // (a function replaced is planned again)
     let (plans, key) = (lake.state::<Plans>()?, (format!("{kind}\0{sql}\0{parts}\0{:x}", fingerprint(&functions)), s.fields().clone()));
@@ -60,7 +61,7 @@ pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], 
     // rows among it: a run that finds none plans afresh. Taken out here, not cloned: the lock is not held while it runs)
     let taken = plans.0.lock().unwrap().get_mut(&key).and_then(Vec::pop);
     if let Some((plan, task, bytes)) = taken {
-        let renewed = renew(&plan, &rows)?;
+        let renewed = renew(&plan, rows)?;
         let schema = renewed.schema();
         let out = datafusion::physical_plan::collect(renewed, task.clone()).await?;
         keep(&plans, key, (plan, task, bytes)); // (the plan taken out, not the copy that ran: that one holds these rows; a run that failed keeps none)
@@ -75,9 +76,9 @@ pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], 
             let state = ctx.state_ref();
             let mut state = state.write();
             state.config_mut().options_mut().execution.target_partitions = parts;
-            Arc::new(Fresh { schema: s.clone(), rows: rows.clone() })
+            Arc::new(Fresh { schema: s.clone(), rows: rows.to_vec() })
         }
-        false => Arc::new(MemTable::try_new(s.clone(), vec![rows])?),
+        false => Arc::new(New { schema: s.clone(), rows: rows.to_vec(), read: Mutex::new(BTreeMap::new()) }),
     };
     ctx.register_table(crate::query::table_ref(source), table)?;
     let plan = prepare(crate::engine::sql(&ctx, sql).await?.into_unoptimized_plan())?;
@@ -186,13 +187,63 @@ impl TableProvider for Fresh {
         let all: Vec<usize> = (0..self.schema.fields().len()).collect();
         let projected = Arc::new(self.schema.project(projection.unwrap_or(&all))?);
         let props = PlanProperties::new(datafusion::physical_expr::EquivalenceProperties::new(projected), Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded);
-        Ok(Arc::new(FreshExec { projection: projection.cloned(), rows: self.rows.clone(), props: Arc::new(props) }))
+        Ok(Arc::new(FreshExec { rows: self.rows.clone(), props: Arc::new(props) }))
     }
 }
 
+/// The new rows, as a `MemTable` of them would read (the same plan, exact statistics), for a query that joins them with a
+/// table of the lake: that plan is not kept, so its statistics may be the rows' own. Each column a query reads is converted
+/// once, and its arrays kept in `read` by the column's place in the schema: a query that reads the rows twice (a self join)
+/// reads the same arrays, which `reuse.rs` tells two alike scans by.
+#[derive(Debug)]
+struct New {
+    schema: SchemaRef,
+    rows: Vec<RecordBatch>,
+    read: Mutex<BTreeMap<usize, Vec<ArrayRef>>>,
+}
+
+#[async_trait::async_trait]
+impl TableProvider for New {
+    fn schema(&self) -> SchemaRef { self.schema.clone() }
+    fn table_type(&self) -> TableType { TableType::Base }
+    async fn scan(&self, _: &dyn Session, projection: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        let all: Vec<usize> = (0..self.schema.fields().len()).collect();
+        let cols = projection.unwrap_or(&all);
+        let projected = Arc::new(self.schema.project(cols)?);
+        let arrays = { // (the lock is not held past this block: it is taken for the converting only)
+            let mut read = self.read.lock().unwrap();
+            cols.iter().map(|&i| match read.get(&i) {
+                Some(done) => Ok(done.clone()),
+                None => {
+                    let done = self.convert(i).map_err(external)?;
+                    read.insert(i, done.clone());
+                    Ok(done)
+                }
+            }).collect::<datafusion::error::Result<Vec<_>>>()?
+        };
+        let batches = self.rows.iter().enumerate().map(|(j, b)| {
+            let columns = arrays.iter().map(|column| column[j].clone()).collect();
+            // (onto no columns the count of the rows is kept, as `count(*)` reads it)
+            Ok(RecordBatch::try_new_with_options(projected.clone(), columns, &RecordBatchOptions::new().with_row_count(Some(b.num_rows())))?)
+        }).collect::<datafusion::error::Result<Vec<_>>>()?;
+        let exec: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(&[batches], projected, None)?;
+        Ok(exec)
+    }
+}
+
+impl New {
+    /// Column `i` of each batch, as the table's type for it (`query::conform`, one column at a time).
+    fn convert(&self, i: usize) -> Result<Vec<ArrayRef>> {
+        let one: SchemaRef = Arc::new(Schema::new(vec![self.schema.field(i).clone()]));
+        self.rows.iter().map(|b| Ok(crate::query::conform(b, &one)?.column(0).clone())).collect()
+    }
+}
+
+/// A conversion's error as a query's: the plan's stream or scan fails with it.
+fn external(e: anyhow::Error) -> datafusion::error::DataFusionError { datafusion::error::DataFusionError::External(e.into()) }
+
 #[derive(Debug, Clone)]
 struct FreshExec {
-    projection: Option<Vec<usize>>,
     rows: Vec<RecordBatch>,
     props: Arc<PlanProperties>,
 }
@@ -208,8 +259,10 @@ impl ExecutionPlan for FreshExec {
     fn apply_expressions(&self, _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> { Ok(TreeNodeRecursion::Continue) }
     fn with_new_children(self: Arc<Self>, _: Vec<Arc<dyn ExecutionPlan>>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> { Ok(self) }
     fn execute(&self, _: usize, _: Arc<TaskContext>) -> datafusion::error::Result<SendableRecordBatchStream> {
-        // The stream projects each row, so it takes the projected schema (the plan's own), not the table's whole one.
-        Ok(Box::pin(MemoryStream::try_new(self.rows.clone(), self.schema(), self.projection.clone())?))
+        // Each row is converted to the columns the plan reads (its own schema), never the others.
+        let schema = self.schema();
+        let rows = self.rows.iter().map(|b| crate::query::conform(b, &schema).map_err(external)).collect::<datafusion::error::Result<Vec<_>>>()?;
+        Ok(Box::pin(MemoryStream::try_new(rows, schema, None)?))
     }
 }
 
@@ -269,6 +322,51 @@ mod tests {
         let plans = lake.state::<Plans>()?;
         let kept = plans.0.lock().unwrap().iter().flat_map(|(_, p)| p.iter().map(|(plan, _, _)| datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string())).collect::<Vec<_>>();
         assert!(kept.iter().any(|p| p.contains("KeysExec")), "the kept plan has the join's keys filter the grouped rows: {kept:?}");
+        lake.cat.close().await?;
+        drop(lake);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The `run` of `sql` over `rows` (table `t`), its first column's values.
+    async fn answer(lake: &Lake, s: &SchemaRef, rows: &[RecordBatch], sql: &str) -> Result<Vec<i64>> {
+        let (_, out) = run(lake, "t", s.clone(), rows, sql, "", Ok).await?;
+        Ok(out.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect())
+    }
+
+    /// A query converts only the columns its plan reads of the new rows: `v` holds text that can't be read as the table's BIGINT,
+    /// so a query that reads `v` is refused, and one that doesn't answers, `count(*)` counting the rows alone or joined with a
+    /// table of the lake. A kept plan answers its second run's rows; a self join of the new rows counts its pairs, alone and
+    /// beside the lake's table (two scans of the same rows).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_query_converts_only_the_columns_it_reads() -> Result<()> {
+        use crate::store::{json, table_key, TableMeta};
+        use datafusion::arrow::array::StringArray;
+        let dir = std::env::temp_dir().join(format!("pondra-fresh-columns-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "o", r#"{"columns": [["id", "Int64"]]}"#).await?;
+        let ctx = lake.session();
+        let files = crate::write::write_rows(&lake, &ctx, "o", ctx.sql("SELECT CAST(1 AS BIGINT) AS id UNION ALL SELECT CAST(2 AS BIGINT)").await?, None).await?.files;
+        let mut meta = lake.cat.get::<TableMeta>(&table_key("o")).await?.unwrap();
+        meta.files.extend(files);
+        lake.cat.commit(vec![(table_key("o"), json(&meta))], &[]).await?;
+        let s: SchemaRef = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("v", DataType::Int64, true)]));
+        let text = |ids: Vec<i64>| -> Result<Vec<RecordBatch>> {
+            let v: Vec<String> = ids.iter().map(|i| format!("x{i}")).collect();
+            let t = Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("v", DataType::Utf8, true)]);
+            Ok(vec![RecordBatch::try_new(Arc::new(t), vec![Arc::new(Int64Array::from(ids)), Arc::new(StringArray::from(v))])?])
+        };
+        let rows = text(vec![1, 2, 3])?;
+        assert_eq!(answer(&lake, &s, &rows, "SELECT count(*) AS n FROM t").await?, vec![3], "count(*) counts the rows");
+        assert_eq!(answer(&lake, &s, &rows, "SELECT sum(id) AS n FROM t").await?, vec![6], "a column the plan reads is read");
+        assert!(answer(&lake, &s, &rows, "SELECT sum(v) AS n FROM t").await.is_err(), "a text column the plan reads is refused");
+        assert_eq!(answer(&lake, &s, &rows, "SELECT count(*) AS n FROM t JOIN o ON t.id = o.id").await?, vec![2], "joined with the lake's table");
+        assert_eq!(answer(&lake, &s, &rows, "SELECT count(*) AS n FROM t, o").await?, vec![6], "a join's count(*) counts its rows too");
+        assert!(answer(&lake, &s, &rows, "SELECT sum(t.v) AS n FROM t JOIN o ON t.id = o.id").await.is_err(), "refused in a join too");
+        assert_eq!(answer(&lake, &s, &text(vec![1, 2, 3, 4, 5])?, "SELECT count(*) AS n FROM t").await?, vec![5], "a kept plan answers the second run's rows");
+        let pairs = text(vec![1, 1, 2])?;
+        assert_eq!(answer(&lake, &s, &pairs, "SELECT count(*) AS n FROM t a JOIN t b ON a.id = b.id").await?, vec![5], "a self join's pairs");
+        assert_eq!(answer(&lake, &s, &pairs, "SELECT count(*) AS n FROM t a JOIN t b ON a.id = b.id, o").await?, vec![10], "a self join beside the lake's table");
         lake.cat.close().await?;
         drop(lake);
         let _ = std::fs::remove_dir_all(&dir);

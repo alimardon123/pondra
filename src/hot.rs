@@ -183,6 +183,103 @@ impl Held {
 
     /// The i-th batch of the columns `projection` names (indexes into `columns`), as they are held.
     fn batch(&self, projection: &[usize], i: usize) -> Unread { Unread { cells: projection.iter().map(|&c| self.columns[c].cell(i)).collect(), rows: self.rows[i] } }
+
+    /// Held columns `columns` (one per field of `fields`, in its order), with each one's ranges by its field's name.
+    fn new(fields: &[FieldRef], rows: Arc<Vec<usize>>, columns: Vec<Arc<Column>>) -> Held {
+        let ranges = fields.iter().zip(&columns).filter_map(|(f, c)| Some((f.name().clone(), c.ranges.clone()?))).collect();
+        Held { columns, rows, ranges: Arc::new(ranges) }
+    }
+}
+
+/// Rows of a table's log read by column (`query::Tail`), held as a file's are: narrow, in batches of `BATCH`, with each
+/// column's least and greatest value, which the planner asks for.
+#[derive(Clone)]
+pub struct Piece {
+    held: Held,
+    schema: SchemaRef,
+    ends: Arc<HashMap<String, (ScalarValue, ScalarValue)>>, // each measured column's least and greatest value (`ends_of`)
+}
+
+impl Piece {
+    /// The rows of `rows` (all of `schema`'s columns, in its order) held as a file's are. None is an error: a piece is
+    /// never empty of what it was made of.
+    pub fn of(schema: &SchemaRef, rows: &[RecordBatch]) -> Result<Piece> {
+        let fields = schema.fields();
+        if fields.is_empty() {
+            let total: usize = rows.iter().map(|b| b.num_rows()).sum();
+            return Ok(Piece { held: Held::rows_only(total as u64), schema: schema.clone(), ends: Default::default() });
+        }
+        let columns: Vec<Vec<ArrayRef>> = (0..fields.len()).map(|c| rows.iter().map(|b| b.column(c).clone()).collect()).collect();
+        let (lens, columns) = made(fields, columns).context("a log's rows, held by column, cut into batches")?;
+        let ends = ends_of(fields, &columns);
+        let held = Held::new(fields, Arc::new(lens), columns.into_iter().map(Arc::new).collect());
+        Ok(Piece { held, schema: schema.clone(), ends: Arc::new(ends) })
+    }
+
+    /// Its rows (a test's: `query::kept_forms`).
+    #[cfg(test)]
+    pub fn rows(&self) -> usize { self.held.rows.iter().sum() }
+
+    /// Its columns' memory (`Column::bytes`).
+    pub fn bytes(&self) -> usize { self.held.columns.iter().map(|c| c.bytes()).sum() }
+
+    /// Its columns `schema` names, in its order (the same arrays, not copies), with its rows as they are. A scan of no
+    /// columns reads its rows alone.
+    fn read(&self, schema: &SchemaRef) -> Result<Held> {
+        let mut columns = Vec::with_capacity(schema.fields().len());
+        for f in schema.fields() {
+            let i = self.schema.index_of(f.name())?;
+            anyhow::ensure!(self.schema.field(i).data_type() == f.data_type(), "a log's column {} is read as another type", f.name());
+            columns.push(self.held.columns[i].clone());
+        }
+        Ok(Held::new(schema.fields(), self.held.rows.clone(), columns))
+    }
+}
+
+/// Each measured column's least and greatest value over `columns`' batches, from their own ranges: a column that is NULL
+/// throughout has none, and a batch of NULLs adds nothing.
+fn ends_of(fields: &[FieldRef], columns: &[Column]) -> HashMap<String, (ScalarValue, ScalarValue)> {
+    fields
+        .iter()
+        .zip(columns)
+        .filter(|(f, _)| measured(f.data_type()))
+        .filter_map(|(f, c)| {
+            let r = c.ranges.as_ref()?;
+            let (mut lo, mut hi) = (None::<ScalarValue>, None::<ScalarValue>);
+            for k in 0..r[0].len() {
+                let (least, most) = (ScalarValue::try_from_array(&r[0], k).ok()?, ScalarValue::try_from_array(&r[1], k).ok()?);
+                if least.is_null() || most.is_null() {
+                    continue;
+                }
+                lo = Some(match lo { Some(x) if x <= least => x, _ => least });
+                hi = Some(match hi { Some(x) if x >= most => x, _ => most });
+            }
+            Some((f.name().clone(), (lo?, hi?)))
+        })
+        .collect()
+}
+
+/// The planner's ranges of a table's files (`known`) widened by its log pieces (`Piece`): a column's range is the union of
+/// the files' and the pieces'. With files but no range known of them, none (nothing is claimed); without files, the pieces'
+/// own. `distinct` stays as it was. `log_rows.rs` says why the ranges matter.
+pub fn widened(known: &Arc<HashMap<String, Known>>, log: &[Piece], files: bool) -> Arc<HashMap<String, Known>> {
+    if log.is_empty() {
+        return known.clone();
+    }
+    let union = |a: (ScalarValue, ScalarValue), b: &(ScalarValue, ScalarValue)| (if a.0 <= b.0 { a.0 } else { b.0.clone() }, if a.1 >= b.1 { a.1 } else { b.1.clone() });
+    let names: std::collections::BTreeSet<&String> = known.keys().chain(log.iter().flat_map(|p| p.ends.keys())).collect();
+    let out = names
+        .into_iter()
+        .map(|name| {
+            let pieces = log.iter().filter_map(|p| p.ends.get(name));
+            let range = match files {
+                true => known.get(name).and_then(|k| k.range.clone()).and_then(|r| pieces.fold(Some(r), |acc, e| Some(union(acc?, e)))),
+                false => pieces.fold(None, |acc: Option<(ScalarValue, ScalarValue)>, e| Some(acc.map_or_else(|| e.clone(), |a| union(a, e)))),
+            };
+            (name.clone(), Known { range, distinct: known.get(name).and_then(|k| k.distinct) })
+        })
+        .collect();
+    Arc::new(out)
 }
 
 /// The decoded columns give memory back first when the node needs it (`Lake::caches`): a column is decoded again when it is read.
@@ -311,7 +408,7 @@ impl Hot {
         let mut s = self.state.lock().unwrap();
         let rows = s.rows.get(file)?.clone();
         let now = Instant::now();
-        let (mut columns, mut ranges) = (vec![], HashMap::new());
+        let mut columns = vec![];
         for f in schema.fields() {
             let c = s.cols.get_mut(&(file.to_string(), f.name().clone()))?;
             if c.column.of != *f.data_type() || (!f.is_nullable() && c.column.arrays.iter().any(|a| a.null_count() > 0)) {
@@ -319,11 +416,8 @@ impl Hot {
             }
             c.read = now;
             columns.push(c.column.clone());
-            if let Some(r) = &c.column.ranges {
-                ranges.insert(f.name().clone(), r.clone());
-            }
         }
-        Some(Held { columns, rows, ranges: Arc::new(ranges) })
+        Some(Held::new(schema.fields(), rows, columns))
     }
 
     /// Decode `file`'s columns among `fields` that aren't here yet, in the background, if they
@@ -900,6 +994,7 @@ pub struct HotFiles {
     pub meta: TableMeta, // (what reading a file takes of its table: its columns, their names, the key)
     pub known: Arc<HashMap<String, Known>>, // (what the planner knows of the table's columns: `Known`)
     pub cuts: Option<Arc<crate::scan::Ranges>>, // (a spread query's share of some files, by byte ranges of each: `spmd::deal`; else its session's)
+    pub log: Vec<Piece>, // the rows its log holds by column, read beside the files
 }
 
 impl std::fmt::Debug for HotFiles {
@@ -934,7 +1029,8 @@ impl TableProvider for HotFiles {
                 kept
             }
         };
-        let (mut held, mut cold) = (vec![], vec![]);
+        let mut held: Vec<Held> = self.log.iter().map(|p| p.read(&schema)).collect::<Result<_>>().map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
+        let mut cold = vec![];
         let hot = of(&self.lake); // (once a scan, not once a file)
         // (a share of files by byte ranges: this scan's, or its session's, given to the reader of its files, `query::Pruned`)
         let cuts = self.cuts.clone().or_else(|| state.config().get_extension::<crate::scan::Ranges>());
@@ -1001,7 +1097,8 @@ impl TableProvider for HotFiles {
             hot.load(self.lake.clone(), f.clone(), schema.fields().to_vec(), deletes, gate.clone(), cut(f).cloned(), room); // (in the background: the next read has the file)
         }
         if !held.is_empty() {
-            let source = HotSource::new(schema.clone(), held, state.config().target_partitions().max(1), self.known.clone(), self.lake.node.metrics.clone());
+            let known = widened(&self.known, &self.log, !self.files.is_empty());
+            let source = HotSource::new(schema.clone(), held, state.config().target_partitions().max(1), known, self.lake.node.metrics.clone());
             if !source.parts.is_empty() {
                 plans.push(DataSourceExec::from_data_source(source));
             }
@@ -1081,11 +1178,13 @@ impl Known {
     }
 }
 
+/// The types whose least and greatest value the planner is told (`known`, a log piece's `ends`): numbers, dates and times.
+fn measured(t: &DataType) -> bool { t.is_numeric() || matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)) }
+
 /// A table's statistics as `Known`, by column name. Ranges only of numbers, dates and times: the
 /// estimates measure no other (a string's least and greatest value sized nothing, and each plan
 /// copied them at every step it asked for statistics).
 pub fn known(stats: &datafusion::common::Statistics, schema: &Schema) -> HashMap<String, Known> {
-    let measured = |t: &DataType| t.is_numeric() || matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..));
     let column = |f: &FieldRef, c: &datafusion::common::ColumnStatistics| Known {
         range: c.min_value.get_value().cloned().zip(c.max_value.get_value().cloned()).filter(|(lo, hi)| measured(f.data_type()) && !lo.is_null() && !hi.is_null()),
         distinct: c.distinct_count.get_value().copied(),
@@ -2057,7 +2156,7 @@ pub(crate) mod tests {
             let mine: Vec<(u64, u64)> = ranges.iter().copied().skip(m).step_by(members).collect();
             let cuts = Arc::new(crate::scan::Ranges { by: [(path.to_string(), mine.clone())].into(), read: Default::default() });
             let read = || async {
-                let table = HotFiles { lake: lake.arc(), files: vec![file.clone()], schema: schema.clone(), meta: TableMeta::default(), known: Default::default(), cuts: Some(cuts.clone()) };
+                let table = HotFiles { lake: lake.arc(), files: vec![file.clone()], schema: schema.clone(), meta: TableMeta::default(), known: Default::default(), cuts: Some(cuts.clone()), log: vec![] };
                 let ctx = lake.session();
                 let mut rows: Vec<i64> = ctx.read_table(Arc::new(table))?.collect().await?.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
                 rows.sort_unstable();
@@ -2099,7 +2198,7 @@ pub(crate) mod tests {
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let file = DataFile { path: path.into(), rows: 1_000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
         let schema = batch.schema();
-        let table = || Arc::new(HotFiles { lake: lake.arc(), files: vec![file.clone()], schema: schema.clone(), meta: TableMeta::default(), known: Default::default(), cuts: None });
+        let table = || Arc::new(HotFiles { lake: lake.arc(), files: vec![file.clone()], schema: schema.clone(), meta: TableMeta::default(), known: Default::default(), cuts: None, log: vec![] });
         let statement = || {
             let ctx = lake.session();
             Seen::onto(&ctx);
@@ -2392,5 +2491,85 @@ pub(crate) mod tests {
         }
         assert_eq!(sized, [1 << 30, 4 << 30], "half of each node's own machine");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod piece_tests {
+    use super::*;
+    use datafusion::arrow::array::{Date32Array, Decimal128Array, StringArray};
+    use datafusion::arrow::compute::concat;
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, true),
+            Field::new("d", DataType::Decimal128(10, 2), true),
+            Field::new("day", DataType::Date32, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("gone", DataType::Int64, true),
+        ]))
+    }
+
+    /// Three rows from `from`, with a NULL in the middle and at the end of the numbers, the decimal and the dates.
+    fn rows(s: &SchemaRef, from: i64) -> RecordBatch {
+        RecordBatch::try_new(
+            s.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(from), None, Some(from + 2)])),
+                Arc::new(Decimal128Array::from(vec![Some(from as i128 * 100 + 25), Some(-5), None]).with_precision_and_scale(10, 2).unwrap()),
+                Arc::new(Date32Array::from(vec![Some(19_000 + from as i32), Some(19_000), None])),
+                Arc::new(StringArray::from(vec![Some("a"), None, Some("c")])),
+                Arc::new(Int64Array::from(vec![None::<i64>, None, None])),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// A held column's batches, as a scan reads them.
+    fn held_arrays(c: &Column) -> ArrayRef {
+        let parts: Vec<ArrayRef> = (0..c.arrays.len()).map(|i| c.cell(i).read(None).unwrap()).collect();
+        concat(&parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn a_piece_reads_back_its_rows_in_the_columns_asked_and_says_its_ends() {
+        let s = schema();
+        let batches = [rows(&s, 0), rows(&s, 10)];
+        let piece = Piece::of(&s, &batches).unwrap();
+        assert_eq!(piece.rows(), 6);
+        assert_eq!(*piece.held.rows, vec![6], "one batch of six rows");
+        for (i, f) in s.fields().iter().enumerate() {
+            let want: Vec<ArrayRef> = batches.iter().map(|b| b.column(i).clone()).collect();
+            let want = concat(&want.iter().map(|a| a.as_ref()).collect::<Vec<_>>()).unwrap();
+            assert_eq!(held_arrays(&piece.held.columns[i]).to_data(), want.to_data(), "column {}", f.name());
+        }
+        let only_s: SchemaRef = Arc::new(Schema::new(vec![s.field(3).clone()]));
+        let held = piece.read(&only_s).unwrap();
+        assert_eq!(held.columns.len(), 1, "the column asked, alone");
+        assert_eq!(held_arrays(&held.columns[0]).to_data(), concat(&[batches[0].column(3).as_ref(), batches[1].column(3).as_ref()]).unwrap().to_data());
+        let none = piece.read(&Arc::new(Schema::empty())).unwrap();
+        assert!(none.columns.is_empty() && *none.rows == vec![6], "a scan of no columns reads the rows alone");
+        assert_eq!(piece.ends.get("n"), Some(&(ScalarValue::Int64(Some(0)), ScalarValue::Int64(Some(12)))));
+        assert_eq!(piece.ends.get("day"), Some(&(ScalarValue::Date32(Some(19_000)), ScalarValue::Date32(Some(19_010)))));
+        assert_eq!(piece.ends.get("d"), Some(&(ScalarValue::Decimal128(Some(-5), 10, 2), ScalarValue::Decimal128(Some(1025), 10, 2))));
+        assert!(piece.ends.get("s").is_none(), "strings are not measured");
+        assert!(piece.ends.get("gone").is_none(), "a column that is NULL throughout has none");
+    }
+
+    #[test]
+    fn the_planners_ranges_are_widened_by_the_pieces_and_claim_none_where_the_files_know_none() {
+        let s = schema();
+        let piece = Piece::of(&s, &[rows(&s, 0), rows(&s, 10)]).unwrap();
+        let known: Arc<HashMap<String, Known>> = Arc::new(HashMap::from([
+            ("n".to_string(), Known { range: Some((ScalarValue::Int64(Some(-5)), ScalarValue::Int64(Some(3)))), distinct: Some(4) }),
+            ("gone".to_string(), Known { range: None, distinct: Some(1) }),
+        ]));
+        let with_files = widened(&known, std::slice::from_ref(&piece), true);
+        assert_eq!(with_files["n"].range, Some((ScalarValue::Int64(Some(-5)), ScalarValue::Int64(Some(12)))), "the union of the files' and the piece's");
+        assert_eq!(with_files["n"].distinct, Some(4), "distinct stays");
+        assert!(with_files["day"].range.is_none(), "no range of the files: none claimed");
+        let alone = widened(&known, std::slice::from_ref(&piece), false);
+        assert_eq!(alone["n"].range, Some((ScalarValue::Int64(Some(0)), ScalarValue::Int64(Some(12)))), "without files, the piece's own");
+        assert!(Arc::ptr_eq(&widened(&known, &[], true), &known), "no piece: the files' as they are");
     }
 }
