@@ -33,6 +33,7 @@ use bytes::Bytes;
 use datafusion::arrow::array::{ArrayRef, RecordBatch, UInt32Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion, Transformed};
+use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
 use datafusion::logical_expr::{Aggregate, Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Volatility};
 use datafusion::prelude::{cast, ident, lit, DataFrame, SessionContext};
@@ -3665,11 +3666,22 @@ fn in_place_of(scan: &LogicalPlan, rows: &LogicalPlan) -> Result<LogicalPlan> {
         LogicalPlan::SubqueryAlias(a) => a.alias.clone(),
         _ => bail!("the view's table is read another way"),
     };
-    let columns = scan.schema().fields().iter().map(|f| Ok(match rows.schema().has_column_with_unqualified_name(f.name()) {
-        true => cast(ident(f.name()), f.data_type().clone()).alias(f.name()),
-        false => lit(ScalarValue::try_from(f.data_type())?).alias(f.name()),
-    }));
-    Ok(LogicalPlanBuilder::from(rows.clone()).project(columns.collect::<Result<Vec<_>>>()?)?.alias(name)?.build()?)
+    Ok(LogicalPlanBuilder::from(rows.clone()).project(as_fields(rows, scan.schema().fields())?)?.alias(name)?.build()?)
+}
+
+/// `p`'s columns as `fields` has them, by name: each of its type and marked as it is (`column_types::mark`: a jsonb stays
+/// one), NULL for one `p` lacks.
+fn as_fields(p: &LogicalPlan, fields: &datafusion::arrow::datatypes::Fields) -> Result<Vec<Expr>> {
+    fields.iter().map(|f| -> Result<Expr> {
+        let e = match p.schema().has_column_with_unqualified_name(f.name()) {
+            true => cast(ident(f.name()), f.data_type().clone()),
+            false => lit(ScalarValue::try_from(f.data_type())?),
+        };
+        Ok(match f.metadata().is_empty() {
+            true => e.alias(f.name()),
+            false => e.alias_with_metadata(f.name(), Some(FieldMetadata::from(f.as_ref()))),
+        })
+    }).collect()
 }
 
 /// The rows commits (after, upto] wrote to `source`, and those they took away (old versions, rows taken out of files),
@@ -4219,10 +4231,7 @@ pub(crate) async fn step_keys(node: &crate::node_state::NodeState, state: datafu
 
 /// `p`'s rows as a table's columns (`schema`), by name: what it lacks is NULL.
 fn shaped(p: LogicalPlan, schema: &Schema) -> Result<LogicalPlan> {
-    let cols = schema.fields().iter().map(|f| Ok(match p.schema().has_column_with_unqualified_name(f.name()) {
-        true => cast(ident(f.name()), f.data_type().clone()).alias(f.name()),
-        false => lit(ScalarValue::try_from(f.data_type())?).alias(f.name()),
-    })).collect::<Result<Vec<_>>>()?;
+    let cols = as_fields(&p, schema.fields())?;
     Ok(LogicalPlanBuilder::from(p).project(cols)?.build()?)
 }
 
