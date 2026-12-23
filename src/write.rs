@@ -2602,7 +2602,7 @@ impl Checked {
 
     /// The checks of `meta`, the entry its rows were written for: nothing found yet.
     pub(crate) fn against(meta: &TableMeta) -> Checked {
-        let crate::log::Against { ids, held } = meta.against();
+        let crate::log::Against { ids, held, .. } = meta.against();
         Checked { applied: ids, held: Some(held), found: None }
     }
 
@@ -2618,7 +2618,7 @@ impl Checked {
         let bytes = found.dropped.as_ref().map_or(0, |(b, _)| b.get_array_memory_size()) + more.dropped.as_ref().map_or(0, |(b, _)| b.get_array_memory_size());
         kept_out(bytes)?;
         found.add(more)?;
-        self.found = (!found.is_empty()).then(|| crate::rules::Found::of(found)).transpose()?;
+        self.found = (!found.nothing()).then(|| crate::rules::Found::of(found)).transpose()?;
         Ok(())
     }
 
@@ -2686,6 +2686,7 @@ async fn settle_body(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Ar
     let ctx = lake.session();
     let live: Vec<(&str, &str, &str)> = meta.live().collect(); // (stored name, SQL name, type)
     let stored = |n: &str| -> Result<String> { Ok(rules.column(n).ok_or_else(|| anyhow::anyhow!("no column {n}"))?.stored.clone()) };
+    let mut read = crate::rules::Expected::default(); // (what the parents were read as of, over every link: `Checked::add`)
     for l in rules.links.iter().filter(|l| l.parent == table) {
         // (the files hold stored names, one column once even when a link names it on both sides)
         let mut read: Vec<(String, DataType)> = vec![];
@@ -2712,7 +2713,7 @@ async fn settle_body(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Ar
             let n = b.num_rows();
             let arrays: Vec<datafusion::arrow::array::ArrayRef> = b.columns().to_vec();
             let (distinct, back) = crate::rules::links::distinct(arrays.clone(), n)?;
-            let answer = crate::rules::Host::held(&node, &l.parent, &l.keys, crate::rules::links::named(&l.keys, distinct)?).await?;
+            let answer = crate::rules::links::look(l, crate::rules::links::named(&l.keys, distinct)?, &mut read, &node).await?;
             let missing: Vec<bool> = (0..n).map(|j| {
                 let t = back.as_ref().map_or(j, |(_, which)| which.value(j) as usize);
                 !(answer.is_valid(t) && answer.value(t))
@@ -2730,7 +2731,7 @@ async fn settle_body(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Ar
         }
         match l.rule.on {
             OnViolation::Fail => {}
-            OnViolation::Keep if count > 0 => w.checked.add(crate::rules::Expected { counts: vec![(l.rule.clone(), count)], dropped: None, wholes: vec![] })?,
+            OnViolation::Keep if count > 0 => w.checked.add(crate::rules::Expected { counts: vec![(l.rule.clone(), count)], dropped: None, wholes: vec![], ..Default::default() })?,
             OnViolation::Keep => {}
             OnViolation::Drop if !orphans.is_empty() => {
                 let all = datafusion::arrow::compute::concat_batches(&orphans[0].schema(), &orphans)?;
@@ -2741,6 +2742,9 @@ async fn settle_body(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Ar
             }
             OnViolation::Drop => {}
         }
+    }
+    if !read.nothing() {
+        w.checked.add(read)?;
     }
     Ok(())
 }
@@ -2793,7 +2797,7 @@ async fn drop_orphans(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &A
     }).collect();
     let named = datafusion::arrow::record_batch::RecordBatch::try_new(Arc::new(datafusion::arrow::datatypes::Schema::new(sql_names)), rows.columns().to_vec())?;
     let conformed = crate::rules::fit::conform(&named, &rules.schema)?;
-    let mut more = crate::rules::Expected { counts: vec![(l.rule.clone(), n)], dropped: Some((conformed.clone(), vec![l.rule.clone(); n as usize])), wholes: vec![] };
+    let mut more = crate::rules::Expected { counts: vec![(l.rule.clone(), n)], dropped: Some((conformed.clone(), vec![l.rule.clone(); n as usize])), wholes: vec![], ..Default::default() };
     crate::rules::taken(&rules, &[conformed], crate::defaults::base(), &mut more)?;
     w.checked.add(more)
 }
@@ -2816,7 +2820,7 @@ struct Kept {
 impl Sink {
     /// A batch's findings: counts summed by check, its rows left out kept for the end.
     fn add(&self, e: crate::rules::Expected) -> Result<()> {
-        if e.is_empty() {
+        if e.nothing() {
             return Ok(());
         }
         let mut kept = self.0.lock().unwrap();
@@ -2826,7 +2830,7 @@ impl Sink {
             kept.rows.push(b);
             kept.why.extend(why);
         }
-        kept.counts.add(crate::rules::Expected { counts: e.counts, dropped: None, wholes: e.wholes })
+        kept.counts.add(crate::rules::Expected { counts: e.counts, dropped: None, wholes: e.wholes, parents: e.parents })
     }
 
     /// What every batch found, with the checks the rows went through (`against`).
@@ -2837,7 +2841,7 @@ impl Sink {
             let rows = rows.iter().map(|b| crate::rules::fit::conform(b, &schema)).collect::<Result<Vec<_>>>()?;
             counts.dropped = Some((concat_batches(&schema, &rows)?, why));
         }
-        Ok(Checked { found: (!counts.is_empty()).then(|| crate::rules::Found::of(counts)).transpose()?, ..against })
+        Ok(Checked { found: (!counts.nothing()).then(|| crate::rules::Found::of(counts)).transpose()?, ..against })
     }
 }
 
@@ -3093,7 +3097,8 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
     ensure!(f.placed.is_none_or(|placed| meta.places(placed)), crate::log::moved(&f.table)); // (a move the node hadn't seen: `log::placed_for`)
     let rows: u64 = f.files.iter().map(|f| f.rows).sum();
     let also = f.findings(&meta)?;
-    let commit = crate::adopt::FileCommit { table: f.table.clone(), job: f.job.clone(), added: f.files, new: Some(new), also, by: f.by, began: f.began, ..Default::default() };
+    let parents = Some(f.checked.found.as_ref().map(|found| found.parents.clone()).unwrap_or_default()); // (as of which commits its rows' parents were read: `FileCommit::parents`)
+    let commit = crate::adopt::FileCommit { table: f.table.clone(), job: f.job.clone(), added: f.files, new: Some(new), also, by: f.by, began: f.began, parents, ..Default::default() };
     Ok(match crate::adopt::file(lake, seq, &[commit]).await? {
         Some(_) => j!({"rows": rows}),
         None => j!({"duplicate": true}),
@@ -3497,8 +3502,12 @@ pub async fn seen_here(app: &crate::app::App) {
     if app.seq.is_some() || app.members.reader() || !app.members.keeps_records() {
         return; // (a joined page's member: its node keeps the records, and answers its writes once its own view holds them)
     }
-    let leader = &app.members.leader().addr;
-    let ask = |path: &'static str| async move { crate::calls::call(&app.lake.node, leader, crate::calls::Call::get(path).timeout(std::time::Duration::from_secs(2))).await };
+    holds_leaders(&app.lake, &app.members.leader().addr).await
+}
+
+/// Waits, `cap` at most, until `lake` has what its `leader` has committed (`holds`), as `seen_here` does for a member's node.
+pub(crate) async fn holds_leaders(lake: &Lake, leader: &str) {
+    let ask = |path: &'static str| async move { crate::calls::call(&lake.node, leader, crate::calls::Call::get(path).timeout(std::time::Duration::from_secs(2))).await };
     let cap = std::time::Duration::from_secs(5);
     let Ok(r) = ask("/cluster/committed").await else { return };
     match r.status {
@@ -3506,14 +3515,14 @@ pub async fn seen_here(app: &crate::app::App) {
             // (a leader older than this release: its log's end, which a table's commit doesn't move)
             let Ok(upto) = async { ask("/cluster/visible").await?.checked()?.json::<u64>().await }.await else { return };
             let deadline = crate::clock::Instant::now() + cap;
-            while app.lake.visible() < upto && crate::clock::Instant::now() < deadline {
+            while lake.visible() < upto && crate::clock::Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             }
         }
         _ => {
             if let Ok(c) = async { r.checked()?.json::<u64>().await }.await {
-                let behind = !holds(&app.lake, c, cap).await;
-                if !app.lake.node.behind.swap(behind, std::sync::atomic::Ordering::Relaxed) && behind {
+                let behind = !holds(lake, c, cap).await;
+                if !lake.node.behind.swap(behind, std::sync::atomic::Ordering::Relaxed) && behind {
                     eprintln!("a write is in, and this node's reads don't have it after {} s: they wait for the leader's next flush past commits its stream missed", cap.as_secs());
                 }
             }
@@ -3694,7 +3703,7 @@ fn own_insert(stmt: &Stmt, named: Option<&str>, scope: &crate::rights::Scope) ->
 /// a duplicate. Its ack once it is in, and in this node's reads of that database (`seen_there`). `meta`: the table's entry
 /// there, for its producer's mark (`log::mark_name`); `placed`: the order its rows were put by, which that leader checks
 /// (`log::placed_for`).
-pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta, batch: RecordBatch, src: Src, placed: Option<u64>, also: Vec<(String, RecordBatch)>) -> Result<crate::log::Ack> {
+pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta, rows: &crate::rules::Shaped, src: Src, placed: Option<u64>) -> Result<crate::log::Ack> {
     // (its entry there now, each batch: a table whose rows its leader checks under its lock (`log::routed`) is refused by
     // name, as a flush from here would commit around that check and its joined views would miss the rows: 12-06 audit H3)
     if other.cat.meta(&table_key(table)).await?.is_some_and(|m| crate::log::routed(&m)) {
@@ -3702,8 +3711,8 @@ pub(crate) async fn flush_there(other: &Arc<Lake>, table: &str, meta: &TableMeta
     }
     let mark = (!src.producer.is_empty()).then(|| (producer_key(&crate::log::mark_name(&src, meta)), src.seq));
     let (ack, _) = tokio::sync::oneshot::channel();
-    let rules = Some(meta.against()); // (the entry its rows were shaped for, not `other`'s now: `Part::rules`)
-    let append = Append { table: table.into(), src, batch, ack, placed, rules, also, followed: None };
+    let rules = Some(crate::log::Against { parents: rows.expected().parents.clone(), ..meta.against() }); // (the entry its rows were shaped for, not `other`'s now: `Part::rules`)
+    let append = Append { table: table.into(), src, batch: rows.rows().clone(), ack, placed, rules, also: rows.derived().to_vec(), followed: None };
     let out = deliver(&other.url, Some(Request::Flush(encode_flush(&pack(other, &[append]).await?)?.into())), "", false, &other.node).await?;
     match mark {
         Some((key, seq)) => seen_from(other, &key, seq).await,
@@ -5469,7 +5478,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
                 (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)
                 _ => found.unreached(table).map(|_| vec![])?,
             };
-            let rules = Some(entry.against()); // (those its rows were checked against: `Part::rules`)
+            let rules = Some(crate::log::Against { parents: found.parents.clone(), ..entry.against() }); // (those its rows were checked against: `Part::rules`; and the parents they read)
             let append = Append { table: table.into(), src, batch, ack, placed: crate::log::placed_for(table), rules, also, followed: None };
             Ok(Some(Request::Flush(encode_flush(&pack(target, &[append]).await?)?.into())))
         }
@@ -6173,6 +6182,45 @@ mod tests {
         let (dropped, why) = found.dropped.as_ref().expect("the row left out");
         let id = dropped.column_by_name("id").unwrap().as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap();
         assert_eq!((dropped.num_rows(), id.value(0), why.len()), (1, 3, 1));
+    }
+
+    /// The parents a bulk write's checks read are joined as the earliest, kept by a sink alone, and written only when there are some.
+    #[test]
+    fn a_bulk_writes_parents_are_joined_kept_and_written_only_when_there_are_some() {
+        use crate::rules::{Expected, Found};
+        let read = |p: u64| Checked { found: Some(Found::of(Expected { parents: [("p".to_string(), p)].into(), ..Default::default() }).unwrap()), ..Default::default() };
+        let joined = Checked::joined(vec![read(7), read(4)]).unwrap();
+        assert_eq!(joined.found.unwrap().expected().unwrap().parents.get("p"), Some(&4), "the earliest");
+
+        let sink = Sink::default();
+        sink.add(Expected { parents: [("p".to_string(), 5)].into(), ..Default::default() }).unwrap();
+        let kept = sink.checked(Checked::default()).unwrap();
+        assert_eq!(kept.found.map(|f| f.expected().unwrap().parents.get("p").copied()), Some(Some(5)), "a sink given parents alone keeps them");
+
+        assert_eq!(serde_json::to_string(&Checked::default()).unwrap(), "{}", "nothing read, nothing written");
+        let bare = Found::of(Expected::default()).unwrap();
+        assert!(!serde_json::to_string(&bare).unwrap().contains("parents"), "a Found without parents writes none");
+    }
+
+    /// An enforced self-reference says as of which commit it read its parent: the parent row is committed, so the look finds it,
+    /// and the parents are the table's commit then.
+    #[tokio::test]
+    async fn an_enforced_self_reference_says_as_of_when_it_read_its_parent() {
+        use crate::table_record::OnViolation;
+        let lake = Lake::open(&format!("memory://enforced-self-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["boss", "Int64"]]}"#).await.unwrap();
+        self_linked(&lake, OnViolation::Fail).await.unwrap();
+        let key = table_key("t");
+        let mut m = lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap();
+        m.constraints[0].enforced = true;
+        lake.cat.commit(vec![(key, json(&m))], &[]).await.unwrap();
+        let seq = Sequencer::start(lake.clone(), None).await.unwrap();
+        let parent = write_files(&lake, &lake.session(), "t", "SELECT CAST(9 AS BIGINT) AS id, CAST(NULL AS BIGINT) AS boss", "parent-9", None).await.unwrap().expect("files");
+        record(&lake, parent, &seq).await.unwrap();
+        let mut w = two_shares(&lake, true).await.unwrap();
+        settled(&lake, "t", &mut w).await.unwrap();
+        let found = w.checked.found.as_ref().expect("the parents read").expected().unwrap();
+        assert_eq!(found.parents.get("t"), Some(&lake.visible()), "read as of the table's commit");
     }
 
     /// A row door's second batch into another database is in this node's reads of it before it answers, as its first is: its

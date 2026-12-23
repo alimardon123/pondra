@@ -60,6 +60,22 @@ pub(crate) fn named(names: &[String], columns: Vec<ArrayRef>) -> Result<RecordBa
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
+/// Which of `keys` the link's parent holds (`Host::held`). An enforced link's says as of which commit in `found`, taken before the look, so that a key let go
+/// after it sends the rows back; and a key not held is asked once more where this node was behind its leader.
+pub(crate) async fn look<H: Host>(link: &Link, keys: RecordBatch, found: &mut Expected, host: &H) -> Result<BooleanArray> {
+    if !link.enforced {
+        return host.held(&link.parent, &link.keys, keys).await;
+    }
+    let mut at = host.reads_at();
+    let mut held = host.held(&link.parent, &link.keys, keys.clone()).await?;
+    if held.true_count() < held.len() && host.caught_up(at).await? {
+        at = host.reads_at();
+        held = host.held(&link.parent, &link.keys, keys).await?; // (every key again, so the later commit is true of them all)
+    }
+    super::earliest(&mut found.parents, [(link.parent.clone(), at)]);
+    Ok(held)
+}
+
 /// Each of `t`'s FOREIGN KEY links over `rows`, in order, as a write's rows meet them. For each link:
 /// 0. with `full`, a live row whose key is part NULL is bad from the start, asked of no one: Fail refuses at once, in
 ///    Postgres's MATCH FULL words.
@@ -108,7 +124,7 @@ pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch,
             let probe: Vec<usize> = (0..held.len()).filter(|&t| !held[t]).collect();
             if !probe.is_empty() {
                 let to_probe = take_record_batch(&values, &UInt32Array::from(probe.iter().map(|&t| t as u32).collect::<Vec<_>>()))?;
-                let answer = host.held(&link.parent, &link.keys, to_probe).await?;
+                let answer = look(link, to_probe, found, host).await?;
                 ensure!(answer.len() == probe.len(), "a reference to {} answered {} keys of {}", link.parent, answer.len(), probe.len());
                 for (j, &t) in probe.iter().enumerate() {
                     held[t] = answer.is_valid(j) && answer.value(j);
@@ -132,11 +148,11 @@ pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch,
         let rule = link.rule.clone();
         match rule.on {
             // (Fail has refused above)
-            OnViolation::Keep | OnViolation::Fail => found.add(Expected { counts: vec![(rule, broke)], dropped: None, wholes: vec![] })?,
+            OnViolation::Keep | OnViolation::Fail => found.add(Expected { counts: vec![(rule, broke)], dropped: None, wholes: vec![], ..Default::default() })?,
             OnViolation::Drop => {
                 let kept = filter_record_batch(&rows, &BooleanArray::from(bad.iter().map(|b| !b).collect::<Vec<bool>>()))?;
                 let dropped = filter_record_batch(&rows, &BooleanArray::from(bad))?;
-                found.add(Expected { counts: vec![(rule.clone(), broke)], dropped: Some((dropped, vec![rule; broke as usize])), wholes: vec![] })?;
+                found.add(Expected { counts: vec![(rule.clone(), broke)], dropped: Some((dropped, vec![rule; broke as usize])), wholes: vec![], ..Default::default() })?;
                 rows = kept;
             }
         }

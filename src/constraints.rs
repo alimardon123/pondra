@@ -977,6 +977,7 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     let table_append = pending.first_mut().ok_or_else(|| anyhow::anyhow!("no rows for {table}"))?;
     table_append.src = src;
     table_append.also = also; // (its checks' counts and rows left out: with its rows, out with them if a duplicate)
+    table_append.rules = crate::log::Against::read_at(by.parents.clone()); // (as of which commits its node read them: `Part::parents`)
     let answer = match crate::change::submit(lake, seq, &pending).await? {
         Outcome::Acks(acks) => acks.first().copied(),
         Outcome::Retry(retried) => retried.iter().find(|(i, _)| *i == 0).map(|(_, a)| *a),
@@ -984,6 +985,9 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     };
     let ack = answer.ok_or_else(|| anyhow::anyhow!("no answer from the sequencer for {table}"))?;
     ensure!(!ack.gone, "no table {table}"); // (renamed or dropped as it was sent)
+    if ack.stale {
+        return Err(crate::codes::coded("40001", crate::log::stale(table))); // (sent back: answered as written, its rows would be lost)
+    }
     Ok(ack)
 }
 
@@ -1150,8 +1154,8 @@ mod tests {
     fn a_checked_appends_rule_ids_reach_the_leader_with_it() -> Result<()> {
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..3)) as ArrayRef)])?;
         let src = Src { producer: "p".into(), seq: 3, prev: None, door: false, for_table: None, by: None };
-        let ids = WorkedBy { rules: Some(vec!["e1".into(), "k1".into()]), placed: Some(7) };
-        let empty = WorkedBy { rules: Some(vec![]), placed: None };
+        let ids = WorkedBy { rules: Some(vec!["e1".into(), "k1".into()]), placed: Some(7), parents: [("p".to_string(), 3)].into(), ..Default::default() };
+        let empty = WorkedBy { rules: Some(vec![]), placed: None, ..Default::default() };
         let before = WorkedBy::default();
         let body = encode("s.t", &src, &batch, &[], &ids)?;
         let (table, back, rows, also, by) = decode(body.into())?;
@@ -1188,6 +1192,7 @@ mod tests {
         let body = encode("s.t", &src, &batch, &[], &before)?;
         let value: serde_json::Value = serde_json::from_slice(&header(&body)?)?;
         assert_eq!(value.as_array().map(Vec::len), Some(2));
+        assert!(!String::from_utf8_lossy(&header(&body)?).contains("parents"), "a node from before writes no parents");
         assert_eq!(decode(body.into())?.4, before);
         Ok(())
     }

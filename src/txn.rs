@@ -77,9 +77,11 @@ struct Changes {
 
 /// A statement of the open transaction `id` wrote rows of `table` whose checks found `found`: kept with its rows (`Changes::found`).
 fn kept_found(table: &str, id: &str, found: crate::rules::Expected) -> Result<()> {
-    if found.is_empty() {
+    if found.nothing() {
         return Ok(());
     }
+    let alone = found.is_empty(); // (a statement that found nothing but parents it read: the transaction's last entry takes them)
+    let parents = found.parents.clone();
     let found = crate::rules::Found::of(found)?;
     let n = crate::temp::here().context(NO_SESSION)?;
     let mut book = n.at.book.lock().unwrap();
@@ -87,7 +89,10 @@ fn kept_found(table: &str, id: &str, found: crate::rules::Expected) -> Result<()
     still(t, id)?;
     let c = t.tables.entry(table.to_string()).or_default();
     c.written = true;
-    c.found.push(found);
+    match c.found.last_mut() {
+        Some(last) if alone => crate::rules::earliest(&mut last.parents, parents),
+        _ => c.found.push(found),
+    }
     Ok(())
 }
 
@@ -5938,11 +5943,14 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         let (mut p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, crate::change::Looked::No, made_for.as_ref(), c.by.as_ref())).await?;
         // (its statements' checks' counts and rows left out, with its rows: on its own append, or on one of no rows that moves its
         // producer as its rows' would, when the checks left every row out)
-        let mut also = vec![];
+        let (mut also, mut parents) = (vec![], std::collections::BTreeMap::new());
         for f in c.found.get(name).into_iter().flatten() {
-            also.extend(crate::views::table_checked(&stored, c.shown.get(name).unwrap_or(name), &producer, &f.expected()?)?);
+            let found = f.expected()?;
+            also.extend(crate::views::table_checked(&stored, c.shown.get(name).unwrap_or(name), &producer, &found)?);
+            crate::rules::earliest(&mut parents, found.parents); // (the parents its statements read, the earliest: the rows' `Part::parents`)
         }
         crate::change::carry(&mut p, name, &stored, &producer, also, c.by.as_ref())?;
+        crate::change::read_at(&mut p, name, parents);
         pending.extend(p);
     }
     pending.extend(own_marks); // (the own tables' marks, I9t: above)

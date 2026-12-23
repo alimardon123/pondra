@@ -1628,6 +1628,7 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
     let producer = format!("sql:{job}");
     let (mut pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &producer, plain, looked, made_for, by).await?;
     carry(&mut pending, table, meta, &producer, crate::views::table_checked(meta, table, &producer, &found)?, by)?;
+    read_at(&mut pending, table, found.parents.clone());
     if pending.is_empty() {
         return Ok(j!({"rows": 0}));
     }
@@ -1644,6 +1645,9 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
             return Err(Overtaken(table.to_string()).into());
         }
         outcome = submit_with(lake, seq, &pending, &as_of(Some(now))).await?;
+    }
+    if matches!(&outcome, Outcome::Acks(a) if a.iter().any(|a| a.stale)) {
+        return Err(Overtaken(table.to_string()).into()); // (a parent let a key go since the rows read it: `run_locked_body` works it out once more)
     }
     Ok(match landed(&outcome, || format!("could not serialize the change of {table}: the table changed as it was written. Run it again"))? {
         false => j!({"rows": replaced + inserted, "updated": added - inserted, "deleted": replaced + inserted - added, "inserted": inserted}),
@@ -1798,6 +1802,13 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
 /// A change's appends (`pending`, as `appends` made them) with the rows its checks' findings make (`also`: `views::table_checked`),
 /// on its table's append, which commits them once (`Append::also`): an empty one under the change's producer (`producer`, seq
 /// 1) when every row was left out.
+/// The parents a leader's own rows of `table` read as of (`found.parents`): their append says so, as a node's rows do (`Part::parents`).
+pub(crate) fn read_at(pending: &mut [Append], table: &str, parents: BTreeMap<String, u64>) {
+    if let Some(a) = pending.iter_mut().find(|a| a.table == table) {
+        a.rules = crate::log::Against::read_at(parents);
+    }
+}
+
 pub(crate) fn carry(pending: &mut Vec<Append>, table: &str, meta: &TableMeta, producer: &str, also: Vec<(String, RecordBatch)>, by: Option<&crate::log::By>) -> Result<()> {
     if also.is_empty() {
         return Ok(());

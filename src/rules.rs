@@ -23,7 +23,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -153,6 +153,7 @@ impl crate::log::ShapedRows for Shaped {
     fn made_for(&self) -> &Arc<Table> { &self.table }
     fn derived(&self) -> &[(String, RecordBatch)] { &self.derived }
     fn into_rows(self) -> (RecordBatch, bool) { (self.rows, !self.expected.is_empty()) }
+    fn parents(&self) -> BTreeMap<String, u64> { self.expected.parents.clone() }
 }
 
 /// What a form gives the rules that only it has: the session a CHECK is planned in, and a DEFAULT's values.
@@ -171,6 +172,12 @@ pub trait Host: Sync {
         let parent = parent.to_string();
         async move { Err(crate::codes::coded("0A000", format!("a reference to {parent} is checked on a node: write the rows from a node, which holds the links"))) }
     }
+
+    /// The commit a `held` asked from now on reads as of, or an earlier one. 0: before every commit, which the sequencer sends back.
+    fn reads_at(&self) -> u64 { 0 }
+
+    /// Waits until this node has what its leader has; does it read a later commit than `_seen` now (`look`).
+    fn caught_up(&self, _seen: u64) -> impl Future<Output = Result<bool>> + Send { async { Ok(false) } }
 
     /// Whether the write this host serves spans more batches than the one being decided (a bulk write's streams): then a
     /// self-reference's rows are checked at the statement's end, over all of them (`write::settled`), not batch by batch
@@ -344,14 +351,24 @@ pub struct Expected {
     /// Each whole-table rule's partial rows (`whole::Partials`): what the write's rows add to its running totals, or take
     /// back from them (a change's old rows).
     pub wholes: Vec<(Expect, RecordBatch)>,
+    /// Each parent an enforced FOREIGN KEY of its rows was looked up in, with the commit it was read as of, the earliest
+    /// (`log::Part::parents`): no finding, so `is_empty` doesn't ask of it, and `nothing` does.
+    pub parents: BTreeMap<String, u64>,
 }
+
+/// `more`'s parents with `mine`: read twice, a parent was read as of the earlier commit.
+pub(crate) fn earliest(mine: &mut BTreeMap<String, u64>, more: impl IntoIterator<Item = (String, u64)>) { for (t, at) in more { mine.entry(t).and_modify(|n| *n = (*n).min(at)).or_insert(at); } }
 
 impl Expected {
     /// Did no row break a check, and does the write add nothing to a whole-table rule's totals?
     pub fn is_empty(&self) -> bool { self.counts.is_empty() && self.wholes.is_empty() }
 
+    /// Is there nothing to say: no finding, and no parent read? (`is_empty` is about findings only.)
+    pub fn nothing(&self) -> bool { self.is_empty() && self.parents.is_empty() }
+
     /// These findings and `more`'s, as one write's: each check's counts summed, the rows left out together.
     pub fn add(&mut self, more: Expected) -> Result<()> {
+        earliest(&mut self.parents, more.parents);
         for (e, n) in more.counts {
             match self.counts.iter_mut().find(|(x, _)| *x == e) {
                 Some((_, m)) => *m += n,
@@ -396,6 +413,9 @@ pub struct Found {
     /// Each whole-table rule's partial rows, as base64 Arrow IPC.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     wholes: Vec<(Expect, String)>,
+    /// As `Expected::parents`: as of which commit each parent was read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) parents: BTreeMap<String, u64>,
 }
 
 #[cfg(feature = "lake")]
@@ -415,7 +435,7 @@ impl Found {
             None => None,
         };
         let wholes = e.wholes.into_iter().map(|(r, b)| Ok((r, base64::engine::general_purpose::STANDARD.encode(crate::answer::ipc(&[b])?)))).collect::<Result<_>>()?;
-        Ok(Found { counts: e.counts, dropped, wholes })
+        Ok(Found { counts: e.counts, dropped, wholes, parents: e.parents })
     }
 
     pub fn expected(&self) -> Result<Expected> {
@@ -435,7 +455,7 @@ impl Found {
             let schema = rows.first().map(|b| b.schema()).context("a whole-table rule's partial rows")?;
             wholes.push((r.clone(), datafusion::arrow::compute::concat_batches(&schema, &rows)?));
         }
-        Ok(Expected { counts: self.counts.clone(), dropped, wholes })
+        Ok(Expected { counts: self.counts.clone(), dropped, wholes, parents: self.parents.clone() })
     }
 }
 
@@ -782,7 +802,7 @@ mod tests {
     /// `t (id, c)`, not keyed, with one FOREIGN KEY on `c` to `p (id)`, checked as `on` says.
     fn linked(on: OnViolation) -> Table {
         let mut t = table(&[], vec![(plain("id"), DataType::Int64), (plain("c"), DataType::Int64)], &[]);
-        t.links = vec![Link { rule: rule("c_fk", "FOREIGN KEY (c) REFERENCES p(id)", on), columns: vec!["c".into()], parent: "p".into(), keys: vec!["id".into()], full: false }];
+        t.links = vec![Link { rule: rule("c_fk", "FOREIGN KEY (c) REFERENCES p(id)", on), columns: vec!["c".into()], parent: "p".into(), keys: vec!["id".into()], full: false, enforced: false }];
         t
     }
 
@@ -842,13 +862,102 @@ mod tests {
     #[tokio::test]
     async fn a_self_link_takes_its_own_batch() {
         let mut t = table(&["id"], vec![(plain("id"), DataType::Int64), (plain("c"), DataType::Int64)], &[]);
-        t.links = vec![Link { rule: rule("c_fk", "FOREIGN KEY (c) REFERENCES s.t(id)", OnViolation::Keep), columns: vec!["c".into()], parent: "s.t".into(), keys: vec!["id".into()], full: false }];
+        t.links = vec![Link { rule: rule("c_fk", "FOREIGN KEY (c) REFERENCES s.t(id)", OnViolation::Keep), columns: vec!["c".into()], parent: "s.t".into(), keys: vec!["id".into()], full: false, enforced: false }];
         let rows = batch(vec![("id", ints(&[Some(1), Some(2), Some(3)])), ("c", ints(&[None, Some(1), Some(4)])), ("_deleted", bools(&[false, false, false]))]);
         let host = parents(vec![]);
         let (kept, found) = decided(&t, "s.t", rows, &host).await.unwrap();
         assert_eq!(kept.num_rows(), 3);
         assert_eq!(*host.asked.lock().unwrap(), vec![vec![Some(4)]], "only 4 is asked: 1 is a key of this batch");
         assert_eq!(counted(&found), [("c_fk".to_string(), 1)]);
+    }
+
+    /// A host that is behind its leader: it reads as of `at`, and `caught_up` brings it one commit on (true when `then` is set).
+    /// From `at` 6 it holds `then`'s keys, and before it `inner`'s.
+    struct Late { inner: Parents, then: Option<Vec<i64>>, at: std::sync::atomic::AtomicU64 }
+
+    impl Host for Late {
+        fn base(&self) -> &SessionContext { &self.inner.base }
+
+        fn reads_at(&self) -> u64 { self.at.load(std::sync::atomic::Ordering::SeqCst) }
+
+        async fn caught_up(&self, _seen: u64) -> Result<bool> {
+            match self.then {
+                None => Ok(false),
+                Some(_) => {
+                    self.at.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(true)
+                }
+            }
+        }
+
+        async fn values(&self, _expr: &str, _n: usize, _t: &DataType) -> Result<ArrayRef> { anyhow::bail!("no DEFAULTs in this test") }
+
+        async fn held(&self, _parent: &str, _keys: &[String], values: RecordBatch) -> Result<BooleanArray> {
+            let asked: Vec<Option<i64>> = values.column(0).as_any().downcast_ref::<Int64Array>().expect("Int64").iter().collect();
+            let have = match (self.reads_at() >= 6, &self.then) {
+                (true, Some(then)) => then.clone(),
+                _ => self.inner.held.clone(),
+            };
+            let answer: BooleanArray = asked.iter().map(|v| v.map(|v| have.contains(&v))).collect();
+            self.inner.asked.lock().unwrap().push(asked);
+            Ok(answer)
+        }
+    }
+
+    fn late(held: Vec<i64>, then: Option<Vec<i64>>) -> Late { Late { inner: parents(held), then, at: std::sync::atomic::AtomicU64::new(5) } }
+
+    /// `t`'s FOREIGN KEY, enforced: its rows say as of which commit the parent was read.
+    fn enforced(on: OnViolation) -> Table {
+        let mut t = linked(on);
+        t.links[0].enforced = true;
+        t
+    }
+
+    /// Rows whose keys are `c` 1 and 2 (`child_rows` without the 9 and the NULL).
+    fn held_rows() -> RecordBatch { batch(vec![("id", ints(&[Some(1), Some(2)])), ("c", ints(&[Some(1), Some(2)]))]) }
+
+    /// An enforced FOREIGN KEY says as of which commit its parent was read, taken before the look; a key not held is asked once
+    /// more where the host was behind its leader, and a key still not held is refused as before.
+    #[tokio::test]
+    async fn an_enforced_link_says_as_of_which_commit_its_parent_was_read() {
+        let host = late(vec![1, 2], Some(vec![]));
+        let (_, found) = decided(&enforced(OnViolation::Fail), "s.t", held_rows(), &host).await.unwrap();
+        assert_eq!((found.parents.len(), found.parents.get("p")), (1, Some(&5)), "every key held: read as of 5");
+        assert_eq!(host.inner.asked.lock().unwrap().len(), 1, "asked once");
+
+        let host = parents(vec![1, 2]);
+        let (_, found) = decided(&linked(OnViolation::Fail), "s.t", held_rows(), &host).await.unwrap();
+        assert!(found.parents.is_empty(), "NOT ENFORCED: no parents");
+        assert_eq!(host.asked.lock().unwrap().len(), 1, "asked once");
+
+        let host = late(vec![], Some(vec![1, 2]));
+        let (_, found) = decided(&enforced(OnViolation::Fail), "s.t", held_rows(), &host).await.unwrap();
+        assert_eq!(found.parents.get("p"), Some(&6), "held only the second time: taken, as of 6");
+        assert_eq!(*host.inner.asked.lock().unwrap(), vec![vec![Some(1), Some(2)], vec![Some(1), Some(2)]], "asked twice with the same keys");
+
+        let host = late(vec![], Some(vec![]));
+        let err = decided(&enforced(OnViolation::Fail), "s.t", held_rows(), &host).await.err().expect("refused");
+        assert_eq!(crate::codes::of(&err), "23503");
+        assert_eq!(host.inner.asked.lock().unwrap().len(), 2, "asked twice");
+
+        let host = late(vec![], None);
+        let err = decided(&enforced(OnViolation::Fail), "s.t", held_rows(), &host).await.err().expect("refused");
+        assert_eq!(crate::codes::of(&err), "23503");
+        assert_eq!(host.inner.asked.lock().unwrap().len(), 1, "asked once: a host that can't catch up says so at once");
+
+        let nulls = batch(vec![("id", ints(&[Some(1)])), ("c", ints(&[None]))]);
+        let (_, found) = decided(&enforced(OnViolation::Fail), "s.t", nulls, &parents(vec![])).await.unwrap();
+        assert!(found.parents.is_empty(), "only NULL keys: no parents");
+    }
+
+    /// Read twice, a parent was read as of the earlier commit.
+    #[test]
+    fn expected_add_keeps_the_earlier_read() {
+        let mut a = Expected { parents: [("p".to_string(), 7)].into(), ..Default::default() };
+        a.add(Expected { parents: [("p".to_string(), 4), ("q".to_string(), 9)].into(), ..Default::default() }).unwrap();
+        assert_eq!(a.parents.get("p"), Some(&4));
+        assert_eq!(a.parents.get("q"), Some(&9));
+        assert!(a.is_empty() && !a.nothing(), "parents are not findings, and are still something to keep");
     }
 
     /// A host of a write that spans batches (`Host::spans`), answering as `inner` does: a self-reference's rows are not checked
@@ -911,7 +1020,7 @@ mod tests {
     fn linked_pair(on: OnViolation, full: bool) -> Table {
         let mut t = table(&[], vec![(plain("id"), DataType::Int64), (plain("a"), DataType::Int64), (plain("b"), DataType::Int64)], &[]);
         let clause = format!("FOREIGN KEY (a, b) REFERENCES p(x, y){}", if full { " MATCH FULL" } else { "" });
-        t.links = vec![Link { rule: rule("ab_fk", &clause, on), columns: vec!["a".into(), "b".into()], parent: "p".into(), keys: vec!["x".into(), "y".into()], full }];
+        t.links = vec![Link { rule: rule("ab_fk", &clause, on), columns: vec!["a".into(), "b".into()], parent: "p".into(), keys: vec!["x".into(), "y".into()], full, enforced: false }];
         t
     }
 

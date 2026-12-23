@@ -103,6 +103,8 @@ pub struct Link {
     pub parent: String,
     pub keys: Vec<String>,
     pub full: bool,
+    /// a row that breaks it is never in: its rows say when their parent was read
+    pub enforced: bool,
 }
 
 /// `Table::planned`: the session the plans were made in (`SessionContext::session_id`), and each CHECK's plan in the order

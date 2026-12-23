@@ -1653,7 +1653,7 @@ impl TableMeta {
     }
 
     /// The rules a write's rows were checked against, when this entry is the one they were shaped for.
-    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to() } }
+    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to(), parents: Default::default() } }
 
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
@@ -1709,6 +1709,7 @@ impl TableMeta {
                         parent,
                         keys,
                         full: c.full,
+                        enforced: c.enforced,
                     })
                 })
                 .collect(),

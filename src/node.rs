@@ -15589,6 +15589,122 @@ mod tests {
         .await
     }
 
+    /// An enforced FOREIGN KEY's rows say as of which commit their parent was read, whichever way they come in, so a key let go
+    /// since sends them back (40001, none in): a bulk write's files, a transaction's, a door's and those the leader checks itself.
+    /// Every statement takes a key that is there and refuses one that isn't (23503).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_enforced_keys_rows_go_back_when_their_parent_let_a_key_go() {
+        use crate::table_record::{Kind, OnViolation};
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::record_batch::RecordBatch;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            let json = |b: Vec<RecordBatch>| serde_json::from_slice::<serde_json::Value>(&crate::answer::json(&b).unwrap()).unwrap();
+            let count = |sql: &'static str| {
+                let (app, scope) = (app.clone(), node.scope.clone());
+                async move {
+                    let front = crate::routines::expand_front(&app.lake, sql, &scope).await.unwrap();
+                    json(app.query_front(&front, &[], Some("0"), &scope).await.unwrap())
+                }
+            };
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p NOT ENFORCED)").await.unwrap();
+            run("CREATE TABLE a (id BIGINT, pid BIGINT REFERENCES p NOT ENFORCED)").await.unwrap(); // (rows appended, no key to look for)
+            run("CREATE TABLE x (v BIGINT)").await.unwrap();
+            // (their links enforced by hand: no statement makes one yet, `rules::create::not_yet`)
+            for t in ["c", "a"] {
+                let key = crate::store::table_key(t);
+                let mut m: crate::store::TableMeta = app.lake.cat.get(&key).await.unwrap().unwrap();
+                for k in m.constraints.iter_mut().filter(|k| k.kind == Kind::ForeignKey) {
+                    (k.enforced, k.on) = (true, Some(OnViolation::Fail));
+                }
+                app.lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await.unwrap();
+            }
+            // (a checked flush of one row of `x` that lets go of `p`'s keys, from a new producer each call)
+            let let_go = |producer: &str| {
+                let (app, producer) = (app.clone(), producer.to_string());
+                async move {
+                    let batch = RecordBatch::try_from_iter([("v", std::sync::Arc::new(Int64Array::from(vec![1])) as ArrayRef)]).unwrap();
+                    let src = crate::log::Src { producer, seq: 1, prev: None, door: false, for_table: None, by: None };
+                    let append = crate::log::Append { table: "x".into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+                    let flush = crate::log::Flush { checked: true, lets_go: vec!["p".into()], ..crate::log::pack(&app.lake, &[append]).await.unwrap() };
+                    app.seq.clone().expect("the leader's sequencer").submit(flush).await.unwrap();
+                }
+            };
+            let_go("let-go-1").await;
+            run("INSERT INTO c VALUES (1, 1)").await.unwrap_or_else(|e| panic!("read after the key went: in: {e:#}"));
+            let e = run("INSERT INTO c VALUES (2, 9)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 1}]));
+            // (a row the leader gets that read `p` before the key went: sent back, none in)
+            let batch = RecordBatch::try_from_iter([("id", std::sync::Arc::new(Int64Array::from(vec![3])) as ArrayRef), ("pid", std::sync::Arc::new(Int64Array::from(vec![1])) as ArrayRef)]).unwrap();
+            let src = crate::log::Src { producer: "old-read".into(), seq: 1, prev: None, door: false, for_table: None, by: None };
+            let by = crate::log::WorkedBy { parents: [("p".to_string(), 0)].into(), ..Default::default() };
+            let e = crate::constraints::leader(app.lake.clone(), app.seq.clone().expect("the leader's sequencer"), "c".into(), src, batch, vec![], by).await.err().expect("sent back");
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 1}]), "no row landed");
+
+            // (each other statement: a key that is there goes in, one that isn't is refused)
+            for (sql, there) in [
+                ("INSERT INTO a SELECT range AS id, {} AS pid FROM range(20000)", 20_000),
+                ("UPDATE a SET pid = {} WHERE id < 10", 20_000),
+                ("UPDATE c SET pid = {}", 20_000),
+                ("MERGE INTO a USING (SELECT 1 AS k) s ON false WHEN NOT MATCHED THEN INSERT (id, pid) VALUES (s.k, {})", 20_001),
+            ] {
+                run(&sql.replace("{}", "1")).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                let e = run(&sql.replace("{}", "9")).await.err().unwrap_or_else(|| panic!("{sql} takes a key no parent holds"));
+                assert_eq!(crate::codes::of(&e), "23503", "{sql}: {e:#}");
+                assert_eq!(count("SELECT count(*) AS n FROM a").await, serde_json::json!([{"n": there}]), "{sql}");
+            }
+            // (a bulk write's files, written before the key went and recorded after it)
+            let seq = app.seq.clone().expect("the leader's sequencer");
+            for (job, goes) in [("bulk-1", true), ("bulk-2", false)] {
+                let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(70000 AS BIGINT) AS id, CAST(1 AS BIGINT) AS pid", job, None).await.unwrap().expect("files");
+                if goes {
+                    let_go("let-go-2").await;
+                }
+                let got = crate::write::record(&app.lake, files, &seq).await;
+                assert_eq!(got.err().map(|e| crate::codes::of(&e).to_string()), goes.then(|| "40001".to_string()), "{job}");
+            }
+            assert_eq!(count("SELECT count(*) AS n FROM a").await, serde_json::json!([{"n": 20_002}]), "the second bulk write alone");
+            // (a transaction's rows, checked as they were made and sent at its COMMIT)
+            for goes in [true, false] {
+                for sql in ["BEGIN", "INSERT INTO c VALUES (50, 1)"] {
+                    in_session(&app, "held-1", sql).await.unwrap();
+                }
+                if goes {
+                    let_go("let-go-3").await;
+                }
+                let got = in_session(&app, "held-1", "COMMIT").await;
+                assert_eq!(got.err().map(|e| crate::codes::of(&e).to_string()), goes.then(|| "40001".to_string()), "a transaction");
+            }
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 2}]), "the second transaction alone");
+            // (a door's numbered batch: sent back it isn't in, so that sent again it is no duplicate, and a third time it is)
+            let batch = RecordBatch::try_from_iter([("id", std::sync::Arc::new(Int64Array::from(vec![60])) as ArrayRef), ("pid", std::sync::Arc::new(Int64Array::from(vec![1])) as ArrayRef)]).unwrap();
+            let src = crate::log::Src { producer: "door-1".into(), seq: 1, prev: None, door: true, for_table: None, by: None };
+            let w = crate::writer::Writer::open_load(&app, node.clone(), "a").await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
+            let mut answers = vec![];
+            for goes in [true, false, false] {
+                let shaped = w.shape(crate::rules::Rows::Named(batch.clone(), crate::rules::LeftOut::None)).await.unwrap_or_else(|e| panic!("shape: {:#}", anyhow::Error::from(e)));
+                if goes {
+                    let_go("let-go-4").await;
+                }
+                answers.push(match w.queue(shaped, src.clone()).await.unwrap_or_else(|e| panic!("queue: {:#}", anyhow::Error::from(e))).ack.await {
+                    Ok(ack) if ack.duplicate => "in already".to_string(),
+                    Ok(_) => "in".to_string(),
+                    Err(e) => crate::codes::of(&e).to_string(),
+                });
+            }
+            assert_eq!(answers, ["40001", "in", "in already"]);
+            assert_eq!(count("SELECT count(*) AS n FROM a").await, serde_json::json!([{"n": 20_003}]));
+            marks.abort();
+        }
+        .await
+    }
+
     /// A table whose rows its leader checks (an enforced UNIQUE): a row a node checked before a link was added (rule ids
     /// `Some(vec![])`) is refused 40001 by the leader's checked append and never lands; a row checked against the table's rules
     /// now commits.
@@ -15621,7 +15737,7 @@ mod tests {
             };
             let leader = |batch: RecordBatch, producer: &str, rules: Option<Vec<String>>, placed: Option<u64>| {
                 let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None };
-                crate::constraints::leader(app.lake.clone(), app.seq.clone().expect("the leader's sequencer"), "c".into(), src, batch, vec![], crate::log::WorkedBy { rules, placed })
+                crate::constraints::leader(app.lake.clone(), app.seq.clone().expect("the leader's sequencer"), "c".into(), src, batch, vec![], crate::log::WorkedBy { rules, placed, ..Default::default() })
             };
             // (a node that hadn't seen the ALTER: its orphan row checked against no rules)
             let e = match leader(rows(1, 9), "old-node", Some(vec![]), None).await {

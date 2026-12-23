@@ -992,7 +992,7 @@ mod log {
         /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
         async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
             at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None }), placed: None, rules: None, held: None }).collect();
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None }), placed: None, rules: None, held: None, parents: Default::default() }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
@@ -1044,7 +1044,7 @@ mod log {
 
     /// An append of one row of column `a` into `table`, from `producer`, checked against the rules of these ids (`Part::rules`).
     fn one_row(table: &str, producer: &str, ids: Option<Vec<String>>) -> Append {
-        let rules = ids.map(|ids| crate::log::Against { ids, held: 0 });
+        let rules = ids.map(|ids| crate::log::Against { ids, held: 0, parents: Default::default() });
         let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
         Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
     }
@@ -1412,6 +1412,116 @@ mod log {
         done(lake, dir).await
     }
 
+    /// Tables `t` and `p` of one column `a`, as a CREATE TABLE leaves them.
+    async fn two_tables(lake: &Lake) -> Result<()> {
+        for t in ["t", "p"] {
+            lake.cat.commit(vec![(table_key(t), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        }
+        Ok(())
+    }
+
+    /// A row of `t` from `producer` at `seq`, read as of `parents` (`Part::parents`): what a node's enforced keys say.
+    fn child(producer: &str, seq: u64, parents: &[(&str, u64)]) -> Append {
+        let parents = parents.iter().map(|(t, at)| (t.to_string(), *at)).collect();
+        Append { src: Src { producer: producer.into(), seq, prev: None, door: false, for_table: None, by: None }, rules: Some(Against { parents, ..Default::default() }), ..one_row("t", producer, None) }
+    }
+
+    /// A checked flush of one row of `p` that lets go of `p`'s keys (`Flush::lets_go`): a new producer each call.
+    async fn lets_go(lake: &Lake, producer: &str) -> Result<Flush> {
+        Ok(Flush { checked: true, lets_go: vec!["p".into()], ..pack(lake, &[one_row("p", producer, None)]).await? })
+    }
+
+    /// A part whose parent `p` let a key go since its rows read it (as of `at`) is stale; the same rows read later are in, and
+    /// one already in is a duplicate, whatever `p` let go since.
+    #[tokio::test]
+    async fn a_part_whose_parent_let_a_key_go_is_stale() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        assert!(matches!(s.commit(pack(&lake, &[child("c0", 1, &[("p", 0)])]).await?).await, Outcome::Acks(a) if !a[0].stale), "nothing let go: in");
+        let n = acked(&s.commit(lets_go(&lake, "x1").await?).await);
+        assert!(matches!(s.commit(pack(&lake, &[child("c1", 1, &[("p", n - 1)])]).await?).await, Outcome::Acks(a) if a[0].stale), "read before the key went: stale");
+        assert_eq!(mark(&lake, "c1").await, None, "its mark is not taken");
+        assert!(matches!(s.commit(pack(&lake, &[child("c1", 1, &[("p", n)])]).await?).await, Outcome::Acks(a) if !a[0].stale), "read after it: in");
+        assert_eq!(mark(&lake, "c1").await, Some(1));
+        let before = s.next - 1;
+        let answers = s.commit_all(vec![child("c2", 1, &[("p", before)]), lets_go(&lake, "x2").await?]).await;
+        assert!(matches!(&answers[0], Outcome::Acks(a) if !a[0].stale), "before the flush that lets go, in one commit: in");
+        let before = s.next - 1;
+        let answers = s.commit_all(vec![lets_go(&lake, "x3").await?, child("c3", 1, &[("p", before)])]).await;
+        assert!(matches!(&answers[1], Outcome::Acks(a) if a[0].stale), "after the flush that lets go, in one commit: stale");
+        let two = pack(&lake, &[child("c4", 1, &[("p", n - 1)]), child("c5", 1, &[])]).await?;
+        assert!(matches!(s.commit(two).await, Outcome::Acks(a) if a[0].stale && !a[1].stale), "two parts, one lost: that one alone is stale");
+        assert_eq!(mark(&lake, "c5").await, Some(1), "the other is in");
+        assert!(matches!(s.commit(pack(&lake, &[child("", 1, &[("p", n - 1)])]).await?).await, Outcome::Acks(a) if a[0].stale), "no producer's name: stale too");
+        done(lake, dir).await
+    }
+
+    /// A part already in is a duplicate, not stale, whatever its parent let go since.
+    #[tokio::test]
+    async fn a_part_already_in_is_a_duplicate_whatever_its_parent_let_go() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let before = s.next - 1;
+        assert!(matches!(s.commit(pack(&lake, &[child("d1", 1, &[("p", before)])]).await?).await, Outcome::Acks(a) if !a[0].stale && !a[0].duplicate));
+        s.commit(lets_go(&lake, "x1").await?).await;
+        let answer = s.commit(pack(&lake, &[child("d1", 1, &[("p", before)])]).await?).await;
+        assert!(matches!(&answer, Outcome::Acks(a) if a[0].duplicate && !a[0].stale), "duplicate, not stale");
+        done(lake, dir).await
+    }
+
+    /// A leader's own checked flush goes back, when its parent let a key go since it read it; one that lets go itself and
+    /// carries a child read before it is in, since a flush doesn't send itself back.
+    #[tokio::test]
+    async fn a_leaders_own_flush_goes_back_when_a_parent_let_a_key_go() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let before = s.next - 1;
+        s.commit(lets_go(&lake, "x1").await?).await;
+        let mut f = pack(&lake, &[child("e1", 1, &[("p", before)])]).await?;
+        f.checked = true;
+        let answer = s.commit(f).await;
+        assert!(matches!(&answer, Outcome::Acks(a) if a[0].stale), "lost: stale");
+        assert_eq!(mark(&lake, "e1").await, None, "no mark");
+        let before = s.next - 1;
+        let mut g = pack(&lake, &[child("e3", 1, &[("p", before)])]).await?;
+        g.checked = true;
+        g.lets_go = vec!["p".into()];
+        assert!(matches!(s.commit(g).await, Outcome::Acks(a) if !a[0].stale), "lets go and carries a child read before it: in");
+        done(lake, dir).await
+    }
+
+    /// A part that looked under a table's old name is stale: what its new name lets go is not known to it. Again, read after
+    /// the rename, it is in.
+    #[tokio::test]
+    async fn a_part_that_looked_under_a_parents_old_name_is_stale() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        tables_renamed(&lake, [("p".into(), "q".into())]);
+        let before = s.next - 1;
+        assert!(matches!(s.commit(pack(&lake, &[child("r1", 1, &[("p", before)])]).await?).await, Outcome::Acks(a) if a[0].stale), "under the old name: stale");
+        let after = s.next - 1;
+        assert!(matches!(s.commit(pack(&lake, &[child("r2", 1, &[("p", after)])]).await?).await, Outcome::Acks(a) if !a[0].stale), "again, at the new number: in");
+        done(lake, dir).await
+    }
+
+    /// A part read before this leader's first commit is stale: what the leader holds from before may have let a key go.
+    #[tokio::test]
+    async fn a_part_read_before_this_leaders_first_commit_goes_back() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        lake.cat.commit(vec![("n".into(), json(&50u64))], &[]).await?;
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let answer = seq.submit(pack(&lake, &[child("f1", 1, &[("p", 48)])]).await?).await?;
+        assert!(matches!(&answer, Outcome::Acks(a) if a[0].stale), "read at 48, before 50: stale");
+        let answer = seq.submit(pack(&lake, &[child("f2", 1, &[("p", 49)])]).await?).await?;
+        assert!(matches!(&answer, Outcome::Acks(a) if !a[0].stale), "read at 49: in");
+        done(lake, dir).await
+    }
+
     /// A mark goes at its window's end (its commit plus `kept_ms`), and only then: its key is what says when.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_mark_goes_once_its_window_is_up() -> Result<()> {
@@ -1439,7 +1549,7 @@ mod log {
         const ROUND: u64 = 1 << 31;
         let batch = |producer: &str, prev: Option<u64>, seq: u64| {
             let src = Src { producer: producer.into(), seq, prev, door: false, for_table: None, by: None };
-            Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None, held: None }], ..Default::default() }
+            Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None, held: None, parents: Default::default() }], ..Default::default() }
         };
         let conflict = |o: &Outcome| matches!(o, Outcome::Acks(a) if a.iter().any(|a| a.conflict));
         for rounds in 0..2 {

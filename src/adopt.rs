@@ -15,6 +15,7 @@ use datafusion::common::ScalarValue;
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Can another engine's files be the table's as they are? Not a table with renamed or dropped
 /// columns: Delta readers match a file's columns by name, and the table's files keep the stored
@@ -372,6 +373,9 @@ pub struct FileCommit {
     /// When the write of `added` began, by the lake's bucket's clock (`Lake::bucket_ms`): one from long ago is looked at first
     /// (`still_there`).
     pub began: Option<i64>,
+    /// As of which commits its rows' parents were read (`Part::parents`): None when no check of ours met its rows (another
+    /// engine's, a view's), so an enforced key's parents are not looked at; Some(empty) for rows checked with no key read.
+    pub parents: Option<BTreeMap<String, u64>>,
 }
 
 impl FileCommit {
@@ -458,8 +462,8 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
                 }
                 meta.add_column(name, dtype, None, None);
             }
-            if !c.added.is_empty() {
-                crate::constraints::door(&meta, &c.table)?; // (an enforced UNIQUE's rows are checked on the leader: `constraints.rs`)
+            if !c.added.is_empty() && (c.parents.is_none() || meta.enforced()) {
+                crate::constraints::door(&meta, &c.table)?; // (an enforced UNIQUE's rows are checked on the leader: `constraints.rs`; our own rows were checked, enforced keys too)
             }
             if !c.added.is_empty() || !c.removed.is_empty() || !c.deleted.is_empty() {
                 crate::views::not_taken_back(lake, &c.table, &meta).await?; // (a keyed table's rows its views take back are looked up on the leader)
@@ -500,7 +504,7 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
             }
             let src = Src { producer: c.producer(), seq: 1, prev: None, door: false, for_table: None, by: c.by.clone() }; // (the job, once)
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
-            marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: c.also.clone(), followed: None });
+            marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: c.parents.clone().and_then(crate::log::Against::read_at), also: c.also.clone(), followed: None });
             // (a COPY INTO file's record and the job mark of the version it replaces: in this commit, so the file's rows and its record land together)
             let (record, lost) = match crate::copy::load_of(&c.job) {
                 Some(load) => crate::copy::entries(lake, &load, &c.job, c.rows.unwrap_or_else(|| c.added.iter().map(|f| f.rows).sum())).await?,
@@ -515,6 +519,8 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
         flush.hold = hold;
         match seq.submit(flush).await? {
             Outcome::Acks(a) if a.iter().any(|a| a.duplicate) => return Ok(None),
+            // (a parent let a key go since its rows read it: sent back, as a statement's rows are; the next arm would write them as they are)
+            Outcome::Acks(a) if a.iter().any(|a| a.stale) => return Err(crate::codes::coded("40001", crate::log::stale(&commits[0].table))),
             Outcome::Acks(a) => {
                 for c in commits {
                     let mut meta: TableMeta = lake.cat.get(&table_key(&c.table)).await?.context("no table")?;
