@@ -2923,9 +2923,12 @@ impl Lake {
         let failed = |e: anyhow::Error| eprintln!("the catalog's snapshot at the stop: {e:#}");
         let taken = match term.filter(|_| !crate::memory_lake::in_memory(&self.url)) {
             Some(n) => {
-                // (its loops may have committed until a moment ago, and a snapshot is taken only with every commit in the bucket)
-                let _ = tokio::time::timeout(Duration::from_secs(3), self.cat.wait_durable(self.cat.committed())).await;
-                tokio::time::timeout(Duration::from_secs(10), self.cat.snapshot_taken(n)).await.unwrap_or(Ok(None)).unwrap_or_else(|e| { failed(e); None })
+                // (its loops may have committed until a moment ago, and a snapshot is taken only with every commit in the bucket:
+                // one that is written apart sees to that itself)
+                if !self.cat.kv.snapshot_apart() {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), self.cat.wait_durable(self.cat.committed())).await;
+                }
+                tokio::time::timeout(Duration::from_secs(10), self.cat.snapshot_taken(n, true)).await.unwrap_or(Ok(None)).unwrap_or_else(|e| { failed(e); None })
             }
             None => None,
         };
@@ -5448,21 +5451,24 @@ impl Catalog {
     /// this leader's last (`term`: its own). Whether one was written. The commit turn is held for a moment: the store's own
     /// snapshot taken, and where its log ends; the read and the write come after (l1-wip/catalog-plan.md, piece 2).
     pub async fn snapshot(&self, term: u64) -> Result<bool> {
-        match self.snapshot_taken(term).await? {
+        match self.snapshot_taken(term, false).await? {
             Some(write) => write.await.map(|()| true),
             None => Ok(false),
         }
     }
 
-    /// `snapshot`, its object still to be written: by what this returns, None when there is nothing to write.
-    async fn snapshot_taken(&self, term: u64) -> Result<Option<impl std::future::Future<Output = Result<()>> + Send + '_>> {
+    /// `snapshot`, its object still to be written: by what this returns, None when there is nothing to write. `last`: this leader's
+    /// loops have ended, so what one of them had on its way as it ended stops nothing where the store copies its state with the log
+    /// written out (`Kv::snapshot_apart`): it is in both, or in neither.
+    async fn snapshot_taken(&self, term: u64, last: bool) -> Result<Option<impl std::future::Future<Output = Result<()>> + Send + '_>> {
         if !self.kv.is_writer() {
             return Ok(None);
         }
         let (write, c) = {
             let id = self.order.lock().await;
-            let c = *id - 1;
-            let quiet = self.committed.load(Relaxed) >= c && *self.durable.borrow() >= c;
+            let (done, last) = (self.committed.load(Relaxed), last && self.kv.snapshot_apart());
+            let c = if last { done } else { *id - 1 };
+            let quiet = last || (done >= c && *self.durable.borrow() >= c);
             if !quiet || self.snapshotted.lock().unwrap().0 == Some((c, term)) {
                 return Ok(None);
             }
