@@ -200,6 +200,10 @@ impl Kv for Writer {
         guarded(self.db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable })).await
     }
 
+    fn logged(&self) -> u64 {
+        self.wal.last().unwrap_or(0)
+    }
+
     fn crowded(&self) -> bool {
         self.db.manifest().l0().len() >= CROWDED
     }
