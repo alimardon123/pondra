@@ -267,7 +267,7 @@ pub fn declared(held: &str) -> String {
             _ => format!("time({p}) without time zone"),
         };
     }
-    match held.strip_prefix("varchar(").and_then(|n| n.strip_suffix(')')) {
+    match length(held) {
         Some(n) => format!("character varying({n})"),
         None => held.to_lowercase(),
     }
@@ -286,9 +286,25 @@ pub fn places(held: &str) -> Option<(&str, u32)> {
     (p <= 6).then_some((word, p))
 }
 
+/// The word `places` says for a column stored as `t` (a TIMESTAMP is kept in microseconds): None for no moment.
+pub fn moment(t: &DataType) -> Option<&'static str> {
+    use datafusion::arrow::datatypes::TimeUnit;
+    match t {
+        DataType::Timestamp(TimeUnit::Microsecond, zone) => Some(if zone.is_some() { "timestamptz" } else { "timestamp" }),
+        DataType::Time64(_) => Some("time"),
+        _ => None,
+    }
+}
+
 /// The digits past the second a column held so rounds its values to as they are written. None where nothing is rounded: a
 /// timestamp of 6 digits is kept in microseconds, which hold no more (a TIME is kept in nanoseconds), and any other type.
 pub fn rounded_to(held: &str) -> Option<u32> { places(held).filter(|&(word, p)| p < 6 || word == "time").map(|(_, p)| p) }
+
+/// The most characters a `varchar(n)` column's values have (its held type's `n`), or None for any other type: the one place that
+/// reads a length, which the rules over a column's values and a table's entry (`TableMeta::held_to`) both use.
+pub fn length(t: &str) -> Option<usize> {
+    t.strip_prefix("varchar(")?.strip_suffix(')')?.parse().ok()
+}
 
 /// What lays the one names over DataFusion's tables of columns.
 #[derive(Debug)]

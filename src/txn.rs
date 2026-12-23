@@ -1872,6 +1872,11 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
     }
     let mut m = (*base).clone();
     let column = alter.column().to_string();
+    if let Alter::Type { sql_type, .. } = &alter {
+        if crate::ddl::narrowed(&m, &column, sql_type)?.is_some() {
+            return Ok(None); // (its rows are looked at before the entry changes, as SET NOT NULL's are: at once, `ddl::rows_fit`)
+        }
+    }
     // (COMMIT would look for the rows that a key ties by a column name the table no longer has)
     if matches!(alter, Alter::Rename { .. }) && crate::links::keyed_on(&m, &name, &column) {
         return match sent_together() || whole() {

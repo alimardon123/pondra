@@ -151,3 +151,58 @@ query BB
 SELECT localtimestamp(0) = date_trunc('second', localtimestamp(0)), extract(microseconds FROM localtime(0))::BIGINT % 1000000 = 0
 ----
 true true
+
+# A cast to TIME(p) rounds as one to TIMESTAMP(p) does
+query TTT
+SELECT CAST('10:11:12.999'::TIME(2) AS VARCHAR), CAST(TIME(0) '10:11:12.5' AS VARCHAR), CAST(CAST('10:11:12.123456' AS TIME(6)) AS VARCHAR)
+----
+10:11:13 10:11:13 10:11:12.123456
+
+# ALTER … TYPE: more digits, or the plain type, are taken at once; fewer once no row has more. (Postgres rounds the rows as it
+# takes the type; here an UPDATE does, which the refusal names)
+statement ok
+CREATE TABLE mp_alter (a TIMESTAMP, c TIME(4))
+
+statement ok
+INSERT INTO mp_alter VALUES ('2024-01-01 10:11:12.1235', '10:11:12.25')
+
+statement error 22008 1 rows of mp_alter have more than 3 digits past the second in a: UPDATE mp_alter SET a = CAST\(a AS TIMESTAMP\(3\)\) first
+ALTER TABLE mp_alter ALTER COLUMN a TYPE TIMESTAMP(3)
+
+statement ok
+UPDATE mp_alter SET a = CAST(a AS TIMESTAMP(3))
+
+statement ok
+ALTER TABLE mp_alter ALTER COLUMN a TYPE TIMESTAMP(3) USING a::timestamp(3)
+
+statement ok
+ALTER TABLE mp_alter ALTER COLUMN c TYPE TIME(2)
+
+statement ok
+INSERT INTO mp_alter VALUES ('2024-01-01 10:11:12.9999', '10:11:12.999')
+
+query TT
+SELECT CAST(a AS VARCHAR), CAST(c AS VARCHAR) FROM mp_alter ORDER BY a
+----
+2024-01-01 10:11:12.124 10:11:12.25
+2024-01-01 10:11:13 10:11:13
+
+statement ok
+ALTER TABLE mp_alter ALTER COLUMN a TYPE TIMESTAMP(6)
+
+statement ok
+CREATE OR ALTER TABLE mp_alter (a TIMESTAMP(6), c TIME(2))
+
+statement ok
+INSERT INTO mp_alter VALUES ('2024-01-01 10:11:14.123456', '00:00:00')
+
+query TI
+SELECT CAST(max(a) AS VARCHAR), count(*) FROM mp_alter
+----
+2024-01-01 10:11:14.123456 3
+
+query TI
+SELECT column_name, datetime_precision FROM information_schema.columns WHERE table_name = 'mp_alter' ORDER BY ordinal_position
+----
+a 6
+c 2

@@ -33,7 +33,7 @@ Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an e
 | `UUID` | | a uuid, kept as text written one way: lower case with hyphens; a cast to `UUID[]` reads each item as one (`id = ANY($1::UUID[])`), though no column holds such a list yet |
 | `INET` | | one IPv4 or IPv6 address, with no network's mask: `'10.0.0.1'`, `'2001:db8::1'`. Every IPv4 address sorts before every IPv6 one, and `ip::text` is the address alone, as in DuckDB (Postgres adds `/32`) |
 | `BOOLEAN` | `LOGICAL` | true or false |
-| `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262). A cast to `TIMESTAMP(0)` to `(5)` rounds to that many digits past the second, as Postgres's does. A column of `TIMESTAMP(p)`, `TIMESTAMPTZ(p)` or `TIME(p)`, p 0 to 6, holds that many digits: each value is rounded to them as it is written (a `TIME` never to 24:00:00), and `information_schema` and `SHOW CREATE TABLE` say `p`. A `CREATE TABLE … AS` or a materialized view keeps the plain type, not the places |
+| `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262). A cast to `TIMESTAMP(0)` to `(5)` rounds to that many digits past the second, as Postgres's does. A column of `TIMESTAMP(p)`, `TIMESTAMPTZ(p)` or `TIME(p)`, p 0 to 6, holds that many digits: each value is rounded to them as it is written (a `TIME` never to 24:00:00), and `information_schema` and `SHOW CREATE TABLE` say `p`. `ALTER TABLE t ALTER COLUMN c TYPE TIMESTAMP(3)` is taken once no row has more digits (`22008` says how many have, and the `UPDATE` that rounds them). A cast to `TIME(p)` rounds too. A `CREATE TABLE … AS` or a materialized view keeps the plain type, not the places |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | an instant, kept and shown in UTC with its zone: `2026-09-29T05:00:00Z` |
 | `BYTEA` | `BINARY`, `VARBINARY`, `BLOB` | bytes |
 | `JSON` | `VARIANT` | JSON text, read with `json_get` and `->` (see [functions](/pondra/sql/functions/)) |
@@ -74,9 +74,10 @@ query, a `CHECK` or a `GRANT … WHERE` after `SET TIME ZONE` is kept as the ins
 
 A value that doesn't cast to its column's type is refused, and the error names the value: `'abc'` into
 a `BIGINT` is an error, never a `NULL`. A value longer than its `VARCHAR(n)` is refused with Postgres's
-22001 at every door (spaces at its end past `n` are taken, and cut to `n`, as Postgres stores them). A length only grows: `ALTER TABLE t ALTER COLUMN c TYPE
-VARCHAR(m)` takes an `m` at least `n`, or `TEXT`, which drops it; a `TEXT` column never takes one, since
-its rows were never checked against it. `substr`, `substring(b FROM 2 FOR 1)` and `byte_length` work
+22001 at every door (spaces at its end past `n` are taken, and cut to `n`, as Postgres stores them). A longer length is taken at once: `ALTER TABLE t ALTER COLUMN c TYPE
+VARCHAR(m)` with an `m` above `n`, or `TEXT`, which drops it. A shorter length, or a first one on a `TEXT` column, is taken once
+its rows there fit it: a row longer than `m` refuses the ALTER with 22001, names how many rows are longer, and leaves the column as it
+was (`UPDATE t SET c = left(c, m) WHERE length(c) > m` first). A row longer only by its last spaces counts too here, though Postgres takes those. `substr`, `substring(b FROM 2 FOR 1)` and `byte_length` work
 on bytes as they do on text. A `CAST` to bytes takes `BYTEA` only.
 
 ### Enum types

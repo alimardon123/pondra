@@ -347,16 +347,18 @@ fn spelled(mut r: Routine) -> Result<Routine> {
 /// A SQL type as DataFusion reads it (`VARCHAR` → Utf8, `DOUBLE` → Float64, `INT[]` → a list),
 /// strings as plain Utf8; `VARIANT` and `JSON` are JSON text, and so are the types the lake holds as
 /// checked text (`types::declared`: `UUID`, `JSON`, `JSONB`, `VARCHAR(n)`, whose length a parameter or
-/// a result ignores, as Postgres does). Worked out once per type.
+/// a result ignores, as Postgres does, and a moment's digits, `TIMESTAMP(3)`). Worked out once per type.
 pub async fn arrow_of(sql_type: &str) -> Result<DataType> {
     static SEEN: LazyLock<Mutex<HashMap<String, DataType>>> = LazyLock::new(Default::default);
     if let Some(t) = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(sql_type) {
         return Ok(t.clone());
     }
-    let t = match is_json_type(Some(sql_type)) || crate::types::declared(sql_type)?.is_some() {
+    let held = crate::types::declared(sql_type)?;
+    let moment = held.as_deref().and_then(crate::rules::create::plain_moment).map(|t| t.to_string());
+    let t = match is_json_type(Some(sql_type)) || (held.is_some() && moment.is_none()) {
         true => DataType::Utf8,
         false => {
-            let df = SessionContext::new().sql(&format!("SELECT CAST(NULL AS {sql_type}) AS v")).await?;
+            let df = SessionContext::new().sql(&format!("SELECT CAST(NULL AS {}) AS v", moment.as_deref().unwrap_or(sql_type))).await?;
             plain(df.schema().field(0).data_type())
         }
     };

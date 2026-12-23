@@ -24869,7 +24869,7 @@ def ddlgaps():
         cv == {"s": "abc", "s2": "q", "z": "zz"}
 
     # VARCHAR(n): a longer value refused at every door (22001), as Postgres refuses it, but for
-    # trailing spaces, cut to the length as Postgres stores them; kept by SHOW CREATE and ADD COLUMN; its length only grows
+    # trailing spaces, cut to the length as Postgres stores them; kept by SHOW CREATE and ADD COLUMN; a shorter length once its rows fit
     def posted(path, body, kind):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         c.request("POST", path, body, {"content-type": kind})
@@ -24909,18 +24909,20 @@ def ddlgaps():
     q("ALTER TABLE vn ALTER COLUMN code TYPE TEXT")
     q("INSERT INTO vn (id, name, code) VALUES (5, 'longer', 'abcdef')")
     q("CREATE TABLE vt (s TEXT)")
+    q("INSERT INTO vt VALUES ('abcdefg')")  # (a row longer than the length a TEXT column is shortened to: 22001, the column stays TEXT)
     narrow = [err("ALTER TABLE vn ALTER COLUMN name TYPE VARCHAR(3)")[:2], err("ALTER TABLE vt ALTER COLUMN s TYPE VARCHAR(5)")[:2],
               err("CREATE TABLE v0 (s VARCHAR(0))")[:2]]
     grown = q("SHOW CREATE TABLE vn")[0]["definition"]
     info["varchar(n)"] = [made, long, narrow, grown, described, cut]
     checks["VARCHAR(n): a longer value refused (22001) by INSERT, Postgres, UPDATE, MERGE, COPY, an append and an added column; "
-           "trailing spaces cut to the length by each; the Postgres door sends its length; SHOW CREATE keeps it; its length grows, or goes, and never narrows or comes to text there (42804)"] = \
+           "trailing spaces cut to the length by each; the Postgres door sends its length; SHOW CREATE keeps it; its length grows, or goes; a shorter one, or a first one, is taken once "
+           "its rows fit it, and refused with 22001 while one doesn't (the column keeps its length)"] = \
         "varchar(5)" in made and "varchar(3)" in made and \
         described == [("name", 1043, 5), ("code", 1043, 3), ("up", 25, None), ("id", 23, None)] and \
         cut == [(1, "a  "), (2, "b  "), (3, "c  "), (4, "d  "), (5, "e  "), (6, "f  ")] and \
         all(v in ((400, "22001"), "22001") for v in long.values()) and \
         q("SELECT id, name, code FROM vn ORDER BY id") == [{"id": 1, "name": "héllo", "code": "ab "}, {"id": 2, "name": "ab   "}, {"id": 5, "name": "longer", "code": "abcdef"}] and \
-        narrow[:2] == [(400, "42804")] * 2 and narrow[2] == (400, "22023") and "varchar(10)" in grown and "varchar(3)" not in grown and "varchar(2)" in grown
+        narrow[:2] == [(400, "22001")] * 2 and narrow[2] == (400, "22023") and "varchar(10)" in grown and "varchar(3)" not in grown and "varchar(2)" in grown
 
     # A table's definition refused says why with a code, never as a fault of the node (500); a body
     # that isn't JSON too

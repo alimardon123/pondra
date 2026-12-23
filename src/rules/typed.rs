@@ -12,10 +12,8 @@ use anyhow::Result;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::DataType;
 
-/// The most characters a `varchar(n)` column's values have.
-pub fn length(t: &str) -> Option<usize> {
-    t.strip_prefix("varchar(")?.strip_suffix(')')?.parse().ok()
-}
+/// The most characters a `varchar(n)` column's values have (`type_names::length`, which the catalog reads too).
+pub use pondra_base::type_names::length;
 
 /// A type a column keeps as text and checks (`Column::held`): a column type's (`column_types`: `uuid`, `json`, `jsonb`),
 /// `varchar(n)`, or a moment's places (`timestamp(3)`, `timestamptz(2)`, `time(2)`: `type_names::places`, whose values are

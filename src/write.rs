@@ -272,8 +272,8 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             bail!("{c}: an enum column holds text (a column of the table, of type VARCHAR)");
         }
         let holds = |t: &str| crate::column_types::stored(t).map_or_else(|| "Utf8".to_string(), |s| crate::answer::type_name(&s)); // (INET: its bytes)
-        // (a moment's column is planned as its plain type: a TIMESTAMP's or a TIMESTAMPTZ's Arrow type, a TIME's Time64)
-        let moment = |t: &str, ty: &str| crate::type_names::places(t).is_some_and(|(word, _)| ty.starts_with(if word == "time" { "Time64(" } else { "Timestamp(" }));
+        // (a moment's column is planned as its plain type)
+        let moment = |t: &str, ty: &str| crate::type_names::places(t).is_some_and(|(word, _)| crate::answer::dtype(ty).is_ok_and(|ty| crate::type_names::moment(&ty) == Some(word)));
         if let Some((c, t)) = sql_types.iter().find(|(c, t)| !crate::rules::typed::held(t) || !columns.iter().any(|(n, ty)| n == *c && (moment(t, ty) || *ty == holds(t)))) {
             if crate::type_names::places(t).is_some() {
                 bail!("{c} {t}: a TIMESTAMP(p), TIMESTAMPTZ(p) or TIME(p) column is a column of the table of its plain type, and its values are rounded to p digits");
@@ -2618,7 +2618,7 @@ pub struct Written {
 pub struct Checked {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     applied: Vec<String>,
-    /// The CHECKs and NOT NULLs (`log::Part::held`): None from a node from before 12-22, whose rows aren't refused for them.
+    /// The CHECKs, NOT NULLs and VARCHAR lengths (`log::Part::held`): None from a node from before 12-22, whose rows aren't refused for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     held: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

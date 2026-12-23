@@ -18993,6 +18993,44 @@ mod tests {
         .await
     }
 
+    /// A text column taken to a shorter VARCHAR(n), or to a first length, looks at its rows first (`ddl::rows_fit`, invariant 298):
+    /// fitting rows let it go and a longer value after is refused 22001; a row too long refuses it with the count, the column keeps
+    /// its length and a value that fits still goes in; TEXT and VARCHAR(n) go both ways; inside BEGIN … COMMIT it looks at its rows too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shorter_length_is_taken_once_its_rows_fit() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT, s TEXT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1, 'abc'), (2, 'de')").await.unwrap();
+            // (a) a shorter length with rows that fit: taken, and a longer value after it refused 22001
+            run_sql(&app, &node, "ALTER TABLE t ALTER COLUMN s TYPE VARCHAR(3)").await.unwrap();
+            assert!(run_sql(&app, &node, "SHOW CREATE TABLE t").await.unwrap().to_lowercase().contains("varchar(3)"), "the length is kept");
+            let e = run_sql(&app, &node, "INSERT INTO t VALUES (3, 'four')").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "22001", "{e:#}");
+            // (b) a row too long: refused with the count, the column keeps its length, and a value that fits still goes in
+            let e = run_sql(&app, &node, "ALTER TABLE t ALTER COLUMN s TYPE VARCHAR(2)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "22001", "{e:#}");
+            assert!(format!("{e:#}").contains("(1 rows of t are longer)"), "{e:#}");
+            assert!(run_sql(&app, &node, "SHOW CREATE TABLE t").await.unwrap().to_lowercase().contains("varchar(3)"), "the length stays");
+            run_sql(&app, &node, "INSERT INTO t VALUES (4, 'xyz')").await.unwrap();
+            // (c) VARCHAR(n) back to TEXT, which takes a longer value
+            run_sql(&app, &node, "ALTER TABLE t ALTER COLUMN s TYPE TEXT").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (5, 'a much longer value')").await.unwrap();
+            // (e) inside a transaction, alone and beside another column's change
+            run_sql(&app, &node, "CREATE TABLE u (id BIGINT, s TEXT, d TEXT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO u VALUES (1, 'abc', 'xy')").await.unwrap();
+            let e = run_sql(&app, &node, "BEGIN; ALTER TABLE u ALTER COLUMN d TYPE VARCHAR(1); COMMIT").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "22001", "{e:#}");
+            run_sql(&app, &node, "BEGIN; ALTER TABLE u ALTER COLUMN s TYPE VARCHAR(5), ALTER COLUMN d TYPE VARCHAR(2); COMMIT").await.unwrap();
+            let shown = run_sql(&app, &node, "SHOW CREATE TABLE u").await.unwrap().to_lowercase();
+            assert!(shown.contains("varchar(5)") && shown.contains("varchar(2)"), "{shown}");
+            assert_eq!(crate::codes::of(&run_sql(&app, &node, "INSERT INTO u VALUES (2, 'abcdef', 'x')").await.unwrap_err()), "22001");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A door that only reads (MCP's query tool, a Flight ticket) runs no prepared write: the EXECUTE names none, so what it runs is asked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_execute_of_a_write_is_refused_where_only_reads_are_taken() {

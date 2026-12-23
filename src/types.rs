@@ -28,7 +28,6 @@ use serde_json::{json as j, Value};
 use std::collections::BTreeMap;
 use crate::pg_casts::quoted;
 use crate::rules::create::{enum_labels, labelled, plain_moment, sql_type};
-use crate::rules::typed::length;
 use crate::rules::types::{add_label, exists, in_use, label_skipping, missing, skipping};
 
 pub use crate::rules::types::Change;
@@ -196,12 +195,17 @@ pub async fn columns(lake: &Lake, cols: &[ast::ColumnDef]) -> Result<(Vec<ast::C
 pub fn shown(c: &crate::store::Col) -> String {
     match (&c.labels, &c.held) {
         (Some(e), _) => e.sql(),
-        (None, Some(t)) => match crate::type_names::places(t) {
-            Some(("timestamptz", p)) => format!("TIMESTAMP({p}) WITH TIME ZONE"),
-            Some((word, p)) => format!("{}({p})", word.to_uppercase()),
-            None => t.to_lowercase(),
-        },
+        (None, Some(t)) => written(t),
         (None, None) => crate::objects::sql_type(&c.dtype),
+    }
+}
+
+/// A held type (`Col::held`) as a statement writes it.
+pub(crate) fn written(held: &str) -> String {
+    match crate::type_names::places(held) {
+        Some(("timestamptz", p)) => format!("TIMESTAMP({p}) WITH TIME ZONE"),
+        Some((word, p)) => format!("{}({p})", word.to_uppercase()),
+        None => held.to_lowercase(),
     }
 }
 
@@ -247,16 +251,9 @@ pub async fn types_of(lake: &Lake, name: &str) -> std::collections::HashMap<Stri
 /// one it can't read).
 pub fn declared(written: &str) -> Result<Option<String>> {
     match Parser::new(&GenericDialect {}).try_with_sql(written).and_then(|mut p| p.parse_data_type()) {
-        // (a moment's places are not kept by ALTER … TYPE, a routine's parameter or a Python function's: they stay as they are)
-        Ok(t) => Ok(sql_type(&t)?.filter(|held| crate::type_names::places(held).is_none())),
+        Ok(t) => sql_type(&t),
         Err(_) => Ok(None),
     }
-}
-
-/// A column held as `had` (None: as plain text) may be declared `wanted` from now on: its rows were
-/// checked against that, or against a shorter length.
-pub fn grows(had: Option<&str>, wanted: &str) -> bool {
-    had == Some(wanted) || matches!((had.and_then(length), length(wanted)), (Some(k), Some(n)) if n >= k)
 }
 
 /// `CREATE TYPE name AS ENUM (…)`, as `SHOW CREATE TYPE` writes it.
