@@ -14,14 +14,16 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Defines `ArrowError` for representing failures in various Arrow operations.
-use std::fmt::{Debug, Display, Formatter};
+use std::fmt::{Display, Formatter};
 use std::io::Write;
 
 use std::error::Error;
 
 /// Many different operations in the `arrow` crate return this error type.
+#[built_once::built_once]
 #[derive(Debug)]
 pub enum ArrowError {
     /// Returned when functionality is not yet available.

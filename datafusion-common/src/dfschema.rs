@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! DFSchema is an extended schema struct that DataFusion uses to provide support for
 //! fields with optional relation names.
@@ -108,6 +109,7 @@ pub type DFSchemaRef = Arc<DFSchema>;
 /// let schema: &Schema = df_schema.as_arrow();
 /// assert_eq!(schema.fields().len(), 1);
 /// ```
+#[built_once::built_once(Clone, Debug)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DFSchema {
     /// Inner Arrow schema reference.
