@@ -13,6 +13,7 @@ use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::utils::{format_state_name, AggregateOrderSensitivity};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, ColumnarValue, Expr, ReturnFieldArgs, ReversedUDAF, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use crate::quantiles::{exact, exact_groups};
 use std::sync::Arc;
 
 /// The type of an interval.
@@ -344,6 +345,7 @@ impl AggregateUDFImpl for Percentile {
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         match args.expr_fields.first().is_some_and(|f| is_interval(f.data_type())) {
             true => Ok(Box::new(gathered(&args))),
+            false if self.inner.name() == "percentile_cont" => exact(self.inner.inner().accumulator(args.clone())?, &args),
             false => self.inner.inner().accumulator(args),
         }
     }
@@ -357,7 +359,11 @@ impl AggregateUDFImpl for Percentile {
         !args.expr_fields.first().is_some_and(|f| is_interval(f.data_type())) && self.inner.inner().groups_accumulator_supported(args)
     }
     fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
-        self.inner.inner().create_groups_accumulator(args)
+        if self.inner.name() != "percentile_cont" {
+            return self.inner.inner().create_groups_accumulator(args);
+        }
+        let inner = self.inner.inner().create_groups_accumulator(args.clone())?;
+        exact_groups(inner, &args)
     }
     fn simplify(&self) -> Option<AggregateFunctionSimplification> {
         // (DataFusion's turns a percentile at 0 or 1 into min or max: kept for numbers, not for intervals, whose min would

@@ -84,3 +84,28 @@ query TT
 SELECT CAST(percentile_cont(0.5) WITHIN GROUP (ORDER BY x) AS VARCHAR), CAST(quantile_cont(x, 0.5) AS VARCHAR) FROM (VALUES (CAST(1.9 AS REAL))) AS t(x)
 ----
 1.899999976158142 1.9
+
+# percentile_cont keeps every digit of its weight (DataFusion cut it to six): 0.7 over 1..8, and 0.95 over 1..38 as a DOUBLE
+query T
+SELECT CAST(percentile_cont(0.7) WITHIN GROUP (ORDER BY x) AS VARCHAR) FROM (SELECT CAST(x AS DOUBLE) AS x FROM generate_series(1, 8) AS g(x)) t
+----
+5.8999999999999995
+
+query T
+SELECT CAST(percentile_cont(0.95) WITHIN GROUP (ORDER BY x) AS VARCHAR) FROM (SELECT CAST(x AS DOUBLE) AS x FROM generate_series(1, 38) AS g(x)) t
+----
+36.15
+
+# one GROUP BY: the even and the odd of 1..16 at 0.7, each its own answer
+query IT
+SELECT k, CAST(percentile_cont(0.7) WITHIN GROUP (ORDER BY x) AS VARCHAR) FROM (SELECT x % 2 AS k, CAST(x AS DOUBLE) AS x FROM generate_series(1, 16) AS s(x)) t GROUP BY k ORDER BY k
+----
+0 11.799999999999999
+1 10.799999999999999
+
+# one window: the running 0.7 over 1..8, its third row and its eighth
+query IT
+SELECT x, CAST(v AS VARCHAR) FROM (SELECT x, quantile_cont(x, 0.7) OVER (ORDER BY x) AS v FROM (SELECT CAST(x AS BIGINT) AS x FROM generate_series(1, 8) AS s(x)) t) u WHERE x IN (3, 8) ORDER BY x
+----
+3 2.4
+8 5.8999999999999995

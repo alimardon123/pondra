@@ -7,12 +7,14 @@
 //! `register` adds them to every session
 //! (`dialect_fns::register` calls it).
 use std::collections::HashMap;
+use std::fmt::Debug;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray};
+use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray, PrimitiveArray, PrimitiveBuilder};
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{cast, concat, filter, partition, sort_to_indices, take, SortOptions};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
+use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Field, FieldRef, Float32Type, Float64Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
 use datafusion::common::{internal_err, plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::functions_aggregate::median::median_udaf;
 use datafusion::functions_aggregate::percentile_cont::percentile_cont_udaf;
@@ -21,7 +23,7 @@ use datafusion::logical_expr::function::{AccumulatorArgs, AggregateFunctionSimpl
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
-use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, Expr, GroupsAccumulator, ReversedUDAF, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, EmitTo, Expr, GroupsAccumulator, ReversedUDAF, Signature, TypeSignature, Volatility};
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
@@ -390,9 +392,13 @@ impl AggregateUDFImpl for Continuous {
         let (percentiles, list) = percentiles_in(&args, self.inner.name())?;
         let types = types_of(&args);
         if !ours(self.is_median(), &types) {
-            return self.inner.inner().accumulator(args);
+            let inner = self.inner.inner().accumulator(args.clone())?;
+            return match self.is_median() {
+                true => Ok(inner),
+                false => exact(inner, &args),
+            };
         }
-        let descending = args.order_bys.first().is_some_and(|sort| sort.options.descending);
+        let descending = descending_of(&args);
         Ok(Box::new(Discrete { percentiles, list, descending, rule: Rule::Between, distinct: args.is_distinct, ty: types[0].clone(), out: args.return_field.data_type().clone(), values: vec![] }))
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -407,7 +413,11 @@ impl AggregateUDFImpl for Continuous {
     }
     fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
         percentiles_in(&args, self.inner.name())?;
-        self.inner.inner().create_groups_accumulator(args)
+        let inner = self.inner.inner().create_groups_accumulator(args.clone())?;
+        match self.is_median() {
+            true => Ok(inner),
+            false => exact_groups(inner, &args),
+        }
     }
     fn simplify(&self) -> Option<AggregateFunctionSimplification> {
         // (DataFusion's turns a percentile at 0 or 1 into min or max: kept for numbers, not for what is ours)
@@ -432,6 +442,250 @@ impl AggregateUDFImpl for Continuous {
     }
     fn documentation(&self) -> Option<&Documentation> {
         self.inner.inner().documentation()
+    }
+}
+
+/// Whether the ORDER BY of an aggregate sorts descending (none sorts ascending).
+fn descending_of(args: &AccumulatorArgs) -> bool {
+    args.order_bys.first().is_some_and(|sort| sort.options.descending)
+}
+
+/// DataFusion's percentile_cont accumulator (`inner`), answered in full precision (`Exact`) for a DOUBLE or a REAL with one
+/// fraction: DataFusion cuts the weight between the two values to six digits. Any other call keeps `inner` as it is.
+pub(crate) fn exact(inner: Box<dyn Accumulator>, args: &AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+    let Some((fraction, descending)) = one_fraction(args)? else { return Ok(inner) };
+    let distinct = args.is_distinct;
+    Ok(match args.expr_fields[0].data_type() {
+        DataType::Float32 => Box::new(Exact::<Float32Type> { inner, fraction, descending, distinct, held: None }),
+        DataType::Float64 => Box::new(Exact::<Float64Type> { inner, fraction, descending, distinct, held: None }),
+        _ => inner,
+    })
+}
+
+/// `exact` for the groups accumulator (`inner`), answered group by group (`ExactGroups`).
+pub(crate) fn exact_groups(inner: Box<dyn GroupsAccumulator>, args: &AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
+    let Some((fraction, descending)) = one_fraction(args)? else { return Ok(inner) };
+    Ok(match args.expr_fields[0].data_type() {
+        DataType::Float32 => Box::new(ExactGroups::<Float32Type> { inner, groups: 0, fraction, descending, kind: PhantomData }),
+        DataType::Float64 => Box::new(ExactGroups::<Float64Type> { inner, groups: 0, fraction, descending, kind: PhantomData }),
+        _ => inner,
+    })
+}
+
+/// The one fraction of a percentile_cont call, and whether it sorts descending. None for a list of fractions.
+fn one_fraction(args: &AccumulatorArgs) -> Result<Option<(f64, bool)>> {
+    let (percentiles, list) = percentiles_in(args, "percentile_cont")?;
+    Ok(match percentiles.as_slice() {
+        [Some(p)] if !list => Some((*p, descending_of(args))),
+        _ => None,
+    })
+}
+
+/// The two float types percentile_cont is answered in: a value as an f64, and back to its type.
+trait Real: ArrowPrimitiveType + Debug {
+    fn wide(v: Self::Native) -> f64;
+    fn made(v: f64) -> Self::Native;
+}
+
+impl Real for Float32Type {
+    fn wide(v: f32) -> f64 {
+        f64::from(v)
+    }
+    fn made(v: f64) -> f32 {
+        v as f32
+    }
+}
+
+impl Real for Float64Type {
+    fn wide(v: f64) -> f64 {
+        v
+    }
+    fn made(v: f64) -> f64 {
+        v
+    }
+}
+
+/// Postgres's percentile_cont over `values` (their order is changed). With n values the place is `fraction * (n - 1)`; when
+/// that is one place, the value there, else a step between the two places either side, `lo + (at - first) * (hi - lo)` in
+/// f64 (as Postgres's float8_lerp does). Descending, the places are counted from the greatest value. NaN sorts last, of
+/// either sign. None for no values.
+fn between_floats<T: Real>(values: &mut [T::Native], fraction: f64, descending: bool) -> Option<T::Native> {
+    let n = values.len();
+    if n == 0 {
+        return None;
+    }
+    let at = fraction * (n - 1) as f64;
+    let (first, second) = (at.floor() as usize, at.ceil() as usize);
+    let a = if descending { n - 1 - second } else { first };
+    let order = |x: &T::Native, y: &T::Native| {
+        let (x, y) = (T::wide(*x), T::wide(*y));
+        x.partial_cmp(&y).unwrap_or_else(|| x.is_nan().cmp(&y.is_nan()))
+    };
+    let (_, at_a, rest) = values.select_nth_unstable_by(a, order);
+    let low = *at_a;
+    if first == second {
+        return Some(low);
+    }
+    // (the place after `a` is `b`, so it is the least of the values after it)
+    let high = rest.iter().copied().min_by(order).unwrap_or(low);
+    let (lo, hi) = if descending { (high, low) } else { (low, high) };
+    let (lo, hi) = (T::wide(lo), T::wide(hi));
+    Some(T::made(lo + (at - first as f64) * (hi - lo)))
+}
+
+/// The offsets and the values of a list of primitives. The values come out of the list without a copy when the caller
+/// holds the only handle to it: `list` is taken by value, and its values are copied only where another handle is left.
+fn unpack<T: Real>(list: ListArray) -> (Vec<usize>, Vec<T::Native>) {
+    let (_, offsets, array, _) = list.into_parts();
+    let offsets: Vec<usize> = offsets.iter().map(|&o| o as usize).collect();
+    let prim = array.as_primitive::<T>().clone();
+    drop(array);
+    let (_, buffer, _) = prim.into_parts();
+    let values = buffer.into_inner().into_vec::<T::Native>().unwrap_or_else(|buffer| buffer.typed_data::<T::Native>().to_vec());
+    (offsets, values)
+}
+
+/// `percentile_cont` of a DOUBLE or a REAL with one fraction (`exact`). The state is `inner`'s: a list of the values. Its
+/// values are kept in `held` while they are read, so a query that asks once copies nothing; a call that changes the values
+/// gives them back to `inner` first (`back`), a copy once a row for a window. A DISTINCT `inner` keeps its own values.
+#[derive(Debug)]
+struct Exact<T: Real> {
+    inner: Box<dyn Accumulator>,
+    fraction: f64,
+    descending: bool,
+    distinct: bool,
+    held: Option<Vec<T::Native>>,
+}
+
+impl<T: Real> Exact<T> {
+    /// Gives `held` back to `inner` (a DISTINCT one has them still, so `held` is only dropped).
+    fn back(&mut self) -> Result<()> {
+        let Some(values) = self.held.take() else { return Ok(()) };
+        if self.distinct {
+            return Ok(());
+        }
+        let array: ArrayRef = Arc::new(PrimitiveArray::<T>::new(ScalarBuffer::from(values), None));
+        self.inner.update_batch(&[array])
+    }
+
+    /// The values `inner` holds, taken out of it.
+    fn taken(&mut self) -> Result<Vec<T::Native>> {
+        let list = match self.inner.state()?.pop() {
+            Some(ScalarValue::List(list)) => Arc::unwrap_or_clone(list),
+            other => return internal_err!("percentile_cont's state is {other:?}"),
+        };
+        Ok(unpack::<T>(list).1)
+    }
+}
+
+impl<T: Real> Accumulator for Exact<T> {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        self.back()?;
+        self.inner.update_batch(values)
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        self.back()?;
+        self.inner.merge_batch(states)
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        self.back()?;
+        self.inner.state()
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let mut values = match self.held.take() {
+            Some(values) => values,
+            None => self.taken()?,
+        };
+        let answer = between_floats::<T>(&mut values, self.fraction, self.descending);
+        self.held = Some(values);
+        ScalarValue::new_primitive::<T>(answer, &T::DATA_TYPE)
+    }
+
+    fn size(&self) -> usize {
+        self.inner.size() + size_of::<Self>() + self.held.as_ref().map_or(0, |v| v.capacity() * size_of::<T::Native>())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        self.back()?;
+        self.inner.retract_batch(values)
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        self.inner.supports_retract_batch()
+    }
+}
+
+/// How many parts a groups accumulator's values are answered in, so that they are not all held at once.
+const PARTS: usize = 16;
+
+/// `percentile_cont` of a DOUBLE or a REAL with one fraction, for groups (`exact_groups`). The values of the groups are
+/// answered in parts of at most `PARTS`, one group after another.
+struct ExactGroups<T: Real> {
+    inner: Box<dyn GroupsAccumulator>,
+    groups: usize,
+    fraction: f64,
+    descending: bool,
+    kind: PhantomData<fn() -> T>,
+}
+
+/// The groups that stay once `emit_to` has emitted its share of `groups`.
+fn left(groups: usize, emit_to: EmitTo) -> usize {
+    match emit_to {
+        EmitTo::All => 0,
+        EmitTo::First(n) => groups.saturating_sub(n),
+    }
+}
+
+impl<T: Real> GroupsAccumulator for ExactGroups<T> {
+    fn update_batch(&mut self, values: &[ArrayRef], group_indices: &[usize], opt_filter: Option<&BooleanArray>, total_num_groups: usize) -> Result<()> {
+        self.inner.update_batch(values, group_indices, opt_filter, total_num_groups)?;
+        self.groups = total_num_groups;
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, values: &[ArrayRef], group_indices: &[usize], total_num_groups: usize) -> Result<()> {
+        self.inner.merge_batch(values, group_indices, total_num_groups)?;
+        self.groups = total_num_groups;
+        Ok(())
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        self.groups = left(self.groups, emit_to);
+        self.inner.state(emit_to)
+    }
+
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        let rest = left(self.groups, emit_to);
+        let mut todo = self.groups - rest;
+        self.groups = rest;
+        let per_part = todo.div_ceil(PARTS);
+        let mut answers = PrimitiveBuilder::<T>::with_capacity(todo);
+        while todo > 0 {
+            let take = per_part.min(todo);
+            todo -= take;
+            let array = self.inner.state(EmitTo::First(take))?.swap_remove(0);
+            let list = array.as_list::<i32>().clone();
+            drop(array);
+            let (offsets, mut values) = unpack::<T>(list);
+            for group in 0..take {
+                match between_floats::<T>(&mut values[offsets[group]..offsets[group + 1]], self.fraction, self.descending) {
+                    Some(v) => answers.append_value(v),
+                    None => answers.append_null(),
+                }
+            }
+        }
+        Ok(Arc::new(answers.finish()))
+    }
+
+    fn convert_to_state(&self, values: &[ArrayRef], opt_filter: Option<&BooleanArray>) -> Result<Vec<ArrayRef>> {
+        self.inner.convert_to_state(values, opt_filter)
+    }
+
+    fn size(&self) -> usize {
+        self.inner.size() + size_of::<Self>()
     }
 }
 
@@ -801,6 +1055,143 @@ mod tests {
     async fn a_text_is_refused_by_the_median_and_the_percentile() {
         refusal("SELECT median(x) FROM (VALUES ('a'), ('b')) AS t(x)").await;
         refusal("SELECT percentile_cont(ARRAY[0.5]) WITHIN GROUP (ORDER BY x) FROM (VALUES ('a'), ('b')) AS t(x)").await;
+    }
+
+    /// A value as text: a float as Rust writes its shortest text that reads back (`5.8999999999999995`), NULL as NULL.
+    fn text(v: &ScalarValue) -> String {
+        match v {
+            ScalarValue::Float64(Some(x)) => x.to_string(),
+            ScalarValue::Float32(Some(x)) => x.to_string(),
+            _ if v.is_null() => "NULL".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    /// Every row of `sql` in `ctx`, each column as `text`.
+    async fn texts_in(ctx: &SessionContext, sql: &str) -> Vec<Vec<String>> {
+        register(ctx);
+        let mut out = vec![];
+        for batch in ctx.sql(sql).await.unwrap().collect().await.unwrap() {
+            for row in 0..batch.num_rows() {
+                out.push((0..batch.num_columns()).map(|c| text(&ScalarValue::try_from_array(batch.column(c), row).unwrap())).collect());
+            }
+        }
+        out
+    }
+
+    /// `texts_in` in a new session.
+    async fn texts(sql: &str) -> Vec<Vec<String>> {
+        texts_in(&SessionContext::new(), sql).await
+    }
+
+    /// `FROM (VALUES (CAST(x AS ty)), …) AS t(x)` for the numbers `xs`.
+    fn column(xs: impl Iterator<Item = i64>, ty: &str) -> String {
+        let rows = xs.map(|x| format!("(CAST({x} AS {ty}))")).collect::<Vec<_>>().join(", ");
+        format!("FROM (VALUES {rows}) AS t(x)")
+    }
+
+    /// Postgres 16's answers, as text: DataFusion cuts the weight to six digits, which gives 5.899999 and 36.149999 here.
+    #[tokio::test]
+    async fn percentile_cont_keeps_every_digit_of_the_weight() {
+        let one_to_eight = column(1..=8, "BIGINT");
+        let cases = [
+            (format!("SELECT percentile_cont(0.7) WITHIN GROUP (ORDER BY x) {one_to_eight}"), "5.8999999999999995"),
+            (format!("SELECT quantile_cont(x, 0.7) {one_to_eight}"), "5.8999999999999995"),
+            (format!("SELECT percentile_cont(0.7) WITHIN GROUP (ORDER BY x DESC) {one_to_eight}"), "3.1000000000000005"),
+            ("SELECT quantile_cont(DISTINCT x, 0.7) FROM (VALUES (1), (1), (2), (2), (3), (3), (4), (4), (5), (5), (6), (6), (7), (7), (8), (8)) AS t(x)".to_string(), "5.8999999999999995"),
+            (format!("SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY x) {}", column(1..=38, "DOUBLE")), "36.15"),
+            (format!("SELECT percentile_cont(0.07) WITHIN GROUP (ORDER BY x) {}", column((1..=101).map(|i| i * 1000), "BIGINT")), "8000.000000000001"),
+            (format!("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) {}", column([1i64, 2].into_iter(), "BIGINT")), "1.5"),
+            (format!("SELECT percentile_cont(0.7) WITHIN GROUP (ORDER BY x) {}", column(std::iter::once(3i64), "BIGINT")), "3"),
+            ("SELECT percentile_cont(0.7) WITHIN GROUP (ORDER BY x) FROM (VALUES (CAST(NULL AS BIGINT))) AS t(x)".to_string(), "NULL"),
+            ("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (1), (2)) AS t(x) WHERE x > 5".to_string(), "NULL"),
+            (format!("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY NULL) {}", column(1..=2, "BIGINT")), "NULL"),
+            ("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (1), (CAST(NULL AS BIGINT)), (2)) AS t(x)".to_string(), "1.5"),
+        ];
+        for (sql, want) in cases {
+            let got: Vec<String> = answers(&sql).await.iter().map(text).collect();
+            assert_eq!(got, vec![want.to_string()], "{sql}");
+        }
+    }
+
+    /// A sliding frame and a running one: each row is the answer over the rows in its frame, the running third row is 2.4
+    /// and its eighth 5.8999999999999995.
+    #[tokio::test]
+    async fn windows_answer_each_frame_in_full_precision() {
+        let eight = column(1..=8, "BIGINT");
+        let sliding = texts(&format!("SELECT x, quantile_cont(x, 0.7) OVER (ORDER BY x ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) {eight} ORDER BY x")).await;
+        let running = texts(&format!("SELECT x, quantile_cont(x, 0.7) OVER (ORDER BY x) {eight} ORDER BY x")).await;
+        for x in 1..=8i64 {
+            let want = texts(&format!("SELECT quantile_cont(x, 0.7) {}", column((x - 3).max(1)..=x, "BIGINT"))).await;
+            assert_eq!(sliding[x as usize - 1][1], want[0][0], "sliding row {x}");
+            let want = texts(&format!("SELECT quantile_cont(x, 0.7) {}", column(1..=x, "BIGINT"))).await;
+            assert_eq!(running[x as usize - 1][1], want[0][0], "running row {x}");
+        }
+        assert_eq!(running[2][1], "2.4");
+        assert_eq!(running[7][1], "5.8999999999999995");
+    }
+
+    /// 40 groups answer each as the same query over that group alone, with the values in parts; a FILTER that leaves
+    /// some groups empty gives those NULL, beside a max of the same groups.
+    #[tokio::test]
+    async fn grouped_percentile_cont_is_each_groups_own_answer() {
+        let rows = (1..=2000i64).map(|x| format!("({}, CAST({x} AS DOUBLE))", x % 40)).collect::<Vec<_>>().join(", ");
+        let all = format!("FROM (VALUES {rows}) AS t(g, x)");
+        let grouped = texts(&format!("SELECT g, percentile_cont(0.7) WITHIN GROUP (ORDER BY x) {all} GROUP BY g ORDER BY g")).await;
+        assert_eq!(grouped.len(), 40);
+        for (g, row) in grouped.iter().enumerate() {
+            let alone = texts(&format!("SELECT percentile_cont(0.7) WITHIN GROUP (ORDER BY x) {all} WHERE g = {g}")).await;
+            assert_eq!(row[1], alone[0][0], "group {g}");
+        }
+        let filtered = texts(&format!("SELECT g, quantile_cont(x, 0.5) FILTER (WHERE g < 20), max(x) {all} GROUP BY g ORDER BY g")).await;
+        for (g, row) in filtered.iter().enumerate() {
+            assert_eq!(row[1] == "NULL", g >= 20, "group {g}");
+            assert_ne!(row[2], "NULL", "group {g}");
+        }
+    }
+
+    /// 20,000 rows in 40 groups over 4 partitions: the partial states merge, and each group is its own answer.
+    #[tokio::test]
+    async fn grouped_percentile_cont_merges_partial_states() {
+        let rows = (1..=20_000i64).map(|x| format!("({}, CAST({x} AS DOUBLE))", x % 40)).collect::<Vec<_>>().join(", ");
+        let all = format!("FROM (VALUES {rows}) AS t(g, x)");
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+        let grouped = texts_in(&ctx, &format!("SELECT g, percentile_cont(0.7) WITHIN GROUP (ORDER BY x) {all} GROUP BY g ORDER BY g")).await;
+        assert_eq!(grouped.len(), 40);
+        for (g, row) in grouped.iter().enumerate() {
+            let alone = texts(&format!("SELECT percentile_cont(0.7) WITHIN GROUP (ORDER BY x) {all} WHERE g = {g}")).await;
+            assert_eq!(row[1], alone[0][0], "group {g}");
+        }
+    }
+
+    /// A REAL keeps its type through quantile_cont, alone and in groups (a DOUBLE through percentile_cont, as before).
+    #[tokio::test]
+    async fn a_real_keeps_its_type_through_quantile_cont() {
+        let got = answers("SELECT quantile_cont(x, 0.5) FROM (VALUES (CAST(1.5 AS REAL)), (CAST(2.5 AS REAL))) AS t(x)").await;
+        assert!(matches!(got[0], ScalarValue::Float32(Some(v)) if v == 2.0), "{got:?}");
+        let got = answers("SELECT quantile_cont(x, 0.5) FROM (VALUES (CAST(1.5 AS REAL)), (CAST(2.5 AS REAL))) AS t(x) GROUP BY x").await;
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|v| matches!(v, ScalarValue::Float32(_))), "{got:?}");
+        let got = answers("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (CAST(1.5 AS REAL)), (CAST(2.5 AS REAL))) AS t(x)").await;
+        assert!(matches!(got[0], ScalarValue::Float64(Some(v)) if v == 2.0), "{got:?}");
+    }
+
+    /// `between_floats` alone: an infinity in one place gives it, two infinities in two places give NaN, a NaN of either sign
+    /// sorts last, descending counts from the greatest, and no values give None.
+    #[test]
+    fn between_floats_follows_postgres_on_infinities_and_nans() {
+        let inf = f64::INFINITY;
+        assert_eq!(between_floats::<Float64Type>(&mut [1.0, inf], 0.5, false), Some(inf));
+        assert!(between_floats::<Float64Type>(&mut [inf, inf], 0.5, false).unwrap().is_nan());
+        assert_eq!(between_floats::<Float64Type>(&mut [inf, 1.0], 0.0, false), Some(1.0));
+        let nan = f64::NAN;
+        let values = [-nan, 3.0, nan, 1.0];
+        assert_eq!(between_floats::<Float64Type>(&mut values.clone(), 0.0, false), Some(1.0));
+        assert!(between_floats::<Float64Type>(&mut values.clone(), 1.0, false).unwrap().is_nan());
+        assert!(between_floats::<Float64Type>(&mut values.clone(), 0.0, true).unwrap().is_nan());
+        assert_eq!(between_floats::<Float64Type>(&mut [1.0, 2.0, 3.0, 4.0], 0.25, true), Some(3.25));
+        assert_eq!(between_floats::<Float32Type>(&mut [1.0f32, 2.0], 0.5, false), Some(1.5));
+        assert_eq!(between_floats::<Float64Type>(&mut Vec::<f64>::new(), 0.5, false), None);
     }
 }
 
