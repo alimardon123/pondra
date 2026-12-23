@@ -63,7 +63,7 @@ impl Unled {
     pub async fn lead(&self) -> Result<bool> {
         let mut led = self.led.lock().await;
         if let Led::Not = *led {
-            if self.store.head(&crate::kv::slate::wal_path(self.last + 1)).await.is_ok() {
+            if self.store.head(&crate::kv::wal_path(self.last + 1)).await.is_ok() {
                 self.node.life.restart("another writer was first", &[]); // (before it claims a term that it could only give back)
             }
             let Some(term) = terms::claim(&self.store, self.after + 1, "", self.node.at(&self.lake)).await? else {
