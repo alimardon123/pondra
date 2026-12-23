@@ -129,7 +129,7 @@ SELECT round(stddev(DISTINCT x), 4) FROM (VALUES (1.0), (2.0), (2.0), (7.0)) t(x
 query R
 SELECT round(covar_pop(DISTINCT x, y), 4) FROM (VALUES (1.0, 2.0), (2.0, 3.0), (2.0, 3.0), (7.0, 5.0)) t(x, y)
 ----
-3.1111
+3.2222
 
 # two jsonb that are one number are one value
 query I
