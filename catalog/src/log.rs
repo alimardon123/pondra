@@ -14,7 +14,7 @@ use crate::store::*;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use futures::future::Either;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::ipc::writer::{write_message, DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 use datafusion::arrow::ipc::{reader::StreamReader, CompressionType};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -160,9 +160,9 @@ pub struct Src {
     /// from before sends none, and its producers' marks are the lake's, as they were.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub door: bool,
-    /// The table its rows were made for, by that table's own id (`TableMeta::marks`): the leader takes them only into it,
-    /// not into another table that took its name since (`Ack::gone`): a streaming task's run across its target's RENAME and
-    /// a CREATE under the old name (audit 12-09 M3). None: whichever table has the name, as before (a node from before, a
+    /// The table its rows were made for, as `TableMeta::whose` names it: the leader takes them only into it, and only while it
+    /// has had its name all along, not into another table that took the name since (`Ack::gone`): a streaming task's run across
+    /// its target's RENAME and a CREATE under the old name (audit 12-09 M3). None: whichever table has the name, as before (a node from before, a
     /// door, a table made before 12-01).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub for_table: Option<String>,
@@ -185,7 +185,7 @@ pub enum Stands {
 
 impl Src {
     /// Does the table with the name now (`meta`) take these rows: the one they were made for (`for_table`), or whichever it is?
-    pub fn takes(&self, meta: &TableMeta) -> bool { self.for_table.is_none() || self.for_table == meta.marks }
+    pub fn takes(&self, meta: &TableMeta) -> bool { self.for_table.is_none() || self.for_table == meta.whose() }
 
     /// How this batch stands to its producer's mark, `last`.
     ///
@@ -1004,15 +1004,17 @@ pub struct Sequencer {
     paused: Held,
     ended: Arc<tokio::sync::Notify>, // (a pause, whose flushes wait in the sequencer's loop: `Hold::waiting`)
     tiering: Arc<std::sync::atomic::AtomicUsize>, // (tiering rounds holding the lake's lock: `Pace`)
+    backlog: Option<u64>, // (`Pace::rows`: `behind`)
     awaited: Arc<std::sync::atomic::AtomicUsize>, // (those who wait for the flushes left: no pause holds them up, `settled`)
     left: Arc<crate::lake_lock::Left>, // the flushes whose asker went away before they were committed (`settled`)
 }
 
 /// Backpressure (`serve --backlog`): while more than `rows` rows wait in the log to be tiered,
-/// commits pause, so writers slow to what tiering sustains instead of memory growing.
+/// commits pause, so writers slow to what tiering sustains instead of memory growing. The pause can't hold back a write that has the lake's lock,
+/// as tiering needs it: past `rows`, tiering takes the lock for its folds, so such a write waits too (`Sequencer::behind`).
 pub struct Pace {
     pub rows: u64,
-    pub lock: Arc<crate::lake_lock::LakeLock>, // the lake's, which tiering takes (`App::tier_all`)
+    pub lock: Arc<crate::lake_lock::LakeLock>, // the lake's, which tiering takes (`App::tier_step`)
 }
 
 /// One more of what a counter counts, while kept: a tiering round that holds the lake's lock (`Sequencer::tiering`), or one
@@ -1085,6 +1087,7 @@ fn parted(batch: Vec<Arrival>, paused: &Mutex<HashMap<String, usize>>) -> (Vec<A
 impl Sequencer {
     /// `pace`: backpressure, if any.
     pub async fn start(lake: Arc<Lake>, pace: Option<Pace>) -> Result<Arc<Sequencer>> {
+        let backlog = pace.as_ref().map(|p| p.rows);
         let mut next: u64 = lake.cat.get("n").await?.unwrap_or(1);
         // Row ids' blocks (ADR-029 §11): a counter of their own, which starts above every commit
         // number (the blocks before it had), and moves only as blocks are taken.
@@ -1181,7 +1184,7 @@ impl Sequencer {
                 }
             }
         });
-        let seq = Arc::new(Sequencer { tx, commit_ms, held, paused, ended, tiering, awaited, left: Default::default() });
+        let seq = Arc::new(Sequencer { tx, commit_ms, held, paused, ended, tiering, backlog, awaited, left: Default::default() });
         let _ = me.to.set(To::Local(seq.clone())); // (where this process's own sequence values come from)
         Ok(seq)
     }
@@ -1214,6 +1217,9 @@ impl Sequencer {
         self.barrier().await?;
         Ok(hold)
     }
+
+    /// Do more rows wait in the log to be tiered than `--backlog` allows (`Pace`)?
+    pub fn behind(&self, lake: &Lake) -> bool { self.backlog.is_some_and(|most| lake.backlog.load(Ordering::Relaxed) > most) }
 
     /// Answered once every flush sequenced before it is committed. (Alone, it writes no commit of its own: a RENAME or DROP
     /// made two, 11-30 dbt bench.)
@@ -2099,10 +2105,19 @@ pub fn decode(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
 }
 
 /// The batches of one part of a segment (`pack_with`: one batch, `sys::compact`ed, maybe in row slices), as they were
-/// appended: each slice's `_row_id`s run on from the slices before it (`sys::expand`).
-pub fn decode_part(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
+/// appended: each slice's `_row_id`s run on from the slices before it (`sys::expand`). With `only`, its columns alone: the
+/// others' bytes are passed over, not unpacked (one is read where the part has none of them, for its rows' count).
+pub fn decode_part(ipc: &[u8], only: Option<&Schema>) -> Result<Vec<RecordBatch>> {
+    let mut stream = StreamReader::try_new(ipc, None)?;
+    if let Some(only) = only {
+        let held = stream.schema();
+        let asked: Vec<usize> = (0..held.fields().len()).filter(|&i| only.index_of(held.field(i).name()).is_ok()).collect();
+        let asked = if asked.is_empty() { (0..held.fields().len().min(1)).collect() } else { asked };
+        stream = StreamReader::try_new(ipc, Some(asked))?;
+    }
     let mut at = 0i64;
-    decode(ipc)?.into_iter().map(|b| {
+    stream.map(|b| {
+        let b = b?;
         let n = b.num_rows() as i64;
         let b = crate::row_stamps::expand(b, at);
         at += n;
@@ -2280,7 +2295,7 @@ mod tests {
         let logged = crate::row_stamps::compact(&b).unwrap();
         assert!(logged.column_by_name(crate::text::ROW_ID).is_none(), "fresh ids are one number in the log");
         for k in [1usize, 2, 4] {
-            let parts = decode_part(&encode_sliced(std::slice::from_ref(&logged), |_| k).unwrap()).unwrap();
+            let parts = decode_part(&encode_sliced(std::slice::from_ref(&logged), |_| k).unwrap(), None).unwrap();
             assert_eq!(parts.len(), k, "{k} slices");
             let ids: Vec<i64> = parts.iter().flat_map(|p| p.column_by_name(crate::text::ROW_ID).unwrap().as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
             assert_eq!(ids, ((7 << 32)..(7 << 32) + n).collect::<Vec<_>>(), "{k} slices: each row its own id, in order");

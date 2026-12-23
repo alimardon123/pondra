@@ -33,6 +33,11 @@ pub trait Runs: Any + Debug + Send + Sync {
         self.again(plan)
     }
 
+    /// The same, for a fresh run of it.
+    fn reset(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+        self.again(plan)
+    }
+
     /// A part of what `shown`, the operator, puts out.
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream>;
 
@@ -180,7 +185,9 @@ impl ExecutionPlan for ShownExec {
     /// A fresh run's operator (a recursive query's next round): what the last run left in it is gone, as its own
     /// `reset_state` says (a join's table of its build side).
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
-        self.again(self.shown.clone().reset_state()?)
+        let shown = self.shown.clone().reset_state()?;
+        let runs = self.runs.reset(&shown)?;
+        Ok(ShownExec::over(shown, runs))
     }
 
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {

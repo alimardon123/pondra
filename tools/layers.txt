@@ -202,6 +202,7 @@ host engine
 hot engine
 in_task engine
 in_turn engine
+unread engine
 array_query engine
 asks engine
 columnar base
@@ -223,6 +224,7 @@ time_text engine
 stamp_text engine
 json_rows engine
 keys_below engine
+kept_keys engine
 same_names engine
 kept engine
 kept_order engine
@@ -256,6 +258,7 @@ locks engine
 median engine
 morsels engine
 multiply engine
+narrow engine
 once engine
 one_row engine
 short_lists engine

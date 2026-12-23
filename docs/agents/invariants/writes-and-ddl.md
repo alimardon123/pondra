@@ -349,7 +349,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and the order its values were put in the columns by (`change::Asked`), so the leader works out what its node would have.
    `cargo test --lib two_changes_of_one_row_at_once`, `a_change_sent_to_its_leader_is_its_sessions`.
 552. **Rows made for one table go into no other that took its name** (`Src::for_table`, `Src::takes`): every autocommitted write says
-   its table's `marks`, and runs again when the sequencer has another there. `cargo test --lib a_changes_rows_go_into`.
+   whose rows it made, and runs again when the sequencer has another there. `TableMeta::whose` is the table's `marks` and the
+   commit it took its name in (`held`): swapped away and back while a change read, it is the same table, and the rows may be the
+   other's. A transaction's rows as well (`txn::Read`). `cargo test --lib rows_go_into_no_table_that_took_its_name`.
 553. **Rows say every check they passed, and a check that says it holds, holds** (`TableMeta::against`, `Part::held`,
    `write::Checked`, `constraints::held_from_now`): EXPECT's and links' ids, and one number for the CHECKs and NOT NULLs. The leader
    refuses rows that passed others (40001). A check is put in the entry first, and the rows there are counted once the flushes before

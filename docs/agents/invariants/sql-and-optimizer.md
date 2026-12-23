@@ -323,3 +323,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    its own (`optimize::MapKeys`), which the reader refuses by the schema, and a condition a file could answer a part of
    and be left with one the reader doesn't take stays above the scan, which reads with it too (`TableFileFormat::applies`:
    a list's element beside an `IS NULL`). `tests/forms/iceberg_rules.slt`, `wide_filters.slt`.
+540. **A scan that looks a join's keys up drops only rows the join would drop.** Its bits are the keys of the join's build side, set as
+   the join reads it (`kept_keys::Tells`), and nothing is dropped before that side is read to its end. A join where NULLs meet, a NOT IN
+   (a NULL on its other side empties it) and one that keeps rows without a match on the scan's side are never asked for, nor is a key
+   that is worked out from the column. A key outside the values the column is known to hold goes up. A step that counts its rows (a
+   LIMIT's) between the two stops the asking. A plan started again (a recursive query's next round) has other keys: its reset lets the
+   bits go.
+   `cargo test --lib kept_keys::`
