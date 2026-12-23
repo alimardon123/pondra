@@ -218,7 +218,7 @@ mod tests {
     /// A table of these columns, with no key and no constraint.
     fn table(columns: Vec<Column>) -> Table {
         let schema = Arc::new(Schema::empty());
-        Table { schema: schema.clone(), typed: schema, order: columns.iter().map(|c| c.name.clone()).collect(), columns, key: vec![], key_name: String::new(), key_checked: false, unique: vec![], checks: vec![], expect: vec![], mapped: false, planned: Default::default(), planned_expect: Default::default(), links: vec![] }
+        Table { schema: schema.clone(), typed: schema, order: columns.iter().map(|c| c.name.clone()).collect(), columns, key: vec![], key_name: String::new(), key_checked: false, unique: vec![], checks: vec![], expect: vec![], mapped: false, planned: Default::default(), planned_expect: Default::default(), links: vec![], filled: None }
     }
 
     /// A table with a jsonb column `j` and a json column `k`.

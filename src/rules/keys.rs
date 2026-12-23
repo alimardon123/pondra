@@ -188,7 +188,7 @@ mod tests {
     fn table(names: &[&str], always: &[&str]) -> Table {
         let column = |n: &&str| Column { name: n.to_string(), stored: n.to_string(), not_null: false, default: None, always: always.contains(n), held: None, labels: None };
         let schema = Arc::new(Schema::empty());
-        Table { schema: schema.clone(), typed: schema, columns: names.iter().map(column).collect(), key: vec![], key_name: String::new(), key_checked: false, unique: vec![], checks: vec![], expect: vec![], mapped: false, order: names.iter().map(|n| n.to_string()).collect(), planned: Default::default(), planned_expect: Default::default(), links: vec![] }
+        Table { schema: schema.clone(), typed: schema, columns: names.iter().map(column).collect(), key: vec![], key_name: String::new(), key_checked: false, unique: vec![], checks: vec![], expect: vec![], mapped: false, order: names.iter().map(|n| n.to_string()).collect(), planned: Default::default(), planned_expect: Default::default(), links: vec![], filled: None }
     }
 
     fn ints(v: &[Option<i64>]) -> ArrayRef {
