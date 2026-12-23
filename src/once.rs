@@ -284,7 +284,11 @@ fn grows(e: &ast::Expr) -> Grows {
         E::Function(f) => {
             let args = arguments(e);
             match f.name.to_string().to_lowercase().as_str() {
-                "date_trunc" | "datetrunc" | "date_bin" | "time_bucket" => one(&args, 1),
+                "date_trunc" | "datetrunc" => match &args[..] {
+                    [E::Value(v), _] if matches!(&v.value, ast::Value::SingleQuotedString(_)) => one(&args, 1),
+                    _ => Grows::No,
+                },
+                "date_bin" | "time_bucket" => one(&args, 1),
                 "date_part" | "datepart" => match &args[..] {
                     [E::Value(v), _] if matches!(&v.value, ast::Value::SingleQuotedString(u) if matches!(u.to_lowercase().as_str(), "year" | "epoch" | "isoyear" | "decade" | "century" | "millennium")) => one(&args, 1),
                     _ => Grows::No,

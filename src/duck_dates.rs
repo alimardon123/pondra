@@ -9,7 +9,7 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::compute::kernels::temporal::{date_part, DatePart};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, FieldRef, Float64Type, Int32Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
-use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use pondra_base::columnar;
 use std::hash::{Hash, Hasher};
@@ -44,6 +44,7 @@ pub fn register(ctx: &SessionContext) {
     }
     ctx.register_udf(ScalarUDF::new_from_impl(Quarters(sig())));
     ctx.register_udf(SECONDS.as_ref().clone());
+    ctx.register_udf(ScalarUDF::new_from_impl(PartBy(Signature::user_defined(Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(MakeDate(Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(3)], Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(MakeTime(Signature::any(3, Volatility::Immutable))));
     ctx.register_udf(ScalarUDF::new_from_impl(LastDay(sig())));
@@ -583,6 +584,46 @@ pub(crate) fn extracts() -> Arc<dyn datafusion::logical_expr::planner::ExprPlann
     Arc::new(Extracts)
 }
 
+/// `pondra_date_part(unit, x)`: `date_part` where the unit is no literal (a column's, or an expression's). Each different unit
+/// is answered by `Seconds` for the rows that have it (`columnar::by_text`), so the answer is a DOUBLE PRECISION whatever the
+/// unit is. The second argument is as it is: a date, a timestamp, a time or an interval.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PartBy(Signature);
+
+impl ScalarUDFImpl for PartBy {
+    fn name(&self) -> &str { "pondra_date_part" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        match types {
+            [_, x] => Ok(vec![DataType::Utf8, x.clone()]),
+            _ => exec_err!("pondra_date_part takes a part and a moment"),
+        }
+    }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Float64) }
+    /// A scalar where every argument is one value (`columnar::answered`), else a column.
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        columnar::answered(args, |a| {
+            let [unit, x] = &a.args[..] else { return exec_err!("pondra_date_part takes a part and a moment") };
+            let (units, moments) = (unit.to_array(a.number_rows)?, x.to_array(a.number_rows)?);
+            let config = a.config_options.clone();
+            columnar::by_text(&units, &moments, &DataType::Float64, &mut |part: &str, m: &ArrayRef| {
+                let value = ScalarValue::Utf8(Some(part.to_string()));
+                let fields: Vec<FieldRef> = vec![Arc::new(Field::new("unit", DataType::Utf8, false)), Arc::new(Field::new("x", m.data_type().clone(), true))];
+                let scalars = [Some(&value), None];
+                let return_field = SECONDS.return_field_from_args(ReturnFieldArgs { arg_fields: &fields, scalar_arguments: &scalars })?;
+                let call = ScalarFunctionArgs {
+                    args: vec![ColumnarValue::Scalar(value.clone()), ColumnarValue::Array(m.clone())],
+                    arg_fields: fields,
+                    number_rows: m.len(),
+                    return_field,
+                    config_options: config.clone(),
+                };
+                SECONDS.invoke_with_args(call)?.into_array(m.len())
+            })
+        })
+    }
+}
+
 /// The function of this module that answers `part`, where DataFusion's `date_part` hasn't it, by every name Postgres takes.
 fn of_ours(part: &str) -> Option<&'static ScalarUDF> {
     static PARTS: std::sync::LazyLock<Vec<ScalarUDF>> = std::sync::LazyLock::new(parts);
@@ -757,5 +798,16 @@ mod tests {
     async fn epoch_us_epoch_ns_isinf_and_isfinite_take_dates_times_and_intervals() {
         assert_eq!(row("SELECT epoch_us(TIME '01:02:03.5'), epoch_ns(INTERVAL '1 day 1 second'), epoch_us(INTERVAL '1 month'), epoch_us(DATE '1970-01-02'), epoch_ns(TIMESTAMP '1970-01-01 00:00:01.5'), epoch_us(CAST(NULL AS INTERVAL))").await.unwrap(), ["3723500000", "86401000000000", "2592000000000", "86400000000", "1500000000", "NULL"]);
         assert_eq!(row("SELECT isfinite(DATE '2024-01-01'), isinf(TIMESTAMP '2024-01-01 00:00:00'), isfinite(CAST(NULL AS DATE)), isinf(CAST('inf' AS DOUBLE)), isinf(CAST('nan' AS DOUBLE)), isfinite(CAST('nan' AS DOUBLE)), isfinite(2)").await.unwrap(), ["true", "false", "NULL", "true", "false", "false", "true"]);
+    }
+
+    #[tokio::test]
+    async fn a_part_whose_unit_is_a_column_is_answered_for_its_own_unit() {
+        // (Postgres 16: the week of 2021-08-15 is the 32nd, its seconds keep their half, and a NULL unit is a NULL)
+        assert_eq!(row("SELECT date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') = 32 FROM (VALUES ('week')) AS t(u)").await.unwrap(), ["true"]);
+        assert_eq!(row("SELECT date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') = 30.5 FROM (VALUES ('second')) AS t(u)").await.unwrap(), ["true"]);
+        assert_eq!(row("SELECT date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') = 30500 FROM (VALUES ('milliseconds')) AS t(u)").await.unwrap(), ["true"]);
+        assert_eq!(row("SELECT date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') IS NULL FROM (VALUES (CAST(NULL AS VARCHAR))) AS t(u)").await.unwrap(), ["true"]);
+        assert_eq!(row("SELECT date_part(u, INTERVAL '3 years 4 months') = 3 FROM (VALUES ('year')) AS t(u)").await.unwrap(), ["true"]);
+        assert_eq!(row("SELECT arrow_typeof(date_part(u, DATE '2021-08-15')) FROM (VALUES ('year')) AS t(u)").await.unwrap(), ["Float64"]);
     }
 }

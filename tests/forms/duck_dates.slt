@@ -401,3 +401,97 @@ query II
 SELECT epoch_ms(TIMESTAMP '1969-12-31 23:59:59.999500'), epoch_ms(TIMESTAMP '1969-12-31 23:59:59.998500')
 ----
 -1 -2
+
+# date_trunc by a unit that is a column: each row is cut by its own unit, as Postgres cuts it (a decade and a century from their starts)
+query IT
+SELECT i, CAST(date_trunc(u, TIMESTAMP '2021-08-15 13:45:30.5') AS VARCHAR) FROM (VALUES (1, 'year'), (2, 'quarter'), (3, 'month'), (4, 'week'), (5, 'day'), (6, 'hour'), (7, 'minute'), (8, 'second'), (9, 'decade'), (10, 'century')) AS v(i, u) ORDER BY i
+----
+1 2021-01-01 00:00:00
+2 2021-07-01 00:00:00
+3 2021-08-01 00:00:00
+4 2021-08-09 00:00:00
+5 2021-08-15 00:00:00
+6 2021-08-15 13:00:00
+7 2021-08-15 13:45:00
+8 2021-08-15 13:45:30
+9 2020-01-01 00:00:00
+10 2001-01-01 00:00:00
+
+# a NULL unit or a NULL moment is NULL, and so is a bogus unit with a NULL moment; an upper-case and a plural unit are read as Postgres reads them
+query IT
+SELECT i, CAST(date_trunc(u, ts) AS VARCHAR) FROM (VALUES (1, 'day', TIMESTAMP '2021-08-15 13:45:30'), (2, NULL, TIMESTAMP '2021-08-15 13:45:30'), (3, 'day', NULL), (4, 'bogus', NULL), (5, 'MONTH', TIMESTAMP '2021-08-15 13:45:30'), (6, 'days', TIMESTAMP '2021-08-15 13:45:30')) AS v(i, u, ts) ORDER BY i
+----
+1 2021-08-15 00:00:00
+2 NULL
+3 NULL
+4 NULL
+5 2021-08-01 00:00:00
+6 2021-08-15 00:00:00
+
+# date_trunc by a column of units groups by the cut moment
+query TI
+SELECT CAST(date_trunc(u, ts) AS VARCHAR), count(*) FROM (VALUES ('day', TIMESTAMP '2021-08-15 10:00'), ('day', TIMESTAMP '2021-08-15 13:45'), ('month', TIMESTAMP '2021-08-15 13:45'), ('month', TIMESTAMP '2021-08-02 00:00'), ('hour', TIMESTAMP '2021-08-15 13:45')) AS v(u, ts) GROUP BY date_trunc(u, ts) ORDER BY 1
+----
+2021-08-01 00:00:00 2
+2021-08-15 00:00:00 2
+2021-08-15 13:00:00 1
+
+# a unit no part is refused with Postgres's SQLSTATE, from a column as from a literal
+statement error 22023
+SELECT date_trunc(u, TIMESTAMP '2021-08-15 13:45:30') FROM (VALUES ('fortnight')) AS v(u)
+
+# date_trunc with a zone cuts by the zone's local time, on both sides of New York's autumn and spring changes and in Kolkata
+query TTTTT
+SELECT date_trunc('hour', TIMESTAMPTZ '2020-11-01 05:30+00', 'America/New_York') = TIMESTAMPTZ '2020-11-01 05:00+00', date_trunc('hour', TIMESTAMPTZ '2020-11-01 06:30+00', 'America/New_York') = TIMESTAMPTZ '2020-11-01 06:00+00', date_trunc('hour', TIMESTAMPTZ '2021-03-14 07:30+00', 'America/New_York') = TIMESTAMPTZ '2021-03-14 07:00+00', date_trunc('day', TIMESTAMPTZ '2021-03-14 12:00+00', 'America/New_York') = TIMESTAMPTZ '2021-03-14 05:00+00', date_trunc('day', TIMESTAMPTZ '2021-08-15 00:30+00', 'Asia/Kolkata') = TIMESTAMPTZ '2021-08-14 18:30+00'
+----
+true true true true true
+
+# a NULL zone is a NULL answer
+query T
+SELECT date_trunc('day', CAST('2021-01-01 00:00+00' AS TIMESTAMPTZ), CAST(NULL AS VARCHAR)) IS NULL
+----
+true
+
+# a unit that is a text literal under a cast is the unit, for both functions
+query TR
+SELECT CAST(date_trunc('day'::text, TIMESTAMP '2021-08-15 13:45:30') AS VARCHAR), date_part('year'::text, TIMESTAMP '2021-08-15 13:45:30')
+----
+2021-08-15 00:00:00 2021
+
+# date_part by a unit that is a column: each row is answered for its own unit, a DOUBLE, as Postgres answers it (the seconds keep their half)
+query ITR
+SELECT i, u, date_part(u, TIMESTAMP '2021-08-15 13:45:30.5') FROM (VALUES (1, 'year'), (2, 'quarter'), (3, 'month'), (4, 'week'), (5, 'day'), (6, 'hour'), (7, 'minute'), (8, 'second'), (9, 'dow'), (10, 'doy'), (11, 'epoch'), (12, 'millennium'), (13, 'century'), (14, 'decade'), (15, 'milliseconds')) AS v(i, u) ORDER BY i
+----
+1 year 2021
+2 quarter 3
+3 month 8
+4 week 32
+5 day 15
+6 hour 13
+7 minute 45
+8 second 30.5
+9 dow 0
+10 doy 227
+11 epoch 1629035130.5
+12 millennium 3
+13 century 21
+14 decade 202
+15 milliseconds 30500
+
+# date_part by a column of units and a column of moments: a NULL in either is NULL
+query IR
+SELECT i, date_part(u, ts) FROM (VALUES (1, NULL, TIMESTAMP '2021-08-15 13:45:30'), (2, 'year', CAST(NULL AS TIMESTAMP)), (3, NULL, CAST(NULL AS TIMESTAMP)), (4, 'second', TIMESTAMP '2021-08-15 13:45:10.5'), (5, 'day', DATE '2021-08-15')) AS v(i, u, ts) ORDER BY i
+----
+1 NULL
+2 NULL
+3 NULL
+4 10.5
+5 15
+
+# date_part of an interval by a column of units
+query IR
+SELECT i, date_part(u, iv) FROM (VALUES (1, 'second', INTERVAL '10.5 seconds'), (2, 'year', INTERVAL '3 years 4 months'), (3, 'month', INTERVAL '3 years 4 months')) AS v(i, u, iv) ORDER BY i
+----
+1 10.5
+2 3
+3 4
