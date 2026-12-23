@@ -11,7 +11,7 @@ use datafusion::arrow::array::{new_null_array, Array, ArrayRef};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::metadata::FieldMetadata;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{plan_err, DFSchema, DFSchemaRef, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::planner::{ContextProvider, ExprPlanner, PlannerResult, RawBinaryExpr, TypePlanner};
@@ -331,7 +331,7 @@ pub(crate) fn touches_step(p: &LogicalPlan) -> bool {
     }
     let mut found = false;
     let _ = p.apply_expressions(|e| {
-        found = e.exists(|x| Ok(typed_cast(x)))?;
+        found = crate::optimize::any_in(e, &mut |x| typed_cast(x));
         Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     found

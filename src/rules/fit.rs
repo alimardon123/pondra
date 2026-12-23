@@ -211,12 +211,12 @@ pub fn breaking(base: &SessionContext, rows: &RecordBatch, check: &str) -> Resul
 /// is the time of the planning, as a query's is its start (planned without it, a CHECK calling `now()` was refused at CREATE
 /// with an internal error).
 pub fn plan(base: &SessionContext, schema: &SchemaRef, check: &str) -> Result<(Arc<dyn PhysicalExpr>, bool)> {
-    use datafusion::common::{tree_node::TreeNode, DFSchema};
+    use datafusion::common::DFSchema;
     use datafusion::logical_expr::{simplify::SimplifyContext, Expr, Volatility};
     use datafusion::optimizer::simplify_expressions::ExprSimplifier;
     let schema = Arc::new(DFSchema::try_from(schema.as_ref().clone())?);
     let expr = base.parse_sql_expr(check, &schema)?;
-    let changing = expr.exists(|e| Ok(matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable)))?;
+    let changing = crate::optimize::any_in(&expr, &mut |e| matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable));
     let expr = match crate::optimize::analyzed_alone(&expr, &schema) {
         true => expr,
         false => analyzed(base, expr, &schema)?,

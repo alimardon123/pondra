@@ -85,11 +85,10 @@ pub async fn register(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::
                 let returns = crate::routines::arrow_of(r.returns.as_deref().context("RETURNS")?).await?;
                 let signature = match args.iter().all(Option::is_some) {
                     _ if args.is_empty() => Signature::nullary(Volatility::Volatile),
-                    _ if args.iter().flatten().any(is_address) => Signature::user_defined(Volatility::Volatile), // (`coerce_types`)
-                    true => Signature::exact(args.iter().flatten().cloned().collect(), Volatility::Volatile),
+                    true => Signature::one_of(taken(args.iter().flatten()), Volatility::Volatile),
                     false => Signature::new(TypeSignature::Any(args.len()), Volatility::Volatile),
                 };
-                ctx.register_udf(AsyncScalarUDF::new(Arc::new(Function { name: name.clone(), routine, args, returns, signature, answers: answers.clone(), workers: workers.clone(), shows })).into_scalar_udf());
+                ctx.register_udf(AsyncScalarUDF::new(Arc::new(Function { name: name.clone(), routine, returns, signature, answers: answers.clone(), workers: workers.clone(), shows })).into_scalar_udf());
             }
         }
     }
@@ -100,6 +99,18 @@ pub async fn register(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::
 fn address(ty: &str) -> bool { crate::types::declared(ty).ok().flatten().as_deref() == Some(crate::column_types::INET.name) }
 
 fn is_address(t: &DataType) -> bool { crate::column_types::own(t).is_some() }
+
+/// The types a function of `params` takes: theirs, and a text for each INET (`batch` reads it), where DataFusion has no way from
+/// a text to an address.
+fn taken<'a>(params: impl Iterator<Item = &'a DataType>) -> Vec<TypeSignature> {
+    let mut all = vec![vec![]];
+    for t in params {
+        let texts: Vec<Vec<DataType>> = if is_address(t) { all.iter().map(|before| [before.as_slice(), &[DataType::Utf8]].concat()).collect() } else { vec![] };
+        all.iter_mut().for_each(|before| before.push(t.clone()));
+        all.extend(texts);
+    }
+    all.into_iter().map(TypeSignature::Exact).collect()
+}
 
 /// What a worker needs to run it: its body, parameters and options.
 fn head(name: &str, r: &Routine, table: bool) -> serde_json::Value {
@@ -139,7 +150,6 @@ fn batch(r: &Routine, arrays: Vec<ArrayRef>, rows: usize) -> Result<RecordBatch>
 struct Function {
     name: String,
     routine: Arc<Routine>,
-    args: Vec<Option<DataType>>, // (its parameters' types: None for one that takes any value)
     returns: DataType,
     signature: Signature,
     answers: Arc<Answered>, // (its lake's)
@@ -159,20 +169,6 @@ impl ScalarUDFImpl for Function {
     fn name(&self) -> &str { &self.name }
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, _: &[DataType]) -> datafusion::common::Result<DataType> { Ok(self.returns.clone()) }
-    /// Each argument as its parameter's type takes it. One with an INET alone asks this: an address or a text goes as it is
-    /// (`batch`), where DataFusion has no way from a text to an address.
-    fn coerce_types(&self, given: &[DataType]) -> datafusion::common::Result<Vec<DataType>> {
-        if given.len() != self.args.len() {
-            return plan_err!("{} takes {} arguments, not {}", self.name, self.args.len(), given.len());
-        }
-        let text = |want: &DataType, given: &DataType| is_address(want) && (given.is_null() || given.is_string());
-        let (takes, gives): (Vec<DataType>, Vec<DataType>) = self.args.iter().zip(given).map(|(want, given)| match want {
-            Some(want) if text(want, given) => (DataType::Utf8, DataType::Utf8),
-            want => (want.as_ref().unwrap_or(given).clone(), given.clone()),
-        }).unzip();
-        let asked = datafusion::logical_expr::create_udf(&self.name, takes, self.returns.clone(), Volatility::Volatile, Arc::new(|_| datafusion::common::exec_err!("only its types are asked")));
-        crate::duck_lists::coerced(&asked, &gives)
-    }
     fn invoke_with_args(&self, _: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> { datafusion::common::exec_err!("{} runs on a Python worker", self.name) }
 }
 

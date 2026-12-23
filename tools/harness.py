@@ -5188,9 +5188,10 @@ def schemas():
     q("CREATE VIEW vc_all (a, b) AS SELECT * FROM vc")
     q("CREATE MATERIALIZED VIEW vc_m (key, total) AS SELECT k, sum(v) AS s FROM vc GROUP BY k", 2)
     want = [{"key": 1, "total": 3.0}, {"key": 2, "total": 5.0}]
-    checks["CREATE [MATERIALIZED] VIEW v (a, b): its columns named so, over * too; a count that differs refused"] = q("SELECT key, total FROM vc_sum ORDER BY key") == want \
+    checks["CREATE [MATERIALIZED] VIEW v (a, b): its columns named so, over * too; a shorter list names the first ones, as Postgres reads it, and a longer is refused"] = q("SELECT key, total FROM vc_sum ORDER BY key") == want \
         and q("SELECT key, total FROM vc_m ORDER BY key", 1) == want and q("SELECT sum(b) AS b FROM vc_all WHERE a = 1") == [{"b": 3.0}] \
-        and err("SELECT k FROM vc_sum") is not None and (err("CREATE VIEW vc_short (a) AS SELECT k, v FROM vc") is not None or err("SELECT a FROM vc_short") is not None)
+        and err("SELECT k FROM vc_sum") is not None and err("CREATE VIEW vc_short (a) AS SELECT k, v FROM vc") is None and q("SELECT sum(v) AS v FROM vc_short WHERE a = 1") == [{"v": 3.0}] \
+        and err("CREATE VIEW vc_long (a, b, c) AS SELECT k, v FROM vc") is not None
     # a query over a view, spread over the three nodes: the view reads each node's share
     spread = lambda s: (lambda before: (q(s, spread=0), q(s, spread=1), metrics_of(A.port)["pondra_spread_queries_total"] + metrics_of(A.port)["pondra_shuffled_queries_total"] - before))(
         metrics_of(A.port)["pondra_spread_queries_total"] + metrics_of(A.port)["pondra_shuffled_queries_total"])
@@ -12146,7 +12147,7 @@ def found():
     zoned = q("SELECT to_timestamp(v) AS a, to_timestamp(d, '%Y-%m-%d') AS b, to_timestamp_millis(d, '%Y-%m-%d') AS c FROM (VALUES ('2020-09-09T00:00:00+02:00', '2020-09-08')) AS x(v, d)")
     checks["to_timestamp(column) and to_timestamp_millis(column, format): TIMESTAMP (no zone; UTC's time for text with one), as over a literal"] = zoned == [{"a": "2020-09-08T22:00:00", "b": "2020-09-08T00:00:00", "c": "2020-09-08T00:00:00"}]
     kinds = q("SELECT arrow_typeof(to_timestamp('2020-09-08 13:42:29')) AS a, arrow_typeof(to_timestamp_millis(d)) AS b, arrow_typeof(now()) AS c FROM (VALUES ('2020-09-08')) AS x(d)")
-    checks["to_timestamp answers TIMESTAMP (DataFusion's, Spark's), now() TIMESTAMPTZ in UTC"] = kinds == [{"a": "Timestamp(ns)", "b": "Timestamp(ms)", "c": 'Timestamp(ns, "+00:00")'}] or kinds == [{"a": "Timestamp(Nanosecond, None)", "b": "Timestamp(Millisecond, None)", "c": 'Timestamp(Nanosecond, Some("+00:00"))'}]
+    checks["to_timestamp answers TIMESTAMP (DataFusion's, Spark's), now() TIMESTAMPTZ in UTC, to the microsecond as Postgres's"] = kinds == [{"a": "Timestamp(ns)", "b": "Timestamp(ms)", "c": 'Timestamp(µs, "+00:00")'}] or kinds == [{"a": "Timestamp(Nanosecond, None)", "b": "Timestamp(Millisecond, None)", "c": 'Timestamp(Microsecond, Some("+00:00"))'}]
     listing = lambda: [r["path"] for r in q("SELECT path FROM files('listed/')")]
     first = listing()
     call(port, "PUT", "/files/listed/a.txt", b"a")

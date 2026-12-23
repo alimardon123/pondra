@@ -91,8 +91,8 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
 
 /// Is `plan` a spread query's slice (`spmd`: its exchanges between nodes)? The rules that change a plan's shape leave
 /// those alone: every node must plan a slice the same way.
-pub(crate) fn spread(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
-    plan.exists(|p| Ok(matches!(p.name(), "ShareExec" | "WholeExec")))
+pub(crate) fn spread(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    any_exec(plan, &mut |p| matches!(p.name(), "ShareExec" | "WholeExec"))
 }
 
 /// How many groups, as a share of a partition's first 100,000 rows, a partial GROUP BY on one node holds before it hands
@@ -781,6 +781,24 @@ impl PhysicalOptimizerRule for PhysicalLooked {
     }
 }
 
+/// A step of a physical plan's rewrite, as `PlanStep` is one of a logical plan's.
+type ExecStep<'a> = dyn FnMut(Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> + 'a;
+
+/// The physical plan `plan` rewritten bottom-up by `f`: with `execs_down`, the one copy of the walk the physical rules share.
+pub(crate) fn execs_up(plan: Arc<dyn ExecutionPlan>, f: &mut ExecStep) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    plan.transform_up(f)
+}
+
+/// The physical plan `plan` rewritten top-down by `f`.
+pub(crate) fn execs_down(plan: Arc<dyn ExecutionPlan>, f: &mut ExecStep) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    plan.transform_down(f)
+}
+
+/// A physical expression rewritten bottom-up by `f`.
+pub(crate) fn values_up(e: Arc<dyn PhysicalExpr>, f: &mut (dyn FnMut(Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn PhysicalExpr>>> + '_)) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+    e.transform_up(f)
+}
+
 /// Whether `f` holds for the physical plan `plan` or any plan under it: the one read-only walk the physical looks share.
 pub(crate) fn any_exec(plan: &Arc<dyn ExecutionPlan>, f: &mut dyn FnMut(&Arc<dyn ExecutionPlan>) -> bool) -> bool {
     f(plan) || plan.children().into_iter().any(|c| any_exec(c, f))
@@ -928,7 +946,7 @@ fn map_keys_apart(e: &Expr, schema: &DFSchema) -> Option<Expr> {
 pub(crate) fn rewrite_typed(plan: LogicalPlan, looks: fn(&Expr) -> bool, rewrite: fn(&Expr, &DFSchema) -> Option<Expr>) -> Result<Transformed<LogicalPlan>> {
     let mut has = false;
     plan.apply_expressions(|e| {
-        has |= e.exists(|e| Ok(looks(e)))?;
+        has |= any_in(e, &mut |e| looks(e));
         Ok(if has { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     })?;
     if !has {
@@ -1388,7 +1406,7 @@ impl OptimizerRule for AsyncBelow {
 
 /// Is there an async call with another async call in its arguments?
 fn nested(e: &Expr) -> bool {
-    e.exists(|e| Ok(matches!(e, Expr::ScalarFunction(f) if f.func.as_async().is_some() && f.args.iter().any(is_async)))).unwrap_or(false)
+    any_in(e, &mut |e| matches!(e, Expr::ScalarFunction(f) if f.func.as_async().is_some() && f.args.iter().any(is_async)))
 }
 
 /// `input` with the async calls inside other async calls' arguments computed by a projection
@@ -1427,7 +1445,7 @@ fn unnest(input: Arc<LogicalPlan>, exprs: Vec<Expr>) -> Result<(LogicalPlan, Vec
 }
 
 fn is_async(e: &Expr) -> bool {
-    e.exists(|e| Ok(matches!(e, Expr::ScalarFunction(f) if f.func.as_async().is_some()))).unwrap_or(false)
+    any_in(e, &mut |e| matches!(e, Expr::ScalarFunction(f) if f.func.as_async().is_some()))
 }
 
 /// `input` with each async call in `exprs` as a column of a projection over it (`__async_{i}`),
@@ -1746,7 +1764,7 @@ impl OptimizerRule for SubqueriesMarked {
         }
         let mut asks = false;
         plan.apply_expressions(|e| {
-            asks = e.exists(|e| Ok(matches!(e, Expr::InSubquery(_) | Expr::Exists(_))))?;
+            asks = any_in(e, &mut |e| matches!(e, Expr::InSubquery(_) | Expr::Exists(_)));
             Ok(if asks { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
         if !asks {
@@ -1904,14 +1922,14 @@ impl PhysicalOptimizerRule for EarlyProbes {
             return Ok(plan); // (no runtime to read ahead on: a page in a browser has one thread, and BufferExec spawns)
         }
         use datafusion::physical_plan::buffer::BufferExec;
-        if spread(&plan)? {
+        if spread(&plan) {
             return Ok(plan);
         }
         let every = config.execution.hash_join_buffering_capacity; // (the user's: every join, this far ahead)
-        plan.transform_up(|p| {
+        execs_up(plan, &mut |p| {
             let Some(j) = p.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(p)) };
             let (build, probe) = (j.left().clone(), j.right().clone()); // (DataFusion's probe side is the right)
-            if probe.is::<BufferExec>() || every == 0 && !waits(&probe)? {
+            if probe.is::<BufferExec>() || every == 0 && !waits(&probe) {
                 return Ok(Transformed::no(p));
             }
             let early: Arc<dyn ExecutionPlan> = Arc::new(BufferExec::new(probe, if every > 0 { every } else { 1 << 20 }));
@@ -1931,8 +1949,8 @@ impl PhysicalOptimizerRule for EarlyProbes {
 
 /// Whether a plan gives its first row only once it has read all its input: it groups, sorts or
 /// windows somewhere.
-fn waits(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
-    plan.exists(|p| Ok(p.is::<AggregateExec>() || p.is::<SortExec>() || p.name() == "WindowAggExec"))
+fn waits(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    any_exec(plan, &mut |p| p.is::<AggregateExec>() || p.is::<SortExec>() || p.name() == "WindowAggExec")
 }
 
 /// DataFusion's physical rules, with Pondra's placed where they work best.
@@ -2006,7 +2024,7 @@ struct GuardedPushdown(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
 impl PhysicalOptimizerRule for GuardedPushdown {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         let over = |p: &Arc<dyn ExecutionPlan>| p.downcast_ref::<ProjectionExec>().and_then(|p| p.input().downcast_ref::<FilterExec>()).is_some_and(|f| f.projection().is_some());
-        match plan.exists(|p| Ok(over(p)))? {
+        match any_exec(&plan, &mut |p| over(p)) {
             true => Ok(plan),
             false => self.0.optimize(plan, config),
         }
@@ -2034,11 +2052,11 @@ impl PhysicalOptimizerRule for LoneRanking {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
         use datafusion::physical_plan::windows::BoundedWindowAggExec;
-        if plan.exists(|p| Ok(p.downcast_ref::<BoundedWindowAggExec>().is_some_and(|w| w.window_expr().len() > 1)))? {
+        if any_exec(&plan, &mut |p| p.downcast_ref::<BoundedWindowAggExec>().is_some_and(|w| w.window_expr().len() > 1)) {
             return Ok(plan);
         }
         let cut = self.0.optimize(plan.clone(), config)?;
-        match cut.exists(|p| Ok(p.downcast_ref::<PartitionedTopKExec>().is_some_and(|t| t.fetch() == 0)))? {
+        match any_exec(&cut, &mut |p| p.downcast_ref::<PartitionedTopKExec>().is_some_and(|t| t.fetch() == 0)) {
             true => Ok(plan),
             false => Ok(cut),
         }
@@ -2074,7 +2092,7 @@ impl PhysicalOptimizerRule for FilterShares {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion::physical_expr::intervals::utils::check_support;
         use datafusion::physical_plan::filter::FilterExecBuilder;
-        plan.transform_up(|p| {
+        execs_up(plan, &mut |p| {
             let Some(f) = p.downcast_ref::<FilterExec>() else { return Ok(Transformed::no(p)) };
             if check_support(f.predicate(), &f.input().schema()) {
                 return Ok(Transformed::no(p)); // (DataFusion sizes it from its columns' ranges)
@@ -2235,7 +2253,7 @@ struct MinMaxBounds;
 
 impl PhysicalOptimizerRule for MinMaxBounds {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| {
+        execs_up(plan, &mut |p| {
             let Some(a) = p.downcast_ref::<AggregateExec>() else { return Ok(Transformed::no(p)) };
             let produced = a.dynamic_expressions_produced();
             let Some(filter) = produced.first().and_then(|f| f.downcast_ref::<DynamicFilterPhysicalExpr>()) else { return Ok(Transformed::no(p)) };
@@ -2287,7 +2305,7 @@ pub(crate) const WIDE: usize = 16;
 
 impl PhysicalOptimizerRule for WideTopN {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_down(|p| {
+        execs_down(plan, &mut |p| {
             if !p.downcast_ref::<SortExec>().is_some_and(|s| s.fetch().is_some()) {
                 return Ok(Transformed::no(p));
             }
@@ -2407,10 +2425,10 @@ impl PhysicalOptimizerRule for SharedBuilds {
         if most == 0 {
             return Ok(plan); // (with no threshold every join already hashes both sides)
         }
-        if spread(&plan)? {
+        if spread(&plan) {
             return crate::spmd::hashed_big(plan, config); // (a side sent to every node: there by what it costs to move)
         }
-        plan.transform_down(|p| {
+        execs_down(plan, &mut |p| {
             if let Some(a) = p.downcast_ref::<AggregateExec>() {
                 let single = matches!(a.mode(), AggregateMode::Partial) && a.group_expr().is_single(); // (a `Single` one gathers its rows first)
                 let groups: Option<Vec<usize>> = a.group_expr().expr().iter().map(|(e, _)| e.downcast_ref::<PhysicalColumn>().map(|c| c.index())).collect();
@@ -2540,10 +2558,10 @@ struct RecursiveBuilds;
 
 impl PhysicalOptimizerRule for RecursiveBuilds {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| {
+        execs_up(plan, &mut |p| {
             let Some(r) = p.downcast_ref::<RecursiveQueryExec>() else { return Ok(Transformed::no(p)) };
             // (only the recursive term: the static one runs once, and keeps the sides DataFusion gave it)
-            let term = r.recursive_term().clone().transform_down(|t| {
+            let term = execs_down(r.recursive_term().clone(), &mut |t| {
                 let Some(j) = t.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(t)) };
                 if !work_probed(j)? {
                     return Ok(Transformed::no(t));
@@ -2588,7 +2606,7 @@ struct HavingBuilds;
 impl PhysicalOptimizerRule for HavingBuilds {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion::physical_plan::joins::PartitionMode;
-        plan.transform_up(|p| {
+        execs_up(plan, &mut |p| {
             let Some(j) = p.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(p)) };
             if matches!(j.join_type(), JoinType::LeftSemi | JoinType::LeftAnti) && !j.null_aware && having(j.right()) && !having(j.left()) {
                 return Ok(Transformed::yes(j.swap_inputs(*j.partition_mode())?));
@@ -2677,10 +2695,10 @@ struct SetsGrouped;
 
 impl PhysicalOptimizerRule for SetsGrouped {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        if !spread(&plan)? {
+        if !spread(&plan) {
             return Ok(plan);
         }
-        plan.transform_up(|p| Ok(match set_grouped(&p)? {
+        execs_up(plan, &mut |p| Ok(match set_grouped(&p)? {
             Some(grouped) => Transformed::yes(grouped),
             None => Transformed::no(p),
         }))
@@ -2749,7 +2767,7 @@ fn grouped_set(set: &Arc<dyn ExecutionPlan>, keys: &[Arc<dyn PhysicalExpr>]) -> 
     let Some(columns) = columns.filter(|c| c.iter().collect::<HashSet<_>>().len() == c.len()) else { return Ok(None) };
     let schema = input.schema();
     let names: HashSet<&String> = columns.iter().map(|&i| schema.field(i).name()).collect();
-    if names.len() < columns.len() || input.is::<AggregateExec>() || !input.exists(|n| Ok(n.name() == "ShareExec"))? {
+    if names.len() < columns.len() || input.is::<AggregateExec>() || !any_exec(input, &mut |n| n.name() == "ShareExec") {
         return Ok(None);
     }
     let values = crate::spmd::values(input, &columns);

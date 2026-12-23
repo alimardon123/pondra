@@ -178,7 +178,7 @@ fn fromless(s: &Subquery) -> Option<(Expr, Option<Expr>)> {
 /// Does `e` read the outer row: an outer column of its own, or of a FROM-less subquery inside it (`fromless`'s, which
 /// `inlined` takes with it).
 fn reads_outer(e: &Expr) -> bool {
-    e.exists(|e| Ok(matches!(e, Expr::OuterReferenceColumn(..)) || outer_fromless(e).is_some())).unwrap_or(false)
+    crate::optimize::any_in(e, &mut |e| matches!(e, Expr::OuterReferenceColumn(..)) || outer_fromless(e).is_some())
 }
 
 /// `e` with each FROM-less subquery that reads the outer row (`fromless`, `reads_outer`) written in place: its expression,
