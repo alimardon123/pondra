@@ -1,7 +1,7 @@
 //! The catalog's key-value store, behind one trait: the catalog (`store.rs`) keeps its keys here and names no
 //! other store. On a node it is SlateDB (`kv::slate`); on a page it is a log in the lake's own store (`kv::page`,
 //! designs/page-same-core.md). A leader also writes the whole of it now and then as one object, its snapshot, which a
-//! reader of one view opens from while nothing newer is there (`kv::snapshot`).
+//! reader of one view opens from, with the changes the log made after it laid over (`kv::snapshot`).
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use std::collections::BTreeMap;

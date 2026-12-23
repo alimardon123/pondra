@@ -1895,11 +1895,11 @@ async fn a_cold_open_waits_on_few_bucket_calls_one_after_another() {
 }
 
 /// The catalog's snapshot (l1-wip/catalog-plan.md, piece 2): a `pondra sql` SELECT on a lake nobody serves opens its
-/// catalog from the snapshot the last writer left at its stop, never reading the store's own files; and never from one that
-/// something newer passed. Here a node leads after it (its open shuts the snapshot out), commits, and is killed before a
-/// snapshot of its own: the next read answers with that commit's row.
+/// catalog from the snapshot the last writer left at its stop, never reading the store's own files. Here a node leads after
+/// it (its open adds a WAL file after the snapshot's mark), commits, and is killed before a snapshot of its own: the next
+/// read lays that commit's log file over the snapshot and answers with its row, and reads no manifest of the store.
 #[tokio::test(start_paused = true)]
-async fn a_cold_read_opens_from_the_catalogs_snapshot_and_never_from_a_stale_one() {
+async fn a_cold_read_opens_from_the_catalogs_snapshot_and_its_log_never_the_stores_manifests() {
     for seed in seeds() {
         let c = Cluster::new(seed, 2);
         c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
@@ -1923,7 +1923,8 @@ async fn a_cold_read_opens_from_the_catalogs_snapshot_and_never_from_a_stale_one
         let read = c.guest(1, select, "read again").await.unwrap();
         let calls = c.guest_faults(1).trips(began);
         assert_eq!(n(&read), Some(4), "seed {seed}: the read after a node's commit\n{}", met(&calls));
-        println!("seed {seed}: a cold read: {from_snapshot} bucket calls from the snapshot, {} once it was stale", calls.len());
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest")), "seed {seed}: the store's manifests read after the snapshot\n{}", met(&calls));
+        println!("seed {seed}: a cold read: {from_snapshot} bucket calls from the snapshot, {} with a killed node's log after it", calls.len());
     }
 }
 
