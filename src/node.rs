@@ -17753,11 +17753,11 @@ mod tests {
                 CREATE MATERIALIZED VIEW mw AS SELECT v, count(*) AS n FROM t GROUP BY v;
                 CREATE MATERIALIZED VIEW top AS SELECT mv.id, mv.n, mw.n AS w FROM mv JOIN mw ON mv.id = mw.v;
                 CREATE VIEW seen AS SELECT id, n FROM top;
-                CREATE MATERIALIZED VIEW alone AS SELECT id, sum(v) AS s FROM t GROUP BY id;\n";
+                CREATE MATERIALIZED VIEW alone AS SELECT id, v * 2 AS s FROM t;\n";
             apply(first).await.unwrap();
             run_sql(&app, &node, "INSERT INTO t VALUES (1, 2), (1, 3), (2, 1), (3, 0)").await.unwrap();
             run_sql(&app, &node, "REFRESH MATERIALIZED VIEW top").await.unwrap(); // (run whole: no leader's loop runs it here)
-            for said in ["MATERIALIZED VIEW mv IS 'ids'", "COLUMN mv.n IS 'rows'", "MATERIALIZED VIEW top IS 'both'", "VIEW seen IS 'shown'", "MATERIALIZED VIEW alone IS 'sums'"] {
+            for said in ["MATERIALIZED VIEW mv IS 'ids'", "COLUMN mv.n IS 'rows'", "MATERIALIZED VIEW top IS 'both'", "VIEW seen IS 'shown'", "MATERIALIZED VIEW alone IS 'twice'"] {
                 run_sql(&app, &node, &format!("COMMENT ON {said}")).await.unwrap();
             }
             for said in ["CREATE SHARE out", "ALTER SHARE out ADD TABLE each", "ALTER SHARE out ADD TABLE alone"] {
@@ -17774,7 +17774,7 @@ mod tests {
             for (what, wrong) in [
                 ("the view", more.replace("max(v)", "max(vv)")),
                 ("what follows it", more.replace("SELECT mv.id, mv.n,", "SELECT mv.id, mv.n, mv.mm,")),
-                ("a view alone", first.replace("sum(v)", "sum(vv)")),
+                ("a view alone", first.replace("v * 2", "vv * 2")),
                 ("a row", format!("{fails}CREATE VIEW newer AS SELECT id, m FROM mv;\nCREATE MATERIALIZED VIEW newest AS SELECT id, m FROM newer;\n")),
                 ("a row of the plain view", first.replace("SELECT id, v FROM t", "SELECT id, 1 / (v - 3) AS v FROM t")),
             ] {
@@ -17824,8 +17824,8 @@ mod tests {
             assert_eq!(run_sql(&app, &node, shared).await.unwrap(), "out alone\nout each", "made again, and shared as it was");
 
             // One that no other follows, replaced alone, stays shared too.
-            apply(&two.replace("v > 0", "v > 2").replace("sum(v) AS s", "sum(v) + 1 AS s")).await.unwrap();
-            assert_eq!(run_sql(&app, &node, "SELECT id, s FROM alone ORDER BY id").await.unwrap(), "1 6\n2 2\n3 1");
+            apply(&two.replace("v > 0", "v > 2").replace("v * 2 AS s", "v * 2 + 1 AS s")).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id, s FROM alone ORDER BY id, s").await.unwrap(), "1 5\n1 7\n2 3\n3 1");
             assert_eq!(run_sql(&app, &node, shared).await.unwrap(), "out alone\nout each");
 
             // One made a plain view, another way round: what followed it is followed by it now.
