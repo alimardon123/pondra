@@ -122,13 +122,19 @@ CREATE FUNCTION usual(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT mode(x) $$
 statement ok
 CREATE FUNCTION tens(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT count_if(x >= 10) $$
 
-query IIIIIII
-SELECT oa.k, oa.v, peak(oa.v), cnt(oa.v), bumped(oa.v), usual(oa.v), tens(oa.v) FROM oa ORDER BY 1, 2
+statement ok
+CREATE FUNCTION middle(x int) RETURNS double LANGUAGE sql AS $$ SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) $$
+
+statement ok
+CREATE FUNCTION bits(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT arg_max(x, x) + bit_and(x) $$
+
+query IIIIIIIII
+SELECT oa.k, oa.v, peak(oa.v), cnt(oa.v), bumped(oa.v), usual(oa.v), tens(oa.v), middle(oa.v)::int, bits(oa.v) FROM oa ORDER BY 1, 2
 ----
-1 10 10 1 11 10 1
-1 20 20 1 21 20 1
-2 5 5 1 6 5 0
-3 NULL NULL 1 NULL NULL 0
+1 10 10 1 11 10 1 10 20
+1 20 20 1 21 20 1 20 40
+2 5 5 1 6 5 0 5 10
+3 NULL NULL 1 NULL NULL 0 NULL NULL
 
 statement ok
 DROP FUNCTION peak
@@ -144,6 +150,12 @@ DROP FUNCTION usual
 
 statement ok
 DROP FUNCTION tens
+
+statement ok
+DROP FUNCTION middle
+
+statement ok
+DROP FUNCTION bits
 
 statement ok
 DROP TABLE ob

@@ -694,7 +694,7 @@ pub(crate) fn scalar_body(body: &str) -> Result<Expr> {
     if let ast::SetExpr::Select(s) = &*q.body {
         if let [ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. }] = &s.projection[..] {
             // (nothing but the value, and no total: a total written into the caller would total the caller's rows)
-            if q.to_string() == format!("SELECT {}", s.projection[0]) && !totals(e) {
+            if q.to_string() == format!("SELECT {}", s.projection[0]) && totalling(e).is_none() {
                 return Ok(e.clone());
             }
         }
@@ -702,9 +702,9 @@ pub(crate) fn scalar_body(body: &str) -> Result<Expr> {
     Ok(Expr::Subquery(Box::new(q)))
 }
 
-/// Whether `e` calls an aggregate or a window function, anywhere in it, by the engine's names: a call the front writes out
-/// (`mode(x)`, `count_if(x)`) is read as it will be written.
-fn totals(e: &Expr) -> bool {
+/// `e` with its calls as the front writes them for the engine (`count_if(x)` is a `count`), where one of them is an aggregate or a
+/// window function; None where none is.
+fn totalling(e: &Expr) -> Option<Expr> {
     let mut e = e.clone();
     crate::friendly::calls_written(&mut e);
     let mut found = false;
@@ -712,7 +712,7 @@ fn totals(e: &Expr) -> bool {
         found |= matches!(x, Expr::Function(f) if f.over.is_some() || crate::engine::own_aggregate(&crate::text::object(&f.name)));
         ControlFlow::<()>::Continue(())
     });
-    found
+    found.then_some(e)
 }
 
 /// A body's statement without the `;` that may end it.
@@ -952,8 +952,8 @@ impl<'a> Expander<'a> {
         if r.language == "sql" {
             let takes = |x: &Expr| param(x).is_some();
             let _ = crate::walk::visit_expressions_mut(&mut body, |e| {
-                if let Expr::Function(f) = e {
-                    quote_aggregate(f, &takes);
+                if matches!(e, Expr::Function(_)) {
+                    quote_totals(e, &takes);
                 }
                 ControlFlow::<()>::Continue(())
             });
@@ -980,27 +980,27 @@ impl<'a> Expander<'a> {
 /// The most expressions one function's call may come to, written out.
 const LARGEST: usize = 100_000;
 
-/// `f`, when one of its arguments holds a parameter (`takes`) and its name is one unquoted name of an aggregate, with the name
-/// quoted and lower-cased: how the engine writes its own aggregates (`outer_totals`).
-fn quote_aggregate(f: &mut ast::Function, takes: &dyn Fn(&Expr) -> bool) {
-    let FunctionArguments::List(list) = &f.args else { return };
-    let takes_param = list.args.iter().any(|a| {
-        let mut found = false;
-        let _ = crate::walk::visit_expressions(a, |x| {
-            found |= takes(x);
-            ControlFlow::<()>::Continue(())
-        });
-        found
+/// `e`, a call that holds a parameter (`takes`) and totals, as the engine writes its own totals (`outer_totals`): by the engine's
+/// names (`mode(x)` is its `spark_mode`), an aggregate's quoted in lower case.
+fn quote_totals(e: &mut Expr, takes: &dyn Fn(&Expr) -> bool) {
+    let mut found = false;
+    let _ = crate::walk::visit_expressions(&*e, |x| {
+        found |= takes(x);
+        ControlFlow::<()>::Continue(())
     });
-    if !takes_param {
-        return;
-    }
-    let [ast::ObjectNamePart::Identifier(name)] = f.name.0.as_mut_slice() else { return };
-    let lower = name.value.to_lowercase();
-    if name.quote_style.is_none() && crate::measure_views::is_aggregate(&lower) {
-        name.value = lower;
-        name.quote_style = Some('"');
-    }
+    let Some(mut written) = found.then(|| totalling(e)).flatten() else { return };
+    let _ = crate::walk::visit_expressions_mut(&mut written, |x| {
+        if let Expr::Function(ast::Function { name, .. }) = x {
+            if let [ast::ObjectNamePart::Identifier(name)] = name.0.as_mut_slice() {
+                let lower = name.value.to_lowercase();
+                if name.quote_style.is_none() && crate::engine::own_aggregate(&lower) {
+                    *name = ast::Ident::with_quote('"', lower);
+                }
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    *e = written;
 }
 
 /// The front's tree pass (`front::Trees`): the macros, functions and views a statement calls or names, a FROM first and
