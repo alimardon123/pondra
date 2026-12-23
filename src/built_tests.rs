@@ -350,6 +350,23 @@ mod dialect {
         assert!(parse(&deep).0.is_ok(), "{deep}");
     }
 
+    /// `x IN ((SELECT …), y)`, one inside another's first subquery: each is read once, not once for the query and again for
+    /// the list, so the time grows with the text.
+    #[test]
+    fn a_lists_first_subquery_is_read_once() {
+        let nested = |depth: usize| format!("SELECT 1 WHERE {}1{}", "1 IN ((SELECT 1 WHERE ".repeat(depth), " = 1), 2)".repeat(depth));
+        assert!(parse(&nested(4)).0.is_ok());
+        let t = std::time::Instant::now();
+        let _ = parse(&nested(24)); // (past the depth a statement may have it is refused, as fast)
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+        // (what is one subquery stays one)
+        for one in ["(SELECT 1)", "((SELECT 1))", "(SELECT 1) UNION (SELECT 2)", "(SELECT 1) ORDER BY 1 LIMIT 1"] {
+            let with = format!("SELECT 1 IN ({one}), 1 IN ((SELECT 1), 2)");
+            let text = parse(&with).0.unwrap()[0].to_string();
+            assert!(text.contains(&format!("IN ({one})")) && text.contains("IN ((SELECT 1), 2)"), "{text}");
+        }
+    }
+
     /// The parentheses of an `ALTER … USING (c::type)` are taken off in time that doesn't grow with them, however many there are:
     /// past a few the statement is refused as it stands.
     #[test]
@@ -716,6 +733,7 @@ mod passes {
                 (Phase::Parse, "friendly.glob"),
                 (Phase::Parse, "friendly.xor"),
                 (Phase::Parse, "friendly.exclude"),
+                (Phase::Parse, "friendly.in_subquery"),
             ]
         );
     }

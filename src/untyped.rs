@@ -29,6 +29,7 @@ use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuil
 use datafusion::optimizer::analyzer::{Analyzer, AnalyzerRule};
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{self, FunctionArg, FunctionArgExpr, TableFactor, VisitorMut};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -171,8 +172,15 @@ impl RelationPlanner for Arguments {
         if matches!(called.as_str(), "generate_series" | "range") {
             args = series(args, provider.options());
         }
-        let source = provider.get_table_function_source(&called, read(args, provider.options())?)?;
-        let plan = LogicalPlanBuilder::scan(TableReference::Bare { table: table.into() }, source, None)?.build()?;
+        let args = read(args, provider.options())?;
+        // (two scans of one name are the same to DataFusion, whatever source each has (`TableScan`'s `eq`): it works out one of
+        // two scalar subqueries over them and answers both with it. So a scan's own name says its arguments, as a hash, which
+        // shows none of them in a plan's text)
+        let mut asked = DefaultHasher::new();
+        args.hash(&mut asked);
+        let scan = TableReference::bare(format!("{called}({:x})", asked.finish()));
+        let source = provider.get_table_function_source(&called, args)?;
+        let plan = LogicalPlanBuilder::scan(scan, source, None)?.alias(TableReference::Bare { table: table.into() })?.build()?;
         Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, alias))))
     }
 }
@@ -666,6 +674,24 @@ mod tests {
         // (Postgres's is a series of TIMESTAMPTZs over DATEs: ours is of TIMESTAMPs)
         let dates = from("generate_series(DATE '2024-01-01', '2024-01-02 12:00', '12 hours')");
         agree(&session("+00:00").await, &[(dates, &["2024-01-01 00:00:00", "2024-01-01 12:00:00", "2024-01-02 00:00:00", "2024-01-02 12:00:00"])]).await;
+    }
+
+    /// Two calls of one function are two scans, whatever else about them is the same: DataFusion knows a scan by its name, and
+    /// worked out one of two scalar subqueries for both.
+    #[tokio::test]
+    async fn two_calls_of_a_from_function_are_told_apart() {
+        let ctx = session("+00:00").await;
+        agree(&ctx, &[
+            ("SELECT (SELECT max(value) FROM generate_series(1, 3)), (SELECT max(value) FROM generate_series(1, 5))".into(), &["3|5"]),
+            ("SELECT (SELECT count(*) FROM range(3)) AS a, (SELECT count(*) FROM range(5)) AS b, (SELECT count(*) FROM range(3)) AS c".into(), &["3|5|3"]),
+            ("SELECT count(*) FROM range(9) AS r(v) WHERE v > (SELECT min(value) FROM range(2, 4)) AND v < (SELECT min(value) FROM range(5, 7))".into(), &["2"]),
+            ("SELECT (SELECT max(x) FROM unnest([1, 2]) AS u(x)), (SELECT max(x) FROM unnest([1, 7]) AS u(x))".into(), &["2|7"]),
+            // (its columns are found under the function's name still)
+            ("SELECT \"generate_series()\".value FROM generate_series(2, 2)".into(), &["2"]),
+        ]).await;
+        // (what a call was given may be a secret, so its scan doesn't show it)
+        let plan = answer(&ctx, "EXPLAIN SELECT value FROM generate_series(4711, 4712)").await.unwrap().join("\n");
+        assert!(plan.lines().filter(|l| l.contains("TableScan")).all(|l| !l.contains("4711")), "{plan}");
     }
 
     #[tokio::test]

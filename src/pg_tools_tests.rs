@@ -301,6 +301,26 @@ mod tests {
         .await
     }
 
+    /// What a database of Postgres's has before anyone makes a thing in it, pg_dump writes nothing of: public as Postgres makes
+    /// it (its owner by oid 6171, its privileges, its comment), and a type its extension brings, where the extension's oid is
+    /// under 16384. Written, each was refused where the dump is restored: `ALTER SCHEMA public OWNER`, `CREATE TYPE vector (…)`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dump_leaves_out_what_every_database_has() {
+        over_the_lake(|app| async move {
+            let app = &app;
+            let namespaces = answers(app, "pg_dump namespaces", &["oid", "nspowner", "nspacl"]).await;
+            assert!(namespaces.contains(&"2200|6171|[pg_database_owner=UC/pg_database_owner, =U/pg_database_owner]".to_string()), "{namespaces:?}");
+            assert!(namespaces.iter().filter(|n| !n.starts_with("2200|")).all(|n| n.contains("|10|")), "{namespaces:?}");
+            assert!(answers(app, "pg_dump roles", &["oid", "rolname"]).await.contains(&"6171|pg_database_owner".to_string()));
+            assert!(answers(app, "pg_dump comments", &["classoid", "objoid", "objsubid", "description"]).await.contains(&"2615|2200|0|standard public schema".to_string()));
+            assert_eq!(answers(app, "pg_dump extensions", &["oid", "extname", "nspname"]).await, ["14000|vector|public"]);
+            assert_eq!(answers(app, "pg_dump extension members", &["classid", "objid", "refobjid"]).await, ["1247|2100000001|14000"]);
+            assert_eq!(answers(app, "pg_dump -Fc database's labels", &["provider", "label"]).await, [""; 0]);
+            assert_eq!(rows(app, "SELECT rolname, has_table_privilege(rolname, 'orders', 'select') FROM pg_roles WHERE rolname LIKE 'pg%'", &[]).await, ["pg_database_owner|false"]);
+        })
+        .await
+    }
+
     /// pg_dump makes what a view, a materialized view and a DEFAULT read before each: it reads that of `pg_rewrite` and `pg_depend`,
     /// and with nothing there it goes by the names, `big_orders` before `orders`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
