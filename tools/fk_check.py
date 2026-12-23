@@ -370,6 +370,8 @@ class Round:
         """May the left take what the right refused? Where the docstring says so, and it leaves no orphan once it is in."""
         if verdict == "late?" and not self.cascade_to(it.a["table"]):
             return False
+        if verdict == "pending?":
+            self.m.apply(it, True)  # (the left took it: a key it dropped has no orphans)
         end = execute(self.conns[0], "COMMIT") if was_tx else {"ok": True}
         return (end["ok"] or end["state"] == "23503") and self.orphans() is None
 
