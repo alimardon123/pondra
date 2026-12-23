@@ -286,7 +286,7 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &s
         }
         let batch = datafusion::arrow::compute::concat_batches(&schema, &std::mem::take(&mut set))?;
         (bytes, seq, rows) = (0, seq + 1, rows + batch.num_rows() as u64);
-        let src = crate::log::Src { producer: format!("rewrite:{job}"), seq, prev: None, door: true, for_table: whose.clone(), by: None };
+        let src = crate::log::Src { producer: format!("rewrite:{job}"), seq, prev: None, door: true, for_table: whose.clone(), by: None, keys: None };
         let ack = writer.put(crate::rules::Rows::Named(batch, crate::rules::left_out(writer.rules(), &given)), src).await?.ack.await?;
         if ack.duplicate {
             return Err(earlier_try(from)); // (an older leader keeps the lake's mark: this set isn't in `to`)
@@ -408,7 +408,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
             None => true,
         };
         if changed {
-            return Err(crate::codes::coded("40001", format!("could not serialize access due to concurrent update of {name}: it changed while {} ran (try again)", said(r.anew))));
+            return Err(crate::codes::coded("40001", format!("could not serialize access due to concurrent update of {name}: it changed while {} ran. Run it again, and pause what loads {name} if it is loaded all the time", said(r.anew))));
         }
     }
     let rewrite = rewrite.filter(|r| !r.anew);

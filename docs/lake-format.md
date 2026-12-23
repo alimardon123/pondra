@@ -39,19 +39,25 @@ Turning a format off deletes its metadata, so nobody reads a stale copy.
 │   ├── manifest/               which SSTs make up the store right now
 │   ├── wal/                    recent catalog commits (write-ahead log)
 │   ├── compacted/              the catalog's sorted tables (.sst)
-│   └── compactions/            compaction bookkeeping
+│   ├── compactions/            compaction bookkeeping
+│   └── snapshot/               the whole catalog at one commit, for a reader's quick open
 ├── cluster/
 │   ├── term/0000000001         leader election: one small object per term (put-if-absent)
-│   └── alive/0000000001        "the leader of this term is still here" (rewritten every 10 s)
+│   ├── alive/0000000001        "the leader of this term is still here" (rewritten every 10 s)
+│   └── left/0000000001         "the leader of this term stopped cleanly": another may lead at once
 ├── inbox/                      writes from machines that can't reach the leader
 │   ├── bell                    touched by every writer; the leader HEADs it once a second
 │   ├── <id>.files | .flush | .table   a request: a bulk INSERT's files, a log flush, a new table
 │   └── <id>.out                the leader's answer (deleted by the writer, or after an hour)
-├── log/<ms>-<uuid>.seg         the log tail: flushes over 64 KB (1 MB with --ack replicated),
+├── log/<uuid>-<ms>.seg         the log tail: flushes over 64 KB (1 MB with --ack replicated),
 │                               Arrow IPC stream + ZSTD; smaller ones ride inside the catalog commit
 ├── files/                      objects put there with PUT /files/<path>: images, PDFs, models —
-│                               what a table's rows point at (files('…'), file_read(path))
-└── data/<folder>/              one folder per table (views and task outputs are tables too): its
+│                               what a table's rows point at (files('…'), file_read(path));
+│                               `.versions/` keeps each file's earlier saves
+├── ext/<name>/<version>/       an installed extension's file (<sha256>.wasm), which every node loads
+├── stage/<user>/<job>/         a joined page's INSERT, as Parquet, before its node writes the rows
+└── data/<folder>/              one folder per table (views, task outputs, a table's deleted rows
+    │                           (`<name>$deleted`) and Pondra's own `pondra$…` are tables too): its
     │                           name when made, kept through a rename; a name used before gets
     │                           `<name>__N` (the table's entry records it as `folder`)
     ├── <uuid>.parquet          the table's rows (Parquet, ZSTD level 1 by default — PONDRA_CODEC=lz4
@@ -61,6 +67,7 @@ Turning a format off deletes its metadata, so nobody reads a stale copy.
     ├── _manifests/             append tables past 128 files: the older files' list (zstd JSON)
     │   ├── <uuid>.json.zst     a manifest: up to 4,096 files, each with its column ranges
     │   └── <uuid>.json.zst     the manifest list: each manifest with its totals and ranges
+    ├── _deletes/               a data file's deleted rows, by their positions (Parquet; below)
     ├── _delta_log/             only if the table publishes Delta
     │   ├── 00000000000000000000.json … 00000000000000000010.checkpoint.parquet
     │   └── _last_checkpoint
@@ -78,6 +85,7 @@ Turning a format off deletes its metadata, so nobody reads a stale copy.
 | `catalog/` | SlateDB (LSM of SSTs + WAL). Keys: `t/` tables, `s/` log segments, `d/` small segments' data, `p/` producer progress (and bulk-insert jobs; `g/` the expiry of each mark, `g/{due, 20 digits}/{producer}` → its seq, and `g/~old`, the pass that keyed marks from before expiries; Kafka producers `kafka:{id}:{topic}` (`{id}/{epoch}` once a producer has bumped its epoch), consumer-group offsets `kafka-group:{group}:{topic}`, window and session emission `emit:{id}`, stream joins `join:{id}`, a view's filling `fill:{id}` (`{id}`: the view's id, its `v/` record's `id`, which a rename keeps; a view made before lake format 25 has none, and its entry's name stands in)), `v/` views (a view's `fill.upto`: the last commit its filling covers; an `EMIT FINAL` view's entry is `v/{view}$open`, the hidden table of its partial rows, with `once`: the table its groups go to, the bucket and its column, `lateness_secs`, `idle_secs`, and its emission is producer `emit:{id}`: ADR-052), `w/{id}` a session view's bound (no open session starts before it), `k/` tasks, `r/` functions and procedures (their kind, parameters, language, body, result and options: ADR-023, ADR-027), `j/` tasks on a schedule and `jt/` their last tick (claimed, then done: ADR-027), `q/` stored views, `f/` functions over Arrow Flight, `ns/` schemas, `a/` attached lakes, `e/` secrets (sealed with `PONDRA_SECRET_KEY`, AES-256-GCM: ADR-026), `o/` catalogs attached from outside (Delta folders, Iceberg REST catalogs, Kafka clusters), `fd/` feeds (a view kept from a topic; its progress is producer `feed:{view}:{partition}` in `p/`), `cm/` comments (`cm/{family}/{name}`, a column's `cm/column/{table}/{stored column}`: ADR-049), `sh/` shares (the tables each holds, as what name, which partitions, with history or not, and the recipients granted it: ADR-046), `sr/` recipients (a token's SHA-256, its end), `x/` Delta state (kept before 14e-3c, read no more: each commit says what it published, in its `commitInfo`), `i/` Iceberg state (a keyed table's; a table published before lake format 17 keeps its, read only, for the versions before its record told them), `m` the followers whose copies count (replicated acks), `n` next segment, `b` the next block of row ids (a counter of its own: ADR-029 §11), `c` commit number | Pondra | new objects only; old ones compacted away |
 | `catalog/snapshot/` | zstd: every record of the catalog at one commit, named `{commit}-{term}-{mark}` (the mark: the last WAL file its writer wrote) | a `pondra sql` read: the snapshot, with the WAL files after its mark laid over it (a gap after the mark, or more than 32 files, and the read opens the store) | written by the leader with nothing in flight: at its clean stop, and a minute after the last at most while the catalog changes; the newest two kept |
 | `cluster/term/` | JSON: leader address and term (empty address: a `pondra sql` INSERT recording its files) | Pondra | one new object per election |
+| `cluster/left/` | empty | Pondra | one, written by a leader that stops cleanly |
 | `cluster/alive/` | empty; its timestamp is what counts | Pondra | rewritten every 10 s by the leader; a one-off writer deletes its own when done |
 | `cluster/left/` | the number of the last file in `catalog/wal/` as this term's leader left it, as text; empty when its catalog didn't close whole, and from releases before (which read only that it is there) | Pondra: followers take over at once; a `pondra sql` write goes on from that file without opening the store (ADR-094) | written once, as a leader stops |
 | `inbox/` | JSON requests (a flush as its binary body), JSON answers | the leader | each request deleted once answered; answers deleted by the writer (unclaimed ones after an hour) |
@@ -99,7 +107,7 @@ Not in the lake, on each node:
 
 ## Where a row is, over time
 
-1. **Acknowledged.** The row is in the log: in `log/<ms>-<uuid>.seg`, or inside the catalog commit
+1. **Acknowledged.** The row is in the log: in `log/<uuid>-<ms>.seg`, or inside the catalog commit
    for small flushes.
    - **Default (`--ack durable`):** the ack comes once the catalog commit is in the bucket (one
      object-store write).
@@ -107,7 +115,7 @@ Not in the lake, on each node:
      follower keeps it in a local file). The bucket gets it a moment later.
    - **Who sees it:** nodes see it within milliseconds either way. `pondra sql` sees it once it
      is in the bucket.
-2. **Tiered.** Once rows commit (at most every `--tier-secs`, default 2), they are folded into a
+2. **Tiered.** Once rows commit (at most every `--tier-secs`, default 10), they are folded into a
    Parquet file in `data/<table>/`. Tables that publish get a new Delta version and a new
    Iceberg snapshot, written only from state already in the bucket. Other engines see the row
    from here:

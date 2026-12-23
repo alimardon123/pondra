@@ -58,6 +58,12 @@ A node needs to read, write, list and delete under its prefix. A `--reader` node
 queries write nothing, so read-only credentials are enough for them. Data in **other** buckets is read
 with a `CREATE SECRET` instead (see [files and other lakes](/pondra/guides/files-and-other-lakes/)).
 
+Pondra deletes the files it no longer needs, so the bucket wants no rule that expires objects: such a rule
+would delete a table's live files. One rule is worth having. A node killed while it writes a big file
+leaves an unfinished upload, which no listing shows and the store may bill. Have the bucket abort uploads left
+unfinished for a day or more: on S3 that is the lifecycle action
+[`AbortIncompleteMultipartUpload`](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html).
+
 <Aside type="caution">
 Cloudflare R2 is tested against real buckets. S3-compatible servers, Google Cloud Storage and
 Azure are tested against emulators (MinIO's protocol, a simulated GCS, Azurite), so try your own
