@@ -1640,9 +1640,9 @@ fn let_in(v: &View, meta: &TableMeta, rows: RecordBatch) -> Result<RecordBatch> 
 /// of `pondra$expectations` per expectation some broke and each whole-table rule's partial row (`totals`); and the rows it
 /// left out, as `pondra$rejects` keeps them (`checked_rows`; `run`, the job that brought them). A `FAIL` one refuses the
 /// write (`filling`: rows that were there when the view was made can't be refused any more: they are dropped, and kept as
-/// rejects too). Planned over its table's columns with their types (`meta`): a jsonb compares as the view's reader has it.
-fn expected(view: &str, v: &View, meta: &TableMeta, rows: RecordBatch, filling: bool, run: &str) -> Result<(RecordBatch, Vec<(String, RecordBatch)>, Option<RecordBatch>)> {
-    let (kept, found) = crate::rules::expected(&v.expect, view, rows, filling, crate::defaults::base(), Some((&Default::default(), &meta.typed_schema()?)))?;
+/// rejects too). Planned over `typed`, its table's columns with their types (`TableMeta::typed_schema`): a jsonb compares as the view's reader has it.
+fn expected(view: &str, v: &View, typed: &datafusion::arrow::datatypes::SchemaRef, rows: RecordBatch, filling: bool, run: &str) -> Result<(RecordBatch, Vec<(String, RecordBatch)>, Option<RecordBatch>)> {
+    let (kept, found) = crate::rules::expected(&v.expect, view, rows, filling, crate::defaults::base(), Some((&Default::default(), typed)))?;
     let id = v.fill.as_ref().map_or("", |f| f.id.as_str());
     let (counts, rejected) = checked_rows(view, &|_| id.to_string(), v.shown(view), id, run, &found)?;
     Ok((kept, counts.map(|c| (EXPECTED.to_string(), c)).into_iter().chain(totals(&found)).collect(), rejected))
@@ -2724,7 +2724,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
             let new: Vec<RecordBatch> = rows.into_iter().flatten().map(|(b, _)| b).filter(|b| b.num_rows() > 0).collect();
             let (now, was) = rework_rows(lake, &target, &v, &meta, &old, &new, joined).await?;
-            let (kept, also, rejected) = expected(&target, &v, &meta, now, false, &run)?;
+            let (kept, also, rejected) = expected(&target, &v, &meta.typed_schema()?, now, false, &run)?;
             out.push((target.clone(), kept.clone()));
             out.push((crate::sys::deleted(&target), was.clone()));
             out.extend(also);
@@ -2765,7 +2765,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
             let new: Vec<RecordBatch> = rows.into_iter().flatten().map(|(b, _)| b).filter(|b| b.num_rows() > 0).collect();
             let (marks, now, was) = rework(lake, &target, &v, &meta, &old, &new, joined, followed.contains(&target)).await?;
-            let (kept, also, rejected) = expected(&target, &v, &meta, now, false, &run)?;
+            let (kept, also, rejected) = expected(&target, &v, &meta.typed_schema()?, now, false, &run)?;
             out.push((target.clone(), datafusion::arrow::compute::concat_batches(&marks.schema(), &[marks.clone(), crate::query::conform(&kept, &marks.schema())?])?));
             out.extend(also);
             if let (Some(r), Some(with_id)) = (rejected, takes) {
@@ -2782,7 +2782,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
                     Some(t) => crate::query::cast_as(&over(lake, t, rows.clone(), &v.sql).await?, &meta.schema()?)?,
                     None => view_rows(lake, &v, &meta, &rows, false).await?,
                 };
-                let (kept, also, rejected) = expected(&target, &v, &meta, rows_now, false, &run)?;
+                let (kept, also, rejected) = expected(&target, &v, &meta.typed_schema()?, rows_now, false, &run)?;
                 parts.push((target.clone(), kept, run.clone()));
                 parts.extend(also.into_iter().map(|(t, b)| (t, b, String::new())));
                 if let (Some(r), Some(with_id)) = (rejected, takes) {
@@ -3327,7 +3327,7 @@ async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto
         false => RecordBatch::new_empty(meta.schema()?),
     };
     let run = v.fill.as_ref().map_or(String::new(), |f| format!("fill:{}", f.id)); // (the rows already there, brought by the view's filling)
-    let (out, also, rejected) = expected(name, v, &meta, out, true, &run)?;
+    let (out, also, rejected) = expected(name, v, &meta.typed_schema()?, out, true, &run)?;
     for (t, rows) in also {
         // (once each, as the filling is: its counts, and each whole-table rule's partial row)
         let part = if t == EXPECTED { "expect".to_string() } else { t.clone() };
@@ -3454,14 +3454,14 @@ async fn written(lake: &Lake, name: &str, v: &View, meta: &TableMeta, sql: &str,
         }
     };
     let run = v.fill.as_ref().map_or(String::new(), |f| format!("fill:{}", f.id));
-    let (failed, rejected) = (Arc::new(std::sync::Mutex::new(vec![])), Arc::new(std::sync::Mutex::new(vec![])));
+    let (failed, rejected, typed) = (Arc::new(std::sync::Mutex::new(vec![])), Arc::new(std::sync::Mutex::new(vec![])), meta.typed_schema()?);
     let streams = df.execute_stream_partitioned().await?.into_iter().map(|rows| {
         let (v, name, run, target, out) = (v.clone(), name.to_string(), run.clone(), target.clone(), target.clone());
-        let (failed, rejected) = (failed.clone(), rejected.clone());
+        let (failed, rejected, typed) = (failed.clone(), rejected.clone(), typed.clone());
         let kept = rows.map(move |b| -> datafusion::error::Result<RecordBatch> {
             let to = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
             let b = crate::query::cast_as(&b?, &target).map_err(to)?;
-            let (b, f, r) = expected(&name, &v, b, true, &run).map_err(to)?;
+            let (b, f, r) = expected(&name, &v, &typed, b, true, &run).map_err(to)?;
             failed.lock().unwrap().extend(f);
             rejected.lock().unwrap().extend(r.filter(|r| r.num_rows() > 0));
             Ok(b)
@@ -4320,7 +4320,7 @@ mod tests {
             expect: vec![e("positive", "amount > 0", OnViolation::Drop, ""), e("balanced", "sum(amount) < 100", OnViolation::Keep, "w1")] };
         let rows = RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef), ("amount", Arc::new(Int64Array::from(vec![-1, 5, 50])) as ArrayRef)])?;
         let meta = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("amount".into(), "Int64".into())]);
-        let (kept, also, _) = expected("v", &v, &meta, rows, false, "")?;
+        let (kept, also, _) = expected("v", &v, &meta.typed_schema()?, rows, false, "")?;
         let value = |also: &[(String, RecordBatch)], prefix: &str| -> i64 {
             let b = &also.iter().find(|(t, _)| t == "pondra$rule$w1").expect("the rule's partial row").1;
             let c = b.schema().fields().iter().position(|f| f.name().starts_with(prefix)).expect("its column");
@@ -4345,7 +4345,7 @@ mod tests {
         let v = View { object_id: Default::default(), source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: false, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![],
             expect: vec![e("positive", "amount > 0", OnViolation::Drop), e("small", "amount < 10", OnViolation::Drop), e("seen", "amount <> 5", OnViolation::Keep)] };
         let rows = RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef), ("amount", Arc::new(Int64Array::from(vec![-1, 5, 50, 2])) as ArrayRef)])?;
-        let (kept, counts, rejected) = expected("v", &v, rows.clone(), false, "load-1")?;
+        let (kept, counts, rejected) = expected("v", &v, &rows.schema(), rows.clone(), false, "load-1")?;
         let ids = |b: &RecordBatch| b.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec();
         assert_eq!(ids(&kept), [2, 4], "-1 and 50 left out, 5 kept and counted");
         let text = |b: &RecordBatch, c: &str| b.column_by_name(c).unwrap().as_any().downcast_ref::<StringArray>().unwrap().iter().map(|v| v.unwrap_or_default().to_string()).collect::<Vec<_>>();
@@ -4359,10 +4359,10 @@ mod tests {
         assert_eq!(text(&rejected, "run"), ["load-1", "load-1"]);
         assert_eq!(text(&rejected, "view_id"), ["f1", "f1"], "the view's own, by its id: none of an earlier one of its name");
         let both = RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![9])) as ArrayRef), ("amount", Arc::new(Int64Array::from(vec![-20])) as ArrayRef)])?;
-        let (_, _, rejected) = expected("v", &v, both, false, "")?;
+        let (_, _, rejected) = expected("v", &v, &rows.schema(), both, false, "")?;
         assert_eq!(text(&rejected.unwrap(), "rule"), ["positive"], "a row that broke two rules names the first");
         let keeps = View { expect: vec![e("seen", "amount <> 5", OnViolation::Keep)], ..v.clone() };
-        let (kept, counts, rejected) = expected("v", &keeps, rows.clone(), false, "")?;
+        let (kept, counts, rejected) = expected("v", &keeps, &rows.schema(), rows.clone(), false, "")?;
         assert!(kept.num_rows() == 4 && counts.len() == 1 && rejected.is_none(), "an expectation that keeps its rows keeps no reject");
         let fed = vec![(rows.clone(), "a".to_string()), (rows.clone(), "b".to_string()), (rows.clone(), "a".to_string())];
         let apart: Vec<(String, usize)> = by_run(fed.clone(), true).into_iter().map(|(r, b)| (r, b.len())).collect();

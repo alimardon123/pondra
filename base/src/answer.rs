@@ -1662,7 +1662,7 @@ pub fn schema_of<'a>(columns: impl IntoIterator<Item = (&'a str, &'a str)>) -> R
 }
 
 /// `schema` with `more` columns after its own (a table's rows as a write reads them, their system columns last).
-pub fn schema_and(schema: &Schema, more: &[(String, String)]) -> Result<SchemaRef> {
+pub fn schema_and(schema: &SchemaRef, more: &[(String, String)]) -> Result<SchemaRef> {
     let more = more.iter().map(|(n, t)| Ok(Arc::new(Field::new(n, dtype(t)?, true)))).collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(Schema::new(schema.fields().iter().cloned().chain(more).collect::<Vec<_>>())))
 }

@@ -4822,7 +4822,7 @@ enum Current {
 /// The schema of a row as `current` reads it: the table's columns (SQL's names), then `_row_id`, `_created_at` and `_version`.
 fn row_schema(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef> {
     use datafusion::arrow::datatypes::{Field, TimeUnit};
-    let mut fields: Vec<Arc<Field>> = crate::column_types::typed(meta.schema()?, |n| meta.held_of(n)).fields().to_vec(); // (an INET column marked: a SET's text is read as one; a jsonb compares as one)
+    let mut fields: Vec<Arc<Field>> = meta.typed_schema()?.fields().to_vec(); // (an INET column marked: a SET's text is read as one; a jsonb compares as one)
     fields.push(Arc::new(Field::new(crate::text::ROW_ID, DataType::Int64, true)));
     fields.push(Arc::new(Field::new(crate::text::CREATED, DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true)));
     fields.push(Arc::new(Field::new(crate::text::VERSION, DataType::Int64, true)));

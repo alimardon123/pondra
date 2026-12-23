@@ -554,6 +554,51 @@ SELECT CAST(k::numeric AS BIGINT) FROM dk
 3
 7
 
+# What a view leaves out, its groups and its own CHECK, for the rows written after it was made
+statement ok
+CREATE MATERIALIZED VIEW over_2 AS SELECT id FROM kd WHERE doc->'k' > '2'
+
+statement ok
+CREATE MATERIALIZED VIEW per_k (CHECK (id < 100) ON VIOLATION DROP ROW, CHECK (k < '11') ON VIOLATION DROP ROW) AS SELECT id, doc->'k' AS k FROM kd
+
+statement ok
+INSERT INTO kd VALUES (6, '{"k": 10}'), (7, '{"k": 2.00}'), (8, '{"k": 100}')
+
+query I
+SELECT id FROM over_2 ORDER BY id
+----
+3
+5
+6
+8
+
+query I
+SELECT id FROM per_k ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+7
+
+statement ok
+DELETE FROM kd WHERE doc->'k' = '10.0'
+
+query I
+SELECT id FROM over_2 ORDER BY id
+----
+3
+5
+8
+
+statement ok
+DROP MATERIALIZED VIEW per_k
+
+statement ok
+DROP MATERIALIZED VIEW over_2
+
 statement ok
 DROP MATERIALIZED VIEW dk
 
