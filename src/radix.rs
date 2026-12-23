@@ -40,7 +40,7 @@ fn grouped(digits: &str, radix: u32) -> bool {
 }
 
 /// Whether `text` is a decimal number's digits, with `.`, `e`, `E` and signs beside them, whose underscores each stand between
-/// two digits (`1_000.5_5`, `1e1_0`). Read for a DECIMAL only (`decimal_text`): an integer's cast would be handed the text
+/// two digits (`1_000.5_5`, `1e1_0`). Read for a DECIMAL only: an integer's cast would be handed the text
 /// without its underscores, and refuse `1_0.5` as `10.5`, where Postgres quotes the text as written.
 fn grouped_decimal(text: &str) -> bool {
     let b = text.as_bytes();
@@ -52,15 +52,9 @@ fn grouped_decimal(text: &str) -> bool {
         })
 }
 
-/// A text as the decimal whole number it writes, for a cast to an integer to read: `0x1F` and ` -0x10 ` as `31` and `-16`,
-/// `1_000` as `1000`. Any other text is as it is (the cast reads it, or refuses it).
-pub fn whole_text(s: &str) -> Cow<'_, str> { written(s, false) }
-
-/// A text as the decimal number it writes, for a cast to a DECIMAL to read: `whole_text`'s forms, and a decimal's digits
-/// with underscores between them (`1_000.5_5` as `1000.55`).
-pub fn decimal_text(s: &str) -> Cow<'_, str> { written(s, true) }
-
-/// `whole_text` (`decimal` false) or `decimal_text`.
+/// A text as the decimal number it writes, for a cast to read. To an integer (`for_decimal` false): `0x1F` and ` -0x10 ` as `31`
+/// and `-16`, `1_000` as `1000`. To a DECIMAL also a decimal's digits with underscores between them (`1_000.5_5` as `1000.55`).
+/// Any other text is as it is (the cast reads it, or refuses it).
 fn written(s: &str, for_decimal: bool) -> Cow<'_, str> {
     if !needs(s) {
         return Cow::Borrowed(s);
@@ -79,13 +73,13 @@ fn written(s: &str, for_decimal: bool) -> Cow<'_, str> {
     Cow::Owned(format!("{sign}{digits}"))
 }
 
-/// Whether `s` may be one of `whole_text`'s forms: it has an underscore, or a `0` and a radix letter after its sign.
+/// Whether `s` may be one of `written`'s forms: it has an underscore, or a `0` and a radix letter after its sign.
 fn needs(s: &str) -> bool {
     let t = s.trim_start().trim_start_matches(['+', '-']).as_bytes();
     (t.len() > 2 && t[0] == b'0' && matches!(t[1], b'x' | b'X' | b'o' | b'O' | b'b' | b'B')) || s.as_bytes().contains(&b'_')
 }
 
-/// `pondra_whole_text(x)` (`decimal` false) or `pondra_decimal_text(x)` (`decimal` true): `whole_text` or `decimal_text` of each
+/// `pondra_whole_text(x)` (`decimal` false) or `pondra_decimal_text(x)` (`decimal` true): `written` of each
 /// text (`read` puts it under a cast to an integer or a DECIMAL). An array none of whose texts need it is returned as it was.
 fn text_udf(decimal: bool) -> ScalarUDF {
     ScalarUDF::new_from_impl(WholeText { decimal, signature: Signature::any(1, Volatility::Immutable) })
@@ -192,11 +186,11 @@ mod tests {
             assert_eq!(decimal(after).as_deref(), want, "{after}");
         }
         for (text, want) in [("0x1F", "31"), (" 0x1F ", "31"), ("-0x10", "-16"), ("+0b101", "5"), ("0o17", "15"), ("1_000", "1000"), ("-1_000_000", "-1000000"), ("1__0", "1__0"), ("_1", "_1"), ("1_", "1_"), ("12", "12"), ("0x", "0x"), ("abc_d", "abc_d"), ("1_000.5", "1_000.5"), ("1_0.5", "1_0.5"), ("1_0e1", "1_0e1"), ("1e1_0", "1e1_0")] {
-            assert_eq!(whole_text(text), want, "{text}");
+            assert_eq!(written(text, false), want, "{text}");
         }
         // (a DECIMAL's text: a decimal's digits with their underscores between digits go, and nothing else)
         for (text, want) in [("1_000.5", "1000.5"), ("1_000.5_5", "1000.55"), ("-1_000.5", "-1000.5"), ("1e1_0", "1e10"), ("1_0e1", "10e1"), ("0x1F", "31"), ("1_000", "1000"), ("1_.5", "1_.5"), ("1._5", "1._5"), ("1_000e", "1000e"), ("1_0x1", "1_0x1"), ("1_000,5", "1_000,5"), ("1__0", "1__0"), ("1_", "1_")] {
-            assert_eq!(decimal_text(text), want, "{text}");
+            assert_eq!(written(text, true), want, "{text}");
         }
     }
 
