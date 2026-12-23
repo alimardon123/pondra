@@ -63,6 +63,10 @@ COMMIT checks its rows. A COMMIT or a change that a door's rows overtook waits f
 rows they wrote is worked out twice; the door's next rows for that table wait meanwhile, and so do those of other tables that came
 in one flush with them. Neither pays anything where no door writes its table.
 
+Measured (a million rows, a release program before and after, 12-23): point UPDATEs, one-row INSERTs and transactions a second are
+as they were. UPDATEs of 200,000 rows one after another: 24 in 20 s before, 27 after (its rows are worked out once, not twice). One
+that meets the pass that moves rows into files waits for it, 2 to 3 s, where it ran beside it in 1 to 1.5 s: as an append table's did.
+
 ## What an older node does
 
 Every new field is one an older leader reads past (`Part::held`, `Checked::held`, `change::Asked`'s, `log::WorkedBy::placed`): it
