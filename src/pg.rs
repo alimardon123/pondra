@@ -12,7 +12,6 @@
 //! Each statement runs as whoever signed in (`Backend::signed`).
 use crate::pg_trace::Place;
 use crate::pg_types::{Places, Ty};
-use pondra_base::sorts::Sorts;
 use crate::answer::Kind;
 use crate::app::App;
 use crate::interval_text::Style;
