@@ -885,6 +885,10 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         Ok(stmt)
     };
     let stmt = whole(stmt)?;
+    // (the user's totals inside a subquery, asked before the statement is planned: `outer_totals`)
+    let asked = stmt.as_ref().ok().filter(|_| crate::outer_totals::wanted(sql)).and_then(|s| {
+        crate::outer_totals::asked(s, &|name: &str| state.aggregate_functions().get(name).map(|f| f.name().to_string()))
+    });
     let grouped = stmt.as_ref().ok().filter(|_| crate::whole_groups::wanted(sql)).and_then(crate::whole_groups::whole);
     let planned = match (stmt, grouped) {
         (Ok(stmt), Some(grouped)) => Box::pin(grouped.planned(state, stmt)).await,
@@ -933,6 +937,9 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         let rewords = crate::registry::get().find::<Rewords>().map_or(&[][..], |r| &r.0[..]);
         rewords.iter().find_map(|r| r(&e, sql)).unwrap_or_else(|| anyhow::Error::new(e))
     })?;
+    if let Some(asked) = &asked {
+        asked.checked(&plan)?;
+    }
     // (a WITH query named more than once, held once for its uses: before the order is kept, which reads the plan's `Once`s)
     let plan = match crate::named_once::wanted(sql) {
         true => crate::named_once::marked(plan)?,

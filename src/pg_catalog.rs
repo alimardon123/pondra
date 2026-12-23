@@ -3731,7 +3731,8 @@ fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
     if let ast::SetExpr::Select(sel) = q.body.as_mut() {
         if let (1, Some(ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. })) = (sel.projection.len(), sel.projection.first_mut()) {
             if !aggregated(item) {
-                *item = expr(&format!("max({})", crate::text::print(&*item)))?;
+                // (quoted: the engine's own total over the outer rows, not the user's `max`, which `outer_totals` refuses)
+                *item = expr(&format!("\"max\"({})", crate::text::print(&*item)))?;
             }
         }
     }
@@ -3806,7 +3807,8 @@ fn aggregated(e: &ast::Expr) -> bool {
     let mut found = false;
     let _ = crate::walk::visit_expressions(e, |x| {
         if let ast::Expr::Function(f) = x {
-            found |= AGGREGATES.contains(&f.name.to_string().to_lowercase().trim_start_matches("pg_catalog.")) && f.over.is_none();
+            // (the name's quotes left out: the engine's own aggregates are written quoted)
+            found |= AGGREGATES.contains(&f.name.to_string().to_lowercase().replace('"', "").trim_start_matches("pg_catalog.")) && f.over.is_none();
         }
         ControlFlow::<()>::Continue(())
     });
@@ -4238,7 +4240,7 @@ impl VisitorMut for Rewriter<'_> {
                     if sel.projection.len() == 1 && !grouped && q.limit_clause.is_none() {
                         if let ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. } = &mut sel.projection[0] {
                             if !aggregated(item) {
-                                if let Some(m) = expr(&format!("max({})", crate::text::print(&*item))) {
+                                if let Some(m) = expr(&format!("\"max\"({})", crate::text::print(&*item))) {
                                     *item = m;
                                 }
                             }

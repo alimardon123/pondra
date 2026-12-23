@@ -170,10 +170,11 @@ fn order_keys(q: &ast::Query) -> anyhow::Result<Vec<OrderByExpr>> {
     }
 }
 
-/// `array_agg(arg …)`, with DISTINCT and ORDER BY where they are asked for.
+/// `array_agg(arg …)`, with DISTINCT and ORDER BY where they are asked for. Its name is quoted: a written `array_agg` is the
+/// user's (`outer_totals` refuses a total of outer columns in a subquery), and the engine's own one over an outer column answers.
 fn aggregate_of(args: Vec<Expr>, distinct: bool, order: Vec<OrderByExpr>) -> Expr {
     Expr::Function(ast::Function {
-        name: ast::ObjectName::from(vec![ast::Ident::new("array_agg")]),
+        name: ast::ObjectName::from(vec![ast::Ident::with_quote('"', "array_agg")]),
         uses_odbc_syntax: false,
         parameters: FunctionArguments::None,
         args: FunctionArguments::List(FunctionArgumentList {
@@ -318,39 +319,39 @@ mod tests {
     #[test]
     fn plain_queries_aggregate_their_item_in_place() {
         table(&[
-            ("SELECT ARRAY(SELECT x FROM t) FROM u", "SELECT coalesce((SELECT array_agg(x) FROM t), make_array()) FROM u"),
+            ("SELECT ARRAY(SELECT x FROM t) FROM u", "SELECT coalesce((SELECT \"array_agg\"(x) FROM t), make_array()) FROM u"),
             (
                 "SELECT ARRAY(SELECT x FROM t ORDER BY k DESC NULLS LAST, j) FROM u",
-                "SELECT coalesce((SELECT array_agg(x ORDER BY k DESC NULLS LAST, j) FROM t), make_array()) FROM u",
+                "SELECT coalesce((SELECT \"array_agg\"(x ORDER BY k DESC NULLS LAST, j) FROM t), make_array()) FROM u",
             ),
             (
                 "SELECT ARRAY(SELECT x FROM t ORDER BY 1 DESC) FROM u",
-                "SELECT coalesce((SELECT array_agg(x ORDER BY x DESC) FROM t), make_array()) FROM u",
+                "SELECT coalesce((SELECT \"array_agg\"(x ORDER BY x DESC) FROM t), make_array()) FROM u",
             ),
             (
                 "SELECT ARRAY(SELECT -id AS id FROM t ORDER BY id) FROM u",
-                "SELECT coalesce((SELECT array_agg(-id ORDER BY -id) FROM t), make_array()) FROM u",
+                "SELECT coalesce((SELECT \"array_agg\"(-id ORDER BY -id) FROM t), make_array()) FROM u",
             ),
             (
                 "SELECT o.id, ARRAY(SELECT v FROM t WHERE t.oid = o.id ORDER BY v) AS vs FROM o",
-                "SELECT o.id, coalesce((SELECT array_agg(v ORDER BY v) FROM t WHERE t.oid = o.id), make_array()) AS vs FROM o",
+                "SELECT o.id, coalesce((SELECT \"array_agg\"(v ORDER BY v) FROM t WHERE t.oid = o.id), make_array()) AS vs FROM o",
             ),
             (
                 "SELECT ARRAY(SELECT DISTINCT x FROM t ORDER BY x) FROM u",
-                "SELECT coalesce((SELECT array_agg(DISTINCT x ORDER BY x) FROM t), make_array()) FROM u",
+                "SELECT coalesce((SELECT \"array_agg\"(DISTINCT x ORDER BY x) FROM t), make_array()) FROM u",
             ),
-            ("SELECT ARRAY(SELECT DISTINCT x FROM t) FROM u", "SELECT coalesce((SELECT array_agg(DISTINCT x) FROM t), make_array()) FROM u"),
+            ("SELECT ARRAY(SELECT DISTINCT x FROM t) FROM u", "SELECT coalesce((SELECT \"array_agg\"(DISTINCT x) FROM t), make_array()) FROM u"),
             (
                 "SELECT ARRAY(WITH c AS (SELECT 1 AS v) SELECT v FROM c ORDER BY v)",
-                "SELECT coalesce((WITH c AS (SELECT 1 AS v) SELECT array_agg(v ORDER BY v) FROM c), make_array())",
+                "SELECT coalesce((WITH c AS (SELECT 1 AS v) SELECT \"array_agg\"(v ORDER BY v) FROM c), make_array())",
             ),
             (
                 "SELECT ARRAY(SELECT ARRAY(SELECT y FROM u ORDER BY y) FROM t)",
-                "SELECT coalesce((SELECT array_agg(coalesce((SELECT array_agg(y ORDER BY y) FROM u), make_array())) FROM t), make_array())",
+                "SELECT coalesce((SELECT \"array_agg\"(coalesce((SELECT \"array_agg\"(y ORDER BY y) FROM u), make_array())) FROM t), make_array())",
             ),
             (
                 "SELECT x FROM t WHERE x = ANY(ARRAY(SELECT y FROM u WHERE u.k = t.k))",
-                "SELECT x FROM t WHERE x = ANY(coalesce((SELECT array_agg(y) FROM u WHERE u.k = t.k), make_array()))",
+                "SELECT x FROM t WHERE x = ANY(coalesce((SELECT \"array_agg\"(y) FROM u WHERE u.k = t.k), make_array()))",
             ),
         ]);
     }
@@ -360,56 +361,56 @@ mod tests {
         table(&[
             (
                 "SELECT ARRAY(SELECT count(*) FROM t) FROM u",
-                "SELECT coalesce((SELECT array_agg(__v) FROM (SELECT count(*) FROM t) AS __q (__v)), make_array()) FROM u",
+                "SELECT coalesce((SELECT \"array_agg\"(__v) FROM (SELECT count(*) FROM t) AS __q (__v)), make_array()) FROM u",
             ),
             (
                 "SELECT ARRAY(SELECT row_number() OVER (ORDER BY x) FROM t)",
-                "SELECT coalesce((SELECT array_agg(__v) FROM (SELECT row_number() OVER (ORDER BY x) FROM t) AS __q (__v)), make_array())",
+                "SELECT coalesce((SELECT \"array_agg\"(__v) FROM (SELECT row_number() OVER (ORDER BY x) FROM t) AS __q (__v)), make_array())",
             ),
             (
                 "SELECT ARRAY(SELECT unnest(a) FROM t)",
-                "SELECT coalesce((SELECT array_agg(__v) FROM (SELECT unnest(a) FROM t) AS __q (__v)), make_array())",
+                "SELECT coalesce((SELECT \"array_agg\"(__v) FROM (SELECT unnest(a) FROM t) AS __q (__v)), make_array())",
             ),
             (
                 "SELECT ARRAY(SELECT g FROM t GROUP BY g ORDER BY count(*))",
-                "SELECT coalesce((SELECT array_agg(__v ORDER BY __k1) \
+                "SELECT coalesce((SELECT \"array_agg\"(__v ORDER BY __k1) \
                     FROM (SELECT g, count(*) AS __k1 FROM t GROUP BY g ORDER BY count(*)) AS __q (__v, __k1)), make_array())",
             ),
             (
                 "SELECT ARRAY(SELECT g FROM t GROUP BY g HAVING count(*) > 1 ORDER BY g)",
-                "SELECT coalesce((SELECT array_agg(__v ORDER BY __v) \
+                "SELECT coalesce((SELECT \"array_agg\"(__v ORDER BY __v) \
                     FROM (SELECT g FROM t GROUP BY g HAVING count(*) > 1 ORDER BY g) AS __q (__v)), make_array())",
             ),
             (
                 "SELECT ARRAY(SELECT x FROM t ORDER BY k LIMIT 2)",
-                "SELECT coalesce((SELECT array_agg(__v ORDER BY __k1) \
+                "SELECT coalesce((SELECT \"array_agg\"(__v ORDER BY __k1) \
                     FROM (SELECT x, k AS __k1 FROM t ORDER BY k LIMIT 2) AS __q (__v, __k1)), make_array())",
             ),
             (
                 "SELECT ARRAY(SELECT -id AS id FROM t LIMIT 2)",
-                "SELECT coalesce((SELECT array_agg(__v) FROM (SELECT -id AS id FROM t LIMIT 2) AS __q (__v)), make_array())",
+                "SELECT coalesce((SELECT \"array_agg\"(__v) FROM (SELECT -id AS id FROM t LIMIT 2) AS __q (__v)), make_array())",
             ),
             (
                 "SELECT ARRAY(SELECT DISTINCT ON (g) x FROM t ORDER BY g, x)",
-                "SELECT coalesce((SELECT array_agg(__v ORDER BY __k1, __v) \
+                "SELECT coalesce((SELECT \"array_agg\"(__v ORDER BY __k1, __v) \
                     FROM (SELECT DISTINCT ON (g) x, g AS __k1 FROM t ORDER BY g, x) AS __q (__v, __k1)), make_array())",
             ),
             (
                 "SELECT ARRAY(SELECT a FROM t UNION ALL SELECT b FROM u ORDER BY 1 DESC)",
-                "SELECT coalesce((SELECT array_agg(__v ORDER BY __v DESC) \
+                "SELECT coalesce((SELECT \"array_agg\"(__v ORDER BY __v DESC) \
                     FROM (SELECT a FROM t UNION ALL SELECT b FROM u ORDER BY 1 DESC) AS __q (__v)), make_array())",
             ),
             (
                 "SELECT ARRAY(VALUES (1), (2) ORDER BY column1 DESC)",
-                "SELECT coalesce((SELECT array_agg(__v ORDER BY __v DESC) FROM (VALUES (1), (2) ORDER BY column1 DESC) AS __q (__v)), make_array())",
+                "SELECT coalesce((SELECT \"array_agg\"(__v ORDER BY __v DESC) FROM (VALUES (1), (2) ORDER BY column1 DESC) AS __q (__v)), make_array())",
             ),
             (
                 "SELECT ARRAY(SELECT * FROM t ORDER BY 1 DESC)",
-                "SELECT coalesce((SELECT array_agg(__v ORDER BY __v DESC) FROM (SELECT * FROM t ORDER BY 1 DESC) AS __q (__v)), make_array())",
+                "SELECT coalesce((SELECT \"array_agg\"(__v ORDER BY __v DESC) FROM (SELECT * FROM t ORDER BY 1 DESC) AS __q (__v)), make_array())",
             ),
             (
                 "SELECT ARRAY(SELECT * FROM t g ORDER BY g)",
-                "SELECT coalesce((SELECT array_agg(__v ORDER BY __v) FROM (SELECT * FROM t g ORDER BY g) AS __q (__v)), make_array())",
+                "SELECT coalesce((SELECT \"array_agg\"(__v ORDER BY __v) FROM (SELECT * FROM t g ORDER BY g) AS __q (__v)), make_array())",
             ),
         ]);
     }
