@@ -267,7 +267,7 @@ fn pointed(texts: &ArrayRef, read: fn(&str) -> Result<Cow<'_, str>>) -> Result<A
     Ok(Arc::new(out.finish()))
 }
 
-fn same(text: &str) -> Result<Cow<'_, str>> {
+pub(crate) fn same(text: &str) -> Result<Cow<'_, str>> {
     let (mut node, mut out) = (parse(text)?, String::new());
     trimmed(&mut node);
     Ok(match write(&mut out, &node) {
