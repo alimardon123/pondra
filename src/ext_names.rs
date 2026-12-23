@@ -352,15 +352,16 @@ pub(crate) fn listing_url(u: &str) -> Result<ListingTableUrl> {
     Ok(ListingTableUrl::parse(u)?) // (a path: DataFusion splits its glob, the same pattern)
 }
 
-/// A name as a plain URL, with no glob split off: a file's path (as given, or from this folder) or an address as it is. A page has
-/// no paths: there it is an address, or refused.
+/// A name as a plain URL, with no glob split off: a file's path (as given, or from this folder) or an address as it is.
 fn plain(u: &str) -> Result<ListingTableUrl> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if !u.contains("://") {
-        let url = url::Url::from_file_path(std::path::absolute(u)?).map_err(|()| anyhow::anyhow!("{u}: not a file path"))?;
-        return Ok(ListingTableUrl::try_new(url, None)?);
+    if u.contains("://") {
+        return Ok(ListingTableUrl::try_new(url::Url::parse(&address(u))?, None)?);
     }
-    Ok(ListingTableUrl::try_new(url::Url::parse(&address(u))?, None)?)
+    // (what a URL's parser takes for its own, escaped; it takes a `..` out itself)
+    const MARKS: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS.add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>').add(b'?').add(b'\\').add(b'`').add(b'{').add(b'}');
+    let path = std::path::absolute(u)?.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+    let url = format!("file:///{}", percent_encoding::utf8_percent_encode(path.trim_matches('/'), MARKS));
+    Ok(ListingTableUrl::try_new(url::Url::parse(&url)?, None)?)
 }
 
 /// Does `sql` name a table of files (`names`)? (A cheap test, before anything is parsed.)
@@ -1262,7 +1263,7 @@ mod tests {
         assert_eq!(at("s3://b/x#y/p*.csv")?, ("x#y".to_string(), Some("p*.csv".to_string())));
         assert_eq!(at("file:///d/p#*.csv")?, ("d".to_string(), Some("p#*.csv".to_string())));
         assert_eq!(at("https://h/x.csv?sig=1#a")?.0, "x.csv", "a web address has a query and a fragment");
-        for (to, place) in [("file:///d/one#3.csv", "d/one#3.csv"), ("s3://b/q?4.csv", "q?4.csv"), ("/d/q[1].csv", "d/q[1].csv"), ("/d/a*b/", "d/a*b"), ("/d/plain.csv", "d/plain.csv")] {
+        for (to, place) in [("file:///d/one#3.csv", "d/one#3.csv"), ("s3://b/q?4.csv", "q?4.csv"), ("/d/q[1].csv", "d/q[1].csv"), ("/d/a*b/", "d/a*b"), ("/d/e/../50%25 #*.csv", "d/50%25 #*.csv"), ("/d/plain.csv", "d/plain.csv")] {
             let url = ListingTableUrl::parse(target(to)?)?;
             assert_eq!((url.prefix().as_ref(), url.get_glob(), url.is_collection()), (place, &None, to.ends_with('/')), "{to}");
         }
