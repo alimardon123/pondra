@@ -364,7 +364,7 @@ struct Txn {
 
 /// Which DEFERRABLE keys wait for COMMIT, as this transaction's SET CONSTRAINTS left them (as each is made otherwise). A savepoint
 /// copies it. It says what a statement leaves unasked, nothing else: COMMIT works out what is owed from the rows it kept
-/// (invariant 563).
+/// (invariant 564).
 #[derive(Clone, Default)]
 struct Waits {
     all: Option<bool>,             // the last ALL's
@@ -3553,7 +3553,7 @@ pub fn mark_locked() {
 /// The constraints a `SET CONSTRAINTS` names (`set::constraints`), as Postgres asks for them: each is there (42704), in its schema
 /// or in one of the session's path (every table of that name it finds), and DEFERRED of one that isn't DEFERRABLE is 42809; IMMEDIATE
 /// of one that isn't is nothing. A DEFERRABLE key is kept as waiting for COMMIT or not (`Waits`), so that COMMIT looks at the rows the
-/// transaction keeps (invariant 563); IMMEDIATE first looks at what waits now (`links::now`), as a statement would have. Outside a
+/// transaction keeps (invariant 564); IMMEDIATE first looks at what waits now (`links::now`), as a statement would have. Outside a
 /// transaction the names are looked for, and nothing else is done. Read from Postgres's catalog, which has this transaction's own tables too.
 pub async fn constraints_set(app: &crate::app::App, names: &[ObjectName], deferred: bool, scope: &crate::rights::Scope) -> Result<()> {
     use crate::text::plain_lit;
@@ -6476,7 +6476,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     let mut seen = lake.visible();
     Box::pin(let_go.check(lake, seen, &c.looked)).await?;
     // (a DEFERRABLE key's rows may never have been looked up, `Host::waits`: every such key's, whatever the transaction said of it,
-    // as nothing it kept says which did, invariant 563. The rows of this commit's own parents count, those it takes away don't: above)
+    // as nothing it kept says which did, invariant 564. The rows of this commit's own parents count, those it takes away don't: above)
     if !asked.is_empty() {
         for (child, parents) in Box::pin(crate::links::again(lake, &let_go.own, &|t, l| l.held.defer != crate::table_record::Defer::Never && !off.contains(&crate::links::mark(t, &l.rule.id)))).await? {
             let Some(mut all) = asked.remove(&child) else { continue };

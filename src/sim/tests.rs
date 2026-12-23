@@ -4311,7 +4311,7 @@ async fn a_key_made_while_its_tables_are_written_leaves_no_orphan() {
     }
 }
 
-/// Invariant 563, in the sim: a DEFERRABLE key, its child and its parent raced from two members. One transaction puts the child in
+/// Invariant 564, in the sim: a DEFERRABLE key, its child and its parent raced from two members. One transaction puts the child in
 /// before its parent, beside a child of a parent that was there (BEGIN, the children, the parent, COMMIT); another deletes that second
 /// parent, which nothing had looked up since. The transaction stands whole or not at all.
 /// A child and its parent's delete never both land, so no child is left naming a parent that is gone, whichever came first.

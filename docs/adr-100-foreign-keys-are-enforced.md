@@ -1,4 +1,4 @@
-# ADR-097: Foreign keys are enforced
+# ADR-100: Foreign keys are enforced
 
 **Date:** 2026-12-23 · **Status:** accepted (the owner's pick, 2026-12-22: "Enforce them as Postgres does") and built, but for what
 "Left" names · **Builds on:** ADR-057 (constraints; its refusal of a `FOREIGN KEY` that doesn't say `NOT ENFORCED` ends here),
@@ -44,7 +44,7 @@ lakehouse can do both better: one join for a statement's rows, whatever their nu
 5. **A check is made at the statement's end, on the rows as they are then**: `INSERT … VALUES (1,2),(2,1)` into a table that names
    itself passes, and so does deleting both rows of a cycle at once. `RESTRICT` is looked at before the statement's actions, `NO
    ACTION` once all have run.
-6. **`DEFERRABLE`, `INITIALLY DEFERRED` and `SET CONSTRAINTS`** say which keys wait for COMMIT (`txn::Waits`, invariant 563; a
+6. **`DEFERRABLE`, `INITIALLY DEFERRED` and `SET CONSTRAINTS`** say which keys wait for COMMIT (`txn::Waits`, invariant 564; a
    savepoint copies it, and `ROLLBACK TO` puts it back). COMMIT looks at the kept rows of every DEFERRABLE key, whatever was said.
    `SET CONSTRAINTS … IMMEDIATE` looks at what waits at once. Outside a transaction it warns (25P01), and a deferred key is checked at
    its statement. A RESTRICT never waits, and an action runs at its statement, deferred or not. Django defers every key, so its COMMIT
