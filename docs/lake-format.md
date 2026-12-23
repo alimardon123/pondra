@@ -111,7 +111,7 @@ Not in the lake, on each node:
    - **Default (`--ack durable`):** the ack comes once the catalog commit is in the bucket (one
      object-store write).
    - **`--ack replicated`:** the ack comes once the leader and a follower hold the write (a
-     follower keeps it in a local file). The bucket gets it a moment later.
+     follower keeps it in a local file). The bucket gets it within about a second.
    - **Who sees it:** nodes see it within milliseconds either way. `pondra sql` sees it once it
      is in the bucket.
 2. **Tiered.** Once rows commit (at most every `--tier-secs`, default 10), they are folded into a

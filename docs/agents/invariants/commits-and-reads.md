@@ -64,12 +64,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`write::landed`), never the statement's error. Sent again under its job, a write is answered from the job's mark before
    anything is read: a DELETE's rows are gone, a TRUNCATE's other tables may hold new ones, a CREATE TABLE … AS's table may
    be gone. `cargo test --lib sent_again`.
-11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed,
+11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed
+   (a second on once 32 files of its WAL wait, `Catalog::checkpoint_due`: files, not commits, which share them),
    plus one when a leader takes over (followers' views read no WAL and need it). Each flush is a
    level-0 file; flushing on every tiering call stalled writes for 9 s at a time (round 6). The WAL
-   is another matter: a local lake's writer flushes it at each write (`Catalog::write`: `flush_now`),
-   since a commit waited about a millisecond for `flush_interval`'s tick; a bucket keeps the tick, so
-   writes made together share one PUT (principle 7).
+   is another matter: its next file is written at once when something waits for it in the bucket (`Kv::hurry`: a commit
+   no follower's copy acknowledges, or whose followers are 20 ms late, one more than 64 ahead of the bucket,
+   `Catalog::wait_durable`), else a second after the last (`slate::LOG_EVERY`). One PUT at a time, so writes made
+   together share it (principle 7): anything new that waits for the bucket must ask, or it waits a second.
 15. **Replicated commits** (`--ack replicated`, and `--ack auto` once two followers count (`Catalog::need`), `replica.rs`). Break one of these and acked writes
    vanish in a failover:
    - A follower acks only a run of *consecutive* changes it holds, and never for a term older
