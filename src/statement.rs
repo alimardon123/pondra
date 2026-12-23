@@ -977,11 +977,11 @@ pub(crate) async fn unreadable(app: &App, read: &str, scope: &crate::rights::Sco
 
 /// Changes data, the lake or a transaction (INSERT, CREATE, CALL, EXECUTE TASK, CHECKPOINT, BEGIN…) in any of `sql`'s
 /// statements: anything but a query, or a setting or variable of the session's own, and a query that moves a sequence
-/// (`nextval`, `setval`). A read door (MCP's query tool, a Flight ticket) refuses it by name, as Postgres's read-only
+/// (`nextval`, `setval`) or takes an advisory lock. A read door (MCP's query tool, a Flight ticket) refuses it by name, as Postgres's read-only
 /// transaction does. (What it takes is listed, not what it refuses, so a statement kind added later is refused until it
 /// is called a read.)
 pub(crate) fn is_write(sql: &str) -> bool {
-    routines::split(sql).iter().any(|one| crate::seq::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some()))
+    routines::split(sql).iter().any(|one| crate::seq::calls(one) || crate::advisory::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some()))
 }
 
 /// `is_write`, or an EXECUTE of a statement this session prepared that is one (`set::executed`, which reads one statement, so
@@ -990,10 +990,10 @@ pub(crate) fn writes(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| is_write(one) || crate::set::executed(one).is_some_and(|run| is_write(&run)))
 }
 
-/// Does `sql` move a sequence (`nextval`, `setval`: `seq::calls`)? Such a query is a write (`is_write`): a read door that
-/// answers a query from its plan alone, without running it (Flight's info for a JSON ticket), asks this first.
+/// Does `sql` move a sequence (`nextval`, `setval`: `seq::calls`) or take an advisory lock? Such a query is a write (`is_write`):
+/// a read door that answers a query from its plan alone, without running it (Flight's info for a JSON ticket), asks this first.
 #[cfg(feature = "doors")]
-pub fn moves_sequence(sql: &str) -> bool { crate::seq::calls(sql) }
+pub fn moves_sequence(sql: &str) -> bool { crate::seq::calls(sql) || crate::advisory::calls(sql) }
 
 /// The refusal a statement of `sql` gets at every door that runs it, if one is refused by its words (`write::parse`'s
 /// `Refused`, as `routines::one_of` raises it: its code and its words). A read-only door asks it of a text `is_write`

@@ -542,8 +542,8 @@ pub fn config(n: &str, value: Option<String>, local: bool) -> Result<bool> {
 /// language among them), prepared statements, temporary objects and sequences' currval, and its `$variables` beside:
 /// all go, as `Sessions::end` ends a session, but for the settings its client's startup gave, which it begins again with (an
 /// extension's among them: `tuned`), and the names of its own it set, which stay known (`placeholder`). It
-/// has no role but its sign-in's (SET ROLE and SET SESSION AUTHORIZATION are refused), no LISTEN and no advisory lock yet:
-/// each, once there is one, goes here too. The statements the protocol
+/// has no role but its sign-in's (SET ROLE and SET SESSION AUTHORIZATION are refused), no LISTEN. Its advisory locks go with
+/// `at.end` (each lock lets go of itself when its session's entry is dropped). The statements the protocol
 /// prepared (a Parse's) are pgwire's, and the Postgres port drops them after DISCARD ALL and DEALLOCATE (`pg::forgets`).
 fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
     let Some(at) = crate::temp::here().map(|n| n.at) else { bail!("no session here") };

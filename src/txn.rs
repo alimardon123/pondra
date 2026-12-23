@@ -382,6 +382,7 @@ pub(crate) fn waits(mark: &str, defer: crate::table_record::Defer) -> bool {
 struct Owed {
     sets: Option<Sets>, // its session's settings around its SETs (`Sets`): None until it has one
     tidies: bool,       // it made or wrote a temporary table with an ON COMMIT (`tidies`)
+    advisory: bool,     // it took a transaction-level advisory lock (`advisory`)
 }
 
 /// A session's settings around the SETs of its open transaction or its implicit block (`sets`), copied as the first one
@@ -407,7 +408,8 @@ fn back(x: &mut Settings, now: &Settings, then: &Settings) {
 
 /// What the end of a transaction (or of an implicit block) of session `s` leaves to do there, done as this drops, so a COMMIT
 /// that is cancelled while it is sent does it too: the session's settings are as the COMMIT leaves them (`committed`) or as
-/// they were before the transaction (`Sets`), and its temporary tables' ON COMMIT is done (`Sessions::at_end`). Dropped
+/// they were before the transaction (`Sets`), its temporary tables' ON COMMIT is done (`Sessions::at_end`), and its advisory
+/// locks taken at transaction level go (`advisory::Held::over`). Dropped
 /// outside the book's lock: it takes the sessions', which is never taken inside the book's (`temp::Sessions::stale`).
 struct After<'a> {
     at: &'a crate::temp::Sessions,
@@ -430,6 +432,9 @@ impl Drop for After<'_> {
         }
         if self.owed.tidies {
             self.at.at_end(self.s);
+        }
+        if self.owed.advisory {
+            self.at.advisory(self.s, crate::advisory::Held::over);
         }
     }
 }
@@ -478,7 +483,7 @@ impl Block {
     fn owe<R>(&self, f: impl FnOnce(&mut Owed) -> R) -> R {
         let mut owed = self.owed.lock().unwrap();
         let out = f(&mut owed);
-        self.owes.store(owed.sets.is_some() || owed.tidies, Ordering::Release);
+        self.owes.store(owed.sets.is_some() || owed.tidies || owed.advisory, Ordering::Release);
         out
     }
 
@@ -2973,6 +2978,10 @@ pub fn sets(n: &crate::temp::Named, local: bool, f: &dyn Fn(&mut Settings)) -> b
 /// The end of the open transaction, or of the implicit block, does what a temporary table it made or wrote says ON COMMIT
 /// (`temp::ends`). False: the session is in neither.
 pub fn tidies() -> bool { crate::temp::here().is_some_and(|n| owing(&n, |o| o.tidies = true).is_some()) }
+
+/// The end of request `n`'s open transaction, or of its implicit block, lets go of the advisory locks taken at its level
+/// (`advisory::Held::over`). False: it is in neither.
+pub fn advisory(n: &crate::temp::Named) -> bool { owing(n, |o| o.advisory = true).is_some() }
 
 /// Is request `n` in no transaction, and in no block of several statements? Its SET LOCAL is then over with itself, which
 /// Postgres warns of (25P01).

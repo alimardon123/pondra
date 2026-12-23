@@ -618,6 +618,8 @@ impl Implied<'_> {
                 args.get(6).into_iter().for_each(|secs| self.is(secs, DataType::Float64));
                 &[0, 1, 2, 3, 4, 5]
             }
+            (n, [k]) if n.contains("advisory") => return self.is(k, DataType::Int64), // (`pg_advisory_lock($1)`: a bigint, as asyncpg and pgx tell it)
+            (n, [_, _]) if n.contains("advisory") => &[0, 1],
             ("chr", _) => &[0],
             ("round" | "trunc" | "left" | "right" | "repeat" | "lpad" | "rpad" | "array_element", _) => &[1],
             ("substr", _) => &[1, 2],

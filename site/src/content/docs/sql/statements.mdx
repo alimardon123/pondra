@@ -824,7 +824,7 @@ one script's (statements sent together over HTTP).
 | Prepare | `PREPARE p [(type, …)] AS statement`, with `$1`, `$2`, … where the values go |
 | Run | `EXECUTE p [(value, …)]` |
 | Forget | `DEALLOCATE [PREPARE] p`, `DEALLOCATE ALL` |
-| Start again | `DISCARD ALL`: the settings, prepared statements, variables, temporary tables, views and functions, sequences' `currval` and `lastval`, and cursors go (refused in a transaction, `25001`) |
+| Start again | `DISCARD ALL`: the settings, prepared statements, variables, temporary tables, views and functions, sequences' `currval` and `lastval`, advisory locks (a transaction's stay to its end), and cursors go (refused in a transaction, `25001`) |
 | Drop a part | `DISCARD TEMP` (the temporary tables, views and functions), `DISCARD SEQUENCES` (each sequence's `currval`, and `lastval`), `DISCARD PLANS` (accepted: each statement is planned as it runs) |
 
 - A `datafusion.*` name is one of [DataFusion's options](https://datafusion.apache.org/user-guide/configs.html)

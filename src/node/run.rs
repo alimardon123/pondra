@@ -3612,6 +3612,87 @@ mod tests {
         first.close();
     }
 
+    /// Advisory locks (`advisory.rs`) are the lake's: another connection's try finds a session's lock held, a wait is answered as
+    /// the holder lets go or its connection goes, and a transaction's lock goes with its end, COMMIT, ROLLBACK or an error alike.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn advisory_locks_are_the_lakes_and_go_with_their_session() {
+        let mut first = Wire::open().await;
+        let mut second = first.beside("w").await;
+        assert_eq!(first.sql("SELECT pg_advisory_lock(7)").await, [""]);
+        assert_eq!(second.sql("SELECT pg_try_advisory_lock(7)").await, ["f"], "held by another connection's session");
+        assert_eq!(first.sql("SELECT pg_try_advisory_lock(7)").await, ["t"], "its own take again, counted");
+        for _ in 0..2 {
+            assert_eq!(first.sql("SELECT pg_advisory_unlock(7)").await, ["t"]);
+        }
+        assert_eq!(first.sql("SELECT pg_advisory_unlock(7)").await, ["f"], "none left to let go of");
+        // (a wait past the lock_timeout is refused as the lock's own 55P03)
+        let mut third = first.beside("x").await;
+        third.sql("SET lock_timeout = '50ms'").await;
+        assert_eq!(first.sql("SELECT pg_advisory_lock(7)").await, [""]);
+        assert_eq!(refused(&third.ask(&[query("SELECT pg_advisory_lock(7)")]).await).as_deref(), Some("55P03"));
+        // (a wait is answered as the holder lets go)
+        second.send(&[query("SELECT pg_advisory_lock(7)")]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await; // (it waits by now)
+        assert_eq!(first.sql("SELECT pg_advisory_unlock(7)").await, ["t"]);
+        assert!(second.heard('Z').await.contains("C SELECT 1"), "granted as the holder let go");
+        assert_eq!(second.sql("SELECT pg_advisory_unlock(7)").await, ["t"]);
+        // (a wait is answered as the holder's connection goes)
+        let mut holder = first.beside("h").await;
+        assert_eq!(holder.sql("SELECT pg_advisory_lock(8)").await, [""]);
+        second.send(&[query("SELECT pg_advisory_lock(8)")]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(holder);
+        assert!(second.heard('Z').await.contains("C SELECT 1"), "granted as the holder's connection went");
+        assert_eq!(second.sql("SELECT pg_advisory_unlock(8)").await, ["t"]);
+        // (a wait cancelled leaves no place behind: after the holder lets go, the cancelled one's next try is taken)
+        assert_eq!(first.sql("SELECT pg_advisory_lock(9)").await, [""]);
+        second.send(&[query("SELECT pg_advisory_lock(9)")]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        second.cancel().await;
+        assert_eq!(second.heard('Z').await, "E 57014, Z I");
+        assert_eq!(first.sql("SELECT pg_advisory_unlock(9)").await, ["t"]);
+        assert_eq!(second.sql("SELECT pg_try_advisory_lock(9)").await, ["t"], "its cancelled wait left nothing");
+        assert_eq!(second.sql("SELECT pg_advisory_unlock(9)").await, ["t"]);
+        // (a transaction's lock goes with its COMMIT, its ROLLBACK, and an error that ends its implicit block)
+        for (sql, lock) in [("COMMIT", 5), ("ROLLBACK", 4)] {
+            first.sql("BEGIN").await;
+            assert_eq!(first.sql(&format!("SELECT pg_advisory_xact_lock({lock})")).await, [""]);
+            assert_eq!(second.sql(&format!("SELECT pg_try_advisory_lock({lock})")).await, ["f"], "{sql}: held by the transaction");
+            first.sql(sql).await;
+            assert_eq!(second.sql(&format!("SELECT pg_try_advisory_lock({lock})")).await, ["t"], "{sql}: gone with the transaction");
+            assert_eq!(second.sql(&format!("SELECT pg_advisory_unlock({lock})")).await, ["t"]);
+        }
+        let said = first.ask(&[query("SELECT pg_advisory_xact_lock(3); SELECT 1 / 0")]).await;
+        assert_eq!(refused(&said).as_deref(), Some("22012"));
+        assert_eq!(second.sql("SELECT pg_try_advisory_lock(3)").await, ["t"], "gone with the error that ended its block");
+        assert_eq!(second.sql("SELECT pg_advisory_unlock(3)").await, ["t"]);
+        // (two sessions each waiting for the other's lock: the second is refused as a deadlock)
+        assert_eq!(first.sql("SELECT pg_advisory_lock(10)").await, [""]);
+        assert_eq!(second.sql("SELECT pg_advisory_lock(11)").await, [""]);
+        first.send(&[query("SELECT pg_advisory_lock(11)")]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(refused(&second.ask(&[query("SELECT pg_advisory_lock(10)")]).await).as_deref(), Some("40P01"));
+        assert_eq!(second.sql("SELECT pg_advisory_unlock(11)").await, ["t"]);
+        assert!(first.heard('Z').await.contains("C SELECT 1"));
+        assert_eq!(first.sql("SELECT pg_advisory_unlock(11)").await, ["t"]);
+        assert_eq!(first.sql("SELECT pg_advisory_unlock(10)").await, ["t"]);
+        // (a row lock of one transaction and an advisory lock of another, each asked for by the other: a deadlock too)
+        first.sql("CREATE TABLE adv_rows (id BIGINT PRIMARY KEY)").await;
+        first.sql("INSERT INTO adv_rows VALUES (1)").await;
+        first.sql("BEGIN").await;
+        first.sql("UPDATE adv_rows SET id = id WHERE id = 1").await;
+        second.sql("BEGIN").await;
+        assert_eq!(second.sql("SELECT pg_advisory_xact_lock(12)").await, [""]);
+        first.send(&[query("SELECT pg_advisory_xact_lock(12)")]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(refused(&second.ask(&[query("UPDATE adv_rows SET id = id WHERE id = 1")]).await).as_deref(), Some("40P01"));
+        second.sql("ROLLBACK").await;
+        assert!(first.heard('Z').await.contains("C SELECT 1"));
+        first.sql("COMMIT").await;
+        first.close();
+    }
+
     /// The ids a transaction's `TRUNCATE … RESTART IDENTITY` starts again are everyone's before its locks go (`txn::commit_here`): a session
     /// whose LOCK waited for it numbers its rows after that one's, and one whose own TRUNCATE … RESTART IDENTITY waited (`txn::restarts`)
     /// empties that one's rows too, and starts again after it. So no id comes twice, as in Postgres.

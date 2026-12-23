@@ -257,6 +257,7 @@ lifted engine
 type_names base
 literals engine
 locks engine
+advisory engine
 median engine
 morsels engine
 multiply engine

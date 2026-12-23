@@ -23226,7 +23226,7 @@ def waits():
     skip_out = code(c2, "SELECT balance FROM accounts WHERE id = 19 FOR UPDATE SKIP LOCKED")
     checks["SKIP LOCKED is refused by name (0A000), in a transaction and outside one"] = skip_in == "0A000" and skip_out == "0A000"
 
-    # Advisory locks and LISTEN/NOTIFY are Postgres's, not built here yet: a migration tool sends them first, so each is refused
+    # Shared advisory locks and LISTEN/NOTIFY are Postgres's, not built here yet: a migration tool sends them first, so each is refused
     # by name (0A000, with the feature's words in the message), in a transaction of its own and outside one.
     def refused_in_txn(stmt):
         """`stmt` in a transaction of its own: its SQLSTATE and message, as `failure` gives them."""
@@ -23236,11 +23236,11 @@ def waits():
         finally:
             c2.execute("ROLLBACK")
     refusals = {
-        "advisory locks": [refused_in_txn("SELECT pg_advisory_lock(1)"), refused_in_txn("SELECT pg_try_advisory_xact_lock(1)"), failure(c2, "SELECT pg_advisory_lock(1)")],
+        "shared advisory locks": [refused_in_txn("SELECT pg_advisory_lock_shared(1)"), refused_in_txn("SELECT pg_try_advisory_xact_lock_shared(1)"), failure(c2, "SELECT pg_advisory_lock_shared(1)")],
         "LISTEN and NOTIFY": [refused_in_txn("LISTEN jobs"), refused_in_txn("NOTIFY jobs, 'x'"), failure(c2, "LISTEN jobs")],
     }
-    info["advisory locks and LISTEN refusals"] = refusals
-    checks["advisory locks and LISTEN/NOTIFY are refused by name (0A000, the feature's words in the message), in a transaction and outside one"] = all(
+    info["shared advisory locks and LISTEN refusals"] = refusals
+    checks["shared advisory locks and LISTEN/NOTIFY are refused by name (0A000, the feature's words in the message), in a transaction and outside one"] = all(
         sqlstate == "0A000" and name in message for name, got in refusals.items() for sqlstate, message in got)
 
     before20 = bal(20)
@@ -34562,7 +34562,7 @@ def pooled():
     protocol's), temporary tables, views and functions, and sequences' currval, and its $variables beside, and each goes. DISCARD ALL in a transaction is
     refused (25001). DISCARD TEMP, SEQUENCES and PLANS each drop their part and keep the rest, and RESET ALL the
     settings. psycopg's own prepared statements are made again after DISCARD ALL. A session over HTTP is reset the
-    same. What a session can't hold yet (a role other than its sign-in's, LISTEN, an advisory lock) is still refused:
+    same. What a session can't hold yet (a role other than its sign-in's, LISTEN, a shared advisory lock) is still refused:
     each goes into DISCARD ALL once it is. asyncpg's pool resets a connection with a query of its own, which runs whole. A
     setting the connection's startup gave is what each reset goes back to."""
     import psycopg
@@ -34635,7 +34635,7 @@ def pooled():
             c.execute(how)
             mine += [c.execute("SELECT %s::int + 1 AS a", (1,), prepare=True).fetchall() for _ in range(2)]
         not_yet = {}
-        for s in ("SET ROLE pondra_other", "SET SESSION AUTHORIZATION pondra_other", "LISTEN pooled", "SELECT pg_advisory_lock(1)"):
+        for s in ("SET ROLE pondra_other", "SET SESSION AUTHORIZATION pondra_other", "LISTEN pooled", "SELECT pg_advisory_lock_shared(1)"):
             try:
                 c.execute(s)
                 not_yet[s] = "run"
@@ -34657,7 +34657,14 @@ def pooled():
     said("SET language = 'spark'")
     said("DISCARD ALL")
     http = [said("SHOW language"), said("SELECT 7 / 2 AS h"), _raises_text(lambda: q("DISCARD ALL"))]
-    info.update(before=before, after=after, in_txn=in_txn, temp_in_txn=temp_in_txn, parsed=parsed, mine=mine, not_yet=not_yet, resets=resets, http=http)
+    # An advisory lock is its session's: a connection takes one, a pool's DISCARD ALL lets it go, and another connection's try is then true.
+    with psycopg.connect(f"host=127.0.0.1 port={A.port + 12} user=pondra dbname=pondra", autocommit=True) as taker, \
+            psycopg.connect(f"host=127.0.0.1 port={A.port + 12} user=pondra dbname=pondra", autocommit=True) as other:
+        taker.execute("SELECT pg_advisory_lock(41)")
+        was = other.execute("SELECT pg_try_advisory_lock(41)").fetchone()[0]
+        taker.execute("DISCARD ALL")
+        advisory = {"held by the other connection": was, "after DISCARD ALL": other.execute("SELECT pg_try_advisory_lock(41)").fetchone()[0]}
+    info.update(before=before, after=after, in_txn=in_txn, temp_in_txn=temp_in_txn, parsed=parsed, mine=mine, not_yet=not_yet, resets=resets, http=http, advisory=advisory)
     refused = lambda v: isinstance(v, str)
     but = lambda d, *parts: {k: v for k, v in d.items() if k not in parts}
     checks["each part a connection holds is there before a reset: a setting, the language, a prepared statement, a temporary table, view and function, a cursor WITH HOLD, a variable, a sequence's currval"] = \
@@ -34680,7 +34687,9 @@ def pooled():
     checks["psycopg's statements prepared on the protocol answer the same across DISCARD ALL and DEALLOCATE ALL"] = mine == [[(2,)]] * 6
     checks["a session over HTTP is reset the same; without one, DISCARD ALL says it is a session's"] = \
         http[:2] == [[{"language": "pondra"}], [{"h": 3}]] and "is a session" in http[2]
-    checks["what a session can't hold yet is refused (each goes into DISCARD ALL once it is): SET ROLE, SET SESSION AUTHORIZATION, LISTEN, advisory locks"] = \
+    checks["an advisory lock is its session's: DISCARD ALL lets it go, and another connection's try is then true"] = \
+        advisory == {"held by the other connection": False, "after DISCARD ALL": True}
+    checks["what a session can't hold yet is refused (each goes into DISCARD ALL once it is): SET ROLE, SET SESSION AUTHORIZATION, LISTEN, shared advisory locks"] = \
         all(v != "run" for v in not_yet.values())
     checks["asyncpg's reset and DISCARD ALL go back to what the startup gave, and libpq is told of each setting as it changes"] = \
         all(v == [["Asia/Tokyo", "pool"], ["Europe/Rome", "mine"], ["Asia/Tokyo", "pool"], "off"] for v in resets.values())

@@ -97,3 +97,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    tables wait in their order (`Sequencer::pause`) while a COMMIT's rows are checked again (40001 where a door wrote one), or a
    change's, which is worked out again where a door wrote one, and it goes in next. An autocommitted write of up to `LOCK_MAX` rows
    isn't held to this (ADR-067's departures). `cargo test --lib a_row_loaded_as_a_commit_is_checked`, `paused_flushes_go_in`.
+565. **An advisory lock is held only while a session counts it** (`advisory.rs`, `advisory::Held`, `txn::advisory`, ADR-104 §6): each
+   take is an owner of its own at the leader, and dropped (the session ends, `DISCARD ALL`, an idle end, a transaction's end, an
+   unlock to none) it is let go of, so a lock outlives neither. The leader's answer waited for where a session asks. `cargo test --lib
+   a_loop_through_two_sessions_locks_is_refused`, `a_session_lock_waits_for_another_session_and_is_granted_as_it_is_let_go`;
+   `cargo test --release --lib advisory_locks_are_the_lakes_and_go_with_their_session`, `a_followers_advisory_locks_are_the_leaders_and_renewed`.
