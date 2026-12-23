@@ -1611,9 +1611,13 @@ impl TableMeta {
             })
             .collect();
         // (a column whose storage isn't text, INET, is marked: a write's text is read into it, `rules::fit`)
-        let schema = crate::column_types::parsing(crate::answer::schema(&self.logical_columns())?, |n| columns.iter().find(|c| c.name == n).and_then(|c| c.held.as_deref()));
+        let plain = crate::answer::schema(&self.logical_columns())?;
+        let held = |n: &str| columns.iter().find(|c| c.name == n).and_then(|c| c.held.as_deref());
+        let schema = crate::column_types::parsing(plain.clone(), held);
+        let typed = crate::column_types::typed(plain, held);
         Ok(crate::table_record::Table {
             schema,
+            typed,
             columns,
             key: self.key.iter().map(|c| self.name_of(c).to_string()).collect(),
             key_checked: self.key_checked(),
