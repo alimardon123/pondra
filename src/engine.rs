@@ -897,7 +897,7 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         // (a name the planner reads as a column, which a FROM item of that name is as a row: Postgres's, `whole_rows`)
         Err(refused) if crate::whole_rows::refused(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
-            match crate::whole_rows::written(state, &mut stmt).await {
+            match crate::whole_rows::written(state, &mut stmt, &refused.to_string()).await {
                 true => match state.statement_to_plan(stmt).await {
                     Ok(plan) => Ok(plan),
                     Err(_) => Err(refused), // (the first refusal is the one given)

@@ -50,6 +50,7 @@ SELECT id, name FROM 'pipes.csv' ORDER BY id
 2 c
 
 put semi.csv
+price;name
 2,5;x
 3,5;y
 
@@ -58,6 +59,16 @@ SELECT * FROM 'semi.csv' ORDER BY 1
 ----
 2,5 x
 3,5 y
+
+put semi_bare.csv
+2,5;x
+3,5;y
+
+query IT
+SELECT * FROM 'semi_bare.csv' ORDER BY 1
+----
+2 5;x
+3 5;y
 
 put zips.csv
 zip,n

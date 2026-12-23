@@ -191,11 +191,11 @@ async fn columns_of(state: &SessionState, probe: ast::Query) -> Option<Vec<Strin
     (!names.is_empty()).then_some(names)
 }
 
-/// Each statement's names of FROM items, written as the rows they are. `stmt` is changed where a name is written; the answer says
-/// whether any was. MERGE, UPDATE and DELETE are left as they are.
-pub fn written<'a>(state: &'a SessionState, stmt: &'a mut DfStatement) -> BoxFuture<'a, bool> { Box::pin(written_in(state, stmt)) }
+/// Each statement's names of FROM items, written as the rows they are, where the refusal `said` is of such a name. `stmt` is changed
+/// where a name is written; the answer says whether any was. MERGE, UPDATE and DELETE are left as they are.
+pub fn written<'a>(state: &'a SessionState, stmt: &'a mut DfStatement, said: &'a str) -> BoxFuture<'a, bool> { Box::pin(written_in(state, stmt, said)) }
 
-async fn written_in(state: &SessionState, stmt: &mut DfStatement) -> bool {
+async fn written_in(state: &SessionState, stmt: &mut DfStatement, said: &str) -> bool {
     let Some(tree) = crate::untyped::tree(stmt) else { return false };
     if matches!(tree, ast::Statement::Update(_) | ast::Statement::Delete(_) | ast::Statement::Merge(_)) {
         return false;
@@ -203,12 +203,20 @@ async fn written_in(state: &SessionState, stmt: &mut DfStatement) -> bool {
     let mut gather = Gather::default();
     let _ = crate::walk::visit(&*tree, &mut gather);
     let mut scopes = gather.scopes;
+    // (a column no table has, a slip nearly always: its refusal costs no look at the tables)
+    let refused = |name: &str| [format!("No field named {name}."), format!("No field named {}.", text::quoted(name))].iter().any(|w| said.contains(w));
+    if !scopes.iter().flat_map(|s| &s.items).any(|it| refused(&it.name)) {
+        return false;
+    }
     for item in scopes.iter_mut().flat_map(|s| s.items.iter_mut()) {
         item.columns = columns_of(state, item.probe.clone()).await;
     }
     let mut write = Write { scopes, ..Write::default() };
-    let _ = crate::walk::visit_mut(tree, &mut write);
-    write.changed
+    // (an item written anew keeps its name: `SELECT b FROM b` is a column named b)
+    text::names_kept(tree, |tree| {
+        let _ = crate::walk::visit_mut(tree, &mut write);
+        write.changed
+    })
 }
 
 /// The walk that writes the names: each query's scope is the one `Gather` made for it.
@@ -309,21 +317,6 @@ impl ast::VisitorMut for Write {
 
     fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
         self.open.pop();
-        ControlFlow::Continue(())
-    }
-
-    /// A bare item in a list gets its name: `SELECT b FROM b` is a column named b.
-    fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
-        for item in s.projection.iter_mut() {
-            let fresh = match item {
-                ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(id)) if self.item(&text::ident(id)).is_some() => Some(id.clone()),
-                _ => None,
-            };
-            if let Some(id) = fresh {
-                *item = ast::SelectItem::ExprWithAlias { expr: ast::Expr::Identifier(id.clone()), alias: id };
-                self.changed = true;
-            }
-        }
         ControlFlow::Continue(())
     }
 

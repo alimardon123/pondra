@@ -69,7 +69,7 @@ async fn shape(state: &SessionState, spec: &Spec, file: &Found) -> Result<Vec<(S
         let (head, whole) = head(spec, file, |got| got.len() >= HEAD).await?;
         crate::json_lines::form(&head, whole).map(|f| ("format".to_string(), f.to_string())).into_iter().collect()
     } else {
-        let (bytes, quoted) = sample(spec, file).await?;
+        let (bytes, quoted) = sample(state, spec, file).await?;
         let mut found = match &bytes {
             Some(bytes) if !(delim_of(spec).is_some() && spec.options.contains_key("header")) => csv_shape(state, spec, bytes).await,
             _ => vec![],
@@ -114,8 +114,8 @@ async fn head(spec: &Spec, file: &Found, mut enough: impl FnMut(&[u8]) -> bool) 
 
 /// A CSV's first records: its first bytes, cut back to the end of its last record (a line's end in a quoted value ends none), or the
 /// whole file. None when no record ends within a MB. Also whether a line's end fell inside a quoted value in what was read.
-async fn sample(spec: &Spec, file: &Found) -> Result<(Option<Bytes>, bool)> {
-    let mut records = Records::new(&syntax(spec), true);
+async fn sample(state: &SessionState, spec: &Spec, file: &Found) -> Result<(Option<Bytes>, bool)> {
+    let mut records = Records::new(&syntax(state, spec)?, true);
     let (mut seen, mut end) = (0, None);
     let (mut got, whole) = head(spec, file, |got| {
         if let Some(k) = records.feed(&got[seen..]) {
@@ -132,156 +132,174 @@ async fn sample(spec: &Spec, file: &Found) -> Result<(Option<Bytes>, bool)> {
     Ok((Some(got.into()), quoted))
 }
 
-/// The marks a CSV file is written with, as far as they decide where its records end: its quote, its escape (none, or one that isn't
-/// the quote), its delimiters (the one a spec gives, else each of `DELIMS`, for a sample whose delimiter isn't known yet) and its
-/// comment mark.
+/// The marks a CSV file is written with, as far as they decide where its records end: its quote, its escape (one that isn't the
+/// quote), its delimiters (the one a spec gives, else each of `DELIMS`, for a sample whose delimiter isn't known yet), its comment
+/// mark, and the byte that ends a record where the spec says one.
 #[derive(Clone, Debug)]
 pub struct Syntax {
     pub quote: u8,
     pub escape: Option<u8>,
     pub delims: Vec<u8>,
     pub comment: Option<u8>,
-}
-
-/// The syntax a spec gives its CSV files: the marks it names, and `DELIMS` where it names no delimiter.
-pub fn syntax(spec: &Spec) -> Syntax {
-    let byte = |k: &str| spec.options.get(k).and_then(|v| v.bytes().next());
-    Syntax {
-        quote: byte("quote").unwrap_or(b'"'),
-        escape: byte("escape"),
-        delims: delim_of(spec).and_then(|d| d.bytes().next()).map_or_else(|| DELIMS.to_vec(), |d| vec![d]),
-        comment: byte("comment"),
-    }
+    pub end: Option<u8>,
 }
 
 /// The syntax a CSV format reads its files with.
 pub fn syntax_of(csv: &CsvFormat) -> Syntax {
     let o = csv.options();
-    Syntax { quote: o.quote, escape: o.escape, delims: vec![o.delimiter], comment: o.comment }
+    Syntax { quote: o.quote, escape: o.escape.filter(|e| *e != o.quote), delims: vec![o.delimiter], comment: o.comment, end: o.terminator }
+}
+
+/// The syntax a spec gives its CSV files, with every delimiter a file may have where it names none.
+fn syntax(state: &SessionState, spec: &Spec) -> Result<Syntax> {
+    let format = file_format(spec, state)?;
+    let Some(csv) = crate::file_numbers::csv_format(format.as_ref()) else { anyhow::bail!("{} files have no quotes", spec.format) };
+    let mut syntax = syntax_of(csv);
+    if delim_of(spec).is_none() {
+        syntax.delims = DELIMS.to_vec();
+    }
+    Ok(syntax)
 }
 
 /// A byte order mark, which a file may begin with: its bytes are no record's.
-const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
-/// A CSV file's records, read as csv-core reads them to find where each ends. A quote opens a quoted value only at a field's start
-/// (the file's, after a byte order mark if it has one, a line's, or one after a delimiter), a doubled quote inside one stays in it, and
-/// an escape that isn't the quote skips the byte after it inside one; outside a value an escape is a plain byte. A line's end outside a
-/// value ends a record, a `\r` alone too. A comment line holds no quotes. `line_in_value` says a line's end fell inside a value.
+/// Where a CSV file's records end, as csv-core reads them. A quote opens a value at a field's start only, a doubled quote inside one
+/// stays in it, and an escape skips the byte after it inside one; anywhere else both are plain bytes, and so are a comment line's. A
+/// line's end outside a value ends a record. It looks at the quotes and at the bytes before them, so a file without quotes is read as
+/// fast as they are looked for.
 pub struct Records {
     syntax: Syntax,
-    /// How many bytes of a byte order mark have come, while the file's start may hold one (None: none is looked for).
+    /// How much of a byte order mark has come, while the file's start may hold one.
     bom: Option<usize>,
-    /// At a field's start, and at a line's start.
-    field: bool,
-    line: bool,
-    /// Inside a quoted value; after a quote inside one (a doubled quote stays in it, any other byte ends it); after an escape inside one.
+    /// The byte before the next one, outside a value; a line's end where a record starts.
+    before: u8,
+    /// The first byte of the line it is in, outside a value.
+    first: Option<u8>,
+    /// Inside a value; after a quote in one (a second quote stays in it, any other byte ended it before); after an escape in one.
     open: bool,
     closing: bool,
-    skip: bool,
-    /// In a comment line.
-    comment: bool,
-    /// A `\r` has ended a record: it ended there, unless a `\n` comes next (a `\r\n` is one line's end).
-    cr: bool,
+    escaped: bool,
     breaks: bool,
 }
 
 impl Records {
-    /// The records of bytes that begin a record: the file's start (`at_start`, where a byte order mark may be) or a record's start in
-    /// the middle of it.
+    /// The records of bytes that begin with one: a file's start (`at_start`: after its byte order mark, if it has one), or a record's.
     pub fn new(syntax: &Syntax, at_start: bool) -> Records {
-        Records { syntax: syntax.clone(), bom: at_start.then_some(0), field: true, line: true, open: false, closing: false, skip: false, comment: false, cr: false, breaks: false }
+        Records { syntax: syntax.clone(), bom: at_start.then_some(0), before: b'\n', first: None, open: false, closing: false, escaped: false, breaks: false }
     }
 
-    /// Reads `chunk`, the next of the bytes: the place in it after the last record's end, where a record ends in it (None where none does).
+    /// Whether a line's end fell inside a value in what has been read.
+    pub fn line_in_value(&self) -> bool { self.breaks }
+
+    /// Whether what has been read ends inside a value.
+    pub fn in_value(&self) -> bool { self.open && !self.closing }
+
+    /// Whether `b` ends a line.
+    fn ends(&self, b: u8) -> bool { self.syntax.end.map_or(matches!(b, b'\n' | b'\r'), |e| b == e) }
+
+    /// Reads `chunk`, the next of the bytes: the place in it after the last record's end, where one ends in it.
     pub fn feed(&mut self, chunk: &[u8]) -> Option<usize> {
-        let mut end = None;
-        for (i, &b) in chunk.iter().enumerate() {
-            if std::mem::take(&mut self.cr) && b != b'\n' {
-                end = Some(i);
-            }
-            if !self.bom(b) && self.byte(b) {
-                end = Some(i + 1);
+        let (mut at, mut end) = (0, None);
+        while let Some(n) = self.bom {
+            let Some(b) = chunk.get(at) else { return None };
+            self.bom = (BOM[n] == *b && n + 1 < BOM.len()).then_some(n + 1);
+            at += usize::from(BOM[n] == *b);
+        }
+        while at < chunk.len() {
+            let b = chunk[at];
+            if std::mem::take(&mut self.closing) {
+                self.open = b == self.syntax.quote;
+                self.before = self.syntax.quote;
+                at += usize::from(self.open);
+            } else if std::mem::take(&mut self.escaped) {
+                self.breaks |= self.ends(b);
+                at += 1;
+            } else if self.open {
+                let marks = [Some(self.syntax.quote), self.syntax.escape];
+                let next = marks.into_iter().flatten().filter_map(|m| next(&chunk[at..], m)).min().map_or(chunk.len(), |k| at + k);
+                self.breaks = self.breaks || chunk[at..next].iter().any(|b| self.ends(*b));
+                self.closing = chunk.get(next) == Some(&self.syntax.quote);
+                self.escaped = next < chunk.len() && !self.closing;
+                at = next + 1;
+            } else {
+                let next = next(&chunk[at..], self.syntax.quote).map_or(chunk.len(), |k| at + k);
+                let plain = &chunk[at..next];
+                let line = plain.iter().rposition(|b| self.ends(*b));
+                if let Some(k) = line {
+                    end = Some(at + k + 1);
+                    self.first = None;
+                }
+                self.first = self.first.or_else(|| chunk.get(line.map_or(at, |k| at + k + 1)).copied());
+                self.before = plain.last().copied().unwrap_or(self.before);
+                if next < chunk.len() {
+                    let starts = self.ends(self.before) || self.syntax.delims.contains(&self.before);
+                    let comment = self.syntax.comment.is_some() && self.first == self.syntax.comment;
+                    self.open = starts && !comment;
+                    self.before = self.syntax.quote;
+                }
+                at = next + 1;
             }
         }
         end
     }
+}
 
-    /// Whether a line's end fell inside a quoted value in what has been read.
-    pub fn line_in_value(&self) -> bool { self.breaks }
+/// Where `b` first is in `bytes`: a block that hasn't it is passed in one look.
+fn next(bytes: &[u8], b: u8) -> Option<usize> {
+    const BLOCK: usize = 512;
+    let (k, block) = bytes.chunks(BLOCK).enumerate().find(|(_, block)| block.contains(&b))?;
+    Some(k * BLOCK + block.iter().position(|x| *x == b)?)
+}
 
-    /// Whether `b` is one of a byte order mark's bytes at the file's start.
-    fn bom(&mut self, b: u8) -> bool {
-        let Some(n) = self.bom else { return false };
-        self.bom = None;
-        match BOM.get(n) {
-            Some(&want) if want == b => {
-                self.bom = (n + 1 < BOM.len()).then_some(n + 1);
-                true
-            }
-            _ => false,
-        }
+/// The bytes a range of a file is read by, checked as they pass: a range ends at the first line's end from its last byte on
+/// (`AlignedBoundaryStream`), and where that is inside a value the range's last row and the next one's first would be halves of one row.
+/// A range starts right where the one before it ended right, so the first wrong end is always seen.
+pub struct Cut {
+    records: Records,
+    /// The place of the next byte, and whether the range's first record has begun (it does after the first line's end).
+    at: u64,
+    begun: bool,
+    /// The range's last byte: the cut is at the first line's end from it on. None once it is passed.
+    last: Option<u64>,
+}
+
+impl Cut {
+    /// The check of the bytes `start..end` of a file.
+    pub fn new(syntax: &Syntax, start: u64, end: u64) -> Cut {
+        Cut { records: Records::new(syntax, start == 0), at: start.saturating_sub(1), begun: start == 0, last: Some(end - 1) }
     }
 
-    /// Reads one byte; true when it is a `\n` that ends a record.
-    fn byte(&mut self, b: u8) -> bool {
-        if self.open && self.closing {
-            self.closing = false;
-            if b == self.syntax.quote {
-                return false; // (a doubled quote: still in the value)
+    /// Reads `chunk`, the next of the bytes read for the range. False where the range ends inside a value.
+    pub fn passes(&mut self, chunk: &[u8]) -> bool {
+        let (Some(last), from) = (self.last, self.at) else { return true };
+        self.at += chunk.len() as u64;
+        let end = self.records.syntax.end.unwrap_or(b'\n');
+        let ends = |b: &u8| *b == end;
+        let mut start = 0;
+        if !self.begun {
+            let Some(k) = chunk.iter().position(ends) else { return true };
+            (self.begun, start) = (true, k + 1);
+            if from + start as u64 > last {
+                self.last = None; // (no record begins in the range: it has no rows)
+                return true;
             }
-            self.open = false; // (the value ended at the quote before `b`, which is read outside it)
         }
-        if self.open {
-            if b == b'\n' || b == b'\r' {
-                self.breaks = true;
-            }
-            if std::mem::take(&mut self.skip) {
-                return false;
-            }
-            if b == self.syntax.quote {
-                self.closing = true;
-            } else if self.syntax.escape == Some(b) {
-                self.skip = true;
-            }
-            return false;
-        }
-        let (field, line) = (std::mem::take(&mut self.field), std::mem::take(&mut self.line));
-        match b {
-            b'\n' => {
-                self.comment = false;
-                self.field = true;
-                self.line = true;
-                true
-            }
-            b'\r' => {
-                self.cr = true;
-                self.comment = false;
-                self.field = true;
-                self.line = true;
-                false
-            }
-            _ if self.comment => false,
-            _ if line && self.syntax.comment == Some(b) => {
-                self.comment = true;
-                false
-            }
-            _ if self.syntax.delims.contains(&b) => {
-                self.field = true;
-                false
-            }
-            _ if field && b == self.syntax.quote => {
-                self.open = true;
-                false
-            }
-            _ => false,
-        }
+        let tail = (last.saturating_sub(from) as usize).min(chunk.len());
+        let Some(k) = chunk[tail..].iter().position(ends) else {
+            self.records.feed(&chunk[start..]);
+            return true;
+        };
+        self.last = None;
+        self.records.feed(&chunk[start..tail + k]);
+        !self.records.in_value()
     }
 }
 
 /// `input`'s bytes in pieces that each end a record: a piece is the bytes up to a record's end, and what is left when the input ends
 /// comes last. A value over several lines is one record, so it is never cut in two.
-pub fn record_pieces(input: BoxStream<'static, DfResult<Bytes>>, syntax: &Syntax, at_start: bool) -> BoxStream<'static, DfResult<Bytes>> {
-    let state = (input.fuse(), Records::new(syntax, at_start), Vec::<u8>::new());
+pub fn record_pieces(input: BoxStream<'static, DfResult<Bytes>>, syntax: &Syntax) -> BoxStream<'static, DfResult<Bytes>> {
+    let state = (input.fuse(), Records::new(syntax, true), Vec::<u8>::new());
     stream::try_unfold(state, |(mut input, mut records, mut rest)| async move {
         loop {
             let Some(chunk) = input.next().await else {
@@ -522,7 +540,7 @@ mod tests {
     /// start, a doubled quote stays in one, an escape inside one skips the byte after it (none here, or one that isn't the quote).
     #[test]
     fn records_end_where_csv_core_ends_them() {
-        let plain = Syntax { quote: b'"', escape: None, delims: vec![b','], comment: None };
+        let plain = Syntax { quote: b'"', escape: None, delims: vec![b','], comment: None, end: None };
         let escaped = Syntax { escape: Some(b'\\'), ..plain.clone() };
         let comment = Syntax { comment: Some(b'#'), ..plain.clone() };
         let cases: Vec<(&Syntax, bool, &[u8], Option<usize>, bool)> = vec![
@@ -530,7 +548,7 @@ mod tests {
             (&plain, false, &b"\"a\n\"\"b\"\n"[..], Some(8), true), // (a doubled quote stays in the value)
             (&plain, false, &b"\"x\\\",2\n"[..], Some(7), false), // (`\` is a plain byte with no escape)
             (&escaped, false, &b"\"x\\\"\n,2\n"[..], None, true), // (the escaped quote doesn't close the value)
-            (&plain, false, &b"a\rb\r"[..], Some(2), false), // (a `\r` alone ends a record, once the byte after it shows so)
+            (&plain, false, &b"a\rb\rc"[..], Some(4), false), // (a `\r` alone ends a record)
             (&plain, false, &b"a\r\nb\n"[..], Some(5), false), // (`\r\n` is one line's end)
             (&plain, false, &b"x,\"\n"[..], None, true), // (a quote after a delimiter opens a value)
             (&comment, false, &b"#\"\n1,2\n"[..], Some(7), false), // (a comment line holds no quotes)
@@ -539,17 +557,46 @@ mod tests {
         for (syntax, at_start, text, end, breaks) in cases {
             let mut records = Records::new(syntax, at_start);
             assert_eq!((records.feed(text), records.line_in_value()), (end, breaks), "{text:?}");
+            // (whatever the chunks)
+            let (mut records, mut last) = (Records::new(syntax, at_start), None);
+            for (k, b) in text.iter().enumerate() {
+                last = records.feed(std::slice::from_ref(b)).map(|_| k + 1).or(last);
+            }
+            assert_eq!((last, records.line_in_value()), (end, breaks), "{text:?}, a byte at a time");
         }
+    }
+
+    /// A range passes where it ends between two records, and not where it ends inside a value, wherever the file is cut in two and
+    /// whatever the chunks: the bytes read are those `AlignedBoundaryStream` asks for.
+    #[test]
+    fn a_range_that_ends_inside_a_value_does_not_pass() {
+        let plain = Syntax { quote: b'"', escape: None, delims: vec![b','], comment: None, end: None };
+        let text = b"id,t\n1,\"a\nb\"\n2,5\" x\n3,\"c\"\"\nd\"\n4,e\n";
+        let mut records = Records::new(&plain, true);
+        let mut inside: Vec<bool> = text.iter().map(|b| { records.feed(std::slice::from_ref(b)); records.in_value() }).collect();
+        inside.push(false);
+        for cut in 1..text.len() {
+            let ends_at = text[cut - 1..].iter().position(|b| *b == b'\n').map(|k| cut - 1 + k).unwrap();
+            for size in [1, 3, text.len()] {
+                let mut range = Cut::new(&plain, 0, cut as u64);
+                let passes = text.chunks(size).map(|c| range.passes(c)).fold(true, |a, b| a && b);
+                assert_eq!(passes, !inside[ends_at], "cut at {cut}, chunks of {size}");
+            }
+        }
+        // (from a place past the first record on: the bytes before its first line's end aren't its own)
+        assert!(Cut::new(&plain, 11, 18).passes(&text[10..]), "2's row is whole");
+        assert!(!Cut::new(&plain, 11, 24).passes(&text[10..]), "3's value goes over the cut");
+        assert!(Cut::new(&plain, 14, 18).passes(&text[13..]), "no row begins in it");
     }
 
     /// The pieces a file is cut in end each one at a record's end, whatever the chunks it comes in: joined, they are the file.
     #[tokio::test]
     async fn a_file_is_cut_in_pieces_that_end_records_whatever_the_chunks() {
-        let syntax = Syntax { quote: b'"', escape: None, delims: vec![b','], comment: None };
+        let syntax = Syntax { quote: b'"', escape: None, delims: vec![b','], comment: None, end: None };
         let text: &[u8] = b"a,\"x\ny\"\nb,\"5\" pipe\"\r\n\"q\"\"\n\",c\n# not\n";
         for size in [1, 2, 7, text.len()] {
             let chunks: Vec<DfResult<Bytes>> = text.chunks(size).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
-            let pieces: Vec<Bytes> = record_pieces(stream::iter(chunks).boxed(), &syntax, true).try_collect().await.unwrap();
+            let pieces: Vec<Bytes> = record_pieces(stream::iter(chunks).boxed(), &syntax).try_collect().await.unwrap();
             assert_eq!(pieces.concat(), text.to_vec(), "chunks of {size}");
             for (k, piece) in pieces.iter().enumerate() {
                 assert_eq!(Records::new(&syntax, k == 0).feed(piece), Some(piece.len()), "piece {k} of chunks of {size}");

@@ -96,8 +96,8 @@ pub(crate) fn steady(plan: &LogicalPlan, cols: &Columns) -> Result<bool> {
 
 /// Whether `step`, by itself (not its inputs), gives other rows, or other values for its rows, each time it is read: a
 /// volatile expression (`volatile`), a LIMIT whose order doesn't settle which of its tied rows it keeps, a DISTINCT ON whose
-/// ORDER BY doesn't pin the row each key keeps. A window function over ties (`row_number()`) is left out: it numbers a tie
-/// one way or the other, which a copy of the plan may do too, and the query's answer is the same either way.
+/// ORDER BY doesn't pin the row each key keeps. A window function over ties (`row_number()`) is left out, though a second read may
+/// number its ties another way: holding every WITH query with one would cost each its filters.
 pub(crate) fn redrawn(step: &LogicalPlan) -> Result<bool> {
     if volatile(step) {
         return Ok(true);

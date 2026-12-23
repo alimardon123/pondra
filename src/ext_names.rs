@@ -777,7 +777,7 @@ async fn csv_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, s
     for f in files {
         let named = |e: DataFusionError| e.context(format!("Error when processing CSV file {}", f.location));
         let read = store.get(&f.location).await.map_err(|e| named(DataFusionError::ObjectStore(Box::new(e))))?;
-        let bytes = crate::file_shape::record_pieces(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed(), &crate::file_shape::syntax_of(csv), true);
+        let bytes = crate::file_shape::record_pieces(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed(), &crate::file_shape::syntax_of(csv));
         let mut lines = vec![]; // (what was read of the file, kept to be looked at again: no second request)
         let (schema, records) = csv.infer_schema_from_stream(state, left, bytes.inspect_ok(|b| lines.push(b.clone()))).await.map_err(named)?;
         each.push(renamed(schema, header));

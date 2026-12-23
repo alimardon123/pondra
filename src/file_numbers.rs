@@ -34,12 +34,12 @@ use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan, PhysicalExpr};
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::decoder::{deserialize_stream, DecoderDeserializer};
 use crate::codes::Coded;
-use crate::file_shape::{syntax_of, Records, Syntax};
+use crate::file_shape::{syntax_of, Cut, Syntax};
 use crate::json_lines::lines;
 use futures::stream::BoxStream;
-use futures::{stream, StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// `pondra_number(text)`: a file's number as a decimal or an integer.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -297,7 +297,7 @@ impl FileFormat for Csv {
     fn file_source(&self, table: TableSchema) -> Arc<dyn FileSource> { Arc::new(CsvText { inner: self.format.file_source(table), syntax: syntax_of(&self.format) }) }
 }
 
-/// A CSV file's `FileSource`: DataFusion's (`inner`, a `CsvSource`) for each method it has, its opener given a `Checked` store.
+/// A CSV file's `FileSource`: DataFusion's (`inner`, a `CsvSource`) for each method it has, but a range of a file is read through `Checked`.
 #[derive(Clone)]
 struct CsvText {
     inner: Arc<dyn FileSource>,
@@ -310,7 +310,10 @@ impl CsvText {
 
 impl FileSource for CsvText {
     fn create_file_opener(&self, store: Arc<dyn ObjectStore>, conf: &FileScanConfig, partition: usize) -> Result<Arc<dyn FileOpener>> {
-        self.inner.create_file_opener(Arc::new(Checked { inner: store, syntax: self.syntax.clone() }), conf, partition)
+        let whole = self.inner.create_file_opener(store.clone(), conf, partition)?;
+        // (of the settings the opener reads the compression alone: the scan's list of files isn't copied for it)
+        let conf = FileScanConfigBuilder::new(conf.object_store_url.clone(), conf.file_source.clone()).with_file_compression_type(conf.file_compression_type).build();
+        Ok(Arc::new(CsvRanges { source: self.clone(), store, conf, partition, whole }))
     }
 
     fn table_schema(&self) -> &TableSchema { self.inner.table_schema() }
@@ -332,12 +335,32 @@ impl FileSource for CsvText {
     fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> { self.inner.apply_expressions(f) }
 }
 
-/// The store a CSV file's reads go through. A range of the file that ends before its end is read as it passes (`refuse_breaks`):
-/// its own first record is not known, so a line's end in a quoted value is refused wherever the range has one. Other reads pass as they are.
+/// Whether a file is read by a range of its bytes that ends before the file does.
+fn cut(file: &PartitionedFile) -> bool { file.range.as_ref().is_some_and(|r| (r.end as u64) < file.object_meta.size) }
+
+/// Opens a CSV scan's files as DataFusion does (`whole`), and one that is `cut` through a store of its own, `Checked`.
+struct CsvRanges {
+    source: CsvText,
+    store: Arc<dyn ObjectStore>,
+    conf: FileScanConfig,
+    partition: usize,
+    whole: Arc<dyn FileOpener>,
+}
+
+impl FileOpener for CsvRanges {
+    fn open(&self, file: PartitionedFile) -> Result<FileOpenFuture> {
+        let Some(r) = file.range.as_ref().filter(|r| cut(&file) && r.start < r.end) else { return self.whole.open(file) };
+        let range = Arc::new(Mutex::new(Cut::new(&self.source.syntax, r.start as u64, r.end as u64)));
+        self.source.inner.create_file_opener(Arc::new(Checked { inner: self.store.clone(), range }), &self.conf, self.partition)?.open(file)
+    }
+}
+
+/// The store one range of a CSV file is read through: its bytes come as they are, one read after another (the range, then the rest of
+/// its last line), and the read is refused where the range ends inside a quoted value (`Cut`): half of a row is no row.
 #[derive(Debug)]
 struct Checked {
     inner: Arc<dyn ObjectStore>,
-    syntax: Syntax,
+    range: Arc<Mutex<Cut>>,
 }
 
 impl std::fmt::Display for Checked {
@@ -351,13 +374,15 @@ impl ObjectStore for Checked {
     async fn put_multipart_opts(&self, at: &Path, options: PutMultipartOptions) -> datafusion::object_store::Result<Box<dyn MultipartUpload>> { self.inner.put_multipart_opts(at, options).await }
 
     async fn get_opts(&self, at: &Path, options: GetOptions) -> datafusion::object_store::Result<GetResult> {
-        let GetResult { payload, meta, range, attributes } = self.inner.get_opts(at, options).await?;
-        if range.end >= meta.size {
-            return Ok(GetResult { payload, meta, range, attributes });
-        }
-        let input = GetResult { payload, meta: meta.clone(), range: range.clone(), attributes: Default::default() }.into_stream();
-        let payload = GetResultPayload::Stream(refuse_breaks(input, &self.syntax, range.start == 0, at.clone()));
-        Ok(GetResult { payload, meta, range, attributes })
+        let got = self.inner.get_opts(at, options).await?;
+        let (meta, bytes, attributes) = (got.meta.clone(), got.range.clone(), got.attributes.clone());
+        let (range, name) = (self.range.clone(), at.filename().unwrap_or_default().to_string());
+        let read = got.into_stream().and_then(move |chunk| {
+            let passes = range.lock().unwrap_or_else(PoisonError::into_inner).passes(&chunk);
+            let words = || format!("a quoted value of {name} holds line ends: read it with newlines_in_values => true");
+            futures::future::ready(if passes { Ok(chunk) } else { Err(datafusion::object_store::Error::Generic { store: "csv", source: Box::new(Coded("22P04", words())) }) })
+        });
+        Ok(GetResult { payload: GetResultPayload::Stream(read.boxed()), meta, range: bytes, attributes })
     }
 
     async fn get_ranges(&self, at: &Path, ranges: &[Range<u64>]) -> datafusion::object_store::Result<Vec<bytes::Bytes>> { self.inner.get_ranges(at, ranges).await }
@@ -369,26 +394,6 @@ impl ObjectStore for Checked {
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> datafusion::object_store::Result<ListResult> { self.inner.list_with_delimiter(prefix).await }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> datafusion::object_store::Result<()> { self.inner.copy_opts(from, to, options).await }
-}
-
-/// `input`'s bytes as they pass, unchanged, but an error (22P04) once a line's end falls inside a quoted value. `from_start`: the range
-/// begins the file, so its first record is known. The read is refused by name, as a CSV file that holds such values past the sample is.
-fn refuse_breaks(input: BoxStream<'static, datafusion::object_store::Result<bytes::Bytes>>, syntax: &Syntax, from_start: bool, at: Path) -> BoxStream<'static, datafusion::object_store::Result<bytes::Bytes>> {
-    let state = (input.fuse(), Records::new(syntax, from_start));
-    stream::try_unfold(state, move |(mut input, mut records)| {
-        let name = at.filename().unwrap_or_default().to_string();
-        async move {
-            let Some(chunk) = input.next().await else { return Ok(None) };
-            let chunk = chunk?;
-            records.feed(&chunk);
-            if records.line_in_value() {
-                let words = format!("a quoted value of {name} holds line ends: read it with newlines_in_values => true");
-                return Err(datafusion::object_store::Error::Generic { store: "pondra", source: Box::new(Coded("22P04", words)) });
-            }
-            Ok(Some((chunk, (input, records))))
-        }
-    })
-    .boxed()
 }
 
 /// A file's columns from its first objects, read whole: as many as DataFusion samples of a file (1,000), merged by the caller.

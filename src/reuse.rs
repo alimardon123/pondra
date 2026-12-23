@@ -74,11 +74,12 @@ impl crate::optimize::PhysicalLooks for Reuse {
 
 impl PhysicalOptimizerRule for Reuse {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        if crate::optimize::any_exec(&plan, &mut |p| p.is::<ReuseExec>()) {
+        // (a WITH query named more than once, held for its uses: `named_once`)
+        let held = crate::optimize::any_exec(&plan, &mut |p| p.is::<ReuseExec>());
+        let plan = once_held(plan)?;
+        if held {
             return Ok(plan);
         }
-        // (a WITH query named more than once, held for its uses: `named_once`)
-        let plan = once_held(plan)?;
         // A spread query's slice holds a copy that splits over the nodes, and each node holds its own share of it from the
         // step that runs it to the steps that read it, as one node holds all of it: TPC-DS q27's and q36's `results`, named
         // once by each side of a union, each side grouped and shuffled in a step of its own, read `store_sales` three
