@@ -3010,7 +3010,18 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
     let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?; // (the entry given)
     files.iter_mut().for_each(|f| f.spec = spec); // (split by the spec read with the table: `TableMeta::spec_of`)
     let against = meta.as_ref().map(|m| Checked::against(m)).unwrap_or_default(); // (the entry `rules` are of)
-    Ok(Written { columns, files, checked: sink.checked(against)?, of: meta.map(|m| m.itself(table)) })
+    let mut checked = sink.checked(against)?;
+    // (its enforced FOREIGN KEYs' parents, asked once of all this node wrote and not a batch at a time: `links::check` leaves them)
+    if let Some(m) = meta.as_ref().filter(|m| !files.is_empty() && crate::links::holds(m)) {
+        match Box::pin(crate::links::files_met(lake, table, m, &files)).await {
+            Ok(parents) => checked.add(crate::rules::Expected { parents, ..Default::default() })?,
+            Err(e) => {
+                crate::tier::let_files_go(lake, files.drain(..).map(|f| (f.path, f.bytes)).collect());
+                return Err(e);
+            }
+        }
+    }
+    Ok(Written { columns, files, checked, of: meta.map(|m| m.itself(table)) })
 }
 
 /// A bulk write's rows, each batch shaped for `t` (`rules::shape`) as rows whose columns are `names`, the table's first ones

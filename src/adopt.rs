@@ -531,7 +531,8 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
             Outcome::Acks(a) if a.iter().any(|a| a.stale) && !met => {
                 met = true;
                 for (c, parents) in commits.iter().zip(&mut parents).filter(|(_, p)| p.as_ref().is_some_and(|p| !p.is_empty())) {
-                    *parents = Some(Box::pin(crate::links::files_met(lake, &c.table, &c.added)).await?);
+                    let m = lake.cat.meta(&table_key(&c.table)).await?.with_context(|| format!("no table {}", c.table))?;
+                    *parents = Some(Box::pin(crate::links::files_met(lake, &c.table, &m, &c.added)).await?);
                 }
             }
             // (still: sent back, as a statement's rows are; the next arm would write them as they are)

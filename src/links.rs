@@ -649,11 +649,15 @@ async fn all_held(lake: &Lake, name: &str, l: &Link, asked: RecordBatch, found: 
     }
 }
 
-/// `again`, for a bulk write's rows, which are in `files` of table `name`: each distinct key its enforced FOREIGN KEYs name is
-/// asked of its parent. It reads the keys' columns of those files alone. (No file goes into a table that names itself: the key
-/// it names is an enforced one, whose table's rows its leader checks, `constraints::door`.)
-pub(crate) async fn files_met(lake: &Lake, name: &str, files: &[DataFile]) -> Result<BTreeMap<String, u64>> {
-    let m = lake.cat.meta(&table_key(name)).await?.with_context(|| format!("no table {name}"))?;
+/// The most bytes of keys `files_met` asks of a parent at once: each ask is one join, so few of them read the parent.
+const ASKED_AT_ONCE: usize = 32 << 20;
+
+/// `again`, for a bulk write's rows, which are in `files` of table `name`, whose entry is `m`: each distinct key its enforced
+/// FOREIGN KEYs name is asked of its parent, all in one join while they fit `ASKED_AT_ONCE`. It reads the keys' columns of those
+/// files alone. Each node asks for the files it wrote, as it has written them (`write::write_rows_as`), and the leader once more
+/// where a parent let a key go since. (No file goes into a table that names itself: the key it names is an enforced one, whose
+/// table's rows its leader checks, `constraints::door`.)
+pub(crate) async fn files_met(lake: &Lake, name: &str, m: &Arc<TableMeta>, files: &[DataFile]) -> Result<BTreeMap<String, u64>> {
     let (t, files, ctx, mut found) = (m.rules()?, files.iter().collect::<Vec<_>>(), lake.session(), Expected::default());
     for l in t.links.iter().filter(|l| l.enforced) {
         let (mut fields, mut columns) = (Vec::<Field>::new(), vec![]);
@@ -666,10 +670,24 @@ pub(crate) async fn files_met(lake: &Lake, name: &str, files: &[DataFile]) -> Re
         }
         let whole = fields.iter().map(|f| ident(f.name()).is_not_null()).reduce(|a, b| a.and(b)).context("a link has columns")?;
         let schema: SchemaRef = Arc::new(Schema::new(fields));
-        let rows = crate::query::files_once(lake, &ctx, &files, &m, &schema).await?;
+        let rows = crate::query::files_once(lake, &ctx, &files, m, &schema).await?;
         let mut keys = rows.filter(whole)?.select(columns)?.distinct()?.execute_stream().await?;
-        while let Some(b) = keys.next().await {
-            all_held(lake, name, l, crate::rules::links::named(&l.keys, b?.columns().to_vec())?, &mut found).await?;
+        let (mut asked, mut bytes) = (vec![], 0);
+        loop {
+            let next = keys.next().await.transpose()?;
+            let last = next.is_none();
+            if let Some(b) = next {
+                bytes += crate::answer::size(&b);
+                asked.push(crate::rules::links::named(&l.keys, b.columns().to_vec())?);
+            }
+            if !asked.is_empty() && (last || bytes >= ASKED_AT_ONCE) {
+                let all = concat_batches(&asked[0].schema(), &asked)?;
+                (asked, bytes) = (vec![], 0);
+                all_held(lake, name, l, all, &mut found).await?;
+            }
+            if last {
+                break;
+            }
         }
     }
     Ok(found.parents)
