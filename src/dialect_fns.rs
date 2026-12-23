@@ -21,7 +21,7 @@ use crate::friendly::{part_word, quote, string_of as string}; // (`string`: a st
 use crate::refusals::{Named, RefusedName};
 use anyhow::Result;
 use std::sync::LazyLock;
-use datafusion::sql::sqlparser::ast::{Expr, Value, ValueWithSpan};
+use datafusion::sql::sqlparser::ast::{DataType as SqlType, Expr, TimezoneInfo, Value, ValueWithSpan};
 
 /// Other databases' functions Pondra doesn't have, each refused by name with what to write (`{}` the name). `call`
 /// refuses each, `friendly`'s look (its `forms` pass) looks for them, and the refusals section lists them
@@ -303,7 +303,16 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (a literal NULL part is a NULL answer, typed as DuckDB types it: date_part's a DOUBLE, date_trunc's a TIMESTAMP, the
         // differences' a BIGINT; a NULL part that is a column is DuckDB's, not taken here)
         ("date_part" | "datepart", 2) if is_null(a[0]) => "CAST(NULL AS DOUBLE)".into(),
+        // (a unit that is no literal, a column or an expression, is `pondra_date_part`: a DOUBLE whatever the unit, as `Seconds`
+        // answers each text of it)
+        ("date_part", 2) if string(a[0]).is_none() && !matches!(a[0], Expr::Array(_)) => format!("pondra_date_part({}, {})", t[0], t[1]),
+        ("datepart", 2) if string(a[0]).is_none() && matches!(part_word(a[0], name), Ok(None)) => format!("pondra_date_part({}, {})", t[0], t[1]),
         ("date_trunc" | "datetrunc", 2) if is_null(a[0]) => "CAST(NULL AS TIMESTAMP(6))".into(),
+        // (Postgres's zone: the moment is a TIMESTAMPTZ and cut by the zone's local time. The guard keeps the written CAST from
+        // matching this arm again, as the text a rewrite writes is read again where its nodes are)
+        ("date_trunc" | "datetrunc", 3) if !matches!(a[1], Expr::Cast { data_type: SqlType::Timestamp(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone), .. }) => {
+            format!("date_trunc({}, CAST({} AS TIMESTAMPTZ), {})", t[0], t[1], t[2])
+        }
         ("date_diff" | "datediff" | "date_sub" | "datesub", 3) if is_null(a[0]) => "CAST(NULL AS BIGINT)".into(),
         // (SQL Server's, the part a bare word; `datepart('month', d)` is Pondra's own)
         ("datepart", 2) => match word(a[0]).as_deref() {
