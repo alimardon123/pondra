@@ -2,8 +2,8 @@
 //! store whole, which is about 25 requests, most of them one after another. It reads the state as a reader does
 //! (`view`: the newest snapshot and the log after it), and it commits by the log alone: each batch is a log file, which
 //! SlateDB writes in a staged database whose own files stay in memory (`Staged`). It may only where the leader before said
-//! that the log ends where the view does (`kv::proven`). The store is opened whole once the log has grown long, or a tidy asks
-//! for it (`LogWriter::grow`), and from then on the whole store answers every call. Whoever writes next finds the log: a
+//! that the log ends where the view does (`kv::proven`). The store is opened whole once the log has grown long, or a node follows
+//! this leader, or a tidy asks for it (`LogWriter::grow`, `tend`), and from then on the whole store answers every call. Whoever writes next finds the log: a
 //! writer that opens whole fences the log's next number, as it does any writer's.
 use super::{self as slate, Put, Staging};
 use crate::kv::snapshot::{self, Name};
@@ -21,8 +21,12 @@ use object_store::path::Path;
 use object_store::{CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// What a read finds when the state is let go and the store is not open: a bug of this file, not of the store.
+const LET_GO: &str = "the catalog's state is let go, and its store is not open";
 
 /// Every this many of the log's files, a one-off writer opens the whole store (`Kv::crowded`): a replay of a few dozen files
 /// at most, where the store's own open replays them all (ADR-094, point 6).
@@ -84,26 +88,33 @@ impl kv::Viewed for Seen {
 pub(super) fn seen(store: Store) -> BoxFuture<'static, Option<kv::View>> { Box::pin(async move { view(&store).await.map(|v| Box::new(v) as kv::View) }) }
 
 /// The catalog for a one-off writer over `view` (ADR-094, point 4), which `kv::proven` returned. Its staged database replays the view's seed as its first log file, so its sequence numbers follow the lake's.
-async fn open(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> Result<Arc<dyn Kv>, Error> {
+async fn open(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> Result<Arc<dyn Kv>, Error> { Ok(open_log(view, store, lake, cache_dir, local, node).await? as Arc<dyn Kv>) }
+
+/// `open`, as the concrete log writer (the tests look into its state).
+async fn open_log(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> Result<Arc<LogWriter>, Error> {
     let Seen { all, last, seed, names } = view;
     let memory = InMemory::new();
     memory.put(&slate::wal_path(1), seed.into()).await.map_err(|e| Error::new(false, e))?;
     let staged = Arc::new(Staged { memory, lake: store.clone(), put: Put::after(last), first: last + 1 });
     let db = slate::staged(staged.clone(), lake, &node).await?;
     Ok(Arc::new(LogWriter {
-        all: Mutex::new(all),
+        all: Mutex::new(Some(all)),
         db,
         staged,
-        names,
+        names: Arc::new(Mutex::new(names)),
         mark: last,
+        snapshotted: Arc::new(AtomicU64::new(last)),
+        published: Arc::new(tokio::sync::watch::Sender::new(0)),
+        followed: AtomicBool::new(false),
         store,
         lake: lake.to_string(),
         cache_dir,
         local,
         node,
         whole: tokio::sync::OnceCell::new(),
+        shut: AtomicBool::new(false),
         turn: tokio::sync::Mutex::new(()),
-    }) as Arc<dyn Kv>)
+    }))
 }
 
 /// The object store a staged database writes to. Its files stay in memory, except log files: a log file with number
@@ -154,6 +165,9 @@ impl ObjectStore for Staged {
 
     async fn get_opts(&self, at: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
         match lake_file(self.first, at) {
+            // (past its own files there are none, as its view ends the log: SlateDB looks for the log's end at six of them as it opens. Another writer's
+            // file there refuses this one's put, which is what fences it)
+            Some((_, id)) if !self.put.tried(id) => Err(object_store::Error::NotFound { path: at.to_string(), source: "past the log's end".into() }),
             Some((lake_at, _)) => {
                 let mut got = self.lake.get_opts(&lake_at, opts).await?;
                 got.meta.location = at.clone();
@@ -189,19 +203,23 @@ impl ObjectStore for Staged {
 }
 
 /// A one-off writer's catalog (`Kv`): its state, which each batch is applied to as it is written, and its staged database.
-/// Once `grow` has opened the whole store, `whole` holds it, and every call is answered by it.
+/// Once `grow` has opened the whole store, `whole` holds it, and every call is answered by it; the state is let go then.
 struct LogWriter {
-    all: Mutex<BTreeMap<Vec<u8>, Bytes>>,
+    all: Mutex<Option<BTreeMap<Vec<u8>, Bytes>>>, // the state; None once `whole` holds the store (`grow`)
     db: Staging,
     staged: Arc<Staged>,
-    names: Vec<Name>,
+    names: Arc<Mutex<Vec<Name>>>, // the snapshots there, by name, as this writer knows them (`snapshot`)
     mark: u64, // the view's last log file
+    snapshotted: Arc<AtomicU64>, // the log's last file at the last snapshot written (the view's last at first)
+    published: Arc<tokio::sync::watch::Sender<u64>>, // the newest manifest of the store; the whole store tells it too once it opens
+    followed: AtomicBool, // a node follows this leader's commits (`followed`): the store opens at the next `tend`
     store: Store,
     lake: String,
     cache_dir: Option<PathBuf>,
     local: bool,
     node: Arc<NodeState>,
     whole: tokio::sync::OnceCell<Arc<dyn Kv>>,
+    shut: AtomicBool, // `grow` closed the staged database: from then on only the whole store writes
     turn: tokio::sync::Mutex<()>, // held by each write, by `grow`, and by `close`: the store is changed by one at a time
 }
 
@@ -212,27 +230,52 @@ impl LogWriter {
     async fn settle(&self, remote: bool) -> Result<(), Error> {
         if remote {
             let _turn = self.turn.lock().await;
-            if self.whole.get().is_none() {
-                self.db.flush().await?;
-            }
+            self.settle_held().await?;
         }
         Ok(())
     }
 
-    /// The whole store, opened as a leader opens it (`kv::writer`), once: what was written is flushed (whoever waits for it
-    /// hears), the staged database closed, and the lake's own open replays the log this writer wrote. Its fence must be the
-    /// log's next file: another writer's there means that this one was passed while it slept, and what its catalog holds in
-    /// memory is not the lake's any more, so a commit made from it would take another's numbers. It is fenced out then: asked
-    /// before the open too, which would shut that writer out. An error leaves none set, and is returned.
+    /// `settle`, by whoever holds the turn.
+    async fn settle_held(&self) -> Result<(), Error> {
+        match self.whole.get() {
+            Some(_) => {}
+            None if self.shut.load(Relaxed) => drop(self.grow_held().await?),
+            None => self.db.flush().await?,
+        }
+        Ok(())
+    }
+
+    /// The whole store, once `grow` has opened it. A read finds no state only once the state is let go, which is after that.
+    fn grown(&self) -> Result<&Arc<dyn Kv>, Error> { self.whole.get().ok_or_else(|| Error::new(false, LET_GO)) }
+
+    /// The whole store, opened as a leader opens it (`kv::slate::Writer::open_telling`), once: what was written is flushed
+    /// (whoever waits for it hears), the staged database closed, and the lake's own open replays the log this writer wrote.
+    /// Its fence must be the log's next file: another writer's there means that this one was passed while it slept, and what
+    /// its catalog holds in memory is not the lake's any more, so a commit made from it would take another's numbers. It is
+    /// fenced out then: asked before the open too, which would shut that writer out. An error leaves none set, and is
+    /// returned: the next call that needs the store tries again. The store is set before the state is let go, so a read that
+    /// finds no state finds the store.
     async fn grow(&self) -> Result<&Arc<dyn Kv>, Error> {
         if let Some(whole) = self.whole.get() {
             return Ok(whole);
         }
         let _turn = self.turn.lock().await;
-        self.whole
+        self.grow_held().await
+    }
+
+    /// `grow`, for a caller that holds the turn.
+    async fn grow_held(&self) -> Result<&Arc<dyn Kv>, Error> {
+        let whole = self
+            .whole
             .get_or_try_init(|| async {
-                self.db.flush().await?;
-                self.db.close().await?;
+                // (a flush that `hurry` started may still run while this closes the staged database: it finds the database
+                // closed and its error is dropped. No write can be in it meanwhile, as every write holds the turn, and this
+                // flush has what was written before.)
+                if !self.shut.load(Relaxed) {
+                    self.db.flush().await?;
+                    self.shut.store(true, Relaxed); // (closed or closing from here: a write that finds no store opens it)
+                    self.db.close().await?;
+                }
                 let next = self.staged.put.last() + 1;
                 let passed = || Error::fenced(FENCED);
                 match self.store.head(&slate::wal_path(next)).await {
@@ -240,48 +283,50 @@ impl LogWriter {
                     Ok(_) => return Err(passed()),
                     Err(e) => return Err(Error::new(false, e)),
                 }
-                let whole = kv::writer(self.store.clone(), &self.lake, self.cache_dir.clone(), self.local, self.node.clone()).await?;
+                // (the store tells the same sender this writer gave out, so a receiver of `published` hears its manifests)
+                let whole: Arc<dyn Kv> = Arc::new(slate::Writer::open_telling(self.store.clone(), &self.lake, self.cache_dir.clone(), self.local, self.node.clone(), self.published.clone()).await?);
                 if whole.log_end() != Some(next) {
                     let _ = whole.close().await;
                     return Err(passed());
                 }
                 Ok(whole)
             })
-            .await
+            .await?;
+        // (no await between the store's being set and the state's going: a read that still finds the state reads it as it was)
+        *self.all.lock().unwrap() = None;
+        Ok(whole)
     }
 }
 
 #[async_trait::async_trait]
 impl Kv for LogWriter {
+    // (a read locks the state first and answers from it if it is there, and asks the store only once it is let go: `grow`
+    // sets the store before it lets the state go, so one of the two always has what a read asks for)
     async fn get(&self, key: &str, remote: bool) -> Result<Option<Bytes>, Error> {
         self.settle(remote).await?;
-        match self.whole.get() {
-            Some(whole) => whole.get(key, remote).await,
-            None => {
-                let value = self.all.lock().unwrap().get(key.as_bytes()).cloned();
-                Ok(value)
-            }
+        let found = self.all.lock().unwrap().as_ref().map(|all| all.get(key.as_bytes()).cloned());
+        match found {
+            Some(value) => Ok(value),
+            None => self.grown()?.get(key, remote).await,
         }
     }
 
     async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, Error> {
         self.settle(remote).await?;
-        match self.whole.get() {
-            Some(whole) => whole.scan(range, remote).await,
-            None => {
-                let found = snapshot::scan_in(&self.all.lock().unwrap(), range);
-                Ok(found)
-            }
+        let found = self.all.lock().unwrap().as_ref().map(|all| snapshot::scan_in(all, range.clone()));
+        match found {
+            Some(found) => Ok(found),
+            None => self.grown()?.scan(range, remote).await,
         }
     }
 
     async fn scan_whole(&self, range: std::ops::Range<Vec<u8>>) -> Result<BTreeMap<String, Bytes>, Error> {
-        match self.whole.get() {
-            Some(whole) => whole.scan_whole(range).await,
-            None => {
-                let found = snapshot::scan_in(&self.all.lock().unwrap(), range);
-                Ok(found)
-            }
+        // (the values are copied: the node keeps what this reads for its life, and a slice of a value would keep the whole
+        // body of the snapshot it was cut from)
+        let found: Option<BTreeMap<String, Bytes>> = self.all.lock().unwrap().as_ref().map(|all| snapshot::scan_in(all, range.clone()).into_iter().map(|(k, v)| (k, Bytes::copy_from_slice(&v))).collect());
+        match found {
+            Some(found) => Ok(found),
+            None => self.grown()?.scan_whole(range).await,
         }
     }
 
@@ -289,13 +334,15 @@ impl Kv for LogWriter {
 
     async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<Arc<dyn Written>, Error> {
         let _turn = self.turn.lock().await;
-        if let Some(whole) = self.whole.get() {
-            return whole.write(puts, deletes).await;
+        if self.shut.load(Relaxed) {
+            return self.grow_held().await?.write(puts, deletes).await;
         }
         // (the batch goes to the staged database first; the state takes it once the database has it)
         let handle = self.db.write(puts, deletes).await?;
         {
-            let mut all = self.all.lock().unwrap();
+            // (the state is let go only under the turn, once the store is set: it is here while this write holds the turn)
+            let mut state = self.all.lock().unwrap();
+            let all = state.as_mut().ok_or_else(|| Error::new(false, LET_GO))?;
             for (k, v) in puts {
                 all.insert(k.as_bytes().to_vec(), v.clone());
             }
@@ -315,10 +362,14 @@ impl Kv for LogWriter {
         }
     }
 
-    /// (Before the store is open the log's file goes out at once anyway, and there is nothing to fold it into.)
+    /// What was written goes to the lake now: by the whole store once it is open, else by the staged database's WAL. Not once `grow_held` has closed the staged database (`shut`): the store
+    /// that replaces it takes what is written.
     fn hurry(&self) {
         if let Some(whole) = self.whole.get() {
-            whole.hurry();
+            return whole.hurry();
+        }
+        if !self.shut.load(Relaxed) {
+            self.db.hurry(&self.node);
         }
     }
 
@@ -327,9 +378,23 @@ impl Kv for LogWriter {
     fn crowded(&self) -> bool {
         match self.whole.get() {
             Some(whole) => whole.crowded(),
-            None => self.staged.put.last() / FOLD != self.mark / FOLD,
+            // (or a node follows, and no `tend` came before this one stops: its view reads the store, not the log)
+            None => self.staged.put.last() / FOLD != self.mark / FOLD || self.followed.load(Relaxed),
         }
     }
+
+    fn followed(&self) { self.followed.store(true, Relaxed) }
+
+    async fn tend(&self) -> Result<(), Error> {
+        // (the store opens once the log is long, or a node follows: its manifest then holds the log, which a follower's view
+        // reads, and the store's own writes take over from here)
+        if self.whole.get().is_some() || !self.crowded() {
+            return Ok(());
+        }
+        self.grow().await?.checkpoint().await
+    }
+
+    fn published(&self) -> Option<tokio::sync::watch::Receiver<u64>> { Some(self.published.subscribe()) }
 
     async fn compact(&self, below: usize, cap: Duration) -> Result<(), Error> { self.grow().await?.compact(below, cap).await }
 
@@ -344,16 +409,31 @@ impl Kv for LogWriter {
         if let Some(whole) = self.whole.get() {
             return whole.snapshot(c, term).await;
         }
-        // (what was written is in the lake first: a snapshot never holds a commit that the log doesn't)
-        self.settle(true).await?;
+        // (the turn is held from the flush to the copy: what was written is in the lake first, so a snapshot never holds a commit that
+        // the log doesn't, and `grow` can't let the state go meanwhile)
+        let _turn = self.turn.lock().await;
+        self.settle_held().await?;
+        if let Some(whole) = self.whole.get() {
+            return whole.snapshot(c, term).await;
+        }
         let mark = self.staged.put.last();
-        if mark == self.mark {
+        if mark == self.snapshotted.load(Relaxed) {
             return Ok(None);
         }
-        let all: BTreeMap<Vec<u8>, Bytes> = self.all.lock().unwrap().clone();
-        let (store, names) = (self.store.clone(), self.names.clone());
-        Ok(Some(Box::pin(async move { snapshot::write(&store, Name { mark, c, term }, &all, Some(names)).await })))
+        let all: BTreeMap<Vec<u8>, Bytes> = self.all.lock().unwrap().clone().ok_or_else(|| Error::new(false, LET_GO))?;
+        let (store, names, snapshotted) = (self.store.clone(), self.names.clone(), self.snapshotted.clone());
+        Ok(Some(Box::pin(async move {
+            // (the names change only once the object is written, to those that stay: `snapshot::write` lets the rest go)
+            let known = names.lock().unwrap().clone();
+            let name = Name { mark, c, term };
+            snapshot::write(&store, name, &all, Some(known.clone())).await?;
+            *names.lock().unwrap() = snapshot::kept(known, name);
+            snapshotted.store(mark, Relaxed);
+            Ok::<(), Error>(())
+        })))
     }
+
+    fn snapshot_apart(&self) -> bool { self.whole.get().is_none() } // (its state copied)
 
     async fn close(&self) -> Result<(), Error> {
         let _turn = self.turn.lock().await;
@@ -368,9 +448,11 @@ impl Kv for LogWriter {
 
 impl Charged for LogWriter {
     fn held(&self) -> usize {
-        match self.whole.get() {
-            Some(whole) => whole.held(),
-            None => self.all.lock().unwrap().iter().map(|(k, v)| k.len() + v.len()).sum(),
+        // (the state first, as a read does: once it is let go the store holds it, and the store counts it)
+        let state = self.all.lock().unwrap().as_ref().map(|all| all.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>());
+        match state {
+            Some(n) => n,
+            None => self.whole.get().map_or(0, |whole| whole.held()),
         }
     }
 }
@@ -402,6 +484,13 @@ mod tests {
 
     fn model(pairs: &[(&str, &str)]) -> BTreeMap<Vec<u8>, Bytes> { pairs.iter().map(|(k, v)| (k.as_bytes().to_vec(), Bytes::from(v.to_string()))).collect() }
 
+    /// A write's durability, asked as a commit's wait asks it: the bucket is told to take what is written first (`Kv::hurry`),
+    /// since a staged database writes its WAL at once only when asked.
+    async fn durable_now(kv: &dyn Kv, write: Arc<dyn Written>) -> Result<(), Error> {
+        kv.hurry();
+        write.durable().await
+    }
+
     /// The whole of `kv`, as a scan of all of it reads it, is `want`.
     async fn assert_model(kv: &dyn Kv, want: &BTreeMap<Vec<u8>, Bytes>) -> anyhow::Result<()> {
         let got: BTreeMap<Vec<u8>, Bytes> = kv.scan_whole(b"".to_vec()..vec![0xff]).await?.into_iter().map(|(k, v)| (k.into_bytes(), v)).collect();
@@ -420,14 +509,14 @@ mod tests {
         let kv = open(v, store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
         let mut want = model(&[("a", "1"), ("b", "2")]);
         assert_model(&*kv, &want).await?;
-        kv.write(&puts(&[("c", "3")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("c", "3")]), &[]).await?).await?;
         want.insert(b"c".to_vec(), Bytes::from_static(b"3"));
         assert_model(&*kv, &want).await?;
-        kv.write(&puts(&[("a", "9"), ("d", "4")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("a", "9"), ("d", "4")]), &[]).await?).await?;
         want.insert(b"a".to_vec(), Bytes::from_static(b"9"));
         want.insert(b"d".to_vec(), Bytes::from_static(b"4"));
         assert_model(&*kv, &want).await?;
-        kv.write(&[], &["b".to_string()]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&[], &["b".to_string()]).await?).await?;
         want.remove(&b"b"[..]);
         assert_model(&*kv, &want).await?;
         assert_eq!(kv.get("a", true).await?, Some(Bytes::from_static(b"9")));
@@ -442,7 +531,7 @@ mod tests {
         let v = view(&store).await.expect("a view after the snapshot");
         assert_eq!(v.all, want, "the snapshot and the log after it hold the model");
         let kv = open(v, store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
-        kv.write(&puts(&[("e", "5")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("e", "5")]), &[]).await?).await?;
         want.insert(b"e".to_vec(), Bytes::from_static(b"5"));
         assert_model(&*kv, &want).await?;
         kv.close().await?;
@@ -462,11 +551,11 @@ mod tests {
         leader(&store, &[("a", "1")]).await?;
         let kv = open(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
         let mut want = model(&[("a", "1")]);
-        kv.write(&puts(&[("b", "2")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("b", "2")]), &[]).await?).await?;
         want.insert(b"b".to_vec(), Bytes::from_static(b"2"));
         kv.compact(1000, Duration::from_millis(100)).await?;
         assert_model(&*kv, &want).await?;
-        kv.write(&puts(&[("c", "3")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("c", "3")]), &[]).await?).await?;
         want.insert(b"c".to_vec(), Bytes::from_static(b"3"));
         assert_model(&*kv, &want).await?;
         kv.close().await?;
@@ -483,9 +572,34 @@ mod tests {
         let next = v.last + 1;
         store.put(&slate::wal_path(next), PutPayload::from_static(b"a newer writer's")).await?;
         let kv = open(v, store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
-        let refused = tokio::time::timeout(Duration::from_secs(10), async { kv.write(&puts(&[("b", "2")]), &[]).await?.durable().await }).await.expect("an answer, not a wait");
+        let refused = tokio::time::timeout(Duration::from_secs(10), async { durable_now(&*kv, kv.write(&puts(&[("b", "2")]), &[]).await?).await }).await.expect("an answer, not a wait");
         let e = refused.expect_err("fenced out of the lake's next log file");
         assert!(e.closed(), "{e}");
+        Ok(())
+    }
+
+    /// A newer writer's file takes the next number before two writes of one statement go out. Neither is in the lake, whichever way the
+    /// staged database puts them in files: both are refused, and the lake has no file after the taken one.
+    #[tokio::test]
+    async fn two_commits_over_a_taken_number_leave_nothing() -> anyhow::Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        leader(&store, &[("a", "1")]).await?;
+        let v = view(&store).await.expect("a view");
+        let last = v.last;
+        let kv = open(v, store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        store.put(&slate::wal_path(last + 1), PutPayload::from_static(b"a newer writer's")).await?;
+        let first = kv.write(&puts(&[("b", "2")]), &[]).await?;
+        let second = kv.write(&puts(&[("c", "3")]), &[]).await; // (refused at once where the first one's file went out meanwhile)
+        let refused = tokio::time::timeout(Duration::from_secs(10), durable_now(&*kv, first)).await.expect("an answer, not a wait");
+        let e = refused.expect_err("the statement's first commit is refused");
+        assert!(e.closed(), "{e}");
+        if let Ok(second) = second {
+            let also = tokio::time::timeout(Duration::from_secs(10), durable_now(&*kv, second)).await.expect("an answer, not a wait");
+            assert!(also.is_err(), "and its second");
+        }
+        let ids = log(&store).await;
+        assert!(!ids.contains(&(last + 2)), "no file after the taken one: {ids:?}");
+        assert_eq!(ids.last(), Some(&(last + 1)), "the newer writer's file is the last: {ids:?}");
         Ok(())
     }
 
@@ -540,7 +654,7 @@ mod tests {
         assert!(kv::proven(read().await, Some(end + 1), &store).await.is_none(), "a commit we can't see");
         // (another writer's commit lands after our look)
         let (early, kv) = (read().await, open(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?);
-        kv.write(&puts(&[("b", "2")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("b", "2")]), &[]).await?).await?;
         kv.close().await?;
         assert_eq!(kv.log_end(), Some(end + 1), "its one file is the log's next");
         let again = kv::proven(early, kv.log_end(), &store).await.expect("read again");
@@ -555,5 +669,150 @@ mod tests {
         for local in [false, true] {
             assert!(slate::collector(local).wal_fence_options.is_none());
         }
+    }
+
+    /// A followed log writer opens the store at the next `tend`, not before. Its manifest then holds what it wrote (a reader
+    /// that skips the log reads it), and a receiver of `published` taken before the open hears the store's manifest.
+    #[tokio::test]
+    async fn a_followed_log_writer_opens_the_store_at_the_next_tend() -> anyhow::Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        leader(&store, &[("a", "1")]).await?;
+        let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        let mut published = kv.published().expect("a log writer tells its store's manifests");
+        assert_eq!(*published.borrow(), 0, "no word yet: a follower polls the bucket");
+        let mut want = model(&[("a", "1")]);
+        kv.followed();
+        durable_now(&*kv, kv.write(&puts(&[("b", "2")]), &[]).await?).await?;
+        want.insert(b"b".to_vec(), Bytes::from_static(b"2"));
+        assert!(kv.whole.get().is_none(), "not opened before the tend");
+        // (a write during the tend lands once, whichever side of the open it is on)
+        let beside = puts(&[("d", "4")]);
+        let (tended, during) = tokio::join!(kv.tend(), kv.write(&beside, &[]));
+        tended?;
+        durable_now(&*kv, during?).await?;
+        want.insert(b"d".to_vec(), Bytes::from_static(b"4"));
+        assert!(kv.whole.get().is_some(), "a followed writer opens the store at the tend");
+        published.changed().await?;
+        assert!(*published.borrow_and_update() > 0, "the store's manifest, told to the receiver taken before");
+        let r = slate::Reader::open(store.clone(), true, None, Duration::from_secs(1)).await?;
+        assert_eq!(r.get("b", false).await?, Some(Bytes::from_static(b"2")), "the newest manifest holds what was written before the open");
+        r.close().await?;
+        durable_now(&*kv, kv.write(&puts(&[("c", "3")]), &[]).await?).await?;
+        want.insert(b"c".to_vec(), Bytes::from_static(b"3"));
+        assert_model(&*kv, &want).await?;
+        kv.close().await?;
+        let whole = slate::Writer::open(store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        assert_model(&whole, &want).await?;
+        whole.close().await?;
+        Ok(())
+    }
+
+    /// What a writer on the log wrote is not in a view that skips the log, and a node reads it there all the same before it can follow
+    /// that writer (`Kv::logged`): the nodes' key. A writer that stops with a follower it never opened the store for opens it then.
+    #[tokio::test]
+    async fn a_view_that_skips_the_log_is_told_what_the_log_holds() -> anyhow::Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        leader(&store, &[("a", "1")]).await?;
+        let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        durable_now(&*kv, kv.write(&puts(&[("key", "made")]), &[]).await?).await?;
+        kv.tend().await?;
+        kv.checkpoint().await?;
+        assert!(kv.whole.get().is_none(), "on the log alone");
+        let r = slate::Reader::open(store.clone(), true, None, Duration::from_secs(3600)).await?;
+        assert_eq!(r.get("key", false).await?, None, "the store's manifest doesn't have it");
+        assert_eq!(r.logged("key").await?, Some(Bytes::from_static(b"made")), "the log does");
+        assert_eq!(r.logged("none").await?, None);
+        r.close().await?;
+        assert!(!kv.crowded(), "nothing to fold");
+        kv.followed();
+        assert!(kv.crowded(), "a follower's view reads the store: folded by the next `tend`, or as this writer stops");
+        kv.close().await?;
+        Ok(())
+    }
+
+    /// Reads and scans that run while the store opens find what is there: the state answers until it is let go, and the
+    /// store after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reads_that_race_the_store_s_opening_always_find_the_keys() -> anyhow::Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        leader(&store, &[("a", "1")]).await?;
+        let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        durable_now(&*kv, kv.write(&puts(&[("b", "2")]), &[]).await?).await?;
+        kv.followed();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = {
+            let (kv, stop) = (kv.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut n = 0u64;
+                while !stop.load(Relaxed) {
+                    assert_eq!(kv.get("b", false).await.expect("a read"), Some(Bytes::from_static(b"2")), "a read while the store opens");
+                    let all = kv.scan_whole(b"".to_vec()..vec![0xff]).await.expect("a scan");
+                    assert!(all.contains_key("a") && all.contains_key("b"), "a scan while the store opens: {all:?}");
+                    n += 1;
+                    tokio::task::yield_now().await;
+                }
+                n
+            })
+        };
+        kv.tend().await?;
+        stop.store(true, Relaxed);
+        assert!(reads.await? > 0, "the reads ran");
+        assert!(kv.whole.get().is_some(), "the store is open");
+        kv.close().await?;
+        Ok(())
+    }
+
+    /// Snapshots in turn, with a write between each, keep the newest two and let the older go, with no listing: the bucket
+    /// holds two of them, and the newest with the log after it holds the model. With no write since, none is written.
+    #[tokio::test]
+    async fn three_snapshots_in_turn_keep_the_newest_two() -> anyhow::Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        leader(&store, &[("a", "1")]).await?;
+        let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        let mut want = model(&[("a", "1")]);
+        for (i, key) in ["b", "c", "d"].into_iter().enumerate() {
+            durable_now(&*kv, kv.write(&puts(&[(key, "v")]), &[]).await?).await?;
+            want.insert(key.as_bytes().to_vec(), Bytes::from_static(b"v"));
+            let done = kv.snapshot(10 + i as u64, 1).await?.expect("a snapshot, for a write since the last");
+            done.await?;
+        }
+        let dir = Path::from(snapshot::DIR);
+        let kept: Vec<Path> = store.list(Some(&dir)).map(|m| m.unwrap().location).collect().await;
+        assert_eq!(kept.len(), 2, "the newest two: {kept:?}");
+        assert_eq!(view(&store).await.expect("a view").all, want, "the newest snapshot and the log after it hold the model");
+        assert!(kv.snapshot(13, 1).await?.is_none(), "nothing written since the last snapshot");
+        kv.close().await?;
+        Ok(())
+    }
+
+    /// A log writer with a `tend` after each of seventy writes opens the store at the tend after the write that passes the
+    /// first multiple of `FOLD` past its view's last file, and the model holds over all of them.
+    #[tokio::test]
+    async fn a_log_writer_opens_the_store_once_its_log_passes_a_multiple_of_32() -> anyhow::Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        leader(&store, &[("a", "0")]).await?;
+        let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        let start = kv.mark;
+        assert!(start < FOLD, "the leader's log is short: {start}");
+        let at = (start / FOLD + 1) * FOLD;
+        let mut want = model(&[("a", "0")]);
+        let mut opened = None;
+        for i in 0..70u64 {
+            let key = format!("k{i:03}");
+            durable_now(&*kv, kv.write(&puts(&[(key.as_str(), "v")]), &[]).await?).await?;
+            want.insert(key.into_bytes(), Bytes::from_static(b"v"));
+            let before = kv.whole.get().is_none();
+            kv.tend().await?;
+            if before && kv.whole.get().is_some() {
+                opened = Some(kv.staged.put.last());
+            }
+        }
+        assert_eq!(opened, Some(at), "the store opens at the tend after the write that passes the multiple");
+        assert_model(&*kv, &want).await?;
+        kv.close().await?;
+        let whole = slate::Writer::open(store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        assert_model(&whole, &want).await?;
+        whole.close().await?;
+        Ok(())
     }
 }

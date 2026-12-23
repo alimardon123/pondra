@@ -68,6 +68,16 @@ pub async fn proven(seen: Option<View>, left: Option<u64>, store: &crate::store:
     view(store).await.filter(|v| v.last() == left)
 }
 
+/// Claims term `before + 1` for `addr` (empty for a one-off writer), and reads the catalog as it stands beside the claim
+/// (`view`: three reads in turn, no longer than the claim's own two writes), with where the leader before said its log
+/// ends. The view comes with the term where the two agree, so the leader may go on from it without opening the store
+/// (`proven`, ADR-094). None: someone else claimed the term first.
+pub async fn claimed(store: &crate::store::Store, before: u64, addr: &str, node: crate::node_state::At<'_>) -> anyhow::Result<Option<(crate::terms::Term, Option<View>)>> {
+    let (claim, seen) = futures::join!(crate::terms::claim_beside(store, before + 1, addr, node, crate::terms::log_left_at(store, before)), view(store));
+    let Some((term, left)) = claim? else { return Ok(None) };
+    Ok(Some((term, proven(seen, left, store).await)))
+}
+
 /// The store a lake's catalog is kept in: the first `STORES` names ("slatedb" on a node, "log" on a page).
 pub(crate) const DEFAULT: &str = STORES[0].name;
 
@@ -115,6 +125,9 @@ pub trait Kv: crate::ledger::Charged {
     /// A key's value. `remote`: only what the bucket holds (a writer's memtable left out, as `DurabilityLevel::Remote`; a
     /// store whose every write is in the bucket once it returns reads the same either way).
     async fn get(&self, key: &str, remote: bool) -> Result<Option<Bytes>, Error>;
+    /// A key's value as the bucket has it now, the store's log too, for a reader whose view leaves the log out (`reader`'s `streamed`):
+    /// what a node needs before its leader's stream opens. None: any other store, whose view has the log.
+    async fn logged(&self, _key: &str) -> Result<Option<Bytes>, Error> { Ok(None) }
     /// The keys in `range`, in order, with their values; `remote` as for `get`.
     async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, Error>;
     /// The keys in `range` as `scan` reads them, for a read of most of the store at once (a node's catalog in memory as
@@ -136,8 +149,15 @@ pub trait Kv: crate::ledger::Charged {
     /// store whose log no one replays so).
     fn unfolded(&self) -> u64 { 0 }
     /// A one-off writer's catalog should be tidied (`compact`) before it lets go: SlateDB's once half the level-0 files a
-    /// flush waits at are there (`App::tidy_one_off`). A store without levels never is.
+    /// flush waits at are there (`Catalog::checkpoint_last`). A store without levels never is.
     fn crowded(&self) -> bool { false }
+    /// A node follows this leader's commits (its stream was asked for), or will find in its own view what it can't follow without
+    /// (new keys: `users::seal_keys`): that view reads the store's manifests only, so a
+    /// writer by the log alone opens the store (`tend`, or as it stops). Nothing to do for the others.
+    fn followed(&self) {}
+    /// Leader, each second: what the store must do for itself. A writer by the log alone opens the store whole once its log
+    /// is long or a node follows it (`log_writer`). Nothing to do for the others.
+    async fn tend(&self) -> Result<(), Error> { Ok(()) }
     /// A writer that lives for one statement (`pondra sql`): its compactor starts now, and this waits, `cap` at
     /// most, until fewer than `below` level-0 files wait (none of its own runs long enough to start it alone). A store
     /// without levels has nothing to do.
@@ -150,6 +170,9 @@ pub trait Kv: crate::ledger::Charged {
     /// opens the lake from. What it returns reads the store as it stood and writes the object, once the turn is let go.
     /// None: a store without (a page's catalog is its log, read whole already).
     async fn snapshot(&self, _c: u64, _term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> { Ok(None) }
+    /// Whether what `snapshot` returned may still be running while the store closes, and after: it holds all it writes. False: it
+    /// reads the store, and ends before the close.
+    fn snapshot_apart(&self) -> bool { false }
     async fn close(&self) -> Result<(), Error>;
     /// A writer: the number of the last file it wrote to its log. Once `close` has returned well, nothing of it comes
     /// after that file (`terms::step_down` tells the next leader so). None: a store without a log of numbered files.

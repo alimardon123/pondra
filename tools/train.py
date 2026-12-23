@@ -77,7 +77,7 @@ POLL = 60  # seconds between the steps of a wait
 # nodes against the clock. From 10-24 12:00 to 10-25 18:00 reruns turned 4 of 8 red trains green, all in these
 # (resilience 3 times, upgrade once, a harness part that hung). Any other job that fails a step fails the same way
 # again: two red trains that day waited out a whole run and a rerun on a static check that failed in its first minute.
-FLAKY = ("suite", "resilience", "upgrade", "sso", "sharing")
+FLAKY = ("suite", "resilience", "upgrade", "outside")
 JOIN = 5 * 60  # seconds into a train's run in which a newly labelled PR joins it; later, it rides a car stacked on it
 CARS = 2  # cars that run at once: each car's run takes a slot, and a stacked one waits for it
 
