@@ -5137,7 +5137,11 @@ impl Catalog {
     pub async fn from_view(&self, key: &str) -> Result<Option<Bytes>> {
         match self.kv.is_writer() {
             true => self.get_raw(key).await,
-            false => Ok(self.kv.get(key, false).await?),
+            // (a leader on the catalog's log writes it to that log alone until a node follows it, which takes this key: ADR-096)
+            false => Ok(match self.kv.get(key, false).await? {
+                None => self.kv.logged(key).await?,
+                found => found,
+            }),
         }
     }
 

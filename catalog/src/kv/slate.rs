@@ -370,6 +370,14 @@ impl Kv for Reader {
         Ok(self.r.get(key).await?)
     }
 
+    async fn logged(&self, key: &str) -> Result<Option<Bytes>, Error> {
+        let store = &self.wal.store;
+        match super::snapshot::opened(store, |mark| log_after(store.clone(), mark)).await {
+            Some(all) => all.get(key, false).await,
+            None => Ok(None),
+        }
+    }
+
     async fn scan(&self, range: std::ops::Range<Vec<u8>>, _remote: bool) -> Result<BTreeMap<String, Bytes>, Error> {
         collect(self.r.scan(range).await?).await
     }

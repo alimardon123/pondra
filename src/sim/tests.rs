@@ -1958,17 +1958,51 @@ async fn a_one_off_write_adds_to_the_log_and_opens_no_store() {
         let all = c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap();
         assert_eq!(ids_of(&all), vec![1, 2, 3], "seed {seed}: a node's read\n{}", c.met());
         c.sql(0, "INSERT INTO t VALUES (4)").await.unwrap();
-        // (beside a node that leads, a write goes to it, and reads nothing of the catalog to lead with)
-        c.guest_faults(4).far(TRIP);
+        // (beside a node that leads, a write goes to it, and reads nothing of the catalog to lead with. The first one beside a lake's
+        // first node reads the nodes' key there: `what_starts_beside_a_lakes_first_node_finds_its_key_at_once`)
+        c.guest(4, "INSERT INTO t VALUES (5)", "first beside").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        c.guest_faults(3).far(TRIP);
         let began = crate::clock::now();
-        c.guest(4, "INSERT INTO t VALUES (5)", "beside").await.unwrap();
-        let calls = c.guest_faults(4).trips(began);
+        c.guest(3, "INSERT INTO t VALUES (6)", "beside").await.unwrap();
+        let calls = c.guest_faults(3).trips(began);
         assert!(!calls.iter().any(|t| t.contains("lake/catalog/snapshot")), "seed {seed}: a write beside a node read the catalog's snapshot\n{}", met(&calls));
         c.stop(0);
         c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        c.guest(1, "INSERT INTO t VALUES (6)", "six").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (7)", "seven").await.unwrap();
         let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read all").await.unwrap();
-        assert_eq!(ids_of(&all), vec![1, 2, 3, 4, 5, 6], "seed {seed}: a guest's read after the node\n{}", c.met());
+        assert_eq!(ids_of(&all), vec![1, 2, 3, 4, 5, 6, 7], "seed {seed}: a guest's read after the node\n{}", c.met());
+    }
+}
+
+/// What starts beside a lake's first node signs its calls with the nodes' key, which that node, on the catalog's log, has just made
+/// and written there alone (`Catalog::from_view`, ADR-096). So a guest's write, a guest's read and a second node are each served in a
+/// few seconds, not after the 10 s that a key is waited for.
+#[tokio::test(start_paused = true)]
+async fn what_starts_beside_a_lakes_first_node_finds_its_key_at_once() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.start(0).await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (2)").await.unwrap();
+        let took = |began: crate::clock::Instant, what: &str| {
+            let took = began.elapsed();
+            println!("seed {seed}: {what} beside the lake's first node: {took:?}");
+            assert!(took < Duration::from_secs(5), "seed {seed}: {what} beside the lake's first node took {took:?}\n{}", c.met());
+        };
+        let began = crate::clock::Instant::now();
+        c.guest(2, "INSERT INTO t VALUES (3)", "beside").await.unwrap();
+        took(began, "a write");
+        let began = crate::clock::Instant::now();
+        let read = c.guest(3, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        took(began, "a read");
+        assert_eq!(ids_of(&read), vec![1, 2, 3], "seed {seed}\n{}", c.met());
+        let began = crate::clock::Instant::now();
+        c.start(1).await.unwrap();
+        let read = c.sql(1, "SELECT id FROM t ORDER BY id").await.unwrap();
+        took(began, "a second node's first read");
+        assert_eq!(ids_of(&read), vec![1, 2, 3], "seed {seed}\n{}", c.met());
     }
 }
 

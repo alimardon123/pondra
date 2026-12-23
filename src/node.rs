@@ -567,7 +567,8 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             match users::make_keys(&l).await {
                 Err(e) => say(format!("the lake's keys (sessions', the nodes'): {e:#}")), // (sessions' signing key, and the nodes' own: `users.rs`)
                 // (into every node's view at once: a node restarted before the next checkpoint
-                // couldn't check the nodes' key, and held its new leader's calls 10 s)
+                // couldn't check the nodes' key, and held its new leader's calls 10 s. While this leader is on the
+                // catalog's log alone, a node reads them from that log: `Catalog::from_view`)
                 Ok(()) if made => l.cat.checkpoint().await.unwrap_or_else(|e| say(format!("checkpoint: {e:#}"))),
                 Ok(()) => {}
             }
