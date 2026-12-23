@@ -283,3 +283,282 @@ impl Kv for LogReader {
 impl Charged for LogReader {
     fn held(&self) -> usize { self.at.read().unwrap().all.held() }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::node_state::NodeState;
+    use futures::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::{CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// A store that counts its GETs and LISTs, and whose GETs of the paths it hides are not found (its LISTs still show them):
+    /// a file the collector took between a listing and its read, or a manifest that can't be read.
+    #[derive(Debug)]
+    struct Counted {
+        inner: InMemory,
+        gets: AtomicU64,
+        lists: AtomicU64,
+        hidden: std::sync::Mutex<Vec<String>>, // path prefixes
+    }
+
+    impl std::fmt::Display for Counted {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "a counting test store") }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Counted {
+        async fn put_opts(&self, at: &Path, body: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> { self.inner.put_opts(at, body, opts).await }
+
+        async fn put_multipart_opts(&self, at: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> { self.inner.put_multipart_opts(at, opts).await }
+
+        async fn get_opts(&self, at: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
+            self.gets.fetch_add(1, Relaxed);
+            let path = at.to_string();
+            if self.hidden.lock().unwrap().iter().any(|h| path.starts_with(h.as_str())) {
+                return Err(object_store::Error::NotFound { path, source: "hidden by the test".into() });
+            }
+            self.inner.get_opts(at, opts).await
+        }
+
+        fn delete_stream(&self, at: BoxStream<'static, object_store::Result<Path>>) -> BoxStream<'static, object_store::Result<Path>> { self.inner.delete_stream(at) }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.lists.fetch_add(1, Relaxed);
+            self.inner.list(prefix)
+        }
+
+        fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.lists.fetch_add(1, Relaxed);
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> { self.inner.list_with_delimiter(prefix).await }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> object_store::Result<()> { self.inner.copy_opts(from, to, opts).await }
+    }
+
+    fn counted() -> Arc<Counted> {
+        Arc::new(Counted { inner: InMemory::new(), gets: AtomicU64::new(0), lists: AtomicU64::new(0), hidden: Default::default() })
+    }
+
+    fn hide(c: &Counted, prefix: &str) { c.hidden.lock().unwrap().push(prefix.to_string()); }
+
+    fn puts(pairs: &[(&str, &str)]) -> Vec<(String, Bytes)> { pairs.iter().map(|(k, v)| (k.to_string(), Bytes::from(v.to_string()))).collect() }
+
+    fn model(pairs: &[(&str, &str)]) -> BTreeMap<Vec<u8>, Bytes> { pairs.iter().map(|(k, v)| (k.as_bytes().to_vec(), Bytes::from(v.to_string()))).collect() }
+
+    async fn writer(store: &Store) -> anyhow::Result<slate::Writer> { Ok(slate::Writer::open(store.clone(), "memory://t", None, false, NodeState::unhosted()).await?) }
+
+    /// A lake whose catalog a leader wrote: `keys` committed, snapshotted at the log's last file, and closed.
+    async fn leader(store: &Store, keys: &[(&str, &str)]) -> anyhow::Result<()> {
+        let w = writer(store).await?;
+        w.write(&puts(keys), &[]).await?.durable().await?;
+        if let Some(done) = w.snapshot(1, 1).await? {
+            done.await?;
+        }
+        w.close().await?;
+        Ok(())
+    }
+
+    /// The numbers of the log's files, in order.
+    async fn log_ids(store: &Store) -> Vec<u64> {
+        let mut ids: Vec<u64> = store.list(Some(&Path::from(slate::WAL))).map(|m| slate::wal_id(&m.unwrap().location).unwrap()).collect().await;
+        ids.sort_unstable();
+        ids
+    }
+
+    /// A write's durability, asked as a commit's wait asks it (`Kv::hurry`): a staged database writes only when asked.
+    async fn durable_now(kv: &dyn Kv, write: Arc<dyn Written>) -> Result<(), Error> {
+        kv.hurry();
+        write.durable().await
+    }
+
+    /// The whole of `kv` is `want`.
+    async fn assert_model(kv: &dyn Kv, want: &BTreeMap<Vec<u8>, Bytes>) -> anyhow::Result<()> {
+        let got: BTreeMap<Vec<u8>, Bytes> = kv.scan_whole(b"".to_vec()..vec![0xff]).await?.into_iter().map(|(k, v)| (k.into_bytes(), v)).collect();
+        assert_eq!(&got, want);
+        Ok(())
+    }
+
+    /// The reader's state as `open` begins it, with no task to look every `poll`: the tests look themselves.
+    async fn follow(store: &Store) -> anyhow::Result<Arc<LogReader>> {
+        let at = begin(store, None).await?.expect("a state to read");
+        Ok(Arc::new(LogReader { store: store.clone(), folder: false, cache_dir: None, at: RwLock::new(at), looking: tokio::sync::Mutex::new(Pause::default()), looks: OnceLock::new() }))
+    }
+
+    /// The reader's listing is two minutes old: the next look lists the log (`FRESH`).
+    fn age(r: &LogReader) { r.at.write().unwrap().listed = Began::ago(Duration::from_secs(120)); }
+
+    /// The reader's requests so far: its GETs and LISTs.
+    fn asked(c: &Counted) -> (u64, u64) { (c.gets.load(Relaxed), c.lists.load(Relaxed)) }
+
+    /// A reader moves on by the log alone: each write, delete and new writer's fence and writes show after a look, and a look
+    /// with nothing new is one GET and no LIST.
+    #[tokio::test]
+    async fn a_reader_moves_on_by_the_log_alone() -> anyhow::Result<()> {
+        let c = counted();
+        let store: Store = c.clone();
+        leader(&store, &[("a", "1"), ("b", "2")]).await?;
+        let r = follow(&store).await?;
+        let mut want = model(&[("a", "1"), ("b", "2")]);
+        assert_model(&*r, &want).await?;
+        let w = writer(&store).await?;
+        durable_now(&w, w.write(&puts(&[("c", "3")]), &[]).await?).await?;
+        want.insert(b"c".to_vec(), Bytes::from_static(b"3"));
+        r.look().await?;
+        assert_model(&*r, &want).await?;
+        durable_now(&w, w.write(&[], &["a".to_string()]).await?).await?;
+        want.remove(&b"a"[..]);
+        r.look().await?;
+        assert_model(&*r, &want).await?;
+        w.close().await?;
+        // (a new writer: its fence is the next file, its writes come after)
+        let w2 = writer(&store).await?;
+        durable_now(&w2, w2.write(&puts(&[("d", "4")]), &[]).await?).await?;
+        want.insert(b"d".to_vec(), Bytes::from_static(b"4"));
+        r.look().await?;
+        assert_model(&*r, &want).await?;
+        let before = asked(&c);
+        r.look().await?;
+        assert_eq!((asked(&c).0 - before.0, asked(&c).1 - before.1), (1, 0), "nothing new: one GET, no LIST");
+        w2.close().await?;
+        Ok(())
+    }
+
+    /// A reader that slept reads what the collector left of the log: all of it (a), the files folded below the newest's replay
+    /// point gone with the newest kept (b), a fence and a gap after the reader's last (c), a file gone between the listing and its
+    /// read (d), and nothing new, which is one LIST and no GET (e). Each time the state is the newest one's.
+    #[tokio::test]
+    async fn a_reader_that_slept_reads_what_the_collector_left() -> anyhow::Result<()> {
+        let c = counted();
+        let store: Store = c.clone();
+        leader(&store, &[("a", "1")]).await?;
+        let r = follow(&store).await?;
+        let w = writer(&store).await?;
+        let mut want = model(&[("a", "1")]);
+        // (a) five files, all there
+        for (k, v) in [("b", "2"), ("c", "3"), ("d", "4"), ("e", "5"), ("f", "6")] {
+            durable_now(&w, w.write(&puts(&[(k, v)]), &[]).await?).await?;
+            want.insert(k.as_bytes().to_vec(), Bytes::from(v));
+        }
+        age(&r);
+        r.look().await?;
+        assert_model(&*r, &want).await?;
+        // (b) five more, checkpointed: the first four after the reader's last are folded, and the collector takes them
+        for (k, v) in [("g", "7"), ("h", "8"), ("i", "9"), ("j", "10"), ("k", "11")] {
+            durable_now(&w, w.write(&puts(&[(k, v)]), &[]).await?).await?;
+            want.insert(k.as_bytes().to_vec(), Bytes::from(v));
+        }
+        w.checkpoint().await?;
+        let last = r.at.read().unwrap().last;
+        for id in log_ids(&store).await.into_iter().filter(|&id| id > last).take(4) {
+            store.delete(&slate::wal_path(id)).await?;
+        }
+        age(&r);
+        r.look().await?;
+        assert_model(&*r, &want).await?;
+        // (c) a new writer's fence right after the reader's last, then its writes, with the first of them gone
+        let last = r.at.read().unwrap().last;
+        let w2 = writer(&store).await?;
+        durable_now(&w2, w2.write(&puts(&[("l", "12")]), &[]).await?).await?;
+        w2.checkpoint().await?;
+        durable_now(&w2, w2.write(&puts(&[("m", "13")]), &[]).await?).await?;
+        w2.checkpoint().await?;
+        store.delete(&slate::wal_path(last + 2)).await?;
+        want.insert(b"l".to_vec(), Bytes::from_static(b"12"));
+        want.insert(b"m".to_vec(), Bytes::from_static(b"13"));
+        age(&r);
+        r.look().await?;
+        assert_model(&*r, &want).await?;
+        // (d) a file the listing shows, whose read finds it gone: the state is read again
+        durable_now(&w2, w2.write(&puts(&[("n", "14")]), &[]).await?).await?;
+        w2.checkpoint().await?;
+        want.insert(b"n".to_vec(), Bytes::from_static(b"14"));
+        let newest = *log_ids(&store).await.last().expect("a log file");
+        hide(&c, &slate::wal_path(newest).to_string());
+        age(&r);
+        r.look().await?;
+        assert_model(&*r, &want).await?;
+        c.hidden.lock().unwrap().clear();
+        // (e) nothing new: one LIST, and no GET
+        let before = asked(&c);
+        age(&r);
+        r.look().await?;
+        assert_eq!((asked(&c).0 - before.0, asked(&c).1 - before.1), (0, 1), "nothing new: one LIST, no GET");
+        assert_model(&*r, &want).await?;
+        w2.close().await?;
+        Ok(())
+    }
+
+    /// A lake made again in the same place under a reader (every object gone, another catalog with fewer files) is read anew:
+    /// the reader's last file is not in the listing past its place, which says the log was replaced.
+    #[tokio::test]
+    async fn a_lake_made_again_under_a_reader_is_read_anew() -> anyhow::Result<()> {
+        let c = counted();
+        let store: Store = c.clone();
+        leader(&store, &[("a", "1")]).await?;
+        let w = writer(&store).await?;
+        for k in ["b", "c", "d", "e", "f", "g"] {
+            durable_now(&w, w.write(&puts(&[(k, "1")]), &[]).await?).await?;
+        }
+        w.close().await?;
+        let r = follow(&store).await?;
+        let all: Vec<Path> = store.list(None).map_ok(|m| m.location).try_collect().await?;
+        for at in &all {
+            store.delete(at).await?;
+        }
+        leader(&store, &[("x", "9")]).await?;
+        age(&r);
+        r.look().await?;
+        assert_model(&*r, &model(&[("x", "9")])).await?;
+        Ok(())
+    }
+
+    /// A lake with no snapshot begins from the store's own files, with the log after their mark laid over, and follows on.
+    #[tokio::test]
+    async fn a_lake_with_no_snapshot_begins_from_the_stores_files() -> anyhow::Result<()> {
+        let c = counted();
+        let store: Store = c.clone();
+        let w = writer(&store).await?;
+        durable_now(&w, w.write(&puts(&[("a", "1")]), &[]).await?).await?;
+        w.checkpoint().await?;
+        durable_now(&w, w.write(&puts(&[("b", "2")]), &[]).await?).await?;
+        let r = follow(&store).await?;
+        assert_model(&*r, &model(&[("a", "1"), ("b", "2")])).await?;
+        durable_now(&w, w.write(&puts(&[("c", "3")]), &[]).await?).await?;
+        r.look().await?;
+        assert_model(&*r, &model(&[("a", "1"), ("b", "2"), ("c", "3")])).await?;
+        w.close().await?;
+        Ok(())
+    }
+
+    /// A state that can't be read again is left as it is: a gap in the log and no manifest to read it from. What is held stays,
+    /// and the looks that follow wait without asking the bucket for anything.
+    #[tokio::test]
+    async fn a_state_that_cant_be_read_again_is_left_as_it_is() -> anyhow::Result<()> {
+        let c = counted();
+        let store: Store = c.clone();
+        let w = writer(&store).await?;
+        durable_now(&w, w.write(&puts(&[("a", "1")]), &[]).await?).await?;
+        w.checkpoint().await?;
+        let r = follow(&store).await?;
+        durable_now(&w, w.write(&puts(&[("b", "2")]), &[]).await?).await?;
+        durable_now(&w, w.write(&puts(&[("c", "3")]), &[]).await?).await?;
+        let last = r.at.read().unwrap().last;
+        let gone = log_ids(&store).await.into_iter().find(|&id| id > last).expect("a file after the reader's last");
+        store.delete(&slate::wal_path(gone)).await?;
+        hide(&c, "catalog/manifest/");
+        age(&r);
+        tokio::time::timeout(Duration::from_secs(30), r.look()).await??;
+        assert_model(&*r, &model(&[("a", "1")])).await?;
+        assert_eq!(r.at.read().unwrap().last, last, "the held state stays where it was");
+        let before = asked(&c);
+        r.look().await?;
+        assert_eq!((asked(&c).0 - before.0, asked(&c).1 - before.1), (0, 0), "the look waits: nothing asked");
+        c.hidden.lock().unwrap().clear();
+        w.close().await?;
+        Ok(())
+    }
+}
