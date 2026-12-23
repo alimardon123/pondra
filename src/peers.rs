@@ -6,7 +6,7 @@
 //! shell asks of this node about itself, which is no door's protocol either (step 13-10). Each needs the sign-in its route
 //! does (`Auth::needed`), and a node that is stopping or cut off still answers them (`node_state::still_taken`).
 use crate::log::decode_flush;
-use crate::server::{cluster_call, error_response, scope_of, signed_of, to_leader, E};
+use crate::server::{cluster_call, error_response, its_term, scope_of, signed_of, to_leader, E};
 use crate::statement::App;
 use crate::store::*;
 use axum::body::{Body, Bytes};
@@ -47,11 +47,12 @@ fn routes(app: &App) -> Router<App> {
         }))
         .route("/cluster/iceberg", post(|State(app): State<App>, Json(c): Json<Vec<crate::adopt::Commit>>| async move { Ok::<_, E>(Json(app.record_iceberg(c).await?)) }))
         .route("/cluster/pointer", post(|State(app): State<App>, Json(ps): Json<Vec<crate::adopt::Pointer>>| async move { Ok::<_, E>(Json(app.record_pointers(ps).await?)) })) // (an own table's pointer move, I9d: the nodes' alone; auth::needed gives it Admin)
-        .route_layer(middleware::from_fn_with_state(app.clone(), to_leader));
-    Router::new()
-        .merge(leader_only)
+        .route_layer(middleware::from_fn_with_state(app.clone(), to_leader))
         .route("/cluster/files", post(files))
         .route("/cluster/commit", post(commit))
+        .route_layer(middleware::from_fn_with_state(app.clone(), its_term));
+    Router::new()
+        .merge(leader_only)
         .route("/cluster/log", get(feed))
         .route("/cluster/kv", get(kv))
         .route("/cluster/records", post(records).layer(axum::extract::DefaultBodyLimit::max(1 << 20))) // (a joined page's own statements: 256 lines, a 1 MB body)
@@ -212,9 +213,11 @@ async fn commit(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 async fn stage(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(slice): Json<crate::spmd::Slice>) -> Result<Response, E> {
     let who = signed_of(who);
     let part = app.lake.node.drain.part(); // (a spread part: counted until its answer is sent, `Drain::part`)
-    let (shape, parts) = crate::spmd::stage(&app.lake, &slice, &who.scope).await?;
+    // (from before it runs: a share that fails, or whose coordinator goes, leaves nothing on this disk either)
     let done = slice.shuffle.is_none().then(|| crate::spill::Gone(slice.id.clone(), app.lake.node.clone()));
-    Ok(Body::from_stream(crate::spmd::reply(&shape, parts, (done, part))).into_response())
+    let (shape, parts) = crate::spmd::stage(&app.lake, &slice, &who.scope).await?;
+    let job = crate::spmd::answering(&app.lake, &slice);
+    Ok(Body::from_stream(crate::spmd::reply(&shape, parts, (done, part, job))).into_response())
 }
 
 /// A shuffle's job opened here, its part planned, none of its steps run: its coordinator's word as it plans its own part
@@ -258,9 +261,9 @@ async fn bucket(State(app): State<App>, Query(p): Query<BucketParams>) -> Result
         crate::spmd::forget(&app.lake, &p.id);
         return Ok(Body::empty().into_response());
     }
-    let buckets = crate::spmd::bucket(&app.lake, &p.id, p.exchange, p.to, p.part, p.wait).await?;
+    let (buckets, job) = crate::spmd::bucket(&app.lake, &p.id, p.exchange, p.to, p.part, p.wait).await?;
     let part = app.lake.node.drain.part(); // (taken once the take has its buckets, not across its wait: `Drain::part`)
-    Ok(Body::from_stream(crate::spmd::reply("", buckets, part)).into_response()) // (a piece at a time: a big bucket is on disk)
+    Ok(Body::from_stream(crate::spmd::reply("", buckets, (part, job))).into_response()) // (a piece at a time: a big bucket is on disk)
 }
 
 /// A join's build keys, merged over every member, for a probe step of a shuffle whose steps run at once (`spmd::told`).
