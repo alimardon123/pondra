@@ -1825,14 +1825,14 @@ mod partition {
     }
 
     /// An INET column's part is its address as the type shows it, never its bytes cast to text (which Arrow refuses).
-    #[tokio::test]
-    async fn an_inet_column_splits_by_its_address() {
+    #[test]
+    fn an_inet_column_splits_by_its_address() {
         use datafusion::arrow::datatypes::{Field as F, Schema};
         let field = crate::column_types::mark(F::new("ip", DataType::FixedSizeBinary(crate::column_types::inet::WIDTH as i32), true), &crate::column_types::INET);
         let text: ArrayRef = Arc::new(StringArray::from(vec![Some("10.0.0.1"), Some("2001:db8::1"), None, Some("10.0.0.1")]));
         let ip = crate::column_types::parsed(&text, &field).expect("a type with parse").unwrap();
         let b = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![ip]).unwrap();
-        let parts = split("ip", vec![b]).await.unwrap().into_iter().map(|(p, r)| (p, r[0].num_rows())).collect::<Vec<_>>();
+        let parts = split("ip", vec![b]).unwrap().into_iter().map(|(p, r)| (p, r[0].num_rows())).collect::<Vec<_>>();
         assert_eq!(parts, [("10.0.0.1".into(), 2), ("2001:db8::1".into(), 1), ("null".into(), 1)]);
     }
 }
