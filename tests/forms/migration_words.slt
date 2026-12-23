@@ -55,30 +55,30 @@ DROP TABLE mw_t
 # The functions the extensions give, and what the extension catalogue says of them
 query I
 SELECT length(gen_random_bytes(16))
------
+----
 16
 
 query I
 SELECT length(encode(gen_random_bytes(16), 'hex'))
------
+----
 32
 
 query T
 SELECT encode(hmac('data', 'key', 'sha256'), 'hex')
------
+----
 5031fe3d989c6d1537a013fa6e739da23463fdaec3b70137d828e36ace221bd0
 
 query I
 SELECT length(uuid_generate_v4()::text)
------
+----
 36
 
 query T
 SELECT extname || ' ' || extversion FROM pg_extension WHERE extname = 'plpgsql'
------
+----
 plpgsql 1.0
 
 query I
 SELECT count(*) FROM pg_available_extensions WHERE name = 'pgcrypto' AND installed_version IS NOT NULL
------
+----
 1
