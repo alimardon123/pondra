@@ -63,9 +63,9 @@ pub struct HeldInExec {
     whole: bool,
 }
 
-/// The bytes a batch's rows hold in a window: their own slices (a slice of a bigger batch counts its own rows), and the
-/// window's own columns for them.
-fn bytes(b: &RecordBatch, extra: usize) -> usize { b.columns().iter().map(crate::answer::column_size).sum::<usize>() + b.num_rows() * extra }
+/// The bytes a batch's rows hold in a window: their own (a slice of a bigger batch counts its own rows: `answer::size`),
+/// and the window's own columns for them.
+fn bytes(b: &RecordBatch, extra: usize) -> usize { crate::answer::size(b) + b.num_rows() * extra }
 
 /// Lets go of the bytes of the oldest batches whose rows have come out: `rows` rows of them, in order.
 fn release(h: &mut Held, mut rows: usize) {

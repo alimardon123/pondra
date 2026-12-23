@@ -535,7 +535,7 @@ impl Keeping {
         let cast = |(i, f): &(usize, FieldRef)| datafusion::arrow::compute::cast(b.column(*i), f.data_type()).ok();
         let Some(columns) = self.columns.iter().map(cast).collect::<Option<Vec<ArrayRef>>>() else { return false };
         // (its rows' own bytes: a batch is often a slice of a bigger one, whose whole buffers each slice would count again)
-        let bytes = columns.iter().map(crate::answer::column_size).sum();
+        let bytes = columns.iter().map(crate::answer::values_size).sum();
         {
             let mut s = self.hot.state.lock().unwrap();
             if s.writing + bytes > self.hot.max / Self::SHARE || !s.room(bytes, self.room) {
