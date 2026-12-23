@@ -57,7 +57,8 @@ async fn view(store: &Store, told: Option<kv::Listed>) -> Option<Seen> {
         let store = store.clone();
         Box::pin(async move {
             // (no commit after the mark: the seed is the mark's own file)
-            let at = async { if files.go_on(mark) { None } else { file_at(&store, mark).await } };
+            let go_on = files.go_on(mark);
+            let at = async { if go_on { None } else { file_at(&store, mark).await } };
             let (log, at) = tokio::join!(slate::log_after(store.clone(), files, mark), at);
             Ok::<_, Error>(log?.map(|log| slate::Log { seed: log.seed.or(at), ..log }))
         })

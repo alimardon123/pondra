@@ -629,7 +629,10 @@ pub async fn held(store: &Store, newest: Option<Newest>, node: Option<At<'_>>) -
         return Ok(Holder::Free(Some(Term::unnamed(n))));
     }
     // (its record, its mark, and whether it stepped down since it was listed: one round trip)
-    let of = |n: u64| async move { futures::join!(store.head(&mark_of(n)), stepped_down(store, n)) };
+    let of = |n: u64| async move {
+        let mark = mark_of(n);
+        futures::join!(store.head(&mark), stepped_down(store, n))
+    };
     let (t, mark) = futures::join!(record(store, &newest.at), futures::future::OptionFuture::from(newest.n.map(of)));
     let t = t?;
     let alive = match mark {
@@ -845,22 +848,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)] // (on paused time: a bucket 50 ms away, whose waits pass at once)
-    async fn the_holder_is_looked_up_in_two_round_trips_and_a_live_one_in_three() {
+    async fn the_holder_is_looked_up_in_two_round_trips_and_a_lake_left_in_one() {
         let trip = Duration::from_millis(50);
         let node = crate::node_state::NodeState::unhosted();
-        // (the listing, then the record and its mark side by side; a fresh mark, then whether its leader stepped down)
-        for (marked, trips) in [(false, 2u32), (true, 3)] {
+        // (the listing, then the record, its mark and whether its leader stepped down side by side; the listing alone shows a term that is over)
+        for (marked, over, trips) in [(false, false, 2u32), (true, false, 2), (true, true, 1)] {
             let store: Store = Arc::new(object_store::memory::InMemory::new());
             let term = Term { n: 7, addr: "10.0.0.1:9000".into(), lock: String::new(), bell: false };
             store.put(&Path::from(format!("cluster/term/{:020}", 7)), serde_json::to_vec(&term).unwrap().into()).await.unwrap();
             if marked {
                 mark_alive(&store, 7).await.unwrap();
             }
+            if over {
+                store.put(&Path::from(format!("cluster/left/{:020}", 7)), Vec::<u8>::new().into()).await.unwrap();
+            }
             let far: Store = Arc::new(object_store::throttle::ThrottledStore::new(store, object_store::throttle::ThrottleConfig { wait_get_per_call: trip, wait_list_per_call: trip, ..Default::default() }));
             let began = tokio::time::Instant::now();
             let found = holder(&far, Some(node.at("memory://t"))).await.unwrap();
-            assert_eq!(began.elapsed(), trip * trips, "marked {marked}: the holder took {:?}, {trips} round trips of {trip:?} wanted", began.elapsed());
-            match marked {
+            assert_eq!(began.elapsed(), trip * trips, "marked {marked}, over {over}: the holder took {:?}, {trips} round trips of {trip:?} wanted", began.elapsed());
+            match marked && !over {
                 true => assert!(matches!(found, Holder::Led(t) if t.n == 7)),
                 false => assert!(matches!(found, Holder::Free(Some(t)) if t.n == 7)),
             }

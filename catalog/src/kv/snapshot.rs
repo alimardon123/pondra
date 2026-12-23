@@ -98,7 +98,7 @@ async fn let_go(store: &Store, mut names: Vec<Name>) {
 /// The newest snapshot with the store's log after its mark laid over it: its names as they were listed, the newest of
 /// them, the records (`BTreeMap` by key), and the log (`after` of the log's files, listed beside the snapshots, and the newest's mark). None when
 /// one of them can't be had: the caller opens the store. Two round trips, three requests and one a log file since.
-pub(super) async fn read(store: &Store, files: impl Future<Output = Result<Files, Error>>, after: impl FnOnce(Files, u64) -> BoxFuture<'static, Result<Option<Log>, Error>>) -> Option<(Vec<Name>, Name, BTreeMap<Vec<u8>, Bytes>, Log)> {
+pub(super) async fn read(store: &Store, files: impl std::future::Future<Output = Result<Files, Error>>, after: impl FnOnce(Files, u64) -> BoxFuture<'static, Result<Option<Log>, Error>>) -> Option<(Vec<Name>, Name, BTreeMap<Vec<u8>, Bytes>, Log)> {
     let (names, files) = tokio::try_join!(listed(store), files).ok()?;
     let name = names.iter().copied().max()?;
     let (got, log) = tokio::join!(async { store.get(&name.path()).await?.bytes().await }, after(files, name.mark));
