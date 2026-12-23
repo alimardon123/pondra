@@ -84,7 +84,7 @@ Each names the check that holds it, or says it is judgment; the full rule is whe
 - The logo and colours come from `brand/` only (brand_check.py).
 - A design change is a new ADR, not an edit to an old one (judgment) -> `docs/AGENTS.md`.
 - A new SQL feature joins `tools/random_sql.py` and gets a deep-nesting test before it merges; its PR names both (judgment) -> `docs/agents/work-order.md`.
-- Main takes the redesign a step at a time, each through its own gate; parked `<lane>-wip/` work is redone, never landed; `release/0.80` takes only cheap fixes of a wrong answer, lost or exposed data, a crash or a hang (judgment) -> `docs/agents/work-order.md`.
+- Work parked before the redesign (`<lane>-wip/`) is redone on main's layout, never landed; no release is tagged but by the owner; `release/0.80` takes only cheap fixes of a wrong answer, lost or exposed data, a crash or a hang (judgment) -> `docs/agents/work-order.md`.
 
 ## How-tos
 
@@ -93,6 +93,7 @@ Each names the check that holds it, or says it is judgment; the full rule is whe
 - `docs/agents/ab-bench.md`: an A/B measure that can say "no query slower".
 - `docs/agents/worker-brief.md`: a brief a coding agent can do alone.
 - `docs/agents/review-a-diff.md`: reviewing another agent's change.
+- `docs/agents/raise-datafusion.md`: raising DataFusion or Arrow, which we take with changes of our own.
 
 ## Invariants
 

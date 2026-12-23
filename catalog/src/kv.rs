@@ -1,7 +1,7 @@
 //! The catalog's key-value store, behind one trait: the catalog (`store.rs`) keeps its keys here and names no
 //! other store. On a node it is SlateDB (`kv::slate`); on a page it is a log in the lake's own store (`kv::page`,
 //! designs/page-same-core.md). A leader also writes the whole of it now and then as one object, its snapshot, which a
-//! reader of one view opens from while nothing newer is there (`kv::snapshot`).
+//! reader of one view opens from, with the changes the log made after it laid over (`kv::snapshot`).
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use std::collections::BTreeMap;
@@ -30,13 +30,42 @@ pub(crate) const STORES: &[Backend] = &[
 
 /// A catalog store: how a lake's leader opens it (it takes writes and fences any writer before it), how a follower or a
 /// reader opens it (it reads the bucket, `poll` apart at most), and the words its fenced writer's error says (an older
-/// node's answer carries no others: `says_fenced`).
+/// node's answer carries no others: `says_fenced`). `view`: its catalog as it stands, for a writer to go on from (`View`).
 #[derive(Clone, Copy)]
 pub(crate) struct Backend {
     pub name: &'static str,
     pub writer: fn(crate::store::Store, String, Option<std::path::PathBuf>, bool, Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
     pub reader: fn(crate::store::Store, bool, Option<std::path::PathBuf>, std::time::Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
+    pub view: fn(crate::store::Store) -> BoxFuture<'static, Option<View>>,
     pub fenced: &'static str,
+}
+
+/// The catalog as a reader finds it, in a few requests, which a writer that takes the lake may go on from without opening
+/// the store (`view`, `proven`, `leader`; a node's is `slate::log_writer`, ADR-094). A page has none.
+pub type View = Box<dyn Viewed>;
+
+/// What a `View` is to whoever leads: where it ends, and the catalog's store opened over it.
+pub trait Viewed: Send {
+    /// The number of the log's last file in it.
+    fn last(&self) -> u64;
+    /// The store as a leader opens it, over this view of it.
+    fn open(self: Box<Self>, store: crate::store::Store, lake: String, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>;
+}
+
+/// The catalog as it stands in `store`. None where that can't be had: whoever leads opens the store whole then.
+pub async fn view(store: &crate::store::Store) -> Option<View> { (backend(DEFAULT).ok()?.view)(store.clone()).await }
+
+/// The view a new leader may go on from without opening the store (ADR-094, point 2): one that ends at `left`, where the
+/// leader before said its log ends, so no write of that term or of one before can come after it (`terms::log_left_at`, read
+/// once our claim is in). A view read before that leader's last commit landed is read again, now that we lead. None: the
+/// leader before didn't say (it was killed, or is of an older release), so it may still write, and the store is opened
+/// whole, which shuts it out.
+pub async fn proven(seen: Option<View>, left: Option<u64>, store: &crate::store::Store) -> Option<View> {
+    let (seen, left) = (seen?, left?);
+    if seen.last() == left {
+        return Some(seen);
+    }
+    view(store).await.filter(|v| v.last() == left)
 }
 
 /// The store a lake's catalog is kept in: the first `STORES` names ("slatedb" on a node, "log" on a page).
@@ -49,6 +78,14 @@ fn backend(name: &str) -> Result<Backend, Error> {
 /// The catalog's store as its leader opens it.
 pub(crate) async fn writer(store: crate::store::Store, lake: &str, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<dyn Kv>, Error> {
     (backend(DEFAULT)?.writer)(store, lake.to_string(), cache_dir, local, node).await
+}
+
+/// The catalog's store as a leader opens it: over the view it proved, where it has one, or whole (`writer`).
+pub(crate) async fn leader(view: Option<View>, store: crate::store::Store, lake: &str, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<dyn Kv>, Error> {
+    match view {
+        Some(view) => view.open(store, lake.to_string(), cache_dir, local, node).await,
+        None => writer(store, lake, cache_dir, local, node).await,
+    }
 }
 
 /// The catalog's store as a follower or a reader opens it.
@@ -92,6 +129,12 @@ pub trait Kv: crate::ledger::Charged {
     /// Writes what the memtable holds into the bucket. (A store whose every write is in the bucket once it returns, as a
     /// page's log is, folds what it has logged when that is due, or does nothing.)
     async fn checkpoint(&self) -> Result<(), Error>;
+    /// What was written goes to the bucket now, not at the store's own pace: something waits for it there (a commit no follower's
+    /// copy acknowledges, `Lake::commits`; `Catalog::wait_durable`). A store whose every write is there once it returns has nothing to do.
+    fn hurry(&self) {}
+    /// The files of a writer's log since its last `checkpoint`, whoever's: what the next to open it replays, one by one (0: a
+    /// store whose log no one replays so).
+    fn unfolded(&self) -> u64 { 0 }
     /// A one-off writer's catalog should be tidied (`compact`) before it lets go: SlateDB's once half the level-0 files a
     /// flush waits at are there (`App::tidy_one_off`). A store without levels never is.
     fn crowded(&self) -> bool { false }
@@ -108,6 +151,9 @@ pub trait Kv: crate::ledger::Charged {
     /// None: a store without (a page's catalog is its log, read whole already).
     async fn snapshot(&self, _c: u64, _term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> { Ok(None) }
     async fn close(&self) -> Result<(), Error>;
+    /// A writer: the number of the last file it wrote to its log. Once `close` has returned well, nothing of it comes
+    /// after that file (`terms::step_down` tells the next leader so). None: a store without a log of numbered files.
+    fn log_end(&self) -> Option<u64> { None }
     /// A writer: the number of the newest form of the store it left in the bucket (SlateDB's newest manifest, its own
     /// or its compactor's), which only grows. The leader's stream tells it to its followers (`Frame::Published`), so their
     /// readers ask the bucket only when it moved (`heard`). None: a store with nothing to tell.

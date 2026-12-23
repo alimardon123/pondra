@@ -2405,7 +2405,7 @@ def memory():
     minute to the fourth); jemalloc, the program's allocator on Linux (`main.rs`), gives it back and
     levels off at 120–130 MB by the third, and mimalloc fails the memory check. Its own memory is
     RssAnon less what its bounded caches hold (`pondra_hot_bytes`, `pondra_cache_bytes`). And jemalloc
-    keeps its pages off huge pages (`thp:never`, invariant 383), read from its own options at exit.
+    keeps its pages off huge pages (`thp:never`, invariant 383) and an arena a core, read from its own options at exit.
     The threads are counted by runtime: its tiering rounds run on the queries' runtime (`Tasks::aside`),
     so that one is made here too, though no query runs, and each keeps to the cap."""
     SECS_RUN = 240  # how long the producers run; the node's memory is sampled every 10 s meanwhile
@@ -2478,6 +2478,8 @@ def memory():
     if os.uname().sysname == "Linux" and os.confstr("CS_GNU_LIBC_VERSION"):  # (jemalloc's, built in: `.cargo/config.toml`)
         said = subprocess.run([BIN, "--version"], env={**os.environ, "_RJEM_MALLOC_CONF": "stats_print:true"}, capture_output=True, text=True, timeout=60)
         checks['jemalloc keeps its pages off huge pages (opt.thp "never"), whatever the system does'] = 'opt.thp: "never"' in said.stdout + said.stderr
+        arenas = re.search(r"opt\.narenas: (\d+)", said.stdout + said.stderr)
+        checks[f"jemalloc keeps an arena a core ({cores})"] = bool(arenas) and int(arenas[1]) == cores
     for name, good in checks.items():
         print(f"memory: {name}: {'OK' if good else 'FAIL'}")
     print(f"memory: {commits} commits ({rate:.0f} a second), {most} threads at most ({allowed} allowed) and {most_queries} of the queries' runtime ({pool} allowed), own memory {early:.0f} MB early, {late:.0f} MB in the last minute; samples {[round(m) for _, (m, _) in samples]}")
@@ -11087,7 +11089,8 @@ def hot_under_line():
     for statement in ["CREATE TABLE hl (a BIGINT, b BIGINT, c BIGINT, d BIGINT)"] + [
             f"INSERT INTO hl SELECT value + {i * 1000000}, value * 2, value % 1000, value + 7 FROM generate_series(1, 1000000)" for i in range(HOT_LINE_FILES)] + [
             "CREATE TABLE hw (a BIGINT, b BIGINT, c BIGINT, d BIGINT)"] + [  # (the second check's: made here too, before any node starts)
-            "INSERT INTO hw SELECT value, value * 2, value % 1000, value + 7 FROM generate_series(1, 1000000)" for _ in range(HOT_HELD_FILES)]:
+            # (numbers of a range past four bytes in every batch, so each is held at its own eight: `src/narrow.rs`)
+            f"INSERT INTO hw SELECT {', '.join(f'(value + {k}) * 7919000003 % 10000000019' for k in range(4))} FROM generate_series(1, 1000000)" for _ in range(HOT_HELD_FILES)]:
         subprocess.run([BIN, "sql", "--dir", lake, statement], check=True, capture_output=True, timeout=900)  # (a bulk INSERT is a file of its own)
     env = {"PONDRA_HOT_GB": "2", "PONDRA_MEMORY_MAX_GB": "1"}
     node = Node(lake, A.port, env=env).start()
@@ -11343,9 +11346,9 @@ def hot():
         clean_up()
     # A lake in memory holds every file hot once its first query's loads settle (`hot.rs`): its files are in memory
     # already, so its cache takes the query memory's room, and a file loads on its first read. Under a query memory of
-    # 0.333 GB (a quarter of it, 89 MB, held five of nine files and left the rest in Parquet), its 10M rows (160 MB of the
-    # two columns a GROUP BY reads) are held whole once the first query's background loads are done; the first query
-    # itself reads Parquet, as before.
+    # 0.333 GB (a quarter of it, 89 MB, held five of nine files and left the rest in Parquet), its 10M rows (the two columns a
+    # GROUP BY reads, 160 MB at their types' width and 60 MB as they are held, in two bytes and in four: `src/narrow.rs`) are
+    # held whole once the first query's background loads are done; the first query itself reads Parquet, as before.
     mem = Node(":memory:", A.port, env={"PONDRA_MEMORY_GB": "0.333"}).start()
     try:
         mq = lambda s: call(A.port, "POST", "/sql", s.encode(), headers={"x-pondra-session": "hot-memory-lake-01"})
@@ -11359,8 +11362,8 @@ def hot():
         seen["a lake in memory, the plan once its first query's loads settle"] = [l.strip()[:160] for l in nxt.splitlines() if "DataSourceExec" in l]
         checks["a lake in memory holds every file hot once its first query's loads settle (no Parquet scan in the next plan, 10M rows held)"] = \
             "file_groups" not in nxt and "partition_sizes=" in nxt and len(answer) == 1000 and all(r["n"] == 10000 for r in answer)
-        checks["a lake in memory's cache holds its files whole (the hot gauge: 160 MB of the two columns)"] = \
-            160_000_000 <= (metrics_of(A.port).get("pondra_hot_bytes", 0) or 0) <= 170_000_000
+        seen["a lake in memory's cache"] = mem_held = metrics_of(A.port).get("pondra_hot_bytes", 0) or 0
+        checks["a lake in memory's cache holds its files whole (the hot gauge: the two columns' 160 MB held narrow, in 60)"] = 60_000_000 <= mem_held <= 66_000_000
     finally:
         mem.kill()
     # Under a memory line, the decoded columns are let go before a query is stopped (`oom.rs`): see hot_under_line.

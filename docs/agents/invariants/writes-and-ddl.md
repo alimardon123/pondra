@@ -349,9 +349,23 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and the order its values were put in the columns by (`change::Asked`), so the leader works out what its node would have.
    `cargo test --lib two_changes_of_one_row_at_once`, `a_change_sent_to_its_leader_is_its_sessions`.
 552. **Rows made for one table go into no other that took its name** (`Src::for_table`, `Src::takes`): every autocommitted write says
-   its table's `marks`, and runs again when the sequencer has another there. `cargo test --lib a_changes_rows_go_into`.
+   whose rows it made, and runs again when the sequencer has another there. `TableMeta::whose` is the table's `marks` and the
+   commit it took its name in (`held`): swapped away and back while a change read, it is the same table, and the rows may be the
+   other's. A transaction's rows as well (`txn::Read`). `cargo test --lib rows_go_into_no_table_that_took_its_name`.
 553. **Rows say every check they passed, and a check that says it holds, holds** (`TableMeta::against`, `Part::held`,
    `write::Checked`, `constraints::held_from_now`): EXPECT's and links' ids, and one number for the CHECKs and NOT NULLs. The leader
    refuses rows that passed others (40001). A check is put in the entry first, and the rows there are counted once the flushes before
    it are in; it comes off where they break it or the ALTER is stopped (`constraints::kept_while`).
    `cargo test --lib a_part_checked_before_a_check`, `a_check_added_beside_a_load`, `a_check_whose_alter_is_stopped`.
+561. **A keyed write's keys are looked up again when rows came in after they were** (`log::Looked`, `Src::keys`, `Ack::met`,
+   `log::met`, `txn::insert_as`, `txn::Tried::Met`): an autocommitted INSERT, UPDATE or MERGE says the commit its keys were looked
+   up as of; the leader refuses its rows, unwritten, when a row of the table came after that commit (one under a key lock meets only
+   the rows of an INSERT over `LOCK_MAX`, which takes none: a COMMIT and a change the leader carries out wait for it at the gate). So two writes of one new key are refused (23505) whichever comes first, and
+   a big INSERT over `LOCK_MAX` that meets one is sent again, `alone` (`Looked::alone`):
+   its leader looks the keys up again and lands the rows itself (`constraints::landed_alone`), under `Sequencer::alone`'s hold, which
+   ordinary appends of the table wait for and a DDL's hold or a pause sends back. That takes no lake lock, which a tiering pass
+   that is behind holds through its folds, so no try after the first waits for it. Met more than four times, the statement goes to its leader (`locks::Wide`).
+   The mark of its producer stays where it was.
+   `cargo test --lib two_writes_of_one_new_key_one_is_refused`, `a_keyed_write_met_by_rows_after_its_look_is_not_written`,
+   `a_locked_keyed_write_is_met_only_by_an_unlocked_row`, `a_big_insert_beside_others_never_waits_for_the_lakes_lock`,
+   `a_write_landed_alone`, `a_flush_landed_alone_passes_its_hold_and_waits_for_a_pause`.

@@ -186,7 +186,7 @@ def suite(name, files, answers, times, loads):
                  f"A1 vs A2: {len(noise)} of {len(both)} over 5%"))
 if "tpcds" in suites:
     suite("TPC-DS", ["tpcds-a1.json", "tpcds-b.json", "tpcds-a2.json"],
-          lambda r: {q: v["verdict"] in ("same", "same rows") for q, v in r["each"].items()},
+          lambda r: {q: v["verdict"] in ("same", "tie", "rounding", "postgres") for q, v in r["each"].items()},
           lambda r: {q: v["pondra_s"] for q, v in r["each"].items() if "pondra_s" in v},
           lambda r: r["load_s"])
 if "clickbench" in suites:

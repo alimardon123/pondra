@@ -1963,8 +1963,11 @@ fn slots(lake: &Lake) -> std::sync::Arc<tokio::sync::Semaphore> {
 /// A background view run, stopped as a statement is once it has run `PONDRA_VIEW_RUN_SECS` (3600; 0: none): its future
 /// dropped, its stop flag set (`audit::stoppable`), so a MATCH_RECOGNIZE search still running ends too; 57014. A panic in it
 /// is its error (`spawns::erring`): the view shows why it stands still, and a CREATE or a REFRESH says it instead of waiting.
-pub(crate) async fn bounded<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    bounded_by(crate::env::secs("PONDRA_VIEW_RUN_SECS"), f).await
+/// The run goes on the heap here: it is a future of 100s of KB, and its time, its row in the run log and its task each held
+/// it twice, so starting one took more than a page's 1 MB stack (`memory access out of bounds`, 12-23).
+pub(crate) fn bounded<T>(f: impl std::future::Future<Output = Result<T>>) -> impl std::future::Future<Output = Result<T>> {
+    let f = Box::pin(f);
+    async move { bounded_by(crate::env::secs("PONDRA_VIEW_RUN_SECS"), f).await }
 }
 
 async fn bounded_by<T>(most: std::time::Duration, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -2409,7 +2412,7 @@ async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, job: &str, e: &Emi
     };
     let rows = crate::engine::sql(&session_for(lake, &sql, "", None, &crate::auth::Principal::node().scope).await?, &sql).await?.collect().await?;
     let n = rows.iter().map(RecordBatch::num_rows).sum();
-    append(lake, log, &final_table, crate::log::Src { producer, seq: upto as u64, prev: Some(done), door: false, for_table: None, by: None }, rows).await?;
+    append(lake, log, &final_table, crate::log::Src { producer, seq: upto as u64, prev: Some(done), door: false, for_table: None, by: None, keys: None }, rows).await?;
     Ok(n)
 }
 
@@ -2456,7 +2459,7 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
     let with = sessionized(&v.sql)?;
     let out = crate::engine::sql(&crate::query::over_ctx(lake, &v.source, extended(&src, &s.time)?, closed, &with, &crate::auth::Principal::node().scope).await?, &with).await?.collect().await?;
     let n = out.iter().map(RecordBatch::num_rows).sum();
-    append(lake, log, view, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None, by: None }, out).await?;
+    append(lake, log, view, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None, by: None, keys: None }, out).await?;
     // Read from a gap before the earliest open session: a row that comes later, behind the
     // watermark, still belongs to a session that ends after it (its own, or an open one it reaches
     // back to), as Flink's rule has it. From the open session's start, a new key's such row was
@@ -3342,15 +3345,15 @@ async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto
     for (t, rows) in also {
         // (once each, as the filling is: its counts, and each whole-table rule's partial row)
         let part = if t == EXPECTED { "expect".to_string() } else { t.clone() };
-        log.append(t, crate::log::Src { producer: format!("{producer}:{part}"), seq: 1, prev: None, door: false, for_table: None, by: None }, rows).await?;
+        log.append(t, crate::log::Src { producer: format!("{producer}:{part}"), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, rows).await?;
     }
     if let Some(rejected) = rejected.filter(|r| r.num_rows() > 0) {
         if let Some(with_id) = crate::rejects::takes(lake).await? {
-            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None, door: false, for_table: None, by: None }, crate::rejects::as_taken(rejected, with_id)?).await?;
+            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, crate::rejects::as_taken(rejected, with_id)?).await?;
         }
     }
     let rows = out.num_rows() as u64;
-    log.append(name.to_string(), crate::log::Src { producer, seq: 1, prev: None, door: false, for_table: None, by: None }, out).await?;
+    log.append(name.to_string(), crate::log::Src { producer, seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, out).await?;
     Ok(Filling::Done(Filled { rows, ..Default::default() }))
 }
 
@@ -3420,11 +3423,11 @@ impl Streamed {
                 true => ("expect".to_string(), all),
                 false => (t.clone(), crate::rules::whole::combined(&all)?),
             };
-            log.append(t, crate::log::Src { producer: format!("{producer}:{part}"), seq: 1, prev: None, door: false, for_table: None, by: None }, all).await?;
+            log.append(t, crate::log::Src { producer: format!("{producer}:{part}"), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, all).await?;
         }
         if let (Some(first), Some(with_id)) = (rejected.first(), crate::rejects::takes(lake).await?) {
             let all = datafusion::arrow::compute::concat_batches(&first.schema(), &rejected)?;
-            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None, door: false, for_table: None, by: None }, crate::rejects::as_taken(all, with_id)?).await?;
+            log.append(crate::rejects::TABLE.into(), crate::log::Src { producer: format!("{producer}:rejects"), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, crate::rejects::as_taken(all, with_id)?).await?;
         }
         let job = v.fill.as_ref().map_or_else(|| name.clone(), |f| format!("fill-{}", f.id));
         let filled = Filled { rows: files.iter().map(|f| f.rows).sum(), files: files.len(), bytes: files.iter().map(|f| f.bytes).sum() };
@@ -3925,7 +3928,7 @@ async fn join(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, j: &Join
     let s = meta.schema()?;
     let out = out.iter().map(|b| crate::query::cast_as(b, &s)).collect::<Result<Vec<_>>>()?;
     let n = out.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
-    let ack = append(lake, log, view, crate::log::Src { producer, seq: now, prev: Some(done), door: false, for_table: None, by: None }, out).await?;
+    let ack = append(lake, log, view, crate::log::Src { producer, seq: now, prev: Some(done), door: false, for_table: None, by: None, keys: None }, out).await?;
     Ok(crate::runs::Did::of(&ack, n))
 }
 
@@ -4450,6 +4453,19 @@ mod tests {
         let query = |who: Principal| code_for_caller(&who.scope, || "SELECT id FROM t WHERE region = 'EU'".to_string());
         assert_eq!(query(reader), None);
         assert_eq!(query(Principal::of(Role::Admin)).as_deref(), Some("SELECT id FROM t WHERE region = 'EU'"));
+    }
+
+    /// What wraps a view's run (its time, its row, its task) holds a pointer to it, not the run: starting one takes little stack.
+    #[test]
+    fn a_views_run_is_held_on_the_heap() {
+        let run = async {
+            let held = std::hint::black_box([0u8; 100_000]);
+            tokio::task::yield_now().await;
+            Ok(held.len())
+        };
+        assert!(std::mem::size_of_val(&run) > 100_000);
+        let bounded = bounded(run);
+        assert!(std::mem::size_of_val(&bounded) < 4096, "{} bytes", std::mem::size_of_val(&bounded));
     }
 
     #[tokio::test]

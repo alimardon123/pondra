@@ -4,11 +4,12 @@
 //!
 //! A leader writes one only when nothing is in flight (`Catalog::snapshot`): at its clean stop, and a minute at most after
 //! the last while its catalog changes. Its name says its commit, its leader's term, and where the store's log ended when it
-//! was taken (`Name`). A reader trusts it only when the bucket shows nothing newer: its term is the latest, and the store's
-//! log holds nothing after its mark (SlateDB's WAL, where every commit, and every writer's open, adds a file). Whoever
-//! wrote after it, whatever their release, the reader sees it there and opens the store as before. Nothing in it is new:
-//! it is the store's own records, as a read of the whole store gives them at that commit.
+//! was taken (`Name`). A reader lays over it what the store's log changed after that mark (SlateDB's WAL, where every commit,
+//! and every writer's open, adds a file: `slate::log_after`). The log alone says what came after, so no term is checked.
+//! A gap in the log, or too much of it, sends the reader to open the store as before. Nothing in it is new: it is the
+//! store's own records, as a read of the whole store gives them at that commit.
 
+use super::slate::Log;
 use super::{Error, Kv, Written};
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -30,13 +31,17 @@ const MAGIC: &[u8] = b"pondra catalog snapshot 1\n";
 /// it saw.
 const KEPT: usize = 2;
 
-/// A snapshot's name: its commit, its leader's term, and the store's log's last file when it was taken (its mark). The
-/// newest is the greatest.
+/// The store's log's changes after a snapshot's mark, in order: each key with its new value, or None when it was taken out.
+pub type Changes = Vec<(Bytes, Option<Bytes>)>;
+
+/// A snapshot's name: the store's log's last file when it was taken (its mark), its commit, and its leader's term. The
+/// newest is the greatest: by mark first, since the log's order is what the changes after it are laid by, then commit, then
+/// term.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Name {
+    pub mark: u64,
     pub c: u64,
     pub term: u64,
-    pub mark: u64,
 }
 
 impl Name {
@@ -55,37 +60,64 @@ async fn listed(store: &Store) -> Result<Vec<Name>, Error> {
     Ok(metas.iter().filter_map(|m| Name::parse(&m.location)).collect())
 }
 
-/// Writes `all` (a read of the whole store at `name`'s commit) as `name`, then lets go of all but the newest `KEPT`.
-pub(crate) async fn write(store: &Store, name: Name, all: &BTreeMap<String, Bytes>) -> Result<(), Error> {
-    store.put(&name.path(), encode(all).map_err(|e| Error::new(false, e))?.into()).await.map_err(|e| Error::new(false, e))?;
-    let mut names = listed(store).await?;
+/// Writes `all` (a read of the whole store at `name`'s commit) as `name`, and lets go of all but the newest `KEPT`. `known`:
+/// the snapshots there, when the writer knows them (a one-off writer listed them as it began, `log_writer`): the old ones go
+/// beside the write, in one round trip. None: they are listed after it.
+pub(crate) async fn write<K: AsRef<[u8]>>(store: &Store, name: Name, all: &BTreeMap<K, Bytes>, known: Option<Vec<Name>>) -> Result<(), Error> {
+    let (path, body) = (name.path(), encode(all).map_err(|e| Error::new(false, e))?);
+    let put = async { store.put(&path, body.into()).await.map(drop).map_err(|e| Error::new(false, e)) };
+    match known {
+        Some(mut names) => {
+            names.push(name);
+            tokio::join!(put, let_go(store, names)).0
+        }
+        None => {
+            put.await?;
+            let_go(store, listed(store).await?).await;
+            Ok(())
+        }
+    }
+}
+
+/// Deletes all of `names` but the newest `KEPT`.
+async fn let_go(store: &Store, mut names: Vec<Name>) {
     names.sort_unstable();
     let old: Vec<object_store::Result<Path>> = names[..names.len().saturating_sub(KEPT)].iter().map(|n| Ok(n.path())).collect();
     // (one that won't go stays for the next: a reader never trusts an old one)
     let _ = store.delete_stream(futures::stream::iter(old).boxed()).collect::<Vec<_>>().await;
-    Ok(())
 }
 
-/// The catalog as the newest snapshot holds it, if the bucket shows nothing newer: its term is the latest (`latest`, the
-/// lake's newest term's number) and nothing was written to the store's log after its mark (`written_after`). None
-/// otherwise, or when anything about it fails: the caller opens the store. About four requests, two after two.
-pub async fn opened(store: &Store, latest: BoxFuture<'_, Option<u64>>, written_after: impl FnOnce(u64) -> BoxFuture<'static, Result<bool, Error>>) -> Option<Arc<dyn Kv>> {
-    let (names, latest) = tokio::join!(listed(store), latest);
-    let name = names.ok()?.into_iter().max()?;
-    if latest != Some(name.term) {
-        return None;
+/// The newest snapshot with the store's log after its mark laid over it: its names as they were listed, the newest of
+/// them, the records (`BTreeMap` by key), and the log (`log_after` of the newest's mark; None when it can't be had, or the
+/// snapshot can't be read). None otherwise: the caller opens the store. Three requests, or one more a log file.
+pub(super) async fn read(store: &Store, log_after: impl FnOnce(u64) -> BoxFuture<'static, Result<Option<Log>, Error>>) -> Option<(Vec<Name>, Name, BTreeMap<Vec<u8>, Bytes>, Log)> {
+    let names = listed(store).await.ok()?;
+    let name = names.iter().copied().max()?;
+    let (got, log) = tokio::join!(async { store.get(&name.path()).await?.bytes().await }, log_after(name.mark));
+    let mut all = decode(&got.ok()?)?;
+    let log = log.ok()??;
+    for (k, v) in &log.changes {
+        // (a key is text, as `decode` checks each one of the snapshot's)
+        std::str::from_utf8(k).ok()?;
+        match v {
+            Some(v) => all.insert(k.to_vec(), v.clone()),
+            None => all.remove(&k[..]),
+        };
     }
-    let (got, after) = tokio::join!(async { store.get(&name.path()).await?.bytes().await }, written_after(name.mark));
-    if after.unwrap_or(true) {
-        return None;
-    }
-    Some(Arc::new(Snapshot::new(decode(&got.ok()?)?)))
+    Some((names, name, all, log))
 }
 
-fn encode(all: &BTreeMap<String, Bytes>) -> std::io::Result<Vec<u8>> {
-    let mut body = Vec::with_capacity(all.iter().map(|(k, v)| 8 + k.len() + v.len()).sum());
+/// The catalog as the newest snapshot holds it, with the store's log after its mark laid over it (`read`); None when
+/// `read` has none, and the caller opens the store.
+pub async fn opened(store: &Store, log_after: impl FnOnce(u64) -> BoxFuture<'static, Result<Option<Log>, Error>>) -> Option<Arc<dyn Kv>> {
+    let (_, _, all, _) = read(store, log_after).await?;
+    Some(Arc::new(Snapshot::new(all)))
+}
+
+fn encode<K: AsRef<[u8]>>(all: &BTreeMap<K, Bytes>) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(all.iter().map(|(k, v)| 8 + k.as_ref().len() + v.len()).sum());
     for (k, v) in all {
-        for piece in [k.as_bytes(), &v[..]] {
+        for piece in [k.as_ref(), &v[..]] {
             body.extend((piece.len() as u32).to_le_bytes());
             body.extend(piece);
         }
@@ -128,16 +160,20 @@ impl Snapshot {
 // (keys went in as text: `decode` checked each)
 fn text(k: &[u8]) -> String { String::from_utf8_lossy(k).into_owned() }
 
+/// The keys in `range` of `all`, in order, with their values, as `Kv::scan` gives them: a snapshot's, and a one-off
+/// writer's state, which is read the same way (`log_writer`).
+pub(super) fn scan_in(all: &BTreeMap<Vec<u8>, Bytes>, range: std::ops::Range<Vec<u8>>) -> BTreeMap<String, Bytes> {
+    if range.start >= range.end {
+        return BTreeMap::new();
+    }
+    all.range(range).map(|(k, v)| (text(k), v.clone())).collect()
+}
+
 #[async_trait::async_trait]
 impl Kv for Snapshot {
     async fn get(&self, key: &str, _remote: bool) -> Result<Option<Bytes>, Error> { Ok(self.all.get(key.as_bytes()).cloned()) }
 
-    async fn scan(&self, range: std::ops::Range<Vec<u8>>, _remote: bool) -> Result<BTreeMap<String, Bytes>, Error> {
-        if range.start >= range.end {
-            return Ok(BTreeMap::new());
-        }
-        Ok(self.all.range(range).map(|(k, v)| (text(k), v.clone())).collect())
-    }
+    async fn scan(&self, range: std::ops::Range<Vec<u8>>, _remote: bool) -> Result<BTreeMap<String, Bytes>, Error> { Ok(scan_in(&self.all, range)) }
 
     fn is_writer(&self) -> bool { false }
 
@@ -156,8 +192,8 @@ impl crate::ledger::Charged for Snapshot {
 mod tests {
     use super::*;
 
-    /// A snapshot reads back as written, its name with it; the newest is the greatest; a snapshot of another layout, or
-    /// cut short, reads as none.
+    /// A snapshot reads back as written, its name with it; the newest is the greatest, by its mark first, then its commit,
+    /// then its term; a snapshot of another layout, or cut short, reads as none.
     #[test]
     fn a_snapshot_reads_back_as_written() {
         let all: BTreeMap<String, Bytes> = [("", ""), ("c", "12"), ("t/a", "{}"), ("d/00000000000000000003", "\u{1}\u{2}"), ("z\u{e9}", "")].into_iter().map(|(k, v)| (k.to_string(), Bytes::from(v))).collect();
@@ -165,10 +201,12 @@ mod tests {
         let back = Snapshot::new(decode(&bytes).unwrap());
         assert_eq!(back.all.iter().map(|(k, v)| (text(k), v.clone())).collect::<BTreeMap<_, _>>(), all);
         assert!(decode(&bytes[..bytes.len() - 3]).is_none() && decode(&bytes[1..]).is_none(), "cut short, or of another layout");
-        let name = Name { c: 12, term: 3, mark: 40 };
+        let name = Name { mark: 40, c: 12, term: 3 };
         assert_eq!(Name::parse(&name.path()), Some(name));
         assert!(Name::parse(&Path::from(format!("{DIR}/12-3"))).is_none() && Name::parse(&Path::from(format!("{DIR}/12-3-4-5"))).is_none());
-        assert!(Name { c: 12, term: 4, mark: 1 } > name && Name { c: 13, term: 1, mark: 1 } > Name { c: 12, term: 4, mark: 50 });
+        assert!(Name { mark: 41, c: 11, term: 9 } > name, "a later mark is newer, whatever its commit");
+        assert!(Name { mark: 39, c: 13, term: 1 } < name, "an earlier mark is older, whatever its commit");
+        assert!(Name { mark: 40, c: 12, term: 4 } > name, "the same mark and commit: the term decides");
     }
 
     /// A scan reads what the range holds, as the store would: from its start, up to and not including its end.

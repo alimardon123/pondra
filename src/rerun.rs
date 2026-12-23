@@ -3196,7 +3196,7 @@ pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str,
     let progress_only = pending.is_empty();
     if progress_only {
         // (nothing came out different: only its progress moves, both parts' together)
-        let empty = |table: String, s: SchemaRef| crate::log::Append { table, src: crate::log::Src { producer: String::new(), seq: 0, prev: None, door: false, for_table: None, by: None }, batch: RecordBatch::new_empty(s), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+        let empty = |table: String, s: SchemaRef| crate::log::Append { table, src: crate::log::Src { producer: String::new(), seq: 0, prev: None, door: false, for_table: None, by: None, keys: None }, batch: RecordBatch::new_empty(s), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
         let s = meta.schema()?;
         pending = vec![empty(view.to_string(), s.clone()), empty(crate::sys::deleted(view), s)];
     }
@@ -3204,7 +3204,7 @@ pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str,
     // the race (another leader's, or a retry) is refused whole.
     for a in &mut pending {
         let name = if a.table == view { producer.clone() } else { format!("{producer}:deleted") };
-        a.src = crate::log::Src { producer: name, seq: now, prev: Some(done.unwrap_or(0)), door: false, for_table: None, by: None };
+        a.src = crate::log::Src { producer: name, seq: now, prev: Some(done.unwrap_or(0)), door: false, for_table: None, by: None, keys: None };
     }
     match waiting(waited, crate::change::submit_with(lake, seq, &pending, &crate::change::With { puts: marks, ..Default::default() })).await? {
         crate::log::Outcome::Acks(acks) => {

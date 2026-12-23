@@ -892,9 +892,10 @@ pub struct TableMeta {
     pub tiered: u64, // every segment <= `tiered` is already inside `files` (or sealed)
     #[serde(default)]
     pub garbage: Vec<(String, u64)>, // replaced files + when; deleted after the retention period
-    /// The commit that last put rows into its files (tiered from the log, or a file commit): with
-    /// its purges, what tells a version that changed its rows from one that only rewrote its files
-    /// (`iceberg::publish`: a `replace`, which writers' conflict checks pass over).
+    /// The commit that last put rows into its files (tiered from the log, or a file commit), or one after it: it moves on with
+    /// each, never back, so its files hold no row of a commit past it (a fold lands older rows beside a newer file commit's:
+    /// `tier::Fold::land`). With its purges, what tells a version that changed its rows from one that only rewrote its files
+    /// (`stamps::stamp`; `iceberg::publish`: a `replace`, which writers' conflict checks pass over).
     #[serde(default)]
     pub rows_at: u64,
     /// An upsert table whose older versions are positions (`tier::shadow`): each round since it
@@ -1049,6 +1050,10 @@ pub struct TableMeta {
     /// which a CREATE OR REPLACE keeps where these start over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marks: Option<String>,
+    /// The commit (the catalog's `c`) that gave it the name it has, where it took it (`name_since`): `stamps::stamp` writes it,
+    /// and `whose` tells by it a table from itself before two swaps. 0: made with its name, or not stamped since it took it.
+    #[serde(default, skip_serializing_if = "is_zero_c")]
+    pub held: u64,
     /// The job of the `CREATE TABLE … AS SELECT` that made it: a definition sent again by that statement is
     /// its own, and another statement's is refused while the table is there (`write::create_table`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1416,7 +1421,17 @@ impl TableMeta {
     pub fn name_of<'a>(&'a self, stored: &'a str) -> &'a str { self.record.among(&self.record.marked().renamed, stored).map_or(stored, |c| &c.name) }
 
     /// Which table the entry under `name` is (`Itself`).
-    pub fn itself(&self, name: &str) -> Itself { Itself { made: self.made, marks: self.marks.clone(), folder: self.folder(name).to_string() } }
+    pub fn itself(&self, name: &str) -> Itself { Itself { made: self.made, marks: self.whose(), folder: self.folder(name).to_string() } }
+
+    /// Whose rows this name's are now: the table's own (`marks`), and since which commit it has had the name (`held`). Rows worked
+    /// out before it lost the name to another table and got it back may be the other's (`log::Src::for_table`). None: a table
+    /// made before 12-01.
+    pub fn whose(&self) -> Option<String> {
+        match self.held {
+            0 => self.marks.clone(),
+            c => self.marks.as_ref().map(|m| format!("{m}@{c}")),
+        }
+    }
 
     /// The folder under `data/` its files are in (`name`'s, unless it was renamed).
     pub fn folder<'a>(&'a self, name: &'a str) -> &'a str { self.folder.as_deref().unwrap_or(name) }
@@ -1876,8 +1891,9 @@ impl TableMeta {
     }
 }
 
-/// Which table an entry is, whatever its rows and columns are by now: when it was made, its marks' own name and its folder. An
-/// ALTER, or rows added, leave it the same table; a drop, a rename, a swap or a table made again under the name don't.
+/// Which table an entry is, whatever its rows and columns are by now: when it was made, its marks' own name with since when it
+/// has had its name (`TableMeta::whose`), and its folder. An ALTER, or rows added, leave it the same table; a drop, a rename, a
+/// swap (one and back again too) or a table made again under the name don't.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Itself {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2085,10 +2101,12 @@ pub fn default_publish() -> Vec<String> {
     crate::env::get("PONDRA_PUBLISH").unwrap_or_default().split(',').filter(|f| !f.is_empty()).map(String::from).collect()
 }
 
-const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per node
+pub const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per node
 const AHEAD: u64 = 256; // replicated acks: commits acknowledged before the bucket has them, at most
+const HURRY: u64 = AHEAD / 4; // and how many before the log goes to the bucket at once, so a busy lake's acks never wait for it (`Kv::hurry`)
+const LATE: Duration = Duration::from_millis(20); // or a commit's wait for its followers before it does
 const SLOW_COMMIT: Duration = Duration::from_secs(2); // a commit waiting this long is named (`Lake::commits`)
-const MANY_UNFLUSHED: u64 = 32; // commits waiting that make the catalog's checkpoint due a second on (`Catalog::checkpoint_due`)
+const MANY_UNFOLDED: u64 = 32; // files of its log since the last one that make the catalog's checkpoint due a second on (`Catalog::checkpoint_due`)
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(60); // a leader's catalog's snapshot, a minute after the last at most (`Catalog::snapshot_due`)
 
 const RECENT: Duration = Duration::from_secs(30); // replayed to (re)connecting followers…
@@ -2958,24 +2976,30 @@ impl Lake {
 
     /// `open`, a reader polling the bucket every `poll` (`READER_POLL`, or `READER_ONE_SNAPSHOT` for a guest's one statement).
     pub async fn open_polled(url: &str, writer: bool, streamed: bool, poll: Duration, node: Arc<NodeState>) -> Result<Arc<Lake>> {
-        Self::open_with(url, writer, streamed, poll, None, node).await
+        Self::open_with(url, writer, streamed, poll, None, None, node).await
+    }
+
+    /// The lake at `url` for a leader that lives for one statement: over the catalog's `view` it may go on from
+    /// (`kv::proven`), or with none as `open` opens it for a writer.
+    pub async fn open_as(url: &str, view: Option<kv::View>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
+        Self::open_with(url, true, false, READER_POLL, None, view, node).await
     }
 
     /// A reader of the lake at `url` (a memory URL whose store is given: `memory_lake::give`) whose catalog is `kv`, a node's
     /// over `kv::remote` for a joined page (designs/l2-page-joins-cluster.md, J5). Nothing polls `kv`, and the lake's torn
     /// move is not checked here: the node that serves the catalog checks it.
     pub async fn open_on(url: &str, streamed: bool, kv: Arc<dyn Kv>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
-        Self::open_with(url, false, streamed, READER_POLL, Some(kv), node).await
+        Self::open_with(url, false, streamed, READER_POLL, Some(kv), None, node).await
     }
 
-    /// `open_polled` and `open_on`: a reader's catalog is `given` when one is, else `kv::reader` on the lake's store.
-    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-    fn open_with<'a>(url: &'a str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, node: Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Arc<Lake>>> {
-        Box::pin(Self::open_with_body(url, writer, streamed, poll, given, node))
+    /// `open_polled`, `open_on` and `open_as`: a reader's catalog is `given` when one is, else `kv::reader` on the lake's
+    /// store; a writer's is `kv::leader` over `view`. (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    fn open_with<'a>(url: &'a str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, view: Option<kv::View>, node: Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Arc<Lake>>> {
+        Box::pin(Self::open_with_body(url, writer, streamed, poll, given, view, node))
     }
 
     /// `open_with`'s body, as its box polls it.
-    async fn open_with_body(url: &str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
+    async fn open_with_body(url: &str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, view: Option<kv::View>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
         let (url, store, bucket) = open_store(url, Some(&node.reaches))?;
         // (what the lake reads and writes, counted into its node's metrics: `Counted`)
         let (store, bucket) = (counted(store, &node.metrics), bucket.map(|(root, whole)| (root, counted(whole, &node.metrics))));
@@ -3005,12 +3029,13 @@ impl Lake {
         // The catalog's own files go on the SSD tier too (next to the lake's objects), so catalog
         // reads — the leader's, a new node's, a reader's without a live leader — are local.
         let cache_dir = disk.as_ref().map(|d| d.dir.with_extension("catalog"));
-        let check_torn = given.is_none();
+        // (a view was checked for the torn move where it was made, `kv::view`)
+        let check_torn = given.is_none() && view.is_none();
         let opening = async {
             Ok::<_, anyhow::Error>(match writer {
                 true => {
                     let t0 = Instant::now();
-                    let kv = kv::writer(store.clone(), &url, cache_dir, local, node.clone()).await?;
+                    let kv = kv::leader(view, store.clone(), &url, cache_dir, local, node.clone()).await?;
                     trace_since("the catalog's writer open", t0);
                     Catalog::writer(kv, t0, &node).await?
                 }
@@ -3059,8 +3084,8 @@ impl Lake {
 
     /// Leader: commits, in write order. A write is committed — acknowledged, visible here, and
     /// streamed as committed — once it is in the bucket, or (`--ack replicated`, and `auto` in a lake of 3 or more
-    /// nodes: `Catalog::need`) once `replicas - 1` member followers hold it, whichever comes first. It reaches the bucket a
-    /// moment later either way. A write that fails to reach the bucket (a newer leader fenced
+    /// nodes: `Catalog::need`) once `replicas - 1` member followers hold it, whichever comes first. It reaches the bucket within
+    /// about a second either way (`kv::slate::LOG_EVERY`), at once when something waits for that (`Kv::hurry`). A write that fails to reach the bucket (a newer leader fenced
     /// us out) has an unknown outcome: restart and rejoin; the restart reloads the state.
     /// Both loops hold the lake weakly: the writes' sender is the lake's own (`Catalog::writes`), so
     /// a strong hold would keep a lake opened in a process (a backup taken in it) for ever.
@@ -3090,7 +3115,13 @@ impl Lake {
             let mut acked = cat.acked.subscribe();
             // (At most AHEAD commits are acknowledged ahead of the bucket: if it stalls, acks wait
             // for it, so what a failover has to recover — and could lose — stays bounded.)
-            let close = *cat.durable.borrow() + AHEAD >= d.id;
+            let ahead = d.id.saturating_sub(*cat.durable.borrow());
+            let close = ahead <= AHEAD;
+            let mut hurried = need == 0 || ahead > HURRY;
+            if hurried {
+                cat.kv.hurry();
+            }
+            let mut late = std::pin::pin!(tokio::time::sleep(LATE));
             let mut by = "its followers";
             loop {
                 if need > 0 && close && cat.holders(d.id) >= need {
@@ -3103,6 +3134,10 @@ impl Lake {
                         }
                         by = "the bucket";
                         break;
+                    }
+                    _ = &mut late, if !hurried => {
+                        hurried = true;
+                        cat.kv.hurry(); // (a follower left, or is slow: the bucket's turn)
                     }
                     _ = acked.changed() => {}
                 }
@@ -3496,7 +3531,15 @@ impl Lake {
         }
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
         let bytes: Bytes = bytes.into(); // (a `Vec` or `Bytes` as it is: a page's 232 MB file was held twice while it was put)
-        self.store.put_opts(&self.user_file(path).await, bytes.clone().into(), opts).await?;
+        let at = self.user_file(path).await;
+        let put = self.store.put_opts(&at, bytes.clone().into(), opts).await;
+        // (a user's file whose create landed, its answer lost: the same bytes there are this save, not another's)
+        if let Err(object_store::Error::AlreadyExists { .. }) = put {
+            if replaceable(path) && self.landed(&at, &bytes).await.is_some() {
+                return Ok(());
+            }
+        }
+        put?;
         if let (Some(disk), false) = (&self.disk, published(path) || replaceable(path)) {
             disk.put(path, &bytes); // what a node writes, it keeps
         }
@@ -3564,6 +3607,17 @@ impl Lake {
         Ok((r.bytes().await?, v))
     }
 
+    /// The version of `at` if it holds `bytes` now: a save whose answer was lost (a 5xx) finds its own text there. One `get`,
+    /// its size compared before its body is read.
+    async fn landed(&self, at: &Path, bytes: &Bytes) -> Option<String> {
+        let r = self.store.get(at).await.ok()?;
+        if r.meta.size != bytes.len() as u64 {
+            return None;
+        }
+        let v = version_of(&r.meta);
+        (r.bytes().await.ok()? == *bytes).then_some(v)
+    }
+
     /// Replace a user's file (`files/`) that is still the version `expect` (ADR-034): a newer
     /// one, saved meanwhile, is refused (`Changed`), so two editors never overwrite each other
     /// blind. Where the store can, the check and the write are one request (a conditional put).
@@ -3588,7 +3642,8 @@ impl Lake {
         let update = PutMode::Update(object_store::UpdateVersion { e_tag: m.e_tag.clone(), version: m.version.clone() });
         let put = match self.store.put_opts(&at, bytes.clone().into(), opts(update)).await {
             Ok(r) => r,
-            Err(object_store::Error::Precondition { .. }) => return Err(Changed.into()),
+            // (the answer lost on this very save, which landed: its text there is this save's version; other text is a change)
+            Err(object_store::Error::Precondition { .. }) => return self.landed(&at, &bytes).await.ok_or_else(|| Changed.into()),
             Err(object_store::Error::NotImplemented { .. } | object_store::Error::NotSupported { .. }) => {
                 self.store.put_opts(&at, bytes.into(), opts(PutMode::Overwrite)).await? // (a store with no conditional put: checked just above)
             }
@@ -3623,7 +3678,11 @@ impl Lake {
         segs.into_iter().map(|(k, s)| Ok((k[2..].parse::<u64>()?, s))).collect()
     }
 
-    pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> {
+    pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> { self.segment_columns(n, seg, table, None).await }
+
+    /// `segment_rows`, of `only`'s columns when given: the others' bytes are passed over. This node keeps a segment's rows
+    /// whole or not at all: rows it keeps answer whichever columns are asked, and rows read in part aren't kept here.
+    pub async fn segment_columns(&self, n: u64, seg: &Segment, table: &str, only: Option<&Schema>) -> Result<Rows> {
         if let Some(rows) = self.tail.lock().unwrap().rows.get(table).and_then(|t| t.get(&n)) {
             return Ok(rows.clone());
         }
@@ -3634,9 +3693,12 @@ impl Lake {
         };
         let mut rows = vec![];
         for &(off, len, _) in parts {
-            rows.extend(crate::log::decode_part(&bytes[off as usize..(off + len) as usize])?); // (fresh row ids: one number in the log)
+            rows.extend(crate::log::decode_part(&bytes[off as usize..(off + len) as usize], only)?); // (fresh row ids: one number in the log)
         }
         let rows: Rows = Arc::new(rows);
+        if only.is_some() {
+            return Ok(rows);
+        }
         let tiered = self.cat.meta(&table_key(table)).await?.map_or(0, |t| t.tiered);
         let mut c = self.tail.lock().unwrap();
         c.forget(table, tiered);
@@ -4632,6 +4694,9 @@ impl Catalog {
 
     /// Leader: wait until write `id` is in the bucket.
     pub async fn wait_durable(&self, id: u64) {
+        if *self.durable.borrow() < id {
+            self.kv.hurry();
+        }
         let _ = self.durable.subscribe().wait_for(|&d| d >= id).await;
     }
 
@@ -5381,22 +5446,22 @@ impl Catalog {
     }
 
     /// Leader: persist the memtable when it is due: five seconds after the last time when anything was committed since, or
-    /// one second after it once `MANY_UNFLUSHED` commits wait. A restart, a new leader, a reader or `pondra sql` replays the
-    /// catalog WAL written since, a file per commit, so under a steady load a takeover waited on up to five seconds of
-    /// commits' files (11-30, the sim with the bucket 50 ms away: 7.7 to 9.8 s at 20 commits a second, by where in the five
-    /// seconds the kill fell; `sim::tests::a_takeover_under_a_steady_load_replays_little_of_the_catalogs_log`). Never more than once a second: each is a level-0 file that SlateDB's
+    /// one second after it once `MANY_UNFOLDED` files of its WAL were written since (`Kv::unfolded`). A restart, a new leader, a reader or `pondra sql`
+    /// replays those files, so under a steady load a takeover waited on up to five seconds of them (11-30, the sim with the bucket 50 ms away: 7.7 to 9.8 s at 20 commits a second, by where in the five
+    /// seconds the kill fell; `sim::tests::a_takeover_under_a_steady_load_replays_little_of_the_catalogs_log`). Files, not commits: on a
+    /// bucket the commits made during one PUT share the next, a few files a second at any load. Never more than once a second: each is a level-0 file that SlateDB's
     /// compactor has to keep up with, and writes stall when too many pile up.
     pub async fn checkpoint_due(&self) -> Result<()> {
         let since = self.flushed_at.lock().unwrap().elapsed();
-        match since >= Duration::from_secs(5) || (since >= Duration::from_secs(1) && self.unflushed() >= MANY_UNFLUSHED) {
+        match since >= Duration::from_secs(5) || (since >= Duration::from_secs(1) && self.kv.unfolded() >= MANY_UNFOLDED) {
             true => self.checkpoint().await,
             false => Ok(()),
         }
     }
 
     /// Leader: the catalog as it stands, written to the bucket as one object (`kv::snapshot`) that a reader of one view (a
-    /// `pondra sql` SELECT, with no node) opens the lake from in a few requests, while nothing newer is there. Only with
-    /// nothing in flight, every write made committed and in the bucket (else the next try), and only when it changed since
+    /// `pondra sql` SELECT, with no node) opens the lake from in a few requests, with the log's changes after it laid over.
+    /// Only with nothing in flight, every write made committed and in the bucket (else the next try), and only when it changed since
     /// this leader's last (`term`: its own). Whether one was written. The commit turn is held for a moment: the store's own
     /// snapshot taken, and where its log ends; the read and the write come after (l1-wip/catalog-plan.md, piece 2).
     pub async fn snapshot(&self, term: u64) -> Result<bool> {
@@ -5428,14 +5493,6 @@ impl Catalog {
             self.snapshot(term).await?;
         }
         Ok(())
-    }
-
-    /// Leader: the commits the catalog holds that no flush has persisted (0 for a reader).
-    fn unflushed(&self) -> u64 {
-        match self.is_writer() {
-            true => (self.committed.load(Relaxed) + 1).saturating_sub(self.flushed.load(Relaxed)),
-            false => 0,
-        }
     }
 
     /// Leader: the catalog's level-0 files waiting for compaction.
@@ -5473,6 +5530,9 @@ impl Catalog {
         self.closing.store(true, Relaxed);
         Ok(self.kv.close().await?)
     }
+
+    /// The number of its log's last file (`Kv::log_end`).
+    pub fn log_end(&self) -> Option<u64> { self.kv.log_end() }
 
     /// Has its own node's stop closed it (`close`)? Then a read or write that fails was cut by the stop, not gone wrong.
     pub fn closed(&self) -> bool { self.closing.load(Relaxed) }
@@ -5789,7 +5849,7 @@ impl Catalog {
 
     /// Every entry under `prefix`, for `keep_records` under the write order's lock (`next`: the next write's number): from
     /// the catalog in memory when it holds every write before that (a leader's, `open`: a write is in it before it is
-    /// `durable`), else from the store. At 100,000 tables the store's two reads were most of the records' time.
+    /// `committed`), else from the store. At 100,000 tables the store's two reads were most of the records' time.
     pub async fn entries_under(&self, prefix: &str, next: u64) -> Result<BTreeMap<String, Bytes>> {
         if self.in_memory(prefix, next) {
             let end = format!("{}0", prefix.strip_suffix('/').unwrap_or(prefix)); // (as `range_of`)
@@ -5802,7 +5862,7 @@ impl Catalog {
     /// Does the catalog in memory hold every entry under `prefix` as of every write before `next` (`entries_under`)? Not
     /// inline data, which a leader reads from its store.
     pub fn in_memory(&self, prefix: &str, next: u64) -> bool {
-        self.mirror.load(Relaxed) && !prefix.starts_with("d/") && *self.durable.borrow() + 1 >= next
+        self.mirror.load(Relaxed) && !prefix.starts_with("d/") && self.committed() + 1 >= next
     }
 
     /// Are the catalog hooks' records whole and durable here (`keep_records`), so a reader may take them for the entries
@@ -6767,6 +6827,88 @@ pub(crate) mod tests {
         store.put_opts(&at, bytes(b"9"), PutOptions::default()).await?;
         assert_eq!(store.get(&at).await?.bytes().await?, Bytes::from_static(b"9"), "an overwrite is as it was");
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The answer a `LostAnswer` gives in place of the bucket's.
+    #[derive(Debug, Clone, Copy)]
+    enum Lost {
+        Precondition,
+        Exists,
+    }
+
+    /// A store that answers the next put to a user's file (`files/`) once it is armed, as a lost answer would: after it lands
+    /// (`land`), or without writing, as a file another writer saved would have it.
+    #[derive(Debug)]
+    struct LostAnswer {
+        inner: Store,
+        arm: std::sync::Mutex<Option<(Lost, bool)>>,
+    }
+
+    impl std::fmt::Display for LostAnswer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} (answers lost)", self.inner) }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for LostAnswer {
+        async fn put_opts(&self, at: &Path, body: object_store::PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
+            let armed = if at.to_string().starts_with("files/") { self.arm.lock().unwrap().take() } else { None };
+            let Some((answer, land)) = armed else { return self.inner.put_opts(at, body, opts).await };
+            if land {
+                self.inner.put_opts(at, body, opts).await?;
+            }
+            let source: Box<dyn std::error::Error + Send + Sync> = "its answer was lost".into();
+            let path = at.to_string();
+            Err(match answer {
+                Lost::Precondition => object_store::Error::Precondition { path, source },
+                Lost::Exists => object_store::Error::AlreadyExists { path, source },
+            })
+        }
+        async fn put_multipart_opts(&self, at: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> { self.inner.put_multipart_opts(at, opts).await }
+        async fn get_opts(&self, at: &Path, opts: object_store::GetOptions) -> object_store::Result<object_store::GetResult> { self.inner.get_opts(at, opts).await }
+        fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store::Result<Path>>) -> futures::stream::BoxStream<'static, object_store::Result<Path>> { self.inner.delete_stream(at) }
+        fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> { self.inner.list(prefix) }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> { self.inner.list_with_delimiter(prefix).await }
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: object_store::CopyOptions) -> object_store::Result<()> { self.inner.copy_opts(from, to, opts).await }
+    }
+
+    /// A save whose answer was lost (a 5xx after the bucket took it) is answered as the save it was: `replace` gives its own
+    /// version when its bytes are there and `Changed` when another's are (`landed`); `put` of a user's file is Ok on its own
+    /// bytes and refused on another's; a `data/` object's create over the same bytes is still refused.
+    #[tokio::test]
+    async fn a_lost_answer_to_a_save_is_answered_as_that_save() -> Result<()> {
+        let url = format!("memory://lost-{}", uuid::Uuid::new_v4().simple());
+        let lost = Arc::new(LostAnswer { inner: crate::memory_lake::store(&url), arm: std::sync::Mutex::new(None) });
+        crate::memory_lake::give(&url, lost.clone());
+        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        let arm = |answer: Option<(Lost, bool)>| *lost.arm.lock().unwrap() = answer;
+        let changed = |r: Result<String>| r.err().is_some_and(|e| e.downcast_ref::<Changed>().is_some());
+
+        lake.put("files/a.txt", "one").await?;
+        let (_, one) = lake.file("files/a.txt").await?;
+        arm(Some((Lost::Precondition, true)));
+        let two = lake.replace("files/a.txt", "two", &one).await?;
+        assert_eq!(two, lake.version("files/a.txt").await?, "a replace that landed, answer lost: the version it wrote");
+        assert_eq!(lake.file("files/a.txt").await?.0, Bytes::from_static(b"two"));
+
+        let theirs = lake.replace("files/a.txt", "other", &two).await?;
+        arm(Some((Lost::Precondition, false)));
+        assert!(changed(lake.replace("files/a.txt", "mine", &theirs).await), "a replace answered as lost over another writer's bytes: a change");
+        assert_eq!(lake.file("files/a.txt").await?.0, Bytes::from_static(b"other"), "and nothing was written");
+
+        arm(Some((Lost::Exists, true)));
+        lake.put("files/b.txt", "new").await?;
+        assert_eq!(lake.file("files/b.txt").await?.0, Bytes::from_static(b"new"), "a create that landed, answer lost: Ok");
+
+        arm(Some((Lost::Exists, false)));
+        assert!(lake.put("files/a.txt", "mine").await.is_err(), "a create answered as lost over another writer's bytes: refused");
+        assert_eq!(lake.file("files/a.txt").await?.0, Bytes::from_static(b"other"));
+
+        lake.put("data/x", "same").await?;
+        arm(Some((Lost::Exists, true)));
+        assert!(lake.put("data/x", "same").await.is_err(), "a data object is written once, its own bytes or not");
+        arm(None);
+        crate::memory_lake::forget_memory(&url);
         Ok(())
     }
 

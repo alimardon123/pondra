@@ -64,12 +64,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`write::landed`), never the statement's error. Sent again under its job, a write is answered from the job's mark before
    anything is read: a DELETE's rows are gone, a TRUNCATE's other tables may hold new ones, a CREATE TABLE … AS's table may
    be gone. `cargo test --lib sent_again`.
-11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed,
+11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed
+   (a second on once 32 files of its WAL wait, `Catalog::checkpoint_due`: files, not commits, which share them),
    plus one when a leader takes over (followers' views read no WAL and need it). Each flush is a
    level-0 file; flushing on every tiering call stalled writes for 9 s at a time (round 6). The WAL
-   is another matter: a local lake's writer flushes it at each write (`Catalog::write`: `flush_now`),
-   since a commit waited about a millisecond for `flush_interval`'s tick; a bucket keeps the tick, so
-   writes made together share one PUT (principle 7).
+   is another matter: its next file is written at once when something waits for it in the bucket (`Kv::hurry`: a commit
+   no follower's copy acknowledges, or whose followers are 20 ms late, one more than 64 ahead of the bucket,
+   `Catalog::wait_durable`), else a second after the last (`slate::LOG_EVERY`). One PUT at a time, so writes made
+   together share it (principle 7): anything new that waits for the bucket must ask, or it waits a second.
 15. **Replicated commits** (`--ack replicated`, and `--ack auto` once two followers count (`Catalog::need`), `replica.rs`). Break one of these and acked writes
    vanish in a failover:
    - A follower acks only a run of *consecutive* changes it holds, and never for a term older
@@ -274,17 +276,18 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    same LRU as invariant 429 (`Parsed`), by key, a hit only for the bytes it was parsed from, bounded at 65,536
    segments and 64 MB charged raw and parsed (`segment_charge`); a pass over more entries than it keeps doesn't
    push the tail's out. A search for where the log starts reads keys only. `cargo test --lib store::tests::a_segment`
-485. **A `pondra sql` read opens the catalog from its snapshot only while the bucket shows nothing newer** (`kv::snapshot`,
+485. **A `pondra sql` read opens the catalog from its snapshot and the log after it, never from a stale one** (`kv::snapshot`,
    l1-wip/catalog-plan.md piece 2). A leader writes `catalog/snapshot/{commit}-{term}-{mark}` (every record a read of the
    whole store finds at that commit, zstd) only with nothing in flight, the commit turn held for a moment: at its clean
    stop once its tasks end (`Held::stop`), and a minute after the last try at most while its catalog changes (once after
    it starts, then never while idle). `mark` is the last WAL file its writer wrote (`kv::slate::WholeWal`): every write
-   it made is in it or before it. A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the
-   terms side by side, then reads the newest and lists the WAL after its mark side by side, and trusts it only when its
-   term is the latest and the WAL holds nothing after the mark: every commit, and every writer's open (its fence), adds
-   a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
-   Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
-   waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
+   it made is in it or before it. A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots, reads the
+   newest, and reads the WAL files after its mark (`kv::slate::log_after`) side by side, then lays their changes over it.
+   The WAL alone decides, whatever the term: every commit, and every writer's open (its fence), is a WAL file, numbered
+   one after another, so a one-off writer, an older release or a crashed leader's last commits are in the log whoever
+   wrote them. A gap after the mark, more than 32 files, or a merge in the log opens SlateDB as before, as does any
+   failure. The newest is the one with the greatest mark. The newest two are kept. Three requests, and one more a WAL
+   file, where SlateDB's open waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
 506. **What stops a statement never says "canceled" of what was written** (`landing`). From a commit handed over (queued in the
    log or for the sequencer, in the catalog's order, posted to the leader, put as another engine's next file) until its answer
    is in, a cancel request, a timeout and the memory watch wait, and the statement answers what the commit does, as in Postgres. Whatever hands a
@@ -308,7 +311,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A statement left before its end in a session's transaction fails that transaction (`txn::Busy`, 25P02 until it is rolled
    back, as a cancelled one's does): it may have kept its rows there, and its client sends it again.
    Test: `sim::tests::a_caller_gone_mid_commit_loses_nobodys_rows`, `lake_lock`'s, `a_write_left_halfway_is_whole_or_nothing`,
-   `a_statement_sent_again_in_its_transaction_fails_it_and_writes_nothing`.
+   `a_statement_sent_again_in_its_transaction_fails_it_and_writes_nothing`. What a stopped statement
+   has to undo under the lock is owed to it (`LakeLock::owe`), and done by its next holder before anything else: a rule taken off
+   later was one an ALTER had been answered for (`cargo test --lib a_rule_added_while_a_stopped_alter`).
 532. **A new leader recovers no follower's copy from before the term that last listed the members** (`mt`, written with `m`;
    `replica::recover`), its own folder's neither, and none at all where no member is listed: that leader took over whatever
    such a copy could be needed for. A node that was away for a term, then led, committed what it held of the one before over it.
@@ -318,3 +323,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a file commit, that writes a table it holds; and a flush that waits for a pause has those behind it that share a table wait too.
    The shared segment was numbered last, over a later flush's rows of the same key.
    Test: `a_batchs_flushes_of_a_table_are_numbered_as_they_came`, `paused_flushes_go_in_as_they_came`.
+562. **A one-off writer adds its commit to the log, and opens no store, only where the leader before said the log ends** (`kv::slate::log_writer`, `kv::proven`,
+   `Cluster::guest`, `terms::step_down`, ADR-094). It reads the newest snapshot and the log after it beside its claim (`cluster::claimed`), as a read
+   does (485), claims its term, and goes on from what it read only when `cluster/left/{n}` of the term before holds the number of the last file it saw.
+   A leader writes that number only once its catalog closed whole in its time (`Kv::log_end`), so nothing of its term can come after. Anything
+   else (killed, an older release's empty `left`, no snapshot, a gap, a long log) opens the store whole: its empty fence file takes the number that a leader which
+   was cut off would write next, so the collector must never take fences (`slate::collector`). A log file is the lake's last number + 1, written if absent, whatever
+   the staged store calls it. The stop writes the snapshot, then `left`. Past a multiple of 32 files, or for a CHECKPOINT, it changes to the whole store for good.
+   Tests: `a_one_off_write_adds_to_the_log_and_opens_no_store`, `a_one_off_writer_after_a_killed_node_opens_the_store_whole`,
+   `one_off_writers_fold_the_log_now_and_then`, `one_off_writes_at_the_same_moment_each_land_once`, `a_one_off_writer_that_slept_through_others_writes_its_row_once`, `a_view_is_gone_on_from_only_where_the_leader_before_says_its_log_ends`,
+   `a_one_off_writer_commits_by_the_log_and_reads_what_a_model_holds`, `the_collector_keeps_every_fence`.

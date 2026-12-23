@@ -510,7 +510,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     if s.auth.on() {
         lake.node.tokens.store(true, std::sync::atomic::Ordering::Relaxed); // (this node's doors take tokens: `auth::tokens_on`)
     }
-    let app = app::App::new(app::Parts { lake: lake.clone(), members: members.clone(), log, seq, lock, retain_ms: s.retain_secs * 1000, results: Default::default(), replica: replica.clone(), auth: s.auth.clone(), tables: Default::default(), log_pass: Default::default(), merging: Default::default(), turns: app::turns(&lake.node) });
+    let app = app::App::new(app::Parts { lake: lake.clone(), members: members.clone(), log, seq, lock, retain_ms: s.retain_secs * 1000, results: Default::default(), replica: replica.clone(), auth: s.auth.clone(), tables: Default::default(), log_pass: Default::default(), merging: Default::default(), folding: Default::default(), turns: app::turns(&lake.node) });
     if let Some(ledger) = lake.ledger() {
         ledger.charge("answers", Arc::downgrade(&app.results) as std::sync::Weak<dyn crate::ledger::Charged>); // (the remembered answers: `/metrics`' `cache_bytes`)
         // (the lake's state its doors use, made as it starts, so `/metrics` names it before its first use: what lookups
@@ -1022,7 +1022,7 @@ mod tests {
         let store = crate::store::counted(Arc::new(object_store::memory::InMemory::new()), &after.metrics);
         let (addr, reads) = ("127.0.0.1:9", || after.metrics.object_reads.load(Relaxed));
         let first = crate::terms::claim(&store, 1, addr, before.at("memory://r")).await.unwrap().expect("term 1");
-        crate::terms::step_down(&store, first.n, &before.claims).await;
+        crate::terms::step_down(&store, first.n, &before.claims, None).await;
         drop(before); // (the process that led it ended)
         let start = reads();
         let again = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap();
@@ -4044,7 +4044,7 @@ mod tests {
             };
             filled().await;
             for seq in 1..=4i64 {
-                let src = crate::log::Src { producer: "door-ft".into(), seq: seq as u64, prev: None, door: false, for_table: None, by: None };
+                let src = crate::log::Src { producer: "door-ft".into(), seq: seq as u64, prev: None, door: false, for_table: None, by: None, keys: None };
                 let batch = RecordBatch::try_from_iter([
                     ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
                     ("g", Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef),
@@ -4335,7 +4335,7 @@ mod tests {
             let (ann, bob) = (crate::log::By { user: "ann".into(), door: "pg".into(), statement: None }, crate::log::By { user: "bob".into(), door: "pg".into(), statement: None });
             Box::pin(in_session(&app, "s", "CREATE TABLE t (x BIGINT)")).await.unwrap();
             let one = |x: i64| datafusion::arrow::record_batch::RecordBatch::try_from_iter([("x", std::sync::Arc::new(datafusion::arrow::array::Int64Array::from(vec![x])) as datafusion::arrow::array::ArrayRef)]).unwrap();
-            let append = |producer: &str, by: crate::log::By, x: i64| crate::log::Append { table: "t".into(), src: crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: Some(by) }, batch: one(x), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+            let append = |producer: &str, by: crate::log::By, x: i64| crate::log::Append { table: "t".into(), src: crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: Some(by), keys: None }, batch: one(x), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
             let f = crate::log::pack(&lake, &[append("a", ann, 21), append("b", bob, 22)]).await.unwrap();
             app.seq.as_ref().unwrap().submit(f).await.unwrap();
             assert_eq!(newest_naming(&lake, "t").await.parts["t"].len(), 2, "one segment, two parts");
@@ -4359,7 +4359,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             Box::pin(in_session(&app, "s", "CREATE TABLE t (x BIGINT)")).await.unwrap();
             let batch = datafusion::arrow::record_batch::RecordBatch::try_from_iter([("x", std::sync::Arc::new(datafusion::arrow::array::Int64Array::from(vec![31])) as datafusion::arrow::array::ArrayRef)]).unwrap();
-            let src = crate::log::Src { producer: "nobody".into(), seq: 1, prev: None, door: false, for_table: None, by: None };
+            let src = crate::log::Src { producer: "nobody".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
             app.log().unwrap().append("t".into(), src, batch).await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT x, coalesce(_changed_by, '-') AS by FROM changes(t) WHERE x = 31").await.unwrap(), "31 -");
             marks.abort();
@@ -4674,7 +4674,7 @@ mod tests {
             let mut seq = 0;
             let mut send = |t: &'static str, rows: Vec<Row>| {
                 seq += 1;
-                let (app, node, src) = (app.clone(), node.clone(), crate::log::Src { producer: format!("door-{t}"), seq, prev: None, door: false, for_table: None, by: None });
+                let (app, node, src) = (app.clone(), node.clone(), crate::log::Src { producer: format!("door-{t}"), seq, prev: None, door: false, for_table: None, by: None, keys: None });
                 async move {
                     let batch = RecordBatch::try_from_iter([
                         ("id", Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))) as ArrayRef),
@@ -6028,7 +6028,7 @@ mod tests {
                     _ => std::sync::Arc::new(datafusion::arrow::array::StringArray::from(sql_rows.iter().map(|r| r.1).collect::<Vec<_>>())),
                 };
                 let batch = datafusion::arrow::record_batch::RecordBatch::try_new(schema, vec![std::sync::Arc::new(g), second]).unwrap();
-                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false, for_table: None, by: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }
+                Append { table: table.into(), src: Src { producer: format!("m18b2-{n}"), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }
             };
             let outcome = |f: crate::log::Flush| {
                 let seq = seq.clone();
@@ -8082,6 +8082,58 @@ mod tests {
                 assert!(joins.len() == 3 && joins.iter().all(|&n| n >= 2500.0), "{t}: {joins:?} {plan}");
                 assert!(run_sql(&app, &node, &star).await.unwrap().contains(if t == "changed" { "5000" } else { "5001" }), "{t}");
             }
+        }
+        .await
+    }
+
+    /// A table's rows in the log past what a node keeps of them are read in the columns a query asks for, and answer as the
+    /// whole rows do: a filter on a column not selected, no column at all, the system columns, a column added since. What is
+    /// kept is those columns, and never passes for the table's whole rows.
+    #[tokio::test]
+    async fn a_log_past_what_is_kept_is_read_in_the_columns_asked() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let rows = |from: i64, n: i64, more: &str| (from..from + n).map(|x| format!("({x}, 'text {x}', {}, {}.25{more})", x % 10, x * 3)).collect::<Vec<_>>().join(", ");
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT, s VARCHAR, b BIGINT, d DECIMAL(10, 2))").await.unwrap();
+            for from in [0, 4_000, 8_000] {
+                run_sql(&app, &node, &format!("INSERT INTO t VALUES {}", rows(from, 4_000, ""))).await.unwrap();
+            }
+            run_sql(&app, &node, "ALTER TABLE t ADD COLUMN extra VARCHAR").await.unwrap();
+            run_sql(&app, &node, &format!("INSERT INTO t VALUES {}", rows(12_000, 3, ", 'x'"))).await.unwrap();
+            let asked = [
+                ("SELECT sum(id) AS n FROM t", "72030003"),
+                ("SELECT count(*) AS n FROM t", "12003"),
+                ("SELECT s, d FROM t WHERE b = 1 AND id > 11990 ORDER BY ALL", "text 11991 35973.25\ntext 12001 36003.25"),
+                ("SELECT d, b, id FROM t WHERE id IN (3, 2500, 5999, 6000) ORDER BY id", "9.25 3 3\n7500.25 0 2500\n17997.25 9 5999\n18000.25 0 6000"),
+                ("SELECT extra, count(*) AS n FROM t GROUP BY extra ORDER BY n", "x 3\n 12000"),
+                ("SELECT count(DISTINCT _row_id) AS n, count(DISTINCT _version) AS commits FROM t", "12003 4"),
+                ("SELECT * FROM t WHERE id > 12001", "12002 text 12002 2 36006.25 x"),
+                ("SELECT sum(id) + 0 AS n FROM t", "72030003"),
+                ("SELECT count(*) AS n FROM t a JOIN t b ON a.id = b.id", "12003"),
+            ];
+            for most in [256 << 20, 100_000] {
+                crate::query::keep_tails_within(&app.lake, most);
+                for pass in 0..2 {
+                    // (twice, each text its own: the second read is of what the first kept, and gives the same rows)
+                    for (sql, want) in asked {
+                        assert_eq!(run_sql(&app, &node, &format!("{sql} -- within {most}, pass {pass}")).await.unwrap(), want, "{sql}, within {most}, pass {pass}");
+                    }
+                }
+                let kept = crate::query::kept_forms(&app.lake, "t");
+                match most {
+                    100_000 => assert!(kept.iter().all(|f| f.3 < 5) && kept.iter().any(|f| (f.2, f.3) == (12_003, 1)), "the numbers asked for alone: {kept:?}"),
+                    _ => assert!(kept.iter().any(|f| f.2 == 12_003 && f.3 >= 5), "the rows whole: {kept:?}"),
+                }
+            }
+            run_sql(&app, &node, "INSERT INTO t VALUES (12003, 'text', 3, 1, 'x')").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT sum(id) AS n FROM t").await.unwrap(), "72042006", "a kept column goes on from the rows added since");
+            // A fold of the table files what was read, then 9,000 more rows come: the pieces before the mark are not read
+            // again, and the new rows are read in the columns asked.
+            app.tier_all(0).await.unwrap();
+            run_sql(&app, &node, &format!("INSERT INTO t VALUES {}", rows(12_004, 9_000, ""))).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT sum(id) AS n FROM t -- after a fold").await.unwrap(), "220573506", "the rows before the fold and after it");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM t a JOIN t b ON a.id = b.id -- after a fold").await.unwrap(), "21004", "a self join by column after a fold");
         }
         .await
     }
@@ -12899,7 +12951,7 @@ mod tests {
                 // (meanwhile, under the lock: the change's fold, as a round's; or a compaction of the files it read, as
                 // CHECKPOINT's)
                 match let_go {
-                    false => drop(crate::tier::tier_table(&lake, "k", *lake.hwm.borrow(), std::slice::from_ref(&me), &me).await.unwrap()),
+                    false => drop(crate::tier::tier_table(&lake, "k", *lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap()),
                     true => assert!(crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, true, None).await.unwrap()),
                 }
                 let before = entry().await;
@@ -13508,6 +13560,133 @@ mod tests {
             assert!(meta("k").await.tiered > k, "its merge over (or not held): tiered");
             assert!(meta("c").await.purged() > purged, "and c's purge goes on");
             drop(names);
+        }
+        .await
+    }
+
+    /// A tier step's folds run outside the lake's lock and take it only to land (`tier::tier_table`): with the lock held
+    /// elsewhere (a commit's) their files are written, and none is the table's yet. Let go, each lands on the entry it read:
+    /// beside a file committed meanwhile; one whose table was changed meanwhile is folded again as the table is then, and one
+    /// whose table was dropped is let go, the files that didn't land deleted. A published table whose purge is due folds
+    /// there too, and is whole again once the step is done: no engine is told of it torn (`TableMeta::torn`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fold_runs_outside_the_lakes_lock_and_lands_on_the_entry_it_read() {
+        use futures::TryStreamExt;
+        use object_store::ObjectStoreExt;
+        async {
+            let (app, _marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let meta = |t: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap() }
+            };
+            let put = |t: &'static str, m: crate::store::TableMeta| {
+                let lake = lake.clone();
+                async move { lake.cat.commit(vec![(crate::store::table_key(t), crate::store::json(&m))], &[]).await.unwrap() }
+            };
+            let objects = |t: &'static str| {
+                let lake = lake.clone();
+                async move { lake.store.list(Some(&object_store::path::Path::from(format!("data/{t}")))).map_ok(|o| o.location.to_string()).try_collect::<Vec<_>>().await.unwrap().into_iter().filter(|p| p.ends_with(".parquet")).collect::<Vec<_>>() }
+            };
+            for sql in [
+                "CREATE TABLE plain (id BIGINT)",
+                "CREATE TABLE altered (id BIGINT)",
+                "CREATE TABLE dropped (id BIGINT)",
+                "CREATE TABLE keyed (id BIGINT PRIMARY KEY, v BIGINT)",
+                "CREATE TABLE shown (id BIGINT PRIMARY KEY, v BIGINT) WITH (publish = 'delta')",
+                "CREATE TABLE purged (id BIGINT, v BIGINT) WITH (publish = 'delta')",
+                "INSERT INTO plain VALUES (0)",
+                "INSERT INTO keyed VALUES (1, 1), (2, 2)",
+                "INSERT INTO shown VALUES (1, 1), (2, 2)",
+                "INSERT INTO purged VALUES (1, 1), (2, 2)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            app.tier_all(0).await.unwrap();
+            for sql in [
+                "INSERT INTO plain VALUES (1), (2)",
+                "INSERT INTO altered VALUES (1), (2)",
+                "INSERT INTO dropped VALUES (1), (2)",
+                "INSERT INTO keyed VALUES (2, 20), (3, 30) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+                "INSERT INTO shown VALUES (2, 20), (3, 30) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+                "UPDATE purged SET v = 20 WHERE id = 2",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let was = (meta("plain").await.unwrap(), meta("purged").await.unwrap());
+            let before = (objects("plain").await.len(), objects("keyed").await.len());
+            let step = || {
+                let app = app.clone();
+                tokio::spawn(async move { app.tier(0, false).await })
+            };
+            let held = app.lock.lock().await; // (a commit holds the lock)
+            let first = step();
+            for i in 0.. {
+                let now = (objects("plain").await.len(), objects("altered").await.len(), objects("dropped").await.len(), objects("keyed").await.len());
+                // (a step folds four tables at a time: `shown`, the fifth, starts once one of these landed)
+                if now.0 > before.0 && now.1 > 0 && now.2 > 0 && now.3 > before.1 {
+                    break;
+                }
+                assert!(i < 3000, "no fold ran beside the commit holding the lock: {now:?}");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(meta("plain").await.unwrap().tiered, was.0.tiered, "and none is the table's before the lock is had");
+            // (meanwhile, under the lock: another file of one's, one changed, one dropped)
+            let mut plain = meta("plain").await.unwrap();
+            let copy = lake.store.get(&object_store::path::Path::from(plain.files[0].path.clone())).await.unwrap().bytes().await.unwrap();
+            let beside = plain.files[0].path.replace(".parquet", "-beside.parquet");
+            lake.store.put(&object_store::path::Path::from(beside.clone()), copy.into()).await.unwrap();
+            plain.files.push(crate::store::DataFile { path: beside.clone(), ..plain.files[0].clone() });
+            plain.rows_at = lake.visible() + 5; // (a bulk write's, committed after the rows the fold read)
+            let bulk = plain.rows_at;
+            put("plain", plain).await;
+            let mut altered = meta("altered").await.unwrap();
+            altered.cluster = vec!["id".to_string()];
+            put("altered", altered).await;
+            lake.cat.commit(vec![], &[crate::store::table_key("dropped")]).await.unwrap();
+            let folded = objects("altered").await;
+            // (and a row changed again whose version before is in the fold on its way: a point write waits for no lock)
+            run_sql(&app, &node, "UPDATE keyed SET v = 21 WHERE id = 2").await.unwrap();
+            drop(held);
+            first.await.unwrap().expect("a table dropped meanwhile fails no step");
+            let named = |m: &crate::store::TableMeta| m.files.iter().flat_map(|f| std::iter::once(f.path.clone()).chain(f.delete_files().cloned())).chain(m.garbage.iter().chain(&m.garbage_deletes).map(|(p, _)| p.clone())).collect::<std::collections::BTreeSet<_>>();
+            for (t, want) in [("plain", "0 1 2 0"), ("altered", "1 2"), ("keyed", "1:1 2:21 3:30"), ("shown", "1:1 2:20 3:30"), ("purged", "1:1 2:20")] {
+                let m = meta(t).await.unwrap();
+                let read = match m.key.is_empty() && t != "purged" {
+                    true => format!("SELECT string_agg(id::text, ' ') FROM (SELECT id FROM {t} ORDER BY id) AS s"),
+                    false => format!("SELECT string_agg(id::text || ':' || v::text, ' ') FROM (SELECT id, v FROM {t} ORDER BY id) AS s"),
+                };
+                let mut want: Vec<&str> = want.split(' ').collect();
+                want.sort();
+                let read = run_sql(&app, &node, &read).await.unwrap();
+                let mut read: Vec<&str> = read.split(' ').collect();
+                read.sort();
+                assert_eq!(read, want, "{t}: each row once");
+                assert_eq!(crate::tier::waiting(&lake, m.tiered, None, |n| Some(if n == t { m.tiered } else { u64::MAX })).await.unwrap().is_empty(), t != "keyed", "{t}: nothing left in the log but the newest change");
+                assert_eq!(objects(t).await.into_iter().collect::<std::collections::BTreeSet<_>>(), named(&m), "{t}: every file is the table's");
+            }
+            let now = meta("plain").await.unwrap();
+            assert!(now.files.iter().any(|f| f.path == beside), "landed beside the file committed meanwhile");
+            assert!(now.rows_at > bulk && now.moved.is_empty(), "with rows of its own, no rewrite, and never said to hold none past an older commit: {} after {bulk}, {:?}", now.rows_at, now.moved);
+            assert!(meta("altered").await.unwrap().files.iter().all(|f| !folded.contains(&f.path)), "folded again, as the table is now");
+            assert_eq!(objects("dropped").await, Vec::<String>::new(), "a dropped table's fold is let go");
+            assert!(meta("purged").await.unwrap().purged() > was.1.purged(), "folded and purged");
+            // (a published table alone, its rows changed again: its tombstones' files are the first)
+            run_sql(&app, &node, "UPDATE purged SET v = 10 WHERE id = 1").await.unwrap();
+            let (was, before) = (meta("purged").await.unwrap(), objects("purged$deleted").await);
+            let held = app.lock.lock().await;
+            let second = step();
+            for i in 0.. {
+                if objects("purged$deleted").await.iter().any(|f| !before.contains(f)) {
+                    break;
+                }
+                assert!(i < 3000, "no fold of the published table ran beside the commit holding the lock");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            drop(held);
+            second.await.unwrap().unwrap();
+            let now = meta("purged").await.unwrap();
+            assert!(now.torn.is_none() && now.purged() > was.purged(), "whole again: {:?}", now.torn);
         }
         .await
     }
@@ -15037,7 +15216,7 @@ mod tests {
             give_checks(&app, "t").await;
             let schema = std::sync::Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
             let batch = RecordBatch::try_new(schema, vec![std::sync::Arc::new(Int64Array::from(vec![1, 500, -3]))]).unwrap();
-            let src = crate::log::Src { producer: "door-1".into(), seq: 1, prev: None, door: false, for_table: None, by: None };
+            let src = crate::log::Src { producer: "door-1".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
             let send = |batch: RecordBatch, src: crate::log::Src| {
                 let (app, node) = (app.clone(), node.clone());
                 async move {
@@ -15070,7 +15249,7 @@ mod tests {
             give_checks(&app, "u").await;
             let schema = std::sync::Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
             let batch = RecordBatch::try_new(schema, vec![std::sync::Arc::new(Int64Array::from(vec![1, 500, -3]))]).unwrap();
-            let src = crate::log::Src { producer: "door-2".into(), seq: 1, prev: None, door: false, for_table: None, by: None };
+            let src = crate::log::Src { producer: "door-2".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
             let w = crate::writer::Writer::open(&app, node.clone(), "u", crate::rules::How::Load, crate::writer::Ask::Load { deletes: false })
                 .await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
             let q = w.put(crate::rules::Rows::Named(batch, crate::rules::LeftOut::None), src).await.unwrap_or_else(|e| panic!("put: {:#}", anyhow::Error::from(e)));
@@ -15259,7 +15438,7 @@ mod tests {
             give_checks(&app, "t").await;
             let schema = std::sync::Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
             let batch = RecordBatch::try_new(schema, vec![std::sync::Arc::new(Int64Array::from(vec![1]))]).unwrap();
-            let src = crate::log::Src { producer: "task-1".into(), seq: 1, prev: None, door: false, for_table: None, by: None };
+            let src = crate::log::Src { producer: "task-1".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
             let e = match app.log().unwrap().append("t".into(), src, batch).await {
                 Ok(_) => panic!("a row no door shaped is refused"),
                 Err(e) => e,
@@ -15398,7 +15577,7 @@ mod tests {
             // (a node that hadn't seen the ALTER: its orphan row checked against no rules)
             let orphan = || {
                 let batch = RecordBatch::try_from_iter([("pid", std::sync::Arc::new(Int64Array::from(vec![9])) as ArrayRef)]).unwrap();
-                crate::log::Append { table: "c".into(), src: crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(crate::log::Against::default()), also: vec![], followed: None }
+                crate::log::Append { table: "c".into(), src: crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(crate::log::Against::default()), also: vec![], followed: None }
             };
             let f = crate::log::pack(&app.lake, &[orphan()]).await.unwrap();
             let ack = match app.seq.as_ref().expect("the leader's sequencer").submit(f).await.unwrap() {
@@ -15451,7 +15630,7 @@ mod tests {
                 .unwrap()
             };
             let leader = |batch: RecordBatch, producer: &str, rules: Option<Vec<String>>, placed: Option<u64>| {
-                let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None };
+                let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
                 crate::constraints::leader(app.lake.clone(), app.seq.clone().expect("the leader's sequencer"), "c".into(), src, batch, vec![], crate::log::WorkedBy { rules, placed })
             };
             // (a node that hadn't seen the ALTER: its orphan row checked against no rules)
@@ -15723,7 +15902,7 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO t VALUES (1, 0, 0), (2, 0, 0)").await.unwrap();
             let load = async |id: i64, n: i64| {
                 let columns = [("id", id), ("loaded", n), ("changed", 0)].map(|(c, v)| (c, std::sync::Arc::new(Int64Array::from(vec![v])) as _));
-                let src = crate::log::Src { producer: "loader".into(), seq: n as u64, prev: None, door: true, for_table: None, by: None };
+                let src = crate::log::Src { producer: "loader".into(), seq: n as u64, prev: None, door: true, for_table: None, by: None, keys: None };
                 app.log().unwrap().append("t".into(), src, RecordBatch::try_from_iter(columns).unwrap()).await.unwrap();
             };
             let (mut refused, mut passed) = (0, 0);
@@ -15805,29 +15984,30 @@ mod tests {
         .await
     }
 
-    /// Files filed into a table a GROUP BY view joins, whose rows a view that view reads is made from too: the file commit goes in,
-    /// though it holds that view's appends up for itself. The sequencer sent it back for its own hold, for ever, under the lake's lock.
+    /// Another engine's files filed into a table a GROUP BY view joins, whose rows a view that view reads is made from too: the
+    /// file commit goes in, though it holds that view's appends up for itself. The sequencer sent it back for its own hold, for
+    /// ever, under the lake's lock.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn files_go_in_past_the_hold_their_commit_takes() {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            let run = |sql: &'static str| {
-                let (app, node) = (&app, &node);
-                async move { tokio::time::timeout(std::time::Duration::from_secs(60), run_sql(app, node, sql)).await.unwrap_or_else(|_| panic!("{sql}: no answer")).unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
-            };
-            for sql in ["CREATE TABLE j (k BIGINT, n TEXT)", "CREATE MATERIALIZED VIEW v AS SELECT k, n FROM j", "CREATE MATERIALIZED VIEW w AS SELECT v.n AS n, count(*) AS c FROM v JOIN j ON v.k = j.k GROUP BY v.n"] {
-                run(sql).await;
+            for sql in ["CREATE TABLE j (k BIGINT, n TEXT)", "CREATE MATERIALIZED VIEW v AS SELECT k, n FROM j", "CREATE MATERIALIZED VIEW w AS SELECT v.n AS n, count(*) AS c FROM v JOIN j ON v.k = j.k GROUP BY v.n", "INSERT INTO j VALUES (0, 'one')",
+                        "CREATE TABLE theirs (k BIGINT, n TEXT)", "INSERT INTO theirs SELECT i, 'many' FROM generate_series(1, 1000) g(i)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            run("INSERT INTO j VALUES (0, 'one')").await;
-            run("INSERT INTO j SELECT i, 'many' FROM generate_series(1, 200000) g(i)").await; // (a query's rows go in as files)
-            for _ in 0..200 {
-                if run("SELECT string_agg(n || ' ' || c, ', ' ORDER BY n) FROM w").await == "many 200000, one 1" {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            app.tier_all(0).await.unwrap();
+            let files = app.lake.cat.meta(&crate::store::table_key("theirs")).await.unwrap().unwrap().files.clone();
+            assert!(!files.is_empty(), "its rows in files");
+            let commit = crate::adopt::FileCommit { table: "j".into(), job: "another-engine-j".into(), added: files, ..Default::default() };
+            {
+                let _held = app.lock.lock().await; // (a file commit is the leader's, under the lake's lock)
+                let filed = crate::adopt::file(&app.lake, app.seq.as_ref().expect("the leader's sequencer"), std::slice::from_ref(&commit));
+                tokio::time::timeout(std::time::Duration::from_secs(30), filed).await.expect("the files go in past their own commit's hold").unwrap().expect("filed now");
             }
-            assert_eq!(run("SELECT string_agg(n || ' ' || c, ', ' ORDER BY n) FROM w").await, "many 200000, one 1");
+            for (view, holds) in [("SELECT count(*) FROM v", "1001"), ("SELECT string_agg(n || ' ' || c, ', ' ORDER BY n) FROM w", "many 1000, one 1")] {
+                assert_eq!(run_sql(&app, &node, view).await.unwrap(), holds, "{view}: in the files' own commit");
+            }
             marks.abort();
         }
         .await
@@ -15857,6 +16037,74 @@ mod tests {
             }
             assert_eq!(checks().await, 0);
             run_sql(&app, &node, "INSERT INTO t VALUES (-1), (1)").await.unwrap();
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A rule whose ALTER was stopped is off before the next one looks (`LakeLock::owe`): a second ALTER, waiting for the lock
+    /// already, is answered as if the first had never been, and the rule it was answered for stays. It found the first's rule there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rule_added_while_a_stopped_alter_still_looked_stays() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t SELECT i FROM generate_series(1, 300000) g(i)").await.unwrap();
+            let entry = async || app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
+            for sql in ["ALTER TABLE t ADD CONSTRAINT slow CHECK (a > 0)", "ALTER TABLE t ALTER COLUMN a SET NOT NULL"] {
+                let check = sql.contains("CHECK");
+                let before = (*entry().await).clone();
+                let mut after = before.clone();
+                match check {
+                    true => after.checks.push(("slow".into(), "a > 0".into())),
+                    false => after.set_not_null("a", true),
+                }
+                let second = {
+                    // (the first ALTER, as the leader runs it under its lock, its look at the rows a slow one)
+                    let _first = app.lock.lock().await;
+                    let off = move |m: &mut crate::store::TableMeta| match check {
+                        true => m.checks.clear(),
+                        false => m.set_not_null("a", false),
+                    };
+                    let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&before, &after), off, "SELECT count(*) AS n FROM t WHERE length(md5(repeat(a::TEXT, 200))) < 0"));
+                    while crate::store::json(&*entry().await) == crate::store::json(&before) {
+                        assert!(tokio::time::timeout(std::time::Duration::from_millis(1), looks.as_mut()).await.is_err(), "stopped as it looks at the rows");
+                    }
+                    let (app, node) = (app.clone(), node.clone());
+                    let second = tokio::spawn(async move { run_sql(&app, &node, sql).await });
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await; // (it waits for the lock now, ahead of any undo)
+                    second
+                };
+                second.await.unwrap().unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await; // (time for the first's undo to come late)
+                assert!(run_sql(&app, &node, if check { "INSERT INTO t VALUES (-1)" } else { "INSERT INTO t VALUES (NULL)" }).await.is_err(), "{sql}: answered, so held to");
+            }
+            // (one the column had before the stopped ALTER asked for it again)
+            let now = (*entry().await).clone();
+            {
+                let _again = app.lock.lock().await;
+                let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&now, &now), |m| m.set_not_null("a", false), "SELECT count(*) AS n FROM t WHERE length(md5(repeat(a::TEXT, 200))) < 0"));
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(100), looks.as_mut()).await.is_err(), "stopped as it looks");
+            }
+            drop(app.lock.lock().await);
+            assert!(run_sql(&app, &node, "INSERT INTO t VALUES (NULL)").await.is_err(), "NOT NULL before the stopped ALTER, and after it");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A door that only reads (MCP's query tool, a Flight ticket) runs no prepared write: the EXECUTE names none, so what it runs is asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_execute_of_a_write_is_refused_where_only_reads_are_taken() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+            let sent = async |who: &crate::auth::Principal, sql: &str| run_sql(&app, who, sql).await;
+            let refused = sent(&node.clone().reading(), "PREPARE p AS INSERT INTO t VALUES ($1); EXECUTE p(1)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&refused), "25006", "{refused:#}");
+            assert_eq!(sent(&node, "SELECT count(*) FROM t").await.unwrap(), "0");
             marks.abort();
         }
         .await
@@ -15893,6 +16141,174 @@ mod tests {
         .await
     }
 
+    /// Two writes of one new key, one of them over `LOCK_MAX` rows and so with no key lock, are both in flight before either lands (the
+    /// table's commits are paused until both have worked their keys out): one answers and the other is refused (23505), whichever
+    /// comes first (invariant 561). A one-row upsert of the key is never refused: it updates the row, or inserts it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_writes_of_one_new_key_one_is_refused() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let cases = [
+                ("k1", "BIGINT", "i", "INSERT INTO k1 SELECT i, 2 FROM generate_series(12000, 23999) g(i)"),
+                ("k2", "BIGINT", "i", "INSERT INTO k2 VALUES (12000, 2)"),
+                ("k3", "BIGINT", "i", "INSERT INTO k3 VALUES (12000, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v"),
+                ("k4", "JSONB", "to_jsonb(i)", "INSERT INTO k4 VALUES ('12000.0', 2)"), // (one value, spelled two ways)
+            ];
+            for (table, key, id, second) in cases {
+                run_sql(&app, &node, &format!("CREATE TABLE {table} (id {key} PRIMARY KEY, v BIGINT)")).await.unwrap();
+                let hold = app.seq.as_ref().unwrap().pause(&[table.to_string()]).await.unwrap();
+                let big_sql = format!("INSERT INTO {table} SELECT {id}, 1 FROM generate_series(1, 12000) g(i)");
+                let big_job = format!("{table}-big"); // (named, so the landed one can be sent again under it)
+                let (first, later, ()) = tokio::join!(crate::write::on_node(&app, crate::write::parse(&big_sql).unwrap(), Some(big_job.clone()), &node), run_sql(&app, &node, second), async {
+                    // (long enough for both to have worked their rows out and queued them behind the pause)
+                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                    drop(hold);
+                });
+                if first.is_ok() {
+                    // (the job that landed, sent again: a duplicate, and the table holds what it holds)
+                    let again = crate::write::on_node(&app, crate::write::parse(&big_sql).unwrap(), Some(big_job), &node).await.unwrap();
+                    assert_eq!(again, serde_json::json!({"duplicate": true}), "{table}");
+                }
+                let count: u64 = run_sql(&app, &node, &format!("SELECT count(*) FROM {table}")).await.unwrap().parse().unwrap();
+                // (each big insert is 12,000 rows; a small one, when it answered alone, is the one row)
+                let want = if first.is_ok() || table == "k1" { 12000 } else { 1 };
+                match (&first, &later) {
+                    (Ok(_), Err(e)) | (Err(e), Ok(_)) => {
+                        assert_eq!(crate::codes::of(e), "23505", "{table}: {e:#}");
+                        assert_eq!(count, want, "{table}: only the one that answered is in");
+                    }
+                    (Ok(_), Ok(_)) if table == "k3" => assert_eq!(count, 12000, "{table}: both answered, the upsert's row counted once"),
+                    (first, later) => panic!("{table}: {first:?} and {later:?}: exactly one of the two must answer"),
+                }
+            }
+            // (two small ones of one JSONB value spelled two ways, each under its key's lock)
+            run_sql(&app, &node, "CREATE TABLE j (id JSONB PRIMARY KEY, v BIGINT)").await.unwrap();
+            let hold = app.seq.as_ref().unwrap().pause(&["j".to_string()]).await.unwrap();
+            let (one, other, ()) = tokio::join!(run_sql(&app, &node, "INSERT INTO j VALUES ('1.0', 1)"), run_sql(&app, &node, "INSERT INTO j VALUES ('1.00', 2)"), async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                drop(hold);
+            });
+            assert!(one.is_ok() != other.is_ok(), "1.0 and 1.00 are one key: {one:?} and {other:?}");
+            // (a key deleted while a big INSERT of other keys waits: both answer, and the table holds the INSERT's rows alone)
+            run_sql(&app, &node, "CREATE TABLE d (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO d VALUES (5, 1)").await.unwrap();
+            let hold = app.seq.as_ref().unwrap().pause(&["d".to_string()]).await.unwrap();
+            let (big_d, deleted, ()) = tokio::join!(run_sql(&app, &node, "INSERT INTO d SELECT i, 1 FROM generate_series(100, 12099) g(i)"), run_sql(&app, &node, "DELETE FROM d WHERE id = 5"), async {
+                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                drop(hold);
+            });
+            big_d.unwrap();
+            deleted.unwrap();
+            let count: u64 = run_sql(&app, &node, "SELECT count(*) FROM d").await.unwrap().parse().unwrap();
+            assert_eq!(count, 12000, "key 5 deleted, the 12,000 new keys in");
+            // (an INSERT … SELECT with no rows, in the same pause as a big INSERT, answers 0 rows: it carries no keys to look up)
+            run_sql(&app, &node, "CREATE TABLE e (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            let hold = app.seq.as_ref().unwrap().pause(&["e".to_string()]).await.unwrap();
+            let (big_e, none, ()) = tokio::join!(run_sql(&app, &node, "INSERT INTO e SELECT i, 1 FROM generate_series(1, 12000) g(i)"), crate::write::on_node(&app, crate::write::parse("INSERT INTO e SELECT i, 2 FROM generate_series(1, 5) g(i) WHERE false").unwrap(), None, &node), async {
+                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                drop(hold);
+            });
+            big_e.unwrap();
+            assert_eq!(none.unwrap()["rows"], 0, "no rows, so no keys to look up");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A big INSERT beside other writes of its table answers while the lake's lock is held, as a tiering pass that is behind holds it for seconds:
+    /// met by their rows, it is landed by its leader alone (`constraints::landed_alone`), which takes no lake lock (invariant 561).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_big_insert_beside_others_never_waits_for_the_lakes_lock() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE big (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            // (where a table's columns come from is noted under the lake's lock, by the first write from there, once its rows are
+            // in: `column_lineage::note`. None of the writes below is the first)
+            run_sql(&app, &node, "INSERT INTO big SELECT i, 0 FROM generate_series(1, 0) g(i)").await.unwrap();
+            let tiering = app.lock.lock().await; // (a tiering pass holds the lake's lock: nothing of the writes may wait for it)
+            let (at, by, rows) = (&app, &node, 100_000);
+            let over = std::sync::atomic::AtomicBool::new(false);
+            let bigs = async {
+                let all = (0..2i64).map(|k| async move { run_sql(at, by, &format!("INSERT INTO big SELECT i, {k} FROM generate_series({}, {}) g(i)", k * rows + 1, (k + 1) * rows)).await });
+                let answers = futures::future::join_all(all).await;
+                over.store(true, std::sync::atomic::Ordering::Relaxed);
+                answers
+            };
+            // (one-row INSERTs, one after another until the big ones are in: a look at that many keys takes several of their commits, so
+            // each big one is met every time it is sent, and only its leader's own landing gets it in)
+            let ones = async {
+                let mut n = 0u64;
+                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                    run_sql(at, by, &format!("INSERT INTO big VALUES ({}, 1)", 9_000_000 + n)).await.unwrap();
+                    n += 1;
+                }
+                n
+            };
+            let (answers, ones) = tokio::time::timeout(std::time::Duration::from_secs(60), async { tokio::join!(bigs, ones) })
+                .await
+                .expect("all of them answered within 60 s, with the lake's lock held");
+            for answer in answers {
+                answer.unwrap();
+            }
+            drop(tiering);
+            let count: u64 = run_sql(&app, &node, "SELECT count(*) FROM big").await.unwrap().parse().unwrap();
+            assert_eq!(count, 2 * rows as u64 + ones, "the two big INSERTs, and the one-row ones beside them");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A write its leader lands alone (`Looked::alone`, `constraints::leader`) lands its new keys with the lake's lock held, each row
+    /// with its identity. A key a commit after its look wrote is met and not written; rules its node checked against since changed
+    /// are refused (40001); and a hold of its table delays it until the hold ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_landed_alone() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE a (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            let (lake, seq) = (app.lake.clone(), app.seq.clone().expect("leads"));
+            let tiering = app.lock.lock().await; // (the lake's lock is held: the writes below do not need it)
+            let rows = |ids: &[i64]| RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef), ("v", Arc::new(Int64Array::from(vec![1; ids.len()])) as ArrayRef)]).unwrap();
+            let send = |producer: &str, at: u64, ids: &[i64], by: crate::log::WorkedBy| {
+                let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: Some(crate::log::Looked { at, unlocked: true, alone: true }) };
+                crate::constraints::leader(lake.clone(), seq.clone(), "a".into(), src, rows(ids), vec![], by)
+            };
+            async fn rows_of_a(app: &crate::app::App, node: &crate::auth::Principal) -> u64 {
+                run_sql(app, node, "SELECT count(*) FROM a").await.unwrap().parse().unwrap()
+            }
+            let before = lake.visible();
+            assert!(!send("alone-1", before, &[1, 2], Default::default()).await.unwrap().met, "new keys: nothing came after their look");
+            assert_eq!(rows_of_a(&app, &node).await, 2);
+            // (key 2 came in after `before`: met, and nothing of the batch is written)
+            assert!(send("alone-2", before, &[2, 3], Default::default()).await.unwrap().met, "key 2 came after its look");
+            assert_eq!(rows_of_a(&app, &node).await, 2, "a met write writes nothing");
+            // (rules its node checked against, which the table has not got: refused as stale, 40001)
+            let stale = send("alone-3", lake.visible(), &[5], crate::log::WorkedBy { rules: Some(vec!["gone".into()]), placed: None }).await.err().expect("refused");
+            assert_eq!(crate::codes::of(&stale), "40001", "{stale:#}");
+            // (a DDL's hold sends the write back until it ends: it lands after, and not before)
+            let hold = seq.hold(&["a".to_string()]).await.unwrap();
+            let started = std::time::Instant::now();
+            let (landed, ()) = tokio::join!(send("alone-4", lake.visible(), &[7], Default::default()), async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                drop(hold);
+            });
+            assert!(!landed.unwrap().met);
+            assert!(started.elapsed() >= std::time::Duration::from_millis(300), "it waited for the hold");
+            assert_eq!(rows_of_a(&app, &node).await, 3);
+            drop(tiering); // (an UPDATE takes the lake's lock itself)
+            run_sql(&app, &node, "UPDATE a SET v = 9 WHERE id = 1").await.unwrap(); // (each row has its identity: an UPDATE finds it)
+            assert_eq!(run_sql(&app, &node, "SELECT v FROM a WHERE id = 1").await.unwrap().parse::<u64>().unwrap(), 9);
+            marks.abort();
+        }
+        .await
+    }
+
     /// A change's rows go into the table they were worked out from, or it is run again (invariant 552): never into another that
     /// took its name as they were written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15907,6 +16323,19 @@ mod tests {
             for sql in ["CREATE TABLE a (id BIGINT PRIMARY KEY, v BIGINT, w TEXT)", "INSERT INTO a SELECT i, 0, 'a' FROM generate_series(1, 50) g(i)", "CREATE TABLE b (id BIGINT PRIMARY KEY, v BIGINT, w TEXT)", "INSERT INTO b SELECT i, 0, 'b' FROM generate_series(1, 50) g(i)"] {
                 run(sql).await;
             }
+            // (swapped away and back: the same table, whose rows an UPDATE that began before both may have read from the other. Only
+            // its name's taking tells: `TableMeta::whose`. A write to it, and a fold, leave that as it is)
+            let entry = async || app.lake.cat.meta(&crate::store::table_key("a")).await.unwrap().unwrap();
+            let mut seen = vec![entry().await];
+            for _ in 0..2 {
+                run("ALTER TABLE a SWAP WITH b").await;
+                seen.push(entry().await);
+            }
+            run("UPDATE a SET v = 0 WHERE id = 1").await;
+            let me = app.members.me().to_string();
+            crate::tier::tier_table(&app.lake, "a", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap();
+            assert!(seen[0].marks == seen[2].marks && seen[0].whose() != seen[2].whose(), "{:?}", seen.iter().map(|m| m.whose()).collect::<Vec<_>>());
+            assert_eq!(entry().await.whose(), seen[2].whose());
             let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
             let looped = |sql: &'static str| {
                 let (app, node) = (&app, &node);
@@ -15924,6 +16353,47 @@ mod tests {
                 assert_eq!(run(t).await, "50 1", "{t}");
             }
             marks.abort();
+        }
+        .await
+    }
+
+    /// A transaction's rows, as an autocommitted change's (invariant 552): those it worked out from a table go into no other that
+    /// has its name at COMMIT, nor into it when it lost the name and got it back meanwhile, a MERGE's that only inserts too. Its
+    /// own renames, done at once for a write after them, are no loss of a name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_rows_go_into_no_table_that_took_its_name() {
+        async {
+            let (app, marks) = lake_app().await;
+            let run = async |session: &'static str, sql: &str| Box::pin(in_session_rows(&app, session, sql)).await;
+            let merge = "MERGE INTO a USING (SELECT 5 AS id) s ON a.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'm')";
+            let swap = "ALTER TABLE a SWAP WITH b";
+            for (key, first, swaps) in [("", merge, 1), (" PRIMARY KEY", merge, 1), ("", "UPDATE a SET w = 'u'", 1), (" PRIMARY KEY", "UPDATE a SET w = 'u'", 2), ("", merge, 2)] {
+                for sql in ["DROP TABLE IF EXISTS a", "DROP TABLE IF EXISTS b"] {
+                    run("s2", sql).await.unwrap();
+                }
+                for (t, id) in [("a", 1), ("b", 5)] {
+                    for sql in [format!("CREATE TABLE {t} (id BIGINT{key}, w TEXT)"), format!("INSERT INTO {t} VALUES ({id}, '{t}')")] {
+                        run("s2", &sql).await.unwrap();
+                    }
+                }
+                run("s1", "BEGIN").await.unwrap();
+                run("s1", first).await.unwrap();
+                for _ in 0..swaps {
+                    run("s2", swap).await.unwrap();
+                }
+                let e = run("s1", "COMMIT").await.expect_err(&format!("{key}: {first}, {swaps} swaps"));
+                assert_eq!(crate::codes::of(&e), "40001", "{key}: {first}, {swaps} swaps: {e:#}");
+                assert_eq!(run("s2", "SELECT (SELECT count(*) FROM a) || ' ' || (SELECT count(*) FROM b)").await.unwrap(), "1 1", "{key}: {first}");
+            }
+            for sql in ["DROP TABLE a", "DROP TABLE b", "CREATE TABLE a (n INT)", "INSERT INTO a VALUES (1)", "CREATE TABLE b (n INT)", "INSERT INTO b VALUES (2)", "BEGIN"] {
+                run("s1", sql).await.unwrap();
+            }
+            for sql in ["ALTER TABLE a RENAME TO t", "ALTER TABLE b RENAME TO a", "ALTER TABLE t RENAME TO b", "INSERT INTO a VALUES (9)", "COMMIT"] {
+                run("s1", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert_eq!(run("s2", "SELECT (SELECT sum(n) FROM a) || ' ' || (SELECT sum(n) FROM b)").await.unwrap(), "11 1", "each name reads the table that has it now");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         }
         .await
     }
@@ -17480,7 +17950,7 @@ mod tests {
                 })
                 .collect();
             let batch = RecordBatch::try_new(crate::answer::schema(&old)?, arrays)?;
-            app.log()?.append(TABLE.into(), crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch).await?;
+            app.log()?.append(TABLE.into(), crate::log::Src { producer: "old-node".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch).await?;
             // (a view's filling as this build runs it: its first line makes the log grow, and its row is written)
             let run = Run::job(&app, "test", "v", "j", serde_json::json!({}), Started::of("view.rerun"));
             tokio::time::timeout(std::time::Duration::from_secs(10), run.ended(&app, "ok", None, vec![])).await??;
@@ -17496,7 +17966,7 @@ mod tests {
                 text(Some("task")), text(None), int(Some(2)), text(None), text(None), text(None), text(None), int(None),
             ];
             let batch = RecordBatch::try_new(crate::answer::schema(&columns())?, arrays)?;
-            app.log()?.append(TABLE.into(), crate::log::Src { producer: "new-node".into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch).await?;
+            app.log()?.append(TABLE.into(), crate::log::Src { producer: "new-node".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch).await?;
             stopped(&app, crate::log::now_ms(), Some(me.as_str())).await?;
             let want = Some("stopped task 2".to_string());
             let mut got = vec![];
@@ -17951,7 +18421,7 @@ mod tests {
             crate::write::create_table(&app.lake, "late", r#"{"columns": [["a", "Int64"], ["s", "Utf8"]]}"#).await.unwrap();
             run_sql(&app, &node, &wide("late", 500)).await.unwrap();
             let me = app.members.me().to_string();
-            crate::tier::tier_table(&app.lake, "late", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me).await.unwrap();
+            crate::tier::tier_table(&app.lake, "late", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap();
             let log = app.lake.cat.segments(&crate::store::seg_key(1), "s0").await.unwrap();
             let [after] = of(&log, "late").try_into().unwrap();
             gone(&after).await;
@@ -19882,7 +20352,7 @@ mod tests {
                     ("b", std::sync::Arc::new(StringArray::from(vec!["z"])) as ArrayRef),
                 ])
                 .unwrap();
-                crate::log::Append { table: "ice".into(), src: crate::log::Src { producer: "a-node".into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(crate::log::Against::default()), also: vec![], followed: None }
+                crate::log::Append { table: "ice".into(), src: crate::log::Src { producer: "a-node".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: Some(crate::log::Against::default()), also: vec![], followed: None }
             };
             let f = crate::log::pack(&app.lake, &[append()]).await.unwrap();
             let ack = match app.seq.as_ref().expect("the leader's sequencer").submit(f).await.unwrap() {
@@ -19985,6 +20455,51 @@ mod tests {
             let again = crate::ext::scope(true, run_sql(&app, &node, &copy)).await.unwrap_or_else(|e| panic!("{e:#}"));
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2", "{again}");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM pondra.loads WHERE name = 'ice'").await.unwrap(), "1");
+            std::fs::remove_dir_all(&outside).ok();
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// A bulk INSERT whose table a materialized view began to follow while its files were written writes them again (`write::again`)
+    /// as the job it is: sent again it is the duplicate it is, by SQL and by `/insert`, and a COPY's file is noted as loaded. The
+    /// second try was once another job, and the client's resend put every row in twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_insert_written_again_for_a_view_made_meanwhile_lands_once() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (app, node) = (&app, &node);
+            let outside = std::env::temp_dir().join(format!("pondra-again-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("rows.csv"), "a\n1\n2\n3\n").unwrap();
+            const SLOW: &str = "SELECT CAST(i AS BIGINT) FROM generate_series(1, 3) g(i) WHERE pg_sleep(1) IS NOT NULL";
+            let copy = format!("COPY INTO t FROM (SELECT a FROM '{}' WHERE pg_sleep(1) IS NOT NULL)", outside.join("rows.csv").display());
+            for way in ["sql", "insert", "copy"] {
+                let send = || async {
+                    match way {
+                        "sql" => crate::write::on_node(app, crate::write::parse(&format!("INSERT INTO t {SLOW}")).unwrap(), Some("nightly-sql".into()), node).await,
+                        "insert" => crate::writer::insert_rows(app, "t", "nightly-insert".into(), SLOW.into(), node).await,
+                        _ => crate::ext::scope(true, crate::write::on_node(app, crate::write::parse(&copy).unwrap(), None, node)).await,
+                    }
+                };
+                run_sql(app, node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+                let view = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    run_sql(app, node, "CREATE MATERIALIZED VIEW v AS SELECT count(*) AS n FROM t").await.unwrap();
+                };
+                let (first, ()) = tokio::join!(send(), view);
+                assert_eq!(first.unwrap_or_else(|e| panic!("{way}: {e:#}"))["rows"], 3, "{way}");
+                let t = app.lake.table_meta("t").await.unwrap();
+                assert!(!t.files.is_empty() && t.files.iter().all(|f| !f.sys), "{way}: its files were written again, without system columns");
+                let again = send().await.unwrap_or_else(|e| panic!("{way}: {e:#}"));
+                assert!(again["duplicate"] == true || again["rows"] == 0, "{way}, sent again: {again}");
+                assert_eq!(run_sql(app, node, "SELECT count(*) FROM t").await.unwrap(), "3", "{way}, sent again");
+                for sql in ["DROP MATERIALIZED VIEW v", "DROP TABLE t"] {
+                    run_sql(app, node, sql).await.unwrap();
+                }
+            }
             std::fs::remove_dir_all(&outside).ok();
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);

@@ -3154,8 +3154,18 @@ fn unplaced(table: &str, given: &[(String, String)], theirs: String, ours: Strin
 }
 
 /// What `record` says of files written with their rows' system columns once something follows
-/// their table: the INSERT goes again, without them (`on_node_as` does it at once).
-pub const AGAIN: &str = "INSERT again, its files without their system columns";
+/// their table: the INSERT goes again, without them (`again`).
+const AGAIN: &str = "INSERT again, its files without their system columns";
+
+/// Whether an INSERT whose files `record` refused writes them again at once (`AGAIN`), under the same job: nothing of it was
+/// recorded. Ok a moment later, when this node sees what follows the table; any other refusal is the INSERT's own.
+pub(crate) async fn again(refused: anyhow::Error) -> Result<()> {
+    if !format!("{refused:#}").contains(AGAIN) {
+        return Err(refused);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    Ok(())
+}
 
 /// The commit number and time a bulk INSERT's files are stamped with, and its block of row ids
 /// (None: its files are written without them, and take a lineage when recorded). A table views or
@@ -4268,7 +4278,7 @@ async fn run_once(app: &crate::app::App, stmt: Stmt, marks: &[String], job: Opti
 async fn leave_mark(app: &crate::app::App, lake: &Arc<Lake>, there: bool, table: &str, mark: &str) -> Result<()> {
     let Some(meta) = lake.cat.meta(&table_key(table)).await? else { return Ok(()) };
     let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
-    let src = Src { producer: mark.into(), seq: 1, prev: None, door: false, for_table: None, by: None };
+    let src = Src { producer: mark.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
     let inbox = app.members.by_inbox();
     if !(there || inbox) {
         return app.log()?.append(table.into(), src, none).await.map(drop);
@@ -4495,11 +4505,13 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
             let recorded = Box::pin(app.record_files(f)).await;
             crate::query::mark("INSERT: files recorded");
             return match recorded {
-                Err(e) if format!("{e:#}").contains(AGAIN) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await; // (this node sees the view by then: without them)
-                    Box::pin(on_node_as(app, Stmt::Insert(table, query.clone()), Some(format!("{job}-again")), files, by)).await
+                // (as the job it is: under another name its client's resend found no mark and wrote the rows a second time, and a
+                // COPY's file was never noted as loaded, `copy::load_of`)
+                Err(e) => {
+                    again(e).await?;
+                    Box::pin(on_node_as(app, Stmt::Insert(table, query.clone()), Some(job), files, by)).await
                 }
-                other => other,
+                recorded => recorded,
             };
         }
         (None, _) => bail!("no table {table}"),
@@ -4509,7 +4521,7 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     // its own form, so `RETURNING` answers what is held) and held by its writer's INSERT filter, then the log, which doesn't
     // check them again while the table is the one they were shaped for.
     let stored = stored.expect("a table");
-    let (rules, marks) = (stored.rules()?, stored.marks.clone());
+    let (rules, whose) = (stored.rules()?, stored.whose());
     let how = if matches!(stmt, Stmt::Insert(..)) { crate::rules::How::Insert } else { crate::rules::How::Change };
     let ask = crate::writer::Ask::Sql(crate::rights::asks(&stmt).1);
     let writer = crate::writer::Writer::with(app, by.clone(), &table, stored, rules, how, ask)?;
@@ -4517,7 +4529,7 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     let rows = writer.shape(positional(writer.rules(), raw)).await?;
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?;
     let n = rows.rows().num_rows();
-    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: marks, by: None }).await?.ack.await?;
+    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: whose, by: None, keys: None }).await?.ack.await?;
     Ok(if ack.duplicate { j!({"duplicate": true}) } else { j!({"rows": n}) })
 }
 
@@ -5463,7 +5475,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
             }
             let (ack, _) = tokio::sync::oneshot::channel();
             let entry = stored.as_ref().expect("a table");
-            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: entry.marks.clone(), by: author.cloned() }; // (its keys were looked for in this table: into no other that takes its name)
+            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: entry.whose(), by: author.cloned(), keys: None }; // (its keys were looked for in this table: into no other that takes its name)
             let (batch, found) = rows.into_parts();
             let also = match (&stored, found.is_empty()) {
                 (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)
