@@ -182,6 +182,7 @@ impl Spelling {
     }
 
     /// One text as it was read: its refusal an error, or NULL when `lenient`.
+    #[inline]
     fn one<T>(&self, read: Option<Result<T, String>>, lenient: bool) -> Result<Option<T>> {
         match read {
             Some(Err(why)) if !lenient => Err(external(why.clone(), (self.code)(&why))),
