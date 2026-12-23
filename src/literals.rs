@@ -52,8 +52,7 @@ pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<Rec
         return None;
     }
     let provider = Literals { options, functions: statement_functions(options) };
-    let asked = crate::column_sql::Asked(&provider); // (the planner built once for every session of ours: `Asked`)
-    let planner = SqlToRel::new_with_options(&asked, ParserOptions::from(&options.sql_parser));
+    let planner = SqlToRel::new_with_options(&provider, ParserOptions::from(&options.sql_parser));
     // (the statement's time is taken once, here: every row's now() is this one, as in a planned query)
     let ctx = SimplifyContext::builder()
         .with_config_options(Arc::clone(options))
@@ -71,8 +70,7 @@ pub fn constant(value: ast::Expr) -> Option<ScalarValue> {
     let config = crate::optimize::config(SessionConfig::new());
     let options = config.options();
     let provider = Literals { options, functions: vec![] };
-    let asked = crate::column_sql::Asked(&provider); // (the one planner: `Asked`)
-    let planner = SqlToRel::new_with_options(&asked, ParserOptions::from(&options.sql_parser));
+    let planner = SqlToRel::new_with_options(&provider, ParserOptions::from(&options.sql_parser));
     match planner.sql_to_expr(value, &DFSchema::empty(), &mut PlannerContext::new()).ok()? {
         Expr::Literal(v, _) => Some(v),
         _ => None,
@@ -117,7 +115,7 @@ fn value_rows(sql: &str) -> Option<Vec<Vec<ast::Expr>>> {
 }
 
 /// One value as DataFusion's planner reads it, folded to a constant. None: not a constant (or it fails to plan).
-fn plan(planner: &SqlToRel<'_, crate::column_sql::Asked<'_>>, value: ast::Expr, ctx: &SimplifyContext) -> Option<ScalarValue> {
+fn plan(planner: &SqlToRel<'_>, value: ast::Expr, ctx: &SimplifyContext) -> Option<ScalarValue> {
     let expr = planner.sql_to_expr(value, &DFSchema::empty(), &mut PlannerContext::new()).ok()?;
     fold(&expr, ctx)
 }
