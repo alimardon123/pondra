@@ -14,7 +14,7 @@
 //! column its name. min and max keep such values by their keys themselves (`extremes`). An aggregate no order can change
 //! (`count(x ORDER BY y)`) sorts nothing (`UNORDERED`).
 //!
-//! Not done: `list(DISTINCT x)` of an interval groups by its fields; `greatest` and `least` of a JSONB go by its text.
+//! Not done: `list(DISTINCT x)` of an interval groups by its fields.
 
 use pondra_base::nested::holds;
 use crate::optimize::{any_expr, expr_up, named_exprs, plans_told, wants, Looks};
@@ -48,7 +48,7 @@ static MIN: LazyLock<Arc<AggregateUDF>> = LazyLock::new(|| Arc::new(crate::extre
 /// max and min in a session, over DataFusion's (a NaN or an infinity in a group), and what the rule writes, by name: a
 /// cluster's members read a plan's functions so.
 pub fn register(ctx: &SessionContext) {
-    [&KEY, &GREATEST, &LEAST, &JSONB[0], &JSONB[1]].into_iter().for_each(|f| ctx.register_udf(f.as_ref().clone()));
+    [&*KEY, &GREATEST, &LEAST].into_iter().chain(&*JSONB).chain(jsonb_order::written()).for_each(|f| ctx.register_udf(f.as_ref().clone()));
     [crate::extremes::max("max"), crate::extremes::min("min"), MAX.as_ref().clone(), MIN.as_ref().clone(), ONCE[0].as_ref().clone(), ONCE[1].as_ref().clone()].into_iter().for_each(|f| ctx.register_udaf(f));
 }
 

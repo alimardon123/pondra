@@ -124,9 +124,10 @@ impl VisitorMut for Regrouped {
         let name = f.name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.to_ascii_lowercase()).unwrap_or_default();
         for (k, a) in l.args.iter_mut().enumerate() {
             let (ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) | ast::FunctionArg::Named { arg: ast::FunctionArgExpr::Expr(x), .. }) = a else { continue };
-            let by_name = k > 0 && LAMBDAS.contains(&name.as_str());
+            // (a dot call's list stands before the dot, `l.list_filter(x -> …)`, so its first argument may be one, by what it reads)
+            let by_name = LAMBDAS.contains(&name.as_str());
             if by_name || OTHER_LAMBDAS.contains(&name.as_str()) {
-                self.lambdas.extend(lambda(x, by_name, &mut self.moved));
+                self.lambdas.extend(lambda(x, by_name && k > 0, &mut self.moved));
             }
         }
         ControlFlow::Continue(())
@@ -353,7 +354,7 @@ fn left_of(e: &mut ast::Expr) -> &mut ast::Expr {
 fn rank(e: &ast::Expr) -> Option<u8> {
     use ast::Expr as X;
     Some(match e {
-        X::BinaryOp { op, .. } => pg_rank(op),
+        X::BinaryOp { op, .. } | X::AnyOp { compare_op: op, .. } | X::AllOp { compare_op: op, .. } => pg_rank(op),
         X::IsNull(_) | X::IsNotNull(_) | X::IsTrue(_) | X::IsFalse(_) | X::IsNotTrue(_) | X::IsNotFalse(_) | X::IsUnknown(_) | X::IsNotUnknown(_) | X::IsDistinctFrom(..) | X::IsNotDistinctFrom(..) => IS,
         X::Like { .. } | X::ILike { .. } | X::SimilarTo { .. } | X::InList { .. } | X::InSubquery { .. } | X::Between { .. } => LIKE,
         X::UnaryOp { op: ast::UnaryOperator::Not, .. } => 30,
@@ -377,7 +378,7 @@ fn pg_rank(op: &BinaryOperator) -> u8 {
 fn first(e: &ast::Expr) -> Option<&ast::Expr> {
     use ast::Expr as X;
     match e {
-        X::BinaryOp { left: x, .. } | X::IsDistinctFrom(x, _) | X::IsNotDistinctFrom(x, _) | X::Between { expr: x, .. } | X::Like { expr: x, .. } | X::ILike { expr: x, .. } | X::SimilarTo { expr: x, .. } | X::InList { expr: x, .. } | X::InSubquery { expr: x, .. } => Some(&**x),
+        X::BinaryOp { left: x, .. } | X::AnyOp { left: x, .. } | X::AllOp { left: x, .. } | X::IsDistinctFrom(x, _) | X::IsNotDistinctFrom(x, _) | X::Between { expr: x, .. } | X::Like { expr: x, .. } | X::ILike { expr: x, .. } | X::SimilarTo { expr: x, .. } | X::InList { expr: x, .. } | X::InSubquery { expr: x, .. } => Some(&**x),
         X::IsNull(x) | X::IsNotNull(x) | X::IsTrue(x) | X::IsFalse(x) | X::IsNotTrue(x) | X::IsNotFalse(x) | X::IsUnknown(x) | X::IsNotUnknown(x) => Some(&**x),
         _ => None,
     }
@@ -399,6 +400,8 @@ fn map_first(e: ast::Expr, f: impl FnOnce(ast::Expr) -> ast::Expr) -> ast::Expr 
     use ast::Expr as X;
     match e {
         X::BinaryOp { left, op, right } => X::BinaryOp { left: Box::new(f(*left)), op, right },
+        X::AnyOp { left, compare_op, right, is_some } => X::AnyOp { left: Box::new(f(*left)), compare_op, right, is_some },
+        X::AllOp { left, compare_op, right } => X::AllOp { left: Box::new(f(*left)), compare_op, right },
         X::IsDistinctFrom(l, r) => X::IsDistinctFrom(Box::new(f(*l)), r),
         X::IsNotDistinctFrom(l, r) => X::IsNotDistinctFrom(Box::new(f(*l)), r),
         X::Between { expr, negated, low, high } => X::Between { expr: Box::new(f(*expr)), negated, low, high },
@@ -766,6 +769,8 @@ mod tests {
         assert_eq!(grouped("SELECT doc ->> 'a' IN ('x', 'y') FROM t"), "SELECT (doc ->> 'a') IN ('x', 'y') FROM t");
         assert_eq!(grouped("SELECT doc ->> 'a' || 'y' FROM t"), "SELECT (doc ->> 'a') || 'y' FROM t");
         assert_eq!(grouped("SELECT doc -> 'a' || 'b' = 'x' FROM t"), "SELECT (doc -> 'a') || 'b' = 'x' FROM t");
+        assert_eq!(grouped("SELECT doc ->> 'a' = ANY(ARRAY['x']) FROM t"), "SELECT (doc ->> 'a') = ANY(ARRAY['x']) FROM t");
+        assert_eq!(grouped("SELECT * FROM t WHERE doc -> 'n' >= ALL(SELECT doc -> 'n' FROM t)"), "SELECT * FROM t WHERE (doc -> 'n') >= ALL(SELECT doc -> 'n' FROM t)");
     }
 
     #[test]
@@ -817,6 +822,11 @@ mod tests {
         for sql in ["SELECT list_filter(l, (x) -> x = 1) FROM t", "SELECT list_filter(l, (x, i) -> i % 2 = 1 AND x <> 'c') FROM t", "SELECT list_filter(l, x -> x.a = 1) FROM t", "SELECT list_filter(l, x -> x IS NULL) FROM t"] {
             assert!(matches!(text(sql), Cow::Borrowed(_)), "{sql}");
         }
+        // (DuckDB's dot call has its list before the dot)
+        for sql in ["SELECT n.list_filter(y -> y > 1) FROM t", "SELECT [1, 2].list_filter(y -> y > 1) FROM t", "SELECT n.list_filter(y -> y = 1 OR y = 2).len() FROM t", "SELECT n.list_transform(y -> y || 'z').list_filter(z -> z <> 'az') FROM t"] {
+            assert!(matches!(text(sql), Cow::Borrowed(_)), "{sql}");
+        }
+        assert_eq!(grouped("SELECT l.list_filter(d -> d ->> 'n' = '1') FROM t"), "SELECT l.list_filter(d -> ((d ->> 'n') = '1')) FROM t");
         assert_eq!(grouped("SELECT * FROM t WHERE (doc) -> 'a' = 'x'"), "SELECT * FROM t WHERE ((doc) -> 'a') = 'x'", "a name in parentheses the key doesn't use: JSON's");
         // (only a function that takes lambdas has one, so a second read of the name is JSON's anywhere else)
         assert_eq!(grouped("SELECT * FROM t WHERE doc -> 'a' = doc -> 'b'"), "SELECT * FROM t WHERE (doc -> 'a') = (doc -> 'b')");

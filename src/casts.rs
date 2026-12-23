@@ -36,7 +36,7 @@ use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
-use crate::optimize::{wants, Looks};
+use crate::optimize::{reschema, wants, Looks};
 use datafusion::prelude::SessionContext;
 use crate::codes::Violation;
 use crate::type_names::INET_BYTES;
@@ -899,13 +899,15 @@ impl AnalyzerRule for TextCasts {
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         // (a session in UTC keeps Arrow's cast: a zoned timestamp's clock is UTC's already; another zone's is `zones`' clock)
         let wall = wall_on(config).then(|| crate::zones::udf(config));
+        let mut retyped = false; // (a step's columns are of another type or mark by now, so the steps above it are typed again)
         crate::optimize::plans_told(plan, &mut |plan| {
+            let plan = if retyped { reschema(plan)? } else { plan };
             // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
-            let schema = plan_schema(&plan)?;
-            crate::optimize::named_exprs(plan, &mut |e| {
+            let (schema, before) = (plan_schema(&plan)?, plan.schema().clone());
+            let read = crate::optimize::named_exprs(plan, &mut |e| {
                 crate::optimize::expr_up(e, &mut |e| {
                     let e = match &wall {
                         Some(w) => wall_cast(e, &schema, w)?,
@@ -913,7 +915,13 @@ impl AnalyzerRule for TextCasts {
                     };
                     self.0.iter().try_fold(e.transform_data(|e| leafed(e, &schema))?, |e, r| e.transform_data(|e| (r.read)(e, &schema)))
                 })
-            })
+            })?;
+            if !read.transformed {
+                return Ok(read);
+            }
+            let read = read.map_data(reschema)?;
+            retyped |= *read.data.schema() != before;
+            Ok(read)
         })
         .data()
     }

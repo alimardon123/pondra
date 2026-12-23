@@ -968,7 +968,7 @@ pub(crate) fn rewrite_typed(plan: LogicalPlan, looks: fn(&Expr) -> bool, rewrite
 pub(crate) fn reschema(p: LogicalPlan) -> Result<LogicalPlan> {
     use datafusion::logical_expr::{ExprSchemable, Union, Values};
     Ok(match p {
-        LogicalPlan::Union(u) => LogicalPlan::Union(Union::try_new(u.inputs)?),
+        LogicalPlan::Union(u) => LogicalPlan::Union(Union::try_new_with_loose_types(u.inputs)?), // (before type coercion its inputs' types may differ)
         LogicalPlan::Values(Values { schema, values }) => {
             let empty = datafusion::common::DFSchema::empty();
             let fields = schema.iter().enumerate().map(|(i, (q, f))| {
