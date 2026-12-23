@@ -5086,8 +5086,8 @@ mod tests {
             "SELECT x, row_number() OVER (ORDER BY x) AS r FROM (VALUES (1.5), (-0.0)) v(x)",                      // SqlOrder, a window
             "SELECT CAST(CAST(2.5 AS DOUBLE) AS INT) AS a",                                                        // Rounds
             "SELECT round(1.23456, CAST(2 AS INT)) AS r",                                                          // FoldedCasts
-            "SELECT x FROM (VALUES (1), (2)) AS v(x) ORDER BY x LIMIT '1' OFFSET ' 0 '",                   // Quoted, a LIMIT
-            "SELECT x, lag(x, '1') OVER (ORDER BY x) AS p FROM (VALUES (1), (2)) AS v(x)",          // Quoted, a window's offset
+            "SELECT x FROM (VALUES (1), (2)) AS v(x) ORDER BY x LIMIT '1' OFFSET ' 0 '",                          // Quoted, a LIMIT
+            "SELECT x, lag(x, '1') OVER (ORDER BY x) AS p FROM (VALUES (1), (2)) AS v(x)",                          // Quoted, a window's offset
         ];
         for sql in statements {
             let text = match crate::engine::sql(&ctx, sql).await {

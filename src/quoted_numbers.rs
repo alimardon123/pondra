@@ -5,7 +5,7 @@
 //! `CALLS` names once the planner has refused a statement (`engine`'s `planned_in`).
 
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::common::{Result, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::logical_expr::expr::WindowFunction;
 use datafusion::logical_expr::{lit, Expr, LogicalPlan, WindowFunctionDefinition};
@@ -43,18 +43,15 @@ fn places_of(name: &str) -> Option<&'static [(usize, Wants)]> {
     CALLS.iter().find(|(names, _)| names.contains(&name)).map(|(_, places)| *places)
 }
 
-/// Whether `sql` may hold one of these calls with a quoted number: a quote before a letter, a digit, a blank, a sign or a point,
-/// and one of the calls' names. It is the first test of a refused statement (`engine`), so one with no such text parses no more.
+/// Whether `sql` may hold one of these calls with a quoted number: a quote before a digit, a blank, a sign or a point, and one
+/// of the calls' names. It is the first test of a refused statement (`engine`), so one with no such text is not read again.
 pub(crate) fn wanted(sql: &str) -> bool {
     let lower = sql.to_ascii_lowercase();
-    let quoted = lower.as_bytes().windows(2).any(|w| {
-        w[0] == b'\'' && (w[1].is_ascii_alphanumeric() || matches!(w[1], b' ' | b'+' | b'-' | b'.'))
-    });
+    let quoted = lower.as_bytes().windows(2).any(|w| w[0] == b'\'' && (w[1].is_ascii_digit() || matches!(w[1], b' ' | b'+' | b'-' | b'.')));
     quoted && CALLS.iter().any(|(names, _)| names.iter().any(|n| lower.contains(n)))
 }
 
-/// `text` read as an integer of type `ty` (`bigint`, or `integer` for a window's offset and a call's place), as Postgres reads
-/// one: blanks around it, a sign, digits. Any other text is 22P02, and a number past the type is 22003.
+/// `text` read as an integer of type `ty` (`bigint`, or `integer` for a window's offset), as Postgres reads one: blanks around it, a sign, digits. Any other text is 22P02, and a number past the type is 22003.
 fn integer_of(text: &str, ty: &str) -> Result<i64> {
     let out_of_range = || crate::codes::refused("22003", format!("value \"{text}\" is out of range for type {ty}"));
     match text.trim().parse::<i64>() {
@@ -117,40 +114,17 @@ fn signed(neg: bool, digits: String) -> ast::Expr {
     }
 }
 
-/// `e` as the whole number its quoted text is, where `e` is a quoted text (`None` where it isn't one). A text that isn't a whole
-/// number, or one past an INTEGER, is refused as Postgres refuses it.
-fn whole(e: &ast::Expr) -> Result<Option<ast::Expr>> {
-    let Some(text) = quoted(e) else { return Ok(None) };
-    let n = integer_of(text, "integer")?;
-    Ok(Some(signed(n < 0, n.unsigned_abs().to_string())))
-}
-
-/// `e` as the number its quoted text is, where `e` is a quoted text that reads as one (`None` otherwise: it is left).
-fn number(e: &ast::Expr) -> Option<ast::Expr> {
-    let (neg, digits) = decimal_of(quoted(e)?)?;
-    Some(signed(neg, digits))
-}
-
-/// `e` replaced by its whole number, where it is a quoted text: whether it was.
-fn replace_whole(e: &mut ast::Expr) -> Result<bool> {
-    match whole(e)? {
-        Some(new) => {
-            *e = new;
-            Ok(true)
-        }
-        None => Ok(false),
-    }
-}
-
-/// `e` replaced by its number, where it is a quoted text that reads as one: whether it was.
-fn replace_number(e: &mut ast::Expr) -> bool {
-    match number(e) {
-        Some(new) => {
-            *e = new;
-            true
-        }
-        None => false,
-    }
+/// `e` replaced by the number its quoted text is, as its place `wants` one: whether it was. Any other text is left, and so is
+/// the refusal of it.
+fn replaced(e: &mut ast::Expr, wants: Wants) -> bool {
+    let Some(text) = quoted(e) else { return false };
+    let read = match wants {
+        Wants::Whole => text.trim().parse::<i32>().ok().map(|n| (n < 0, n.unsigned_abs().to_string())),
+        Wants::Number => decimal_of(text),
+    };
+    let Some((neg, digits)) = read else { return false };
+    *e = signed(neg, digits);
+    true
 }
 
 /// The name of a call of one part, lower case, `None` for a name with more.
@@ -180,15 +154,15 @@ fn arg_mut(a: &mut ast::FunctionArg) -> Option<&mut ast::Expr> {
 /// `f` with the quoted numbers in its places rewritten, as `CALLS` says: whether it changed. Only the calls of one-part names
 /// the table holds are read. `SUBSTRING`'s two quoted places are Postgres's pattern form, and a `mod`, `gcd` or `lcm` with a
 /// quoted other place is left (Postgres can't choose its function).
-fn call(f: &mut ast::Function) -> Result<bool> {
-    let Some(name) = one_part(&f.name) else { return Ok(false) };
-    let Some(places) = places_of(&name) else { return Ok(false) };
-    let ast::FunctionArguments::List(list) = &mut f.args else { return Ok(false) };
+fn call(f: &mut ast::Function) -> bool {
+    let Some(name) = one_part(&f.name) else { return false };
+    let Some(places) = places_of(&name) else { return false };
+    let ast::FunctionArguments::List(list) = &mut f.args else { return false };
     let args = &mut list.args;
     let n = args.len();
     let quoted_at: Vec<bool> = args.iter().map(|a| arg(a).is_some_and(|e| quoted(e).is_some())).collect();
     if name == "substring" && (n != 3 || (quoted_at[1] && quoted_at[2])) {
-        return Ok(false); // (Postgres's `substring(s, pattern, escape)`, which a text there is: not a position)
+        return false; // (Postgres's `substring(s, pattern, escape)`, which a text there is: not a position)
     }
     let mut changed = false;
     for &(place, wants) in places {
@@ -197,87 +171,55 @@ fn call(f: &mut ast::Function) -> Result<bool> {
         if i >= n || (matches!(name.as_str(), "mod" | "gcd" | "lcm") && other_quoted) {
             continue;
         }
-        let Some(e) = args.get_mut(i).and_then(arg_mut) else { continue };
-        let new = match wants {
-            Wants::Whole => whole(e)?,
-            Wants::Number => number(e),
-        };
-        if let Some(new) = new {
-            *e = new;
-            changed = true;
-        }
+        changed |= args.get_mut(i).and_then(arg_mut).is_some_and(|e| replaced(e, wants));
     }
-    Ok(changed)
+    changed
 }
 
-/// The parser's own forms of these calls: `SUBSTRING(s FROM n FOR m)`, `CEIL(x)`, `FLOOR(x)`,
-/// `OVERLAY(s PLACING t FROM n FOR m)`,
-/// rewritten as `call` rewrites a call's places: whether `e` changed. `SUBSTRING(s FROM n)` is a pattern, and is left.
-fn form(e: &mut ast::Expr) -> Result<bool> {
-    match e {
-        ast::Expr::Substring { substring_from, substring_for: Some(for_), .. } => {
-            let pattern = substring_from.as_deref().is_some_and(|f| quoted(f).is_some()) && quoted(&**for_).is_some();
-            if pattern {
-                return Ok(false); // (Postgres's pattern form: a text in both places)
+/// The parser's own forms of these calls, `SUBSTRING(s FROM n FOR m)`, `CEIL(x)`, `FLOOR(x)` and `OVERLAY(s PLACING t FROM n
+/// FOR m)`, rewritten as `call` rewrites a call's places: whether `e` changed. A SUBSTRING of a text alone, or of two, is
+/// Postgres's pattern form, and is left.
+fn form(e: &mut ast::Expr) -> bool {
+    let (number, from, to) = match e {
+        ast::Expr::Ceil { expr, .. } | ast::Expr::Floor { expr, .. } => (Some(expr), None, None),
+        ast::Expr::Overlay { overlay_from, overlay_for, .. } => (None, Some(overlay_from), overlay_for.as_mut()),
+        ast::Expr::Substring { substring_from: from, substring_for: Some(to), .. } => {
+            if quoted(to).is_some() && from.as_deref().is_some_and(|f| quoted(f).is_some()) {
+                return false;
             }
-            let from = match substring_from.as_deref_mut() {
-                Some(from) => replace_whole(from)?,
-                None => false,
-            };
-            Ok(from | replace_whole(&mut **for_)?)
+            (None, from.as_mut(), Some(to))
         }
-        ast::Expr::Ceil { expr, .. } | ast::Expr::Floor { expr, .. } => Ok(replace_number(&mut **expr)),
-        ast::Expr::Overlay { overlay_from, overlay_for, .. } => {
-            let from = replace_whole(&mut **overlay_from)?;
-            let for_ = match overlay_for {
-                Some(for_) => replace_whole(&mut **for_)?,
-                None => false,
-            };
-            Ok(from | for_)
-        }
-        _ => Ok(false),
+        _ => return false,
+    };
+    let mut changed = number.is_some_and(|e| replaced(e, Wants::Number));
+    for e in [from, to].into_iter().flatten() {
+        changed |= replaced(e, Wants::Whole);
     }
+    changed
 }
 
-/// Each call and form of a statement, rewritten bottom-up (`written`): whether any changed, and the first refusal.
-#[derive(Default)]
-struct Quotes {
-    changed: bool,
-    refused: Option<DataFusionError>,
-}
+/// Each call and form of a statement, rewritten bottom-up: whether any changed.
+struct Quotes(bool);
 
 impl VisitorMut for Quotes {
     type Break = ();
 
     fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
-        let done = match e {
+        self.0 |= match e {
             ast::Expr::Function(f) => call(f),
-            _ => form(e),
+            e => form(e),
         };
-        match done {
-            Ok(changed) => {
-                self.changed |= changed;
-                ControlFlow::Continue(())
-            }
-            Err(refused) => {
-                self.refused = Some(refused);
-                ControlFlow::Break(())
-            }
-        }
+        ControlFlow::Continue(())
     }
 }
 
 /// `stmt` with each call of `CALLS` written with the number its quoted text is, in the places it names, and the parser's forms of
-/// those calls too: whether it changed. A text in a whole number's place that isn't one is refused in Postgres's words, as
-/// `integer_of` says. Called once the planner has refused `stmt` (`engine`), and only where `wanted` says so.
-pub(crate) fn written(stmt: &mut Statement) -> Result<bool> {
-    let Some(tree) = crate::untyped::tree(stmt) else { return Ok(false) };
-    let mut quotes = Quotes::default();
+/// those calls too: whether it changed. Called once the planner has refused `stmt` (`engine`), and only where `wanted` says so.
+pub(crate) fn written(stmt: &mut Statement) -> bool {
+    let Some(tree) = crate::untyped::tree(stmt) else { return false };
+    let mut quotes = Quotes(false);
     let _ = crate::walk::visit_mut(tree, &mut quotes);
-    match quotes.refused {
-        Some(refused) => Err(refused),
-        None => Ok(quotes.changed),
-    }
+    quotes.0
 }
 
 /// The text of a quoted offset, `None` for any other expression.
@@ -375,6 +317,7 @@ impl AnalyzerRule for Quoted {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::DataFusionError;
     use datafusion::prelude::{SessionConfig, SessionContext};
     use datafusion::sql::parser::DFParser;
 
@@ -396,23 +339,15 @@ mod tests {
     /// `sql` through `written` becomes `expected`, both printed the same way.
     fn becomes(sql: &str, expected: &str) {
         let mut stmt = parsed(sql);
-        assert!(written(&mut stmt).unwrap(), "{sql}: nothing written");
+        assert!(written(&mut stmt), "{sql}: nothing written");
         assert_eq!(printed(&mut stmt), printed(&mut parsed(expected)), "{sql}");
     }
 
     /// `sql` through `written` stays as it is.
     fn stays(sql: &str) {
         let mut stmt = parsed(sql);
-        assert!(!written(&mut stmt).unwrap(), "{sql}: changed");
+        assert!(!written(&mut stmt), "{sql}: changed");
         assert_eq!(printed(&mut stmt), printed(&mut parsed(sql)), "{sql}");
-    }
-
-    /// `sql` through `written` is refused with `code`, and the words `message`.
-    fn refused(sql: &str, code: &str, message: &str) {
-        let e = written(&mut parsed(sql)).unwrap_err();
-        let text = e.to_string();
-        assert_eq!(code_of(e), code, "{sql}");
-        assert!(text.contains(message), "{sql}: {text}");
     }
 
     /// The names of `CALLS`, each once, and every place in 1 to 4.
@@ -464,14 +399,10 @@ mod tests {
         stays("SELECT length('5')");
         stays("SELECT repeat('5', 3)");
         stays("SELECT sum('1')");
-    }
-
-    /// A whole number's place that holds a text that isn't one, or one past an INTEGER, is refused in Postgres's words.
-    #[test]
-    fn a_whole_place_refuses_what_postgres_refuses() {
-        refused("SELECT left('abcd', 'x')", "22P02", "invalid input syntax for type integer: \"x\"");
-        refused("SELECT round(2.345, '2.0')", "22P02", "invalid input syntax for type integer: \"2.0\"");
-        refused("SELECT left('abcd', '99999999999')", "22003", "value \"99999999999\" is out of range for type integer");
+        // (no whole number, or one past an INTEGER)
+        stays("SELECT left('abcd', 'x')");
+        stays("SELECT round(2.345, '2.0')");
+        stays("SELECT left('abcd', '99999999999')");
     }
 
     /// The parser's own forms: `SUBSTRING` with a FOR (a pattern with both places quoted, left), `CEIL` and `FLOOR`.
@@ -483,12 +414,12 @@ mod tests {
         becomes("SELECT floor('1.5')", "SELECT floor(1.5)");
     }
 
-    /// `wanted`: a quote before a letter, a digit, a blank, a sign or a point, and one of the names; nothing else.
+    /// `wanted`: a quote before a digit, a blank, a sign or a point, and one of the names; nothing else.
     #[test]
     fn wanted_is_a_cheap_test_on_the_text() {
         assert!(wanted("SELECT round(x, '2')"));
         assert!(wanted("SELECT LEFT(s, ' 3')"));
-        assert!(wanted("SELECT left(s, 'x')"));
+        assert!(!wanted("SELECT left(s, 'x')"));
         assert!(!wanted("SELECT round(x, 2)"));
         assert!(!wanted("SELECT x FROM t WHERE a = '2'"));
         assert!(!wanted("SELECT left(s, 3) FROM t WHERE a = ''"));

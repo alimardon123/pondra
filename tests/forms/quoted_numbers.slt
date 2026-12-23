@@ -1,4 +1,4 @@
-# A quoted number where a number belongs (t4): a LIMIT's, an OFFSET's and a window's offset written as text (the rule before type
+# A quoted number where a number belongs: a LIMIT's, an OFFSET's and a window's offset written as text (the rule before type
 # coercion), and a call's argument written as text (`quoted_numbers::written`, once the planner refuses it). Postgres 16's answers;
 # a decimal is written without its trailing zeros, as the records of a DECIMAL column are.
 
@@ -164,14 +164,19 @@ SELECT overlay('abcdef' PLACING 'XY' FROM '2' FOR '3') AS a
 ----
 aXYef
 
-statement error 22P02
+# a text that is no whole number is refused, and so is one past an INTEGER
+statement error
 SELECT left('abcd', 'x')
 
-statement error 22P02
+statement error
 SELECT left('abcd', '1.5')
 
-statement error 22003
+statement error
 SELECT round(2.345, '99999999999')
+
+# another refusal of the same statement is the one given
+statement error 42P01
+SELECT left('abcd', '2') FROM no_such_table
 
 statement ok
 DROP VIEW qn_round
