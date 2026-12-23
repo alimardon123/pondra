@@ -77,7 +77,7 @@ pub async fn check(lake: &Lake, table: &str, meta: &TableMeta, old: Option<&Reco
         if let Some(key) = twice(new, &c.columns, &named.key)? {
             return Err(violated(table, &c.name, &c.columns, key));
         }
-        if let Some(key) = kept(lake, table, &named, &c.columns, old, new, plain).await? {
+        if let Some(key) = kept(lake, table, &named, meta, &c.columns, old, new, plain).await? {
             return Err(violated(table, &c.name, &c.columns, key));
         }
     }
@@ -160,8 +160,41 @@ pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch
         let held = crate::serve::held_many(lake, stored.as_deref().unwrap_or(table), meta, keys.columns()).await?;
         return Ok(held.iter().position(|h| *h).map(|i| shown(keys.columns(), i)));
     }
-    let found = holders(lake, table, &meta.typed_rows(keys.clone())?, lake.visible(), "", " LIMIT 1").await?;
+    // (the lake may have renamed a column since: the keys are read under the names its own entry gives them)
+    let names: Vec<String> = keys.schema().fields().iter().map(|f| f.name().clone()).collect();
+    let Some(now) = lake_table(lake, table, meta).await? else { return Ok(None) };
+    let Some(lake_cols) = lake_names(&now, meta, &names)? else { return Ok(None) };
+    let found = holders(lake, table, &meta.typed_rows(keys.clone())?, lake.visible(), "", " LIMIT 1", &lake_cols).await?;
     Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)))
+}
+
+/// The lake's entry of `table`, when it is the table `stored` is: None when the lake has none under that name, or another table
+/// (this commit makes the table, so no row of it is there yet).
+async fn lake_table(lake: &Lake, table: &str, stored: &TableMeta) -> Result<Option<Arc<TableMeta>>> {
+    Ok(lake.cat.meta(&table_key(table)).await?.filter(|now| now.itself(table) == stored.itself(table)))
+}
+
+/// The names the lake's table `now` gives the columns `sql` (SQL's names, as `stored` has them), each as its own entry names it
+/// (`name_of`): a column renamed in a transaction is still the old name in the lake until COMMIT. None when the lake has no such
+/// column: it was added in this transaction, so no row there holds a value of it.
+fn lake_names(now: &TableMeta, stored: &TableMeta, sql: &[String]) -> Result<Option<Vec<String>>> {
+    let mut names = vec![];
+    for c in sql {
+        let s = stored.stored(c).ok_or_else(|| anyhow::anyhow!("no column {c}"))?;
+        if !now.live().any(|(x, _, _)| x == s) {
+            return Ok(None);
+        }
+        names.push(now.name_of(s).to_string());
+    }
+    Ok(Some(names))
+}
+
+/// Column `lake` of the lake's table, read as `sql` names it (`t` is its alias): `t."c"` where the lake names it so, too.
+fn column_as(lake: &str, sql: &str) -> String {
+    match lake == sql {
+        true => format!("t.{}", quoted(sql)),
+        false => format!("t.{} AS {}", quoted(lake), quoted(sql)),
+    }
 }
 
 /// `keys` (one row per key, its columns as SQL names them) with each column marked as the type `table` holds it as
@@ -218,7 +251,7 @@ pub async fn held_of(lake: &Lake, table: &str, rows: &RecordBatch, on: &[String]
     }
     let keys = typed_keys(lake, table, RecordBatch::try_from_iter(columns)?).await?;
     let near = own.then(|| crate::change::narrowed(&keys, on, "t")).flatten().map(|near| format!(" AND {near}")).unwrap_or_default();
-    let found = holders(lake, table, &keys, upto, &near, "").await?;
+    let found = holders(lake, table, &keys, upto, &near, "", on).await?;
     let found = match found.first() {
         Some(f) => datafusion::arrow::compute::concat_batches(&f.schema(), &found)?,
         None => return Ok(datafusion::arrow::array::BooleanArray::from(vec![false; keys.num_rows()])),
@@ -281,10 +314,11 @@ pub async fn violations(lake: &Lake, object: &str, c: &Constraint, at: u64) -> R
 /// The rows of `table` as of `upto` that hold one of `keys` (columns as SQL names them, one row per key, marked as the table
 /// holds them: `typed_keys`), in one query, the keys as a table of their own, so the files' key ranges prune; `near` is more
 /// for its ON to ask, `limit` ends it. The leader's check: every row, granted or not.
-async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, near: &str, limit: &str) -> Result<Vec<RecordBatch>> {
+async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, near: &str, limit: &str, lake_cols: &[String]) -> Result<Vec<RecordBatch>> {
     let names: Vec<String> = keys.schema().fields().iter().map(|f| f.name().clone()).collect();
-    let cols = names.iter().map(|c| format!("t.{}", quoted(c))).collect::<Vec<_>>().join(", ");
-    let on = names.iter().map(|c| format!("t.{0} = n.{0}", quoted(c))).collect::<Vec<_>>().join(" AND ");
+    // (`lake_cols`: the names the lake's table has each key column under, in `keys`' order; the output keeps `keys`' names)
+    let cols = names.iter().zip(lake_cols).map(|(c, l)| column_as(l, c)).collect::<Vec<_>>().join(", ");
+    let on = names.iter().zip(lake_cols).map(|(c, l)| format!("t.{} = n.{}", quoted(l), quoted(c))).collect::<Vec<_>>().join(" AND ");
     let sql = format!("SELECT {cols} FROM {} AS t JOIN __pondra_keys AS n ON {on}{near}{limit}", crate::write::sql_name(table));
     let ctx = crate::query::for_printed(every_row(lake, &sql, upto).await?); // (`near`'s texts, as `text::literal` writes them)
     ctx.register_batch("__pondra_keys", keys.clone())?;
@@ -297,17 +331,22 @@ fn is_point_type(stored: &str) -> bool {
 }
 
 /// A value of `columns` a new row gives that a row the table keeps has already. `plain`: the new rows
-/// are a plain INSERT's, which replace no row of their keys, so those rows count too.
-async fn kept(lake: &Lake, table: &str, meta: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<String>> {
-    let on = columns.iter().map(|c| format!("t.{0} = n.{0}", quoted(c))).collect::<Vec<_>>().join(" AND ");
+/// are a plain INSERT's, which replace no row of their keys, so those rows count too. `meta` is the table as SQL names it, `stored`
+/// the entry it is kept by: the lake's rows are read under the names the lake's own entry gives (`lake_names`).
+#[allow(clippy::too_many_arguments)]
+async fn kept(lake: &Lake, table: &str, meta: &TableMeta, stored: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<String>> {
+    let Some(now) = lake_table(lake, table, stored).await? else { return Ok(None) };
+    let Some(lake_cols) = lake_names(&now, stored, columns)? else { return Ok(None) };
+    let on = lake_cols.iter().zip(columns).map(|(l, c)| format!("t.{} = n.{}", quoted(l), quoted(c))).collect::<Vec<_>>().join(" AND ");
     let given = columns.iter().map(|c| format!("n.{} IS NOT NULL", quoted(c))).collect::<Vec<_>>().join(" AND ");
     // (a key's new version replaces its row. A join, never a subquery's WHERE: there `t.id` would be read in the new rows alone first,
     // as the field `id` of a column the user named `t`)
-    let replaced = match meta.key.is_empty() || plain {
-        true => String::new(),
-        false => format!(" LEFT ANTI JOIN __pondra_new AS w ON {}", meta.key.iter().map(|k| format!("w.{0} = t.{0}", quoted(k))).collect::<Vec<_>>().join(" AND ")),
+    let replaced = match (meta.key.is_empty() || plain, lake_names(&now, stored, &meta.key)?) {
+        (false, Some(key_cols)) => format!(" LEFT ANTI JOIN __pondra_new AS w ON {}", key_cols.iter().zip(&meta.key).map(|(l, k)| format!("w.{} = t.{}", quoted(k), quoted(l))).collect::<Vec<_>>().join(" AND ")),
+        // (no key, a plain INSERT, or a key column the lake hasn't: no row there holds its value, so none is replaced)
+        _ => String::new(),
     };
-    let mut sql = format!("SELECT {} FROM {} AS t JOIN __pondra_new AS n ON {on}{replaced} WHERE {given}", columns.iter().map(|c| format!("t.{}", quoted(c))).collect::<Vec<_>>().join(", "), crate::write::sql_name(table));
+    let mut sql = format!("SELECT {} FROM {} AS t JOIN __pondra_new AS n ON {on}{replaced} WHERE {given}", lake_cols.iter().zip(columns).map(|(l, c)| column_as(l, c)).collect::<Vec<_>>().join(", "), crate::write::sql_name(table));
     if old.is_some_and(|o| o.num_rows() > 0) {
         sql += &format!(" AND t.{0} NOT IN (SELECT {0} FROM __pondra_old)", crate::text::ROW_ID); // (the rows the change replaces)
     }
