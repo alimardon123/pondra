@@ -814,6 +814,7 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
         Err(e) => [e.downcast::<Overtaken>()?.0],
         done => return done,
     };
+    crate::landing::goes_on().await; // (nothing was written: a stop that waited for it stops it here)
     // (once more is enough: the doors' next rows for it wait. Its other writers are let through first, `locks::close`: one that
     // appends to it as this waits for them would wait for this)
     let _gate = crate::locks::close(lake, &tables).await?;
@@ -1629,7 +1630,8 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
     let mut outcome = submit_with(lake, seq, &pending, &as_of(read)).await?;
     if let (true, Some(at)) = (overtaken(&outcome), read) {
         // (the rows that came are of other keys nearly always, and the change stands as if made before them: written with the
-        // doors' next ones waiting, no longer than this look and its commit)
+        // doors' next ones waiting, no longer than this look and its commit. A stop that waited for it stops it here)
+        crate::landing::goes_on().await;
         let _paused = seq.pause(&[table.to_string()]).await?;
         let now = lake.visible();
         let mine = pending.iter().filter(|a| a.table == table).map(|a| &a.batch);

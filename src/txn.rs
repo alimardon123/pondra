@@ -4233,15 +4233,15 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     // INSERT … ON CONFLICT lock their rows as an UPDATE does: a counter's upsert waits for the one holding it, as Postgres's does)
     let locking = rc && !stored.enforced();
     let taken = AtomicBool::new(false);
-    // (more rows than are locked, sent with other statements and no BEGIN: held till their end, another writer's change of one of
-    // them would refuse them all, where by itself it goes in at once. So it runs by itself: `apart`)
-    let most = sent_together().then_some(LOCK_MAX);
+    // (more rows of a keyed table than are locked, sent with other statements and no BEGIN: held till their end, another writer's
+    // change of one of them would refuse them all, where by itself it goes in at once. So it runs by itself: `apart`)
+    let most = (!meta.key.is_empty() && sent_together()).then_some(LOCK_MAX);
     let l = Locks { app, name: &name, meta: &meta, owner: id.clone(), txn: true, locking, committed: rc, most, wait: lock_wait(), taken: &taken, scope };
     let writer = statement_writer(app, by, &name, &stored, stmt, insert.is_some())?;
     let ((old, new, at, keys), found) = match insert {
         Some(query) => {
             let (rows, at, keys) = insert_rows(&l, &writer, &query, snapshot, files).await?;
-            if most.is_some_and(|most| rows.rows().num_rows() > most) && keys.is_none() && !meta.key.is_empty() {
+            if most.is_some_and(|most| rows.rows().num_rows() > most) && keys.is_none() {
                 apart(app).await?;
                 return Ok(None);
             }

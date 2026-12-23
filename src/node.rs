@@ -4162,19 +4162,25 @@ mod tests {
         crate::terms::claim(&lake.store, n, "10.0.0.1:9000", lake.node.at(&lake.url)).await.unwrap().expect("the next term");
     }
 
-    /// What `write::change_for` says of its session in a change for `lake`'s leader, `sets` each set there by `set_config`: the
-    /// settings of the request, or the refusal's SQLSTATE and words.
-    async fn change_says(lake: &crate::store::Lake, sets: &[(&str, &str)], sql: &str) -> Result<Vec<(String, String)>, (String, String)> {
+    /// What `write::change_for` says beside a change of `by`'s for `lake`'s leader, `sets` each set in its session by `set_config`.
+    async fn change_asks(lake: &crate::store::Lake, sets: &[(&str, &str)], sql: &str, by: Option<crate::log::By>) -> anyhow::Result<crate::change::Asked> {
         let session = crate::temp::Named::new("asks".into(), Default::default());
         let asked = async {
             for (n, v) in sets {
                 crate::set::config(n, Some(v.to_string()), false).unwrap();
             }
-            crate::write::change_for(lake, sql.into(), "j", vec![], None).await
+            crate::write::change_for(lake, sql.into(), "j", vec![], by).await
         };
-        match crate::temp::SESSION.scope(Some(session), asked).await {
-            Ok(crate::write::Request::Change(c)) => Ok(c.asked.unwrap_or_default().settings.into_iter().collect()),
-            Ok(_) => panic!("a change"),
+        match crate::temp::SESSION.scope(Some(session), asked).await? {
+            crate::write::Request::Change(c) => Ok(c.asked.unwrap_or_default()),
+            _ => panic!("a change"),
+        }
+    }
+
+    /// `change_asks`' settings, or its refusal's SQLSTATE and words.
+    async fn change_says(lake: &crate::store::Lake, sets: &[(&str, &str)], sql: &str) -> Result<Vec<(String, String)>, (String, String)> {
+        match change_asks(lake, sets, sql, None).await {
+            Ok(asked) => Ok(asked.settings.into_iter().collect()),
             Err(e) => Err((crate::codes::of(&e).to_string(), format!("{e:#}"))),
         }
     }
@@ -4196,10 +4202,15 @@ mod tests {
             let (both, sql) = ([&says[..], &not[..]].concat(), "UPDATE plain SET note = 'x' WHERE k = 1");
             let as_set = |sets: &[(&str, &str)]| Ok(sets.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>());
             assert_eq!(change_says(&lake, &both, sql).await, as_set(&says), "nobody leads the lake: this build will");
+            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap(); // (a leader built from main names authors, and reads no settings)
+            let ann = crate::log::By { user: "ann".into(), door: "pg".into(), statement: None };
+            let asked = change_asks(&lake, &both, sql, Some(ann.clone())).await.unwrap();
+            assert_eq!((asked.settings.len(), &asked.by), (says.len(), &None));
+            assert!(serde_json::from_value::<crate::log::By>(serde_json::to_value(&asked).unwrap()).is_err(), "such a leader finds no author in it, and refuses it whole");
+            assert_eq!(change_asks(&lake, &not, sql, Some(ann.clone())).await.unwrap().by, Some(ann.clone()));
             led_elsewhere(&lake).await;
             assert_eq!(change_says(&lake, &[], sql).await, as_set(&[]));
             assert_eq!(change_says(&lake, &not, sql).await, as_set(&[]), "none of them changes what it writes");
-            crate::format::set(&lake, crate::format::AUTHORS).await.unwrap(); // (a leader built from main names authors, and reads no settings)
             for set in says {
                 let (code, words) = change_says(&lake, &[set], sql).await.unwrap_err();
                 assert!(code == "0A000" && words.contains(&format!("or after RESET {}", set.0)), "{}: {code} {words}", set.0);
@@ -4207,6 +4218,7 @@ mod tests {
             crate::format::set(&lake, crate::format::ZONES).await.unwrap();
             assert_eq!(change_says(&lake, &both, sql).await, as_set(&says));
             assert_eq!(change_says(&lake, &not, sql).await, as_set(&[]));
+            assert_eq!(change_asks(&lake, &both, sql, Some(ann.clone())).await.unwrap().by, Some(ann), "whose every leader reads both");
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         }
@@ -15148,7 +15160,7 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO t VALUES (1, 1)").await.unwrap();
             let meta = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
             let taken = std::sync::atomic::AtomicBool::new(false);
-            let l = crate::locks::Locks { app: &app, name: "t", meta: &meta, owner: "w".into(), txn: false, locking: true, committed: true, wait: None, taken: &taken, scope: &node.scope };
+            let l = crate::locks::Locks { app: &app, name: "t", meta: &meta, owner: "w".into(), txn: false, locking: true, committed: true, most: None, wait: None, taken: &taken, scope: &node.scope };
             let (start, passes) = (app.lake.visible(), std::sync::Mutex::new(vec![]));
             let (_, at, _) = crate::locks::passes(&l, start, |at| {
                 let first = passes.lock().unwrap().is_empty();
@@ -18425,6 +18437,26 @@ mod tests {
 
     #[cfg(unix)]
     fn door(app: &crate::app::App) -> crate::pg::Door { crate::pg::Door::new(app.clone(), None, crate::tls::listening(), crate::pg::cancels()) }
+
+    /// A change of more rows than are locked runs by itself among statements sent as one (ADR-087, rule 4) where another could
+    /// change them meanwhile, a keyed table's: what came before it stands. One of a table with no key made in the same Query is
+    /// nobody else's, and an error after it undoes them all.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wide_change_of_a_table_its_own_query_made_is_undone_with_it() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        let rows = (0..=crate::locks::LOCK_MAX).map(|i| format!("({i})")).collect::<Vec<_>>().join(", ");
+        for (table, stands) in [("n (v BIGINT)", false), ("k (v BIGINT PRIMARY KEY)", true)] {
+            let name = &table[..1];
+            let told = c.ask(&format!("CREATE TABLE {table}; INSERT INTO {name} VALUES {rows}; DELETE FROM {name}; SELECT 1/0")).await;
+            assert!(told.iter().any(|m| m.starts_with("E 22012 ")), "{table}: {told:?}");
+            assert_eq!(c.value(&format!("SELECT to_regclass('{name}') IS NOT NULL")).await, if stands { "t" } else { "f" }, "{table}");
+        }
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
 
     /// A statement that can't be read, or that names a table, a column or a function there is none of, is refused at its Parse, as
     /// Postgres's analysis refuses it: a client that only prepares it is told, and its transaction has failed. A right one is

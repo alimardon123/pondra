@@ -2183,7 +2183,7 @@ fn together<'a>(app: &'a crate::app::App, stmt: &'a Stmt, by: &'a crate::auth::P
 ///
 /// Held: DDL a transaction keeps (`txn::kept_ddl`), an INSERT that goes through the log, and an UPDATE, DELETE or one-key upsert
 /// of a keyed table, which every such write locks its rows for. Not held: what its leader works out (`changes`: a table with no
-/// key, or an enforced UNIQUE, a MERGE of many rows), what streams as files (an INSERT … SELECT into a table with no key), a
+/// key, an enforced UNIQUE, or a view kept from each of its changes, a MERGE of many rows), what streams as files (an INSERT … SELECT into a table with no key), a
 /// merge table's rows, which others add to with no lock, and what another lake, engine or node writes.
 async fn held_together(app: &crate::app::App, stmt: &Stmt, by: &crate::auth::Principal) -> Result<Option<bool>> {
     let (lake, open) = (&app.lake, crate::txn::open());
@@ -5421,14 +5421,18 @@ pub(crate) async fn to_leader<T>(lake: &Lake, told: Option<T>) -> Option<T> {
 /// The change `sql` for `target`'s leader, which plans it as this session would: with who made its rows, and what the session
 /// set that can change what it writes (`set::sent`). `DELETE FROM t WHERE at < '2024-01-02 00:00'` planned in UTC removes other
 /// rows than a session in Karachi means, and `ORDER BY v LIMIT 1` picks another row where NULLs come last. A leader from before
-/// `format::ZONES` skips a setting its body says, and would plan the change by none: there a change that a setting may read
-/// otherwise is refused, and any other goes as it always did, naming its author as `to_leader` does. Where nobody leads the
-/// lake, this build does for the moment (`deliver`), which reads it all.
+/// `format::ZONES` skips a setting its body says beside an author, and would plan the change by none: there a change that a
+/// setting may read otherwise is refused, and any other goes as it always did, naming its author as `to_leader` does. Where
+/// nobody leads the lake, this build does for the moment (`deliver`), which reads it all; the change then says its settings and
+/// no author, since a leader from before that finds it in the inbox first refuses such a body whole.
 pub(crate) async fn change_for(target: &Lake, sql: String, job: &str, sent: crate::change::Sent, by: Option<crate::log::By>) -> Result<Request> {
     let settings = crate::set::sent(target).await?;
     let told = Some(crate::change::Asked { by, placed: crate::log::placed(), ..Default::default() });
     let mut asked = to_leader(target, told).await.unwrap_or_default();
     if tells(target, &sql, &settings).await? {
+        if !settings.is_empty() && !crate::format::at_zones(&target.cat).await {
+            asked.by = None; // (whoever leads next may be a node from before, which reads the author and skips the settings: with no author named it refuses the change whole)
+        }
         asked.settings = settings;
     }
     let asked = Some(asked).filter(|a| *a != Default::default()); // (nothing to say: the three parts every leader reads)

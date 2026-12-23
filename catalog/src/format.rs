@@ -89,7 +89,7 @@ use std::time::Duration;
 /// 35: a materialized view that keeps a percentile's sketch (S2-4: `approx_percentile_accumulate`, merged by
 /// `approx_percentile_combine`), which a node from before can't plan, and refuses at each change (`QUANTILES`).
 /// 36: a session's time zone on each slice of its query, and its settings on a change a follower sends its leader (ADR-086):
-/// a node from before plans the slice in UTC without a word, and refuses the change whole (`ZONES`).
+/// a node from before plans the slice, and a change that names its author, in UTC without a word (`ZONES`).
 pub const FORMAT: u32 = ZONES;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
@@ -266,8 +266,8 @@ pub const AUTHORS: u32 = 34;
 pub const QUANTILES: u32 = 35;
 
 /// The format whose every node plans a query's slice in the time zone it says (`spmd::Slice::zone`) and a change by the
-/// settings it says (`write::ChangeBody::set`, the zone among them; ADR-086). A node from before ignores a slice's zone, so its
-/// share of a GROUP BY is by UTC's days, and refuses a change that says any: so a zoned session's queries spread
+/// settings it says (`change::Asked::settings`, the zone among them; ADR-086). A node from before ignores a slice's zone, so its
+/// share of a GROUP BY is by UTC's days, and skips a change's beside its author's name (with none named, it refuses it): so a zoned session's queries spread
 /// (`spmd::keeps_session`), and a change says its settings (`write::change_for`), only once the lake is here. Not `AUTHORS`,
 /// which builds of main had before either was said. A lake moves to it by itself, as to `AUTHORS`, and a new lake starts there.
 /// (Main's FORMAT + 1 when it rides: this one number, with tools/upgrade_check.py's ZONES and tools/forms_check.py's FIRST.)
