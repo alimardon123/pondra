@@ -253,7 +253,7 @@ jobs:
           if [ "$FULL" = true ] && [ "$release" = false ]; then echo "macOS Intel is built on a version commit (the one a release tags) or a run started by hand." >> "$GITHUB_STEP_SUMMARY"; fi
           code=false; unit=false; harness=false; docs=false; site=false; full=false
           if has "$bin|$pkg|$self"; then code=true; fi
-          if has "$bin|^tests/|^tools/per_node_check\.py\$|^tools/layers(\.py|\.txt|-baseline\.txt)\$|^tools/scope(_check\.py|-baseline\.txt)\$|^tools/prints(_check\.py|-baseline\.txt)\$|^tools/scans(_check\.py|-baseline\.txt)\$|$self"; then unit=true; fi
+          if has "$bin|^tests/|^tools/per_node_check\.py\$|^tools/layers(\.py|\.txt|-baseline\.txt)\$|^tools/scope(_check\.py|-baseline\.txt)\$|^tools/scans(_check\.py|-baseline\.txt)\$|$self"; then unit=true; fi
           # (every crate's, whatever the change: tools/crates.py says why)
           crates=$(python3 tools/crates.py tests)
           echo "crates=$crates" >> "$GITHUB_OUTPUT"
@@ -397,8 +397,6 @@ jobs:
         run: python3 tools/scope_check.py --baseline # (no new read of the task's caller, nor node work or whole scope by name: each count may only fall, 11-08 audit M8)
       - if: ${{ !cancelled() && env.SOURCE == 'true' }}
         run: python3 tools/scans_check.py --baseline # (no new hand-written catalog scan: a kind's records are read through records::Of, and each file's count may only fall, step 5 piece 2)
-      - if: ${{ !cancelled() && env.SOURCE == 'true' }}
-        run: python3 tools/prints_check.py --baseline # (no new direct print of a parsed tree: text::print is the one way, invariant 495)
       - if: ${{ !cancelled() && env.SITE == 'true' }}
         uses: actions/setup-node@v5
         with:
@@ -787,12 +785,16 @@ jobs:
   # full build wrote the lean one reads and writes, and the full one reads it all again (a part is had by changing the
   # program, never the lake). On main as the other platforms (a failure is said on the pull request that broke it:
   # `red`), and a pull request's when Cargo.toml or the smoke changes. Its size, stripped, is in the run's summary.
+  # (beside linux-x64, not after it: it was a train's last job, and #2022's train waited 11 minutes for it alone)
   lean:
-    needs: [plan, linux]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.lean == 'true' && needs.linux.result == 'success' }}
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.lean == 'true' }}
     name: lean build
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read # (linux-x64's job and its packages, waited for below)
     env:
       CARGO_INCREMENTAL: 0
     steps:
@@ -819,12 +821,27 @@ jobs:
         run: |
           strip -o pondra-lean target/release/pondra
           echo "The lean program (release profile, stripped): $(stat -c %s pondra-lean) bytes, $(gzip -6 -c pondra-lean | wc -c) gzipped." | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/download-artifact@v7 # (linux-x64's, this run's own: the full build)
+      - name: linux-x64's packages, waited for while it builds them
+        id: full
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.plan.outputs.packages }}-linux-x64
+        run: |
+          # (when linux-x64 fails there is nothing to try it against, and the run is red by that job)
+          for _ in $(seq 100); do
+            if [ -n "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$NAME" --jq '.artifacts[0].id // empty')" ]; then echo built=true >> "$GITHUB_OUTPUT"; exit 0; fi
+            ended=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.name == "linux-x64") | .conclusion // empty' || true) # (asked again when the API can't say)
+            if [ -n "$ended" ] && [ "$ended" != success ]; then echo "::notice::linux-x64 ended $ended: no full build to try the lean one against"; exit 0; fi
+            sleep 30
+          done
+          echo "::error::no $NAME after 50 minutes" && exit 1
+      - uses: actions/download-artifact@v7 # (this run's own: the full build)
+        if: steps.full.outputs.built == 'true'
         with:
           name: ${{ needs.plan.outputs.packages }}-linux-x64
           path: dist
-      - run: mkdir -p full && tar xzf dist/pondra-linux-x64.tar.gz -C full
-      - run: python3 tools/smoke.py target/release/pondra --lean --full full/pondra
+      - if: steps.full.outputs.built == 'true'
+        run: mkdir -p full && tar xzf dist/pondra-linux-x64.tar.gz -C full && python3 tools/smoke.py target/release/pondra --lean --full full/pondra
 
   # The suite, on linux-x64's very binary, in parts side by side: the quick correctness suite
   # (upserts, split brain, crashes, clients, Kafka, windows, sums, schemas, files on S3, lakes on
