@@ -118,7 +118,9 @@ impl<'a> Held<'a> {
         use datafusion::arrow::row::{RowConverter, SortField};
         let types: Vec<_> = spelled(like, key)?.iter().map(|a| a.data_type().clone()).collect();
         let converter = RowConverter::new(types.iter().cloned().map(SortField::new).collect())?;
-        let keys = std::collections::HashSet::with_hasher(datafusion::common::hash_utils::RandomState::with_seed(0));
+        // (a seed of its own: keys chosen to meet in one slot can't make a lookup under the table's hold slow)
+        let seed = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0);
+        let keys = std::collections::HashSet::with_hasher(datafusion::common::hash_utils::RandomState::with_seed(seed));
         let mut held = Held { key, types, converter, keys };
         for b in among {
             let rows = held.rows(b)?;
