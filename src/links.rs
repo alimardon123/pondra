@@ -797,7 +797,8 @@ pub(crate) fn side_of(name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>
         batches.extend(b);
     }
     if let Some((_, new)) = own {
-        let rows = columns_of(&then.rules()?, cols, new)?;
+        let table = then.rules()?;
+        let rows = columns_of(&table, cols, new)?;
         if rows.num_rows() > 0 {
             let sel = cols.iter().enumerate().map(|(i, c)| format!("{} AS k{i}", quoted(c))).collect::<Vec<_>>().join(", ");
             parts.push(format!("SELECT {sel} FROM __pondra_new_{tag}"));

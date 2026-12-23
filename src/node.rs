@@ -17233,7 +17233,7 @@ mod tests {
             in_session(&app, s, "ALTER TABLE u ADD CONSTRAINT cu UNIQUE (c)").await.unwrap(); // (its rows are distinct now)
             match in_session(&app, s, "INSERT INTO u VALUES (3, 5)").await {
                 Err(e) => assert_eq!(crate::codes::of(&e), "23505", "{e:#}"),
-                Ok(()) => refused(in_session(&app, s, "COMMIT").await, "23505"),
+                Ok(_) => refused(in_session(&app, s, "COMMIT").await, "23505"),
             }
             assert_eq!(in_session_rows(&app, "uq-chk", "SELECT count(*) FROM u WHERE id = 3").await.unwrap(), "0", "the second row is in no table");
             marks.abort();

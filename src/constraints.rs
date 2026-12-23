@@ -944,7 +944,8 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if c.enforced {
                 // (it goes if two rows already there share a value: every row, granted or not, `broken`)
                 let from = crate::write::sql_name(table);
-                let look = broken(lake, table, &from, &Rule::Key(c.clone()), lake.visible(), &[]);
+                let key = Rule::Key(c.clone());
+                let look = broken(lake, table, &from, &key, lake.visible(), &[]);
                 return match kept_while(lake, table, (&before, &m), unnamed_or(&name, back), vec![], look, Option::is_none).await? {
                     None => Ok(serde_json::json!({"table": table, "constraint": name})),
                     Some(refused) => Err(refused),
