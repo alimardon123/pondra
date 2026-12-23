@@ -550,7 +550,7 @@ fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
         ast::DiscardObject::ALL => {
             let (start, tuned, names) = at.peek(session, |x| Some((x.start.clone(), x.tuned, x.placeholders.clone()))).unwrap_or_default();
             at.end(session);
-            crate::txn::forgotten(); // (nothing set before it in its Query or pipeline comes back at their end)
+            crate::txn::owes_nothing(); // (nothing set before it in its Query or pipeline comes back at their end)
             if !(start.is_empty() && names.is_empty()) {
                 at.with(session, false, |_| Ok(()))?;
             }
@@ -1166,9 +1166,9 @@ fn planning() -> Option<String> { crate::temp::current().filter(|_| OF_NODE.try_
 /// (`spmd::Slice::zone`), on its own node and every other alike.
 pub fn in_zone<F: std::future::Future>(zone: Option<String>, work: F) -> impl std::future::Future<Output = F::Output> { IN_ZONE.scope(zone, work) }
 
-/// `work` planned as the node's own, by none of the session's settings and in the node's time zone: a view's rows, whoever's
-/// write brings them.
-pub fn of_node<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> { OF_NODE.scope((), in_zone(None, work)) }
+/// `work` planned as the node's own, by none of the session's settings, in the node's time zone and over the lake's tables and
+/// views alone (`temp::aside`): a view's rows, whoever's write brings them.
+pub fn of_node<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> { OF_NODE.scope((), crate::temp::aside(in_zone(None, work))) }
 
 /// The time zone the current session's queries are planned in, where it isn't the node's own (`zone_of`). What an answer is
 /// kept under and a query's parts carry; None in no session.

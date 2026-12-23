@@ -1,0 +1,2 @@
++210000
+The Postgres door's change: tools/web-wasm/2026-12-23-postgres-door.txt says what it buys. Allowed by the owner on 12-23.

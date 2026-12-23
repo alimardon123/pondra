@@ -32,7 +32,7 @@ driver's batch that failed in the middle left half of it, where the same program
    parsed to is kept for its run, so nothing is parsed twice.
 
 By rule 4, these run by themselves: an UPDATE, DELETE or MERGE that the leader works out (a table with no key, one with
-an enforced UNIQUE, one that a view joins, a MERGE of many rows), a write of more than 10,000 rows of a keyed table, an
+an enforced UNIQUE, one that a view joins or is kept from each change of, a MERGE of many rows), a write of more than 10,000 rows of a keyed table, an
 INSERT … SELECT into a table with no key (its rows stream into files), COPY FROM STDIN, a WITH of several writes, a
 TRUNCATE of several tables, a CREATE TABLE … AS or a FOREIGN KEY after another write, views and the rest of DDL a
 transaction doesn't keep, CALL and DO, a write to an attached database, a folder or a table another format keeps, and
