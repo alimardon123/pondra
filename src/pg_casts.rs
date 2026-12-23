@@ -448,7 +448,7 @@ fn texts() -> DataType { DataType::new_list(DataType::Utf8, true) }
 /// `cast_each` of the items of a list, or of the list a text writes (`{a,b}`), each read as a write reads it into a list of
 /// texts (`rules::fit::strict`). Under a TRY_CAST a text that writes none is NULL.
 fn cast_items(a: &[ArrayRef], of: Reads) -> datafusion::error::Result<ArrayRef> {
-    let read = |c: &ArrayRef| crate::rules::fit::strict(c, &texts()).map_err(crate::codes::for_datafusion);
+    let read = |c: &ArrayRef| crate::leaves::cast_as(c, &texts(), false); // (a DataFusion error already, with its own code)
     let list = match read(&a[0]) {
         Err(_) if is_trying(a) => {
             let rows = (0..a[0].len()).map(|i| read(&a[0].slice(i, 1)).unwrap_or_else(|_| new_null_array(&texts(), 1))).collect::<Vec<_>>();
