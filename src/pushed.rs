@@ -19,7 +19,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, FieldRef};
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{Column, ExprSchema, JoinConstraint, JoinType, NullEquality, Result, ScalarValue};
 use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::functions_aggregate::expr_fn::first_value;
@@ -30,6 +30,7 @@ use datafusion::logical_expr::logical_plan::{Aggregate, Distinct, DistinctOn, Fe
 use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{lit, when, BinaryExpr, Expr, ExprFunctionExt, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator, SortExpr, Subquery, Union};
 
+use crate::optimize::{expr_seen, expr_up, exprs_seen};
 use crate::outer_rows::{loose, used, volatile, Outer};
 
 /// What each hidden column of a statement's plan is numbered by.
@@ -148,8 +149,8 @@ fn sorted(plan: &LogicalPlan) -> bool {
 /// The columns `plan` reads of the queries around it, each once: not those a step of its own gives a subquery inside it.
 pub(crate) fn open(plan: &LogicalPlan) -> Result<Vec<(Column, FieldRef)>> {
     fn walk<'a>(plan: &'a LogicalPlan, inside: &mut Vec<&'a LogicalPlan>, out: &mut Vec<(Column, FieldRef)>) -> Result<()> {
-        plan.apply_expressions(|e| {
-            e.apply(|e| {
+        exprs_seen(plan, &mut |e| {
+            expr_seen(e, &mut |e| {
                 if let Expr::OuterReferenceColumn(f, c) = e {
                     if !inside.iter().any(|p| p.inputs().iter().any(|i| i.schema().has_column(c))) && !out.iter().any(|(o, _)| o == c) {
                         out.push((c.clone(), f.clone()));
@@ -291,7 +292,7 @@ impl<'a> Rows<'a> {
             if self.outer.each && e.is_volatile() {
                 out.extend(&self.tells);
             }
-            e.apply(|e| {
+            expr_seen(e, &mut |e| {
                 if let Expr::OuterReferenceColumn(_, c) = e {
                     out.extend(self.number(c));
                 } else if let Some(s) = subquery(e) {
@@ -475,7 +476,7 @@ impl<'a> Rows<'a> {
                 let p = self.with(self.whole(p)?, &reads!(&w.window_expr))?;
                 let (keys, names) = (self.apart(&p).0, NamePreserver::new_for_projection());
                 let exprs = w.window_expr.iter().map(|e| {
-                    let within = self.bound(e.clone(), &p.keys)?.transform_up(|e| match e {
+                    let within = expr_up(self.bound(e.clone(), &p.keys)?, &mut |e| match e {
                         Expr::WindowFunction(mut f) => {
                             f.params.partition_by.extend(keys.iter().cloned());
                             Ok(Transformed::yes(Expr::WindowFunction(f)))

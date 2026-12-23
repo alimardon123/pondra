@@ -6,6 +6,7 @@
 //! `sum(amount) AS MEASURE revenue` over `orders`): the answer is right, but the measure is the one to ask for.
 //! Only key facts say a join is one to many, so a join no fact speaks of is never told. The pass never changes the tree.
 
+use pondra_base::sorts::Sorts;
 use crate::front::{Facts, Front, TreePass};
 use crate::measure_views::Definition;
 use crate::measures::last_part;
@@ -337,7 +338,7 @@ fn hand_measures(select: &Select, views: &HashMap<String, Arc<Definition>>, ctes
     // (the shortest name first, then by name, so the words come in the same order every time: a view of another lake is in
     // `views` by two names, `l.v` and `l.public.v`, and one of the branch a session's path is on besides by the base's `v`)
     let mut names: Vec<&String> = views.keys().collect();
-    names.sort_by_key(|v| (v.matches('.').count(), v.as_str()));
+    names.order_by_key(|v| (v.matches('.').count(), v.as_str()));
     let table = last_name(&table); // (by its own name, as the query most likely wrote it: a session's path writes it in full)
     let mut out: Vec<String> = vec![];
     for call in &calls {

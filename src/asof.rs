@@ -24,7 +24,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{ColumnarValue, Operator, Volatility};
 use datafusion::physical_expr::expressions::{BinaryExpr, Column};
-use datafusion::physical_expr::{split_conjunction, EquivalenceProperties, Partitioning, PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode, SortMergeJoinExec};
@@ -380,11 +380,13 @@ impl AsOfJoinExec {
             return Ok(None);
         };
         let Some(filter) = filter else { return Ok(None) };
-        let parts = split_conjunction(filter.expression());
-        let Some(marker) = parts.iter().find_map(|e| e.downcast_ref::<ScalarFunctionExpr>().filter(|f| f.name() == MARKER)) else { return Ok(None) };
-        if parts.len() > 1 {
-            return plan_err!("ASOF JOIN: its ON takes only equalities of a column of each table");
-        }
+        let marked = |e: &Expr| e.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| f.name() == MARKER);
+        let marker = match filter.expression().downcast_ref::<ScalarFunctionExpr>() {
+            Some(f) if f.name() == MARKER => f,
+            // (beside another condition, however the two are joined by now: `undecided` keeps one that may fail apart)
+            _ if crate::optimize::any_value(filter.expression(), &mut |e| marked(e)) => return plan_err!("ASOF JOIN: its ON takes only equalities of a column of each table"),
+            _ => return Ok(None),
+        };
         let Some(cmp) = marker.args().first().and_then(|a| a.downcast_ref::<BinaryExpr>()) else { return plan_err!("ASOF JOIN: MATCH_CONDITION compares a column of each table") };
         // Each operand as an expression over its own side's rows.
         let side = |e: &Expr| -> Result<(JoinSide, Expr)> {

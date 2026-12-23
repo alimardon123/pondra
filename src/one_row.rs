@@ -28,7 +28,7 @@ use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::compute::{is_null, nullif};
 use datafusion::arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{exec_err, plan_err, Column, JoinType, Result};
 use datafusion::functions_aggregate::expr_fn::{first_value, sum};
 use datafusion::logical_expr::expr::ScalarFunction;
@@ -197,13 +197,10 @@ fn fromless(s: &Subquery) -> Option<(Expr, Option<Expr>)> {
     };
     let v = x.expr[0].clone().unalias();
     let plain = |e: &Expr| {
-        !e.exists(|e| {
-            Ok(match sub(e) {
-                Some(n) => fromless(n).is_none(),
-                None => matches!(e, Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::InSubquery(_)),
-            })
+        !crate::optimize::any_in(e, &mut |e| match sub(e) {
+            Some(n) => fromless(n).is_none(),
+            None => matches!(e, Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::InSubquery(_)),
         })
-        .unwrap_or(true)
     };
     (plain(&v) && p.as_ref().is_none_or(plain)).then_some((v, p))
 }
@@ -225,7 +222,7 @@ fn inlined(e: Expr, scope: &[DFSchemaRef], depth: usize) -> Result<Transformed<E
         let Some((v, p)) = outer_fromless(&e) else { return Ok(Transformed::no(e)) };
         let mut own = vec![]; // (its own outer columns: those of a subquery inside it are that one's)
         for x in std::iter::once(&v).chain(p.as_ref()) {
-            x.apply(|x| {
+            crate::optimize::expr_seen(x, &mut |x| {
                 if let Expr::OuterReferenceColumn(_, c) = x {
                     own.push(c.clone());
                 }

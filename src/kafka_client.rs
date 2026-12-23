@@ -3,6 +3,7 @@
 //! wire protocol Pondra's own Kafka port speaks (`kafka.rs`), the other way round, in the
 //! versions every broker since Kafka 2.1 answers and Kafka 4 still does; plain TCP or TLS, SASL
 //! PLAIN or SCRAM, from the secret covering the cluster's URL.
+use pondra_base::sorts::Sorts;
 use crate::kafka_wire::{crc32c, decompress, put_nstr, put_str, put_varint, Rd, MOST};
 use anyhow::{bail, ensure, Context, Result};
 use bytes::{BufMut, Bytes};
@@ -440,7 +441,7 @@ fn decode(mut b: &[u8], from: i64, aborted: &[(i64, i64)], most: u64) -> Result<
     let (mut out, mut next, mut left) = (vec![], from, most);
     let mut aborting: std::collections::HashSet<i64> = Default::default();
     let mut starts: Vec<(i64, i64)> = aborted.to_vec(); // (producer, first offset)
-    starts.sort_by_key(|a| a.1);
+    starts.order_by_key(|a| a.1);
     while b.len() >= 61 {
         let len = i32::from_be_bytes(b[8..12].try_into()?) as usize + 12;
         if len > b.len() {

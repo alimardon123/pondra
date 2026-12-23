@@ -931,6 +931,13 @@ SELECT sym, n FROM au_tr ASOF LEFT JOIN au_pr USING (sym, ts) QUALIFY row_number
 a 2
 b 3
 
+# Another condition in the ON is refused, one that is true of no two rows too: they'd be answered as if none matched
+statement error ASOF JOIN: its ON takes only equalities of a column of each table
+SELECT * FROM au_tr AS t ASOF JOIN au_pr AS p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym AND t.n > CAST(p.p AS DOUBLE)
+
+statement error ASOF JOIN: its ON takes only equalities of a column of each table
+SELECT * FROM au_tr AS t ASOF JOIN au_pr AS p MATCH_CONDITION (t.ts >= p.ts) ON t.sym = p.sym AND t.n > p.p
+
 # DuckDB's LIMIT 25%: of the query's rows, in its order, past its OFFSET, the first floor(n * 25 / 100)
 query I
 SELECT x FROM (VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)) AS v(x) ORDER BY x DESC LIMIT 20% OFFSET 2

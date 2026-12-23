@@ -12,6 +12,7 @@
 //! Each statement runs as whoever signed in (`Backend::signed`).
 use crate::pg_trace::Place;
 use crate::pg_types::{Places, Ty};
+use pondra_base::sorts::Sorts;
 use crate::answer::Kind;
 use crate::app::App;
 use crate::interval_text::Style;
@@ -4274,7 +4275,7 @@ mod tests {
         let types = async |sql: &str| -> anyhow::Result<Vec<String>> {
             let ctx = crate::query::session_for(&lake, sql, "", None, &crate::rights::Scope::everything()).await?;
             let mut fields: Vec<_> = planned_parameters(&ctx, sql, &[]).await.unwrap_or_default().into_iter().collect();
-            fields.sort_by(|a, b| a.0.cmp(&b.0));
+            fields.order_by(|a, b| a.0.cmp(&b.0));
             Ok(fields.into_iter().map(|(n, f)| format!("${}:{}", n + 1, f.data_type())).collect())
         };
         assert_eq!(types("INSERT INTO users VALUES ($1, $2, $3)").await?, ["$1:Int64", "$2:Utf8View", "$3:Float64"]);

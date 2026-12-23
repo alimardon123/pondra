@@ -23,6 +23,7 @@
 //! its comments and spacing (`key`). The planner uses them only with `PONDRA_LEARN=on`: measured on
 //! TPC-H and TPC-DS they changed one plan (q17's) and made nothing faster, so by default they are
 //! learned and kept (`pondra.learned`), and a node plans with none of its own (a slice's still).
+use pondra_base::sorts::Sorts;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ScalarValue, TableReference};
 use datafusion::logical_expr::{utils::split_conjunction, Expr, LogicalPlan};
@@ -73,7 +74,7 @@ pub fn found(logical: &LogicalPlan, plan: &Arc<dyn ExecutionPlan>) -> Vec<Fact> 
         let whole = of.max(counted.get(*object).copied().unwrap_or(0.0));
         (of >= 1000.0 && off >= 2.0).then(|| Fact { object: object.to_string(), kind: "filter".into(), about, expected: expected / whole, actual: actual / whole })
     }).collect();
-    facts.sort_by(|a, b| (&a.object, &a.about).cmp(&(&b.object, &b.about)));
+    facts.order_by(|a, b| (&a.object, &a.about).cmp(&(&b.object, &b.about)));
     facts
 }
 
@@ -428,7 +429,7 @@ pub fn of(tables: &[String]) -> Given {
     if out.is_empty() || !plan.uses() {
         return vec![];
     }
-    out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    out.order_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     out
 }
 

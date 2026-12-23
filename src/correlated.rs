@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{not_impl_err, Column, DataFusionError, DFSchema, ExprSchema, JoinType, NullEquality, Result, ScalarValue};
 use datafusion::functions_aggregate::expr_fn::{bool_or, count};
 use datafusion::logical_expr::expr::{Case, Exists, InSubquery, SetComparison, SetQuantifier};
@@ -25,7 +25,7 @@ use datafusion::logical_expr::{lit, not, when, BinaryExpr, Expr, ExprSchemable, 
 use datafusion::optimizer::analyzer::AnalyzerRule;
 
 use crate::one_row::{one_group, single};
-use crate::optimize::{any_expr, any_in, any_step, expr_down, expr_up, plans_told, Looks};
+use crate::optimize::{any_expr, any_in, any_step, any_told, expr_down, expr_seen, expr_up, exprs_seen, plans_told, Looks};
 use crate::outer_rows::{used, volatile, Outer, Read};
 use crate::pushed::{join, lateral, matched, name, open, or_empty, project, subquery, Names, Pushed, Rows};
 
@@ -115,7 +115,7 @@ fn step(p: &LogicalPlan, names: &Names) -> Result<Option<LogicalPlan>> {
     }
     let scope: Vec<&DFSchema> = p.inputs().iter().map(|i| i.schema().as_ref()).collect();
     let mut any = false;
-    p.apply_expressions(|e| {
+    exprs_seen(p, &mut |e| {
         any = match p {
             LogicalPlan::Filter(_) => terms(e).iter().try_fold(false, |any, e| Ok::<_, DataFusionError>(any || ours(e, &scope, At::Term(false))?))?,
             p => ours(e, &scope, value_at(p))?,
@@ -179,20 +179,19 @@ fn value_at(p: &LogicalPlan) -> At {
 
 /// Whether `e`, which stands at `at` in a step whose inputs have `scope`, holds a subquery this rule takes.
 fn ours(e: &Expr, scope: &[&DFSchema], at: At) -> Result<bool> {
-    let (mut at, mut any) = (at, false);
-    e.apply(|e| {
-        any = mine(e, scope, at)? || matches!(e, Expr::Case(c) if guards(c)?);
+    let mut at = at;
+    any_told(e, &mut |e| {
+        let any = mine(e, scope, at)? || matches!(e, Expr::Case(c) if guards(c)?);
         at = at.under(e);
-        Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-    })?;
-    Ok(any)
+        Ok(any)
+    })
 }
 
 /// Whether an arm of `c` past its first WHEN holds a subquery that may fail for a row that doesn't come there.
 fn guards(c: &Case) -> Result<bool> {
     let arms = c.when_then_expr.iter().enumerate().flat_map(|(i, (when, then))| [(i > 0).then_some(when), Some(then)]);
     for e in arms.flatten().chain(&c.else_expr) {
-        if e.exists(may_fail)? {
+        if any_told(e, &mut may_fail)? {
             return Ok(true);
         }
     }
@@ -263,7 +262,7 @@ fn carried(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<Option<Be
         if open(p)?.is_empty() {
             return Ok(Some(Below { cols: BTreeSet::new(), plain: true, lone: false }));
         }
-        let reads = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::OuterReferenceColumn(..)) || subquery(e).map(open).transpose()?.is_some_and(|o| !o.is_empty())));
+        let reads = |e: &Expr| any_told(e, &mut |e| Ok(matches!(e, Expr::OuterReferenceColumn(..)) || subquery(e).map(open).transpose()?.is_some_and(|o| !o.is_empty())));
         if !matches!(p, LogicalPlan::Filter(_)) {
             for e in p.expressions() {
                 if reads(&e)? {
@@ -387,17 +386,16 @@ fn attach(now: LogicalPlan, outer: &Outer, s: &LogicalPlan, names: &Names) -> Re
 
 /// `e`, a column of `base`, as a subquery of a step over it reads it.
 fn outer(e: &Expr, base: &DFSchema) -> Result<Expr> {
-    e.clone()
-        .transform_up(|e| {
-            Ok(match e {
-                Expr::Column(c) => {
-                    let (q, f) = base.qualified_field_from_column(&c)?;
-                    Transformed::yes(Expr::OuterReferenceColumn(f.clone(), Column::new(q.cloned(), f.name())))
-                }
-                e => Transformed::no(e),
-            })
+    expr_up(e.clone(), &mut |e| {
+        Ok(match e {
+            Expr::Column(c) => {
+                let (q, f) = base.qualified_field_from_column(&c)?;
+                Transformed::yes(Expr::OuterReferenceColumn(f.clone(), Column::new(q.cloned(), f.name())))
+            }
+            e => Transformed::no(e),
         })
-        .data()
+    })
+    .data()
 }
 
 /// `e`, an EXISTS, an IN, an ANY or an ALL whose subquery is this rule's, as the one value it is: a subquery's of its own.
@@ -714,7 +712,7 @@ fn joined(j: &Join, names: &Names) -> Result<Option<LogicalPlan>> {
             continue;
         }
         let mut of = vec![];
-        c.apply(|e| {
+        expr_seen(c, &mut |e| {
             if let Some(s) = subquery(e) {
                 of.extend(open(s)?.into_iter().map(|(c, _)| c));
                 if !matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_)) {

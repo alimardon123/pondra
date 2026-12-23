@@ -3,6 +3,7 @@
 //! walk the section, so nothing lists a metric twice, and every form reads its own node's by SQL. An extension adds its
 //! own (the `ai` extension's requests, the hosts' bucket turns). What only a served node has (its role, the cluster, its
 //! leader's commits, jemalloc's count and the tables' lines) stays the door's.
+use pondra_base::sorts::Sorts;
 use crate::metrics::{RUNNING, WAITING};
 use crate::registry::{Registry, Section};
 use crate::store::Lake;
@@ -110,7 +111,7 @@ pub fn samples(m: &Metric, lake: &Lake) -> Vec<Sample> {
     let mut all = (m.read)(lake);
     let dropped = all.len().saturating_sub(m.most as usize) as u64;
     if dropped > 0 {
-        all.sort_by(|a, b| a.0.cmp(&b.0)); // (the same series kept at every read: a read's order may not be stable, a map's)
+        all.order_by(|a, b| a.0.cmp(&b.0)); // (the same series kept at every read: a read's order may not be stable, a map's)
     }
     all.truncate(m.most as usize);
     let mut cut = lake.node.metrics.cut.lock().unwrap_or_else(|e| e.into_inner());

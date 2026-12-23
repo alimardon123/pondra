@@ -16,6 +16,7 @@
 //! going with a drop (`objects::follow`). What needs rows (a column's format and unit, a hierarchy) stays the tables' and
 //! views'.
 
+use pondra_base::sorts::Sorts;
 use crate::registry::Section;
 use crate::store::{table_key, About, Lake, TableMeta, TAGS};
 use crate::words::Words;
@@ -131,7 +132,7 @@ pub(crate) const COLUMNS: &[(&str, crate::lists::Cell)] = {
 /// `pondra.about_options`' rows: the registry's keys, by name.
 pub(crate) fn rows(r: &crate::registry::Registry) -> Vec<Value> {
     let mut keys: Vec<&Key> = r.find::<Keys>().map(|k| k.all().to_vec()).unwrap_or_default();
-    keys.sort_by_key(|k| k.name);
+    keys.order_by_key(|k| k.name);
     let on = |k: &Key| and_listed(&k.on.iter().map(|p| match p { Part::Object => "every other kind".into(), p => format!("{}s", p.word()) }).collect::<Vec<_>>());
     keys.iter().map(|k| j!({"option": k.name, "holds": match k.holds { Holds::Text => "text".to_string(), Holds::Texts => "a list of text".to_string(), Holds::Levels => "columns, coarsest first: 'a > b; c > d'".to_string(), Holds::Column => "a column".to_string(), Holds::OneOf(words) => one_of(words), Holds::Hides => "true or false".to_string() }, "about": k.about, "on": on(k), "later": k.later})).collect()
 }
@@ -261,7 +262,7 @@ pub(crate) fn of_kind(r: &crate::registry::Registry, sql: &str) -> Option<Stmt> 
     let mut w = Words::of(sql)?;
     w.next(); // (ALTER)
     let mut kinds: Vec<&'static str> = r.find::<crate::objects::Kinds>()?.0.iter().map(|k| k.name).filter(|k| !crate::objects::MEANT_ON_ENTRY.contains(k)).collect();
-    kinds.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    kinds.order_by_key(|k| std::cmp::Reverse(k.len()));
     let kind = kinds.into_iter().find(|k| w.begins(&k.split(' ').collect::<Vec<_>>()))?;
     kind.split(' ').for_each(|_| _ = w.next());
     let name = w.name().ok()?;

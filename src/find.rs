@@ -3,6 +3,7 @@
 //! `pondra.kinds` by name, comment and definition. Both read the registry (`objects.rs`), so a kind
 //! added there is found as soon as its lister yields it.
 
+use pondra_base::sorts::Sorts;
 use crate::text::{join, PUBLIC};
 use crate::objects::{expect_sql, ident, kind, lakes, list, list_sql, name_sql, Object, PARTS, PATTERNS, all_kinds, publishers};
 use crate::store::{table_key, Lake};
@@ -259,7 +260,7 @@ pub async fn questions(lake: &Lake, scope: &crate::rights::Scope, object: Option
             _ => {}
         }
     }
-    rows.sort_by(|a, b| (a.schema.is_none(), &a.schema, &a.object, &a.name).cmp(&(b.schema.is_none(), &b.schema, &b.object, &b.name)));
+    rows.order_by(|a, b| (a.schema.is_none(), &a.schema, &a.object, &a.name).cmp(&(b.schema.is_none(), &b.schema, &b.object, &b.name)));
     let column = |f: &dyn Fn(&PartRow) -> Option<String>| Arc::new(rows.iter().map(f).collect::<StringArray>()) as ArrayRef;
     Ok(RecordBatch::try_from_iter([
         ("schema", column(&|p| p.schema.clone())),
@@ -349,7 +350,7 @@ pub fn found(text: &str, kind: Option<&str>, objects: &[Object], parts: &[PartRo
         f.matched = matched;
         Some((tier, f))
     }).collect();
-    hits.sort_by(|(ta, a), (tb, b)| (ta, a.name.len(), &a.lake, &a.schema, &a.object, &a.name, &a.kind).cmp(&(tb, b.name.len(), &b.lake, &b.schema, &b.object, &b.name, &b.kind)));
+    hits.order_by(|(ta, a), (tb, b)| (ta, a.name.len(), &a.lake, &a.schema, &a.object, &a.name, &a.kind).cmp(&(tb, b.name.len(), &b.lake, &b.schema, &b.object, &b.name, &b.kind)));
     hits.into_iter().enumerate().map(|(i, (_, mut f))| {
         f.rank = i as i64 + 1;
         f

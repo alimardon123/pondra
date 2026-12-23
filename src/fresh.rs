@@ -154,15 +154,8 @@ fn registered_none(ctx: &SessionContext) -> bool {
 /// Every function in it gives the same answer for the same rows: `now()` is folded into the plan
 /// as it is made, and a kept plan would keep that time.
 fn steady(plan: &LogicalPlan) -> bool {
-    let changing = |e: &Expr| Ok(matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable));
-    let mut ok = true;
-    let walked = plan.apply_with_subqueries(|p| {
-        p.apply_expressions(|e| {
-            ok &= !e.exists(changing)?;
-            Ok(TreeNodeRecursion::Continue)
-        })
-    });
-    ok && walked.is_ok()
+    let mut changing = |e: &Expr| matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable);
+    !crate::optimize::any_step(plan, &mut |p| crate::optimize::any_expr(p, &mut changing))
 }
 
 /// `plan` over `rows`: its leaf holding them, every other operator's state reset, as DataFusion

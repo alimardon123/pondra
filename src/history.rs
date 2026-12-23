@@ -229,7 +229,6 @@ pub fn named_columns(logical: &datafusion::logical_expr::LogicalPlan) {
 }
 
 fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collections::BTreeSet<(String, String)> {
-    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::logical_expr::{Expr, LogicalPlan};
     use std::collections::HashMap;
     /// A table or view, its columns, and itself where its asker reads it in part (`query::in_part`).
@@ -237,7 +236,7 @@ fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collectio
     // (a relation's name in the query: each table or view it may be, as an alias may be used twice in a query's parts)
     let mut relations: HashMap<datafusion::common::TableReference, Vec<Read>> = HashMap::new();
     let mut named = vec![];
-    let _ = logical.apply_with_subqueries(|n| {
+    crate::optimize::any_step(logical, &mut |n| {
         let scan = match n {
             LogicalPlan::TableScan(s) => Some((&s.table_name, s)),
             LogicalPlan::SubqueryAlias(a) => match a.input.as_ref() {
@@ -249,13 +248,11 @@ fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collectio
         if let Some((by, s)) = scan {
             relations.entry(by.clone()).or_default().push((crate::learned::name(&s.table_name), s.source.schema(), crate::query::in_part(s)));
         }
-        n.apply_expressions(|e| {
-            e.apply(|e| {
-                if let Expr::Column(c) | Expr::OuterReferenceColumn(_, c) = e {
-                    named.push(c.clone());
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
+        crate::optimize::any_expr(n, &mut |e| {
+            if let Expr::Column(c) | Expr::OuterReferenceColumn(_, c) = e {
+                named.push(c.clone());
+            }
+            false
         })
     });
     // (each reference once, and each relation's names looked up in a set: a wide table's `SELECT *` names every column)

@@ -10,6 +10,7 @@
 //! on the rows the others leave undecided, whichever order they come in: a part that fails there too waits for the ones after
 //! it. So a query that answered costs what it did. Where only the rows count that the condition is true on (a filter, a CASE's
 //! WHEN), a NULL settles an AND as a false does.
+use pondra_base::sorts::Sorts;
 use datafusion::arrow::array::BooleanArray;
 use datafusion::arrow::compute::{and_kleene, or_kleene};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
@@ -24,6 +25,7 @@ use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::PhysicalExpr;
 use crate::balanced;
 use crate::in_turn::trues;
+use crate::optimize::any_value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -114,7 +116,7 @@ pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
             None => !(e.is::<Column>() || e.is::<Literal>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<ScalarSubqueryExpr>() || e.is::<NotExpr>() || e.is::<InListExpr>() || e.is::<LikeExpr>() || e.is::<CaseExpr>() || e.is::<TryCastExpr>()),
         },
     };
-    e.exists(|e| Ok(itself(e))).unwrap_or(true)
+    any_value(e, &mut |e| itself(e))
 }
 
 /// Whether any whole number is divided by `e`: a constant that is neither 0 nor -1 (the least number has no negation).
@@ -152,7 +154,7 @@ impl Undecided {
     fn new(op: Operator, parts: Exprs, beside: Exprs, keeps: bool) -> Undecided {
         let whole = all(parts.clone(), op);
         let mut turns: Exprs = beside.iter().chain(&parts).cloned().collect();
-        turns.sort_by_key(|p| p.exists(|e| Ok(e.is::<Undecided>())).unwrap_or(true));
+        turns.order_by_key(|p| any_value(p, &mut |e| e.is::<Undecided>()));
         Undecided { op, parts, beside, keeps, whole, turns, failed: AtomicBool::new(false) }
     }
 

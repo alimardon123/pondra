@@ -24,6 +24,7 @@
 //! What needs the data (a PIVOT's values, a FROM's columns) is asked with a query of its own, as
 //! the caller, before the tree is rewritten: a first pass collects the questions, a second takes
 //! the answers in the same order (`Asks`).
+use pondra_base::sorts::Sorts;
 use crate::asks::{Ask, Asks, Column};
 use crate::expander::grouped; // (a call written as an expression: in parentheses inside an operator)
 use crate::refusals::{Named, RefusedName};
@@ -536,7 +537,7 @@ impl<'a> Tokens<'a> {
     fn end(&self, i: usize) -> usize { self.t.end.get(i).copied().unwrap_or(self.sql.len()) }
     fn edit(&self, mut edits: Vec<(usize, usize, String)>) -> String {
         let mut out = self.sql.to_string();
-        edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+        edits.order_by_key(|e| std::cmp::Reverse(e.0));
         for (from, to, with) in edits {
             out.replace_range(from..to, &with);
         }

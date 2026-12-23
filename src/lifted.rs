@@ -25,7 +25,7 @@
 //! range, and keeps a FILTER where `checked` can't reach it. In the projection under it they refuse (22003), as a
 //! query's own columns do: `sum(x) FILTER (WHERE x * 2 > 10) OVER ()`.
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{Column, Result};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{Aggregate, Projection, Sort, Window};
@@ -143,7 +143,7 @@ fn reached(s: &Sort) -> Result<Arc<LogicalPlan>> {
     let LogicalPlan::Projection(list) = s.input.as_ref() else { return Ok(s.input.clone()) };
     let mut wants = BTreeSet::new();
     for o in &s.expr {
-        o.expr.apply(|e| {
+        crate::optimize::expr_seen(&o.expr, &mut |e| {
             if let Some(q) = subquery(e) {
                 wants.extend(open(q)?.into_iter().map(|(c, _)| c).filter(|c| !list.schema.has_column(c) && list.input.schema().has_column(c)));
             }

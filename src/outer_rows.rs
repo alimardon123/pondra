@@ -24,7 +24,7 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::logical_plan::Window;
 use datafusion::logical_expr::{BinaryExpr, ColumnarValue, Expr, ExprFunctionExt, Filter, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 
-use crate::optimize::{any_expr, any_step};
+use crate::optimize::{any_expr, any_step, expr_seen, exprs_seen};
 use crate::pushed::{name, open, project, subquery, Names};
 use crate::steady::{all, keyed, steady, Columns};
 
@@ -43,7 +43,7 @@ impl Read {
     pub fn of<'e>(exprs: impl IntoIterator<Item = &'e Expr>, base: &LogicalPlan) -> Result<Read> {
         let mut read = Read::default();
         for e in exprs {
-            e.apply(|e| {
+            expr_seen(e, &mut |e| {
                 if let Some(s) = subquery(e) {
                     read.subquery(s, base)?;
                     read.cols.extend(e.column_refs().into_iter().filter(|c| base.schema().has_column(c)).cloned());
@@ -82,9 +82,9 @@ pub(crate) fn used(s: &LogicalPlan) -> Result<Columns> {
         }
     };
     any_step(s, &mut |p| {
-        let _ = p.apply_expressions(|whole| {
+        let _ = exprs_seen(p, &mut |whole| {
             seen(whole);
-            whole.apply(|e| {
+            expr_seen(whole, &mut |e| {
                 let compares = matches!(e, Expr::BinaryExpr(BinaryExpr { op, .. }) if op.negate().is_some()) || matches!(e, Expr::Between(_) | Expr::InList(_) | Expr::InSubquery(_) | Expr::SetComparison(_) | Expr::IsNull(_) | Expr::IsNotNull(_));
                 if !compares {
                     e.apply_children(|e| {

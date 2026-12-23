@@ -10,7 +10,7 @@
 //! a computed column once) runs the same way, as a projection of each left row. DuckDB reads a subquery in a FROM that
 //! reads an earlier item of it as LATERAL without the word (`FROM t, (SELECT t.n * 10 AS v) r`): `implicit`.
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{plan_err, Column, DFSchema, NullHandling, Result, ScalarValue, UnnestOptions};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{Expr, Filter, Join, JoinType, LogicalPlan, Projection, SubqueryAlias, Unnest};
@@ -62,8 +62,8 @@ fn takes(j: &Join) -> bool {
     let left = j.left.schema();
     let (mut outer, mut nested) = (vec![], false);
     for e in chain.iter().flat_map(|p| p.expressions()) {
-        nested |= e.exists(|e| Ok(crate::pushed::subquery(e).is_some())).unwrap_or(true);
-        let _ = e.apply(|e| {
+        nested |= crate::optimize::any_in(&e, &mut |e| crate::pushed::subquery(e).is_some());
+        let _ = crate::optimize::expr_seen(&e, &mut |e| {
             if let Expr::OuterReferenceColumn(_, c) = e {
                 outer.push(c.clone());
             }
@@ -84,7 +84,7 @@ fn takes(j: &Join) -> bool {
 }
 
 /// Whether an expression reads a column of the outer query.
-fn reads_outer(e: &Expr) -> bool { e.exists(|e| Ok(matches!(e, Expr::OuterReferenceColumn(..)))).unwrap_or(false) }
+fn reads_outer(e: &Expr) -> bool { crate::optimize::any_in(e, &mut |e| matches!(e, Expr::OuterReferenceColumn(..))) }
 
 /// The nodes of a function's rows, top first: wrappers, projections, unnests and filters, down to the
 /// one row they start from. False for anything else (a scan, a join, an aggregate, a limit).

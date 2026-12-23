@@ -1,4 +1,5 @@
 //! SQL as text: names as SQL resolves them, a table's name inside the lake, a statement written back.
+use crate::sorts::Sorts;
 use anyhow::{bail, ensure, Result};
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, Query, SelectItem, SetExpr, Statement, Value};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
@@ -1617,7 +1618,7 @@ pub fn numbered(sql: &str) -> Vec<(std::ops::Range<usize>, usize)> {
 /// Written once from its start: an INSERT's 60,000 parameters are as many edits, and one after another moved the rest of
 /// the text for each.
 pub fn spliced(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<String> {
-    edits.sort_by_key(|e| e.0);
+    edits.order_by_key(|e| e.0);
     if edits.windows(2).any(|w| w[0].1 > w[1].0) {
         return None;
     }

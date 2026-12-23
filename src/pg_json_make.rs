@@ -22,7 +22,7 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{DFSchema, DFSchemaRef, Result};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::expr::{Cast, TryCast};
@@ -166,25 +166,12 @@ impl AnalyzerRule for AsText {
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
         // (most plans cast nothing to text: they are handed back as they came, never rebuilt)
-        let mut any = false;
-        plan.apply_with_subqueries(|p| {
-            p.apply_expressions(|e| {
-                any = crate::optimize::any_in(e, &mut |e| text_cast(e));
-                Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })?;
-            Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        })?;
-        if !any {
+        if !crate::optimize::any_step(&plan, &mut |p| crate::optimize::any_expr(p, &mut text_cast)) {
             return Ok(plan);
         }
         crate::optimize::plans_told(plan, &mut |plan| {
             // (most plans cast nothing to text, and are left as they are)
-            let mut any = false;
-            plan.apply_expressions(|e| {
-                any = crate::optimize::any_in(e, &mut |e| text_cast(e));
-                Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })?;
-            if !any {
+            if !crate::optimize::any_expr(&plan, &mut text_cast) {
                 return Ok(Transformed::no(plan));
             }
             let schema = input_schema(&plan);
