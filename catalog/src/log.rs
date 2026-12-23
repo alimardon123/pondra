@@ -148,7 +148,7 @@ pub struct By {
     pub statement: Option<String>,
 }
 
-/// The keys a keyed write looked up, as of commit `at` (`txn::insert_as`, `txn::land`). A write whose rows came after that
+/// The keys a keyed write looked up, as of commit `at` (`txn::insert_as`, `txn::appended`). A write whose rows came after that
 /// is looked up again before it lands (`Ack::met`). `unlocked`: no key lock held them, as over `LOCK_MAX` rows, so any
 /// rows of the table after `at` count against them. `alone`: the write was met before, so its leader looks the keys up and
 /// lands it itself (`constraints::landed_alone`), without the lake's lock and without a second run of its query.
@@ -332,10 +332,10 @@ pub struct Flush {
     /// no lock and no gate, send it back (`Ack::behind`, invariant 558). Never sent.
     #[serde(skip)]
     pub read: BTreeMap<String, u64>,
-    /// Made under `Sequencer::land` by a keyed write's leader (`constraints::landed_alone`): a flush of its own, which a pause
-    /// holds as it holds the others, but which a land hold does not (its own land is the hold). Never sent.
+    /// Made under `Sequencer::alone`'s hold by a keyed write's leader (`constraints::landed_alone`): a flush of its own, which a pause
+    /// holds as it holds the others, but which that hold does not (it is its own). Never sent.
     #[serde(skip)]
-    pub landing: bool,
+    pub alone: bool,
 }
 
 impl Flush {
@@ -994,7 +994,7 @@ pub struct Sequencer {
     pub commit_ms: Arc<Mutex<Vec<f64>>>, // catalog commit latencies, for /stats
     held: Held,
     paused: Held,
-    landing: Held, // (the tables a keyed write lands itself under, `land`: its flushes are made under them)
+    alone: Held, // (the tables a keyed write's leader lands rows in itself, `Sequencer::alone`: its flushes are made under them)
     ended: Arc<tokio::sync::Notify>, // (a pause, whose flushes wait in the sequencer's loop: `Hold::waiting`)
     tiering: Arc<std::sync::atomic::AtomicUsize>, // (tiering rounds holding the lake's lock: `Pace`)
     backlog: Option<u64>, // (`Pace::rows`: `behind`)
@@ -1062,18 +1062,18 @@ type Arrival = (Flush, oneshot::Sender<Outcome>);
 /// `batch` in two, each in the order it came: the flushes that may go in now, and those that wait for a pause to end, with rows
 /// for a table of `paused` or for one a flush waiting before them writes, so what a node or a door sent first is in first. A
 /// flush made under the lake's lock never waits: the lock, and its rows' own, order it among the others (`LakeLock::turn`).
-/// A landing flush (`Sequencer::land`) waits only for a pause: the hold it was made under is its own. The others wait for
+/// A flush landed alone (`Flush::alone`) waits only for a pause: the hold it was made under is its own. The others wait for
 /// both holds, as they wait for a pause alone.
-fn parted(batch: Vec<Arrival>, paused: &Mutex<HashMap<String, usize>>, landing: &Mutex<HashMap<String, usize>>) -> (Vec<Arrival>, Vec<Arrival>) {
+fn parted(batch: Vec<Arrival>, paused: &Mutex<HashMap<String, usize>>, alone: &Mutex<HashMap<String, usize>>) -> (Vec<Arrival>, Vec<Arrival>) {
     let paused: std::collections::HashSet<String> = paused.lock().unwrap().keys().cloned().collect();
-    let landing: std::collections::HashSet<String> = landing.lock().unwrap().keys().cloned().collect();
-    if paused.is_empty() && landing.is_empty() {
+    let alone: std::collections::HashSet<String> = alone.lock().unwrap().keys().cloned().collect();
+    if paused.is_empty() && alone.is_empty() {
         return (batch, vec![]);
     }
-    let mut behind: std::collections::HashSet<String> = paused.iter().chain(landing.iter()).cloned().collect();
+    let mut behind: std::collections::HashSet<String> = paused.iter().chain(alone.iter()).cloned().collect();
     batch.into_iter().partition(|(f, _)| {
         let writes = || f.parts.iter().filter(|p| p.rows > 0).map(|p| &p.table);
-        let goes = f.checked || match f.landing {
+        let goes = f.checked || match f.alone {
             true => !writes().any(|t| paused.contains(t)),
             false => !writes().any(|t| behind.contains(t)),
         };
@@ -1114,8 +1114,8 @@ impl Sequencer {
         let ms = commit_ms.clone();
         let (me, held, tiering) = (lake.clone(), Held::default(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let awaited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (paused, landing, ended) = (Held::default(), Held::default(), Arc::new(tokio::sync::Notify::new()));
-        let (holds, tiers, asked, pauses, lands, pause_ends) = (held.clone(), tiering.clone(), awaited.clone(), paused.clone(), landing.clone(), ended.clone());
+        let (paused, alone, ended) = (Held::default(), Held::default(), Arc::new(tokio::sync::Notify::new()));
+        let (holds, tiers, asked, pauses, alones, pause_ends) = (held.clone(), tiering.clone(), awaited.clone(), paused.clone(), alone.clone(), ended.clone());
         let mut producers = Producers::start(&lake, now_ms).await?;
         let node = lake.node.clone();
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
@@ -1175,7 +1175,7 @@ impl Sequencer {
                 while let Ok(f) = rx.try_recv() {
                     batch.push(f);
                 }
-                (batch, waiting) = parted(batch, &pauses, &lands);
+                (batch, waiting) = parted(batch, &pauses, &alones);
                 if batch.is_empty() {
                     continue;
                 }
@@ -1184,7 +1184,7 @@ impl Sequencer {
                 }
             }
         });
-        let seq = Arc::new(Sequencer { tx, commit_ms, held, paused, landing, ended, tiering, backlog, awaited, left: Default::default() });
+        let seq = Arc::new(Sequencer { tx, commit_ms, held, paused, alone, ended, tiering, backlog, awaited, left: Default::default() });
         let _ = me.to.set(To::Local(seq.clone())); // (where this process's own sequence values come from)
         Ok(seq)
     }
@@ -1205,14 +1205,14 @@ impl Sequencer {
 
     /// Hold `tables`' appends while a change or a COMMIT is checked against their rows (`Flush::read`): from now on a flush with
     /// rows for one, which no lock orders, waits here until the pause is dropped, and then goes in before those that came after
-    /// it. Their entries stay as they are, so it needn't be packed again. Answered as `hold` is. A landing flush (`land`) waits
+    /// it. Their entries stay as they are, so it needn't be packed again. Answered as `hold` is. A flush landed alone (`alone`) waits
     /// for it too, as the flushes after it do; no other hold stops one.
     pub async fn pause(&self, tables: &[String]) -> Result<Hold> { self.held_in(&self.paused, tables, Some(self.ended.clone())).await }
 
     /// Hold `tables`' appends while a keyed write's leader lands its rows itself (`constraints::landed_alone`): from now on the
-    /// ordinary flushes with rows for one wait here, and the landing flushes made under this hold go in as a pause lets them
+    /// ordinary flushes with rows for one wait here, and the flushes made under this hold (`Flush::alone`) go in as a pause lets them
     /// (`parted`). Answered as `hold` is.
-    pub async fn land(&self, tables: &[String]) -> Result<Hold> { self.held_in(&self.landing, tables, Some(self.ended.clone())).await }
+    pub async fn alone(&self, tables: &[String]) -> Result<Hold> { self.held_in(&self.alone, tables, Some(self.ended.clone())).await }
 
     async fn held_in(&self, held: &Held, tables: &[String], waiting: Option<Arc<tokio::sync::Notify>>) -> Result<Hold> {
         let hold = Hold { held: held.clone(), tables: tables.to_vec(), waiting };

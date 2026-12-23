@@ -874,7 +874,7 @@ async fn lands_alone(lake: &Lake, table: &str, src: &Src) -> Result<bool> {
 
 /// A keyed write's rows, landed by the leader alone (`Looked::alone`): the keys are looked up again as of the commit they were
 /// last looked up at, and the rows are written only if no commit since wrote one of them. Under a hold of the table's appends
-/// (`Sequencer::land`), so no other row of the table comes in meanwhile, and without the lake's lock, which a tiering pass that is
+/// (`Sequencer::alone`), so no other row of the table comes in meanwhile, and without the lake's lock, which a tiering pass that is
 /// behind holds through its folds: a big INSERT waits for no one. The sequencer refuses what its producer sent as stale, a duplicate or a
 /// move, as it does an unchecked flush. A DDL holding the table sends it back: it is tried again, after a pause that doubles.
 async fn landed_alone(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, by: &WorkedBy) -> Result<Ack> {
@@ -917,7 +917,7 @@ async fn land_once(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: R
     };
     crate::log::stamp(lake, &to, std::slice::from_mut(&mut a)).await?;
     let mut f = crate::log::pack(lake, std::slice::from_ref(&a)).await?;
-    let _landing = seq.land(&[table.to_string()]).await?;
+    let _alone = seq.alone(&[table.to_string()]).await?;
     let mut at = looked.at;
     loop {
         // (the look is as of `now`, read before the rows are looked at: a commit after it is met below, as the sequencer's look
@@ -929,7 +929,7 @@ async fn land_once(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: R
         at = now;
         set_looked_at(&mut f.parts, at);
         // (the flush is sent again as it is: its upload is not made twice)
-        let sent = crate::log::Flush { path: f.path.clone(), parts: f.parts.clone(), data: f.data.clone(), packed: f.packed, landing: true, ..Default::default() };
+        let sent = crate::log::Flush { path: f.path.clone(), parts: f.parts.clone(), data: f.data.clone(), packed: f.packed, alone: true, ..Default::default() };
         let ack = match seq.submit(sent).await? {
             Outcome::Acks(acks) => acks.first().copied().ok_or_else(|| anyhow::anyhow!("no answer from the sequencer for {table}"))?,
             Outcome::Retry(list) if list.is_empty() => return Ok(None),

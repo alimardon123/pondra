@@ -1079,34 +1079,34 @@ mod log {
         Ok(())
     }
 
-    /// A landing flush (`Sequencer::land`, `Flush::landing`) is made under its own land hold, so it passes that hold, but it waits for
-    /// a pause, as the flushes after it do. An ordinary flush waits for the land hold as well as for a pause.
+    /// A flush landed alone (`Flush::alone`) is made under its own hold (`Sequencer::alone`), so it passes that hold, but it waits for
+    /// a pause, as the flushes after it do. An ordinary flush waits for that hold as well as for a pause.
     #[tokio::test]
-    async fn a_landing_flush_passes_a_land_and_waits_for_a_pause() -> Result<()> {
-        let lake = Lake::open(&format!("memory://land-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+    async fn a_flush_landed_alone_passes_its_hold_and_waits_for_a_pause() -> Result<()> {
+        let lake = Lake::open(&format!("memory://alone-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
         for t in ["t", "u"] {
             lake.cat.commit(vec![(table_key(t), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
         }
         let seq = Sequencer::start(lake.clone(), None).await?;
         let flush = async |table: &str, producer: &str| pack(&lake, &[one_row(table, producer, None)]).await;
-        let landing = |f: Flush| Flush { landing: true, ..f };
-        let (t, land) = (["t".to_string()], seq.land(&["t".to_string()]).await?);
-        let first = acked(&seq.submit(landing(flush("t", "1").await?)).await?); // (it passes the land hold: its own)
+        let alone = |f: Flush| Flush { alone: true, ..f };
+        let (t, hold) = (["t".to_string()], seq.alone(&["t".to_string()]).await?);
+        let first = acked(&seq.submit(alone(flush("t", "1").await?)).await?); // (it passes the hold: its own)
         let paused = seq.pause(&t).await?;
-        let mut waiting = Box::pin(seq.enqueue(landing(flush("t", "2").await?)).await?.outcome());
+        let mut waiting = Box::pin(seq.enqueue(alone(flush("t", "2").await?)).await?.outcome());
         seq.submit(Flush::default()).await?; // (it was seen, and waits for the pause)
-        assert!(futures::poll!(waiting.as_mut()).is_pending(), "a landing flush waits for a pause");
+        assert!(futures::poll!(waiting.as_mut()).is_pending(), "a flush landed alone waits for a pause");
         let mut ordinary = Box::pin(seq.enqueue(flush("t", "3").await?).await?.outcome());
         seq.submit(Flush::default()).await?;
-        assert!(futures::poll!(ordinary.as_mut()).is_pending(), "an ordinary flush waits for the pause and the land hold");
+        assert!(futures::poll!(ordinary.as_mut()).is_pending(), "an ordinary flush waits for the pause and the hold");
         drop(paused);
         let second = acked(&waiting.await?);
-        assert!(first < second, "the first landing went in before the second: {first} {second}");
-        assert!(futures::poll!(ordinary.as_mut()).is_pending(), "one land hold is left");
-        drop(land);
+        assert!(first < second, "the first went in before the second: {first} {second}");
+        assert!(futures::poll!(ordinary.as_mut()).is_pending(), "the hold is left");
+        drop(hold);
         seq.submit(Flush::default()).await?;
         let third = acked(&ordinary.await?);
-        assert!(second < third, "the ordinary flush came after the landing: {second} {third}");
+        assert!(second < third, "the ordinary flush came after them: {second} {third}");
         Ok(())
     }
 

@@ -3191,7 +3191,7 @@ enum Tried {
 
 /// Appends an autocommitted write's rows, made for `stored`, once: its answer `out`, unless its job was in already. `keys` is when
 /// its keys were looked up (`Src::keys`): rows that came in after it meet the write (`Tried::Met`).
-async fn land(writer: &crate::writer::Writer, stored: &Arc<TableMeta>, rows: crate::rules::Shaped, job: Job<'_>, hold: &mut Hold, out: Value, keys: Option<crate::log::Looked>) -> Result<Tried> {
+async fn appended(writer: &crate::writer::Writer, stored: &Arc<TableMeta>, rows: crate::rules::Shaped, job: Job<'_>, hold: &mut Hold, out: Value, keys: Option<crate::log::Looked>) -> Result<Tried> {
     pause_for_tests().await;
     let src = crate::log::Src { producer: format!("sql:{}", job.id), seq: 1, prev: None, door: false, for_table: stored.whose(), by: None, keys };
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
@@ -3269,7 +3269,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
     // (a keyed table's key change or one-row upsert: its keys were looked up as of the commit its rows were worked out from, under
     // its locks, which hold the keys it writes; rows of the table after that meet it)
     let keys = (stored.key_checked() && (upsert || sets_key(&meta, stmt))).then_some(crate::log::Looked { at, unlocked: false, alone });
-    land(&writer, &stored, rows, job, hold, out, keys).await
+    appended(&writer, &stored, rows, job, hold, out, keys).await
 }
 
 /// A plain INSERT outside a transaction (`autocommit`). Its rows are worked out and their keys locked as an UPDATE's are, so two
@@ -3279,7 +3279,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
 /// (`Looked::at`, taken before `key_check` reads the table): the leader refuses the rows if a commit after it wrote one of their
 /// keys (`Tried::Met`). Over `LOCK_MAX` keys no lock is taken, so such rows are sent again, each time with the keys looked up
 /// again (`written_since`). Met the first time, they are sent again as they are; met again, they are sent `alone`: their leader
-/// looks the keys up and lands the rows itself, under the table's land hold and without the lake's lock (`constraints::landed_alone`,
+/// looks the keys up and lands the rows itself, under a hold of the table's other appends and without the lake's lock (`constraints::landed_alone`,
 /// invariant 561), so what holds that lock (a tiering pass that is behind, a COMMIT) delays nothing. Met more than four times, the statement goes to its leader
 /// (`locks::Wide`).
 #[allow(clippy::too_many_arguments)]
@@ -3307,7 +3307,7 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str
     let mut met = 0;
     loop {
         // (no rows, no keys: an INSERT … WHERE NOT EXISTS that finds nothing new meets no one)
-        match land(&writer, &stored, rows.clone(), job, hold, j!({"rows": n}), (n > 0).then_some(looked)).await? {
+        match appended(&writer, &stored, rows.clone(), job, hold, j!({"rows": n}), (n > 0).then_some(looked)).await? {
             Tried::Met if !looked.unlocked => return Ok(Tried::Met), // (under its locks: `autocommit` runs it again, as a refusal)
             Tried::Met if met == 4 => return Err(crate::locks::Wide.into()),
             Tried::Met => met += 1,
