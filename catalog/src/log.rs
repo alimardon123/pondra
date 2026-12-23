@@ -1107,10 +1107,7 @@ impl Sequencer {
                 if producers.due(producers.now(), expiries()) {
                     match tend(&lake, &mut producers).await {
                         Ok(tended) => tended.into_iter().for_each(crate::lake_lock::Answer::unawaited),
-                        Err(e) => {
-                            eprintln!("sequencer failed: {e:#}");
-                            lake.node.life.restart("the sequencer failed", &[]);
-                        }
+                        Err(e) => return crate::store::unsure("the sequencer", &e, &*lake.node.life),
                     }
                 }
                 if first.is_none() && waiting.is_empty() {
@@ -1148,9 +1145,7 @@ impl Sequencer {
                     continue;
                 }
                 if let Err(e) = commit(&lake, &mut next, &mut block, &mut producers, &mut sequences, &holds, &mut written, batch, &ms, slot).await {
-                    // Committed or not, we can't tell: restart and reload the state from the catalog.
-                    eprintln!("sequencer failed: {e:#}");
-                    lake.node.life.restart("the sequencer failed", &[]);
+                    return crate::store::unsure("the sequencer", &e, &*lake.node.life);
                 }
             }
         });

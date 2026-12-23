@@ -2930,8 +2930,7 @@ impl Lake {
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             while let Some((handle, id)) = in_bucket.recv().await {
                 if let Err(e) = handle.durable().await {
-                    eprintln!("catalog commit failed: {e}");
-                    lives.restart("a catalog commit failed", &[]);
+                    return unsure("a catalog commit", &e.into(), &*lives);
                 }
                 let Some(lake) = lake.upgrade() else { return };
                 lake.cat.durable.send_replace(id);
@@ -2960,8 +2959,7 @@ impl Lake {
                 tokio::select! {
                     r = handle.durable() => {
                         if let Err(e) = r {
-                            eprintln!("catalog commit failed: {e}");
-                            life.restart("a catalog commit failed", &[]);
+                            return unsure("a catalog commit", &e.into(), &*life);
                         }
                         by = "the bucket";
                         break;
@@ -5819,6 +5817,16 @@ pub(crate) fn fatal(e: kv::Error, life: &dyn crate::lifecycle::Lifecycle) -> any
     e.into()
 }
 
+/// `what` failed, and may have landed all the same: the node starts again, and reads what is there. Not where the store's own
+/// runtime has ended (`kv::Error::gone`): the node ends with it, and this returns, for the task that asks to end too. A test that
+/// ended with a write on its way restarted its process, which then ran every test over.
+pub(crate) fn unsure(what: &str, e: &anyhow::Error, life: &dyn crate::lifecycle::Lifecycle) {
+    eprintln!("{what} failed: {e:#}");
+    if !e.downcast_ref::<kv::Error>().is_some_and(kv::Error::is_gone) {
+        life.restart(&format!("{what} failed"), &[]);
+    }
+}
+
 /// Test hook: `PONDRA_CRASH=after_seg_put:0.05,after_parquet_put:0.2` aborts the process at
 /// that point with that probability, to prove crashes never lose or duplicate rows.
 pub fn maybe_crash(point: &str, node: &crate::node_state::NodeState) {
@@ -6549,6 +6557,19 @@ pub(crate) mod tests {
             std::fs::remove_dir_all(dir)?;
         }
         Ok(())
+    }
+
+    /// A write that failed restarts its node, whether it landed being unknown; but not one that failed as the store's runtime ended
+    /// (`kv::Error::gone`), even where its error was told more since: that restarted a test's process, whose tests all ran again.
+    #[test]
+    fn a_write_whose_store_went_with_its_runtime_restarts_no_one() {
+        let life = crate::lifecycle::Unhosted;
+        let failed = |e: kv::Error| {
+            let e = anyhow::Error::from(e).context("writing the log");
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsure("the sequencer", &e, &life))).is_ok()
+        };
+        assert!(failed(kv::Error::gone("its runtime ended")), "returns");
+        assert!(!failed(kv::Error::new(false, "the bucket didn't answer")), "starts the node again");
     }
 
     /// A folder's store takes the conditional overwrites SlateDB's collector makes (`Local`): an update with the
