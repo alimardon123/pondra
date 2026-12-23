@@ -73,6 +73,8 @@ def tpch(a, day):
     if not os.path.exists(os.path.join(data, "lineitem.parquet")):
         return {"skipped": f"no {data} (--prepare)"}
     out = os.path.join(LOGS, f"{day}-tpch-sf1.json")
+    if os.path.exists(out):
+        os.remove(out)  # (a run that dies before it writes leaves none, and never an earlier run's)
     with open(os.path.join(LOGS, f"{day}-tpch-sf1.txt"), "w") as log:
         sh(sys.executable, os.path.join(HERE, "bench", "singlenode.py"), "run", "--data", data, "--sf", "1", "--engines", "pondra,pondra-cold,duckdb,duckdb-native",
            "--queries", os.path.join(HERE, "bench", "tpch-queries"), "--repos", os.path.join(tempfile.gettempdir(), "pondra-gates-repos"), "--out", out,

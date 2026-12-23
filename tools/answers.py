@@ -159,12 +159,13 @@ def not_a_rounding(con, sql, mine, theirs, ask):
     before, theirs_before = cells(ask(text)), cells(con.execute(text).fetchall())
     if not len(mine) == len(before) == len(theirs_before):
         return "another number of rows without round()"
-    half = lambda v, exact, d: abs(v - exact) <= 0.5 * 10**-d + 1e-9
+    # (both a half step from the exact value, so a step apart: a coarser round() elsewhere in the query proves nothing here)
+    halves = lambda v, w, exact, d: math.isclose(abs(v - w), 10**-d, rel_tol=1e-6) and all(abs(x - exact) <= 0.5 * 10**-d + 1e-9 for x in (v, w))
     for m, t, b, tb in zip(mine, theirs, before, theirs_before):
         if not row_close(b, tb):
             return f"they differ before round() too: {b} and {tb}"[:400]
         for v, w, exact, exact_ in zip(m, t, b, tb):
-            if not close(v, w) and not (isinstance(exact, (int, float)) and math.isclose(exact, exact_, rel_tol=1e-12) and any(half(v, exact, d) and half(w, exact, d) for d in digits)):
+            if not close(v, w) and not (isinstance(exact, (int, float)) and math.isclose(exact, exact_, rel_tol=1e-12) and any(halves(v, w, exact, d) for d in digits)):
                 return f"{v} and {w} aren't both roundings of {exact}"
 
 
@@ -197,6 +198,7 @@ def tried():
     page = "SELECT i, k FROM t ORDER BY k DESC LIMIT 3 OFFSET 12"  # (the last of k = 2, the first two of k = 1)
     hidden = "SELECT s FROM t WHERE i < 9 ORDER BY k, 1 LIMIT 4"  # (k = 0: 0, 3 and 6; then k = 1: 1, 4 and 7, n0 the least)
     half = "SELECT i, round(i / 40, 2) AS r FROM t WHERE i IN (22, 23) ORDER BY i"
+    two = "SELECT i, round(i / 40, 0) AS a, round(i / 3, 2) AS b FROM t WHERE i IN (1, 2) ORDER BY i"
     ask = lambda sql: con.execute(sql).fetchall()
     cases = [
         ("same", top.replace("DESC", "DESC, s"), [("n0", 6), ("n1", 6), ("n2", 6)]), ("tie", top, [("n4", 6), ("n1", 6), ("n2", 6)]), ("wrong", top, [("n4", 6), ("n1", 6), ("n5", 5)]),
@@ -210,6 +212,7 @@ def tried():
         ("wrong", "SELECT max(made) FROM t", [(datetime.datetime(2024, 1, 1, 0, 3),)]), ("wrong", "SELECT 1000000000000000000 AS n", [(1000000000000000001,)]),
         ("wrong", "SELECT 'inf'::DOUBLE", [(1.0,)]), ("same", "SELECT 'nan'::DOUBLE", [(math.nan,)]),
         ("rounding", half, [(22, 0.55), (23, 0.58 if ask(half)[1][1] < 0.575 else 0.57)]), ("wrong", half, [(22, 0.56), (23, ask(half)[1][1])]),
+        ("same", two, [(1, 0, 0.33), (2, 0, 0.67)]), ("wrong", two, [(1, 0, 0.33), (2, 0, 0.9)]),
     ]
     line = "SELECT regexp_replace(E'a\\nb', '{}a.b', 'x') AS v"  # (Postgres's `.` takes a line's end, DuckDB's stops there)
     cases += [("postgres", line.format(""), [("x",)]), ("same", line.format(""), [("a\nb",)]), ("wrong", line.format(""), [("y",)])]
