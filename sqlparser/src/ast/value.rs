@@ -768,6 +768,7 @@ mod tests {
     fn a_print_keeps_minuses_and_sets_apart() {
         for sql in [
             "SELECT - -3, - - -a, -(-3), a - -b, - -a::INT",
+            "SELECT ~ ~x, ~ -x, - ~x, + -3, a ~ ~b, a - ~b",
             "SELECT 1 FROM t GROUP BY ROLLUP (((a)), b)",
             "SELECT 1 FROM t GROUP BY CUBE (((a) || 'x'), (b, c), d)",
             "CREATE MACRO m() AS 1",
