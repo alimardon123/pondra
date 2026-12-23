@@ -20,7 +20,11 @@ pub struct LakeLock {
     checks: tokio::sync::Mutex<()>,
     flying: std::sync::Mutex<(u64, Vec<(u64, Arc<Flown>)>)>, // (the last commit's number, and the commits in flight)
     landed: tokio::sync::Notify,
+    owed: std::sync::Mutex<Vec<(u64, Owed)>>, // what stopped statements still owe the lake, in order (`owe`)
 }
+
+/// What a stopped statement still owes the lake: run by whoever takes the lock next (`LakeLock::owe`), before it reads the rows.
+pub type Owed = Arc<dyn Fn(Arc<Lake>) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// The rows a commit in flight writes: per table, the keys `txn::conflicts` checks (a keyed table's, an append table's row ids).
 pub type Flown = BTreeMap<String, HashSet<Vec<String>>>;
@@ -106,16 +110,36 @@ impl LakeLock {
     /// `lake`'s lock.
     pub fn of(lake: &Arc<Lake>) -> LakeLock { LakeLock::on(Arc::downgrade(lake)) }
 
-    fn on(lake: Weak<Lake>) -> LakeLock { LakeLock { lake, whole: Default::default(), checks: Default::default(), flying: Default::default(), landed: Default::default() } }
+    fn on(lake: Weak<Lake>) -> LakeLock { LakeLock { lake, whole: Default::default(), checks: Default::default(), flying: Default::default(), landed: Default::default(), owed: Default::default() } }
 
     /// The lake it is of, while it is open.
     pub fn lake(&self) -> Option<Arc<Lake>> { self.lake.upgrade() }
 
-    /// The whole lock: once the commits in flight have landed.
+    /// The whole lock: once the commits in flight have landed, and what stopped statements owe the lake is done (`owe`).
     pub async fn lock(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         let whole = self.whole.write().await;
         self.settled().await;
+        self.run_owed().await; // (before the caller reads the rows: a statement stopped meanwhile left them as they were)
         whole
+    }
+
+    /// Owes the lake `what` a stopped statement still has to do: from a `Drop`, so with no await in it. Whoever takes the lock
+    /// next does it first (`lock`, not `turn`, which reads no rows a stopped ALTER left).
+    pub fn owe(&self, what: Owed) {
+        let mut owed = self.owed.lock().unwrap_or_else(|e| e.into_inner());
+        let id = owed.last().map_or(0, |(n, _)| n + 1); // (the last has the most, so an id is never one still in the list)
+        owed.push((id, what));
+    }
+
+    /// What is owed, in order, each removed once it is done. One cancelled midway stays owed, so the next lock runs it again:
+    /// taking a rule off twice is what taking it off once is. No one owed: one look at the mutex.
+    async fn run_owed(&self) {
+        loop {
+            let next = self.owed.lock().unwrap_or_else(|e| e.into_inner()).first().cloned();
+            let (Some((id, what)), Some(lake)) = (next, self.lake()) else { return }; // (its lake is closed: nothing is written)
+            what(lake).await;
+            self.owed.lock().unwrap_or_else(|e| e.into_inner()).retain(|(n, _)| *n != id);
+        }
     }
 
     /// The writes left on their way by whoever held this lock before are in, or made nothing: the sequencer's flushes, then
@@ -265,6 +289,32 @@ mod tests {
         drop((held, tiering));
         lake.backlog.store(0, Relaxed);
         next.await?;
+        lake.cat.close().await
+    }
+
+    /// What a stopped statement owes runs at the next `lock`, before it returns; one whose lock-taker was cancelled midway is
+    /// still owed, so the lock after runs it again, and then it is gone. (Its undo is written twice: once more is the same.)
+    #[tokio::test]
+    async fn an_owed_thing_runs_at_the_next_lock_and_again_when_cancelled_midway() -> anyhow::Result<()> {
+        let lake = Lake::open(&format!("memory://owed-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let lock = LakeLock::of(&lake);
+        let runs = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counted = runs.clone();
+        lock.owe(Arc::new(move |lake: Arc<Lake>| -> futures::future::BoxFuture<'static, ()> {
+            let counted = counted.clone();
+            Box::pin(async move {
+                counted.fetch_add(1, Relaxed);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = lake.cat.commit(vec![("x/owed".into(), b"1".to_vec())], &[]).await;
+            })
+        }));
+        assert!(tokio::time::timeout(Duration::from_millis(50), lock.lock()).await.is_err(), "cancelled while the owed thing runs");
+        assert_eq!(runs.load(Relaxed), 1);
+        drop(lock.lock().await);
+        assert_eq!(runs.load(Relaxed), 2, "still owed: the next lock runs it again");
+        assert!(lake.cat.get_raw("x/owed").await?.is_some(), "and it landed");
+        drop(lock.lock().await);
+        assert_eq!(runs.load(Relaxed), 2, "done once, it is gone");
         lake.cat.close().await
     }
 

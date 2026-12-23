@@ -511,20 +511,29 @@ impl Drop for Unproved {
         if tokio::runtime::Handle::try_current().is_err() {
             return; // (no runtime: the node is gone)
         }
-        let (table, of, off) = (self.table.clone(), self.of.clone(), std::mem::replace(&mut self.off, Box::new(|_| ())));
-        let node = lake.node.clone();
-        node.tasks.spawn_as(crate::auth::caller(), async move {
-            let _one = lock.lock().await;
-            let key = crate::store::table_key(&table);
-            let undone = async {
-                let Some(mut m) = lake.cat.get::<TableMeta>(&key).await?.filter(|m| m.itself(&table) == of) else { return Ok(()) }; // (dropped, or made anew)
-                off(&mut m);
-                lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await.map(|_| ())
-            };
-            if let Err(e) = undone.await {
-                eprintln!("{table} keeps a rule whose ALTER TABLE was stopped before its rows were looked at: {e:#}. Drop it, or add it again");
-            }
+        let (table, of) = (self.table.clone(), self.of.clone());
+        let off: Arc<dyn Fn(&mut TableMeta) + Send + Sync> = Arc::from(std::mem::replace(&mut self.off, Box::new(|_| ())));
+        // (the undo is owed to the lake's lock, so whoever takes it next does it before it reads the rows: an ALTER already waiting
+        // for the lock would find the rule there, answer it kept, and then have it taken off. Pushed here, in this drop, which is
+        // before the guard the stopped ALTER holds further out is dropped, so the next holder of the lock has it)
+        let owed: crate::lake_lock::Owed = Arc::new(move |lake: Arc<Lake>| -> futures::future::BoxFuture<'static, ()> {
+            let (table, of, off) = (table.clone(), of.clone(), off.clone());
+            Box::pin(async move {
+                let key = crate::store::table_key(&table);
+                let undone = async {
+                    let Some(mut m) = lake.cat.get::<TableMeta>(&key).await?.filter(|m| m.itself(&table) == of) else { return Ok(()) }; // (dropped, or made anew)
+                    off(&mut m);
+                    lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await.map(|_| ())
+                };
+                if let Err(e) = undone.await {
+                    eprintln!("{table} keeps a rule whose ALTER TABLE was stopped before its rows were looked at: {e:#}. Drop it, or add it again");
+                }
+            })
         });
+        lock.owe(owed);
+        // (the lock is taken and let go, so the rule goes even when nobody else comes: `LakeLock::lock` runs what is owed)
+        let node = lake.node.clone();
+        node.tasks.spawn_as(crate::auth::caller(), async move { drop(lock.lock().await) });
     }
 }
 
