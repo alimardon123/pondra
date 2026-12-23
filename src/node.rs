@@ -17143,6 +17143,192 @@ mod tests {
         queue(&w, orphan, door_at(producer, 1, None)).await?.ack.await.map(|_| ())
     }
 
+    /// A NOT NULL a transaction sets after its writes (`alter_kept`) is looked at as the transaction has the rows: a NULL the lake has
+    /// that the transaction's own UPDATE fixed doesn't refuse it, and a NULL it kept (the UPDATE it didn't fix) does, with nothing kept
+    /// (23502, and ROLLBACK TO leaves the column nullable). A NULL written after COMMIT is refused by the rule; the rule is in the entry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_not_null_set_after_writes_meets_the_rows_as_the_transaction_has_them() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE t (id BIGINT PRIMARY KEY, c BIGINT)").await.unwrap();
+            run("INSERT INTO t VALUES (1, 1), (2, NULL)").await.unwrap();
+            let s = "nn-1";
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "INSERT INTO t VALUES (3, 3)").await.unwrap(); // (the table has writes pending)
+            in_session(&app, s, "SAVEPOINT a").await.unwrap();
+            refused(in_session(&app, s, "ALTER TABLE t ALTER COLUMN c SET NOT NULL").await, "23502");
+            in_session(&app, s, "ROLLBACK TO a").await.unwrap();
+            in_session(&app, s, "UPDATE t SET c = 9 WHERE c IS NULL").await.unwrap(); // (fixes the lake's NULL row, in the transaction)
+            in_session(&app, s, "ALTER TABLE t ALTER COLUMN c SET NOT NULL").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+            refused(run("INSERT INTO t VALUES (4, NULL)").await, "23502");
+            assert_eq!(in_session_rows(&app, "nn-chk", "SELECT count(*) FROM t WHERE c IS NULL").await.unwrap(), "0", "no NULL is in");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A CHECK a transaction adds after its writes is in no entry until COMMIT, and a row another session writes meanwhile is not held
+    /// to it: COMMIT looks at the rows again where one came since its look, and refuses (23514) with nothing of the transaction in. The
+    /// rule's entry is not in the table then. Sixty rounds of the same race: a COMMIT that went in never has a bad row beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_kept_until_commit_meets_a_row_that_came_since() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            node_write(&app, &node, "CREATE TABLE t (id BIGINT PRIMARY KEY, c BIGINT)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO t VALUES (1, 1)", None).await.unwrap();
+            let s = "ck-1";
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "INSERT INTO t VALUES (2, 2)").await.unwrap();
+            in_session(&app, s, "ALTER TABLE t ADD CONSTRAINT pos CHECK (c > 0)").await.unwrap();
+            node_write(&app, &node, "INSERT INTO t VALUES (3, -1)", None).await.unwrap(); // (no rule in the lake yet: it goes in)
+            refused(in_session(&app, s, "COMMIT").await, "23514");
+            let m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert!(m.checks.is_empty(), "the CHECK is in no entry after a refused COMMIT");
+            assert_eq!(in_session_rows(&app, "ck-chk", "SELECT count(*) FROM t").await.unwrap(), "2", "only the rows before the COMMIT");
+
+            // (sixty rounds: a COMMIT with a bad row racing it, each of them in or refused, never both)
+            for r in 0..60u64 {
+                let (t, s) = (format!("ckr{r}"), format!("cks{r}"));
+                node_write(&app, &node, &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, c BIGINT)"), None).await.unwrap();
+                node_write(&app, &node, &format!("INSERT INTO {t} VALUES (1, 1)"), None).await.unwrap();
+                in_session(&app, &s, "BEGIN").await.unwrap();
+                in_session(&app, &s, &format!("INSERT INTO {t} VALUES (2, 2)")).await.unwrap();
+                in_session(&app, &s, &format!("ALTER TABLE {t} ADD CONSTRAINT pos CHECK (c > 0)")).await.unwrap();
+                let (commit, bad) = tokio::join!(in_session(&app, &s, "COMMIT"), node_write(&app, &node, &format!("INSERT INTO {t} VALUES (3, -1)"), None));
+                assert!(!(commit.is_ok() && bad.is_ok()), "round {r}: a COMMIT that went in and a bad row that went in both");
+                for code in [code_of(&commit), code_of(&bad)].into_iter().flatten() {
+                    assert!(code == "23514" || code == "40001", "round {r}: refused {code}");
+                }
+                if commit.is_ok() {
+                    assert_eq!(in_session_rows(&app, "ck-chk", &format!("SELECT count(*) FROM {t} WHERE c < 0")).await.unwrap(), "0", "round {r}: a COMMIT that went in leaves no bad row");
+                }
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A UNIQUE a transaction adds after its writes refuses two rows of one value, the transaction's own among them: the ALTER looks at
+    /// its own rows (23505 at the ALTER, nothing kept), or the INSERT or COMMIT that brings the second does (23505). ROLLBACK keeps nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_unique_kept_until_commit_refuses_two_rows_of_one_value() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE u (id BIGINT PRIMARY KEY, c BIGINT)").await.unwrap();
+            run("INSERT INTO u VALUES (1, 5)").await.unwrap();
+            let s = "uq-1";
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "INSERT INTO u VALUES (2, 5)").await.unwrap(); // (repeats the lake's value)
+            in_session(&app, s, "SAVEPOINT a").await.unwrap();
+            refused(in_session(&app, s, "ALTER TABLE u ADD CONSTRAINT cu UNIQUE (c)").await, "23505");
+            in_session(&app, s, "ROLLBACK TO a").await.unwrap();
+            in_session(&app, s, "UPDATE u SET c = 6 WHERE id = 2").await.unwrap();
+            in_session(&app, s, "ALTER TABLE u ADD CONSTRAINT cu UNIQUE (c)").await.unwrap(); // (its rows are distinct now)
+            match in_session(&app, s, "INSERT INTO u VALUES (3, 5)").await {
+                Err(e) => assert_eq!(crate::codes::of(&e), "23505", "{e:#}"),
+                Ok(()) => refused(in_session(&app, s, "COMMIT").await, "23505"),
+            }
+            assert_eq!(in_session_rows(&app, "uq-chk", "SELECT count(*) FROM u WHERE id = 3").await.unwrap(), "0", "the second row is in no table");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// Rules a transaction keeps are forgotten by ROLLBACK and by ROLLBACK TO to a savepoint before them: a NOT NULL, a CHECK and a UNIQUE
+    /// set and then rolled back leave a table where a NULL, a negative and a repeated value all go in. A rule kept after the savepoint and
+    /// rolled back to it is not in the table at COMMIT.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rule_rolled_back_leaves_no_trace() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE r (id BIGINT PRIMARY KEY, c BIGINT)").await.unwrap();
+            run("INSERT INTO r VALUES (1, 1)").await.unwrap();
+            let s = "rb-1";
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "INSERT INTO r VALUES (2, 2)").await.unwrap();
+            in_session(&app, s, "ALTER TABLE r ALTER COLUMN c SET NOT NULL").await.unwrap();
+            in_session(&app, s, "ALTER TABLE r ADD CONSTRAINT pos CHECK (c > 0)").await.unwrap();
+            in_session(&app, s, "ROLLBACK").await.unwrap();
+            run("INSERT INTO r VALUES (3, NULL)").await.unwrap();
+            run("INSERT INTO r VALUES (4, -1)").await.unwrap();
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "INSERT INTO r VALUES (5, 5)").await.unwrap();
+            in_session(&app, s, "SAVEPOINT a").await.unwrap();
+            in_session(&app, s, "ALTER TABLE r ADD CONSTRAINT once UNIQUE (c)").await.unwrap();
+            in_session(&app, s, "ROLLBACK TO a").await.unwrap();
+            run("INSERT INTO r VALUES (6, 5)").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+            let m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("r")).await.unwrap().unwrap();
+            assert!(m.constraints.iter().all(|c| c.name != "once") && m.checks.is_empty(), "no rule of the rolled back ALTERs is in the entry");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// The rules of a table the transaction made and wrote (`Made`) are looked at against its own rows when they are added, and a table
+    /// that was there and not written keeps the old at-once behaviour: a SET NOT NULL with no writes pending runs at once, and ROLLBACK
+    /// keeps it (a NULL written after is refused).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_made_table_is_looked_at_and_an_unwritten_one_runs_at_once() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY, c BIGINT)").await.unwrap();
+            run("INSERT INTO p VALUES (1, 1)").await.unwrap();
+            let s = "mt-1";
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "CREATE TABLE m (id BIGINT PRIMARY KEY, c BIGINT)").await.unwrap();
+            in_session(&app, s, "INSERT INTO m VALUES (1, NULL)").await.unwrap();
+            in_session(&app, s, "SAVEPOINT a").await.unwrap();
+            refused(in_session(&app, s, "ALTER TABLE m ALTER COLUMN c SET NOT NULL").await, "23502");
+            in_session(&app, s, "ROLLBACK TO a").await.unwrap();
+            in_session(&app, s, "UPDATE m SET c = 2 WHERE c IS NULL").await.unwrap();
+            in_session(&app, s, "ALTER TABLE m ALTER COLUMN c SET NOT NULL").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+            refused(run("INSERT INTO m VALUES (2, NULL)").await, "23502");
+
+            // (p was not written: its SET NOT NULL runs at once, and ROLLBACK keeps it)
+            in_session(&app, "mt-2", "BEGIN").await.unwrap();
+            in_session(&app, "mt-2", "ALTER TABLE p ALTER COLUMN c SET NOT NULL").await.unwrap();
+            in_session(&app, "mt-2", "ROLLBACK").await.unwrap();
+            refused(run("INSERT INTO p VALUES (2, NULL)").await, "23502");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// The actions of one ALTER TABLE are kept as one: `ADD COLUMN d, ADD UNIQUE (c)` where two rows the lake has share a `c` is refused
+    /// (23505), and the column d the first action added is not there after it, as in Postgres.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_of_two_actions_leaves_no_column_when_one_is_refused() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE w (id BIGINT PRIMARY KEY, c BIGINT)").await.unwrap();
+            run("INSERT INTO w VALUES (1, 1), (2, 1)").await.unwrap();
+            let s = "two-1";
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "INSERT INTO w VALUES (3, 3)").await.unwrap();
+            in_session(&app, s, "SAVEPOINT a").await.unwrap();
+            refused(in_session(&app, s, "ALTER TABLE w ADD COLUMN d BIGINT, ADD UNIQUE (c)").await, "23505");
+            in_session(&app, s, "ROLLBACK TO a").await.unwrap();
+            refused(in_session(&app, s, "SELECT d FROM w").await, "42703");
+            in_session(&app, s, "COMMIT").await.unwrap();
+            marks.abort();
+        }
+        .await
+    }
+
     /// A key a transaction adds is in no entry until its COMMIT, so the writes of others are not held to it, and the COMMIT meets what
     /// they did (`links::proved`). Another session's DELETE of a parent's row a child names, an orphan INSERT into the child, a DROP of
     /// the parent, and an orphan a door puts in (`Writer::open_load`) each make the COMMIT refuse (23503, 23503, 40001, 23503), and

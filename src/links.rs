@@ -782,7 +782,7 @@ pub(crate) fn there(name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>, 
 
 /// One side of a key once the commit is in: the rows it leaves (`there`), then those it puts there (`own`'s new ones), as one SELECT of
 /// `k0, k1, …`, the key's values. None: the side has no row that names a value. Its batches (`__pondra_gone_{tag}`, `__pondra_new_{tag}`) are returned to register.
-fn side_of(name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>, cols: &[String], full: bool, own: Option<&(Vec<RecordBatch>, Vec<RecordBatch>)>, tag: &str) -> Result<Option<(String, Vec<(String, RecordBatch)>)>> {
+pub(crate) fn side_of(name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>, cols: &[String], full: bool, own: Option<&(Vec<RecordBatch>, Vec<RecordBatch>)>, tag: &str) -> Result<Option<(String, Vec<(String, RecordBatch)>)>> {
     let (mut parts, mut batches) = (vec![], vec![]);
     if let Some((sql, b)) = there(name, now, then, cols, full, own, tag)? {
         parts.push(sql);

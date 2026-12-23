@@ -1191,6 +1191,50 @@ pub(crate) fn unruled(m: &mut TableMeta, name: &str) -> Option<Vec<String>> {
     (m.constraints.len() + m.checks.len() + m.expect.len() != before).then(|| crate::rules::whole::gone(&had, &m.expect))
 }
 
+/// The rules `m` (a table's entry as a COMMIT or an ALTER leaves it) has that `now` (the lake's) hasn't, by SQL's names: a NOT NULL on a
+/// column `now` doesn't hold so, a CHECK it hasn't, an enforced UNIQUE it hasn't. Compared by stored column, which a rename keeps, so a
+/// rule the lake already has is never looked at again; one `m` dropped again is in neither.
+pub(crate) fn rules_new(m: &TableMeta, now: &TableMeta) -> Vec<Rule> {
+    let nulls = m.live().filter(|(s, _, _)| m.col(s).is_some_and(|c| c.not_null) && !now.col(s).is_some_and(|c| c.not_null)).map(|(_, n, _)| Rule::NotNull(n.to_string()));
+    let checks = m.checks.iter().filter(|(n, e)| !now.checks.iter().any(|(on, oe)| on == n && oe == e)).map(|(n, e)| Rule::Check(n.clone(), e.clone()));
+    let uniques = m.constraints.iter().filter(|c| c.is_checked_unique() && !now.constraints.iter().any(|o| o.is_checked_unique() && o.name == c.name && o.columns == c.columns)).map(|c| {
+        let columns = c.columns.iter().map(|s| m.name_of(s).to_string()).collect();
+        Rule::Key(Constraint { columns, ..c.clone() })
+    });
+    nulls.chain(checks).chain(uniques).collect()
+}
+
+/// Whether the rows of table `name` meet `rules` (`rules_new`) as of `at`: the lake's rows (`now`; None for a table made here, which has
+/// none), but without those `own` takes away (old, then new), and with those it puts (`links::side_of`), which the statements checked as
+/// they wrote them. Its refusal for the first rule a row breaks. `then` is the entry the rules are on, as the commit leaves it.
+pub(crate) async fn rules_met(lake: &Lake, name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>, rules: &[Rule], own: Option<&(Vec<RecordBatch>, Vec<RecordBatch>)>, at: u64) -> Result<Option<anyhow::Error>> {
+    let short = crate::text::split(name).1.to_string();
+    for rule in rules {
+        let (cols, unique) = match rule {
+            Rule::NotNull(c) => (vec![c.clone()], false),
+            Rule::Check(_, cond) => (then.live().filter(|(_, n, _)| crate::rules::alter::check_reads(cond, n)).map(|(_, n, _)| n.to_string()).collect::<Vec<String>>(), false),
+            Rule::Key(c) => (c.columns.clone(), true),
+        };
+        // (a CHECK that reads no column still needs one to be looked at: its first)
+        let cols: Vec<String> = match cols.is_empty() {
+            true => then.live().take(1).map(|(_, n, _)| n.to_string()).collect(),
+            false => cols,
+        };
+        let side = match unique {
+            true => crate::links::side_of(name, now, then, &cols, false, own, "c")?,
+            false => crate::links::there(name, now, then, &cols, true, own, "c")?,
+        };
+        let Some((sql, batches)) = side else { continue };
+        // (the rows under SQL's names, as `broken`'s SELECT reads them: a CHECK may say `t.c`)
+        let select = cols.iter().enumerate().map(|(i, c)| format!("k{i} AS {}", quoted(c))).collect::<Vec<_>>().join(", ");
+        let from = format!("(SELECT {select} FROM ({sql}) AS s) AS {}", quoted(&short));
+        if let Some(e) = broken(lake, name, &from, rule, at, &batches).await? {
+            return Ok(Some(e));
+        }
+    }
+    Ok(None)
+}
+
 /// The stored names of a constraint's columns, given by SQL's names in `m`.
 fn stored_of(table: &str, m: &TableMeta, names: &[String]) -> Result<Vec<String>> {
     names.iter().map(|n| m.stored(n).map(str::to_string).ok_or_else(|| anyhow::anyhow!("column \"{n}\" of relation \"{table}\" does not exist"))).collect()

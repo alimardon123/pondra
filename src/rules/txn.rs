@@ -137,6 +137,12 @@ pub fn ddl_pending(name: &str) -> anyhow::Error {
     crate::codes::coded("0A000", format!("{name} has writes pending in this transaction: DDL on it would change the shape they were written against. COMMIT first, then run the DDL"))
 }
 
+/// ADD COLUMN with a DEFAULT on a table this transaction has written (0A000): the DEFAULT would fill the rows it wrote. What passes in its
+/// place, in the transaction: ADD COLUMN c type, then UPDATE t SET c = e, then SET DEFAULT e, and SET NOT NULL (each kept until COMMIT).
+pub fn fill_pending(name: &str, column: &str) -> anyhow::Error {
+    crate::codes::coded("0A000", format!("{name} has writes pending in this transaction: ADD COLUMN {column} with a DEFAULT would fill the rows they wrote. Instead run ADD COLUMN {column} type; UPDATE {name} SET {column} = e; ALTER COLUMN {column} SET DEFAULT e; and SET NOT NULL, which pass here, or COMMIT first"))
+}
+
 /// The notice for a transaction's write to `table`, a table it renamed (`txn::renamed_first`): what it ran at once first (`ran`,
 /// "the RENAME of a to b, …").
 pub fn ran_before_write(table: &str, ran: &str) -> String {
