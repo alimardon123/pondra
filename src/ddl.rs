@@ -4842,7 +4842,7 @@ async fn remade(lake: &Lake, views: Vec<Ddl>, were: Option<Were>, by: &crate::au
         remakes(lake, d, name, &names, by).await.with_context(|| name.clone())?;
     }
     let (mut gone, mut made) = (vec![], 0);
-    let done = made_again(lake, views, &names, &were, (&mut gone, &mut made), by).await;
+    let done = made_together(lake, views, &names, &were, (&mut gone, &mut made), by).await;
     // (the plain ones first, which others may be made from, then those that keep rows, the last to go first)
     were.views.sort_by_key(|(n, _)| gone.iter().rev().position(|g| g == n).map_or(0, |at| at + 1));
     let Err(e) = done else { return Ok(j!({"views": names, "were": were})) };
@@ -4876,7 +4876,7 @@ async fn remakes(lake: &Lake, d: &Ddl, name: &str, names: &[String], by: &crate:
 
 /// `remade`'s work: `names` that keep rows go, then each of `views` is made. `gone`: those gone so far, in order; `made`: how many
 /// were begun.
-async fn made_again(lake: &Lake, views: Vec<Ddl>, names: &[String], were: &Were, (gone, made): (&mut Vec<String>, &mut usize), by: &crate::auth::Principal) -> Result<()> {
+async fn made_together(lake: &Lake, views: Vec<Ddl>, names: &[String], were: &Were, (gone, made): (&mut Vec<String>, &mut usize), by: &crate::auth::Principal) -> Result<()> {
     views_dropped(lake, names, gone).await?;
     for (d, (name, before)) in views.into_iter().zip(&were.views) {
         *made += 1;

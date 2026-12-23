@@ -748,7 +748,6 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
         let drift = mine.contains_key(&k) && was == d.print;
         let what = if drift { "changed outside an apply: made as the project says" } else { "replaced" };
         let action = |a: &str| if drift { format!("changed outside an apply: {a}") } else { a.to_string() };
-        let at = steps.len();
         match d.kind.word() {
             "view" | "materialized view" if together.iter().any(|t| t.key() == k) => {} // (it follows one that changes: made again with it)
             "view" | "materialized view" => {
@@ -1610,7 +1609,7 @@ mod tests {
             let declared = |word: &str, name: &str| Declared { kind: Kind::named(word), name: name.into(), sql: String::new(), file: String::new(), print: String::new() };
             let objects = [declared("table", "t"), declared("materialized view", "mv"), declared("view", "pv"), declared("view", "w")];
             let names = |v: Vec<&Declared>| v.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
-            assert_eq!(names(followers(&lake, &objects, "mv").await.unwrap()), ["pv", "w"], "a view over it, and the view over that");
+            assert_eq!(names(followers(&lake, &objects, "mv").await.unwrap().0), ["pv", "w"], "a view over it, and the view over that");
             let step = |word: &str, name: &str| Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: String::new(), drift: false, replaced: None, sql: vec![] };
             let gone = vec![step("table", "t"), step("view", "pv"), step("materialized view", "mv"), step("view", "w")];
             let order: Vec<String> = readers_first(&lake, gone).await.unwrap().into_iter().map(|s| s.name).collect();
