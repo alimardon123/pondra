@@ -5,6 +5,7 @@ Run the ones your change touches before and after it; CI runs what a change touc
 ```bash
 cargo build --release
 cargo test --release --lib [filter]     # unit tests (the tests are the library's; --bin pondra runs none)
+python3 tools/quick.py [name…]          # the same, unoptimised, for the loop of a change: one build for every worktree, kept between builds; a name no test has is refused
 python3 tools/harness.py all            # upsert, fence/split-brain, bulk insert, reader, crash, load
 python3 tools/gates.py [--prepare]      # the gates (sqllogictest, TPC-H SF1 vs DuckDB, vs Postgres, Nexmark): a row in logs/gates/README.md; exit 1 on a drop
 python3 tools/harness.py guarded        # open nodes and pages from other sites, the row doors and the nodes' routes by grant, a forwarded change as its user, .py files an admin's
