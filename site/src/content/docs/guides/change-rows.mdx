@@ -419,8 +419,7 @@ Order 1 held the biggest `tea`, so `tea` is worked out again from the orders it 
 costs no more than before: only a change that takes rows back works its groups out again.
 
 Some views can't follow a change: one that emits windows, sessions or matches once, one that pairs two
-streams' rows as they arrive, a `GROUP BY` view that joins another table (it would find that table as it
-is now, not as it was), and streaming tasks. While one of them reads a table, a change that takes rows
+streams' rows as they arrive, and streaming tasks. While one of them reads a table, a change that takes rows
 back is refused with SQLSTATE `2BP01`, naming the view and why. Drop the view, or change a copy of the
 table. A change that matches no row isn't refused: an `UPDATE` or `DELETE` that matches nothing answers
 `0`, and a `MERGE` that only inserts is followed as an `INSERT`.

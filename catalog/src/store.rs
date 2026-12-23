@@ -1358,6 +1358,16 @@ impl TableMeta {
     /// what a view's `*` reads (`ddl::keep_readers`).
     pub fn star(&self) -> Vec<(String, String)> { self.star_cols().map(|c| (c.name.clone(), c.sql_type().to_string())).collect() }
 
+    /// `star`, of a view that finishes its answers or keeps history too: the columns it is read with (`as_read`), not those
+    /// it stores. What a grant's filter on its rows may name (`users::columns_of`), and what a rename's readers plan over
+    /// (`ddl::star_of`).
+    pub fn star_as_read(&self) -> Vec<(String, String)> {
+        match self.finish.is_some() || self.history.is_some() {
+            true => self.as_read().star(),
+            false => self.star(),
+        }
+    }
+
     /// `star`'s columns as the list has them, each with its facts (`objects::table_sql`).
     pub fn star_cols(&self) -> impl Iterator<Item = &Col> { self.in_order().filter(|c| !self.marker(&c.name)) }
 
@@ -1386,12 +1396,18 @@ impl TableMeta {
     /// columns): its stored column's, or a finished view's own for an answer that isn't one (`Finish::about`). None: no
     /// such column.
     pub fn output_about(&self, name: &str) -> Option<About> {
-        if self.finish.as_ref().is_some_and(|f| !f.columns.iter().any(|(c, _)| c == name)) {
-            return None;
-        }
-        match self.stored(name) {
-            Some(s) => Some(self.col(s).and_then(|c| c.about.as_deref().cloned()).unwrap_or_default()),
-            None => self.finish.as_ref().map(|f| f.about.get(name).cloned().unwrap_or_default()),
+        let kept = self.output_kept(name)?;
+        let own = || self.finish.as_ref().and_then(|f| f.about.get(kept));
+        Some(self.col(kept).map_or_else(own, |c| c.about.as_deref()).cloned().unwrap_or_default())
+    }
+
+    /// The name what is said of column `name`, as SQL reads the table, is kept by (its comment, `objects::comment`): its
+    /// stored column's, or its own for a finished view's answer that isn't one. None: no such column.
+    pub fn output_kept<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        let answer = |f: &Finish| f.columns.iter().any(|(c, _)| c == name);
+        match &self.finish {
+            Some(f) if !answer(f) => None,
+            f => self.stored(name).or(f.as_ref().map(|_| name)),
         }
     }
 
@@ -1953,11 +1969,15 @@ fn job_kept(job: &str, now: u64) -> u64 {
         let left = until_s.saturating_mul(1000).saturating_sub(now);
         return left.max(retry_ms()).saturating_add(retry_ms()).min(UNTIL_CAP_MS);
     }
-    if job.starts_with("auto-") {
+    if !client_named(job) {
         return retry_ms();
     }
     retention_ms()
 }
+
+/// Is `job` a name its client chose, to send the statement or the script again under whenever it likes? Not an `auto-…` id,
+/// which only the client's own retries send again, at once (`job_kept`).
+pub fn client_named(job: &str) -> bool { !job.is_empty() && !job.starts_with("auto-") }
 
 /// How long a named job's mark is kept (`job_kept`), and so a file's load record (`copy::Load`, whose job is named):
 /// Snowflake's 64 days of load metadata. `PONDRA_LOAD_RETENTION_SECS` shortens it, for tests; it is read once.
