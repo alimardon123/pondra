@@ -2056,6 +2056,40 @@ async fn a_steady_load_of_small_writes_costs_the_bucket_few_writes() {
     }
 }
 
+/// What waits for the bucket has its log written at once, not at the log's next second (`Kv::hurry`): a write whose followers
+/// died a moment ago, still counted, and one whose session asked for durable acks. Each a PUT away or two, 200 ms each: the one
+/// under way, and its own.
+#[tokio::test(start_paused = true)]
+async fn a_write_that_waits_for_the_bucket_has_its_log_written_at_once() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (id BIGINT)").await.unwrap();
+        for m in 1..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader knows the three", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap();
+        c.faults(0).far(Duration::from_millis(200));
+        tokio::time::sleep(Duration::from_secs(5)).await; // (the followers counted by then, `Catalog::set_members`)
+        let took = |sql: &'static str| {
+            let c = &c;
+            async move {
+                let asked = crate::clock::now();
+                c.sql(0, sql).await.unwrap();
+                asked.elapsed()
+            }
+        };
+        let held = took("INSERT INTO t VALUES (1)").await;
+        assert!(held < Duration::from_millis(100), "seed {seed}: {held:?}: acknowledged by its followers' copies, before the bucket could");
+        (1..3).for_each(|m| c.kill(m));
+        for sql in ["INSERT INTO t VALUES (2)", "INSERT INTO t VALUES (3)", "INSERT INTO t VALUES (4)"] {
+            let alone = took(sql).await;
+            assert!((Duration::from_millis(200)..Duration::from_millis(600)).contains(&alone), "seed {seed}: {sql}: {alone:?} with no follower left to hold it");
+        }
+        assert_eq!(count(&c, 0, "t").await, Some(4), "seed {seed}");
+    }
+}
+
 /// A REVOKE on the leader ends a stream its follower serves, with the commit that revokes (step 6 piece 4): the follower's
 /// rights version moves as it applies the leader's frame, which wakes the stream (`rights::follow_until`). On the sim's
 /// clock no poll's second passes; before, the stream asked once a second.
