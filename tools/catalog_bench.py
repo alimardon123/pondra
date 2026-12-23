@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The catalog's measure (his 12-02 pick: measure, fix in place, then decide): the bucket requests a lake's work makes,
-and its time, Pondra beside DuckLake with a Postgres catalog and with a SQLite one, on one machine and one simulated
-bucket (`sim_r2.py`, which counts requests as a bucket bills them: reads with HEADs, lists, writes, deletes).
+and its time, Pondra beside DuckLake with a Postgres catalog and with a SQLite one, and Delta, Iceberg, Paimon and
+Lance through their own Python libraries (`bench_formats.py`), on one machine and one simulated bucket (`sim_r2.py`,
+which counts requests as a bucket bills them: reads with HEADs, lists, writes, deletes).
 
 Rows, each with its requests by kind and its time:
 
@@ -20,12 +21,13 @@ statements' own requests (`pondra.history`'s `object_*`, EXPLAIN ANALYZE's `Buck
 the bucket's count, which has the node's own work too: a commit's log write is the node's, one for many commits.
 
   catalog_bench.py [--bin target/release/pondra] [--rows 1000000] [--commits 200] [--writers 16] [--per-writer 25]
-                   [--latency zero|r2] [--port 9681] [--only pondra|ducklake] [--out result.json]
+                   [--latency zero|r2] [--port 9681] [--only pondra|ducklake|delta|iceberg|paimon|lance] [--out result.json]
 
 `--latency r2` gives each request R2's published latency (`sim_r2.py`'s defaults: a PUT's p50 197 ms, a GET's 100 ms),
 so times read as on a far bucket; `zero` (the default) gives the requests alone, and times as on a near one.
 Needs `pip install duckdb moto[server] psycopg`, DuckDB's `ducklake` and `httpfs` extensions (`INSTALL ducklake; INSTALL
-httpfs` once), and a Postgres 16 server (`initdb`, `pg_ctl`) for DuckLake's Postgres catalog.
+httpfs` once), and a Postgres 16 server (`initdb`, `pg_ctl`) for DuckLake's Postgres catalog; for the other formats,
+`pip install deltalake "pyiceberg[sql-sqlite,pyarrow]" pypaimon pylance` (one that isn't installed is skipped, and said so).
 """
 import argparse, glob, json, os, pwd, shutil, statistics, subprocess, sys, tempfile, time, types, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -326,12 +328,10 @@ def postgres():
     return f"postgres:dbname=dl host={data} port={PG} user={user}", lambda: subprocess.run([*as_user, f"{bins[-1]}/pg_ctl", "-D", data, "-m", "fast", "stop"], capture_output=True)
 
 
-NEW = 10  # commits, each from a process of its own (the `new process` rows)
-FOOTNOTE = """Outside the bucket, so not counted: DuckLake's catalog (its Postgres or SQLite database). Iceberg's catalog is a
-SQLite file outside the bucket too (`iceberg, sqlite catalog`): its rows count the format's own requests only, none of a catalog
-service's. Each commit is in the bucket for Pondra, Delta, Paimon and Lance (Paimon's catalog is its filesystem: a directory in the bucket). Every library runs at its defaults, and the bench runs no
-compaction of its own. Hudi isn't run: its Python package only reads, its writers are Spark's and Flink's. DuckLake's one-row
-commits are inlined in its catalog (its default limit is 10 rows), so they write no file: its small-commit rows are its catalog's."""
+FOOTNOTE = """DuckLake's catalog (Postgres or SQLite) and Iceberg's (a SQLite file) are outside the bucket: what they are asked isn't
+counted. DuckLake keeps commits of a few rows in that catalog, so they write no file. Pondra, Delta, Paimon and Lance commit in the bucket.
+Every library runs at its defaults, and the bench compacts nothing. pyiceberg and pypaimon write each file, however small, as a multipart
+upload: three requests, where another client's one PUT is one. Hudi isn't run: its Python package only reads."""
 
 
 def ducklake(kind):
@@ -365,10 +365,10 @@ def ducklake(kind):
         after = duck(catalog, data, [["attach", attach, 1], ["after the commits", "SELECT count(*) FROM dl.c", 1]])
         row(system, "open, cold: count(*) after the commits", {k: after[0]["requests"][k] + after[1]["requests"][k] for k in after[0]["requests"]},
             after[0]["secs"] + after[1]["secs"])
-        new = [duck(catalog, data, [["attach", attach, 1], ["commit", f"INSERT INTO dl.c VALUES ({1_000_000 + j}, 'new {j}')", 1]]) for j in range(NEW)]
+        new = [duck(catalog, data, [["attach", attach, 1], ["commit", f"INSERT INTO dl.c VALUES ({1_000_000 + j}, 'new {j}')", 1]]) for j in range(bench_formats.NEW_PROCESSES)]
         secs = [r[0]["secs"] + r[1]["secs"] for r in new]
         total = {k: sum(r[0]["requests"][k] + r[1]["requests"][k] for r in new) for k in new[0][0]["requests"]}
-        row(system, "commit, one row, a new process each", per(total, NEW), sum(secs) / NEW, p50_ms=pctl(secs, 50), p99_ms=pctl(secs, 99))
+        row(system, "commit, one row, a new process each", per(total, len(new)), sum(secs) / len(new), p50_ms=pctl(secs, 50), p99_ms=pctl(secs, 99))
         for name, sql in QUERIES.items():
             sql = sql.replace("FROM t", "FROM dl.t")
             ran = duck(catalog, data, [["attach", attach, 1], ["cold", sql, 1], ["warm", sql, 1]])

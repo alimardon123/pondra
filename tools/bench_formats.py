@@ -160,55 +160,6 @@ def scan(dt, q):
     return dt.to_pyarrow_dataset()
 '''
 
-SYSTEM = {"delta": "delta", "iceberg": "iceberg, sqlite catalog", "paimon": "paimon, filesystem catalog", "lance": "lance"}
-MODULE = {"delta": "deltalake", "iceberg": "pyiceberg", "paimon": "pypaimon", "lance": "lance"}
-
-
-def missing(name):
-    """The line to print instead of a format's rows when its library isn't installed, or None."""
-    if importlib.util.find_spec(MODULE[name]) is None:
-        return f"{name}: skipped, pip install {MODULE[name]}"
-    return None
-
-
-def program(name, args):
-    """The format's program text, its prelude in place, with its dispatch on the end."""
-    return FORMATS[name].replace(MARK, PRELUDE) + "\nDO[ARGS['do']]()\nprint(json.dumps(OUT))\n"
-
-
-def run(name, bench, do, **more):
-    """One process of the format, doing `do` (ARGS: the bucket's base, the table and the rest): its steps, as the program reports them."""
-    args = {"do": do, "base": f"s3://lake/{name}", "rows": bench.rows, "commits": bench.commits, "queries": bench.queries,
-            "ref": os.path.join(WORK, f"{name}-ref.json"), "catalog": os.path.join(WORK, f"{name}.sqlite"), **more}
-    r = subprocess.run([sys.executable, "-I", "-c", program(name, args), str(bench.port), json.dumps(args)], capture_output=True, text=True, timeout=3600)
-    if r.returncode:
-        raise RuntimeError(f"{name} {do}: " + r.stderr.strip()[-1500:])
-    return json.loads(r.stdout.strip().splitlines()[-1])["steps"]
-
-
-def formats(name, bench):
-    """The rows of one format: its load, its commits, its cold reads (each a new process), its commits from new processes."""
-    system = SYSTEM[name]
-    for s in run(name, bench, "load"):
-        bench.row(system, s["what"], s["requests"], s["secs"])
-    for s in run(name, bench, "stream"):
-        if s["what"] == "commit, one row":
-            bench.row(system, "commit, one row", bench.per(s["requests"], bench.commits), s["secs"] / bench.commits,
-                      p50_ms=bench.pctl(s["each"], 50), p99_ms=bench.pctl(s["each"], 99))
-        else:
-            bench.row(system, s["what"], s["requests"], s["secs"])
-    for q in bench.queries:
-        for s in run(name, bench, "read", table="t", query=q, what="open, cold: count(*)" if q == "count" else f"query, cold: {q}"):
-            bench.row(system, s["what"], s["requests"], s["secs"])
-    for s in run(name, bench, "read", table="c", query="count", what="open, cold: count(*) after the commits"):
-        bench.row(system, s["what"], s["requests"], s["secs"])
-    total, secs = {k: 0 for k in COUNTED}, []
-    for i in range(NEW_PROCESSES):
-        s = run(name, bench, "new", i=i)[0]
-        total = {k: total[k] + s["requests"][k] for k in COUNTED}
-        secs.append(s["secs"])
-    bench.row(system, "commit, one row, a new process each", bench.per(total, NEW_PROCESSES), sum(secs) / NEW_PROCESSES,
-              p50_ms=bench.pctl(secs, 50), p99_ms=bench.pctl(secs, 99))
 FORMATS["iceberg"] = r'''
 import sys
 import pyarrow as pa
@@ -260,6 +211,7 @@ def scan(tb, q):
     kw = {"row_filter": FILTERS[q]} if FILTERS[q] else {}
     return tb.scan(selected_fields=COLUMNS[q], **kw).to_arrow()
 '''
+
 FORMATS["lance"] = r'''
 import sys
 import lance
@@ -302,6 +254,7 @@ def count(ds):
 def scan(ds, q):
     return ds.to_table(columns=COLUMNS[q], filter=FILTERS[q])
 '''
+
 FORMATS["paimon"] = r'''
 import sys
 import pyarrow as pa
@@ -360,3 +313,53 @@ def scan(table, q):
     splits = rb.new_scan().plan().splits()
     return rb.new_read().to_arrow(splits)
 '''
+
+SYSTEM = {"delta": "delta", "iceberg": "iceberg, sqlite catalog", "paimon": "paimon, filesystem catalog", "lance": "lance"}
+MODULE = {"delta": "deltalake", "iceberg": "pyiceberg", "paimon": "pypaimon", "lance": "lance"}
+
+
+def missing(name):
+    """The line to print instead of a format's rows when its library isn't installed, or None."""
+    if importlib.util.find_spec(MODULE[name]) is None:
+        return f"{name}: skipped, pip install {MODULE[name]}"
+    return None
+
+
+def program(name, args):
+    """The format's program text, its prelude in place, with its dispatch on the end."""
+    return FORMATS[name].replace(MARK, PRELUDE) + "\nDO[ARGS['do']]()\nprint(json.dumps(OUT))\n"
+
+
+def run(name, bench, do, **more):
+    """One process of the format, doing `do` (ARGS: the bucket's base, the table and the rest): its steps, as the program reports them."""
+    args = {"do": do, "base": f"s3://lake/{name}", "rows": bench.rows, "commits": bench.commits, "queries": bench.queries,
+            "ref": os.path.join(WORK, f"{name}-ref.json"), "catalog": os.path.join(WORK, f"{name}.sqlite"), **more}
+    r = subprocess.run([sys.executable, "-I", "-c", program(name, args), str(bench.port), json.dumps(args)], capture_output=True, text=True, timeout=3600)
+    if r.returncode:
+        raise RuntimeError(f"{name} {do}: " + r.stderr.strip()[-1500:])
+    return json.loads(r.stdout.strip().splitlines()[-1])["steps"]
+
+
+def formats(name, bench):
+    """The rows of one format: its load, its commits, its cold reads (each a new process), its commits from new processes."""
+    system = SYSTEM[name]
+    for s in run(name, bench, "load"):
+        bench.row(system, s["what"], s["requests"], s["secs"])
+    for s in run(name, bench, "stream"):
+        if s["what"] == "commit, one row":
+            bench.row(system, "commit, one row", bench.per(s["requests"], bench.commits), s["secs"] / bench.commits,
+                      p50_ms=bench.pctl(s["each"], 50), p99_ms=bench.pctl(s["each"], 99))
+        else:
+            bench.row(system, s["what"], s["requests"], s["secs"])
+    for q in bench.queries:
+        for s in run(name, bench, "read", table="t", query=q, what="open, cold: count(*)" if q == "count" else f"query, cold: {q}"):
+            bench.row(system, s["what"], s["requests"], s["secs"])
+    for s in run(name, bench, "read", table="c", query="count", what="open, cold: count(*) after the commits"):
+        bench.row(system, s["what"], s["requests"], s["secs"])
+    total, secs = {k: 0 for k in COUNTED}, []
+    for i in range(NEW_PROCESSES):
+        s = run(name, bench, "new", i=i)[0]
+        total = {k: total[k] + s["requests"][k] for k in COUNTED}
+        secs.append(s["secs"])
+    bench.row(system, "commit, one row, a new process each", bench.per(total, NEW_PROCESSES), sum(secs) / NEW_PROCESSES,
+              p50_ms=bench.pctl(secs, 50), p99_ms=bench.pctl(secs, 99))
