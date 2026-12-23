@@ -1193,25 +1193,16 @@ pub fn width_bucket_in(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
     let Some(common) = common else {
         return Err(refused("42883", format!("function width_bucket({}, {}) does not exist: the operand and the thresholds are not one type", x.data_type(), item)));
     };
-    // (a constant array comes as the same list in every row, so its items are read once: row 0's)
-    let constant = n > 0 && (0..n).all(|i| !list.is_null(i) && list.value(i) == list.value(0));
-    let (values, span): (ArrayRef, Box<dyn Fn(usize) -> (usize, usize)>) = if constant {
-        let first = list.value(0);
-        let len = first.len();
-        (first, Box::new(move |_| (0, len)) as Box<dyn Fn(usize) -> (usize, usize)>)
-    } else {
-        let offsets = list.value_offsets().to_vec();
-        (list.values().clone(), Box::new(move |i| (offsets[i] as usize, offsets[i + 1] as usize)) as Box<dyn Fn(usize) -> (usize, usize)>)
-    };
-    let items = cast(&values, &common)?;
+    let (values, ends) = (list.values(), list.value_offsets());
+    let items = cast(values, &common)?;
     let cmp = make_comparator(&order_keys::keys(&cast(x, &common)?)?, &order_keys::keys(&items)?, SortOptions::default())?;
     let answers = (0..n)
         .map(|i| -> Result<Option<i32>> {
             if x.is_null(i) || list.is_null(i) {
                 return Ok(None);
             }
-            let (start, end) = span(i);
-            if (start..end).any(|j| values.is_null(j)) {
+            let (start, end) = (ends[i] as usize, ends[i + 1] as usize);
+            if values.null_count() > 0 && (start..end).any(|j| values.is_null(j)) {
                 return Err(refused("22004", "thresholds array must not contain NULLs"));
             }
             let (mut left, mut right) = (0, end - start);

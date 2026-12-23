@@ -1283,9 +1283,13 @@ mod duck {
             let cmp = make_comparator(&crate::order_keys::keys(x)?, &crate::order_keys::keys(&self.bin_keys)?, SortOptions::default())?;
             let bins = self.bins.len();
             for i in (0..x.len()).filter(|&i| x.is_valid(i)) {
-                // (the first bin that is at or over the value; past them all, the count of the values past the last bin)
-                let slot = if is_nan(x, i) { 0 } else { (0..bins).position(|j| cmp(i, j) != std::cmp::Ordering::Greater).unwrap_or(bins) };
-                self.counts[slot] += 1;
+                // (the first bin that is at or over the value, found by halves; past them all, the values past the last bin)
+                let (mut low, mut high) = (0, if is_nan(x, i) { 0 } else { bins });
+                while low < high {
+                    let mid = (low + high) / 2;
+                    if cmp(i, mid) == std::cmp::Ordering::Greater { low = mid + 1 } else { high = mid }
+                }
+                self.counts[low] += 1;
             }
             Ok(())
         }
