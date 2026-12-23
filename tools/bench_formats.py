@@ -302,3 +302,61 @@ def count(ds):
 def scan(ds, q):
     return ds.to_table(columns=COLUMNS[q], filter=FILTERS[q])
 '''
+FORMATS["paimon"] = r'''
+import sys
+import pyarrow as pa
+from pypaimon import CatalogFactory, Schema
+#--prelude--
+# Paimon's own library (pypaimon), its filesystem catalog: the warehouse is a directory in the bucket, no catalog
+# service. Its FileIO is pyarrow's S3 file system, path-style to the simulator. `count` is the table scan's rows
+# from its manifests (the library plans the splits, DuckDB's count is not run); `scan` is the read builder with the
+# query's projection and, for the range, the predicate (Paimon's own predicate builder), so the library reads only
+# the files and columns the query needs; DuckDB then runs the SQL over that.
+CAT = CatalogFactory.create({"warehouse": "s3://lake/paimon", "fs.s3.endpoint": f"http://127.0.0.1:{PORT}", "fs.s3.accessKeyId": "k",
+                             "fs.s3.accessKeySecret": "s", "fs.s3.region": "us-east-1", "fs.s3.path.style.access": "true"})
+PROJECTION = {"group": ["k", "v"], "range": ["id", "v"]}
+
+
+def make(name):
+    CAT.create_database("bench", True, {})
+    CAT.create_table(f"bench.{name}", Schema.from_pyarrow_schema(empty(name).schema), True)
+
+
+def load(tbl):
+    write(CAT.get_table("bench.t"), tbl)
+
+
+def write(table, tbl):
+    builder = table.new_batch_write_builder()
+    w, c = builder.new_write(), builder.new_commit()
+    w.write_arrow(tbl)
+    c.commit(w.prepare_commit())
+    w.close()
+    c.close()
+
+
+def writer(name):
+    return CAT.get_table(f"bench.{name}")
+
+
+def commit(table, i):
+    write(table, one_row(i))
+    return table
+
+
+def opener(name):
+    return CAT.get_table(f"bench.{name}")
+
+
+def count(table):
+    rb = table.new_read_builder()
+    return sum(s.row_count for s in rb.new_scan().plan().splits())
+
+
+def scan(table, q):
+    rb = table.new_read_builder().with_projection(PROJECTION[q])
+    if q == "range":
+        rb = rb.with_filter(rb.new_predicate_builder().between("id", 1000, 2000))
+    splits = rb.new_scan().plan().splits()
+    return rb.new_read().to_arrow(splits)
+'''
