@@ -27,7 +27,8 @@ use crate::members::{self, Members};
 use crate::lifecycle::{Beside, Guest};
 use crate::replica::ReplicaLog;
 use crate::store::{Frame, Lake, Store};
-use crate::terms::{alive, claim, deaf, gone_here, holder, latest, listen, lock_dir, lock_path, mark_alive, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Ear, Holder, Term, LEASE};
+use crate::unled::{Began, Unled};
+use crate::terms::{alive, claim, deaf, free, gone_here, held, holder, latest, led, listen, lock_dir, lock_path, log_left_at_by, mark_alive, newest, Newest, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Ear, Holder, Term, LEASE};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -76,6 +77,8 @@ pub struct Cluster {
     /// A guest that writes through the bucket's inbox (`inboxed`): it reads as a reader does, and its writes go to the
     /// leader through the inbox, since the leader doesn't answer from here (`write::by_inbox`).
     by_inbox: bool,
+    /// A writer that took no term (`alone`). None: any other.
+    unled: Option<Arc<Unled>>,
     /// The node it is (`node_state.rs`): its lifecycle, and its claims' lock files (`Claims`).
     node: Arc<crate::node_state::NodeState>,
 }
@@ -116,7 +119,7 @@ impl Cluster {
             };
             match now {
                 Holder::Led(t) | Holder::Recording(t) | Holder::Free(Some(t)) if reader => break (t, None), // (we only read anyway)
-                Holder::Free(None) if reader => break (Term { n: 0, addr: String::new(), lock: String::new(), bell: false }, None),
+                Holder::Free(None) if reader => break (Term::unnamed(0), None),
                 Holder::Led(t) if !may_lead => break (t, None),
                 _ if !may_lead => {
                     // (the node that serves this store leads it: wait for it, never take its place)
@@ -153,9 +156,11 @@ impl Cluster {
                 }
                 Holder::Recording(t) => wait_for(store, &t, Some(node.at(lake))).await, // a `pondra sql` INSERT is recording: wait
                 Holder::Free(t) => {
-                    after_a_node = t.as_ref().is_some_and(|t| !t.addr.is_empty()); // (a one-off writer's term has no members)
                     let before = t.as_ref().map_or(0, |t| t.n);
-                    if let Some((t, view)) = kv::claimed(store, before, addr, node.at(lake)).await? {
+                    let was_led = async { futures::future::OptionFuture::from(t.as_ref().map(|t| led(store, t))).await.unwrap_or(false) }; // (a one-off writer's term has no members)
+                    let (was_led, claim) = futures::join!(was_led, kv::claimed(store, before, addr, node.at(lake)));
+                    after_a_node = was_led;
+                    if let Some((t, view)) = claim? {
                         break (t, view); // (or someone else just did: look again)
                     }
                 }
@@ -179,10 +184,25 @@ impl Cluster {
     /// A lake on a read-only reach (`write::across`) is refused by `Node::start` before this runs.
     /// A writer that leads comes with the catalog as it stands, when it may go on from it without opening the store (`claimed`).
     pub async fn guest(store: &Store, lake: &str, guest: Guest, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> Result<(Arc<Cluster>, Option<kv::View>)> {
-        let writes = guest == Guest::Writes;
+        let writes = guest != Guest::Reads;
         let not_led = || anyhow::anyhow!("the node that serves this store doesn't lead it or answer from here, and a write can't go another way: start it, or read");
+        // (a third try after two lost races claims: whoever writes beside it then waits for it)
+        let mut seen = None;
+        if guest == Guest::WritesOnce && may_lead && crate::store::place(lake)? == crate::store::Place::Bucket && node.settings.parse::<u32>("PONDRA_TRIES").unwrap_or(0) < 2 {
+            let (found, alone) = alone(store, lake, &node).await?;
+            if let Some((after, unled, view)) = alone {
+                let mut writer = made("", Term::unnamed(after), false, true, false, (false, false), node.clone());
+                Arc::get_mut(&mut writer).expect("made just now: no other handle").unled = Some(unled);
+                return Ok((writer, Some(view)));
+            }
+            seen = Some(found);
+        }
         loop {
-            match holder(store, Some(node.at(lake))).await? {
+            let newest = match seen.take() {
+                Some(newest) => newest,
+                None => newest(store).await?,
+            };
+            match held(store, newest, Some(node.at(lake))).await? {
                 Holder::Led(t) => {
                     let follower = made("", t.clone(), false, false, false, (false, false), node.clone());
                     if (!writes || !crate::env::is_set("PONDRA_NO_DIRECT")) && follower.leader_alive().await {
@@ -205,7 +225,7 @@ impl Cluster {
                 // (nobody alive: a read reads what is there, and a write claims the next term and leads it)
                 Holder::Free(t) => {
                     if !writes {
-                        return Ok((made("", t.unwrap_or(Term { n: 0, addr: String::new(), lock: String::new(), bell: false }), true, may_lead, false, (false, false), node.clone()), None));
+                        return Ok((made("", t.unwrap_or(Term::unnamed(0)), true, may_lead, false, (false, false), node.clone()), None));
                     }
                     if !may_lead {
                         return Err(not_led());
@@ -219,6 +239,9 @@ impl Cluster {
             }
         }
     }
+
+    /// This writer, if it took no term (`alone`).
+    pub(crate) fn unled(&self) -> Option<&Arc<Unled>> { self.unled.as_ref() }
 
     /// Leader side of a heartbeat: our term and the live members, or nothing while this leader
     /// can't reach the bucket (the follower takes over: `follow`). (`said`: the follower's release
@@ -710,6 +733,40 @@ async fn answers(t: &Term, node: &crate::node_state::NodeState) -> bool {
     }
 }
 
+/// The lake's newest term, and where its leader left the lake whole, the term's number and the catalog as it stands with when this was
+/// looked at: a write that is one file of the catalog's log needs no term then (ADR-098). The log's own create condition decides
+/// who writes next, and the term after is asked for once the log's files are listed: a leader claims before it writes any, so
+/// one whose file is in the view is seen. None where the newest leader didn't say where its log ends, where something waits in the
+/// inbox, or where the store's upkeep is due with the next file: the writer claims, and does them. Two round trips.
+async fn alone(store: &Store, lake: &str, node: &Arc<crate::node_state::NodeState>) -> Result<(Option<Newest>, Option<(u64, Arc<Unled>, kv::View)>)> {
+    let (began, at) = (Began::now(), node.at(lake));
+    let (say, said) = tokio::sync::oneshot::channel();
+    let left = async {
+        let newest = newest(store).await?;
+        let Some(n) = newest.as_ref().and_then(|t| t.over) else { return Ok((newest, None)) };
+        let _ = say.send(n);
+        anyhow::Ok((newest, log_left_at_by(store, n, at).await.map(|end| (n, end))))
+    };
+    let unclaimed = async { free(store, said.await.ok()? + 1).await.then_some(()) };
+    let seen = async { futures::join!(kv::view_then(store, unclaimed), crate::inbox::empty(store)) };
+    let ((newest, left), ((view, unclaimed), empty)) = match futures::future::select(std::pin::pin!(left), std::pin::pin!(seen)).await {
+        futures::future::Either::Left((left, seen)) => match left? {
+            left @ (_, Some(_)) => (left, seen.await),
+            (newest, None) => return Ok((newest, None)), // (led, or left in a way that asks for a claim: known already, so nothing is waited for)
+        },
+        futures::future::Either::Right((seen, left)) => (left.await?, seen),
+    };
+    let alone = match (left, view, unclaimed.flatten()) {
+        (Some((n, end)), Some(mut view), Some(())) if empty && view.last() >= end && !view.due() => {
+            let unled = Unled::new(store, at, node.clone(), began, (n, view.last()));
+            view.unled(unled.clone());
+            Some((n, unled, view))
+        }
+        _ => None,
+    };
+    Ok((newest, alone))
+}
+
 /// A cluster as a node's start decided it (`Cluster::join`, `Cluster::guest`): the term it follows or leads, and what it is
 /// (`came`: its term taken back, and whether it came after one a node led).
 fn made(addr: &str, leader: Term, reader: bool, may_lead: bool, serves_store: bool, came: (bool, bool), node: Arc<crate::node_state::NodeState>) -> Arc<Cluster> {
@@ -719,7 +776,7 @@ fn made(addr: &str, leader: Term, reader: bool, may_lead: bool, serves_store: bo
     // its first answer, not 30 s later, so the restart check in `follow` can fire)
     let last_ok = Mutex::new(if may_lead { Instant::now() + STARTUP } else { Instant::now() }); // until we first hear from the leader
     let (beats, heard) = (Default::default(), Default::default());
-    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, view_least: Default::default(), last_ok, heard, mirrored: Default::default(), cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, after_a_node, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
+    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, view_least: Default::default(), last_ok, heard, mirrored: Default::default(), cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, after_a_node, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, unled: None, node })
 }
 
 /// A guest that writes through the bucket's inbox (`Cluster::guest`): it reads the lake as a `Reads` guest does, and says so.
@@ -792,6 +849,13 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
         };
         match upto {
             Some((true, c)) => {
+                // (its stream brings it within a round trip, unless it is from before that leader's start and in the log alone (ADR-096):
+                // read there, not waited for until the leader has folded its log)
+                if !crate::write::holds(&lake, c, Duration::from_millis(150)).await {
+                    if let Err(e) = lake.cat.ahead().await {
+                        eprintln!("the catalog's log isn't readable here: {e:#}");
+                    }
+                }
                 if !crate::write::holds(&lake, c, Duration::from_secs(30)).await {
                     eprintln!("this node's catalog hasn't reached its leader's commit {c} in 30 s: answering from it anyway");
                 }

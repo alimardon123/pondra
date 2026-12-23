@@ -84,11 +84,11 @@ impl Bucket {
         self.objects.list(Some(&Path::from(prefix))).filter_map(|o| async move { o.ok().map(|o| (o.location.to_string(), o.size)) }).collect().await
     }
 
+    /// The time on its clock.
+    fn now(&self) -> chrono::DateTime<chrono::Utc> { chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64 - self.behind_ms.load(SeqCst) * 1000).unwrap_or_default() }
+
     /// `at` was written now.
-    fn stamp(&self, at: &Path) {
-        let now = chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64 - self.behind_ms.load(SeqCst) * 1000).unwrap_or_default();
-        lock(&self.stamps).insert(at.clone(), now);
-    }
+    fn stamp(&self, at: &Path) { lock(&self.stamps).insert(at.clone(), self.now()); }
 }
 
 /// One member's view of the bucket: each call meets the member's faults first, while its process lives (`life`).
@@ -152,6 +152,7 @@ impl ObjectStore for Faulty {
     async fn get_opts(&self, at: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
         let mut r = self.run(Op::Get, at, self.bucket.objects.get_opts(at, opts)).await?;
         r.meta = self.bucket.stamped(r.meta);
+        r.extensions.insert(crate::net::BucketTime(self.bucket.now())); // (as a bucket's answer says it: `budget::dated`)
         Ok(r)
     }
 

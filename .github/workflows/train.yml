@@ -67,6 +67,30 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python3 tools/train.py step --wait 50
 
+  # The labels `soak` and `bench` on a pull request: soak.yml's day on R2, and singlenode-bench.yml, started on its
+  # branch. Here and not by those workflows themselves, whose every job stood on every pull request, skipped, once
+  # for each label it was given (2026-12-23). Nothing of the pull request runs here, and its branch is read as data;
+  # a fork's is refused, since a run started this way has the repository's secrets.
+  start:
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.base.ref == 'main' && (github.event.label.name == 'soak' || github.event.label.name == 'bench')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ github.event.label.name }}
+          FROM: ${{ github.event.pull_request.head.repo.full_name }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if [ "$FROM" != "$GITHUB_REPOSITORY" ]; then echo "::error::the label $LABEL runs a branch of this repository, not a fork's"; exit 1; fi
+          run() { gh workflow run "$1" --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" "${@:2}"; }
+          case $LABEL in
+            soak) run soak.yml -f legs=5 -f hours=4.8 -f rate=500 -f batch=200 -f nodes=3 -f storage=r2 -f binary=ci ;;
+            bench) run singlenode-bench.yml ;;
+          esac
+
   test:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04

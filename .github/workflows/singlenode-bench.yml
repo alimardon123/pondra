@@ -13,7 +13,7 @@ name: singlenode-bench
 # singlenode-<suite>. The data is public (ClickBench) or generated (TPC-H): no secrets.
 #
 # Weekly on main (Sundays); by hand (Actions → singlenode-bench → Run workflow: suite, sf,
-# partitions); and on a pull request labelled `bench`, which benchmarks that pull request's commit
+# partitions); and on a pull request labelled `bench` (train.yml starts it), which benchmarks that pull request's commit
 # with its build run's binary (or one built here, when that run isn't there).
 
 on:
@@ -32,11 +32,9 @@ on:
       partitions:
         description: "ClickBench: how many of its hits_N.parquet files, 1 M rows each (100: all of it)"
         default: "100"
-  pull_request:
-    types: [labeled] # (the label `bench`)
 
-concurrency: # (a pull request's other labels skip every job: they get a group of their own, so they never cancel a waiting bench run)
-  group: singlenode-bench-${{ github.ref }}-${{ github.event_name != 'pull_request' || github.event.label.name == 'bench' }}
+concurrency:
+  group: singlenode-bench-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -45,11 +43,10 @@ permissions:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  SHA: ${{ github.sha }}
 
 jobs:
   binary:
-    if: github.event_name != 'pull_request' || github.event.label.name == 'bench'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -80,7 +77,6 @@ jobs:
 
   bench:
     needs: binary
-    if: github.event_name != 'pull_request' || github.event.label.name == 'bench'
     name: ${{ matrix.suite }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
