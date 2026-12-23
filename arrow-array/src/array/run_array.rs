@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -355,6 +356,7 @@ impl<R: RunEndIndexType> RunArray<R> {
 
 impl<R: RunEndIndexType> From<ArrayData> for RunArray<R> {
     // The method assumes the caller already validated the data using `ArrayData::validate_data()`
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn from(data: ArrayData) -> Self {
         let (data_type, len, _nulls, offset, _buffers, child_data) = data.into_parts();
 
@@ -435,6 +437,7 @@ unsafe impl<T: RunEndIndexType> Array for RunArray<T> {
         &self.data_type
     }
 
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn slice(&self, offset: usize, length: usize) -> ArrayRef {
         Arc::new(self.slice(offset, length))
     }
@@ -460,6 +463,7 @@ unsafe impl<T: RunEndIndexType> Array for RunArray<T> {
         None
     }
 
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn logical_nulls(&self) -> Option<NullBuffer> {
         let len = self.len();
         let nulls = self.values.logical_nulls()?;
@@ -515,6 +519,7 @@ unsafe impl<T: RunEndIndexType> Array for RunArray<T> {
 }
 
 impl<R: RunEndIndexType> std::fmt::Debug for RunArray<R> {
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         writeln!(
             f,

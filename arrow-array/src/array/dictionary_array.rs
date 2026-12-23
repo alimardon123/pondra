@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use crate::builder::{PrimitiveDictionaryBuilder, StringDictionaryBuilder};
 use crate::cast::AsArray;
@@ -585,6 +586,7 @@ impl<K: ArrowDictionaryKeyType> DictionaryArray<K> {
 
 /// Constructs a `DictionaryArray` from an `ArrayData`
 impl<T: ArrowDictionaryKeyType> From<ArrayData> for DictionaryArray<T> {
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn from(data: ArrayData) -> Self {
         let (data_type, len, nulls, offset, mut buffers, mut child_data) = data.into_parts();
 
@@ -713,6 +715,7 @@ unsafe impl<T: ArrowDictionaryKeyType> Array for DictionaryArray<T> {
         &self.data_type
     }
 
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn slice(&self, offset: usize, length: usize) -> ArrayRef {
         Arc::new(self.slice(offset, length))
     }
@@ -738,6 +741,7 @@ unsafe impl<T: ArrowDictionaryKeyType> Array for DictionaryArray<T> {
         self.keys.nulls()
     }
 
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn logical_nulls(&self) -> Option<NullBuffer> {
         match self.values.logical_nulls() {
             None => self.nulls().cloned(),
@@ -759,6 +763,7 @@ unsafe impl<T: ArrowDictionaryKeyType> Array for DictionaryArray<T> {
         }
     }
 
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn logical_null_count(&self) -> usize {
         match (self.keys.nulls(), self.values.logical_nulls()) {
             (None, None) => 0,
@@ -801,6 +806,7 @@ unsafe impl<T: ArrowDictionaryKeyType> Array for DictionaryArray<T> {
 }
 
 impl<T: ArrowDictionaryKeyType> std::fmt::Debug for DictionaryArray<T> {
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         writeln!(
             f,

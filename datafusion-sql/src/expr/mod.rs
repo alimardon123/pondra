@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use std::ops::ControlFlow;
 
@@ -42,7 +43,7 @@ use datafusion_expr::{
     Operator, TryCast, lit, when,
 };
 
-use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use crate::planner::{PlannerContext, SqlToRel};
 use datafusion_functions_nested::expr_fn::{
     array_has, array_max, array_min, array_position, cardinality,
 };
@@ -94,13 +95,13 @@ fn null_equality_warning(expr: &SQLExpr) -> Option<Diagnostic> {
     )
 }
 
-struct NullEqualityPredicateVisitor<'a, 'b, S: ContextProvider> {
-    sql_to_rel: &'a SqlToRel<'b, S>,
+struct NullEqualityPredicateVisitor<'a, 'b> {
+    sql_to_rel: &'a SqlToRel<'b>,
     subquery_depth: usize,
 }
 
-impl<'a, 'b, S: ContextProvider> NullEqualityPredicateVisitor<'a, 'b, S> {
-    fn new(sql_to_rel: &'a SqlToRel<'b, S>) -> Self {
+impl<'a, 'b> NullEqualityPredicateVisitor<'a, 'b> {
+    fn new(sql_to_rel: &'a SqlToRel<'b>) -> Self {
         Self {
             sql_to_rel,
             subquery_depth: 0,
@@ -108,7 +109,7 @@ impl<'a, 'b, S: ContextProvider> NullEqualityPredicateVisitor<'a, 'b, S> {
     }
 }
 
-impl<S: ContextProvider> Visitor for NullEqualityPredicateVisitor<'_, '_, S> {
+impl Visitor for NullEqualityPredicateVisitor<'_, '_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
@@ -131,7 +132,7 @@ impl<S: ContextProvider> Visitor for NullEqualityPredicateVisitor<'_, '_, S> {
     }
 }
 
-impl<S: ContextProvider> SqlToRel<'_, S> {
+impl SqlToRel<'_> {
     pub(crate) fn warn_on_null_equality_predicate(&self, predicate: &SQLExpr) {
         let mut visitor = NullEqualityPredicateVisitor::new(self);
         let _ = predicate.visit(&mut visitor);
@@ -1452,6 +1453,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::planner::ContextProvider;
 
     struct TestContextProvider {
         options: ConfigOptions,
