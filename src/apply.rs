@@ -464,8 +464,9 @@ fn after_what_it_mentions(all: Vec<Declared>, word: &str) -> Vec<Declared> {
 
 /// Does `sql` name `name` (as a whole word, its schema too)?
 pub(crate) fn mentions(sql: &str, name: &str) -> bool {
-    let (s, t) = crate::text::split(name);
-    let lower = sql.to_lowercase();
+    let name = name.to_lowercase();
+    let (s, t) = crate::text::split(&name);
+    let lower = sql.to_lowercase().replace('"', "").replace("public.", ""); // (`public.t` is `t`, quoted or not)
     let whole = |n: &str| lower.match_indices(n).any(|(i, _)| {
         let before = lower[..i].chars().next_back();
         let after = lower[i + n.len()..].chars().next();
@@ -697,7 +698,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     let pending: Vec<&(String, String)> = p.migrations.iter().filter(|(f, _)| !done.contains(f)).collect();
     let new = new_database(&all, &p.name, !now.keys().any(|k| p.holds(k)));
     let print = |sql: &str| fingerprint(sql, &HashMap::new(), &BTreeMap::new());
-    let mut rebuilt: Vec<String> = vec![];
+    let mut together: Vec<&Declared> = vec![]; // (views that change while others keep rows made from them, and all that follow them)
     for d in &p.objects {
         let k = d.key();
         if let Some(o) = owner.get(&k) {
@@ -705,7 +706,8 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             continue;
         }
         let step = |mark, what: &str, sql: Vec<String>| Step { mark, change: change_of(mark, d.kind), kind: d.kind.word().into(), name: d.name.clone(), what: what.into(), drift: false, replaced: None, sql };
-        let Some(cur) = now.get(&k) else {
+        // (a view that was the other kind is there, and is replaced)
+        let Some(cur) = now.get(&k).or_else(|| now.get(&other_view(&k)?)) else {
             // (grants, secrets and attachments aren't read back: compared with what the last apply made)
             match (d.kind.word(), mine.get(&k)) {
                 ("grant", Some(_)) => continue,
@@ -749,26 +751,28 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
         let drift = mine.contains_key(&k) && was == d.print;
         let what = if drift { "changed outside an apply: made as the project says" } else { "replaced" };
         let action = |a: &str| if drift { format!("changed outside an apply: {a}") } else { a.to_string() };
-        let at = steps.len();
         match d.kind.word() {
-            "materialized view" => {
-                // Made again from the rows already there, with every view that follows it.
-                let follow: Vec<&Declared> = followers(lake, &p.objects, &d.name).await?;
-                let fresh: Vec<&Declared> = follow.iter().copied().filter(|f| !rebuilt.contains(&f.name)).collect();
-                let mut sql: Vec<String> = fresh.iter().rev().map(|f| format!("DROP {} IF EXISTS {}", f.kind.word().to_uppercase(), quoted(&f.name))).collect();
-                sql.push(format!("DROP MATERIALIZED VIEW IF EXISTS {}", quoted(&d.name)));
-                sql.push(d.sql.clone());
-                steps.push(step("↻", &format!("{what}, from the rows already there"), vec![]));
-                for f in &fresh {
-                    sql.push(f.sql.clone());
-                    rebuilt.push(f.name.clone());
-                    steps.push(Step { mark: "↻", change: "rebuild", kind: f.kind.word().into(), name: f.name.clone(), what: format!("made again with {}", d.name), drift: false, replaced: None, sql: vec![] });
+            "view" | "materialized view" if together.iter().any(|t| t.key() == k) => {} // (it follows one that changes: made again with it)
+            "view" | "materialized view" if !of_files(&d.sql) => {
+                let (mark, what) = match d.kind.is("view") {
+                    true => ("~", what.to_string()),
+                    false => ("↻", format!("{what}, from the rows already there")),
+                };
+                let (follow, other) = followers(lake, &p.objects, &d.name).await?;
+                refused.extend(other.iter().map(|n| format!("{n} follows {} and isn't in the project: declare it, or drop it first", d.name)));
+                if follow.is_empty() {
+                    steps.push(step(mark, &what, vec![or_replace(&d.sql)])); // (it stands until the new one is filled: `replace::view_staged`)
+                } else {
+                    together.push(d);
+                    steps.push(step(mark, &what, vec![]));
+                    for f in follow {
+                        if !together.iter().any(|t| t.key() == f.key()) {
+                            together.push(f);
+                            steps.push(Step { mark: "↻", change: "rebuild", kind: f.kind.word().into(), name: f.name.clone(), what: format!("made again with {}", d.name), drift: false, replaced: None, sql: vec![] });
+                        }
+                    }
                 }
-                rebuilt.push(d.name.clone());
-                let at = steps.len() - fresh.len() - 1;
-                steps[at].sql = sql; // (the view's step runs them all, in order)
             }
-            _ if rebuilt.contains(&d.name) => {}
             "attach" => steps.push(step("~", what, vec![d.kind.drop(&d.name), d.sql.clone()])),
             "sequence" => {
                 // ALTER SEQUENCE keeps its next value, and changes or adds options: one taken away would stay.
@@ -802,20 +806,41 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             }
         }
         if drift {
-            // (its own steps: what follows a materialized view is made again, not changed)
-            for s in steps[at..].iter_mut().filter(|s| s.name == d.name) {
+            // (its own steps: what follows a view is made again, not changed)
+            for s in steps.iter_mut().filter(|s| s.name == d.name && s.kind == d.kind.word()) {
                 s.drift = true;
                 s.replaced = Some(cur.sql.clone()); // (the hand version: kept in the record)
             }
         }
+    }
+    if !together.is_empty() {
+        // (a view this plan makes or changes that now reads one of them too: one of them may read it. In the project's order, what is
+        // read first, and all at the last one's step, once what else they read is there)
+        let mut last = 0;
+        for d in p.objects.iter().filter(|d| matches!(d.kind.word(), "view" | "materialized view") && !of_files(&d.sql)) {
+            let Some(at) = steps.iter().position(|s| s.name == d.name && s.kind == d.kind.word()) else { continue };
+            let known = together.iter().any(|t| t.key() == d.key());
+            if known || together.iter().any(|t| mentions(&d.sql, &t.name)) {
+                steps[at].sql.clear();
+                last = last.max(at);
+                together.extend((!known).then_some(d));
+            }
+        }
+        let read = |s: &Step| matches!(s.kind.as_str(), "view" | "materialized view" | "function") && !s.sql.is_empty() && together.iter().any(|t| mentions(&t.sql, &s.name));
+        if let Some(after) = steps.iter().rposition(read).filter(|at| *at > last) {
+            let step = steps.remove(last);
+            steps.insert(after, step); // (right after it)
+            last = after;
+        }
+        steps[last].sql = p.objects.iter().filter(|d| together.iter().any(|t| t.key() == d.key())).map(|d| or_replace(&d.sql)).collect();
     }
     let declared: Vec<String> = p.objects.iter().map(Declared::key).collect();
     let mut gone: Vec<Step> = vec![];
     for k in mine.keys().filter(|k| !declared.contains(k)) {
         let (word, name) = split_key(k);
         let Some(kind) = Kind::of(word) else { continue };
-        if !matches!(word, "grant" | "attach" | "secret") && !now.contains_key(k) {
-            continue; // (dropped outside an apply already: a DROP of it would fail)
+        if !matches!(word, "grant" | "attach" | "secret") && !now.contains_key(k) || other_view(k).is_some_and(|o| declared.contains(&o)) {
+            continue; // (dropped outside an apply already: a DROP of it would fail. Or a view of the other kind now, replaced above)
         }
         if word == "secret" && !here.contains(name) {
             continue; // (not in the database's secrets: a DROP SECRET of it would fail)
@@ -834,10 +859,19 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     // (a backfill finds its column, a first apply's rows their table), then what is replaced or
     // dropped (planned again after them: a rename makes a table match its declaration). A table a migration
     // renames to waits for the migrations too: made first, the rename would find it there already.
-    // (and a view that reads a renamed table waits too: made first, it would name a table the rename has yet to make)
+    // (and what reads one that waits waits too, as what reads a view or a function this plan replaces does: made first, it would
+    // name a table the rename has yet to make, or a column the new view has and the old one hasn't)
+    let shaped = |s: &Step| s.mark == "~" && (s.kind == "table" || s.kind == "type");
     let renamed: Vec<String> = pending.iter().flat_map(|(_, text)| renames(text)).map(|(_, to)| to).collect();
-    let waits = |s: &Step| renamed.contains(&s.name) || renamed.iter().any(|to| s.sql.iter().any(|sql| mentions(sql, to)));
-    let (mut first, rest): (Vec<Step>, Vec<Step>) = steps.into_iter().partition(|s| (s.mark == "+" && !waits(s)) || s.mark == "~" && (s.kind == "table" || s.kind == "type"));
+    let mut late = renamed.clone();
+    late.extend(steps.iter().filter(|s| matches!(s.mark, "~" | "↻") && matches!(s.kind.as_str(), "view" | "materialized view" | "function")).map(|s| s.name.clone()));
+    for s in steps.iter().filter(|s| s.mark == "+") {
+        let before = if s.kind == "table" { &renamed } else { &late }; // (a table is there for the migrations that fill it)
+        if s.sql.is_empty() || before.iter().any(|n| s.sql.iter().any(|sql| mentions(sql, n))) {
+            late.push(s.name.clone()); // (no statement of its own: made together with others)
+        }
+    }
+    let (mut first, rest): (Vec<Step>, Vec<Step>) = steps.into_iter().partition(|s| s.mark == "+" && !late.contains(&s.name) || shaped(s));
     first.extend(pending.iter().map(|(f, text)| match new {
         true => Step { mark: "▶", change: "record", kind: "migration".into(), name: f.clone(), what: "recorded, not run: a new database is made as the files are now".into(), drift: false, replaced: None, sql: vec![] },
         false => Step { mark: "▶", change: "migrate", kind: "migration".into(), name: f.clone(), what: "runs once".into(), drift: false, replaced: None, sql: vec![text.clone()] },
@@ -866,14 +900,19 @@ fn new_database(all: &[Record], project: &str, empty: bool) -> bool {
     }
 }
 
-/// `CREATE OR REPLACE …` for a statement that may not say it.
-fn or_replace(sql: &str) -> String {
-    let t = sql.trim_start();
-    if t.len() > 6 && t[..6].eq_ignore_ascii_case("create") && !t[6..].trim_start().to_lowercase().starts_with("or replace") {
-        format!("CREATE OR REPLACE{}", &t[6..])
-    } else {
-        sql.to_string()
-    }
+/// A definition's head: the comments before it, and what it makes.
+static HEAD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^((?:\s|--[^\n]*|/\*.*?\*/)*)CREATE\s+(?:OR\s+REPLACE\s+)?((?:MATERIALIZED\s+)?\w+)(?:\s+IF\s+NOT\s+EXISTS\b)?").expect("a regex"));
+
+/// `CREATE OR REPLACE …` for a statement that may not say it, or says IF NOT EXISTS. Comments before the head stay.
+fn or_replace(sql: &str) -> String { HEAD.replace(sql, "${1}CREATE OR REPLACE ${2}").into_owned() }
+
+/// Is this view one of files (`CREATE EXTERNAL TABLE`)?
+fn of_files(sql: &str) -> bool { HEAD.captures(sql).is_some_and(|c| c[2].eq_ignore_ascii_case("external")) }
+
+/// The key a view would have were it the other kind, plain or materialized; None for another object's.
+fn other_view(key: &str) -> Option<String> {
+    let plain = key.strip_prefix("materialized view ").map(|n| format!("view {n}"));
+    plain.or_else(|| key.strip_prefix("view ").map(|n| format!("materialized view {n}")))
 }
 
 /// A sequence's statement with its head (`CREATE [OR REPLACE] SEQUENCE [IF NOT EXISTS]`) made `ALTER
@@ -895,36 +934,47 @@ fn labels(sql: &str) -> Vec<String> {
     }).collect()
 }
 
-/// The project's materialized views and views that follow `name` here, in the order they're made: a materialized view that
-/// reads one of its tables, and every view that reads it (a plain view as `refusing_readers` names it, which a DROP refuses for).
-async fn followers<'a>(lake: &Lake, objects: &'a [Declared], name: &str) -> Result<Vec<&'a Declared>> {
-    let views: BTreeMap<String, crate::views::View> = lake.cat.scan::<crate::views::View>("v/", "v0").await?.into_iter().map(|(k, v)| (k[2..].to_string(), v)).collect();
+/// What the project makes again with view `name`, in the order it's made, and what else would have to be, which it doesn't declare.
+/// Nothing unless a materialized view follows it (reads a table it keeps, or was made from its query), which a replace of `name`
+/// alone refuses for; then all that follow it, the plain views that read it too (`refusing_readers`).
+async fn followers<'a>(lake: &Lake, objects: &'a [Declared], name: &str) -> Result<(Vec<&'a Declared>, Vec<String>)> {
+    // (each by its own name, an EMIT FINAL view's too, whose entry is `{name}$open`, with the tables it keeps)
+    let views: BTreeMap<String, Vec<String>> = lake.cat.scan::<crate::views::View>("v/", "v0").await?.into_iter()
+        .map(|(k, v)| (k[2..].trim_end_matches("$open").to_string(), crate::ddl::view_tables(&k[2..], &v))).collect();
     let mut set = vec![name.to_string()];
     loop {
-        let mut more: Vec<String> = views.iter().filter(|(n, v)| !set.contains(n) && set.iter().any(|s| v.follows(s))).map(|(n, _)| n.clone()).collect();
+        let mut more: Vec<String> = vec![];
         for s in &set {
-            for r in crate::ddl::refusing_readers(lake, s).await? {
-                if let Some(("VIEW", plain)) = crate::ddl::view_label(&r) {
-                    if !set.iter().chain(&more).any(|n| n == plain) {
-                        more.push(plain.to_string());
-                    }
-                }
+            let mut kept: Vec<&String> = views.get(s).map(|tables| tables.iter().collect()).unwrap_or_default();
+            kept.extend((!kept.contains(&s)).then_some(s));
+            let mut found: Vec<String> = vec![];
+            for t in kept {
+                // (every reader a replace refuses for, however it reads: by a plain view, or run whole over all its tables)
+                let said: Vec<String> = crate::ddl::refusing_readers(lake, t).await?.into_iter().chain(crate::views::made_from(lake, t).await?).collect();
+                found.extend(said.iter().filter_map(|r| Some(crate::ddl::view_label(r)?.1.trim_end_matches("$open").to_string())));
             }
+            more.extend(found.into_iter().filter(|n| !set.contains(n)));
         }
+        more.sort();
+        more.dedup();
         if more.is_empty() {
             break;
         }
         set.extend(more);
     }
-    let mut out = vec![];
+    if !set[1..].iter().any(|n| views.contains_key(n)) {
+        return Ok(Default::default());
+    }
+    let (mut out, mut other) = (vec![], vec![]);
     for n in &set[1..] {
         match objects.iter().find(|d| d.name == *n && matches!(d.kind.word(), "materialized view" | "view")) {
             Some(d) => out.push(d),
-            None => bail!("{n} follows {name} and isn't in the project: declare it, or drop it first"),
+            None if !views.contains_key(n) => {} // (a plain one reads what is there, by name)
+            None => other.push(n.clone()),
         }
     }
-    out.order_by_key(|d| objects.iter().position(|o| o.name == d.name));
-    Ok(out)
+    out.order_by_key(|d| objects.iter().position(|o| std::ptr::eq(o, *d)));
+    Ok((out, other))
 }
 
 /// The pruned steps in the order their drops go: each after every pruned object that reads it (a view before the table it reads,
@@ -1225,8 +1275,12 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
         steps = again.steps;
     }
     for (i, s) in steps.iter().filter(|s| s.mark != "▶" && s.mark != "!").enumerate() {
-        for (j, sql) in s.sql.iter().enumerate() {
-            script(app, sql, &values, who.clone(), Some(format!("{job}:b{i}.{j}"))).await.with_context(|| format!("{} {}: {}", s.kind, s.name, first_line(sql)))?;
+        if s.sql.len() > 1 && matches!(s.kind.as_str(), "view" | "materialized view") {
+            together(app, &s.sql, &values, &who, format!("{job}:b{i}")).await.with_context(|| format!("{} {}", s.kind, s.name))?;
+        } else {
+            for (j, sql) in s.sql.iter().enumerate() {
+                script(app, sql, &values, who.clone(), Some(format!("{job}:b{i}.{j}"))).await.with_context(|| format!("{} {}: {}", s.kind, s.name, first_line(sql)))?;
+            }
         }
         record.steps.push(step_json(s));
     }
@@ -1248,6 +1302,18 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
 async fn script(app: &App, sql: &str, values: &HashMap<String, Value>, who: Who, job: Option<String>) -> Result<crate::answer::Whole> {
     let req = crate::routines::Request { sql: sql.to_string(), params: values.clone(), ..Default::default() };
     Box::pin(crate::statement::run_rows(app, req, crate::statement::How { job: job.as_deref(), ..crate::statement::How::NONE }, who)).await
+}
+
+/// Views made again together, each by its CREATE OR REPLACE, all of them or none (`Ddl::Remade`): put back as they were when one
+/// can't be made, or its first run fails on the rows there.
+async fn together(app: &App, sqls: &[String], values: &HashMap<String, Value>, who: &Who, job: String) -> Result<Value> {
+    let mut views = vec![];
+    for sql in sqls {
+        let view = crate::authored::sent(sql, crate::routines::defined(&app.lake, sql, values, &who.scope)); // (kept as it is written)
+        views.push(view.await.with_context(|| first_line(sql))?);
+    }
+    let remade = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Remade { views }]);
+    crate::routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), &sqls.join(";\n"), crate::write::on_node_as(app, remade, Some(job), false, &who.asker())).await
 }
 
 /// The plan after the migrations ran: what remains of the one shown.
@@ -1494,7 +1560,10 @@ mod tests {
         assert_eq!(revoke("GRANT SELECT ON TABLE t TO analyst"), "REVOKE SELECT ON TABLE t FROM analyst");
         assert_eq!(revoke("GRANT SELECT ON TABLE t TO analyst WHERE note = 'to do'"), "REVOKE SELECT ON TABLE t FROM analyst WHERE note = 'to do'", "that filter's grant only");
         assert_eq!(or_replace("CREATE VIEW v AS SELECT 1"), "CREATE OR REPLACE VIEW v AS SELECT 1");
+        assert_eq!(or_replace("-- what\ncreate materialized view if not exists v AS SELECT 1"), "-- what\nCREATE OR REPLACE materialized view v AS SELECT 1");
+        assert_eq!(or_replace("CREATE OR REPLACE VIEW v AS SELECT 'CREATE VIEW'"), "CREATE OR REPLACE VIEW v AS SELECT 'CREATE VIEW'");
         assert_eq!(quoted("sales.order"), "sales.\"order\"");
+        assert!(mentions("SELECT * FROM public.t", "t") && mentions("SELECT * FROM \"sales\".\"Order\"", "sales.Order") && !mentions("SELECT * FROM sales.t", "t"));
     }
 
     #[test]
@@ -1541,9 +1610,9 @@ mod tests {
         topic_fed().await
     }
 
-    /// A plain view over a materialized view follows it: an apply that makes the view again drops the plain view first (and makes
-    /// it again after), and a prune drops each object after the objects that read it (`readers_first`): no drop meets a reader
-    /// still there, as `DROP VIEW` and `DROP MATERIALIZED VIEW` now refuse.
+    /// Plain views over a materialized view don't follow it, since they read it by name, till a materialized view is made from
+    /// one: then an apply that changes the first makes them all again. A prune drops each object after the objects that read it
+    /// (`readers_first`): no drop meets a reader still there, as `DROP VIEW` and `DROP MATERIALIZED VIEW` now refuse.
     #[tokio::test]
     async fn a_plain_view_over_a_materialized_view_follows_it() {
         async {
@@ -1557,13 +1626,19 @@ mod tests {
                 }
             }
             let declared = |word: &str, name: &str| Declared { kind: Kind::named(word), name: name.into(), sql: String::new(), file: String::new(), print: String::new() };
-            let objects = [declared("table", "t"), declared("materialized view", "mv"), declared("view", "pv"), declared("view", "w")];
+            let objects = [declared("table", "t"), declared("materialized view", "mv"), declared("view", "pv"), declared("view", "w"), declared("materialized view", "mw")];
             let names = |v: Vec<&Declared>| v.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
-            assert_eq!(names(followers(&lake, &objects, "mv").await.unwrap()), ["pv", "w"], "a view over it, and the view over that");
+            assert_eq!(names(followers(&lake, &objects, "mv").await.unwrap().0), Vec::<String>::new(), "replaced alone");
+            let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse("CREATE MATERIALIZED VIEW mw AS SELECT x, count(*) AS n FROM w GROUP BY x") else { panic!() };
+            for d in ds {
+                crate::ddl::apply(&lake, d, &node).await.unwrap();
+            }
+            assert_eq!(names(followers(&lake, &objects, "mv").await.unwrap().0), ["pv", "w", "mw"], "a view over it, the view over that, and what is made from it");
             let step = |word: &str, name: &str| Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: String::new(), drift: false, replaced: None, sql: vec![] };
-            let gone = vec![step("table", "t"), step("view", "pv"), step("materialized view", "mv"), step("view", "w")];
+            let gone = vec![step("table", "t"), step("view", "pv"), step("materialized view", "mv"), step("view", "w"), step("materialized view", "mw")];
             let order: Vec<String> = readers_first(&lake, gone).await.unwrap().into_iter().map(|s| s.name).collect();
-            assert_eq!(order, ["w", "pv", "mv", "t"], "each after what reads it");
+            assert_eq!(order.iter().map(|n| n.as_str()).filter(|n| *n != "mw").collect::<Vec<_>>(), ["w", "pv", "mv", "t"], "each after what reads it");
+            assert!(order.iter().position(|n| n == "mw") < order.iter().position(|n| n == "mv"), "{order:?}");
         }
         .await
     }

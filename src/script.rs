@@ -141,16 +141,28 @@ pub fn depth(piece: &str) -> i32 {
     d
 }
 
-/// Is the `IF` at `i` the function (`ELSE if(a, b, c) END`), not the statement (`THEN IF (a) THEN`)?
+/// Is the `IF` at `i` the function (`ELSE if(a, b, c) END`), not the statement (`THEN IF (a) THEN`, `IF (n) > 0 THEN`)?
+/// The statement is the one whose condition is followed by its own `THEN`: read on from the condition's
+/// `(` at its own depth of parentheses, past whole `CASE … END`s, and the first of `then`, `when`, `else`,
+/// `end` (or a `)` that closes more than was opened, or the piece's end) decides. (`CASE` in the condition
+/// has its `WHEN`s and `THEN`s, which decide nothing.)
 fn called(text: &str, t: &[Tok], i: usize) -> bool {
     if t.get(i + 1).is_none_or(|x| x.k != K::Open) {
         return false;
     }
-    let mut depth = 0;
-    for j in i + 1..t.len() {
-        depth += (t[j].k == K::Open) as i32 - (t[j].k == K::Close) as i32;
-        if depth == 0 {
-            return t.get(j + 1).is_none_or(|x| !text[x.at..x.end].eq_ignore_ascii_case("then"));
+    let (mut depth, mut cases) = (0, 0);
+    for x in &t[i + 1..] {
+        match x.k {
+            K::Open => depth += 1,
+            K::Close if depth == 0 => return true,
+            K::Close => depth -= 1,
+            K::Word => match text[x.at..x.end].to_ascii_lowercase().as_str() {
+                "case" => cases += 1,
+                "end" if cases > 0 => cases -= 1,
+                w @ ("then" | "when" | "else" | "end") if depth == 0 && cases == 0 => return w != "then",
+                _ => {}
+            },
+            _ => {}
         }
     }
     true
@@ -453,6 +465,9 @@ pub struct Runner<'a> {
     /// The script's text, which each step's place counts in (`at`; a statement's spot, `codes::lifted`).
     text: &'a str,
     last: crate::answer::Whole, // (whole: a runner is shared across its steps' awaits, and a stream isn't `Sync`)
+    /// Why `last` has no rows to give, when its statement gave them to an earlier send of the script (`returning::EARLIER`):
+    /// the script's error if it ends there.
+    lost: Option<anyhow::Error>,
     /// `ASYNC` statements going on beside the script, and how those ended went (`AWAIT` says): shared
     /// with what waits beside a step (`beside`), so an `AWAIT` in a block sees them too.
     started: Arc<std::sync::Mutex<Started<'a>>>,
@@ -502,7 +517,7 @@ pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who
     let one = steps.len() == 1;
     let (wrote, again) = (Arc::new(AtomicUsize::new(0)), job.as_deref().is_some_and(|j| !crate::log::made_here(j)));
     let go = async {
-        let mut r = Runner { app, who, job, views, sent, blocks: vec![], nested: 0, sole: one, whole: false, rows: vec![], caught: vec![], at: 0, text: sql, last: crate::answer::Whole::done(serde_json::json!({})), started: Default::default(), wrote: wrote.clone() };
+        let mut r = Runner { app, who, job, views, sent, blocks: vec![], nested: 0, sole: one, whole: false, rows: vec![], caught: vec![], at: 0, text: sql, last: crate::answer::Whole::done(serde_json::json!({})), lost: None, started: Default::default(), wrote: wrote.clone() };
         for (i, (at, s)) in steps.iter().enumerate() {
             r.at = *at;
             let path = if one { String::new() } else { i.to_string() };
@@ -520,7 +535,10 @@ pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who
             }
         }
         r.settle().await.map_err(|e| e.context(format!("line {}", line(sql, r.at))))?; // (what it started with ASYNC ends before it does)
-        Ok(r.last.answer())
+        match r.lost {
+            Some(e) => Err(e),
+            None => Ok(r.last.answer()),
+        }
     };
     let ran = match crate::vars::scoped() || one && steps[0].1.plain().is_some() {
         true => go.await, // (a lone DECLARE with no session is refused: nothing would read it)
@@ -569,6 +587,9 @@ fn short(s: &str) -> String {
 }
 
 impl<'a> Runner<'a> {
+    /// The script's answer so far: `last`, or why it has none to give (`lost`).
+    fn answered(&mut self, last: crate::answer::Whole, lost: Option<anyhow::Error>) { (self.last, self.lost) = (last, lost); }
+
     /// Steps in turn, until one says otherwise.
     fn list<'b>(&'b mut self, steps: &'b Steps, path: &'b str) -> BoxFuture<'b, Result<Flow>> {
         Box::pin(async move {
@@ -653,7 +674,7 @@ impl<'a> Runner<'a> {
     /// and job, the loops' rows in force, nothing else.
     fn child(&self) -> Runner<'a> {
         let (blocks, caught, last) = (vec![], self.caught.clone(), crate::answer::Whole::done(serde_json::json!({})));
-        Runner { app: self.app, who: self.who.clone(), job: self.job.clone(), views: self.views, sent: self.sent, blocks, nested: self.nested + 1, sole: false, whole: false, rows: self.rows.clone(), caught, at: self.at, text: self.text, last, started: Default::default(), wrote: self.wrote.clone() }
+        Runner { app: self.app, who: self.who.clone(), job: self.job.clone(), views: self.views, sent: self.sent, blocks, nested: self.nested + 1, sole: false, whole: false, rows: self.rows.clone(), caught, at: self.at, text: self.text, last, lost: None, started: Default::default(), wrote: self.wrote.clone() }
     }
 
     /// `FOR … PARALLEL n`: up to `n` passes at once, each with a copy of the variables (what it sets
@@ -816,16 +837,24 @@ impl<'a> Runner<'a> {
         // only its tree did and the text there names what the error does: E1)
         let writes = crate::statement::is_write(&s);
         self.wrote.fetch_add(usize::from(writes), Relaxed); // (from its start: one an ASYNC still runs may land as well)
-        let ran = Box::pin(crate::routines::one(self.app, &s, self.who.clone(), job)).await.map_err(|e| match ready.and(sent) {
-            crate::codes::Places::Sent => crate::codes::lifted(e, written, self.text, at),
-            crate::codes::Places::Tree => crate::codes::lifted_checked(e, written, self.text, at),
-            crate::codes::Places::Lost => e,
-        });
+        let ran = Box::pin(crate::routines::one(self.app, &s, self.who.clone(), job)).await;
         // (it wrote nothing: refused as never run, or kept by a transaction that is open still, which its COMMIT writes)
         if writes && (crate::txn::open() || ran.as_ref().is_err_and(|e| crate::codes::of(e) == "57P03")) {
             self.wrote.fetch_sub(1, Relaxed);
         }
-        self.last = ran?.whole().await?;
+        if let Err(e) = &ran {
+            if format!("{e:#}").contains(crate::returning::EARLIER) {
+                // (the script sent again: this write's rows went with its first answer, and only the last statement's are the script's)
+                self.answered(crate::answer::Whole::done(serde_json::json!({"duplicate": true})), ran.err());
+                return Ok(());
+            }
+        }
+        let ran = ran.map_err(|e| match ready.and(sent) {
+            crate::codes::Places::Sent => crate::codes::lifted(e, written, self.text, at),
+            crate::codes::Places::Tree => crate::codes::lifted_checked(e, written, self.text, at),
+            crate::codes::Places::Lost => e,
+        });
+        self.answered(ran?.whole().await?, None);
         Ok(())
     }
 
@@ -1248,10 +1277,11 @@ impl Step for Jump {
                 Jump::Leave(l) => Flow::Leave(l.clone()),
                 Jump::Iterate(l) => Flow::Iterate(l.clone()),
                 Jump::Return(v) => {
-                    r.last = match v {
+                    let said = match v {
                         Some(v) => crate::answer::Whole::rows(vec![r.row(&format!("({v}) AS result")).await?]),
                         None => crate::answer::Whole::done(serde_json::json!({})),
                     };
+                    r.answered(said, None);
                     Flow::Return
                 }
             })
@@ -1463,7 +1493,7 @@ impl Step for Execute {
                     }
                 }
             }
-            r.last = out;
+            r.answered(out, None);
             Ok(Flow::Next)
         })
     }
@@ -1571,6 +1601,19 @@ END;
         assert_eq!(depth("SELECT x#end FROM t"), 0); // (`x#end` is one name)
         let vars: Vec<_> = tokens("SELECT a$b, $c FROM t").iter().filter(|t| t.k == K::Var).map(|t| t.at).collect();
         assert_eq!(vars, [12], "a$b is a name, not a's $b");
+    }
+
+    #[test]
+    fn an_if_whose_condition_starts_with_parentheses_is_a_statement_when_its_then_follows() {
+        // (`IF (…) …` after BEGIN: a statement, or `if(…)` the function inside a CASE or an ELSE)
+        assert_eq!(depth("IF (SELECT count(*) FROM h) > 0 THEN"), 1);
+        assert_eq!(depth("IF (a) AND (b) THEN"), 1);
+        assert_eq!(depth("IF (a) = CASE WHEN x THEN 1 END THEN"), 1);
+        assert_eq!(depth("IF (a = b) THEN"), 1);
+        assert_eq!(depth("SELECT CASE WHEN x THEN if(a,b,c) WHEN y THEN 2 END"), 0);
+        assert_eq!(depth("SELECT CASE WHEN x THEN 1 ELSE if(a, b, c) END"), 0);
+        assert_eq!(split("BEGIN IF (SELECT count(*) FROM h) > 0 THEN DELETE FROM o; END IF; DELETE FROM p; END").len(), 1);
+        assert_eq!(split("IF (a) AND (b) THEN SELECT 1; END IF; SELECT 2").len(), 2);
     }
 
     #[test]

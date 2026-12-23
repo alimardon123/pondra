@@ -296,6 +296,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 504. **Every word of a write statement is carried out or refused by name (0A000)** (`rules/said.rs`): it takes each of
    sqlparser's statements apart with no `..`, so a field sqlparser learns later doesn't build until it is read. `DELETE … LIMIT 1`
    was read as `DELETE …`, and deleted every row. `cargo test --lib rules::said::`, `tests/forms/writes.slt`
+518. **A script sent again under its job repeats nothing** (`write::run_once`, ADR-088). Every statement of a job its client named
+   (`store::client_named`) leaves a mark and is asked for it before it is planned: one that changed no row, or made or altered a
+   table, a mark of its own after it (`leave_mark`), since the statements after it may have written what it would now take; a
+   script's transaction `txn:job-{job}:` in its commit, or by itself when it changed nothing (`txn::begin`, `Txn::again`). A
+   statement with no job, or a client's own `auto-…` one, pays nothing for it.
+   `cargo test --lib a_script_sent_again_under_its_job_repeats_nothing`
 528. **Files written for a table are recorded into that table, or the write is refused (40001)** (`store::Itself`,
    `write::Files::go_into`): an INSERT … SELECT, a COPY and an Iceberg append write their files outside the lake's lock, for
    minutes, and a SWAP, a RENAME or a DROP and CREATE may give the name to another table meanwhile: the rows went into that

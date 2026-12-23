@@ -32,9 +32,10 @@ pub struct Top {
     /// The column that shows each row's rank, if the view selects it.
     pub ranked: Option<String>,
     /// Newest first by the commit that changed each row (`rerun::CHANGED`, a view of each key's newest row with no
-    /// `sequence_by`: M10a), its place among the rows the window reads; the view doesn't keep it, and needs none: a row the
+    /// `sequence_by`: M10a), its place among the rows the window reads, then by the row's id (`rerun::PLACED`; none in a view
+    /// stored before it was kept: by the row's place in the change); the view keeps neither, and needs none: a row the
     /// change added is newer than every kept one. One row of each key.
-    pub commit: Option<usize>,
+    pub commit: Option<(usize, Option<usize>)>,
 }
 
 /// How rows are counted toward n: one at a time (`row_number()`, `LIMIT`), or tied rows alike (`rank()`, counting the rows
@@ -70,12 +71,13 @@ impl Top {
     pub fn rows(&self, schema: &SchemaRef, input: &[RecordBatch], shown: &[Option<usize>]) -> Result<RecordBatch> {
         let newest;
         let input = match (self.commit, input.first()) {
-            (Some(c), Some(b)) => {
+            (Some((commit, id)), Some(b)) => {
                 // (newest first: by the commit that changed each row, then the later of one commit's)
                 let all = concat_batches(&b.schema(), input)?;
-                let at = UInt32Array::from_iter_values(0..all.num_rows() as u32);
-                let down = SortOptions { descending: true, nulls_first: false };
-                let order = lexsort_to_indices(&[SortColumn { values: all.column(c).clone(), options: Some(down) }, SortColumn { values: std::sync::Arc::new(at), options: Some(down) }], None)?;
+                let at: ArrayRef = std::sync::Arc::new(UInt32Array::from_iter_values(0..all.num_rows() as u32));
+                let later = id.map_or(at, |i| all.column(i).clone());
+                let down = Some(SortOptions { descending: true, nulls_first: false });
+                let order = lexsort_to_indices(&[SortColumn { values: all.column(commit).clone(), options: down }, SortColumn { values: later, options: down }], None)?;
                 newest = [take_record_batch(&all, &order)?];
                 &newest[..]
             }
@@ -254,11 +256,15 @@ fn ranked(top: &LogicalPlan) -> Option<Top> {
     };
     let by = wf.params.partition_by.iter().map(column).collect::<Option<Vec<_>>>()?;
     // (newest first by the commit that changed each row: one of each key, the column not kept)
-    if let [s] = &wf.params.order_by[..] {
-        if let Expr::Column(c) = &s.expr {
-            if c.name == crate::rerun::CHANGED && !s.asc && n == 1 && rank == Rank::Row && !by.is_empty() && column(&s.expr).is_none() {
-                let at = win.input.schema().index_of_column(c).ok()?;
-                return Some(Top { by, order: vec![], n, rank, ranked: shown(top, w, width), commit: Some(at) });
+    let hidden = |s: &datafusion::logical_expr::SortExpr, own: fn(&str) -> bool| match &s.expr {
+        Expr::Column(c) if own(&c.name) && !s.asc && column(&s.expr).is_none() => win.input.schema().index_of_column(c).ok(),
+        _ => None,
+    };
+    if let (true, [s, id @ ..]) = (n == 1 && rank == Rank::Row && !by.is_empty(), &wf.params.order_by[..]) {
+        if let (Some(at), [] | [_]) = (hidden(s, |c| c == crate::rerun::CHANGED), id) {
+            let id = id.first().map(|s| hidden(s, |c| c.starts_with(crate::rerun::PLACED)));
+            if id != Some(None) {
+                return Some(Top { by, order: vec![], n, rank, ranked: shown(top, w, width), commit: Some((at, id.flatten())) });
             }
         }
     }
