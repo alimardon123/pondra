@@ -327,6 +327,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and at a `CHECKPOINT` (`app::checkpoint` folds the catalog first). Its stop is `Lake::leave`: the snapshot, the close, and `left` with the log's end when the close returned in time; `left` goes out beside a
    snapshot whose store is done (`Kv::snapshot_apart`), as a reader finds that snapshot or the one before it with a longer log.
    A term taken back, a term followed, and a new or unproven lake open whole, as before.
+   A leader's own block of row ids makes no commit (`Sequencer::block`, `Flush::own`): the counter goes in with the catalog's next write, whoever's (`Catalog::along`), so
+   with or before every row that has one of its ids. A block for another node (`To::block`) is committed before it is answered: that node's files may be recorded by a later leader.
    Tests: `a_node_starts_on_the_log_of_a_lake_left_cleanly`, `a_node_that_is_followed_opens_the_store_and_its_followers_read_every_commit`,
    `a_node_that_started_light_and_was_killed_loses_nothing`, `a_leader_frozen_after_its_light_start_is_passed_and_its_later_write_lands_once`,
-   `a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back` (src/node.rs).
+   `a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back` (src/node.rs), `a_leaders_own_block_of_row_ids_goes_in_with_the_next_write`.
