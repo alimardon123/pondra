@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, vec::Vec};
@@ -3874,7 +3875,7 @@ impl fmt::Display for ForClause {
                 write!(f, "FOR JSON ")?;
                 write!(f, "{for_json}")?;
                 if let Some(root) = root {
-                    write!(f, ", ROOT('{root}')")?;
+                    write!(f, ", ROOT('{root}')", root = value::escape_single_quote_string(root))?;
                 }
                 if *include_null_values {
                     write!(f, ", INCLUDE_NULL_VALUES")?;
@@ -3900,7 +3901,7 @@ impl fmt::Display for ForClause {
                     write!(f, ", TYPE")?;
                 }
                 if let Some(root) = root {
-                    write!(f, ", ROOT('{root}')")?;
+                    write!(f, ", ROOT('{root}')", root = value::escape_single_quote_string(root))?;
                 }
                 if *elements {
                     write!(f, ", ELEMENTS")?;
@@ -3932,7 +3933,7 @@ impl fmt::Display for ForXml {
             ForXml::Raw(root) => {
                 write!(f, "RAW")?;
                 if let Some(root) = root {
-                    write!(f, "('{root}')")?;
+                    write!(f, "('{root}')", root = value::escape_single_quote_string(root))?;
                 }
                 Ok(())
             }
@@ -3941,7 +3942,7 @@ impl fmt::Display for ForXml {
             ForXml::Path(root) => {
                 write!(f, "PATH")?;
                 if let Some(root) = root {
-                    write!(f, "('{root}')")?;
+                    write!(f, "('{root}')", root = value::escape_single_quote_string(root))?;
                 }
                 Ok(())
             }
