@@ -284,7 +284,11 @@ mod tests {
     /// once another took the name, or its rows (a branch's REFRESH), though the first gets it back at the same place in the log.
     #[test]
     fn a_name_taken_again_is_told_from_the_same_name_kept() {
-        let table = |marks: &str| TableMeta { marks: Some(marks.into()), made: Some((1, 1)), ..Default::default() };
+        let table = |marks: &str| {
+            let mut m = TableMeta::default();
+            (m.marks, m.made) = (Some(marks.into()), Some((1, 1)));
+            m
+        };
         let (mut a, mut b) = (table("a"), table("b"));
         stamp(None, &mut a, 2, 2, 0, true);
         assert_eq!(a.whose().as_deref(), Some("a"), "made with its name");
@@ -306,7 +310,8 @@ mod tests {
         again.takes_name(14);
         stamp(Some(&written), &mut again, 15, 14, 0, true);
         assert_eq!(again.whose().as_deref(), Some("a@15"), "a REFRESH");
-        assert_eq!(TableMeta { marks: None, ..again }.whose(), None, "made before 12-01");
+        again.marks = None;
+        assert_eq!(again.whose(), None, "made before 12-01");
     }
 
     /// A table whose changes are torn (`TableMeta::torn`) until a purge: the whole version W stays told, the torn versions
