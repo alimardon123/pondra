@@ -36,9 +36,8 @@ pub fn keeps(sql: &str) -> bool { sql.len() <= SHORT || (sql.len() <= LONGEST &&
 
 type Parsed = crate::context::Parsed;
 
-/// `sql` parsed as `Parser::parse_sql(&GenericDialect {}, sql)` parses it, the same statements or the same error, but
-/// for `signed`'s parentheses. Under the one-parse check (`checked`) each query is held to its print: it reads back as
-/// it means (`reads_back`).
+/// `sql` parsed as `Parser::parse_sql(&GenericDialect {}, sql)` parses it, the same statements or the same error. Under the
+/// one-parse check (`checked`) each query is held to its print: it reads back as it means (`reads_back`).
 pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
     Arc::try_unwrap(shared(sql)).unwrap_or_else(|kept| (*kept).clone()) // (a kept parse copied outside the lock: another statement's look waits for no copy)
 }
@@ -63,14 +62,12 @@ pub fn part(sql: &str) -> Result<Parser<'static>, ParserError> {
 pub fn next_expression(p: &mut Parser) -> Result<Expr, ParserError> {
     let mut e = p.parse_expr()?;
     crate::balanced::settle(&mut e)?;
-    signed_in(&mut e);
     Ok(e)
 }
 
 pub fn next_query(p: &mut Parser) -> Result<Box<Query>, ParserError> {
     let mut q = p.parse_query()?;
     crate::balanced::settle(&mut *q)?;
-    signed_in(&mut *q);
     Ok(q)
 }
 
@@ -105,10 +102,10 @@ fn kept_generic(sql: &str) -> Parsed {
 }
 
 /// `sql` parsed by GenericDialect from its tokens (`text::tokens`: one tokenize of a text serves its parse and every look
-/// at its words, the statement's fingerprint among them, `history::prints`), `signed`: as `dialect::Generic`, which reads a
-/// literal without first trying it as a type, to GenericDialect's own tree; a text the tokenizer refuses is
-/// parsed for the refusal `parse_sql` gives. A text with Postgres's `ONLY t` is refused, for the fallback dialect's hook to read:
-/// GenericDialect reads a table named `only` in it. Under the one-parse check (`checked`) each query is held to its print.
+/// at its words, the statement's fingerprint among them, `history::prints`), read by `dialect::Generic`, which takes a
+/// literal without first trying it as a type; a text the tokenizer refuses is parsed for the refusal `parse_sql` gives.
+/// A text with Postgres's `ONLY t` is refused, for the fallback dialect's hook to read: GenericDialect reads a table named
+/// `only` in it. Under the one-parse check (`checked`) each query is held to its print.
 fn made(sql: &str) -> Parsed {
     let parsed = match crate::text::tokens(sql) {
         Some(t) if t.only && crate::dialect::names_only(&t.solid_refs()) => Err(ParserError::ParserError("ONLY before a table".into())),
@@ -125,51 +122,20 @@ fn made(sql: &str) -> Parsed {
     Arc::new(parsed)
 }
 
-/// A minus before anything printed with a minus first (`- -3`, or `- $x` once -3 is bound to `$x`) with that operand in
-/// parentheses, `-(-3)`: sqlparser prints it `--3`, which reads back as a comment to the line's end (`INSERT INTO w
-/// SELECT id, - -k FROM t` kept its query as `SELECT id,`). Each parse of a text has it done (`generic`, `read`, a
-/// session's dialect's in `write::parse`, Spark's), so any print of a tree a text parsed to reads back as it means; and
-/// `text::sql`, for a tree built since. Whether any was.
-pub fn signed(s: &mut Statement) -> bool { signed_in(s) }
-
-/// `signed` on any part of a tree: a grant's filter on its rows, kept as its print (`row_filter::kept`).
-pub fn signed_in<V: datafusion::sql::sqlparser::ast::VisitMut>(s: &mut V) -> bool {
-    let mut any = false;
-    let _ = crate::walk::visit_expressions_mut(s, |e| {
-        if let Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } = e {
-            // (after its children: `- - -1` is `-(-(-1))`)
-            if !matches!(**expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Nested(_) | Expr::Function(_)) && expr.to_string().starts_with('-') {
-                **expr = Expr::Nested(Box::new(std::mem::replace(&mut **expr, Expr::Value(ast::Value::Null.into()))));
-                any = true;
-            }
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    any
-}
-
-/// What a text parsed to, as the front holds it: a long chain balanced and a tree too deep refused (`balanced::settle`),
-/// then `signed`. Each parse of a text has it done.
+/// What a text parsed to, as the front holds it: a long chain balanced and a tree too deep refused (`balanced::settle`).
 pub fn settled(mut stmts: Vec<Statement>) -> Result<Vec<Statement>, ParserError> { settle(&mut stmts).map(|()| stmts) }
 
 /// `settled` on statements where they stand.
-pub fn settle(stmts: &mut [Statement]) -> Result<(), ParserError> {
-    stmts.iter_mut().try_for_each(|s| {
-        crate::balanced::settle(s)?;
-        signed(s);
-        Ok(())
-    })
-}
+pub fn settle(stmts: &mut [Statement]) -> Result<(), ParserError> { stmts.iter_mut().try_for_each(|s| crate::balanced::settle(s)) }
 
-/// `settled` on what `sql` parsed to, when there may be something to settle: a short text has no long chain, and one
-/// without a `-` no minus to fix.
-fn settled_parse(sql: &str, stmts: Vec<Statement>) -> Result<Vec<Statement>, ParserError> { if sql.contains('-') || crate::balanced::may_be_long(sql) { settled(stmts) } else { Ok(stmts) } }
+/// `settled` on what `sql` parsed to, when there may be a long chain to balance: a short text has none.
+fn settled_parse(sql: &str, stmts: Vec<Statement>) -> Result<Vec<Statement>, ParserError> { if crate::balanced::may_be_long(sql) { settled(stmts) } else { Ok(stmts) } }
 
 /// Whether `s` prints as a text that reads back as it means: one statement, `s` again (as `generic` parses it), or one
 /// that prints as the same text (a print sqlparser reads back to another tree of the same text). A print that a comment
 /// or a quote cut short reads back as less, or not at all.
 pub fn reads_back(s: &Statement) -> bool {
-    let printed = crate::text::print(s); // (its literals as they read back; not `text::sql`, whose other fixes would hide a print that misreads)
+    let printed = s.to_string(); // (the print as it reads back: sqlparser's copy writes it so)
     // (parsed here, not by `generic`: its check would ask this of the print again)
     match Parser::parse_sql(&GenericDialect {}, &printed).and_then(settled).as_deref() {
         Ok([back]) => back == s || back.to_string() == printed,
@@ -405,10 +371,10 @@ mod tests {
         assert!(out.status.success(), "random_sql.py --texts: {}", String::from_utf8_lossy(&out.stderr));
         let texts: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).expect("a text a line, as JSON")).collect();
         assert_eq!(texts.len(), n.parse::<usize>().unwrap());
-        let (mut minus, mut differ) = (0, vec![]);
+        assert!(texts.len() < 1000 || texts.iter().any(|t| t.contains("- -")), "a minus before a minus, as the generator writes: none among {}", texts.len());
+        let mut differ = vec![];
         for sql in &texts {
             let stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-            minus += stmts.iter().filter(|s| !reads_back(s)).count(); // (sqlparser's own tree: `(- -3)` prints `(--3)`)
             for s in settled(stmts).unwrap() {
                 if !reads_back(&s) {
                     differ.push(format!("{sql}\n  prints {s}"));
@@ -416,7 +382,6 @@ mod tests {
             }
         }
         assert!(differ.is_empty(), "{} of {} print as a text that reads otherwise:\n{}", differ.len(), texts.len(), differ[..differ.len().min(5)].join("\n"));
-        assert!(minus > 0 || texts.len() < 1000, "the texts have a minus before a minus, as the generator writes: none among {}", texts.len());
     }
 
     #[test]
@@ -427,11 +392,14 @@ mod tests {
         assert!(reads_back(&generic(sql).unwrap()[0]));
     }
 
-    /// `settled_parse` skips the walk for a text without a `-`: such a text parses to no minus to fix, so `generic` reads it
-    /// as sqlparser does, and one with a minus still prints `- -3` as `-(-3)`.
+    /// A text without a long chain parses as sqlparser reads it, and `- -3` and `~ ~5` read back as they mean (glued, a
+    /// comment and a LIKE).
     #[test]
-    fn a_text_without_a_minus_parses_as_the_parser_reads_it_and_one_with_is_signed() {
+    fn a_text_without_a_long_chain_parses_as_the_parser_reads_it() {
         assert_eq!(generic("SELECT 1 + 2").unwrap(), Parser::parse_sql(&GenericDialect {}, "SELECT 1 + 2").unwrap());
-        assert!(generic("SELECT - -3").unwrap()[0].to_string().contains("-(-3)"));
+        for sql in ["SELECT - -3", "SELECT ~ ~5"] {
+            let stmts = generic(sql).unwrap();
+            assert!(reads_back(&stmts[0]), "{}", stmts[0]);
+        }
     }
 }

@@ -2408,7 +2408,7 @@ mod tests {
         assert_eq!(p("grant select on t to ann where  LOWER( dept )   =  'x'  and n>1 ;")["rows"], "lower(dept) = 'x' AND n > 1");
         assert_eq!(p("GRANT SELECT ON t TO ann WHERE owner = CURRENT_USER -- hers")["rows"], "owner = current_user");
         assert_eq!(p("GRANT SELECT ON t TO ann WHERE \"Dept\" = 'eng'")["rows"], "\"Dept\" = 'eng'");
-        assert_eq!(p("GRANT SELECT ON t TO ann WHERE n > - -1")["rows"], "n > -(-1)", "a minus before a minus prints as one (`--1` reads as a comment)");
+        assert_eq!(p("GRANT SELECT ON t TO ann WHERE n > - -1")["rows"], "n > - -1", "a minus before a minus prints apart (`--1` reads as a comment)");
         let g = p("GRANT SELECT (id, amount) ON TABLE sales.orders TO ann, bob WHERE region = 'eu'");
         assert_eq!((g["columns"].as_array().unwrap().len(), g["to"].as_array().unwrap().len(), g["rows"].clone()), (2, 2, j!("region = 'eu'")));
         assert_eq!(p("REVOKE SELECT ON t FROM ann WHERE dept='eng'")["rows"], "dept = 'eng'");
