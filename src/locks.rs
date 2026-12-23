@@ -759,7 +759,7 @@ pub fn leader_at(lake: &Lake) -> Result<Option<Leader>> {
     match lake.to.get() {
         Some(crate::log::To::Local(_)) => Ok(None),
         Some(crate::log::To::Leader(addr, _, node)) => Ok(Some((addr.clone(), Arc::downgrade(node)))),
-        None => Err(coded("0A000", "advisory locks need a running node")),
+        None => Err(coded("0A000", "advisory locks are held between the sessions of a running node: start one (`pondra serve`) and ask it")),
     }
 }
 

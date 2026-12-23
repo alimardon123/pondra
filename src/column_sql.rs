@@ -439,7 +439,7 @@ mod tests {
     /// a Float32; a list, a struct and a map keep the same with DOUBLE inside.
     #[tokio::test]
     async fn float_is_a_double_in_a_node_session() {
-        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let ctx = crate::engine::session(SessionConfig::new().set_str("datafusion.sql_parser.dialect", "duckdb"), Arc::new(RuntimeEnv::default()));
         // (each as its type's name, whatever the list or struct around it is called: the other width must not appear)
         let cases = [
             ("1::FLOAT", "Float64"),

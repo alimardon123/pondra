@@ -3,7 +3,7 @@
 //! Data that arrives in order — by time, by an id handed out in sequence — lands in files that
 //! each hold a narrow range of it (`DataFile::stats`, kept narrow by `write::write_files` and
 //! `tier`'s merges, which keep rows in the order they came). A distributed query can then slice
-//! its biggest table by ranges of such a column, cut where its bytes split evenly over the nodes,
+//! its biggest table by ranges of such a column, cut where its rows split evenly over the nodes,
 //! and every other big table it reads by the same ranges of a matching column: node i holds every
 //! row of each of them whose key is in range i, and a join, an aggregation or an `EXISTS` on that
 //! key runs where the rows already are (`spmd::spread`, `Spread::Ranged`). TPC-H's `lineitem`
@@ -77,8 +77,11 @@ enum Piece {
 }
 
 impl Piece {
-    fn bytes(&self) -> u64 {
-        match self { Piece::File(f) => f.bytes, Piece::Sealed(m) => m.bytes }.max(1)
+    /// What it weighs beside the table's others: its rows. (Its bytes say less: a few late rows' file is mostly footer, and
+    /// numbers in order pack to almost nothing, so that file weighed as a fiftieth of a table it holds a hundred-thousandth of,
+    /// and no cut was even: ADR-097.)
+    fn rows(&self) -> u64 {
+        match self { Piece::File(f) => f.rows, Piece::Sealed(m) => m.rows }.max(1)
     }
     fn ranged(&self) -> &dyn Ranged {
         match self { Piece::File(f) => f, Piece::Sealed(m) => m }
@@ -97,13 +100,13 @@ struct Span {
     lo: ScalarValue,
     hi: ScalarValue,
     nulls: bool,
-    /// The piece's bytes, as `cuts` and `cost` spread them (`clipped` shrinks them to the part kept).
-    bytes: u64,
+    /// The piece's rows, as `cuts` and `cost` spread them (`clipped` shrinks them to the part kept).
+    rows: u64,
 }
 
 impl Span {
     /// The part of it in [lo, hi) (`within`): None when its keys lie past the range, though its NULLs be the first range's: they
-    /// say nothing of where to cut. For whole numbers the keys are cut to the range, and the bytes shrink with them (at least
+    /// say nothing of where to cut. For whole numbers the keys are cut to the range, and the rows shrink with them (at least
     /// 1), as `cuts` and `cost` spread a piece's whole numbers evenly over its range; other types keep theirs, their cuts
     /// being where a piece starts.
     fn clipped(mut self, lo: Option<&ScalarValue>, hi: Option<&ScalarValue>) -> Option<Span> {
@@ -115,7 +118,7 @@ impl Span {
             let from = lo.and_then(int).map_or(a, |l| a.max(l));
             let to = hi.and_then(int).map_or(b, |h| b.min(h - 1));
             let share = (to - from + 1) as f64 / (b - a + 1) as f64;
-            self.bytes = ((self.bytes as f64 * share) as u64).max(1);
+            self.rows = ((self.rows as f64 * share) as u64).max(1);
             self.lo = whole(from, &self.lo.data_type())?;
             self.hi = whole(to, &self.hi.data_type())?;
         }
@@ -142,27 +145,27 @@ async fn pieces(lake: &Lake, meta: &TableMeta, n: usize) -> Result<Vec<Piece>> {
 fn spans(pieces: &[Piece], column: &str, t: &DataType) -> Option<Vec<Span>> {
     let mut out: Vec<Span> = pieces.iter().map(|p| {
         let (lo, hi) = p.ranged().range(column, t)?;
-        Some(Span { piece: p.clone(), lo, hi, nulls: p.nulls(column), bytes: p.bytes() })
+        Some(Span { piece: p.clone(), lo, hi, nulls: p.nulls(column), rows: p.rows() })
     }).collect::<Option<_>>()?;
     out.order_by(|a, b| a.lo.partial_cmp(&b.lo).unwrap_or(Ordering::Equal));
     Some(out)
 }
 
-/// Where to cut the biggest table's pieces into `n` ranges of about equal bytes: where a piece
+/// Where to cut the biggest table's pieces into `n` ranges of about equal rows: where a piece
 /// starts, or — for whole numbers, when a piece is too big to leave whole — inside it, as if its
 /// values were spread evenly.
 fn cuts(spans: &[Span], n: usize) -> Option<Vec<ScalarValue>> {
-    let total: u64 = spans.iter().map(|s| s.bytes).sum();
+    let total: u64 = spans.iter().map(|s| s.rows).sum();
     let (mut out, mut before): (Vec<ScalarValue>, u64) = (vec![], 0);
     for s in spans {
-        let bytes = s.bytes;
+        let rows = s.rows;
         while out.len() + 1 < n {
-            let want = total * (out.len() as u64 + 1) / n as u64; // (bytes before the next cut)
+            let want = total * (out.len() as u64 + 1) / n as u64; // (rows before the next cut)
             let cut = match want {
                 w if w <= before => s.lo.clone(),
-                w if w < before + bytes && s.lo.data_type().is_integer() => {
+                w if w < before + rows && s.lo.data_type().is_integer() => {
                     let (lo, hi) = (int(&s.lo)?, int(&s.hi)?);
-                    let at = lo + ((hi - lo) as f64 * (w - before) as f64 / bytes as f64) as i128;
+                    let at = lo + ((hi - lo) as f64 * (w - before) as f64 / rows as f64) as i128;
                     whole(at.max(lo + 1), &s.lo.data_type())?
                 }
                 _ => break,
@@ -172,7 +175,7 @@ fn cuts(spans: &[Span], n: usize) -> Option<Vec<ScalarValue>> {
             }
             out.push(cut);
         }
-        before += bytes;
+        before += rows;
     }
     (out.len() + 1 == n).then_some(out)
 }
@@ -188,16 +191,16 @@ fn int(v: &ScalarValue) -> Option<i128> {
 /// `x` as a value of column type `t`.
 fn whole(x: i128, t: &DataType) -> Option<ScalarValue> { ScalarValue::Int64(Some(x.try_into().ok()?)).cast_to(t).ok() }
 
-/// What slicing a table's pieces by `cuts` costs: the bytes every node reads, over the table's
+/// What slicing a table's pieces by `cuts` costs: the rows every node reads, over the table's
 /// (a piece two ranges share is read twice), and the most any node keeps, as a share of all
 /// (splitting a piece's whole numbers evenly over its range).
 fn cost(spans: &[Span], cuts: &[ScalarValue]) -> (f64, f64) {
     let n = cuts.len() + 1;
-    let total: u64 = spans.iter().map(|s| s.bytes).sum();
+    let total: u64 = spans.iter().map(|s| s.rows).sum();
     let (mut read, mut kept) = (0f64, vec![0f64; n]);
     for s in spans {
         let nodes: Vec<usize> = (0..n).filter(|&i| overlaps(s, cuts, i)).collect();
-        read += (s.bytes * nodes.len() as u64) as f64;
+        read += (s.rows * nodes.len() as u64) as f64;
         let (lo, hi) = (int(&s.lo), int(&s.hi));
         for &i in &nodes {
             let share = match (lo, hi) {
@@ -208,7 +211,7 @@ fn cost(spans: &[Span], cuts: &[ScalarValue]) -> (f64, f64) {
                 }
                 _ => 1.0 / nodes.len() as f64,
             };
-            kept[i] += s.bytes as f64 * share;
+            kept[i] += s.rows as f64 * share;
         }
     }
     (read / total as f64, kept.iter().cloned().fold(0.0, f64::max) / total as f64)
@@ -218,8 +221,8 @@ fn cost(spans: &[Span], cuts: &[ScalarValue]) -> (f64, f64) {
 /// which both nodes read — and nothing more, which is what files that each hold a narrow range of
 /// the key give. (Files holding all of it would be read by every node.)
 fn straddled(spans: &[Span], n: usize) -> f64 {
-    let total: u64 = spans.iter().map(|s| s.bytes).sum();
-    let biggest = spans.iter().map(|s| s.bytes).max().unwrap_or(0);
+    let total: u64 = spans.iter().map(|s| s.rows).sum();
+    let biggest = spans.iter().map(|s| s.rows).max().unwrap_or(0);
     1.0 + (n - 1) as f64 * biggest as f64 / total.max(1) as f64 + 0.01
 }
 
@@ -302,7 +305,7 @@ pub async fn parts(lake: &Lake, meta: &TableMeta, table: &str, scheme: &Scheme, 
 }
 
 /// Where to cut the range a lost member's `parts` share into `k`, for the live members that each play a share of its scans:
-/// at the `k - 1` keys that split its biggest table's bytes in the range evenly (`cuts`), the same keys for every table, so
+/// at the `k - 1` keys that split its biggest table's rows in the range evenly (`cuts`), the same keys for every table, so
 /// what met in the range meets in each share. None: too few distinct keys to go round.
 pub fn within(parts: &[&Part], k: usize) -> Option<Vec<String>> {
     let biggest = parts.iter().max_by_key(|p| part_bytes(p))?;
@@ -332,13 +335,13 @@ mod tests {
     use super::*;
     use datafusion::arrow::datatypes::TimeUnit;
 
-    /// A file holding keys `lo` to `hi` of column `k` (as the catalog keeps them, as text), `bytes` long, and whether it
-    /// holds NULLs.
-    fn file(lo: &str, hi: &str, bytes: u64, nulls: bool) -> DataFile {
+    /// A file of `rows` rows holding keys `lo` to `hi` of column `k` (as the catalog keeps them, as text), and whether it holds
+    /// NULLs.
+    fn file(lo: &str, hi: &str, rows: u64, nulls: bool) -> DataFile {
         DataFile {
             path: format!("{lo}.parquet"),
-            rows: 1,
-            bytes,
+            rows,
+            bytes: 2_000 + rows / 10, // (a footer, and numbers packed)
             stats: [("k".to_string(), (lo.to_string(), hi.to_string()))].into_iter().collect(),
             nulls: Some(if nulls { vec!["k".to_string()] } else { vec![] }),
             ..Default::default()
@@ -404,5 +407,21 @@ mod tests {
 
         let same = vec![file("5", "5", 100, false), file("5", "5", 100, false), file("5", "5", 100, false)];
         assert_eq!(within(&[&ranged(None, None, DataType::Int64, same)], 3), None, "one distinct key: no cut goes round");
+    }
+
+    /// A few late rows, one of them with no key, in a file that is mostly footer: the first range reads it for its NULL and the
+    /// last for its keys, and the table is cut by its key's ranges all the same. By the files' bytes it was read too much over,
+    /// and by none (12-23: `harness.py scale`, once numbers were packed, ADR-097).
+    #[test]
+    fn a_small_file_of_late_rows_leaves_a_table_cut_by_ranges() {
+        let mut files: Vec<DataFile> = (0..4).map(|i| file(&(i * 50_000 + 1).to_string(), &((i + 1) * 50_000).to_string(), 200_000, false)).collect();
+        files.push(file("200001", "200060", 200, true));
+        let spans = |files: &[DataFile]| spans(&files.iter().cloned().map(Piece::File).collect::<Vec<_>>(), "k", &DataType::Int64).unwrap();
+        let li = spans(&files);
+        let cuts = cuts(&li, 3).expect("whole numbers are cut inside a file");
+        assert!(cost(&li, &cuts).0 <= straddled(&li, 3), "read {} of {} times", cost(&li, &cuts).0, straddled(&li, 3));
+        // (the table it is joined with, a quarter of its rows: no node gets much more than its share)
+        let o: Vec<DataFile> = files.iter().map(|f| DataFile { rows: f.rows / 4, bytes: 2_000 + f.rows / 40, ..f.clone() }).collect();
+        assert!(cost(&spans(&o), &cuts).1 <= 1.5 / 3.0);
     }
 }
