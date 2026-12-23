@@ -30,8 +30,9 @@ engines that read the table's Delta and Iceberg copies.
    table the transaction wrote takes the column too, and the rows keep their ids. A field added with a default is what Django
    sends most, and a migration that failed halfway left the column there. COMMIT is refused (40001) where a row came, changed or
    went since. A table of more than a million rows, or whose rows take more than a quarter of the node's memory for queries, is
-   made again at once as before, with the notice. So is one the transaction filled and left alone since, when a DDL that can't be
-   kept runs after it: the rows it had changed are let go, and nothing is refused that ran before.
+   made again at once as before, with the notice. A DDL that can't be kept (a `CREATE VIEW`) commits the column and the rows
+   first, in a commit of that table alone (`txn::filled_at_once`), so each row keeps the value the transaction has read. That is
+   refused (0A000) where the transaction wrote the table beside: those rows are its own until COMMIT.
 4. **`NOT NULL` with no `DEFAULT` is refused while a row is there** (23502, in Postgres's words).
 5. **No row shaped before the column lands after it** (invariant 535). The entry keeps the id of its last such `ADD COLUMN`
    (`TableMeta::filled`), one of the ids a write's rows are held to, beside its EXPECTs' and links'. A write on its way

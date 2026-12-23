@@ -305,3 +305,71 @@ SELECT * FROM ft5 ORDER BY id
 ----
 1 1 10
 2 1 5
+
+# A statement that isn't kept (a CREATE VIEW) takes the column in with the values the transaction has read, a volatile one's too, by
+# whatever name the column has by then, and of a table the transaction made.
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ft1 ADD COLUMN w UUID NOT NULL DEFAULT gen_random_uuid()
+
+statement ok
+CREATE TABLE ft_seen AS SELECT id, w AS seen FROM ft1
+
+statement ok
+ALTER TABLE ft1 RENAME COLUMN w TO w2
+
+statement ok
+ALTER TABLE ft_seen ADD COLUMN c INT NOT NULL DEFAULT 4
+
+statement ok
+CREATE VIEW ft_both AS SELECT ft1.id, w2 = seen AS same, ft_seen.c FROM ft1 JOIN ft_seen ON ft1.id = ft_seen.id
+
+query III
+SELECT count(*), count(*) FILTER (WHERE same), sum(c) FROM ft_both
+----
+5 5 20
+
+statement ok
+INSERT INTO ft_seen (id) VALUES (100)
+
+statement ok
+COMMIT
+
+query III
+SELECT count(*), count(*) FILTER (WHERE same), sum(c) FROM ft_both
+----
+5 5 20
+
+query I
+SELECT c FROM ft_seen WHERE id = 100
+----
+4
+
+# NOT NULL with no DEFAULT, once the transaction took its own rows back.
+statement ok
+CREATE TABLE ft_none (id INT)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ft_none VALUES (1), (2)
+
+statement ok
+DELETE FROM ft_none
+
+statement ok
+ALTER TABLE ft_none ADD COLUMN c INT NOT NULL
+
+statement ok
+INSERT INTO ft_none VALUES (3, 30)
+
+statement ok
+COMMIT
+
+query II
+SELECT * FROM ft_none
+----
+3 30

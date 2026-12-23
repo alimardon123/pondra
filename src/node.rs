@@ -6692,6 +6692,12 @@ mod tests {
             assert_eq!(in_session_rows(&app, "txn-1", "SELECT * FROM t").await.unwrap(), "2 70 8 9");
             steps(&["UPDATE t SET e = 11", "COMMIT"]).await;
             assert_eq!(run("SELECT * FROM t").await, "2 70 8 11");
+            // (a key that leaves a row out: an UPDATE would take away the one whose parent went, so the table is made again at once)
+            for sql in ["CREATE TABLE p (id BIGINT PRIMARY KEY)", "INSERT INTO p VALUES (1), (2)", "CREATE TABLE left_out (p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION DROP ROW)", "INSERT INTO left_out VALUES (1), (2)", "DELETE FROM p WHERE id = 1"] {
+                run(sql).await;
+            }
+            steps(&["BEGIN", "ALTER TABLE left_out ADD COLUMN c INT NOT NULL DEFAULT 5", "COMMIT"]).await;
+            assert_eq!(run("SELECT count(*), sum(c) FROM left_out").await, "2 10");
             marks.abort();
         }
         .await

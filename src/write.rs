@@ -3499,13 +3499,6 @@ pub(crate) async fn drop_made(app: &crate::app::App, name: &str, job: &str, by: 
     Box::pin(on_node_as(app, made_drop(name, job), None, false, by)).await
 }
 
-/// An ADD COLUMN whose value its transaction gave the rows of table `name` (`txn::filled_kept`), run at once instead, as the
-/// statement by itself runs: the table made again with it. (Boxed: a DDL that runs at once runs it before itself, `txn::made_at_once`.)
-pub(crate) fn filled_now<'a>(app: &'a crate::app::App, name: &str, f: &crate::ddl::Filled) -> futures::future::BoxFuture<'a, Result<Value>> {
-    let stmt = Stmt::AddFilled(name.to_string(), Box::new(crate::ddl::Filled { read: None, ..f.clone() }), None, false);
-    Box::pin(async move { rewritten_on_node(app, &stmt, &crate::log::new_marks(), &crate::auth::Principal::node()).await })
-}
-
 /// An ALTER that makes its table again with its rows (`replace::add_key`, `replace::add_filled`) on a node: each of its
 /// statements runs here, as the caller (`on_node_as`), and its rows are written from here. A request stopped before its steps
 /// answer drops the table it staged (`Undo`), as `create_on_node`'s does.
