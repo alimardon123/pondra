@@ -495,6 +495,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(refused, ["truncate(1000000, c) over Decimal128(5, 3)"]);
+        assert_eq!(refused, ["bucket(1, c) over Date64", "bucket(16, c) over Date64", "truncate(1000000, c) over Decimal128(5, 3)"]);
     }
 }
