@@ -17267,7 +17267,8 @@ mod tests {
     /// Is `child`'s first FOREIGN KEY unproven (`held.unproven`: a NOT VALID one until VALIDATE)? None with no key.
     async fn key_unproven(app: &crate::app::App, child: &str) -> Option<bool> {
         let m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key(child)).await.unwrap().unwrap();
-        m.links().next().map(|k| k.held.unproven)
+        let unproven = m.links().next().map(|k| k.held.unproven);
+        unproven
     }
 
     /// A parent renamed while a child's transaction is open, and its row deleted under the new name by another session: the child's
