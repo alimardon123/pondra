@@ -196,7 +196,7 @@ fn read_alone(plan: &LogicalPlan) -> Result<bool> {
 /// fetched again, so a window over them that has the memory it needs is cheaper left as it is (audit 11-01 M12); the
 /// frugal retry still rewrites it, as one listing serves the whole statement (`ext::LISTED`).
 fn read_again_alike(t: &datafusion::logical_expr::TableScan) -> bool {
-    datafusion::datasource::source_as_provider(&t.source).is_ok_and(|p| crate::query::lakes_own(p.as_ref()) || p.is::<datafusion::datasource::MemTable>())
+    datafusion::datasource::source_as_provider(&t.source).is_ok_and(|p| crate::query::lakes_own(p.as_ref()) || p.is::<datafusion::datasource::MemTable>() || p.is::<crate::fresh::New>())
 }
 
 /// Whether a node gives other rows, or other values, when it is read again. A row limit or a DISTINCT ON picks its

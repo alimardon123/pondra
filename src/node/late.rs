@@ -77,6 +77,11 @@ pub(crate) async fn lead(l: Late) {
 pub(crate) async fn before(State(app): State<App>, req: Request, next: Next) -> Response {
     let Some(unled) = app.lake.cat.late() else { return next.run(req).await };
     let path = req.uri().path();
+    // (a connection's session ends, as every client's does when it closes: what it made had the lake led before, so there is nothing
+    // to lead it for now, nor to look at)
+    if *req.method() == Method::DELETE && path.strip_prefix("/sessions/").is_some_and(|id| !id.contains('/')) {
+        return next.run(req).await;
+    }
     let needs_leader = path.starts_with("/cluster/") || (*req.method() != Method::GET && !(path == "/sql" || path.starts_with("/append/") || path.starts_with("/insert/")));
     if needs_leader {
         return match unled.leads().await {

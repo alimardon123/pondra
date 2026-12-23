@@ -1144,6 +1144,13 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
     }
     let _guard = lock.lock().await;
     let _gate = crate::locks::close(lake, &all).await?; // (the tables it brings: no autocommitted write lands in them meanwhile, ADR-067 §7)
+    // (its rows would change whole, and nothing looks at the rows that name them, or that they name)
+    for (t, theirs) in &metas {
+        let here = lake.cat.get::<TableMeta>(&table_key(t)).await?;
+        for m in here.iter().chain([theirs]) {
+            crate::links::in_no_key(lake, t, m, "refreshed").await?;
+        }
+    }
     // This lake's counters past the base's, then a number of its own: every table here starts
     // after it (invariant 50), and its own rows of these tables before it are left behind.
     let now = seq.number().await?;
