@@ -2094,7 +2094,7 @@ mod tests {
     #[tokio::test] // (a session's end is a task's)
     async fn an_execute_of_a_prepared_write_is_a_write_wherever_it_stands() {
         let (s, at) = ("stmt-writes".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
+        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
             crate::temp::with(&s, false, |x| Ok(x.prepared.insert("put".into(), "PREPARE put AS INSERT INTO t VALUES ($1)".into()))).unwrap();
             assert!(super::writes("EXECUTE put(1)"));
             assert!(super::writes("EXECUTE put(1); SELECT 1"), "the EXECUTE first");
