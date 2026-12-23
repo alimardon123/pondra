@@ -2913,19 +2913,32 @@ pub const FOLLOWER_POLL: Duration = Duration::from_secs(1);
 pub const READER_ONE_SNAPSHOT: Duration = Duration::from_secs(3600);
 
 impl Lake {
-    /// A leader's last steps, as its node stops: the snapshot (for a term, and a lake that is in the bucket; 10 s at most,
-    /// its error printed), then the catalog's close (5 s at most). Returns where the log ends when the close returned in
-    /// time: nothing of this writer's comes after that file. None otherwise.
-    pub async fn leave(&self, term: Option<u64>) -> Option<u64> {
-        if let Some(n) = term.filter(|_| !crate::memory_lake::in_memory(&self.url)) {
-            if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(10), self.cat.snapshot(n)).await {
-                eprintln!("the catalog's snapshot at the stop: {e:#}");
+    /// What a node gives back as it stops, in this order: the catalog's snapshot (of a leader, its term `term`; 10 s at most, an
+    /// error printed), its close (5 s at most), and the term with where the log ends (`terms::step_down`), once the close
+    /// returned in time: nothing of this writer's comes after that file. A snapshot that its store is done with is written
+    /// beside the term's (`Kv::snapshot_apart`): whoever leads next finds this one, or the one before it and a longer log.
+    pub async fn leave(&self, term: Option<u64>) {
+        let failed = |e: anyhow::Error| eprintln!("the catalog's snapshot at the stop: {e:#}");
+        let taken = match term.filter(|_| !crate::memory_lake::in_memory(&self.url)) {
+            Some(n) => tokio::time::timeout(Duration::from_secs(10), self.cat.snapshot_taken(n)).await.unwrap_or(Ok(None)).unwrap_or_else(|e| { failed(e); None }),
+            None => None,
+        };
+        let mut write = taken.map(|write| Box::pin(async move { if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(10), write).await { failed(e) } }));
+        if !self.cat.kv.snapshot_apart() {
+            if let Some(write) = write.take() {
+                write.await;
             }
         }
-        match tokio::time::timeout(Duration::from_secs(5), self.cat.close()).await {
+        let end = match tokio::time::timeout(Duration::from_secs(5), self.cat.close()).await {
             Ok(Ok(())) => self.cat.log_end(),
             _ => None,
-        }
+        };
+        let let_go = async {
+            if let Some(n) = term {
+                crate::terms::step_down(&self.store, n, &self.node.claims, end).await;
+            }
+        };
+        futures::join!(futures::future::OptionFuture::from(write), let_go);
     }
 
     /// `writer`: the leader. `streamed`: a follower, which also gets every commit streamed from
@@ -5415,25 +5428,35 @@ impl Catalog {
     /// this leader's last (`term`: its own). Whether one was written. The commit turn is held for a moment: the store's own
     /// snapshot taken, and where its log ends; the read and the write come after (l1-wip/catalog-plan.md, piece 2).
     pub async fn snapshot(&self, term: u64) -> Result<bool> {
+        match self.snapshot_taken(term).await? {
+            Some(write) => write.await.map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// `snapshot`, its object still to be written: by what this returns, None when there is nothing to write.
+    async fn snapshot_taken(&self, term: u64) -> Result<Option<impl std::future::Future<Output = Result<()>> + Send + '_>> {
         if !self.kv.is_writer() {
-            return Ok(false);
+            return Ok(None);
         }
         let (write, c) = {
             let id = self.order.lock().await;
             let c = *id - 1;
             let quiet = self.committed.load(Relaxed) >= c && *self.durable.borrow() >= c;
             if !quiet || self.snapshotted.lock().unwrap().0 == Some((c, term)) {
-                return Ok(false);
+                return Ok(None);
             }
             self.snapshotted.lock().unwrap().1 = Instant::now(); // (tried: a minute to the next, whatever comes of it)
             match self.kv.snapshot(c, term).await.map_err(|e| self.fenced(e))? {
                 Some(write) => (write, c),
-                None => return Ok(false),
+                None => return Ok(None),
             }
         };
-        write.await?;
-        self.snapshotted.lock().unwrap().0 = Some((c, term));
-        Ok(true)
+        Ok(Some(async move {
+            write.await?;
+            self.snapshotted.lock().unwrap().0 = Some((c, term));
+            Ok(())
+        }))
     }
 
     /// Leader: `snapshot` when it is due, a minute after the last try (or the catalog's open) at most: once after a leader

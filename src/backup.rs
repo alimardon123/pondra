@@ -257,21 +257,19 @@ pub(crate) async fn take_here(to: &str, t: Take, node: &std::sync::Arc<crate::no
     }, node.at(to))
     .await?;
     let marks = Marks(crate::terms::mark_every(&node.tasks, store.clone(), term.n)); // (it answers the bell, as its term says: `terms::deaf`)
-    let mut log_end = None; // (where the log ends, once the close returned well: the next writer goes on from it, ADR-094)
     let out = match Lake::open(to, true, false, node.clone()).await {
         Ok(lake) => {
             let run = AssertUnwindSafe(take_led(&lake, t, term.n)).catch_unwind().await;
-            match lake.cat.close().await {
-                Ok(()) => log_end = lake.cat.log_end(),
-                Err(e) => eprintln!("closing the backup at {to}: {e:#}"), // (said, not returned: the run's own answer goes out)
-            }
-            drop(lake);
+            drop(marks); // (its mark stops before the term is let go, so no mark lands after it)
+            lake.leave(Some(term.n)).await;
             run
         }
-        Err(e) => Ok(Err(e)),
+        Err(e) => {
+            drop(marks);
+            crate::terms::step_down(&store, term.n, &node.claims, None).await;
+            Ok(Err(e))
+        }
     };
-    drop(marks); // (its mark stops before the term is let go, so no mark lands after it)
-    crate::terms::step_down(&store, term.n, &node.claims, log_end).await;
     match out {
         Ok(run) => run,
         Err(panic) => std::panic::resume_unwind(panic),

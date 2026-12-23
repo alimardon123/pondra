@@ -309,7 +309,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    The shared segment was numbered last, over a later flush's rows of the same key.
    Test: `a_batchs_flushes_of_a_table_are_numbered_as_they_came`, `paused_flushes_go_in_as_they_came`.
 562. **A one-off writer adds its commit to the log, and opens no store, only where the leader before said the log ends** (`kv::slate::log_writer`, `kv::proven`,
-   `Cluster::guest`, `terms::step_down`, ADR-094). It reads the newest snapshot and the log after it beside its look at the holder, as a read
+   `Cluster::guest`, `terms::step_down`, ADR-094). It reads the newest snapshot and the log after it beside its claim (`cluster::claimed`), as a read
    does (485), claims its term, and goes on from what it read only when `cluster/left/{n}` of the term before holds the number of the last file it saw.
    A leader writes that number only once its catalog closed whole in its time (`Kv::log_end`), so nothing of its term can come after. Anything
    else (killed, an older release's empty `left`, no snapshot, a gap, a long log) opens the store whole: its empty fence file takes the number that a leader which

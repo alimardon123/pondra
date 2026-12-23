@@ -1952,11 +1952,17 @@ async fn a_one_off_write_adds_to_the_log_and_opens_no_store() {
         let all = c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap();
         assert_eq!(ids_of(&all), vec![1, 2, 3], "seed {seed}: a node's read\n{}", c.met());
         c.sql(0, "INSERT INTO t VALUES (4)").await.unwrap();
+        // (beside a node that leads, a write goes to it, and reads nothing of the catalog to lead with)
+        c.guest_faults(4).far(TRIP);
+        let began = crate::clock::now();
+        c.guest(4, "INSERT INTO t VALUES (5)", "beside").await.unwrap();
+        let calls = c.guest_faults(4).trips(began);
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/snapshot")), "seed {seed}: a write beside a node read the catalog's snapshot\n{}", met(&calls));
         c.stop(0);
         c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        c.guest(1, "INSERT INTO t VALUES (5)", "five").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (6)", "six").await.unwrap();
         let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read all").await.unwrap();
-        assert_eq!(ids_of(&all), vec![1, 2, 3, 4, 5], "seed {seed}: a guest's read after the node\n{}", c.met());
+        assert_eq!(ids_of(&all), vec![1, 2, 3, 4, 5, 6], "seed {seed}: a guest's read after the node\n{}", c.met());
     }
 }
 
@@ -2111,13 +2117,14 @@ async fn one_off_writers_fold_the_log_now_and_then() {
     }
 }
 
-/// A one-off writer falls asleep once it leads (it has read where the log ends, and written nothing), and others write
+/// A one-off writer falls asleep once it leads, as it reads the catalog, has read it, or sends its first files, and others write
 /// meanwhile. It never said it left, so the next one opens the store whole, whose empty file takes the number the sleeper
 /// writes next: also once everything before is folded and collected, its commit is refused when it wakes, and its
 /// statement runs again. A CHECKPOINT, which opens the store whole itself, is refused the same way. Each row is there once.
 #[tokio::test(start_paused = true)]
 async fn a_one_off_writer_that_slept_through_others_writes_its_row_once() {
-    for (seed, (slept_in, rows)) in seeds().into_iter().flat_map(|s| [(s, ("INSERT INTO t VALUES (1)", vec![1, 2, 3, 4])), (s, ("CHECKPOINT", vec![2, 3, 4]))]) {
+    let cases = [("INSERT INTO t VALUES (1)", vec![1, 2, 3, 4]), ("CHECKPOINT", vec![2, 3, 4])];
+    for (seed, (slept_in, rows), trips) in seeds().into_iter().flat_map(|s| cases.iter().flat_map(move |case| (0..5).map(move |trips| (s, case.clone(), trips)))) {
         let c = Cluster::new(seed, 2);
         c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
         let sleeper = c.guest_faults(1);
@@ -2125,6 +2132,7 @@ async fn a_one_off_writer_that_slept_through_others_writes_its_row_once() {
         let began = crate::clock::now();
         let others = async {
             c.until("the first leads", Duration::from_secs(20), || async { sleeper.trips(began).iter().any(|t| t.contains("cluster/left/")) }).await?;
+            tokio::time::sleep(TRIP * trips).await; // (so much further on: each of its next steps in turn)
             sleeper.freeze();
             c.guest(2, "INSERT INTO t VALUES (2)", "two").await?;
             c.guest(3, "INSERT INTO t VALUES (3)", "three").await?;
@@ -2135,11 +2143,11 @@ async fn a_one_off_writer_that_slept_through_others_writes_its_row_once() {
             anyhow::Ok(())
         };
         let (slept, others) = tokio::join!(c.guest(1, slept_in, "one"), others);
-        others.unwrap_or_else(|e| panic!("seed {seed}: the others: {e:#}"));
-        slept.unwrap_or_else(|e| panic!("seed {seed}: the sleeper: {e:#}"));
+        others.unwrap_or_else(|e| panic!("seed {seed}, {trips} trips on: the others: {e:#}"));
+        slept.unwrap_or_else(|e| panic!("seed {seed}, {trips} trips on: the sleeper: {e:#}"));
         let left: Vec<String> = c.bucket().sizes("lake/catalog/wal/").await.into_iter().map(|(at, size)| format!("{at} {size}")).collect();
         let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
-        assert_eq!(ids_of(&all), rows, "seed {seed}: {slept_in}: each row once\n{}\n{}", left.join("\n"), c.met());
+        assert_eq!(ids_of(&all), rows, "seed {seed}, {trips} trips on: {slept_in}: each row once\n{}\n{}", left.join("\n"), c.met());
         c.start(0).await.unwrap();
         assert_eq!(ids_of(&c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap()), rows, "seed {seed}: {slept_in}: a node's read\n{}", c.met());
     }

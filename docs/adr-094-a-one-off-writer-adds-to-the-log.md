@@ -14,7 +14,7 @@ needs the state, and one conditional write.
 
 A one-off writer (a guest that leads: `Guest::Writes`) keeps its catalog so (`kv::slate::log_writer`):
 
-1. **It reads the state as a reader does** (`view`): the newest snapshot and the log after its mark, beside its look at who holds the lake. It then has the records, the number of the log's
+1. **It reads the state as a reader does** (`view`): the newest snapshot and the log after its mark, beside its claim of the lake (never where another holds it). It then has the records, the number of the log's
    last file, `last`, and the bytes of the last one that holds a commit, `seed`.
 2. **It takes the lake over cleanly or not at all.** A leader that stops and whose catalog closed whole writes into its `cluster/left/{n}` the number its log ends at (`terms::step_down`): nothing of its term, or of one before,
    can come after that file. A one-off writer goes on from its view only when it ends at that number (`proven`; asked beside the listing its claim makes; a view read a moment too early is read again).

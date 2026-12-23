@@ -104,9 +104,7 @@ impl Cluster {
     pub async fn join(store: &Store, lake: &str, addr: &str, reader: bool, may_lead: bool, serves_store: bool, mut found: bool, node: Arc<crate::node_state::NodeState>) -> Result<(Arc<Cluster>, Option<kv::View>)> {
         let (mut said, mut taken_back, mut after_a_node) = (false, false, false);
         let (leader, view) = loop {
-            // (a node that may lead reads the catalog's view beside its look at the holder, as a guest that writes does)
-            let (held, view) = look(store, node.at(lake), may_lead && !reader).await;
-            let now = match held {
+            let now = match holder(store, Some(node.at(lake))).await {
                 Ok(h) => h,
                 // (the holder went away since it answered: look again, rather than end the node)
                 Err(_) if !may_lead => {
@@ -138,7 +136,7 @@ impl Cluster {
                         taken_back = true;
                         break (t, None);
                     }
-                    if let Some((t, view)) = claimed(store, t.n, addr, node.at(lake), view).await? {
+                    if let Some((t, view)) = claimed(store, t.n, addr, node.at(lake)).await? {
                         break (t, view); // (or someone else just did: look again)
                     }
                 }
@@ -156,7 +154,7 @@ impl Cluster {
                 Holder::Free(t) => {
                     after_a_node = t.as_ref().is_some_and(|t| !t.addr.is_empty()); // (a one-off writer's term has no members)
                     let before = t.as_ref().map_or(0, |t| t.n);
-                    if let Some((t, view)) = claimed(store, before, addr, node.at(lake), view).await? {
+                    if let Some((t, view)) = claimed(store, before, addr, node.at(lake)).await? {
                         break (t, view); // (or someone else just did: look again)
                     }
                 }
@@ -178,14 +176,12 @@ impl Cluster {
     /// reads, and a write claims the next term with no address and leads it (invariant 17). `may_lead` false is a store
     /// another node serves (`pondra://`): it is never led, so a write whose holder doesn't answer is an error, not a wait.
     /// A lake on a read-only reach (`write::across`) is refused by `Node::start` before this runs.
-    /// A writer that leads comes with the catalog as it stands, read beside its look at the holder, when it may go on from it
-    /// without opening the store (`kv::proven`, ADR-094).
+    /// A writer that leads comes with the catalog as it stands, when it may go on from it without opening the store (`claimed`).
     pub async fn guest(store: &Store, lake: &str, guest: Guest, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> Result<(Arc<Cluster>, Option<kv::View>)> {
         let writes = guest == Guest::Writes;
         let not_led = || anyhow::anyhow!("the node that serves this store doesn't lead it or answer from here, and a write can't go another way: start it, or read");
         loop {
-            let (held, view) = look(store, node.at(lake), writes && may_lead).await;
-            match held? {
+            match holder(store, Some(node.at(lake))).await? {
                 Holder::Led(t) => {
                     let follower = made("", t.clone(), false, false, false, (false, false), node.clone());
                     if (!writes || !crate::env::is_set("PONDRA_NO_DIRECT")) && follower.leader_alive().await {
@@ -214,7 +210,7 @@ impl Cluster {
                         return Err(not_led());
                     }
                     let before = t.map_or(0, |t| t.n);
-                    if let Some((term, view)) = claimed(store, before, "", node.at(lake), view).await? {
+                    if let Some((term, view)) = claimed(store, before, "", node.at(lake)).await? {
                         return Ok((made("", term, false, true, false, (false, false), node.clone()), view));
                     }
                     // (someone else claimed it just now: look again)
@@ -705,31 +701,12 @@ async fn answers(t: &Term, node: &crate::node_state::NodeState) -> bool {
     }
 }
 
-/// The catalog's view, being read (`look`).
-type Viewing<'a> = futures::future::BoxFuture<'a, Option<kv::View>>;
-
-/// A look at who holds the lake, with the catalog's view (`kv::view`) read beside it where `leads`: this process may
-/// lead the lake if nobody does. It answers once the holder is known: the view is waited for only by the one that claims the
-/// term (`claimed`), and dropped by all others.
-pub(crate) async fn look<'a>(store: &'a Store, node: crate::node_state::At<'a>, leads: bool) -> (Result<Holder>, Viewing<'a>) {
-    use futures::{future::Either, FutureExt};
-    let mut view: Viewing<'a> = match leads {
-        true => kv::view(store).boxed(),
-        false => std::future::ready(None).boxed(),
-    };
-    let held = std::pin::pin!(holder(store, Some(node)));
-    let (held, read) = match futures::future::select(held, view.as_mut()).await {
-        Either::Left((held, _)) => (held, None),
-        Either::Right((read, held)) => (held.await, Some(read)),
-    };
-    (held, read.map_or(view, |read| std::future::ready(read).boxed()))
-}
-
-/// Claims term `before + 1` for `addr` (empty for a one-off writer), reading where the leader before said its log ends beside
-/// the claim (`log_left_at`). With that and `view` (`look`), the view is the catalog's end and the leader may go on from it
+/// Claims term `before + 1` for `addr` (empty for a one-off writer), and reads the catalog as it stands beside the claim
+/// (`kv::view`: three reads in turn, no longer than the claim's own two writes), with where the leader before said its log
+/// ends. The view comes with the term where the two agree, so the leader may go on from it without opening the store
 /// (`kv::proven`, ADR-094). None: someone else claimed the term first.
-pub(crate) async fn claimed(store: &Store, before: u64, addr: &str, node: crate::node_state::At<'_>, view: Viewing<'_>) -> Result<Option<(Term, Option<kv::View>)>> {
-    let (claim, view) = futures::join!(claim_beside(store, before + 1, addr, node, log_left_at(store, before)), view);
+pub(crate) async fn claimed(store: &Store, before: u64, addr: &str, node: crate::node_state::At<'_>) -> Result<Option<(Term, Option<kv::View>)>> {
+    let (claim, view) = futures::join!(claim_beside(store, before + 1, addr, node, log_left_at(store, before)), kv::view(store));
     let Some((term, left)) = claim? else { return Ok(None) };
     Ok(Some((term, kv::proven(view, left, store).await)))
 }

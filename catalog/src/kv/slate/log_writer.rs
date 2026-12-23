@@ -410,6 +410,8 @@ impl Kv for LogWriter {
         })))
     }
 
+    fn snapshot_apart(&self) -> bool { self.whole.get().is_none() } // (its state copied)
+
     async fn close(&self) -> Result<(), Error> {
         let _turn = self.turn.lock().await;
         match self.whole.get() {

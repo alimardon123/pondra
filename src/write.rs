@@ -5,7 +5,7 @@
 //! isn't a node reaches the leader over HTTP, through the bucket when it can't (`inbox.rs`), or
 //! leads for a moment itself when nobody does.
 use pondra_base::sorts::Sorts;
-use crate::terms::{alive, latest, wait_for, Holder};
+use crate::terms::{alive, holder, latest, wait_for, Holder};
 use crate::log::{decode_flush, encode_flush, pack, Append, Outcome, Sequencer, Src};
 use crate::query::session_for;
 use crate::answer::schema;
@@ -4737,9 +4737,7 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
     let store = crate::store::counted(open_store(dir, Some(&node.reaches))?.1, &node.metrics); // (its requests the node's: `Counted`)
     let mut unled = false; // (the process woken to lead the lake failed once: `inbox::NotLed`)
     loop {
-        // (a one-off writer reads the catalog's view beside its look at the holder, so it can lead on the log alone: `lead`)
-        let (held, view) = crate::cluster::look(&store, node.at(dir), one_off).await;
-        match held? {
+        match holder(&store, Some(node.at(dir))).await? {
             // (another `pondra sql` is recording: wait)
             Holder::Recording(t) => wait_for(&store, &t, Some(node.at(dir))).await,
             Holder::Led(t) => {
@@ -4774,7 +4772,7 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
             }
             Holder::Free(t) => {
                 let before = t.map_or(0, |t| t.n);
-                let Some((term, view)) = crate::cluster::claimed(&store, before, "", node.at(dir), view).await? else { continue };
+                let Some((term, view)) = crate::cluster::claimed(&store, before, "", node.at(dir)).await? else { continue };
                 return match Box::pin(lead(dir, &store, term.n, &mut req, node, view)).await { // (on the heap: 63 KB, a one-off writer's alone)
                     // Another one-off writer took the catalog while this one was leading (both
                     // found the lake idle). Start over with the same job: whoever wins records it
@@ -5092,12 +5090,11 @@ async fn lead(dir: &str, store: &Store, term: u64, req: &mut Option<Request>, no
     let marks = crate::terms::mark_every(&node.tasks, store.clone(), term);
     let (out, lake) = led(dir, term, req, node, view).await;
     marks.abort(); // (its mark stops before the term is let go, so no mark lands after it)
-    // (where its log ends, once its catalog closed whole in its time: the next writer goes on from it, `step_down`, ADR-094)
-    let log_end = match lake {
+    // (the next writer or node doesn't have to wait, and goes on from where this one's log ends: ADR-094)
+    match lake {
         Some(lake) => lake.leave(Some(term)).await,
-        None => None,
-    };
-    crate::terms::step_down(store, term, &node.claims, log_end).await; // the next writer or node doesn't have to wait
+        None => crate::terms::step_down(store, term, &node.claims, None).await,
+    }
     out
 }
 

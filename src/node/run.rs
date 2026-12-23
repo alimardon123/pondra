@@ -236,27 +236,20 @@ impl Held {
         tr("door");
         self.abort_tasks();
         tr("tasks");
-        // (where its log ends, once it closed whole in its time, so nothing of its writes is on its way: `step_down` tells the
-        // next leader, ADR-094. A leader's own last steps are `Lake::leave`: the snapshot for a `pondra sql` read to open from,
-        // then the close)
-        let mut log_end = None;
-        if let Some(l) = lake {
-            if self.detach.get().is_some() {
+        match lake {
+            Some(l) if self.detach.get().is_some() => {
                 // (untracked: the next `abort_all` of this process must not stop a close half done)
                 let l = l.clone();
                 crate::spawns::untracked(async move { let _ = l.cat.close().await; });
-                tr("catalog (detached)");
-            } else {
-                log_end = l.leave(term.map(|(_, n)| *n)).await;
-                tr("catalog");
             }
+            Some(l) => l.leave(term.map(|(_, n)| *n)).await,
+            None => {}
         }
-        if let Some((store, n)) = term {
-            if let Some(node) = self.node.get() {
-                terms::step_down(store, *n, &node.claims, log_end).await; // (the node's claims: `Claims`)
-            }
-            tr("term");
+        // (a start that failed before its lake opened has only its term to give back; so has a detached one, which leads nothing)
+        if let (Some((store, n)), Some(node)) = (term.filter(|_| lake.is_none() || self.detach.get().is_some()), self.node.get()) {
+            terms::step_down(store, *n, &node.claims, None).await; // (the node's claims: `Claims`)
         }
+        tr("catalog and term");
     }
 }
 
@@ -724,6 +717,7 @@ impl Node {
         };
         let drained = async {
             if let Some(seq) = &app.seq {
+                history::hurry_writers(&app.lake); // (its statement's line goes in beside the inbox's listing)
                 inbox::drain(&app.lake, seq, &app.lock, false).await?;
                 app.lake.cat.wait_durable(app.lake.cat.committed()).await; // (no cap: the answer is printed after this, and a leader's acks are durable already)
                 // (what it wrote is durable: a full catalog level 0 or a long log is tidied on the way out; one that fails is left to the next)

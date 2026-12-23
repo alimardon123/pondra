@@ -150,6 +150,9 @@ pub trait Kv: crate::ledger::Charged {
     /// opens the lake from. What it returns reads the store as it stood and writes the object, once the turn is let go.
     /// None: a store without (a page's catalog is its log, read whole already).
     async fn snapshot(&self, _c: u64, _term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> { Ok(None) }
+    /// Whether what `snapshot` returned may still be running while the store closes, and after: it holds all it writes. False: it
+    /// reads the store, and ends before the close.
+    fn snapshot_apart(&self) -> bool { false }
     async fn close(&self) -> Result<(), Error>;
     /// A writer: the number of the last file it wrote to its log. Once `close` has returned well, nothing of it comes
     /// after that file (`terms::step_down` tells the next leader so). None: a store without a log of numbered files.
