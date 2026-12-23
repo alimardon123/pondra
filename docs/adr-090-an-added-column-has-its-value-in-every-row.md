@@ -25,6 +25,13 @@ engines that read the table's Delta and Iceberg copies.
    commit. The copy leaves the column out, so each row takes its `DEFAULT` as an `INSERT` that leaves it out does.
    `now()` is one instant for all of them. `random()`, `gen_random_uuid()` and `nextval('s')` are each row's own. A
    `SERIAL` or an identity numbers them in the order they were written, and goes on from there.
+   **In a transaction its client began, the rows are not copied but changed** (amended 12-23, `txn::filled_kept`): the column goes
+   into the transaction's own entry and an `UPDATE` of the transaction's gives each row the value, so `ROLLBACK` undoes both, a
+   table the transaction wrote takes the column too, and the rows keep their ids. A field added with a default is what Django
+   sends most, and a migration that failed halfway left the column there. COMMIT is refused (40001) where a row came, changed or
+   went since. A table of more than a million rows, or whose rows take more than a quarter of the node's memory for queries, is
+   made again at once as before, with the notice. So is one the transaction filled and left alone since, when a DDL that can't be
+   kept runs after it: the rows it had changed are let go, and nothing is refused that ran before.
 4. **`NOT NULL` with no `DEFAULT` is refused while a row is there** (23502, in Postgres's words).
 5. **No row shaped before the column lands after it** (invariant 535). The entry keeps the id of its last such `ADD COLUMN`
    (`TableMeta::filled`), one of the ids a write's rows are held to, beside its EXPECTs' and links'. A write on its way
@@ -43,8 +50,9 @@ engines that read the table's Delta and Iceberg copies.
   runs longer than the log keeps its segments (a minute) may also be refused, once, for rows written shortly before it.
 - What reads a table's changes goes on from the new table: a feed or a Kafka consumer that hadn't read the changes from
   before the ALTER doesn't see them, as after `ADD PRIMARY KEY`.
-- In a transaction, one of a table with rows runs at once, with the notice that says so, and so does one with an identity,
-  whose sequence is made at once. It is refused where the transaction wrote the table.
+- In a transaction, one with an identity runs at once, with the notice that says so, as its sequence is made at once. So does one
+  of a table with more rows than a transaction keeps (decision 3), and both are refused where the transaction wrote the table.
+- In a transaction it takes no lock either: another's write to the table before COMMIT refuses the COMMIT.
 - Several actions in one ALTER of a table with rows run one after another, a rewrite each. What is wrong with a column's
   type, its `DEFAULT` or its `NOT NULL` is said before any of them runs. A value only a row's own `DEFAULT` can fail at is not.
 - Refused by name (0A000): a `CHECK`, `UNIQUE`, a key or a reference beside the column (add them after it), a generated

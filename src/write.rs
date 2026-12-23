@@ -1329,7 +1329,7 @@ fn added(table: &ast::ObjectName, c: &ast::ColumnDef, if_not_exists: bool, place
         ast::ColumnOption::Default(e) if !is_null(e) => Some(crate::text::print(e)),
         _ => None,
     });
-    Stmt::AddFilled(object(table), Box::new(crate::ddl::Filled { column, sql_type, not_null, default, place, id: String::new() }), identity, if_not_exists)
+    Stmt::AddFilled(object(table), Box::new(crate::ddl::Filled { column, sql_type, not_null, default, place, ..Default::default() }), identity, if_not_exists)
 }
 
 /// The type an ADD COLUMN passes on: a type the lake checks (uuid, JSON, VARCHAR(n)) keeps its own
@@ -3497,6 +3497,13 @@ pub(crate) async fn create_staged(app: &crate::app::App, c: &ast::CreateTable, s
 /// table that its COMMIT didn't name (`txn::Staged`).
 pub(crate) async fn drop_made(app: &crate::app::App, name: &str, job: &str, by: &crate::auth::Principal) -> Result<Value> {
     Box::pin(on_node_as(app, made_drop(name, job), None, false, by)).await
+}
+
+/// An ADD COLUMN whose value its transaction gave the rows of table `name` (`txn::filled_kept`), run at once instead, as the
+/// statement by itself runs: the table made again with it. (Boxed: a DDL that runs at once runs it before itself, `txn::made_at_once`.)
+pub(crate) fn filled_now<'a>(app: &'a crate::app::App, name: &str, f: &crate::ddl::Filled) -> futures::future::BoxFuture<'a, Result<Value>> {
+    let stmt = Stmt::AddFilled(name.to_string(), Box::new(crate::ddl::Filled { read: None, ..f.clone() }), None, false);
+    Box::pin(async move { rewritten_on_node(app, &stmt, &crate::log::new_marks(), &crate::auth::Principal::node()).await })
 }
 
 /// An ALTER that makes its table again with its rows (`replace::add_key`, `replace::add_filled`) on a node: each of its

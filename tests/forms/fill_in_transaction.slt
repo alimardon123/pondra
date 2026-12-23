@@ -1,0 +1,307 @@
+# ALTER TABLE … ADD COLUMN with a value for the rows there, in a transaction (ADR-090, ADR-104), with Postgres 16's answers: the
+# column and its value in each row are the transaction's until COMMIT, and ROLLBACK undoes both. It is what Django sends for a
+# field with a default.
+
+statement ok
+CREATE TABLE ft1 (id INT PRIMARY KEY, v TEXT UNIQUE, n INT CHECK (n > 0))
+
+statement ok
+INSERT INTO ft1 VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ft1 ADD COLUMN c INT NOT NULL DEFAULT 7
+
+query ITII
+SELECT * FROM ft1 ORDER BY id
+----
+1 a 1 7
+2 b 2 7
+3 c 3 7
+
+statement ok
+ALTER TABLE ft1 ALTER COLUMN c DROP DEFAULT
+
+statement ok
+ROLLBACK
+
+statement error 42703
+SELECT c FROM ft1
+
+query ITI
+SELECT * FROM ft1 ORDER BY id
+----
+1 a 1
+2 b 2
+3 c 3
+
+# Kept, with what the transaction wrote before it and after it.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ft1 VALUES (4, 'd', 4)
+
+statement ok
+UPDATE ft1 SET n = 20 WHERE id = 2
+
+statement ok
+DELETE FROM ft1 WHERE id = 3
+
+statement ok
+ALTER TABLE ft1 ADD COLUMN c INT NOT NULL DEFAULT 7
+
+statement ok
+INSERT INTO ft1 (id, v, n) VALUES (3, 'c', 30)
+
+statement ok
+UPDATE ft1 SET c = c + 1 WHERE id IN (1, 4)
+
+statement ok
+ALTER TABLE ft1 ALTER COLUMN c DROP DEFAULT
+
+query ITII
+SELECT * FROM ft1 WHERE c >= 7 ORDER BY id
+----
+1 a 1 8
+2 b 20 7
+3 c 30 7
+4 d 4 8
+
+statement ok
+COMMIT
+
+query ITII
+SELECT * FROM ft1 ORDER BY id
+----
+1 a 1 8
+2 b 20 7
+3 c 30 7
+4 d 4 8
+
+statement error 23502
+INSERT INTO ft1 (id, v, n) VALUES (5, 'e', 5)
+
+statement error 23505
+INSERT INTO ft1 VALUES (5, 'a', 5, 5)
+
+statement error 23514
+INSERT INTO ft1 VALUES (5, 'e', 0, 5)
+
+statement ok
+INSERT INTO ft1 VALUES (5, 'e', 5, 5)
+
+# A savepoint takes the column and its values back, and leaves what came before.
+statement ok
+BEGIN
+
+statement ok
+UPDATE ft1 SET n = 50 WHERE id = 5
+
+statement ok
+SAVEPOINT s
+
+statement ok
+ALTER TABLE ft1 ADD COLUMN d TEXT DEFAULT 'x'
+
+query T rowsort
+SELECT DISTINCT d FROM ft1
+----
+x
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+ALTER TABLE ft1 ADD COLUMN d TEXT DEFAULT 'y', ADD COLUMN e INT NOT NULL DEFAULT 2 + 3
+
+statement ok
+COMMIT
+
+query ITIITI
+SELECT * FROM ft1 ORDER BY id
+----
+1 a 1 8 y 5
+2 b 20 7 y 5
+3 c 30 7 y 5
+4 d 4 8 y 5
+5 e 50 5 y 5
+
+# now() is one instant, and gen_random_uuid() is each row's own.
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ft1 ADD COLUMN made TIMESTAMPTZ NOT NULL DEFAULT now()
+
+statement ok
+ALTER TABLE ft1 ADD COLUMN u UUID NOT NULL DEFAULT gen_random_uuid()
+
+query III
+SELECT count(*), count(DISTINCT made), count(DISTINCT u) FROM ft1
+----
+5 1 5
+
+statement ok
+COMMIT
+
+query III
+SELECT count(*), count(DISTINCT made), count(DISTINCT u) FROM ft1
+----
+5 1 5
+
+# NOT NULL with no DEFAULT owes the rows there a value; a table the transaction emptied has none.
+statement ok
+CREATE TABLE ft2 (id INT)
+
+statement ok
+INSERT INTO ft2 VALUES (1), (2)
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement error 23502
+ALTER TABLE ft2 ADD COLUMN c INT NOT NULL
+
+statement ok
+ROLLBACK TO s
+
+statement error 22P02
+ALTER TABLE ft2 ADD COLUMN c INT NOT NULL DEFAULT 'x'
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+DELETE FROM ft2
+
+statement ok
+ALTER TABLE ft2 ADD COLUMN c INT NOT NULL
+
+statement ok
+INSERT INTO ft2 VALUES (3, 4)
+
+statement ok
+COMMIT
+
+query II
+SELECT * FROM ft2
+----
+3 4
+
+# A table without a key, a table the transaction made, rules on the new column, and a FOREIGN KEY's either side.
+statement ok
+CREATE TABLE ft3 (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO ft3 VALUES (1), (2)
+
+statement ok
+CREATE TABLE ft4 (p INT REFERENCES ft3 (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO ft4 VALUES (1), (1), (2)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE ft5 (id INT)
+
+statement ok
+INSERT INTO ft5 VALUES (1), (2)
+
+statement ok
+ALTER TABLE ft5 ADD COLUMN c INT NOT NULL DEFAULT 1
+
+statement ok
+ALTER TABLE ft3 ADD COLUMN c INT NOT NULL DEFAULT 1
+
+statement ok
+ALTER TABLE ft4 ADD COLUMN c INT NOT NULL DEFAULT 2
+
+statement ok
+ALTER TABLE ft4 ADD CONSTRAINT ft4_c CHECK (c < 9)
+
+statement ok
+DELETE FROM ft3 WHERE id = 2
+
+statement ok
+COMMIT
+
+query II rowsort
+SELECT * FROM ft4
+----
+1 2
+1 2
+
+query II rowsort
+SELECT * FROM ft5
+----
+1 1
+2 1
+
+statement error 23514
+INSERT INTO ft4 VALUES (1, 9)
+
+statement error 23503
+INSERT INTO ft4 VALUES (2, 1)
+
+# What a transaction runs after it reads the column, and so does everybody else once it is in.
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ft3 ADD COLUMN d INT NOT NULL DEFAULT 5
+
+statement ok
+CREATE VIEW ft6 AS SELECT id, d FROM ft3
+
+query II
+SELECT * FROM ft6
+----
+1 5
+
+statement ok
+COMMIT
+
+query II
+SELECT * FROM ft6
+----
+1 5
+
+# Dropped again in the transaction that added it, and read deep in a query and by a MERGE.
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ft5 ADD COLUMN gone INT NOT NULL DEFAULT 1
+
+statement ok
+ALTER TABLE ft5 DROP COLUMN gone
+
+statement ok
+ALTER TABLE ft5 ADD COLUMN d INT DEFAULT 5
+
+statement ok
+MERGE INTO ft5 USING (WITH a AS (SELECT * FROM ft5), b AS (SELECT id, d FROM (SELECT * FROM a) x WHERE d = 5) SELECT b.id, b.d + r.d AS d FROM b JOIN ft5 r ON r.id = b.id WHERE b.id = 1) s ON ft5.id = s.id WHEN MATCHED THEN UPDATE SET d = s.d
+
+query III
+SELECT * FROM ft5 ORDER BY id
+----
+1 1 10
+2 1 5
+
+statement ok
+COMMIT
+
+query III
+SELECT * FROM ft5 ORDER BY id
+----
+1 1 10
+2 1 5

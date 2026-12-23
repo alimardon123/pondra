@@ -6634,7 +6634,7 @@ mod tests {
     /// Rows shaped before an ADD COLUMN that gives each row a value came don't land without it (invariant 535): a transaction's
     /// INSERT into a table another session gave such a column meanwhile is 40001 at COMMIT. And an ALTER kept until COMMIT, as the
     /// table had no rows, is 40001 where one came meanwhile; with none, it lands with the transaction's own rows, and ROLLBACK
-    /// forgets it.
+    /// forgets it. Of a table with rows the transaction gives them the value, and COMMIT is 40001 where another write came since.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_added_columns_value_is_in_every_row_that_races_it() {
         async {
@@ -6672,6 +6672,26 @@ mod tests {
             steps(&["BEGIN", "ALTER TABLE t ADD COLUMN d INT NOT NULL DEFAULT 8", "INSERT INTO t (id) VALUES (2)", "CREATE TABLE made (id BIGINT)", "ALTER TABLE made ADD COLUMN c INT NOT NULL DEFAULT 4", "INSERT INTO made (id) VALUES (1)", "COMMIT"]).await;
             assert_eq!(run("SELECT * FROM t").await, "2 7 8");
             assert_eq!(run("SELECT * FROM made").await, "1 4");
+
+            // (a table with rows: the transaction gives them the value, and COMMIT finds no row it hasn't given it to)
+            for (other, left) in [("INSERT INTO t (id) VALUES (3)", "2"), ("UPDATE t SET c = 70 WHERE id = 2", "2"), ("DELETE FROM t WHERE id = 3", "1")] {
+                steps(&["BEGIN", "ALTER TABLE t ADD COLUMN e INT NOT NULL DEFAULT 9"]).await;
+                assert_eq!(in_session_rows(&app, "txn-1", "SELECT DISTINCT e FROM t").await.unwrap(), "9", "each row, before its COMMIT");
+                run(other).await;
+                let e = in_session(&app, "txn-1", "COMMIT").await.expect_err("a row came, changed or went");
+                assert_eq!(crate::codes::of(&e), "40001", "{other}: {e:#}");
+                assert_eq!(run("SELECT count(*) FROM t").await, left, "{other}");
+            }
+            assert_eq!(run("SELECT * FROM t").await, "2 70 8", "nothing of it landed");
+            // (a DDL that runs at once takes the column with it, its value in each row; not over rows the transaction changed since)
+            run("CREATE TABLE k (id BIGINT)").await;
+            steps(&["BEGIN", "ALTER TABLE t ADD COLUMN e INT NOT NULL DEFAULT 9", "UPDATE t SET e = 10"]).await;
+            let e = in_session(&app, "txn-1", "ALTER TABLE k ADD PRIMARY KEY (id)").await.expect_err("its rows changed since");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            steps(&["ROLLBACK", "BEGIN", "ALTER TABLE t ADD COLUMN e INT NOT NULL DEFAULT 9", "SAVEPOINT s", "ALTER TABLE k ADD PRIMARY KEY (id)"]).await;
+            assert_eq!(in_session_rows(&app, "txn-1", "SELECT * FROM t").await.unwrap(), "2 70 8 9");
+            steps(&["UPDATE t SET e = 11", "COMMIT"]).await;
+            assert_eq!(run("SELECT * FROM t").await, "2 70 8 11");
             marks.abort();
         }
         .await
