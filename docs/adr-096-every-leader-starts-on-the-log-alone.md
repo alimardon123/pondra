@@ -11,7 +11,7 @@ ADR-094 gave a one-off writer a catalog it reads as a reader does, and a log it 
 
 ## Decision
 
-1. **Every leader that may go on from a proven view starts on it.** A node that may lead (`Cluster::join`), a program that writes (`Cluster::guest`) and one that leads another lake for one write (`write::deliver_body`) claim the next term through one helper, `cluster::claimed`: the claim, with the view (`kv::view`) and `terms::log_left_at` read beside it, then `kv::proven`. One that follows, or writes through a leader, reads no view. A node takes the view only when it claimed the term itself. A term taken back after its own restart, a term it follows, a reader's start, and a lake that is new or unproven, open the store whole, as before.
+1. **Every leader that may go on from a proven view starts on it.** A node that may lead (`Cluster::join`), a program that writes (`Cluster::guest`) and one that leads another lake for one write (`write::deliver_body`) claim the next term through one helper, `kv::claimed`: the claim, with the view (`kv::view`) and `terms::log_left_at` read beside it, then `kv::proven`. One that follows, or writes through a leader, reads no view. A node takes the view only when it claimed the term itself. A term taken back after its own restart, a term it follows, a reader's start, and a lake that is new or unproven, open the store whole, as before.
 2. **Every leader's open takes the view**: `Lake::open_as` for each leader, from `start_body`, `write::lead` and `backup.rs`. Its last steps are one function, `Lake::leave`: the snapshot, the close, and the term given back with where the log ends (`terms::step_down`), so the next writer starts light too. A leader that never opened the store holds all its snapshot writes, so the snapshot goes in beside the term's end, one round trip less. Killed between the two, it leaves the snapshot before and a longer log, which is what a reader of any lake reads.
 3. **The store opens whole in three cases, and only those**:
    - the log's files passed a multiple of 32 (`crowded`, as before), so the log is folded into the store: by the upkeep of a node that lives, or by a short program as it stops, after its last commit (`Catalog::checkpoint_last`), so a lake that only programs use keeps a short log too;
@@ -36,7 +36,7 @@ Measured against a simulated bucket with 197 ms a write and 100 ms a read, each 
 |---|---|---|
 | A server's start and its first read | 2.8 to 2.9 s, 71 to 75 requests | 0.9 to 1.0 s, 20 requests |
 | A server's start and its first INSERT | 3.1 to 3.3 s, 82 to 85 | 1.0 to 1.2 s, 21 to 24 |
-| A server's start, one read and its stop | 6.6 s, 134 to 138 | 1.8 to 2.0 s, @@SRV@@ |
+| A server's start, one read and its stop | 6.6 s, 134 to 138 | 1.8 s, 26 to 27 |
 | The library in a program, first read | 2.3 to 2.5 s, 39 to 41 | 1.0 s, 21 to 23 |
 | The library in a program, one INSERT | 3.0 s, 62 to 65 | 1.1 s, 20 to 21 |
 | The library in a program, one INSERT and its end | 6.2 to 6.4 s, 121 to 123 | 1.8 s, 27 to 28 |
