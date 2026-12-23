@@ -32,7 +32,7 @@ use std::sync::Arc;
 pub use crate::rules::keys::absent;
 // (the statement-side parts: `rules/create.rs`)
 pub use crate::rules::create::{informational, of, Constraint, Kind};
-use crate::rules::create::{an_index, name_taken};
+use crate::rules::create::name_taken;
 pub use crate::rules::OnViolation;
 
 /// Does `check` have to see this write? Every write to a table with an enforced UNIQUE does; a plain
@@ -44,7 +44,11 @@ pub fn needs_check(meta: &TableMeta, plain: bool) -> bool { meta.enforced() || (
 /// checked on the leader, and SQL through the change path.
 pub fn door(meta: &TableMeta, table: &str) -> Result<()> {
     match meta.constraints.iter().find(|c| c.enforced) {
-        Some(c) => bail!("{table} has UNIQUE ({}): it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader", c.columns.iter().map(|s| meta.name_of(s)).collect::<Vec<_>>().join(", ")),
+        Some(c) => {
+            let cols = c.columns.iter().map(|s| meta.name_of(s)).collect::<Vec<_>>().join(", ");
+            let kind = if c.kind == Kind::ForeignKey { "FOREIGN KEY" } else { "UNIQUE" };
+            bail!("{table} has {kind} ({cols}): it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader")
+        }
         None => Ok(()),
     }
 }
@@ -66,7 +70,7 @@ pub async fn check(lake: &Lake, table: &str, meta: &TableMeta, old: Option<&Reco
     if plain && meta.key_checked() {
         key_check(lake, table, meta, old, new, shaped).await?;
     }
-    for c in named.constraints.iter().filter(|c| c.enforced && c.kind == Kind::Unique) {
+    for c in named.constraints.iter().filter(|c| c.is_checked_unique()) {
         if let Some(key) = twice(new, &c.columns, &named.key)? {
             return Err(violated(table, &c.name, &c.columns, key));
         }
@@ -363,6 +367,8 @@ pub(crate) async fn links_format(lake: &Lake) -> Result<()> {
 /// is left as it is. In a transaction's own statement (`txn::link_kept`) the parent is the table as the transaction has it
 /// (`txn::own_in`): one it made, altered or renamed is found, and one it dropped is not.
 pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut Constraint) -> Result<()> {
+    // (a key Pondra enforces is refused before any parent is looked for: none is taken yet, and a table made with one is not kept)
+    crate::rules::create::not_yet(c)?;
     use crate::codes::coded;
     if c.kind != Kind::ForeignKey || c.on.is_none() {
         return Ok(());
@@ -610,7 +616,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if if_not_exists && taken(table, &m, &c.name) {
                 return Ok(serde_json::json!({"table": table, "constraint": c.name, "exists": true, "notice": format!("relation \"{}\" already exists, skipping", c.name)}));
             }
-            ensure!(!taken(table, &m, &c.name), name_taken(table, &c.name, an_index(&c) && index_named(table, &m, &c.name)));
+            ensure!(!taken(table, &m, &c.name), name_taken(table, &c.name, c.is_checked_unique() && index_named(table, &m, &c.name)));
             ensure!(c.kind != Kind::PrimaryKey || (m.key.is_empty() && !m.constraints.iter().any(|k| k.kind == Kind::PrimaryKey)), "multiple primary keys for table \"{table}\" are not allowed");
             let stored = c.columns.iter().map(|n| m.stored(n).map(str::to_string).ok_or_else(|| anyhow::anyhow!("column \"{n}\" of relation \"{table}\" does not exist"))).collect::<Result<Vec<_>>>()?;
             link_to(lake, table, &m, &mut c).await?; // (a FOREIGN KEY said NOT ENFORCED: its parent found, an id given)
@@ -739,7 +745,7 @@ pub(crate) async fn held_from_now(lake: &Lake, table: &str, entries: (&TableMeta
 fn is_key(table: &str, m: &TableMeta, n: &str) -> bool { !m.key.is_empty() && m.key_called(table) == n }
 
 /// Is `n` the name of one that is an index in Postgres, whose name is a relation's: the key's, an enforced UNIQUE's.
-pub(crate) fn index_named(table: &str, m: &TableMeta, n: &str) -> bool { is_key(table, m, n) || m.constraints.iter().any(|c| c.name == n && an_index(c)) }
+pub(crate) fn index_named(table: &str, m: &TableMeta, n: &str) -> bool { is_key(table, m, n) || m.constraints.iter().any(|c| c.name == n && c.is_checked_unique()) }
 
 /// Is `n` the name of one of a table's constraints or checks, its key's among them.
 pub(crate) fn taken(table: &str, m: &TableMeta, n: &str) -> bool {
@@ -808,7 +814,7 @@ pub fn unique_index(c: &ast::CreateIndex) -> Result<crate::ddl::Ddl> {
     let table = crate::text::object(&c.table_name);
     let short = table.rsplit('.').next().unwrap_or(&table).to_string();
     let name = c.name.as_ref().map(|n| crate::text::object(n).rsplit('.').next().unwrap_or_default().to_string()).unwrap_or_else(|| format!("{short}_{}_idx", columns.join("_")));
-    let constraint = Constraint { name, kind: Kind::Unique, columns, references: None, enforced: true, on: None, full: false, index: true, id: String::new() };
+    let constraint = Constraint { name, kind: Kind::Unique, columns, references: None, enforced: true, on: None, full: false, index: true, id: String::new(), held: Default::default() };
     Ok(crate::ddl::Ddl::Constraint { table, change: Change::Add(constraint, c.if_not_exists) })
 }
 
@@ -1186,6 +1192,19 @@ mod tests {
         Ok(())
     }
 
+    /// The door that takes rows through SQL names the key it refuses, in its kind's words: a UNIQUE the leader checks, or a FOREIGN KEY.
+    #[test]
+    fn the_door_says_which_kind_of_key_it_refuses() {
+        use crate::table_record::{Constraint, Kind, OnViolation};
+        let mut m = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("v".into(), "Int64".into())]);
+        let mut k = Constraint { name: "u".into(), kind: Kind::Unique, columns: vec!["v".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default() };
+        m.constraints = vec![k.clone()];
+        assert_eq!(door(&m, "t").unwrap_err().to_string(), "t has UNIQUE (v): it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader");
+        k = Constraint { name: "f".into(), kind: Kind::ForeignKey, references: Some(("p".into(), vec!["id".into()])), on: Some(OnViolation::Fail), ..k };
+        m.constraints = vec![k];
+        assert_eq!(door(&m, "t").unwrap_err().to_string(), "t has FOREIGN KEY (v): it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader");
+    }
+
     /// A table from before a CREATE refused a name given twice: RENAME CONSTRAINT gives one of the two the new name, the key
     /// before another, so each has its own after it (both took it before, and stayed one name).
     #[tokio::test]
@@ -1194,7 +1213,7 @@ mod tests {
         let mut m = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("v".into(), "Int64".into())]);
         m.key = vec!["id".into()];
         m.checks = vec![("t_pkey".into(), "id > 0".into()), ("x".into(), "v > 0".into())];
-        m.constraints = vec![Constraint { name: "x".into(), kind: Kind::Unique, columns: vec!["v".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new() }];
+        m.constraints = vec![Constraint { name: "x".into(), kind: Kind::Unique, columns: vec!["v".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default() }];
         let key = crate::store::table_key("t");
         lake.cat.commit(vec![(key.clone(), crate::store::json(&m))], &[]).await?;
         for (name, to) in [("t_pkey", "k"), ("x", "u")] {
@@ -1219,7 +1238,7 @@ mod tests {
         let mut customers = TableMeta::with_columns(columns(&[("id", "Int64"), ("name", "Utf8")]));
         customers.key = vec!["id".into()];
         let mut shops = TableMeta::with_columns(columns(&[("id", "Int64")]));
-        shops.constraints = vec![Constraint { name: "shops_pkey".into(), kind: Kind::PrimaryKey, columns: vec!["id".into()], references: None, enforced: false, on: None, full: false, index: false, id: String::new() }];
+        shops.constraints = vec![Constraint { name: "shops_pkey".into(), kind: Kind::PrimaryKey, columns: vec!["id".into()], references: None, enforced: false, on: None, full: false, index: false, id: String::new(), held: Default::default() }];
         let plain = TableMeta::with_columns(columns(&[("code", "Utf8")]));
         lake.cat.commit(vec![put("customers", customers), put("shops", shops), put("plain", plain)], &[]).await?;
         let child = TableMeta::with_columns(columns(&[("x", "Int64"), ("t", "Utf8")]));
@@ -1233,6 +1252,7 @@ mod tests {
             full: false,
             index: false,
             id: String::new(),
+            held: Default::default(),
         };
         // (the parent's key taken where none is named, and an id given)
         let mut c = link("customers", &["x"], &[]);
@@ -1287,6 +1307,7 @@ mod tests {
             full: false,
             index: false,
             id: String::new(),
+            held: Default::default(),
         };
         let (keep, none) = (Some(crate::rules::OnViolation::Keep), crate::rights::Scope::nothing());
         let err = may_reference(&lake, "orders", &link("customers", keep), &none).await.expect_err("a scope that doesn't read the parent");

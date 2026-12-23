@@ -611,7 +611,7 @@ impl Upsert {
         let own: &[String] = if on.is_empty() { &meta.key } else { on };
         let mut sets: Vec<Vec<String>> = Some(own.to_vec()).filter(|c| !c.is_empty()).into_iter().collect();
         if on.is_empty() && self.update.is_none() {
-            sets.extend(meta.constraints.iter().filter(|c| c.enforced && c.kind == crate::table_record::Kind::Unique).map(|c| c.columns.clone()));
+            sets.extend(meta.constraints.iter().filter(|c| c.is_checked_unique()).map(|c| c.columns.clone()));
         }
         ensure!(!sets.is_empty() || self.update.is_none(), "INSERT … ON CONFLICT: name the columns a conflict is on (ON CONFLICT (id) …), or give {target} a PRIMARY KEY");
         Ok(sets)
@@ -2331,7 +2331,7 @@ mod tests {
         let key = crate::store::table_key("s");
         let mut m = lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap();
         let references = Some(("s".to_string(), vec!["id".to_string()]));
-        m.constraints = vec![Constraint { name: "up".into(), kind: Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, index: false, enforced: false, on: Some(OnViolation::Fail), id: "up1".into() }];
+        m.constraints = vec![Constraint { name: "up".into(), kind: Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, index: false, enforced: false, on: Some(OnViolation::Fail), id: "up1".into(), held: Default::default() }];
         lake.cat.commit(vec![(key.clone(), crate::store::json(&m))], &[]).await.unwrap();
         let meta = Arc::new(lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap());
         let rules = meta.rules().unwrap();
@@ -2481,7 +2481,7 @@ mod tests {
     fn a_conflicts_constraint_is_the_columns_it_is_on() {
         use crate::table_record::{Constraint, Kind};
         let mut k = table(&["id"], &["id", "v", "w"]);
-        let named = |name: &str, kind: Kind, index: bool| Constraint { name: name.into(), kind, columns: vec!["v".into()], references: None, full: false, index, enforced: true, on: None, id: String::new() };
+        let named = |name: &str, kind: Kind, index: bool| Constraint { name: name.into(), kind, columns: vec!["v".into()], references: None, full: false, index, enforced: true, on: None, id: String::new(), held: Default::default() };
         k.constraints = vec![named("One V", Kind::Unique, false), named("v_idx", Kind::Unique, true), named("up", Kind::ForeignKey, false)];
         k.checks = vec![("small".into(), "w < 9".into())];
         let on = |k: &TableMeta, name: &str| {

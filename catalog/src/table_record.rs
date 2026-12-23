@@ -195,12 +195,60 @@ pub struct Constraint {
     /// As `Expect::id`: a key dropped and added again counts from 0.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
+    /// How an enforced FOREIGN KEY is held (`Held`). All default, and not written, for any other constraint.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub held: Held,
 }
 
 impl Constraint {
     /// A link: a FOREIGN KEY checked on writes, with as many parent keys as columns (`TableMeta::links`).
     pub fn is_link(&self) -> bool { self.kind == Kind::ForeignKey && self.on.is_some() && self.references.as_ref().is_some_and(|(_, k)| k.len() == self.columns.len()) }
+
+    /// Is this an index in Postgres, as a table's key is, whose name is a relation's: an enforced UNIQUE. These are the
+    /// constraints a write is checked against on the leader (`TableMeta::enforced`).
+    pub fn is_checked_unique(&self) -> bool { self.enforced && self.kind == Kind::Unique }
 }
+
+/// How a FOREIGN KEY that Pondra enforces is held: what a change of its parent's row does to the rows that name it, when it is
+/// checked, and whether the rows from before it have been. All default (and not written) for any other constraint.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct Held {
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub on_delete: Action,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub on_update: Action,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub defer: Defer,
+    /// Said NOT VALID, or its proof not finished: rows from before it may break it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unproven: bool,
+}
+
+/// What a change of a parent's row does to the rows that name it (`ON DELETE`, `ON UPDATE`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    #[default]
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+/// When a FOREIGN KEY is checked: `Never` is NOT DEFERRABLE; `Immediate` and `Deferred` are DEFERRABLE, the second
+/// INITIALLY DEFERRED.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Defer {
+    #[default]
+    Never,
+    Immediate,
+    Deferred,
+}
+
+/// A field that says its default is not written: `skip_serializing_if` for `Held`'s parts.
+fn is_default<T: Default + PartialEq>(v: &T) -> bool { *v == T::default() }
 
 /// Which constraint a `Constraint` is.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -331,21 +379,26 @@ impl Constraint {
 
     /// As `CREATE TABLE` and `ALTER TABLE … ADD` write it: a link's ON VIOLATION after it (Keep, and a fact, say none).
     pub fn sql(&self, ident: &dyn Fn(&str) -> String) -> String {
+        // An enforced key says nothing of its violations: its words are NOT VALID's, which SHOW CREATE does not write.
         let on = match self.on {
+            _ if self.enforced => "",
             Some(OnViolation::Drop) => " ON VIOLATION DROP ROW",
             Some(OnViolation::Fail) => " ON VIOLATION FAIL",
             _ => "",
         };
-        format!("CONSTRAINT {} {}{on}", ident(&self.name), self.def(ident))
+        let not_enforced = if self.enforced { "" } else { " NOT ENFORCED" };
+        format!("CONSTRAINT {} {}{not_enforced}{on}", ident(&self.name), self.clause(ident))
     }
 
-    /// Without its name, as Postgres's `pg_get_constraintdef` writes it.
+    /// Without its name, as Postgres's `pg_get_constraintdef` writes it: NOT ENFORCED, or NOT VALID for an enforced key whose
+    /// rows from before it are not proven yet.
     pub fn def(&self, ident: &dyn Fn(&str) -> String) -> String {
-        format!("{}{}", self.clause(ident), if self.enforced { "" } else { " NOT ENFORCED" })
+        let end = if !self.enforced { " NOT ENFORCED" } else if self.held.unproven { " NOT VALID" } else { "" };
+        format!("{}{end}", self.clause(ident))
     }
 
     /// The constraint's clause alone (its kind and columns, without NOT ENFORCED): a FOREIGN KEY's parent named part by part
-    /// through `ident`, and MATCH FULL after its key list, as `pg_get_constraintdef` writes it.
+    /// through `ident`, then MATCH FULL, ON UPDATE, ON DELETE, DEFERRABLE and INITIALLY DEFERRED, in Postgres's order.
     pub fn clause(&self, ident: &dyn Fn(&str) -> String) -> String {
         let list = |c: &[String]| c.iter().map(|c| ident(c)).collect::<Vec<_>>().join(", ");
         match self.kind {
@@ -355,8 +408,52 @@ impl Constraint {
                 let (t, c) = self.references.clone().unwrap_or_default();
                 let parent = t.split('.').map(|p| ident(p)).collect::<Vec<_>>().join(".");
                 let keys = if c.is_empty() { String::new() } else { format!("({})", list(&c)) };
-                format!("FOREIGN KEY ({}) REFERENCES {parent}{keys}{}", list(&self.columns), if self.full { " MATCH FULL" } else { "" })
+                format!("FOREIGN KEY ({}) REFERENCES {parent}{keys}{}{}", list(&self.columns), if self.full { " MATCH FULL" } else { "" }, self.held.words())
             }
+        }
+    }
+}
+
+impl Held {
+    /// Can a transaction put the check off to its COMMIT (`SET CONSTRAINTS`)?
+    pub fn deferrable(&self) -> bool { self.defer != Defer::Never }
+
+    /// Is the check put off to the COMMIT unless the transaction says otherwise?
+    pub fn deferred(&self) -> bool { self.defer == Defer::Deferred }
+
+    /// What a FOREIGN KEY's clause says after its parent's columns and its MATCH, in Postgres's order; its defaults (NO ACTION, NOT
+    /// DEFERRABLE, INITIALLY IMMEDIATE) aren't said.
+    fn words(&self) -> String {
+        let action = |on: &str, a: Action| if a == Action::NoAction { String::new() } else { format!(" ON {on} {}", a.word()) };
+        let wait = match self.defer {
+            Defer::Never => "",
+            Defer::Immediate => " DEFERRABLE",
+            Defer::Deferred => " DEFERRABLE INITIALLY DEFERRED",
+        };
+        format!("{}{}{wait}", action("UPDATE", self.on_update), action("DELETE", self.on_delete))
+    }
+}
+
+impl Action {
+    /// The action's words, as `ON DELETE` takes them.
+    pub fn word(self) -> &'static str {
+        match self {
+            Action::NoAction => "NO ACTION",
+            Action::Restrict => "RESTRICT",
+            Action::Cascade => "CASCADE",
+            Action::SetNull => "SET NULL",
+            Action::SetDefault => "SET DEFAULT",
+        }
+    }
+
+    /// The action's letter in `pg_constraint`'s `confupdtype` and `confdeltype`.
+    pub fn letter(self) -> &'static str {
+        match self {
+            Action::NoAction => "a",
+            Action::Restrict => "r",
+            Action::Cascade => "c",
+            Action::SetNull => "n",
+            Action::SetDefault => "d",
         }
     }
 }

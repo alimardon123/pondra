@@ -4111,7 +4111,7 @@ impl Unique {
 /// (`constraints::check`): what another transaction gave at the same time is seen there alone.
 async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: &Stmt, old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
     let meta = stored.logical_ref();
-    for c in meta.constraints.iter().filter(|c| c.enforced && c.kind == crate::constraints::Kind::Unique && gives(&meta, stmt, &c.columns)) {
+    for c in meta.constraints.iter().filter(|c| c.is_checked_unique() && gives(&meta, stmt, &c.columns)) {
         let values = |b: &RecordBatch| picked(b, &c.columns, &meta).and_then(|b| valued(&b));
         let parts = new.iter().map(values).collect::<Result<Vec<_>>>()?;
         let Some(schema) = parts.iter().find(|b| b.num_rows() > 0).map(|b| b.schema()) else { continue }; // (NULL in each)
