@@ -448,13 +448,13 @@ pub(crate) fn is_integer(d: &DataType) -> bool {
 fn json_at(a: &[ArrayRef], n: usize, text: bool) -> anyhow::Result<ArrayRef> {
     let docs = as_text(&a[0])?;
     let (paths, rows) = path_rows(&a[1], n)?;
+    let paths: Vec<Vec<Step>> = paths.iter().map(|p| p.iter().map(walk_step).collect()).collect();
     let out = (0..n).map(|i| -> anyhow::Result<Option<String>> {
         if is_null_at(&docs, i) {
             return Ok(None);
         }
         let Some(at) = rows[i] else { return Ok(None) };
-        let steps: Vec<Step> = paths[at].iter().map(walk_step).collect();
-        match find(text_at(&docs, i), &steps) {
+        match find(text_at(&docs, i), &paths[at]) {
             Some(raw) => answer(raw, text, false),
             None => Ok(None),
         }
