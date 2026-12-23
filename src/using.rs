@@ -18,7 +18,7 @@ use std::ops::ControlFlow;
 
 use crate::front::Front;
 use crate::friendly::lambda_params;
-use crate::pg_trace::{by_names, excluded};
+use crate::pg_trace::{by_names, constraint_mut, excluded};
 use crate::rules::alter::ident_for;
 use crate::text::{ident, object, print};
 
@@ -158,16 +158,6 @@ pub(crate) fn whose(op: &JoinOperator) -> Whose {
     }
 }
 
-/// How a join's rows are matched (`pg_trace::constraint`), to be written. None: a join read by other rules (ASOF's are `asof.rs`'s).
-fn constraint(op: &mut JoinOperator) -> Option<&mut JoinConstraint> {
-    use JoinOperator as Op;
-    match op {
-        Op::Join(c) | Op::Inner(c) | Op::CrossJoin(c) | Op::StraightJoin(c) | Op::Left(c) | Op::LeftOuter(c) | Op::Right(c) | Op::RightOuter(c) | Op::FullOuter(c) | Op::Semi(c)
-        | Op::LeftSemi(c) | Op::RightSemi(c) | Op::Anti(c) | Op::LeftAnti(c) | Op::RightAnti(c) => Some(c),
-        _ => None,
-    }
-}
-
 /// Whether a join of `t`, or of one in parentheses in it, is by names.
 fn shares(t: &TableWithJoins) -> bool {
     let nested = |f: &TableFactor| matches!(f, TableFactor::NestedJoin { table_with_joins, .. } if shares(table_with_joins));
@@ -243,6 +233,8 @@ fn find(shown: &[Shown], name: &str) -> Found {
         }
     }
     match (&at[..], &maybe[..]) {
+        // (whatever a relation whose columns aren't known here has: a file asked for its columns at each such name would cost
+        // every query over one, and where it has the name too Postgres refuses what this answers)
         ([i], _) => Found::At(*i),
         ([], []) => Found::No,
         ([], [i]) if matches!(&shown[*i], Shown::Own(r) if !r.name.is_empty()) => Found::Maybe(*i),
@@ -275,7 +267,7 @@ pub(crate) fn value(columns: &[Expr]) -> Expr {
 /// the two, which has the common type from the start. The column itself where the two types are one or aren't known, and
 /// beside a text, which Postgres compares with nothing else.
 fn common(part: &Part, other: &Part) -> Vec<Expr> {
-    if [&part.typed, &other.typed].iter().any(|t| t.is_empty() || *t == "text") || part.typed == other.typed {
+    if [&part.typed, &other.typed].iter().any(|t| t.is_empty() || *t == "text") || alike(&part.typed, &other.typed) {
         return part.of.clone();
     }
     let both: Vec<Expr> = part.of.iter().chain(&other.of).cloned().collect();
@@ -283,27 +275,45 @@ fn common(part: &Part, other: &Part) -> Vec<Expr> {
     vec![Expr::Case { case_token: ast::helpers::attached_token::AttachedToken::empty(), end_token: ast::helpers::attached_token::AttachedToken::empty(), operand: None, conditions: vec![never], else_result: Some(Box::new(value(&part.of))) }]
 }
 
+/// Whether two types are one but for what is in their parentheses: `numeric(10,2)` and `numeric(12,4)`, each side's own in
+/// Postgres too.
+fn alike(a: &str, b: &str) -> bool {
+    let bare = |t: &str| t.split_once('(').map_or(t.to_string(), |(name, rest)| format!("{name}{}", rest.rsplit_once(')').map_or("", |(_, after)| after)));
+    a == b || bare(a) == bare(b)
+}
+
 fn binary(left: Expr, op: BinaryOperator, right: Expr) -> Expr { Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right) } }
+
+/// The columns `*` gives, in its order, as far as they are known; and whether those are all.
+fn listed(shown: &[Shown]) -> (Vec<Col>, bool) {
+    let (mut cols, mut all) = (vec![], true);
+    for s in shown {
+        match s {
+            Shown::Shared(col, _) => cols.push(col.clone()),
+            Shown::Own(r) => {
+                all &= r.cols.is_some();
+                cols.extend(r.own().into_iter().flatten().cloned());
+            }
+        }
+    }
+    (cols, all)
+}
 
 /// The columns `*` gives, in its order. None: a relation's aren't known.
 fn columns(shown: &[Shown]) -> Option<Vec<Col>> {
-    let mut all = vec![];
-    for s in shown {
-        match s {
-            Shown::Shared(col, _) => all.push(col.clone()),
-            Shown::Own(r) => all.extend(r.own()?.cloned()),
-        }
-    }
-    Some(all)
+    let (cols, all) = listed(shown);
+    all.then_some(cols)
 }
 
-/// The relation of `shown` that `n` names (`t.*`).
+/// The relation of `shown` that `n` names (`t.*`), by every part that is written: `s2.t` isn't `s1.t`. None where two are `t`,
+/// which the planner refuses.
 fn named<'s>(n: &ObjectName, shown: &'s [Shown]) -> Option<&'s Relation> {
-    let last = ident(n.0.last()?.as_ident()?);
-    shown.iter().find_map(|s| match s {
-        Shown::Own(r) if r.name.last().map(ident).as_ref() == Some(&last) => Some(r),
+    let said: Vec<String> = n.0.iter().filter_map(|p| p.as_ident().map(ident)).collect();
+    let mut found = shown.iter().filter_map(|s| match s {
+        Shown::Own(r) if !said.is_empty() && r.name.iter().map(ident).collect::<Vec<_>>().ends_with(&said) => Some(r),
         _ => None,
-    })
+    });
+    found.next().filter(|_| found.next().is_none())
 }
 
 /// The name of one part that `n` is.
@@ -346,19 +356,38 @@ fn column(e: &Expr, shown: &[Shown]) -> Col {
     (name, t.unwrap_or_default())
 }
 
-/// The columns a SELECT list gives a query around it. None: a `*`'s aren't known.
-fn names(items: &[SelectItem], shown: &[Shown]) -> Option<Vec<Col>> {
-    let mut names = vec![];
+/// The columns a SELECT list gives a query around it, as far as they are known; and whether those are all: a `*`'s may not be.
+fn names(items: &[SelectItem], shown: &[Shown]) -> (Vec<Col>, bool) {
+    let (mut names, mut all) = (vec![], true);
     for item in items {
-        match item {
-            SelectItem::UnnamedExpr(e) => names.push(column(e, shown)),
-            SelectItem::ExprWithAlias { expr, alias } => names.push((ident(alias), column(expr, shown).1)),
-            SelectItem::Wildcard(o) => names.extend(Options::of(o)?.left(columns(shown)?)),
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) => names.extend(Options::of(o)?.left(named(n, shown)?.cols.clone()?)),
-            _ => return None,
-        }
+        let (o, (cols, known)) = match item {
+            SelectItem::UnnamedExpr(e) => (None, (vec![column(e, shown)], true)),
+            SelectItem::ExprWithAlias { expr, alias } => (None, (vec![(ident(alias), column(expr, shown).1)], true)),
+            SelectItem::Wildcard(o) => (Some(o), listed(shown)),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) => (Some(o), named(n, shown).and_then(|r| r.cols.clone()).map_or((vec![], false), |cols| (cols, true))),
+            _ => (None, (vec![], false)),
+        };
+        let left = match o {
+            Some(o) => Options::of(o).map(|o| o.left(cols)),
+            None => Some(cols),
+        };
+        all &= known && left.is_some();
+        names.extend(left.unwrap_or_default());
     }
-    Some(names)
+    (names, all)
+}
+
+/// The relation's column an item of a SELECT list gives under its own name `name`: `t.name`, or the one of a `t.*`.
+fn own_item(items: &[SelectItem], shown: &[Shown], name: &str) -> Option<Expr> {
+    items.iter().find_map(|item| match item {
+        SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(parts)) => (ident(parts.last()?) == name).then(|| e.clone()),
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) => {
+            let (r, o) = (named(n, shown)?, Options::of(o)?);
+            let has = o.replaces(name).is_none() && o.left(r.cols.clone()?).iter().any(|(c, _)| c == name);
+            has.then(|| r.column(name))
+        }
+        _ => None,
+    })
 }
 
 /// What is written after a `*`: the columns it leaves out (EXCLUDE, EXCEPT), and those it gives as something else (REPLACE).
@@ -508,26 +537,22 @@ impl Rewrite<'_> {
     }
 
     /// Rewrites a query, and gives its columns (`names`).
-    fn query(&mut self, q: &mut Query) -> Option<Vec<Col>> {
+    fn query(&mut self, q: &mut Query) -> Option<Vec<Col>> { self.query_of(q, None) }
+
+    /// `query`; `itself`: the name a recursive CTE's own query reads it by.
+    fn query_of(&mut self, q: &mut Query, itself: Option<&TableAlias>) -> Option<Vec<Col>> {
         let (outside, made) = (self.ctes.len(), self.made);
         if let Some(with) = &mut q.with {
             for Cte { alias, query, .. } in &mut with.cte_tables {
-                let (at, name) = (self.ctes.len(), ident(&alias.name));
-                if with.recursive {
-                    // (its own query reads it, by its first term's columns)
-                    let first = if let SetExpr::SetOperation { left, .. } = &*query.body { self.body(&mut left.clone(), &mut []) } else { None };
-                    self.ctes.push((name.clone(), renamed(first, alias)));
-                }
-                let cols = self.query(query);
-                self.ctes.truncate(at);
-                self.ctes.push((name, renamed(cols, alias)));
+                let cols = self.query_of(query, with.recursive.then_some(&*alias));
+                self.ctes.push((ident(&alias.name), renamed(cols, alias)));
             }
         }
         let order: &mut [OrderByExpr] = match &mut q.order_by {
             Some(OrderBy { kind: OrderByKind::Expressions(terms), .. }) => terms.as_mut_slice(),
             _ => &mut [],
         };
-        let cols = self.body(&mut q.body, order);
+        let cols = self.body(&mut q.body, order, itself);
         if let Some(limit) = &mut q.limit_clause {
             self.reads(limit);
         }
@@ -536,7 +561,7 @@ impl Rewrite<'_> {
         cols
     }
 
-    fn body(&mut self, body: &mut SetExpr, order: &mut [OrderByExpr]) -> Option<Vec<Col>> {
+    fn body(&mut self, body: &mut SetExpr, order: &mut [OrderByExpr], itself: Option<&TableAlias>) -> Option<Vec<Col>> {
         if let SetExpr::Select(s) = body {
             return self.select(s, order);
         }
@@ -545,10 +570,13 @@ impl Rewrite<'_> {
         order.iter_mut().for_each(|o| self.reads(o));
         self.scopes.pop();
         match body {
-            SetExpr::Query(q) => self.query(q),
+            SetExpr::Query(q) => self.query_of(q, itself),
             SetExpr::SetOperation { left, right, .. } => {
-                let cols = self.body(left, &mut []);
-                self.body(right, &mut []);
+                let cols = self.body(left, &mut [], None);
+                if let Some(alias) = itself {
+                    self.ctes.push((ident(&alias.name), renamed(cols.clone(), alias))); // (the terms after its first read it, by that one's columns)
+                }
+                self.body(right, &mut [], None);
                 cols
             }
             SetExpr::Values(v) => {
@@ -577,19 +605,17 @@ impl Rewrite<'_> {
         if !s.lateral_views.is_empty() {
             shown.push(untold()); // (Hive's LATERAL VIEW adds columns of its own)
         }
-        let names = names(&s.projection, &shown);
+        let (names, all) = names(&s.projection, &shown);
         let shared = shown.iter().any(|s| matches!(s, Shown::Shared(..)));
-        // (Postgres reads a bare name in ORDER BY as the answer's column first, and as the FROM's inside an expression; the
-        // terms of a DISTINCT ON are the ON's own, so there only an AS makes it another column)
-        let on = matches!(s.distinct, Some(Distinct::On(_)));
         let aliased: Vec<String> = s.projection.iter().filter_map(|i| if let SelectItem::ExprWithAlias { alias, .. } = i { Some(ident(alias)) } else { None }).collect();
-        let answers = |k: &String| if on { aliased.contains(k) } else { names.as_ref().is_none_or(|n| n.iter().any(|(n, _)| n == k)) };
+        let mut distinct = s.distinct.take();
+        let on = matches!(distinct, Some(Distinct::On(_)));
         let mut items = std::mem::take(&mut s.projection);
         if shared {
             items = items.into_iter().flat_map(|item| {
                 let SelectItem::Wildcard(o) = &item else { return vec![item] };
-                self.wrote.wanting |= columns(&shown).is_none() && *o != WildcardAdditionalOptions::default();
                 let written = star(o, &shown);
+                self.wrote.wanting |= columns(&shown).is_none() && (written.is_none() || *o != WildcardAdditionalOptions::default());
                 self.wrote.changed |= written.is_some();
                 written.unwrap_or_else(|| vec![item])
             }).collect();
@@ -610,33 +636,55 @@ impl Rewrite<'_> {
             }
         }
         self.reads(s);
-        for o in order {
-            if !matches!(&o.expr, Expr::Identifier(i) if answers(&ident(i))) {
-                self.reads(o);
+        let keys = if let Some(Distinct::On(keys)) = &mut distinct { keys.as_mut_slice() } else { &mut [] };
+        for key in keys.iter_mut().chain(order.iter_mut().map(|o| &mut o.expr)) {
+            // (Postgres reads a bare name here as the answer's column first, and as the FROM's inside an expression. So does the
+            // planner, but for a DISTINCT ON's `k` where the list has `l.k`: there it is written as the list has it)
+            if let Some(k) = bare(key) {
+                let answers = names.iter().any(|(n, _)| *n == k);
+                if aliased.contains(&k) || answers && !on {
+                    continue;
+                }
+                if let Some(own) = self.scopes.last().filter(|_| on && shared).and_then(|shown| own_item(&items, shown, &k)) {
+                    *key = own;
+                    self.wrote.changed = true;
+                    continue;
+                }
+                self.wrote.wanting |= !answers && !all && self.read(&k).is_some(); // (a `t.*` whose columns aren't known may have it)
             }
+            self.reads(key);
         }
         let shown = self.scopes.pop().unwrap_or_default();
         if shared {
             self.wrote.wanting |= spread(&mut items, &shown, &aliased);
         }
-        (s.projection, s.from) = (items, from);
+        (s.projection, s.from, s.distinct) = (items, from, distinct);
         if shared {
             crate::friendly::distinct_aliases(s);
         }
-        names
+        all.then_some(names)
     }
 
-    /// Names each subquery of a FROM that has no name (Postgres 16 takes one), so that a column of it can be written.
+    /// Names each subquery and function of a FROM that has no name, so that a column of it can be written: a subquery (Postgres
+    /// 16 takes one with none) by a name of its own, a function by the function's, as Postgres does.
     fn name(&mut self, t: &mut TableWithJoins) {
         for f in std::iter::once(&mut t.relation).chain(t.joins.iter_mut().map(|j| &mut j.relation)) {
-            match f {
-                TableFactor::Derived { alias: alias @ None, .. } => {
-                    self.named += 1;
-                    *alias = Some(TableAlias { explicit: true, name: Ident::new(format!("__pondra_from_{}", self.named)), columns: vec![], at: None });
-                    self.wrote.changed = true;
+            let (alias, name) = match f {
+                TableFactor::Derived { alias, .. } => {
+                    self.named += usize::from(alias.is_none());
+                    (alias, format!("__pondra_from_{}", self.named))
                 }
-                TableFactor::NestedJoin { table_with_joins, alias: None } => self.name(table_with_joins),
-                _ => {}
+                TableFactor::UNNEST { alias, .. } => (alias, "unnest".to_string()),
+                TableFactor::Function { name, alias, .. } | TableFactor::Table { name, alias, args: Some(_), .. } => (alias, name.0.last().and_then(|p| p.as_ident()).map(ident).unwrap_or_default()),
+                TableFactor::NestedJoin { table_with_joins, alias: None } => {
+                    self.name(table_with_joins);
+                    continue;
+                }
+                _ => continue,
+            };
+            if alias.is_none() && !name.is_empty() {
+                *alias = Some(TableAlias { explicit: true, name: ident_for(&name), columns: vec![], at: None });
+                self.wrote.changed = true;
             }
         }
     }
@@ -757,8 +805,16 @@ impl Rewrite<'_> {
     /// What two sides show once joined: the columns the join shares, in its order, then the left's others and the right's.
     fn join(&mut self, mut left: Vec<Shown>, mut right: Vec<Shown>, op: &mut JoinOperator) -> Vec<Shown> {
         let apart = [&left[..], &right[..]].concat();
-        let (whose, inner) = (whose(op), matches!(op, JoinOperator::Join(_) | JoinOperator::Inner(_)));
-        let Some(on) = constraint(op) else { return [apart, vec![untold()]].concat() };
+        let whose = whose(op);
+        if let JoinOperator::AsOf { constraint, .. } = op {
+            // (one by names makes its own one column of two: `asof.rs`)
+            let more = if matches!(constraint, JoinConstraint::Using(_) | JoinConstraint::Natural) { vec![untold()] } else { vec![] };
+            self.scopes.push(apart.clone());
+            self.reads(op);
+            self.scopes.pop();
+            return [apart, more].concat();
+        }
+        let Some(on) = constraint_mut(op) else { return [apart, vec![untold()]].concat() };
         let natural = *on == JoinConstraint::Natural;
         let keys: Option<Vec<String>> = match on {
             JoinConstraint::On(e) => {
@@ -790,13 +846,17 @@ impl Rewrite<'_> {
             let (Some(l), Some(r)) = (self.take(&mut left, &k, "left"), self.take(&mut right, &k, "right")) else { return [apart, vec![untold()]].concat() };
             taken.push((k, l, r));
         }
-        // (a key a join before shares isn't one column of a side, so the join is by its value: USING names a side's own; and
-        // a NATURAL one of no name in common joins every row, where DataFusion's is a cross join whichever side keeps its rows)
-        if taken.iter().any(|(_, l, r)| l.shared || r.shared) || natural && taken.is_empty() && !inner {
+        // (a key a join before shares isn't one column of a side, so the join is by its value: USING names a side's own. And a
+        // NATURAL one names its keys, or none: the planner's is by the system columns too, `_row_id` among them, once a query
+        // names one, and a cross join where there is no key, whichever side keeps its rows)
+        let by_value = taken.iter().any(|(_, l, r)| l.shared || r.shared);
+        if by_value || natural && taken.is_empty() {
             let equal = taken.iter().map(|(_, l, r)| binary(value(&l.of), BinaryOperator::Eq, value(&r.of)));
             *on = JoinConstraint::On(equal.reduce(|a, b| binary(a, BinaryOperator::And, b)).unwrap_or_else(|| Expr::value(ast::Value::Boolean(true))));
-            self.wrote.changed = true;
+        } else if natural {
+            *on = JoinConstraint::Using(taken.iter().map(|(k, ..)| ObjectName::from(vec![ident_for(k)])).collect());
         }
+        self.wrote.changed |= by_value || natural;
         if let Some(alone) = alone {
             return alone;
         }
@@ -807,7 +867,7 @@ impl Rewrite<'_> {
                 _ => common(&l, &r),
             };
             // (two types' common one has no name here; it is neither's, for a join after)
-            let typed = if l.typed == r.typed || l.typed.is_empty() || r.typed.is_empty() { l.typed } else { format!("{} and {}", l.typed, r.typed) };
+            let typed = if alike(&l.typed, &r.typed) || l.typed.is_empty() || r.typed.is_empty() { l.typed } else { format!("{} and {}", l.typed, r.typed) };
             Shown::Shared((k, typed), of)
         });
         shared.chain(left).chain(right).collect()
@@ -870,7 +930,8 @@ mod tests {
 
     /// The catalog's relations; `f` and `g(1)`, a file and a function's rows, answered nothing yet.
     fn told() -> Told {
-        let tables = [("l", "a k:integer x"), ("r", "b k:integer y"), ("c", "k:integer z m"), ("d", "m w"), ("s.t", "k v"), ("big", "k:bigint w"), ("txt", "k:text t"), ("n1", "p"), ("n2", "q")];
+        let tables = [("l", "a k:integer x"), ("r", "b k:integer y"), ("c", "k:integer z m"), ("d", "m w"), ("s.t", "k v"), ("s2.t", "k w"), ("big", "k:bigint w"), ("txt", "k:text t"), ("n1", "p"), ("n2", "q"),
+            ("num", "k:numeric(10,2)"), ("wide", "k:numeric(12,4)")];
         Told { tables: tables.into_iter().map(|(n, of)| (n.to_string(), cols(of))).collect(), asked: HashMap::new() }
     }
 
@@ -909,7 +970,7 @@ mod tests {
             ("SELECT 1 FROM l FULL JOIN r USING (k) JOIN d ON k = m", "SELECT 1 FROM l FULL JOIN r USING(k) JOIN d ON COALESCE(l.k, r.k) = m"),
             // (`*`: the shared column first, once)
             ("SELECT * FROM l JOIN r USING (k)", "SELECT l.k, l.* EXCLUDE (k), r.* EXCLUDE (k) FROM l JOIN r USING(k)"),
-            ("SELECT * FROM l NATURAL FULL JOIN r", "SELECT COALESCE(l.k, r.k) AS k, l.* EXCLUDE (k), r.* EXCLUDE (k) FROM l NATURAL FULL JOIN r"),
+            ("SELECT * FROM l NATURAL FULL JOIN r", "SELECT COALESCE(l.k, r.k) AS k, l.* EXCLUDE (k), r.* EXCLUDE (k) FROM l FULL JOIN r USING(k)"),
             ("SELECT * EXCLUDE (k, a) REPLACE (b + k AS b) FROM l RIGHT JOIN r USING (k)", "SELECT l.* EXCLUDE (k, a), r.* EXCLUDE (k) REPLACE (b + r.k AS b) FROM l RIGHT JOIN r USING(k)"),
             ("SELECT * FROM l JOIN (SELECT k, b AS v FROM r) USING (k)", "SELECT l.k, l.* EXCLUDE (k), __pondra_from_1.* EXCLUDE (k) FROM l JOIN (SELECT k, b AS v FROM r) AS __pondra_from_1 USING(k)"),
             ("SELECT j.k, * FROM (l FULL JOIN r USING (k)) AS j", "SELECT j.k, * FROM (SELECT COALESCE(l.k, r.k) AS k, l.* EXCLUDE (k), r.* EXCLUDE (k) FROM l FULL JOIN r USING(k)) AS j"),
@@ -921,19 +982,38 @@ mod tests {
             // (ORDER BY reads the answer's column first, and the FROM's inside an expression or by a DISTINCT ON)
             ("SELECT b AS k FROM l RIGHT JOIN r USING (k) ORDER BY k, k + 1", "SELECT b AS k FROM l RIGHT JOIN r USING(k) ORDER BY k, r.k + 1"),
             ("SELECT DISTINCT ON (k) k, b FROM l RIGHT JOIN r USING (k) ORDER BY k, b DESC", "SELECT DISTINCT ON (r.k) r.k, b FROM l RIGHT JOIN r USING(k) ORDER BY r.k, b DESC"),
+            // (whose `k` is the list's own first too: `l.k`, one of `l.*`'s, an AS's, which the planner reads so)
+            ("SELECT DISTINCT ON (k) l.k, b FROM l RIGHT JOIN r USING (k) ORDER BY k, b", "SELECT DISTINCT ON (l.k) l.k, b FROM l RIGHT JOIN r USING(k) ORDER BY l.k, b"),
+            ("SELECT DISTINCT ON (k) l.* FROM l RIGHT JOIN r USING (k)", "SELECT DISTINCT ON (l.k) l.* FROM l RIGHT JOIN r USING(k)"),
+            ("SELECT DISTINCT ON (k) b AS k, l.k AS n FROM l RIGHT JOIN r USING (k) ORDER BY k", "SELECT DISTINCT ON (k) b AS k, l.k AS n FROM l RIGHT JOIN r USING(k) ORDER BY k"),
+            ("SELECT DISTINCT ON (k) l.k AS n FROM l RIGHT JOIN r USING (k) ORDER BY k", "SELECT DISTINCT ON (r.k) l.k AS n FROM l RIGHT JOIN r USING(k) ORDER BY r.k"),
             ("SELECT k FROM l FULL JOIN r USING (k) UNION SELECT k FROM c ORDER BY k", "SELECT COALESCE(l.k, r.k) AS k FROM l FULL JOIN r USING(k) UNION SELECT k FROM c ORDER BY k"),
             // (a subquery reads the FROM around it where its own hasn't the name)
             ("SELECT b FROM l RIGHT JOIN r USING (k) WHERE EXISTS (SELECT 1 FROM d WHERE m = k) AND b > (SELECT max(m) FROM c WHERE k = 1)", "SELECT b FROM l RIGHT JOIN r USING(k) WHERE EXISTS (SELECT 1 FROM d WHERE m = r.k) AND b > (SELECT max(m) FROM c WHERE k = 1)"),
             ("SELECT v FROM l RIGHT JOIN r USING (k), LATERAL (SELECT k * 2 AS v) q", "SELECT v FROM l RIGHT JOIN r USING(k), LATERAL (SELECT r.k * 2 AS v) q"),
             ("WITH q AS (SELECT k, a FROM l), l AS (SELECT k AS n FROM r) SELECT k, n FROM q RIGHT JOIN c USING (k), l", "WITH q AS (SELECT k, a FROM l), l AS (SELECT k AS n FROM r) SELECT c.k, n FROM q RIGHT JOIN c USING(k), l"),
             // (a recursive query's own rows have its first term's columns)
-            ("WITH RECURSIVE t AS (SELECT 1 AS k UNION ALL SELECT k + 1 FROM l NATURAL RIGHT JOIN t WHERE k < 5) SELECT k FROM t", "WITH RECURSIVE t AS (SELECT 1 AS k UNION ALL SELECT t.k + 1 FROM l NATURAL RIGHT JOIN t WHERE t.k < 5) SELECT k FROM t"),
+            ("WITH RECURSIVE t AS (SELECT 1 AS k UNION ALL SELECT k + 1 FROM l NATURAL RIGHT JOIN t WHERE k < 5) SELECT k FROM t", "WITH RECURSIVE t AS (SELECT 1 AS k UNION ALL SELECT t.k + 1 FROM l RIGHT JOIN t USING(k) WHERE t.k < 5) SELECT k FROM t"),
+            ("WITH RECURSIVE t(k) AS (SELECT 1 UNION ALL (SELECT k + 1 FROM l NATURAL RIGHT JOIN t WHERE k < 5)) SELECT k FROM t", "WITH RECURSIVE t (k) AS (SELECT 1 UNION ALL (SELECT t.k + 1 FROM l RIGHT JOIN t USING(k) WHERE t.k < 5)) SELECT k FROM t"),
             ("INSERT INTO d SELECT k, b FROM l RIGHT JOIN r USING (k)", "INSERT INTO d SELECT r.k, b FROM l RIGHT JOIN r USING(k)"),
             // (a relation whose columns aren't known here has the key it is joined by)
             ("SELECT * FROM l RIGHT JOIN f USING (k) WHERE k = 1", "SELECT f.k, l.* EXCLUDE (k), f.* EXCLUDE (k) FROM l RIGHT JOIN f USING(k) WHERE f.k = 1"),
-            // (a NATURAL join of no name in common keeps the rows its side keeps; an inner one is every pair already)
+            // (a NATURAL join names its keys, or none: the planner's is by `_row_id` too once a query names it)
+            ("SELECT l._row_id, a FROM l NATURAL JOIN r", "SELECT l._row_id, a FROM l JOIN r USING(k)"),
+            ("SELECT a FROM l NATURAL JOIN r NATURAL LEFT JOIN c", "SELECT a FROM l JOIN r USING(k) LEFT JOIN c ON l.k = c.k"),
             ("SELECT p FROM n1 NATURAL LEFT JOIN n2", "SELECT p FROM n1 LEFT JOIN n2 ON true"),
-            ("SELECT p FROM n1 NATURAL JOIN n2", "SELECT p FROM n1 NATURAL JOIN n2"),
+            ("SELECT p FROM n1 NATURAL JOIN n2", "SELECT p FROM n1 JOIN n2 ON true"),
+            // (two tables of one name in two schemas: `s2.t` is the one it says)
+            ("SELECT s2.t.*, k FROM s.t FULL JOIN s2.t USING (k)", "SELECT s2.t.k, s2.t.w, COALESCE(s.t.k, s2.t.k) AS \"k_1\" FROM s.t FULL JOIN s2.t USING(k)"),
+            ("SELECT * FROM l FULL JOIN s.t USING (k), s2.t", "SELECT COALESCE(l.k, s.t.k) AS k, l.* EXCLUDE (k), s.t.* EXCLUDE (k), s2.t.k AS \"k_1\", s2.t.w FROM l FULL JOIN s.t USING(k), s2.t"),
+            ("SELECT * FROM (SELECT s2.t.* FROM s.t JOIN s2.t USING (k)) AS q JOIN d USING (w)", "SELECT q.w, q.* EXCLUDE (w), d.* EXCLUDE (w) FROM (SELECT s2.t.* FROM s.t JOIN s2.t USING(k)) AS q JOIN d USING(w)"),
+            // (two NUMERICs are one type, whatever their digits)
+            ("SELECT k FROM num LEFT JOIN wide USING (k)", "SELECT num.k FROM num LEFT JOIN wide USING(k)"),
+            // (a function with no name goes by its own, as in Postgres, so `*` is written out beside it)
+            ("SELECT * FROM l RIGHT JOIN r USING (k), unnest(ARRAY[1])", "SELECT r.k, l.* EXCLUDE (k), r.* EXCLUDE (k), unnest.* FROM l RIGHT JOIN r USING(k), UNNEST(ARRAY[1]) AS unnest"),
+            ("SELECT * FROM l RIGHT JOIN r USING (k), LATERAL g(b)", "SELECT r.k, l.* EXCLUDE (k), r.* EXCLUDE (k), g.* FROM l RIGHT JOIN r USING(k), LATERAL g(b) AS g"),
+            // (an as-of join shows both its sides, and reads the one column of the join before it)
+            ("SELECT * FROM l RIGHT JOIN r USING (k) ASOF JOIN d MATCH_CONDITION (b >= w) ON k = m", "SELECT r.k, l.* EXCLUDE (k), r.* EXCLUDE (k), d.* FROM l RIGHT JOIN r USING(k) ASOF JOIN d MATCH_CONDITION (b >= w) ON r.k = m"),
             // (left as they are: two relations have the name; a join that shows one side alone)
             ("SELECT k FROM l JOIN r USING (k), c", "SELECT k FROM l JOIN r USING(k), c"),
             ("SELECT k FROM l LEFT SEMI JOIN r USING (k)", "SELECT k FROM l LEFT SEMI JOIN r USING(k)"),
@@ -947,22 +1027,56 @@ mod tests {
         assert!(!looks(&crate::pg_trace::one("SELECT k FROM l JOIN r ON l.k = r.k, (SELECT 1) q").unwrap()));
     }
 
+    /// It is read the same however deep it stands: under CTE layers, in subqueries on either side of a join, in the query a
+    /// COPY writes and in a MERGE's source.
+    #[test]
+    fn a_shared_name_is_read_alike_however_deep_it_stands() {
+        let (from, read) = ("SELECT k, b FROM l RIGHT JOIN r USING (k) WHERE k > 1", "SELECT r.k, b FROM l RIGHT JOIN r USING(k) WHERE r.k > 1");
+        for around in [
+            "WITH a AS ({}), e AS (SELECT * FROM a) SELECT k FROM (SELECT * FROM (SELECT * FROM e) AS f) AS g",
+            "SELECT 1 FROM c LEFT JOIN (SELECT * FROM ({}) AS e) AS f ON f.k = c.k",
+            "SELECT 1 FROM ({}) AS e JOIN c ON e.k = c.k WHERE EXISTS (SELECT 1 FROM ({}) AS f WHERE f.k = c.k)",
+            "SELECT (SELECT max(b) FROM ({}) AS e) UNION ALL (SELECT b FROM ({}) AS e LIMIT 1)",
+            "COPY (WITH a AS ({}) SELECT * FROM a) TO 'out.csv'",
+            "MERGE INTO c USING (SELECT * FROM ({}) AS e) AS s ON c.k = s.k WHEN MATCHED THEN UPDATE SET m = s.b",
+        ] {
+            let (out, wrote) = written(&around.replace("{}", from), &told());
+            assert_eq!(out.to_string(), crate::pg_trace::one(&around.replace("{}", read)).unwrap().to_string(), "{around}");
+            assert!(!wrote.wanting && wrote.refused.is_none(), "{around}");
+        }
+    }
+
+    /// Recursive queries nested in each other's first terms (as deep as the parser takes) are each rewritten once: a term
+    /// rewritten apart to learn its columns would double the work of every one in it.
+    #[test]
+    fn nested_recursive_queries_are_each_rewritten_once() {
+        let query = |k: &str, from: &str| (0..14).fold(format!("SELECT {k} FROM {from}"), |q, i| {
+            format!("WITH RECURSIVE t{i} AS (SELECT k FROM ({q}) AS q UNION ALL SELECT k + 1 FROM t{i} WHERE k < 5) SELECT k FROM t{i}")
+        });
+        let (out, wrote) = written(&query("k", "l RIGHT JOIN r USING (k)"), &told());
+        assert_eq!(out.to_string(), query("r.k", "l RIGHT JOIN r USING(k)"));
+        assert_eq!(wrote.relations.len(), 2, "the innermost join's tables, met once each");
+    }
+
     /// A relation the catalog hasn't is asked for its columns only where a name can't be read without them.
     #[test]
     fn a_files_columns_are_asked_for_only_where_a_name_needs_them() {
         for (sql, lacks, want) in [
-            ("SELECT * FROM l NATURAL RIGHT JOIN g(1)", "g(1)", "SELECT \"g\".k, l.* EXCLUDE (k), \"g\".* EXCLUDE (k) FROM l NATURAL RIGHT JOIN g(1)"),
+            ("SELECT * FROM l NATURAL RIGHT JOIN g(1)", "g(1) AS g", "SELECT g.k, l.* EXCLUDE (k), g.* EXCLUDE (k) FROM l RIGHT JOIN g(1) AS g USING(k)"),
             ("SELECT k FROM f AS e JOIN g(1) AS q ON true RIGHT JOIN l USING (k)", "f AS e; g(1) AS q", "SELECT l.k FROM f AS e JOIN g(1) AS q ON true RIGHT JOIN l USING(k)"),
             ("SELECT * EXCLUDE (p) FROM l RIGHT JOIN f AS e USING (k)", "f AS e", "SELECT e.k, l.* EXCLUDE (k), e.* EXCLUDE (k, p) FROM l RIGHT JOIN f AS e USING(k)"),
             ("SELECT * FROM l FULL JOIN r USING (k), f AS e", "f AS e", "SELECT COALESCE(l.k, r.k) AS k, l.* EXCLUDE (k), r.* EXCLUDE (k), e.k AS \"k_1\", e.p FROM l FULL JOIN r USING(k), f AS e"),
             ("SELECT (SELECT max(q) FROM g(1) WHERE k = q) FROM l RIGHT JOIN r USING (k)", "g(1)", "SELECT (SELECT max(q) FROM g(1) WHERE r.k = q) FROM l RIGHT JOIN r USING(k)"),
+            // (ORDER BY's `k` may be one of an `e.*`'s: where it isn't, it is the join's)
+            ("SELECT e.*, b FROM l RIGHT JOIN r USING (k), g(1) AS q, f AS e ORDER BY k LIMIT 2", "g(1) AS q; f AS e", "SELECT e.*, b FROM l RIGHT JOIN r USING(k), g(1) AS q, f AS e ORDER BY k LIMIT 2"),
+            ("SELECT q.*, b FROM l RIGHT JOIN r USING (k), g(1) AS q ORDER BY k LIMIT 2", "g(1) AS q", "SELECT q.*, b FROM l RIGHT JOIN r USING(k), g(1) AS q ORDER BY r.k LIMIT 2"),
         ] {
             let mut told = told();
             let (_, wrote) = written(sql, &told);
             assert!(wrote.wanting, "{sql}: asks");
             let unknown: Vec<_> = wrote.relations.into_iter().filter(|(name, _)| !told.tables.contains_key(name)).map(|(_, text)| text).collect();
             assert_eq!(unknown.join("; "), lacks);
-            for (text, table, of) in [("g(1)", "g", if sql.contains("max(q)") { "q" } else { "k q" }), ("f AS e", "e", "k p"), ("g(1) AS q", "q", "q")] {
+            for (text, table, of) in [("g(1)", "g", "q"), ("g(1) AS g", "g", "k q"), ("f AS e", "e", "k p"), ("g(1) AS q", "q", "q")] {
                 told.asked.insert(text.to_string(), (Some(table.to_string()), cols(of)));
             }
             let (out, wrote) = written(sql, &told);
