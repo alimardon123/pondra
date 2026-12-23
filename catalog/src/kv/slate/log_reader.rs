@@ -86,7 +86,12 @@ async fn begin(store: &Store, cache_dir: Option<PathBuf>) -> Result<Option<At>, 
     if let Some((_, _, all, log)) = from_snapshot {
         return Ok(Some(At { all: Snapshot::new(copied(all)), last: log.last, tag: log.tag, listed }));
     }
-    let Some((all, mark)) = slate::folded(store, cache_dir).await? else { return Ok(None) };
+    // (in a task of its own: a look may be cut short, and SlateDB's reader dropped midway through its open polls for ever)
+    let whole = {
+        let store = store.clone();
+        crate::spawns::untracked(async move { slate::folded(&store, cache_dir).await })
+    };
+    let Some((all, mark)) = whole.await.map_err(|e| Error::new(false, e))?? else { return Ok(None) };
     let Some(log) = slate::log_after(store.clone(), slate::log_files(store, None).await?, mark, false).await? else { return Ok(None) };
     let mut all = Snapshot::new(copied(all));
     all.lay(log.changes);
@@ -96,8 +101,12 @@ async fn begin(store: &Store, cache_dir: Option<PathBuf>) -> Result<Option<At>, 
 /// The values copied, each its own: a value that is a slice of a whole log file, or of a snapshot's body, would keep all of it.
 fn copied(all: BTreeMap<Vec<u8>, Bytes>) -> BTreeMap<Vec<u8>, Bytes> { all.into_iter().map(|(k, v)| (k, Bytes::copy_from_slice(&v))).collect() }
 
-/// Two files' ETags are the same, or one of them is not known.
-fn same_tag(a: &Option<String>, b: &Option<String>) -> bool { a.is_none() || b.is_none() || a == b }
+/// Two files' ETags are the same, or one of them is not known. (A listing and a GET may write one ETag in two ways: Azure's
+/// listing has it without the quotes, and a GET through a proxy that packs its answer calls it weak.)
+fn same_tag(a: &Option<String>, b: &Option<String>) -> bool {
+    let bare = |t: &str| t.trim_start_matches("W/").trim_matches('"').to_string();
+    a.as_deref().zip(b.as_deref()).is_none_or(|(a, b)| bare(a) == bare(b))
+}
 
 /// Waits before a state is read again (`Pause`): `FIRST_WAIT`, then twice as long each time, up to `LONGEST_WAIT`. The log says
 /// why, once, as the first wait begins.
@@ -212,6 +221,9 @@ impl LogReader {
     /// last of them, and `listed` to `now` when given. False where they can't be laid (a merge: the state is read again). The
     /// changes are read before the lock is taken, and the batch is laid under one write lock, so a read sees all of it or none.
     async fn apply(&self, files: Vec<(u64, Bytes, Option<String>)>, now: Option<Began>) -> Result<bool, Error> {
+        if files.is_empty() && now.is_none() {
+            return Ok(true);
+        }
         let pairs: Vec<(u64, Bytes)> = files.iter().map(|(id, bytes, _)| (*id, bytes.clone())).collect();
         let Some(changes) = slate::changes_in(&pairs).await? else { return Ok(false) };
         let mut at = self.at.write().unwrap();

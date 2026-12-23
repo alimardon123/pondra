@@ -2076,24 +2076,24 @@ async fn a_reader_node_opens_a_lake_nobody_leads_in_few_requests() {
     }
 }
 
-/// A lake a node has attached (`ATTACH`) reads another program's INSERT at the very next statement, and asks the bucket at most
-/// 5 a second while it is idle (ADR-106).
+/// A node with another lake attached, which nobody leads, asks that lake's bucket at most 5 times a second while it is idle, and reads
+/// what another program writes there within 2 s (ADR-106).
 #[tokio::test(start_paused = true)]
 async fn an_attached_lake_asks_little_while_idle() {
     for seed in seeds() {
-        let c = Cluster::new(seed, 2);
-        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
-        c.guest(0, "INSERT INTO t VALUES (1)", "one").await.unwrap();
-        c.start(1).await.unwrap();
-        c.sql(1, &format!("ATTACH '{}' AS other", c.dir(0))).await.unwrap();
-        assert_eq!(count(&c, 1, "other.t").await, Some(1), "seed {seed}\n{}", c.met());
-        c.faults(1).far(TRIP); // (each call listed: `Faults::trips`)
+        let (c, other) = (Cluster::new(seed, 1), Cluster::new(seed + 1_000, 1));
+        other.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        other.guest(0, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.start(0).await.unwrap();
+        c.sql(0, &format!("ATTACH '{}' AS other", other.dir(0))).await.unwrap();
+        assert_eq!(count(&c, 0, "other.t").await, Some(1), "seed {seed}\n{}", c.met());
+        other.faults(0).far(TRIP); // (each call listed: `Faults::trips`)
         let began = crate::clock::now();
         tokio::time::sleep(Duration::from_secs(20)).await;
-        let idle = c.faults(1).trips(began);
-        assert!(idle.len() <= 100, "seed {seed}: {} requests in 20 s idle\n{}", idle.len(), idle.join("\n"));
-        c.guest(0, "INSERT INTO t VALUES (2)", "two").await.unwrap();
-        assert_eq!(count(&c, 1, "other.t").await, Some(2), "seed {seed}: the very next statement\n{}", c.met());
+        let idle = other.faults(0).trips(began);
+        assert!((20..=100).contains(&idle.len()), "seed {seed}: {} requests in 20 s idle\n{}", idle.len(), idle.join("\n"));
+        other.guest(0, "INSERT INTO t VALUES (2)", "two").await.unwrap();
+        c.until("the attached lake's new row", Duration::from_secs(2), || async { count(&c, 0, "other.t").await == Some(2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     }
 }
 
