@@ -447,3 +447,22 @@ query II
 SELECT id, "My Col" FROM named
 ----
 1 2
+
+# A CHAR(n) column takes a length as a VARCHAR(n) does: ALTER COLUMN TYPE CHAR(n) of a TEXT column is refused, and a length only grows
+statement ok
+CREATE TABLE ct (c TEXT, d CHAR(3))
+
+statement error 42804
+ALTER TABLE ct ALTER COLUMN c TYPE CHAR(4)
+
+statement ok
+ALTER TABLE ct ALTER COLUMN d TYPE CHAR(5)
+
+statement error 42804
+ALTER TABLE ct ALTER COLUMN d TYPE CHAR(2)
+
+statement error 22001
+INSERT INTO ct (c, d) VALUES ('x', 'abcdef')
+
+statement ok
+INSERT INTO ct (c, d) VALUES ('x', 'abcde')

@@ -3742,7 +3742,8 @@ fn settle(q: &mut ast::Query) -> Option<ast::Expr> {
     if let ast::SetExpr::Select(sel) = q.body.as_mut() {
         if let (1, Some(ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. })) = (sel.projection.len(), sel.projection.first_mut()) {
             if !aggregated(item) {
-                *item = expr(&format!("max({})", crate::text::print(&*item)))?;
+                // (quoted: the engine's own total over the outer rows, not the user's `max`, which `outer_totals` refuses)
+                *item = expr(&format!("\"max\"({})", crate::text::print(&*item)))?;
             }
         }
     }
@@ -3817,7 +3818,8 @@ fn aggregated(e: &ast::Expr) -> bool {
     let mut found = false;
     let _ = crate::walk::visit_expressions(e, |x| {
         if let ast::Expr::Function(f) = x {
-            found |= AGGREGATES.contains(&f.name.to_string().to_lowercase().trim_start_matches("pg_catalog.")) && f.over.is_none();
+            // (the name's quotes left out: the engine's own aggregates are written quoted)
+            found |= AGGREGATES.contains(&f.name.to_string().to_lowercase().replace('"', "").trim_start_matches("pg_catalog.")) && f.over.is_none();
         }
         ControlFlow::<()>::Continue(())
     });
@@ -4169,7 +4171,7 @@ impl VisitorMut for Rewriter<'_> {
                 let ast::FunctionArguments::Subquery(q) = &f.args else { unreachable!() };
                 match q.body.as_ref() {
                     ast::SetExpr::Select(select) if reads_nothing(select) => expr("CAST(make_array() AS VARCHAR[])"),
-                    _ => crate::array_query::of_query(q, &crate::measure_views::is_aggregate).ok(),
+                    _ => crate::array_query::of_query(q, &crate::pg_functions::apart).ok(),
                 }
             }
             // (`current_role`, which sqlparser reads as a name, not a call: who signed in, as `current_user` is)
@@ -4249,7 +4251,7 @@ impl VisitorMut for Rewriter<'_> {
                     if sel.projection.len() == 1 && !grouped && q.limit_clause.is_none() {
                         if let ast::SelectItem::UnnamedExpr(item) | ast::SelectItem::ExprWithAlias { expr: item, .. } = &mut sel.projection[0] {
                             if !aggregated(item) {
-                                if let Some(m) = expr(&format!("max({})", crate::text::print(&*item))) {
+                                if let Some(m) = expr(&format!("\"max\"({})", crate::text::print(&*item))) {
                                     *item = m;
                                 }
                             }
@@ -4370,8 +4372,8 @@ mod tests {
             ("SELECT 'a''''b'::text", "CAST("),
             ("SELECT 'a''''b'::regclass", "pondra_regclass("),
             ("SELECT CASE WHEN x IN (SELECT 'a''''b') THEN 0 END FROM t", "array_has("),
-            ("SELECT ARRAY(SELECT 'a''''b' FROM pg_class)", "array_agg("),
-            ("SELECT (SELECT 'a''''b' || relname FROM pg_class)", "max("),
+            ("SELECT ARRAY(SELECT 'a''''b' FROM pg_class)", "array_agg\"("),
+            ("SELECT (SELECT 'a''''b' || relname FROM pg_class)", "max\"("),
             ("SELECT generate_subscripts(ARRAY['a''''b'], 1)", "generate_series("),
             ("SELECT (pg_catalog._pg_expandarray(ARRAY['a''''b'])).x", "unnest("),
             ("SELECT * FROM string_to_array('a''''b', ',') s", "AS s) AS s"),
@@ -4422,10 +4424,10 @@ mod tests {
             "(SELECT c.name FROM customers c JOIN pg_catalog.pg_roles r ON r.rolname = c.owner)", "(SELECT x.name FROM (SELECT name FROM customers) AS x)", "(SELECT o.id + 1)"] {
             assert_eq!(r(&format!("SELECT {subquery} FROM orders o WHERE o.owner = current_user")), format!("SELECT {subquery} FROM orders o WHERE o.owner = 'ann'"));
         }
-        for (subquery, said) in [("(SELECT relname FROM pg_class)", "(SELECT max(relname) FROM pg_catalog.pg_class)"),
-            ("(SELECT t.table_name FROM information_schema.tables t)", "(SELECT max(t.table_name) FROM pg_information_schema.tables t)"),
-            ("(SELECT x.relname FROM (SELECT relname FROM pg_class) AS x)", "(SELECT max(x.relname) FROM (SELECT relname FROM pg_catalog.pg_class) AS x)"),
-            ("(SELECT a.attname FROM unnest(o.keys) k JOIN pg_attribute a ON a.attnum = k)", "(SELECT max(a.attname) FROM UNNEST(o.keys) k JOIN pg_catalog.pg_attribute a ON a.attnum = k)")] {
+        for (subquery, said) in [("(SELECT relname FROM pg_class)", r#"(SELECT "max"(relname) FROM pg_catalog.pg_class)"#),
+            ("(SELECT t.table_name FROM information_schema.tables t)", r#"(SELECT "max"(t.table_name) FROM pg_information_schema.tables t)"#),
+            ("(SELECT x.relname FROM (SELECT relname FROM pg_class) AS x)", r#"(SELECT "max"(x.relname) FROM (SELECT relname FROM pg_catalog.pg_class) AS x)"#),
+            ("(SELECT a.attname FROM unnest(o.keys) k JOIN pg_attribute a ON a.attnum = k)", r#"(SELECT "max"(a.attname) FROM UNNEST(o.keys) k JOIN pg_catalog.pg_attribute a ON a.attnum = k)"#)] {
             assert_eq!(r(&format!("SELECT {subquery} FROM orders o")), format!("SELECT {said} FROM orders o"));
         }
     }

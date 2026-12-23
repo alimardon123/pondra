@@ -1218,6 +1218,7 @@ class _Reader:
         args.update({known[k]: v for k, v in o.items() if known[k]})
         if self.fmt == "csv":
             args.setdefault("header", False)  # (Spark's: a CSV file's first line is a row)
+            args.setdefault("delim", ",")  # (Spark's comma: no file's delimiter is found behind its back)
         if self.fmt == "json" and self._schema is not None:
             args["union_by_name"] = True  # (a key the schema doesn't name is left out, as Spark does, wherever it first comes)
         fn = {"parquet": "read_parquet", "csv": "read_csv", "json": "read_json"}[self.fmt]

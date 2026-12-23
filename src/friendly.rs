@@ -72,7 +72,7 @@ const CALLS: &[&str] = &[
     "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "mode", "list_min",
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
-    "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps",
+    "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps", "count_if", "countif",
     "make_interval",
 ];
 
@@ -2064,18 +2064,41 @@ pub(crate) fn distinct_aliases(s: &mut Select) {
     }
 }
 
+/// Each item of a SELECT list that is no column, after the first such, named by its own text (in quotes, `_1`, `_2`… where the
+/// list has that name already): two calls of one function (`trim(both 'x' from s)` beside `btrim(s, 'x')`) plan to one name,
+/// which the planner refuses. Only a statement the planner refused is changed (`named_apart`).
+fn texts_apart(s: &mut Select) {
+    let mut taken: HashSet<String> = s.projection.iter().filter_map(|i| item_name(i).map(|(n, _)| n)).collect();
+    let mut first = true;
+    for item in s.projection.iter_mut() {
+        if item_name(item).is_some() {
+            continue;
+        }
+        let SelectItem::UnnamedExpr(expr) = item else { continue };
+        let text = crate::text::print(&*expr);
+        if std::mem::replace(&mut first, false) {
+            taken.insert(text); // (the first keeps the name the planner gives it, and no later one takes that text)
+            continue;
+        }
+        let fresh = std::iter::once(text.clone()).chain((1..).map(|k| format!("{text}_{k}"))).find(|n| !taken.contains(n)).expect("a free name");
+        taken.insert(fresh.clone());
+        *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias: Ident::with_quote('"', fresh) };
+    }
+}
+
 /// Did the planner refuse a statement (`said`) that `distinct_aliases` may have it take: one whose list names a column twice, a
 /// name given with no AS among them (`SELECT 1 a, 2 a`), which `alias_twice` doesn't look for? Every statement would pay for it.
 pub(crate) fn alike(said: &str) -> bool { said.contains("require unique expression names") || said.contains("which would be ambiguous") }
 
-/// Each list of `stmt`, which the planner refused (`alike`), with its names apart (`distinct_aliases`), a name read that two
-/// items have refused first, as `rewrite` does it for those given with AS. Whether any was named again.
+/// Each list of `stmt`, which the planner refused (`alike`), with its names apart (`distinct_aliases`, `texts_apart`), a name read
+/// that two items have refused first, as `rewrite` does it for those given with AS. Whether any was named again.
 pub(crate) fn named_apart(stmt: &mut Statement) -> Result<bool> {
     struct Apart;
     impl VisitorMut for Apart {
         type Break = ();
         fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
             distinct_aliases(s);
+            texts_apart(s);
             ControlFlow::Continue(())
         }
     }
@@ -2398,11 +2421,13 @@ fn unparen(q: &mut Query) {
     }
 }
 
-/// `DELETE FROM t AS d …` and `UPDATE t AS u …`: the target's alias comes off, and the references to
-/// it are written as the table's own name, which is what change.rs builds its query over (`d.id` had
-/// no `d` there, so a correlated EXISTS failed). Refused when another relation of the statement is
-/// visibly named the alias or the table: the rename would be caught by it. Names are compared as SQL means them, and the table's
-/// is written as its statement writes it, quoted or not (Entity Framework's `UPDATE "Books" AS b … WHERE b."Price" > 2`).
+/// `DELETE FROM t AS d …` and `UPDATE t AS u …`: the target's alias comes off, and the references to it are written as the
+/// table's own name, which is what change.rs builds its query over (`d.id` had no `d` there, so a correlated EXISTS failed).
+/// With the alias off, the table's name is not visible in the statement (Postgres), so each relation of the statement that is
+/// visibly named as the table is given a name of its own (`t_1`) and the references to it with that name. A reference to the
+/// table's name where no relation named so is in its query or around it is refused (42P01). A relation visibly named as the
+/// alias is refused: the rename would be caught by it. Names are compared as SQL means them, and the table's is written as its
+/// statement writes it, quoted or not (Entity Framework's `UPDATE "Books" AS b … WHERE b."Price" > 2`).
 fn unalias(s: &mut Statement) -> Result<()> {
     let target = match s {
         Statement::Delete(d) => match &mut d.from {
@@ -2418,77 +2443,299 @@ fn unalias(s: &mut Statement) -> Result<()> {
     if alias == ident(&table) {
         return Ok(());
     }
-    // (the target itself is not visited: its name is the table's now)
-    let mut r = Renamed { alias, table, shadow: None };
+    // (a new name must be none of the statement's words: its text as it reads now, in lower case)
+    let mut a = Aliased { key: ident(&table), alias, table, taken: crate::text::sql(s).to_lowercase(), fresh: 0, named: false, bare: false, params: vec![], scopes: vec![], queries: vec![] };
     match s {
-        Statement::Delete(d) => {
-            let _ = crate::walk::visit_mut(&mut d.selection, &mut r);
-            let _ = crate::walk::visit_mut(&mut d.using, &mut r);
-            returning(&mut d.returning, &mut r);
-        }
-        Statement::Update(u) => {
-            let _ = crate::walk::visit_mut(&mut u.assignments, &mut r);
-            let _ = crate::walk::visit_mut(&mut u.from, &mut r);
-            let _ = crate::walk::visit_mut(&mut u.selection, &mut r);
-            returning(&mut u.returning, &mut r);
-        }
+        Statement::Delete(d) => a.delete(d)?,
+        Statement::Update(u) => a.update(u)?,
         _ => {}
     }
-    match r.shadow {
-        Some(n) => Err(crate::codes::coded("0A000", format!("{} is the alias of {} here, and another relation of this statement is named {n}: give that one another name", r.alias, r.table.value))),
-        None => Ok(()),
+    // (the table's name alone, a whole row or a column, with a relation named so: refused as it was)
+    if a.bare && a.named {
+        return Err(a.shadow(&a.key));
     }
+    Ok(())
 }
 
-/// A RETURNING list's references to the alias, `t.*` too, written as the table's name (`returning.rs` reads them so).
-fn returning(items: &mut Option<Vec<SelectItem>>, r: &mut Renamed) {
-    let _ = crate::walk::visit_mut(items, r);
-    for item in items.iter_mut().flatten() {
-        if let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) = item {
-            if n.0.len() == 1 && n.0[0].as_ident().is_some_and(|i| ident(i) == r.alias) {
-                *n = ObjectName::from(vec![r.table.clone()]);
+/// The walk that writes an aliased target's references as its table's name (`unalias`), with the scope of each query it is in.
+struct Aliased {
+    alias: String,              // the target's alias, as SQL means it
+    table: Ident,               // the table's name, as written
+    key: String,                // the table's name, as SQL means it
+    taken: String,              // the statement's text in lower case: a new name is none of its words
+    fresh: usize,               // the last number a new name was given
+    named: bool,                // a relation of the statement is visibly named as the table
+    bare: bool,                 // the table's name stands alone somewhere (a whole row, or a column of that name)
+    params: Vec<String>,        // the lambda parameters the walk is inside, which shadow a name
+    scopes: Vec<Option<Ident>>, // per query the walk is inside: its relation named as the table, given its new name
+    queries: Vec<(usize, bool)>, // per query the walk is inside: the scopes open before it, and whether its body is one SELECT
+}
+
+impl Aliased {
+    fn delete(&mut self, d: &mut Delete) -> Result<()> {
+        let mut found = None;
+        if let Some(using) = &mut d.using {
+            self.froms(using, &mut found)?;
+        }
+        self.scopes.push(found);
+        self.walk(&mut d.selection)?;
+        self.walk(&mut d.using)?;
+        self.items(&mut d.returning)?;
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn update(&mut self, u: &mut Update) -> Result<()> {
+        let mut found = None;
+        if let Some(UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from)) = &mut u.from {
+            self.froms(from, &mut found)?;
+        }
+        self.scopes.push(found);
+        self.walk(&mut u.assignments)?;
+        self.walk(&mut u.from)?;
+        self.walk(&mut u.selection)?;
+        self.items(&mut u.returning)?;
+        self.scopes.pop();
+        Ok(())
+    }
+
+    /// The relations of one FROM or USING, each visibly named as the table given its name (`factor`).
+    fn froms(&mut self, tables: &mut [TableWithJoins], found: &mut Option<Ident>) -> Result<()> {
+        for t in tables.iter_mut() {
+            self.factor(&mut t.relation, found)?;
+            for j in t.joins.iter_mut() {
+                self.factor(&mut j.relation, found)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One relation: a join's inside first, then the relation itself if its visible name is the table's (renamed, and kept in
+    /// `found`, the query's one) or the alias's (refused).
+    fn factor(&mut self, f: &mut TableFactor, found: &mut Option<Ident>) -> Result<()> {
+        if let TableFactor::NestedJoin { table_with_joins, .. } = f {
+            self.froms(std::slice::from_mut(&mut **table_with_joins), found)?;
+        }
+        let Some(shown) = visible(f) else { return Ok(()) };
+        if shown == self.alias {
+            return Err(self.shadow(&shown));
+        }
+        if shown != self.key {
+            return Ok(());
+        }
+        ensure!(found.is_none(), crate::codes::coded("42712", format!("table name \"{}\" specified more than once", self.table.value)));
+        let new = self.fresh();
+        self.named = true;
+        if let Some(slot) = alias_slot(f) {
+            match slot.as_mut() {
+                Some(a) => a.name = new.clone(),
+                None => *slot = Some(TableAlias { explicit: true, name: new.clone(), columns: vec![], at: None }),
+            }
+        }
+        *found = Some(new);
+        Ok(())
+    }
+
+    /// The next name a relation may be given: the table's name and a number, one that no word of the statement is.
+    fn fresh(&mut self) -> Ident {
+        loop {
+            self.fresh += 1;
+            let name = format!("{}_{}", self.table.value, self.fresh);
+            if !self.taken.contains(&name.to_lowercase()) {
+                let mut new = Ident::new(name);
+                new.quote_style = self.table.quote_style;
+                return new;
             }
         }
     }
-}
 
-/// Renames one alias's references to a table's name, and notes a relation of the statement that is
-/// visibly named the alias or the table (the rename would be caught by it).
-struct Renamed {
-    alias: String, // (as SQL means it)
-    table: Ident,  // (as written)
-    shadow: Option<String>,
-}
+    /// The name a qualifier of the table's name means here: the nearest query with a relation named so.
+    fn resolve(&self) -> Result<Ident> {
+        match self.scopes.iter().rev().find_map(|s| s.clone()) {
+            Some(new) => Ok(new),
+            None => Err(crate::codes::coded("42P01", format!("invalid reference to FROM-clause entry for table \"{}\": write {}, the alias it has here", self.table.value, self.alias))),
+        }
+    }
 
-impl VisitorMut for Renamed {
-    type Break = ();
+    fn shadow(&self, other: &str) -> anyhow::Error {
+        crate::codes::coded("0A000", format!("{} is the alias of {} here, and another relation of this statement is named {other}: give that one another name", self.alias, self.table.value))
+    }
 
-    fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
-        match visible(t) {
-            Some(n) if n == self.alias || n == ident(&self.table) => {
-                self.shadow = Some(n);
-                ControlFlow::Break(())
+    fn shadowed(&self, part: &Ident) -> bool {
+        let name = ident(part);
+        self.params.contains(&name)
+    }
+
+    /// One reference: the alias's `x.c` and `x.s.a` written as the table's name, the table's `t.c` (`main.t.c` too) written as
+    /// the relation's name, and a bare table name noted (`bare`).
+    fn refer(&mut self, e: &mut Expr) -> Result<()> {
+        match e {
+            Expr::Identifier(id) => {
+                if ident(id) == self.key && !self.shadowed(id) {
+                    self.bare = true;
+                }
             }
+            Expr::CompoundIdentifier(parts) => {
+                if parts.len() < 2 || self.shadowed(&parts[0]) {
+                    return Ok(());
+                }
+                let first = ident(&parts[0]);
+                if first == self.alias {
+                    parts[0] = self.table.clone();
+                } else if first == self.key {
+                    parts[0] = self.resolve()?;
+                } else if parts.len() == 3 && ident(&parts[1]) == self.key {
+                    *parts = vec![self.resolve()?, parts[2].clone()];
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A `x.*` or `t.*` (a select list's, a RETURNING's, a call's argument), written as `refer` writes a reference.
+    fn wildcard(&mut self, n: &mut ObjectName) -> Result<()> {
+        let parts: Vec<Ident> = n.0.iter().filter_map(|p| p.as_ident().cloned()).collect();
+        match parts.as_slice() {
+            [q] if ident(q) == self.alias => *n = ObjectName::from(vec![self.table.clone()]),
+            [q] if ident(q) == self.key => *n = ObjectName::from(vec![self.resolve()?]),
+            [_, q] if ident(q) == self.key => *n = ObjectName::from(vec![self.resolve()?]),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn wildcards(&mut self, items: &mut [SelectItem]) -> Result<()> {
+        for item in items.iter_mut() {
+            if let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) = item {
+                self.wildcard(n)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A RETURNING list: its wildcards, then its references.
+    fn items(&mut self, items: &mut Option<Vec<SelectItem>>) -> Result<()> {
+        if let Some(list) = items.as_mut() {
+            self.wildcards(list)?;
+        }
+        self.walk(items)
+    }
+
+    /// `n` walked with this visitor, which breaks with the refusal it makes.
+    fn walk<N: VisitMut>(&mut self, n: &mut N) -> Result<()> {
+        match crate::walk::visit_mut(n, self) {
+            ControlFlow::Break(e) => Err(e),
+            ControlFlow::Continue(()) => Ok(()),
+        }
+    }
+
+    /// A call's `t.*` argument (`count(t.*)`), as `wildcard` writes it.
+    fn function(&mut self, f: &mut Function) -> Result<()> {
+        if let FunctionArguments::List(l) = &mut f.args {
+            for a in l.args.iter_mut() {
+                if let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(n)) = a {
+                    self.wildcard(n)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl VisitorMut for Aliased {
+    type Break = anyhow::Error;
+
+    fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
+        // (the query's own relations are named before its list and its expressions are read: they say which name `t.` means)
+        let mut found = None;
+        match self.froms(&mut s.from, &mut found) {
+            Ok(()) => {
+                self.scopes.push(found);
+                or_break(self.wildcards(&mut s.projection))
+            }
+            Err(e) => ControlFlow::Break(e),
+        }
+    }
+
+    fn post_visit_select(&mut self, _: &mut Select) -> ControlFlow<anyhow::Error> {
+        // (a query that is one SELECT reads its ORDER BY, LIMIT and FETCH after the SELECT, with the SELECT's relations in scope:
+        // its scope stays open until `post_visit_query` cuts it)
+        if !self.queries.last().is_some_and(|(_, one)| *one) {
+            self.scopes.pop();
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<anyhow::Error> {
+        self.queries.push((self.scopes.len(), matches!(*q.body, SetExpr::Select(_))));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<anyhow::Error> {
+        if let Some((open, _)) = self.queries.pop() {
+            self.scopes.truncate(open);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<anyhow::Error> {
+        // (a FROM's relations are named as their query opens; one still named so here is one this walk doesn't reach, refused)
+        match visible(f) {
+            Some(n) if n == self.alias || n == self.key => ControlFlow::Break(self.shadow(&n)),
             _ => ControlFlow::Continue(()),
         }
     }
 
-    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        if let Expr::CompoundIdentifier(parts) = e {
-            if parts.len() == 2 && ident(&parts[0]) == self.alias {
-                parts[0] = self.table.clone();
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<anyhow::Error> {
+        match e {
+            Expr::Lambda(l) => {
+                self.params.extend(lambda_params(l));
+                ControlFlow::Continue(())
             }
+            Expr::Function(f) => or_break(self.function(f)),
+            _ => ControlFlow::Continue(()),
         }
-        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<anyhow::Error> {
+        if let Expr::Lambda(l) = e {
+            let n = lambda_params(l).len();
+            self.params.truncate(self.params.len().saturating_sub(n));
+            return ControlFlow::Continue(());
+        }
+        or_break(self.refer(e))
     }
 }
 
-/// The name a relation is visible by in its statement, as SQL means it: its alias, else its table's last name part.
-fn visible(t: &TableFactor) -> Option<String> {
-    match t {
-        TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => Some(ident(&a.name)),
+/// The name a relation is visible by in its statement, as SQL means it: its alias, else a table's last name part.
+fn visible(t: &mut TableFactor) -> Option<String> {
+    let last = match t {
         TableFactor::Table { name, .. } => name.0.last().and_then(|p| p.as_ident()).map(ident),
         _ => None,
+    };
+    match alias_slot(t)? {
+        Some(a) => Some(ident(&a.name)),
+        None => last,
+    }
+}
+
+/// The alias slot of a FROM item, which every kind of one has (empty where it has none yet).
+fn alias_slot(t: &mut TableFactor) -> Option<&mut Option<TableAlias>> {
+    match t {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::XmlTable { alias, .. }
+        | TableFactor::SemanticView { alias, .. } => Some(alias),
     }
 }
 
@@ -3422,6 +3669,15 @@ fn over_a_list(e: &Expr) -> Option<Expr> {
     }
 }
 
+/// `e` with its calls as the front writes them for the engine (`expression`). One it refuses is left as it stands: the front
+/// refuses the statement that has it.
+pub(crate) fn calls_written(e: &mut Expr) {
+    let _ = crate::walk::visit_expressions_mut(e, |x| {
+        let _ = expression(x);
+        ControlFlow::<()>::Continue(())
+    });
+}
+
 /// One expression's own forms.
 fn expression(e: &mut Expr) -> Result<()> {
     // (`x = ANY(list)`, `x <> ALL(list)`, `x LIKE ANY (…)`: `any_of`)
@@ -3599,6 +3855,8 @@ fn expression(e: &mut Expr) -> Result<()> {
                     let many = a.len() == 3 || matches!(n.as_str(), "max" | "min");
                     let window = if many { "the n greatest or least are an aggregate's, not a window's" } else { "first_value(a) OVER (… ORDER BY b DESC) is the window's form" };
                     ensure!(f.over.is_none(), "{n}(…) OVER (…): {window}");
+                    let once = matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment == Some(DuplicateTreatment::Distinct));
+                    ensure!(!once || a.len() == 2, "{n}(DISTINCT …, n): take the distinct rows in a subquery");
                     let desc = n.starts_with("max") || n.starts_with("arg_max") || n == "argmax";
                     let (x, by) = (crate::text::print(a[0]), crate::text::print(if matches!(n.as_str(), "max" | "min") { a[0] } else { a[1] }));
                     let mut only: Vec<String> = f.filter.iter().map(|w| format!("({})", Printed(w))).collect();
@@ -3611,7 +3869,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                     let only = if only.is_empty() { String::new() } else { format!(" FILTER (WHERE {})", only.join(" AND ")) };
                     let order = format!("{by} {} NULLS LAST", if desc { "DESC" } else { "ASC" });
                     *e = grouped(expr(&match many {
-                        true => format!("array_slice(array_agg({x} ORDER BY {order}){only}, 1, {})", Printed(a[a.len() - 1])),
+                        true => format!("array_slice(array_agg({}{x} ORDER BY {order}){only}, 1, {})", if once { "DISTINCT " } else { "" }, Printed(a[a.len() - 1])),
                         false => format!("first_value({x} ORDER BY {order}){only}"),
                     })?);
                 }
@@ -3619,6 +3877,14 @@ fn expression(e: &mut Expr) -> Result<()> {
                 // (DuckDB's names for what Pondra's functions do, the call as written otherwise: its ORDER BY, FILTER, OVER)
                 ("first" | "arbitrary", 1) => f.name = ObjectName::from(vec![Ident::new("first_value")]),
                 ("sum_no_overflow", 1) => f.name = ObjectName::from(vec![Ident::new("sum")]),
+                // (`count_if(x)` is `count` of a CASE that is 1 where x is true, so DISTINCT, FILTER and OVER stay as written)
+                ("count_if" | "countif", 1) if f.name.0.len() == 1 => {
+                    let case = expr(&format!("CASE WHEN {} THEN 1 END", crate::text::print(a[0])))?;
+                    f.name = ObjectName::from(vec![Ident::new("count")]);
+                    if let FunctionArguments::List(l) = &mut f.args {
+                        l.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(case))];
+                    }
+                }
                 ("count_star", 0) => {
                     f.name = ObjectName::from(vec![Ident::new("count")]);
                     if let FunctionArguments::List(l) = &mut f.args {
@@ -3734,14 +4000,11 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("filter", 2) if matches!(a[1], Expr::BinaryOp { op: BinaryOperator::Arrow, .. }) => f.name = ObjectName::from(vec![Ident::new("array_filter")]),
                 ("transform", 2) if matches!(a[1], Expr::BinaryOp { op: BinaryOperator::Arrow, .. }) => f.name = ObjectName::from(vec![Ident::new("array_transform")]), // (Spark's `transform(arr, x -> …)`)
                 // (Spark's get_json_object and BigQuery's json_extract_scalar give a string, as json_as_text does)
+                // (DuckDB's grammar for the first four; Spark's and BigQuery's, and json_extract_path_text's, keep the one they had)
                 ("json_extract" | "json_extract_string" | "json_extract_path_text" | "json_value" | "get_json_object" | "json_extract_scalar", 2) => {
-                    let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(path), .. }) = a[1] else { bail!("{n}(json, path): the path is a literal, such as '$.a.b'; json_get(json, key, …) takes expressions") };
-                    let keys = json_path(path)?.join(", ");
-                    let call = if n == "json_extract" { "json_get_json" } else { "json_as_text" };
-                    *e = grouped(expr(&match keys.is_empty() {
-                        true => crate::text::print(a[0]),
-                        false => format!("{call}({}, {keys})", Printed(a[0])),
-                    })?);
+                    let duck = !matches!(n.as_str(), "get_json_object" | "json_extract_scalar" | "json_extract_path_text");
+                    let text = json_call(&n, a[0], a[1], duck)?;
+                    *e = grouped(expr(&text)?);
                 }
                 // (Postgres's bytea-only functions read a string literal as their first argument as a bytea, of any
                 // arity: `sha256('\x01')` hashes the byte 0x01, and `encode('\x01', 'hex')` is `01`, as Postgres does;
@@ -3785,27 +4048,138 @@ fn arrays(s: &mut Statement) {
 /// `make_array(elem, …)`: the call an array literal stands for (`make_array()` when it is empty).
 fn make_array(elem: Vec<Expr>) -> Expr { crate::text::function("make_array", elem) }
 
-/// A JSON path (`$.a.b[0]`, `$."a b"`, or a pointer `/a/0`) as json_get's keys.
-pub(crate) fn json_path(path: &str) -> Result<Vec<String>> {
-    let mut keys = Vec::new();
-    if let Some(p) = path.strip_prefix('/') {
-        for k in p.split('/') {
-            keys.push(k.parse::<u64>().map_or_else(|_| quote(&k.replace("~1", "/").replace("~0", "~")), |n| n.to_string()));
-        }
-        return Ok(keys);
+/// One step of a JSON path, as the path grammar reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PathStep {
+    /// An object's member by name: a quoted or bare key, or a pointer's part that isn't digits.
+    Key(String),
+    /// An array's element by position, from the end when negative (`[-1]`, `[#-1]`).
+    Index(i64),
+    /// A pointer's digit part as written: an object's member, or an array's element when the digits spell an index.
+    Digits(String),
+}
+
+/// A JSON path as its steps. `duck` reads DuckDB's grammar, which json_extract and json_extract_string take: `$.a.b[0]`,
+/// `$.1` (a key), `$[-1]` and `$[#-1]` (from the end), `$."a b"`, `$['a']`, a pointer `/a/0` (`~0` and `~1` escapes, a digit
+/// part as `Digits`), `''` (the document itself) and a bare text (one key). Without it, the grammar of `json_path`: a pointer's
+/// digits are indexes, and a bare text is one key. A wildcard (`*`) answers a list, so it is refused in both.
+pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
+    if duck && (path == "*" || path.starts_with("$.*") || path.starts_with("$[*]")) {
+        return Err(crate::codes::coded("0A000", format!("{path}: a wildcard (*) path answers a list, which Pondra doesn't read: name each key or index")));
     }
-    let Some(mut p) = path.strip_prefix('$') else { return Ok(vec![quote(path)]) };
-    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([A-Za-z_][A-Za-z0-9_]*)|\."((?:[^"\\]|\\.)*)"|\[(\d+)\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\])"#).expect("a regex"));
+    if duck && path.is_empty() {
+        return Ok(vec![]);
+    }
+    if let Some(p) = path.strip_prefix('/') {
+        return Ok(p
+            .split('/')
+            .map(|k| {
+                let key = k.replace("~1", "/").replace("~0", "~");
+                match (duck, k.parse::<u64>()) {
+                    (true, _) if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) => PathStep::Digits(k.to_string()),
+                    (true, _) => PathStep::Key(key),
+                    (false, Ok(n)) => PathStep::Digits(n.to_string()),
+                    (false, Err(_)) => PathStep::Key(key),
+                }
+            })
+            .collect());
+    }
+    let Some(mut p) = path.strip_prefix('$') else { return Ok(vec![PathStep::Key(path.to_string())]) };
+    // (groups: 1 a name after a dot, 2 a number after a dot, 3 a double-quoted key after a dot, 4 an index, 5 `#-n`,
+    // 6 and 7 a quoted key in brackets)
+    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([A-Za-z_][A-Za-z0-9_]*)|\.(\d+)|\."((?:[^"\\]|\\.)*)"|\[(-?\d+)\]|\[#(-\d+)\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\])"#).expect("a regex"));
+    let mut steps = Vec::new();
     while !p.is_empty() {
         let m = PART.captures(p).with_context(|| format!("a JSON path the json functions take: $.a.b[0] (not {path})"))?;
-        keys.push(match (m.get(1).or(m.get(2)).or(m.get(4)).or(m.get(5)), m.get(3)) {
-            (Some(k), _) => quote(k.as_str()),
-            (None, Some(n)) => n.as_str().to_string(),
-            _ => unreachable!(),
+        let group = |i: usize| m.get(i).map(|g| g.as_str());
+        let key = group(1).or(group(3)).or(group(6)).or(group(7)).or(group(2).filter(|_| duck));
+        let index = group(4).filter(|n| duck || !n.starts_with('-'));
+        let from_end = group(5).filter(|_| duck);
+        steps.push(match (key, index, from_end) {
+            (Some(k), _, _) => PathStep::Key(k.to_string()),
+            (None, Some(n), _) if duck => PathStep::Index(n.parse::<i64>().with_context(|| format!("a JSON path's index is too large: {path}"))?),
+            (None, Some(n), _) => PathStep::Digits(n.to_string()),
+            (None, None, Some(n)) => PathStep::Index(n.parse::<i64>().with_context(|| format!("a JSON path's index is too large: {path}"))?),
+            (None, None, None) => bail!("a JSON path the json functions take: $.a.b[0] (not {path})"),
         });
         p = &p[m.get(0).expect("a match").end()..];
     }
-    Ok(keys)
+    Ok(steps)
+}
+
+/// The steps as the SQL keys of `json_get_json` and `json_as_text`: a key quoted, an index or a digit part as written.
+fn json_keys(steps: &[PathStep]) -> Vec<String> {
+    steps
+        .iter()
+        .map(|s| match s {
+            PathStep::Key(k) => quote(k),
+            PathStep::Index(n) => n.to_string(),
+            PathStep::Digits(d) => d.clone(),
+        })
+        .collect()
+}
+
+/// A JSON path (`$.a.b[0]`, `$."a b"`, or a pointer `/a/0`) as json_get's keys, in `json_path`'s grammar.
+pub(crate) fn json_path(path: &str) -> Result<Vec<String>> { json_steps(path, false).map(|steps| json_keys(&steps)) }
+
+/// Whether `e` is a whole number: an integer literal, or a minus in front of one (`-1`).
+fn whole_number(e: &Expr) -> bool {
+    match e {
+        Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) => n.parse::<i64>().is_ok(),
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr: inner } => {
+            matches!(&**inner, Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) if n.parse::<i64>().is_ok())
+        }
+        _ => false,
+    }
+}
+
+/// The SQL of a read of a JSON path: `json_extract` (`json_get_json`, the JSON as it is) or a text read (`json_as_text`) with
+/// the keys of a literal path. A path worked out at run time goes to `pondra_json_at` (its text: `pondra_json_at_text`): an
+/// expression, a list, and a literal whose key needs it (a digit part, or a key that spells an integer, which `json_get_json`
+/// reads as an index). A list is `make_array` of such reads, where the document is a column or a literal. `duck` reads
+/// DuckDB's grammar (`json_steps`); without it a path is a literal, as `json_path` takes it.
+fn json_call(name: &str, doc: &Expr, path: &Expr, duck: bool) -> Result<String> {
+    let as_json = name == "json_extract";
+    let (fast, run) = if as_json { ("json_get_json", "pondra_json_at") } else { ("json_as_text", "pondra_json_at_text") };
+    if matches!(doc, Expr::Value(ValueWithSpan { value: Value::Null, .. })) {
+        return Ok("CAST(NULL AS TEXT)".into()); // (a bare NULL has no type of its own, which the reads want)
+    }
+    let at = |p: &Expr| format!("{run}({}, {})", Printed(doc), Printed(p));
+    let refused = || anyhow!("{name}(json, path): the path is a literal, such as '$.a.b'; json_get(json, key, …) takes expressions");
+    match path {
+        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(p), .. }) => {
+            let steps = json_steps(p, duck)?;
+            let at_run_time = steps.iter().any(|s| match s {
+                PathStep::Key(k) => k.parse::<isize>().is_ok(),
+                PathStep::Digits(_) => true,
+                PathStep::Index(_) => false,
+            });
+            if duck && (at_run_time || steps.is_empty()) {
+                return Ok(at(path));
+            }
+            let keys = json_keys(&steps);
+            Ok(match keys.is_empty() {
+                true => Printed(doc).to_string(),
+                false => format!("{fast}({}, {})", Printed(doc), keys.join(", ")),
+            })
+        }
+        _ if duck && whole_number(path) => Ok(format!("{fast}({}, {})", Printed(doc), Printed(path))),
+        Expr::Array(Array { elem, .. }) if duck && matches!(doc, Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_)) => {
+            let calls = elem
+                .iter()
+                .map(|p| -> Result<String> {
+                    if let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) = p {
+                        json_steps(s, true)?; // (refused here, as a literal path is, rather than in every row)
+                    }
+                    Ok(at(p))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("CASE WHEN {} IS NULL THEN NULL ELSE make_array({}) END", Printed(doc), calls.join(", ")))
+        }
+        Expr::Array(_) | Expr::Value(ValueWithSpan { value: Value::Number(..), .. }) => Err(refused()),
+        _ if duck => Ok(at(path)),
+        _ => Err(refused()),
+    }
 }
 
 /// `payload->>'$.a.b'` (DuckDB's and MySQL's JSONPath after `->>`) as `json_as_text(payload, 'a', 'b')`; after `->` it is
@@ -5207,6 +5581,84 @@ pub(crate) fn lambda(e: &Expr) -> Option<Expr> {
 mod tests {
     use super::*;
 
+    /// An aliased write's references as Postgres 16 answers them, once the alias is off: each relation named as the table gets a
+    /// name of its own (`t_1`), a qualifier of the table's name with no such relation is refused (42P01), and a relation named as
+    /// the alias is refused (0A000). The statement in and the statement out, both read the same way, so only what they mean is compared.
+    #[test]
+    fn aliased_writes_name_the_table_as_postgres_does() {
+        let written = |sql: &str| -> Result<String> {
+            let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+            unalias(&mut stmts[0])?;
+            Ok(crate::text::sql(&stmts[0]))
+        };
+        for (sql, wanted) in [
+            ("DELETE FROM t AS x WHERE x.id > 1", "DELETE FROM t WHERE t.id > 1"),
+            ("UPDATE t AS x SET id = x.id + 1 WHERE x.id = 1 RETURNING x.id, x.*", "UPDATE t SET id = t.id + 1 WHERE t.id = 1 RETURNING t.id, t.*"),
+            ("UPDATE t AS x SET c = (SELECT t.c FROM t WHERE t.id = 2) WHERE id = 1", "UPDATE t SET c = (SELECT t_1.c FROM t AS t_1 WHERE t_1.id = 2) WHERE id = 1"),
+            ("DELETE FROM t AS x WHERE EXISTS (SELECT 1 FROM t WHERE t.id > x.id)", "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t AS t_1 WHERE t_1.id > t.id)"),
+            ("UPDATE t AS x SET id = 1 FROM t WHERE t.id = x.id AND t.id = 2", "UPDATE t SET id = 1 FROM t AS t_1 WHERE t_1.id = t.id AND t_1.id = 2"),
+            ("DELETE FROM t AS x USING t WHERE t.id = x.id AND t.id = 2", "DELETE FROM t USING t AS t_1 WHERE t_1.id = t.id AND t_1.id = 2"),
+            ("DELETE FROM t AS x WHERE t = 1", "DELETE FROM t WHERE t = 1"),
+            ("DELETE FROM main.t AS x WHERE x.id = 1 AND (SELECT count(*) FROM main.t WHERE main.t.id > 1) > 0", "DELETE FROM main.t WHERE t.id = 1 AND (SELECT count(*) FROM main.t AS t_1 WHERE t_1.id > 1) > 0"),
+            ("DELETE FROM t AS x WHERE x.s.a = 1", "DELETE FROM t WHERE t.s.a = 1"),
+            ("DELETE FROM t WHERE t.id > 1", "DELETE FROM t WHERE t.id > 1"),
+        ] {
+            let got = written(sql).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            assert_eq!(got, written(wanted).unwrap(), "{sql}");
+        }
+        let refused = |sql: &str| {
+            let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
+            let e = unalias(&mut stmts[0]).expect_err(sql);
+            (crate::codes::of(&e).to_string(), e.to_string())
+        };
+        for (sql, code, said) in [
+            ("UPDATE t AS x SET id = t.id + 1 WHERE x.id = 1", "42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"),
+            ("DELETE FROM t AS x WHERE t.id > 1", "42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"),
+            ("UPDATE t AS x SET c = 'q' RETURNING t.*", "42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"),
+            ("UPDATE t AS x SET c = (SELECT t.c FROM t WHERE t.id = 2) WHERE t.id = 1", "42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"),
+            ("DELETE FROM main.t AS x WHERE main.t.id = 1", "42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"),
+            ("DELETE FROM t AS x WHERE x.s.a = 1 AND t.s.a = 2", "42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"),
+            ("UPDATE t AS x SET id = 1 FROM u AS x", "0A000", "x is the alias of t here, and another relation of this statement is named x: give that one another name"),
+            ("DELETE FROM t AS x USING t WHERE t = 1", "0A000", "x is the alias of t here, and another relation of this statement is named t: give that one another name"),
+        ] {
+            let (got, text) = refused(sql);
+            assert_eq!((got.as_str(), text.as_str()), (code, said), "{sql}");
+        }
+    }
+
+    /// A subquery's ORDER BY, LIMIT and FETCH read the subquery's own relations, as Postgres 16 and DuckDB answer them. Each
+    /// statement is checked against its alias-free form (`t_1`, `t_2`: the relations named as the table, in the order they are read),
+    /// which both databases answer alike; the UNION's ORDER BY that names a relation is refused as Postgres refuses it.
+    #[test]
+    fn aliased_subqueries_order_by_their_own_relations() {
+        let written = |sql: &str| -> Result<String> {
+            let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+            unalias(&mut stmts[0])?;
+            Ok(crate::text::sql(&stmts[0]))
+        };
+        for (sql, wanted) in [
+            ("DELETE FROM t AS x WHERE id IN (SELECT t.id FROM t WHERE t.c = (SELECT t.c FROM t ORDER BY t.id DESC LIMIT 1))",
+                "DELETE FROM t WHERE id IN (SELECT t_1.id FROM t AS t_1 WHERE t_1.c = (SELECT t_2.c FROM t AS t_2 ORDER BY t_2.id DESC LIMIT 1))"),
+            ("UPDATE t AS x SET c = (SELECT t.c FROM t ORDER BY t.id DESC LIMIT 1) FROM t WHERE t.id = x.id AND t.id = 1",
+                "UPDATE t SET c = (SELECT t_2.c FROM t AS t_2 ORDER BY t_2.id DESC LIMIT 1) FROM t AS t_1 WHERE t_1.id = t.id AND t_1.id = 1"),
+            ("DELETE FROM t AS x WHERE id = (SELECT t.id FROM t ORDER BY t.c LIMIT 1)",
+                "DELETE FROM t WHERE id = (SELECT t_1.id FROM t AS t_1 ORDER BY t_1.c LIMIT 1)"),
+            ("DELETE FROM t AS x WHERE id IN (SELECT t.id FROM t WHERE t.id > 1 UNION SELECT t.id FROM t WHERE t.id < x.id ORDER BY id DESC LIMIT 1)",
+                "DELETE FROM t WHERE id IN (SELECT t_1.id FROM t AS t_1 WHERE t_1.id > 1 UNION SELECT t_2.id FROM t AS t_2 WHERE t_2.id < t.id ORDER BY id DESC LIMIT 1)"),
+            ("DELETE FROM t AS x WHERE id IN (WITH q AS (SELECT t.id, t.c FROM t ORDER BY t.c DESC LIMIT 2) SELECT t.id FROM q AS t ORDER BY t.id)",
+                "DELETE FROM t WHERE id IN (WITH q AS (SELECT t_1.id, t_1.c FROM t AS t_1 ORDER BY t_1.c DESC LIMIT 2) SELECT t_2.id FROM q AS t_2 ORDER BY t_2.id)"),
+            ("DELETE FROM t AS x WHERE id = (SELECT t.id FROM t WHERE t.c = (SELECT t.c FROM t ORDER BY t.id DESC LIMIT 1) ORDER BY t.id LIMIT 1)",
+                "DELETE FROM t WHERE id = (SELECT t_1.id FROM t AS t_1 WHERE t_1.c = (SELECT t_2.c FROM t AS t_2 ORDER BY t_2.id DESC LIMIT 1) ORDER BY t_1.id LIMIT 1)"),
+        ] {
+            let got = written(sql).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            assert_eq!(got, written(wanted).unwrap(), "{sql}");
+        }
+        let mut stmts = Parser::parse_sql(&GenericDialect {}, "DELETE FROM t AS x WHERE id IN (SELECT t.id FROM t UNION SELECT t.id FROM t ORDER BY t.id)").unwrap();
+        let e = unalias(&mut stmts[0]).expect_err("a UNION's ORDER BY naming a relation");
+        let (code, text) = (crate::codes::of(&e).to_string(), e.to_string());
+        assert_eq!((code.as_str(), text.as_str()), ("42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"));
+    }
+
     /// DuckDB's PIVOT and UNPIVOT statements read as the old text pass wrote them (`reordered`), its clauses in any case,
     /// a FROM item of any kind, with a hook's form inside; and refused where it refused them, said where the parse stopped.
     #[test]
@@ -5740,6 +6192,10 @@ mod tests {
         assert_eq!(call("struct_pack(a := 1, b := 'x')").unwrap(), "named_struct('a', 1, 'b', 'x')");
         assert_eq!(crate::codes::of(&call("struct_pack(1, b := 'x')").unwrap_err()), "42601");
         assert_eq!(call("count_if(k = 1)").unwrap(), "count(CASE WHEN k = 1 THEN 1 END)");
+        assert_eq!(call("count_if(DISTINCT k = 1)").unwrap(), "count(DISTINCT CASE WHEN k = 1 THEN 1 END)");
+        assert_eq!(call("count_if(k = 1) FILTER (WHERE j > 0)").unwrap(), "count(CASE WHEN k = 1 THEN 1 END) FILTER (WHERE j > 0)");
+        assert_eq!(call("count_if(k = 1) OVER (ORDER BY j)").unwrap(), "count(CASE WHEN k = 1 THEN 1 END) OVER (ORDER BY j)");
+        assert_eq!(call("countif(k)").unwrap(), "count(CASE WHEN k THEN 1 END)");
         assert_eq!(call("isodow(d)").unwrap(), "CAST((CAST(date_part('dow', d) AS BIGINT) + 6) % 7 + 1 AS BIGINT)");
         assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, '\\A(?:[pq])\\z')");
         assert_eq!(call("regexp_full_match(y, p, 'i')").unwrap(), "regexp_like(y, '\\A(?:' || (p) || ')\\z', 'i')");
@@ -6203,6 +6659,62 @@ mod tests {
         assert_eq!(json_path("/a/1").unwrap(), ["'a'", "1"]);
         assert_eq!(json_path("$").unwrap(), Vec::<String>::new());
         assert!(json_path("$.a[*]").is_err());
+    }
+
+    /// DuckDB's grammar (`json_extract`): a negative or `#-` index counts from the end, a digit after a dot is a key, a
+    /// pointer's digits are a key or an index (`Digits`), `~0` and `~1` escape, `''` is the document, and `*` is refused.
+    /// Without it (`json_path`, Spark's), a dot digit and a negative index are refused and a pointer's digits are indexes.
+    #[test]
+    fn duckdb_paths_are_read_as_duckdb_reads_them() {
+        use PathStep::{Digits, Index, Key};
+        assert_eq!(json_steps("$[-1]", true).unwrap(), [Index(-1)]);
+        assert_eq!(json_steps("$[#-2]", true).unwrap(), [Index(-2)]);
+        assert_eq!(json_steps("$.1", true).unwrap(), [Key("1".into())]);
+        assert_eq!(json_steps("/1", true).unwrap(), [Digits("1".into())]);
+        assert_eq!(json_steps("/a/01", true).unwrap(), [Key("a".into()), Digits("01".into())]);
+        assert_eq!(json_steps("/a/-1", true).unwrap(), [Key("a".into()), Key("-1".into())]);
+        assert_eq!(json_steps("/a~1b/e~0f", true).unwrap(), [Key("a/b".into()), Key("e~f".into())]);
+        assert_eq!(json_steps("a", true).unwrap(), [Key("a".into())]);
+        assert!(json_steps("", true).unwrap().is_empty());
+        assert_eq!(crate::codes::of(&json_steps("*", true).unwrap_err()), "0A000");
+        assert!(json_steps("$.*", true).is_err() && json_steps("$[*]", true).is_err());
+        assert!(json_steps("$.1", false).is_err() && json_steps("$[-1]", false).is_err() && json_steps("$[#-1]", false).is_err());
+        assert_eq!(json_path("/1").unwrap(), ["1"]);
+        assert_eq!(json_path("/a/+1").unwrap(), ["'a'", "1"]);
+        assert_eq!(json_path("").unwrap(), ["''"]);
+    }
+
+    #[test]
+    fn json_extract_reads_a_literal_path_a_run_time_path_and_a_list_of_them() {
+        let call = |sql: &str| {
+            let mut e = expr(sql).unwrap();
+            expression(&mut e).map(|_| e.to_string())
+        };
+        // (a literal's keys go to json_get_json or json_as_text; a whole number is the index, from the end when negative)
+        assert_eq!(call("json_extract(j, '$.a.b')").unwrap(), "json_get_json(j, 'a', 'b')");
+        assert_eq!(call("json_extract(j, '$[-1]')").unwrap(), "json_get_json(j, -1)");
+        assert_eq!(call("json_extract(j, 1)").unwrap(), "json_get_json(j, 1)");
+        assert_eq!(call("json_extract(j, -1)").unwrap(), "json_get_json(j, -1)");
+        assert_eq!(call("json_extract_string(j, '$.a')").unwrap(), "json_as_text(j, 'a')");
+        // (a digit part, a key that spells an integer, the document itself and an expression are read at run time)
+        assert_eq!(call("json_extract(j, '/1')").unwrap(), "pondra_json_at(j, '/1')");
+        assert_eq!(call("json_extract(j, '$.1')").unwrap(), "pondra_json_at(j, '$.1')");
+        assert_eq!(call("json_extract(j, '')").unwrap(), "pondra_json_at(j, '')");
+        assert_eq!(call("json_extract_string(j, '')").unwrap(), "pondra_json_at_text(j, '')");
+        assert_eq!(call("json_extract(j, p)").unwrap(), "pondra_json_at(j, p)");
+        assert_eq!(call("json_extract_string(j, p)").unwrap(), "pondra_json_at_text(j, p)");
+        // (a list: each path's read, the list NULL where the document is)
+        let list = call("json_extract(j, ['$.a', '$.b'])").unwrap();
+        assert!(list.starts_with("CASE WHEN j IS NULL THEN NULL ELSE") && list.contains("make_array(pondra_json_at(j, '$.a'), pondra_json_at(j, '$.b'))"), "{list}");
+        assert!(call("json_extract(j, [])").unwrap().contains("make_array()"));
+        // (refused as they were: a wildcard, a list of an expression's document, a fraction, and the functions that take literals)
+        assert_eq!(crate::codes::of(&call("json_extract(j, '*')").unwrap_err()), "0A000");
+        assert!(call("json_extract(j, '$.a[*]')").is_err());
+        assert!(call("json_extract(f(x), ['$.a'])").unwrap_err().to_string().contains("takes expressions"));
+        assert!(call("json_extract(j, 1.5)").is_err());
+        assert!(call("get_json_object(j, p)").is_err());
+        assert_eq!(call("json_extract_path_text(j, 'a')").unwrap(), "json_as_text(j, 'a')");
+        assert_eq!(call("get_json_object(j, '$.a')").unwrap(), "json_as_text(j, 'a')");
     }
 
     #[test]

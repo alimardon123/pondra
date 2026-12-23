@@ -268,7 +268,7 @@ impl Kept {
         if mine.num_rows() == 0 {
             return Ok(None);
         }
-        let ctx = crate::query::for_printed(lake.session());
+        let ctx = lake.session();
         ctx.register_batch("__pondra_mine", mine)?;
         ctx.register_batch("__pondra_keys", keys.clone())?;
         first(&ctx, &format!("SELECT {} FROM __pondra_mine AS t JOIN __pondra_keys AS n ON {} LIMIT 1", self.shows(), self.same())).await
@@ -289,7 +289,7 @@ impl Kept {
         };
         let less = taken.as_ref().map(|b| format!(" LEFT ANTI JOIN __pondra_own AS o ON {}", b.schema().fields().iter().map(|f| format!("o.{0} = t.{0}", quoted(f.name()))).collect::<Vec<_>>().join(" AND "))).unwrap_or_default();
         let sql = format!("SELECT {} FROM {} AS t JOIN __pondra_keys AS n ON {}{near}{less} LIMIT 1", self.shows(), crate::text::sql_name(&self.child), self.same());
-        let ctx = crate::query::for_printed(crate::constraints::every_row(lake, &sql, at).await?); // (`near`'s texts, as `text::literal` writes them)
+        let ctx = crate::constraints::every_row(lake, &sql, at).await?;
         ctx.register_batch("__pondra_keys", keys.clone())?;
         if let Some(b) = taken {
             ctx.register_batch("__pondra_own", b)?;
@@ -821,7 +821,7 @@ pub(crate) async fn proved(lake: &Lake, keys: &[Made], own: &Own, at: u64) -> Re
         let some = (0..n).map(|i| format!("c.k{i} IS NOT NULL")).collect::<Vec<_>>().join(match link.full { true => " OR ", false => " AND " });
         let cols = (0..n).map(|i| format!("c.k{i}")).collect::<Vec<_>>().join(", ");
         let sql = format!("SELECT {cols} FROM ({child_sql}) AS c LEFT ANTI JOIN ({parent_sql}) AS p ON {on} WHERE {some} LIMIT 1");
-        let ctx = crate::query::for_printed(crate::constraints::every_row(lake, &sql, at).await?);
+        let ctx = crate::constraints::every_row(lake, &sql, at).await?;
         for (name, b) in batches {
             ctx.register_batch(&name, b)?;
         }

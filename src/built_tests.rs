@@ -515,7 +515,9 @@ mod languages {
         assert_eq!(l.named("pondra").map(|l| l.name), Some("pondra"));
         assert_eq!(l.named(" Spark ").map(|l| l.name), Some("spark"));
         assert_eq!(l.named("DATABRICKS").map(|l| l.name), Some("spark"));
-        assert!(l.named("mysql").is_none() && l.named("generic").is_none());
+        assert!(l.named("mysql").is_none() && l.named("bigquery").is_none());
+        assert_eq!(l.named("generic").map(|l| l.name), Some("pondra"), "Pondra's SQL's own names");
+        assert_eq!(l.named("duckdb").map(|l| l.name), Some("pondra"));
         assert_eq!(l.listed(), "pondra (Pondra's SQL) or spark (Spark SQL)");
     }
 

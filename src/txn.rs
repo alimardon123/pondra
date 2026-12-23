@@ -4443,7 +4443,7 @@ impl Unique {
     async fn values(&self, lake: &Lake, table: &str, stored: &TableMeta, room: u64) -> Result<Option<(u64, HashSet<u64>)>> {
         let (upto, columns) = (lake.visible(), &self.own.key);
         let sql = format!("SELECT {} FROM {} LIMIT {}", columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", "), crate::write::sql_name(table), room + 1);
-        let ctx = crate::query::for_printed(crate::constraints::every_row(lake, &sql, upto).await?);
+        let ctx = crate::constraints::every_row(lake, &sql, upto).await?;
         let found = crate::engine::sql(&ctx, &sql).await?.collect().await?;
         if found.iter().map(|b| b.num_rows() as u64).sum::<u64>() > room {
             return Ok(None);

@@ -259,7 +259,8 @@ pub async fn held_of(lake: &Lake, table: &str, rows: &RecordBatch, on: &[String]
 
 /// The session a check reads `sql` in, as of commit `at`: every row, granted or not, the node's own scope (a key's or a
 /// constraint's check, the leader's and an ADD's, and the rows an ALTER writes again, `replace::copy_rows`), which no caller's
-/// grant may narrow and no temporary table or view of the caller's may stand before (`temp::aside`).
+/// grant may narrow and no temporary table or view of the caller's may stand before (`temp::aside`). `sql` is Pondra's own text,
+/// read as Pondra's SQL, where `"a"` is a column.
 pub(crate) async fn every_row(lake: &Lake, sql: &str, at: u64) -> Result<datafusion::prelude::SessionContext> {
     crate::temp::aside(crate::query::session_for(lake, sql, "", Some(at), &crate::auth::Principal::node().scope)).await
 }
@@ -318,7 +319,7 @@ async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, near: 
     const AT: &str = "__pondra_at"; // (a key's place, so no key's value is read back and looked for again)
     let on = keys.schema().fields().iter().zip(lake_cols).map(|(f, l)| format!("t.{} = n.{}", quoted(l), quoted(f.name()))).collect::<Vec<_>>().join(" AND ");
     let sql = format!("SELECT n.{AT} FROM {} AS t JOIN __pondra_keys AS n ON {on}{near}{limit}", crate::write::sql_name(table));
-    let ctx = crate::query::for_printed(every_row(lake, &sql, upto).await?); // (`near`'s texts, as `text::literal` writes them)
+    let ctx = every_row(lake, &sql, upto).await?;
     let fields: Vec<_> = keys.schema().fields().iter().cloned().chain([Arc::new(Field::new(AT, DataType::Int64, false))]).collect();
     let at = Arc::new(Int64Array::from_iter_values(0..keys.num_rows() as i64)) as ArrayRef;
     ctx.register_batch("__pondra_keys", RecordBatch::try_new(Arc::new(Schema::new(fields)), keys.columns().iter().cloned().chain([at]).collect())?)?;

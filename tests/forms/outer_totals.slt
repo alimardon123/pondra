@@ -1,0 +1,153 @@
+# An outer query's total inside a subquery: an aggregate belongs to the innermost query whose columns it reads, so
+# `(SELECT max(o.v))` is one row, the table's maximum, as Postgres and DuckDB answer. Where it reads the outer query alone it is
+# refused by name (`outer_totals`); the answers below are Postgres's, which DuckDB gives too where it takes the same text.
+
+statement ok
+CREATE TABLE oa (k INT, v INT)
+
+statement ok
+INSERT INTO oa VALUES (1, 10), (1, 20), (2, 5), (3, NULL)
+
+statement ok
+CREATE TABLE ob (k INT, w INT)
+
+statement ok
+INSERT INTO ob VALUES (1, 100), (1, 200), (2, 300)
+
+statement error 0A000 is a total of the outer query's rows
+SELECT (SELECT max(oa.v)) FROM oa
+
+statement error 0A000 is a total of the outer query's rows
+SELECT (SELECT max(oa.v) FROM ob) FROM oa
+
+statement error 0A000 is a total of the outer query's rows
+SELECT (SELECT sum(v)) FROM oa
+
+statement error 0A000 is a total of the outer query's rows
+SELECT (SELECT sum(v) FROM ob) FROM oa
+
+statement error 0A000 is a total of the outer query's rows
+SELECT oa.k, (SELECT count(oa.v)) FROM oa GROUP BY oa.k
+
+statement error 0A000 is a total of the outer query's rows
+SELECT oa.k FROM oa GROUP BY oa.k HAVING EXISTS (SELECT 1 FROM ob HAVING max(ob.w) > sum(oa.v))
+
+statement error 0A000 is a total of the outer query's rows
+SELECT k FROM oa WHERE v = (SELECT max(oa.v))
+
+# A subquery's own column reads it, so it is answered for each row of the outer query
+query II
+SELECT oa.k, (SELECT max(ob.w) FROM ob WHERE ob.k = oa.k) FROM oa ORDER BY 1, 2
+----
+1 200
+1 200
+2 300
+3 NULL
+
+query III
+SELECT oa.k, oa.v, (SELECT max(oa.v + ob.w) FROM ob) FROM oa ORDER BY 1, 2
+----
+1 10 310
+1 20 320
+2 5 305
+3 NULL NULL
+
+query III
+SELECT oa.k, oa.v, (SELECT count(*) FROM ob WHERE ob.w > oa.v) FROM oa ORDER BY 1, 2
+----
+1 10 3
+1 20 3
+2 5 3
+3 NULL 0
+
+query II
+SELECT oa.k, (SELECT max(v) FROM oa i WHERE i.k = oa.k) FROM oa ORDER BY 1, 2
+----
+1 20
+1 20
+2 5
+3 NULL
+
+# The engine's own ARRAY(…) over an outer column is one value a row, as Postgres gives it
+query IT
+SELECT oa.k, array_to_string(ARRAY(SELECT oa.v FROM ob), ',') FROM oa ORDER BY 1, 2
+----
+1 10,10,10
+1 20,20,20
+2 5,5,5
+3 (empty)
+
+query IT
+SELECT oa.k, array_to_string(ARRAY(SELECT oa.v), ',') FROM oa ORDER BY 1, 2
+----
+1 10
+1 20
+2 5
+3 (empty)
+
+statement ok
+CREATE FUNCTION thrice(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT sum(x) FROM ob $$
+
+query III
+SELECT oa.k, oa.v, thrice(oa.v) FROM oa ORDER BY 1, 2
+----
+1 10 30
+1 20 60
+2 5 15
+3 NULL NULL
+
+statement ok
+DROP FUNCTION thrice
+
+# The way out the refusal names: the total in the outer query's FROM, read by the subquery
+query I
+WITH t AS (SELECT max(v) AS m FROM oa) SELECT (SELECT t.m) FROM t
+----
+20
+
+# A body that totals is a subquery: it totals over the function's own row, not over the caller's rows
+statement ok
+CREATE FUNCTION peak(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT max(x) $$
+
+statement ok
+CREATE FUNCTION cnt(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) $$
+
+statement ok
+CREATE FUNCTION bumped(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT sum(x) + 1 $$
+
+# (DuckDB's names of a total too, which the front writes out)
+statement ok
+CREATE FUNCTION usual(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT mode(x) $$
+
+statement ok
+CREATE FUNCTION tens(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT count_if(x >= 10) $$
+
+query IIIIIII
+SELECT oa.k, oa.v, peak(oa.v), cnt(oa.v), bumped(oa.v), usual(oa.v), tens(oa.v) FROM oa ORDER BY 1, 2
+----
+1 10 10 1 11 10 1
+1 20 20 1 21 20 1
+2 5 5 1 6 5 0
+3 NULL NULL 1 NULL NULL 0
+
+statement ok
+DROP FUNCTION peak
+
+statement ok
+DROP FUNCTION cnt
+
+statement ok
+DROP FUNCTION bumped
+
+statement ok
+DROP FUNCTION usual
+
+statement ok
+DROP FUNCTION tens
+
+statement ok
+DROP TABLE ob
+
+statement ok
+DROP TABLE oa
+

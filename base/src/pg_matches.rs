@@ -97,9 +97,10 @@ fn invalid(e: regex::Error) -> DataFusionError {
     refused("2201B", format!("invalid regular expression: {reason}"))
 }
 
-/// A pattern with no flags, compiled as `compile` does: what `pondra_substring` (`pg_regex`) reads its pattern with.
-pub fn default_regex(pattern: &str) -> Result<Regex> {
-    compile(pattern, parse("")?)
+/// A pattern with Postgres's `flags`, compiled as `compile` does: for the functions that find their matches themselves
+/// (`pondra_substring`, `regexp_extract_all`, the splits), so one pattern reads one way in every function.
+pub fn regex(pattern: &str, flags: &str) -> Result<Regex> {
+    compile(pattern, parse(flags)?)
 }
 
 /// A pattern compiled as Postgres reads it: translated by `pg_patterns` unless it is a literal (`q`), which is the crate's.

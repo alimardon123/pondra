@@ -139,3 +139,199 @@ SELECT n || ' at ' || t AS a, d || '' AS b, string_agg(t::text, ',') OVER () AS 
 ----
 x at 2024-01-02 10:00:00 2024-05-06 2024-01-02 10:00:00
 NULL NULL 2024-01-02 10:00:00
+
+# concat and concat_ws write a boolean as Postgres does, t or f; a NULL one is left out
+query TTT
+SELECT concat(1, true, false), concat_ws('-', 1, true), concat_ws('-', CAST(NULL AS BOOLEAN), 1)
+----
+1tf 1-t 1
+
+# a list among them is written as Postgres writes one, a boolean in it too; a NULL list is left out
+query TTTT
+SELECT concat_ws(',', ARRAY[1, 2], ARRAY['a', 'b c'], true), concat_ws('-', CAST(NULL AS INT[]), 'z', CAST(ARRAY[] AS INT[])), format('%s!', ARRAY[1.5, 2.5]), format('%s', ARRAY[true, NULL])
+----
+{1,2},{a,"b c"},t z-{} {1.5,2.5}! {t,NULL}
+
+# array_to_string writes a boolean as Postgres does
+query TTT
+SELECT array_to_string(ARRAY[true, false], ','), array_to_string(ARRAY[true, NULL], ',', 'x'), array_to_string(ARRAY[1, 2], ';')
+----
+t,f t,x 1;2
+
+# A cast to T[] keeps the depth of the list it casts, as Postgres's T[] takes any number of dimensions: each item is cast, the shape stays
+query T
+SELECT ARRAY[['a','bc'],['d','e']]::text[]
+----
+[[a, bc], [d, e]]
+
+query T
+SELECT ARRAY[[1,2],[3,4]]::bigint[]
+----
+[[1, 2], [3, 4]]
+
+query T
+SELECT typeof(ARRAY[[1,2],[3,4]]::bigint[])
+----
+BIGINT[][]
+
+query T
+SELECT ARRAY[['1','2']]::int[]
+----
+[[1, 2]]
+
+query T
+SELECT TRY_CAST(ARRAY[['1','2']] AS INT[])
+----
+[[1, 2]]
+
+query T
+SELECT ARRAY[[[1]]]::text[]
+----
+[[[1]]]
+
+query T
+SELECT (ARRAY[['a','bc'],['d','e']]::text[])[1][2]
+----
+bc
+
+query T
+SELECT ARRAY[1,2]::int[][]
+----
+[1, 2]
+
+query T
+SELECT typeof(ARRAY[1,2]::int[][])
+----
+INTEGER[]
+
+query T
+SELECT [NULL]::int[][]
+----
+[NULL]
+
+query T
+SELECT []::int[][]
+----
+[]
+
+query T
+SELECT ARRAY[1,2]::text[]
+----
+[1, 2]
+
+query T
+SELECT ARRAY[[1,2]]::text[][]
+----
+[[1, 2]]
+
+query T
+SELECT ARRAY[[1,2]]::text
+----
+[[1, 2]]
+
+query T
+SELECT [{'a': 1}]::text[]
+----
+[{'a': 1}]
+
+query T
+SELECT CAST(NULL AS TEXT[][])::int[]
+----
+NULL
+
+statement error 0A000
+SELECT '{{1,2},{3,4}}'::int[]
+
+# The new type is the column's too, through a table made from a query and through a view
+statement ok
+CREATE TABLE deep_t AS SELECT ARRAY[['a','bc'],['d','e']]::text[] AS x
+
+query TT
+SELECT typeof(x), x[1][2] FROM deep_t
+----
+VARCHAR[][] bc
+
+statement ok
+CREATE VIEW deep_v AS SELECT ARRAY[['a','bc']]::text[] AS x
+
+query T
+SELECT typeof(x) FROM deep_v
+----
+VARCHAR[][]
+
+# A float cast to a decimal is the number its text shows, at the scale asked, half away from zero (Postgres's answers; Arrow
+# multiplied the float by the scale in DOUBLEs, which gave 1000000000000000.09 and 1.00 for 1.005).
+query BBB
+SELECT CAST(1e15::float8 AS NUMERIC) = 1000000000000000, round(CAST(1e15::float8 AS NUMERIC), 1) = 1000000000000000, CAST(1.1::real AS NUMERIC) = 1.1
+----
+true true true
+
+query BB
+SELECT CAST(1.005::float8 AS NUMERIC(10, 2)) = 1.01, CAST(8.325::float8 AS NUMERIC(10, 2)) = 8.33
+----
+true true
+
+query T
+SELECT CAST(1.005::float8 AS NUMERIC(10, 2))
+----
+1.01
+
+statement ok
+CREATE TABLE dbl(x DOUBLE PRECISION)
+
+statement ok
+INSERT INTO dbl VALUES (1.005), (8.325), (-1.005), (2.675)
+
+query T
+SELECT CAST(x AS NUMERIC(10, 2)) FROM dbl ORDER BY x
+----
+-1.01
+1.01
+2.68
+8.33
+
+query T
+SELECT sum(CAST(x AS NUMERIC(10, 2))) FROM dbl WHERE x > 0
+----
+12.02
+
+query T
+SELECT x FROM dbl WHERE CAST(x AS NUMERIC(10, 2)) = 1.01
+----
+1.005
+
+statement ok
+CREATE TABLE dec2(x NUMERIC(10, 2))
+
+statement ok
+INSERT INTO dec2 SELECT x FROM dbl WHERE x <> 2.675
+
+statement ok
+INSERT INTO dec2 VALUES (CAST(-1.005 AS DOUBLE PRECISION))
+
+query T rowsort
+SELECT x FROM dec2
+----
+-1.01
+-1.01
+1.01
+8.33
+
+query T
+SELECT CAST([1.005::float8, 8.325::float8] AS NUMERIC(10, 2)[])
+----
+[1.01, 8.33]
+
+query T
+SELECT CAST(TRY_CAST(1e40::float8 AS NUMERIC(10, 2)) AS VARCHAR)
+----
+NULL
+
+statement error 22003
+SELECT CAST(1e40::float8 AS NUMERIC(10, 2))
+
+statement error 0A000
+SELECT CAST('NaN'::float8 AS NUMERIC(10, 2))
+
+statement error 22003
+INSERT INTO dec2 VALUES (CAST(1e40 AS DOUBLE PRECISION))
