@@ -20,21 +20,22 @@
 //!   it is, and one inside another's expression is taken with it, once its columns are in scope (`inlined`).
 //!   `EXISTS (SELECT … [WHERE p])` with no FROM is `p IS TRUE` (true with no WHERE), and `NOT EXISTS` its negation.
 //!
-//! A subquery that reads no outer row, or is aggregated, or gives at most one row by its shape, is DataFusion's as before.
-//! So is one that compares the outer row by other than `=` (`c.day <= p.day`): DataFusion joins on equalities only, and
-//! can't run such a subquery aggregated or not.
+//! A subquery that reads no outer row, or is aggregated to one group, or gives at most one row by its shape (`single`), is
+//! left as it is. (Not one whose WHERE takes the first of a `row_number()`: DataFusion takes a number for a key of the
+//! table's, and joins the subquery to the outer rows by it, once every row of the table is numbered.) What
+//! DataFusion still can't join (`c.day <= p.day`, an OFFSET) is `correlated`'s, the rule after this one.
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::compute::{is_null, nullif};
 use datafusion::arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{exec_err, plan_err, Column, Result};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
+use datafusion::common::{exec_err, plan_err, Column, JoinType, Result};
 use datafusion::functions_aggregate::expr_fn::{first_value, sum};
 use datafusion::logical_expr::expr::ScalarFunction;
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::logical_plan::{FetchType, SkipType};
+use datafusion::logical_expr::logical_plan::{Aggregate, FetchType, SkipType};
 use datafusion::common::DFSchemaRef;
-use datafusion::logical_expr::{lit, when, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
+use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::logical_expr::{lit, when, BinaryExpr, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{wants, Looks};
 use pondra_base::columnar;
@@ -88,12 +89,10 @@ impl AnalyzerRule for OneRow {
             return Ok(plan);
         }
         crate::optimize::plans_told(plan, &mut |plan| {
-            let names = NamePreserver::new(&plan);
             let scope: Vec<DFSchemaRef> = plan.inputs().iter().map(|i| Arc::clone(i.schema())).collect(); // (what the step's expressions read)
-            crate::optimize::exprs_mapped(plan, &mut |e| {
-                let name = names.save(&e);
+            crate::optimize::named_exprs(plan, &mut |e| {
                 let e = inlined(e, &scope, NESTED)?;
-                let e = e.transform_data(|e| {
+                e.transform_data(|e| {
                     crate::optimize::expr_up(e, &mut |e| match e {
                         Expr::ScalarSubquery(s) => match shape(&s) {
                             Some(Shape::Many) => Ok(Transformed::yes(counted(s)?)),
@@ -102,8 +101,7 @@ impl AnalyzerRule for OneRow {
                         },
                         e => Ok(Transformed::no(e)),
                     })
-                })?;
-                Ok(e.update_data(|e| name.restore(e)))
+                })
             })
         })
         .data()
@@ -119,9 +117,9 @@ enum Shape {
 }
 
 /// What `OneRow` does with `s`: None for one that reads no outer row, gives more than one column (DataFusion's error
-/// says so), is aggregated (DataFusion's own, which takes it), or gives at most one row otherwise.
+/// says so), or gives at most one row (`single`).
 fn shape(s: &Subquery) -> Option<Shape> {
-    if s.outer_ref_columns.is_empty() || s.subquery.schema().fields().len() != 1 {
+    if s.subquery.schema().fields().len() != 1 || single(&s.subquery) || crate::pushed::open(&s.subquery).map_or(true, |o| o.is_empty()) {
         return None;
     }
     let mut p = s.subquery.as_ref();
@@ -129,14 +127,45 @@ fn shape(s: &Subquery) -> Option<Shape> {
         p = match p {
             LogicalPlan::Projection(x) => x.input.as_ref(),
             LogicalPlan::SubqueryAlias(x) => x.input.as_ref(),
-            LogicalPlan::Aggregate(_) => return None,
-            LogicalPlan::Filter(f) if matches!(f.input.as_ref(), LogicalPlan::Aggregate(_)) => return None, // (a HAVING)
             LogicalPlan::Limit(l) if first_only(l) => return Some(Shape::First),
-            _ if s.subquery.max_rows().is_some_and(|n| n <= 1) => return None,
-            LogicalPlan::Limit(_) => return None, // (an OFFSET, or more rows than one: as DataFusion says)
             _ => return Some(Shape::Many),
         };
     }
+}
+
+/// Whether `plan` gives at most one row, whatever it reads.
+pub(crate) fn single(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Aggregate(a) => one_group(a, false),
+        LogicalPlan::Limit(l) => matches!(l.get_fetch_type(), Ok(FetchType::Literal(Some(0 | 1)))) || single(&l.input),
+        LogicalPlan::EmptyRelation(_) => true,
+        LogicalPlan::Values(v) => v.values.len() <= 1,
+        // (a table's row by its key)
+        LogicalPlan::Filter(f) => single(&f.input) || plan.max_rows().is_some_and(|n| n <= 1) && !crate::optimize::any_step(plan, &mut |p| matches!(p, LogicalPlan::Window(_))),
+        LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Sort(_) | LogicalPlan::Window(_) | LogicalPlan::Distinct(_) => plan.inputs().into_iter().all(single),
+        LogicalPlan::Join(j) if crate::pushed::lateral(&j.right).is_none() => match j.join_type {
+            JoinType::Inner | JoinType::Left => single(&j.left) && single(&j.right),
+            JoinType::LeftSemi | JoinType::LeftAnti => single(&j.left),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether `a` has one group: no GROUP BY, or one of columns that the WHERE under it has equal to a value each: one read of
+/// the outer row's columns (`outer`), or a constant too.
+pub(crate) fn one_group(a: &Aggregate, outer: bool) -> bool {
+    let (mut told, mut p) = (vec![], a.input.as_ref());
+    while let LogicalPlan::Filter(f) = p {
+        for c in split_conjunction(&f.predicate) {
+            if let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) = c {
+                let one = |e: &Expr| !e.any_column_refs() && !e.is_volatile() && (!outer || reads_outer(e));
+                told.extend([(left, right), (right, left)].into_iter().filter(|(_, by)| one(by)).map(|(e, _)| e.as_ref()));
+            }
+        }
+        p = &f.input;
+    }
+    a.group_expr.iter().all(|g| told.contains(&g))
 }
 
 /// Is `l` a `LIMIT 1` with no OFFSET.
@@ -168,13 +197,10 @@ fn fromless(s: &Subquery) -> Option<(Expr, Option<Expr>)> {
     };
     let v = x.expr[0].clone().unalias();
     let plain = |e: &Expr| {
-        !e.exists(|e| {
-            Ok(match sub(e) {
-                Some(n) => fromless(n).is_none(),
-                None => matches!(e, Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::InSubquery(_)),
-            })
+        !crate::optimize::any_in(e, &mut |e| match sub(e) {
+            Some(n) => fromless(n).is_none(),
+            None => matches!(e, Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::InSubquery(_)),
         })
-        .unwrap_or(true)
     };
     (plain(&v) && p.as_ref().is_none_or(plain)).then_some((v, p))
 }
@@ -182,7 +208,7 @@ fn fromless(s: &Subquery) -> Option<(Expr, Option<Expr>)> {
 /// Does `e` read the outer row: an outer column of its own, or of a FROM-less subquery inside it (`fromless`'s, which
 /// `inlined` takes with it).
 fn reads_outer(e: &Expr) -> bool {
-    e.exists(|e| Ok(matches!(e, Expr::OuterReferenceColumn(..)) || outer_fromless(e).is_some())).unwrap_or(false)
+    crate::optimize::any_in(e, &mut |e| matches!(e, Expr::OuterReferenceColumn(..)) || outer_fromless(e).is_some())
 }
 
 /// `e` with each FROM-less subquery that reads the outer row (`fromless`, `reads_outer`) written in place: its expression,
@@ -196,7 +222,7 @@ fn inlined(e: Expr, scope: &[DFSchemaRef], depth: usize) -> Result<Transformed<E
         let Some((v, p)) = outer_fromless(&e) else { return Ok(Transformed::no(e)) };
         let mut own = vec![]; // (its own outer columns: those of a subquery inside it are that one's)
         for x in std::iter::once(&v).chain(p.as_ref()) {
-            x.apply(|x| {
+            crate::optimize::expr_seen(x, &mut |x| {
                 if let Expr::OuterReferenceColumn(_, c) = x {
                     own.push(c.clone());
                 }

@@ -50,14 +50,15 @@ pub use pondra_base::column;
 pub use pondra_base::memo;
 use pondra_base::walk;
 use pondra_base::grouping;
-use pondra_base::{array_query, interval_math, row_values};
-use pondra_base::balanced;
+use pondra_base::{array_query, balanced, extremes, interval_math, interval_text, order_keys, row_values, united};
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
+mod kept_order;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
 mod refusals;
 pub mod extension;
 pub mod ext_names;
+mod file_numbers;
 use pondra_base::ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
 mod table_formats;
@@ -68,12 +69,18 @@ use pondra_catalog::file_formats;
 pub use pondra_catalog::lake_files;
 pub use pondra_catalog::sketch;
 mod asof;
+mod correlated;
+mod outer_rows;
+mod pushed;
+mod sifted;
+mod steady;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
 mod divide;
 mod div;
-mod interval_text;
+mod stamp_text;
+mod time_text;
 mod letter_case;
 mod radix;
 #[cfg(feature = "spark")]
@@ -112,13 +119,18 @@ mod duck_types;
 mod asks;
 mod friendly;
 mod join_using;
+mod sort_names;
+mod mixed;
 mod meant;
 mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
-mod lateral_join;
+mod leaves;
+mod narrowed;
+mod quantified;
+mod quoted;
 mod tried;
 mod list_reduce;
 mod sort_by;
@@ -162,25 +174,37 @@ pub mod pg_bytea;
 mod lifted;
 use pondra_base::type_names; // (one name for each type, `base/src/type_names.rs`: its SqlNames lays them over DataFusion's tables of columns)
 mod one_row;
+mod short_lists; // (an alias's or a WITH's list of names, shorter than what it names)
 mod true_keys;
+mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
+#[cfg(feature = "lake")] mod numbers_in_turn;
+#[cfg(feature = "lake")] mod numbers_in_order;
 mod set_all;
 mod checked;
+mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
 mod shown;
 mod in_turn;
+mod unread;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the hot columns are the lake's; what reads them, `unread`, is every build's)
+mod narrow;
 mod few_groups;
+mod nans;
 mod one_report;
 mod true_orders;
 mod struct_nulls;
 mod zeros_in;
+mod sql_order;
+mod jsonb_order;
 mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)
-mod wrap_order;
 mod held;
 mod keys_below;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)
+mod kept_keys;
 mod same_names;
 mod apart;
 mod late_rows;
@@ -363,6 +387,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod python;
 #[cfg(feature = "lake")] mod runs;
 #[cfg(feature = "lake")] mod join_filters;
+#[cfg(feature = "lake")] mod idle_keys; // (a join whose build keys filter nothing gets a filter that holds nothing: `optimize::physical_rules`)
 #[cfg(feature = "lake")] #[cfg_attr(not(test), allow(dead_code))] mod place; // (its callers: the exchange by key, J8, and by-key runs)
 #[cfg(feature = "lake")] mod skew;
 #[cfg(feature = "lake")] mod replace;

@@ -1,0 +1,358 @@
+//! A value cast to a type, each leaf of it read as a cast of that leaf alone reads it (`cast_as`): text given for a TIMESTAMP
+//! is the wall-clock time it writes, an INTERVAL's, a DATE's and a TIME's too are read as Postgres reads them (`'5'` is 5
+//! seconds), a bytea's by its form (`\x00ff`), an INET's as its address and a list's by its own (`{a,b}`, `[a, 'b,c']`), and a fraction going into an
+//! integer rounds, a decimal is the float nearest to it (`narrowed::nearest`), and a value going into text is the text a query's
+//! cast writes (`casts::texts`: `1 day 02:00:00`, `1e+20`). Arrow's cast reads `'5'` as 5 months, a bytea's text as its own bytes, any text as a list of itself, and
+//! drops a fraction.
+//!
+//! A write's values go through it (`rules::fit::strict`), and a query's casts wherever a leaf is inside a list, a struct or a
+//! map, or a text is to be a list (`read`, in `casts::Rounds`): `CAST(['5'] AS INTERVAL[])` holds what `CAST('5' AS INTERVAL)`
+//! is. A query's cast of a value that has no parts keeps its own function (`spelled`).
+use crate::casts::{external, fractional, into};
+use crate::column_types::own;
+use crate::stamp_text;
+use pondra_base::columnar::function;
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, Date32Array, ListBuilder, StringArray, StringBuilder};
+use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Fields};
+use datafusion::common::tree_node::Transformed;
+use datafusion::common::{plan_err, DFSchema, Result, ScalarValue};
+use datafusion::logical_expr::expr::{Cast, TryCast};
+use datafusion::logical_expr::{Expr, ExprSchemable, ScalarUDF, Signature, Volatility};
+use datafusion::prelude::SessionContext;
+use std::borrow::Cow;
+use std::sync::{Arc, LazyLock};
+
+pub(crate) fn is_text(t: &DataType) -> bool { matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) }
+
+fn is_bytes(t: &DataType) -> bool { matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView) }
+
+fn is_list(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) }
+
+/// Whether Arrow's cast of a `from` to a `to` reads another value than Postgres's and DuckDB's do.
+fn misread(from: &DataType, to: &DataType) -> bool {
+    match is_text(from) {
+        true => spelling(to).is_some() || is_bytes(to) || is_list(to) || own(to).is_some(),
+        false => to.is_integer() && fractional(from) || crate::narrowed::misses(from, to) || is_text(to) && crate::casts::own_text(from),
+    }
+}
+
+/// `from` on its way to `to`: each leaf that is misread as `to` has it, the rest as it was. It is `from` where Arrow's cast
+/// reads every leaf right. A struct's fields go to the ones the cast takes them for: by name where `to`'s are all there,
+/// else by position.
+fn towards(from: &DataType, to: &DataType) -> DataType {
+    if misread(from, to) {
+        return to.clone();
+    }
+    let part = |f: &FieldRef, to: &DataType| match towards(f.data_type(), to) {
+        t if t == *f.data_type() => f.clone(),
+        t => Arc::new(f.as_ref().clone().with_data_type(t)),
+    };
+    let item = |to: &DataType| match to {
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Some(f.data_type().clone()),
+        _ => None,
+    };
+    match (from, to) {
+        (DataType::Struct(fields), DataType::Struct(into)) => {
+            let named = into.iter().all(|t| fields.iter().any(|f| f.name() == t.name()));
+            DataType::Struct(fields.iter().enumerate().map(|(i, f)| match if named { into.iter().find(|t| t.name() == f.name()) } else { into.get(i) } {
+                Some(t) => part(f, t.data_type()),
+                None => f.clone(),
+            }).collect::<Fields>())
+        }
+        (DataType::Map(entries, sorted), DataType::Map(into, _)) => match (entries.data_type(), into.data_type()) {
+            // (a map's key and value by their places, whatever they are called)
+            (DataType::Struct(kv), DataType::Struct(to)) if kv.len() == to.len() => {
+                let kv = kv.iter().zip(to).map(|(f, t)| part(f, t.data_type())).collect::<Fields>();
+                DataType::Map(Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(kv))), *sorted)
+            }
+            _ => from.clone(),
+        },
+        (from, to) => match (from, item(to)) {
+            (DataType::List(f), Some(to)) => DataType::List(part(f, &to)),
+            (DataType::LargeList(f), Some(to)) => DataType::LargeList(part(f, &to)),
+            (DataType::FixedSizeList(f, n), Some(to)) => DataType::FixedSizeList(part(f, &to), *n),
+            _ => from.clone(),
+        },
+    }
+}
+
+/// `c` as type `to`, each leaf read as the module says, or the refusal of the first value that won't go (`casts::into`):
+/// NULL in its place when `lenient`, as a TRY_CAST gives.
+pub fn cast_as(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
+    let from = c.data_type();
+    let ready = match to {
+        t if is_text(from) && is_list(t) => return cast_as(&lists(c, lenient)?, to, lenient),
+        t if is_text(from) && is_bytes(t) => bytes(c, lenient)?,
+        t if is_text(from) && own(t).is_some() => return own(t).map_or_else(|| Ok(c.clone()), |t| crate::column_sql::into(t, c, lenient).map_err(crate::codes::for_datafusion)),
+        t if is_text(from) && spelling(t).is_some() => spelling(t).map_or_else(|| Ok(c.clone()), |s| s.texts(c, lenient))?,
+        t if crate::narrowed::misses(from, t) => return crate::narrowed::nearest(c, t),
+        t if is_text(t) && crate::casts::own_text(from) => crate::casts::texts(c)?,
+        _ => parts(c, to, lenient)?,
+    };
+    match lenient {
+        false => into(&ready, to),
+        true => Ok(cast_with_options(&if to.is_integer() { crate::casts::whole(&ready)? } else { ready }, to, &CastOptions { safe: true, ..Default::default() })?),
+    }
+}
+
+/// `c` with each leaf inside it that Arrow's cast to `to` would misread as `to` has it (`towards`): `c` itself where there is none.
+fn parts(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
+    match towards(c.data_type(), to) {
+        t if t == *c.data_type() || misread(c.data_type(), to) => Ok(c.clone()),
+        t => pondra_base::nested::rebuilt(c, &t, &|c, t| cast_as(c, t, lenient)),
+    }
+}
+
+/// Text meant as lists, each read as a list's text (`casts::list_literal`): Postgres's `{1,2}`, or pgvector's and
+/// DuckDB's `[1,2,3]`, a VECTOR's text form. A list of text, which `cast_as` casts to the column's (refusing a list of
+/// another length for a VECTOR's, in pgvector's words). Arrow's cast made a list of one value of the whole text.
+fn lists(c: &ArrayRef, lenient: bool) -> Result<ArrayRef> {
+    let mut out = ListBuilder::new(StringBuilder::new());
+    for s in cast(c, &DataType::Utf8)?.as_string::<i32>() {
+        match s.map(crate::casts::list_literal) {
+            Some(Ok(items)) => {
+                out.values().extend(items);
+                out.append(true);
+            }
+            Some(Err(e)) if !lenient => return Err(external(crate::codes::words(&e), crate::codes::of(&e))),
+            _ => out.append_null(),
+        }
+    }
+    Ok(Arc::new(out.finish()))
+}
+
+/// Text meant as a bytea's, read as Postgres reads it (`pg_bytea::parse`: the hex form `\x00ff` is the two bytes 00 ff, as
+/// `'\x00ff'::bytea` is, and the escape form's `\\` and `\ooo` one byte each), refused as Postgres refuses it (22P02, an odd
+/// hex digit 22023). Arrow's cast took the text's own bytes: the six of `\x00ff`.
+fn bytes(c: &ArrayRef, lenient: bool) -> Result<ArrayRef> {
+    let read = |s: Option<&str>| match s.map(crate::pg_bytea::parse) {
+        Some(Err(e)) if !lenient => Err(external(e.message, e.code)),
+        s => Ok(s.and_then(Result::ok)),
+    };
+    let read = cast(c, &DataType::Utf8)?.as_string::<i32>().iter().map(read).collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(BinaryArray::from_iter(read)))
+}
+
+/// How texts are read as a type whose texts Arrow's cast reads otherwise: Arrow read `'5'` as an INTERVAL of 5 months and
+/// refused `'1 day 02:00:00'`, the text Pondra writes, and read `'040506'` as a TIME of 40,506 nanoseconds. A date's and a
+/// timestamp's: `stamp_text`.
+struct Spelling {
+    of: fn(&DataType) -> bool,
+    /// Its function in a cast, and in a TRY_CAST.
+    names: [&'static str; 2],
+    /// A text as the one Arrow's cast reads as the value Postgres reads there, or Postgres's refusal.
+    canonical: fn(&str) -> Result<Cow<'_, str>, String>,
+    /// A DATE's texts as its values, which its function then gives in place of a text that Arrow's cast would read once more.
+    days: Option<fn(&str) -> Result<i32, String>>,
+    /// A refusal's SQLSTATE.
+    code: fn(&str) -> &'static str,
+}
+
+const SPELLINGS: &[Spelling] = &[
+    Spelling { of: |t| matches!(t, DataType::Interval(_)), names: ["pondra_interval_text", "pondra_try_interval_text"], canonical: |s| crate::interval_text::canonical(s).map(Cow::Owned), days: None, code: crate::interval_text::code },
+    Spelling { of: |t| matches!(t, DataType::Time32(_) | DataType::Time64(_)), names: ["pondra_time_text", "pondra_try_time_text"], canonical: |s| crate::time_text::canonical(s).map(Cow::Owned), days: None, code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Date32 | DataType::Date64), names: ["pondra_date_text", "pondra_try_date_text"], canonical: stamp_text::date, days: Some(stamp_text::days), code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Timestamp(_, None)), names: ["pondra_local_text", "pondra_try_local_text"], canonical: stamp_text::local, days: None, code: stamp_text::code },
+    Spelling { of: |t| matches!(t, DataType::Timestamp(_, Some(_))), names: ["pondra_zoned_text", "pondra_try_zoned_text"], canonical: stamp_text::zoned, days: None, code: stamp_text::code },
+];
+
+fn spelling(t: &DataType) -> Option<&'static Spelling> { SPELLINGS.iter().find(|s| (s.of)(t)) }
+
+impl Spelling {
+    /// Each text of `c` as `canonical` writes it (`c` itself where every one is written so), or as `days` has it; a text it
+    /// refuses is an error, or NULL when `lenient`.
+    fn texts(&self, c: &ArrayRef, lenient: bool) -> Result<ArrayRef> {
+        match c.data_type() {
+            DataType::Utf8 => self.read(c, c.as_string::<i32>().iter(), lenient),
+            DataType::LargeUtf8 => self.read(c, c.as_string::<i64>().iter(), lenient),
+            DataType::Utf8View => self.read(c, c.as_string_view().iter(), lenient),
+            t => plan_err!("{} reads a text, and is given a {t}", self.names[usize::from(lenient)]),
+        }
+    }
+
+    fn read<'a>(&self, c: &ArrayRef, texts: impl Iterator<Item = Option<&'a str>> + Clone, lenient: bool) -> Result<ArrayRef> {
+        if let Some(days) = self.days {
+            return Ok(Arc::new(texts.map(|s| self.one(s.map(days), lenient)).collect::<Result<Date32Array>>()?));
+        }
+        if texts.clone().flatten().all(|s| self.is_canonical(s)) {
+            return Ok(c.clone());
+        }
+        Ok(cast(&texts.map(|s| self.one(s.map(self.canonical), lenient)).collect::<Result<StringArray>>()?, c.data_type())?)
+    }
+
+    /// One text as it was read: its refusal an error, or NULL when `lenient`.
+    #[inline]
+    fn one<T>(&self, read: Option<Result<T, String>>, lenient: bool) -> Result<Option<T>> {
+        match read {
+            Some(Err(why)) if !lenient => Err(external(why.clone(), (self.code)(&why))),
+            read => Ok(read.and_then(std::result::Result::ok)),
+        }
+    }
+
+    fn is_canonical(&self, s: &str) -> bool { (self.canonical)(s).is_ok_and(|t| t == s) }
+}
+
+/// The spelling of the type `e` casts to, and whether it is a TRY_CAST.
+fn spelled_as(e: &Expr) -> Option<(usize, bool)> {
+    let (field, lenient) = match e {
+        Expr::Cast(c) => (&c.field, false),
+        Expr::TryCast(c) => (&c.field, true),
+        _ => return None,
+    };
+    SPELLINGS.iter().position(|s| (s.of)(field.data_type())).map(|at| (at, lenient))
+}
+
+/// Whether `e` casts to one of `SPELLINGS`' types: what `spelled` may change.
+pub(crate) fn to_spelled(e: &Expr) -> bool { spelled_as(e).is_some() }
+
+/// A cast of a text to one of `SPELLINGS`' types as a cast of the text (a date's: the day) its function gives, read as Postgres reads it (`'5'`
+/// is 5 seconds, `'040506'` is 04:05:06, `'5 Jan 2024'` a day). A cast coercion adds (`ts + '1 day'`) is one too. A literal
+/// is read here, and stays one that the optimizer folds and prunes by; one that is no such value is its function's to refuse.
+pub(crate) fn spelled(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let Some((at, lenient)) = spelled_as(&e) else { return Ok(Transformed::no(e)) };
+    let (Expr::Cast(Cast { expr: value, .. }) | Expr::TryCast(TryCast { expr: value, .. })) = &e else { return Ok(Transformed::no(e)) };
+    let how = &SPELLINGS[at];
+    let read = matches!(value.as_ref(), Expr::ScalarFunction(f) if how.names.contains(&f.func.name()));
+    if read || !value.get_type(schema).is_ok_and(|t| is_text(&t)) {
+        return Ok(Transformed::no(e));
+    }
+    let own = if let Expr::Literal(v, _) = value.as_ref() { v.try_as_str().flatten() } else { None };
+    let ready = match own.and_then(|s| (how.canonical)(s).ok()).filter(|t| how.is_canonical(t)) { // (a year past 9999 is written as only Arrow reads it)
+        Some(t) if own == Some(&*t) => None,
+        Some(t) => Some(Expr::Literal(ScalarValue::Utf8(Some(t.into_owned())), None)),
+        None => Some(LEAVES[1 + at][usize::from(lenient)].call(vec![value.as_ref().clone()])),
+    };
+    let Some(ready) = ready else { return Ok(Transformed::no(e)) };
+    Ok(Transformed::yes(match e {
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(ready), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(ready), c.field)),
+        e => e,
+    }))
+}
+
+/// `pondra_leaves(x, NULL::t)`, and `pondra_try_leaves(x, NULL::t)` under a TRY_CAST: `parts` of x on its way to t, or the
+/// list that a text is (`read` puts it under the cast to t); then each of `SPELLINGS`' two, as `pondra_interval_text(x)`:
+/// x's texts as Arrow's cast is to read them, a date's as days (`spelled` puts it under the cast).
+static LEAVES: LazyLock<Vec<[Arc<ScalarUDF>; 2]>> = LazyLock::new(|| {
+    let made = |name, lenient| {
+        let body = move |a: &[ArrayRef], _| {
+            let to = a[1].data_type();
+            if misread(a[0].data_type(), to) { cast_as(&a[0], to, lenient) } else { parts(&a[0], to, lenient) }
+        };
+        Arc::new(function(name, Signature::any(2, Volatility::Immutable), |t| towards(&t[0], &t[1]), body))
+    };
+    let texts = |s: &'static Spelling| {
+        let gives: fn(&[DataType]) -> DataType = if s.days.is_some() { |_| DataType::Date32 } else { |t| t[0].clone() };
+        [false, true].map(|lenient| Arc::new(function(s.names[usize::from(lenient)], Signature::any(1, Volatility::Immutable), gives, move |a: &[ArrayRef], _| s.texts(&a[0], lenient))))
+    };
+    std::iter::once([made("pondra_leaves", false), made("pondra_try_leaves", true)]).chain(SPELLINGS.iter().map(texts)).collect()
+});
+
+pub fn register(ctx: &SessionContext) {
+    for f in LEAVES.iter().flatten() {
+        ctx.register_udf(f.as_ref().clone());
+    }
+}
+
+/// Whether `e` casts to a list, a struct or a map: what `read` may change.
+pub(crate) fn to_nested(e: &Expr) -> bool {
+    matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if field.data_type().is_nested())
+}
+
+/// A cast to a list, a struct or a map that Arrow would misread a leaf of, as a cast of its `pondra_leaves`.
+pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let (value, to, lenient) = match &e {
+        Expr::Cast(c) if to_nested(&e) => (c.expr.as_ref(), c.field.data_type(), false),
+        Expr::TryCast(c) if to_nested(&e) => (c.expr.as_ref(), c.field.data_type(), true),
+        _ => return Ok(Transformed::no(e)),
+    };
+    let Ok(from) = value.get_type(schema) else { return Ok(Transformed::no(e)) };
+    if towards(&from, to) == from {
+        return Ok(Transformed::no(e));
+    }
+    let to = Expr::Literal(ScalarValue::try_from(to)?, None);
+    let ready = |v: Expr| Box::new(LEAVES[0][usize::from(lenient)].call(vec![v, to]));
+    Ok(Transformed::yes(match e {
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(ready(*c.expr), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(ready(*c.expr), c.field)),
+        e => e,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{Int32Array, Int64Array, ListArray, StructArray};
+    use datafusion::arrow::datatypes::{Field, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
+
+    const INTERVAL: DataType = DataType::Interval(IntervalUnit::MonthDayNano);
+
+    fn texts(xs: &[Option<&str>]) -> ArrayRef { Arc::new(StringArray::from(xs.to_vec())) }
+
+    fn list(t: DataType) -> DataType { DataType::new_list(t, true) }
+
+    fn code(e: datafusion::common::DataFusionError) -> &'static str { crate::codes::of(&anyhow::Error::from(e)) }
+
+    #[test]
+    fn a_text_is_the_list_it_writes_and_each_item_is_read_as_a_value_alone_is() {
+        let of = |xs: &[Option<&str>], t: DataType, lenient| cast_as(&texts(xs), &list(t), lenient);
+        let read = of(&[Some("[a, 'b,c', '']"), Some("{a,\"b,c\",NULL}"), Some("[]"), None], DataType::Utf8, false).unwrap();
+        let read = read.as_list::<i32>();
+        assert_eq!(read.value(0).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("a"), Some("b,c"), Some("")]);
+        assert_eq!(read.value(1).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("a"), Some("b,c"), None]);
+        assert_eq!((read.value(2).len(), read.is_null(3)), (0, true));
+        let spans = of(&[Some("[5, 1 day 02:00:00]")], INTERVAL, false).unwrap();
+        let spans = spans.as_list::<i32>().value(0);
+        let spans = spans.as_primitive::<IntervalMonthDayNanoType>();
+        assert_eq!((spans.value(0).months, spans.value(0).nanoseconds, spans.value(1).days), (0, 5_000_000_000, 1));
+        assert_eq!(code(of(&[Some("no list")], DataType::Int32, false).unwrap_err()), "22P02");
+        let tried = of(&[Some("no list"), Some("[1, x]")], DataType::Int32, true).unwrap();
+        let tried = tried.as_list::<i32>();
+        assert!(tried.is_null(0));
+        assert_eq!(tried.value(1).as_primitive::<datafusion::arrow::datatypes::Int32Type>().iter().collect::<Vec<_>>(), [Some(1), None], "an item that is none is NULL, as DuckDB's TRY_CAST gives");
+    }
+
+    /// A date's function gives the days themselves, from each type of text, and a DATE64's cast takes them on.
+    #[test]
+    fn a_dates_texts_are_its_days() {
+        let of = |c: ArrayRef, lenient| LEAVES[3][usize::from(lenient)].inner().return_type(&[c.data_type().clone()]).and_then(|t| SPELLINGS[2].texts(&c, lenient).map(|a| (t, a)));
+        for t in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let (says, read) = of(cast(&texts(&[Some("1/5/2024"), None, Some("2024-01-05 23:00:00-08")]), &t).unwrap(), false).unwrap();
+            assert_eq!((says, read.as_ref()), (DataType::Date32, &Date32Array::from(vec![Some(19_727), None, Some(19_727)]) as &dyn Array), "{t}");
+        }
+        assert_eq!(code(of(texts(&[Some("soon")]), false).unwrap_err()), "22007");
+        assert_eq!(of(texts(&[Some("soon"), Some("2024-01-05")]), true).unwrap().1.as_ref(), &Date32Array::from(vec![None, Some(19_727)]) as &dyn Array, "a TRY_CAST's");
+        let wide = cast_as(&texts(&[Some("Jan 5 2024")]), &DataType::Date64, false).unwrap();
+        assert_eq!(wide.as_primitive::<datafusion::arrow::datatypes::Date64Type>().value(0), 19_727 * 86_400_000);
+    }
+
+    /// A struct's fields go where the cast takes them, and a field the target doesn't have, or that reads right, is left.
+    #[test]
+    fn a_leaf_is_read_at_any_depth() {
+        let from = Fields::from(vec![Field::new("n", DataType::Float64, true), Field::new("i", DataType::Utf8, true), Field::new("s", DataType::Utf8, true)]);
+        let row: ArrayRef = Arc::new(StructArray::new(from, vec![Arc::new(datafusion::arrow::array::Float64Array::from(vec![2.5, 3.5])), texts(&[Some("5"), None]), texts(&[Some("x"), Some("y")])], None));
+        let to = |names: [&str; 3]| DataType::Struct(Fields::from(vec![Field::new(names[0], INTERVAL, true), Field::new(names[1], DataType::Int32, true), Field::new(names[2], DataType::Utf8, true)]));
+        let read = cast_as(&row, &to(["i", "n", "s"]), false).unwrap();
+        let read = read.as_struct();
+        assert_eq!(read.column(0).as_primitive::<IntervalMonthDayNanoType>().value(0).nanoseconds, 5_000_000_000, "by name");
+        assert_eq!(read.column(1).as_ref(), &Int32Array::from(vec![2, 4]) as &dyn Array, "a float rounds half to even, as a cast of it alone does");
+        assert_eq!(towards(&list(DataType::Float64), &list(DataType::Int64)), list(DataType::Int64));
+        assert_eq!(towards(&list(DataType::Int32), &list(DataType::Int64)), list(DataType::Int32), "Arrow reads it right");
+        let deep: ArrayRef = Arc::new(ListArray::from_iter_primitive::<datafusion::arrow::datatypes::Float64Type, _, _>([Some([Some(0.5), Some(1.5), None]), None]));
+        let whole = cast_as(&deep, &list(DataType::Int64), false).unwrap();
+        assert_eq!(whole.as_list::<i32>().value(0).as_ref(), &Int64Array::from(vec![Some(0), Some(2), None]) as &dyn Array);
+        assert!(whole.is_null(1));
+    }
+
+    #[test]
+    fn a_bytea_a_timestamp_and_a_wrong_text_in_a_list() {
+        let items: ArrayRef = cast_as(&texts(&[Some(r#"{"\\x00ff",abc}"#)]), &list(DataType::Utf8), false).unwrap();
+        let bytes = cast_as(&items, &list(DataType::Binary), false).unwrap();
+        let bytes = bytes.as_list::<i32>().value(0);
+        assert_eq!((bytes.as_binary::<i32>().value(0), bytes.as_binary::<i32>().value(1)), (&[0u8, 255][..], &b"abc"[..]));
+        let at = cast_as(&texts(&[Some("[2024-01-02 03:04+02]")]), &list(DataType::Timestamp(TimeUnit::Microsecond, None)), false).unwrap();
+        assert_eq!(at.as_list::<i32>().value(0).as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>().value(0), 1_704_164_640_000_000, "the clock it writes");
+        assert_eq!(code(cast_as(&texts(&[Some("[soon]")]), &list(INTERVAL), false).unwrap_err()), "22007");
+    }
+}

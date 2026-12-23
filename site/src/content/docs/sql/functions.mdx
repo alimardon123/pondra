@@ -240,8 +240,7 @@ The alias of `jsonb_array_elements` is each element itself, so `WHERE item ->> '
 
 `LEFT JOIN LATERAL … ON true` keeps a row when the call gives none, for every set function here, with
 NULL in its columns. That includes `jsonb_array_elements`, `jsonb_each` and `jsonb_to_recordset`.
-A set function over a column of an outer query, in a subquery or `EXISTS`, isn't taken yet and is refused by name: join it in
-that query's `FROM` instead (`FROM t, jsonb_array_elements(t.doc) AS e`), then filter or group there.
+A set function takes a column of an outer query too: `(SELECT count(*) FROM jsonb_array_elements(t.doc))`, or an `EXISTS`.
 
 The functions below read the same documents. Each takes the document, then a path:
 
@@ -585,8 +584,8 @@ read it and move it.
 
 | Function | Returns |
 |---|---|
-| `nextval('s')` | the next value of sequence `s`, and moves the sequence on |
-| `currval('s')` | the value this session's last `nextval('s')` gave. It is an error (`55000`) before that session's first `nextval`, and outside a session |
+| `nextval('s')` | the next value of sequence `s`, and moves the sequence on. Each call a row writes takes a value of its own: `SELECT nextval('s'), nextval('s')` gives two |
+| `currval('s')` | the value this session's last `nextval('s')` gave: after a `nextval('s')` of the same row, that row's. It is an error (`55000`) before that session's first `nextval`, and outside a session |
 | `setval('s', n)` | `n`, and the next value becomes the one after `n`. `setval('s', n, false)` returns `n` too, and the next value is `n` |
 
 A session is a Postgres connection, or a client that sends an `x-pondra-session` header (of 8 to
@@ -737,7 +736,9 @@ hello  5
 `CAST(x AS BYTEA)` (or `BLOB`) reads text as Postgres does: `'\x00ff'` is the two bytes 00 ff, and
 other text is its own bytes, with `\\` a backslash and `\377` a byte in octal. Text Postgres refuses
 and DuckDB reads is DuckDB's: `'\xAA\xBB'` and `'a\xAAb'`, each `\xHH` one byte. Where both read it,
-Postgres's answer stands: `'\xAABB'` is two bytes, where DuckDB's are four.
+Postgres's answer stands: `'\xAABB'` is two bytes, where DuckDB's are four. A quoted text with a
+backslash beside a `BYTEA` is read the same way, without a `CAST`: `b = '\x00ff'`, `b || '\xff'`,
+`b IN ('\x00', '\x01')`.
 
 <Aside type="caution">
 Other string functions don't take bytes: `CAST(b AS VARCHAR)` first, then use the string function.
@@ -817,16 +818,17 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
 
 | Function | Options |
 |---|---|
-| `read_parquet`, `read_json` | `hive_partitioning`, `union_by_name`, `columns`, `hive_types` |
+| `read_parquet` | `hive_partitioning`, `union_by_name`, `columns`, `hive_types` |
+| `read_json` | `hive_partitioning`, `union_by_name`, `columns`, `hive_types`, `types` |
 | `read_csv` | `header` (default `true`: the first line names the columns), `delim` (or `sep`, `delimiter`), `quote`, `escape`, `comment`, `new_line`, `all_varchar`, `hive_partitioning`, `union_by_name`, `columns`, `types`, `hive_types` |
 | `read_delta` | `version` |
 | `read_iceberg` | `version`, `snapshot_from_id`, `snapshot_from_timestamp`, `allow_moved_paths` |
 
 - `columns => {'id': 'BIGINT', 'name': 'VARCHAR'}` names the columns and their types. A CSV's are matched by
   position, JSON's and Parquet's by name.
-- `types => {'zip': 'VARCHAR'}` (`read_csv`) reads the named columns as those types; the others are still inferred.
-  The names are the file's columns. It takes this struct form only, and not with `columns` or with
-  `all_varchar => true`.
+- `types => {'zip': 'VARCHAR'}` (`read_csv`, `read_json`) reads the named columns as those types; the others are still
+  inferred. The names are the file's columns. In JSON it may also name a key that comes later than the sample. It takes
+  this struct form only, and not with `columns` or with `all_varchar => true`.
 - `hive_types => {'day': 'DATE'}` names the keys of the `key=value` folders and their types. It turns on
   `hive_partitioning`.
 - `comment => '#'` (`read_csv`) skips the lines that start with it.

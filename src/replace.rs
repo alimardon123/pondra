@@ -14,7 +14,7 @@
 
 use crate::ddl::{drop_table, drop_view, keeps, left_shares, links_kept, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, Ddl, Removal, StoredView, Step};
 use crate::store::{table_key, Lake, TableMeta};
-use crate::write::{create_spec, made_by_job, rows_let_go, undo_made, Stmt};
+use crate::write::{create_spec, made_by_job, undo_made, Stmt};
 use anyhow::{ensure, Result};
 use datafusion::sql::sqlparser::ast;
 use serde::{Deserialize, Serialize};
@@ -164,23 +164,23 @@ where
     }
     replaceable(lake, name).await?; // (refused before any query runs)
     let staged = crate::sys::staged(name, job);
+    let fills = matches!(&new, New::Create(c, _) if c.query.is_some()); // (a CREATE OR REPLACE … AS: its rows follow under the job)
+    let rewrites = matches!(&new, New::Rewrite(..));
     let (spec, rewrite) = match new {
         New::Create(c, itself) => (create_spec(c, lake, files, scope).await?, itself),
         New::Rewrite(spec, rewrite) => (spec, Some(rewrite)),
     };
-    let spec = made_by_job(spec, job)?;
-    let mut out = run(Stmt::Define(staged.clone(), spec)).await.map_err(|e| named(e, &staged, name))?;
+    let spec = made_by_job(spec, job, fills)?;
+    let defined = run(Stmt::Define(staged.clone(), spec)).await.map_err(|e| named(e, &staged, name))?;
+    // (another try's staged table: still being filled, or cut off part way, and this try's sets may hold its rows in another
+    // order. That table is the other try's: nothing here undoes it)
+    if defined["duplicate"] == true && rewrites {
+        return Err(earlier_try(name));
+    }
     armed(&staged);
-    let existed = out["duplicate"] == true; // (a try before this one made it, and its rows are in it)
+    let mut out = defined;
     if let Some(inserted) = fill(staged.clone()).await {
-        let inserted = inserted.map_err(|e| named(e, &staged, name));
-        let rows = match inserted {
-            Ok(v) if v["duplicate"] == true && !existed => {
-                Err(rows_let_go(name))
-            }
-            other => other,
-        };
-        out = match rows {
+        out = match inserted.map_err(|e| named(e, &staged, name)) {
             Ok(v) => v,
             Err(e) => {
                 undo_made(run, &staged, job).await; // (nothing replaced: `name` is as it was)
@@ -197,6 +197,11 @@ where
         *t = Value::from(name); // (the staged table's answer names the table it replaced)
     }
     Ok(out)
+}
+
+/// A rewrite that another try of its statement is still at, or was cut off in: under a new job it gets a staged table of its own.
+fn earlier_try(name: &str) -> anyhow::Error {
+    crate::codes::coded("55006", format!("{name}: an earlier try of this statement is still at it, or was cut off: run the statement again with a new job"))
 }
 
 /// Can `key` be `name`'s key, by its rows as of commit `at`: no row without a key column's value (23502), and no key given
@@ -249,13 +254,16 @@ fn rewrite_spec(m: &TableMeta, key: &[String]) -> String {
 
 /// A rewrite's rows (`add_key`): `from`'s as of commit `at`, every column, into the staged table `to`, as a load's (a COPY's)
 /// go in: a set of about `REWRITE_SET` bytes at a time, each one commit, through `to`'s writer, so a table of any size is
-/// streamed, not held. Each set is the job's producer's next (`rewrite:{job}`): a statement run again with its job writes
-/// none twice. Rows of one key replace each other in a keyed table, and `keyable` found none. Its identity columns keep
+/// streamed, not held. Each set is the job's producer's next (`rewrite:{job}`), marked in `to` alone: one sent again
+/// lands once. Rows of one key replace each other in a keyed table, and `keyable` found none. Its identity columns keep
 /// their values, which a load gives as it is. Returns how many rows.
 async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &str, by: &crate::auth::Principal) -> Result<u64> {
     use futures::StreamExt;
     let lake = &app.lake;
     let writer = crate::writer::Writer::open(app, by.clone(), to, crate::rules::How::Load, crate::writer::Ask::Sql(vec![])).await?;
+    // (its sets' marks are the staged table's own, `log::mark_name`: the lake's would answer them as written before, once a
+    // try before this one filled a staged table that was let go, and the table would lose their rows)
+    let whose = lake.cat.get::<TableMeta>(&table_key(to)).await?.and_then(|m| m.whose());
     let given: Vec<String> = writer.rules().order.iter().filter(|c| *c != "_deleted").cloned().collect();
     let q = |c: &String| format!("\"{}\"", c.replace('"', "\"\""));
     let sql = format!("SELECT {} FROM {}", given.iter().map(q).collect::<Vec<_>>().join(", "), crate::write::sql_name(from));
@@ -278,8 +286,11 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &s
         }
         let batch = datafusion::arrow::compute::concat_batches(&schema, &std::mem::take(&mut set))?;
         (bytes, seq, rows) = (0, seq + 1, rows + batch.num_rows() as u64);
-        let src = crate::log::Src { producer: format!("rewrite:{job}"), seq, prev: None, door: false, for_table: None, by: None };
-        writer.put(crate::rules::Rows::Named(batch, crate::rules::left_out(writer.rules(), &given)), src).await?.ack.await?;
+        let src = crate::log::Src { producer: format!("rewrite:{job}"), seq, prev: None, door: true, for_table: whose.clone(), by: None };
+        let ack = writer.put(crate::rules::Rows::Named(batch, crate::rules::left_out(writer.rules(), &given)), src).await?.ack.await?;
+        if ack.duplicate {
+            return Err(earlier_try(from)); // (an older leader keeps the lake's mark: this set isn't in `to`)
+        }
         if end {
             return Ok(rows);
         }

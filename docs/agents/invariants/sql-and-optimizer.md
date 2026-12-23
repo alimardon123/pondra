@@ -129,9 +129,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    fails, two types in a column, a session's own settings) is planned. Only how the batch is made changes,
    never where it goes. `cargo test --lib literals` compares both paths value by value.
 403. **A lateral over a function's rows is one unnest pass** (`lateral.rs`): `FROM t, f(t.x)`, `CROSS JOIN
-   LATERAL`, `LEFT JOIN LATERAL … ON true` padded with NULL. Any other lateral stays DataFusion's. A
-   function's rows over an outer query's column are refused by name, never left to the physical planner.
-   `harness.py lateral`.
+   LATERAL`, `LEFT JOIN LATERAL … ON true` padded with NULL. Any other subquery that reads the outer row, a
+   LATERAL's too, is DataFusion's where it joins one right (`correlated::stock`), and else is written to run
+   once for all of the outer rows (`correlated.rs`, `pushed.rs`). Outer rows it reads twice must be the same
+   each time (`steady.rs`), or it is refused. `harness.py lateral`, `tests/forms/correlated.slt`.
 415. **A number with an exponent is a whole decimal, and what a query is said to give is what it gives**
    (`optimize::WholeLiterals`, `query::run_schema`). DataFusion types `1e15` as a decimal of negative scale:
    Arrow's cast to a float divides by `10^scale` (`CAST(1e15 AS DOUBLE)` was `9.999999999999999e14`) and
@@ -162,7 +163,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    20 queries with one 0.99x in all, none slower past the A/A band; of TPC-H only q20's plan changes, and TPC-DS's 99
    answers are the same (`logs/round36/keys-below-2026-11-02.txt`). Not on a spread query's slices as they are
    planned; `KeysBelow::in_step` takes a shuffled query's step's own plan, whose exchanges are its leaves.
-   `cargo test --lib keys_below::`
+   A join built in parts from a whole table, with no `KeysExec` on its probe side, is given a filter that holds nothing
+   (`idle_keys.rs`, the next rule): its own would be a `CASE` over the partitions, which no scan can skip by, and every
+   partition would wait for the others to make it (TPC-H q9: 157 ms with it, 124 without, from memory). A build side with
+   a filter, or one collected whole, keeps its own.
+   `cargo test --lib keys_below::`, `cargo test --lib idle_keys::`
 438. **An OR of ranges of one column that meet is one range** (`or_ranges.rs`): `(q >= 1 AND q <= 11) OR (q >= 10 AND
    q <= 20) OR (q >= 20 AND q <= 30)` is `q >= 1 AND q <= 30`, two comparisons a row instead of six and no ORs.
    DataFusion derives such ORs for a scan from a query's ORed conditions (TPC-H q19, TPC-DS q13, q48, q85) and works
@@ -293,13 +298,15 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    them say it once more before the check, since a rule that makes such a step anew takes it back. A plan that misses a
    sort gets it at the check (`Met`), where it was refused. An operator of ours that puts out NULLs or repeats rows says
    so in its own properties. `cargo test --lib true_orders::`, tests/forms/true_orders.slt
-486. **A query wrapped whole answers in its own order** (`wrap_order.rs`, L2's doors' `AT` wrap). `SELECT * FROM (q) AS s`
-   or `SELECT * FROM (q) AT (…) AS s`, with nothing else around it, says q's ORDER BY again outside (a selected key by its
-   column, a position as it is, another key selected under `__pondra_order_N` and left out by `* EXCLUDE`), because
-   DataFusion drops a derived table's ORDER BY without a LIMIT. q keeps its own, so its LIMIT takes the same rows. Left as
-   it is where that can't be said outside (DISTINCT or a set operation with a key it doesn't select, a key naming one of
-   q's aliases inside an expression, WITH FILL, renamed columns). A front tree pass after the expander (a view named
-   alone), before `past_names`. `cargo test --lib wrap_order`
+486. **A subquery's ORDER BY holds for what reads its rows in turn** (`kept_order.rs`). DataFusion's planner drops it
+   (`enable_subquery_sort_elimination`, off in `optimize::config`), and nothing below asks for an order nobody said. `kept`
+   reads each statement's and each view's plan as it is made (`engine::planned_in`): the statement's own answer through
+   projections, filters and aliases keeps its sort, and so do a LIMIT's rows; `array_agg`, `string_agg`, `first`, `row_number()
+   OVER ()`, `lag`, a `DISTINCT ON` that say no order of their own are given the subquery's keys (`carried`: one it doesn't
+   select under `__pondra_order_N`); every other sort is dropped, as before. A new aggregate that takes its rows in turn goes
+   in `IN_TURN`. A DISTINCT one that says no order gives its values from the least to the greatest, as Postgres's (`ordered_aggs::DistinctSorted`
+   sorts the list once it is made: an ORDER BY in the call would sort every row). `cargo test --lib kept_order::`,
+   `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt
 502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
    and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
    widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN
@@ -315,3 +322,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    its own (`optimize::MapKeys`), which the reader refuses by the schema, and a condition a file could answer a part of
    and be left with one the reader doesn't take stays above the scan, which reads with it too (`TableFileFormat::applies`:
    a list's element beside an `IS NULL`). `tests/forms/iceberg_rules.slt`, `wide_filters.slt`.
+540. **A scan that looks a join's keys up drops only rows the join would drop.** Its bits are the keys of the join's build side, set as
+   the join reads it (`kept_keys::Tells`), and nothing is dropped before that side is read to its end. A join where NULLs meet, a NOT IN
+   (a NULL on its other side empties it) and one that keeps rows without a match on the scan's side are never asked for, nor is a key
+   that is worked out from the column. A key outside the values the column is known to hold goes up. A step that counts its rows (a
+   LIMIT's) between the two stops the asking. A plan started again (a recursive query's next round) has other keys: its reset lets the
+   bits go.
+   `cargo test --lib kept_keys::`

@@ -51,6 +51,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (Parquet leaves NaN out, and a NaN must not be pruned away): a second pass over every column
    cost more than the system columns' encoding. Only exact statistics count: a row group whose
    min or max is missing or cut short (strings over 64 bytes) leaves the column without a range.
+   A scan prunes by a float column's range only where no NaN can satisfy the filter, or where the file's own entry gives the range (`nans.rs`).
 66. **A keyed table's files come in generations** (one `ord` per tiering round: a file per
    partition). Compaction takes whole generations, newest back (`tier::run`), and counts them,
    not files; a keyed table is published only as one generation (`outside::publishable`); reads let
@@ -99,9 +100,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    no query plans it again, and one that already has holds its own batches. Kept until the budget
    needed room, a busy table's merges filled it with files nobody could read (Durability's soak:
    537 MB after 25 minutes, of a table of a few tens). `harness.py hot`: "a merge's replaced files
-   leave memory". A table whose columns are held keeps each file it writes as written (`tier::Encoding` → `Hot::put`, in the
-   reader's 8,192-row batches, at most 64 MB a file outside the budget until it is put), so a merge's file
-   takes the replaced files' place at once. A lake held in memory (`memory://`) has a budget of the query memory instead of a
+   leave memory". A table whose columns are held keeps each file it writes as written (`tier::Encoding` → `hot::Keeping`, in
+   the reader's 8,192-row batches), so a merge's file takes the replaced files' place at once. What the files being written keep
+   counts as the cache's from their first batch, on the memory line too, by each batch's own rows and not the buffers it is a slice
+   of, up to a quarter of the budget for all of them together (at 64 MB a file, a big load's files were read cold twice each:
+   `cargo test --lib a_file_written_of_a_big_batchs_slices the_files_being_written_keep`). A lake held in memory (`memory://`) has a budget of the query memory instead of a
    quarter of it, within the memory line (`room_for`), and loads a file on its first read, not its second, so once the first
    query's background loads settle every file it holds is hot (a quarter held the first files loaded and left the rest in
    Parquet); the first query itself reads Parquet, as before. A scan's loads wait for its query (`gated`: each file of the
@@ -165,9 +168,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    all of them. Gate: `python3 tools/harness.py compacting` (a commit's median beside a big compaction within 10% of
    its median alone, or 5 ms, and none waits a tenth of it, or 1 s: not the p99, which a shared disk's syncs move;
    key lookups' and a dashboard's p99 within 2x). `cargo test --lib pace merges_wait`
-489. **A merge or compaction never holds the lake's lock while it runs** (`tier::maintain`, R1b, step 11). A tiering
-   round's tier step (`App::tier_step`) holds the lock for its folds, purges and publish; its compaction step (`App::compact_step`,
-   the job kind `compaction`) merges outside it: each table's merge reads its files as its entry
+489. **A merge or compaction never holds the lake's lock while it runs** (`tier::maintain`, R1b, step 11), nor does a fold
+   (519). A tiering round's tier step (`App::tier_step`) holds the lock for its purges and publish; its compaction step
+   (`App::compact_step`, the job kind `compaction`) merges outside it: each table's merge reads its files as its entry
    named them and takes the lock only to swap them (`Swap::onto`): every file it read still there with the same record,
    and the table's key, columns, combining and publishing the same, or it is let go and its files deleted. So no commit
    waits for a big compaction. A keyed table keeping its past merges so too, the versions it let go swapped into its
@@ -177,6 +180,15 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    its older files or its purge is due); /tier, CHECKPOINT and the `tiering backlog` kind leave none out (a merge they
    let go goes again). CHECKPOINT, and a table with struct ids to check, do it all under the lock.
    `cargo test --lib a_merge_runs_outside`, `a_keyed_tables_merge_beside_the_writes`, `a_tier_step_leaves_a_table_being_merged`
+519. **A fold never holds the lake's lock while it runs** (`tier::tier_table`, ADR-089). The log's rows are written as files
+   outside it, and it is taken to land them: on the entry the fold read (`tier::folds_as`: all of it but what a merge, a purge, a
+   bulk write or a commit's stamps write there meanwhile), else the files are deleted and the table is folded again there, under the
+   lock. Held for a fold, it made every write that takes it wait 1.5 to 2.5 s a million rows: a COMMIT, an UPDATE, an append to a table
+   with a UNIQUE or one that a view joins. Three things follow. Between a table's fold and its purge its entry is torn, and other
+   engines are not told of it (560). A table's `rows_at` moves on with each fold and never back, though a bulk write's newer rows
+   landed meanwhile: a REPEATABLE READ snapshot tells by it that the files hold rows it must not see. And past `--backlog` the folds take the lock as they did
+   (`Sequencer::behind`): what holds back the writes that take it, whom the sequencer's pause lets by (283). One tier step at a
+   time (`App::folding`). `cargo test --lib a_fold_runs_outside a_fold_lands_beside`, `harness.py backpressure`
 527. **The orphan sweep leaves what someone may still read, though no table lists it** (`tier::collect_orphans`). A pin keeps
    what was let go from its moment to an hour past when its holder last listed the files (`branch::Pin::newest`): a branch
    that only renews its pin still reads the files it listed then, while its base merges them. A share's links keep what they
@@ -184,3 +196,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    gone, and a branch's backup restored its base's files (`backup::BASES`). A write whose files may have waited past the
    sweep's day looks that each is there as it is recorded (`adopt::still_there`, 54000). `cargo test --lib the_sweep_keeps`,
    `a_file_let_go_of_stays`, `a_write_whose_first_files_the_sweep_took`.
+556. **The SSD tier holds no file a loss of power may have cut short** (`cache::Disk::open`, `Machine::boot`): none is synced, as
+   the bucket has them all. At the first open after another start of the machine the files of the last two minutes before it are
+   let go, an empty one at any, and a read past a file's end forgets it. `cargo test -p pondra-catalog files_written_just_before`.

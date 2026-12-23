@@ -3,6 +3,7 @@
 //! deletion vectors, Iceberg's position deletes and deletion vectors) as a row selection, so the
 //! reader never decodes a deleted row; filters reach row groups and pages as for any Parquet.
 //! In the core, so a page reads with it too.
+use pondra_base::sorts::Sorts;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -39,6 +40,10 @@ pub struct Outside {
     /// Its rows are a guess from its size (its table's log doesn't count them): an estimate for the planner, never an answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guessed: bool,
+    /// A CSV file's own columns, in its order, when they aren't the table's (files of one folder with other headers): what its
+    /// reader is given (`ext_names::read_files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<String>,
     /// The values of its partition for columns it may not hold (Iceberg's, partitioned by the column itself: a file brought
     /// from a Hive table lacks it): the column's field id -> every row's value, in Iceberg's single-value form.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -136,7 +141,7 @@ fn by_place(file: &DataType, table: &DataType) -> bool {
     match (file, table) {
         (DataType::Struct(fs), DataType::Struct(ts)) => ts.iter().any(|t| fs.iter().any(|f| f.name() == t.name() && by_place(f.data_type(), t.data_type()))),
         (DataType::List(f), DataType::List(t)) => by_place(f.data_type(), t.data_type()),
-        _ => pondra_base::nested::holds_struct(table),
+        _ => pondra_base::nested::holds(table, &|t| matches!(t, DataType::Struct(_))),
     }
 }
 
@@ -336,6 +341,9 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
             (_, Some(n)) => (n, true),
             (_, None) => (f.rows, !f.outside.as_ref().is_some_and(|o| o.guessed)),
         };
+        if counted && rows <= gone.as_ref().map_or(0, |g| g.len()) as u64 {
+            continue; // (it has no row left: its partition's value would count as a min and a max)
+        }
         // (a column its partition gives and it may not hold: that value in every row, `Outside::constants`)
         let constants = f.outside.iter().flat_map(|o| &o.constants).filter_map(|(id, v)| Some((file_schema.fields().iter().position(|c| ids.get(c.name()) == Some(id))?, v))).map(|(i, v)| {
             let c = file_schema.field(i);
@@ -356,7 +364,7 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
         c.read.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let nested = table.map(|t| t.nested_ids.clone()).unwrap_or_default();
-    let adapter = (!ids.is_empty()).then(|| Arc::new(ById { ids: ids.clone(), mapping: table.and_then(|t| t.name_mapping.as_deref()).map(name_mapping).unwrap_or_default(), nested }) as _);
+    let adapter = Some(Arc::new(ById { ids: ids.clone(), mapping: table.and_then(|t| t.name_mapping.as_deref()).map(name_mapping).unwrap_or_default(), nested }) as _); // (without ids too: a NULL struct's required field reads NULL, `loosened`)
     let row = lineaged.then(|| crate::file_formats::place(ROW));
     let df = ctx.read_table(Arc::new(Files { store, file_schema, partition: partition_fields, files: out, adapter, row }))?;
     let df = if equality { without_equal(ctx, df, files, table).await? } else { df };
@@ -392,6 +400,10 @@ pub fn cut(mut files: Files, of: &[&crate::data_file::DataFile], cuts: &std::col
     }).collect();
     files
 }
+
+/// On a file `Files` scans: a float column's range here, where it has one, was worked out from its rows (`manifest::Seen`),
+/// so a NaN in it shows. A footer's leaves NaN out.
+pub struct RangesOfRows;
 
 /// A member's splits of the files `read` lists (step 11.9: `table_formats::Split`), by each file's path: the byte ranges
 /// it reads of each, the rest of the file another member's. In a scan's session, given by `query::Pruned`, which refuses
@@ -526,6 +538,7 @@ impl datafusion::physical_expr_adapter::PhysicalExprAdapterFactory for ById {
         use std::collections::HashMap;
         let id_of = |f: &Field| field_id(f).or_else(|| self.mapping.columns.get(f.name()).copied());
         let in_file: HashMap<i64, &str> = physical.fields().iter().filter_map(|f| Some((id_of(f)?, f.name().as_str()))).collect();
+        let lost: std::collections::HashSet<String> = physical.fields().iter().filter(|f| whole_intervals(f.data_type()) != *f.data_type()).map(|f| f.name().clone()).collect();
         // The table's columns under the names this file gives their ids (a file with no ids at all: their own); one it
         // lacks, under a name the file can't have (read as NULL).
         let (mut renames, mut nested) = (HashMap::new(), HashMap::new());
@@ -555,9 +568,9 @@ impl datafusion::physical_expr_adapter::PhysicalExprAdapterFactory for ById {
             file.clone() // (`Nested` makes it the table's type: the inner adapter casts nothing of its own)
         }).collect();
         let inner = DefaultPhysicalExprAdapterFactory.create(Arc::new(Schema::new(fields)), physical.clone())?;
-        Ok(match renames.is_empty() && nested.is_empty() {
+        Ok(match renames.is_empty() && nested.is_empty() && lost.is_empty() {
             true => inner,
-            false => Arc::new(Renamed { renames, nested, physical, inner }),
+            false => Arc::new(Renamed { renames, nested, lost, physical, inner }),
         })
     }
 }
@@ -580,10 +593,26 @@ fn loosened(file: &DataType, nullable: bool, table: &DataType) -> bool {
     }
 }
 
+/// `t` with a Parquet file's INTERVAL (`DayTime`, as its reader has it) as the INTERVAL it is.
+pub fn whole_intervals(t: &DataType) -> DataType {
+    use datafusion::arrow::datatypes::IntervalUnit;
+    let item = |f: &FieldRef| Arc::new(f.as_ref().clone().with_data_type(whole_intervals(f.data_type())));
+    match t {
+        DataType::Interval(IntervalUnit::DayTime) => DataType::Interval(IntervalUnit::MonthDayNano),
+        DataType::List(f) => DataType::List(item(f)),
+        DataType::LargeList(f) => DataType::LargeList(item(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(item(f), *n),
+        DataType::Map(f, sorted) => DataType::Map(item(f), *sorted),
+        DataType::Struct(fs) => DataType::Struct(fs.iter().map(item).collect()),
+        t => t.clone(),
+    }
+}
+
 #[derive(Debug)]
 struct Renamed {
     renames: std::collections::HashMap<String, String>, // table column -> the file's name of it
     nested: std::collections::HashMap<String, Under>, // the file's name of a nested column it holds otherwise than the table -> the table's
+    lost: std::collections::HashSet<String>, // the file's names of its INTERVAL columns, whose months its reader drops
     physical: SchemaRef, // the file's columns
     inner: Arc<dyn datafusion::physical_expr_adapter::PhysicalExprAdapter>,
 }
@@ -594,6 +623,9 @@ impl datafusion::physical_expr_adapter::PhysicalExprAdapter for Renamed {
         use datafusion::physical_expr::expressions::Column;
         // (from the top: a field read of a nested column as a whole, then a column by itself, and nothing below either)
         let renamed = expr.transform_down(|e| {
+            if let Some(c) = e.downcast_ref::<Column>().filter(|c| self.lost.contains(self.in_file(c.name()))) {
+                return Err(crate::codes::for_datafusion(crate::codes::coded("0A000", format!("column {} holds a Parquet INTERVAL, whose months this version's reader loses: write it as text (CAST(… AS VARCHAR)) in the file", c.name()))));
+            }
             if let Some(field) = self.field(&e)? {
                 return Ok(Transformed::new(field, true, Jump));
             }
@@ -628,7 +660,7 @@ impl Renamed {
         }
         let (Some(read), Some(c)) = (field_read(e), of.downcast_ref::<Column>()) else { return Ok(None) };
         let name = self.in_file(c.name());
-        let Some(under) = self.nested.get(name) else { return Ok(None) };
+        let Some(under) = self.nested.get(name).filter(|_| !self.lost.contains(name)) else { return Ok(None) }; // (`rewrite` refuses the column)
         let (mut named, mut to, mut file) = (&under.named, under.to.data_type(), self.physical.field_with_name(name)?.data_type());
         let mut args = vec![Arc::new(Column::new_with_schema(name, &self.physical)?) as Arc<dyn PhysicalExpr>];
         for key in keys.into_iter().rev() {
@@ -1012,7 +1044,7 @@ impl Files {
         let parts = state.config().target_partitions().max(1);
         let mut groups: Vec<(u64, Vec<datafusion::datasource::listing::PartitionedFile>)> = vec![(0, vec![]); parts];
         let count = files.len();
-        files.sort_by(|a, b| b.size.cmp(&a.size).then(a.key.cmp(&b.key)));
+        files.order_by(|a, b| b.size.cmp(&a.size).then(a.key.cmp(&b.key)));
         for f in files {
             let mut pf = datafusion::datasource::listing::PartitionedFile::new_from_meta(datafusion::object_store::ObjectMeta {
                 location: datafusion::object_store::path::Path::parse(&f.key).map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?,
@@ -1022,7 +1054,7 @@ impl Files {
                 e_tag: None,
                 version: None,
             })
-            .with_partition_values(f.partition.clone());
+            .with_partition_values(f.partition.clone()).with_extension(RangesOfRows);
             if f.partition.iter().all(|v| !v.is_null()) {
                 pf = pf.with_statistics(f.stats.clone()); // (a NULL folder's value would be taken for one without NULLs)
             }

@@ -48,6 +48,8 @@ pub mod reaches;
 pub mod lake_state;
 // A table's columns as one list, each with its id (the redesign's step 1b).
 pub mod column;
+// The moment a statement runs at, and the clock's (`now()`, `clock_timestamp()`), in microseconds.
+pub mod moment;
 // A value made once beside what it is made from (a table entry's rules and column list).
 pub mod memo;
 // The one walk of the SQL tree (every module's walks go through it: `walk.rs`).
@@ -59,8 +61,14 @@ pub mod grouping;
 pub mod row_values;
 // Postgres's interval arithmetic over (months, days, nanoseconds): justify, extract, `*` and `/` by a fraction, avg.
 pub mod interval_math;
+// An interval's text, read and written as Postgres reads and writes it.
+pub mod interval_text;
 // How a function over whole columns meets DataFusion, and answers one value where every argument is one.
 pub mod columnar;
+// The keys whose order is SQL's where DataFusion's differs (a NULL in a nested value, an interval's span, a float's zeros and NaNs).
+pub mod order_keys;
+// `max` and `min` that order as SQL does, over `order_keys`: per group, in one answer, and over a moving frame.
+pub mod extremes;
 // Postgres's number templates (`to_char`, `to_number`) and `to_hex`, as Postgres 16 formats and reads them.
 pub mod pg_numbers;
 // Postgres's regular expression functions over whole columns: regexp_like, regexp_match, regexp_replace and the rest, as Postgres answers.
@@ -81,6 +89,11 @@ pub mod mentioned;
 pub mod languages;
 pub mod dialect;
 pub mod passes;
+pub mod united;
+pub mod sorts;
+// `x op ANY(list)` and `x op ALL(list)` with Postgres's NULLs.
+#[cfg_attr(not(feature = "lake"), allow(dead_code))]
+pub mod any_of;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 pub mod codes;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page's refusals call it; a node's statements and Python too)

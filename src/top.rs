@@ -16,7 +16,6 @@ use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt3
 use datafusion::arrow::compute::{concat_batches, filter_record_batch, lexsort_to_indices, take_record_batch, SortColumn, SortOptions};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::row::{RowConverter, Rows, SortField};
-use datafusion::common::tree_node::TreeNode;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, LogicalPlan, Operator};
 use std::collections::HashSet;
@@ -33,9 +32,10 @@ pub struct Top {
     /// The column that shows each row's rank, if the view selects it.
     pub ranked: Option<String>,
     /// Newest first by the commit that changed each row (`rerun::CHANGED`, a view of each key's newest row with no
-    /// `sequence_by`: M10a), its place among the rows the window reads; the view doesn't keep it, and needs none: a row the
+    /// `sequence_by`: M10a), its place among the rows the window reads, then by the row's id (`rerun::PLACED`; none in a view
+    /// stored before it was kept: by the row's place in the change); the view keeps neither, and needs none: a row the
     /// change added is newer than every kept one. One row of each key.
-    pub commit: Option<usize>,
+    pub commit: Option<(usize, Option<usize>)>,
 }
 
 /// How rows are counted toward n: one at a time (`row_number()`, `LIMIT`), or tied rows alike (`rank()`, counting the rows
@@ -71,12 +71,13 @@ impl Top {
     pub fn rows(&self, schema: &SchemaRef, input: &[RecordBatch], shown: &[Option<usize>]) -> Result<RecordBatch> {
         let newest;
         let input = match (self.commit, input.first()) {
-            (Some(c), Some(b)) => {
+            (Some((commit, id)), Some(b)) => {
                 // (newest first: by the commit that changed each row, then the later of one commit's)
                 let all = concat_batches(&b.schema(), input)?;
-                let at = UInt32Array::from_iter_values(0..all.num_rows() as u32);
-                let down = SortOptions { descending: true, nulls_first: false };
-                let order = lexsort_to_indices(&[SortColumn { values: all.column(c).clone(), options: Some(down) }, SortColumn { values: std::sync::Arc::new(at), options: Some(down) }], None)?;
+                let at: ArrayRef = std::sync::Arc::new(UInt32Array::from_iter_values(0..all.num_rows() as u32));
+                let later = id.map_or(at, |i| all.column(i).clone());
+                let down = Some(SortOptions { descending: true, nulls_first: false });
+                let order = lexsort_to_indices(&[SortColumn { values: all.column(commit).clone(), options: down }, SortColumn { values: later, options: down }], None)?;
                 newest = [take_record_batch(&all, &order)?];
                 &newest[..]
             }
@@ -112,8 +113,8 @@ impl Top {
             true => (None, added),
             false => {
                 let keys = RowConverter::new(self.by.iter().map(|c| Ok(SortField::new(schema.field_with_name(c)?.data_type().clone()))).collect::<Result<Vec<_>>>()?)?;
-                // (-0.0 as 0.0, the one key the view's query makes them: `zeros_in::zeroed`)
-                let at = |b: &RecordBatch| -> Result<Rows> { Ok(keys.convert_columns(&self.by.iter().map(|c| Ok(crate::zeros_in::zeroed(b.column(schema.index_of(c)?)))).collect::<Result<Vec<ArrayRef>>>()?)?) };
+                // (one key as the view's query makes them, -0.0 as 0.0, a jsonb's zeros cut: `sql_order::one_spelling` by the column's field)
+                let at = |b: &RecordBatch| -> Result<Rows> { Ok(keys.convert_columns(&self.by.iter().map(|c| Ok(spelled(schema, b, c)?)).collect::<Result<Vec<ArrayRef>>>()?)?) };
                 let (k, a) = (at(&kept)?, at(&added)?);
                 let held: HashSet<&[u8]> = (0..kept.num_rows()).map(|i| k.row(i).data()).collect();
                 let old: BooleanArray = (0..added.num_rows()).map(|i| Some(held.contains(a.row(i).data()))).collect();
@@ -131,16 +132,20 @@ impl Top {
     /// Each key's first n rows of `rows`, their rank column (if shown) counted again. Newest first by commit: each key's
     /// first row as `rows` has them (`rows` put them newest first).
     fn first(&self, schema: &SchemaRef, rows: &RecordBatch) -> Result<RecordBatch> {
-        // (the key and order columns with -0.0 as 0.0, as the query sorts them (`pondra_zero_key`): the rows taken keep theirs)
-        let col = |c: &str| -> Result<ArrayRef> { Ok(crate::zeros_in::zeroed(rows.column(schema.index_of(c)?))) };
+        // (the order columns by their keys, as the query sorts them (`sql_order::order_key`: 9 before 18 in a jsonb, 36 hours after
+        // a day), and a key's as `=` has them, a jsonb's zeros cut (`spelled`): the rows taken keep their own values)
+        let col = |c: &str| -> Result<ArrayRef> {
+            let i = schema.index_of(c)?;
+            Ok(crate::sql_order::order_key(schema.field(i), rows.column(i))?)
+        };
         if self.commit.is_some() {
             let keys = RowConverter::new(self.by.iter().map(|c| Ok(SortField::new(schema.field_with_name(c)?.data_type().clone()))).collect::<Result<Vec<_>>>()?)?;
-            let k = keys.convert_columns(&self.by.iter().map(|c| col(c)).collect::<Result<Vec<_>>>()?)?;
+            let k = keys.convert_columns(&self.by.iter().map(|c| spelled(schema, rows, c)).collect::<Result<Vec<_>>>()?)?;
             let mut seen = HashSet::new();
             let keep: Vec<u32> = (0..rows.num_rows()).filter(|&i| seen.insert(k.row(i).data().to_vec())).map(|i| i as u32).collect();
             return Ok(take_record_batch(rows, &UInt32Array::from(keep))?);
         }
-        let mut sort: Vec<SortColumn> = self.by.iter().map(|c| Ok(SortColumn { values: col(c)?, options: None })).collect::<Result<_>>()?;
+        let mut sort: Vec<SortColumn> = self.by.iter().map(|c| Ok(SortColumn { values: spelled(schema, rows, c)?, options: None })).collect::<Result<_>>()?;
         sort.extend(self.order.iter().map(|(c, o)| Ok(SortColumn { values: col(c)?, options: Some(*o) })).collect::<Result<Vec<_>>>()?);
         let sorted = lexsort_to_indices(&sort, None)?;
         // (the key and order columns in that order; the rows themselves are taken once, the kept ones only)
@@ -206,6 +211,13 @@ impl Top {
     }
 }
 
+/// Column `c` of `b` (whose columns are `schema`'s), each value in the one spelling its `=` shares, by the column's field
+/// (`sql_order::one_spelling`): a key's jsonb compares by value.
+fn spelled(schema: &SchemaRef, b: &RecordBatch, c: &str) -> Result<ArrayRef> {
+    let i = schema.index_of(c)?;
+    Ok(crate::sql_order::one_spelling(schema.field(i), b.column(i))?)
+}
+
 /// `ORDER BY … LIMIT n` (no OFFSET) under the view's projections and aliases, over rows read row by row.
 fn limited(top: &LogicalPlan) -> Option<Top> {
     let p = under(top)?;
@@ -255,11 +267,15 @@ fn ranked(top: &LogicalPlan) -> Option<Top> {
     };
     let by = wf.params.partition_by.iter().map(column).collect::<Option<Vec<_>>>()?;
     // (newest first by the commit that changed each row: one of each key, the column not kept)
-    if let [s] = &wf.params.order_by[..] {
-        if let Expr::Column(c) = &s.expr {
-            if c.name == crate::rerun::CHANGED && !s.asc && n == 1 && rank == Rank::Row && !by.is_empty() && column(&s.expr).is_none() {
-                let at = win.input.schema().index_of_column(c).ok()?;
-                return Some(Top { by, order: vec![], n, rank, ranked: shown(top, w, width), commit: Some(at) });
+    let hidden = |s: &datafusion::logical_expr::SortExpr, own: fn(&str) -> bool| match &s.expr {
+        Expr::Column(c) if own(&c.name) && !s.asc && column(&s.expr).is_none() => win.input.schema().index_of_column(c).ok(),
+        _ => None,
+    };
+    if let (true, [s, id @ ..]) = (n == 1 && rank == Rank::Row && !by.is_empty(), &wf.params.order_by[..]) {
+        if let (Some(at), [] | [_]) = (hidden(s, |c| c == crate::rerun::CHANGED), id) {
+            let id = id.first().map(|s| hidden(s, |c| c.starts_with(crate::rerun::PLACED)));
+            if id != Some(None) {
+                return Some(Top { by, order: vec![], n, rank, ranked: shown(top, w, width), commit: Some((at, id.flatten())) });
             }
         }
     }
@@ -300,8 +316,8 @@ fn under(mut p: &LogicalPlan) -> Option<&LogicalPlan> {
 /// Whether an expression reads other rows than its own (a subquery, an outer reference, a window or an aggregate), or
 /// may answer otherwise with nothing else changing (`now()`, `random()`).
 fn other(e: &Expr) -> bool {
-    e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::OuterReferenceColumn(..) | Expr::WindowFunction(_) | Expr::AggregateFunction(_))
-        || matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != datafusion::logical_expr::Volatility::Immutable))).unwrap_or(true)
+    crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::OuterReferenceColumn(..) | Expr::WindowFunction(_) | Expr::AggregateFunction(_))
+        || matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != datafusion::logical_expr::Volatility::Immutable))
 }
 
 /// `column <= n` (or `< n + 1`, `= 1`, either way round): the column and n.

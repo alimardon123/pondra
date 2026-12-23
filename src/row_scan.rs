@@ -11,7 +11,7 @@ use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::logical_expr::simplify::SimplifyContext;
@@ -91,7 +91,7 @@ pub fn leakproof(e: &Expr, schema: &Schema) -> bool {
     let ok = |x: &Expr| leakproof(x, schema);
     match e {
         Expr::Column(_) => true,
-        Expr::Cast(c) => type_of(&c.expr, schema).is_some_and(|from| widens(&from, c.field.data_type())) && ok(&c.expr),
+        Expr::Cast(c) => type_of(&c.expr, schema).is_some_and(|from| crate::casts::widens(&from, c.field.data_type())) && ok(&c.expr),
         Expr::TryCast(c) => ok(&c.expr),
         Expr::BinaryExpr(b) => matches!(b.op, Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom | And | Or) && ok(&b.left) && ok(&b.right),
         Expr::Not(x) | Expr::IsNull(x) | Expr::IsNotNull(x) | Expr::IsTrue(x) | Expr::IsFalse(x) | Expr::IsUnknown(x) | Expr::IsNotTrue(x) | Expr::IsNotFalse(x) | Expr::IsNotUnknown(x) => ok(x),
@@ -104,7 +104,7 @@ pub fn leakproof(e: &Expr, schema: &Schema) -> bool {
 
 /// Does `e` name no column of any row, nor read a subquery: the same for every row, so it tells nothing of one.
 fn constant(e: &Expr) -> bool {
-    !e.exists(|x| Ok(matches!(x, Expr::Column(_) | Expr::OuterReferenceColumn(..) | Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_)))).unwrap_or(true)
+    !crate::optimize::any_in(e, &mut |x| matches!(x, Expr::Column(_) | Expr::OuterReferenceColumn(..) | Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_)))
 }
 
 /// A column's type, or a cast's.
@@ -114,45 +114,6 @@ fn type_of(e: &Expr, schema: &Schema) -> Option<DataType> {
         Expr::Cast(c) => Some(c.field.data_type().clone()),
         Expr::TryCast(c) => Some(c.field.data_type().clone()),
         _ => None,
-    }
-}
-
-/// Does a cast from `from` to `to` hold every value it is given, so it fails on none: an integer to a wider one (or a signed
-/// one wider than an unsigned), to a float64 or to a decimal with room for its digits; a float to a float64; a decimal
-/// to one with as many digits before the point and after; text to text with longer offsets; a dictionary to its values.
-pub(crate) fn widens(from: &DataType, to: &DataType) -> bool {
-    use DataType::*;
-    // (an integer: signed, its bytes, its decimal digits)
-    let int = |t: &DataType| match t {
-        Int8 => Some((true, 1u8, 3i16)),
-        Int16 => Some((true, 2, 5)),
-        Int32 => Some((true, 4, 10)),
-        Int64 => Some((true, 8, 19)),
-        UInt8 => Some((false, 1, 3)),
-        UInt16 => Some((false, 2, 5)),
-        UInt32 => Some((false, 4, 10)),
-        UInt64 => Some((false, 8, 20)),
-        _ => None,
-    };
-    let decimal = |t: &DataType| match t {
-        Decimal128(p, s) | Decimal256(p, s) => Some((*p as i16, *s as i16)),
-        _ => None,
-    };
-    if from == to || from == &Null {
-        return true;
-    }
-    match (from, to) {
-        (Dictionary(_, values), to) => values.as_ref() == to,
-        (Float16 | Float32, Float64) => true,
-        (Utf8, LargeUtf8 | Utf8View) | (LargeUtf8 | Utf8View, LargeUtf8 | Utf8View) => true,
-        (Date32, Date64) => true,
-        _ => match (int(from), int(to), decimal(from), decimal(to)) {
-            (Some((fs, fb, _)), Some((ts, tb, _)), ..) => (fs == ts && tb >= fb) || (!fs && ts && tb > fb),
-            (Some(_), None, _, None) => to == &Float64,
-            (Some((_, _, digits)), _, _, Some((p, s))) => p - s >= digits,
-            (None, _, Some((p1, s1)), Some((p2, s2))) => s2 >= s1 && p2 - s2 >= p1 - s1,
-            _ => false,
-        },
     }
 }
 
@@ -339,6 +300,7 @@ mod tests {
 
     #[test]
     fn a_cast_widens_only_when_it_holds_every_value() {
+        use crate::casts::widens;
         use DataType::*;
         for (from, to) in [(Int8, Int64), (UInt16, Int32), (UInt64, UInt64), (Int64, Float64), (Float32, Float64), (Int32, Decimal128(12, 2)), (Decimal128(5, 2), Decimal128(8, 3)), (Utf8, LargeUtf8), (Null, Int8), (Date32, Date64)] {
             assert!(widens(&from, &to), "{from} to {to} holds every value");

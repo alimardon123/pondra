@@ -35,6 +35,7 @@ use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Statement, VisitorMut};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser, tokenizer::Token};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{json as j, Value};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -905,6 +906,33 @@ pub fn literal(v: &Value) -> Result<Expr> {
     })
 }
 
+/// Whether `v` holds a number JSON's reader keeps as a double: one with a fraction or an exponent, or a whole one past 64 bits.
+fn holds_double(v: &Value) -> bool {
+    match v { Value::Number(n) => n.is_f64(), Value::Array(a) => a.iter().any(holds_double), Value::Object(o) => o.values().any(holds_double), _ => false }
+}
+/// `v`, read from the JSON text `sent`, with each number a double doesn't hold as it was sent (`1234567890123456.78`, a whole one
+/// past 64 bits) as its digits, `{"sql": …}`, which `literal` reads as that number. `1.50` stays 1.5: the same number.
+pub(crate) fn keep_digits(v: &mut Value, sent: &str) {
+    if !holds_double(v) { return }
+    match v {
+        Value::Number(n) => {
+            // (a number and its nearest double with the same significant digits are one number: the point, the exponent and outer zeros needn't be read)
+            let figures = |n: &str| n.split(['e', 'E']).next().unwrap_or_default().chars().filter(char::is_ascii_digit).collect::<String>().trim_matches('0').to_string();
+            let (sent, read) = (sent.trim(), n.to_string());
+            // (a DECIMAL has 76 digits: a longer number, or one outside them, is the double it was)
+            let fits = sent.bytes().filter(u8::is_ascii_digit).count() <= 76 && n.as_f64().is_some_and(|f| f == 0.0 || (1e-38..1e76).contains(&f.abs()));
+            if fits && sent != read && (!sent.contains(['.', 'e', 'E']) || figures(sent) != figures(&read)) { *v = j!({"sql": sent}); }
+        }
+        Value::Array(a) => if let Ok(texts) = serde_json::from_str::<Vec<&RawValue>>(sent) {
+            a.iter_mut().zip(texts).for_each(|(x, t)| keep_digits(x, t.get()));
+        },
+        Value::Object(o) => if let Ok(texts) = serde_json::from_str::<HashMap<String, &RawValue>>(sent) {
+            o.iter_mut().for_each(|(k, x)| if let Some(t) = texts.get(k) { keep_digits(x, t.get()) });
+        },
+        _ => {}
+    }
+}
+
 fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 
 /// The one refusal of a parameter that can't be bound, at every door and either way it is bound (into the text: `bind_as`;
@@ -1230,14 +1258,18 @@ impl Request {
             #[serde(default)]
             tables: Vec<String>,
         }
-        let (head, streams): (Head, Vec<&[u8]>) = match kind.split(';').next().unwrap_or_default().trim() {
-            "application/json" => (serde_json::from_slice(body)?, vec![]),
-            crate::request_body::CONTENT_TYPE => {
-                let (json, streams) = crate::request_body::read(body)?;
-                (serde_json::from_slice(json)?, streams)
-            }
+        let (json, streams): (&[u8], Vec<&[u8]>) = match kind.split(';').next().unwrap_or_default().trim() {
+            "application/json" => (body, vec![]),
+            crate::request_body::CONTENT_TYPE => crate::request_body::read(body)?,
             _ => return Ok(Request { sql: String::from_utf8(body.to_vec())?, ..Default::default() }),
         };
+        let mut head: Head = serde_json::from_slice(json)?;
+        if head.params.values().any(holds_double) { // (its digits, from the same text: a request without a double pays this look alone)
+            #[derive(Deserialize)]
+            struct Sent<'a> { #[serde(borrow)] params: HashMap<String, &'a RawValue> }
+            let sent: Sent = serde_json::from_slice(json)?;
+            head.params.iter_mut().for_each(|(k, v)| if let Some(t) = sent.params.get(k) { keep_digits(v, t.get()) });
+        }
         // (each name is one stream, in order: a name with no stream is a body that was cut short)
         if head.tables.len() > streams.len() {
             return Err(anyhow::anyhow!("the request ends too soon"));
@@ -1358,7 +1390,7 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<A
     let by = who.by.clone(); // (its log lines' and history's: `audit::statement`)
     if let Some(word) = crate::text::control(sql) {
         // BEGIN, COMMIT, ROLLBACK: the session's transaction (ADR-036 §5)
-        let answer = crate::audit::statement(app, by.as_ref(), sql, Box::pin(crate::txn::command(app, word, sql))).await; // (on the heap: procedures call procedures deep)
+        let answer = crate::audit::statement(app, by.as_ref(), sql, Box::pin(crate::txn::command(app, word, sql, job.as_deref()))).await; // (on the heap: procedures call procedures deep)
         crate::cursors::sweep(); // (a COMMIT or ROLLBACK ends the cursors without HOLD: their answers go now, refused or not)
         let (tag, warning) = answer?;
         warning.iter().for_each(|w| heard(crate::answer::Notice::warning(w.clone())));
@@ -1476,7 +1508,13 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
     }
     if takes_apart(sql) {
         // (its first word first: any other statement builds no `steps` future and clones no `Who` here, S3)
-        if let Some(steps) = Box::pin(steps(app, sql, who.clone())).await? {
+        // (sent again when all its steps had run: what reads the table of its name now was made since, and stays)
+        if let Some(j) = job.as_deref().filter(|_| several(sql)) {
+            if crate::txn::committed(&app.lake, j, "").await? || (schema_cascade(sql) && crate::write::schema_dropped(&app.lake, j).await?) {
+                return Ok(Answer::done(j!({"duplicate": true})));
+            }
+        }
+        if let Some(steps) = Box::pin(steps(app, sql, who.clone(), job.as_deref())).await? {
             return Box::pin(run_steps(app, steps, who, job)).await; // (several statements: an ALTER's actions, a DROP's views)
         }
     }
@@ -1527,11 +1565,18 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
 /// A statement Postgres does in one go that is taken one part at a time, each part a statement of its
 /// own, with its notice: `ALTER TABLE t a1, a2` and `DROP TABLE t CASCADE` (the views that read it, deepest
 /// first, then it). The parts run as one where they can (`run_steps`). None: `sql` is neither.
-async fn steps(app: &App, sql: &str, who: Who) -> Result<Option<Vec<(String, Option<String>)>>> {
+async fn steps(app: &App, sql: &str, who: Who, job: Option<&str>) -> Result<Option<Vec<(String, Option<String>)>>> {
     let parts = match verb(sql) {
         v if v.eq_ignore_ascii_case("alter") => alter_steps(sql),
         // (a DROP SCHEMA … CASCADE with nothing outside to drop is one step, its own DROP: that one goes to `write::parse`, not here again)
-        v if v.eq_ignore_ascii_case("drop") => cascade_steps(&app.lake, sql).await?.filter(|p| p.len() > 1 || !schema_cascade(sql)),
+        v if v.eq_ignore_ascii_case("drop") => {
+            // (sent again when some of its steps had run: what it names and isn't there went then)
+            let again = match job {
+                Some(j) => crate::write::ran_apart(&app.lake, j).await?,
+                None => false,
+            };
+            cascade_steps(&app.lake, sql, again).await?.filter(|p| p.len() > 1 || !schema_cascade(sql))
+        }
         _ => None,
     };
     let Some(parts) = parts else { return Ok(None) };
@@ -1545,6 +1590,14 @@ async fn steps(app: &App, sql: &str, who: Who) -> Result<Option<Vec<(String, Opt
         }
     }
     Ok(Some(parts))
+}
+
+/// The change that `sql`, a definition sent with `params`, makes: read as one a script sends is (`prepare`).
+pub(crate) async fn defined(lake: &Lake, sql: &str, params: &HashMap<String, Value>, scope: &Scope) -> Result<Ddl> {
+    match one_part(&prepare(lake, sql, params, &HashMap::new(), scope).await?)? {
+        Stmt::Ddl(mut ds) if ds.len() == 1 => Ok(ds.remove(0)),
+        _ => bail!("{sql}: not one definition"),
+    }
 }
 
 /// One part of a statement taken apart (`steps`, `explained_drop`) as the statement it is: `write::parse`'s answer, with
@@ -1602,45 +1655,55 @@ fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
 }
 
 /// `DROP TABLE t CASCADE` / `DROP VIEW v CASCADE` / `DROP MATERIALIZED VIEW m CASCADE` / `DROP FUNCTION f CASCADE` (and
-/// PROCEDURE): the views that read or call the dropped object, each after the views that read them (Postgres's order), then the
-/// object itself. A task that reads or calls it can't be dropped by this statement, and says so before anything runs.
-async fn cascade_steps(lake: &Lake, sql: &str) -> Result<Option<Vec<(String, Option<String>)>>> {
+/// PROCEDURE), of one or several: the views that read or call what it drops, each after the views that read them (Postgres's
+/// order), then what it names, or what is left of it where the statement is sent `again`. A task that reads or calls it can't be
+/// dropped by this statement, and says so before anything runs.
+async fn cascade_steps(lake: &Lake, sql: &str, again: bool) -> Result<Option<Vec<(String, Option<String>)>>> {
     let Ok(stmts) = crate::parsed::once(sql) else { return Ok(None) };
     if let [Statement::Drop { object_type: ast::ObjectType::Schema, if_exists, names, cascade: true, .. }] = &stmts[..] {
         let [name] = &names[..] else { return Ok(None) };
-        return schema_steps(lake, name, *if_exists).await;
+        return schema_steps(lake, name, *if_exists || again).await;
     }
-    // (the object as the statement names it, `IF EXISTS`, the DROP it ends with, and whether it is a function: its callers, not its readers)
-    let (name, if_exists, drop, function) = match &stmts[..] {
+    // (the objects as the statement names them, `IF EXISTS`, the DROP it ends with, and whether it is of functions: their callers, not
+    // their readers)
+    let (names, if_exists, drop, function): (Vec<&ast::ObjectName>, _, _, _) = match &stmts[..] {
         [Statement::Drop { object_type, if_exists, names, cascade: true, .. }] => {
-            let [name] = &names[..] else { return Ok(None) };
             let kind = match object_type {
                 ast::ObjectType::Table => "TABLE",
                 ast::ObjectType::View => "VIEW",
                 ast::ObjectType::MaterializedView => "MATERIALIZED VIEW",
                 _ => return Ok(None),
             };
-            (name, *if_exists, format!("DROP {kind}"), false)
+            (names.iter().collect(), *if_exists, format!("DROP {kind}"), false)
         }
         [Statement::DropFunction(ast::DropFunction { if_exists, func_desc, drop_behavior: Some(ast::DropBehavior::Cascade) })] => {
-            let [desc] = &func_desc[..] else { return Ok(None) };
-            (&desc.name, *if_exists, "DROP FUNCTION".to_string(), true)
+            (func_desc.iter().map(|d| &d.name).collect(), *if_exists, "DROP FUNCTION".to_string(), true)
         }
         [Statement::DropProcedure { if_exists, proc_desc, drop_behavior: Some(ast::DropBehavior::Cascade) }] => {
-            let [desc] = &proc_desc[..] else { return Ok(None) };
-            (&desc.name, *if_exists, "DROP FUNCTION".to_string(), true) // (DROP FUNCTION drops a procedure too)
+            (proc_desc.iter().map(|d| &d.name).collect(), *if_exists, "DROP FUNCTION".to_string(), true) // (DROP FUNCTION drops a procedure too)
         }
         _ => return Ok(None),
     };
-    let Some(local) = crate::ddl::local(lake, &crate::text::object(name)) else { return Ok(None) }; // (another lake's: its own path)
-    let readers = match function {
-        true => crate::ddl::callers(lake, &local).await?,
-        false => crate::ddl::refusing_readers(lake, &local).await?,
-    };
-    let mut out = vec![];
-    views_reading(lake, &local, readers, if function { "calls" } else { "reads" }, 0, &mut out).await?;
-    let ifx = if if_exists { "IF EXISTS " } else { "" };
-    out.push((format!("{drop} {ifx}{name}"), None));
+    let mut out: Vec<(String, Option<String>)> = vec![];
+    let mut named = vec![]; // (each as `views_reading` would drop it, and as the statement names it)
+    for name in names {
+        let Some(local) = crate::ddl::local(lake, &crate::text::object(name)) else { return Ok(None) }; // (another lake's: its own path)
+        let readers = match function {
+            true => crate::ddl::callers(lake, &local).await?,
+            false => crate::ddl::refusing_readers(lake, &local).await?,
+        };
+        views_reading(lake, &local, readers, if function { "calls" } else { "reads" }, 0, &mut out).await?;
+        named.push((format!("{drop} {}", crate::write::sql_name(&local)), name.to_string()));
+    }
+    // (a view the statement names that reads another it names goes before it, with the readers, and isn't told of as one of them)
+    for (_, notice) in out.iter_mut().filter(|(s, _)| named.iter().any(|(n, _)| n == s)) {
+        *notice = None;
+    }
+    let last: Vec<String> = named.into_iter().filter(|(n, _)| !out.iter().any(|(s, _)| s == n)).map(|(_, name)| name).collect();
+    if !last.is_empty() {
+        let ifx = if if_exists || again { "IF EXISTS " } else { "" };
+        out.push((format!("{drop} {ifx}{}", last.join(", ")), None));
+    }
     Ok(Some(out))
 }
 
@@ -1676,8 +1739,8 @@ pub async fn explained_drop(lake: &Lake, sql: &str, scope: &Scope) -> Result<Opt
     if !(verb(rest).eq_ignore_ascii_case("drop") && several(rest)) {
         return Ok(None);
     }
-    let Some(parts) = cascade_steps(lake, rest).await? else {
-        return Err(crate::codes::coded("0A000", "EXPLAIN DROP … CASCADE takes one table, view, materialized view, function or schema of this lake"));
+    let Some(parts) = cascade_steps(lake, rest, false).await? else {
+        return Err(crate::codes::coded("0A000", "EXPLAIN DROP … CASCADE takes tables, views, materialized views, functions or one schema of this lake"));
     };
     let (mut rows, mut object, mut hidden) = (vec![], String::new(), false);
     for (part, _) in &parts {
@@ -1692,7 +1755,7 @@ pub async fn explained_drop(lake: &Lake, sql: &str, scope: &Scope) -> Result<Opt
                     _ => continue,
                 };
                 hidden |= !seen;
-                object = name.clone(); // (the object is the last part)
+                object = name.clone(); // (what the statement names is the last part)
             }
         }
         rows.push(("drop".to_string(), part.clone()));
@@ -1733,7 +1796,8 @@ async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str,
 }
 
 /// Runs the steps as one, all of them or none (`txn::kept_whole`). Where one of them can't be kept until a COMMIT (SET NOT NULL,
-/// a constraint, a view's DROP), one after another, each with its own job part (`{job}:{i}`). Each has its notice.
+/// a constraint, a view's DROP), one after another, each with its own job part (`part_of`), and the job's own mark once all have
+/// run. Each has its notice.
 async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, job: Option<String>) -> Result<Answer> {
     let mut last = None;
     let all = || async {
@@ -1755,10 +1819,17 @@ async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, jo
         if let Some(n) = notice {
             heard(crate::answer::Notice::notice(n.as_str()));
         }
-        last = Some(one_of(app, step, who.clone(), job.as_ref().map(|j| format!("{j}:{i}")), true).await?);
+        last = Some(one_of(app, step, who.clone(), job.as_ref().map(|j| part_of(j, steps.len() - 1 - i)), true).await?);
+    }
+    if let Some(j) = &job {
+        crate::txn::mark_done(app, j).await?;
     }
     last.context("no statement to run")
 }
+
+/// The job of a step that `after` others follow (`run_steps`). Counted from the last, which is always the DROP the statement
+/// says: how many readers go before it is another number when the statement is sent again.
+fn part_of(job: &str, after: usize) -> String { format!("{job}:-{after}") }
 
 /// A script's statements, each in turn; the last one's outcome. With a `job`, each gets its own
 /// (`{job}:{i}`): the script run again with the same job applies each write once.
@@ -2562,6 +2633,34 @@ mod tests {
             let minus = format!("SELECT 5 -{text}");
             assert!(format!("{:?}", crate::parsed::generic(&minus).unwrap()).contains("op: Minus"), "{minus}: a subtraction, not a comment");
         }
+    }
+
+    /// A JSON parameter keeps the digits it was sent with (12-22): a double would round them, so each number a double doesn't
+    /// hold is read again from the text, on the JSON door and in a request body of the same JSON with tables of its own.
+    #[test]
+    fn a_json_parameter_keeps_its_digits() {
+        let cases = [
+            ("1234567890123456.78", j!({"sql": "1234567890123456.78"})),
+            ("99999999999999999999", j!({"sql": "99999999999999999999"})),
+            ("100000000000000000000", j!({"sql": "100000000000000000000"})),
+            ("-0.12345678901234567890", j!({"sql": "-0.12345678901234567890"})),
+            ("[1, 1234567890123456.78, \"a\"]", j!([1, {"sql": "1234567890123456.78"}, "a"])),
+            ("1.50", j!(1.5)),
+            ("1e3", j!(1000.0)),
+            ("0.1", j!(0.1)),
+            ("9007199254740993", j!(9007199254740993u64)),
+            ("18446744073709551615", j!(u64::MAX)),
+            ("\"1234567890123456.78\"", j!("1234567890123456.78")),
+        ];
+        for (sent, wanted) in cases {
+            let json = format!(r#"{{"sql": "x", "params": {{"v": {sent}}}}}"#);
+            let by_json = Request::read("application/json", json.as_bytes()).unwrap();
+            assert_eq!(by_json.params["v"], wanted, "{sent}");
+            let framed = crate::request_body::write(json.as_bytes(), &[] as &[Vec<u8>]);
+            let by_frame = Request::read(crate::request_body::CONTENT_TYPE, &framed).unwrap();
+            assert_eq!(by_frame.params["v"], wanted, "{sent} in a request body");
+        }
+        assert_eq!(written_in(&j!({"sql": "-0.12345678901234567890"})).unwrap(), "(-0.12345678901234567890)");
     }
 
     /// A list's literal is the list of its values' trees (`literal`): a string in it holding `\'` or `''` is that string,

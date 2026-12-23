@@ -19,6 +19,7 @@
 //! lake's tables; keyed tables and history views are read whole, at the coordinator's snapshot. Whether a plan may
 //! be split is decided operator by operator (`spread`): only what stays correct run this way runs
 //! this way, and anything else runs on one node.
+use pondra_base::sorts::Sorts;
 use crate::manifest::Manifest;
 use crate::query::{session_parsed, table_ref, Pruned};
 use crate::node_state::NodeState;
@@ -1764,7 +1765,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
     let out = run.await;
     // (EXPLAIN ANALYZE: the finish, then what every part ran, steps in order, members in order, as each came)
     let mut ran_by = held(lake, |h| h.ran.remove(&id)).ok().flatten().unwrap_or_default();
-    ran_by.sort_by_key(|(step, member, ..)| (*step, *member));
+    ran_by.order_by_key(|(step, member, ..)| (*step, *member));
     let out = out.and_then(|(out, finish)| match (out, finish) {
         (Out::Rows(_), Some(finish)) if slices[mine].analyze => explained(&finish, ran_by.into_iter().map(|(.., by, plan)| (by, plan)).collect()).map(Out::Rows),
         (out, _) => Ok(out),
@@ -2394,7 +2395,7 @@ impl crate::ledger::Charged for Kept {
             }
         }
         let mut kept: Vec<Vec<&mut Spill>> = kept.into_values().collect();
-        kept.sort_by_key(|copies| std::cmp::Reverse(copies[0].in_memory()));
+        kept.order_by_key(|copies| std::cmp::Reverse(copies[0].in_memory()));
         let mut freed = 0;
         for mut copies in kept {
             if freed >= bytes {
@@ -3446,7 +3447,8 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
 /// (`StepFilters`): a step's plan stops at its exchanges, leaves here (`received`), so no filter reaches an earlier step's.
 /// Around that pushdown, as one node runs them around its own, a join's keys cut the rows an aggregate or a costly filter
 /// on its probe side works on (`KeysBelow::in_step` just before, `KeysUnused` just after; step 11.8c): they cut only rows
-/// the step itself reads. And as there, last, no part of a join waits for one nobody reads (`OneReport`).
+/// the step itself reads. And as there, last, no part of a join waits for one nobody reads (`OneReport`), and a scan looks a
+/// join's keys up before it hands its rows on (`KeysInScan::in_step`).
 fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     let state = job.ctx.state();
@@ -3454,7 +3456,7 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
     config.optimizer.enable_join_dynamic_filter_pushdown = state.config().get_extension::<StepFilters>().is_some_and(|f| f.0);
     let top = crate::keys_below::KeysBelow::in_step().optimize(top, &config)?;
     let top = match job.probes.get(&sh.step) {
-        None => crate::same_names::Unmixed::post().optimize(top, &config)?,
+        None => crate::join_filters::pushed(top, &config)?,
         Some(filter) => {
             let mut wait = None;
             match sh.filters.iter().find(|(k, _)| *k == sh.step) {
@@ -3465,7 +3467,8 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
             crate::join_filters::offered(top, filter.clone(), wait, &config)?
         }
     };
-    Ok(crate::one_report::OneReport.optimize(crate::keys_below::KeysUnused.optimize(top, &config)?, &config)?)
+    let top = crate::one_report::OneReport.optimize(crate::keys_below::KeysUnused.optimize(top, &config)?, &config)?;
+    Ok(crate::kept_keys::KeysInScan::in_step().optimize(top, &config)?)
 }
 
 /// How long a probe step that waits for its join's build keys (`waits`) waits at most: past it, it runs as it would
@@ -4513,6 +4516,30 @@ mod tests {
         let mut sent = vec![];
         assert_eq!(spread(&join(demo, customer, "cd_id", "c_cdemo"), &mut sent), Some(Spread::Ranged));
         assert!(sent.is_empty(), "met where they are");
+    }
+
+    /// A table sliced by `k`'s ranges: its groups stay where they are, unless they are of several sets, some without `k`.
+    #[test]
+    fn a_set_that_leaves_the_range_key_out_is_shuffled() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+        use datafusion::physical_plan::{empty::EmptyExec, expressions::{lit, Column}, repartition::RepartitionExec};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("v", DataType::Int64, true)]));
+        let col = |name: &str, i: usize| (Arc::new(Column::new(name, i)) as Arc<dyn datafusion::physical_plan::PhysicalExpr>, name.to_string());
+        let none = |name: &str| (lit(datafusion::common::ScalarValue::Int64(None)), name.to_string());
+        let sent = |sets: Vec<Vec<bool>>| {
+            let share = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), "p", 1000, Some("k".into()), None).unwrap());
+            let by = PhysicalGroupBy::new(vec![col("k", 0), col("v", 1)], vec![none("k"), none("v")], sets.clone(), sets.len() > 1);
+            let partial = Arc::new(AggregateExec::try_new(AggregateMode::Partial, by.clone(), vec![], vec![], share, schema.clone()).unwrap());
+            let keys = partial.output_group_expr();
+            let hashed = Arc::new(RepartitionExec::try_new(partial, Partitioning::Hash(keys, 2)).unwrap());
+            let whole: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(AggregateMode::FinalPartitioned, by.as_final(), vec![], vec![], hashed, schema.clone()).unwrap());
+            let mut sent = vec![];
+            (spread(&whole, &mut sent), sent.len())
+        };
+        assert_eq!(sent(vec![vec![false, false]]), (Some(Spread::Ranged), 0), "(k, v): on k's node");
+        assert_eq!(sent(vec![vec![false, true], vec![true, true]]), (Some(Spread::Keyed), 1), "ROLLUP (k): the total is on every node");
+        assert_eq!(sent(vec![vec![false, true], vec![true, false]]), (Some(Spread::Keyed), 1), "(k) and (v)");
     }
 
     /// A job's kept buckets are a cache on the node's line (step 11.6): what they hold in memory is counted, and giving back

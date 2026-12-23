@@ -34,6 +34,18 @@ pub type Store = Arc<dyn ObjectStore>;
 /// replaced or removed, so no cache keeps it (ADR-034). Everything else is written once.
 pub fn replaceable(path: &str) -> bool { path.starts_with("files/") }
 
+/// Where the store keeps `path`. A user's file keeps the letters of its name (`é`, `%`), so what lists it or reads it by name says the
+/// name it was put under; until 12-22 they were escaped (`Lake::user_file` finds those). Escaped still: what a Windows disk or a
+/// page's store can't have in a name, and the names Pondra gives itself (`files/.versions/`, `.deleted/`, `.deploys/`).
+pub fn file_place(path: &str) -> Path {
+    let plain = replaceable(path) && !path.starts_with("files/.") && !path.contains(['#', '?', '\\', '*', '<', '>', '|', '"']);
+    plain.then(|| Path::parse(path).ok()).flatten().unwrap_or_else(|| Path::from(path)) // (an empty, `.` or `..` part, a control character: `parse` refuses it, `from` drops or escapes it, as before)
+}
+
+/// The two places a user's file may be kept under: where `file_place` puts it, and as an escaped name (`Path::from`), which
+/// names put before 12-22 are kept under. `Lake::user_file` looks under them, and so does the lake's listing (`ext.rs`).
+pub fn spellings(path: &str) -> (Path, Path) { (file_place(path), Path::from(path)) }
+
 pub use crate::store_wire::lake_file;
 
 fn version_of(m: &object_store::ObjectMeta) -> String {
@@ -867,9 +879,10 @@ pub struct TableMeta {
     pub tiered: u64, // every segment <= `tiered` is already inside `files` (or sealed)
     #[serde(default)]
     pub garbage: Vec<(String, u64)>, // replaced files + when; deleted after the retention period
-    /// The commit that last put rows into its files (tiered from the log, or a file commit): with
-    /// its purges, what tells a version that changed its rows from one that only rewrote its files
-    /// (`iceberg::publish`: a `replace`, which writers' conflict checks pass over).
+    /// The commit that last put rows into its files (tiered from the log, or a file commit), or one after it: it moves on with
+    /// each, never back, so its files hold no row of a commit past it (a fold lands older rows beside a newer file commit's:
+    /// `tier::Fold::land`). With its purges, what tells a version that changed its rows from one that only rewrote its files
+    /// (`stamps::stamp`; `iceberg::publish`: a `replace`, which writers' conflict checks pass over).
     #[serde(default)]
     pub rows_at: u64,
     /// An upsert table whose older versions are positions (`tier::shadow`): each round since it
@@ -1018,6 +1031,10 @@ pub struct TableMeta {
     /// which a CREATE OR REPLACE keeps where these start over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marks: Option<String>,
+    /// The commit (the catalog's `c`) that gave it the name it has, where it took it (`name_since`): `stamps::stamp` writes it,
+    /// and `whose` tells by it a table from itself before two swaps. 0: made with its name, or not stamped since it took it.
+    #[serde(default, skip_serializing_if = "is_zero_c")]
+    pub held: u64,
     /// The job of the `CREATE TABLE … AS SELECT` that made it: a definition sent again by that statement is
     /// its own, and another statement's is refused while the table is there (`write::create_table`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1037,7 +1054,7 @@ pub struct TableMeta {
     /// The columns each column's values were written from, by column id: `(object, column)`, added before each write that
     /// read others' (`column_lineage.rs`, Q3), so their tags follow a copy. Kept only once the lake is at `format::FED`: a node
     /// from before drops it as it writes the entry again.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, deserialize_with = "fed_by_tables", skip_serializing_if = "BTreeMap::is_empty")]
     pub fed: BTreeMap<u32, std::collections::BTreeSet<(String, String)>>,
     /// The commit (the catalog's `c`) that wrote this entry last (`stamps::stamp`): the table's version. 0: last written
     /// before the lake was format 17 (`format::STAMPS`).
@@ -1066,6 +1083,11 @@ pub struct TableMeta {
     /// The moments another engine's commit made, each with that engine's own id for the version (ADR-028).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named: Vec<crate::stamps::Name>,
+    /// The first commit since whose files hold rows that a change took out and no purge has yet (`tier::purge`): every
+    /// version from it on, until the purge, is none the table ever was, and no other engine is told of it (`stamps::stamp`).
+    /// 0: this write's own. None: its files are whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torn: Option<u64>,
     /// The rules made from this parse, once (`rules`): never in the catalog, and a clone starts without them.
     #[serde(skip)]
     pub rules: crate::memo::Memo<crate::table_record::Table>,
@@ -1073,6 +1095,17 @@ pub struct TableMeta {
     #[serde(skip)]
     pub column_memo: crate::memo::Memo<crate::column::Columns>,
 }
+}
+
+/// `TableMeta::fed`, the files a build before 12-22 kept among the tables left out (each file a load read, by each column it
+/// filled: an entry of a megabyte after a few hundred): the entry's next write is without them.
+fn fed_by_tables<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<BTreeMap<u32, std::collections::BTreeSet<(String, String)>>, D::Error> {
+    let mut fed = BTreeMap::<u32, std::collections::BTreeSet<(String, String)>>::deserialize(d)?;
+    fed.retain(|_, from| {
+        from.retain(|(object, _)| !crate::ext_spec::is(object));
+        !from.is_empty()
+    });
+    Ok(fed)
 }
 
 
@@ -1166,22 +1199,52 @@ impl TableMeta {
     /// `schema` as a scan reads it, text as Utf8View (`query::read_schema`), a column of a column type's (`Col::held`: uuid,
     /// json, jsonb) marked as one (`column_types::mark`), so what plans over it knows its type as the column's own
     /// (`x['k']`, `->` on JSON), not traced from the text.
-    pub fn read_schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> {
-        use datafusion::arrow::datatypes::{Field, Schema};
-        let schema = crate::answer::read_schema_of(self.columns())?;
-        fn typed(c: &Col) -> Option<&'static crate::column_types::ColumnType> { c.held.as_deref().and_then(crate::column_types::named) }
-        if !self.list().columns.iter().any(|c| typed(c).is_some()) {
-            return Ok(schema);
+    pub fn read_schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> { Ok(Self::typed(crate::answer::read_schema_of(self.columns())?, &self.list().columns)) }
+
+    /// `schema`, its columns marked as `read_schema`'s are: what a rule or a SET is planned over, whose rows come in the
+    /// table's stored shape.
+    pub fn typed_schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> { Ok(Self::typed(self.schema()?, &self.list().columns)) }
+
+    /// `sql_columns`' Arrow schema, marked the same: what a view's query is planned over where its source's rows come from
+    /// outside its scan (a flush's, a change's), so it compares them as the view's filling did.
+    pub fn sql_schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> { Ok(Self::typed(crate::answer::schema(&self.sql_columns())?, self.in_order())) }
+
+    /// `schema`, of `columns` in this order, each of a column type's (`Col::held`: uuid, json, jsonb, inet) marked as one.
+    fn typed<'a>(schema: datafusion::arrow::datatypes::SchemaRef, columns: impl IntoIterator<Item = &'a Col>) -> datafusion::arrow::datatypes::SchemaRef {
+        use datafusion::arrow::datatypes::Schema;
+        let held: Vec<_> = columns.into_iter().map(|c| c.held.as_deref().and_then(crate::column_types::named)).collect();
+        if held.iter().all(Option::is_none) {
+            return schema;
         }
-        let fields: Vec<Field> = schema.fields().iter().zip(&self.list().columns).map(|(f, c)| match typed(c) {
-            Some(t) => crate::column_types::mark(f.as_ref().clone(), t),
-            None => f.as_ref().clone(),
-        }).collect();
-        Ok(std::sync::Arc::new(Schema::new(fields)))
+        std::sync::Arc::new(Schema::new(schema.fields().iter().zip(held).map(|(f, t)| match t {
+            Some(t) => std::sync::Arc::new(crate::column_types::mark(f.as_ref().clone(), t)),
+            None => f.clone(),
+        }).collect::<Vec<_>>()))
     }
+
     /// The type the column stored as `stored` is held as (`Col::held`: uuid, inet), if any: what `column_types::parsing`
     /// marks a schema of stored names by.
     pub fn held_of(&self, stored: &str) -> Option<&str> { self.list().columns.iter().find(|c| c.stored_name() == stored).and_then(|c| c.held.as_deref()) }
+
+    /// `b`, its columns under SQL's names, each of a type whose storage isn't text marked as one (`column_types::parsing`), so an answer
+    /// shows its text: a row read by its key or from the log has the table's plain schema. A table of no such type: `b` as it came.
+    pub fn marked(&self, b: RecordBatch) -> Result<RecordBatch> {
+        if self.list().columns.iter().all(|c| c.held.is_none()) {
+            return Ok(b);
+        }
+        let schema = crate::column_types::parsing(b.schema(), |name| self.held_as(name));
+        Ok(b.with_schema(schema)?)
+    }
+
+    /// `b`, its columns under SQL's names, each of any column type marked as one (`column_types::typed`): a write's or a
+    /// change's rows as a query or a comparison by value reads them (a jsonb `1.0` is `1`), as a scan of the table is marked.
+    pub fn typed_rows(&self, b: RecordBatch) -> Result<RecordBatch> {
+        let schema = crate::column_types::typed(b.schema(), |name| self.held_as(name));
+        Ok(b.with_schema(schema)?)
+    }
+
+    /// The type the column SQL calls `name` is held as (`Col::held`), if any.
+    fn held_as(&self, name: &str) -> Option<&str> { self.list().columns.iter().find(|c| !c.dropped && c.name == name).and_then(|c| c.held.as_deref()) }
 
     /// The stored columns, taken out of an entry made for the purpose (`described`, `with_sys`).
     pub fn into_columns(self) -> Vec<(String, String)> { self.record.list.columns.into_iter().map(|c| (c.stored.unwrap_or(c.name), c.dtype)).collect() }
@@ -1295,6 +1358,13 @@ impl TableMeta {
     /// renamed or retyped. A transaction's ALTER notes it of the table it read (`txn::Read`).
     pub fn order_placed(&self) -> u64 { self.placings().last().unwrap_or(PLACED_NONE) }
 
+    /// Would this entry fill an INSERT's rows as `other` did: the values in the same order (`order_placed`), and each column
+    /// left out with the same DEFAULT or the same identity's numbers?
+    pub fn fills_as(&self, other: &TableMeta) -> bool {
+        fn filled(m: &TableMeta) -> impl Iterator<Item = (&str, &Option<String>, &Option<crate::table_record::Identity>)> { m.in_order().map(|c| (c.stored_name(), &c.default, &c.identity)) }
+        filled(self).eq(filled(other))
+    }
+
     /// `placed` of the order's first column, of its first two, and on to all of them (FNV-1a over the stored names, each
     /// ended by a 0).
     fn placings(&self) -> impl Iterator<Item = u64> + '_ {
@@ -1311,6 +1381,16 @@ impl TableMeta {
     /// what a view's `*` reads (`ddl::keep_readers`).
     pub fn star(&self) -> Vec<(String, String)> { self.star_cols().map(|c| (c.name.clone(), c.sql_type().to_string())).collect() }
 
+    /// `star`, of a view that finishes its answers or keeps history too: the columns it is read with (`as_read`), not those
+    /// it stores. What a grant's filter on its rows may name (`users::columns_of`), and what a rename's readers plan over
+    /// (`ddl::star_of`).
+    pub fn star_as_read(&self) -> Vec<(String, String)> {
+        match self.finish.is_some() || self.history.is_some() {
+            true => self.as_read().star(),
+            false => self.star(),
+        }
+    }
+
     /// `star`'s columns as the list has them, each with its facts (`objects::table_sql`).
     pub fn star_cols(&self) -> impl Iterator<Item = &Col> { self.in_order().filter(|c| !self.marker(&c.name)) }
 
@@ -1322,7 +1402,17 @@ impl TableMeta {
     pub fn name_of<'a>(&'a self, stored: &'a str) -> &'a str { self.record.among(&self.record.marked().renamed, stored).map_or(stored, |c| &c.name) }
 
     /// Which table the entry under `name` is (`Itself`).
-    pub fn itself(&self, name: &str) -> Itself { Itself { made: self.made, marks: self.marks.clone(), folder: self.folder(name).to_string() } }
+    pub fn itself(&self, name: &str) -> Itself { Itself { made: self.made, marks: self.whose(), folder: self.folder(name).to_string() } }
+
+    /// Whose rows this name's are now: the table's own (`marks`), and since which commit it has had the name (`held`). Rows worked
+    /// out before it lost the name to another table and got it back may be the other's (`log::Src::for_table`). None: a table
+    /// made before 12-01.
+    pub fn whose(&self) -> Option<String> {
+        match self.held {
+            0 => self.marks.clone(),
+            c => self.marks.as_ref().map(|m| format!("{m}@{c}")),
+        }
+    }
 
     /// The folder under `data/` its files are in (`name`'s, unless it was renamed).
     pub fn folder<'a>(&'a self, name: &'a str) -> &'a str { self.folder.as_deref().unwrap_or(name) }
@@ -1339,12 +1429,18 @@ impl TableMeta {
     /// columns): its stored column's, or a finished view's own for an answer that isn't one (`Finish::about`). None: no
     /// such column.
     pub fn output_about(&self, name: &str) -> Option<About> {
-        if self.finish.as_ref().is_some_and(|f| !f.columns.iter().any(|(c, _)| c == name)) {
-            return None;
-        }
-        match self.stored(name) {
-            Some(s) => Some(self.col(s).and_then(|c| c.about.as_deref().cloned()).unwrap_or_default()),
-            None => self.finish.as_ref().map(|f| f.about.get(name).cloned().unwrap_or_default()),
+        let kept = self.output_kept(name)?;
+        let own = || self.finish.as_ref().and_then(|f| f.about.get(kept));
+        Some(self.col(kept).map_or_else(own, |c| c.about.as_deref()).cloned().unwrap_or_default())
+    }
+
+    /// The name what is said of column `name`, as SQL reads the table, is kept by (its comment, `objects::comment`): its
+    /// stored column's, or its own for a finished view's answer that isn't one. None: no such column.
+    pub fn output_kept<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        let answer = |f: &Finish| f.columns.iter().any(|(c, _)| c == name);
+        match &self.finish {
+            Some(f) if !answer(f) => None,
+            f => self.stored(name).or(f.as_ref().map(|_| name)),
         }
     }
 
@@ -1496,6 +1592,20 @@ impl TableMeta {
     /// The ids of the rules that keep, leave out or count a row: EXPECT's, then each link's (`Table::rule_ids`).
     pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())) }
 
+    /// What a row must be to be written at all, as one number: the CHECKs' conditions and the columns that are NOT NULL, which
+    /// have no ids of their own (`rule_ids`). 0 with none.
+    pub fn held_to(&self) -> u64 {
+        let given = self.list().columns.iter().filter(|c| c.not_null && !c.dropped).map(|c| c.stored_name());
+        let mut said = self.checks.iter().map(|(_, cond)| cond.as_str()).chain(given).peekable();
+        match said.peek() {
+            None => 0,
+            Some(_) => crate::text::fnv_of(said.flat_map(|s| s.bytes().chain([0]))),
+        }
+    }
+
+    /// The rules a write's rows were checked against, when this entry is the one they were shaped for.
+    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to() } }
+
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
     /// stored name, as the entry keeps them.
@@ -1516,9 +1626,13 @@ impl TableMeta {
             })
             .collect();
         // (a column whose storage isn't text, INET, is marked: a write's text is read into it, `rules::fit`)
-        let schema = crate::column_types::parsing(crate::answer::schema(&self.logical_columns())?, |n| columns.iter().find(|c| c.name == n).and_then(|c| c.held.as_deref()));
+        let plain = crate::answer::schema(&self.logical_columns())?;
+        let held = |n: &str| columns.iter().find(|c| c.name == n).and_then(|c| c.held.as_deref());
+        let schema = crate::column_types::parsing(plain.clone(), held);
+        let typed = crate::column_types::typed(plain, held);
         Ok(crate::table_record::Table {
             schema,
+            typed,
             columns,
             key: self.key.iter().map(|c| self.name_of(c).to_string()).collect(),
             key_checked: self.key_checked(),
@@ -1727,8 +1841,9 @@ impl TableMeta {
     }
 }
 
-/// Which table an entry is, whatever its rows and columns are by now: when it was made, its marks' own name and its folder. An
-/// ALTER, or rows added, leave it the same table; a drop, a rename, a swap or a table made again under the name don't.
+/// Which table an entry is, whatever its rows and columns are by now: when it was made, its marks' own name with since when it
+/// has had its name (`TableMeta::whose`), and its folder. An ALTER, or rows added, leave it the same table; a drop, a rename, a
+/// swap (one and back again too) or a table made again under the name don't.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Itself {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1892,11 +2007,15 @@ fn job_kept(job: &str, now: u64) -> u64 {
         let left = until_s.saturating_mul(1000).saturating_sub(now);
         return left.max(retry_ms()).saturating_add(retry_ms()).min(UNTIL_CAP_MS);
     }
-    if job.starts_with("auto-") {
+    if !client_named(job) {
         return retry_ms();
     }
     retention_ms()
 }
+
+/// Is `job` a name its client chose, to send the statement or the script again under whenever it likes? Not an `auto-…` id,
+/// which only the client's own retries send again, at once (`job_kept`).
+pub fn client_named(job: &str) -> bool { !job.is_empty() && !job.starts_with("auto-") }
 
 /// How long a named job's mark is kept (`job_kept`), and so a file's load record (`copy::Load`, whose job is named):
 /// Snowflake's 64 days of load metadata. `PONDRA_LOAD_RETENTION_SECS` shortens it, for tests; it is read once.
@@ -1932,7 +2051,7 @@ pub fn default_publish() -> Vec<String> {
     crate::env::get("PONDRA_PUBLISH").unwrap_or_default().split(',').filter(|f| !f.is_empty()).map(String::from).collect()
 }
 
-const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per node
+pub const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per node
 const AHEAD: u64 = 256; // replicated acks: commits acknowledged before the bucket has them, at most
 const SLOW_COMMIT: Duration = Duration::from_secs(2); // a commit waiting this long is named (`Lake::commits`)
 const MANY_UNFLUSHED: u64 = 32; // commits waiting that make the catalog's checkpoint due a second on (`Catalog::checkpoint_due`)
@@ -2314,6 +2433,14 @@ impl crate::registry::Section for Published {
 
 /// Is this one of a lake's published open-format files (`Published`)?
 pub fn published(path: &str) -> bool { crate::registry::get().find::<Published>().is_some_and(|p| p.0.iter().any(|(_, is)| is(path))) }
+
+/// Does an error say that no object is there, and not that its bucket couldn't answer? (In a folder, a path under a file and a
+/// name longer than a file's may be, too: nothing is there.)
+pub fn missing(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{InvalidFilename, NotADirectory};
+    e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. }))
+        || e.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), NotADirectory | InvalidFilename)))
+}
 
 /// `_base/<id>/rest` as (id, rest): a branch's path to a file of its base, which the lake reads there (`Lake::full`,
 /// ADR-047; `rebase` makes one).
@@ -2909,8 +3036,7 @@ impl Lake {
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             while let Some((handle, id)) = in_bucket.recv().await {
                 if let Err(e) = handle.durable().await {
-                    eprintln!("catalog commit failed: {e}");
-                    lives.restart("a catalog commit failed", &[]);
+                    return unsure("a catalog commit", &e.into(), &*lives);
                 }
                 let Some(lake) = lake.upgrade() else { return };
                 lake.cat.durable.send_replace(id);
@@ -2939,8 +3065,7 @@ impl Lake {
                 tokio::select! {
                     r = handle.durable() => {
                         if let Err(e) = r {
-                            eprintln!("catalog commit failed: {e}");
-                            life.restart("a catalog commit failed", &[]);
+                            return unsure("a catalog commit", &e.into(), &*life);
                         }
                         by = "the bucket";
                         break;
@@ -3337,7 +3462,7 @@ impl Lake {
         }
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
         let bytes: Bytes = bytes.into(); // (a `Vec` or `Bytes` as it is: a page's 232 MB file was held twice while it was put)
-        self.store.put_opts(&Path::from(path), bytes.clone().into(), opts).await?;
+        self.store.put_opts(&self.user_file(path).await, bytes.clone().into(), opts).await?;
         if let (Some(disk), false) = (&self.disk, published(path) || replaceable(path)) {
             disk.put(path, &bytes); // what a node writes, it keeps
         }
@@ -3351,7 +3476,7 @@ impl Lake {
         if self.cat.frozen.load(Relaxed) {
             return Err(crate::frozen::refused(Some(&self.url)));
         }
-        let up = self.store.put_multipart(&Path::from(path)).await?;
+        let up = self.store.put_multipart(&file_place(path)).await?;
         let disk = self.disk.as_ref().filter(|_| !(published(path) || replaceable(path))).and_then(|d| d.writer(path));
         Ok(Sending { path: path.into(), up: Some(up), held: vec![], parts: VecDeque::new(), disk, sent: 0 })
     }
@@ -3359,15 +3484,15 @@ impl Lake {
     /// A whole lake object: from the SSD tier if it's there, else from the bucket (and kept). A
     /// user's file (`files/`) may be replaced, so it is always the bucket's (ADR-034).
     pub async fn object(&self, path: &str) -> Result<Bytes> {
-        let disk = self.disk.as_ref().filter(|_| !replaceable(path));
+        let disk = self.disk.as_ref().filter(|_| !(crate::cache::renewed(path) || replaceable(path)));
         if let Some((file, _)) = disk.and_then(|d| d.get(path)) {
             if let Ok(bytes) = tokio::fs::read(file).await {
                 return Ok(bytes.into());
             }
         }
         let bytes = match base_path(path) {
-            Some((id, rest)) => self.base_store(id)?.get(&Path::from(rest)).await?.bytes().await?, // (a branch's base's: ADR-047)
-            None => self.store.get(&Path::from(path)).await?.bytes().await?,
+            Some((id, rest)) => self.base_store(id)?.get(&file_place(rest)).await?.bytes().await?, // (a branch's base's: ADR-047)
+            None => self.store.get(&self.user_file(path).await).await?.bytes().await?,
         };
         if let Some(disk) = disk {
             disk.put(path, &bytes);
@@ -3379,18 +3504,28 @@ impl Lake {
     /// backup copies through it, a piece at a time).
     pub fn reader(&self, path: &str) -> Result<(Store, Path)> {
         Ok(match base_path(path) {
-            Some((id, rest)) => (self.base_store(id)?, Path::from(rest)),
-            None => (self.store.clone(), Path::from(path)),
+            Some((id, rest)) => (self.base_store(id)?, file_place(rest)),
+            None => (self.store.clone(), file_place(path)),
         })
     }
 
     /// A user's file's version, for `If-Match` (`GET /files` gives it): its e-tag and size, or
     /// (a store without e-tags) its time and size.
-    pub async fn version(&self, path: &str) -> Result<String> { Ok(version_of(&self.store.head(&Path::from(path)).await?)) }
+    pub async fn version(&self, path: &str) -> Result<String> { Ok(version_of(&self.store.head(&self.user_file(path).await).await?)) }
+
+    /// Where a user's file is: under its name, or, when it was put before 12-22 and holds such a letter, under its escaped one. A
+    /// plain name has one spelling, and asks the store nothing.
+    async fn user_file(&self, path: &str) -> Path {
+        let (now, before) = spellings(path);
+        if now == before || self.store.head(&now).await.is_ok() || self.store.head(&before).await.is_err() {
+            return now;
+        }
+        before
+    }
 
     /// A user's file and the version of those very bytes (one request: `GET /files`).
     pub async fn file(&self, path: &str) -> Result<(Bytes, String)> {
-        let r = self.store.get(&Path::from(path)).await?;
+        let r = self.store.get(&self.user_file(path).await).await?;
         let v = version_of(&r.meta);
         Ok((r.bytes().await?, v))
     }
@@ -3405,7 +3540,7 @@ impl Lake {
         }
         static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()); // (a store with no conditional put: this node's saves one at a time)
         let _one = ONE.lock().await;
-        let at = Path::from(path);
+        let at = self.user_file(path).await;
         let m = match self.store.head(&at).await {
             Ok(m) => m,
             Err(object_store::Error::NotFound { .. }) => return Err(Changed.into()), // (no file is not the version the caller read: 412)
@@ -3437,8 +3572,9 @@ impl Lake {
         if self.cat.frozen.load(Relaxed) {
             return Err(crate::frozen::refused(Some(&self.url))); // (ADR-070)
         }
-        self.store.head(&Path::from(path)).await?; // (not there: an error that says so)
-        self.store.delete(&Path::from(path)).await?;
+        let at = self.user_file(path).await;
+        self.store.head(&at).await?; // (not there: an error that says so)
+        self.store.delete(&at).await?;
         Ok(())
     }
 
@@ -3453,7 +3589,11 @@ impl Lake {
         segs.into_iter().map(|(k, s)| Ok((k[2..].parse::<u64>()?, s))).collect()
     }
 
-    pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> {
+    pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> { self.segment_columns(n, seg, table, None).await }
+
+    /// `segment_rows`, of `only`'s columns when given: the others' bytes are passed over. This node keeps a segment's rows
+    /// whole or not at all: rows it keeps answer whichever columns are asked, and rows read in part aren't kept here.
+    pub async fn segment_columns(&self, n: u64, seg: &Segment, table: &str, only: Option<&Schema>) -> Result<Rows> {
         if let Some(rows) = self.tail.lock().unwrap().rows.get(table).and_then(|t| t.get(&n)) {
             return Ok(rows.clone());
         }
@@ -3464,9 +3604,12 @@ impl Lake {
         };
         let mut rows = vec![];
         for &(off, len, _) in parts {
-            rows.extend(crate::log::decode_part(&bytes[off as usize..(off + len) as usize])?); // (fresh row ids: one number in the log)
+            rows.extend(crate::log::decode_part(&bytes[off as usize..(off + len) as usize], only)?); // (fresh row ids: one number in the log)
         }
         let rows: Rows = Arc::new(rows);
+        if only.is_some() {
+            return Ok(rows);
+        }
         let tiered = self.cat.meta(&table_key(table)).await?.map_or(0, |t| t.tiered);
         let mut c = self.tail.lock().unwrap();
         c.forget(table, tiered);
@@ -5798,6 +5941,16 @@ pub(crate) fn fatal(e: kv::Error, life: &dyn crate::lifecycle::Lifecycle) -> any
     e.into()
 }
 
+/// `what` failed, and may have landed all the same: the node starts again, and reads what is there. Not where the store's own
+/// runtime has ended (`kv::Error::gone`): the node ends with it, and this returns, for the task that asks to end too. A test that
+/// ended with a write on its way restarted its process, which then ran every test over.
+pub(crate) fn unsure(what: &str, e: &anyhow::Error, life: &dyn crate::lifecycle::Lifecycle) {
+    eprintln!("{what} failed: {e:#}");
+    if !e.downcast_ref::<kv::Error>().is_some_and(kv::Error::is_gone) {
+        life.restart(&format!("{what} failed"), &[]);
+    }
+}
+
 /// Test hook: `PONDRA_CRASH=after_seg_put:0.05,after_parquet_put:0.2` aborts the process at
 /// that point with that probability, to prove crashes never lose or duplicate rows.
 pub fn maybe_crash(point: &str, node: &crate::node_state::NodeState) {
@@ -6528,6 +6681,19 @@ pub(crate) mod tests {
             std::fs::remove_dir_all(dir)?;
         }
         Ok(())
+    }
+
+    /// A write that failed restarts its node, whether it landed being unknown; but not one that failed as the store's runtime ended
+    /// (`kv::Error::gone`), even where its error was told more since: that restarted a test's process, whose tests all ran again.
+    #[test]
+    fn a_write_whose_store_went_with_its_runtime_restarts_no_one() {
+        let life = crate::lifecycle::Unhosted;
+        let failed = |e: kv::Error| {
+            let e = anyhow::Error::from(e).context("writing the log");
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsure("the sequencer", &e, &life))).is_ok()
+        };
+        assert!(failed(kv::Error::gone("its runtime ended")), "returns");
+        assert!(!failed(kv::Error::new(false, "the bucket didn't answer")), "starts the node again");
     }
 
     /// A folder's store takes the conditional overwrites SlateDB's collector makes (`Local`): an update with the
@@ -7385,6 +7551,16 @@ pub(crate) mod tests {
         let mut d = TableMeta::default();
         d.follow_columns(&TableMeta::with_list(of));
         assert_eq!(d.list(), &r);
+    }
+
+    /// The files an older build kept among a column's sources go as the entry is read; the tables stay.
+    #[test]
+    fn a_files_name_is_no_column_source() {
+        let from = |of: &[(&str, &str)]| of.iter().map(|(o, c)| (o.to_string(), c.to_string())).collect::<std::collections::BTreeSet<_>>();
+        let old = TableMeta { fed: BTreeMap::from([(1, from(&[("ext:eyJ1cmxzIjpbXX0", "id")])), (2, from(&[("ext:eyJ1cmxzIjpbXX0", "mail"), ("people", "email")]))]), ..TableMeta::with_columns(vec![("id".into(), "Int64".into())]) };
+        let meta: TableMeta = serde_json::from_slice(&json(&old)).unwrap();
+        assert_eq!(meta.fed, BTreeMap::from([(2, from(&[("people", "email")]))]));
+        assert!(!String::from_utf8(json(&meta)).unwrap().contains("ext:"));
     }
 
     /// An entry is written in the shape it was read in (`Record`): format 6's as the list alone, format 5's as its fields,

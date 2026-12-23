@@ -34,29 +34,72 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// A condition, and what it needs to run on fewer rows: the columns it reads (by their places in the batch), and
-/// itself over those columns alone.
+/// itself over those columns alone. One that may fail (`undecided.rs`) is tried so by itself first, and `beside` the others
+/// where that fails (`settled`).
 #[derive(Debug)]
-struct Term {
+pub(crate) struct Term {
     whole: Arc<dyn PhysicalExpr>,
-    reads: Vec<usize>,
-    narrow: Arc<dyn PhysicalExpr>,
+    pub(crate) reads: Vec<usize>,
+    pub(crate) narrow: Arc<dyn PhysicalExpr>,
+    beside: Option<Box<Term>>,
+}
+
+/// The rows a filter keeps of a batch.
+pub(crate) enum Kept {
+    All,
+    Some(BooleanBuffer),
+    /// These alone, in their order: a fifth of the rows or fewer, or none.
+    At(UInt32Array),
+}
+
+impl Kept {
+    /// The rows `mask` has.
+    pub(crate) fn of(mask: BooleanBuffer) -> Kept {
+        match mask.count_set_bits() * 5 <= mask.len() {
+            true => Kept::At(mask.set_indices().map(|i| i as u32).collect()),
+            false => Kept::Some(mask),
+        }
+    }
+
+    /// How many they are, of a batch of `rows`.
+    pub(crate) fn count(&self, rows: usize) -> usize {
+        match self {
+            Kept::All => rows,
+            Kept::Some(mask) => mask.count_set_bits(),
+            Kept::At(at) => at.len(),
+        }
+    }
 }
 
 impl Term {
-    fn new(whole: Arc<dyn PhysicalExpr>) -> Result<Self> {
-        let mut reads: Vec<usize> = collect_columns(&whole).iter().map(|c| c.index()).collect();
+    pub(crate) fn new(whole: Arc<dyn PhysicalExpr>) -> Result<Self> {
+        let first = crate::undecided::tried(&whole);
+        let beside = if Arc::ptr_eq(first, &whole) { None } else { Some(Box::new(Term::over(&whole)?)) };
+        let first = Term::over(first)?;
+        Ok(Term { whole, beside, ..first })
+    }
+
+    /// `e` over the columns it reads alone.
+    fn over(e: &Arc<dyn PhysicalExpr>) -> Result<Self> {
+        let mut reads: Vec<usize> = collect_columns(e).iter().map(|c| c.index()).collect();
         reads.sort_unstable();
         reads.dedup();
-        let narrow = whole
-            .clone()
-            .transform(|e| {
-                Ok(match e.downcast_ref::<Column>() {
-                    Some(c) => Transformed::yes(Arc::new(Column::new(c.name(), reads.binary_search(&c.index()).expect("a column it reads"))) as _),
-                    None => Transformed::no(e),
-                })
+        let narrow = crate::optimize::values_up(Arc::clone(e), &mut |e| {
+            Ok(match e.downcast_ref::<Column>() {
+                Some(c) => Transformed::yes(Arc::new(Column::new(c.name(), reads.binary_search(&c.index()).expect("a column it reads"))) as _),
+                None => Transformed::no(e),
             })
-            .data()?;
-        Ok(Term { whole, reads, narrow })
+        })
+        .data()?;
+        Ok(Term { whole: Arc::clone(e), reads, narrow, beside: None })
+    }
+
+    /// Itself, and, where it may fail, itself beside the others: as `settled` tries them.
+    pub(crate) fn ways(&self) -> impl Iterator<Item = &Term> { std::iter::once(self).chain(self.beside.as_deref()) }
+
+    /// The rows it is true on, as `on` works one of its `ways` (its number, and itself) out: the second only where the first fails.
+    pub(crate) fn settled(&self, on: &mut dyn FnMut(usize, &Term) -> Result<BooleanBuffer>) -> Result<BooleanBuffer> {
+        on(0, self).or_else(|e| self.beside.as_deref().map_or(Err(e), |t| on(1, t)))
     }
 }
 
@@ -70,6 +113,45 @@ pub struct InTurn {
 impl InTurn {
     pub fn new(terms: Vec<Arc<dyn PhysicalExpr>>) -> Result<Self> {
         Ok(InTurn { terms: terms.into_iter().map(Term::new).collect::<Result<_>>()? })
+    }
+
+    /// The conditions ANDed in `predicate`.
+    pub(crate) fn of(predicate: &Arc<dyn PhysicalExpr>) -> Result<Self> { InTurn::new(split_conjunction(predicate).into_iter().cloned().collect()) }
+
+    pub(crate) fn terms(&self) -> &[Term] { &self.terms }
+
+    /// The rows of a batch of `rows` that every condition is true on. `trues` works a condition (its place, and itself)
+    /// out: over the whole batch, or over the rows named, and says on which of them it is true.
+    pub(crate) fn kept(&self, rows: usize, trues: &mut dyn FnMut(usize, &Term, Option<&UInt32Array>) -> Result<BooleanBuffer>) -> Result<Kept> {
+        let none = || Ok(Kept::At(UInt32Array::from(Vec::<u32>::new())));
+        // (the rows kept so far: a mask while they are many, their indices once a fifth or fewer are left)
+        let mut kept = Kept::All;
+        for (i, t) in self.terms.iter().enumerate() {
+            let all = match &kept {
+                Kept::At(at) => {
+                    let still: UInt32Array = trues(i, t, Some(at))?.set_indices().map(|j| at.value(j)).collect();
+                    if still.is_empty() {
+                        return none();
+                    }
+                    kept = Kept::At(still);
+                    continue;
+                }
+                Kept::All => trues(i, t, None)?,
+                Kept::Some(k) => k & &trues(i, t, None)?,
+            };
+            let count = all.count_set_bits();
+            if count == 0 {
+                return none();
+            }
+            kept = if count == rows {
+                Kept::All
+            } else if count * 5 <= rows && i + 1 < self.terms.len() {
+                Kept::At(all.set_indices().map(|j| j as u32).collect())
+            } else {
+                Kept::Some(all)
+            };
+        }
+        Ok(kept)
     }
 }
 
@@ -97,7 +179,7 @@ impl std::fmt::Display for InTurn {
 }
 
 /// The rows `value` (a condition's, `rows` long) is true on: its values where it isn't NULL.
-fn trues(value: ColumnarValue, rows: usize) -> Result<BooleanBuffer> {
+pub(crate) fn trues(value: ColumnarValue, rows: usize) -> Result<BooleanBuffer> {
     let array = value.into_array(rows)?;
     let Some(b) = array.as_boolean_opt() else { return internal_err!("a filter's condition gave {}, not a boolean", array.data_type()) };
     Ok(match b.nulls() {
@@ -117,46 +199,23 @@ impl PhysicalExpr for InTurn {
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let rows = batch.num_rows();
-        let none = || Ok(ColumnarValue::Array(Arc::new(BooleanArray::new(BooleanBuffer::new_unset(rows), None))));
-        // (the rows kept so far: a mask while they are many, their indices once a fifth or fewer are left)
-        let mut kept: Option<BooleanBuffer> = None;
-        let mut left: Option<UInt32Array> = None;
-        for (i, t) in self.terms.iter().enumerate() {
-            if let Some(at) = &left {
+        let kept = self.kept(rows, &mut |_, t, at| {
+            let Some(at) = at else { return trues(t.whole.evaluate(batch)?, rows) };
+            t.settled(&mut |_, t| {
                 let columns: Vec<ArrayRef> = t.reads.iter().map(|&c| take(batch.column(c), at, None)).collect::<std::result::Result<_, _>>()?;
                 let schema = Arc::new(batch.schema().project(&t.reads)?);
                 let some = RecordBatch::try_new_with_options(schema, columns, &RecordBatchOptions::new().with_row_count(Some(at.len())))?;
-                let these = trues(t.narrow.evaluate(&some)?, at.len())?;
-                let still: UInt32Array = these.set_indices().map(|j| at.value(j)).collect();
-                if still.is_empty() {
-                    return none();
-                }
-                left = Some(still);
-                continue;
-            }
-            let these = trues(t.whole.evaluate(batch)?, rows)?;
-            let all = match kept.take() {
-                Some(k) => &k & &these,
-                None => these,
-            };
-            let count = all.count_set_bits();
-            if count == 0 {
-                return none();
-            }
-            if count * 5 <= rows && i + 1 < self.terms.len() {
-                left = Some(all.set_indices().map(|j| j as u32).collect());
-            } else {
-                kept = Some(all);
-            }
-        }
-        let mask = match (kept, left) {
-            (Some(k), _) => k,
-            (None, Some(at)) => {
+                trues(t.narrow.evaluate(&some)?, at.len())
+            })
+        })?;
+        let mask = match kept {
+            Kept::All => BooleanBuffer::new_set(rows),
+            Kept::Some(k) => k,
+            Kept::At(at) => {
                 let mut bits = MutableBuffer::from_len_zeroed(rows.div_ceil(8));
                 at.values().iter().for_each(|&j| datafusion::arrow::util::bit_util::set_bit(bits.as_slice_mut(), j as usize));
                 BooleanBuffer::new(bits.into(), 0, rows)
             }
-            (None, None) => BooleanBuffer::new_set(rows), // (no conditions: `Turns` makes none such)
         };
         Ok(ColumnarValue::Array(Arc::new(BooleanArray::new(mask, None))))
     }
@@ -181,7 +240,7 @@ impl PhysicalExpr for InTurn {
 }
 
 /// `filter` (a `FilterExec`) with its conditions in turn; None for one of fewer than two conditions, or another operator.
-fn turned(filter: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+pub(crate) fn turned(filter: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(f) = filter.downcast_ref::<FilterExec>() else { return Ok(None) };
     let terms: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(f.predicate()).into_iter().cloned().collect();
     if terms.len() < 2 {

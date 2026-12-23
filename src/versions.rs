@@ -128,10 +128,12 @@ impl Fold {
 
     fn push(&mut self, b: RecordBatch) -> Result<usize> {
         let b = crate::query::cast_as(&b, &self.schema)?;
-        // (a float's -0.0 as 0.0, as `=` has them: one key, and no new version for a zero's sign, `zeros_in::zeroed`)
-        let rows = [0, 1, 2].map(|j| self.converters[j].convert_columns(&self.picks[j].iter().map(|&i| crate::zeros_in::zeroed(b.column(i))).collect::<Vec<_>>()));
-        let [k, t, a] = rows;
-        self.rows.push([k?, t?, a?]);
+        // (a value as `=` has it, -0.0 as 0.0 and 24 hours as a day: one key, and no new version for another spelling,
+        // `order_keys::one_spelling`; an interval written another way is still put in place, as an untracked column's change is)
+        let spelled = |j: usize, i: usize| if j == 2 { Ok(crate::order_keys::zeroed(b.column(i))) } else { crate::sql_order::one_spelling(self.schema.field(i), b.column(i)) };
+        let rows = |j: usize| -> Result<Rows> { Ok(self.converters[j].convert_columns(&self.picks[j].iter().map(|&i| spelled(j, i)).collect::<datafusion::common::Result<Vec<_>>>()?)?) };
+        let rows = [rows(0)?, rows(1)?, rows(2)?];
+        self.rows.push(rows);
         self.batches.push(b);
         Ok(self.batches.len() - 1)
     }
@@ -140,7 +142,7 @@ impl Fold {
     pub(crate) fn keys_of(&self, keys: &[RecordBatch]) -> Result<Vec<OwnedRow>> {
         let mut out = vec![];
         for b in keys {
-            let cols = b.columns().iter().zip(&self.key).map(|(c, &i)| datafusion::arrow::compute::cast(c, self.schema.field(i).data_type()).map(|c| crate::zeros_in::zeroed(&c))).collect::<Result<Vec<_>, _>>()?;
+            let cols = b.columns().iter().zip(&self.key).map(|(c, &i)| Ok(crate::sql_order::one_spelling(self.schema.field(i), &datafusion::arrow::compute::cast(c, self.schema.field(i).data_type())?)?)).collect::<Result<Vec<_>>>()?;
             let rows = self.converters[0].convert_columns(&cols)?;
             out.extend(rows.iter().map(|r| r.owned()));
         }
@@ -247,7 +249,7 @@ async fn time_of(lake: &Lake, n: u64) -> Result<i64> {
 /// None when nothing moved.
 #[allow(clippy::too_many_arguments)]
 /// The run's commit (`rerun::commit`), and the commit it is as of; None when no commit changed what it follows (nothing to do).
-pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, v: &View, r: &Rerun, vs: &Versions, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64) -> Result<Option<(u64, crate::runs::Did)>> {
+pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, v: &View, r: &Rerun, vs: &Versions, done: Option<u64>, now: u64, waited: &std::sync::atomic::AtomicU64, tick: Option<u64>) -> Result<Option<(u64, crate::runs::Did)>> {
     let n = r.newest.as_ref().context("a view of versions keeps type 1's answer")?;
     let follows = rerun::follows(v);
     // (commit, its time, the keys it touched: None, every key)
@@ -292,7 +294,9 @@ pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::
     let seen = lake.visible();
     let before: TableMeta = lake.cat.get(&table_key(view)).await?.context("view without table")?;
     let table = before.schema()?;
-    let answer = Arc::new(Schema::new(table.fields().iter().filter(|f| ![START, END].contains(&f.name().as_str())).cloned().collect::<Vec<_>>()));
+    // (the answer's columns marked as the table holds them, so a jsonb key compares by value; the rows written are `table`'s)
+    let typed = before.typed_schema()?;
+    let answer = Arc::new(Schema::new(typed.fields().iter().filter(|f| ![START, END].contains(&f.name().as_str())).cloned().collect::<Vec<_>>()));
     let stored = match !every && scanned.is_none() {
         true => vec![], // (no step touched a key: only its progress moves)
         false => rerun::old_rows(lake, view, &n.key, scanned.as_ref(), seen).await?,
@@ -330,7 +334,7 @@ pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::
     let meta = lake.cat.meta(&table_key(view)).await?.context("view without table")?;
     let stands = meta.columns().eq(before.columns()) && !rerun::moved_since(lake, seen, lake.visible(), &[view.to_string()]).await?;
     ensure!(stands, "materialized view {view}: its rows moved while its run worked out their versions; the next run works them out again");
-    let did = rerun::commit(lake, seq, view, crate::views::job_id(view, v), &meta, vec![old], vec![new], done, upto, waited).await?;
+    let did = rerun::commit(lake, seq, view, crate::views::job_id(view, v), &meta, vec![old], vec![new], done, upto, waited, tick).await?;
     Ok(Some((upto, did)))
 }
 

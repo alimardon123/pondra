@@ -28,6 +28,9 @@ static ALTER: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r#"(?is)^\s*ALTER\s+TABLE\s+(IF\s+EXISTS\s+)?([\w."-]+)\s+(?:(MODIFY|SET)\s+)?(TTL|SEQUENCE\s+BY|USING)\s+(.+?)\s*;?\s*$"#).expect("a regex")
 });
 
+/// Whether `sql` is a CREATE TABLE that may have layout clauses, which the parser reads only once `clauses` has made them options.
+pub(crate) fn worded(sql: &str) -> bool { CREATE.is_match(sql) && WORDS.is_match(sql) }
+
 /// The statement with its layout clauses as `WITH (…)` options; as it was when it has none.
 pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
     // (I12a: `ALTER TABLE … SET USING format` and `SET ACCESS METHOD format` run as `SET (table_format = 'format')`, `write::set_using`)
@@ -49,7 +52,7 @@ pub fn clauses(sql: &str) -> Result<Cow<'_, str>> {
         };
         return Ok(Cow::Owned(format!("ALTER TABLE {}{} SET ({option} = {})", c.get(1).map_or("", |m| m.as_str()), &c[2], quoted(&value))));
     }
-    if !CREATE.is_match(sql) || !WORDS.is_match(sql) {
+    if !worded(sql) {
         return Ok(Cow::Borrowed(sql));
     }
     let Some(tokens) = crate::text::tokens(sql) else { return Ok(Cow::Borrowed(sql)) };

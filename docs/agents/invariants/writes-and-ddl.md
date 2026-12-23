@@ -135,9 +135,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `seq::Held`), answered once durable, so a value given out is never given again, through a
    leader's kill too. Every sequence op takes a log number of its own (`*next += 1`), which is the
    sequence's `version`: a node's block from before a change (`ALTER`, `setval`, a rename) is told
-   apart by it and dropped. A commit that only takes blocks is quiet (invariant 224). `VALUES`
-   rows take theirs in order (`write::whole_rows` → `seq::taken`: DataFusion plans a `VALUES` with a
-   call in it as one-row projections run at once). An identity column owns its sequence; `ALWAYS`
+   apart by it and dropped. A commit that only takes blocks is quiet (invariant 224). A
+   DEFAULT's for rows of `VALUES` are taken in the rows' order before they are written (`write::whole_rows`,
+   `seq::taken`). A query's calls of one sequence take a number each, row by row, those in rows of `VALUES` too
+   (`numbers_in_turn.rs`: DataFusion runs equal calls of a step once, so two were given one number, and a `VALUES`
+   with a call in it as one-row queries at once). Rows under an ORDER BY are numbered in its order, and those a LIMIT
+   drops take none (`numbers_in_order.rs`; `tests/forms/numbers_in_turn.slt`). An identity column owns its sequence; `ALWAYS`
    refuses a value given or set at every SQL door (428C9); loading doors (JSON, Arrow, Kafka,
    Flight, `COPY`) keep a given value, as Postgres's `COPY` does. `harness.py sequences`: with the
    numbers shared, "…RESTART…" hands out the old block; "after the leader is killed…" checks no
@@ -227,7 +230,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    23505" (55P03 with the job as the transaction's id), "a user granted INSERT but not SELECT…".
 420. **A `CREATE TABLE … AS SELECT` that fails leaves no table** (`write::run_listed`, `Undo`; `create_as`, which `pondra sql` takes through the inbox too). Its table
    is made first (`Stmt::Define`), so an INSERT of its rows that fails, for any reason, drops it, purged, before the
-   statement answers, and the answer stays the statement's own error. A request stopped before the INSERT answers
+   statement answers, and the answer stays the statement's own error, unless another try of the statement
+   filled the table and was answered: then the leader keeps it (`ddl::undo_leaves`, asked with its appends held) and this try is a
+   duplicate. So that the job's rows can only be in this table, none is made for rows that are in already (`TableSpec`'s
+   `fills`, `rows_let_go`). A request stopped before the INSERT answers
    (the memory watch drops its future: invariant 417) drops it from `Undo`'s `drop`, as its caller. Left there, the
    user's next try of the fixed statement was refused 42P07. It drops only its own table (`write::drop_made`: the
    name's `made_by` is its job), never one another statement made under the name meanwhile. `harness.py objects`: "a
@@ -293,8 +299,31 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 504. **Every word of a write statement is carried out or refused by name (0A000)** (`rules/said.rs`): it takes each of
    sqlparser's statements apart with no `..`, so a field sqlparser learns later doesn't build until it is read. `DELETE … LIMIT 1`
    was read as `DELETE …`, and deleted every row. `cargo test --lib rules::said::`, `tests/forms/writes.slt`
+518. **A script sent again under its job repeats nothing** (`write::run_once`, ADR-088). Every statement of a job its client named
+   (`store::client_named`) leaves a mark and is asked for it before it is planned: one that changed no row, or made or altered a
+   table, a mark of its own after it (`leave_mark`), since the statements after it may have written what it would now take; a
+   script's transaction `txn:job-{job}:` in its commit, or by itself when it changed nothing (`txn::begin`, `Txn::again`). A
+   statement with no job, or a client's own `auto-…` one, pays nothing for it.
+   `cargo test --lib a_script_sent_again_under_its_job_repeats_nothing`
 528. **Files written for a table are recorded into that table, or the write is refused (40001)** (`store::Itself`,
    `write::Files::go_into`): an INSERT … SELECT, a COPY and an Iceberg append write their files outside the lake's lock, for
    minutes, and a SWAP, a RENAME or a DROP and CREATE may give the name to another table meanwhile: the rows went into that
    one, or their files lay in a folder of no table for the sweep. A table is itself while its making, its columns' marks and
    its folder are the same; its rows and options may change. `cargo test --lib a_bulk_write_goes_into`.
+550. **A change is written whole or not at all, and answered as what it was** (`log::Flush::checked`, `change::landed`, ADR-092):
+   the sequencer refuses a checked flush for any one of its parts, and a change it refused is 40001, never "written". An append's
+   flush keeps its good parts. `cargo test --lib a_change_the_sequencer_refused`.
+551. **A write's rows are worked out under locks that hold them, or by the table's leader** (`locks::Wide`, `write::by_leader`): an
+   autocommitted UPDATE, DELETE or MERGE of over `LOCK_MAX` rows, and every one of another database's table, is sent as the
+   statement (`Request::Change`), never as rows made from a read point. With it go its session's settings that say how it is planned
+   and the order its values were put in the columns by (`change::Asked`), so the leader works out what its node would have.
+   `cargo test --lib two_changes_of_one_row_at_once`, `a_change_sent_to_its_leader_is_its_sessions`.
+552. **Rows made for one table go into no other that took its name** (`Src::for_table`, `Src::takes`): every autocommitted write says
+   whose rows it made, and runs again when the sequencer has another there. `TableMeta::whose` is the table's `marks` and the
+   commit it took its name in (`held`): swapped away and back while a change read, it is the same table, and the rows may be the
+   other's. A transaction's rows as well (`txn::Read`). `cargo test --lib rows_go_into_no_table_that_took_its_name`.
+553. **Rows say every check they passed, and a check that says it holds, holds** (`TableMeta::against`, `Part::held`,
+   `write::Checked`, `constraints::held_from_now`): EXPECT's and links' ids, and one number for the CHECKs and NOT NULLs. The leader
+   refuses rows that passed others (40001). A check is put in the entry first, and the rows there are counted once the flushes before
+   it are in; it comes off where they break it or the ALTER is stopped (`constraints::kept_while`).
+   `cargo test --lib a_part_checked_before_a_check`, `a_check_added_beside_a_load`, `a_check_whose_alter_is_stopped`.

@@ -121,7 +121,8 @@ fn kept(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     }))
 }
 
-/// Each relation of a FROM planned as DataFusion plans it, its keys put right before the SELECT over it reads them.
+/// Each relation of a FROM planned as DataFusion plans it, its keys put right before the SELECT over it reads them, and what
+/// it reads of the rows outside it under the names SQL has (`pushed`).
 #[derive(Debug)]
 pub struct Relations;
 
@@ -131,14 +132,21 @@ thread_local! {
 }
 
 impl RelationPlanner for Relations {
-    fn plan_relation(&self, relation: TableFactor, context: &mut dyn RelationPlannerContext) -> Result<RelationPlanning> {
+    fn plan_relation(&self, mut relation: TableFactor, context: &mut dyn RelationPlannerContext) -> Result<RelationPlanning> {
         if ASKED.replace(false) {
             return Ok(RelationPlanning::Original(Box::new(relation)));
         }
+        let names = crate::short_lists::taken(&mut relation);
+        let is_lateral = matches!(relation, TableFactor::Derived { lateral: true, .. });
         ASKED.set(true); // (the planner asks its planners first, so the call below clears it before it plans anything within)
         let plan = context.plan(relation);
         ASKED.set(false);
-        let plan = plan?;
+        let plan = crate::pushed::outer_named(plan?)?;
+        let plan = match names.is_empty() {
+            true => plan,
+            false => crate::short_lists::named(plan, names.into_iter().map(|c| context.normalize_ident(c.name)).collect())?,
+        };
+        let plan = if is_lateral { crate::pushed::marked(plan)? } else { plan };
         let plan = if doubts(&plan) { kept(plan)?.data } else { plan };
         Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, None))))
     }

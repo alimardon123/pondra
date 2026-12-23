@@ -7,6 +7,7 @@
 //! but its next run (`frozen`); `RESTORE DATABASE` (or `pondra restore`) copies a run into a lake
 //! of its own.
 
+use pondra_base::sorts::Sorts;
 use crate::ddl::Ddl;
 use crate::store::{json, DataFile, Lake, Segment, Store, TableMeta};
 use crate::write::Request;
@@ -88,9 +89,10 @@ fn own(k: &str) -> bool {
 pub use crate::frozen::{frozen, refused};
 
 /// What a backup's leader still takes: a run, pins (a clone of it, a backup of it), and a backup of
-/// it somewhere else.
+/// it somewhere else, and a door's ask for a table whole (`tier::whole` refuses it by name when the table has changed rows
+/// its files still hold, since a backup's tables never change).
 pub fn allowed(req: &Request) -> bool {
-    matches!(req, Request::Ddl(Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::BackupDatabase { .. }, _))
+    matches!(req, Request::Ddl(Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::BackupDatabase { .. }, _) | Request::Whole(_))
 }
 
 /// A statement a backup's nodes take: one that only reads it (COPY … TO files outside it, a backup
@@ -354,6 +356,7 @@ pub(crate) fn sent(d: &Ddl) -> Result<()> {
         Ddl::Backup(t) => ensure!(!t.fresh && !t.restore, crate::codes::coded("42501", "a backup's first run or a restore is led for its new place by the statement that asked (BACKUP DATABASE, RESTORE), never sent to a node")),
         Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => sent(then)?, // (what they wrap is applied as it is: ddl.rs)
         Ddl::Staged { step: crate::ddl::Step::Make(then), .. } => sent(then)?,
+        Ddl::Remade { views, .. } => views.iter().try_for_each(sent)?,
         _ => {}
     }
     Ok(())
@@ -398,7 +401,7 @@ pub async fn take(lake: &Lake, t: Take) -> Result<Value> {
     target.put(&running, Bytes::new().into()).await?;
     // The log's objects first: tiering lets them go once their rows are in files, which a pin
     // doesn't hold back, so they are copied while they are surely there; files the pin keeps.
-    copying.sort_by_key(|(_, _, w)| !w.log);
+    copying.order_by_key(|(_, _, w)| !w.log);
     let (copied, copied_bytes) = copy_all(&source, &target, copying, resuming).await?;
     let (files_copied, files_bytes) = workspace(&source, &target).await?;
     // Each run's catalog, as an object: a restore of an earlier run reads it.
@@ -471,7 +474,7 @@ async fn restore_into(lake: &Lake, t: &Take) -> Result<Value> {
     let wanted = paths(&backup, &cat).await?;
     let target = lake.store.clone();
     let mut copying: Vec<(String, String, Wanted)> = wanted.into_iter().map(|(p, w)| (p.clone(), p, w)).collect();
-    copying.sort_by_key(|(_, _, w)| !w.log);
+    copying.order_by_key(|(_, _, w)| !w.log);
     let (copied, copied_bytes) = copy_all(&backup, &target, copying, false).await.with_context(|| format!("restoring {} (a run past the backup's retention lets its files go)", when(run.ms)))?;
     let (files, files_bytes) = workspace(&backup, &target).await?;
     let mut puts = carried(&cat);
@@ -811,7 +814,9 @@ async fn folder_of(from: &Lake, to: &Store, folder: &str) -> Result<(u64, u64)> 
     }
     let theirs: BTreeSet<String> = theirs.iter().map(|o| o.location.to_string()).collect();
     for gone in mine.keys().filter(|p| !theirs.contains(*p)) {
-        let _ = to.delete(&Path::from(gone.as_str())).await;
+        if let Ok(at) = Path::parse(gone) {
+            let _ = to.delete(&at).await;
+        }
     }
     Ok((copied, bytes))
 }

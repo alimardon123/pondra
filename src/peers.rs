@@ -38,8 +38,8 @@ fn routes(app: &App) -> Router<App> {
         .route("/cluster/txn/kept", post(txn)) // (one that makes, drops, alters or renames tables, or holds a keyed COPY's rows: `txn::Commit::kept`)
         .route("/cluster/checked", post(|State(app): State<App>, body: Bytes| async move {
             let seq = app.seq.clone().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
-            let (table, src, batch, also, rules) = crate::constraints::decode(body)?;
-            Ok::<_, E>(Json(crate::constraints::leader(app.lake.clone(), seq, table, src, batch, also, rules).await?))
+            let (table, src, batch, also, by) = crate::constraints::decode(body)?;
+            Ok::<_, E>(Json(crate::constraints::leader(app.lake.clone(), seq, table, src, batch, also, by).await?))
         }))
         .route("/cluster/durable", post(|State(app): State<App>| async move { Ok::<_, E>(Json(app.durable().await?)) })) // (a follower's session that asked for durable acks: `App::durable`)
         .route("/cluster/lock", post(|State(app): State<App>, Json(r): Json<crate::locks::Req>| async move {
@@ -47,6 +47,7 @@ fn routes(app: &App) -> Router<App> {
         }))
         .route("/cluster/iceberg", post(|State(app): State<App>, Json(c): Json<Vec<crate::adopt::Commit>>| async move { Ok::<_, E>(Json(app.record_iceberg(c).await?)) }))
         .route("/cluster/pointer", post(|State(app): State<App>, Json(ps): Json<Vec<crate::adopt::Pointer>>| async move { Ok::<_, E>(Json(app.record_pointers(ps).await?)) })) // (an own table's pointer move, I9d: the nodes' alone; auth::needed gives it Admin)
+        .route("/cluster/whole", post(|State(app): State<App>, Json(t): Json<String>| async move { Ok::<_, E>(Json(app.made_whole(t).await?)) })) // (a door's ask for a table whole, `App::whole`: the leader's alone)
         .route_layer(middleware::from_fn_with_state(app.clone(), to_leader))
         .route("/cluster/files", post(files))
         .route("/cluster/commit", post(commit))
@@ -488,12 +489,11 @@ async fn txn(State(app): State<App>, body: Bytes) -> Result<Json<Value>, E> {
     Ok(Json(crate::txn::commit_here(&app.lake, seq, &app.lock, crate::txn::Commit::sent(&body)?).await?))
 }
 
-/// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change.rs`): `[sql, job, sent]`, with who made its rows fourth (W1).
+/// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change::run_sent`).
 async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(b): Json<crate::write::ChangeBody>) -> Result<Json<Value>, E> {
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
     let _guard = app.lock.lock().await;
-    let sent = Arc::new(crate::change::unpack(&b.sent)?); // (what it reads that this node can't: `change::for_leader`)
-    Ok(Json(crate::query::SENT.scope(sent, crate::change::run(&app.lake, seq, &b.sql, None, &b.job, &scope_of(who), b.by.as_ref())).await?))
+    Ok(Json(crate::change::run_sent(&app.lake, seq, b, &scope_of(who)).await?))
 }
 
 /// A `CREATE`/`DROP` of a schema, view or table that a follower's SQL asked for (`ddl.rs`), and a
@@ -524,11 +524,16 @@ async fn ddl_as(app: App, headers: HeaderMap, role: Option<axum::Extension<crate
     crate::protect::stamp(&mut d, &by.name); // (who lifts a protection, when the statement doesn't say)
     crate::branch::said_release(&mut d, crate::format::said(&headers).0); // (who pins: the release its server runs, N1)
     let out = match &app.seq {
-        Some(seq) => crate::write::ddl_here(&app.lake, seq, &app.lock, d.clone(), by, job.as_deref()).await?,
+        Some(_) => {
+            let done = crate::write::ddl_led(&app, d.clone(), by, job.as_deref()).await;
+            Box::pin(crate::write::made_ready(&app, &d, done, job.as_deref(), |s| crate::write::ddl_led(&app, s, by, None))).await?
+        }
         None if !app.members.is_leader() => Box::pin(crate::write::send_as(&app.lake.url, crate::write::Request::Ddl(d.clone(), job.clone()), credential.token(), &app.lake.node)).await?, // (the leader makes it)
         None => crate::write::apply_once(&app.lake, &app.lock, d.clone(), by, job.as_deref()).await?,
     };
-    app.settle(&d).await?; // (ATTACH, CREATE DATABASE: the leader too at once, not in a second)
+    if app.seq.is_none() {
+        app.settle(&d).await?; // (ATTACH, CREATE DATABASE: at once, not in a second)
+    }
     let mut out = out;
     if key.is_some() {
         // (a renewal by a branch's key gets no key back: one given before the lake's keys were sealed would get the

@@ -154,21 +154,14 @@ fn registered_none(ctx: &SessionContext) -> bool {
 /// Every function in it gives the same answer for the same rows: `now()` is folded into the plan
 /// as it is made, and a kept plan would keep that time.
 fn steady(plan: &LogicalPlan) -> bool {
-    let changing = |e: &Expr| Ok(matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable));
-    let mut ok = true;
-    let walked = plan.apply_with_subqueries(|p| {
-        p.apply_expressions(|e| {
-            ok &= !e.exists(changing)?;
-            Ok(TreeNodeRecursion::Continue)
-        })
-    });
-    ok && walked.is_ok()
+    let mut changing = |e: &Expr| matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable);
+    !crate::optimize::any_step(plan, &mut |p| crate::optimize::any_expr(p, &mut changing))
 }
 
 /// `plan` over `rows`: its leaf holding them, every other operator's state reset, as DataFusion
 /// runs a recursive query's plan again (`reset_plan_states`).
 fn renew(plan: &Arc<dyn ExecutionPlan>, rows: &[RecordBatch]) -> Result<Arc<dyn ExecutionPlan>> {
-    let renewed = plan.clone().transform_up(|p| {
+    let renewed = crate::optimize::execs_up(plan.clone(), &mut |p| {
         Ok(Transformed::yes(match p.downcast_ref::<FreshExec>() {
             Some(f) => Arc::new(FreshExec { rows: rows.to_vec(), ..f.clone() }),
             None => p.reset_state()?,
@@ -193,13 +186,12 @@ impl TableProvider for Fresh {
         let all: Vec<usize> = (0..self.schema.fields().len()).collect();
         let projected = Arc::new(self.schema.project(projection.unwrap_or(&all))?);
         let props = PlanProperties::new(datafusion::physical_expr::EquivalenceProperties::new(projected), Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded);
-        Ok(Arc::new(FreshExec { schema: self.schema.clone(), projection: projection.cloned(), rows: self.rows.clone(), props: Arc::new(props) }))
+        Ok(Arc::new(FreshExec { projection: projection.cloned(), rows: self.rows.clone(), props: Arc::new(props) }))
     }
 }
 
 #[derive(Debug, Clone)]
 struct FreshExec {
-    schema: SchemaRef,
     projection: Option<Vec<usize>>,
     rows: Vec<RecordBatch>,
     props: Arc<PlanProperties>,
@@ -216,7 +208,8 @@ impl ExecutionPlan for FreshExec {
     fn apply_expressions(&self, _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> { Ok(TreeNodeRecursion::Continue) }
     fn with_new_children(self: Arc<Self>, _: Vec<Arc<dyn ExecutionPlan>>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> { Ok(self) }
     fn execute(&self, _: usize, _: Arc<TaskContext>) -> datafusion::error::Result<SendableRecordBatchStream> {
-        Ok(Box::pin(MemoryStream::try_new(self.rows.clone(), self.schema.clone(), self.projection.clone())?))
+        // The stream projects each row, so it takes the projected schema (the plan's own), not the table's whole one.
+        Ok(Box::pin(MemoryStream::try_new(self.rows.clone(), self.schema(), self.projection.clone())?))
     }
 }
 

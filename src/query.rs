@@ -60,7 +60,7 @@ pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, or
     Ok(tail_segments(lake, table, after, upto, ord, sys, filed, false).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
 }
 
-/// `tail_of` with the system columns, as the change feed reads them, and with `by` who made each row (`_changed_by`): a
+/// `tail_of` with the system columns, as the change feed reads them, and with `by` who made each row (`WHO`): a
 /// log row's is its segment's author of its part, a file commit's row is its `Filed::by`.
 pub(crate) async fn tail_by(lake: &Lake, table: &str, after: u64, upto: Option<u64>, filed: bool, by: bool) -> Result<Vec<RecordBatch>> {
     Ok(tail_segments(lake, table, after, upto, false, true, filed, by).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
@@ -75,13 +75,17 @@ fn with_column(b: &RecordBatch, f: Field, c: ArrayRef) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
 }
 
-/// The change feed's `_changed_by`: a nullable string, the user whose statement made the row's change (NULL: none said).
-pub(crate) fn changed_by_field() -> Field { Field::new(crate::text::CHANGED_BY, DataType::Utf8, true) }
+/// The change feed's `_changed_by` as `name`: a nullable string, the user whose statement made the row's change (NULL: none said).
+pub(crate) fn changed_by_field(name: &str) -> Field { Field::new(name, DataType::Utf8, true) }
 
-/// `b` with `_changed_by` at its end: each row's user, `None` where none said.
+/// The name `_changed_by` goes by beside a table's rows under their stored names, one no stored column has: a table's own
+/// `_changed_by`, renamed or dropped since, keeps that name there.
+pub(crate) const WHO: &str = "\u{1}changed_by";
+
+/// `b` with who changed each row at its end (`WHO`): each row's user, `None` where none said.
 pub(crate) fn with_changed_by<'a>(b: &RecordBatch, users: impl IntoIterator<Item = Option<&'a str>>) -> Result<RecordBatch> {
     let users: StringArray = users.into_iter().collect();
-    with_column(b, changed_by_field(), Arc::new(users))
+    with_column(b, changed_by_field(WHO), Arc::new(users))
 }
 
 /// `tail_of`'s rows a segment at a time, and the newest segment the scan saw, of any table: the
@@ -96,6 +100,29 @@ fn tail_segments<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u6
 /// `tail_segments`' body, as its box polls it.
 #[allow(clippy::too_many_arguments)]
 async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool, by: bool) -> Result<(Vec<(u64, Vec<RecordBatch>)>, u64)> {
+    let listed = listed(lake, table, after, upto, filed).await?;
+    Ok((segments_read(lake, table, &listed, ord, sys, filed, by, None).await?, listed.seen))
+}
+
+/// The log's segments with rows of a table, before any row is read: by number, oldest first, the newest segment the look
+/// saw (`tail_segments`), and the table's entry.
+struct Listed {
+    segs: Vec<(u64, Arc<crate::store::Segment>)>,
+    seen: u64,
+    meta: Option<Arc<TableMeta>>,
+}
+
+impl Listed {
+    /// The least memory its log rows of `table` take in `s`'s columns: a string or a list its place (16 bytes) alone.
+    fn bytes(&self, table: &str, s: &Schema) -> usize {
+        let rows: u64 = self.segs.iter().filter_map(|(_, seg)| seg.parts.get(table)).flatten().map(|p| p.2).sum();
+        let width = |f: &Arc<Field>| match f.data_type() { DataType::Boolean => 0, t => t.primitive_width().unwrap_or(16) };
+        rows as usize * s.fields().iter().map(width).sum::<usize>()
+    }
+}
+
+/// `table`'s segments after `after` up to `upto`, the ones of its file commits too with `filed`.
+async fn listed(lake: &Lake, table: &str, after: u64, upto: Option<u64>, filed: bool) -> Result<Listed> {
     let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1)); // "s0" sorts right after every "s/…"
     let meta = lake.cat.meta(&table_key(table)).await?;
     let after = after.max(meta.as_ref().map_or(0, |m| m.begins())); // (the log before it was made is another table's)
@@ -107,10 +134,17 @@ async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u
             segs.push((n, seg));
         }
     }
+    Ok(Listed { segs, seen, meta })
+}
+
+/// The rows of `listed`'s segments, each one's in the order of the log (`tail_segments`). With `only`, in its columns alone.
+#[allow(clippy::too_many_arguments)]
+async fn segments_read(lake: &Lake, table: &str, listed: &Listed, ord: bool, sys: bool, filed: bool, by: bool, only: Option<&SchemaRef>) -> Result<Vec<(u64, Vec<RecordBatch>)>> {
+    let segs = &listed.segs;
     // Fetch many segments at once: on object storage each one may be a round trip. (A file
     // commit's rows come with their system columns: the log's rows get theirs from their segment.)
     let fetches: Vec<_> = segs.iter().map(|(n, seg)| async move {
-        let mut rows: Vec<(RecordBatch, bool)> = lake.segment_rows(*n, seg, table).await?.iter().map(|b| (b.clone(), true)).collect();
+        let mut rows: Vec<(RecordBatch, bool)> = lake.segment_columns(*n, seg, table, only.map(|s| s.as_ref())).await?.iter().map(|b| (b.clone(), true)).collect();
         if filed {
             rows.extend(filed_rows(lake, seg, table, false, 0, u64::MAX).await?.into_iter().map(|b| (b, false)));
         }
@@ -118,10 +152,11 @@ async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u
     }).collect();
     let fetched: Vec<Vec<(RecordBatch, bool)>> = futures::stream::iter(fetches).buffered(32).try_collect().await?;
     // (a merge table's markers too: `TableMeta::reading`)
-    let target = match meta {
-        Some(m) if sys => Some(crate::sys::with_sys(&m).reading().schema()?),
-        Some(m) => Some(m.reading().schema()?),
-        None => None,
+    let target = match (only, &listed.meta) {
+        (Some(only), _) => Some(only.clone()),
+        (None, Some(m)) if sys => Some(crate::sys::with_sys(m).reading().schema()?),
+        (None, Some(m)) => Some(m.reading().schema()?),
+        (None, None) => None,
     };
     let mut out = vec![];
     for ((n, seg), rows) in segs.iter().zip(fetched) {
@@ -155,7 +190,7 @@ async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u
         }
         out.push((n, mine));
     }
-    Ok((out, seen))
+    Ok(out)
 }
 
 /// A table's log tail as its queries read it (`sources`): conformed to its read schema, in
@@ -181,6 +216,7 @@ pub struct Tail {
 type Form = (bool, bool, datafusion::arrow::datatypes::Fields);
 
 const TAILS: usize = 128 << 20; // tails kept, per node
+const KEPT_WHOLE: usize = crate::store::TAIL_BYTES / TAILS; // the log's decoded segments kept (`Lake::segment_rows`), in `TAILS`
 const TAIL_BATCH: usize = 8192;
 
 impl Tail {
@@ -278,7 +314,12 @@ pub(crate) fn kept_tail(lake: &Lake, meta: &TableMeta, name: &str, after: u64, u
 /// A table's log rows after `after` up to segment `upto` (None: as far as this node's view goes), as its queries read
 /// them, through the table's kept `Tail`, with each whole batch's lazy bounds (`kept_by_bounds`) and the tail they are of
 /// (`LogRows`); none when there are none.
-async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
+/// `asked`: the columns of `s` the read takes. Rows past what the node keeps whole in any way (here, or as the log's
+/// decoded segments: `KEPT_WHOLE`) are read, and kept, in those alone: each of a table's small changes during a load, joined
+/// to three million line items still in the log for four of their sixteen columns, had unpacked every column of them, 0.9 s
+/// and 650 MB of its 1.3 s. Fewer are read whole: once for every query, and the next only adds what is new.
+#[allow(clippy::too_many_arguments)]
+async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef, asked: Option<&[usize]>) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
     if upto.is_some_and(|u| u <= after) {
         return Ok(None); // (a slice of a spread query that reads no log)
     }
@@ -286,29 +327,40 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
         let (rows, bounds) = t.upto_bounded(u);
         (!rows.is_empty()).then(|| (rows, bounds, t.clone()))
     };
-    let of = (after, (keyed, sys, s.fields().clone()));
-    let kept = tails_of(lake).lock().unwrap().get(table).and_then(|forms| forms.iter().find(|t| t.of == of).cloned());
-    if let (Some(t), Some(u)) = (&kept, upto) {
-        if u <= t.through {
-            return Ok(of_it(t, u));
+    let (mut s, mut only) = (s.clone(), false);
+    loop {
+        let of = (after, (keyed, sys, s.fields().clone()));
+        let (kept, most) = {
+            let tails = tails_of(lake);
+            let mut tails = tails.lock().unwrap();
+            (tails.get(table).and_then(|forms| forms.iter().find(|t| t.of == of).cloned()), tails.most())
+        };
+        if let (Some(t), Some(u)) = (&kept, upto) {
+            if u <= t.through {
+                return Ok(of_it(t, u));
+            }
         }
+        let mut t = kept.as_deref().cloned().unwrap_or(Tail { of, through: after, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], bytes: 0 });
+        let listed = listed(lake, table, t.through, upto, false).await?;
+        if let Some(asked) = asked.filter(|a| !only && a.len() < s.fields().len() && t.bytes + listed.bytes(table, &s) > KEPT_WHOLE * most) {
+            (s, only) = (Arc::new(s.project(asked)?), true);
+            continue;
+        }
+        t.add(segments_read(lake, table, &listed, keyed, sys, false, false, only.then_some(&s)).await?, &s)?;
+        t.through = t.through.max(listed.seen);
+        let t = Arc::new(t);
+        if t.bytes <= most {
+            keep(&mut tails_of(lake).lock().unwrap(), table, t.clone());
+        }
+        return Ok(of_it(&t, upto.unwrap_or(u64::MAX)));
     }
-    let mut t = kept.as_deref().cloned().unwrap_or(Tail { of, through: after, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], bytes: 0 });
-    let (segs, seen) = tail_segments(lake, table, t.through, upto, keyed, sys, false, false).await?;
-    t.add(segs, s)?;
-    t.through = t.through.max(seen);
-    let t = Arc::new(t);
-    if t.bytes <= TAILS {
-        keep(&mut tails_of(lake).lock().unwrap(), table, t.clone());
-    }
-    Ok(of_it(&t, upto.unwrap_or(u64::MAX)))
 }
 
 /// Keeps `t` as its table's tail of its form, in the cache `c` (with its total bytes). A newer
 /// mark wins over what is kept for the form. Nothing is kept while any form of the table has a
 /// newer mark: a slice read at an older one, as its coordinator saw it, keeps none, whichever
-/// form it reads. A kept tail drops the other forms' tails of the table at an older mark, and
-/// past `TAILS` the least recently used tables' go, then the table's other forms. The cache is by
+/// form it reads. A kept tail drops the other forms' tails of the table at an older mark. Past
+/// `TAILS` the table's oldest forms go until it fits alone, then the least recently used tables' tails. The cache is by
 /// table, so a keep looks at its table's few forms, under the lock, not at every table's twice.
 fn keep(c: &mut Tails, table: &str, t: Arc<Tail>) {
     if c.get(table).is_some_and(|forms| forms.iter().any(|o| o.of.0 > t.of.0 || (o.of == t.of && t.through <= o.through))) {
@@ -320,24 +372,25 @@ fn keep(c: &mut Tails, table: &str, t: Arc<Tail>) {
         forms.push(t); // (one past the whole bound is not kept, and pushes nothing out: the tails it replaces go, the rest stay)
     }
     let mut bytes = forms.iter().map(|o| o.bytes).sum::<usize>();
-    if bytes > c.most() {
-        // (the table alone past the bound: every other table goes, and its newest tail alone stays)
-        c.clear();
-        forms.drain(..forms.len() - 1);
-        bytes = forms[0].bytes;
+    while bytes > c.most() {
+        bytes -= forms.remove(0).bytes; // (the table alone past the bound: its oldest forms go)
     }
     if !forms.is_empty() {
         let _ = c.put(table.to_string(), forms, bytes);
     }
 }
 
-/// What this node keeps of `table`'s tail: each form's mark, the segment it is read through, and its rows (a test's
-/// message, where one isn't kept).
+/// What this node keeps of `table`'s tail: each form's mark, the segment it is read through, its rows and its columns (a
+/// test's message, where one isn't kept).
 #[cfg(test)]
-pub(crate) fn kept_forms(lake: &Lake, table: &str) -> Vec<(u64, u64, usize)> {
-    let forms = |f: &Vec<Arc<Tail>>| f.iter().map(|t| (t.of.0, t.through, t.rows.iter().map(|b| b.num_rows()).sum())).collect();
+pub(crate) fn kept_forms(lake: &Lake, table: &str) -> Vec<(u64, u64, usize, usize)> {
+    let forms = |f: &Vec<Arc<Tail>>| f.iter().map(|t| (t.of.0, t.through, t.rows.iter().map(|b| b.num_rows()).sum(), t.of.1 .2.len())).collect();
     tails_of(lake).lock().unwrap().peek(table).map(forms).unwrap_or_default()
 }
+
+/// Starts this node's kept tails again, holding at most `bytes` of them.
+#[cfg(test)]
+pub(crate) fn keep_tails_within(lake: &Lake, bytes: usize) { *tails_of(lake).lock().unwrap() = Tails::new(bytes); }
 
 /// Tables' tails as queries read them (`tails_of`): by table, one a form, each table charged its forms' bytes.
 pub type Tails = crate::ledger::ByteLru<String, Vec<Arc<Tail>>>;
@@ -480,7 +533,7 @@ async fn sources_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Tabl
     if keyed {
         fields.push(Arc::new(Field::new("_ord", DataType::UInt64, false)));
     }
-    let Some((batches, _, tail)) = tail_bounded(lake, name, meta.tiered, upto, keyed, sys, &Arc::new(Schema::new(fields))).await? else { return Ok((None, files)) };
+    let Some((batches, _, tail)) = tail_bounded(lake, name, meta.tiered, upto, keyed, sys, &Arc::new(Schema::new(fields)), None).await? else { return Ok((None, files)) };
     Ok((Some(ctx.read_table(Arc::new(LogRows { schema: batches[0].schema(), batches, tail, known: known_in(ctx) }))?), files))
 }
 
@@ -510,10 +563,13 @@ async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name:
     let schema = meta.read_schema()?;
     let sys = meta.columns().any(|(c, _)| c == crate::text::ROW_ID);
     let mut parts: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>> = vec![];
-    if let Some((rows, bounds, tail)) = tail_bounded(lake, name, meta.tiered, upto, false, sys, &schema).await? {
-        let batches = kept_by_bounds(rows, &bounds, filters, &schema);
+    let asked = projection.map(|p| (0..schema.fields().len()).filter(|i| p.contains(i) || (p.is_empty() && *i == 0)).collect::<Vec<_>>());
+    if let Some((rows, bounds, tail)) = tail_bounded(lake, name, meta.tiered, upto, false, sys, &schema, asked.as_deref()).await? {
+        let held = rows[0].schema(); // (the table's columns, or those asked alone)
+        let batches = kept_by_bounds(rows, &bounds, filters, &held);
         if !batches.is_empty() {
-            parts.push(LogRows { schema: schema.clone(), batches, tail, known: known.clone() }.read(projection)?);
+            let projection = projection.map(|p| p.iter().map(|&i| held.index_of(schema.field(i).name())).collect::<Result<Vec<_>, _>>()).transpose()?;
+            parts.push(LogRows { schema: held, batches, tail, known: known.clone() }.read(projection.as_ref())?);
         }
     }
     if !files.is_empty() {
@@ -2165,7 +2221,6 @@ pub fn mark(stage: &'static str) {
     let _ = TRACE.try_with(|t| t.borrow_mut().as_mut().map(|t| t.mark(stage)));
 }
 
-use crate::answer::schema;
 use crate::engine::sql;
 
 pub use crate::answer::read_ipc;
@@ -3274,7 +3329,7 @@ pub async fn over(lake: &Lake, source: &str, rows: Vec<RecordBatch>, sql: &str) 
     let sql = crate::sys::planned(sql)?;
     // (rows under SQL's names, in SQL's order: a `*` lists them as it did when the task or view was planned, after a column
     // moved too; what read them before a move reads them by name since, `ddl::keep_readers`)
-    let (out, batches) = crate::fresh::run(lake, source, schema(&meta.sql_columns())?, &rows, &sql, "", Ok).await?; // (its plan kept, when it reads the rows alone)
+    let (out, batches) = crate::fresh::run(lake, source, meta.sql_schema()?, &rows, &sql, "", Ok).await?; // (its plan kept, when it reads the rows alone)
     Ok(datafusion::arrow::compute::concat_batches(&out, &batches)?)
 }
 
@@ -3288,20 +3343,77 @@ pub async fn over_ctx(lake: &Lake, source: &str, s: SchemaRef, rows: Vec<RecordB
 
 /// The first table in the FROM clause (looking inside a FROM subquery): the stream a view follows,
 /// or the table a distributed query slices.
-pub fn first_table(sql: &str) -> Result<String> {
+pub fn first_table(sql: &str) -> Result<String> { Ok(first_read(sql)?.0) }
+
+/// `first_table`, and what the query reads it through, at any depth, whose rows aren't that table's as they come: a set
+/// operation (its left side's table, else its right's, beside the other side's rows) or a recursive CTE (its first term's,
+/// else any it joins in its rounds). A view of such a query runs whole (`views::reads_apart`).
+pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
     use datafusion::sql::sqlparser::ast::*;
-    fn first(q: &Query) -> Option<String> {
-        let SetExpr::Select(s) = q.body.as_ref() else { return None };
-        match &s.from.first()?.relation {
-            TableFactor::Table { name, .. } => Some(crate::text::object(name)),
-            TableFactor::Derived { subquery, .. } => first(subquery),
-            _ => None,
+    /// The recursive CTEs in scope, innermost last, each with whether it is being read (its own name in it is no table),
+    /// and what was read through so far.
+    #[derive(Default)]
+    struct First<'a> {
+        ctes: Vec<(&'a Cte, bool)>,
+        through: Option<Through>,
+    }
+    impl<'a> First<'a> {
+        fn query(&mut self, q: &'a Query) -> Option<String> {
+            let outer = self.ctes.len();
+            self.ctes.extend(q.with.iter().filter(|w| w.recursive).flat_map(|w| &w.cte_tables).map(|c| (c, false))); // (a view's others are written in: `views::writing_in`)
+            let found = self.body(&q.body);
+            self.ctes.truncate(outer);
+            found
+        }
+        /// (read through something, the view runs whole: any table it reads says when, where the first place has none)
+        fn body(&mut self, b: &'a SetExpr) -> Option<String> {
+            match b {
+                SetExpr::Select(s) => {
+                    let mut factors = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
+                    let first = self.factor(factors.next()?);
+                    first.or_else(|| self.through.and_then(|_| factors.find_map(|f| self.factor(f))))
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.through.get_or_insert(Through::Set);
+                    self.body(left).or_else(|| self.body(right))
+                }
+                SetExpr::Query(q) => self.query(q),
+                _ => None,
+            }
+        }
+        fn factor(&mut self, f: &'a TableFactor) -> Option<String> {
+            match f {
+                TableFactor::Table { name, .. } => {
+                    let n = crate::text::object(name);
+                    let Some(i) = self.ctes.iter().rposition(|(c, _)| crate::text::ident(&c.alias.name) == n) else { return Some(n) };
+                    if std::mem::replace(&mut self.ctes[i].1, true) {
+                        return None;
+                    }
+                    self.through = Some(Through::Recursion);
+                    let cte = self.ctes[i].0;
+                    self.query(&cte.query)
+                }
+                TableFactor::Derived { subquery, .. } => self.query(subquery),
+                _ => None,
+            }
         }
     }
     match &crate::parsed::once(sql)?[..] {
-        [Statement::Query(q)] => first(q).ok_or_else(|| anyhow::anyhow!("a view is one SELECT … FROM <table> …")),
+        [Statement::Query(q)] => {
+            let mut first = First::default();
+            // (a query with no table at all: nothing for its changes to come from, so it is refused whole)
+            let table = first.query(q).ok_or_else(|| crate::codes::coded("0A000", "a materialized view follows a table: its query reads none (CREATE TABLE … AS keeps an answer once)"))?;
+            Ok((table, first.through))
+        }
         _ => bail!("a view is one SELECT … FROM <table> …"),
     }
+}
+
+/// What a query reads its first table through (`first_read`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Through {
+    Set,
+    Recursion,
 }
 
 /// The rows a file commit gave or took, as the log's readers (feeds, CDC, Kafka) read them: worked out by a query of the
@@ -4641,16 +4753,17 @@ mod tests {
     }
 
     #[test]
-    fn past_the_budget_the_least_recent_tables_go_then_the_tables_other_forms() {
+    fn past_the_budget_the_tables_oldest_forms_go_then_the_least_recent_tables() {
         let mut c = cache();
         keep(&mut c, "u", tail("a", 1, 1, TAILS / 2));
         keep(&mut c, "t", tail("a", 5, 9, TAILS / 2));
         keep(&mut c, "t", tail("b", 5, 9, TAILS / 4)); // (over: u is the least recently used table)
         assert!(found(&c, "u", "a").is_none(), "the least recently used table goes");
         assert_eq!(kept(&c), 2, "t's two forms fit");
-        keep(&mut c, "t", tail("c", 5, 9, TAILS / 2)); // (over with one table left: its newest tail alone)
-        assert!(found(&c, "t", "c").is_some() && kept(&c) == 1);
-        assert_eq!(c.bytes(), TAILS / 2);
+        keep(&mut c, "u", tail("a", 1, 1, TAILS / 8));
+        keep(&mut c, "t", tail("c", 5, 9, TAILS / 2)); // (over alone: its oldest form goes, and no other table's tail)
+        assert!(found(&c, "t", "a").is_none() && ["b", "c"].iter().all(|f| found(&c, "t", f).is_some()) && found(&c, "u", "a").is_some());
+        assert_eq!(c.bytes(), TAILS / 8 * 7);
         assert_eq!(c.bytes(), kept_bytes(&c));
     }
 

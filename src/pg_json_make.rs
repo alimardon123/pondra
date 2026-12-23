@@ -22,11 +22,10 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{DFSchema, DFSchemaRef, Result};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::expr::{Cast, TryCast};
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::prelude::SessionContext;
@@ -167,34 +166,16 @@ impl AnalyzerRule for AsText {
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
         // (most plans cast nothing to text: they are handed back as they came, never rebuilt)
-        let mut any = false;
-        plan.apply_with_subqueries(|p| {
-            p.apply_expressions(|e| {
-                any = e.exists(|e| Ok(text_cast(e)))?;
-                Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })?;
-            Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        })?;
-        if !any {
+        if !crate::optimize::any_step(&plan, &mut |p| crate::optimize::any_expr(p, &mut text_cast)) {
             return Ok(plan);
         }
         crate::optimize::plans_told(plan, &mut |plan| {
             // (most plans cast nothing to text, and are left as they are)
-            let mut any = false;
-            plan.apply_expressions(|e| {
-                any = e.exists(|e| Ok(text_cast(e)))?;
-                Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-            })?;
-            if !any {
+            if !crate::optimize::any_expr(&plan, &mut text_cast) {
                 return Ok(Transformed::no(plan));
             }
             let schema = input_schema(&plan);
-            let names = NamePreserver::new(&plan);
-            crate::optimize::exprs_mapped(plan, &mut |e| {
-                let name = names.save(&e);
-                let e = crate::optimize::expr_up(e, &mut |e| Ok(unmarked(e, &schema)))?;
-                Ok(e.update_data(|e| name.restore(e)))
-            })
+            crate::optimize::named_exprs(plan, &mut |e| crate::optimize::expr_up(e, &mut |e| Ok(unmarked(e, &schema))))
         })
         .data()
     }
@@ -378,6 +359,7 @@ fn value(out: &mut String, a: &ArrayRef, i: usize, json: bool) -> Result<()> {
         DataType::Binary => bytea(out, a.as_binary::<i32>().value(i)),
         DataType::LargeBinary => bytea(out, a.as_binary::<i64>().value(i)),
         DataType::BinaryView => bytea(out, a.as_binary_view().value(i)),
+        DataType::FixedSizeBinary(crate::type_names::INET_BYTES) => json_string(out, &crate::column_types::inet::text(a.as_fixed_size_binary().value(i))),
         DataType::FixedSizeBinary(_) => bytea(out, a.as_fixed_size_binary().value(i)),
         DataType::List(item) => list(out, &a.as_list::<i32>().value(i), item)?,
         DataType::LargeList(item) => list(out, &a.as_list::<i64>().value(i), item)?,

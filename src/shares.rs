@@ -350,6 +350,34 @@ pub async fn tables_moved(lake: &Lake, moved: &[(&str, Option<&str>)]) -> Result
     Ok((puts, names))
 }
 
+/// What the shares hand out of `tables`, by share.
+pub(crate) async fn handing_out(lake: &Lake, tables: &[String]) -> Result<Vec<(String, Vec<Shared>)>> {
+    let of = |s: Share| -> Vec<Shared> { s.tables.into_iter().filter(|t| tables.contains(&t.table)).collect() };
+    Ok(shares(lake).await?.into_iter().map(|(n, s)| (n, of(s))).filter(|(_, t)| !t.is_empty()).collect())
+}
+
+/// Tables that went and were made again under their names, handed out as they were (`handing_out`): each share still there, of
+/// each table that can be shared as it now is.
+pub(crate) async fn given_back(lake: &Lake, were: &[(String, Vec<Shared>)]) -> Result<()> {
+    let mut puts = vec![];
+    for (name, tables) in were {
+        let Some(mut now) = share(lake, name).await? else { continue };
+        let before = now.tables.len();
+        for t in tables {
+            if !now.tables.iter().any(|n| n.id == t.id) && shareable(lake, &t.table).await.is_ok() {
+                now.tables.push(t.clone());
+            }
+        }
+        if now.tables.len() > before {
+            puts.push((share_key(name), json(&now)));
+        }
+    }
+    match puts.is_empty() {
+        true => Ok(()),
+        false => lake.cat.commit(puts, &[]).await,
+    }
+}
+
 /// Leader: carry out a change (under the lake's lock). A recipient's profile names where it reaches the door: the
 /// leader's, whichever node the statement came to (`endpoint`), unless the change says.
 pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {
@@ -522,11 +550,10 @@ fn column_of(spec: &str) -> Option<String> {
     }
 }
 
-/// Every file of `table` (current, and replaced but kept), by key, with its value of the column a share's partitions are
-/// of (`partitions_of`): the sharing door hands out a shared partition's files alone (`sharing::files`).
+/// Every file of the table whose entry is `meta` (current, and replaced but kept), by key, with its value of the column a
+/// share's partitions are of (`partitions_of`): the sharing door hands out a shared partition's files alone (`sharing::files`).
 #[cfg(feature = "doors")]
-pub async fn file_partitions(lake: &Lake, table: &str) -> Result<std::collections::HashMap<String, String>> {
-    let meta = lake.cat.meta(&table_key(table)).await?.unwrap_or_default();
+pub async fn file_partitions(lake: &Lake, meta: &TableMeta) -> Result<std::collections::HashMap<String, String>> {
     let mut all: Vec<crate::store::DataFile> = meta.files.iter().chain(&meta.replaced).cloned().collect();
     for m in crate::manifest::list(lake, &meta).await? {
         all.extend(crate::manifest::files(lake, &m).await?);

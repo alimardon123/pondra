@@ -10,6 +10,7 @@
 //! role's token. A user with no password sends an identity provider's token as its password, or, when
 //! the provider says `POSTGRES 'oauth'`, through OAUTHBEARER, which psql 18 fetches itself (ADR-074).
 //! Each statement runs as whoever signed in (`Backend::signed`).
+use pondra_base::sorts::Sorts;
 use crate::pg_types::Ty;
 use crate::answer::Kind;
 use crate::app::App;
@@ -1462,12 +1463,17 @@ fn info(f: &datafusion::arrow::datatypes::Field, t: Type, format: FieldFormat) -
 }
 
 /// `row(columns, i)` for each row of `b`, its columns cast to `types` first: a column of a type sent as text whose storage
-/// isn't its text (FILE's struct, as its object) shown as its type shows it (`column_types::show_of`), by its field in `fields`.
+/// isn't its text (FILE's struct, as its object), or that holds such values (a struct's addresses), as `column_types::show_of`
+/// shows it, by its field in `fields`.
 fn each_row<T>(b: &RecordBatch, fields: &Fields, types: &[DataType], mut row: impl FnMut(&[ArrayRef], usize) -> PgWireResult<T>) -> Vec<PgWireResult<T>> {
     let sent = |(c, (f, t)): (&ArrayRef, (&FieldRef, &DataType))| match crate::column_types::show_of(f) {
-        Some(show) if *t == DataType::Utf8 => show(c),
+        Some(show) if *t == DataType::Utf8 => show(c).and_then(|shown| Ok(cast(&shown, t)?)),
         // (a value as kept, as every door sends it: a `varchar(n)` row written before writes cut trailing spaces to `n` is sent
         // as written, not cut here alone. 12-11 audit L6)
+        // (`ts - ts`, an Arrow Duration, as the interval Postgres's is)
+        _ if matches!((c.data_type(), t), (DataType::Duration(_), DataType::Interval(_))) => crate::interval_math::as_intervals(c).map_err(anyhow::Error::from),
+        // (a list with no Postgres array type here, a struct or a map: its text as a cast to text writes it)
+        _ if c.data_type().is_nested() && *t == DataType::Utf8 => crate::casts::nested_text(c).map_err(anyhow::Error::from),
         _ => cast(c, t).map_err(anyhow::Error::from),
     };
     match b.columns().iter().zip(fields.iter().zip(types)).map(sent).collect::<anyhow::Result<Vec<_>>>() {
@@ -1529,7 +1535,7 @@ pub(crate) fn pg_type(t: &DataType, format: FieldFormat) -> (Type, DataType) {
         DataType::Decimal256(..) => (Type::FLOAT8, DataType::Float64),
         DataType::Date32 | DataType::Date64 => (Type::DATE, DataType::Date32),
         DataType::Time32(_) | DataType::Time64(_) => (Type::TIME, DataType::Time64(TimeUnit::Microsecond)), // (`time`, as `micros_time` gives it)
-        DataType::Interval(_) => (Type::INTERVAL, DataType::Interval(IntervalUnit::MonthDayNano)), // (`PgInterval`: Postgres's text and binary)
+        DataType::Interval(_) | DataType::Duration(_) => (Type::INTERVAL, DataType::Interval(IntervalUnit::MonthDayNano)), // (`PgInterval`: Postgres's text and binary)
         DataType::Timestamp(_, Some(_)) => (Type::TIMESTAMPTZ, DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))), // (an instant: sent in UTC)
         DataType::Timestamp(..) => (Type::TIMESTAMP, DataType::Timestamp(TimeUnit::Microsecond, None)),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => (Type::BYTEA, DataType::Binary),
@@ -1547,6 +1553,7 @@ pub(crate) fn pg_type(t: &DataType, format: FieldFormat) -> (Type, DataType) {
                 DataType::Float16 | DataType::Float32 => (Type::FLOAT4_ARRAY, of(DataType::Float32)),
                 DataType::Float64 => (Type::FLOAT8_ARRAY, of(DataType::Float64)),
                 DataType::Boolean => (Type::BOOL_ARRAY, of(DataType::Boolean)),
+                DataType::FixedSizeBinary(crate::type_names::INET_BYTES) => (Type::INET_ARRAY, of(f.data_type().clone())),
                 _ => (Type::VARCHAR, DataType::Utf8),
             }
         }
@@ -1587,6 +1594,7 @@ macro_rules! encode {
                 DataType::Float32 => row.encode_field(&items::<Float32Type>(c, i)),
                 DataType::Float64 => row.encode_field(&items::<Float64Type>(c, i)),
                 DataType::Boolean => row.encode_field(&c.as_list::<i32>().value(i).as_boolean().iter().collect::<Vec<_>>()),
+                DataType::FixedSizeBinary(_) => row.encode_field(&c.as_list::<i32>().value(i).as_fixed_size_binary().iter().map(|v| v.map(|b| PgInet(b.to_vec()))).collect::<Vec<_>>()),
                 _ => row.encode_field(&None::<i32>),
             },
             DataType::Decimal128(..) => row.encode_field(&Numeric(c.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>().value_as_string(i))),
@@ -3180,7 +3188,7 @@ mod tests {
         let types = async |sql: &str| -> anyhow::Result<Vec<String>> {
             let ctx = crate::query::session_for(&lake, sql, "", None, &crate::rights::Scope::everything()).await?;
             let mut fields: Vec<_> = planned_parameters(&ctx, sql, crate::write::parse(sql).is_some()).await.unwrap_or_default().into_iter().collect();
-            fields.sort_by(|a, b| a.0.cmp(&b.0));
+            fields.order_by(|a, b| a.0.cmp(&b.0));
             Ok(fields.into_iter().map(|(n, f)| format!("{n}:{}", f.map_or("?".into(), |f| f.data_type().to_string()))).collect())
         };
         assert_eq!(types("INSERT INTO users VALUES ($1, $2, $3)").await?, ["$1:Int64", "$2:Utf8View", "$3:Float64"]);

@@ -11,7 +11,6 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::expr::{BinaryExpr, ScalarFunction};
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{lit, ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
@@ -152,15 +151,13 @@ impl AnalyzerRule for PgRegex {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        use crate::optimize::{expr_up, exprs_mapped, plans_up, wants};
+        use crate::optimize::{expr_up, named_exprs, plans_up, wants};
         plans_up(plan, &mut |plan| {
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no such literal in it)
             }
-            let names = NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-            let t = exprs_mapped(plan, &mut |e| {
-                let name = names.save(&e);
-                let e = expr_up(e, &mut |e| match e {
+            let t = named_exprs(plan, &mut |e| {
+                expr_up(e, &mut |e| match e {
                     Expr::BinaryExpr(mut b) if is_regex_op(b.op) => {
                         let literal = text_of(&b.right).is_some();
                         match translated_literal(&b.right, operator_pattern) {
@@ -182,8 +179,7 @@ impl AnalyzerRule for PgRegex {
                         }
                     }
                     e => Ok(Transformed::no(e)),
-                })?;
-                Ok(e.update_data(|e| name.restore(e)))
+                })
             })?;
             if t.transformed { t.map_data(crate::optimize::settled) } else { Ok(t) } // (a node above reads the types its columns have now)
         })

@@ -7,7 +7,13 @@
 
 # base: the shared words
 answer base
+moment base
 nested base
+united base
+sorts base
+any_of base
+order_keys base
+extremes base
 codes base
 needs base
 column base
@@ -106,6 +112,12 @@ applies engine # (an apply's record, as the lake keeps it: the project extension
 apart engine
 app engine
 asof engine
+correlated engine
+pushed engine
+sifted engine
+outer_rows engine
+mixed engine
+steady engine
 audit engine
 auth engine
 origins engine
@@ -161,6 +173,7 @@ explain engine
 explain_view engine
 ext engine
 ext_names engine
+file_numbers engine
 extension engine
 table_formats engine
 outside engine
@@ -173,6 +186,7 @@ measure_query engine
 measure_views engine
 finish engine
 few_groups engine
+nans engine
 fresh engine
 friendly engine
 front engine
@@ -186,11 +200,14 @@ host engine
 hot engine
 in_task engine
 in_turn engine
+unread engine
 array_query engine
 asks engine
 columnar base
 interval_math base
+interval_text base
 join_using engine
+sort_names engine
 meant engine
 pg_arrays engine
 pg_matches engine
@@ -202,16 +219,22 @@ shown engine
 one_report engine
 index engine
 intervals engine
-interval_text engine
+time_text engine
+stamp_text engine
 json_rows engine
 keys_below engine
+kept_keys engine
 same_names engine
 kept engine
+kept_order engine
 refusals engine
 lateral engine
-lateral_join engine
 tried engine
 list_reduce engine
+leaves engine
+narrowed engine
+quantified engine
+quoted engine
 sort_by engine
 late_rows engine
 layout engine
@@ -233,13 +256,19 @@ locks engine
 median engine
 morsels engine
 multiply engine
+narrow engine
 once engine
 one_row engine
+short_lists engine
 true_keys engine
 true_orders engine
+whole_groups engine
 whole_windows engine
+numbers_in_turn engine
+numbers_in_order engine
 oom engine
 checked engine
+undecided engine
 optimize engine
 or_ranges engine
 page_records engine
@@ -273,6 +302,7 @@ set engine
 set_all engine
 shares engine # (a share's and a recipient's records, their statements and their upkeep: the lake's, as users' providers; the door and the client are the sharing extension's)
 join_filters engine
+idle_keys engine
 place engine
 skew engine
 spill engine
@@ -305,12 +335,13 @@ versions engine
 views engine
 view_clauses engine
 with_writes engine
-wrap_order engine
 write engine
 write_outside engine
 writer engine
 struct_nulls engine
 zeros_in engine
+sql_order engine
+jsonb_order engine
 zones engine
 
 # engine: Postgres's SQL, which every session speaks, a page's too (lib.rs builds it without the doors): its functions, JSON,

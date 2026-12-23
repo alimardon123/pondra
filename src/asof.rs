@@ -18,13 +18,13 @@ use datafusion::arrow::array::{make_comparator, Array, ArrayRef, RecordBatch, Re
 use datafusion::arrow::compute::{cast, concat_batches, sort_to_indices, take, SortOptions};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::row::{RowConverter, SortField};
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{config::ConfigOptions, exec_err, plan_err, JoinSide, JoinType, NullEquality, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{ColumnarValue, Operator, Volatility};
 use datafusion::physical_expr::expressions::{BinaryExpr, Column};
-use datafusion::physical_expr::{split_conjunction, EquivalenceProperties, Partitioning, PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode, SortMergeJoinExec};
@@ -290,7 +290,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
 /// Whether a (logical) join is an as-of one.
 pub fn marked(j: &datafusion::logical_expr::Join) -> bool {
     use datafusion::logical_expr::Expr;
-    j.filter.as_ref().is_some_and(|f| f.exists(|e| Ok(matches!(e, Expr::ScalarFunction(s) if s.name() == MARKER))).unwrap_or(false))
+    j.filter.as_ref().is_some_and(|f| crate::optimize::any_in(f, &mut |e| matches!(e, Expr::ScalarFunction(s) if s.name() == MARKER)))
 }
 
 /// DataFusion's rule that makes an outer join inner where a WHERE drops its rows padded with
@@ -326,7 +326,7 @@ pub struct Rule;
 
 impl PhysicalOptimizerRule for Rule {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(plan.transform_up(|p| Ok(match AsOfJoinExec::replacing(&p)? {
+        Ok(crate::optimize::execs_up(plan, &mut |p| Ok(match AsOfJoinExec::replacing(&p)? {
             Some(x) => Transformed::yes(Arc::new(x) as Arc<dyn ExecutionPlan>),
             None => Transformed::no(p),
         }))?.data)
@@ -380,16 +380,18 @@ impl AsOfJoinExec {
             return Ok(None);
         };
         let Some(filter) = filter else { return Ok(None) };
-        let parts = split_conjunction(filter.expression());
-        let Some(marker) = parts.iter().find_map(|e| e.downcast_ref::<ScalarFunctionExpr>().filter(|f| f.name() == MARKER)) else { return Ok(None) };
-        if parts.len() > 1 {
-            return plan_err!("ASOF JOIN: its ON takes only equalities of a column of each table");
-        }
+        let marked = |e: &Expr| e.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| f.name() == MARKER);
+        let marker = match filter.expression().downcast_ref::<ScalarFunctionExpr>() {
+            Some(f) if f.name() == MARKER => f,
+            // (beside another condition, however the two are joined by now: `undecided` keeps one that may fail apart)
+            _ if crate::optimize::any_value(filter.expression(), &mut |e| marked(e)) => return plan_err!("ASOF JOIN: its ON takes only equalities of a column of each table"),
+            _ => return Ok(None),
+        };
         let Some(cmp) = marker.args().first().and_then(|a| a.downcast_ref::<BinaryExpr>()) else { return plan_err!("ASOF JOIN: MATCH_CONDITION compares a column of each table") };
         // Each operand as an expression over its own side's rows.
         let side = |e: &Expr| -> Result<(JoinSide, Expr)> {
             let mut sides = vec![];
-            let e = e.clone().transform(|x| {
+            let e = crate::optimize::values_up(e.clone(), &mut |x| {
                 let Some(c) = x.downcast_ref::<Column>() else { return Ok(Transformed::no(x)) };
                 let at = &filter.column_indices()[c.index()];
                 sides.push(at.side);
@@ -458,9 +460,9 @@ impl std::fmt::Debug for Lookup {
 }
 
 /// The key columns' values, and which rows can match (no NULL in them, unless NULLs match). A float key's -0.0 is 0.0, as
-/// `=` and a plain join make them (`zeros_in::zeroed`): the keys are matched by their row bytes (audit 12-21 L4).
+/// `=` and a plain join make them (`order_keys::one_spelling`): the keys are matched by their row bytes (audit 12-21 L4).
 fn keys_of(exprs: &[Expr], b: &RecordBatch, nulls_match: bool) -> Result<(Vec<ArrayRef>, Vec<bool>)> {
-    let cols = exprs.iter().map(|e| Ok(crate::zeros_in::zeroed(&e.evaluate(b)?.into_array(b.num_rows())?))).collect::<Result<Vec<_>>>()?;
+    let cols = exprs.iter().map(|e| crate::order_keys::one_spelling(&e.evaluate(b)?.into_array(b.num_rows())?)).collect::<Result<Vec<_>>>()?;
     let ok = (0..b.num_rows()).map(|i| nulls_match || cols.iter().all(|c| c.is_valid(i))).collect();
     Ok((cols, ok))
 }

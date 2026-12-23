@@ -13,10 +13,15 @@ that `.sql` files and every other client read.
 import builtins
 import datetime as _dt
 import decimal
+import enum
 import html
+import ipaddress
 import itertools
 import math
+import pathlib
 import re
+import socket
+import uuid
 
 _ids = itertools.count(1)
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
@@ -43,8 +48,28 @@ def _table_name(name):
     return ".".join(one(p) for p in re.findall(r'"(?:[^"]|"")*"|`(?:[^`]|``)*`|[^.]+', str(name)))
 
 
+_AS_IS = {type(None), bool, int, str}
+
+
+def _plain(v):
+    """The Python value `v` stands for: a numpy scalar's (known by its type's module, so numpy is never imported; a datetime64 or
+    timedelta64 in microseconds first: in nanoseconds `item()` is an int), a numpy array's list, an Enum's value, None for pandas' NA and NaT."""
+    t = type(v)
+    if t in _AS_IS:
+        return v
+    if t.__module__ == "numpy" and hasattr(v, "item"):
+        if getattr(v, "ndim", 0):
+            return list(v)  # (its items each through here again)
+        kind = v.dtype.kind
+        return (v.astype("datetime64[us]" if kind == "M" else "timedelta64[us]") if kind in "Mm" else v).item()
+    if t.__name__ in ("NAType", "NaTType") and t.__module__.startswith("pandas."):
+        return None  # (NaT is a datetime too: asked before one)
+    return _plain(v.value) if isinstance(v, enum.Enum) else v
+
+
 def _literal(v):
     """A Python value as a SQL literal."""
+    v = _plain(v)
     if v is None:
         return "NULL"
     if isinstance(v, bool):
@@ -56,16 +81,20 @@ def _literal(v):
     if isinstance(v, decimal.Decimal):
         return f"CAST('{v}' AS DECIMAL(38, {builtins.max(0, -v.as_tuple().exponent)}))"
     if isinstance(v, _dt.datetime):
-        return f"TIMESTAMP '{v.isoformat(sep=' ')}'"
+        return f"{'TIMESTAMP' if v.tzinfo is None else 'TIMESTAMPTZ'} '{v.isoformat(sep=' ')}'"
     if isinstance(v, _dt.date):
         return f"DATE '{v.isoformat()}'"
+    if isinstance(v, _dt.time):
+        return f"TIME '{v.isoformat()}'"
     if isinstance(v, _dt.timedelta):
         return f"INTERVAL '{int(v / _dt.timedelta(microseconds=1))} microseconds'"
     if isinstance(v, (list, tuple)):
         return "[" + ", ".join(_literal(x) for x in v) + "]"
-    if isinstance(v, bytes):
-        return "X'" + v.hex() + "'"
-    return "'" + str(v).replace("'", "''") + "'"
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return "X'" + bytes(v).hex() + "'"
+    if isinstance(v, (str, uuid.UUID, pathlib.PurePath)):
+        return "'" + str(v).replace("'", "''") + "'"
+    raise TypeError(f"{type(v).__name__} isn't a SQL value here: use numbers, text, True or False, None, bytes, dates, times, Decimals, UUIDs or lists")
 
 
 # ---------------------------------------------------------------- expressions
@@ -148,7 +177,7 @@ class Expr:
             if values._params or values._sent:  # (as JavaScript's isIn: nothing would bind its $names in the outer query)
                 raise ValueError("is_in takes a frame without parameters: its SQL goes inside an expression, which carries none")
             return Expr(f"({self.sql} IN (SELECT v FROM ({values.sql}) AS t(v) WHERE v IS NOT NULL))", self.name)
-        vals = [v for v in values if v is not None]
+        vals = [v for v in map(_plain, values) if v is not None]  # (pandas' NA and NaT are None too)
         return Expr(f"({self.sql} IN ({', '.join(_literal(v) for v in vals)}))", self.name) if vals else lit(False).alias(self.name)
 
     def is_between(self, lower, upper, closed="both"):
@@ -583,6 +612,22 @@ def _cast_sql(x, sql_t):
 
 # ---------------------------------------------------------------- frames
 
+def _shown(table):
+    """A table as its values are read (`rows()`, `to_pandas()`, a cursor's rows): an address (INET), which Arrow carries in
+    17 bytes (its family, 4 or 6, then 16, an IPv4 one mapped), is its text, as every other answer gives it. A table asked for
+    as Arrow keeps its type, so it goes back into the lake as it was."""
+    def text(v):
+        if v is None or v[0] == 4:
+            return v and socket.inet_ntop(socket.AF_INET, v[13:])
+        ip = ipaddress.IPv6Address(v[1:])
+        return f"::ffff:{ip.ipv4_mapped}" if ip.ipv4_mapped else str(ip)  # (Python before 3.13 writes a mapped one in hex)
+    for i, field in enumerate(table.schema):
+        if (field.metadata or {}).get(b"ARROW:extension:name") == b"pondra.inet":
+            import pyarrow as pa
+            table = table.set_column(i, field.name, pa.array(map(text, table.column(i).to_pylist()), pa.string()))
+    return table
+
+
 class Frame:
     """A query that hasn't run yet: Polars' LazyFrame, over a lake. `frame.sql` is the statement."""
 
@@ -612,7 +657,7 @@ class Frame:
         first = self._first(20)
         if not builtins.all(importlib.util.find_spec(m) for m in ("pyarrow", "pandas")):  # (`all` here is Polars' all())
             return "<pre>" + html.escape(self._con._frame_rows(first, format="table")) + "</pre>"
-        return first.collect().to_pandas()._repr_html_()
+        return first.to_pandas()._repr_html_()
 
     def _statement(self):
         """Is this a statement rather than a query (`EXPLAIN …`, `SHOW …`)? It runs as it is:
@@ -847,16 +892,16 @@ class Frame:
     to_arrow = collect
 
     def to_pandas(self):
-        return self.collect().to_pandas()
+        return _shown(self.collect()).to_pandas()
 
     def to_polars(self):
         import polars as pl
-        return pl.from_arrow(self.collect())
+        return pl.from_arrow(_shown(self.collect()))
 
     def rows(self):
         """Its rows, as dicts (with no pyarrow here, as the node's JSON gives them)."""
         r = self._con._frame_rows(self)
-        return r if isinstance(r, list) else r.to_pylist()
+        return r if isinstance(r, list) else _shown(r).to_pylist()
 
     def rows_behind(self, where=None, limit=None, **cell):
         """The rows behind this frame's numbers: `WITH q AS (<this query>) SELECT * FROM pondra.rows_behind(q.*)`, the cell's keywords
@@ -875,7 +920,7 @@ class Frame:
     def item(self):
         """The one value of a one-row, one-column answer."""
         r = self._con._frame_rows(self)
-        return next(iter(r[0].values())) if isinstance(r, list) else r.column(0)[0].as_py()
+        return next(iter(r[0].values())) if isinstance(r, list) else _shown(r).column(0)[0].as_py()
 
     def show(self, n=20):
         """Its first `n` rows, as a text table."""

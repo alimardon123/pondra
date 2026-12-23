@@ -104,6 +104,8 @@ CSV takes `delim => ';'` and `header => false` (the first line is the header by 
 `comment => '#'` to skip lines that start with it. Named arguments use `=>`. Files added to a folder, or
 changed under their name, are read as they are by the next statement: nothing is cached from before.
 
+A Parquet file's `INTERVAL` column is refused when it is read, since its months would be lost: write it as text in the file, and cast it back. The file's other columns read as usual.
+
 To choose the columns and their types, say so with `columns`: a CSV's are matched by position, JSON's and
 Parquet's by name. `hive_types` does the same for the `key=value` folders, and turns on
 `hive_partitioning`:
@@ -116,10 +118,9 @@ GROUP BY region, day ORDER BY region, day
 SQL
 ```
 
-<Aside type="caution">
-A `*` in the middle of a path (`export/orders/*/*.parquet`) matches nothing yet. Use `**`:
-`export/orders/**/*.parquet`.
-</Aside>
+The columns of CSV and JSON files are guessed from their first 1,000 rows (and first 16 files). A later value that doesn't fit is refused, and so is, when a query reads every column, a JSON key the first rows don't have; a fraction in a column of whole numbers is cut to its whole part. Name such a column: `types => {'note': 'VARCHAR'}`, or every one with `columns`. `union_by_name => true` leaves out the JSON keys the first rows don't have, and so does a `types` with a `STRUCT` in it.
+
+Files of one folder may have their columns in another order: they are matched by the names in each file's first line, whatever their letters' case. A file without one of them is refused, or gives NULL there with `union_by_name => true`.
 
 ## A name for files
 
@@ -325,6 +326,7 @@ SQL
 ```
 
 - `PARTITION_BY` writes Hive-style folders (`day=2026-09-27/`).
+- In CSV a null is an empty field and an empty string `""` (in a file of one column both are `""`, since an empty line is no row). Bytes are written `\x00ff` in CSV and JSON, and JSON's `NaN` and infinities as text (`"NaN"`, `"Infinity"`, `"-Infinity"`). A name ending in `.tsv` is written with tabs, and a Parquet file holds an `INTERVAL` or `INET` column as its text.
 - `COPY` takes DataFusion's words too, `STORED AS CSV PARTITIONED BY (day) OPTIONS ('format.has_header' 'false')`
   in place of the brackets: see [SQL statements](/pondra/sql/statements/#files-and-secrets). Its
   writers' own options pass through as DataFusion names them (`'format.compression' 'zstd(10)'`,

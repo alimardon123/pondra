@@ -27,15 +27,25 @@ pub fn violated(name: &str, columns: &[String], key: String) -> anyhow::Error {
 /// time, as a hash join hashes its keys, and only rows of one hash are compared (`hashed`); a type
 /// that can't be hashed or compared so, or two values sharing a 64-bit hash, goes the exact way.
 pub fn twice(new: &RecordBatch, columns: &[String], key: &[String]) -> Result<Option<String>> {
-    // (-0.0 as 0.0, the one value `=` makes them: `zeros_in::zeroed`)
-    let pick = |names: &[String]| names.iter().map(|c| new.column_by_name(c).map(crate::zeros_in::zeroed).ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>();
-    let (values, keys) = (pick(columns)?, pick(key)?);
-    hashed(&values, &keys).or_else(|_| exactly(&values, &keys))
+    let given = |names: &[String]| names.iter().map(|c| new.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>();
+    // (each value as `=` has it, -0.0 as 0.0 and 24 hours as a day, a jsonb's zeros cut: `spelled`; the message shows it as given)
+    let (values, keys) = (spelled(new, columns)?, spelled(new, key)?);
+    let found = hashed(&values, &keys).or_else(|_| exactly(&values, &keys))?;
+    found.map(|i| Ok(shown(&given(columns)?, i))).transpose()
 }
 
-/// `twice` by each row's hash: a million new keys take tens of milliseconds, where hashing each
+/// The columns `names` of `b` (by SQL's names), each with the one spelling its values' `=` shares, by the column's own field
+/// (`sql_order::one_spelling`): a marked jsonb compares by value; an unmarked batch's columns as they are.
+fn spelled(b: &RecordBatch, names: &[String]) -> Result<Vec<datafusion::arrow::array::ArrayRef>> {
+    names.iter().map(|c| {
+        let i = b.schema().index_of(c).map_err(|_| anyhow::anyhow!("no column {c}"))?;
+        Ok(crate::sql_order::one_spelling(b.schema().field(i), b.column(i))?)
+    }).collect()
+}
+
+/// `twice`'s row by each row's hash: a million new keys take tens of milliseconds, where hashing each
 /// row's bytes in turn (`exactly`) took a fifth of a second. Errs when it can't decide.
-fn hashed(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::arrow::array::ArrayRef]) -> Result<Option<String>> {
+fn hashed(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::arrow::array::ArrayRef]) -> Result<Option<usize>> {
     use datafusion::arrow::array::{make_comparator, DynComparator};
     use datafusion::common::hash_utils::{create_hashes, RandomState};
     let n = values.first().map_or(0, |v| v.len());
@@ -57,14 +67,14 @@ fn hashed(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::arr
         }
         ensure!(equal(&value, i, j), "two values share a hash"); // (rare enough to go over every row again)
         if keys.is_empty() || !equal(&key, i, j) {
-            return Ok(Some(shown(values, i)));
+            return Ok(Some(i));
         }
     }
     Ok(None)
 }
 
-/// `twice` by each row's bytes (`RowConverter`), for what `hashed` can't decide.
-fn exactly(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::arrow::array::ArrayRef]) -> Result<Option<String>> {
+/// `twice`'s row by each row's bytes (`RowConverter`), for what `hashed` can't decide.
+fn exactly(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::arrow::array::ArrayRef]) -> Result<Option<usize>> {
     use datafusion::arrow::row::{RowConverter, SortField};
     let converter = |a: &[datafusion::arrow::array::ArrayRef]| RowConverter::new(a.iter().map(|a| SortField::new(a.data_type().clone())).collect());
     let rows = converter(values)?.convert_columns(values)?;
@@ -81,7 +91,7 @@ fn exactly(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::ar
         let k = key_rows.as_ref().map(|k| k.row(i));
         if let Some(before) = seen.insert(rows.row(i), k) {
             if key_rows.is_none() || before != k {
-                return Ok(Some(shown(values, i)));
+                return Ok(Some(i));
             }
         }
     }
@@ -94,10 +104,9 @@ fn exactly(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::ar
 /// key in one change keep the key's new row.
 pub fn absent(of: &RecordBatch, among: &RecordBatch, key: &[String]) -> Result<datafusion::arrow::array::BooleanArray> {
     use datafusion::arrow::row::{RowConverter, SortField};
-    let columns = |b: &RecordBatch| key.iter().map(|c| b.column_by_name(c).map(crate::zeros_in::zeroed).ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>();
-    let mine = columns(of)?; // (-0.0 as 0.0, as in `twice`)
+    let mine = spelled(of, key)?; // (each value as `=` has it, as in `twice`)
     let converter = RowConverter::new(mine.iter().map(|a| SortField::new(a.data_type().clone())).collect())?;
-    let theirs = columns(among)?.iter().zip(&mine).map(|(a, m)| datafusion::arrow::compute::cast(a, m.data_type())).collect::<std::result::Result<Vec<_>, _>>()?;
+    let theirs = spelled(among, key)?.iter().zip(&mine).map(|(a, m)| datafusion::arrow::compute::cast(a, m.data_type())).collect::<std::result::Result<Vec<_>, _>>()?;
     let held: std::collections::HashSet<Vec<u8>> = converter.convert_columns(&theirs)?.iter().map(|r| r.as_ref().to_vec()).collect();
     Ok(datafusion::arrow::array::BooleanArray::from(converter.convert_columns(&mine)?.iter().map(|r| Some(!held.contains(r.as_ref()))).collect::<Vec<_>>()))
 }
@@ -162,13 +171,14 @@ mod tests {
     use super::*;
     use crate::rules::Column;
     use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
-    use datafusion::arrow::datatypes::Schema;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use std::sync::Arc;
 
     /// A table of plain columns, the ones in `always` ALWAYS identities (the schema is not what these check).
     fn table(names: &[&str], always: &[&str]) -> Table {
         let column = |n: &&str| Column { name: n.to_string(), stored: n.to_string(), not_null: false, default: None, always: always.contains(n), held: None, labels: None };
-        Table { schema: Arc::new(Schema::empty()), columns: names.iter().map(column).collect(), key: vec![], key_checked: false, unique: vec![], checks: vec![], expect: vec![], mapped: false, order: names.iter().map(|n| n.to_string()).collect(), planned: Default::default(), planned_expect: Default::default(), links: vec![] }
+        let schema = Arc::new(Schema::empty());
+        Table { schema: schema.clone(), typed: schema, columns: names.iter().map(column).collect(), key: vec![], key_checked: false, unique: vec![], checks: vec![], expect: vec![], mapped: false, order: names.iter().map(|n| n.to_string()).collect(), planned: Default::default(), planned_expect: Default::default(), links: vec![] }
     }
 
     fn ints(v: &[Option<i64>]) -> ArrayRef {
@@ -178,20 +188,42 @@ mod tests {
     #[test]
     fn two_rows_of_one_value_are_found_by_their_hash_as_by_their_bytes() {
         let names: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), Some("b"), None, Some("a")]));
-        let cases: Vec<(Vec<ArrayRef>, Vec<ArrayRef>, Option<&str>)> = vec![
+        let cases: Vec<(Vec<ArrayRef>, Vec<ArrayRef>, Option<usize>)> = vec![
             (vec![ints(&[Some(1), Some(2), Some(3)])], vec![], None),
-            (vec![ints(&[Some(1), Some(2), Some(1)])], vec![], Some("1")),
+            (vec![ints(&[Some(1), Some(2), Some(1)])], vec![], Some(2)),
             (vec![ints(&[None, Some(2), None])], vec![], None), // (NULLs never meet)
-            (vec![names.clone()], vec![], Some("a")),
+            (vec![names.clone()], vec![], Some(3)),
             (vec![ints(&[Some(1), Some(1), Some(2), Some(2)]), names.clone()], vec![], None), // (two columns: each pair differs)
             (vec![ints(&[Some(7), Some(7)])], vec![ints(&[Some(1), Some(1)])], None), // (UNIQUE: one key's versions)
-            (vec![ints(&[Some(7), Some(7)])], vec![ints(&[Some(1), Some(2)])], Some("7")), // (UNIQUE: two keys)
+            (vec![ints(&[Some(7), Some(7)])], vec![ints(&[Some(1), Some(2)])], Some(1)), // (UNIQUE: two keys)
         ];
         for (values, keys, want) in cases {
             let by_hash = hashed(&values, &keys).expect("decided");
             assert_eq!(by_hash, exactly(&values, &keys).expect("decided"), "{values:?} {keys:?}");
-            assert_eq!(by_hash.as_deref(), want, "{values:?} {keys:?}");
+            assert_eq!(by_hash, want, "{values:?} {keys:?}");
         }
+    }
+
+    #[test]
+    fn a_marked_jsonb_key_is_one_key_in_its_equal_spellings() {
+        let texts: ArrayRef = Arc::new(StringArray::from(vec![Some("[1]"), Some("[1.0]")]));
+        let marked = crate::column_types::mark(Field::new("doc", DataType::Utf8, true), crate::column_types::named("jsonb").unwrap());
+        let b = RecordBatch::try_new(Arc::new(Schema::new(vec![marked])), vec![texts.clone()]).unwrap();
+        assert_eq!(twice(&b, &["doc".to_string()], &[]).unwrap(), Some("[1.0]".to_string()));
+        let plain = RecordBatch::try_from_iter([("doc", texts)]).unwrap();
+        assert_eq!(twice(&plain, &["doc".to_string()], &[]).unwrap(), None, "unmarked, the two spellings are two keys");
+    }
+
+    #[test]
+    fn absent_takes_a_marked_jsonb_key_by_its_value() {
+        let jsonb = |v: &str| {
+            let field = crate::column_types::mark(Field::new("doc", DataType::Utf8, true), crate::column_types::named("jsonb").unwrap());
+            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(StringArray::from(vec![v])) as ArrayRef]).unwrap()
+        };
+        let key = ["doc".to_string()];
+        assert!(!absent(&jsonb("[1]"), &jsonb("[1.0]"), &key).unwrap().value(0), "marked: one key");
+        let plain = |v: &str| RecordBatch::try_from_iter([("doc", Arc::new(StringArray::from(vec![v])) as ArrayRef)]).unwrap();
+        assert!(absent(&plain("[1]"), &plain("[1.0]"), &key).unwrap().value(0), "unmarked: two keys");
     }
 
     #[test]

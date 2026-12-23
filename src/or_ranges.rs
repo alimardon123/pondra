@@ -10,9 +10,10 @@
 //! value does), against bounds of the column's own type. `RangesOnce` rewrites the filters' predicates where they
 //! will run, just before `in_turn::Turns`, which then works the range's comparisons out in turn with the rest.
 
+use pondra_base::sorts::Sorts;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
@@ -29,7 +30,7 @@ pub struct RangesOnce;
 
 impl PhysicalOptimizerRule for RangesOnce {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| {
+        crate::optimize::execs_up(plan, &mut |p| {
             let Some(f) = p.downcast_ref::<FilterExec>() else { return Ok(Transformed::no(p)) };
             let predicate = merged(f.predicate().clone(), &f.input().schema())?;
             if !predicate.transformed {
@@ -52,7 +53,7 @@ impl PhysicalOptimizerRule for RangesOnce {
 
 /// `e` with each OR in it that is one range written as several, as that range.
 pub(crate) fn merged(e: Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-    e.transform_up(|e| {
+    crate::optimize::values_up(e, &mut |e| {
         Ok(match one_range(&e, schema) {
             Some(range) => Transformed::yes(range),
             None => Transformed::no(e),
@@ -103,7 +104,7 @@ fn one_range(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<Arc<dyn Physi
         }
         ranges.push((low, high));
     }
-    ranges.sort_by(|a, b| lows(&a.0, &b.0));
+    ranges.order_by(|a, b| lows(&a.0, &b.0));
     let mut parts = ranges.into_iter();
     let (low, mut high) = parts.next()?;
     for (l, h) in parts {

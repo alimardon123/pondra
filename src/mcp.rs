@@ -6,6 +6,7 @@
 //! A session: `initialize` gives the client an `Mcp-Session-Id`, and the tool calls that send it
 //! back share one session, so a `write` of `BEGIN` is a transaction the next calls are in, until
 //! `COMMIT`, `ROLLBACK`, or `DELETE /mcp` with the id (`txn.rs`, `temp.rs`).
+use pondra_base::sorts::Sorts;
 use crate::statement::{App, Session};
 use anyhow::Result;
 use axum::body::Bytes;
@@ -24,8 +25,21 @@ pub static MCP: crate::registry::BuiltIn = crate::registry::BuiltIn {
 
 const ROWS: usize = 1000; // about this many rows in a `changes` answer (a query's is cut by bytes: `answer::agent_answer`)
 
+/// A request's JSON, its tool's arguments with the digits they were sent with (`statement::keep_digits`).
+fn read(body: &[u8]) -> Option<Value> {
+    #[derive(serde::Deserialize)]
+    struct Call<'a> { #[serde(borrow)] params: Given<'a> }
+    #[derive(serde::Deserialize)]
+    struct Given<'a> { #[serde(borrow)] arguments: &'a serde_json::value::RawValue }
+    let mut req: Value = serde_json::from_slice(body).ok()?;
+    if let (Some(args), Ok(call)) = (req.pointer_mut("/params/arguments"), serde_json::from_slice::<Call>(body)) {
+        crate::statement::keep_digits(args, call.params.arguments.get());
+    }
+    Some(req)
+}
+
 pub async fn handle(State(app): State<App>, Extension(who): Extension<crate::auth::Principal>, headers: HeaderMap, body: Bytes) -> Response {
-    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+    let Some(req) = read(&body) else {
         return Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "not JSON"}})).into_response();
     };
     let Some(id) = req.get("id").cloned() else { return StatusCode::ACCEPTED.into_response() }; // a notification
@@ -187,6 +201,16 @@ fn cut(text: &str, cap: usize) -> String {
 mod tests {
     use super::*;
 
+    /// A tool's arguments keep the digits they were sent with (12-22), as `/sql` does; the request's own id is what it was.
+    #[test]
+    fn a_tools_arguments_keep_their_digits() {
+        let body = br#"{"jsonrpc": "2.0", "id": 1.5, "method": "tools/call", "params": {"name": "query", "arguments": {"sql": "SELECT $v AS v", "params": {"v": 1234567890123456.78}}}}"#;
+        let req = read(body).unwrap();
+        assert_eq!(req["params"]["arguments"]["params"]["v"], json!({"sql": "1234567890123456.78"}));
+        assert_eq!(req["id"], json!(1.5));
+        assert!(read(b"not JSON").is_none());
+    }
+
     /// MCP's first words route an agent as the data's owners would (review 12-14 M1): a business number from their checked
     /// questions, then a view's measures; certified first, a deprecated one's replacement; describe before quoting; the
     /// listing last. Every line's tool is in this build, so each is said, a line each, before the rule on owners' words.
@@ -347,7 +371,7 @@ async fn procedures(app: &App, scope: &crate::auth::Scope) -> Vec<Value> {
                    None => format!("A job this lake's owner wrote: the stored procedure {name}, LANGUAGE {}: CALL {name}(…)", r.language),
                }})
     }).collect();
-    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    out.order_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     out
 }
 

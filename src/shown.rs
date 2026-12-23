@@ -7,7 +7,7 @@
 //! limit, a filter offered from above within a spread step) changes the operator shown, and how it runs is asked again.
 
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::Result;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::OrderingRequirements;
@@ -30,6 +30,11 @@ pub trait Runs: Any + Debug + Send + Sync {
 
     /// The same, where only its inputs changed and each says of its rows what the one before it did.
     fn over_alike(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+        self.again(plan)
+    }
+
+    /// The same, for a fresh run of it.
+    fn reset(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
         self.again(plan)
     }
 
@@ -107,7 +112,7 @@ impl ShownExec {
 
 /// `plan` with each operator `how` finds another way for run that way; one that already runs another way stays.
 pub fn each(plan: Arc<dyn ExecutionPlan>, how: &dyn Fn(&Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>>) -> Result<Arc<dyn ExecutionPlan>> {
-    plan.transform_up(|p| {
+    crate::optimize::execs_up(plan, &mut |p| {
         let runs = if ShownExec::as_is(&p) { how(&p)? } else { None };
         Ok(match runs {
             Some(_) => Transformed::yes(ShownExec::over(p, runs)),
@@ -180,7 +185,9 @@ impl ExecutionPlan for ShownExec {
     /// A fresh run's operator (a recursive query's next round): what the last run left in it is gone, as its own
     /// `reset_state` says (a join's table of its build side).
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
-        self.again(self.shown.clone().reset_state()?)
+        let shown = self.shown.clone().reset_state()?;
+        let runs = self.runs.reset(&shown)?;
+        Ok(ShownExec::over(shown, runs))
     }
 
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {

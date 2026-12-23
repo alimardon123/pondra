@@ -6,7 +6,7 @@
 //! total time with 30 days a month), so the items come out as they went in. A sliced list is compacted first (its values
 //! cut at its first offset, its offsets shifted), and a NULL row hides its values, which no function gives out.
 
-use crate::codes::{coded, for_datafusion};
+use crate::codes::{coded, for_datafusion, refused};
 use crate::columnar;
 use datafusion::arrow::array::{
     make_comparator, Array, ArrayRef, AsArray, BooleanArray, FixedSizeListArray, Int32Array, Int32Builder, Int64Array, ListArray, Scalar, StringBuilder, StructArray, UInt32Array,
@@ -23,7 +23,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::utils::list_ndims;
 use datafusion::common::Result as DfResult;
 use datafusion::functions_nested::concat::{ArrayAppend, ArrayPrepend};
-use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
+use crate::united::united;
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -142,7 +142,7 @@ fn with_leaf(t: &DataType, u: &DataType) -> DataType {
 
 /// The one type that holds all of `ts` (a NULL holds none): the arguments meet there, as Postgres's rules have them.
 fn union(ts: &[DataType]) -> anyhow::Result<DataType> {
-    type_union_resolution(ts).ok_or_else(|| {
+    united(ts).ok_or_else(|| {
         let names: Vec<String> = ts.iter().map(|t| t.to_string()).collect();
         coded("42804", format!("types {} cannot be matched", names.join(" and ")))
     })
@@ -616,8 +616,18 @@ fn body_dims(a: &ArrayRef, n: usize) -> anyhow::Result<ArrayRef> {
 
 // --- pondra_array_fill -------------------------------------------------------------------------------------------------
 
+/// The most a function that builds its answer from a number it is given (`repeat`, `lpad`, `space`, `range`, …) may build
+/// in one call, all its rows' answers together: 1 GB, Postgres's limit for one value. Its list offsets are 32 bits, which
+/// this keeps it well under.
+pub const MOST: u64 = 1 << 30;
+
+/// The refusal (54000) of a call whose answers would take more than `MOST`.
+pub fn too_large(name: &str) -> datafusion::error::DataFusionError {
+    refused("54000", format!("{name}: the answer would take more than 1 GB (Postgres's limit for one value): ask for less, or fewer rows at once"))
+}
+
 /// `v` filled to the dimensions of each row: a list of depth k, with v in its innermost items. Dimensions of 0 give `{}`,
-/// and a NULL v gives NULLs; all the rows' items must fit a list's i32 offsets.
+/// and a NULL v gives NULLs; all the rows' items must fit a list's i32 offsets, and all the rows' answers together `MOST`.
 fn body_fill(args: &[ArrayRef], n: usize) -> anyhow::Result<ArrayRef> {
     let list_form = is_list(args[1].data_type());
     let k = if list_form { 1 } else { args.len() - 1 };
@@ -656,6 +666,9 @@ fn body_fill(args: &[ArrayRef], n: usize) -> anyhow::Result<ArrayRef> {
             }
         }
     }
+    // (a value's bytes: its type's width where it has one, else its own size, row by row)
+    let fixed = args[0].data_type().primitive_width();
+    let mut total: u64 = 0;
     for i in 0..n {
         let row = &mut dims[i * k..(i + 1) * k];
         if row.iter().any(|&d| d < 0) {
@@ -673,6 +686,13 @@ fn body_fill(args: &[ArrayRef], n: usize) -> anyhow::Result<ArrayRef> {
         for &d in row.iter() {
             size = size.checked_mul(d).filter(|&s| s <= MAX_ITEMS).ok_or_else(|| coded("54000", MAX_SIZE_WORDS))?;
         }
+        // (what the row takes: at each of the k levels an offset and an index for each of its items, and one value of its own)
+        let width = match fixed {
+            Some(w) => w as u64,
+            None => crate::answer::values_size(&args[0].slice(i, 1)) as u64,
+        };
+        let next = (size as u64).checked_mul(4 * k as u64 + width).and_then(|b| total.checked_add(b)).filter(|&b| b <= MOST);
+        total = next.ok_or_else(|| anyhow::Error::from(too_large("array_fill")))?;
     }
     // Level by level: the entries of one level are the lists of the next, each of its row's dimension long.
     let mut entries: Vec<u32> = (0..n as u32).collect();
@@ -1029,6 +1049,17 @@ mod tests {
         refused("pondra_array_fill", vec![int(7), more], "0A000", "holds one dimension");
         let nulls = ints(&[None]);
         refused("pondra_array_fill", vec![int(7), nulls], "22004", "dimension array or low bound array cannot be null");
+    }
+
+    #[test]
+    fn fill_refuses_what_its_rows_would_take_past_1_gb_before_building_it() {
+        // (worked out only: nothing this big is built here)
+        let dims = Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(130_000_000i64)]); 16])) as ArrayRef;
+        refused("pondra_array_fill", vec![Arc::new(Int32Array::from(vec![7; 16])) as ArrayRef, dims], "54000", "array_fill: the answer would take more than 1 GB");
+        refused("pondra_array_fill", vec![int(7), int(100_000_000), int(1), int(1), int(1), int(1), int(1)], "54000", "array_fill: the answer would take more than 1 GB");
+        // (one row of 100 items of a text is as it was: a value of its own size, not a type's width)
+        let text = format!("{{{}}}", vec!["x"; 100].join(","));
+        check("pondra_array_fill", vec![Arc::new(StringArray::from(vec!["x"])) as ArrayRef, int(100)], &[Some(text.as_str())]);
     }
 
     #[test]

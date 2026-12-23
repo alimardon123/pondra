@@ -4,6 +4,7 @@
 //! (the key, identity, NOT NULL, DEFAULTs, CHECKs, WITH options, MERGE and constraints). `Table::of_create` makes the table
 //! those declare over the columns a form planned. Nothing here reads a catalog, a lake or a session, so the same rules run in
 //! a browser as on a node.
+use pondra_base::sorts::Sorts;
 use crate::text::{ident, object};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast;
@@ -199,9 +200,13 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
         .collect();
     constraint_columns(&fields, &d.constraints).map_err(definition)?; // (create_table's refusals, as its block maps them)
     identity_types(&fields, &d.identity).map_err(definition)?;
-    let schema = crate::column_types::parsing(crate::answer::schema(&fields)?, |n| columns.iter().find(|c| c.name == n).and_then(|c| c.held.as_deref()));
+    let plain = crate::answer::schema(&fields)?;
+    let held = |n: &str| columns.iter().find(|c| c.name == n).and_then(|c| c.held.as_deref());
+    let schema = crate::column_types::parsing(plain.clone(), held);
+    let typed = crate::column_types::typed(plain, held);
     Ok(Table {
         schema,
+        typed,
         order: columns.iter().map(|c: &crate::rules::Column| c.name.clone()).collect(),
         columns,
         key: d.key.clone(),
@@ -1119,7 +1124,7 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
     let kept: Vec<String> = items.iter().enumerate().filter(|(n, _)| !gone[*n]).map(|(n, &(a, b))| {
         let (at, mut text) = (w.start(a), w.text(a, b).to_string());
         let mut e = std::mem::take(&mut edits[n]);
-        e.sort_by_key(|(f, _, _)| std::cmp::Reverse(*f));
+        e.order_by_key(|(f, _, _)| std::cmp::Reverse(*f));
         for (from, to, put) in e {
             text.replace_range(from - at..to - at, &put);
         }

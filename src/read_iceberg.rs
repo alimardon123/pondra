@@ -5,6 +5,7 @@
 //! position deletes and deletion vectors by position (`scan.rs`), equality deletes against files
 //! older than them. Columns are matched by field id (renamed columns read right), or by the
 //! table's name mapping. A feature not handled here is refused by name.
+use pondra_base::sorts::Sorts;
 use crate::scan::{Delete, Outside};
 use crate::store::{DataFile, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
@@ -360,7 +361,7 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
     for (seq, first, spec, f) in &data {
         let written = f["file_path"].as_str().context("a data file without its path")?; // (as its deletes name it)
         let path = place(written);
-        let mut d = DataFile { path: path.clone(), bytes: f["file_size_in_bytes"].as_u64().unwrap_or(0), rows: f["record_count"].as_u64().unwrap_or(0), ..Default::default() };
+        let mut d = DataFile { path: path.clone(), bytes: f["file_size_in_bytes"].as_u64().unwrap_or(0), rows: f["record_count"].as_u64().with_context(|| format!("{written}: its manifest gives no record_count"))?, ..Default::default() };
         // (a list of longs decodes as its array, or null when unset: kept only where it is strictly increasing and inside the file)
         let offsets: Vec<u64> = f["split_offsets"].as_array().and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>()).unwrap_or_default();
         d.split_offsets = if offsets.windows(2).all(|w| w[0] < w[1]) && offsets.iter().all(|&o| o < d.bytes) { offsets } else { vec![] };
@@ -411,10 +412,10 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
         // Rows deleted by position: its count is no longer exact, just an upper bound.
         // (with equality deletes about, every file's sequence number: a newer row isn't deleted; a v3 table's, and its first
         // row id, for its rows' lineage)
-        d.outside = (lineage || !deletes.is_empty() || !equality.is_empty() || !constants.is_empty()).then(|| Box::new(Outside { values: vec![], deletes, rows: Some(d.rows), seq: Some(*seq), first_row: *first, guessed: false, constants }));
+        d.outside = (lineage || !deletes.is_empty() || !equality.is_empty() || !constants.is_empty()).then(|| Box::new(Outside { values: vec![], deletes, rows: Some(d.rows), seq: Some(*seq), first_row: *first, guessed: false, columns: vec![], constants }));
         files.push(d);
     }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.order_by(|a, b| a.path.cmp(&b.path));
     out.files = files;
     Ok(out)
 }
@@ -844,7 +845,10 @@ pub(crate) fn arrow_type(t: &Value) -> Result<DataType> {
                 let (p, s) = d[8..d.len() - 1].split_once(',').context("decimal(p, s)")?;
                 DataType::Decimal128(p.trim().parse()?, s.trim().parse()?)
             }
-            d if d.starts_with("fixed[") => DataType::FixedSizeBinary(d[6..d.len() - 1].parse()?),
+            d if d.starts_with("fixed[") => match d[6..d.len() - 1].parse()? {
+                crate::type_names::INET_BYTES => DataType::Binary, // (no address here: `column_types::own`)
+                n => DataType::FixedSizeBinary(n),
+            },
             other => bail!("the type {other} isn't read yet"),
         },
         Value::Object(o) => match o.get("type").and_then(Value::as_str) {

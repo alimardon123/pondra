@@ -142,7 +142,7 @@ struct Table {
 }
 
 /// A temporary table's rows' schema: its columns, then its system columns.
-fn schema_of(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef> { crate::answer::schema(&[meta.to_columns(), crate::sys::columns()].concat()) }
+fn schema_of(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef> { crate::answer::schema_and(&meta.typed_schema()?, &crate::sys::columns()) }
 
 impl Table {
     fn schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> { schema_of(&self.meta) }
@@ -155,7 +155,7 @@ pub struct Session {
     views: HashMap<String, String>,
     routines: HashMap<String, crate::expander::Routine>, // CREATE TEMP MACRO | FUNCTION: SQL's, expanded where called (`routines` below)
     secrets: std::collections::BTreeMap<String, crate::ext::Secret>, // (CREATE TEMPORARY SECRET: in memory only)
-    pub settings: std::collections::BTreeMap<String, String>,       // SET name = value (`set.rs`)
+    pub settings: crate::set::Settings,       // SET name = value (`set.rs`)
     pub prepared: HashMap<String, String>,                          // PREPARE name AS …: its text
     pub variables: std::collections::BTreeMap<String, crate::vars::Var>, // DECLARE $name …, $name = … (`vars.rs`)
     pub currval: HashMap<String, i64>,                              // each sequence's last value its nextval gave (`seq.rs`)
@@ -697,7 +697,7 @@ async fn insert(app: &App, s: &str, name: &str, names: Option<&[String]>, query:
 async fn change(app: &App, s: &str, name: &str, stmt: &Stmt, scope: &crate::rights::Scope) -> Result<Value> {
     let h = here().context("no session here")?;
     let (meta, rules) = h.at.all.lock().unwrap().get(s).and_then(|x| x.tables.get(name)).map(|t| (t.meta.clone(), t.rules.clone())).with_context(|| format!("no temporary table {name}"))?; // (its key: an ON CONFLICT without a column list is on it)
-    let (old, new) = crate::change::rows_of(&app.lake, name, &meta, &rules, stmt, app.lake.visible(), scope).await?;
+    let (old, new) = crate::change::rows_of(&app.lake, name, &meta, &rules, stmt, app.lake.visible(), scope, None).await?;
     let count = |b: &[RecordBatch]| b.iter().map(|b| b.num_rows()).sum::<usize>();
     let inserted: usize = new.iter().map(|b| b.column_by_name(crate::text::ROW_ID).map_or(b.num_rows(), |c| c.null_count())).sum();
     let (replaced, added) = (count(&old), count(&new));

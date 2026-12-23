@@ -61,7 +61,7 @@ export class DataDoc {
         this.cols = names.map(n => ({ name: n, type: types.find(t => t.name === n)?.type || 'Utf8' }));
         this.data = recs.filter(r => !(r.cells.length === 1 && r.cells[0] === '')).map(r => { const cells = names.map((_, i) => r.cells[i] ?? ''); cells.raw = r.raw; return cells; });
       } else {
-        const objs = this.format === 'jsonl' ? f.text.split('\n').filter(l => l.trim()).map(l => JSON.parse(l)) : JSON.parse(f.text);
+        const objs = this.format === 'jsonl' ? f.text.split('\n').filter(l => l.trim()).map(exact) : exact(f.text);
         if (!Array.isArray(objs) || objs.some(o => !o || typeof o !== 'object' || Array.isArray(o))) {
           throw Object.assign(new Error('not rows'), { asText: true }); // (a JSON document, not a table: it opens as text)
         } else {
@@ -145,5 +145,10 @@ export class DataDoc {
   status() { return [`${count(this.data.length)} rows · ${this.cols.length} columns`, this.format === 'csv' ? `CSV · UTF-8 · ${this.sep === '\t' ? 'tab' : 'comma'}` : this.format.toUpperCase()]; }
 }
 /** A JSON file's cell, as typed: a number, true, false, null, an object or a list stay what they are. */
+/** JSON's value. A number a page's own can't hold (an id past 2^53) would be saved rounded, so its file opens as text. */
+const exact = t => JSON.parse(t, /\d{16}/.test(t) ? (_, v, c) => {
+  if (typeof v === 'number' && (c ? /\d{16}/.test(c.source.replace('.', '')) && String(v) !== c.source : Math.abs(v) > 2 ** 53)) throw Object.assign(new Error('a number too long for a grid'), { asText: true });
+  return v;
+} : undefined);
 const parseValue = t => { if (t === '') return null; if (/^(-?\d+(\.\d+)?([eE][+-]?\d+)?|true|false|null|[[{].*)$/s.test(t.trim())) { try { return JSON.parse(t); } catch { /* (text) */ } } return t; };
 

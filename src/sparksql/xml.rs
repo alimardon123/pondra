@@ -15,6 +15,7 @@
 //!
 //! `from_xml(x, schema_of_xml('…'))` takes its schema from a literal, as Spark's does: `fold` writes the schema in its
 //! place before the query is planned, so `spark_from_xml` sees a DDL string.
+use pondra_base::sorts::Sorts;
 use super::xpath::{Doc, Fallible, Kind};
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, MapArray, StringArray, StructArray};
@@ -223,7 +224,7 @@ fn join(o: &Options, a: Inferred, b: Inferred) -> Inferred {
                     None => x.push((n, t)),
                 }
             }
-            x.sort_by(|a, b| a.0.cmp(&b.0));
+            x.order_by(|a, b| a.0.cmp(&b.0));
             Struct(x)
         }
         (Array(x), Array(y)) => Array(Box::new(join(o, *x, *y))),
@@ -266,7 +267,7 @@ fn infer_element(o: &Options, doc: &Doc, n: usize, root: bool) -> Inferred {
         let a = &doc.nodes[a];
         add(o, &mut fields, &o.attribute(&a.name), infer_text(o, &a.value));
     }
-    fields.sort_by(|a, b| a.0.cmp(&b.0));
+    fields.order_by(|a, b| a.0.cmp(&b.0));
     Inferred::Struct(fields)
 }
 

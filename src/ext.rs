@@ -380,7 +380,34 @@ pub async fn check(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Re
 /// through `files/%2E%2E/` would reach past the grants on the lake's tables.
 fn own_file(lake: &Lake, u: &str) -> bool {
     let area = format!("{}/files/", lake.url.trim_end_matches('/'));
+    let u = if area.starts_with('/') { u.strip_prefix("file://").unwrap_or(u) } else { u }; // (a local lake's URL is a bare path; a file listed in it, as COPY INTO reads it again, is `file:///…`)
     u.starts_with(&area) && !crate::lake_files::leaves(&u[area.len()..])
+}
+
+/// Where a file of a name is kept (`ext_names::listed`'s `places`): one of the lake's own (`files/<name>` under its root) as
+/// `store::spellings` gives it (as it is put, and as it was escaped before 12-22), any other at its path (`ext_names::outside`).
+/// A name that leaves the lake's files is none, as `own_file` refuses it.
+fn lake_places(lake: &Lake) -> impl Fn(&str) -> Vec<object_store_df::path::Path> + Sync + '_ {
+    let root = root_of(&lake.url);
+    move |raw| {
+        let prefix = if root.is_empty() { String::new() } else { format!("{root}/") };
+        let Some(rest) = raw.strip_prefix(&prefix).filter(|r| r.starts_with("files/")) else { return crate::ext_names::outside(raw) };
+        if crate::lake_files::leaves(rest) {
+            return vec![];
+        }
+        let (now, before) = crate::store::spellings(rest);
+        let other = (before != now).then_some(before); // (most names have one spelling: a folder is listed once)
+        std::iter::once(now).chain(other).filter_map(|p| object_store_df::path::Path::parse(format!("{prefix}{p}")).ok()).collect()
+    }
+}
+
+/// A lake's root in its store, as a path: the folder after a bucket's name (`s3://b/x` is `x`), or a disk's path without its `/`.
+fn root_of(url: &str) -> String {
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, p)| p),
+        None => url,
+    };
+    path.trim_matches('/').to_string()
 }
 
 /// Is `u` in the caller's own staged rows (`stage/<its slug>/`, `auth::page_creates`): the folder a joined page stages its
@@ -512,7 +539,7 @@ async fn retyped_meta(spec: &Spec) -> Result<Option<TableMeta>> {
         return Ok(None);
     }
     let Ok(schema) = listed.schema() else { return Ok(None) };
-    let schema = crate::ext_names::retyped(&schema, &types)?;
+    let schema = crate::ext_names::retyped(&schema, &types, spec.format == "json")?;
     Ok(Some({ let mut entry = TableMeta::with_columns(crate::ext_names::named(schema.fields())); entry.files = listed.files; entry.ext = Some(spec.clone()); entry }))
 }
 
@@ -601,7 +628,7 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
         register(lake, u, scope).await?;
     }
     let undeclared = declared.is_none();
-    let (columns, files) = crate::ext_names::files_table(&state, spec, declared, &hive_types, types_of(spec).await?.as_deref(), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?; // (declared: none yet is an empty table)
+    let (columns, files) = crate::ext_names::files_table(&state, spec, declared, &hive_types, types_of(spec).await?.as_deref(), &lake_places(lake), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?; // (declared: none yet is an empty table)
     Ok({ let mut entry = TableMeta::with_columns(columns); entry.files = files; entry.ext = Some(spec.clone()); entry })
 }
 
@@ -615,7 +642,7 @@ pub(crate) async fn objects(lake: &Lake, spec: &Spec, scope: &crate::rights::Sco
     register(lake, u, scope).await?;
     let state = lake.session().state();
     let first = Spec { urls: vec![u.clone()], ..spec.clone() };
-    let found = listed(&state, &first, |_| None).await?;
+    let found = listed(&state, &first, &lake_places(lake), |_| None).await?;
     Ok(found.into_iter().map(|f| (f.full(), f.object)).collect())
 }
 
@@ -794,7 +821,7 @@ pub async fn store_following(lake: &Lake, url: &str, scope: &crate::rights::Scop
         return Ok((reader(made), ListingTableUrl::parse(url)?.prefix().clone()));
     }
     register(lake, url, scope).await?;
-    let u = ListingTableUrl::parse(url)?;
+    let u = ListingTableUrl::parse(crate::ext_names::address(url))?;
     Ok((lake.rt.object_store(&u)?, u.prefix().clone()))
 }
 
@@ -1605,7 +1632,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
             }
             while !p.consume_token(&Token::RParen) {
                 let (Ok(k), Ok(v)) = (p.parse_literal_string(), p.parse_value()) else { return invalid("OPTIONS ('key' 'value', …)".into()) };
-                let v = match v.value { Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => s, v => v.to_string() };
+                let v = match v.value { Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) | Value::EscapedStringLiteral(s) => s, v => v.to_string() };
                 let k = k.to_lowercase();
                 let k = match k.strip_prefix("format.").unwrap_or(&k) {
                     "has_header" => "header",
@@ -1629,7 +1656,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
                     Err(e) => return invalid(e.to_string()),
                 },
                 _ => match p.next_token().token {
-                    Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
+                    Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::Number(s, _) => s,
                     Token::Word(w) => w.value,
                     t => return invalid(format!("{}: a value, not {t}", k.value)),
                 },
@@ -1716,7 +1743,7 @@ fn copy_into_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Op
             let v = match p.peek_token().token {
                 Token::Comma | Token::RParen => "true".to_string(),
                 _ => match p.next_token().token {
-                    Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
+                    Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::Number(s, _) => s,
                     Token::Word(w) => w.value,
                     t => return invalid(format!("{}: a value, not {t}", k.value)),
                 },
@@ -2291,6 +2318,22 @@ mod tests {
         assert!(matches!(copy("COPY orders TO 's3://b/o.parquet' (FORMAT parquet)"), Ok(crate::write::Stmt::CopyTo(..))), "a COPY to a file is as it was");
     }
 
+    /// `E'\t'` is a tab in a COPY's options (the tokenizer has read its escape; the option's value was refused), in `OPTIONS`
+    /// and in `COPY INTO`'s too.
+    #[test]
+    fn a_copys_escaped_tab_is_a_tab() {
+        let options = |sql: &str| match copy(sql) {
+            Ok(crate::write::Stmt::CopyTo(_, _, o)) => o,
+            _ => panic!("{sql}: not a COPY TO"),
+        };
+        assert_eq!(options(r"COPY t TO 'x.csv' (DELIMITER E'\t')")["delimiter"], "\t");
+        assert_eq!(options(r"COPY t TO 'x.csv' OPTIONS ('format.delimiter' E'\t')")["delimiter"], "\t");
+        match copy_into(r"COPY INTO t FROM 'x.txt' (FORMAT csv, DELIM E'\t')") {
+            Ok(crate::write::Stmt::CopyInto(_, _, o)) => assert_eq!(o["delim"], "\t"),
+            _ => panic!("COPY INTO with E'\\t' is not a COPY INTO"),
+        }
+    }
+
     #[test]
     fn a_machine_key_file_is_whole_or_refused() {
         let key = "ab".repeat(32);
@@ -2422,6 +2465,9 @@ mod tests {
         let files = format!("{}/files", lake.url.trim_end_matches('/'));
         assert!(own_file(&lake, &format!("{files}/orders.csv")));
         assert!(!own_file(&lake, &format!("{files}/%2E%2E/catalog")), "an escaped .. reaches past files/");
+        assert!(own_file(&lake, &format!("file://{files}/orders.csv")), "a file listed in the lake, as COPY INTO reads it, is the lake's too");
+        assert!(!own_file(&lake, &format!("file://{files}/%2E%2E/catalog")));
+        assert!(!own_file(&lake, "file:///elsewhere/files/x"));
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

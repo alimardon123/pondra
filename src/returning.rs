@@ -154,6 +154,10 @@ impl Returning {
     }
 }
 
+/// What a write sent again under its job is refused with: it wrote its rows, and they went with its first answer. A script's
+/// statement whose rows nobody takes isn't stopped by it (`script.rs`).
+pub(crate) const EARLIER: &str = "was applied already, by an earlier send of it";
+
 /// Runs the write and answers its rows as its RETURNING asks. Everything that can refuse it is checked before anything is
 /// written: the write itself, the table, the items, that the caller may read the table's rows, and the items over the rows
 /// themselves (`wrote`).
@@ -168,7 +172,7 @@ pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Princi
     let out = WAITING.scope(waiting.clone(), write(app, r, &table, stmt, job.clone(), files, by)).await?;
     if out["duplicate"] == true {
         // A job sent again writes nothing, and its first answer's rows aren't kept: no rows would read as nothing written.
-        return Err(crate::codes::coded("55000", format!("{} … RETURNING with job {} was applied already, by an earlier send of it: its rows went with that answer and aren't kept, so read them with a SELECT", r.word(), job.unwrap_or_default())));
+        return Err(crate::codes::coded("55000", format!("{} … RETURNING with job {} {EARLIER}: its rows went with that answer and aren't kept, so read them with a SELECT", r.word(), job.unwrap_or_default())));
     }
     let answered = waiting.answer.lock().unwrap().take();
     answered.with_context(|| format!("{} into {table} landed, but its rows weren't handed to its RETURNING: read them with a SELECT", r.word()))
@@ -191,21 +195,25 @@ fn parsed(r: &Returning) -> Result<Stmt> {
 }
 
 /// The write, run where its rows are worked out on this node: as it always runs, or, for a change the leader would work out
-/// (`write::changes`; a one-row upsert of one key is not one), as a transaction of its own (`txn::alone`).
+/// (`write::changes`; a one-row upsert of one key is not one, an UPDATE or DELETE of more rows than row locks are taken for is,
+/// `locks::Wide`), as a transaction of its own (`txn::alone`).
 async fn write(app: &App, r: &Returning, table: &str, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let leaders = match &stmt {
         Stmt::InsertInto(t, ..) => crate::write::changes(&app.lake, &Stmt::Insert(t.clone(), String::new()), &by.scope).await?, // (its columns don't decide it)
         s => crate::write::changes(&app.lake, s, &by.scope).await?,
     };
-    if leaders.is_some() && !crate::txn::open() {
-        if let Some(j) = &job {
-            if crate::txn::committed(&app.lake, j, table).await? {
-                return Ok(serde_json::json!({"duplicate": true})); // (asked first: run again, a row it wrote may refuse it, a key it holds)
-            }
+    if leaders.is_none() || crate::txn::open() {
+        match crate::write::on_node_as(app, stmt, job.clone(), files, by).await {
+            Err(e) if e.is::<crate::locks::Wide>() => {} // (more rows than row locks are taken for: the leader's too)
+            out => return out,
         }
-        return crate::txn::alone(app, &r.write, job, files, by).await;
     }
-    crate::write::on_node_as(app, stmt, job, files, by).await
+    if let Some(j) = &job {
+        if crate::txn::committed(&app.lake, j, table).await? {
+            return Ok(serde_json::json!({"duplicate": true})); // (asked first: run again, a row it wrote may refuse it, a key it holds)
+        }
+    }
+    crate::txn::alone(app, &r.write, job, files, by).await
 }
 
 /// The table a write changes, as the lake names it, and its columns as RETURNING sees them: as SQL names them, with no
@@ -223,8 +231,8 @@ async fn target(app: &App, r: &Returning, stmt: &Stmt) -> Result<(String, Schema
     let Some(meta) = app.lake.cat.meta(&crate::store::table_key(&name)).await? else {
         return Err(crate::codes::coded("42P01", format!("no table {table} (RETURNING answers for this database's own tables)")));
     };
-    let columns: Vec<(String, String)> = meta.sql_columns().into_iter().filter(|(c, _)| c != "_deleted").collect(); // (SQL's order)
-    Ok((name, crate::answer::schema(&columns)?))
+    let fields: Vec<_> = meta.sql_schema()?.fields().iter().filter(|f| f.name().as_str() != "_deleted").cloned().collect(); // (SQL's order)
+    Ok((name, Arc::new(Schema::new(fields))))
 }
 
 
@@ -236,13 +244,17 @@ async fn answer(app: &App, items: &[SelectItem], rows: RecordBatch, scope: &crat
         return Ok(RecordBatch::try_new(Arc::new(schema), picks.iter().map(|(i, _)| rows.column(*i).clone()).collect())?);
     }
     let sql = format!("SELECT {} FROM {ROWS}", items.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")); // (as written: `text::print`)
+    let sql = crate::expander::named_apart(&sql).unwrap_or(sql); // (`id::text` is named `id`, and stands beside `id`, as in a SELECT)
     let schema = rows.schema();
     let mut sent = crate::query::SENT.try_with(|t| t.as_ref().clone()).unwrap_or_default();
     sent.push((ROWS.to_string(), vec![rows]));
     let batches = crate::query::SENT.scope(Arc::new(sent), app.query(&sql, None, scope)).await
         .map_err(|e| anyhow::anyhow!("RETURNING: {}", e.to_string().replace(&format!("{ROWS}."), "")))?; // (its errors name the table's columns, not ours)
     let Some(first) = batches.first() else { bail!("RETURNING over {schema:?}: no columns") };
-    Ok(concat_batches(&first.schema(), &batches)?)
+    let all = concat_batches(&first.schema(), &batches)?;
+    let ours = format!("{ROWS}."); // (nor does an unnamed item's column: `v + 1`)
+    let fields: Vec<_> = all.schema().fields().iter().map(|f| f.as_ref().clone().with_name(f.name().replace(&ours, ""))).collect();
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), all.columns().to_vec())?)
 }
 
 /// The columns `items` pick, by place in `shown`, and each one's name in the answer: when every item is a `*` or a column of

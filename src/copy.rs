@@ -10,9 +10,24 @@ use crate::store::{json, producer_key, table_key, Lake, TableMeta, QUIET};
 use crate::write::Stmt;
 use std::sync::Arc;
 use anyhow::{bail, ensure, Context, Result};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::catalog::Session;
+use datafusion::common::runtime::SpawnedTask;
+use datafusion::common::Statistics;
 use datafusion::dataframe::DataFrameWriteOptions;
+use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+use datafusion::datasource::file_format::write::demux::DemuxedStreamReceiver;
+use datafusion::datasource::file_format::write::{orchestration::spawn_writer_tasks_and_join, BatchSerializer};
+use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::datasource::physical_plan::{FileScanConfig, FileSink, FileSinkConfig, FileSource};
+use datafusion::datasource::sink::{DataSink, DataSinkExec};
+use datafusion::datasource::table_schema::TableSchema;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::object_store::{ObjectMeta, ObjectStore};
+use datafusion::physical_expr::LexRequirement;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
 use datafusion::prelude::DataFrame;
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
@@ -81,9 +96,9 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         return copy_to(lake, df, to, options, scope).await; // (rows as records: a topic's; not retried, as records sent are sent)
     }
     ensure!(!options.contains_key("key"), "KEY is a Kafka topic's (COPY … TO 'kafka://brokers/topic')");
-    let format = match options.get("format") {
-        Some(f) => f.to_lowercase(),
-        None => format_of(to.trim_end_matches('/'), &formats).map(|f| f.0).with_context(|| format!("COPY … TO {to}: which FORMAT? (parquet, csv, json, delta, iceberg, or a format an installed extension adds)"))?,
+    let (format, named) = match options.get("format") {
+        Some(f) => (f.to_lowercase(), BTreeMap::new()),
+        None => format_of(to.trim_end_matches('/'), &formats).with_context(|| format!("COPY … TO {to}: which FORMAT? (parquet, csv, json, delta, iceberg, or a format an installed extension adds)"))?,
     };
     if crate::table_formats::is(&format) {
         crate::table_formats::may(to.trim_end_matches('/'), &format, crate::table_formats::Ability::CopyTo)?; // (11-14 audit L8)
@@ -122,6 +137,10 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
     // A CSV or JSON file is compressed as COMPRESSION says, or as the name's ending says (`out.csv.gz`). Named here, before a
     // folder that holds files is emptied, so a name the writer can't take is refused with the folder as it was.
     let mut options = options.clone();
+    // (a name ending .tsv is read by tabs (`format_of`), so its file is written by them, unless the statement names a delimiter)
+    if let Some(tab) = named.get("delim").filter(|_| !to.ends_with('/') && !["partition_by", "delimiter", "delim", "sep"].iter().any(|k| options.contains_key(*k))) {
+        options.insert("delim".into(), tab.clone());
+    }
     if text {
         if let Some(c) = options.get("compression").cloned().or_else(|| compression_of(to).map(String::from)) {
             compression_named(&c)?;
@@ -129,14 +148,14 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         }
     }
     let partition: Vec<String> = options.get("partition_by").map(|p| crate::text::names(p)).unwrap_or_default();
-    let target = Target { to: to.into(), format, partition, options, tag: tag() };
+    let target = Target { to: crate::ext_names::target(to)?, format, partition, options, tag: tag() };
     let mut stopped: Vec<String> = vec![]; // (the tags of the tries that failed)
     if target.folder() {
         // What is there: kept and added to, replaced, or a mistake (Spark's and DuckDB's default).
-        let there = listed(lake, to).await?;
+        let there = listed(lake, &target.to).await?;
         if !there.is_empty() && !on("append") && !on("overwrite_or_ignore") {
             ensure!(on("overwrite"), "COPY … TO {to}: the folder holds files already: OVERWRITE replaces them, APPEND adds to them");
-            delete(lake, to, there).await?;
+            delete(lake, &target.to, there).await?;
         }
         // A folder from a big table, on remote storage: every node writes its own share's files. Not for a scope with
         // grants, which is planned here only (`App::here_only_for`): a node plans its share as the node's own work, which
@@ -147,7 +166,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
                 Ok(None) => {}
                 Err(e) => {
                     // What the nodes wrote goes, and this node writes it all, unless one of them may be writing still.
-                    undo(lake, to, std::slice::from_ref(&target.tag)).await?;
+                    undo(lake, &target.to, std::slice::from_ref(&target.tag)).await?;
                     if crate::codes::of(&e) == "40003" {
                         return Err(e);
                     }
@@ -178,7 +197,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
     let mut failed = tries.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     failed.pop();
     if target.folder() {
-        undo(lake, to, &failed).await?;
+        undo(lake, &target.to, &failed).await?;
     }
     Ok(serde_json::json!({"copied": rows, "to": to}))
 }
@@ -295,9 +314,10 @@ async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
         let text = |c: &String| coalesce(vec![cast(ident(c), datafusion::arrow::datatypes::DataType::Utf8), lit(NULL_FOLDER)]).alias(c);
         df = df.select(names.iter().map(|c| if t.partition.contains(c) { text(c) } else { ident(c) }).collect::<Vec<_>>())?;
     }
-    let write = DataFrameWriteOptions::new().with_single_file_output(!t.folder()).with_partition_by(t.partition.clone());
     let out = match t.format.as_str() {
         "parquet" => {
+            let write = DataFrameWriteOptions::new().with_single_file_output(!t.folder()).with_partition_by(t.partition.clone());
+            let df = as_parquet(df)?;
             let mut parquet = own(datafusion::common::config::TableParquetOptions::default(), "parquet", options)?;
             if let Some(c) = options.get("compression") {
                 let level = regex::Regex::new(r"^(zstd|gzip|brotli)\(\d+\)$").expect("a regex");
@@ -318,15 +338,26 @@ async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
         "json" => {
             let mut json = own(datafusion::common::config::JsonOptions::default(), "json", options)?;
             json.compression = compression_in(options)?;
-            df.write_json(&t.to, write, Some(json)).await?
+            let level = json.compression_level;
+            let of = Arc::new(datafusion::datasource::file_format::json::JsonFormat::default().with_options(json));
+            write_as(df, Arc::new(TextFormat { of, rows: Rows::Json, level }), &t.to, !t.folder(), t.partition.clone()).await?
         }
         "csv" => {
-            let mut csv = own(datafusion::common::config::CsvOptions::default(), "csv", options)?.with_has_header(options.get("header").is_none_or(|h| !h.eq_ignore_ascii_case("false")));
+            let header = options.get("header").is_none_or(|h| !h.eq_ignore_ascii_case("false"));
+            let mut csv = own(datafusion::common::config::CsvOptions::default(), "csv", options)?.with_has_header(header);
             csv.compression = compression_in(options)?;
             if let Some(d) = options.get("delimiter").or(options.get("delim")).or(options.get("sep")) {
                 csv = csv.with_delimiter(d.bytes().next().filter(|_| d.len() == 1).context("DELIMITER is one character")?);
             }
-            df.write_csv(&t.to, write, Some(csv)).await?
+            // (the rows as an answer's are written, unless the statement gives DataFusion's CSV options: those are arrow-csv's)
+            let ours = options.keys().all(|k| KNOWN.contains(&k.as_str()) || k == "compression_level");
+            let rows = match ours {
+                true => Rows::Csv { header, delimiter: csv.delimiter },
+                false => Rows::Theirs(Box::new(datafusion::common::file_options::csv_writer::CsvWriterOptions::try_from(&csv)?.writer_options)),
+            };
+            let level = csv.compression_level;
+            let of = Arc::new(datafusion::datasource::file_format::csv::CsvFormat::default().with_options(csv));
+            write_as(df, Arc::new(TextFormat { of, rows, level }), &t.to, !t.folder(), t.partition.clone()).await?
         }
         "arrow" => {
             // (Arrow's file format, as DataFrame's write_json writes JSON)
@@ -349,8 +380,26 @@ async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
     Ok(out.iter().map(|b| b.column(0).as_primitive::<datafusion::arrow::datatypes::UInt64Type>().iter().flatten().sum::<u64>()).sum())
 }
 
+/// `df` with each column a Parquet file can't say as its text: an interval (`answer::storable_type`), and a type whose storage isn't text (an
+/// INET's 17 bytes, which no other reader knows). Nearly every query has none, and is as it was.
+fn as_parquet(df: DataFrame) -> Result<DataFrame> {
+    use datafusion::prelude::{cast, Expr};
+    let kept = |f: &datafusion::arrow::datatypes::FieldRef| match crate::column_types::show_of(f).is_some() && !f.data_type().is_nested() {
+        true => DataType::Utf8,
+        false => crate::answer::storable_type(f.data_type()),
+    };
+    if df.schema().fields().iter().all(|f| kept(f) == *f.data_type()) {
+        return Ok(df);
+    }
+    let columns: Vec<Expr> = df.schema().iter().map(|(table, f)| match kept(f) {
+        t if t == *f.data_type() => Expr::from((table, f)),
+        t => cast(Expr::from((table, f)), t).alias(f.name()),
+    }).collect();
+    Ok(df.select(columns)?)
+}
+
 /// A query's rows written to `to` in a format a session makes (an installed extension's: `ext_names::file_format`, made for
-/// the write's options), by DataFusion's COPY: one file, or a folder of them (`single`: false), in `partition` folders by value. Its
+/// the write's options, or `TextFormat`), by DataFusion's COPY: one file, or a folder of them (`single`: false), in `partition` folders by value. Its
 /// answer: how many rows, as the built-in formats' COPY gives it.
 async fn write_as(df: DataFrame, format: Arc<dyn datafusion::datasource::file_format::FileFormat>, to: &str, single: bool, partition: Vec<String>) -> Result<Vec<datafusion::arrow::record_batch::RecordBatch>> {
     let (state, plan) = df.into_parts();
@@ -371,6 +420,92 @@ impl datafusion::datasource::file_format::FileFormatFactory for Factory {
     fn create(&self, _: &dyn datafusion::catalog::Session, _: &std::collections::HashMap<String, String>) -> datafusion::error::Result<Arc<dyn datafusion::datasource::file_format::FileFormat>> { Ok(self.0.clone()) }
 
     fn default(&self) -> Arc<dyn datafusion::datasource::file_format::FileFormat> { self.0.clone() }
+}
+
+/// How COPY writes the rows of a CSV or JSON file: as an answer's are written (`answer::json_file`, `answer::csv_rows`), or by arrow-csv with
+/// its own options, where the statement gives one (QUOTE_STYLE, DATE_FORMAT, NULL_VALUE, …).
+#[derive(Clone, Debug)]
+enum Rows {
+    Json,
+    Csv { header: bool, delimiter: u8 },
+    Theirs(Box<datafusion::arrow::csv::WriterBuilder>),
+}
+
+impl Rows {
+    /// A batch's bytes, `first` in its file or not.
+    fn written(&self, b: &RecordBatch, first: bool) -> Result<Vec<u8>> {
+        let mut out = vec![];
+        match self {
+            Rows::Json => out = crate::answer::json_file(b)?,
+            Rows::Csv { header, delimiter } => crate::answer::csv_rows(b, *delimiter, *header && first, &mut out)?,
+            Rows::Theirs(w) => (**w).clone().with_header(w.header() && first).build(&mut out).write(crate::answer::csv_columns(b)?.as_ref())?,
+        }
+        Ok(out)
+    }
+}
+
+impl BatchSerializer for Rows {
+    fn serialize(&self, b: RecordBatch, first: bool) -> datafusion::error::Result<bytes::Bytes> { Ok(self.written(&b, first).map_err(crate::codes::for_datafusion)?.into()) }
+}
+
+/// DataFusion's CSV or JSON format (`of`: its files' names and compression), with a sink that writes its rows as `rows` says
+/// (DataFusion's own writers are not used: they write an empty string and a NULL alike, bytes as bare hex, and a JSON NaN as null).
+#[derive(Debug)]
+struct TextFormat {
+    of: Arc<dyn FileFormat>,
+    rows: Rows,
+    level: Option<u32>,
+}
+
+#[async_trait::async_trait]
+impl FileFormat for TextFormat {
+    fn get_ext(&self) -> String { self.of.get_ext() }
+
+    fn get_ext_with_compression(&self, c: &FileCompressionType) -> datafusion::error::Result<String> { self.of.get_ext_with_compression(c) }
+
+    fn compression_type(&self) -> Option<FileCompressionType> { self.of.compression_type() }
+
+    async fn infer_schema(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, objects: &[ObjectMeta]) -> datafusion::error::Result<SchemaRef> { self.of.infer_schema(state, store, objects).await }
+
+    async fn infer_stats(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, table_schema: SchemaRef, object: &ObjectMeta) -> datafusion::error::Result<Statistics> { self.of.infer_stats(state, store, table_schema, object).await }
+
+    async fn create_physical_plan(&self, state: &dyn Session, conf: FileScanConfig) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> { self.of.create_physical_plan(state, conf).await }
+
+    async fn create_writer_physical_plan(&self, input: Arc<dyn ExecutionPlan>, _: &dyn Session, config: FileSinkConfig, order: Option<LexRequirement>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        let compression = self.of.compression_type().unwrap_or(FileCompressionType::UNCOMPRESSED);
+        Ok(Arc::new(DataSinkExec::new(input, Arc::new(TextSink { rows: self.rows.clone(), compression, level: self.level, config }), order)))
+    }
+
+    fn file_source(&self, table_schema: TableSchema) -> Arc<dyn FileSource> { self.of.file_source(table_schema) }
+}
+
+/// A CSV or JSON file's sink: each batch's bytes from `rows`, compressed as `compression` says.
+#[derive(Debug)]
+struct TextSink {
+    rows: Rows,
+    compression: FileCompressionType,
+    level: Option<u32>,
+    config: FileSinkConfig,
+}
+
+impl DisplayAs for TextSink {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "text to {}", self.config.original_url) }
+}
+
+#[async_trait::async_trait]
+impl DataSink for TextSink {
+    fn schema(&self) -> &SchemaRef { self.config.output_schema() }
+
+    async fn write_all(&self, data: SendableRecordBatchStream, context: &Arc<TaskContext>) -> datafusion::error::Result<u64> { FileSink::write_all(self, data, context).await }
+}
+
+#[async_trait::async_trait]
+impl FileSink for TextSink {
+    fn config(&self) -> &FileSinkConfig { &self.config }
+
+    async fn spawn_writer_tasks_and_join(&self, context: &Arc<TaskContext>, demux: SpawnedTask<datafusion::error::Result<()>>, files: DemuxedStreamReceiver, store: Arc<dyn ObjectStore>) -> datafusion::error::Result<u64> {
+        spawn_writer_tasks_and_join(context, Arc::new(self.rows.clone()), self.compression, self.level, store, demux, files).await // (the free function: DataFusion's own sinks call it so)
+    }
 }
 
 // ---------------------------------------------------------------- COPY INTO: each file loaded once
@@ -426,10 +561,11 @@ pub struct Entry {
 /// A CSV file is read as `read_csv` reads it: a line `\.` is data, as DuckDB and Postgres 18 read a file (the end
 /// marker is COPY FROM STDIN's); a blank line is no row (Postgres and DuckDB read one as a NULL in a one-column file);
 /// a file with no rows loads nothing. Such a file is listed in the answer with 0 rows, and nothing is recorded for it:
-/// each later run lists it again with 0 rows, FORCE changes nothing, and `pondra.loads` doesn't show it. A CSV's text
-/// and integer columns are read as the table's types (`read_as`), as Postgres's COPY reads each value: `007` stays
-/// `007`, and `2.5` into an integer is refused, where the file's own inferred type would round it. A value that won't
-/// go into its column is refused with Postgres's words and SQLSTATE (`casts::into`, `casts::parse_refusal`).
+/// each later run lists it again with 0 rows, FORCE changes nothing, and `pondra.loads` doesn't show it. A CSV's columns
+/// and a JSON file's keys are read as the table's types (`read_as`, `json_as`), as Postgres's COPY reads each value: `007`
+/// stays `007`, `2.5` into an integer is refused, where the file's own inferred type would round it, and a DECIMAL keeps
+/// its digits. A value that won't go into its column is refused with Postgres's words and SQLSTATE (`casts::into`,
+/// `casts::parse_refusal`).
 ///
 /// Invariant 337: a file is loaded into a table once a version (`copy::copy_into`, `adopt::file`):
 /// its load is a bulk INSERT whose job names the table's folder, the file and its version, so a
@@ -467,25 +603,31 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         if !force && (done || old) {
             continue;
         }
-        let (given, names) = columns_of(lake, &p.query, positional, &cols, table, &p.url, &by.scope).await?;
+        let (given, mut names) = columns_of(lake, &p.query, positional, &cols, table, &p.url, &by.scope).await?;
+        // A CSV's columns and a JSON file's keys are read as the table's types, so the file is read again with them (none
+        // for a CSV when all_varchar reads every column as text already). A JSON key the sample didn't show is named too.
+        let types = match &p.reader {
+            Some((format, reader)) if format == "csv" && !reader.get("all_varchar").is_some_and(|v| v != "false") => typed_columns(&given, &names, &table_types),
+            Some((format, _)) if format == "json" => json_columns(&given, &mut names, &cols, &meta, &table_types),
+            _ => vec![],
+        };
         if names.is_empty() {
-            // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it)
-            loaded.push(serde_json::json!({"file": p.url, "version": p.version, "rows": 0}));
+            // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it. A JSON
+            // file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the table's)
+            loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": 0}));
             continue;
         }
-        // A CSV's text and integer columns are read as the table's types, so the file is read again with them (none
-        // when all_varchar reads every column as text already).
+        let decimals: Vec<usize> = given.iter().enumerate().filter(|(_, (c, _))| types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
         let query = match &p.reader {
-            Some((format, reader)) if format == "csv" && !reader.get("all_varchar").is_some_and(|v| v != "false") => {
-                let types = typed_columns(&given, &names, &table_types);
-                if types.is_empty() {
-                    p.query
-                } else {
-                    crate::routines::expand(lake, &reader_query(format, &p.url, reader, &types), &by.scope).await?
-                }
-            }
+            Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &reader_query(format, &p.url, reader, &types), &by.scope).await?,
             _ => p.query,
         };
+        // (the columns whose texts INSERT's cast reads, each with its table column's type)
+        let texts: Vec<(usize, DataType)> = given.iter().zip(&names).enumerate().filter_map(|(i, ((c, inferred), name))| {
+            let text = types.iter().find(|(n, _)| n == c).map_or(inferred.is_string(), |(_, t)| t == "VARCHAR");
+            let to = crate::answer::dtype(table_types.get(name)?).ok()?;
+            (text && !to.is_string()).then_some((i, to))
+        }).collect();
         let load = Load { folder: folder.clone(), file: p.url.clone(), version: p.version.clone(), run: run.clone() };
         // (a headerless CSV's columns fill the table's by this node's order, which the leader checks: a node that hadn't seen a
         // move yet would fill the old one, as an INSERT without a column list would, `log::placed_for`: 11-07 audit M1)
@@ -493,10 +635,16 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         let insert = crate::write::on_node_as(app, Stmt::InsertInto(table.to_string(), names, query.clone()), Some(job_of(&load)), owner(), by);
         let out = match crate::log::placed_as(placed, insert).await {
             Ok(out) => out,
-            Err(e) => return Err(refused_at(lake, &query, &p.url, p.dialect, e, &by.scope).await),
+            Err(e) => return Err(match refused_text(&e, &texts) {
+                Some(cell) => {
+                    let place = place_of(lake, &p.url, p.dialect, Some(cell), &by.scope).await;
+                    crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
+                }
+                None => refused_at(lake, &query, &p.url, p.dialect, &decimals, e, &by.scope).await,
+            }),
         };
         if let Some(rows) = out["rows"].as_u64() {
-            loaded.push(serde_json::json!({"file": p.url, "version": p.version, "rows": rows}));
+            loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": rows}));
         }
     }
     let rows: u64 = loaded.iter().map(|l| l["rows"].as_u64().unwrap_or(0)).sum();
@@ -529,6 +677,10 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
                 Some(f) => (f.to_lowercase(), name_options(&f.to_lowercase(), &p)?),
                 None => format_of(p.trim_end_matches('/'), &[]).context("COPY INTO: which FORMAT? (csv, parquet, json or arrow)")?,
             };
+            // (a JSON key with no column is left out by a load, as its docs say: not refused as a SELECT's read refuses it)
+            if format == "json" {
+                reader.insert("union_by_name".to_string(), "true".to_string());
+            }
             reader.extend(options.iter().filter(|(k, _)| !matches!(k.as_str(), "format" | "force")).map(|(k, v)| (k.clone(), v.clone())));
             let dialect = (format == "csv").then(|| dialect_of(&reader)).flatten();
             let query_of = (format.clone(), reader.clone());
@@ -557,7 +709,7 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
             (None, Source::Query(q)) => {
                 let lit = format!("'{}'", spec.urls[0].replace('\'', "''"));
                 ensure!(q.matches(&lit).count() == 1, "COPY INTO (SELECT …): the file reference {lit} must appear once, as written");
-                q.replacen(&lit, &format!("'{}'", url.replace('\'', "''")), 1)
+                q.replacen(&lit, &format!("'{}'", crate::ext_names::as_url(&url).replace('\'', "''")), 1)
             }
             (None, Source::Path(_)) => unreachable!("a path has its reader"),
         };
@@ -579,20 +731,55 @@ fn reader_query(format: &str, file: &str, reader: &BTreeMap<String, String>, typ
         true => String::new(),
         false => format!(", types => {{{}}}", types.iter().map(|(c, t)| format!("'{}': '{t}'", c.replace('\'', "''"))).collect::<Vec<_>>().join(", ")),
     };
-    format!("SELECT * FROM read_{format}('{}'{args}{types})", file.replace('\'', "''"))
+    format!("SELECT * FROM read_{format}('{}'{args}{types})", crate::ext_names::as_url(file).replace('\'', "''"))
 }
 
-/// The type a CSV column is read as, when its table column is text or an integer: the table's type as SQL spells it, so
-/// each value is read as Postgres's COPY reads it (`007` stays `007`; `2.5` into an integer is refused). None when the
-/// file's own inferred type is that one already, or the table's column is another type, which is read and cast as before.
+/// The type a CSV column is read as, when it isn't the one its file's sample gave: the table's, so that each value is read as
+/// Postgres's COPY reads it (`007` stays `007`; `2.5` into an integer is refused). None: as the sample has it, which INSERT casts.
 fn read_as(table_type: &str, inferred: &DataType) -> Option<String> {
-    let (want, spelled) = match crate::answer::dtype(table_type).ok()? {
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => (DataType::Utf8, "VARCHAR".to_string()), // (Arrow's CSV reader can't parse LargeUtf8)
-        t if t.is_integer() => (t, crate::answer::cast_named(table_type)), // (read_csv's types, read as DataFusion's SQL reads a type)
-        _ => return None,
-    };
-    (*inferred != want).then_some(spelled)
+    use DataType as D;
+    let t = crate::answer::dtype(table_type).ok()?;
+    match &t {
+        // (text: Arrow's CSV reader can't parse LargeUtf8. A day: INSERT's cast reads each way Postgres writes one; Arrow's reader refuses `1/5/2024`,
+        // and takes `2024-01-05 23:00:00-08` at UTC, a day late)
+        D::Utf8 | D::LargeUtf8 | D::Utf8View | D::Date32 => (*inferred != D::Utf8).then(|| "VARCHAR".to_string()),
+        t if t.is_numeric() => (inferred != t).then(|| crate::answer::cast_named(table_type)),
+        D::Timestamp(..) if matches!(inferred, D::Timestamp(..)) => None,
+        t => (inferred != t && *inferred != D::Utf8).then(|| "VARCHAR".to_string()), // (a boolean, bytes, a time…: INSERT's cast reads the text)
+    }
 }
+
+/// The type a JSON key is read as, for its table column: a number as the table's type, exact and rounded as INSERT rounds one
+/// (`file_numbers::Number`), or as its own text into a text column. `inferred` is None for a key the sample didn't show, whose type must be
+/// said. None: as inferred, which INSERT casts (a key that was null in the whole sample is text).
+fn json_as(table_type: &str, inferred: Option<&DataType>) -> Option<String> {
+    use DataType as D;
+    let t = crate::answer::dtype(table_type).ok()?;
+    let asked = match inferred {
+        None if t.is_nested() || t == D::Boolean => true,
+        None if !t.is_numeric() => return Some("VARCHAR".into()), // (a date, a uuid, bytes: JSON has them as text, which INSERT casts)
+        None | Some(D::Int64 | D::Float64) => t.is_numeric() || t.is_string(),
+        Some(i) => i.is_string() && t.is_decimal(),
+    };
+    asked.then(|| crate::answer::cast_named(table_type))
+}
+
+/// The columns a JSON file is read with (`read_json`'s `types`): the sample's keys as `json_as` has them, and each column of the table that the
+/// sample didn't show, which `names`, the INSERT's columns, gets too. Not one with a DEFAULT or an identity: named, it would be NULL in every row without the key.
+fn json_columns(given: &[(String, DataType)], names: &mut Vec<String>, cols: &[String], meta: &TableMeta, table_types: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    let mut types: Vec<(String, String)> = given.iter().filter_map(|(c, inferred)| Some((c.clone(), json_as(table_types.get(c)?, Some(inferred))?))).collect();
+    let plain = |c: &String| meta.list().columns.iter().any(|m| !m.dropped && m.name == *c && m.default.is_none() && m.identity.is_none());
+    for c in cols.iter().filter(|c| !given.iter().any(|(g, _)| g == *c) && plain(*c)) {
+        if let Some(t) = table_types.get(c).and_then(|t| json_as(t, None)) {
+            types.push((c.clone(), t)); // (after the others: `read_json` gives the keys it adds in this order, last)
+            names.push(c.clone());
+        }
+    }
+    types
+}
+
+/// A loaded file as a person reads it: the lake's own by its place in the lake (`files/d/a.csv`), another by its URL.
+fn shown_file(lake: &Lake, url: &str) -> String { lake.inside(url).filter(|p| p.starts_with("files/")).unwrap_or_else(|| url.to_string()) }
 
 /// The columns a CSV file is read again with (`reader_query`'s `types`), by the file's own names: each whose table column
 /// `read_as` says to read as another type.
@@ -607,7 +794,7 @@ fn typed_columns(given: &[(String, DataType)], names: &[String], table_types: &B
 /// refusal; the later partitions are stopped there. The line is then the file's first cell of that column with that text
 /// (`line_of`), when the file's reader is one `dialect` describes. Without one, or when the bytes can't be read, the file
 /// alone: never a line that may be wrong. Any other error is kept as it is.
-async fn refused_at(lake: &Lake, query: &str, file: &str, dialect: Option<Dialect>, e: anyhow::Error, scope: &crate::rights::Scope) -> anyhow::Error {
+async fn refused_at(lake: &Lake, query: &str, file: &str, dialect: Option<Dialect>, decimals: &[usize], e: anyhow::Error, scope: &crate::rights::Scope) -> anyhow::Error {
     if !matches!(crate::codes::of(&e), "22P02" | "22003") {
         return e;
     }
@@ -654,18 +841,37 @@ async fn refused_at(lake: &Lake, query: &str, file: &str, dialect: Option<Dialec
     };
     let Err(r) = read.await else { return e };
     let text = format!("{r:#}");
-    let Some((column, value)) = crate::casts::refused_cell(&text) else { return e };
-    let line = match dialect {
-        Some(dialect) => line_of(lake, file, dialect, column, &value, scope).await,
-        None => None,
-    };
-    let place = match line {
-        Some(line) => format!("{file}, line {line}"),
-        None => file.to_string(),
-    };
+    let place = place_of(lake, file, dialect, crate::casts::refused_cell(&text, decimals), scope).await;
     match crate::casts::parse_refusal_in(&text, &place) {
         Some(refusal) => anyhow::Error::from(refusal),
         None => e,
+    }
+}
+
+/// The value that INSERT's cast refused with `e`, as `casts::refused_cell` gives a reader's: its text, and the columns of `texts` whose types
+/// refuse that text with those words (the first such cell is a refused one, whichever of them it is in). No column where the words don't quote
+/// the text; None for any other error.
+fn refused_text(e: &anyhow::Error, texts: &[(usize, DataType)]) -> Option<(Vec<usize>, String)> {
+    let words = crate::codes::words(e);
+    if !texts.is_empty() && words.starts_with("time zone \"") {
+        return Some((vec![], String::new())); // (it quotes the zone, not the text it is in: the file, without a line)
+    }
+    let value = words.split_once('"')?.1.rsplit_once('"')?.0;
+    let one: datafusion::arrow::array::ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from(vec![value]));
+    let refuses = |t: &DataType| crate::leaves::cast_as(&one, t, false).is_err_and(|e| crate::codes::words(&e.into()) == words);
+    let columns: Vec<usize> = texts.iter().filter(|(_, t)| refuses(t)).map(|(i, _)| *i).collect();
+    (!columns.is_empty()).then(|| (columns, value.to_string()))
+}
+
+/// Where a refused value is, as a person finds it: its file, and the line of `cell` when the file's bytes show it (`line_of`).
+async fn place_of(lake: &Lake, file: &str, dialect: Option<Dialect>, cell: Option<(Vec<usize>, String)>, scope: &crate::rights::Scope) -> String {
+    let line = match (dialect, cell) {
+        (Some(dialect), Some((columns, value))) => line_of(lake, file, dialect, columns, &value, scope).await,
+        _ => None,
+    };
+    match line {
+        Some(line) => format!("{}, line {line}", shown_file(lake, file)),
+        None => shown_file(lake, file), // (a refusal with no cell still names its file)
     }
 }
 
@@ -673,13 +879,13 @@ async fn refused_at(lake: &Lake, query: &str, file: &str, dialect: Option<Dialec
 /// they stream from its store; the read stops there. The reader refuses the first such cell in file order (the same text
 /// is refused wherever it is), so this is the cell it refused. None for a file that starts with a compression's magic
 /// number (the reader doesn't read those), for bytes that can't be read, and for no such cell.
-async fn line_of(lake: &Lake, file: &str, dialect: Dialect, column: usize, value: &str, scope: &crate::rights::Scope) -> Option<u64> {
+async fn line_of(lake: &Lake, file: &str, dialect: Dialect, columns: Vec<usize>, value: &str, scope: &crate::rights::Scope) -> Option<u64> {
     if value.is_empty() {
         return None; // (an empty value is read as null, never refused)
     }
-    let (store, path) = crate::ext::store(lake, file, scope).await.ok()?;
+    let (store, path) = crate::ext::store(lake, &crate::ext_names::as_url(file), scope).await.ok()?;
     let mut chunks = object_store_df::ObjectStoreExt::get(&store, &path).await.ok()?.into_stream();
-    let mut cells = Cells::new(dialect, column, value);
+    let mut cells = Cells::new(dialect, columns, value);
     let (mut head, mut checked) = (Vec::new(), false);
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk.ok()?;
@@ -773,7 +979,7 @@ fn dialect_of(reader: &BTreeMap<String, String>) -> Option<Dialect> {
 /// so a field's line is the line its first byte is on.
 struct Cells {
     dialect: Dialect,
-    column: usize,
+    columns: Vec<usize>, // (the columns whose cell is looked for: a decimal's text names any of a file's decimal columns)
     value: Vec<u8>,
     reader: csv_core::Reader,
     out: Vec<u8>,       // the field's unquoted text, as csv-core writes it, a piece at a time
@@ -790,7 +996,7 @@ struct Cells {
 }
 
 impl Cells {
-    fn new(dialect: Dialect, column: usize, value: &str) -> Self {
+    fn new(dialect: Dialect, columns: Vec<usize>, value: &str) -> Self {
         let terminator = match dialect.terminator {
             None => csv_core::Terminator::CRLF,
             Some(t) => csv_core::Terminator::Any(t),
@@ -802,7 +1008,7 @@ impl Cells {
             .comment(dialect.comment)
             .terminator(terminator)
             .build();
-        Cells { dialect, column, value: value.as_bytes().to_vec(), reader, out: vec![0; 1024], line: 1, cr: false, record_start: true, comment: false, field: 0, records: 0, fresh: true, cell_line: 1, fits: true, len: 0 }
+        Cells { dialect, columns, value: value.as_bytes().to_vec(), reader, out: vec![0; 1024], line: 1, cr: false, record_start: true, comment: false, field: 0, records: 0, fresh: true, cell_line: 1, fits: true, len: 0 }
     }
 
     /// The cell's line, once these bytes show it.
@@ -839,7 +1045,7 @@ impl Cells {
                 self.fresh = false;
             }
             input = &input[nin..];
-            if self.field == self.column && self.fits {
+            if self.columns.contains(&self.field) && self.fits {
                 for &b in &out[..nout] {
                     self.text(b); // (only the column's cell's text is compared: no other field's)
                 }
@@ -919,7 +1125,7 @@ impl Cells {
     /// The field's text ends: its line when it is the cell. The next field starts empty.
     fn end_field(&mut self) -> Option<u64> {
         let header = self.dialect.header && self.records == 0;
-        let hit = (self.field == self.column && !header && self.fits && self.len == self.value.len()).then_some(self.cell_line);
+        let hit = (self.columns.contains(&self.field) && !header && self.fits && self.len == self.value.len()).then_some(self.cell_line);
         self.fits = true;
         self.len = 0;
         hit
@@ -937,12 +1143,12 @@ async fn columns_of(lake: &Lake, query: &str, positional: bool, cols: &[String],
     let df = crate::engine::sql(&crate::query::session_for(lake, query, "", None, scope).await?, query).await?;
     let given: Vec<(String, DataType)> = df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
     if positional {
-        ensure!(given.len() <= cols.len(), "{url} has {} columns, {table} has {}", given.len(), cols.len());
+        ensure!(given.len() <= cols.len(), "{} has {} columns, {table} has {}", shown_file(lake, url), given.len(), cols.len());
         let names = cols[..given.len()].to_vec();
         return Ok((given, names));
     }
     if let Some((c, _)) = given.iter().find(|(c, _)| !cols.contains(c)) {
-        bail!("{table} has no column {c} (in {url}): COPY INTO {table} FROM (SELECT … FROM '…') to choose the columns, or ALTER TABLE {table} ADD COLUMN {c} …");
+        bail!("{table} has no column {c} (in {}): COPY INTO {table} FROM (SELECT … FROM '…') to choose the columns, or ALTER TABLE {table} ADD COLUMN {c} …", shown_file(lake, url));
     }
     let names: Vec<String> = given.iter().map(|(c, _)| c.clone()).collect();
     Ok((given, names))
@@ -1026,7 +1232,7 @@ pub async fn tables(lake: &Lake, text: &str, scope: &crate::rights::Scope) -> Re
             }
             schema.push(s.clone());
             table.push(t.clone());
-            file.push(e.file.clone());
+            file.push(shown_file(lake, &e.file));
             version.push(e.version.clone());
             rows.push(e.rows);
             at.push(e.at as i64);
@@ -1049,17 +1255,56 @@ pub async fn tables(lake: &Lake, text: &str, scope: &crate::rights::Scope) -> Re
 mod tests {
     use super::*;
 
-    /// A CSV column is read as the table's type when the table's is text or an integer and the file's inferred type
-    /// differs: VARCHAR for text, the integer's SQL type for an integer. Other table types are read as before.
+    /// A CSV column is read as the table's type when the file's inferred type differs: VARCHAR for text, the integer's SQL
+    /// type for an integer, one digit more than a DECIMAL keeps, DOUBLE. A day, and a timestamp the file's text can't fit, are text.
     #[test]
-    fn a_csv_column_is_read_as_its_text_or_integer_table_type() {
+    fn a_csv_column_is_read_as_its_table_type() {
         assert_eq!(read_as("Utf8", &DataType::Int64), Some("VARCHAR".to_string()));
         assert_eq!(read_as("Utf8", &DataType::Utf8), None);
         assert_eq!(read_as("Int32", &DataType::Int64), Some("INT".to_string()));
         assert_eq!(read_as("Int64", &DataType::Int64), None, "the same type: the same query");
         assert_eq!(read_as("UInt8", &DataType::Float64), Some("TINYINT UNSIGNED".to_string()));
-        assert_eq!(read_as("Decimal128(15, 2)", &DataType::Float64), None);
-        assert_eq!(read_as("Date32", &DataType::Utf8), None);
+        for inferred in [DataType::Float64, DataType::Int64, DataType::Utf8] {
+            assert_eq!(read_as("Decimal128(15, 2)", &inferred), Some("DECIMAL(15, 2)".to_string()), "every digit, rounded once");
+        }
+        assert_eq!(read_as("Date32", &DataType::Date32), Some("VARCHAR".to_string()), "a later row may be 1/5/2024, or have a zone");
+        assert_eq!(read_as("Date32", &DataType::Utf8), None, "INSERT's cast reads it");
+        assert_eq!(read_as("Float64", &DataType::Int64), Some("DOUBLE".to_string()));
+        assert_eq!(read_as("Boolean", &DataType::Boolean), None);
+        assert_eq!(read_as("Boolean", &DataType::Int64), Some("VARCHAR".to_string()));
+        let stamp = crate::answer::type_name(&DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None));
+        assert_eq!(read_as(&stamp, &DataType::Date32), Some("VARCHAR".to_string()));
+        assert_eq!(read_as(&stamp, &DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None)), None);
+    }
+
+    /// A text that INSERT's cast refused is looked for in the columns of the types that refuse it so: not in a text's or a
+    /// BOOLEAN's beside them, nor for an error that quotes no such text.
+    #[test]
+    fn a_refused_text_is_found_in_the_columns_that_refuse_it() {
+        let texts = [(1, DataType::Date32), (2, DataType::Boolean), (4, DataType::Date32)];
+        let said = |code, words: &str| refused_text(&crate::codes::coded(code, words), &texts);
+        assert_eq!(said("22008", "date/time field value out of range: \"2024-13-45\""), Some((vec![1, 4], "2024-13-45".to_string())));
+        assert_eq!(said("22P02", "invalid input syntax for type boolean: \"maybe\""), Some((vec![2], "maybe".to_string())));
+        assert_eq!(said("23514", "new row for relation \"t\" violates check constraint \"c\""), None);
+        assert_eq!(said("22003", "numeric field overflow"), None);
+        assert_eq!(said("22023", "time zone \"mars/base\" not recognized"), Some((vec![], String::new())), "its file alone");
+    }
+
+    /// A JSON key is read as its table's type where it holds numbers or the sample didn't show it; other keys are left as inferred.
+    #[test]
+    fn a_json_key_is_read_as_its_table_type() {
+        let named = |t: &str| Some(t.to_string());
+        assert_eq!(json_as("Int64", Some(&DataType::Int64)), named("BIGINT"), "1.9 is rounded, not cut");
+        assert_eq!(json_as("Decimal128(38, 0)", Some(&DataType::Float64)), named("DECIMAL(38, 0)"));
+        assert_eq!(json_as("Float64", Some(&DataType::Int64)), named("DOUBLE"));
+        assert_eq!(json_as("Utf8", Some(&DataType::Int64)), named("VARCHAR"), "a number's own text");
+        assert_eq!(json_as("Decimal128(9, 2)", Some(&DataType::Utf8)), named("DECIMAL(9, 2)"));
+        assert_eq!(json_as("Int64", Some(&DataType::Utf8)), None, "INSERT refuses '2.5'");
+        assert_eq!(json_as("Date32", Some(&DataType::Utf8)), None);
+        assert_eq!(json_as("Utf8", None), named("VARCHAR"));
+        assert_eq!(json_as("Date32", None), named("VARCHAR"));
+        assert_eq!(json_as("Boolean", None), named("BOOLEAN"));
+        assert_eq!(json_as("Int64[]", None), named("BIGINT[]"), "a list that first comes after the sample");
     }
 
     /// The reader's options as they were, and `read_csv`'s `types` as a struct after them when there are some.
@@ -1072,7 +1317,7 @@ mod tests {
 
     /// The line a cell starts on, as the bytes arrive in pieces of `size` bytes.
     fn cell_at(text: &[u8], size: usize, dialect: Dialect, column: usize, value: &str) -> Option<u64> {
-        let mut cells = Cells::new(dialect, column, value);
+        let mut cells = Cells::new(dialect, vec![column], value);
         text.chunks(size).find_map(|c| cells.push(c)).or_else(|| cells.finish())
     }
 

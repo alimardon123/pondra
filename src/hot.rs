@@ -7,12 +7,13 @@
 //! the columns back past its trim line, before it stops any query (`oom.rs`). Only for a file a second scan came back to:
 //! data read once — a backfill, a consumer reading the log through, a one-off report — passes through
 //! without costing the CPU that decoding it would. A table whose columns are held keeps each file it
-//! writes as written (`put`), so its new files and a merge's are read from memory at once. When full,
+//! writes as written (`Keeping`), so its new files and a merge's are read from memory at once. When full,
 //! the cache makes room only by dropping columns nobody read for a minute: a working set bigger than
 //! memory is read from Parquet as before, instead of being churned through the cache. The loads a scan
 //! starts wait for its query: the files the scan's plan reads carry a gate (`gated`), and the loads start
 //! when the last copy of those files goes, with the query's plan, so no query pays for the loads it
-//! starts, and a concurrent scan of the same file starts no second load (`busy`).
+//! starts, and a concurrent scan of the same file starts no second load (`busy`). A column of numbers takes the bytes each
+//! batch's values need, not its type's (`narrow`), so the same memory holds two to sixteen times the rows.
 //!
 //! A lake held in memory (`memory://`) is different: its files are in memory already, so it loads a file on its
 //! first read, not its second. Once the first query's loads have started and run, every file it holds
@@ -31,6 +32,8 @@
 //! for a filter on the time; a top-N reads the batches in its key's order, so its bound is tight
 //! after the first few, either way round.
 use crate::store::{DataFile, Lake, Lineage, TableMeta};
+use crate::kept_keys::{KeptKeys, Lookups};
+use crate::unread::{Cell, Unread};
 use datafusion::datasource::listing::{ListingTable, ListingTableConfig, ListingTableUrl};
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{new_null_array, Array, ArrayData, ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, TimestampMicrosecondArray};
@@ -70,6 +73,7 @@ struct State {
     rows: BTreeMap<String, Arc<Vec<usize>>>, // file -> rows per batch (the same for all its columns)
     used: usize,
     loading: usize,                  // what the decode running now holds, about: its footer's estimate (`load`)
+    writing: usize,                  // what the files being written keep for here, all of them together (`Keeping`)
     busy: HashSet<String>,           // files being loaded
     once: std::collections::VecDeque<String>, // files a scan read once, oldest first (the next read loads them)
     read_once: HashSet<String>,      // the same, to look one up: a plan of 100,000 cold files looks each up (`twice`)
@@ -77,24 +81,53 @@ struct State {
 }
 
 struct Col {
-    arrays: Arc<Vec<ArrayRef>>,
-    ranges: Option<crate::scan::Bounds>,
-    bytes: usize,
-    sizes: Arc<Sizes>,
+    column: Arc<Column>,
     read: Instant,
+}
+
+/// A file's column as it is held: an array a batch, narrow where its numbers allow (`narrow`), which a scan reads as the
+/// column's type (`batch`).
+struct Column {
+    of: DataType,
+    arrays: Vec<ArrayRef>,
+    from: Vec<crate::narrow::Base>, // (what each batch's values are from)
+    ranges: Option<crate::scan::Bounds>,
+    sizes: Sizes,
+}
+
+impl Column {
+    /// The column of type `of` whose batches are `arrays`, all of that type.
+    fn new(of: &DataType, arrays: Vec<ArrayRef>) -> Column {
+        let ranges = crate::scan::bounds(&arrays);
+        let (arrays, from) = crate::narrow::narrow(arrays, ranges.as_ref());
+        let arrays = whole(arrays);
+        let sizes = Sizes::of(&arrays, of);
+        Column { of: of.clone(), arrays, from, ranges, sizes }
+    }
+
+    /// Its `i`-th batch, as it is held.
+    fn cell(&self, i: usize) -> Cell { Cell { array: self.arrays[i].clone(), of: self.of.clone(), from: self.from[i] } }
+
+    /// Whether a batch of it is held narrow.
+    fn narrow(&self) -> bool { self.from.iter().any(|b| !matches!(b, crate::narrow::Base::Itself)) }
+
+    fn bytes(&self) -> usize { self.sizes.total() }
 }
 
 /// A held column's memory by batch, worked out once as it is held, so a statement's statistics (`statistics_of`) count
 /// it without building each array's data again: its buffers, each once (`whole` keeps the one its batches share once: the
-/// page of their strings), which of them each batch holds, and each batch's nulls.
+/// page of their strings), which of them each batch holds, what each batch held narrow takes more as a query reads it,
+/// and each batch's nulls.
 struct Sizes {
     bytes: Vec<usize>,    // each buffer's, by where its allocation starts
     holds: Vec<Vec<u32>>, // each batch's buffers, as indexes into `bytes`
+    more: Vec<usize>,     // each batch's bytes once wide, past those held
     nulls: Vec<usize>,    // each batch's nulls
 }
 
 impl Sizes {
-    fn of(arrays: &[ArrayRef]) -> Sizes {
+    fn of(arrays: &[ArrayRef], column: &DataType) -> Sizes {
+        let width = |t: &DataType| t.primitive_width().unwrap_or(0);
         let (mut at, mut bytes) = (HashMap::new(), vec![]);
         let holds = arrays
             .iter()
@@ -112,8 +145,9 @@ impl Sizes {
                 holds
             })
             .collect();
+        let more = arrays.iter().map(|a| a.len() * (width(column) - width(a.data_type()))).collect();
         let nulls = arrays.iter().map(|a| a.logical_nulls().map_or(0, |n| n.null_count())).collect();
-        Sizes { bytes, holds, nulls }
+        Sizes { bytes, holds, more, nulls }
     }
 
     fn total(&self) -> usize { self.bytes.iter().sum() }
@@ -128,13 +162,12 @@ fn buffers(d: &ArrayData, f: &mut dyn FnMut(&datafusion::arrow::buffer::Buffer))
     d.child_data().iter().for_each(|c| buffers(c, f));
 }
 
-/// A file's hot columns as one scan takes them: each column's arrays (a batch each), each batch's rows, and the
+/// A file's hot columns as one scan takes them: each column's batches, each batch's rows, and the
 /// ranges of the columns that have them. A batch is put together only when the scan reads it (`HotSource::open`),
 /// so planning costs a few steps a file, not a step a batch.
 #[derive(Clone)]
 struct Held {
-    columns: Vec<Arc<Vec<ArrayRef>>>,
-    sizes: Vec<Arc<Sizes>>, // (each column's)
+    columns: Vec<Arc<Column>>,
     rows: Arc<Vec<usize>>,
     ranges: Arc<HashMap<String, crate::scan::Bounds>>,
 }
@@ -145,15 +178,11 @@ impl Held {
     fn rows_only(rows: u64) -> Held {
         let rows = rows as usize;
         let batches: Vec<usize> = (0..rows).step_by(BATCH).map(|at| BATCH.min(rows - at)).collect();
-        Held { columns: vec![], sizes: vec![], rows: Arc::new(batches), ranges: Default::default() }
+        Held { columns: vec![], rows: Arc::new(batches), ranges: Default::default() }
     }
 
-    /// The i-th batch of the columns `projection` names (indexes into `columns`), under `projected`, the source's
-    /// projected schema, so every batch shares one schema `Arc`. Built with the batch's row count, so a batch of no columns keeps its rows.
-    fn batch(&self, projected: &SchemaRef, projection: &[usize], i: usize) -> datafusion::error::Result<RecordBatch> {
-        let columns = projection.iter().map(|&c| self.columns[c][i].clone()).collect();
-        Ok(RecordBatch::try_new_with_options(projected.clone(), columns, &RecordBatchOptions::new().with_row_count(Some(self.rows[i])))?)
-    }
+    /// The i-th batch of the columns `projection` names (indexes into `columns`), as they are held.
+    fn batch(&self, projection: &[usize], i: usize) -> Unread { Unread { cells: projection.iter().map(|&c| self.columns[c].cell(i)).collect(), rows: self.rows[i] } }
 }
 
 /// The decoded columns give memory back first when the node needs it (`Lake::caches`): a column is decoded again when it is read.
@@ -205,10 +234,10 @@ impl Hot {
 
     pub fn on(&self) -> bool { self.max > 0 }
 
-    /// Bytes held (with the estimate of a decode running now), the most it may hold, and files being loaded (or waiting to be).
+    /// Bytes held (with the estimate of a decode running now, and what the files being written keep), the most it may hold, and files being loaded (or waiting to be).
     pub fn usage(&self) -> (usize, usize, usize) {
         let s = self.state.lock().unwrap();
-        (s.used + s.loading, self.max, s.busy.len())
+        (s.used + s.loading + s.writing, self.max, s.busy.len())
     }
 
     /// Drop the least recently read columns until `bytes` are freed, and say how many were (the one
@@ -230,11 +259,11 @@ impl Hot {
             }
             // (letting go of a column a running scan holds frees nothing, and a grow admitted on its bytes passed the line
             // while the next read decoded it again: it stays, and isn't counted; 11-07 audit M3)
-            if s.cols.get(&k).is_some_and(|c| held_elsewhere(&c.arrays)) {
+            if s.cols.get(&k).is_some_and(|c| held_elsewhere(&c.column)) {
                 continue;
             }
             if let Some(c) = s.cols.remove(&k) {
-                (freed, s.used) = (freed + c.bytes, s.used.saturating_sub(c.bytes));
+                (freed, s.used) = (freed + c.column.bytes(), s.used.saturating_sub(c.column.bytes()));
                 if !s.cols.keys().any(|(file, _)| *file == k.0) {
                     s.rows.remove(&k.0);
                 }
@@ -268,7 +297,7 @@ impl Hot {
         let mut freed = 0;
         s.cols.retain(|(k, _), c| {
             let keep = !gone.contains(base(k));
-            freed += if keep { 0 } else { c.bytes };
+            freed += if keep { 0 } else { c.column.bytes() };
             keep
         });
         s.rows.retain(|k, _| !gone.contains(base(k)));
@@ -282,20 +311,19 @@ impl Hot {
         let mut s = self.state.lock().unwrap();
         let rows = s.rows.get(file)?.clone();
         let now = Instant::now();
-        let (mut columns, mut sizes, mut ranges) = (vec![], vec![], HashMap::new());
+        let (mut columns, mut ranges) = (vec![], HashMap::new());
         for f in schema.fields() {
             let c = s.cols.get_mut(&(file.to_string(), f.name().clone()))?;
-            if c.arrays.iter().any(|a| a.data_type() != f.data_type() || (!f.is_nullable() && a.null_count() > 0)) {
+            if c.column.of != *f.data_type() || (!f.is_nullable() && c.column.arrays.iter().any(|a| a.null_count() > 0)) {
                 return None;
             }
             c.read = now;
-            columns.push(c.arrays.clone());
-            sizes.push(c.sizes.clone());
-            if let Some(r) = &c.ranges {
+            columns.push(c.column.clone());
+            if let Some(r) = &c.column.ranges {
                 ranges.insert(f.name().clone(), r.clone());
             }
         }
-        Some(Held { columns, sizes, rows, ranges: Arc::new(ranges) })
+        Some(Held { columns, rows, ranges: Arc::new(ranges) })
     }
 
     /// Decode `file`'s columns among `fields` that aren't here yet, in the background, if they
@@ -352,7 +380,7 @@ impl Hot {
             let room = hot.room_for(&lake);
             let mut s = hot.state.lock().unwrap();
             s.busy.remove(&key);
-            let (rows, arrays, ranges) = match decoded {
+            let (rows, columns) = match decoded {
                 Ok(Ok(decoded)) => decoded,
                 Ok(Err(estimate)) => return s.needs(key.clone(), estimate), // (its footer says it can't fit: not decoded)
                 Err(_) => return,
@@ -360,19 +388,13 @@ impl Hot {
             if s.rows.get(&key).is_some_and(|r| **r != rows) {
                 return; // (batches cut differently: can't be combined)
             }
-            let sizes: Vec<Sizes> = arrays.iter().map(|a| Sizes::of(a)).collect();
-            let bytes: usize = sizes.iter().map(Sizes::total).sum();
+            let bytes: usize = columns.iter().map(Column::bytes).sum();
             if !s.room(bytes, room) {
                 s.needs(key.clone(), bytes); // (the next scan waits for this much room before it decodes the file again)
                 return;
             }
             s.need.remove(&key);
-            s.rows.insert(key.clone(), Arc::new(rows));
-            for (((f, arrays), ranges), sizes) in fields.iter().zip(arrays).zip(ranges).zip(sizes) {
-                let bytes = sizes.total();
-                s.used += bytes;
-                s.cols.insert((key.clone(), f.name().clone()), Col { arrays: Arc::new(arrays), ranges, bytes, sizes: Arc::new(sizes), read: Instant::now() });
-            }
+            s.hold(&key, &fields, rows, columns);
             drop(s);
             if let Some(line) = &line {
                 line.cache_grew(bytes); // (the columns are the cache's now, until the watch's next look counts them)
@@ -411,10 +433,29 @@ impl Hot {
         }
     }
 
+    /// What a new file of the table whose files are under `folder` keeps of its rows, like `schema`'s, as it is written
+    /// (`tier::Encoding`): the columns the table is held with (`columns`). None when it is held with none, or the rows lack
+    /// one of them: `load` reads the file later.
+    pub fn keeping(self: &Arc<Self>, lake: &Lake, folder: &str, schema: &Schema) -> Option<Keeping> {
+        let columns: Vec<(usize, FieldRef)> = self.columns(folder, schema).into_iter().map(|f| Some((schema.index_of(f.name()).ok()?, f))).collect::<Option<_>>()?;
+        let arrays = vec![vec![]; columns.len()];
+        let line = lake.ledger().filter(|_| !self.own).cloned();
+        (!columns.is_empty()).then(|| Keeping { hot: self.clone(), line, room: self.room_for(lake), columns, arrays, bytes: 0 })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has(&self, path: &str) -> bool { held(&self.state.lock().unwrap().rows, path) }
+
+    /// `column` of the file at `path`, held as a read would leave it.
+    #[cfg(test)]
+    pub(crate) fn held(&self, path: &str, column: &str, arrays: Vec<ArrayRef>) {
+        let field = Arc::new(Field::new(column, arrays[0].data_type().clone(), true));
+        assert!(self.put(path, &[field], vec![arrays], self.max) > 0);
+    }
+
     /// The columns of `schema` (by name) that the table's files under `folder` are held with here,
-    /// each with the type it is held as: what a new file of the table keeps (`tier::Encoding`).
-    /// Empty when hot is off or none of the table is held.
-    pub fn columns(&self, folder: &str, schema: &Schema) -> Vec<FieldRef> {
+    /// each with the type it is held as. Empty when hot is off or none of the table is held.
+    fn columns(&self, folder: &str, schema: &Schema) -> Vec<FieldRef> {
         if !self.on() {
             return vec![];
         }
@@ -425,51 +466,115 @@ impl Hot {
             .fields()
             .iter()
             .filter_map(|f| {
-                let held = files.iter().find_map(|file| s.cols.get(&(file.to_string(), f.name().clone()))?.arrays.first().map(|a| a.data_type().clone()))?;
+                let held = files.iter().find_map(|file| s.cols.get(&(file.to_string(), f.name().clone())).map(|c| c.column.of.clone()))?;
                 Some(Arc::new(Field::new(f.name(), held, true)))
             })
             .collect()
     }
 
-    /// Holds the columns a write kept of the file it wrote at `path`: `columns`' fields, each with its
-    /// arrays in the order written. They are held as `decode` would hold them, so a scan reads the
-    /// file from here at once, and a merge's file takes the replaced files' place (`forget`), rather
-    /// than each new file being read cold twice first.
-    pub fn put(&self, path: &str, fields: &[FieldRef], columns: Vec<Vec<ArrayRef>>, room: usize) {
-        if !self.on() || fields.is_empty() {
-            return;
-        }
-        // The Parquet reader cuts a file into batches of `BATCH` rows, whatever its writes were cut at:
-        // a later `load` of more of its columns must find the same batches, or it gives up.
-        let Some(cut) = columns.iter().map(|arrays| cut_batches(arrays)).collect::<Option<Vec<_>>>() else { return };
-        let lens = |c: &[ArrayRef]| c.iter().map(|a| a.len()).collect::<Vec<usize>>();
-        let rows = lens(&cut[0]);
-        if cut.iter().any(|c| lens(c) != rows) {
-            return;
-        }
-        let held: Vec<(Vec<ArrayRef>, Option<crate::scan::Bounds>, Sizes)> = cut
-            .into_iter()
-            .map(|c| {
-                let ranges = crate::scan::bounds(&c);
-                let arrays = whole(c);
-                let sizes = Sizes::of(&arrays);
-                (arrays, ranges, sizes)
-            })
-            .collect();
-        let total: usize = held.iter().map(|h| h.2.total()).sum();
+    /// Holds the columns a write kept of the file at `path`, as `decode` would have them (`made`): how many bytes, or none.
+    #[cfg(test)]
+    fn put(&self, path: &str, fields: &[FieldRef], columns: Vec<Vec<ArrayRef>>, room: usize) -> usize { made(fields, columns).map_or(0, |(rows, columns)| self.take(path, fields, rows, columns, room)) }
+
+    /// Holds a new file's columns, when there is `room` for them: how many bytes they take, or none.
+    fn take(&self, path: &str, fields: &[FieldRef], rows: Vec<usize>, columns: Vec<Column>, room: usize) -> usize {
+        let total = columns.iter().map(Column::bytes).sum();
         let mut s = self.state.lock().unwrap();
         if s.rows.contains_key(path) || !s.room(total, room) {
-            return;
+            return 0;
         }
-        s.rows.insert(path.to_string(), Arc::new(rows));
-        for (f, (arrays, ranges, sizes)) in fields.iter().zip(held) {
-            let bytes = sizes.total();
-            s.used += bytes;
-            s.cols.insert((path.to_string(), f.name().clone()), Col { arrays: Arc::new(arrays), ranges, bytes, sizes: Arc::new(sizes), read: Instant::now() });
-        }
+        s.hold(path, fields, rows, columns);
         drop(s);
         crate::oom::wake(); // (the columns are in: the watch may need to give some back)
+        total
     }
+}
+
+/// The columns a write kept of a file, `fields`' arrays in the order written, as `decode` would have them, and each batch's
+/// rows. None when they can't be cut so.
+fn made(fields: &[FieldRef], columns: Vec<Vec<ArrayRef>>) -> Option<(Vec<usize>, Vec<Column>)> {
+    // The Parquet reader cuts a file into batches of `BATCH` rows, whatever its writes were cut at:
+    // a later `load` of more of its columns must find the same batches, or it gives up.
+    // (a column at a time, each one's copies let go of before the next's are made)
+    let (mut held, mut rows) = (Vec::with_capacity(columns.len()), None::<Vec<usize>>);
+    for (f, arrays) in fields.iter().zip(columns) {
+        let cut = cut_batches(&arrays)?;
+        drop(arrays);
+        let lens: Vec<usize> = cut.iter().map(|a| a.len()).collect();
+        if *rows.get_or_insert_with(|| lens.clone()) != lens {
+            return None;
+        }
+        held.push(Column::new(f.data_type(), cut));
+    }
+    Some((rows?, held))
+}
+
+/// The hot columns a write keeps of the file it is writing, as the table holds them (`Hot::keeping`), which the cache
+/// holds once the file is put (`put`), so its first reader finds it in memory. What it keeps counts as the cache's from
+/// the batch it came with, on the line too, as a running decode's estimate does (`State::loading`): it takes no more than
+/// the cache has room for, nor the files being written more than a `SHARE` of its budget together. A file past either
+/// keeps none, and is loaded for its later reads as any other.
+pub struct Keeping {
+    hot: Arc<Hot>,
+    line: Option<Arc<crate::ledger::Ledger>>,
+    room: usize,                    // the cache's as the file was opened (`Hot::room_for`)
+    columns: Vec<(usize, FieldRef)>, // each one's place in the rows written, and the type it is held as
+    arrays: Vec<Vec<ArrayRef>>,
+    bytes: usize,
+}
+
+impl Keeping {
+    /// The part of the cache's budget the files being written keep at most, together: a query's grow can't take these
+    /// bytes back, as it does a held column's. (Counted a file, 64 MB each, a big batch's file kept none: at TPC-H's
+    /// scale 10, four columns of the 6 million rows a batch brings are 190 MB, and each of the next reads decoded them.)
+    const SHARE: usize = 4;
+
+    /// Keeps `b`'s hot columns. False when it keeps no more of the file, nor what it kept: no room, or a type that
+    /// doesn't cast.
+    pub fn keep(&mut self, b: &RecordBatch) -> bool {
+        let cast = |(i, f): &(usize, FieldRef)| datafusion::arrow::compute::cast(b.column(*i), f.data_type()).ok();
+        let Some(columns) = self.columns.iter().map(cast).collect::<Option<Vec<ArrayRef>>>() else { return false };
+        // (its rows' own bytes: a batch is often a slice of a bigger one, whose whole buffers each slice would count again)
+        let bytes = columns.iter().map(crate::answer::values_size).sum();
+        {
+            let mut s = self.hot.state.lock().unwrap();
+            if s.writing + bytes > self.hot.max / Self::SHARE || !s.room(bytes, self.room) {
+                return false;
+            }
+            s.writing += bytes;
+        }
+        self.bytes += bytes;
+        if let Some(line) = &self.line {
+            line.cache_grew(bytes);
+        }
+        self.arrays.iter_mut().zip(columns).for_each(|(kept, c)| kept.push(c));
+        true
+    }
+
+    /// The file is at `path`: the cache holds what was kept of it, when it fits in `room` (`Hot::room_for`, read while
+    /// what it keeps is still counted). So a scan reads the file from here at once, and a merge's file takes the replaced
+    /// files' place (`forget`), rather than each new file being read cold twice first.
+    pub fn put(mut self, path: &str, room: usize) {
+        let fields: Vec<FieldRef> = self.columns.iter().map(|(_, f)| f.clone()).collect();
+        let made = made(&fields, std::mem::take(&mut self.arrays)); // (what was kept is counted still while the columns are made)
+        self.let_go();
+        let held = made.map_or(0, |(rows, columns)| self.hot.take(path, &fields, rows, columns, room));
+        if let Some(line) = &self.line {
+            line.cache_grew(held); // (the columns are the cache's now, until the watch's next look counts them)
+        }
+    }
+
+    fn let_go(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        self.hot.state.lock().unwrap().writing -= bytes;
+        if let Some(line) = &self.line {
+            line.cache_shrank(bytes);
+        }
+    }
+}
+
+impl Drop for Keeping {
+    fn drop(&mut self) { self.let_go() }
 }
 
 /// A column's arrays as batches of `BATCH` rows, the last one shorter: slices of one concatenated array.
@@ -519,9 +624,18 @@ impl State {
         false
     }
 
+    /// The file under `key` is held: `rows` a batch, and `columns`, `fields`' in turn.
+    fn hold(&mut self, key: &str, fields: &[FieldRef], rows: Vec<usize>, columns: Vec<Column>) {
+        self.rows.insert(key.to_string(), Arc::new(rows));
+        for (f, column) in fields.iter().zip(columns) {
+            self.used += column.bytes();
+            self.cols.insert((key.to_string(), f.name().clone()), Col { column: Arc::new(column), read: Instant::now() });
+        }
+    }
+
     /// Is there room for `bytes` more, after dropping columns unread for a minute (oldest first)?
     fn room(&mut self, bytes: usize, max: usize) -> bool {
-        let max = max.saturating_sub(self.loading); // (a decode running holds its estimate: `load`)
+        let max = max.saturating_sub(self.loading + self.writing); // (a decode running holds its estimate, `load`; a file being written what it keeps, `Keeping`)
         if self.used + bytes <= max {
             return true;
         }
@@ -532,7 +646,7 @@ impl State {
                 break;
             }
             let c = self.cols.remove(&k).expect("listed");
-            self.used -= c.bytes;
+            self.used -= c.column.bytes();
             if !self.cols.keys().any(|(file, _)| *file == k.0) {
                 self.rows.remove(&k.0);
             }
@@ -543,7 +657,7 @@ impl State {
 
 /// Whether a column's arrays are held outside the cache too: by a scan's `Held`, or a batch of them by a query. The
 /// cache letting go of them frees nothing then.
-fn held_elsewhere(arrays: &Arc<Vec<ArrayRef>>) -> bool { Arc::strong_count(arrays) > 1 || arrays.iter().any(|a| Arc::strong_count(a) > 1) }
+fn held_elsewhere(column: &Arc<Column>) -> bool { Arc::strong_count(column) > 1 || column.arrays.iter().any(|a| Arc::strong_count(a) > 1) }
 
 /// A file's name here: its path, and for a file read without its deleted rows, which deletes it
 /// has (more rows deleted since: another entry, decoded again).
@@ -631,7 +745,7 @@ fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes:
         }
         Ok(out)
     };
-    let (mut out, mut ranged, mut rows) = (vec![vec![]; fields.len()], vec![None; fields.len()], None::<Vec<usize>>);
+    let (mut out, mut rows) = ((0..fields.len()).map(|_| None).collect::<Vec<Option<Column>>>(), None::<Vec<usize>>);
     for (i, f) in fields.iter().enumerate() {
         let Some(root) = roots[i] else { continue };
         let mut n = vec![];
@@ -639,8 +753,7 @@ fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes:
         if rows.get_or_insert_with(|| n.clone()) != &n {
             anyhow::bail!("{}: its columns read in batches of other sizes", f.name());
         }
-        ranged[i] = crate::scan::bounds(&a);
-        out[i] = whole(a);
+        out[i] = Some(Column::new(f.data_type(), a));
     }
     // The batches' rows (a file none of whose fields are read: from a read of no column), and the fields made, not read.
     let rows = match rows {
@@ -650,8 +763,7 @@ fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes:
     for (i, f) in fields.iter().enumerate().filter(|(i, _)| roots[*i].is_none()) {
         let mut batches = rows.iter().map(|&n| Ok(RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &RecordBatchOptions::new().with_row_count(Some(n)))?));
         let a = arrays(f, &mut batches, &mut vec![])?;
-        ranged[i] = crate::scan::bounds(&a);
-        out[i] = whole(a);
+        out[i] = Some(Column::new(f.data_type(), a));
     }
     let mut at = 0u64;
     let rows = rows
@@ -662,11 +774,11 @@ fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes:
             kept
         })
         .collect();
-    Ok(Ok((rows, out, ranged)))
+    Ok(Ok((rows, out.into_iter().flatten().collect())))
 }
 
-/// What `decode` gives: each batch's rows, each column's arrays (a batch each), and each column's ranges.
-type Decoded = (Vec<usize>, Vec<Vec<ArrayRef>>, Vec<Option<crate::scan::Bounds>>);
+/// What `decode` gives: each batch's rows, and each column.
+type Decoded = (Vec<usize>, Vec<Column>);
 
 /// A file's batches of one column copied into one allocation of their own (invariant 212), each buffer a piece of
 /// it that says its own size. Kept in the decoder's buffers, the columns sat among its short-lived
@@ -1065,6 +1177,8 @@ struct HotSource {
     /// The rows each partition gave as it ran, past the batches it skipped (`output_rows`, as a file's scan counts them):
     /// EXPLAIN ANALYZE shows them, and a view's run adds them up under PONDRA_TRACE_RERUN (`rerun::scans_read`).
     ran: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
+    /// The keys of joins above it that it looks its rows up by, which drops them (`kept_keys::KeysInScan`).
+    keys: Arc<Vec<Arc<KeptKeys>>>,
 }
 
 impl HotSource {
@@ -1087,7 +1201,37 @@ impl HotSource {
             shown: Default::default(),
             ordered: Default::default(),
             ran: Default::default(),
+            keys: Default::default(),
         }
+    }
+
+    /// The values the scan's `column` holds, the least and how many from it on; None where nothing tells, or for a type no key
+    /// is looked up by.
+    fn values(&self, column: usize) -> Option<(i64, usize)> {
+        use datafusion::arrow::{array::AsArray, compute, datatypes::Int64Type};
+        let field = self.schema.field(column);
+        if !crate::kept_keys::told(field.data_type()) {
+            return None;
+        }
+        let (mut least, mut most) = (i64::MAX, i64::MIN);
+        for f in self.files.iter() {
+            let ends = f.ranges.get(field.name())?;
+            let whole = |i: usize| compute::cast(&ends[i], &DataType::Int64).ok();
+            // (a file of NULLs alone, or of no rows, has none)
+            least = least.min(compute::min(whole(0)?.as_primitive::<Int64Type>()).unwrap_or(least));
+            most = most.max(compute::max(whole(1)?.as_primitive::<Int64Type>()).unwrap_or(most));
+        }
+        Some((least, usize::try_from(most.checked_sub(least)?).ok()?.checked_add(1)?))
+    }
+
+    /// The rows its partitions read.
+    fn rows(&self) -> usize { self.parts.iter().flatten().map(|&(file, batch)| self.files[file as usize].rows[batch as usize]).sum() }
+
+    /// The keys it looks its rows up by. (None with a fetch, which counts the rows it reads.)
+    fn lookups(&self) -> Lookups {
+        let read = self.projection_indices();
+        let keys = self.keys.iter().filter(|_| self.fetch.is_none());
+        Lookups(keys.filter_map(|k| Some((read.iter().position(|&c| c == k.column)?, k.clone()))).collect())
     }
 
     /// Whether a join filling `filter`, a dynamic filter pushed in, may rule batches out by their ranges: a column of
@@ -1098,6 +1242,45 @@ impl HotSource {
                 let mut ordered = self.ordered.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 *ordered.entry(c.name().to_string()).or_insert_with(|| in_order(&self.files, c.name()))
             })
+    }
+
+    /// A partition's batches as they are held, but those its filters rule out by their ranges.
+    fn unread(&self, partition: usize) -> impl Iterator<Item = Unread> + Send + use<> {
+        let list = self.parts[partition].clone();
+        let projection = self.projection_indices();
+        let files = self.files.clone();
+        // (a fetch counts the rows it reads, so none is skipped then)
+        let mut skip = match (&self.predicate, self.fetch) {
+            (Some(predicate), None) => {
+                let tracking = DynamicFilterTracking::classify(predicate);
+                // (a predicate with no dynamic filter is the same for every partition, so they share one pruning predicate)
+                let shared = (!tracking.contains_dynamic_filter()).then(|| self.pruning.clone());
+                Some(Skip {
+                    predicate: predicate.clone(),
+                    tracking,
+                    shared,
+                    schema: self.schema.clone(),
+                    files: files.clone(),
+                    list: list.clone(),
+                    keep: None,
+                    next: 0,
+                    gap: 1,
+                    stats: Default::default(),
+                    metrics: self.metrics.clone(),
+                })
+            }
+            _ => None,
+        };
+        let mut at = 0; // (the next batch of the list)
+        std::iter::from_fn(move || loop {
+            let i = at;
+            at += 1;
+            let &(file, batch) = list.get(i)?;
+            if skip.as_mut().is_some_and(|s| !s.keep(i)) {
+                continue;
+            }
+            return Some(files[file as usize].batch(&projection, batch as usize));
+        })
     }
 
     /// The scan's columns the source reads: its projection, or all of them.
@@ -1137,7 +1320,39 @@ pub(crate) fn identity(source: &dyn DataSource) -> Option<String> {
     let columns = s.projection_indices();
     let held: Vec<Vec<usize>> = s.files.iter().map(|f| columns.iter().filter_map(|&c| f.columns.get(c)).map(|c| Arc::as_ptr(c) as usize).collect()).collect();
     let predicate = s.predicate.as_ref().map(|p| p.to_string());
-    Some(format!("hot {held:?} {:?} {:?} {predicate:?}", s.parts, s.fetch))
+    let keys: Vec<usize> = s.keys.iter().map(|k| Arc::as_ptr(k) as usize).collect(); // (what they drop is their joins')
+    Some(format!("hot {held:?} {:?} {:?} {predicate:?} {keys:?}", s.parts, s.fetch))
+}
+
+/// `plan` as a scan of hot columns of which some are held narrow, and which reads all its rows.
+fn narrowed(plan: &Arc<dyn ExecutionPlan>) -> Option<&HotSource> {
+    let s = plan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<HotSource>()?;
+    let read = s.projection_indices();
+    (s.fetch.is_none() && s.files.iter().any(|f| read.iter().any(|&c| f.columns.get(c).is_some_and(|c| c.narrow())))).then_some(s)
+}
+
+/// Whether `plan` is one (`unread::Sifts`).
+pub(crate) fn narrow(plan: &Arc<dyn ExecutionPlan>) -> bool { narrowed(plan).is_some() }
+
+/// Its partition's batches as they are held, for a step that reads few of their rows, and the keys it is to look them up by.
+pub(crate) fn unread(plan: &Arc<dyn ExecutionPlan>, partition: usize) -> Option<(crate::unread::Batches, Lookups)> {
+    let s = narrowed(plan)?;
+    let output = datafusion::physical_plan::metrics::MetricBuilder::new(&s.ran).output_rows(partition);
+    Some((Box::new(s.unread(partition).inspect(move |b| output.add(b.rows))), s.lookups()))
+}
+
+/// `plan` as a hot scan that looks up the keys of `join` with its `column`; None for another step, or where it doesn't pay
+/// (`kept_keys`).
+pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &crate::kept_keys::Asks) -> Option<Arc<dyn ExecutionPlan>> {
+    let s = plan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<HotSource>().filter(|s| s.fetch.is_none())?;
+    let rows = s.rows();
+    if rows < crate::kept_keys::LONG {
+        return None;
+    }
+    let column = *s.projection_indices().get(column)?;
+    let (least, span) = s.values(column)?;
+    let keys = s.keys.iter().cloned().chain([join.keys(column, least, span, rows)?]).collect();
+    Some(DataSourceExec::from_data_source(HotSource { keys: Arc::new(keys), ..s.clone() }))
 }
 
 /// The filter pushed into a hot scan, as text (`Some(None)`: none); None for a source that isn't one (`chosen::scan`).
@@ -1163,10 +1378,11 @@ fn statistics_of(files: &[Held], list: impl Iterator<Item = (u32, u32)>, project
     }
     for (held, batches) in files.iter().zip(&listed).filter(|(_, b)| !b.is_empty()) {
         for (n, &c) in nulls.iter_mut().zip(projection) {
-            let sizes = &held.sizes[c];
+            let sizes = &held.columns[c].sizes;
             let mut counted = vec![false; sizes.bytes.len()];
             for &b in batches {
                 *n += sizes.nulls[b];
+                bytes += sizes.more[b];
                 for &i in &sizes.holds[b] {
                     if !std::mem::replace(&mut counted[i as usize], true) {
                         bytes += sizes.bytes[i as usize];
@@ -1187,45 +1403,30 @@ fn statistics_of(files: &[Held], list: impl Iterator<Item = (u32, u32)>, project
 
 impl DataSource for HotSource {
     fn open(&self, partition: usize, _context: Arc<datafusion::execution::TaskContext>) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
-        let list = self.parts[partition].clone();
-        let projection = self.projection_indices();
         let projected = self.projected_schema.clone();
-        let files = self.files.clone();
-        // (a fetch counts the rows it reads, so none is skipped then)
-        let mut skip = match (&self.predicate, self.fetch) {
-            (Some(predicate), None) => {
-                let tracking = DynamicFilterTracking::classify(predicate);
-                // (a predicate with no dynamic filter is the same for every partition, so they share one pruning predicate)
-                let shared = (!tracking.contains_dynamic_filter()).then(|| self.pruning.clone());
-                Some(Skip {
-                    predicate: predicate.clone(),
-                    tracking,
-                    shared,
-                    schema: self.schema.clone(),
-                    files: files.clone(),
-                    list: list.clone(),
-                    keep: None,
-                    next: 0,
-                    gap: 1,
-                    stats: Default::default(),
-                    metrics: self.metrics.clone(),
-                })
-            }
-            _ => None,
-        };
-        let (mut left, mut at) = (self.fetch, 0); // (the rows a fetch has left, and the next batch of the list)
         let output = datafusion::physical_plan::metrics::MetricBuilder::new(&self.ran).output_rows(partition);
-        let batches = std::iter::from_fn(move || loop {
+        let keys = self.lookups();
+        if !keys.0.is_empty() {
+            let mut sift = crate::unread::Sift::new(Box::new(self.unread(partition)), projected.clone(), BATCH, None);
+            let sifted = futures::stream::poll_fn(move |cx| {
+                let got = sift.poll(cx, &mut |b| {
+                    let kept = keys.cut(&b, crate::in_turn::Kept::All);
+                    b.kept(kept, None)
+                });
+                if let std::task::Poll::Ready(Some(Ok(b))) = &got {
+                    output.add(b.num_rows());
+                }
+                got
+            });
+            let stream = datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(projected, sifted);
+            return Ok(Box::pin(datafusion::physical_plan::coop::cooperative(stream)));
+        }
+        let mut left = self.fetch; // (the rows a fetch has left)
+        let batches = self.unread(partition).map_while(move |b| {
             if left == Some(0) {
                 return None;
             }
-            let i = at;
-            at += 1;
-            let &(file, batch) = list.get(i)?;
-            if skip.as_mut().is_some_and(|s| !s.keep(i)) {
-                continue;
-            }
-            let batch = match files[file as usize].batch(&projected, &projection, batch as usize) {
+            let batch = match b.whole(&projected) {
                 Ok(batch) => batch,
                 Err(e) => return Some(Err(e)),
             };
@@ -1236,7 +1437,7 @@ impl DataSource for HotSource {
             };
             left = left.map(|n| n.saturating_sub(rows));
             output.add(batch.num_rows());
-            return Some(Ok(batch));
+            Some(Ok(batch))
         });
         let stream = datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(self.projected_schema.clone(), futures::stream::iter(batches));
         Ok(Box::pin(datafusion::physical_plan::coop::cooperative(stream)))
@@ -1256,7 +1457,7 @@ impl DataSource for HotSource {
                     .parts
                     .iter()
                     .flatten()
-                    .map(|&(file, batch)| self.files[file as usize].columns.iter().map(|c| c[batch as usize].get_array_memory_size()).sum::<usize>())
+                    .map(|&(file, batch)| self.files[file as usize].columns.iter().map(|c| c.arrays[batch as usize].get_array_memory_size()).sum::<usize>())
                     .sum();
                 writeln!(f, "format=memory")?;
                 writeln!(f, "rows={batches}")?;
@@ -1369,8 +1570,8 @@ pub struct TopFirst;
 
 impl datafusion::physical_optimizer::PhysicalOptimizerRule for TopFirst {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-        plan.transform_down(|p| {
+        use datafusion::common::tree_node::{Transformed, TransformedResult};
+        crate::optimize::execs_down(plan, &mut |p| {
             let Some(sort) = p.downcast_ref::<datafusion::physical_plan::sorts::sort::SortExec>().filter(|s| s.fetch().is_some()) else { return Ok(Transformed::no(p)) };
             Ok(match top_first(sort.input(), sort.expr())? {
                 Some(input) => Transformed::yes(replace_children_if_necessary(p.clone(), vec![input])?),
@@ -1502,13 +1703,39 @@ impl PruningStatistics for Skip {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use datafusion::arrow::array::{AsArray, StringViewArray};
     use datafusion::arrow::datatypes::Int64Type;
 
+    /// A scan of hot columns as a table.
+    #[derive(Debug)]
+    struct Table(HotSource);
+
+    #[async_trait::async_trait]
+    impl TableProvider for Table {
+        fn schema(&self) -> SchemaRef { self.0.schema.clone() }
+        fn table_type(&self) -> TableType { TableType::Base }
+        async fn scan(&self, _: &dyn Session, projection: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            let projected_schema = project_schema(&self.0.schema, projection)?;
+            Ok(DataSourceExec::from_data_source(HotSource { projection: projection.cloned(), projected_schema, stats: stats_for(self.0.parts.len()), ran: Default::default(), ..self.0.clone() }))
+        }
+    }
+
+    /// `batches` as a table held in memory, read in two partitions.
+    pub(crate) fn table(batches: &[RecordBatch]) -> Arc<dyn TableProvider> {
+        let schema = batches[0].schema();
+        let columns: Vec<Arc<Column>> = (0..schema.fields().len()).map(|c| Arc::new(Column::new(schema.field(c).data_type(), batches.iter().map(|b| b.column(c).clone()).collect()))).collect();
+        let ranges = schema.fields().iter().zip(&columns).filter_map(|(f, c)| Some((f.name().clone(), c.ranges.clone()?))).collect();
+        let held = Held { columns, rows: Arc::new(batches.iter().map(|b| b.num_rows()).collect()), ranges: Arc::new(ranges) };
+        Arc::new(Table(HotSource::new(schema, vec![held], 2, Default::default(), Default::default())))
+    }
+
     /// Memory held by a column's arrays: each buffer once (string views of one page share its buffer).
-    fn size(arrays: &[ArrayRef]) -> usize { Sizes::of(arrays).total() }
+    fn size(arrays: &[ArrayRef]) -> usize { Sizes::of(arrays, arrays[0].data_type()).total() }
+
+    /// A held column's batches, as a scan reads them.
+    fn read(c: &Column) -> Vec<ArrayRef> { (0..c.arrays.len()).map(|i| c.cell(i).read(None).unwrap()).collect() }
 
     /// A file a scan read once is loaded the next time it is read; past `NEED` files read once since, it is forgotten (read
     /// once again). Each look is one lookup: a plan of 100,000 cold files took 14 s when each scanned the list.
@@ -1626,7 +1853,7 @@ mod tests {
 
         let schema = Arc::new(Schema::new(fields.iter().map(|f| f.as_ref().clone()).collect::<Vec<Field>>()));
         let held = hot.get("data/t/x.parquet", &schema).expect("held");
-        let batches: Vec<RecordBatch> = (0..held.rows.len()).map(|i| held.batch(&schema, &[0, 1], i)).collect::<datafusion::error::Result<_>>().unwrap();
+        let batches: Vec<RecordBatch> = (0..held.rows.len()).map(|i| held.batch(&[0, 1], i).whole(&schema)).collect::<datafusion::error::Result<_>>().unwrap();
         assert_eq!(batches.iter().map(|b| b.num_rows()).collect::<Vec<_>>(), [8192, 8192, 8192, 427]);
         let values: Vec<i64> = batches.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
         assert_eq!(values, (0..25_003).collect::<Vec<i64>>());
@@ -1641,29 +1868,55 @@ mod tests {
         assert!(hot.columns("t2", &schema).is_empty());
     }
 
+    /// What the files being written keep counts as the cache's while they are written, a slice of a batch by its own rows:
+    /// no more than a quarter of its budget together, and nothing once a file is put or dropped.
+    #[test]
+    fn the_files_being_written_keep_a_share_of_the_cache() {
+        let hot = Arc::new(Hot { max: 64 << 20, own: true, memory: false, state: Default::default(), slot: tokio::sync::Semaphore::new(1) });
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true)]));
+        let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..1 << 20)) as ArrayRef]).unwrap(); // (8 MB)
+        let file = || Keeping { hot: hot.clone(), line: None, room: 64 << 20, columns: vec![(0, Arc::new(schema.field(0).clone()))], arrays: vec![vec![]], bytes: 0 };
+        let written = |k: &mut Keeping| (0..rows.num_rows()).step_by(BATCH).all(|at| k.keep(&rows.slice(at, BATCH)));
+        let (mut a, mut b, mut c) = (file(), file(), file());
+        assert!(written(&mut a) && written(&mut b));
+        assert_eq!(hot.usage().0, 16 << 20, "both files' rows, each once");
+        assert!(!c.keep(&rows.slice(0, 1)), "a quarter of the budget is kept already");
+        a.put("data/t/a.parquet", 64 << 20);
+        assert_eq!(hot.get("data/t/a.parquet", &schema).expect("held").rows.iter().sum::<usize>(), rows.num_rows());
+        assert!(c.keep(&rows.slice(0, 1)), "its share is the next file's");
+        drop((b, c));
+        let s = hot.state.lock().unwrap();
+        assert!(s.writing == 0 && s.used >= 2 << 20 && s.used < 3 << 20, "the held file alone, two bytes a number: {} and {}", s.writing, s.used);
+    }
+
     /// A column a running scan holds isn't freed by the cache letting go of it, so a take-back leaves it and doesn't count
     /// it (11-07 audit M3: a query's grow was admitted on the bytes of its own table's columns). The other file's column
-    /// goes; a batch of the held one that a query still has holds it too; then it goes.
+    /// goes; a batch of the held one that a query still has holds it too, unless it is held narrow: that one is the query's
+    /// own; then it goes.
     #[test]
     fn a_take_back_leaves_the_columns_a_query_holds() {
-        let hot = Hot { max: 1 << 30, own: false, memory: false, state: Default::default(), slot: tokio::sync::Semaphore::new(1) };
-        let fields: Vec<FieldRef> = vec![Arc::new(Field::new("i", DataType::Int64, true))];
-        for (file, from) in [("data/t/a.parquet", 0i64), ("data/t/b.parquet", 10_000)] {
-            hot.put(file, &fields, vec![vec![Arc::new(Int64Array::from_iter_values(from..from + 10_000)) as ArrayRef]], 1 << 30);
+        let column = |t: DataType, from: i64| datafusion::arrow::compute::cast(&(Arc::new(Int64Array::from_iter_values(from..from + 10_000)) as ArrayRef), &t).unwrap();
+        for (t, narrow) in [(DataType::Float32, false), (DataType::Int64, true)] {
+            let hot = Hot { max: 1 << 30, own: false, memory: false, state: Default::default(), slot: tokio::sync::Semaphore::new(1) };
+            let fields: Vec<FieldRef> = vec![Arc::new(Field::new("i", t.clone(), true))];
+            for (file, from) in [("data/t/a.parquet", 0i64), ("data/t/b.parquet", 10_000)] {
+                hot.put(file, &fields, vec![vec![column(t.clone(), from)]], 1 << 30);
+            }
+            let schema = Arc::new(Schema::new(vec![fields[0].as_ref().clone()]));
+            let each = hot.usage().0 / 2;
+            assert!(each > 0 && narrow == (each < 40_000), "{t}: two bytes a number held narrow, four a float: {each}");
+            let held = hot.get("data/t/a.parquet", &schema).expect("held"); // (a scan of a, running)
+            assert_eq!(hot.trim(usize::MAX), each, "{t}: b's column alone");
+            assert_eq!(hot.usage().0, each);
+            assert!(hot.get("data/t/a.parquet", &schema).is_some(), "{t}: a's stays");
+            let batch = held.batch(&[0], 1).whole(&schema).unwrap();
+            drop(held);
+            assert_eq!(hot.trim(usize::MAX), if narrow { each } else { 0 }, "{t}: a batch of it a query still has");
+            assert_eq!(batch.column(0), &column(t, 0).slice(8_192, 1_808));
+            drop(batch);
+            assert_eq!(hot.trim(usize::MAX), if narrow { 0 } else { each }, "then a's goes too");
+            assert_eq!(hot.usage().0, 0);
         }
-        let schema = Arc::new(Schema::new(vec![fields[0].as_ref().clone()]));
-        let each = hot.usage().0 / 2;
-        assert!(each > 0);
-        let held = hot.get("data/t/a.parquet", &schema).expect("held"); // (a scan of a, running)
-        assert_eq!(hot.trim(usize::MAX), each, "b's column alone");
-        assert_eq!(hot.usage().0, each);
-        assert!(hot.get("data/t/a.parquet", &schema).is_some(), "a's stays");
-        let batch = held.batch(&schema, &[0], 1).unwrap();
-        drop(held);
-        assert_eq!(hot.trim(usize::MAX), 0, "a batch of it a query still has");
-        drop(batch);
-        assert_eq!(hot.trim(usize::MAX), each, "then a's goes too");
-        assert_eq!(hot.usage().0, 0);
     }
 
     /// A file's footer tells about what its columns decode to before any page is: no less than they hold once decoded,
@@ -1714,7 +1967,8 @@ mod tests {
         let lineage = Some(Lineage { first: 100, version: 7, ms: 5 });
         let gone = [0u64, 5, 8_191, 8_192, 19_999];
 
-        let (rows, out, ranges) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &gone, &fields, lineage, |_| true, None).unwrap().unwrap();
+        let (rows, columns) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &gone, &fields, lineage, |_| true, None).unwrap().unwrap();
+        let out: Vec<Vec<ArrayRef>> = columns.iter().map(read).collect();
         let kept: Vec<i64> = (0..n).filter(|i| !gone.contains(&(*i as u64))).collect();
         assert_eq!(rows.iter().sum::<usize>(), kept.len());
         for (f, arrays) in fields.iter().zip(&out) {
@@ -1727,7 +1981,7 @@ mod tests {
         assert!(out[2].iter().all(|a| a.null_count() == a.len() && a.data_type() == &DataType::Int32), "a column the file lacks is null");
         assert_eq!(values(3), kept.iter().map(|i| 100 + i).collect::<Vec<_>>(), "row ids from the lineage");
         assert!(values(4).iter().all(|&v| v == 7));
-        assert!(ranges[0].is_some());
+        assert!(columns[0].ranges.is_some());
 
         let guess = crate::file_formats::Columns::open(&crate::file_formats::parquet::PARQUET, body.clone()).unwrap().estimate(&[0, 1]);
         match read_columns(&crate::file_formats::parquet::PARQUET, body, &gone, &fields, lineage, |_| false, None).unwrap() {
@@ -1760,8 +2014,8 @@ mod tests {
         let mut all = vec![];
         for m in 0..members {
             let mine: Vec<(u64, u64)> = ranges.iter().copied().skip(m).step_by(members).collect();
-            let (_, out, _) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &[], &fields, None, |_| true, Some(&mine))?.map_err(|e| anyhow::anyhow!("doesn't fit: {e}"))?;
-            let held: Vec<i64> = out[0].iter().flat_map(|a| a.as_primitive::<Int64Type>().values().to_vec()).collect();
+            let (_, out) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &[], &fields, None, |_| true, Some(&mine))?.map_err(|e| anyhow::anyhow!("doesn't fit: {e}"))?;
+            let held: Vec<i64> = read(&out[0]).iter().flat_map(|a| a.as_primitive::<Int64Type>().values().to_vec()).collect();
             let file = |bytes| crate::scan::File { key: key.clone(), size, rows: n as u64, partition: vec![], deleted: None, range: None, only: None, bytes: Some(bytes), stats: Arc::new(datafusion::common::Statistics::new_unknown(&schema)), modified: None, format: &crate::file_formats::parquet::PARQUET };
             let files = crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files: mine.iter().map(|&r| file(r)).collect(), adapter: None, row: None };
             let ctx = datafusion::prelude::SessionContext::new();
@@ -1901,26 +2155,28 @@ mod tests {
     fn statistics_count_from_the_held_sizes_what_the_listed_batches_hold() {
         let strings: ArrayRef = Arc::new(StringViewArray::from_iter_values((0..3000).map(|i| format!("a string of row {i:04}"))));
         let ints: ArrayRef = Arc::new(Int64Array::from_iter((0..3000).map(|i| (i % 7 != 0).then_some(i))));
+        let cut = |a: &ArrayRef, from: usize, n: usize| (0..n).map(|b| a.slice(from + b * 500, 500)).collect::<Vec<_>>();
         let file = |from: usize, n: usize| {
-            let cut = |a: &ArrayRef| whole((0..n).map(|b| a.slice(from + b * 500, 500)).collect());
-            let columns = vec![cut(&ints), cut(&strings)];
-            Held { sizes: columns.iter().map(|c| Arc::new(Sizes::of(c))).collect(), columns: columns.into_iter().map(Arc::new).collect(), rows: Arc::new(vec![500; n]), ranges: Default::default() }
+            let columns = [&ints, &strings].map(|a| Arc::new(Column::new(a.data_type(), cut(a, from, n))));
+            Held { columns: columns.into(), rows: Arc::new(vec![500; n]), ranges: Default::default() }
         };
         let files = vec![file(0, 3), file(1500, 3)];
+        assert_eq!(*files[0].columns[0].arrays[0].data_type(), DataType::UInt16, "the numbers are held narrow, and counted as a query reads them");
+        let as_read = [0, 1500].map(|from| [&ints, &strings].map(|a| whole(cut(a, from, 3))));
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8View, false)]));
         let source = HotSource::new(schema, files.clone(), 4, Default::default(), Default::default());
         let all: Vec<(u32, u32)> = source.parts.iter().flatten().copied().collect();
         for (partition, list) in source.parts.iter().enumerate().map(|(i, l)| (Some(i), l.clone())).chain([(None, all)]) {
             let (mut seen, mut bytes, mut nulls) = (HashSet::new(), 0, 0);
             for &(f, b) in &list {
-                for c in &files[f as usize].columns {
+                for c in &as_read[f as usize] {
                     buffers(&c[b as usize].to_data(), &mut |buffer| {
                         if seen.insert(buffer.data_ptr().as_ptr() as usize) {
                             bytes += buffer.capacity();
                         }
                     });
                 }
-                nulls += files[f as usize].columns[0][b as usize].null_count();
+                nulls += as_read[f as usize][0][b as usize].null_count();
             }
             let s = source.partition_statistics(partition).unwrap();
             assert_eq!(s.total_byte_size, Precision::Exact(bytes), "{partition:?}");
@@ -1933,9 +2189,10 @@ mod tests {
     fn a_sources_bytes_count_the_strings_its_batches_share_once() {
         // Four batches of 1,000 strings of 20 bytes, their views pointing into the same pages (as the Parquet reader's do).
         let all: ArrayRef = Arc::new(StringViewArray::from_iter_values((0..4000).map(|i| format!("a string of row {i:04}"))));
-        let arrays = whole((0..4).map(|b| all.slice(b * 1000, 1000)).collect());
+        let column = Column::new(all.data_type(), (0..4).map(|b| all.slice(b * 1000, 1000)).collect());
+        let arrays = column.arrays.clone();
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, false)]));
-        let held = Held { columns: vec![Arc::new(arrays.clone())], sizes: vec![Arc::new(Sizes::of(&arrays))], rows: Arc::new(vec![1000; 4]), ranges: Default::default() };
+        let held = Held { columns: vec![Arc::new(column)], rows: Arc::new(vec![1000; 4]), ranges: Default::default() };
         let source = HotSource::new(schema, vec![held], 2, Default::default(), Default::default());
         // Each batch's views and the pages once: what the arrays hold, not the pages once for each batch.
         assert_eq!(source.partition_statistics(None).unwrap().total_byte_size, Precision::Exact(size(&arrays)));
@@ -1971,7 +2228,7 @@ mod tests {
                     array
                 })
                 .collect();
-            Held { sizes: vec![Arc::new(Sizes::of(&arrays))], columns: vec![Arc::new(arrays)], rows: Arc::new(sizes.to_vec()), ranges: Default::default() }
+            Held { columns: vec![Arc::new(Column::new(&DataType::Int64, arrays))], rows: Arc::new(sizes.to_vec()), ranges: Default::default() }
         };
         let files = vec![file(0, &[4, 4, 2]), file(10, &[3, 5])];
         // Batch i goes to partition i % 2 in turn: file 0's batches 0 and 2 and file 1's batch 1, then file 0's 1 and file 1's 0.
@@ -2003,7 +2260,7 @@ mod tests {
         let file = |from: i64| {
             let arrays: Vec<ArrayRef> = (0..2i64).map(|b| Arc::new(Int64Array::from_iter_values(from + 4 * b..from + 4 * b + 4)) as ArrayRef).collect();
             let ranges_of = HashMap::from([("i".to_string(), crate::scan::bounds(&arrays).expect("a range for i"))]);
-            Held { sizes: vec![Arc::new(Sizes::of(&arrays))], columns: vec![Arc::new(arrays)], rows: Arc::new(vec![4, 4]), ranges: Arc::new(ranges_of) }
+            Held { columns: vec![Arc::new(Column::new(&DataType::Int64, arrays))], rows: Arc::new(vec![4, 4]), ranges: Arc::new(ranges_of) }
         };
         let files = vec![file(0), file(8)];
         // Batches 0 and 2 go to partition 0 (0..4 and 8..12), batches 1 and 3 to partition 1 (4..8 and 12..16).
@@ -2038,25 +2295,14 @@ mod tests {
     /// not shown: its batches can't be ruled out, and the join builds no filter for it.
     #[tokio::test]
     async fn a_joins_keys_skip_the_batches_of_a_column_held_in_order() -> Result<()> {
-        use datafusion::catalog::{Session, TableProvider};
-        use datafusion::datasource::{MemTable, TableType};
-        #[derive(Debug)]
-        struct Table(HotSource);
-        #[async_trait::async_trait]
-        impl TableProvider for Table {
-            fn schema(&self) -> SchemaRef { self.0.schema.clone() }
-            fn table_type(&self) -> TableType { TableType::Base }
-            async fn scan(&self, _: &dyn Session, _: Option<&Vec<usize>>, _: &[datafusion::prelude::Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-                Ok(DataSourceExec::from_data_source(self.0.clone()))
-            }
-        }
+        use datafusion::datasource::MemTable;
         // Sixty-four batches of a thousand keys: in order (0..1000, 1000..2000, ...), or each batch's keys spread over all
         // 64,000 (the same keys, dealt by a stride).
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let held = |key: &dyn Fn(i64) -> i64| {
             let arrays: Vec<ArrayRef> = (0..64i64).map(|b| Arc::new(Int64Array::from_iter_values((b * 1000..b * 1000 + 1000).map(key))) as ArrayRef).collect();
             let ranges_of = HashMap::from([("k".to_string(), crate::scan::bounds(&arrays).expect("a range for k"))]);
-            vec![Held { sizes: vec![Arc::new(Sizes::of(&arrays))], columns: vec![Arc::new(arrays)], rows: Arc::new(vec![1000; 64]), ranges: Arc::new(ranges_of) }]
+            vec![Held { columns: vec![Arc::new(Column::new(&DataType::Int64, arrays))], rows: Arc::new(vec![1000; 64]), ranges: Arc::new(ranges_of) }]
         };
         let small = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(5000..5010))])?;
         for (name, files, skipped) in [("in order", held(&|k| k), true), ("spread", held(&|k| k * 7919 % 64_000), false)] {

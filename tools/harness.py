@@ -964,6 +964,43 @@ def loads():
         and typed == [{"zip": "007"}, {"zip": "02134"}]
         and "nope" in nope and "zip, n" in nope and "struct" in as_list)
 
+    # Check 16: a client over the network loads a file of the lake's own (PUT /files/…), named by its place in the lake, never by the server's folder
+    for name, text in (("a", "id,amount\n9,90\n"), ("b", "id,nope\n9,90\n")):
+        call(A.port, "PUT", f"/files/dl/{name}.csv", text.encode(), headers={"Authorization": boss_auth})
+    run("CREATE TABLE owned (id INT, amount INT)")
+    own, no = as_user(boss_auth, "COPY INTO owned FROM 'dl/a.csv'"), as_user(boss_auth, "COPY INTO owned FROM 'dl/b.csv'")
+    checks["16. a client loads the lake's own file: its row, the file as files/dl/a.csv in the answer and in pondra.loads; a refusal names no folder of the server's"] = (
+        isinstance(own, dict) and own["rows"] == 1 and own["loaded"][0]["file"] == "files/dl/a.csv"
+        and as_user(boss_auth, "SELECT file FROM pondra.loads WHERE name = 'owned'") == [{"file": "files/dl/a.csv"}]
+        and "files/dl/b.csv" in str(no) and str(lake) not in str(no))
+
+    # Check 17: values that first come after 1,000 rows load from CSV and JSON, a DEFAULT where the file has no such column; a decimal that isn't one is refused with its file and line
+    write("late/a.csv", "id,a\n" + "".join(f"{i},{i if i > 1500 else ''}\n" for i in range(1, 2001)))
+    write("late/a.json", "".join(json.dumps({"id": i, **({"a": i + 0.5} if i > 1500 else {})}) + "\n" for i in range(1, 2001)))
+    write("late/bad.csv", "id,c\n" + "".join(f"{i},1.25\n" for i in range(1, 1501)) + "1501,abc\n")
+    run("CREATE TABLE late (id INT, a DOUBLE, b INT DEFAULT 7)")
+    run("CREATE TABLE cents (id INT, c DECIMAL(10,2))")
+    run(f"COPY INTO late FROM '{d}/late/a.csv' (FORMAT csv, HEADER true)")
+    run(f"COPY INTO late FROM '{d}/late/a.json' (FORMAT json)")
+    late, bad = run("SELECT count(*) AS n, count(a) AS a, sum(b) AS b FROM late"), answer(f"COPY INTO cents FROM '{d}/late/bad.csv' (FORMAT csv, HEADER true)")
+    checks["17. values that first come after 1,000 rows load from CSV and JSON, a DEFAULT where the file has no such column; a decimal that isn't one is refused with its file and line"] = (
+        late == [{"n": 4000, "a": 1000, "b": 28000}] and bad[1] == "22P02" and 'invalid input syntax for type numeric: "abc"' in bad[2] and "bad.csv, line 1502)" in bad[2])
+
+    # Check 18: a DATE column loads a day in each way an INSERT reads one, without its time and its zone, also where the first rows are plain days; one
+    # that is no day is refused with its file and line, and not taken for the same text in a text column before it
+    plain, days = "".join(f"{i},,2024-01-05\n" for i in range(1, 1501)), ["1/5/2024", "2024/01/05", "Jan 5 2024", "20240105", "2024-01-05 23:00:00-08", "2024-01-05 10:30 EST", ""]
+    ways = "".join(f'{i},,"{t}"\n' for i, t in enumerate(days, 1501))
+    write("days/ways.csv", "id,c,d\n" + ways)
+    write("days/late.csv", "id,c,d\n" + plain + ways)
+    write("days/bad.csv", "id,c,d\n" + plain + "1501,2024-13-45,2024-01-05\n1502,,2024-13-45\n")
+    run("CREATE TABLE days (id INT, c TEXT, d DATE)")
+    for f in ("ways", "late"):
+        run(f"COPY INTO days FROM '{d}/days/{f}.csv' (FORMAT csv, HEADER true)")
+    loaded, bad = run("SELECT d, count(*) AS n FROM days GROUP BY d ORDER BY d"), answer(f"COPY INTO days FROM '{d}/days/bad.csv' (FORMAT csv, HEADER true)")
+    checks["18. a DATE column loads a day in each way an INSERT reads one, without its time and its zone; one that is no day is refused with its file and line"] = (
+        [(str(r.get("d"))[:10], r["n"]) for r in loaded] == [("2024-01-05", 1512), ("None", 2)]
+        and bad[0] == 400 and bad[1] == "22008" and 'date/time field value out of range: "2024-13-45"' in bad[2] and "bad.csv, line 1503)" in bad[2])
+
     # Check 8: a node that keeps records for two seconds (PONDRA_LOAD_RETENTION_SECS, read once): past
     # it, a load's record goes, and its old file (last changed before the window) isn't loaded again
     lake8 = new_lake()
@@ -1035,12 +1072,14 @@ def outside():
         put(f"hive_null/k={k}/data.parquet", parquet(pa.table({"v": list(range(n))})))
     web = tempfile.mkdtemp(prefix="pondra-web-")
     open(os.path.join(web, "small.parquet"), "wb").write(parquet(pa.table({"x": [1, 2, 3, 4]})))
+    for name, text in (("whole1.csv", "id,x\n1,2\n"), ("whole2.csv", "x,id\n20,10\n")):
+        open(os.path.join(web, name), "w").write(text)
 
     class Ranged(http.server.SimpleHTTPRequestHandler):  # (object stores read a file's footer by range)
         def log_message(self, *a): pass
         def send_head(self):
             path = self.translate_path(self.path)
-            if not os.path.isfile(path) or "Range" not in self.headers:
+            if not os.path.isfile(path) or "Range" not in self.headers or "whole" in path:  # (many a small server gives no part of a file)
                 return super().send_head()
             data = open(path, "rb").read()
             lo, hi = self.headers["Range"].split("=")[1].split("-")
@@ -1119,6 +1158,8 @@ def outside():
     eu = [r for r in sales if r["region"] == "eu"]
     checks["CREATE TABLE … AS and INSERT … SELECT from files"] = q("SELECT count(*) AS n FROM eu") == [{"n": len(eu) + sum(1 for r in eu if r["id"] < 100)}]
     checks["a web server's file, with its secret"] = q("SELECT sum(x) AS s FROM 'http://127.0.0.1:%d/small.parquet'" % webp) == [{"s": 10}]
+    checks["CSV files of a web server that gives no part of a file, each by its own header"] = q(
+        "SELECT id, x FROM read_csv(['http://127.0.0.1:%d/whole1.csv', 'http://127.0.0.1:%d/whole2.csv']) ORDER BY id" % (webp, webp)) == [{"id": 1, "x": 2}, {"id": 10, "x": 20}]
     total = "SELECT sum(amount) AS s FROM read_csv('s3://ext/drop/orders.csv', delim => ';')"
     before = q(total)
     put("drop/orders.csv", b"id;who;amount\n1;ann;50\n")
@@ -1860,7 +1901,7 @@ def tiering():
         call(A.port, "POST", "/tier", timeout=600)
     # (an interval's text as Postgres writes it: 12 months are `1 year`, the time `+hh:mm:ss.f`)
     year_mons = lambda r: " ".join(p for p in [f"{r // 12} year{'s' * (r // 12 != 1)}" * (r >= 12), f"{r % 12} mon{'s' * (r % 12 != 1)}" * (r % 12 != 0)] if p)
-    want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r} hours", None]} for r in range(1, rounds + 1)]
+    want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r:02d}:00:00", None]} for r in range(1, rounds + 1)]
     spans = sql(A.port, "SELECT k, CAST(i AS VARCHAR) AS i, l FROM spans ORDER BY k") == want
     out = subprocess.run([BIN, "catalog", "--dir", lake, "t/"], capture_output=True, text=True).stdout
     files = {l.split(" ", 1)[0][2:]: len(json.loads(l.split(" ", 1)[1])["files"]) for l in out.splitlines()}
@@ -5090,7 +5131,7 @@ def schemas():
     A query over a view spreads with the view's tables sliced too; a dropped table's rows never
     come back with a new table of its name; names are checked; Postgres, Flight SQL and the Iceberg
     REST catalog list the schemas."""
-    import psycopg, adbc_driver_flightsql.dbapi as adbc, pyarrow as pa
+    import concurrent.futures, psycopg, adbc_driver_flightsql.dbapi as adbc, pyarrow as pa
     lake, other = new_lake(), new_lake()
     b = Node(other, A.port + 5).start()
     for s in ("CREATE TABLE sales (id BIGINT, amount DOUBLE)", "INSERT INTO sales VALUES (1, 10.0), (2, 20.0)",
@@ -5188,9 +5229,10 @@ def schemas():
     q("CREATE VIEW vc_all (a, b) AS SELECT * FROM vc")
     q("CREATE MATERIALIZED VIEW vc_m (key, total) AS SELECT k, sum(v) AS s FROM vc GROUP BY k", 2)
     want = [{"key": 1, "total": 3.0}, {"key": 2, "total": 5.0}]
-    checks["CREATE [MATERIALIZED] VIEW v (a, b): its columns named so, over * too; a count that differs refused"] = q("SELECT key, total FROM vc_sum ORDER BY key") == want \
+    checks["CREATE [MATERIALIZED] VIEW v (a, b): its columns named so, over * too; a shorter list names the first ones, as Postgres reads it, and a longer is refused"] = q("SELECT key, total FROM vc_sum ORDER BY key") == want \
         and q("SELECT key, total FROM vc_m ORDER BY key", 1) == want and q("SELECT sum(b) AS b FROM vc_all WHERE a = 1") == [{"b": 3.0}] \
-        and err("SELECT k FROM vc_sum") is not None and (err("CREATE VIEW vc_short (a) AS SELECT k, v FROM vc") is not None or err("SELECT a FROM vc_short") is not None)
+        and err("SELECT k FROM vc_sum") is not None and err("CREATE VIEW vc_short (a) AS SELECT k, v FROM vc") is None and q("SELECT sum(v) AS v FROM vc_short WHERE a = 1") == [{"v": 3.0}] \
+        and err("CREATE VIEW vc_long (a, b, c) AS SELECT k, v FROM vc") is not None
     # a query over a view, spread over the three nodes: the view reads each node's share
     spread = lambda s: (lambda before: (q(s, spread=0), q(s, spread=1), metrics_of(A.port)["pondra_spread_queries_total"] + metrics_of(A.port)["pondra_shuffled_queries_total"] - before))(
         metrics_of(A.port)["pondra_spread_queries_total"] + metrics_of(A.port)["pondra_shuffled_queries_total"])
@@ -5297,6 +5339,12 @@ def schemas():
     checks["FROM t is SELECT * FROM t (alone, a subquery, a view's); UPDATE on an attached lake, from any node, is its leader's"] = \
         from_first[0] == [{"id": 1, "qty": 100}, {"id": 2, "qty": 200}, {"id": 3, "qty": 300}] and from_first[1] == [{"n": 3}] and from_first[2] == from_first[0] \
         and change.get("updated") == 1 and until(lambda: sql(A.port + 6, "SELECT qty FROM stock WHERE id = 1"), [{"qty": 101}], 15) == [{"qty": 101}]
+    # (each was written from the rows its own node had read, over the other's: invariant 551)
+    with concurrent.futures.ThreadPoolExecutor() as ex:
+        mores = ex.map(lambda i: [_try(lambda: q("UPDATE warehouse.stock SET qty = qty + 1 WHERE id = 3", i)) for _ in range(6)], (0, 2))
+        counted = sum(isinstance(a, dict) and a.get("updated") == 1 for m in mores for a in m)
+    checks["UPDATEs of one row of an attached lake from two nodes at once: every one answered counts"] = \
+        counted >= 6 and until(lambda: sql(A.port + 6, "SELECT qty FROM stock WHERE id = 3"), [{"qty": 300 + counted}], 15) == [{"qty": 300 + counted}]
     # an attached lake's table read as it was (11-03 audit L7: "no table warehouse.stock"), by either name; a view over it
     # read at a time reads it then (V4), and by this lake's version is refused, naming it (0A000), not "no table"
     pasts = [until(lambda i=i, s=s: _try(lambda: q(f"SELECT qty FROM {s} AT (VERSION => {before_change}) WHERE id = 1", i)), [{"qty": 100}], 15)
@@ -8024,6 +8072,14 @@ $$""")
         state("CALL py_fail()") == (400, "38000") and state("SELECT py_raise(id) AS v FROM orders WHERE id < 3") == (400, "38000") \
         and "ZeroDivisionError" in err("SELECT py_raise(3) AS v") and state("DO LANGUAGE python $$\n1 / 0\n$$") == (400, "38000") \
         and state("CREATE FUNCTION py_unparsed(x BIGINT) RETURNS BIGINT LANGUAGE python AS $$\nreturn x +\n$$") == (400, "42601")
+    q("CREATE TABLE py_hosts (ip INET)")
+    q("INSERT INTO py_hosts VALUES ('10.0.0.1'), (NULL)")
+    q("""CREATE FUNCTION py_ip(ip INET, n BIGINT) RETURNS VARCHAR LANGUAGE python AS $$
+return f"{type(ip).__name__} {ip} {n}"
+$$""")
+    checks["a Python function takes an INET, a column's or a text, as its text; a text that isn't one is refused"] = \
+        q("SELECT py_ip(ip, 1) AS a, py_ip('10.0.0.2/32', 2) AS b FROM py_hosts ORDER BY ip") == [{"a": "str 10.0.0.1 1", "b": "str 10.0.0.2 2"}, {"a": "NoneType None 1", "b": "str 10.0.0.2 2"}] \
+        and state("SELECT py_ip('x', 1) AS a") == (400, "22P02")
     q("""CREATE PROCEDURE py_deep(n BIGINT) LANGUAGE python AS $$
 con.call("py_deep", n + 1)
 $$""")
@@ -9394,6 +9450,44 @@ def every_table():
         made = _raises_text(lambda: con.execute("CREATE TABLE rest.default.duck_ctas AS SELECT * FROM range(5) t(i)"))
         checks["DuckDB's CREATE TABLE … AS SELECT through the catalog, on a lake on disk: the table made with its rows"] = \
             made == "" and until(lambda: _try(lambda: q("SELECT count(*) AS n, sum(i) AS s FROM duck_ctas")), [{"n": 5, "s": 10}], 30) == [{"n": 5, "s": 10}]
+        # (it writes the position deletes of a file beside that file: Pondra's own are in the table's folder, not under its data/)
+        q("CREATE TABLE duck_rows (id BIGINT, v BIGINT) WITH (publish = 'iceberg')")
+        q("INSERT INTO duck_rows SELECT value, 0 FROM range(0, 20)")
+        q("CHECKPOINT")
+        at = "rest.default.duck_rows"
+        changed = [_raises_text(lambda: con.execute(s)) for s in (f"DELETE FROM {at} WHERE id < 3", f"UPDATE {at} SET v = 5 WHERE id >= 15", f"DELETE FROM {at} WHERE id = 7", f"INSERT INTO {at} VALUES (30, 1)")]
+        total = [{"n": 17, "ids": 210, "v": 26}]
+        checks["DuckDB's DELETE, UPDATE and INSERT through the catalog on a table whose files Pondra wrote: Pondra and DuckDB read the same rows"] = \
+            changed == [""] * 4 and until(lambda: q("SELECT count(*) AS n, sum(id) AS ids, sum(v) AS v FROM duck_rows"), total, 30) == total \
+            and con.execute(f"SELECT count(*), sum(id), sum(v) FROM {at}").fetchone() == (17, 210, 26)
+    # (a change never read half, ADR-093: far fewer changed rows than a node purges a table for by itself, no CHECKPOINT, read
+    # through both nodes while the updates go on. Each UPDATE adds 1 to 50 rows of 1,000, so a whole version has 1,000 rows
+    # whose sum is a multiple of 50 that never falls)
+    q("CREATE TABLE halves (id BIGINT, v BIGINT)")
+    q("INSERT INTO halves SELECT value, 0 FROM range(0, 1000)")
+    q("CHECKPOINT")
+    def read_whole(cat):
+        t = cat.load_table("default.halves").scan().to_arrow()
+        return t.num_rows, sum(t["v"].to_pylist())
+    def duck_whole():
+        for _ in range(8):  # (DuckDB refuses a table a round changed between its transaction's start and its load: it reads again)
+            try:
+                return con.execute("SELECT count(*), CAST(sum(v) AS BIGINT) FROM rest.default.halves").fetchone()
+            except duckdb.Error as e:
+                if "at the transaction start" not in str(e):
+                    raise
+    readers = {"PyIceberg, planning on the server": lambda: read_whole(server), "PyIceberg, on its own": lambda: read_whole(own), "DuckDB": duck_whole}
+    halves = {name: [] for name in readers}
+    for i in range(1, 13):
+        q(f"UPDATE halves SET v = v + 1 WHERE id % 20 = {i % 3}")
+        for name, read in readers.items():
+            halves[name].append(read())
+        time.sleep(0.25)
+    q("DELETE FROM halves WHERE id = 999")
+    ends = {name: until(read, (999, 600), 30) for name, read in readers.items()}
+    checks["a change never read half: rows updated and deleted, no CHECKPOINT, read by PyIceberg (its plan the server's, and its own) and DuckDB meanwhile: each version whole, and soon the newest"] = \
+        all(got and got[0] == 1000 and got[1] % 50 == 0 for reads in halves.values() for got in reads) and all([s for _, s in got] == sorted(s for _, s in got) for got in halves.values()) \
+        and all(tuple(e) == (999, 600) for e in ends.values())
     if not A.s3:
         names = meta("s")
         listed_at = os.path.basename(ts.metadata.snapshot_by_id(first).manifest_list)
@@ -9427,7 +9521,7 @@ def every_table():
     ok = all(checks.values())
     print(json.dumps({"every_table": checks, "ok": ok}, indent=1))
     if not ok:
-        print(listed, want, duck_n, keyed[:300], write[:300], meta("s") if not A.s3 else None)
+        print(listed, want, duck_n, keyed[:300], write[:300], halves, ends, meta("s") if not A.s3 else None)
         sys.exit(1)
     return f"every_table: the Iceberg catalog serves every table from its record: all {len(checks)} checks pass"
 
@@ -10406,6 +10500,24 @@ const run = {
     await db.sql(INS);
     return { err, held, session, s0, after: db.held };
   },
+  async "7"(u) {
+    const db = new Pondra(u);
+    await db.sql("BEGIN");
+    const s0 = db.session;
+    let err = null;
+    try { await db.sql("COMMIT"); } catch (e) { err = fail(e); }
+    const held = db.held, session = db.session;
+    await db.sql(INS);
+    return { err, held, session, s0 };
+  },
+  async "8"(u) {
+    const db = new Pondra(u);
+    await db.sql("BEGIN");
+    const s0 = db.session;
+    let err = null;
+    try { await db.sql("COMMIT"); } catch (e) { err = fail(e); }
+    return { err, held: db.held, session: db.session, s0 };
+  },
   async "3"(u) {
     const db = new Pondra(u);
     await db.sql("BEGIN");
@@ -10509,6 +10621,25 @@ def _temps_held(checks):
         checks["Python: a 08006 the node doesn't say it holds: no ROLLBACK is sent"] = \
             getattr(err, "sqlstate", None) == "08006" and len(A.log) == 2 and B.log == []
 
+        # a COMMIT is not sent again: refused 08006 without the holder's word, it is raised once, and the session is lost with it
+        A, B = pair([BEGIN_HELD, (503, GONE, "{}"), OK])
+        con = pondra.connect([A.url, B.url], echo=False)
+        con.sql("BEGIN")
+        s0 = con.session
+        err = _raised(lambda: con.sql("COMMIT"))
+        con.sql("INSERT INTO t VALUES (2)")
+        checks["Python: a COMMIT the node refuses 08006 without saying it holds is sent once and raised; the next statement is a new session without x-pondra-held, and B gets nothing"] = \
+            getattr(err, "sqlstate", None) == "08006" and [x["body"] for x in A.log] == ["BEGIN", "COMMIT", "INSERT INTO t VALUES (2)"] and \
+            con.session != s0 and A.log[-1]["session"] == con.session and A.log[-1]["held"] is None and B.log == []
+
+        A, B = pair([BEGIN_HELD, (503, {**HELD, **GONE}, "{}")])
+        con = pondra.connect([A.url, B.url], echo=False)
+        con.sql("BEGIN")
+        s0 = con.session
+        err = _raised(lambda: con.sql("COMMIT"))
+        checks["Python: a COMMIT the holder refuses 08006 and says it holds is raised once; the session and the pin stay"] = \
+            getattr(err, "sqlstate", None) == "08006" and len(A.log) == 2 and con.session == s0 and con._held == A.url and B.log == []
+
         # DB-API (autocommit off): a lost transaction answers 25P02 until rollback(), which sends nothing
         A, B = pair([BEGIN_HELD, (503, GONE, "{}"), BEGIN_HELD, OK])
         con = dbapi.connect([A.url, B.url])
@@ -10539,7 +10670,7 @@ def _temps_held(checks):
 
         # JavaScript, the same cases (one process, each case's own stubs); not run where there is no node
         if shutil.which("node"):
-            cases = {"1": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}")], "2": [BEGIN_HELD, (503, GONE, "{}"), OK],
+            cases = {"1": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}")], "2": [BEGIN_HELD, (503, GONE, "{}"), OK], "7": [BEGIN_HELD, (503, GONE, "{}"), OK], "8": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}")],
                      "3": [BEGIN_HELD, (429, {}, "{}"), OK, OK], "4a": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}"), OK],
                      "4b": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}"), (500, {}, "{}")], "4c": [BEGIN_HELD, (503, GONE, "{}")],
                      "6": [BEGIN_HELD, (503, GONE, "{}", 3), (503, GONE, "{}", 4), BEGIN_HELD]}
@@ -10554,6 +10685,11 @@ def _temps_held(checks):
             checks["JavaScript: a 08006 the node doesn't say it holds ends the session: raised, the pin goes, the next statement is a new session without x-pondra-held, and B gets nothing"] = \
                 _f(o["2"]["err"], "sqlstate") == "08006" and o["2"]["held"] is None and o["2"]["session"] != o["2"]["s0"] and jb["2"].log == [] and \
                 ja["2"].log[-1]["session"] == o["2"]["session"] and ja["2"].log[-1]["held"] is None
+            checks["JavaScript: a COMMIT the node refuses 08006 without saying it holds is sent once and raised; the next statement is a new session without x-pondra-held, and B gets nothing"] = \
+                _f(o["7"]["err"], "sqlstate") == "08006" and o["7"]["held"] is None and o["7"]["session"] != o["7"]["s0"] and jb["7"].log == [] and \
+                [x["body"] for x in ja["7"].log] == ["BEGIN", "COMMIT", "INSERT INTO t VALUES (1)"] and ja["7"].log[-1]["session"] == o["7"]["session"] and ja["7"].log[-1]["held"] is None
+            checks["JavaScript: a COMMIT the holder refuses 08006 and says it holds is raised once; the session and the pin stay"] = \
+                _f(o["8"]["err"], "sqlstate") == "08006" and o["8"]["held"] == ja["8"].url and o["8"]["session"] == o["8"]["s0"] and len(ja["8"].log) == 2
             checks["JavaScript: a 429 from the holder is raised and the pin stays; a page read keeps it; the next statement goes to the holder with x-pondra-held"] = \
                 _f(o["3"]["err"], "status") == 429 and o["3"]["held"] == ja["3"].url and o["3"]["afterPage"] == ja["3"].url and ja["3"].log[-1]["held"] == "1" and o["3"]["session"] == o["3"]["s0"]
             checks["JavaScript: a transaction whose statement the holder refuses 08006 rolls back, and the block's error is the one raised"] = \
@@ -10883,7 +11019,8 @@ def hot_under_line():
     for statement in ["CREATE TABLE hl (a BIGINT, b BIGINT, c BIGINT, d BIGINT)"] + [
             f"INSERT INTO hl SELECT value + {i * 1000000}, value * 2, value % 1000, value + 7 FROM generate_series(1, 1000000)" for i in range(HOT_LINE_FILES)] + [
             "CREATE TABLE hw (a BIGINT, b BIGINT, c BIGINT, d BIGINT)"] + [  # (the second check's: made here too, before any node starts)
-            "INSERT INTO hw SELECT value, value * 2, value % 1000, value + 7 FROM generate_series(1, 1000000)" for _ in range(HOT_HELD_FILES)]:
+            # (numbers of a range past four bytes in every batch, so each is held at its own eight: `src/narrow.rs`)
+            f"INSERT INTO hw SELECT {', '.join(f'(value + {k}) * 7919000003 % 10000000019' for k in range(4))} FROM generate_series(1, 1000000)" for _ in range(HOT_HELD_FILES)]:
         subprocess.run([BIN, "sql", "--dir", lake, statement], check=True, capture_output=True, timeout=900)  # (a bulk INSERT is a file of its own)
     env = {"PONDRA_HOT_GB": "2", "PONDRA_MEMORY_MAX_GB": "1"}
     node = Node(lake, A.port, env=env).start()
@@ -11139,9 +11276,9 @@ def hot():
         clean_up()
     # A lake in memory holds every file hot once its first query's loads settle (`hot.rs`): its files are in memory
     # already, so its cache takes the query memory's room, and a file loads on its first read. Under a query memory of
-    # 0.333 GB (a quarter of it, 89 MB, held five of nine files and left the rest in Parquet), its 10M rows (160 MB of the
-    # two columns a GROUP BY reads) are held whole once the first query's background loads are done; the first query
-    # itself reads Parquet, as before.
+    # 0.333 GB (a quarter of it, 89 MB, held five of nine files and left the rest in Parquet), its 10M rows (the two columns a
+    # GROUP BY reads, 160 MB at their types' width and 60 MB as they are held, in two bytes and in four: `src/narrow.rs`) are
+    # held whole once the first query's background loads are done; the first query itself reads Parquet, as before.
     mem = Node(":memory:", A.port, env={"PONDRA_MEMORY_GB": "0.333"}).start()
     try:
         mq = lambda s: call(A.port, "POST", "/sql", s.encode(), headers={"x-pondra-session": "hot-memory-lake-01"})
@@ -11155,8 +11292,8 @@ def hot():
         seen["a lake in memory, the plan once its first query's loads settle"] = [l.strip()[:160] for l in nxt.splitlines() if "DataSourceExec" in l]
         checks["a lake in memory holds every file hot once its first query's loads settle (no Parquet scan in the next plan, 10M rows held)"] = \
             "file_groups" not in nxt and "partition_sizes=" in nxt and len(answer) == 1000 and all(r["n"] == 10000 for r in answer)
-        checks["a lake in memory's cache holds its files whole (the hot gauge: 160 MB of the two columns)"] = \
-            160_000_000 <= (metrics_of(A.port).get("pondra_hot_bytes", 0) or 0) <= 170_000_000
+        seen["a lake in memory's cache"] = mem_held = metrics_of(A.port).get("pondra_hot_bytes", 0) or 0
+        checks["a lake in memory's cache holds its files whole (the hot gauge: the two columns' 160 MB held narrow, in 60)"] = 60_000_000 <= mem_held <= 66_000_000
     finally:
         mem.kill()
     # Under a memory line, the decoded columns are let go before a query is stopped (`oom.rs`): see hot_under_line.
@@ -12138,7 +12275,7 @@ def found():
     zoned = q("SELECT to_timestamp(v) AS a, to_timestamp(d, '%Y-%m-%d') AS b, to_timestamp_millis(d, '%Y-%m-%d') AS c FROM (VALUES ('2020-09-09T00:00:00+02:00', '2020-09-08')) AS x(v, d)")
     checks["to_timestamp(column) and to_timestamp_millis(column, format): TIMESTAMP (no zone; UTC's time for text with one), as over a literal"] = zoned == [{"a": "2020-09-08T22:00:00", "b": "2020-09-08T00:00:00", "c": "2020-09-08T00:00:00"}]
     kinds = q("SELECT arrow_typeof(to_timestamp('2020-09-08 13:42:29')) AS a, arrow_typeof(to_timestamp_millis(d)) AS b, arrow_typeof(now()) AS c FROM (VALUES ('2020-09-08')) AS x(d)")
-    checks["to_timestamp answers TIMESTAMP (DataFusion's, Spark's), now() TIMESTAMPTZ in UTC"] = kinds == [{"a": "Timestamp(ns)", "b": "Timestamp(ms)", "c": 'Timestamp(ns, "+00:00")'}] or kinds == [{"a": "Timestamp(Nanosecond, None)", "b": "Timestamp(Millisecond, None)", "c": 'Timestamp(Nanosecond, Some("+00:00"))'}]
+    checks["to_timestamp answers TIMESTAMP (DataFusion's, Spark's), now() TIMESTAMPTZ in UTC, to the microsecond as Postgres's"] = kinds == [{"a": "Timestamp(ns)", "b": "Timestamp(ms)", "c": 'Timestamp(µs, "+00:00")'}] or kinds == [{"a": "Timestamp(Nanosecond, None)", "b": "Timestamp(Millisecond, None)", "c": 'Timestamp(Microsecond, Some("+00:00"))'}]
     listing = lambda: [r["path"] for r in q("SELECT path FROM files('listed/')")]
     first = listing()
     call(port, "PUT", "/files/listed/a.txt", b"a")
@@ -23924,7 +24061,7 @@ def objects():
                                      "MERGE INTO orders USING t ON orders.id = t.a WHEN MATCHED THEN UPDATE SET amount = 1, amount = 2",
                                      "MERGE INTO orders o USING t AS o ON o.id = o.a WHEN MATCHED THEN DELETE")]
     interval = q("SELECT 3 * INTERVAL '37 seconds' AS a, INTERVAL '1 month' * 2.5 AS b")
-    checks["MERGE's mistakes refused; n * INTERVAL as Postgres"] = refused == [500, 500, 500] and interval == [{"a": "1 mins 51.000000000 secs", "b": "2 mons 15 days"}]
+    checks["MERGE's mistakes refused; n * INTERVAL as Postgres"] = refused == [500, 500, 500] and interval == [{"a": "00:01:51", "b": "2 mons 15 days"}]
     # Other engines' spellings of what Pondra does, and what a write may say that it doesn't, refused
     # (each was read and then dropped: the table had no partitions, OR IGNORE replaced the row)
     q("CREATE TABLE laid (ts TIMESTAMP, user_id BIGINT, url VARCHAR) PARTITION BY days(ts) CLUSTER BY (user_id, url)")
@@ -23965,7 +24102,7 @@ def objects():
     after = q("SELECT id, v FROM keyed ORDER BY id")
     info["keyed"] = [upserted, refused, returned, after]
     checks["INSERT OR IGNORE, INSERT IGNORE and INSERT OR REPLACE as ON CONFLICT; OR ABORT and OVERWRITE refused, RETURNING answered"] = \
-        upserted == [{"id": 1, "v": "a"}, {"id": 2, "v": "B"}, {"id": 3, "v": "c"}, {"id": 4, "v": "d"}] and refused == [500, 500] \
+        upserted == [{"id": 1, "v": "a"}, {"id": 2, "v": "B"}, {"id": 3, "v": "c"}, {"id": 4, "v": "d"}] and refused == [500, 501] \
         and returned == [[{"id": 7}], [{"id": 1}]] \
         and after == [{"id": 1, "v": "h"}, {"id": 2, "v": "B"}, {"id": 3, "v": "c"}, {"id": 4, "v": "d"}, {"id": 7, "v": "g"}]
     q("CREATE TABLE past (a BIGINT)")
@@ -26086,28 +26223,12 @@ def _jsonfns_spaces(check, http_answer, http_error, port_answer, conn, info):
         check(f"over the port, {name}", lambda s=s, sqlstate=sqlstate, message=message: _refused_port(conn, s, sqlstate, message, info))
 
 
-def _outer_refused_http(http_error, s, column):
-    """A set function over an outer query's column is refused by name over HTTP: 0A000, with the column named."""
-    code, body = http_error(s)
-    return code == "0A000" and column in body and "aren't taken yet" in body
-
-
-def _outer_refused_port(conn, s, column):
-    """The same refusal over the Postgres port."""
-    import psycopg
-    try:
-        conn.execute(s)
-    except psycopg.Error as e:
-        return e.sqlstate == "0A000" and column in str(e) and "aren't taken yet" in str(e)
-    return False
-
-
 def _jsonfns_bare_names(check, http_answer, http_error, port_answer, conn, info):
     """A JSON call's rows named bare, as Postgres 16 reads a name no column has (D4): the name is the row's value, so
     `e ->> 'k'` and `SELECT e` work as `e.value` does, over HTTP and the port. Each expected answer was asked of Postgres 16
     on the same rows (a temporary table of the section's own). An object's elements are an error, so each statement reads
     only the rows that are arrays, or has the WHERE that keeps the others out. A bare e in an EXISTS over an outer column is
-    refused by name, as the e.value form is: Postgres answers both."""
+    answered too, as Postgres answers it."""
     CASES = [
         ("bare name: e ->> 'sku' in a SELECT list, over a FROM call that reads a column (the element is the value)", "SELECT d.id, e ->> 'sku' AS sku FROM docs d, jsonb_array_elements(d.doc -> 'items') AS e ORDER BY 1, 2",
          ['id', 'sku'], [23, 25],
@@ -26130,16 +26251,14 @@ def _jsonfns_bare_names(check, http_answer, http_error, port_answer, conn, info)
         ("bare name: a column named e beats a JSON call's bare name e, as Postgres resolves it", "SELECT e FROM (SELECT 7::int AS e) s, jsonb_array_elements('[1]') e",
          ['e'], [23],
          [[7]]),
+        ("bare name: EXISTS over an outer column, written with the bare name e, over the array rows only", "SELECT id FROM docs AS t WHERE jsonb_typeof(t.doc) = 'array' AND EXISTS (SELECT 1 FROM jsonb_array_elements(t.doc) e WHERE e ->> 'a' = '1') ORDER BY 1",
+         ['id'], [23],
+         [[4]]),
     ]
     for name, s, names, types, rows in CASES:
         check(f"over HTTP, {name}", lambda s=s, rows=rows: _same(http_answer(s), [[v for v in row if v is not None] for row in rows], info, s))
     for name, s, names, types, rows in CASES:
         check(f"over the port, {name}", lambda s=s, names=names, types=types, rows=rows: _same(port_answer(conn, s), (names, types, rows), info, s))
-    outer = "SELECT id FROM docs AS t WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(t.doc) e WHERE e ->> 'k' = 'x')"
-    check("over HTTP, refused by name, naming t.doc: EXISTS over an outer column, written with the bare name e",
-          lambda: _outer_refused_http(http_error, outer, "t.doc"))
-    check("over the port, refused by name, naming t.doc: EXISTS over an outer column, written with the bare name e",
-          lambda: _outer_refused_port(conn, outer, "t.doc"))
 
 
 def extensions():
@@ -26551,6 +26670,7 @@ def formats():
             ("booleans and negative numbers", b"id,ok,n\n1,true,-5\n2,false,-0.25\n", {}),
             ("unicode", "id,word\n1,café\n2,東京\n3,hi 🎉\n".encode("utf-8"), {}),
             ("header only", b"id,name\n", {}),
+            ("a column blank for its first 1,100 rows", ("id,note\n" + "\n".join(f"{k}," + ("late" if k > 1100 else "") for k in range(1, 1201)) + "\n").encode(), {}),
             ("one column", b"x\n1\n2\n3\n", {}),
             ("fifty columns", (",".join(f"c{c}" for c in range(50)) + "\n" +
                                "\n".join(",".join(str(r * 50 + c) for c in range(50)) for r in range(5)) + "\n").encode(), {}),
@@ -26659,9 +26779,8 @@ def jsonfns():
     words. A function in FROM that reads a column of the same query is LATERAL, as Postgres takes it (implicitly, CROSS
     JOIN LATERAL, LEFT JOIN LATERAL … ON true when its outputs are its own unnest's, or read from them by a field, a JSON
     operator or a cast). WITH ORDINALITY numbers each row's elements from 1, as Postgres does; over a record's columns Postgres
-    refuses it (ROWS FROM() is not taken), and so does this. Not taken yet, refused by name where Postgres takes them: a LEFT
-    JOIN LATERAL over a constant (a padded row can't make it NULL), and an expanding function in GROUP BY, ORDER BY, a window
-    or INSERT's VALUES."""
+    refuses it (ROWS FROM() is not taken), and so does this. Not taken yet, refused by name where Postgres takes them: an expanding
+    function in GROUP BY, ORDER BY, a window or INSERT's VALUES."""
     import psycopg
     from psycopg.types.json import JsonbLoader, JsonLoader
     from psycopg.types.string import TextLoader
@@ -26827,6 +26946,18 @@ def jsonfns():
         ("lateral: LEFT JOIN LATERAL jsonb_each_text ON true, the values as text", "SELECT d.id, kv.key, kv.value FROM docs d LEFT JOIN LATERAL jsonb_each_text(d.doc -> 'tags') AS kv ON true ORDER BY d.id, kv.key",
          ['id', 'key', 'value'], [23, 25, 25],
          [[1, 'a', '3'], [1, 'b', '1'], [2, None, None], [3, None, None], [4, None, None]]),
+        ("lateral: LEFT JOIN LATERAL over a constant: a padded row is NULL where the array has no element", "SELECT d.id, s.one FROM docs d LEFT JOIN LATERAL (SELECT 1::int AS one FROM jsonb_array_elements(d.doc -> 'items') e) s ON true ORDER BY 1, 2",
+         ['id', 'one'], [23, 23],
+         [[1, 1], [1, 1], [2, None], [3, None], [4, None]]),
+        ("outer: a count over an outer column, over the array row only", "SELECT id, (SELECT count(*) FROM jsonb_array_elements(t.doc)) FROM docs AS t WHERE t.id = 4",
+         ['id', 'count'], [23, 20],
+         [[4, 4]]),
+        ("outer: EXISTS over an outer column, over the array rows only (a key that one element has)", "SELECT id FROM docs AS t WHERE jsonb_typeof(t.doc) = 'array' AND EXISTS (SELECT 1 FROM jsonb_array_elements(t.doc) e WHERE e.value ->> 'a' = '1') ORDER BY 1",
+         ['id'], [23],
+         [[4]]),
+        ("outer: EXISTS over an outer column, over the array rows only (a key none has)", "SELECT id FROM docs AS t WHERE jsonb_typeof(t.doc) = 'array' AND EXISTS (SELECT 1 FROM jsonb_array_elements(t.doc) e WHERE e.value ->> 'k' = 'x') ORDER BY 1",
+         ['id'], [23],
+         []),
     ]
     # (name, sql, SQLSTATE, message): refused by Postgres 16 with these words.
     ERRORS = [
@@ -26853,7 +26984,6 @@ def jsonfns():
     ]
     # Refused by name where Postgres 16 takes the call (the words are the ones this engine says, then the SQLSTATE).
     NOT_YET = [
-        ("a LEFT JOIN LATERAL over a constant, not taken yet: a padded row can't make it NULL (Postgres takes it)", "SELECT d.id, s.one FROM docs d LEFT JOIN LATERAL (SELECT 1 AS one FROM jsonb_array_elements(d.doc -> 'items') e) s ON true", "0A000", "LEFT JOIN LATERAL over s is not supported yet"),
         ("an expanding function in GROUP BY, not taken yet (Postgres takes it)", "SELECT 1 FROM docs GROUP BY jsonb_array_elements(doc)", "0A000", "in GROUP BY isn't taken yet"),
         ("an expanding function in ORDER BY, not taken yet (Postgres takes it)", "SELECT 1 FROM docs ORDER BY jsonb_array_elements('[1]')", "0A000", "in ORDER BY isn't taken yet"),
         ("an expanding function in a window's PARTITION BY, not taken yet (Postgres takes it)", "SELECT sum(id) OVER (PARTITION BY jsonb_array_elements('[1]')) FROM docs", "0A000", "in window definitions isn't taken yet"),
@@ -26934,16 +27064,7 @@ def jsonfns():
                 check(f"over the port, refused: {name}", lambda s=s, sqlstate=sqlstate, message=message: _refused_port(conn, s, sqlstate, message, info))
         for name, s, sqlstate, message in NOT_YET:
             check(f"over HTTP, refused by name: {name}", lambda s=s, sqlstate=sqlstate, message=message: _refused_http(http_error(s), sqlstate, message, info, s))
-        # A set function over an outer query's column, in a subquery or EXISTS: Postgres answers these, Pondra refuses them
-        # by name (0A000, the column named), over HTTP and over the port.
-        # (The rows write the element as e.value. A bare e is the same refusal: _jsonfns_bare_names checks it.)
-        OUTER = [("a count over an outer column", "SELECT id, (SELECT count(*) FROM jsonb_array_elements(t.doc)) FROM docs AS t", "t.doc"),
-                 ("EXISTS over an outer column", "SELECT id FROM docs AS t WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(t.doc) e WHERE e.value ->> 'k' = 'x')", "t.doc")]
-        for name, s, column in OUTER:
-            check(f"over HTTP, refused by name, naming {column}: {name}", lambda s=s, column=column: _outer_refused_http(http_error, s, column))
         with psycopg.connect(url, autocommit=True) as conn:
-            for name, s, column in OUTER:
-                check(f"over the port, refused by name, naming {column}: {name}", lambda s=s, column=column: _outer_refused_port(conn, s, column))
             _jsonfns_spaces(check, http_answer, http_error, port_answer, conn, info)
             _jsonfns_bare_names(check, http_answer, http_error, port_answer, conn, info)
         check("json_keys is DataFusion's list of the keys, as written (DuckDB's name; json_object_keys expands)",
@@ -29704,7 +29825,7 @@ def registry():
         notice[0] == 200 and "nothing is built" in notice[1] and again == (200, 'relation "visits_page_idx" already exists, skipping') \
         and pg == [{"indexname": "visits_lower", "indexdef": "CREATE INDEX visits_lower ON public.visits USING brin (lower(path)) WHERE (path IS NOT NULL)"},
                    {"indexname": "visits_page_idx", "indexdef": "CREATE INDEX visits_page_idx ON public.visits (path)"}] \
-        and renamed == ["clicks_lower_page", "orders_region_at_idx", "visits_lower", "visits_path"] and [r[0] for r in refused_ix] == [400, 500, 500, 500, 409, 409] \
+        and renamed == ["clicks_lower_page", "orders_region_at_idx", "visits_lower", "visits_path"] and [r[0] for r in refused_ix] == [400, 404, 500, 500, 409, 409] \
         and "hnsw" in refused_ix[2][1] and "a view" in refused_ix[0][1] and "an index has the name" in refused_ix[4][1] \
         and after_column == ["clicks_lower_page", "orders_region_at_idx"] and after_table == after_column \
         and show("index", "sales.orders_region_at_idx") == "CREATE INDEX orders_region_at_idx ON sales.orders_2025 (region, at DESC);"
@@ -34725,6 +34846,7 @@ def lateral():
         ("generate_series of a column", "SELECT t.id, g FROM t, generate_series(1, t.n) AS g", None, False),
         ("CROSS JOIN LATERAL unnest", "SELECT t.id, u.x FROM t CROSS JOIN LATERAL unnest(t.xs) AS u(x)", None, False),
         ("LEFT JOIN LATERAL … ON true", "SELECT t.id, u.x FROM t LEFT JOIN LATERAL unnest(t.xs) AS u(x) ON true", None, False),
+        ("LEFT JOIN LATERAL … ON a condition", "SELECT t.id, u.x FROM t LEFT JOIN LATERAL unnest(t.xs) AS u(x) ON u.x > 1", None, False),
         ("two laterals chained", "SELECT t.id, u.x, v.y FROM t, LATERAL (SELECT unnest(t.xs) AS x) u, LATERAL (SELECT unnest(generate_series(1, u.x)) AS y) v",
          "SELECT t.id, u.x, v.y FROM t, LATERAL (SELECT unnest(t.xs) AS x) u CROSS JOIN LATERAL generate_series(1, u.x) AS v(y)", False),
         ("a lateral inside a subquery", "SELECT s.id, s.x FROM (SELECT t.id, u.x FROM t, unnest(t.xs) AS u(x)) s WHERE s.x > 1", None, False),
@@ -34756,7 +34878,6 @@ def lateral():
         "SELECT * (r's columns, then g)": "SELECT r.*, g.generate_series FROM r, generate_series(r.a, r.b) AS g",
     }
     refused = {  # (Pondra's text, SQLSTATE, words the error must have)
-        "LEFT JOIN LATERAL with a condition": ("SELECT t.id, u.x FROM t LEFT JOIN LATERAL unnest(t.xs) AS u(x) ON u.x > 1", "0A000", ["LEFT JOIN LATERAL", "not supported"]),
         "RIGHT JOIN LATERAL": ("SELECT t.id, u.x FROM t RIGHT JOIN LATERAL unnest(t.xs) AS u(x) ON true", "0A000", ["not supported"]),
     }
     random_text = "SELECT count(DISTINCT s.r) AS d, count(*) AS n FROM (SELECT random() AS r, [1, 2, 3] AS xs) s, unnest(s.xs) AS u(x)"
@@ -34810,7 +34931,8 @@ def lateral():
         checks[f"refused by name, SQLSTATE 0A000: {name}"] = status >= 400 and state == code and all(w in body for w in words)
     # Postgres's port answers the same rows (one is enough).
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pgp:
-        via_port = norm([tuple(r) for r in pgp.execute(cases[4][1]).fetchall()])
+        chained = next(text for name, text, *_ in cases if name == "two laterals chained")
+        via_port = norm([tuple(r) for r in pgp.execute(chained).fetchall()])
     checks["the Postgres port answers the same rows as HTTP ('two laterals chained')"] = key(via_port) == key(got["two laterals chained"])
     # A set function over an outer query's column, in a subquery: answered for each outer row, as Postgres 16 answers it, over HTTP and the port.
     outer_text = "SELECT id, (SELECT count(*) FROM unnest(t.xs)) FROM t"
@@ -37919,7 +38041,7 @@ def friendly():
             "SELECT id, CASE WHEN k = 0 THEN NULL ELSE id / k END AS r, 7 AS ms, 123457 AS us, -1 AS back, date_diff('minute', TIMESTAMP '2025-12-31 23:59:30', ts) AS dm, "
             "559 AS dd, d - CAST(dayofweek(d) AS INTEGER) AS w, CAST(date_trunc('week', d) AS DATE) AS iw "
             "FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub"),
-        # (a LATERAL correlated by equalities, as a join: `lateral_join.rs`. The ORDER BY keys are never NULL: DuckDB puts
+        # (a LATERAL correlated by equalities, as a join: `pushed.rs`. The ORDER BY keys are never NULL: DuckDB puts
         # NULLs last in a DESC and Pondra first, so `n` is left out. The same text for both)
         "LEFT JOIN LATERAL … ON true, LIMIT 2 with a WHERE and a tie-breaker (the top two per key)": (
             "SELECT a.k, b.id FROM (SELECT DISTINCT k FROM t) a LEFT JOIN LATERAL (SELECT t.id FROM t WHERE t.k = a.k AND t.x > 50 ORDER BY t.x DESC, t.id LIMIT 2) b ON true",

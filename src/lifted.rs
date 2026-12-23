@@ -15,16 +15,17 @@
 //! The same holds for an EXISTS, an IN or an `ANY`/`ALL` subquery in a window or a sort, read or not the outer row
 //! (`ORDER BY p.id IN (SELECT id FROM c)` is refused, and `PARTITION BY EXISTS (…)` left for the physical planner).
 //!
-//! A scalar subquery that reads no outer row is DataFusion's, as before, wherever it is: it runs once. So is one in a
-//! join's ON, and one that compares the outer row by other than `=` (`c.day < p.day`), which DataFusion can't join
-//! anywhere.
+//! A scalar subquery that reads no outer row is DataFusion's, as before, wherever it is: it runs once. One in a join's ON,
+//! and one that compares the outer row by other than `=` (`c.day < p.day`), are `correlated::Correlated`'s, which comes after.
+//!
+//! A sort's subquery may read a column its select list leaves out, `SELECT x FROM t ORDER BY (SELECT … t.k …)`: `reached`.
 //!
 //! A window aggregate's FILTER and arguments, where they work out arithmetic, are worked out under the window the same
 //! way (12-07 audit H1): DataFusion's window evaluates them itself, `+`, `-` and `*` wrapping round past a whole number's
 //! range, and keeps a FILTER where `checked` can't reach it. In the projection under it they refuse (22003), as a
 //! query's own columns do: `sum(x) FILTER (WHERE x * 2 > 10) OVER ()`.
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{Column, Result};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{Aggregate, Projection, Sort, Window};
@@ -32,6 +33,8 @@ use datafusion::logical_expr::expr::WindowFunction;
 use datafusion::logical_expr::{Case, Expr, LogicalPlan, Operator, SortExpr, WindowFunctionDefinition};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
+use crate::pushed::{open, project, subquery};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// The analyzer rule. Runs before `OneRow` and type coercion, so what it moves is typed and made one row as before.
@@ -123,8 +126,9 @@ impl AnalyzerRule for Lifted {
                     over(&w.schema, LogicalPlan::Window(Window::try_new(window, below(&w.input, lifted)?)?))?
                 }
                 LogicalPlan::Sort(s) => {
+                    let input = reached(&s)?;
                     let exprs = s.expr.into_iter().map(|o| Ok(SortExpr { expr: lift(o.expr)?, ..o })).collect::<Result<Vec<_>>>()?;
-                    over(s.input.schema(), LogicalPlan::Sort(Sort { expr: exprs, input: below(&s.input, lifted)?, fetch: s.fetch }))?
+                    over(s.input.schema(), LogicalPlan::Sort(Sort { expr: exprs, input: below(&input, lifted)?, fetch: s.fetch }))?
                 }
                 plan => plan, // (`lifts` says which)
             }))
@@ -133,18 +137,37 @@ impl AnalyzerRule for Lifted {
     }
 }
 
+/// What `s` sorts, with the columns its subqueries read that the select list leaves out, where that list's own rows have them:
+/// `SELECT x FROM t ORDER BY (SELECT … t.k …)` (the planner reaches past a select list for a sort's own columns alone).
+fn reached(s: &Sort) -> Result<Arc<LogicalPlan>> {
+    let LogicalPlan::Projection(list) = s.input.as_ref() else { return Ok(s.input.clone()) };
+    let mut wants = BTreeSet::new();
+    for o in &s.expr {
+        crate::optimize::expr_seen(&o.expr, &mut |e| {
+            if let Some(q) = subquery(e) {
+                wants.extend(open(q)?.into_iter().map(|(c, _)| c).filter(|c| !list.schema.has_column(c) && list.input.schema().has_column(c)));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    Ok(match wants.is_empty() {
+        true => s.input.clone(),
+        false => Arc::new(project(list.input.as_ref().clone(), list.expr.iter().cloned().chain(wants.into_iter().map(Expr::Column)).collect())?),
+    })
+}
+
 /// Does `plan` hold a subquery of the outer row where DataFusion can't join it: an aggregate (not one of GROUPING SETS,
 /// CUBE or ROLLUP, whose keys are DataFusion's as before), a window or a sort.
 fn lifts(plan: &LogicalPlan) -> Result<bool> {
     let (exprs, scalar_only) = match plan {
         LogicalPlan::Aggregate(a) if !a.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_))) => (a.group_expr.iter().chain(&a.aggr_expr).collect::<Vec<_>>(), true),
-        LogicalPlan::Window(w) if w.window_expr.iter().any(|e| e.exists(|e| Ok(matches!(e, Expr::WindowFunction(f) if reckoned(f)))).unwrap_or(false)) => return Ok(true),
+        LogicalPlan::Window(w) if w.window_expr.iter().any(|e| crate::optimize::any_in(e, &mut |e| matches!(e, Expr::WindowFunction(f) if reckoned(f)))) => return Ok(true),
         LogicalPlan::Window(w) => (w.window_expr.iter().collect(), false),
         LogicalPlan::Sort(s) => (s.expr.iter().map(|o| &o.expr).collect(), false),
         _ => return Ok(false),
     };
     for e in exprs {
-        if e.exists(|e| Ok(correlated(e, scalar_only)))? {
+        if crate::optimize::any_in(e, &mut |e| correlated(e, scalar_only)) {
             return Ok(true);
         }
     }
@@ -165,8 +188,7 @@ fn correlated(e: &Expr, scalar_only: bool) -> bool {
 /// minus sign), which `checked` can't check in the window: `Lifted` works them out under it.
 fn reckoned(f: &WindowFunction) -> bool {
     let arithmetic = |e: &Expr| {
-        e.exists(|e| Ok(matches!(e, Expr::Negative(_)) || matches!(e, Expr::BinaryExpr(b) if matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide | Operator::Modulo))))
-            .unwrap_or(false)
+        crate::optimize::any_in(e, &mut |e| matches!(e, Expr::Negative(_)) || matches!(e, Expr::BinaryExpr(b) if matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide | Operator::Modulo)))
     };
     matches!(f.fun, WindowFunctionDefinition::AggregateUDF(_)) && f.params.filter.as_deref().is_some_and(|w| arithmetic(w) || f.params.args.iter().any(arithmetic))
 }

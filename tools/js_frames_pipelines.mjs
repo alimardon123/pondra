@@ -231,6 +231,37 @@ async function client(url, tlsUrl, dir) {
     return (await db.sql("SELECT a FROM js_procs")).map((r) => Number(r.a));
   });
 
+  await check("bigIntegers", async () => {
+    await db.sql("CREATE TABLE js_big (id BIGINT, v DOUBLE, PRIMARY KEY (id))");
+    await db.sql("INSERT INTO js_big VALUES (9007199254740993, 1), (9007199254740992, 2), (3, 0.5)");
+    const ids = (await db.sql("SELECT id FROM js_big ORDER BY v")).map((r) => r.id); // (past 2^53 as text, not a Number)
+    const inner = (await db.sql("SELECT [9007199254740993] AS l, 'a \",9007199254740993,' AS s, 1 AS n"))[0];
+    const byText = await db.sql("SELECT v FROM js_big WHERE id = $id", { id: ids[1] });
+    const byBigInt = await db.sql("SELECT v FROM js_big WHERE id = $id", { id: 9007199254740993n });
+    const lookup = (await db.lookup("js_big", "9007199254740993")).id;
+    const live = db.live("SELECT id FROM js_big WHERE v = $v", { params: { v: 1 } });
+    const liveFirst = (await live.next()).value;
+    await live.return();
+    const watch = db.watch("js_big", { after: 0 });
+    const watched = [(await watch.next()).value, (await watch.next()).value, (await watch.next()).value].map((r) => String(r.id)).sort();
+    await watch.return();
+    const sent = (await db.sql("SELECT CAST($n AS VARCHAR) AS n, CAST($i AS VARCHAR) AS i, $b = X'00ff' AS b", { n: NaN, i: -Infinity, b: new Uint8Array([0, 255]) }))[0];
+    await db.append("js_big", [{ id: 9007199254740995n, v: 4 }]);
+    const appended = await db.sql("SELECT CAST(id AS VARCHAR) AS id FROM js_big WHERE v = 4");
+    const nan = await db.append("js_big", [{ id: 4, v: NaN }]).then(() => "appended", (e) => e.message);
+    // (mixed ids, some past 2^53 as text: BIGINT when they fit 64 bits, DECIMAL(38, 0) when they don't; read back by their type and exact text)
+    await db.writeTable("js_mix_big", [{ id: 3 }, { id: "9007199254740993" }, { id: "9007199254740992" }]);
+    await db.writeTable("js_mix_dec", [{ id: 7 }, { id: "9007199254740993" }, { id: 2n ** 70n }]);
+    const mixed = {};
+    for (const t of ["js_mix_big", "js_mix_dec"]) {
+      const type = (await db.sql(`SELECT arrow_typeof(id) AS t FROM ${t} LIMIT 1`))[0].t;
+      const mixIds = (await db.sql(`SELECT CAST(id AS VARCHAR) AS text FROM ${t} ORDER BY id`)).map((r) => r.text);
+      mixed[t] = { type, ids: mixIds };
+    }
+    mixed.fraction = await db.writeTable("js_mix_no", [{ id: 1 }, { id: 1.5 }, { id: "9007199254740993" }]).then(() => "written", (e) => e.message);
+    return { ids, inner, byText, byBigInt, lookup, liveFirst, watched, sent, appended, nan, mixed };
+  });
+
   await check("viewTemporary", async () => {
     const answer = await db.view("js_tv", "SELECT 7 AS x", { temporary: true }); // (the node's answer for the CREATE)
     const mine = await db.table("js_tv").rows(); // (the view, read as a table)

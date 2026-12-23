@@ -1,4 +1,5 @@
 //! SQL as text: names as SQL resolves them, a table's name inside the lake, a statement written back.
+use crate::sorts::Sorts;
 use anyhow::{bail, ensure, Result};
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, Query, SelectItem, SetExpr, Statement, Value};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
@@ -929,6 +930,16 @@ pub const UPDATED: &str = "_updated_at";
 /// The change feed's column for who made a change (W1 P4). Not a system column: `NAMES` leaves it out.
 pub const CHANGED_BY: &str = "_changed_by";
 pub const NAMES: [&str; 4] = [ROW_ID, VERSION, CREATED, UPDATED];
+/// What a keyed table's read puts beside its rows (`query::sources`, `store::RESET`, `past.rs`): a column of its own so
+/// named would be read as that.
+const BESIDE: [&str; 4] = ["_ord", "_reset", "_dead_at", "_dead_in"];
+
+/// Refused where a table (`keyed`: one with a key) can't have a column of this name.
+pub fn column_free(column: &str, keyed: bool) -> Result<()> {
+    ensure!(!NAMES.contains(&column) && column != "_old_version", "{} are system columns: every table has them (`SELECT _row_id, * FROM t`)", NAMES.join(", "));
+    ensure!(!keyed || !BESIDE.contains(&column), "a table with a key can't have a column named {column}, which its reads use for themselves: name it something else");
+    Ok(())
+}
 /// Iceberg v3's row lineage: a row's `_row_id` (as Pondra's own is named) and the sequence number of the commit that last
 /// changed it. An Iceberg v3 table's read has them where a query names one (`scan::with_lineage`); `*` leaves them out.
 pub const LAST_UPDATED_SEQUENCE: &str = "_last_updated_sequence_number";
@@ -1020,9 +1031,10 @@ pub fn is_uuid(s: &str) -> bool {
 
 /// FNV-1a: a hash that is the same in every build and on every machine, so fingerprints, plan ids and folder names
 /// group a lake's rows and files across releases.
-pub fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))
-}
+pub fn fnv(bytes: &[u8]) -> u64 { fnv_of(bytes.iter().copied()) }
+
+/// `fnv` of bytes said one after another, never put together.
+pub fn fnv_of(bytes: impl Iterator<Item = u8>) -> u64 { bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) }
 
 /// The hex digits of `bytes`, two a byte, in lower case.
 pub fn hex(bytes: &[u8]) -> String {
@@ -1573,7 +1585,7 @@ pub fn numbered(sql: &str) -> Vec<(std::ops::Range<usize>, usize)> {
 
 /// `sql` with each edit `(start, end, with)` (byte ranges) made, applied from the end; None when two overlap.
 pub fn spliced(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<String> {
-    edits.sort_by_key(|e| e.0);
+    edits.order_by_key(|e| e.0);
     if edits.windows(2).any(|w| w[0].1 > w[1].0) {
         return None;
     }

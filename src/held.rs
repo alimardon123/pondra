@@ -15,7 +15,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::{DataFusionError, Result, Statistics};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::expressions::{cast, Column};
+use datafusion::physical_expr::expressions::{cast, CastExpr, Column};
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -92,7 +92,7 @@ pub struct Windows;
 impl PhysicalOptimizerRule for Windows {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         let keys = key_columns(&plan)?;
-        plan.transform_up(|node| {
+        crate::optimize::execs_up(plan, &mut |node| {
             let window = node.is::<WindowAggExec>() || node.is::<BoundedWindowAggExec>();
             let counted = node.children().first().is_some_and(|c| c.is::<HeldInExec>()); // (the rule may meet a plan twice)
             if !window || node.children().len() != 1 || counted {
@@ -157,17 +157,20 @@ fn reads_view(window: &BoundedWindowAggExec, input: &Schema) -> bool {
     })
 }
 
-/// `input` with each column cast to the type `types` gives it (names and nullability kept), or `input` itself when no
-/// type changes.
+/// `input` with each column cast to the type `types` gives it, or `input` itself when no type changes. A column keeps its
+/// name, its nullability and its mark: a cast by type alone takes a jsonb's extension name off it, and the plan is refused.
 fn recast(input: &Arc<dyn ExecutionPlan>, types: impl Fn(usize, &Field) -> DataType) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = input.schema();
     let mut exprs = vec![];
     let mut changed = false;
     for (i, f) in schema.fields().iter().enumerate() {
         let to = types(i, f);
-        changed |= to != *f.data_type();
-        let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(f.name(), i));
-        exprs.push((cast(column, &schema, to)?, f.name().clone()));
+        let mut column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(f.name(), i));
+        if to != *f.data_type() {
+            column = Arc::new(CastExpr::new_with_target_field(column, Arc::new(f.as_ref().clone().with_data_type(to)), None));
+            changed = true;
+        }
+        exprs.push((column, f.name().clone()));
     }
     if !changed {
         return Ok(Arc::clone(input));
@@ -464,7 +467,7 @@ pub struct LeanSorts;
 
 impl PhysicalOptimizerRule for LeanSorts {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|node| {
+        crate::optimize::execs_up(plan, &mut |node| {
             if let Some(lean) = node.downcast_ref::<LeanExec>() {
                 if lean.how == Lean::Own && lean.input.is::<LeanExec>() {
                     return Ok(Transformed::yes(lean.input.clone()));
@@ -570,7 +573,7 @@ fn held_median(a: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionEx
 impl PhysicalOptimizerRule for HeldOnce {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
-        plan.transform_down(|node| {
+        crate::optimize::execs_down(plan, &mut |node| {
             let Some(last) = node.downcast_ref::<AggregateExec>() else { return Ok(Transformed::no(node)) };
             let mode = match last.mode() {
                 AggregateMode::Final => AggregateMode::Single,
@@ -625,7 +628,7 @@ pub struct HeldValues;
 impl PhysicalOptimizerRule for HeldValues {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
-        plan.transform_up(|node| {
+        crate::optimize::execs_up(plan, &mut |node| {
             let Some(agg) = node.downcast_ref::<AggregateExec>() else { return Ok(Transformed::no(node)) };
             let one_step = matches!(agg.mode(), AggregateMode::Single | AggregateMode::SinglePartitioned) && !agg.group_expr().is_empty();
             if !one_step || !agg.aggr_expr().iter().any(|a| keeps_every_value(a)) || agg.input().is::<HeldValuesInExec>() {
@@ -837,12 +840,13 @@ mod tests {
         Ok(())
     }
 
-    /// Nothing after it moves a window: `few_groups::FewGroups` and `one_report::OneReport` each wrap a step where it is.
+    /// Nothing after it moves a window: `few_groups::FewGroups` and `one_report::OneReport` each wrap a step where it is,
+    /// `nans::NanBounds` marks a scan's filter, and `kept_keys::KeysInScan` wraps a join's build side and gives a scan its keys.
     #[test]
     fn the_window_rule_is_the_last_physical_rule() {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
-        assert_eq!(names[at + 1..], ["few_groups", "one_report"], "{names:?}");
+        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "one_report", "keys_in_scan"], "{names:?}");
         assert!(["lean_sorts", "lean_builds"].iter().all(|r| names.iter().any(|n| n == r)), "{names:?}");
     }
 

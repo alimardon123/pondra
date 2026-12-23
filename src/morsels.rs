@@ -8,7 +8,7 @@
 //! 83.0 s to 80.0 s, q72 1.02 to 0.55 s, q22 4.10 to 2.58 s, q99 0.37 to 0.15 s (each half idle before); TPC-H, whose
 //! dates are spread through its files, as it was.
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::Result;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
@@ -38,10 +38,10 @@ impl crate::optimize::PhysicalLooks for Morsels {
 impl PhysicalOptimizerRule for Morsels {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         // (a spread query's slices are planned alike on every node, its scans' shares by the spread analysis)
-        if !config.execution.enable_file_stream_work_stealing || !config.optimizer.repartition_file_scans || crate::optimize::spread(&plan)? {
+        if !config.execution.enable_file_stream_work_stealing || !config.optimizer.repartition_file_scans || crate::optimize::spread(&plan) {
             return Ok(plan);
         }
-        plan.transform_up(|p| {
+        crate::optimize::execs_up(plan, &mut |p| {
             let Some(scan) = p.downcast_ref::<DataSourceExec>() else { return Ok(Transformed::no(p)) };
             let Some(files) = scan.data_source().downcast_ref::<FileScanConfig>() else { return Ok(Transformed::no(p)) };
             Ok(match finer(files) {
@@ -69,7 +69,8 @@ fn finer(files: &FileScanConfig) -> Option<Vec<FileGroup>> {
         return None;
     }
     let all: Vec<_> = files.file_groups.iter().flat_map(FileGroup::iter).collect();
-    if all.iter().any(|f| !f.extensions.is_empty()) {
+    // (a mark of its ranges is no selection, and every file of a table's has it)
+    if all.iter().any(|f| f.extensions.len() > usize::from(f.extensions.contains::<crate::scan::RangesOfRows>())) {
         return None;
     }
     let bytes: u64 = all.iter().map(|f| f.effective_size()).sum();
@@ -150,7 +151,10 @@ mod tests {
         assert!(finer(&ordered).is_none(), "a scan that keeps its order");
         let mut selected = PartitionedFile::new("a.parquet", 1 << 30);
         selected.extensions.insert(1u8);
-        assert!(finer(&scan(vec![vec![selected], vec![PartitionedFile::new("b.parquet", 1 << 30)]])).is_none(), "a file read with its own selection");
+        let beside = |f: PartitionedFile| finer(&scan(vec![vec![f], vec![PartitionedFile::new("b.parquet", 1 << 30)]]));
+        assert!(beside(selected.clone()).is_none(), "a file read with its own selection");
+        assert!(beside(selected.with_extension(crate::scan::RangesOfRows)).is_none(), "and marked");
+        assert!(beside(PartitionedFile::new("a.parquet", 1 << 30).with_extension(crate::scan::RangesOfRows)).is_some(), "a table's file, marked and nothing else");
     }
 
     /// Three big files, each a group: what a scan of a compressed CSV or JSON folder looks like on 3 cores.
