@@ -2331,6 +2331,32 @@ mod tests {
         wire.close();
     }
 
+    /// A portal whose rows stopped while its client read none of them (its session's idle limit) gives those made by then, a part
+    /// an Execute, then says why: nothing before that says its transaction failed, and what follows is refused for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_portal_stopped_while_it_waited_says_why_at_a_later_execute() {
+        let mut wire = Wire::with(&[("PONDRA_SESSION_IDLE_SECS", "1"), ("PONDRA_STREAM_MB", "0")]).await;
+        wire.sql("BEGIN").await;
+        let said = wire.ask(&[parse("", "SELECT * FROM generate_series(1, 5000000)", &[]), bind("p", ""), execute("p", 1), SYNC]).await;
+        assert_eq!((refused(&said), said.last().map(|(kind, _)| *kind)), (None, Some('s')));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (mut rows, mut parts) = (0, 0);
+        let why = loop {
+            wire.send(&[execute("p", 5000), SYNC]).await;
+            let said = wire.until('Z').await;
+            rows += said.iter().filter(|(kind, _)| *kind == 'D').count();
+            match refused(&said) {
+                Some(why) => break why,
+                None => assert!(line(&said).ends_with("s, Z T"), "told of no failure yet: {}", line(&said[said.len().saturating_sub(3)..])),
+            }
+            parts += 1;
+        };
+        assert!(why == "57014" && parts > 0 && rows < 5_000_000, "{why} after {parts} parts, {rows} rows");
+        wire.holds([(vec![execute("p", 1), SYNC], "E 25P02, Z E"), (vec![query("ROLLBACK")], "C ROLLBACK, Z I")]).await;
+        wire.close();
+    }
+
     /// A cancel request or a timeout that comes while a write's commit is on its way, an INSERT's or a transaction's, hears what
     /// the commit answers, as Postgres's does: "canceled" of a row that is in had its client write it again (H7). One that comes
     /// before the commit stops it, with nothing written.
