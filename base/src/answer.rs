@@ -1929,7 +1929,7 @@ mod tests {
         let short: ArrayRef = Arc::new(StringViewArray::from_iter_values((0..100).map(|i| i.to_string())));
         assert_eq!(values_size(&short), 1_600, "a short one is in its view");
         let one = StringViewArray::from_iter_values([text(0)]);
-        let shared: ArrayRef = Arc::new(StringViewArray::try_new(vec![one.views()[0]; 100].into(), one.data_buffers().to_vec().into(), None).unwrap());
+        let shared: ArrayRef = Arc::new(StringViewArray::try_new(vec![one.views()[0]; 100].into(), one.data_buffers().to_vec(), None).unwrap());
         assert_eq!(values_size(&shared), 2_000 + 1_600, "a value the rows share is there once");
         let field = Arc::new(Field::new("s", DataType::Utf8View, true));
         let inside: ArrayRef = Arc::new(StructArray::from(vec![(field.clone(), views.clone())]));
