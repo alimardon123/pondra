@@ -1275,14 +1275,22 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
         steps = again.steps;
     }
     for (i, s) in steps.iter().filter(|s| s.mark != "▶" && s.mark != "!").enumerate() {
+        let mut what = None;
         if s.sql.len() > 1 && matches!(s.kind.as_str(), "view" | "materialized view") {
             together(app, &s.sql, &values, &who, format!("{job}:b{i}")).await.with_context(|| format!("{} {}", s.kind, s.name))?;
         } else {
             for (j, sql) in s.sql.iter().enumerate() {
-                script(app, sql, &values, who.clone(), Some(format!("{job}:b{i}.{j}"))).await.with_context(|| format!("{} {}: {}", s.kind, s.name, first_line(sql)))?;
+                match script(app, sql, &values, who.clone(), Some(format!("{job}:b{i}.{j}"))).await {
+                    // (an apply before this one took the grant away and failed at a later step: said, with the grants that
+                    // stand, never refused for good)
+                    Err(e) if s.kind == "grant" && s.change == "drop" && crate::codes::of(&e) == "42704" => {
+                        what = Some(format!("gone already: {}", crate::codes::words(&e)));
+                    }
+                    ran => drop(ran.with_context(|| format!("{} {}: {}", s.kind, s.name, first_line(sql)))?),
+                }
             }
         }
-        record.steps.push(step_json(s));
+        record.steps.push(step_json(&what.map_or_else(|| s.clone(), |what| Step { what, ..s.clone() })));
     }
     let now = current(&app.lake).await?;
     let print = |sql: &str| fingerprint(sql, &HashMap::new(), &BTreeMap::new());
