@@ -6698,6 +6698,28 @@ mod tests {
             }
             steps(&["BEGIN", "ALTER TABLE left_out ADD COLUMN c INT NOT NULL DEFAULT 5", "COMMIT"]).await;
             assert_eq!(run("SELECT count(*), sum(c) FROM left_out").await, "2 10");
+            // (nothing ran at once before a refusal: the transaction's own table is not in the lake)
+            steps(&["BEGIN", "CREATE TABLE mine (p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION DROP ROW)", "INSERT INTO mine VALUES (2)"]).await;
+            let e = in_session(&app, "txn-1", "ALTER TABLE mine ADD COLUMN c INT DEFAULT 5").await.expect_err("its rows are the transaction's");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            steps(&["ROLLBACK"]).await;
+            let e = run_sql(&app, &node, "SELECT * FROM mine").await.expect_err("gone with its transaction");
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            // (a savepoint from before the column went in at once: its rows are read again, and the column stays)
+            steps(&["BEGIN", "SELECT * FROM t WHERE id = 2 FOR UPDATE", "SAVEPOINT s", "ALTER TABLE t ADD COLUMN f INT DEFAULT 1", "CREATE VIEW seen AS SELECT f FROM t", "ROLLBACK TO s", "UPDATE t SET c = 71 WHERE id = 2", "COMMIT"]).await;
+            assert_eq!(run("SELECT * FROM t").await, "2 71 8 11 1");
+            // (a refusal once some of it is in: no savepoint brings back what ran, and only a ROLLBACK is left)
+            run("CREATE TABLE u (id BIGINT)").await;
+            run("INSERT INTO u VALUES (1)").await;
+            steps(&["BEGIN", "ALTER TABLE t ADD COLUMN g INT DEFAULT 1", "SAVEPOINT s", "ALTER TABLE u ADD COLUMN g INT DEFAULT 1"]).await;
+            run("INSERT INTO u VALUES (2)").await;
+            for (sql, code) in [("CREATE VIEW v AS SELECT 1 AS one", "40001"), ("ROLLBACK TO s", "3B001")] {
+                let e = in_session(&app, "txn-1", sql).await.expect_err("a row came into u");
+                assert_eq!(crate::codes::of(&e), code, "{sql}: {e:#}");
+            }
+            steps(&["ROLLBACK"]).await;
+            assert_eq!(run("SELECT g FROM t").await, "1");
+            assert_eq!(run("SELECT count(*) FROM u").await, "2");
             marks.abort();
         }
         .await

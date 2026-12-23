@@ -373,3 +373,58 @@ query II
 SELECT * FROM ft_none
 ----
 3 30
+
+# What runs at once in the middle of a statement is in what the rest of it reads: a write to a table renamed since, and an ALTER of
+# more than one action. A change of no row changes nothing.
+statement ok
+CREATE TABLE ft_from (id INT NOT NULL)
+
+statement ok
+INSERT INTO ft_from VALUES (1), (2)
+
+statement ok
+CREATE TABLE ft_old (id INT, c INT)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ft_from ADD COLUMN c INT NOT NULL DEFAULT 7
+
+statement ok
+ALTER TABLE ft_old RENAME TO ft_new
+
+statement ok
+INSERT INTO ft_new SELECT id, c FROM ft_from
+
+statement ok
+COMMIT
+
+query II
+SELECT * FROM ft_new ORDER BY id
+----
+1 7
+2 7
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ft_from ADD COLUMN d INT DEFAULT 1, ADD PRIMARY KEY (id), ADD COLUMN e INT DEFAULT 2
+
+statement ok
+UPDATE ft_from SET e = 3 WHERE false
+
+statement ok
+CREATE VIEW ft_from_v AS SELECT sum(d) AS d, sum(e) AS e FROM ft_from
+
+statement ok
+COMMIT
+
+query II
+SELECT * FROM ft_from_v
+----
+2 4
+
+statement error 23505
+INSERT INTO ft_from (id) VALUES (1)

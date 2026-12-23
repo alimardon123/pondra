@@ -762,11 +762,12 @@ impl Txn {
         self.marks.iter_mut().for_each(|m| m.moved |= m.kept.makes(name));
     }
 
-    /// Forgets the rows it gave an added column's value (`Changes::filled`), here and in each savepoint: they are in (`filled_at_once`).
+    /// Forgets the rows it gave an added column's value (`Changes::filled`) and when it read them, here and in each savepoint: they are
+    /// in (`filled_at_once`). Not a savepoint's own rows that it took back since.
     fn unfilled(&mut self, name: &str) {
         let marks = self.marks.iter_mut().map(|m| (&mut m.tables, &mut m.reads));
         for (tables, reads) in std::iter::once((&mut self.tables, &mut self.reads)).chain(marks) {
-            if tables.get(name).is_some_and(|c| c.filled) {
+            if tables.get(name).is_none_or(|c| c.filled || !pending(c)) {
                 (tables.remove(name), reads.remove(name));
             }
         }
@@ -1807,6 +1808,12 @@ pub async fn renamed_first(app: &crate::app::App, name: &str) -> Result<Option<S
     Ok(Box::pin(made_at_once(app, &[])).await?.map(|ran| crate::rules::txn::ran_before_write(name, &ran)))
 }
 
+/// What this session's statement reads from here on holds what ran at once in the middle of it, as each statement's snapshot holds what was
+/// committed before it (`gate`). REPEATABLE READ keeps its own.
+fn caught_up(lake: &Lake) {
+    with_txn(|t| if t.level == Level::Committed { t.snapshot = t.snapshot.max(lake.visible()) });
+}
+
 /// Did this session's transaction rename a table that was there before it to `name`?
 pub fn renamed_there(name: &str) -> bool { with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name && !r.made)).unwrap_or(false) }
 
@@ -1875,6 +1882,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
         return Ok(Some(j!({"duplicate": true})));
     }
     let lake = &app.lake;
+    caught_up(lake); // (an action of the same ALTER before it may have run at once)
     // (a key this transaction took off is still in the catalog, which would refuse a DROP, ALTER or RENAME of its parent: that
     // runs at once, after the DROP CONSTRAINT, as `made_at_once` has it)
     for t in ddl_tables(stmt) {
@@ -1995,8 +2003,12 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
             if let Some(kept) = alter_kept(lake, table, Alter::Fill(f.clone()), *if_not_exists).await? {
                 return Ok(Some(kept));
             }
-            let kept = Box::pin(filled_kept(app, table, f, by)).await?;
+            let kept = Box::pin(filled_kept(app, table, f.clone(), by)).await?;
             if kept.is_none() {
+                let (_, name) = crate::ddl::resolve(lake, table).await?;
+                if with_txn(|t| t.tables.get(&name).is_some_and(|c| pending(c) && !c.filled)).unwrap_or(false) {
+                    return Err(crate::rules::txn::fill_pending(&name, &f.column)); // (before anything runs at once)
+                }
                 named_if_written(app, table).await?;
             }
             Ok(kept)
@@ -4265,6 +4277,17 @@ pub async fn made_at_once(app: &crate::app::App, making: &[String]) -> Result<Op
     // (before anything runs, so a refusal leaves nothing done)
     ensure!(!with_txn(|t| t.marks.iter().any(|m| m.moved)).unwrap_or(false), crate::rules::txn::renamed_since_savepoint());
     Box::pin(rules_held_by_lake(&app.lake)).await?;
+    let ran = Box::pin(kept_run(app, making)).await;
+    match &ran {
+        Ok(_) => caught_up(&app.lake),
+        // (what ran is in, and what a savepoint kept may no longer go: only a ROLLBACK of all of it is left)
+        Err(_) => drop(with_txn(|t| t.marks.clear())),
+    }
+    ran
+}
+
+/// `made_at_once`, past its checks.
+async fn kept_run(app: &crate::app::App, making: &[String]) -> Result<Option<String>> {
     let (dropped, by) = with_txn(|t| (t.kept.dropped.clone(), user_of(t.kept.dropped_by.as_ref()).to_string())).unwrap_or_default();
     for d in &dropped {
         if !app.lake.cat.get::<TableMeta>(&table_key(&d.name)).await?.is_some_and(|m| d.is(&m)) {
@@ -4317,6 +4340,11 @@ pub async fn made_at_once(app: &crate::app::App, making: &[String]) -> Result<Op
             false => drop(with_txn(|t| {
                 t.ran(|k| k.renamed.retain(|x| x.from != was));
                 t.staged.iter_mut().filter(|s| s.name == was).for_each(|s| s.drop = None); // (a staged CREATE TABLE's: named now)
+                if r.made {
+                    // (its RENAME stamped the entry its statements read it by: `TableMeta::held`. Nobody else had the table before)
+                    let marks = t.marks.iter_mut().map(|m| &mut m.reads);
+                    std::iter::once(&mut t.reads).chain(marks).filter_map(|reads| reads.get_mut(&r.to)).for_each(|read| read.of = None);
+                }
             })),
         }
     }
@@ -4395,6 +4423,7 @@ async fn filled_at_once(app: &crate::app::App, kept: &Altered) -> Result<()> {
     })?
     .context(NO_SESSION)??;
     crate::temp::SESSION.scope(None, sent_to_leader(app, c)).await?;
+    crate::write::seen_here(app).await; // (a follower reads the rows there before the transaction's go)
     with_txn(|t| t.unfilled(&kept.name));
     Ok(())
 }
@@ -5044,7 +5073,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     let scope = &by.scope;
     // (every write comes here, whatever its text: a comment or a `WITH` in front of it doesn't get it past READ ONLY)
     // (the snapshot and the id are read together: a statement that outlives its transaction is refused at `keep`, ADR-067 §1)
-    let Some((snapshot, id, rc)) = with_own(|t| (t.snapshot, t.id.clone(), t.level == Level::Committed))? else {
+    let Some((mut snapshot, id, rc)) = with_own(|t| (t.snapshot, t.id.clone(), t.level == Level::Committed))? else {
         return if default_read_only() { Err(read_only(word_of(stmt))) } else { Ok(None) };
     };
     writable(word_of(stmt))?;
@@ -5067,6 +5096,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     ensure!(other.is_none(), "{table} is an attached lake's: a transaction writes this lake's tables");
     if let Some(note) = renamed_first(app, &name).await? {
         crate::routines::heard(crate::answer::Notice::notice(note));
+        snapshot = with_own(|t| t.snapshot)?.unwrap_or(snapshot); // (`caught_up`)
     }
     let stored = stored_table(lake, &name).await?;
     if stored.kept_by().is_some() {
@@ -5437,7 +5467,8 @@ fn keep(table: &str, stored: &TableMeta, old: Vec<RecordBatch>, new: Vec<RecordB
         return Err(aborted(why));
     }
     let c = t.tables.entry(table.to_string()).or_default();
-    (c.written, c.filled) = (true, false);
+    c.written = true;
+    c.filled &= old.iter().chain(&new).all(|b| b.num_rows() == 0);
     c.placed.extend(crate::log::placed_for(table)); // (an INSERT without a column list: the order this node put its values by)
     shaped(c, made_for);
     let mut by = (!stored.key.is_empty()).then(|| t.by_key.entry(table.to_string()).or_insert_with(|| ByKey { key: stored.sql_key(), ..Default::default() }));
