@@ -80,6 +80,7 @@ mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
 mod divide;
+mod shifts; // (what stands in for a row lead and lag don't find, and a constant default's type)
 mod div;
 mod stamp_text;
 mod time_text;

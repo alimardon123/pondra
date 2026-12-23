@@ -321,7 +321,10 @@ fn spark_literals(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 fn division(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     match quotient(e, schema)? {
         t if t.transformed => Ok(t),
-        t => spark_literals(t.data, schema),
+        t => match spark_literals(t.data, schema)? {
+            t if t.transformed => Ok(t),
+            t => crate::shifts::fitted(t.data, schema), // (a lead or lag's default of another type: `shifts.rs`)
+        },
     }
 }
 
@@ -330,9 +333,10 @@ fn division(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 #[derive(Debug)]
 pub struct Quotients;
 
-/// Whether an expression is a division or Spark's `spark_divide` call: the expression part of the look, and of the rule's skip.
+/// Whether an expression is a division, Spark's `spark_divide` call, or a lead or lag with a default that `shifts::fitted` may
+/// type: the expression part of the look, and of the rule's skip.
 fn divides(e: &Expr) -> bool {
-    matches!(e, Expr::BinaryExpr(b) if b.op == Operator::Divide) || matches!(e, Expr::ScalarFunction(f) if f.func.name() == SPARK_NAME)
+    matches!(e, Expr::BinaryExpr(b) if b.op == Operator::Divide) || matches!(e, Expr::ScalarFunction(f) if f.func.name() == SPARK_NAME) || crate::shifts::has_default(e)
 }
 
 impl Looks for Quotients {
