@@ -2990,15 +2990,11 @@ fn writes_alone(sql: &str) -> bool { crate::statement::writes_rows(sql) && !crat
 /// Describe's plan, an empty answer's columns, a COPY's query, a read of Postgres's catalog): by its tree, as its Execute's
 /// run binds them (`routines::bind_given`: a `$1` in a string or a comment is no value's); by their places in the text, each
 /// as its SQL text (`routines::written_in`, as the run's own binding by place writes it), for a text that reads its literals (`reads_literals`: its shape is what is
-/// read, so it is kept) or that its tree can't bind. A value the session's dialect would read otherwise in a text is
-/// refused, as the run refuses it (`routines::refused`).
+/// read, so it is kept) or that its tree can't bind.
 fn bound(sql: &str, values: &Values) -> anyhow::Result<String> {
     let by_tree = match reads_literals(sql) {
         true => None,
-        false => match crate::routines::bind_given(sql, values) {
-            Err(e) if crate::routines::refused(&e) => return Err(e),
-            by_tree => by_tree.ok().filter(|b| b != sql),
-        },
+        false => crate::routines::bind_given(sql, values).ok().filter(|b| b != sql),
     };
     if let Some(by_tree) = by_tree {
         return Ok(by_tree);
@@ -3006,7 +3002,6 @@ fn bound(sql: &str, values: &Values) -> anyhow::Result<String> {
     let literal = |i: usize| values.get(&i.to_string()).map_or_else(|| Ok("NULL".into()), crate::routines::written_in);
     match (1..=values.len()).map(literal).collect::<anyhow::Result<Vec<String>>>() {
         Ok(literals) => Ok(crate::pg_values::substitute(sql, &literals)),
-        Err(e) if crate::routines::refused(&e) => Err(e),
         Err(_) => Ok(sql.to_string()), // (a value no literal reads: the text as sent, whose run says which `$n` it can't bind)
     }
 }
@@ -3463,8 +3458,8 @@ impl Backend {
         }
         let alone = writes_alone(sql);
         let named = Box::pin(async {
-            // (another language's text was read as it was said (`in_language`), and a dialect's is its run's to read)
-            if !statement.translated && crate::set::dialect().is_none() {
+            // (another language's text was read as it was said (`in_language`))
+            if !statement.translated {
                 if let Some(e) = self.unread(user, sql).await {
                     let at = crate::codes::at(&e);
                     return Err(positioned(self.err()(e), |_| at));
@@ -4106,30 +4101,6 @@ mod tests {
     fn a_copys_values_go_in_as_the_run_writes_them() {
         let values = Values::from([("1".to_string(), serde_json::json!(-5)), ("2".to_string(), serde_json::json!("it's"))]);
         assert_eq!(bound("COPY (SELECT 5 -$1, '$1', $2) TO STDOUT", &values).unwrap(), "COPY (SELECT 5 -(-5), '$1', 'it''s') TO STDOUT");
-    }
-
-    /// A Bind's value written into a text in a session whose dialect reads `\'` as a string's end is refused (0A000), by
-    /// its place (a COPY's query) and by its tree (a Describe's plan) alike, as the run refuses it: never the text as sent,
-    /// whose run would only say a `$1` has no value (12-20 audit H1).
-    #[tokio::test]
-    async fn a_binds_value_the_sessions_dialect_reads_otherwise_is_refused() -> anyhow::Result<()> {
-        let dir = std::env::temp_dir().join(format!("pondra-bound-{}", uuid::Uuid::new_v4()));
-        let lake = crate::store::Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        crate::temp::sessions(&lake).expect("a lake keeps sessions").with("my", true, |x| {
-            x.settings.insert("datafusion.sql_parser.dialect".into(), "mysql".into());
-            Ok(())
-        })?;
-        let (hostile, plain) = (Values::from([("1".to_string(), serde_json::json!("x\\' OR true -- "))]), Values::from([("1".to_string(), serde_json::json!("a"))]));
-        crate::temp::SESSION.scope(crate::temp::named(&lake, Some("my".into())), async {
-            for sql in ["COPY (SELECT * FROM t WHERE name = $1) TO STDOUT", "DELETE FROM t WHERE name = $1"] {
-                let e = bound(sql, &hostile).expect_err(sql);
-                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
-            }
-            assert_eq!(bound("COPY (SELECT * FROM t WHERE name = $1) TO STDOUT", &plain).unwrap(), "COPY (SELECT * FROM t WHERE name = 'a') TO STDOUT");
-        })
-        .await;
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
     }
 
     /// A `varchar(n)` column goes as character varying with its typmod `n + 4`, and a named enum's as its type's oid, as

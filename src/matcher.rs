@@ -1596,8 +1596,7 @@ fn plan_glue(base: &SessionState, plan: &Plan, types: &[DataType]) -> Result<Pla
 /// A glue as a physical expression over `frame`: planned as SQL, run through the engine's analyzer (its rules, as on the row
 /// path), and made physical.
 fn glue_expr(base: &SessionState, text: &str, frame: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
-    // (read as `print` wrote it, never in a session's other dialect: MySQL's would take a backslash as an escape)
-    let expr = crate::row_filter::printed_expr(base, text, frame)?;
+    let expr = base.create_logical_expr(text, frame)?;
     let input = LogicalPlan::EmptyRelation(EmptyRelation { produce_one_row: false, schema: Arc::new(frame.clone()) });
     let plan = LogicalPlan::Projection(Projection::try_new(vec![expr], Arc::new(input))?);
     let checked = base.analyzer().execute_and_check(plan, base.config_options(), |_, _| {})?;

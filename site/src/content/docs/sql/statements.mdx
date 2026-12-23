@@ -827,8 +827,7 @@ one script's (statements sent together over HTTP).
 | Drop a part | `DISCARD TEMP` (the temporary tables, views and functions), `DISCARD SEQUENCES` (each sequence's `currval`, and `lastval`), `DISCARD PLANS` (accepted: each statement is planned as it runs) |
 
 - A `datafusion.*` name is one of [DataFusion's options](https://datafusion.apache.org/user-guide/configs.html)
-  (`datafusion.execution.time_zone`, `datafusion.execution.batch_size`,
-  `datafusion.sql_parser.dialect`, …), checked as it is set. The session's queries are planned with
+  (`datafusion.execution.time_zone`, `datafusion.execution.batch_size`, …), checked as it is set. The session's queries are planned with
   it; they run on its node, and aren't answered from the results other queries left.
 - `agent_answer_bytes` is how many bytes an `?format=agent` answer may take in this session (32768 by default; the first row is always sent).
 - `measure_checks` is how a query that likely counts wrong is told in this session: `notice`, `error` (it is refused
@@ -885,8 +884,8 @@ one script's (statements sent together over HTTP).
   is always fractional (`7 / 2` is 3.5; two DECIMALs keep Spark's places), and a cast to an integer that cuts its
   fraction. It answers as `spark_sql('…')` does with the same query.
   `SET language = 'pondra'` (or `RESET language`) gives Pondra's SQL back, and `SHOW language` shows which it is.
-  `'databricks'` names Spark SQL too, and so does `SET datafusion.sql_parser.dialect = 'spark'` (or `'databricks'`).
-  Another language is refused (`22023`), naming those there are. The node's default is
+  `'databricks'` names Spark SQL too. `datafusion.sql_parser.dialect` is the same setting under DataFusion's name, and takes the
+  same names. Another value is refused (`22023`), naming those there are. The node's default is
   [`PONDRA_LANGUAGE`](/pondra/reference/environment/).
   - A request's statements are read in turn, each in the language its session has when it comes to it: after a
     `SET language` in the same request, the statements that follow are read in that language, until a `ROLLBACK` undoes it
@@ -898,9 +897,6 @@ one script's (statements sent together over HTTP).
   - The Postgres port's sessions read Pondra's SQL, whatever the node's language, until one sets its own: it is the
     SQL its clients' drivers write. A pooler's reset (`RESET ALL`, or PgBouncer's `DISCARD ALL`) gives it back, so
     the next client of a pooled connection reads Pondra's SQL.
-- `datafusion.sql_parser.dialect = 'duckdb'` takes DuckDB's `STRUCT(a INT)` in `CREATE TABLE`.
-  A dialect set this way changes which words are read, not how operators group: `4 | 5 & 3` is `(4 | 5) & 3`, as in
-  Postgres and DuckDB, under `'mysql'` too.
 - A prepared statement can be a query or a write. `EXECUTE` puts its values where `$1`, `$2`, …
   were, each cast to the type `PREPARE` gave, and runs it as if it were sent.
 - `PREPARE` and [`EXECUTE IMMEDIATE`](#scripts) both bind values as `$1`, `$2`, …, never pasted into

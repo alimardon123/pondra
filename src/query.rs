@@ -871,16 +871,14 @@ fn newest_frame(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> {
     live_frame(meta, kept)
 }
 
-/// `live`'s filter on a frame (its condition parsed as SQL, so "live" keeps one definition), read in a filter's dialect: a
-/// frame's state is its caller's session's, which may read SQL in another (`row_filter::in_filters_dialect`; MySQL's reads
-/// `"_deleted"` as a string), as a kept filter never is (12-18 audit M1).
+/// `live`'s filter on a frame (its condition parsed as SQL, so "live" keeps one definition).
 fn live_frame(meta: &TableMeta, df: DataFrame) -> Result<DataFrame> {
     let w = live(meta);
     match w.strip_prefix(" WHERE ") {
         None => Ok(df),
         Some(cond) => {
             let (state, plan) = df.into_parts();
-            let e = crate::row_filter::printed_expr(&state, cond, plan.schema())?;
+            let e = state.create_logical_expr(cond, plan.schema())?;
             Ok(DataFrame::new(state, plan).filter(e)?)
         }
     }
@@ -2634,13 +2632,6 @@ pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     session_reading(lake, sql, None, except, upto, held, false, scope).await
 }
 
-/// `ctx` for text Pondra printed itself (`text::print`), which reads back in the generic dialect only: planned so,
-/// whatever dialect the session set, where a value's `\'` would end its string or `"a"` be a string (12-20 audit H1).
-pub fn for_printed(ctx: SessionContext) -> SessionContext {
-    ctx.state_ref().write().config_mut().options_mut().sql_parser.dialect = datafusion::config::Dialect::Generic;
-    ctx
-}
-
 /// `session_for` as of commit `at`, exactly: each table as it was then. One whose files moved past `at` (a tier round, a
 /// purge, a file commit since) is read through its past (`past::in_snapshot`), as a REPEATABLE READ snapshot reads it,
 /// and one that can't be read so (made since, its past let go, keyed with none kept: `past::as_of`) refuses it (40001).
@@ -4166,28 +4157,22 @@ mod tests {
         Ok(())
     }
 
-    /// A session that reads SQL in another dialect reads a table's live rows as Pondra's own does: `live`'s filter is read
-    /// in a filter's dialect, never the session's, where MySQL's reads `"_deleted"` as a string and the filter as always
-    /// true (12-18 audit M1).
+    /// A table's live rows: `live`'s filter reads `"_deleted"` as the column it is, so the deleted row is left out.
     #[tokio::test]
-    async fn live_rows_are_the_same_in_a_session_of_another_dialect() -> anyhow::Result<()> {
+    async fn live_rows_leave_out_the_deleted_ones() -> anyhow::Result<()> {
         use super::*;
         use crate::store::TableMeta;
         use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray};
         let mut meta = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("v".into(), "Utf8".into()), ("_deleted".into(), "Boolean".into())]);
         meta.key = vec!["id".into()];
-        let config = datafusion::prelude::SessionConfig::new().set_str("datafusion.sql_parser.dialect", "MySQL");
-        let ctx = crate::engine::session(config, Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
         let rows = RecordBatch::try_from_iter([
             ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
             ("v", Arc::new(StringArray::from(vec!["kept", "gone"])) as ArrayRef),
             ("_deleted", Arc::new(BooleanArray::from(vec![false, true])) as ArrayRef),
         ])?;
         ctx.register_batch("p0", rows)?;
-        // (the premise: this session's own reading of the filter names no column)
         let df = ctx.table("p0").await?;
-        let theirs = ctx.state().create_logical_expr(live(&meta).trim_start_matches(" WHERE "), df.schema())?;
-        assert!(theirs.column_refs().is_empty(), "MySQL's reading of {theirs}");
         let read = live_frame(&meta, df)?.collect().await?;
         let ids: Vec<i64> = read.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().expect("ids").values().to_vec()).collect();
         assert_eq!(ids, [1], "the deleted row left out");

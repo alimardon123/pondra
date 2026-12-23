@@ -32,7 +32,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (ADR-086). Text naming a zone is converted to UTC. `harness.py found`, `tests/forms/zones.slt`.
 190. **Spark's functions never change DataFusion's answers by default** (`store::spark`): only
    names DataFusion doesn't have are registered. Spark's versions of shared names come only with
-   `datafusion.sql_parser.dialect = 'spark' | 'databricks'` (`settings::apply`), or under names of
+   `SET language = 'spark'` (`datafusion.sql_parser.dialect = 'spark' | 'databricks'` is the same setting, `set::language_named`), or under names of
    their own (`spark_floor`, `sparksql::renamed`), which only `spark_sql('…')` writes for them.
 201. **An inner join runs before a LEFT JOIN only when it reads nothing of the LEFT JOIN's padded side**
    (`optimize::OuterLast`): `(a LEFT JOIN b) JOIN c ON a.x = c.y` is `(a JOIN c) LEFT JOIN b`, never

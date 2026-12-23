@@ -14,11 +14,8 @@ use serde_json::{json, Value};
 /// (`engine::session`, Postgres's JSON operators among them), so a condition that works in a query works here, and one
 /// that doesn't is refused at CREATE, as Postgres refuses it. Built once: `rules::fit::evaluate` and `rules::fit::breaking`
 /// run it as it is; `values` and `validate` take a copy (`copy`), so what they register is theirs alone. Each is kept as
-/// `text::print` wrote it, so it is read in a filter's dialect, never the node's other one (`PONDRA_SQL_OPTIONS`), where
-/// MySQL's reads `CHECK ("Qty" > 0)` as a string compared with 0 (`row_filter::filters_ctx`; 12-18 audit, the class of M1).
-static BASE: std::sync::LazyLock<SessionContext> = std::sync::LazyLock::new(|| {
-    crate::row_filter::filters_ctx(&crate::engine::session(datafusion::prelude::SessionConfig::new(), std::sync::Arc::new(Default::default())))
-});
+/// `text::print` wrote it, and read in the generic dialect like every text Pondra keeps (`set::language_named`).
+static BASE: std::sync::LazyLock<SessionContext> = std::sync::LazyLock::new(|| crate::engine::session(datafusion::prelude::SessionConfig::new(), std::sync::Arc::new(Default::default())));
 
 /// The session a node plans a CHECK in (`BASE`), for the write rules' callers (`rules::checked`).
 pub fn base() -> &'static SessionContext { &BASE }

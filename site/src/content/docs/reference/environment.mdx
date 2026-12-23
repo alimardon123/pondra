@@ -168,7 +168,7 @@ A query is spread over the nodes of a cluster when that is cheaper than running 
 | `PONDRA_BROADCAST_MB` | `64` | in a shuffle, tables smaller than this are read whole by every node, so a join broadcasts them. `0` slices every table |
 | `PONDRA_CORES` | this machine's cores | the number of cores a node counts: a query runs one partition for each. Set it to stand for another machine's count |
 | `PONDRA_JOIN_ORDER` | `2` | how much cheaper a new join order must look before it is taken. `0` turns join reordering off |
-| `PONDRA_LANGUAGE` | `pondra` | the language a session's statements are written in until it sets its own (`SET language = …`): `pondra`, Pondra's SQL, or `spark`, Spark SQL. `datafusion.sql_parser.dialect=spark` in `PONDRA_SQL_OPTIONS` names Spark SQL too |
+| `PONDRA_LANGUAGE` | `pondra` | the language a session's statements are written in until it sets its own (`SET language = …`): `pondra`, Pondra's SQL, or `spark`, Spark SQL. `datafusion.sql_parser.dialect=spark` in `PONDRA_SQL_OPTIONS` names Spark SQL too. Another `datafusion.sql_parser.dialect` there stops the node at its start (`22023`) |
 | `PONDRA_LINK` | `measured` | the network between nodes as `ms,MB/s` (`0.5,1000`), instead of measuring it every 10 minutes |
 | `PONDRA_SHUFFLE_MEMORY_MB` | `64` | rows a shuffle's bucket holds in memory before they go to disk as a piece. All of a node's buckets together hold no more than its query memory lets them (`PONDRA_MEMORY_GB`): past that, the biggest go to disk first |
 | `PONDRA_SKEW_MB` | `64` | a partition bigger than this, and than twice the average, is shared out among nodes |

@@ -141,19 +141,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    prints it through `text::print`, never through sqlparser's `Display` alone, which writes a string's value as it holds
    it (`'O''Neil'` as `'O'Neil'`: 12-15, 12-18 and 12-19 audit Highs). One rule per string kind (`own`): a kind that
    sqlparser's generic dialect reads back as itself is kept, with its quotes doubled; any other is written as a plain
-   `'…'`; a quoted relation part keeps its quote. The print reads back in the generic dialect only. A session may plan in
-   another dialect, which can read a printed value otherwise and then read what follows it as SQL (12-20 audit H1): a
-   `\` where it reads backslash escapes (MySQL, BigQuery, Snowflake, ClickHouse, Redshift), a leading `'` where `'''`
-   opens a string (BigQuery). So such a value is refused (0A000) wherever a value is written into a text
-   (`routines::into_text`: `bind_as`, `written_in`, the Postgres door's `pg::bound` too; bound typed in the plan it is safe), and no caller reads the refusal as a bind that failed (`routines::refused`). Pondra's printed text
-   is planned in the generic dialect whatever the session's for a write's queries, an INSERT's rows and VACUUM's probe
-   (`query::for_printed`), and a row write the session's dialect (its own, or the node's) reads as another statement than Pondra's reader is
-   refused (0A000, `set::written_as_read`: MySQL's `"a"`, its `'a\\b'`), so a write's condition picks the rows a query's
-   does; a placeholder is one in every dialect (`set::read_in`: MySQL and Hive read `$1` as a name). Rollups print nothing for such a session, and `row_filter` and `once.rs` plan in their own dialect. Other
-   planners of a text Pondra writes plan it in the session's dialect still (`Host::ask`, `measure_query`, `connect`,
-   `objects`, `learned`, `diff`'s column names: 12-21 audit L2). Quoted names go the same way (`own_ident`): in expressions, select and table aliases, CTE
-   names, and a CTE or a name printed alone (`print_cte`, `print_name`); `print`'s doc lists the names it doesn't
-   reach. `cargo test --lib text::`, `change::tests::a_relation_key_reads_back_as_the_relation`, `node::tests::a_bound_backslash_stays_in_its_string_whatever_the_sessions_dialect`, `node::tests::a_write_its_sessions_dialect_reads_otherwise_is_refused`, `set::tests::a_write_s_placeholders_are_placeholders_in_every_dialect`, `pg::tests::a_binds_value_the_sessions_dialect_reads_otherwise_is_refused`. `tools/prints_check.py` counts the direct prints left (`--baseline` in CI; a new one fails there).
+   `'…'`; a quoted relation part keeps its quote. Every text is read in the generic dialect, since a session's other dialect is refused (`set::language_named`), so a value a print writes reads back as it was written, and a placeholder is one in every text. Quoted names are printed by `own_ident`: in expressions, select and table aliases, CTE names, and a CTE or a name printed alone (`print_cte`, `print_name`); `print`'s doc lists the names it doesn't reach. `cargo test --lib text::`, `change::tests::a_relation_key_reads_back_as_the_relation`. `tools/prints_check.py` counts the direct prints left (`--baseline` in CI; a new one fails there).
 536. **A session is in one database, and only a `USE` leaves it**, as Postgres's is in the one it connected to: a schema alone in
    `search_path`, or a path of nothing, is that database's, however it is set (`SET`, `SET LOCAL`, `SET SCHEMA`, `set_config`, a
    startup's `options`). The database is kept beside the settings (`set::DATABASE`), so what undoes a `SET` (a ROLLBACK, RESET,

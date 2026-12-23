@@ -92,8 +92,8 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
     // 80%, `spmd::stage_ctx`)
     let own = options().iter().map(|(k, v)| (k.as_str(), v.as_str()));
     for (k, v) in defaults.split(',').filter_map(|kv| kv.trim().split_once('=')).chain(own) {
-        if k == "datafusion.sql_parser.dialect" && crate::languages::get().named(v).is_some() {
-            continue; // (`spark`: the node's language, whose statements are read as they arrive, `set::language`; DataFusion reads their print)
+        if k == "datafusion.sql_parser.dialect" {
+            continue; // (a language's name: the node's language reads its statements as they arrive, `set::language`; DataFusion plans in its default)
         }
         config = config.set_str(k, v);
     }

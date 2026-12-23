@@ -20,7 +20,7 @@
 
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::common::config::{ConfigOptions, Dialect};
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::{plan_err, DFSchema, ScalarValue, TableReference};
 use datafusion::functions::datetime::{current_date, current_time, now};
 use datafusion::logical_expr::planner::ContextProvider;
@@ -50,9 +50,6 @@ pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<Rec
     }
     let config = crate::optimize::config(SessionConfig::new());
     let options = config.options();
-    if options.sql_parser.dialect != Dialect::Generic {
-        return None;
-    }
     // (every connection of pgjdbc's has a zone: its rows of numbers and texts read alike in any)
     let zone = crate::set::zone();
     let zoned = zone.is_some();

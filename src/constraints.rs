@@ -223,9 +223,9 @@ pub async fn held_of(lake: &Lake, table: &str, rows: &RecordBatch, on: &[String]
 /// The session a check reads `sql` in, as of commit `at`: every row, granted or not, the node's own scope (a key's or a
 /// constraint's check, the leader's and an ADD's, and the rows an ALTER writes again, `replace::copy_rows`), which no caller's
 /// grant may narrow and no temporary table or view of the caller's may stand before (`temp::aside`). `sql` is Pondra's own text,
-/// read as one whatever dialect the session set (`query::for_printed`): under MySQL's, `"a"` is a text and no column.
+/// read as Pondra's SQL, where `"a"` is a column.
 pub(crate) async fn every_row(lake: &Lake, sql: &str, at: u64) -> Result<datafusion::prelude::SessionContext> {
-    crate::temp::aside(crate::query::session_for(lake, sql, "", Some(at), &crate::auth::Principal::node().scope)).await.map(crate::query::for_printed)
+    crate::temp::aside(crate::query::session_for(lake, sql, "", Some(at), &crate::auth::Principal::node().scope)).await
 }
 
 /// `sql`'s one count (its first column, a count(*)) as the node reads it as of `at` (`every_row`): 0 with no row.

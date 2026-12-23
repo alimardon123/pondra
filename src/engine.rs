@@ -735,9 +735,8 @@ pub fn read_only() -> datafusion::execution::context::SQLOptions {
 
 /// A user's query planned (`read_only`), with a higher-order function's `x -> …` as a lambda
 /// (`friendly::lambdas`: the generic dialect's text keeps it as JSON's arrow, so it is planned from
-/// the tree). A session in another dialect reads its own lambdas, and its own strings: read as the
-/// generic dialect, Databricks' `"a"` became a column. Pondra's own queries go through here; a statement's own query
-/// goes through `sql_from`, which also notes the columns it names.
+/// the tree). A session's language reads its own text before it gets here (Spark's `"a"` is a column, not a string).
+/// Pondra's own queries go through here; a statement's own query goes through `sql_from`, which also notes the columns it names.
 pub async fn sql(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::dataframe::DataFrame> {
     planned_sql(ctx, sql, None, &[], true).await
 }
@@ -857,12 +856,10 @@ pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -
 /// `planned_with`'s plan, in `state`. `again`: a VALUES refused for the two types of a column is read once more, its bare
 /// texts of the type its other rows have (`untyped::values`).
 async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>, again: bool) -> anyhow::Result<LogicalPlan> {
-    use datafusion::config::Dialect;
-    let generic = matches!(state.config().options().sql_parser.dialect, Dialect::Generic);
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `Rewords`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
     let as_looks = parses_as_looks(state);
-    let read = || match crate::friendly::lambdas(sql, tree).filter(|_| generic) {
+    let read = || match crate::friendly::lambdas(sql, tree) {
         Some(stmt) => (Some(stmt), false),
         None => match as_looks.then(|| parsed_query(tree.cloned().or_else(|| crate::parsed::already(sql)))).flatten() {
             Some(stmt) => (Some(stmt), true),
@@ -990,7 +987,7 @@ pub fn spot(e: &anyhow::Error) -> Option<(u64, u64)> {
 }
 
 /// `sql` as `state`'s parser reads it, held as each parse of the front's is (`balanced`), for a text whose parse nothing
-/// handed on: another dialect's, an EXPLAIN, one the front keeps no parse of. A tree too deep to plan is refused here.
+/// handed on: an EXPLAIN, one the front keeps no parse of. A tree too deep to plan is refused here.
 pub(crate) fn statement_of(state: &datafusion::execution::SessionState, sql: &str) -> Result<datafusion::sql::parser::Statement> {
     let mut stmt = state.sql_to_statement(sql, &state.config().options().sql_parser.dialect)?;
     crate::balanced::settle_theirs(&mut stmt)?;
@@ -1030,11 +1027,10 @@ fn parsed_query(parsed: Option<crate::context::Parsed>) -> Option<datafusion::sq
     }
 }
 
-/// Whether `state` parses a text as the front's looks do: the generic dialect at their depth, so that a parse of theirs is
-/// the statement DataFusion makes of the text (`parsed_query`).
+/// Whether `state` parses a text as the front's looks do: at their depth, so that a parse of theirs is the statement
+/// DataFusion makes of the text (`parsed_query`).
 fn parses_as_looks(state: &datafusion::execution::SessionState) -> bool {
-    let options = &state.config().options().sql_parser;
-    matches!(options.dialect, datafusion::config::Dialect::Generic) && options.recursion_limit.get() == LOOKS_DEPTH
+    state.config().options().sql_parser.recursion_limit.get() == LOOKS_DEPTH
 }
 
 /// Whether `sql` begins as a query does (`SELECT`, `WITH`, `VALUES`, DuckDB's `FROM`): a text DataFusion parses as the
@@ -1069,7 +1065,7 @@ pub(crate) fn handed_query(state: &datafusion::execution::SessionState, sql: &st
 /// `sql` as `state`'s parser reads it, from the statement's own parse when `state` parses as its looks do (`parsed_query`,
 /// as `planned` takes it): the one its looks made, or, for a query no look parsed (`SELECT 1`, which the front leaves
 /// alone), the one made here and kept for the planner. So what a query names (`query::named_records`) and its plan read
-/// one parse. None: parsed by DataFusion here (another dialect or depth, a statement that isn't one query). A door's
+/// one parse. None: parsed by DataFusion here (another depth, a statement that isn't one query). A door's
 /// query has its parse handed down instead (`handed_query`); this is that look with none handed.
 pub(crate) fn kept_query(state: &datafusion::execution::SessionState, sql: &str) -> Option<datafusion::sql::parser::Statement> {
     handed_query(state, sql, &std::sync::OnceLock::new())
@@ -1478,12 +1474,11 @@ mod tests {
         }).await // (one statement: the front's parse is kept in its context)
     }
 
-    /// A session that parses otherwise than the front's looks (another dialect, another depth) plans each text from its
+    /// A session that parses otherwise than the front's looks (another depth) plans each text from its
     /// own parse, even with the front's parse of that text at hand: `planned` takes the kept parse only as the looks parse.
     #[tokio::test]
     async fn a_session_that_parses_otherwise_plans_from_the_text() {
         crate::context::scope(async {
-            use datafusion::config::Dialect;
             let with = |set: &dyn Fn(&mut SessionConfig)| {
                 let mut config = SessionConfig::new();
                 set(&mut config);
@@ -1492,12 +1487,6 @@ mod tests {
                 ctx.register_batch("t", batch).unwrap();
                 ctx
             };
-            // (MySQL reads "x" as a string, the generic dialect as a column)
-            let mysql = with(&|c| c.options_mut().sql_parser.dialect = Dialect::MySQL);
-            let sql = r#"SELECT "x" AS v FROM t WHERE 'mysql' = 'mysql'"#;
-            assert!(crate::parsed::generic(sql).is_ok());
-            let plan = planned(&mysql, sql).await.unwrap().display_indent().to_string();
-            assert!(plan.contains(r#"Utf8("x")"#), "{plan}");
             // (a depth the looks take but a session set shallower refuses)
             let shallow = with(&|c| c.options_mut().sql_parser.recursion_limit = datafusion::config::ConfigNonZeroUsize::try_new(10).unwrap());
             let sql = format!("SELECT {}x{} FROM t WHERE 'shallow' = 'shallow'", "(".repeat(20), ")".repeat(20));

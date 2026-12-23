@@ -105,9 +105,6 @@ async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Take
         Some(changed) => changed,
         None => in_its_language(spoken(&who.scope), &mut req)?,
     };
-    if !read {
-        crate::set::written_as_read(&req.sql)?; // (a write the session's own dialect reads otherwise, refused by name: 12-21 audit M1)
-    }
     let scope = who.scope.clone(); // (whose a script's answer kept for its later pages is: `pages::keep`)
     Ok(match ran(app, req, how, who, takes, !read).await? {
         Ran::Plain(answer) => answer,
@@ -200,14 +197,9 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     if !req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() {
         // (a write's written in where each `$n` stands, with no parse or print, `routines::bind_numbered`; else by the tree)
         let by_place = || writes_rows(&req.sql).then(|| routines::bind_numbered(&req.sql, &req.params)).flatten();
-        // (a refusal, 0A000, is the caller's answer: not read as a bind that failed, which runs the text as sent: 12-20 audit H1)
         let by_text = match by_place() {
             Some(bound) => Some(bound),
-            None => match routines::bind_given(&req.sql, &req.params) {
-                Ok(bound) => Some(bound),
-                Err(e) if routines::refused(&e) => return Err(e),
-                Err(_) => None,
-            },
+            None => routines::bind_given(&req.sql, &req.params).ok(),
         };
         if let Some(bound) = by_text.filter(|b| *b != req.sql) {
             let none = HashMap::new();
@@ -224,7 +216,7 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     // and temporary tables last to its end.
     let own = (temp::current().is_none() && routines::split(&req.sql).len() > 1).then(|| temp::Owned::script(&app.lake, who.name())).flatten();
     let tables = Arc::new(req.tables);
-    let script = crate::query::SENT.scope(tables, routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string), as_sent));
+    let script = crate::query::SENT.scope(tables, routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string)));
     let out = match &own {
         Some(s) => temp::SESSION.scope(Some(s.named()), script).await,
         None => script.await,
@@ -1984,7 +1976,7 @@ mod tests {
         assert_eq!(read(r#"SELECT "x"; SET language = 'pondra'; SELECT "x"; CHECKPOINT"#).as_deref(), Some("SELECT 'x' AS \"x\";\nSET language = 'pondra';\nSELECT \"x\";\nCHECKPOINT"));
         assert_eq!(in_language("pondra", r#"SET language = 'spark'; SELECT "x""#).unwrap().as_deref(), Some("SET language = 'spark';\nSELECT 'x' AS \"x\""));
         assert_eq!(in_language("pondra", r#"SET datafusion.sql_parser.dialect = 'databricks'; SELECT "x"; RESET ALL; SELECT "x""#).unwrap().as_deref(), Some("SET datafusion.sql_parser.dialect = 'databricks';\nSELECT 'x' AS \"x\";\nRESET ALL;\nSELECT \"x\""));
-        assert_eq!(read(r#"SET datafusion.sql_parser.dialect = 'mysql'; SELECT "x""#), None, "a dialect that names no language: the node's, Pondra's SQL");
+        assert_eq!(read(r#"SET datafusion.sql_parser.dialect = 'mysql'; SELECT "x""#), None, "a dialect that names no language is refused as it runs: what follows is Pondra's SQL, as before");
         assert_eq!(read(r#"DISCARD ALL; SELECT "x""#), None);
         assert_eq!(in_language("pondra", r#"SET search_path = s; SELECT "x""#).unwrap(), None, "another setting: as written");
         // (a SET LOCAL's holds to its transaction's end, or the request's; what a ROLLBACK undoes is undone; each `?` is
