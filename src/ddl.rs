@@ -1746,7 +1746,7 @@ async fn view_planned(lake: &Lake, sql: &str, doing: &'static str, scope: &crate
 /// (`tier::collect_orphans`; an own table's whole folder at the next round instead: `set_aside`, I9e). It leaves the shares
 /// that hand it out (`shares::tables_moved`).
 /// `made_by` (a failed `CREATE TABLE … AS SELECT`'s undo): only a table that job made is dropped, and not one its rows are in
-/// (`filled`). The leader decides it here, under the lake's lock: a follower may not see the table yet, and another
+/// (`undo_leaves`). The leader decides it here, under the lake's lock: a follower may not see the table yet, and another
 /// statement's table under the name stays.
 /// `with`: the tables the same drop also drops (a DROP SCHEMA's, a transaction's), whose links to it go too (`droppable`).
 /// `by`: who drops it, which its kept copy says (`Principal::user`).
@@ -1760,7 +1760,7 @@ pub(crate) fn drop_table<'a>(lake: &'a Lake, name: &'a str, if_exists: bool, pur
 /// already (`write::table_def`): the undoing try is a `duplicate`. Or the table holds a row, whatever its mark is (one expires;
 /// an INSERT tried again has another): rows land with their mark, so a table to undo holds none. None: it goes. A staged
 /// table always does: nobody was answered with one, and a replace whose last step was refused lets its filled one go.
-async fn filled(lake: &Lake, name: &str, job: &str) -> Result<Option<Value>> {
+async fn undo_leaves(lake: &Lake, name: &str, job: &str) -> Result<Option<Value>> {
     if crate::sys::staged_for(name).is_some() {
         return Ok(None);
     }
@@ -1776,7 +1776,7 @@ async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, 
         if lake.cat.get::<TableMeta>(&table_key(name)).await?.and_then(|m| m.made_by).as_deref() != Some(job) {
             return Ok(j!({"table": name, "dropped": false, "kept": true}));
         }
-        if let Some(kept) = filled(lake, name, job).await? {
+        if let Some(kept) = undo_leaves(lake, name, job).await? {
             return Ok(kept);
         }
     }
@@ -1797,7 +1797,7 @@ async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, 
     if let Some(job) = made_by {
         // (asked again now that the table's appends are held, `dropping`: the lake's lock stops no log flush, so its rows may
         // have landed since. Nothing of the drop is written yet, and its hold ends with it)
-        if let Some(kept) = filled(lake, name, job).await? {
+        if let Some(kept) = undo_leaves(lake, name, job).await? {
             return Ok(kept);
         }
     }

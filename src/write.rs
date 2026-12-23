@@ -2899,7 +2899,7 @@ where
 
 /// CREATE TABLE (with a query): the table, with the query's columns, then its rows. A step that fails or stops drops the table
 /// it made (`undo_made`): nothing lands, so the table goes too. Unless another try of the statement filled it meanwhile, which
-/// the leader knows and a node doesn't (`ddl::filled`): then it stays, and this try is a duplicate.
+/// the leader knows and a node doesn't (`ddl::undo_leaves`): then it stays, and this try is a duplicate.
 async fn ctas<F>(run: &F, lake: &Lake, c: &ast::CreateTable, name: &str, job: &str, files: bool, armed: &mut (dyn FnMut(&str) + Send), scope: &crate::rights::Scope, alone: Option<(&crate::app::App, &crate::auth::Principal)>) -> Result<Value>
 where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
@@ -3033,7 +3033,7 @@ pub(crate) fn rows_let_go(name: &str) -> anyhow::Error {
 }
 
 /// Drops the table a statement made under `name` after it failed or stopped: purged, as `made_drop` says (never another
-/// statement's table). The leader's answer (`ddl::filled`'s for a table it leaves); None: it didn't answer.
+/// statement's table). The leader's answer (`ddl::undo_leaves`'s for a table it leaves); None: it didn't answer.
 pub(crate) async fn undo_made<F>(run: &F, name: &str, job: &str) -> Option<Value>
 where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
@@ -3330,7 +3330,7 @@ async fn seen_from(other: &Lake, key: &str, seq: u64) {
 /// The drop after a `CREATE TABLE … AS SELECT`'s INSERT failed or stopped: the table `job` made under `name`, purged. The
 /// leader decides which table that is (`ddl::drop_table`, under the lake's lock): this node may not see the table yet, another
 /// statement's table under the name (its `made_by` isn't `job`: a race, or a drop and a new table through another statement)
-/// is that statement's rows, which it leaves, and so is one another try of the same job filled (`ddl::filled`).
+/// is that statement's rows, which it leaves, and so is one another try of the same job filled (`ddl::undo_leaves`).
 fn made_drop(name: &str, job: &str) -> Stmt {
     Stmt::Ddl(vec![crate::ddl::Ddl::DropTable { name: name.into(), if_exists: true, purge: true, made_by: Some(job.into()) }])
 }
@@ -3668,7 +3668,7 @@ fn made_mark(job: &str) -> String { format!("ddl:{job}:table") }
 fn rows_marks(job: &str) -> [String; 2] { [format!("sql:{job}"), format!("job:{job}")] }
 
 /// Did a CREATE TABLE … AS of `job` run (the marks `marks_of` gives one)? Then no table is made for its rows again (`table_def`),
-/// and the one they are in isn't undone (`ddl::filled`).
+/// and the one they are in isn't undone (`ddl::undo_leaves`).
 pub(crate) async fn wrote(lake: &Lake, job: &str) -> Result<bool> {
     for m in std::iter::once(made_mark(job)).chain(rows_marks(job)) {
         if lake.cat.get::<u64>(&producer_key(&m)).await?.unwrap_or(0) > 0 {

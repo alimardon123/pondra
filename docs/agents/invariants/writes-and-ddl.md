@@ -228,7 +228,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 420. **A `CREATE TABLE … AS SELECT` that fails leaves no table** (`write::run_listed`, `Undo`; `create_as`, which `pondra sql` takes through the inbox too). Its table
    is made first (`Stmt::Define`), so an INSERT of its rows that fails, for any reason, drops it, purged, before the
    statement answers, and the answer stays the statement's own error, unless another try of the statement
-   filled the table and was answered: then the leader keeps it (`ddl::filled`, asked with its appends held) and this try is a
+   filled the table and was answered: then the leader keeps it (`ddl::undo_leaves`, asked with its appends held) and this try is a
    duplicate. So that the job's rows can only be in this table, none is made for rows that are in already (`TableSpec`'s
    `fills`, `rows_let_go`). A request stopped before the INSERT answers
    (the memory watch drops its future: invariant 417) drops it from `Undo`'s `drop`, as its caller. Left there, the
