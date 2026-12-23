@@ -1196,6 +1196,7 @@ impl<T: ArrowPrimitiveType> PrimitiveArray<T> {
 }
 
 impl<T: ArrowPrimitiveType> From<PrimitiveArray<T>> for ArrayData {
+    #[inline(never)]
     fn from(array: PrimitiveArray<T>) -> Self {
         let builder = ArrayDataBuilder::new(array.data_type)
             .len(array.values.len())

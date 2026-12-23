@@ -134,6 +134,7 @@ impl DerefMut for ValueWithSpan {
 }
 
 /// Primitive SQL values such as number and string
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -370,6 +371,7 @@ impl fmt::Display for QuoteDelimitedString {
 /// Each variant corresponds to a supported date/time part (for example
 /// `YEAR`, `MONTH`, `DAY`, etc.). The `Custom` variant allows arbitrary
 /// identifiers (e.g. dialect-specific abbreviations).
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, Ord, PartialOrd, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]

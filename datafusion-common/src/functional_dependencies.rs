@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! FunctionalDependencies keeps track of functional dependencies
 //! inside DFSchema.
@@ -36,6 +37,7 @@ pub enum Constraint {
 }
 
 /// This object encapsulates a list of functional constraints:
+#[built_once::built_once(Clone, Debug)]
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq, PartialOrd)]
 pub struct Constraints {
     inner: Vec<Constraint>,

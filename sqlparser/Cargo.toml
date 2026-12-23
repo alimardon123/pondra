@@ -66,6 +66,9 @@ visitor = ["sqlparser_derive"]
 name = "sqlparser"
 path = "src/lib.rs"
 
+[dependencies.built-once]
+path = "../built-once"
+
 [dependencies.bigdecimal]
 version = "0.4.1"
 features = ["serde"]

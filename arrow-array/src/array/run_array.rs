@@ -400,6 +400,7 @@ impl<R: RunEndIndexType> From<ArrayData> for RunArray<R> {
 }
 
 impl<R: RunEndIndexType> From<RunArray<R>> for ArrayData {
+    #[inline(never)]
     fn from(array: RunArray<R>) -> Self {
         let len = array.run_ends.len();
         let offset = array.run_ends.offset();
