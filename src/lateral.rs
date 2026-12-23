@@ -731,6 +731,10 @@ mod tests {
             // (what an inner join's ON says of the outer row stands in the WHERE: DataFusion lost the join's own columns beside one)
             ("SELECT t.id, (SELECT max(u.id * 10 + x.j) FROM (SELECT k AS j FROM generate_series(1, t.n) AS k) x JOIN t AS u ON u.id = x.j AND u.n = t.n) FROM t", &["1,11", "2,", "3,33"]),
             ("SELECT t.id, (SELECT max(u.id * 10 + k) FROM generate_series(1, t.n) AS k INNER JOIN t AS u ON (u.id = k OR u.id = 9) AND u.n = t.n) FROM t", &["1,11", "2,", "3,33"]),
+            // (one that makes one row of the function's; one beside a table of the outer one's name; one under a WITH of that name)
+            ("SELECT t.id, (SELECT max(x.c) FROM (SELECT count(*) AS c FROM unnest(t.xs)) x) FROM t", &["1,3", "2,0", "3,0"]),
+            ("SELECT t.id, (SELECT max(x.e + t.id) FROM (SELECT k AS e FROM generate_series(1, t.n) AS k) x JOIN t ON t.id = x.e) FROM t", &["1,4", "2,2", "3,6"]),
+            ("SELECT t.id, (WITH t AS (SELECT 1 AS n) SELECT count(*) FROM generate_series(1, t.n) AS k) FROM t", &["1,2", "2,1", "3,3"]),
         ] {
             assert_eq!(run(&ctx, sql).await.expect(sql), rows(want), "{sql}");
         }
