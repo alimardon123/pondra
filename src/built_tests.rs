@@ -918,7 +918,7 @@ mod log {
         /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
         async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
             at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None }), placed: None, rules: None, held: None }).collect();
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None, keys: None }), placed: None, rules: None, held: None }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
@@ -972,7 +972,7 @@ mod log {
     fn one_row(table: &str, producer: &str, ids: Option<Vec<String>>) -> Append {
         let rules = ids.map(|ids| crate::log::Against { ids, held: 0 });
         let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
-        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
+        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
     }
 
     #[test]
@@ -1198,7 +1198,7 @@ mod log {
         lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
         let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
         let counts = "pondra$expectations"; // (`views::EXPECTED`)
-        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], followed: None };
+        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], followed: None };
         let f = pack(&lake, &[append("a", 1), append("b", 2)]).await?;
         let parts: Vec<(&str, bool, u64)> = f.parts.iter().map(|p| (p.table.as_str(), p.src.is_some(), p.rows)).collect();
         assert_eq!(parts, [("t", true, 1), ("t", true, 1), (counts, false, 1), (counts, false, 2)]);
@@ -1209,6 +1209,62 @@ mod log {
             _ => panic!("a flush with derived rows and a duplicate goes back to be packed again"),
         }
         assert!(matches!(s.commit(pack(&lake, &[append("b", 2)]).await?).await, Outcome::Acks(_)), "the rest, packed again");
+        done(lake, dir).await
+    }
+
+    /// A keyed write whose rows came after its keys were looked up (`Src::keys`) is met, not written: `Ack::met`, and its mark stays,
+    /// so it is sent again with its keys looked up again. The same is so for a write met by a row of its own flush, and the other
+    /// parts of that flush go in.
+    #[tokio::test]
+    async fn a_keyed_write_met_by_rows_after_its_look_is_not_written() -> Result<()> {
+        use crate::log::Looked;
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
+        let append = |p: &str, keys: Option<Looked>| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+        let looked = |at: u64, unlocked: bool| Some(Looked { at, unlocked });
+        let met = |o: &Outcome| match o {
+            Outcome::Acks(a) => a.iter().map(|a| a.met).collect::<Vec<_>>(),
+            _ => panic!("acks, not a retry or a refusal"),
+        };
+        let mut s = Seq::start(&lake, 0).await?;
+        // (the first commit is number 1: a row no key lock held, after `at` 0)
+        assert_eq!(met(&s.commit(pack(&lake, &[append("a", None)]).await?).await), [false]);
+        assert_eq!(s.next - 1, 1, "the commit a wrote");
+        // (looked up as of 0, an unlocked write meets the row of commit 1; its mark does not move)
+        assert_eq!(met(&s.commit(pack(&lake, &[append("b", looked(0, true))]).await?).await), [true], "met by a row after its look");
+        assert_eq!(met(&s.commit(pack(&lake, &[append("b", looked(0, true))]).await?).await), [true], "still met: its mark stayed at 0");
+        assert_eq!(met(&s.commit(pack(&lake, &[append("b", looked(1, true))]).await?).await), [false], "looked up as of 1, it goes in");
+        // (a met part goes beside its flush's others: the others go in)
+        assert_eq!(met(&s.commit(pack(&lake, &[append("c", looked(1, true)), append("d", None)]).await?).await), [true, false], "a met part goes beside its flush's others");
+        // (met by a row of its own flush: the look is as of now, so only the row before it in the flush can meet it)
+        let now = s.next - 1;
+        assert_eq!(met(&s.commit(pack(&lake, &[append("e", None), append("f", looked(now, true))]).await?).await), [false, true], "met by the row of the flush before it");
+        done(lake, dir).await
+    }
+
+    /// A locked keyed write (`Looked::unlocked` false: under its key locks) is met only by unlocked rows after its look: the locks
+    /// order the rest.
+    #[tokio::test]
+    async fn a_locked_keyed_write_is_met_only_by_an_unlocked_row() -> Result<()> {
+        use crate::log::Looked;
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
+        let append = |p: &str, keys: Option<Looked>| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+        let met = |o: &Outcome| match o {
+            Outcome::Acks(a) => a[0].met,
+            _ => panic!("acks, not a retry or a refusal"),
+        };
+        let locked = |at: u64| Some(Looked { at, unlocked: false });
+        let mut s = Seq::start(&lake, 0).await?;
+        assert!(!met(&s.commit(pack(&lake, &[append("a", None)]).await?).await));
+        assert!(!met(&s.commit(pack(&lake, &[append("b", locked(0))]).await?).await), "a row under a lock after its look doesn't meet a lock");
+        assert!(!met(&s.commit(pack(&lake, &[append("c", locked(0))]).await?).await), "nor a second one");
+        // (an unlocked row looked up as of now is written; a locked write looked up as of 0 then meets it, and no other row of a lock)
+        let now = s.next - 1;
+        assert!(!met(&s.commit(pack(&lake, &[append("u", Some(Looked { at: now, unlocked: true }))]).await?).await), "unlocked, looked up as of now: in");
+        assert!(met(&s.commit(pack(&lake, &[append("d", locked(0))]).await?).await), "met by the unlocked row");
         done(lake, dir).await
     }
 
@@ -1289,7 +1345,7 @@ mod log {
             a.src = src;
             a
         };
-        let src = |seq: u64, prev: Option<u64>, for_table: Option<&str>| Src { producer: "task:x".into(), seq, prev, door: false, for_table: for_table.map(String::from), by: None };
+        let src = |seq: u64, prev: Option<u64>, for_table: Option<&str>| Src { producer: "task:x".into(), seq, prev, door: false, for_table: for_table.map(String::from), by: None, keys: None };
         assert!(matches!(s.commit(pack(&lake, &[batch(src(1, None, Some("one")))]).await?).await, Outcome::Acks(a) if !a[0].gone), "made for t's table: committed");
         assert_eq!(mark(&lake, "task:x").await, Some(1));
         lake.cat.commit(vec![made("two")], &[]).await?; // (a new table under the name: the old one was renamed away)
@@ -1358,7 +1414,7 @@ mod log {
         let mut s = Seq::start(&lake, 0).await?;
         const ROUND: u64 = 1 << 31;
         let batch = |producer: &str, prev: Option<u64>, seq: u64| {
-            let src = Src { producer: producer.into(), seq, prev, door: false, for_table: None, by: None };
+            let src = Src { producer: producer.into(), seq, prev, door: false, for_table: None, by: None, keys: None };
             Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None, held: None }], ..Default::default() }
         };
         let conflict = |o: &Outcome| matches!(o, Outcome::Acks(a) if a.iter().any(|a| a.conflict));

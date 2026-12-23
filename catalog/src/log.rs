@@ -147,6 +147,16 @@ pub struct By {
     pub statement: Option<String>,
 }
 
+/// The keys a keyed write looked up, as of commit `at` (`txn::insert_as`, `txn::land`). A write whose rows came after that
+/// is looked up again before it lands (`Ack::met`). `unlocked`: no key lock held them, as over `LOCK_MAX` rows, so any
+/// rows of the table after `at` count against them.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Looked {
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlocked: bool,
+}
+
 /// Who sent a batch: its producer and sequence number (and, optionally, the seq it expects to
 /// follow: a compare-and-swap that streaming tasks use).
 #[derive(Serialize, Deserialize, Clone)]
@@ -168,6 +178,9 @@ pub struct Src {
     /// drops it unread: its rows then name no one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<By>,
+    /// The keys its rows were looked up for (`Looked`). None: not looked up here, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Looked>,
 }
 
 /// How a producer's batch stands to its mark, the last of its batches that is in (`Src::stands`).
@@ -372,6 +385,8 @@ pub struct Ack {
     pub stale: bool, // rows a node packed before the table's rules changed or views joined it (`Part::rules`, `TableMeta::looked_up`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept: bool, // rows for a table another format keeps (I9d's net: its rows never go through Pondra's log); `refused` is set too
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub met: bool, // a keyed write's rows that came after its keys were looked up (`Src::keys`): they were not written; look again, send again
     #[serde(skip)]
     pub behind: bool, // a table it read took a door's rows since (`Flush::read`): its leader, who alone asks, reads it again
     #[serde(default)]
@@ -1514,6 +1529,21 @@ pub async fn tend(lake: &Lake, producers: &mut Producers) -> Result<Option<crate
     Ok(Some(durable))
 }
 
+/// Whether rows came into `table` after the commit a keyed write looked its keys up as of (`Looked::at`), so the keys must be
+/// looked up again. A write that held no key lock (`unlocked`) meets any rows of the table. One under a lock meets only rows
+/// that held none: the locks order the rest. Before this leader's first commit, what came is not known: it meets. This
+/// commit's earlier parts count (`touched`, `wide`), and the flush's own parts before this one (`here`, `here_wide`).
+fn met(looked: &Looked, table: &str, written: &Written, touched: &HashSet<String>, wide: &HashSet<String>, here: &HashSet<&str>, here_wide: &HashSet<&str>) -> bool {
+    if looked.at + 1 < written.since {
+        return true;
+    }
+    let after = |m: &HashMap<String, u64>| m.get(table).is_some_and(|n| *n > looked.at);
+    if looked.unlocked {
+        return after(&written.tables) || touched.contains(table) || here.contains(table);
+    }
+    after(&written.wide) || wide.contains(table) || here_wide.contains(table)
+}
+
 /// The sequencer's commits, counted: those it wrote (`issued`), and, shared with their acks, the last whose acks went out
 /// and the barriers waiting for one (`Flush::barrier`).
 #[derive(Default)]
@@ -1526,6 +1556,9 @@ pub struct Written {
     /// Each table's last commit with rows no lock of the leader's ordered (a loading door's: `Flush::checked` is false), since
     /// `since`: what a change or a COMMIT's checks may have missed (`Flush::read`).
     loaded: HashMap<String, u64>,
+    /// Each table's last commit with rows no key lock held (a write over `LOCK_MAX` rows, `Looked::unlocked`), since `since`:
+    /// what a keyed write looked up as of before it must meet (`met`).
+    wide: HashMap<String, u64>,
     since: u64,
 }
 
@@ -1643,7 +1676,11 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
     // sequencer sees first)
     for (f, t) in std::mem::take(&mut *lake.log.renamed.lock().unwrap()) {
         if let Some(&at) = written.tables.get(&f) {
-            let e = written.tables.entry(t).or_default();
+            let e = written.tables.entry(t.clone()).or_default();
+            *e = (*e).max(at);
+        }
+        if let Some(&at) = written.wide.get(&f) {
+            let e = written.wide.entry(t).or_default();
             *e = (*e).max(at);
         }
     }
@@ -1657,6 +1694,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
     }
     let mut touched = std::collections::HashSet::new(); // (the tables this commit writes: `Written::tables`)
     let mut loaded = std::collections::HashSet::new(); // (those it writes rows into that no lock ordered: `Written::loaded`)
+    let mut wide = std::collections::HashSet::new(); // (those it writes unlocked keyed rows into: `Written::wide`)
     let mut takes = None; // (only numbers taken, sequences' blocks, row ids' blocks, a bulk write's commit: a commit no read sees)
     for (mut f, reply) in batch {
         if let Some(op) = f.sequence.take() {
@@ -1758,6 +1796,9 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         // 3. Skip retries of committed batches, and batches whose `prev` no longer holds.
         // (A part without a producer name is at-least-once: nothing to check.)
         let refused = bad.clone();
+        // (only a flush with a keyed part looks at the rows the flush's earlier parts put in: the sets are built for it alone)
+        let keyed = f.parts.iter().any(|p| p.src.as_ref().is_some_and(|s| s.keys.is_some()));
+        let (mut here, mut here_wide) = (HashSet::<&str>::new(), HashSet::<&str>::new());
         for (i, src) in f.parts.iter().enumerate().filter(|(i, _)| !refused.contains(i)).filter_map(|(i, p)| Some((i, p.src.as_ref().filter(|s| !s.producer.is_empty())?))) {
             let meta = match (src.door, metas.get(&i)) {
                 (true, None) => match entry(&f.parts[i].table) {
@@ -1771,8 +1812,18 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
                 Stands::In => acks[i].duplicate = true,
                 Stands::Early => acks[i].conflict = true,
                 Stands::Next(mark) => {
-                    mine.insert(name.into_owned(), mark);
-                    continue;
+                    if src.keys.as_ref().is_some_and(|k| met(k, &f.parts[i].table, written, &touched, &wide, &here, &here_wide)) {
+                        acks[i].met = true; // (not written, and its mark stays: sent again, it is looked up again)
+                    } else {
+                        mine.insert(name.into_owned(), mark);
+                        if keyed && f.parts[i].rows > 0 {
+                            here.insert(f.parts[i].table.as_str());
+                            if src.keys.as_ref().is_some_and(|k| k.unlocked) {
+                                here_wide.insert(f.parts[i].table.as_str());
+                            }
+                        }
+                        continue;
+                    }
                 }
             }
             bad.push(i);
@@ -1798,6 +1849,9 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             loaded.extend(f.parts.iter().enumerate().filter(|(i, p)| carries(p) && !bad.contains(i)).map(|(_, p)| p.table.clone()));
         }
         touched.extend(f.filed.iter().filter(|x| !x.added.is_empty() || !x.removed.is_empty() || !x.deleted.is_empty()).map(|x| x.table.clone()));
+        if keyed {
+            wide.extend(f.parts.iter().enumerate().filter(|(i, p)| p.rows > 0 && !bad.contains(i) && p.src.as_ref().and_then(|s| s.keys).is_some_and(|k| k.unlocked)).map(|(_, p)| p.table.clone()));
+        }
         // (new tables' entries, in the commit that appends their first rows: `txn::write_changes`)
         for (table, meta) in std::mem::take(&mut f.defined) {
             puts.push((table_key(&table), json(&*meta)));
@@ -1860,6 +1914,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
     inline.seal(next, &mut puts, &mut replies);
     written.tables.extend(touched.into_iter().map(|t| (t, *next - 1))); // (this commit's last number: `since`)
     written.loaded.extend(loaded.into_iter().map(|t| (t, *next - 1)));
+    written.wide.extend(wide.into_iter().map(|t| (t, *next - 1)));
     // 5. One catalog write for everything; acks once it's committed (see `Lake::commits`).
     puts.extend(producers.keyed(&seqs)); // (the marks' expiries: those due go in an upkeep commit, `tend`)
     puts.extend(seqs.iter().map(|(p, s)| (producer_key(p), json(s))));
