@@ -13,11 +13,11 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::FieldRef;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
-use datafusion::common::{Column, DFSchemaRef, Result};
+use datafusion::common::{not_impl_err, Column, DFSchemaRef, Result};
 use datafusion::logical_expr::{Expr, LogicalPlan, Subquery};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 
-use crate::optimize::{any_expr, any_step, expr_up, exprs_mapped, inputs_mapped, settled, subqueries_mapped, unmixed, Looks};
+use crate::optimize::{any_expr, any_in, any_step, expr_up, exprs_mapped, inputs_mapped, settled, subqueries_mapped, unmixed, Looks};
 use crate::pushed::{lateral, subquery};
 
 /// The analyzer rule.
@@ -86,12 +86,32 @@ fn other(outer: &[DFSchemaRef], f: &FieldRef, c: &Column) -> Option<FieldRef> {
     (now.data_type() != f.data_type() || now.metadata() != f.metadata()).then(|| Arc::new(f.as_ref().clone().with_data_type(now.data_type().clone()).with_metadata(now.metadata().clone())))
 }
 
+/// The column of `outer` that `e`, a VALUES's, casts to a type which can't hold all it has now: the planner casts a VALUES's rows
+/// to the type they had in common, and that cast can't be told from a written one. `(VALUES (o.big), (o.k))` would give a k of
+/// 1.5 as a BIGINT.
+fn cut(e: &Expr, outer: &[DFSchemaRef]) -> Option<Column> {
+    let Expr::Cast(cast) = e else { return None };
+    let mut found = None;
+    any_in(&cast.expr, &mut |e| {
+        if let Expr::OuterReferenceColumn(f, c) = e {
+            found = other(outer, f, c).filter(|f| !crate::casts::widens(f.data_type(), cast.field.data_type())).map(|_| c.clone());
+        }
+        found.is_some()
+    });
+    found
+}
+
 /// `s`, a subquery, with each column of `outer` that it reads as it is there, those a subquery inside it reads too.
 fn told(s: LogicalPlan, outer: &[DFSchemaRef]) -> Result<Transformed<LogicalPlan>> {
     if !any_step(&s, &mut |p| any_expr(p, &mut |e| matches!(e, Expr::OuterReferenceColumn(f, c) if other(outer, f, c).is_some()))) {
         return Ok(Transformed::no(s));
     }
     crate::optimize::plans_told(s, &mut |p| {
+        if let LogicalPlan::Values(v) = &p {
+            if let Some(c) = v.values.iter().flatten().find_map(|e| cut(e, outer)) {
+                return not_impl_err!("a VALUES that casts {c}, whose values are of several types, to a type not all of them fit: give {c} its type where it is made, as CAST(… AS NUMERIC)");
+            }
+        }
         let p = exprs_mapped(p, &mut |e| {
             expr_up(e, &mut |e| match &e {
                 Expr::OuterReferenceColumn(f, c) => Ok(match other(outer, f, c) {
