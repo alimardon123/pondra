@@ -126,7 +126,7 @@ async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, depth: usize, 
 /// before it runs, so the node can stop it there. One loop (a page's) has no such runtime: it runs the request in place.
 async fn apart<T: Send + 'static>(f: impl Future<Output = Result<T, String>> + Send + 'static, stop: &mut Option<tokio::task::AbortHandle>) -> Result<T, String> {
     let Some(queries) = crate::spawns::queries_runtime() else { return f.await };
-    let task = queries.spawn(f);
+    let task = queries.spawn(f.boxed()); // (boxed, as every task is: `spawns::leaving`)
     *stop = Some(task.abort_handle());
     task.await.unwrap_or_else(|e| Err(format!("internal error: {e}")))
 }

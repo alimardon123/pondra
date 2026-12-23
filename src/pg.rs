@@ -10,7 +10,6 @@
 //! role's token. A user with no password sends an identity provider's token as its password, or, when
 //! the provider says `POSTGRES 'oauth'`, through OAUTHBEARER, which psql 18 fetches itself (ADR-074).
 //! Each statement runs as whoever signed in (`Backend::signed`).
-use pondra_base::sorts::Sorts;
 use crate::pg_types::Ty;
 use crate::answer::Kind;
 use crate::app::App;
@@ -3062,6 +3061,7 @@ fn trace() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pondra_base::sorts::Sorts;
 
     /// A portal's texts, its values written into them, go with it: twenty Bind and Execute rounds of a long prepared INSERT,
     /// each run in its portal's context, leave its statement's context holding its own text alone, which each portal's

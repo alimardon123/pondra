@@ -10,7 +10,7 @@ use crate::server::{cluster_call, error_response, its_term, scope_of, signed_of,
 use crate::statement::App;
 use crate::store::*;
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, State};
+use axum::extract::{FromRequest, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -21,6 +21,27 @@ use serde::Deserialize;
 use serde_json::{json as j, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// A call's body, as the node that sent it wrote it in JSON. Not axum's `Json`, which reads a type through a reader of its own,
+/// to name the field that didn't fit: each type's reading was in the program a second time for it (0.6 MB, 12-23), and every
+/// field read went through it. Here serde_json's own words say where, under the statuses axum's has.
+struct Wire<T>(T);
+
+impl<T: serde::de::DeserializeOwned, S: Send + Sync> FromRequest<S> for Wire<T> {
+    type Rejection = Response;
+
+    async fn from_request(req: axum::extract::Request, state: &S) -> Result<Wire<T>, Response> {
+        // (said to be JSON, as axum's asks: what a page of another site sends unasked can't say so)
+        if !req.headers().get(axum::http::header::CONTENT_TYPE).is_some_and(|t| t.as_bytes().starts_with(b"application/json")) {
+            return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "Expected request with `Content-Type: application/json`").into_response());
+        }
+        let body = Bytes::from_request(req, state).await.map_err(IntoResponse::into_response)?;
+        serde_json::from_slice(&body).map(Wire).map_err(|e| match e.is_data() {
+            true => (StatusCode::UNPROCESSABLE_ENTITY, format!("Failed to deserialize the JSON body into the target type: {e}")).into_response(),
+            false => (StatusCode::BAD_REQUEST, format!("Failed to parse the request body as JSON: {e}")).into_response(),
+        })
+    }
+}
 
 /// The nodes' own routes, which every node's port serves (`statement::Routes`).
 pub static PEERS: crate::registry::BuiltIn = crate::registry::BuiltIn {
@@ -42,12 +63,12 @@ fn routes(app: &App) -> Router<App> {
             Ok::<_, E>(Json(crate::constraints::leader(app.lake.clone(), seq, table, src, batch, also, by).await?))
         }))
         .route("/cluster/durable", post(|State(app): State<App>| async move { Ok::<_, E>(Json(app.durable().await?)) })) // (a follower's session that asked for durable acks: `App::durable`)
-        .route("/cluster/lock", post(|State(app): State<App>, Json(r): Json<crate::locks::Req>| async move {
+        .route("/cluster/lock", post(|State(app): State<App>, Wire(r): Wire<crate::locks::Req>| async move {
             Ok::<_, E>(Json(crate::locks::serve(&app.lake, r).await?))
         }))
-        .route("/cluster/iceberg", post(|State(app): State<App>, Json(c): Json<Vec<crate::adopt::Commit>>| async move { Ok::<_, E>(Json(app.record_iceberg(c).await?)) }))
-        .route("/cluster/pointer", post(|State(app): State<App>, Json(ps): Json<Vec<crate::adopt::Pointer>>| async move { Ok::<_, E>(Json(app.record_pointers(ps).await?)) })) // (an own table's pointer move, I9d: the nodes' alone; auth::needed gives it Admin)
-        .route("/cluster/whole", post(|State(app): State<App>, Json(t): Json<String>| async move { Ok::<_, E>(Json(app.made_whole(t).await?)) })) // (a door's ask for a table whole, `App::whole`: the leader's alone)
+        .route("/cluster/iceberg", post(|State(app): State<App>, Wire(c): Wire<Vec<crate::adopt::Commit>>| async move { Ok::<_, E>(Json(app.record_iceberg(c).await?)) }))
+        .route("/cluster/pointer", post(|State(app): State<App>, Wire(ps): Wire<Vec<crate::adopt::Pointer>>| async move { Ok::<_, E>(Json(app.record_pointers(ps).await?)) })) // (an own table's pointer move, I9d: the nodes' alone; auth::needed gives it Admin)
+        .route("/cluster/whole", post(|State(app): State<App>, Wire(t): Wire<String>| async move { Ok::<_, E>(Json(app.made_whole(t).await?)) })) // (a door's ask for a table whole, `App::whole`: the leader's alone)
         .route_layer(middleware::from_fn_with_state(app.clone(), to_leader))
         .route("/cluster/files", post(files))
         .route("/cluster/commit", post(commit))
@@ -211,7 +232,7 @@ async fn commit(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 }
 
 /// This node's share of a distributed query, sent a piece at a time (a big share is on disk).
-async fn stage(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(slice): Json<crate::spmd::Slice>) -> Result<Response, E> {
+async fn stage(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Wire(slice): Wire<crate::spmd::Slice>) -> Result<Response, E> {
     let who = signed_of(who);
     let part = app.lake.node.drain.part(); // (a spread part: counted until its answer is sent, `Drain::part`)
     // (from before it runs: a share that fails, or whose coordinator goes, leaves nothing on this disk either)
@@ -223,7 +244,7 @@ async fn stage(State(app): State<App>, who: Option<axum::Extension<crate::auth::
 
 /// A shuffle's job opened here, its part planned, none of its steps run: its coordinator's word as it plans its own part
 /// (`spmd::open_early`).
-async fn shuffle_open(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(slice): Json<crate::spmd::Slice>) -> Result<Json<()>, E> {
+async fn shuffle_open(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Wire(slice): Wire<crate::spmd::Slice>) -> Result<Json<()>, E> {
     let who = signed_of(who);
     let _part = app.lake.node.drain.part(); // (a spread part, `Drain::part`)
     Ok(Json(crate::spmd::open_early(&app.lake, &slice, &who.scope).await?))
@@ -231,14 +252,14 @@ async fn shuffle_open(State(app): State<App>, who: Option<axum::Extension<crate:
 
 /// This node's share of an `INSERT … SELECT`, written into the table's folder (see `spmd::insert`):
 /// its columns, files, and what the table's checks did with its rows.
-async fn insert_share(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json((slice, table, stamp)): Json<(crate::spmd::Slice, String, Option<crate::log::Reserved>)>) -> Result<Json<crate::write::Written>, E> {
+async fn insert_share(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Wire((slice, table, stamp)): Wire<(crate::spmd::Slice, String, Option<crate::log::Reserved>)>) -> Result<Json<crate::write::Written>, E> {
     let who = signed_of(who);
     let _part = app.lake.node.drain.part(); // (a spread part, `Drain::part`)
     Ok(Json(crate::spmd::insert_share(&app.lake, &slice, &table, stamp, &who.scope).await?))
 }
 
 /// This node's share of a `COPY … TO` a folder, written (see `spmd::copy`): how many rows.
-async fn copy(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json((slice, target)): Json<(crate::spmd::Slice, crate::copy::Target)>) -> Result<Json<u64>, E> {
+async fn copy(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Wire((slice, target)): Wire<(crate::spmd::Slice, crate::copy::Target)>) -> Result<Json<u64>, E> {
     let who = signed_of(who);
     let _part = app.lake.node.drain.part(); // (a spread part, `Drain::part`)
     Ok(Json(crate::spmd::copy_share(&app.lake, &slice, &target, &who.scope).await?))
@@ -268,7 +289,7 @@ async fn bucket(State(app): State<App>, Query(p): Query<BucketParams>) -> Result
 }
 
 /// A join's build keys, merged over every member, for a probe step of a shuffle whose steps run at once (`spmd::told`).
-async fn shuffle_filter(State(app): State<App>, Query(p): Query<FilterParams>, Json(keys): Json<Option<crate::join_filters::Sent>>) -> Result<Json<()>, E> {
+async fn shuffle_filter(State(app): State<App>, Query(p): Query<FilterParams>, Wire(keys): Wire<Option<crate::join_filters::Sent>>) -> Result<Json<()>, E> {
     crate::spmd::told(&app.lake, &p.id, p.step, keys.as_ref())?;
     Ok(Json(()))
 }
@@ -282,7 +303,7 @@ struct FilterParams {
 /// A share of the leader's data work: a tiering job's (tiering, merging, compaction) files written, or a view's run
 /// (`views::taken`) and what it appended.
 /// A view's run is answered framed when its caller takes it (`tier::hand`, `tier::framed`), else in JSON.
-async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, Json(job): Json<crate::tier::Job>) -> Result<Response, E> {
+async fn job(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, Wire(job): Wire<crate::tier::Job>) -> Result<Response, E> {
     let who = signed_of(who);
     Ok(match job.into_view() {
         Ok(run) => {
@@ -337,7 +358,7 @@ async fn feed(State(app): State<App>, who: Option<axum::Extension<crate::auth::P
 /// `POST /cluster/records`: a joined page's own statements, which this node writes as its own (`page_records::record`), under the
 /// sign-in's name, as the door `page-reported` (`page_records::REPORTED`). Only a superuser's own sign-in sends them (`page_records::refusal`: never the nodes' key, a
 /// user with grants, or a procedure's lent token); a batch past `BATCH_LINES` lines is 413.
-async fn records(State(app): State<App>, headers: axum::http::HeaderMap, who: Option<axum::Extension<crate::auth::Principal>>, Json(batch): Json<crate::page_records::Batch>) -> Response {
+async fn records(State(app): State<App>, headers: axum::http::HeaderMap, who: Option<axum::Extension<crate::auth::Principal>>, Wire(batch): Wire<crate::page_records::Batch>) -> Response {
     let credential = crate::auth::Credential::of_headers(&headers);
     let token = credential.token();
     let Some(axum::Extension(who)) = who else { return (StatusCode::FORBIDDEN, "a joined page's lines need a sign-in").into_response() };
@@ -474,7 +495,7 @@ fn writers_own(who: &Option<axum::Extension<crate::auth::Principal>>) -> Option<
 }
 
 /// Record an INSERT's files (from another node, or a `pondra sql` somewhere else).
-async fn files(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(mut f): Json<crate::write::Files>) -> Result<Json<Value>, E> {
+async fn files(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Wire(mut f): Wire<crate::write::Files>) -> Result<Json<Value>, E> {
     let meta = app.lake.cat.meta(&table_key(f.table())).await?;
     crate::auth::files_from_writer(who.as_deref(), f.table(), meta.as_ref().map(|m| m.folder(f.table())), &f.paths())?; // (a write token's: into its table's folder)
     if let Some(by) = writers_own(&who) {
@@ -490,7 +511,7 @@ async fn txn(State(app): State<App>, body: Bytes) -> Result<Json<Value>, E> {
 }
 
 /// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change::run_sent`).
-async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Json(b): Json<crate::write::ChangeBody>) -> Result<Json<Value>, E> {
+async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Wire(b): Wire<crate::write::ChangeBody>) -> Result<Json<Value>, E> {
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
     let _guard = app.lock.lock().await;
     Ok(Json(crate::change::run_sent(&app.lake, seq, b, &scope_of(who)).await?))
@@ -498,12 +519,12 @@ async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 
 /// A `CREATE`/`DROP` of a schema, view or table that a follower's SQL asked for (`ddl.rs`), and a
 /// branch's pin (ADR-058). A follower sends it to the leader, asked with the caller's own token.
-async fn ddl(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Json(d): Json<crate::ddl::Ddl>) -> Result<Json<Value>, E> {
+async fn ddl(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Wire(d): Wire<crate::ddl::Ddl>) -> Result<Json<Value>, E> {
     ddl_as(app, headers, role, who, d, None).await
 }
 
 /// `ddl`, for a statement's DDL that was sent with its job (`/cluster/ddl/once`): carried out once for that job.
-async fn ddl_once(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Json((job, d)): Json<(String, crate::ddl::Ddl)>) -> Result<Json<Value>, E> {
+async fn ddl_once(State(app): State<App>, headers: HeaderMap, role: Option<axum::Extension<crate::auth::Role>>, who: Option<axum::Extension<crate::auth::Principal>>, Wire((job, d)): Wire<(String, crate::ddl::Ddl)>) -> Result<Json<Value>, E> {
     ddl_as(app, headers, role, who, d, Some(job)).await
 }
 
@@ -546,6 +567,30 @@ async fn ddl_as(app: App, headers: HeaderMap, role: Option<axum::Extension<crate
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call's body reads as axum's `Json` read it: JSON said to be JSON, and else refused under the same statuses.
+    #[tokio::test]
+    async fn a_calls_body_is_read_or_refused_as_axums_reader_did() {
+        let sent = |kind: Option<&str>, body: &'static str| {
+            let req = axum::http::Request::post("/cluster/ddl/once");
+            let req = kind.iter().fold(req, |r, k| r.header("content-type", *k)).body(Body::from(body)).unwrap();
+            async move { Wire::<(String, Option<u64>)>::from_request(req, &()).await }
+        };
+        assert_eq!(sent(Some("application/json"), r#"["job", 3]"#).await.map(|s| s.0).unwrap(), ("job".into(), Some(3)));
+        assert_eq!(sent(Some("application/json; charset=utf-8"), r#"["job", null]"#).await.map(|s| s.0).unwrap(), ("job".into(), None));
+        for (kind, body, status, words) in [
+            (None, r#"["job", 3]"#, 415, "Expected request with"),
+            (Some("text/plain"), r#"["job", 3]"#, 415, "Expected request with"),
+            (Some("application/json"), r#"["job", "x"]"#, 422, "expected u64 at line 1 column 11"),
+            (Some("application/json"), r#"["job", 3"#, 400, "EOF while parsing"),
+            (Some("application/json"), r#"["job", 3] 4"#, 400, "trailing characters"),
+        ] {
+            let refused = sent(kind, body).await.map(|s| s.0).unwrap_err();
+            assert_eq!(refused.status(), status, "{kind:?} {body}");
+            let said = axum::body::to_bytes(refused.into_body(), 1000).await.unwrap();
+            assert!(String::from_utf8_lossy(&said).contains(words), "{kind:?} {body}: {said:?}");
+        }
+    }
 
     /// A writer's rows are its own, whatever its request says (W1): its sign-in's author, below an admin's; none for an admin
     /// (the nodes, whose requests say whose rows they carry), nor for a request that isn't signed.
