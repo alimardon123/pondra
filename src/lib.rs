@@ -74,6 +74,7 @@ pub use pondra_catalog::sketch;
 mod asof;
 mod correlated;
 mod outer_rows;
+mod outer_totals; // (an outer query's total inside a subquery, refused by name: `planned_in` asks and checks)
 mod pushed;
 mod sifted;
 mod steady;

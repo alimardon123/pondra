@@ -310,3 +310,48 @@ query I
 SELECT length(y) FROM ach
 ----
 2
+
+# The rows an ALTER writes again, and those it looks at, are read in Pondra's own words whatever dialect the session set
+# (under MySQL's, "a" is a text: every other column came back NULL)
+statement ok
+CREATE TABLE adl (a INT, s TEXT)
+
+statement ok
+INSERT INTO adl VALUES (1, 'x'), (2, 'y')
+
+statement ok
+SET datafusion.sql_parser.dialect = 'mysql'
+
+statement ok
+ALTER TABLE adl ADD COLUMN d INT DEFAULT 7
+
+query ITI
+SELECT a, s, d FROM adl ORDER BY a
+----
+1 x 7
+2 y 7
+
+statement ok
+ALTER TABLE adl ADD CONSTRAINT adl_s UNIQUE (s)
+
+statement ok
+ALTER TABLE adl ADD PRIMARY KEY (a)
+
+statement ok
+INSERT INTO adl VALUES (3, NULL, 1)
+
+statement error 23502
+ALTER TABLE adl ALTER COLUMN s SET NOT NULL
+
+statement ok
+SET datafusion.sql_parser.dialect = 'generic'
+
+query ITI
+SELECT a, s, d FROM adl ORDER BY a
+----
+1 x 7
+2 y 7
+3 NULL 1
+
+statement ok
+DROP TABLE adl

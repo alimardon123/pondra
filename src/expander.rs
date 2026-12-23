@@ -933,6 +933,17 @@ impl<'a> Expander<'a> {
             ControlFlow::<()>::Continue(())
         });
         ensure!(size <= 1 << 20, "{name}: its arguments come to over 1 MB of SQL written into its body (a parameter used many times, by functions calling functions); pass the value once, from a CTE");
+        // (a SQL function's aggregate over a parameter is the engine's own: quoted, so an outer column in it is not a total of
+        // the outer query, `outer_totals`; a macro's is the outer query's, as DuckDB reads it)
+        if r.language == "sql" {
+            let takes = |x: &Expr| param(x).is_some();
+            let _ = crate::walk::visit_expressions_mut(&mut body, |e| {
+                if let Expr::Function(f) = e {
+                    quote_aggregate(f, &takes);
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
         let _ = crate::walk::visit_expressions_mut(&mut body, |e| {
             if let Some((_, v)) = param(e) {
                 *e = grouped(v.clone());
@@ -954,6 +965,29 @@ impl<'a> Expander<'a> {
 
 /// The most expressions one function's call may come to, written out.
 const LARGEST: usize = 100_000;
+
+/// `f`, when one of its arguments holds a parameter (`takes`) and its name is one unquoted name of an aggregate, with the name
+/// quoted and lower-cased: how the engine writes its own aggregates (`outer_totals`).
+fn quote_aggregate(f: &mut ast::Function, takes: &dyn Fn(&Expr) -> bool) {
+    let FunctionArguments::List(list) = &f.args else { return };
+    let takes_param = list.args.iter().any(|a| {
+        let mut found = false;
+        let _ = crate::walk::visit_expressions(a, |x| {
+            found |= takes(x);
+            ControlFlow::<()>::Continue(())
+        });
+        found
+    });
+    if !takes_param {
+        return;
+    }
+    let [ast::ObjectNamePart::Identifier(name)] = f.name.0.as_mut_slice() else { return };
+    let lower = name.value.to_lowercase();
+    if name.quote_style.is_none() && crate::measure_views::is_aggregate(&lower) {
+        name.value = lower;
+        name.quote_style = Some('"');
+    }
+}
 
 /// The front's tree pass (`front::Trees`): the macros, functions and views a statement calls or names, a FROM first and
 /// an attached catalog's names, expanded, when the front found one (`Facts::expands`, `Facts::from_first`). A view's or a
