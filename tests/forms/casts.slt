@@ -145,3 +145,104 @@ query TTT
 SELECT concat(1, true, false), concat_ws('-', 1, true), concat_ws('-', CAST(NULL AS BOOLEAN), 1)
 ----
 1tf 1-t 1
+
+# A cast to T[] keeps the depth of the list it casts, as Postgres's T[] takes any number of dimensions: each item is cast, the shape stays
+query T
+SELECT ARRAY[['a','bc'],['d','e']]::text[]
+----
+[[a, bc], [d, e]]
+
+query T
+SELECT ARRAY[[1,2],[3,4]]::bigint[]
+----
+[[1, 2], [3, 4]]
+
+query T
+SELECT typeof(ARRAY[[1,2],[3,4]]::bigint[])
+----
+BIGINT[][]
+
+query T
+SELECT ARRAY[['1','2']]::int[]
+----
+[[1, 2]]
+
+query T
+SELECT TRY_CAST(ARRAY[['1','2']] AS INT[])
+----
+[[1, 2]]
+
+query T
+SELECT ARRAY[[[1]]]::text[]
+----
+[[[1]]]
+
+query T
+SELECT (ARRAY[['a','bc'],['d','e']]::text[])[1][2]
+----
+bc
+
+query T
+SELECT ARRAY[1,2]::int[][]
+----
+[1, 2]
+
+query T
+SELECT typeof(ARRAY[1,2]::int[][])
+----
+INTEGER[]
+
+query T
+SELECT [NULL]::int[][]
+----
+[]
+
+query T
+SELECT []::int[][]
+----
+[]
+
+query T
+SELECT ARRAY[1,2]::text[]
+----
+[1, 2]
+
+query T
+SELECT ARRAY[[1,2]]::text[][]
+----
+[[1, 2]]
+
+query T
+SELECT ARRAY[[1,2]]::text
+----
+[[1, 2]]
+
+query T
+SELECT [{'a': 1}]::text[]
+----
+[{'a': 1}]
+
+query T
+SELECT CAST(NULL AS TEXT[][])::int[]
+----
+NULL
+
+statement error 0A000
+SELECT '{{1,2},{3,4}}'::int[]
+
+# The new type is the column's too, through a table made from a query and through a view
+statement ok
+CREATE TABLE deep_t AS SELECT ARRAY[['a','bc'],['d','e']]::text[] AS x
+
+query TT
+SELECT typeof(x), x[1][2] FROM deep_t
+----
+VARCHAR[][] bc
+
+statement ok
+CREATE VIEW deep_v AS SELECT ARRAY[['a','bc']]::text[] AS x
+
+query T
+SELECT typeof(x) FROM deep_v
+----
+VARCHAR[][]

@@ -152,7 +152,7 @@ impl VisitorMut for Placed {
 /// the length and drop it). A literal is cut where it stands. A `CHAR(n)` is cut and gets no blanks after it.
 fn cut(e: &mut Expr) -> Result<bool> {
     let Expr::Cast { data_type, expr, .. } = &mut *e else { return Ok(false) };
-    let Some(n) = crate::text::length_of(data_type, true)? else { return Ok(false) };
+    let Some(n) = crate::text::length_of(data_type)? else { return Ok(false) };
     *data_type = DataType::Varchar(None);
     if let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) = expr.as_mut() {
         *s = s.chars().take(n as usize).collect();

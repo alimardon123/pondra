@@ -429,7 +429,7 @@ pub fn identity_sequence(table: &str, column: &str) -> String {
 /// refused by name (a list's items aren't checked yet).
 pub fn sql_type(t: &ast::DataType) -> Result<Option<String>> {
     use ast::{ArrayElemTypeDef as A, DataType as D};
-    if let Some(n) = crate::text::length_of(t, false)? {
+    if let Some(n) = crate::text::length_of(t)? {
         return Ok(Some(format!("varchar({n})")));
     }
     match t {

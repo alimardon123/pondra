@@ -28,7 +28,7 @@
 use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray, StringArray, StringBuilder};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
-use datafusion::arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, FieldRef, Float32Type, Float64Type};
+use datafusion::arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Field, FieldRef, Float32Type, Float64Type};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
@@ -1007,9 +1007,10 @@ impl crate::registry::Section for CastReaders {
     const NAME: &'static str = "cast readers";
 }
 
-/// A timestamp, a time, a float or an interval cast to text as `pondra_leaf_text` (`leaf_texts`), and the casts the
-/// extensions' readers take as they read them. It runs before type coercion, so only the casts a query writes and what a
-/// text is joined to (`joined`) are rewritten: another cast coercion adds is left as Arrow writes it.
+/// A timestamp, a time, a float or an interval cast to text as `pondra_leaf_text` (`leaf_texts`), the casts the
+/// extensions' readers take as they read them, and a cast to `T[]` that keeps a list's depth (`as_deep`). It runs before type
+/// coercion, so only the casts a query writes and what a text is joined to (`joined`) are rewritten: another cast coercion adds
+/// is left as Arrow writes it.
 #[derive(Debug)]
 pub struct TextCasts(pub Vec<CastReader>);
 
@@ -1017,7 +1018,7 @@ impl Looks for TextCasts {
     /// Whether an expression casts to text, or is a cast an extension's reader takes. Its look, and the rule's skip, ask it of each
     /// expression.
     fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
-        to_text(e) || joins(e) || self.0.iter().any(|r| (r.takes)(e))
+        to_text(e) || joins(e) || to_list(e) || self.0.iter().any(|r| (r.takes)(e))
     }
 }
 
@@ -1034,7 +1035,7 @@ impl AnalyzerRule for TextCasts {
             }
             let schema = plan_schema(&plan)?;
             let read = crate::optimize::named_exprs(plan, &mut |e| {
-                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(leafed(e, &schema)?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
+                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(as_deep(e, &schema)?.transform_data(|e| leafed(e, &schema))?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
             })?;
             if read.transformed { read.map_data(reschema) } else { Ok(read) }
         })
@@ -1060,6 +1061,50 @@ pub(crate) fn texts(a: &ArrayRef) -> Result<ArrayRef> {
 
 /// What the lists of `t` hold, at the bottom of them; None where it's no list.
 fn in_lists(t: &DataType) -> Option<&DataType> { items(t).map(|f| in_lists(f.data_type()).unwrap_or(f.data_type())) }
+
+/// Whether `e` casts to a list, `T[]`: the look of `as_deep`, which can't see types.
+pub(crate) fn to_list(e: &Expr) -> bool {
+    matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if matches!(field.data_type(), DataType::List(_)))
+}
+
+/// How many lists `t` is nested in, and the type at the bottom of them.
+fn depth(t: &DataType) -> (usize, &DataType) {
+    let (mut n, mut at) = (0, t);
+    while let Some(f) = items(at) {
+        (n, at) = (n + 1, f.data_type());
+    }
+    (n, at)
+}
+
+/// A cast to `T[]` of a list keeps the list's depth, as Postgres's `T[]` takes any number of dimensions: the cast's target is
+/// its innermost item type nested as deep as the value is. A value whose innermost type is NULL says no depth, and any other
+/// expression is handed back as it came.
+pub(crate) fn as_deep(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let (value, to) = match &e {
+        Expr::Cast(c) => (c.expr.as_ref(), c.field.data_type()),
+        Expr::TryCast(c) => (c.expr.as_ref(), c.field.data_type()),
+        _ => return Ok(Transformed::no(e)),
+    };
+    if !matches!(to, DataType::List(_)) {
+        return Ok(Transformed::no(e));
+    }
+    let Ok(from) = value.get_type(schema) else { return Ok(Transformed::no(e)) };
+    let (have, bottom) = depth(&from);
+    let (_, item) = depth(to);
+    if have == 0 || matches!(bottom, DataType::Null) {
+        return Ok(Transformed::no(e));
+    }
+    let new = (0..have).fold(item.clone(), |t, _| DataType::new_list(t, true));
+    if new == *to {
+        return Ok(Transformed::no(e));
+    }
+    let retyped = |f: &FieldRef| -> FieldRef { Arc::new(f.as_ref().clone().with_data_type(new.clone())) };
+    Ok(Transformed::yes(match e {
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(c.expr, retyped(&c.field))),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(c.expr, retyped(&c.field))),
+        e => e,
+    }))
+}
 
 /// Does `e` join the texts of what it is given (`x || y`, `concat(x, …)`, `array_to_string(list, ',')`, `string_agg(x, ',')`,
 /// `format('%s', x)`), or quote one (`quote_literal(x)`)?
@@ -1753,6 +1798,34 @@ mod tests {
             let c = batches[0].column(0);
             let got = if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() };
             assert_eq!(got, answer, "{sql}");
+        }
+    }
+
+    /// A cast to `T[]` of a value that is a list of the depth it has: the target's type is the one `as_deep` gives, or
+    /// the one it was written as where it leaves the cast be.
+    #[test]
+    fn a_cast_to_a_list_keeps_the_depth_of_what_it_casts() {
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::logical_expr::col;
+        let text = || DataType::new_list(DataType::Utf8, true);
+        let cases = [
+            (DataType::new_list(text(), true), text(), DataType::new_list(text(), true)),
+            (DataType::new_list(DataType::Int64, true), DataType::new_list(DataType::new_list(DataType::Int32, true), true), DataType::new_list(DataType::Int32, true)),
+            (DataType::new_list(text(), true), DataType::new_list(DataType::Int64, true), DataType::new_list(DataType::new_list(DataType::Int64, true), true)),
+            (DataType::new_list(DataType::new_list(text(), true), true), text(), DataType::new_list(DataType::new_list(text(), true), true)),
+            (DataType::LargeList(Arc::new(Field::new("item", text(), true))), text(), DataType::new_list(DataType::new_list(DataType::Utf8, true), true)),
+            (DataType::new_list(DataType::Null, true), DataType::new_list(DataType::new_list(DataType::Int32, true), true), DataType::new_list(DataType::new_list(DataType::Int32, true), true)),
+            (text(), text(), text()),
+            (DataType::new_list(DataType::new_list(text(), true), true), DataType::new_list(DataType::new_list(text(), true), true), DataType::new_list(DataType::new_list(text(), true), true)),
+            (DataType::Utf8, text(), text()),
+        ];
+        for (from, to, wanted) in cases {
+            let schema = DFSchema::try_from(Schema::new(vec![Field::new("v", from.clone(), true)])).unwrap();
+            for e in [Expr::Cast(Cast::new(Box::new(col("v")), to.clone())), Expr::TryCast(TryCast::new(Box::new(col("v")), to.clone()))] {
+                let got = as_deep(e, &schema).unwrap().data;
+                let (Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. })) = &got else { panic!("{from} to {to}") };
+                assert_eq!(field.data_type(), &wanted, "{from} cast to {to}");
+            }
         }
     }
 }
