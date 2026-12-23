@@ -6,7 +6,7 @@ use crate::store::Lake;
 use anyhow::Result;
 use datafusion::arrow::{array::ArrayRef, datatypes::{Fields, Schema, SchemaRef}, record_batch::{RecordBatch, RecordBatchOptions}};
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{stats::Precision, tree_node::{Transformed, TreeNode, TreeNodeRecursion}, Statistics};
+use datafusion::common::{tree_node::{Transformed, TreeNode, TreeNodeRecursion}, Statistics};
 use datafusion::datasource::{memory::MemorySourceConfig, TableType};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, LogicalPlan, Volatility};
@@ -14,7 +14,7 @@ use datafusion::physical_plan::{execution_plan::*, memory::MemoryStream, Executi
 use datafusion::prelude::SessionContext;
 use crate::ledger::{ByteLru, Charged};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 type Plan = (Arc<dyn ExecutionPlan>, Arc<TaskContext>, usize); // (and about the memory it holds: `bytes_of`)
 
@@ -78,7 +78,7 @@ pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], 
             state.config_mut().options_mut().execution.target_partitions = parts;
             Arc::new(Fresh { schema: s.clone(), rows: rows.to_vec() })
         }
-        false => Arc::new(New { schema: s.clone(), rows: rows.to_vec(), read: Mutex::new(BTreeMap::new()) }),
+        false => changed(s.clone(), rows.to_vec()),
     };
     ctx.register_table(crate::query::table_ref(source), table)?;
     let plan = prepare(crate::engine::sql(&ctx, sql).await?.into_unoptimized_plan())?;
@@ -199,22 +199,26 @@ impl TableProvider for Fresh {
 /// once, and its arrays kept in `read` by the column's place in the schema: a query that reads the rows twice (a self join)
 /// reads the same arrays, which `reuse.rs` tells two alike scans by.
 #[derive(Debug)]
-struct New {
+pub(crate) struct New {
     schema: SchemaRef,
     rows: Vec<RecordBatch>,
     read: Mutex<BTreeMap<usize, Vec<ArrayRef>>>,
+    stats: OnceLock<Statistics>, // (asked for many times a plan)
+}
+
+/// A change's rows as a table to join with the lake's (`New`).
+pub(crate) fn changed(schema: SchemaRef, rows: Vec<RecordBatch>) -> Arc<dyn TableProvider> {
+    Arc::new(New { schema, rows, read: Default::default(), stats: OnceLock::new() })
 }
 
 #[async_trait::async_trait]
 impl TableProvider for New {
     fn schema(&self) -> SchemaRef { self.schema.clone() }
     fn table_type(&self) -> TableType { TableType::Base }
-    /// Its rows' count, which the joins are ordered by (`optimize::JoinOrder`): without it a change's joins ran in the order the
-    /// view was written in, and each flush of TPC-H's lines hashed every customer to meet a few thousand orders.
-    fn statistics(&self) -> Option<Statistics> {
-        let rows = self.rows.iter().map(|b| b.num_rows()).sum();
-        Some(Statistics { num_rows: Precision::Exact(rows), ..Statistics::new_unknown(&self.schema) })
-    }
+    /// How many its rows are and which columns hold few values, by which the joins are ordered (`optimize::JoinOrder`): without it
+    /// a change's joins ran in the order the view was written in, and each flush of TPC-H's lines hashed every customer to
+    /// meet a few thousand orders. (With the count alone, new customers met every supplier of their nation first.)
+    fn statistics(&self) -> Option<Statistics> { Some(self.stats.get_or_init(|| crate::sketch::statistics(&self.schema, &self.rows)).clone()) }
     async fn scan(&self, _: &dyn Session, projection: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let all: Vec<usize> = (0..self.schema.fields().len()).collect();
         let cols = projection.unwrap_or(&all);
@@ -341,6 +345,44 @@ mod tests {
     async fn answer(lake: &Lake, s: &SchemaRef, rows: &[RecordBatch], sql: &str) -> Result<Vec<i64>> {
         let (_, out) = run(lake, "t", s.clone(), rows, sql, "", Ok).await?;
         Ok(out.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect())
+    }
+
+    /// A change's joins start from its rows, however the view was written (ADR-101): a hundred lines meet their orders first, and
+    /// those their customers, where the view joins every customer to every order and then the lines. But new customers still meet
+    /// their orders before the suppliers of their nation, of whom each has eight hundred, as the view says; and so do they where
+    /// the customers are a table with a changed row beside it.
+    #[tokio::test]
+    async fn a_changes_joins_start_from_its_rows() -> Result<()> {
+        // (`rows` rows: a number of its own, and one of `of`)
+        let table = |names: [&str; 2], rows: i64, of: i64| {
+            let s: SchemaRef = Arc::new(Schema::new(names.map(|n| Field::new(n, DataType::Int64, true)).to_vec()));
+            let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(0..rows)), Arc::new(Int64Array::from_iter_values((0..rows).map(|i| i % of)))];
+            changed(s.clone(), vec![RecordBatch::try_new(s, columns).unwrap()])
+        };
+        let by_lines = "SELECT c_nation, sum(l_price) AS s FROM customers JOIN orders ON c_id = o_customer JOIN lines ON l_order = o_id GROUP BY c_nation";
+        let by_nation = "SELECT c_nation, count(*) AS n FROM customers JOIN orders ON c_id = o_customer JOIN suppliers ON c_nation = s_nation GROUP BY c_nation";
+        for (what, view, first) in [("a hundred lines", by_lines, ["lines", "orders"]), ("customers", by_nation, ["customers", "orders"]), ("a changed customer", by_nation, ["customers", "orders"])] {
+            let ctx = crate::engine::session(Default::default(), Default::default());
+            let customers = table(["c_id", "c_nation"], 15_000, 25);
+            match what {
+                "a changed customer" => {
+                    let one = ctx.read_table(table(["c_id", "c_nation"], 1, 1))?;
+                    ctx.register_table("customers", ctx.read_table(customers)?.union(one)?.into_view())?;
+                }
+                _ => drop(ctx.register_table("customers", customers)?),
+            }
+            ctx.register_table("orders", table(["o_id", "o_customer"], 150_000, 15_000))?;
+            ctx.register_table("suppliers", table(["s_id", "s_nation"], 20_000, 25))?;
+            ctx.register_table("lines", table(["l_order", "l_price"], 100, 100))?;
+            let plan = ctx.sql(view).await?.into_optimized_plan()?.display_indent().to_string();
+            // (what the lowest join meets: the first two tables, a union's two as one)
+            let mut met: Vec<&str> = plan.lines().filter_map(|l| l.trim().strip_prefix("TableScan: ")?.split(' ').next()).map(|t| if t == "?table?" { "customers" } else { t }).collect();
+            met.dedup();
+            met.truncate(2);
+            met.sort();
+            assert_eq!(met, first, "{what}: joined first\n{plan}");
+        }
+        Ok(())
     }
 
     /// A query converts only the columns its plan reads of the new rows: `v` holds text that can't be read as the table's BIGINT,

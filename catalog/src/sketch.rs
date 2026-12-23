@@ -1,6 +1,6 @@
 //! What the planner knows of a column without keeping its values: how many different values it holds, and its range.
 //! The count is a HyperLogLog sketch per column (256 one-byte registers, about 6% off), made as each file is written and
-//! merged into its table's as the leader commits the file; a page's tables work it out from their rows (`statistics`).
+//! merged into its table's as the leader commits the file; a change's rows tell theirs as they are joined (`statistics`).
 //! The join order (`optimize::JoinOrder`) divides by it: a join on a key with few values multiplies rows, one on a key
 //! with many doesn't. A column's range bounded that before, which says nothing about a string, and little about a key
 //! spread over a wide range.
@@ -8,13 +8,13 @@
 #[cfg(feature = "lake")]
 use crate::store::{DataFile, TableMeta};
 use base64::Engine;
-use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
+use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, UInt32Array};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::stats::Precision;
 use datafusion::common::{ScalarValue, Statistics};
 use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion::logical_expr::Accumulator;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 const P: u32 = 8; // 2^8 registers
 const M: usize = 1 << P;
@@ -30,14 +30,16 @@ const M: usize = 1 << P;
 /// an answer, so there is no lake format raise.
 const FORMAT: u8 = 1;
 
+/// Can a column of this type be a join key (whole numbers, strings, dates, decimals)?
+fn joins(t: &DataType) -> bool { t.is_integer() || matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Date32 | DataType::Date64 | DataType::Decimal128(..)) }
+
 /// A sketch of each of the first 32 columns that can be a join key (whole numbers, strings, dates,
 /// decimals), made a batch at a time as a file is written (`tier::Encoding`).
 pub struct Sketches(Vec<(usize, String, [u8; M])>);
 
 impl Sketches {
     pub fn new(schema: &Schema) -> Self {
-        let key = |t: &DataType| t.is_integer() || matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Date32 | DataType::Date64 | DataType::Decimal128(..));
-        let columns = schema.fields().iter().enumerate().take(32).filter(|(_, f)| key(f.data_type()) && !crate::text::NAMES.contains(&f.name().as_str()));
+        let columns = schema.fields().iter().enumerate().take(32).filter(|(_, f)| joins(f.data_type()) && !crate::text::NAMES.contains(&f.name().as_str()));
         Sketches(columns.map(|(i, f)| (i, f.name().clone(), [0u8; M])).collect())
     }
 
@@ -139,43 +141,120 @@ pub fn min_max(cols: &[ArrayRef]) -> Option<(ScalarValue, ScalarValue)> {
     Some((lo.evaluate().ok()?, hi.evaluate().ok()?))
 }
 
-/// What the planner knows of rows held in memory, told as a lake's table tells it (`query::count`): their rows and
-/// bytes, and each column's NULLs, least and greatest value and distinct values. Everything is inexact, never exact: nothing
-/// may answer a query from it. A column whose type `min_max` refuses, or whose values are all NULL, keeps its range unknown.
+/// What the planner knows of a change's rows, which no catalog entry tells of: how many they are, and about how many values each
+/// column holds that can be a join key (`Looks`). One whose rows mostly hold a value of their own is told as one fewer than they
+/// are: as many as its rows, the planner takes it for a table's key, and these rows needn't hold every value it has; untold, it
+/// counts a value for each row of a join it went through, and 15,000 customers each joined to 800 suppliers looked like
+/// 12 million. Inexact: nothing may answer a query from it.
 pub fn statistics(schema: &SchemaRef, batches: &[RecordBatch]) -> Statistics {
-    let mut stats = Statistics::new_unknown(schema);
-    let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
-    if rows == 0 {
-        stats.num_rows = Precision::Inexact(0);
-        return stats;
-    }
-    stats.num_rows = Precision::Inexact(rows as usize);
-    stats.total_byte_size = Precision::Inexact(batches.iter().map(|b| b.get_array_memory_size()).sum());
-    let mut sketches = Sketches::new(schema);
-    batches.iter().for_each(|b| sketches.add(b));
-    let counts: HashMap<usize, u64> = sketches.counts().collect();
-    for (i, column) in stats.column_statistics.iter_mut().enumerate() {
-        let arrays: Vec<ArrayRef> = batches.iter().map(|b| b.column(i).clone()).collect();
-        column.null_count = Precision::Inexact(arrays.iter().map(|a| a.null_count()).sum());
-        let range = min_max(&arrays).filter(|(lo, _)| !lo.is_null());
-        if let Some((lo, hi)) = &range {
-            column.min_value = Precision::Inexact(lo.clone());
-            column.max_value = Precision::Inexact(hi.clone());
-        }
-        let bounds = range.as_ref().map(|(lo, hi)| (lo, hi));
-        if let Some(n) = distinct(counts.get(&i).copied(), bounds, rows) {
-            column.distinct_count = Precision::Inexact(n);
+    let looks = Looks::over(batches);
+    let mut stats = Statistics { num_rows: Precision::Inexact(looks.rows), ..Statistics::new_unknown(schema) };
+    for (f, column) in schema.fields().iter().zip(&mut stats.column_statistics).filter(|(f, _)| joins(f.data_type())) {
+        if let Some(n) = looks.values(f.name()).filter(|_| looks.rows > 1) { // (one row is no key either, and has one value anywhere)
+            column.distinct_count = Precision::Inexact(if n * 2 < looks.rows { n } else { looks.rows - 1 });
         }
     }
     stats
 }
 
+/// Some rows of `batches`, taken all over them, each with the row after it: enough to tell about how many values a column holds
+/// (within a third or so) whatever order its rows come in, at the same small cost for a hundred rows as for a million.
+struct Looks<'a> {
+    rows: usize,
+    at: Vec<(&'a RecordBatch, UInt32Array)>, // (each look two rows: itself, and the next, or itself again at its batch's end)
+}
+
+impl<'a> Looks<'a> {
+    const MOST: usize = 2048;
+
+    /// One look at each `rows / MOST` rows, at whichever of them (no period in the rows is met in step); at all, where they are few.
+    fn over(batches: &'a [RecordBatch]) -> Self {
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        let (n, all) = (rows.min(Self::MOST) as u64, rows as u64);
+        let row = |i: u64| if n < all { (i * all + crate::hashes::mix(i + 1) % all) / n } else { i };
+        let (mut before, mut next) = (0, 0);
+        let at = batches.iter().filter_map(|b| {
+            let after = before + b.num_rows() as u64;
+            let mut at = vec![];
+            while next < n && row(next) < after {
+                at.extend([row(next) - before, (row(next) + 1).min(after - 1) - before].map(|r| r as u32));
+                next += 1;
+            }
+            before = after;
+            (!at.is_empty()).then(|| (b, UInt32Array::from(at)))
+        }).collect();
+        Looks { rows, at }
+    }
+
+    /// About how many values `column` holds: told by how those met grow from half of the looks to all. Of N values met by chance,
+    /// n looks meet N(1 - e^(-n/N)), so with `half` met by half and `all` by all, N is half² / (2 half - all). No more than its rows
+    /// change value from one to the next, which tells a sorted column. None for a column that isn't there, or is all NULL.
+    fn values(&self, column: &str) -> Option<usize> {
+        let (mut met, mut pairs, mut turns, mut hashes) = (vec![], 0, 0, vec![]);
+        for (b, at) in &self.at {
+            let two = datafusion::arrow::compute::take(b.column_by_name(column)?, at, None).ok()?;
+            crate::hashes::value_hashes(&two, &mut hashes).ok()?;
+            for (h, at) in hashes.chunks(2).zip(at.values().chunks(2)) {
+                met.extend((h[0] != crate::hashes::NULL_HASH).then_some(h[0]));
+                pairs += u64::from(at[0] != at[1]);
+                turns += u64::from(h[0] != h[1]);
+            }
+        }
+        let distinct = |step: usize| {
+            let mut h: Vec<u64> = met.iter().step_by(step).copied().collect();
+            h.sort_unstable();
+            h.dedup();
+            h.len() as u64
+        };
+        let (half, all, rows) = (distinct(2), distinct(1), self.rows as u64);
+        let most = (all * rows).checked_div(met.len() as u64)?;
+        let most = (rows * turns).checked_div(pairs).map_or(most, |changes| most.min(changes)).max(all);
+        Some((match 2 * half - all.min(2 * half) {
+            0 => most, // (none came again)
+            again => (half * half / again).clamp(all, most),
+        }) as usize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Date32Array, Decimal128Array, Int64Array, StringArray};
+    use datafusion::arrow::array::{Date32Array, Decimal128Array, Float64Array, Int64Array, StringArray};
     use datafusion::arrow::datatypes::Field;
     use std::sync::Arc;
+
+    /// A change's rows tell the columns that hold few values, from a small part of them: 25 nations or 5,000 stores, whatever order
+    /// they come in and however many batches; one that holds a value a row is told just short of them, never as a key; and nothing
+    /// is said of one that joins nothing, of one that isn't there, nor of one that holds only NULLs.
+    #[test]
+    fn a_changes_rows_tell_which_columns_hold_few_values() {
+        let whole = |name: &str| Field::new(name, DataType::Int64, true);
+        let schema: SchemaRef = Arc::new(Schema::new(vec![whole("id"), whole("held"), Field::new("price", DataType::Float64, true), whole("missing"), whole("null")]));
+        let any = |i: i64| (crate::hashes::mix(i as u64 + 1) >> 1) as i64;
+        for (rows, batches) in [(300_000i64, 1usize), (100_000, 7), (100_000, 30_000), (2_000, 3)] {
+            for values in [1i64, 25, 300, 1_000, 5_000].into_iter().filter(|v| v * 8 <= rows) {
+                let (by_chance, in_turn, sorted) = (|i: i64| any(i) % values, |i: i64| i % values, |i: i64| i * values / rows);
+                for (order, held) in [("by chance", &by_chance as &dyn Fn(i64) -> i64), ("in turn", &in_turn), ("sorted", &sorted)] {
+                    let batch = |from: i64, to: i64| {
+                        let column = |of: &dyn Fn(i64) -> i64| Arc::new(Int64Array::from_iter_values((from..to).map(of))) as ArrayRef;
+                        let price = Arc::new(Float64Array::from_iter_values((from..to).map(|i| i as f64))) as ArrayRef;
+                        let null = Arc::new(Int64Array::from_iter((from..to).map(|_| None::<i64>))) as ArrayRef;
+                        RecordBatch::try_from_iter_with_nullable([("held", column(held), true), ("id", column(&|i| i), true), ("price", price, true), ("null", null, true)]).unwrap()
+                    };
+                    let cut = |i: usize| rows * i as i64 / batches as i64;
+                    let s = statistics(&schema, &(0..batches).map(|i| batch(cut(i), cut(i + 1))).collect::<Vec<_>>());
+                    let (what, told) = (format!("{rows} rows in {batches} batches, {values} values {order}"), |i: usize| s.column_statistics[i].distinct_count.get_value().copied());
+                    assert_eq!(s.num_rows, Precision::Inexact(rows as usize), "{what}");
+                    assert_eq!([0, 2, 3, 4].map(told), [Some(rows as usize - 1), None, None, None], "{what}: a number of its own each, a price, no column, NULLs");
+                    let n = told(1).unwrap_or_default() as i64;
+                    assert!(values * 2 / 3 <= n && n <= values * 3 / 2, "{what}: told {n}");
+                }
+            }
+        }
+        assert_eq!(statistics(&schema, &[]).num_rows, Precision::Inexact(0));
+        let one = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![7])) as ArrayRef)]).unwrap();
+        assert_eq!(statistics(&one.schema(), &[one]).column_statistics[0].distinct_count, Precision::Absent, "a row alone: told as a value of a row, it would be a key");
+    }
 
     fn sketched(values: Vec<Option<i64>>) -> String {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));

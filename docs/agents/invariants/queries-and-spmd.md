@@ -319,3 +319,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    ends with 40003. A kept job's pieces stay while a step or a take holds it, and half a minute after
    (`spmd::left_alone`). `cargo test --lib a_spread_grouping_set`, `a_spread_statement_has_one_now`, `a_spread_copy_`,
    `a_kept_job_goes`, `a_member_back_mid_shuffle`, `a_spread_query_that_fails`.
+542. **What only the node's own work reads is held within its share, and a size told to the planner comes with its columns'
+   values** (`hot::OWN`; `sketch::statistics`, `query::mostly_logged`, ADR-101): a kept view's reads take an eighth of
+   the held columns' budget at most, and never a query's place. A change tells its rows and about how many values each join column
+   holds; what can't tell both tells neither, as a count alone made joins that met every customer with every supplier.
+   `a_changes_joins_start_from_its_rows`, `a_changes_rows_tell_which_columns_hold_few_values`,
+   `a_table_mostly_in_its_log_is_of_unknown_size_not_empty`, and `hot`'s own tests of the share.

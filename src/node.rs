@@ -15315,6 +15315,45 @@ mod tests {
         .await
     }
 
+    /// A table whose rows are mostly in its log tells the planner that its size is unknown, not that it is as small as its files; one with
+    /// no rows says so, and one mostly in files what those hold (ADR-101: customers just loaded, taken for none, were joined to
+    /// every supplier of their nation).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_mostly_in_its_log_is_of_unknown_size_not_empty() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let rows = async || {
+                let ctx = crate::query::session_for(&app.lake, "SELECT id FROM t", "", None, &node.scope).await.unwrap();
+                ctx.table_provider("t").await.unwrap().statistics().map(|s| s.num_rows.get_value().copied())
+            };
+            let run = async |sql: &str| drop(run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")));
+            // (VALUES, which go to the log: a query's rows go into files)
+            let put = async |from: i64, to: i64| {
+                let rows: Vec<String> = (from..=to).map(|i| format!("({i}, {})", i % 25)).collect();
+                run(&format!("INSERT INTO t VALUES {}", rows.join(", "))).await
+            };
+            let fold = async || {
+                let me = app.members.me().to_string();
+                crate::tier::tier_table(&app.lake, "t", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap();
+            };
+            run("CREATE TABLE t (id BIGINT, nation BIGINT)").await;
+            assert!(node.scope.nodes_own() && !crate::auth::Principal::token(crate::auth::Role::Admin).scope.nodes_own(), "whose own work a read is (`hot::Seen`)");
+            assert_eq!(rows().await, Some(Some(0)), "no rows");
+            put(1, 10).await;
+            assert_eq!(rows().await, None, "ten rows in the log");
+            fold().await;
+            assert_eq!(rows().await, Some(Some(10)), "ten rows in a file");
+            put(11, 15).await;
+            assert_eq!(rows().await, Some(Some(10)), "and five in the log");
+            put(16, 90).await;
+            assert_eq!(rows().await, None, "ten in a file, eighty in the log");
+            fold().await;
+            assert_eq!(rows().await, Some(Some(90)), "all in files");
+        }
+        .await
+    }
+
     /// A change's rows go into the table they were worked out from, or it is run again (invariant 552): never into another that
     /// took its name as they were written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

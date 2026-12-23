@@ -3816,13 +3816,6 @@ fn learned_share(_: &datafusion::common::TableReference, _: &Expr) -> Option<f64
     None
 }
 
-/// The rows of a table held in memory, which `MemTable` says to a physical plan alone: a change's rows, joined to a view's
-/// other tables (`rerun`), or a temporary table's.
-fn in_memory(table: &dyn datafusion::catalog::TableProvider) -> Option<u64> {
-    let held = table.downcast_ref::<datafusion::datasource::MemTable>()?;
-    held.batches.iter().map(|p| Some(p.try_read().ok()?.iter().map(|b| b.num_rows() as u64).sum::<u64>())).sum()
-}
-
 /// How big a join input is, as well as anything here can say: a table's own count from the
 /// catalog, scaled by the filters above it (`kept`), and the column bounds that came with it.
 /// `None` where nothing knows — then the joins are left in the order the query wrote them.
@@ -3832,7 +3825,7 @@ fn size(plan: &LogicalPlan) -> Option<Size> {
     Some(match plan {
         LogicalPlan::TableScan(s) => {
             let table = datafusion::datasource::source_as_provider(&s.source).ok()?;
-            let Some(stats) = table.statistics() else { return in_memory(table.as_ref()).map(rows) };
+            let stats = table.statistics()?;
             // `column_statistics` covers the table's own schema, not the columns this scan reads.
             let columns = || s.source.schema().fields().iter().zip(&stats.column_statistics).map(|(f, c)| (f.name().clone(), c)).collect::<Vec<_>>();
             let distinct = columns().into_iter().filter_map(|(f, c)| Some((f, *c.distinct_count.get_value()? as u64))).collect();
@@ -3857,7 +3850,18 @@ fn size(plan: &LogicalPlan) -> Option<Size> {
         LogicalPlan::Aggregate(a) => groups(&size(&a.input)?),
         LogicalPlan::Distinct(datafusion::logical_expr::Distinct::All(input)) => groups(&size(input)?),
         LogicalPlan::Distinct(datafusion::logical_expr::Distinct::On(d)) => groups(&size(&d.input)?),
-        LogicalPlan::Union(u) => rows(u.inputs.iter().map(|i| Some(size(i)?.rows)).sum::<Option<u64>>()?),
+        // (each column's values: those of each input, by place, an input that can't tell counting a value a row. A table with one
+        // changed row beside it still has its 25 nations)
+        LogicalPlan::Union(u) => {
+            let parts = u.inputs.iter().map(|i| Some((i.schema(), size(i)?))).collect::<Option<Vec<_>>>()?;
+            let values = |at: usize| {
+                let of = |(schema, s): &(&datafusion::common::DFSchemaRef, Size)| s.distinct.get(schema.field(at).name()).copied();
+                parts.iter().any(|p| of(p).is_some()).then(|| parts.iter().map(|p| of(p).unwrap_or(p.1.rows)).sum::<u64>())
+            };
+            let distinct = u.schema.fields().iter().enumerate().filter_map(|(at, f)| Some((f.name().clone(), values(at)?))).collect();
+            let all = rows(parts.iter().map(|(_, s)| s.rows).sum());
+            Size { distinct, ..all.clone() }.cut(all.rows)
+        }
         LogicalPlan::Join(j) if matches!(j.join_type, JoinType::LeftSemi | JoinType::RightSemi) => {
             let (kept, set) = if j.join_type == JoinType::LeftSemi { (size(&j.left)?, size(&j.right)?) } else { (size(&j.right)?, size(&j.left)?) };
             kept.cut(kept.rows.min(set.rows)) // (a set of keys keeps at most a row for each, of a table with one row a key)
