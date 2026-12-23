@@ -497,6 +497,7 @@ impl<OffsetSize: OffsetSizeTrait> From<ArrayData> for GenericListArray<OffsetSiz
 }
 
 impl<OffsetSize: OffsetSizeTrait> From<GenericListArray<OffsetSize>> for ArrayData {
+    #[inline(never)]
     fn from(array: GenericListArray<OffsetSize>) -> Self {
         let len = array.len();
         let builder = ArrayDataBuilder::new(array.data_type)

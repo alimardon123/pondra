@@ -320,6 +320,7 @@ impl From<sqlparser::ast::NullTreatment> for NullTreatment {
 /// // to 42 = 5 AND b = 6
 /// assert_eq!(rewritten.data, lit(42).eq(lit(5)).and(col("b").eq(lit(6))));
 /// ```
+#[built_once::built_once]
 #[derive(Clone, PartialEq, PartialOrd, Eq, Debug, Hash)]
 pub enum Expr {
     /// An expression with a specific name.
@@ -1108,6 +1109,7 @@ impl<'a> TreeNodeContainer<'a, Expr> for Sort {
 /// See also  [`ExprFunctionExt`] to set these fields on `Expr`
 ///
 /// [`ExprFunctionExt`]: crate::expr_fn::ExprFunctionExt
+#[built_once::built_once]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct AggregateFunction {
     /// Name of the function
@@ -1155,6 +1157,7 @@ impl AggregateFunction {
 /// In SQL, you can use:
 /// - Actual window functions ([`WindowUDF`])
 /// - Normal aggregate functions ([`AggregateUDF`])
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub enum WindowFunctionDefinition {
     /// A user defined aggregate function
@@ -1240,6 +1243,7 @@ impl From<Arc<WindowUDF>> for WindowFunctionDefinition {
 /// See [`ExprFunctionExt`] for examples of how to create a `WindowFunction`.
 ///
 /// [`ExprFunctionExt`]: crate::ExprFunctionExt
+#[built_once::built_once]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub struct WindowFunction {
     /// Name of the function
@@ -1433,6 +1437,7 @@ impl Placeholder {
 /// for Postgres definition.
 /// See <https://spark.apache.org/docs/latest/sql-ref-syntax-qry-select-groupby.html>
 /// for Apache Spark definition.
+#[built_once::built_once]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub enum GroupingSet {
     /// Rollup grouping sets
@@ -1493,6 +1498,7 @@ where
 }
 
 /// Additional options for wildcards, e.g. Snowflake `EXCLUDE`/`RENAME` and Bigquery `EXCEPT`.
+#[built_once::built_once]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug, Default)]
 pub struct WildcardOptions {
     /// `[ILIKE...]`.
@@ -1549,6 +1555,7 @@ impl Display for WildcardOptions {
 }
 
 /// The planned expressions for `REPLACE`
+#[built_once::built_once]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug, Default)]
 pub struct PlannedReplaceSelectItem {
     /// The original ast nodes

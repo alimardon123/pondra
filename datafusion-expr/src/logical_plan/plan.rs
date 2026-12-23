@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Logical plan types
 
@@ -207,6 +208,7 @@ pub use datafusion_common::{JoinConstraint, JoinType};
 /// # Ok(())
 /// # }
 /// ```
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub enum LogicalPlan {
     /// Evaluates an arbitrary list of expressions (essentially a
@@ -2421,6 +2423,7 @@ fn recursive_query_output_schema(
 /// Values expression. See
 /// [Postgres VALUES](https://www.postgresql.org/docs/current/queries-values.html)
 /// documentation for more details.
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Values {
     /// The table schema
@@ -3163,6 +3166,7 @@ impl From<TableScan> for TableScanBuilder {
 }
 
 // Repartition the plan based on a partitioning scheme.
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct Repartition {
     /// The incoming logical plan
@@ -3447,6 +3451,7 @@ impl PartialOrd for Union {
 /// | parent_span_id     | Utf8                        | YES         |
 /// +--------------------+-----------------------------+-------------+
 /// ```
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DescribeTable {
     /// Table schema
@@ -3606,6 +3611,7 @@ impl PartialOrd for Explain {
 
 /// Runs the actual plan, and then prints the physical plan with
 /// with execution metrics.
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Analyze {
     /// Should extra detail be included?
@@ -3738,6 +3744,7 @@ impl Limit {
 }
 
 /// Removes duplicate rows from the input
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub enum Distinct {
     /// Plain `DISTINCT` referencing all selection expressions
@@ -3883,6 +3890,7 @@ impl PartialOrd for DistinctOn {
 /// `SUM(A) GROUP BY C+B`, the output schema will be `"C+B", "SUM(A)"` where
 /// "C+B" and "SUM(A)" are the names of the output columns. Note that "C+B" is a
 /// single new column
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 // mark non_exhaustive to encourage use of try_new/new()
 #[non_exhaustive]
@@ -4227,6 +4235,7 @@ pub struct Sort {
 }
 
 /// Join two logical plans on one or more join columns
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Join {
     /// Left input
@@ -4406,6 +4415,7 @@ impl PartialOrd for Join {
 }
 
 /// Subquery
+#[built_once::built_once]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct Subquery {
     /// The subquery
@@ -4621,6 +4631,7 @@ impl Display for ColumnUnnestList {
 
 /// Unnest a column that contains a nested list type. See
 /// [`UnnestOptions`] for more details.
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Unnest {
     /// The incoming logical plan

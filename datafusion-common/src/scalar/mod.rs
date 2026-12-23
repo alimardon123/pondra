@@ -355,6 +355,7 @@ pub(crate) fn format_timestamp_type_for_error(target_type: &DataType) -> String 
 /// for the definitive reference.
 ///
 /// [`NullArray`]: arrow::array::NullArray
+#[built_once::built_once]
 #[derive(Clone)]
 pub enum ScalarValue {
     /// represents `DataType::Null` (castable to/from any other type)

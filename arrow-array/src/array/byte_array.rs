@@ -587,6 +587,7 @@ impl<T: ByteArrayType> From<ArrayData> for GenericByteArray<T> {
 }
 
 impl<T: ByteArrayType> From<GenericByteArray<T>> for ArrayData {
+    #[inline(never)]
     fn from(array: GenericByteArray<T>) -> Self {
         let len = array.len();
 
