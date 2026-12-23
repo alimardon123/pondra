@@ -16096,7 +16096,8 @@ mod tests {
     /// The id of `child`'s first key: the id its parent's `kept_for` names while the key is kept.
     async fn key_id(app: &crate::app::App, child: &str) -> String {
         let m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key(child)).await.unwrap().unwrap();
-        m.links().next().expect("a key").id.clone()
+        let id = m.links().next().expect("a key").id.clone();
+        id
     }
 
     /// A parent's `kept_for`: the id of the key it keeps, None when no enforced key names it.
@@ -16761,10 +16762,8 @@ mod tests {
             parent_with_children(&app, &node).await;
             for r in 0..100u64 {
                 node_write(&app, &node, &format!("INSERT INTO p VALUES ({})", 1000 + r), None).await.unwrap();
-                let (ins, del) = tokio::join!(
-                    node_write(&app, &node, &format!("INSERT INTO a VALUES ({r}, 1)"), None),
-                    node_write(&app, &node, &format!("DELETE FROM p WHERE id = {}", 1000 + r), None)
-                );
+                let (put, gone) = (format!("INSERT INTO a VALUES ({r}, 1)"), format!("DELETE FROM p WHERE id = {}", 1000 + r));
+                let (ins, del) = tokio::join!(node_write(&app, &node, &put, None), node_write(&app, &node, &gone, None));
                 ins.unwrap_or_else(|e| panic!("round {r}: insert: {e:#}"));
                 del.unwrap_or_else(|e| panic!("round {r}: delete: {e:#}"));
             }
