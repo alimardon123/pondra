@@ -22225,7 +22225,7 @@ def begin():
     # write: its statements read it, nobody else does, and COMMIT writes its rows to the hidden table, then names it, so a
     # migration's seed rows and dbt's first incremental run land with the table or not at all. No notice. Its rows there
     # through the log (a CREATE TABLE … AS VALUES) are read by a key's UPDATE and the key check. An ALTER after the write
-    # names it at once first, with a notice, as before T9, and is then kept (T3a).
+    # is kept with it (ADR-104 §7).
     t9 = {}
     for port, door in ((pga, "leader"), (pgb, "follower")):
         d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}9_{door}_{tag}"
@@ -22275,10 +22275,10 @@ def begin():
     info["t9"] = t9
     want9 = {"seeded": (([(1, "a"), (2, "b")], "42P01"), [(1, "a"), (2, "b")], True), "rolled": ("42P01", True),
              "changed": (([(1, "z"), (3, "w")], "42P01"), [(1, "z"), (3, "w")]), "keyed": ("23505", [(1, 11), (2, 20), (3, 30)], [(1, 11), (2, 20), (3, 30)]),
-             "altered": (True, [(1,)])}
+             "altered": (False, "42P01")}
     checks["A write to a table the transaction's CREATE TABLE made is the transaction's (T9, leader and follower): its statements read it, others read no table until COMMIT, then the table with its rows; ROLLBACK leaves neither; an UPDATE, DELETE and INSERT of a CREATE TABLE … AS's rows; a key's UPDATE and the key check read its rows in the log; no notice"] = \
         all({k: t9[dd][k] for k in ("seeded", "rolled", "changed", "keyed")} == {k: want9[k] for k in ("seeded", "rolled", "changed", "keyed")} for dd in ("leader", "follower"))
-    checks["… an ALTER after the write names it at once first, with a notice, and is then kept; ROLLBACK undoes the rows and the ALTER, the table stays as its CREATE made it"] = \
+    checks["… an ALTER after the write is kept with it, so nothing runs at once and ROLLBACK leaves no table"] = \
         all(t9[dd]["altered"] == want9["altered"] for dd in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
