@@ -200,6 +200,43 @@ async fn written_in(state: &SessionState, stmt: &mut DfStatement, said: &str) ->
     if matches!(tree, ast::Statement::Update(_) | ast::Statement::Delete(_) | ast::Statement::Merge(_)) {
         return false;
     }
+    // (a WITH's CTEs are written first, in turn: a probe of a name reads the CTEs before it as they are written)
+    let mut changed = false;
+    if let ast::Statement::Query(q) = tree {
+        changed = ctes_in_turn(state, q, said).await;
+    }
+    written_once(state, tree, said).await || changed
+}
+
+/// The CTEs of `q`'s WITH written in the order it gives them: each one's query as a statement of its own, under the CTEs before
+/// it. A RECURSIVE WITH, and a CTE with a WITH of its own, are left to the pass over the whole statement. Whether any was written.
+async fn ctes_in_turn(state: &SessionState, q: &mut ast::Query, said: &str) -> bool {
+    let Some(mut with) = q.with.take() else { return false };
+    let mut changed = false;
+    if !with.recursive {
+        for i in 0..with.cte_tables.len() {
+            let mut own = (*with.cte_tables[i].query).clone();
+            if own.with.is_some() {
+                continue;
+            }
+            own.with = (i > 0).then(|| ast::With { with_token: AttachedToken::empty(), recursive: false, cte_tables: with.cte_tables[..i].to_vec() });
+            let mut stmt = ast::Statement::Query(Box::new(own));
+            if written_once(state, &mut stmt, said).await {
+                if let ast::Statement::Query(mut done) = stmt {
+                    done.with = None;
+                    with.cte_tables[i].query = done;
+                    changed = true;
+                }
+            }
+        }
+    }
+    q.with = Some(with);
+    changed
+}
+
+/// `written_in` for one statement, its CTEs as they are: each name of a FROM item that `said` refuses is written as its row, the
+/// planner's columns of the items deciding it. Whether any name was written.
+async fn written_once(state: &SessionState, tree: &mut ast::Statement, said: &str) -> bool {
     let mut gather = Gather::default();
     let _ = crate::walk::visit(&*tree, &mut gather);
     let mut scopes = gather.scopes;
@@ -229,22 +266,32 @@ struct Write {
     /// The parameters of the lambdas open, and each lambda's count of them before it.
     lambdas: Vec<String>,
     lambda_marks: Vec<usize>,
+    /// Each open call of a function: whether it is a `count` left as it is (`count`), whose arguments are left too.
+    left_fns: Vec<bool>,
     changed: bool,
 }
 
 impl Write {
-    /// The item a qualifier names (`b.*`): the innermost query's item of that name, which a column of that name doesn't change.
-    fn relation(&self, name: &str) -> Option<&Item> {
-        for &i in self.open.iter().rev() {
-            let scope = self.scopes.get(i)?;
-            let mut named = scope.items.iter().filter(|it| it.name == name);
-            match (named.next(), named.next()) {
-                (None, _) => continue,
-                (Some(one), None) => return one.columns.is_some().then_some(one),
-                _ => return None,
-            }
+    /// The item a bare name counts (`count(b)`): the innermost query's own item of that name, as `item` reads it. An item of an
+    /// outer query is no row of this one: its total is the outer query's, so the call is left to be refused (`outer_totals`).
+    fn count_item(&self, name: &str) -> Option<&Item> {
+        let scope = self.scopes.get(*self.open.last()?)?;
+        if scope.items.iter().any(|it| it.name == name) {
+            self.item(name)
+        } else {
+            None
         }
-        None
+    }
+
+    /// The item a qualifier names in the innermost query (`b.*`), whatever its columns: a count of it reads none where no join
+    /// pads it. An outer query's item is left as `count_item` leaves it.
+    fn own_relation(&self, name: &str) -> Option<&Item> {
+        let scope = self.scopes.get(*self.open.last()?)?;
+        let mut named = scope.items.iter().filter(|it| it.name == name);
+        match (named.next(), named.next()) {
+            (Some(one), None) => Some(one),
+            _ => None,
+        }
     }
 
     /// The FROM item a bare name stands for, if it is one: the innermost query with a column, an alias or a lambda's parameter of
@@ -269,19 +316,19 @@ impl Write {
         None
     }
 
-    /// `count(b)` and `count(b.*)`, without DISTINCT, count the rows: `count(*)` for an item no join pads, else the rows with a value
-    /// in some column. With DISTINCT the row itself is counted (`row`). The call's FILTER, OVER and ORDER BY stay.
+    /// `count(b)` and `count(b.*)`, without DISTINCT, count the rows: `count(*)` for an item no join pads, which reads no column,
+    /// else the rows with a value in some column. With DISTINCT the row itself is counted (`row`). The call's FILTER, OVER and
+    /// ORDER BY stay.
     fn count(&self, f: &mut ast::Function) -> Option<()> {
-        let [ast::ObjectNamePart::Identifier(fname)] = f.name.0.as_slice() else { return None };
-        if text::ident(fname) != "count" {
+        if !is_count(f) {
             return None;
         }
         let ast::FunctionArguments::List(list) = &mut f.args else { return None };
         let [ast::FunctionArg::Unnamed(arg)] = list.args.as_slice() else { return None };
         let item = match arg {
-            ast::FunctionArgExpr::Expr(ast::Expr::Identifier(id)) => self.item(&text::ident(id))?,
+            ast::FunctionArgExpr::Expr(ast::Expr::Identifier(id)) => self.count_item(&text::ident(id))?,
             ast::FunctionArgExpr::QualifiedWildcard(ast::ObjectName(parts)) => match parts.as_slice() {
-                [ast::ObjectNamePart::Identifier(id)] => self.relation(&text::ident(id))?,
+                [ast::ObjectNamePart::Identifier(id)] => self.own_relation(&text::ident(id))?,
                 _ => return None,
             },
             _ => return None,
@@ -289,6 +336,8 @@ impl Write {
         let distinct = matches!(list.duplicate_treatment, Some(ast::DuplicateTreatment::Distinct));
         let new = match (distinct, item.padded) {
             (false, false) => ast::FunctionArgExpr::Wildcard,
+            // (the other forms read the item's columns: until the planner has them, the call is left as it is)
+            _ if item.columns.is_none() => return None,
             (false, true) => ast::FunctionArgExpr::Expr(parse(&format!("CASE WHEN {} THEN NULL ELSE 1 END", every(item, "IS NULL")))?),
             (true, _) => ast::FunctionArgExpr::Expr(parse(&row(item))?),
         };
@@ -325,9 +374,10 @@ impl ast::VisitorMut for Write {
             self.lambda_marks.push(self.lambdas.len());
             self.lambdas.extend(l.params.iter().map(|p| text::ident(&p.name)));
         } else if let ast::Expr::Function(f) = e {
-            if self.count(f).is_some() {
-                self.changed = true;
-            }
+            let counted = self.count(f).is_some();
+            self.changed |= counted;
+            // (a count left as it is reads no name of this query: no name in it is made a row)
+            self.left_fns.push(!counted && is_count(f));
         } else if let Some(new) = self.test(e) {
             *e = new;
             self.changed = true;
@@ -343,6 +393,10 @@ impl ast::VisitorMut for Write {
                     self.lambdas.truncate(mark);
                 }
             }
+            ast::Expr::Function(_) => {
+                self.left_fns.pop();
+            }
+            ast::Expr::Identifier(_) if self.left_fns.contains(&true) => {}
             ast::Expr::Identifier(id) => {
                 let name = text::ident(id);
                 if let Some(new) = self.item(&name).and_then(|item| parse(&row(item))) {
@@ -355,6 +409,9 @@ impl ast::VisitorMut for Write {
         ControlFlow::Continue(())
     }
 }
+
+/// Whether `f` is a call of `count`, by its name.
+fn is_count(f: &ast::Function) -> bool { matches!(f.name.0.as_slice(), [ast::ObjectNamePart::Identifier(fname)] if text::ident(fname) == "count") }
 
 /// `"item"."column"`.
 fn column(item: &Item, c: &str) -> String { format!("{}.{}", text::quoted(&item.name), text::quoted(c)) }
@@ -386,7 +443,7 @@ mod tests {
 
     /// Each statement and the rows it answers, each row's cells joined by `|` (sorted). `a(k, v)` = (1,10),(2,20),(3,30);
     /// `b(k, w)` = (1,5),(2,NULL),(9,7); `price(price)` = 1, NULL, 3; `total(v)` = 10, 20.
-    const CASES: [(&str, &[&str]); 19] = [
+    const CASES: [(&str, &[&str]); 22] = [
         ("SELECT a.k, count(b.*) FROM a LEFT JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1", &["1|1", "2|1", "3|0"]),
         ("SELECT a.k, count(b) FROM a LEFT JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1", &["1|1", "2|1", "3|0"]),
         ("SELECT count(a.*), count(b.*), count(DISTINCT b.*) FROM a FULL JOIN b ON a.k = b.k", &["3|3|3"]),
@@ -406,6 +463,9 @@ mod tests {
         ("SELECT count(*) FROM a x LEFT JOIN b ON x.k = b.k WHERE b IS NULL", &["1"]),
         ("SELECT len(array_agg(b ORDER BY k)) FROM b", &["3"]),
         ("SELECT count(DISTINCT b) FROM b", &["3"]),
+        ("WITH x AS (SELECT count(a.*) AS n FROM a) SELECT * FROM x", &["3"]),
+        ("WITH x AS (SELECT a FROM a) SELECT count(*) FROM x", &["3"]),
+        ("SELECT count(x.*) FROM a, LATERAL (SELECT a.k + 1 AS q) x", &["3"]),
     ];
 
     /// The rows of one statement as the engine plans it, each row's cells joined by `|`, sorted.
@@ -439,6 +499,16 @@ mod tests {
             let mut want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
             want.sort();
             assert_eq!(rows(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")), want, "{sql}");
+        }
+    }
+
+    /// A count of an outer query's table is that query's total, which a subquery can't give a row for each of its rows: it is
+    /// left to be refused, by the name it reads.
+    #[tokio::test]
+    async fn a_count_of_an_outer_table_is_left_to_be_refused() {
+        for sql in ["SELECT (SELECT count(b)) FROM b", "SELECT (SELECT count(b) FROM a LIMIT 1) FROM b"] {
+            let err = rows(sql).await.expect_err(sql);
+            assert!(err.to_string().contains("No field named b"), "{sql}: {err}");
         }
     }
 

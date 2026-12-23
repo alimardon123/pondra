@@ -53,7 +53,7 @@ impl AnalyzerRule for Lifted {
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
         // (most plans have no such subquery: they are handed back as they came, never rebuilt)
         let mut any = false;
-        plan.apply_with_subqueries(|p| {
+        crate::optimize::steps_seen(&plan, &mut |p| {
             any = lifts(p)?;
             Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;

@@ -1127,14 +1127,10 @@ fn never(filter: &Expr) -> bool { matches!(filter, Expr::Literal(datafusion::com
 /// read)? Its subqueries aren't looked into: a subquery's columns are never an answer's (its parts that are, a join made of
 /// an `IN` or `EXISTS`, are the plan's own by the time a rule that empties one runs).
 fn reads_guarded(plan: &datafusion::logical_expr::LogicalPlan) -> bool {
-    use datafusion::common::tree_node::TreeNode;
-    plan.exists(|node| {
-        Ok(match node {
-            datafusion::logical_expr::LogicalPlan::TableScan(scan) => datafusion::datasource::source_as_provider(&scan.source).ok().is_some_and(|p| p.downcast_ref::<Guarded>().is_some_and(|g| !matches!(g.columns, Some(None)))),
-            _ => false,
-        })
+    crate::optimize::any_own_step(plan, &mut |node| match node {
+        datafusion::logical_expr::LogicalPlan::TableScan(scan) => datafusion::datasource::source_as_provider(&scan.source).ok().is_some_and(|p| p.downcast_ref::<Guarded>().is_some_and(|g| !matches!(g.columns, Some(None)))),
+        _ => false,
     })
-    .unwrap_or(true)
 }
 
 /// One of DataFusion's rules that answers a part of a plan with no rows and no scan (`WHERE 1=0`, `LIMIT 0`, a join on
@@ -1990,11 +1986,11 @@ pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// Does `p` call a function whose work its scans' counts don't bound: one of `UNBOUNDED`, or one of the lake's own code
 /// (`own`'s: in its expressions, or as one of its aggregates)? Its expressions are walked once, for both.
 fn unbounded(p: &Arc<dyn ExecutionPlan>, own: Option<&OwnCode>) -> bool {
-    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::common::tree_node::TreeNodeRecursion;
     let scalar = |f: &datafusion::logical_expr::ScalarUDF| UNBOUNDED.contains(&f.name()) || own.is_some_and(|own| own.scalar.iter().any(|is| is(f)));
     let mut found = false;
     let _ = p.apply_expressions(&mut |e| {
-        e.apply(|e| {
+        crate::optimize::values_seen(e, &mut |e| {
             found |= e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| scalar(f.fun()));
             Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })
@@ -2447,7 +2443,7 @@ pub fn may_be_told(state: &SessionState, plan: &datafusion::logical_expr::Logica
 fn checked_scans(state: &SessionState, plan: &datafusion::logical_expr::LogicalPlan) -> datafusion::error::Result<()> {
     use datafusion::common::{tree_node::TreeNodeRecursion, Column};
     use datafusion::logical_expr::{expr_rewriter::unnormalize_cols, utils::conjunction, LogicalPlan, LogicalPlanBuilder};
-    state.optimize(plan).map_err(|e| said(state, e))?.apply_with_subqueries(|node| {
+    crate::optimize::steps_seen(&state.optimize(plan).map_err(|e| said(state, e))?, &mut |node| {
         let LogicalPlan::TableScan(scan) = node else { return Ok(TreeNodeRecursion::Continue) };
         let Ok(p) = datafusion::datasource::source_as_provider(&scan.source) else { return Ok(TreeNodeRecursion::Continue) };
         let Some(g) = p.downcast_ref::<Guarded>() else { return Ok(TreeNodeRecursion::Continue) };

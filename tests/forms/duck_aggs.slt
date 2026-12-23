@@ -418,3 +418,35 @@ SELECT histogram(x, [1, NULL, 5]) FROM (VALUES (1)) t(x)
 
 statement error 22023
 SELECT histogram(x, NULL) FROM (VALUES (1)) t(x)
+
+# quantile_disc takes DuckDB's index: 55 at 0.55 of 1..100, where Postgres's percentile_disc says 56; a NULL fraction is NULL
+query I
+SELECT quantile_disc(x, 0.55) FROM range(1, 101) AS t(x)
+----
+55
+
+query I
+SELECT percentile_disc(0.55) WITHIN GROUP (ORDER BY x) FROM range(1, 101) AS t(x)
+----
+56
+
+query I
+SELECT percentile_disc(NULL) WITHIN GROUP (ORDER BY x) FROM range(1, 4) AS t(x)
+----
+NULL
+
+query I
+SELECT percentile_cont(NULL) WITHIN GROUP (ORDER BY x) FROM range(1, 4) AS t(x)
+----
+NULL
+
+# a DISTINCT quantile_disc over a sliding frame: the greater of two values, DuckDB's index for two
+query II
+SELECT x, quantile_disc(DISTINCT x, 0.6) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(1, 6) AS t(x) ORDER BY x
+----
+1 1
+2 2
+3 3
+4 4
+5 5
+

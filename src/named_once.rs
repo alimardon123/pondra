@@ -2,7 +2,13 @@
 //! copy that calls a volatile function, or a LIMIT or DISTINCT ON whose order doesn't settle its rows, draws its own: a
 //! self-join of `WITH q AS (SELECT u, random() AS x …)` on `x` answered 0. Postgres and DuckDB run such a query once and read
 //! its rows at each use. `marked` puts a `Once` node over the query, which the physical plan holds once for all its uses
-//! (`OnceExec`, which `reuse` makes a held copy of). The steps that give other rows each time are found by `steady::redrawn`.
+//! (`OnceExec`, which `reuse::Onces` makes a held copy of). The steps that give other rows each time are found by
+//! `steady::redrawn`.
+//!
+//! Every use must read the same rows in the same order, so no physical rule may change one use's copy for what stands above it:
+//! a top-N's bound pushed into it would hold fewer rows for the other uses, and a window's sort would hold them in an order the
+//! other uses were not planned for. The query is planned whole where the `Once` is (`Extended`), and `OnceExec` is a leaf: the
+//! rules over it see its rows, their order and their count, and nothing below.
 //!
 //! The `Once` is made only for a WITH query named twice, that holds such a step and reads no outer row. A query named once, or
 //! one named twice with nothing that redraws, is left as it is. A view inlined twice shares its inner plans, so a WITH query
@@ -12,6 +18,7 @@ use crate::optimize::{any_step, plans_down};
 use crate::pushed::{open, subquery};
 use crate::steady::{redrawn, volatile};
 use datafusion::catalog::Session;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{internal_err, DFSchemaRef, Result, Statistics};
 use datafusion::execution::context::QueryPlanner;
@@ -19,10 +26,11 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
-use datafusion::physical_plan::execution_plan::CardinalityEffect;
-use datafusion::physical_plan::{
-    ChildStats, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties, Partitioning, PhysicalExpr, PlanProperties, StatisticsArgs,
-};
+use datafusion::physical_optimizer::PhysicalOptimizerContext;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
+use datafusion::physical_plan::statistics::StatisticsContext;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PhysicalExpr, PlanProperties, StatisticsArgs};
 use datafusion::physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -242,35 +250,18 @@ fn over_once(plan: &LogicalPlan) -> bool {
     }
 }
 
-/// The physical step of a `Once`: its input's rows in one partition, held by the plan's `Reuse` pass (`reuse::once_held`)
-/// once it is planned. It is never run as it is: a plan that reaches `execute` without that pass is refused.
+/// The physical step of a `Once`: a leaf that gives `input`'s rows, planned already, in its one partition and its order. The
+/// last physical rule makes the uses of one id share a held copy (`reuse::Onces`). It is never run as it is: a plan that reaches
+/// `execute` without that rule is refused.
 #[derive(Debug)]
 pub(crate) struct OnceExec {
-    id: u64,
-    input: Arc<dyn ExecutionPlan>,
-    properties: Arc<PlanProperties>,
-}
-
-impl OnceExec {
-    fn new(id: u64, input: Arc<dyn ExecutionPlan>) -> Self {
-        let properties = PlanProperties::new(input.equivalence_properties().clone(), Partitioning::UnknownPartitioning(1), input.pipeline_behavior(), input.boundedness());
-        OnceExec { id, input, properties: Arc::new(properties) }
-    }
-
-    /// The `Once`'s id: the uses of one copy share it.
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
-    /// The rows the copy holds, as the use plans them.
-    pub(crate) fn input(&self) -> &Arc<dyn ExecutionPlan> {
-        &self.input
-    }
+    pub(crate) id: u64,
+    pub(crate) input: Arc<dyn ExecutionPlan>,
 }
 
 impl DisplayAs for OnceExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "OnceExec")
+        write!(f, "OnceExec: id={}", self.id)
     }
 }
 
@@ -279,49 +270,24 @@ impl ExecutionPlan for OnceExec {
         "OnceExec"
     }
 
-    // (its rows are its input's, in one partition and in the input's order)
     fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
+        self.input.properties()
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.input]
+        vec![] // (`input` is no rule's to change)
     }
 
-    fn with_new_children(self: Arc<Self>, mut children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
-        match children.len() {
-            1 => Ok(Arc::new(OnceExec::new(self.id, children.swap_remove(0)))),
-            n => internal_err!("OnceExec has one input, not {n}"),
-        }
+    fn with_new_children(self: Arc<Self>, _: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
     }
 
     fn apply_expressions(&self, _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
     }
 
-    // (the rows of all the partitions go to one copy, which one node runs: a plan spread over nodes is refused, `spmd::spread`)
-    fn required_input_distribution(&self) -> Vec<Distribution> {
-        vec![Distribution::SinglePartition]
-    }
-
-    fn maintains_input_order(&self) -> Vec<bool> {
-        vec![true]
-    }
-
-    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        vec![false]
-    }
-
-    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
-        vec![ChildStats::At(partition)]
-    }
-
-    fn statistics_from_inputs(&self, input_stats: &[Arc<Statistics>], _: &StatisticsArgs) -> Result<Arc<Statistics>> {
-        Ok(input_stats[0].clone())
-    }
-
-    fn cardinality_effect(&self) -> CardinalityEffect {
-        CardinalityEffect::Equal
+    fn statistics_from_inputs(&self, _: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
+        StatisticsContext::new().compute(self.input.as_ref(), args)
     }
 
     fn execute(&self, _: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
@@ -340,17 +306,35 @@ impl QueryPlanner for Planner {
     }
 }
 
-/// Plans a `Once` as an `OnceExec` over its input's physical plan.
+/// Plans a `Once` as an `OnceExec` over its input's physical plan, which every physical rule of the session has seen but the
+/// last (`reuse::Onces`: a `Once` inside may have uses outside it), brought to one partition.
 struct Extended;
 
 #[async_trait::async_trait]
 impl ExtensionPlanner for Extended {
-    async fn plan_extension(&self, _: &dyn PhysicalPlanner, node: &dyn UserDefinedLogicalNode, _: &[&LogicalPlan], physical: &[Arc<dyn ExecutionPlan>], _: &dyn Session, _: &PhysicalPlanningContext) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    async fn plan_extension(&self, _: &dyn PhysicalPlanner, node: &dyn UserDefinedLogicalNode, _: &[&LogicalPlan], physical: &[Arc<dyn ExecutionPlan>], session: &dyn Session, _: &PhysicalPlanningContext) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let Some(once) = node.as_any().downcast_ref::<Once>() else { return Ok(None) };
-        match physical {
-            [input] => Ok(Some(Arc::new(OnceExec::new(once.id, input.clone())))),
-            _ => internal_err!("a Once has one input, not {}", physical.len()),
+        let [input] = physical else { return internal_err!("a Once has one input, not {}", physical.len()) };
+        let mut input = input.clone();
+        for rule in session.physical_optimizers().iter().filter(|r| r.name() != crate::reuse::ONCES) {
+            input = rule.optimize_with_context(input, &Rules(session))?;
         }
+        if input.output_partitioning().partition_count() > 1 {
+            input = Arc::new(CoalescePartitionsExec::new(input)); // (rows under an ORDER BY are in one partition by now)
+        }
+        Ok(Some(Arc::new(OnceExec { id: once.id, input })))
+    }
+}
+
+/// What the session's physical rules are given: its settings.
+struct Rules<'a>(&'a dyn Session);
+
+impl PhysicalOptimizerContext for Rules<'_> {
+    fn config_options(&self) -> &ConfigOptions {
+        self.0.config_options()
+    }
+    fn statistics_registry(&self) -> Option<&StatisticsRegistry> {
+        self.0.statistics_registry()
     }
 }
 
@@ -401,6 +385,22 @@ mod tests {
         ];
         for (sql, wanted) in cases {
             assert_eq!(count(&ctx, sql).await?, *wanted, "{sql}");
+        }
+        Ok(())
+    }
+
+    /// What stands over one use changes nothing in the rows, or in their order, that the other uses read: two windows that sort
+    /// apart, and a top-N whose bound would drop rows.
+    #[tokio::test]
+    async fn one_use_takes_nothing_from_another() -> anyhow::Result<()> {
+        let ctx = session().await?;
+        ctx.sql("CREATE TABLE w AS SELECT v AS u, (v * 7919) % 10007 AS h FROM generate_series(1, 10000) AS t(v)").await?.collect().await?;
+        let ranked = "WITH q AS (SELECT u, h FROM w LIMIT 10000) SELECT count(*) FROM (SELECT u, row_number() OVER (ORDER BY u) AS r FROM q) a, \
+                      (SELECT h, rank() OVER (ORDER BY h) AS k, lag(h) OVER (ORDER BY h) AS p FROM q) b WHERE u = 9000 AND r = 9000 AND (p IS NULL) AND k = 1";
+        let bound = "WITH q AS (SELECT h % 1000 AS g, max(u) AS m FROM w WHERE random() < 2 GROUP BY 1) \
+                     SELECT count(*) FROM q WHERE m < (SELECT m FROM q ORDER BY m DESC NULLS LAST LIMIT 1)";
+        for (sql, wanted) in [(ranked, 1), (bound, 999)] {
+            assert_eq!(count(&ctx, sql).await?, wanted, "{sql}");
         }
         Ok(())
     }

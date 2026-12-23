@@ -2468,7 +2468,7 @@ fn unalias(s: &mut Statement) -> Result<()> {
         return Ok(());
     }
     // (a new name must be none of the statement's words: its text as it reads now, in lower case)
-    let mut a = Aliased { key: ident(&table), alias, table, taken: crate::text::sql(s).to_lowercase(), fresh: 0, named: false, bare: false, params: vec![], scopes: vec![] };
+    let mut a = Aliased { key: ident(&table), alias, table, taken: crate::text::sql(s).to_lowercase(), fresh: 0, named: false, bare: false, params: vec![], scopes: vec![], queries: vec![] };
     match s {
         Statement::Delete(d) => a.delete(d)?,
         Statement::Update(u) => a.update(u)?,
@@ -2492,6 +2492,7 @@ struct Aliased {
     bare: bool,                 // the table's name stands alone somewhere (a whole row, or a column of that name)
     params: Vec<String>,        // the lambda parameters the walk is inside, which shadow a name
     scopes: Vec<Option<Ident>>, // per query the walk is inside: its relation named as the table, given its new name
+    queries: Vec<(usize, bool)>, // per query the walk is inside: the scopes open before it, and whether its body is one SELECT
 }
 
 impl Aliased {
@@ -2682,7 +2683,23 @@ impl VisitorMut for Aliased {
     }
 
     fn post_visit_select(&mut self, _: &mut Select) -> ControlFlow<anyhow::Error> {
-        self.scopes.pop();
+        // (a query that is one SELECT reads its ORDER BY, LIMIT and FETCH after the SELECT, with the SELECT's relations in scope:
+        // its scope stays open until `post_visit_query` cuts it)
+        if !self.queries.last().is_some_and(|(_, one)| *one) {
+            self.scopes.pop();
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<anyhow::Error> {
+        self.queries.push((self.scopes.len(), matches!(*q.body, SetExpr::Select(_))));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<anyhow::Error> {
+        if let Some((open, _)) = self.queries.pop() {
+            self.scopes.truncate(open);
+        }
         ControlFlow::Continue(())
     }
 
@@ -5611,6 +5628,39 @@ mod tests {
             let (got, text) = refused(sql);
             assert_eq!((got.as_str(), text.as_str()), (code, said), "{sql}");
         }
+    }
+
+    /// A subquery's ORDER BY, LIMIT and FETCH read the subquery's own relations, as Postgres 16 and DuckDB answer them. Each
+    /// statement is checked against its alias-free form (`t_1`, `t_2`: the relations named as the table, in the order they are read),
+    /// which both databases answer alike; the UNION's ORDER BY that names a relation is refused as Postgres refuses it.
+    #[test]
+    fn aliased_subqueries_order_by_their_own_relations() {
+        let written = |sql: &str| -> Result<String> {
+            let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+            unalias(&mut stmts[0])?;
+            Ok(crate::text::sql(&stmts[0]))
+        };
+        for (sql, wanted) in [
+            ("DELETE FROM t AS x WHERE id IN (SELECT t.id FROM t WHERE t.c = (SELECT t.c FROM t ORDER BY t.id DESC LIMIT 1))",
+                "DELETE FROM t WHERE id IN (SELECT t_1.id FROM t AS t_1 WHERE t_1.c = (SELECT t_2.c FROM t AS t_2 ORDER BY t_2.id DESC LIMIT 1))"),
+            ("UPDATE t AS x SET c = (SELECT t.c FROM t ORDER BY t.id DESC LIMIT 1) FROM t WHERE t.id = x.id AND t.id = 1",
+                "UPDATE t SET c = (SELECT t_2.c FROM t AS t_2 ORDER BY t_2.id DESC LIMIT 1) FROM t AS t_1 WHERE t_1.id = t.id AND t_1.id = 1"),
+            ("DELETE FROM t AS x WHERE id = (SELECT t.id FROM t ORDER BY t.c LIMIT 1)",
+                "DELETE FROM t WHERE id = (SELECT t_1.id FROM t AS t_1 ORDER BY t_1.c LIMIT 1)"),
+            ("DELETE FROM t AS x WHERE id IN (SELECT t.id FROM t WHERE t.id > 1 UNION SELECT t.id FROM t WHERE t.id < x.id ORDER BY id DESC LIMIT 1)",
+                "DELETE FROM t WHERE id IN (SELECT t_1.id FROM t AS t_1 WHERE t_1.id > 1 UNION SELECT t_2.id FROM t AS t_2 WHERE t_2.id < t.id ORDER BY id DESC LIMIT 1)"),
+            ("DELETE FROM t AS x WHERE id IN (WITH q AS (SELECT t.id, t.c FROM t ORDER BY t.c DESC LIMIT 2) SELECT t.id FROM q AS t ORDER BY t.id)",
+                "DELETE FROM t WHERE id IN (WITH q AS (SELECT t_1.id, t_1.c FROM t AS t_1 ORDER BY t_1.c DESC LIMIT 2) SELECT t_2.id FROM q AS t_2 ORDER BY t_2.id)"),
+            ("DELETE FROM t AS x WHERE id = (SELECT t.id FROM t WHERE t.c = (SELECT t.c FROM t ORDER BY t.id DESC LIMIT 1) ORDER BY t.id LIMIT 1)",
+                "DELETE FROM t WHERE id = (SELECT t_1.id FROM t AS t_1 WHERE t_1.c = (SELECT t_2.c FROM t AS t_2 ORDER BY t_2.id DESC LIMIT 1) ORDER BY t_1.id LIMIT 1)"),
+        ] {
+            let got = written(sql).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            assert_eq!(got, written(wanted).unwrap(), "{sql}");
+        }
+        let mut stmts = Parser::parse_sql(&GenericDialect {}, "DELETE FROM t AS x WHERE id IN (SELECT t.id FROM t UNION SELECT t.id FROM t ORDER BY t.id)").unwrap();
+        let e = unalias(&mut stmts[0]).expect_err("a UNION's ORDER BY naming a relation");
+        let (code, text) = (crate::codes::of(&e).to_string(), e.to_string());
+        assert_eq!((code.as_str(), text.as_str()), ("42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"));
     }
 
     /// DuckDB's PIVOT and UNPIVOT statements read as the old text pass wrote them (`reordered`), its clauses in any case,

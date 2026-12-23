@@ -325,3 +325,22 @@ SELECT jsonb_object(ARRAY[NULL,'a'])
 statement error 2202E
 SELECT jsonb_object(ARRAY['a','b'], ARRAY['1'])
 
+
+# width_bucket of a range wider than a DOUBLE holds (halved first), and of three intervals (DataFusion's, one of a year in ten)
+query II
+SELECT width_bucket(CAST(1e308 AS DOUBLE), CAST(-1e308 AS DOUBLE), CAST(1.5e308 AS DOUBLE), 4), width_bucket(CAST(0 AS DOUBLE), CAST(-1.7e308 AS DOUBLE), CAST(1.7e308 AS DOUBLE), 10)
+----
+4 6
+
+# a quoted second argument of substring is a pattern: its match, or NULL; substr's stays a position
+query TTT
+SELECT substring('foo2bar' FROM '2'), substr('abcd', '2'), CAST(substring('abcd', '2') AS VARCHAR)
+----
+2 bcd NULL
+
+# two columns of one name after a quoted number is written as a number: both answered, each named abs
+query II
+SELECT abs('2'), abs(2)
+----
+2 2
+

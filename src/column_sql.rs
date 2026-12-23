@@ -278,7 +278,7 @@ impl AnalyzerRule for Casts {
 /// Whether a plan has a value of a type whose storage isn't text in it, at some node: `touches_step` asks each node.
 fn touches(plan: &LogicalPlan) -> Result<bool> {
     let mut found = false;
-    plan.apply_with_subqueries(|p| {
+    crate::optimize::steps_seen(plan, &mut |p| {
         found = touches_step(p);
         Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     })?;
@@ -303,12 +303,7 @@ pub(crate) fn touches_step(p: &LogicalPlan) -> bool {
     if typed_in_schema(p) {
         return true;
     }
-    let mut found = false;
-    let _ = p.apply_expressions(|e| {
-        found = crate::optimize::any_in(e, &mut |x| typed_cast(x));
-        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-    });
-    found
+    crate::optimize::any_expr(p, &mut |e| typed_cast(e))
 }
 
 /// The schema a plan node's expressions are worked out over: its inputs' (a join's both sides), or its own.

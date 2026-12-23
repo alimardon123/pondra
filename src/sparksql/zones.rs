@@ -502,7 +502,7 @@ impl datafusion::optimizer::AnalyzerRule for Zoned {
     fn analyze(&self, plan: LogicalPlan, config: &datafusion::common::config::ConfigOptions) -> Result<LogicalPlan> {
         use datafusion::common::tree_node::{TransformedResult, TreeNodeRecursion};
         let mut any = false;
-        plan.apply_with_subqueries(|p| {
+        crate::optimize::steps_seen(&plan, &mut |p| {
             any = crate::optimize::wants(self, p, config);
             Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
@@ -515,9 +515,9 @@ impl datafusion::optimizer::AnalyzerRule for Zoned {
 
 /// The zone an expression names somewhere in it (`zone_of`), the first.
 fn named_zone(e: &Expr) -> Option<String> {
-    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::common::tree_node::TreeNodeRecursion;
     let mut found = None;
-    let _ = e.apply(|e| {
+    let _ = crate::optimize::expr_seen(e, &mut |e| {
         found = zone_of(e).map(str::to_string);
         Ok(if found.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
@@ -548,7 +548,7 @@ fn scoped(plan: LogicalPlan, outer: Option<&str>) -> Result<datafusion::common::
 /// The zone the first of a query's own expressions names: not those of a query in it (`SubqueryAlias`, a subquery).
 fn own_zone(plan: &LogicalPlan) -> Result<Option<String>> {
     let mut found = None;
-    plan.apply_expressions(|e| {
+    crate::optimize::exprs_seen(plan, &mut |e| {
         found = named_zone(e);
         Ok(match found {
             Some(_) => datafusion::common::tree_node::TreeNodeRecursion::Stop,

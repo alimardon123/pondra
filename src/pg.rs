@@ -12,7 +12,6 @@
 //! Each statement runs as whoever signed in (`Backend::signed`).
 use crate::pg_trace::Place;
 use crate::pg_types::{Places, Ty};
-use pondra_base::sorts::Sorts;
 use crate::answer::Kind;
 use crate::app::App;
 use crate::interval_text::Style;
@@ -4052,6 +4051,7 @@ fn trace() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pondra_base::sorts::Sorts;
     use datafusion::arrow::datatypes::Field;
 
     /// A portal's texts, its values written into them, go with it: twenty Bind and Execute rounds of a long prepared INSERT,

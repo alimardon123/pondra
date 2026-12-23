@@ -7,7 +7,7 @@
 use crate::pg_trace::{args, first_arg, param};
 use crate::text::print;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::{utils::merge_schema, Expr as Planned, ExprSchemable, LogicalPlan, Operator, WriteOp};
 use datafusion::sql::sqlparser::ast::{self, Assignment, AssignmentTarget, BinaryOperator as Op, Expr, LimitClause, Query, Select, SelectItem, SetExpr, Statement, TableFactor, Visitor};
@@ -471,8 +471,8 @@ impl Implied<'_> {
             }
             _ => {}
         }
-        let _ = node.apply_expressions(|e| {
-            e.apply(|e| {
+        let _ = crate::optimize::exprs_seen(node, &mut |e| {
+            crate::optimize::expr_seen(e, &mut |e| {
                 self.within(e, &schema);
                 Ok(TreeNodeRecursion::Continue)
             })

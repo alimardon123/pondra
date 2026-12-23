@@ -28,7 +28,7 @@
 use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray, StringArray, StringBuilder};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
-use datafusion::arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Field, FieldRef, Float32Type, Float64Type};
+use datafusion::arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, FieldRef, Float32Type, Float64Type};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
@@ -764,7 +764,8 @@ fn float_out<T: std::fmt::LowerExp + Copy + Into<f64>>(v: T, whole: i32) -> Stri
 
 /// A timestamp's, a time's, a float's or an interval's text at the top level (`pondra_leaf_text`): `leaf`'s, with no quotes (those are for items
 /// inside a list), and a float's infinities and NaN as Postgres writes them (`Infinity`, `-Infinity`, `NaN`; DuckDB writes
-/// `inf`, `-inf` and `nan`, as a list's text here does). NULL stays NULL. A list keeps its shape, each of its items as its text.
+/// `inf`, `-inf` and `nan`, as a list's text here does). NULL stays NULL. A list keeps its shape, each of its items as its text;
+/// a boolean, which only a list's items here are (`array_to_string`), is `t` or `f`.
 pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
     if items(a.data_type()).is_some() {
         return pondra_base::nested::rebuilt(a, &leaf_texts_type(a.data_type()), &|c, _| leaf_texts(c));
@@ -776,7 +777,10 @@ pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
             out.append_null();
             continue;
         }
-        out.append_value(postgres_float(a.as_ref(), leaf(a.as_ref(), &f, i)?));
+        match a.as_boolean_opt() {
+            Some(flags) => out.append_value(if flags.value(i) { "t" } else { "f" }),
+            None => out.append_value(postgres_float(a.as_ref(), leaf(a.as_ref(), &f, i)?)),
+        }
     }
     Ok(Arc::new(out.finish()))
 }
@@ -1131,15 +1135,19 @@ fn joins(e: &Expr) -> bool {
 /// no text is another operator (`list || ts` adds an element), and is left alone.
 fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let lists = matches!(&e, Expr::ScalarFunction(f) if f.func.name() == "array_to_string");
-    // (`concat` and `concat_ws` write a boolean as Postgres does, `t` or `f`; `||` and a cast keep `true`)
-    let booleans = matches!(&e, Expr::ScalarFunction(f) if matches!(f.func.name(), "concat" | "concat_ws"));
-    let leaf = |e: &Expr| e.get_type(schema).is_ok_and(|t| leaf_written(&t) || lists && in_lists(&t).is_some_and(leaf_written));
+    // (`concat` and `concat_ws` write a boolean as Postgres does, `t` or `f`, and a list as `{1,2}`; `||` and a cast keep `true`
+    // and `[1, 2]`. `concat` has lists of its own: `duck_lists`)
+    let (concat, spaced) = match &e {
+        Expr::ScalarFunction(f) => (matches!(f.func.name(), "concat" | "concat_ws"), f.func.name() == "concat_ws"),
+        _ => (false, false),
+    };
+    let leaf = |e: &Expr| e.get_type(schema).is_ok_and(|t| leaf_written(&t) || lists && in_lists(&t).is_some_and(|t| leaf_written(t) || *t == DataType::Boolean));
     let mut any = false;
     let mut write = |e: &mut Expr| {
         if leaf(e) {
             *e = WHOLE[3].call(vec![std::mem::take(e)]);
             any = true;
-        } else if booleans && e.get_type(schema).is_ok_and(|t| t == DataType::Boolean) {
+        } else if concat && e.get_type(schema).is_ok_and(|t| t == DataType::Boolean || spaced && items(&t).is_some()) {
             // (`format`'s `%s` is the text Postgres writes, and it is NULL for a NULL: `nullif` keeps `concat_ws` from taking the NULL for an empty text)
             let text = crate::pg_functions::format_udf().call(vec![datafusion::logical_expr::lit("%s"), std::mem::take(e)]);
             *e = datafusion::functions::core::nullif().call(vec![text, datafusion::logical_expr::lit("")]);
@@ -1429,6 +1437,7 @@ pub(crate) fn widens(from: &DataType, to: &DataType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::Field;
     use datafusion::arrow::array::{Decimal128Array, DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray, StringViewArray};
     use datafusion::arrow::datatypes::{Int32Type, Int64Type};
     use datafusion::arrow::util::display::array_value_to_string;

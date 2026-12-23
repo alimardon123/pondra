@@ -155,16 +155,19 @@ impl FileFormat for Json {
 
     fn compression_type(&self) -> Option<FileCompressionType> { self.format.compression_type() }
 
-    async fn infer_schema(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, objects: &[ObjectMeta]) -> Result<SchemaRef> {
-        if !self.whole {
-            return self.format.infer_schema(state, store, objects).await;
-        }
+    /// As DataFusion's format infers them, but only the files' first objects are read: that one reads a bucket's whole file for them.
+    async fn infer_schema(&self, _: &dyn Session, store: &Arc<dyn ObjectStore>, objects: &[ObjectMeta]) -> Result<SchemaRef> {
         let compression = self.format.compression_type().unwrap_or(FileCompressionType::UNCOMPRESSED);
-        let mut schemas = vec![];
+        let (mut schemas, mut left) = (vec![], self.format.options().schema_infer_max_rec.unwrap_or(DEFAULT_SCHEMA_INFER_MAX_RECORD));
         for object in objects {
-            schemas.push(whole_schema(store, object, compression).await?);
+            let (schema, read) = first_objects(store, object, compression, self.whole, left).await?;
+            schemas.push(schema);
+            left -= read;
+            if left == 0 {
+                break;
+            }
         }
-        Ok(Arc::new(Schema::try_merge(schemas)?)) // (merged as DataFusion's format merges a file's)
+        Ok(Arc::new(Schema::try_merge(schemas)?))
     }
 
     async fn infer_stats(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, schema: SchemaRef, object: &ObjectMeta) -> Result<Statistics> { self.format.infer_stats(state, store, schema, object).await }
@@ -422,19 +425,24 @@ impl ObjectStore for Checked {
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> datafusion::object_store::Result<()> { self.inner.copy_opts(from, to, options).await }
 }
 
-/// A file's columns from its first objects, read whole: as many as DataFusion samples of a file (1,000), merged by the caller.
-async fn whole_schema(store: &Arc<dyn ObjectStore>, object: &ObjectMeta, compression: FileCompressionType) -> Result<Schema> {
+/// A file's columns from its first `most` objects, and how many it has of them. `whole`: they aren't one a line (`json_lines::lines`).
+async fn first_objects(store: &Arc<dyn ObjectStore>, object: &ObjectMeta, compression: FileCompressionType, whole: bool, most: usize) -> Result<(Schema, usize)> {
     let bytes = file_bytes(store.clone(), object.location.clone(), object.size).await?;
-    let mut rows = lines(compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?);
-    let (mut head, mut objects) = (vec![], 0);
-    while objects < DEFAULT_SCHEMA_INFER_MAX_RECORD {
-        let Some(piece) = rows.next().await else { break };
-        let piece = piece?;
-        objects += piece.iter().filter(|&&b| b == b'\n').count(); // (a row a line: each object ends with one)
+    let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?;
+    let mut pieces = if whole { lines(bytes) } else { bytes };
+    let (mut head, mut objects, mut blank) = (vec![], 0, true);
+    while objects < most {
+        let Some(piece) = pieces.next().await.transpose()? else { break };
+        for b in &piece {
+            if *b == b'\n' {
+                objects += usize::from(!std::mem::replace(&mut blank, true)); // (a line with nothing on it holds no object)
+            } else {
+                blank &= b.is_ascii_whitespace();
+            }
+        }
         head.extend_from_slice(&piece);
     }
-    let (schema, _) = infer_json_schema(head.as_slice(), Some(DEFAULT_SCHEMA_INFER_MAX_RECORD))?;
-    Ok(schema)
+    Ok(infer_json_schema(head.as_slice(), Some(most))?)
 }
 
 /// A file's bytes from its start: the store's own stream, or a local file's 4 MB at a time.

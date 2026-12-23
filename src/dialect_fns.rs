@@ -390,11 +390,13 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             t[0], t[1], t[2], t[3], t[4], t[5]
         ),
         // (DuckDB's time_bucket(width, ts [, origin or offset]): date_bin from DuckDB's origin, a Monday (2000-01-03) for a
-        // width of days or less, 2000-01-01 for one of months or years; a DATE's bucket a DATE. A third value that is text
-        // is DuckDB's time zone, which date_bin hasn't: the name is left to say it isn't one of Pondra's)
+        // width of days or less, 2000-01-01 for one of months or years; a DATE's bucket a DATE. A width of months or years
+        // cuts a given origin to the first of its month, as DuckDB does, so the buckets fall on the first of a month. A third
+        // value that is text is DuckDB's time zone, which date_bin hasn't: the name is left to say it isn't one of Pondra's)
         ("time_bucket", 2 | 3) => {
             let width = a[0].to_string().to_lowercase();
-            let origin = match ["mon", "year", "quarter", "decade", "centur", "millen"].iter().any(|m| width.contains(m)) {
+            let months = ["mon", "year", "quarter", "decade", "centur", "millen"].iter().any(|m| width.contains(m));
+            let origin = match months {
                 true => "TIMESTAMP '2000-01-01 00:00:00'",
                 false => "TIMESTAMP '2000-01-03 00:00:00'",
             };
@@ -402,6 +404,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 None => origin.to_string(),
                 Some(Expr::Interval(_)) => format!("({origin} + {})", t[2]),
                 Some(o) if texts(o) => return Ok(None),
+                Some(o) if months => format!("date_trunc('month', {})", crate::text::print(*o)),
                 Some(o) => crate::text::print(*o),
             };
             match dated(a[1]) {
@@ -1199,9 +1202,9 @@ mod duck {
             let key = pair[0].data_type().clone();
             if args.exprs.len() == 2 {
                 let raw = crate::duck_aggs::literal_bins(&args, "histogram")?;
-                return Ok(Box::new(Binned::new(&key, &raw)?));
+                return Ok(Box::new(Binned::new(&key, &raw, args.expr_fields[0].clone())?));
             }
-            Ok(Box::new(Counted { key, counts: HashMap::new() }))
+            Ok(Box::new(Counted { key, field: args.expr_fields[0].clone(), counts: HashMap::new() }))
         }
         fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
             if args.input_fields.len() == 2 {
@@ -1229,6 +1232,7 @@ mod duck {
     #[derive(Debug)]
     struct Binned {
         key: DataType,
+        field: FieldRef,
         bins: Vec<ScalarValue>,
         bin_keys: ArrayRef,
         greatest: ScalarValue,
@@ -1238,7 +1242,7 @@ mod duck {
     impl Binned {
         /// The bins over `raw` (the list's values as they are): cast to x's type, a fraction rounded to the nearest whole number
         /// half away from zero where that type is an integer (DuckDB's cast), sorted, without repeats. A NULL bin is 22004.
-        fn new(key: &DataType, raw: &ArrayRef) -> Result<Self> {
+        fn new(key: &DataType, raw: &ArrayRef, field: FieldRef) -> Result<Self> {
             let whole = key.is_integer() && (raw.data_type().is_floating() || raw.data_type().is_decimal());
             let raw = match whole {
                 true => {
@@ -1259,7 +1263,7 @@ mod duck {
                 false => ScalarValue::iter_to_array(sorted.clone())?,
             };
             let counts = vec![0; sorted.len() + 1];
-            Ok(Binned { key: key.clone(), bins: sorted, bin_keys, greatest: greatest(key)?, counts })
+            Ok(Binned { key: key.clone(), field, bins: sorted, bin_keys, greatest: greatest(key)?, counts })
         }
     }
 
@@ -1287,8 +1291,9 @@ mod duck {
 
     impl Accumulator for Binned {
         fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-            let x = &crate::order_keys::zeroed(&values[0]);
-            let cmp = make_comparator(&crate::order_keys::keys(x)?, &crate::order_keys::keys(&self.bin_keys)?, SortOptions::default())?;
+            // (a value and a bin compare by their keys: `1 month` is `30 days`, `-0.0` is `0.0`)
+            let x = &crate::sql_order::order_key(&self.field, &values[0])?;
+            let cmp = make_comparator(x, &crate::sql_order::order_key(&self.field, &self.bin_keys)?, SortOptions::default())?;
             let bins = self.bins.len();
             for i in (0..x.len()).filter(|&i| x.is_valid(i)) {
                 // (the first bin that is at or over the value, found by halves; past them all, the values past the last bin)
@@ -1341,24 +1346,35 @@ mod duck {
     #[derive(Debug)]
     struct Counted {
         key: DataType,
-        counts: HashMap<ScalarValue, u64>,
+        field: FieldRef,
+        /// Each value's count, under its key (`sql_order::order_key`), with the first value seen of the key.
+        counts: HashMap<ScalarValue, (ScalarValue, u64)>,
     }
 
     impl Counted {
-        /// Each value of `values`, `times` of its place more; -0.0 and 0.0 are one, as `=` has them.
+        /// Each value of `values`, `times` of its place more; values that are one by their key (`1 month` and `30 days`, `-0.0`
+        /// and `0.0`) are one.
         fn add(&mut self, values: &ArrayRef, times: impl Fn(usize) -> u64) -> Result<()> {
-            let values = crate::order_keys::zeroed(values);
+            let keys = crate::sql_order::order_key(&self.field, values)?;
+            let same = Arc::ptr_eq(&keys, values); // (a key that is the value is not held twice)
             for i in (0..values.len()).filter(|&i| values.is_valid(i)) {
-                *self.counts.entry(ScalarValue::try_from_array(&values, i)?).or_default() += times(i);
+                let key = ScalarValue::try_from_array(&keys, i)?;
+                let n = times(i);
+                if let Some((_, count)) = self.counts.get_mut(&key) {
+                    *count += n;
+                } else {
+                    let value = if same { key.clone() } else { ScalarValue::try_from_array(values, i)? };
+                    self.counts.insert(key, (value, n));
+                }
             }
             Ok(())
         }
 
-        /// The values in order, and their counts.
+        /// The values in order of their keys, and their counts.
         fn sorted(&self) -> (Vec<ScalarValue>, Vec<u64>) {
-            let mut all: Vec<(&ScalarValue, &u64)> = self.counts.iter().collect();
+            let mut all: Vec<(&ScalarValue, &(ScalarValue, u64))> = self.counts.iter().collect();
             all.sort_by(|a, b| a.0.partial_cmp(b.0).unwrap_or(std::cmp::Ordering::Equal));
-            all.into_iter().map(|(k, n)| (k.clone(), *n)).unzip()
+            all.into_iter().map(|(_, (v, n))| (v.clone(), *n)).unzip()
         }
     }
 
@@ -1391,7 +1407,7 @@ mod duck {
             let map = MapArray::try_new(entries, OffsetBuffer::new(vec![0, n].into()), pairs, None, false)?;
             Ok(ScalarValue::Map(Arc::new(map)))
         }
-        fn size(&self) -> usize { size_of::<Self>() + self.counts.keys().map(|k| k.size() + 8).sum::<usize>() }
+        fn size(&self) -> usize { size_of::<Self>() + self.counts.iter().map(|(k, (v, _))| k.size() + v.size() + 8).sum::<usize>() }
     }
 
     /// Which of the moments DuckDB's `skewness(x)`, `kurtosis(x)` and `kurtosis_pop(x)` answer: the sample's skewness,
@@ -1567,7 +1583,8 @@ mod duck {
         fn default_value(&self, _: &DataType) -> Result<ScalarValue> { Ok(ScalarValue::Float64(Some(0.0))) } // (what a join gives a row with no value)
         fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
             let key = args.expr_fields.first().map_or(DataType::Null, |f| f.data_type().clone());
-            Ok(Box::new(Bits(Counted { key, counts: HashMap::new() })))
+            let field = args.expr_fields.first().cloned().unwrap_or_else(|| Arc::new(Field::new("", DataType::Null, true)));
+            Ok(Box::new(Bits(Counted { key, field, counts: HashMap::new() })))
         }
         fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> { Ok(counted_fields(args.name, args.input_fields[0].data_type())) }
     }

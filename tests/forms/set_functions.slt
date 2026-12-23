@@ -367,3 +367,66 @@ SELECT generate_series FROM (SELECT generate_series(1, 2)) s
 ----
 1
 2
+
+query I
+SELECT generate_series(1, 3) ORDER BY generate_series(1, 3) DESC
+----
+3
+2
+1
+
+query T rowsort
+SELECT concat('a', generate_series(1, 3))
+----
+a1
+a2
+a3
+
+query T rowsort
+SELECT format('a%s', generate_series(1, 3))
+----
+a1
+a2
+a3
+
+statement error 0A000
+SELECT generate_series(1, 2) ORDER BY generate_series(1, 3)
+
+# (Postgres refuses a call in an aggregate, in COALESCE and in CASE: DuckDB's list)
+query I
+SELECT count(generate_series(1, 3))
+----
+1
+
+query T
+SELECT COALESCE(generate_series(1, 3), NULL)
+----
+[1, 2, 3]
+
+query T
+SELECT CASE WHEN true THEN generate_series(1, 3) END
+----
+[1, 2, 3]
+
+query I
+SELECT length(generate_series(1, 3))
+----
+3
+
+query I
+SELECT length(generate_series(9, 11)::text)
+----
+1
+2
+2
+
+query T rowsort
+SELECT json_build_object('a', generate_series(1, 2))::text
+----
+{"a" : 1}
+{"a" : 2}
+
+query I
+SELECT floor(generate_series(1, 3)) ORDER BY 1 DESC LIMIT 1
+----
+3

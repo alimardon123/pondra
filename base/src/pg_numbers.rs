@@ -1122,12 +1122,16 @@ pub fn width_bucket(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
                 bucket(x, low, high, count, |over, width| over.checked_mul(i256::from(count))?.checked_div(width)?.to_i128())?
             }
             false => {
-                let [x, low, high] = [0, 1, 2].map(|c| of[c].as_primitive::<Float64Type>().value(i));
+                let [mut x, mut low, mut high] = [0, 1, 2].map(|c| of[c].as_primitive::<Float64Type>().value(i));
                 if x.is_nan() || low.is_nan() || high.is_nan() {
                     return Err(refused("2201G", "operand, lower bound, and upper bound cannot be NaN"));
                 }
                 if low.is_infinite() || high.is_infinite() {
                     return Err(refused("2201G", "lower and upper bounds must be finite"));
+                }
+                // (a range wider than a DOUBLE holds is halved first, as Postgres does, so that its width is a number)
+                if (high - low).is_infinite() {
+                    (x, low, high) = (x / 2.0, low / 2.0, high / 2.0);
                 }
                 bucket(x, low, high, count, |over, width| Some((f64::from(count) * (over / width)).floor() as i128))?
             }

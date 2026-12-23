@@ -29,7 +29,7 @@ use crate::guard::{Look, Why};
 use crate::needs::{lacking, lacking_on_every, Need};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::Transformed;
 use datafusion::logical_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
 use datafusion::physical_plan::execution_plan::{replace_children_if_necessary, reset_plan_states};
 use datafusion::physical_plan::streaming::StreamingTableExec;
@@ -928,7 +928,7 @@ async fn finished(ctx: &SessionContext, plan: &Arc<dyn ExecutionPlan>, cut: Opti
     let input = Arc::new(StreamingTableExec::try_new(schema, parts, None, [], false, None)?) as Arc<dyn ExecutionPlan>;
     // (an answer with no rows still has its columns, typed as its plan runs them, as one run here has: `engine::kept`)
     let Some(cut) = cut else { return Ok((crate::engine::kept(crate::query::collect(input.clone(), ctx.task_ctx()).await?, &input), input)) };
-    let plan = plan.clone().transform_down(|p| Ok(if Arc::ptr_eq(&p, cut) { Transformed::yes(replace_children_if_necessary(p, vec![input.clone()])?) } else { Transformed::no(p) }))?.data;
+    let plan = crate::optimize::execs_down(plan.clone(), &mut |p| Ok(if Arc::ptr_eq(&p, cut) { Transformed::yes(replace_children_if_necessary(p, vec![input.clone()])?) } else { Transformed::no(p) }))?.data;
     Ok((crate::engine::kept(crate::query::collect(plan.clone(), ctx.task_ctx()).await?, &plan), plan))
 }
 
@@ -2626,7 +2626,7 @@ impl Job {
         let shape = shape(&region);
         let mut reads: HashMap<usize, usize> = HashMap::new(); // (how many places in the plan read each exchange)
         for p in std::iter::once(&plan).chain(subqueries.iter().map(|q| &q.plan)) {
-            p.apply(|n| {
+            crate::optimize::execs_seen(p, &mut |n| {
                 if let Some(k) = exchanges.iter().position(|x| Arc::ptr_eq(&x.plan, n)) {
                     *reads.entry(k).or_default() += 1;
                 }
@@ -2778,7 +2778,7 @@ type Hoisted = (Arc<dyn ExecutionPlan>, SubqueryIndex, ScalarSubqueryResults);
 fn hoist(plan: Arc<dyn ExecutionPlan>) -> Result<(Arc<dyn ExecutionPlan>, Vec<Hoisted>)> {
     use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
     let mut found = vec![];
-    let plan = plan.transform_up(|p| {
+    let plan = crate::optimize::execs_up(plan, &mut |p| {
         let Some(s) = p.downcast_ref::<ScalarSubqueryExec>() else { return Ok(Transformed::no(p)) };
         found.extend(s.subqueries().iter().map(|q| (q.plan.clone(), q.index, s.results().clone())));
         Ok(Transformed::yes(s.input().clone()))
@@ -2797,7 +2797,7 @@ fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn Executio
     use datafusion::common::JoinType::*;
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
     use datafusion::physical_plan::repartition::RepartitionExec;
-    Ok(plan.transform_up(|p| {
+    Ok(crate::optimize::execs_up(plan, &mut |p| {
         let Some(j) = p.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(p)) };
         let fails = || spread(j.left(), &mut vec![]).is_some() && spread(j.right(), &mut vec![]).is_some() && spread(&p, &mut vec![]).is_none();
         if *j.partition_mode() != PartitionMode::CollectLeft || !matches!(j.join_type(), Left | LeftSemi | LeftAnti | LeftMark | Full) || j.null_aware || !fails() {
@@ -2819,7 +2819,7 @@ fn by_key(plan: Arc<dyn ExecutionPlan>, parts: usize) -> Result<Arc<dyn Executio
 /// guard weighs what it sends (`Job::pays`). Only a window that fails as it is, and splits so, changes.
 fn sorted_everywhere(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_plan::{coalesce_partitions::CoalescePartitionsExec, sorts::sort::SortExec, sorts::sort_preserving_merge::SortPreservingMergeExec};
-    Ok(plan.transform_up(|p| {
+    Ok(crate::optimize::execs_up(plan, &mut |p| {
         if !matches!(p.name(), "BoundedWindowAggExec" | "WindowAggExec") || spread(&p, &mut vec![]).is_some() {
             return Ok(Transformed::no(p));
         }
@@ -2911,7 +2911,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
     if p.name() == "ScalarSubqueryExec" {
         // Every node works out the same answer to each subquery, and whatever uses the answer must
         // run in the same step as this — not below a shuffle, where it would run before it exists.
-        let used_below = exchanges[below_input].iter().any(|x| x.plan.exists(|n| Ok(displayable(n.as_ref()).one_line().to_string().contains("scalar_subquery("))).unwrap_or(true));
+        let used_below = exchanges[below_input].iter().any(|x| crate::optimize::any_exec(&x.plan, &mut |n| displayable(n.as_ref()).one_line().to_string().contains("scalar_subquery(")));
         return (kids[1..].iter().all(|k| *k == Whole) && !used_below).then_some(one?).or_else(|| refused(format!("{} over {kids:?}", line.trim())));
     }
     if !kids.is_empty() && kids.iter().all(|k| *k == Whole) {
@@ -3045,7 +3045,7 @@ pub(crate) fn holds(p: &Arc<dyn ExecutionPlan>) -> bool {
         let exchanged = |n: &Arc<dyn ExecutionPlan>| exchanges.iter().any(|x| Arc::ptr_eq(&x.plan, n));
         match exchanged(p) {
             true => false,
-            false => (p.name().contains("Join") && p.exists(|n| Ok(exchanged(n))).unwrap_or(true)) || p.children().into_iter().any(|c| joined(c, exchanges)),
+            false => (p.name().contains("Join") && crate::optimize::any_exec(p, &mut |n| exchanged(n))) || p.children().into_iter().any(|c| joined(c, exchanges)),
         }
     }
     let mut exchanges = vec![];
@@ -3153,7 +3153,7 @@ fn kept(p: &Arc<dyn ExecutionPlan>, sent: &[Exchange]) -> Option<usize> {
 /// theirs may adapt (`skew::adapt`), as its side that stays would leave its rows on the nodes that made them.
 fn relied(region: &Arc<dyn ExecutionPlan>, exchanges: &[Exchange]) -> Vec<usize> {
     let mut out = vec![];
-    let _ = region.apply(|n| {
+    let _ = crate::optimize::execs_seen(region, &mut |n| {
         if hashed(n) && !exchanges.iter().any(|x| Arc::ptr_eq(&x.plan, n)) {
             out.extend(kept(n, exchanges));
         }
@@ -3299,7 +3299,7 @@ pub(crate) fn hashed_big(plan: Arc<dyn ExecutionPlan>, config: &datafusion::comm
     if n < 2 {
         return Ok(plan);
     }
-    plan.transform_down(|p| {
+    crate::optimize::execs_down(plan, &mut |p| {
         let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| *j.partition_mode() == PartitionMode::CollectLeft && !j.null_aware) else { return Ok(Transformed::no(p)) };
         let (Some(build), Some(probe)) = (crate::guard::bytes_out(j.left()), crate::guard::bytes_out(j.right())) else { return Ok(Transformed::no(p)) };
         if build.saturating_mul(2 * n - 1) < probe || !sends_whole(&p) {
@@ -3548,10 +3548,10 @@ async fn whole_keys_offered(ctx: &SessionContext, j: &datafusion::physical_plan:
         let read = |n: &Arc<dyn ExecutionPlan>| matches!(n.name(), "CoalescePartitionsExec" | "CoalesceBatchesExec" | "ProjectionExec" | "FilterExec" | "WholeExec" | "DataSourceExec" | "CooperativeExec" | "EmptyExec" | "UnionExec")
             || n.name() == "RepartitionExec" && !hashed(n);
         let subquery = |n: &Arc<dyn ExecutionPlan>| displayable(n.as_ref()).one_line().to_string().contains("scalar_subquery(");
-        !p.exists(|n| Ok(!read(n) || subquery(n))).unwrap_or(true) && p.exists(|n| Ok(n.name() == "WholeExec")).unwrap_or(false) && !crate::reuse::answers_otherwise(p).unwrap_or(true)
+        !crate::optimize::any_exec(p, &mut |n| !read(n) || subquery(n)) && crate::optimize::any_exec(p, &mut |n| n.name() == "WholeExec") && !crate::reuse::answers_otherwise(p).unwrap_or(true)
     }
     let probe_columns: Option<Vec<usize>> = j.on().iter().map(|(_, r)| r.downcast_ref::<Column>().map(Column::index)).collect();
-    let moves = j.right().exists(|n| Ok(hashed(n))).unwrap_or(false);
+    let moves = crate::optimize::any_exec(j.right(), &mut |n| hashed(n));
     if !crate::join_filters::allowed(j) || !moves || !whole(j.left()) || rows(j.left()).is_none_or(|r| r > MOST) {
         return Ok(None);
     }
@@ -3918,7 +3918,7 @@ async fn received(job: &Arc<Job>, here: &Arc<NodeState>, sh: &Shuffle, top: &Arc
         }
         replaced.push((x.clone(), input));
     }
-    let top = top.clone().transform_down(|p| match replaced.iter().find(|(x, _)| Arc::ptr_eq(x, &p)) {
+    let top = crate::optimize::execs_down(top.clone(), &mut |p| match replaced.iter().find(|(x, _)| Arc::ptr_eq(x, &p)) {
         Some((_, input)) => Ok(Transformed::yes(input.clone())),
         None => Ok(Transformed::no(p)),
     })?.data;

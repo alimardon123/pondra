@@ -5,7 +5,8 @@
 //! columns it reads are passed up through the lower projection. The plan's schema is the same as before.
 //!
 //! The list an Unnest unnests stays below (a volatile call inside it is still drawn once for each input row, as it is in
-//! Postgres), and so does an item a Sort above reads: that one is drawn as it was.
+//! Postgres), and so does an item that a Sort of the same SELECT reads: that one is drawn as it was. A Sort of another SELECT,
+//! one over a subquery's rows, reads the items as the rows give them, and does not hold them.
 
 use crate::optimize::{any_step, expr_up, plans_told, Looks};
 use datafusion::common::config::ConfigOptions;
@@ -33,7 +34,7 @@ impl AnalyzerRule for UnnestRows {
         if !any_step(&plan, &mut |p| self.looks(p, config)) {
             return Ok(plan);
         }
-        let sorted = sorted_names(&plan);
+        let sorted = sorted_unnests(&plan);
         plans_told(plan, &mut |plan| match plan {
             LogicalPlan::Unnest(u) => match apart(&u, &sorted)? {
                 Some(new) => Ok(Transformed::yes(new)),
@@ -45,26 +46,43 @@ impl AnalyzerRule for UnnestRows {
     }
 }
 
-/// The names of the columns the plan's sorts read: an item a sort reads stays where it is.
-fn sorted_names(plan: &LogicalPlan) -> HashSet<String> {
-    let mut names = HashSet::new();
+/// Each Unnest of the plan that a sort reads through, with the names the sort reads: the sort is of the same SELECT as the
+/// Unnest's projection when it reaches the Unnest through the nodes the planner puts between them, and not through a subquery's
+/// alias, which begins a query of its own.
+fn sorted_unnests(plan: &LogicalPlan) -> Vec<(Unnest, HashSet<String>)> {
+    let mut found = vec![];
     any_step(plan, &mut |p| {
         if let LogicalPlan::Sort(s) = p {
-            for sort in &s.expr {
-                names.extend(sort.expr.column_refs().into_iter().map(|c| c.name.clone()));
-            }
+            let names: HashSet<String> = s.expr.iter().flat_map(|sort| sort.expr.column_refs().into_iter().map(|c| c.name.clone())).collect();
+            reached(&s.input, &names, &mut found);
         }
         false
     });
-    names
+    found
+}
+
+/// The Unnests `plan` reaches through projections, limits, filters and sorts, each with `names`.
+fn reached(plan: &LogicalPlan, names: &HashSet<String>, found: &mut Vec<(Unnest, HashSet<String>)>) {
+    match plan {
+        LogicalPlan::Unnest(u) => found.push((u.clone(), names.clone())),
+        LogicalPlan::Projection(_) | LogicalPlan::Limit(_) | LogicalPlan::Filter(_) | LogicalPlan::Sort(_) => {
+            for input in plan.inputs() {
+                reached(input, names, found);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `u` (an Unnest over a projection) with its volatile items worked out above it, or None where none moves. The new plan has
-/// the same schema: a projection over the Unnest gives each of its columns by name, a moved item under its old name.
-fn apart(u: &Unnest, sorted: &HashSet<String>) -> Result<Option<LogicalPlan>> {
+/// the same schema: a projection over the Unnest gives each of its columns by name, a moved item under its old name. `sorted` is
+/// `sorted_unnests`: the names a sort of this Unnest's SELECT reads stay below it.
+fn apart(u: &Unnest, sorted: &[(Unnest, HashSet<String>)]) -> Result<Option<LogicalPlan>> {
     let LogicalPlan::Projection(p) = u.input.as_ref() else { return Ok(None) };
     let unnested = |name: &str| u.exec_columns.iter().any(|c| c.name == name);
-    let moved: Vec<bool> = p.expr.iter().zip(p.schema.fields().iter()).map(|(e, f)| e.is_volatile() && !unnested(f.name()) && !sorted.contains(f.name())).collect();
+    let held: Vec<&str> = sorted.iter().filter(|(s, _)| s == u).flat_map(|(_, names)| names.iter().map(String::as_str)).collect();
+    let moved: Vec<bool> =
+        p.expr.iter().zip(p.schema.fields().iter()).map(|(e, f)| e.is_volatile() && !unnested(f.name()) && !held.contains(&f.name().as_str())).collect();
     if !moved.contains(&true) {
         return Ok(None);
     }
@@ -132,13 +150,14 @@ mod tests {
     use std::sync::Arc;
 
     /// Each statement and the rows it answers, each row's cells joined by `|` (sorted). `t(a)` = 1, 2.
-    const CASES: [(&str, &[&str]); 6] = [
+    const CASES: [(&str, &[&str]); 7] = [
         ("SELECT count(DISTINCT r) FROM (SELECT unnest(ARRAY[1,2,3]) AS u, gen_random_uuid() AS r) s", &["3"]),
         ("SELECT count(DISTINCT r) FROM (SELECT t.a, unnest(ARRAY[1,2,3]) AS u, random() AS r FROM t) s", &["6"]),
         ("SELECT count(*) FROM (SELECT a, unnest(ARRAY[1,2,3]) AS u, random() + a AS r FROM t) s WHERE r >= a", &["6"]),
         ("SELECT count(*) FROM (SELECT a, unnest(ARRAY[1,2,3]) AS u FROM t) s", &["6"]),
         ("SELECT count(*) FROM (SELECT unnest(ARRAY[random(), random()]) AS u FROM t) s", &["4"]),
         ("SELECT u, count(*) FROM (SELECT unnest(ARRAY[1,2]) AS u, random() AS r FROM t ORDER BY r) s GROUP BY u ORDER BY u", &["1|2", "2|2"]),
+        ("WITH x AS (SELECT unnest(ARRAY[1,2,3]) AS u, random() AS id), y AS (SELECT * FROM x ORDER BY id LIMIT 3) SELECT count(DISTINCT id) FROM y", &["3"]),
     ];
 
     /// The rows of one statement as the engine plans it, each row's cells joined by `|`, sorted.

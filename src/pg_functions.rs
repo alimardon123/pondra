@@ -96,10 +96,19 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(format_udf());
     // (width_bucket takes four numbers, or an operand and an array of thresholds: one name, so one function, by its count)
     let two_or_four = Signature::one_of(vec![TypeSignature::Any(2), TypeSignature::Any(4)], Volatility::Immutable);
-    ctx.register_udf(function("width_bucket", two_or_four, |_| DataType::Int32, |a, n| match a.len() {
+    let numbers = Arc::new(function("width_bucket", two_or_four, |_| DataType::Int32, |a, n| match a.len() {
         4 => pondra_base::pg_numbers::width_bucket(a, n),
         _ => pondra_base::pg_numbers::width_bucket_in(a, n),
     }));
+    // (the function that was there, DataFusion's, takes three intervals or durations: ours refuses them)
+    let kernel = match ctx.udf("width_bucket") {
+        Ok(had) => match had.inner().downcast_ref::<WidthBucket>() {
+            Some(ours) => ours.kernel.clone(), // (a session made from one that has ours)
+            None => Some(had.clone()),
+        },
+        Err(_) => None,
+    };
+    ctx.register_udf(WidthBucket::udf(numbers, kernel));
     ctx.register_udf(function("scale", pure(1), |_| DataType::Int32, pondra_base::pg_numbers::scale));
     ctx.register_udf(function("min_scale", pure(1), |_| DataType::Int32, pondra_base::pg_numbers::min_scale));
     ctx.register_udf(function("quote_ident", pure(1), |_| DataType::Utf8, |a, _| each(&a[0], |s| Some(pg_text::quote_ident(s)))));
@@ -136,6 +145,7 @@ pub fn register(ctx: &SessionContext) {
     // (Spark's kernel answers NULL for a part that doesn't fit an interval: Postgres refuses it, and `try_make_interval` keeps the
     // NULL under the name `sparksql::rules` writes it as)
     if let Ok(kernel) = ctx.udf("make_interval") {
+        let kernel = kernel.inner().downcast_ref::<Interval>().map_or(kernel.clone(), |ours| ours.kernel.clone()); // (a session made from one that has ours)
         ctx.register_udf(Interval::udf("make_interval", kernel.clone(), true));
         ctx.register_udf(Interval::udf("pondra_try_make_interval", kernel, false));
     }
@@ -292,6 +302,50 @@ impl ScalarUDFImpl for Interval {
     }
 }
 
+/// `width_bucket`: four numbers, or an operand and thresholds, are ours; three intervals or durations go to `kernel`, the
+/// function that was there, which takes them.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct WidthBucket {
+    numbers: Arc<ScalarUDF>,
+    kernel: Option<Arc<ScalarUDF>>,
+    signature: Signature,
+}
+
+impl WidthBucket {
+    fn udf(numbers: Arc<ScalarUDF>, kernel: Option<Arc<ScalarUDF>>) -> ScalarUDF {
+        let signature = numbers.signature().clone();
+        ScalarUDF::new_from_impl(WidthBucket { numbers, kernel, signature })
+    }
+
+    /// Whether the arguments are the bounds and count that the kernel takes: three intervals or durations, then a count.
+    fn takes_kernel(types: &[DataType]) -> bool {
+        types.len() == 4
+            && types[..3].iter().all(|t| matches!(t, DataType::Interval(IntervalUnit::YearMonth | IntervalUnit::MonthDayNano) | DataType::Duration(TimeUnit::Microsecond)))
+    }
+}
+
+impl ScalarUDFImpl for WidthBucket {
+    fn name(&self) -> &str { "width_bucket" }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        match &self.kernel {
+            Some(kernel) if Self::takes_kernel(types) => kernel.return_type(types),
+            _ => Ok(DataType::Int32),
+        }
+    }
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let types: Vec<DataType> = args.args.iter().map(|a| a.data_type()).collect();
+        match &self.kernel {
+            Some(kernel) if Self::takes_kernel(&types) => {
+                // (the kernel takes the count as a BIGINT)
+                args.args[3] = args.args[3].cast_to(&DataType::Int64, None)?;
+                kernel.invoke_with_args(args)
+            }
+            _ => self.numbers.invoke_with_args(args),
+        }
+    }
+}
+
 /// `parse_ident('crm."Sales"')`: the parts of a qualified name, unquoted.
 fn parse_ident(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
     let list = DataType::new_list(DataType::Utf8, true);
@@ -352,11 +406,15 @@ fn each(a: &ArrayRef, f: impl Fn(&str) -> Option<String>) -> Result<ArrayRef> {
     Ok(texts_out(as_text(a)?.into_iter().map(|v| v.and_then(|s| f(&s)))))
 }
 
-/// A value as Postgres writes it as text: booleans as `t` and `f`, timestamps with a space, not a `T`.
+/// A value as Postgres writes it as text: booleans as `t` and `f`, timestamps with a space, not a `T`, a list as `{1,2}`.
 fn as_text(a: &ArrayRef) -> Result<Vec<Option<String>>> {
     Ok(match a.data_type() {
         DataType::Boolean => a.as_boolean().iter().map(|v| v.map(|b| if b { "t" } else { "f" }.to_string())).collect(),
         DataType::Timestamp(..) => text_arg(a)?.into_iter().map(|v| v.map(|s| s.replacen('T', " ", 1))).collect(),
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => {
+            let text = |i: usize| (!a.is_null(i)).then(|| crate::casts::array_out(&crate::duck_lists::items_of(a, i))).transpose();
+            (0..a.len()).map(text).collect::<Result<_>>()?
+        }
         _ => text_arg(a)?,
     })
 }

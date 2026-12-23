@@ -306,7 +306,7 @@ fn rewrite(s: &mut Statement) -> Result<bool> {
 fn written(s: &mut Statement) -> Result<bool> {
     let mut changed = crate::row_values::rewrite(s)?;
     // (before `array_query`: its `ARRAY(SELECT generate_series(…))` is then a query of rows, which it reads as one)
-    changed |= crate::series_rows::rewrite(s);
+    changed |= crate::series_rows::rewrite(s)?;
     changed |= crate::array_query::rewrite(s, &crate::pg_functions::apart)?;
     Ok(placed(s)? | changed)
 }

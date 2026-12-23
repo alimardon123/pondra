@@ -189,3 +189,100 @@ INSERT INTO t VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET c = 'a', c = 'b'
 
 statement error 42601
 MERGE INTO t USING u AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET c = 'x', c = 'y'
+
+# A subquery's ORDER BY, LIMIT and FETCH read the subquery's own relations, not the statement's next query out
+statement ok
+CREATE TABLE ta (id BIGINT, c BIGINT)
+
+statement ok
+DELETE FROM ta
+
+statement ok
+INSERT INTO ta VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+DELETE FROM ta AS x WHERE id IN (SELECT ta.id FROM ta WHERE ta.c = (SELECT ta.c FROM ta ORDER BY ta.id DESC LIMIT 1))
+
+query II
+SELECT id, c FROM ta ORDER BY id
+----
+1 10
+2 20
+
+statement ok
+DELETE FROM ta
+
+statement ok
+INSERT INTO ta VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+UPDATE ta AS x SET c = (SELECT ta.c FROM ta ORDER BY ta.id DESC LIMIT 1) FROM ta WHERE ta.id = x.id AND ta.id = 1
+
+query II
+SELECT id, c FROM ta ORDER BY id
+----
+1 30
+2 20
+3 30
+
+statement ok
+DELETE FROM ta
+
+statement ok
+INSERT INTO ta VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+DELETE FROM ta AS x WHERE id = (SELECT ta.id FROM ta ORDER BY ta.c LIMIT 1)
+
+query II
+SELECT id, c FROM ta ORDER BY id
+----
+2 20
+3 30
+
+statement ok
+DELETE FROM ta
+
+statement ok
+INSERT INTO ta VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+DELETE FROM ta AS x WHERE id IN (SELECT ta.id FROM ta WHERE ta.id > 1 UNION SELECT ta.id FROM ta WHERE ta.id < x.id ORDER BY id DESC LIMIT 1)
+
+query II
+SELECT id, c FROM ta ORDER BY id
+----
+1 10
+2 20
+
+statement ok
+DELETE FROM ta
+
+statement ok
+INSERT INTO ta VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+DELETE FROM ta AS x WHERE id IN (WITH q AS (SELECT ta.id, ta.c FROM ta ORDER BY ta.c DESC LIMIT 2) SELECT ta.id FROM q AS ta ORDER BY ta.id)
+
+query II
+SELECT id, c FROM ta ORDER BY id
+----
+1 10
+
+statement ok
+DELETE FROM ta
+
+statement ok
+INSERT INTO ta VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+DELETE FROM ta AS x WHERE id = (SELECT ta.id FROM ta WHERE ta.c = (SELECT ta.c FROM ta ORDER BY ta.id DESC LIMIT 1) ORDER BY ta.id LIMIT 1)
+
+query II
+SELECT id, c FROM ta ORDER BY id
+----
+1 10
+2 20
+
+statement error 42P01
+DELETE FROM ta AS x WHERE id IN (SELECT ta.id FROM ta UNION SELECT ta.id FROM ta ORDER BY ta.id)

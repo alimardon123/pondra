@@ -11,7 +11,7 @@ use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, Statistics};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -138,7 +138,7 @@ fn plain(t: &DataType) -> Option<DataType> {
 /// columns of an ordering pass through a projection as they are, so an expression of them keeps its order.
 fn key_columns(plan: &Arc<dyn ExecutionPlan>) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
-    plan.apply(|node| {
+    crate::optimize::execs_seen(plan, &mut |node| {
         let streams = node.downcast_ref::<BoundedWindowAggExec>().map(|w| w.window_expr());
         let windows = streams.or_else(|| node.downcast_ref::<WindowAggExec>().map(|w| w.window_expr()));
         for key in windows.unwrap_or_default().iter().flat_map(|w| w.partition_by()) {
@@ -746,6 +746,7 @@ passing!(HeldValuesInExec, |ctx| ctx.session_config().get_extension::<QueryConte
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::tree_node::TreeNode;
     use anyhow::Result as AnyResult;
     use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, StringViewArray};
     use datafusion::arrow::compute::cast;

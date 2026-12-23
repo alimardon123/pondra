@@ -131,9 +131,9 @@ impl ChangeRules {
     /// The lake format a node needs to plan a view of `plan`, where it aggregates into sketches (`Partial::Sketch`, or one merged
     /// as those are): `format::SKETCHES` for a distinct count's, `format::QUANTILES` for a percentile's. None: it keeps none.
     pub fn sketched(&self, plan: &LogicalPlan) -> Option<u32> {
-        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::common::tree_node::TreeNodeRecursion;
         let mut needs = None;
-        let mut of = |x: &Expr| {
+        let mut of = |x: &Expr| -> datafusion::common::Result<TreeNodeRecursion> {
             if let Expr::AggregateFunction(f) = x {
                 needs = needs.max(match self.aggregate(f.func.name()).map(|a| a.kept) {
                     Some(Partial::Sketch { merge: "hll_combine", .. } | Partial::Merged("hll_combine")) => Some(crate::format::SKETCHES),
@@ -143,10 +143,10 @@ impl ChangeRules {
             }
             Ok(TreeNodeRecursion::Continue)
         };
-        let _ = plan.apply(|p| {
+        let _ = crate::optimize::own_steps_seen(plan, &mut |p| {
             if let LogicalPlan::Aggregate(a) = p {
                 for e in &a.aggr_expr {
-                    e.apply(&mut of)?;
+                    crate::optimize::expr_seen(e, &mut of)?;
                 }
             }
             Ok(TreeNodeRecursion::Continue)
@@ -341,7 +341,7 @@ pub fn across(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> O
     // (each read of `of` once: its scan, or the alias of its plan inlined with no scan of it under it, as a table read
     // through `query::named` is: a column renamed, dropped, moved or read as another type)
     let mut scans = 0;
-    let _ = plan.apply_with_subqueries(|n| {
+    let _ = crate::optimize::steps_seen(plan, &mut |n| {
         scans += (crate::rerun::names(n, of) && !n.inputs().iter().any(|i| reads(i, of))) as usize;
         Ok(TreeNodeRecursion::Continue)
     });
@@ -355,7 +355,7 @@ pub fn across(rules: &ChangeRules, plan: &LogicalPlan, of: &TableReference) -> O
 /// subqueries included (`across`' test)?
 fn reads(n: &LogicalPlan, of: &TableReference) -> bool {
     let mut found = false;
-    let _ = n.apply_with_subqueries(|p| {
+    let _ = crate::optimize::steps_seen(n, &mut |p| {
         found = crate::rerun::names(p, of);
         Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
@@ -516,9 +516,8 @@ pub(crate) fn note(kept: &LogicalPlan, looks_up: &[String]) -> Option<String> {
 
 /// Does a join of `plan` (not an as-of join) read `table` on both sides (`both_sides`)?
 fn read_on_both_sides(plan: &LogicalPlan, table: &str) -> bool {
-    use datafusion::common::tree_node::TreeNode;
     let mut found = false;
-    let _ = plan.apply(|n| {
+    let _ = crate::optimize::own_steps_seen(plan, &mut |n| {
         if let LogicalPlan::Join(j) = n {
             if !crate::asof::marked(j) && both_sides(j, table) {
                 found = true;
@@ -657,7 +656,6 @@ pub fn again(source: &str, by: &str) -> String {
 /// a row view kept by its source's row ids (M18c), whose outer joins never have its source on the side that comes out
 /// NULL (M18d): each of its rows still holds exactly one source row.
 pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
-    use datafusion::common::tree_node::TreeNode;
     let mut top = plan;
     while matches!(top, LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_)) {
         if top.expressions().iter().any(holds_subquery) {
@@ -669,8 +667,8 @@ pub(crate) fn plain_joins(plan: &LogicalPlan, rows_of: Option<&str>) -> bool {
         LogicalPlan::Aggregate(a) => a.input.as_ref(),
         _ => top, // (a row view's: what an aggregate below would be is refused there)
     };
-    let below = input.exists(|p| Ok(!plain_join_node(p, rows_of)));
-    !top.expressions().iter().any(holds_subquery) && matches!(below, Ok(false))
+    let below = crate::optimize::any_own_step(input, &mut |p| !plain_join_node(p, rows_of));
+    !top.expressions().iter().any(holds_subquery) && !below
 }
 
 /// A node a plain join's plan may hold (`plain_joins`; P3's `rerun::stacked` below its first join): a projection, filter,
@@ -695,17 +693,15 @@ pub(crate) fn plain_join_node(p: &LogicalPlan, rows_of: Option<&str>) -> bool {
 
 /// Does `e` hold a subquery (scalar, EXISTS or IN)? Yes when it can't be walked.
 fn holds_subquery(e: &Expr) -> bool {
-    use datafusion::common::tree_node::TreeNode;
-    e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true)
+    crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))
 }
 
 /// The words of the first outer join of `plan` that gives rows without one of `table`'s (`table` on its side that comes
 /// out with NULLs: a LEFT JOIN's right, a RIGHT JOIN's left, either of a FULL JOIN's), None when no join does (F2).
 pub(crate) fn null_side(plan: &LogicalPlan, table: &str) -> Option<&'static str> {
-    use datafusion::common::tree_node::TreeNode;
     let rules = ChangeRules::get();
     let mut words = None;
-    let _ = plan.apply(|n| {
+    let _ = crate::optimize::own_steps_seen(plan, &mut |n| {
         if let LogicalPlan::Join(j) = n {
             if !crate::asof::marked(j) && nulls(j, table) {
                 words = rules.node(&kind(n)).map(|e| e.words);
@@ -738,9 +734,8 @@ fn nulls(j: &datafusion::logical_expr::Join, table: &str) -> bool {
 /// that comes out NULL (`nulls`)? Then the rows the query gains are its query over the appended rows alone, and it loses
 /// none: a GROUP BY view adds their partial rows, as it does its source's (`views::derive`).
 pub(crate) fn appends_alone(plan: &LogicalPlan, table: &str) -> bool {
-    use datafusion::common::tree_node::TreeNode;
-    let split = plan.exists(|n| Ok(matches!(n, LogicalPlan::Join(j) if both_sides(j, table) || nulls(j, table))));
-    plain_joins(plan, None) && matches!(split, Ok(false)) && scans(plan, table)
+    let split = crate::optimize::any_own_step(plan, &mut |n| matches!(n, LogicalPlan::Join(j) if both_sides(j, table) || nulls(j, table)));
+    plain_joins(plan, None) && !split && scans(plan, table)
 }
 
 /// Column `i` of `p`, by its place: DataFusion names and qualifies a join's mark column as it likes.
@@ -754,7 +749,7 @@ fn reading(plan: &LogicalPlan, written: &Arc<dyn TableProvider>, rows: &Arc<dyn 
     use datafusion::common::tree_node::Transformed;
     use datafusion::datasource::{provider_as_source, source_as_provider};
     use datafusion::logical_expr::LogicalPlanBuilder;
-    let swap = |p: LogicalPlan| -> datafusion::common::Result<Transformed<LogicalPlan>> {
+    let mut swap = |p: LogicalPlan| -> datafusion::common::Result<Transformed<LogicalPlan>> {
         if let LogicalPlan::TableScan(s) = &p {
             // (matched by the provider itself: another table's plan may scan a table of the same name)
             let is_written = source_as_provider(&s.source).is_ok_and(|q| std::ptr::addr_eq(Arc::as_ptr(&q), Arc::as_ptr(written)));
@@ -766,8 +761,7 @@ fn reading(plan: &LogicalPlan, written: &Arc<dyn TableProvider>, rows: &Arc<dyn 
         // (a node above a swapped scan may have another nullability: its schema is worked out again)
         Ok(Transformed::yes(p.recompute_schema()?))
     };
-    use datafusion::common::tree_node::TreeNode;
-    Ok(plan.clone().transform_up(swap)?.data)
+    Ok(crate::optimize::own_plans_up(plan.clone(), &mut swap)?.data)
 }
 
 /// The join rule for a write to `table` (`Rule::Join`): `plan`, the view's query with `table` read as its written rows

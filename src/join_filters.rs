@@ -8,7 +8,6 @@ use anyhow::Result;
 use base64::Engine;
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::datatypes::{DataType, Schema};
-use datafusion::common::tree_node::TreeNode;
 use datafusion::common::ScalarValue;
 use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion::logical_expr::{Accumulator, Operator};
@@ -99,7 +98,7 @@ fn widened(filter: Arc<dyn PhysicalExpr>, zero: Arc<dyn PhysicalExpr>) -> Arc<dy
     if literal(&filter, &|_| true) {
         return filter; // (true: the build side isn't in yet. False: it is, and holds no key)
     }
-    match filter.exists(|e| Ok(literal(e, &nan))).unwrap_or(true) {
+    match crate::optimize::any_value(&filter, &mut |e| literal(e, &nan)) {
         true => lit(true),
         false => Arc::new(BinaryExpr::new(filter, Operator::Or, zero)),
     }

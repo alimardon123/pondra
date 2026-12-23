@@ -24,7 +24,7 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::logical_plan::Window;
 use datafusion::logical_expr::{BinaryExpr, ColumnarValue, Expr, ExprFunctionExt, Filter, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 
-use crate::optimize::{any_expr, any_step, expr_seen, exprs_seen};
+use crate::optimize::{any_expr, any_step, expr_seen, exprs_seen, steps_seen};
 use crate::pushed::{name, open, project, subquery, Names};
 use crate::steady::{all, keyed, steady, Columns};
 
@@ -70,8 +70,19 @@ impl Read {
 /// Whether two values of `f`'s type may be one to `=` and not the same.
 pub(crate) fn loose(f: &Field) -> bool { f.data_type().is_floating() || crate::sql_order::split(f) }
 
-/// Whether `s` calls a function that gives another value each time.
-pub(crate) fn volatile(s: &LogicalPlan) -> bool { any_step(s, &mut |p| any_expr(p, &mut |e| e.is_volatile_node())) }
+/// Whether `s` calls a function that gives another value each time. A `Once` (a WITH query named more than once) holds its rows,
+/// the same at each read, so its calls are not looked into, as `steady` does not look into one.
+pub(crate) fn volatile(s: &LogicalPlan) -> bool {
+    let mut any = false;
+    let _ = steps_seen(s, &mut |p| {
+        if crate::named_once::is_once(p) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        any = any_expr(p, &mut |e| e.is_volatile_node());
+        Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    any
+}
 
 /// The columns of the rows outside it that `s`, a subquery, does more with than compare them.
 pub(crate) fn used(s: &LogicalPlan) -> Result<Columns> {

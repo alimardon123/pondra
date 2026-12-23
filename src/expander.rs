@@ -693,12 +693,23 @@ pub(crate) fn scalar_body(body: &str) -> Result<Expr> {
     let q = parse_query(text)?;
     if let ast::SetExpr::Select(s) = &*q.body {
         if let [ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. }] = &s.projection[..] {
-            if q.to_string() == format!("SELECT {}", s.projection[0]) {
-                return Ok(e.clone()); // (nothing but the value)
+            // (nothing but the value, and no total: a total written into the caller would total the caller's rows)
+            if q.to_string() == format!("SELECT {}", s.projection[0]) && !totals(e) {
+                return Ok(e.clone());
             }
         }
     }
     Ok(Expr::Subquery(Box::new(q)))
+}
+
+/// Whether `e` calls an aggregate or a window function, anywhere in it.
+fn totals(e: &Expr) -> bool {
+    let mut found = false;
+    let _ = crate::walk::visit_expressions(e, |x| {
+        found |= matches!(x, Expr::Function(f) if f.over.is_some() || crate::engine::own_aggregate(&crate::text::object(&f.name)));
+        ControlFlow::<()>::Continue(())
+    });
+    found
 }
 
 /// A body's statement without the `;` that may end it.
@@ -1395,5 +1406,24 @@ mod tests {
         let text = pretty_format_batches(&batches)?.to_string();
         assert!(text.contains("a''b"), "{sql}\n{text}");
         Ok(())
+    }
+
+    /// A body that only selects a value is written into its caller as that value; one that totals (an aggregate, a window
+    /// function) or selects from a relation is a subquery, which totals over the function's own rows (`outer_totals.slt`).
+    #[test]
+    fn a_scalar_bodys_total_is_its_own() {
+        for (body, bare) in [
+            ("SELECT x * 2", true),
+            ("x * 2", true),
+            ("SELECT max(x)", false),
+            ("SELECT sum(x) + 1", false),
+            ("SELECT count(*)", false),
+            ("SELECT mode(x)", false),
+            ("SELECT row_number() OVER () + x", false),
+            ("SELECT x FROM t", false),
+        ] {
+            let e = scalar_body(body).unwrap();
+            assert_eq!(!matches!(e, Expr::Subquery(_)), bare, "{body}");
+        }
     }
 }

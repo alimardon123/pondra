@@ -636,13 +636,19 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         let insert = crate::write::on_node_as(app, Stmt::InsertInto(table.to_string(), names, query.clone()), Some(job_of(&load)), owner(), by);
         let out = match crate::log::placed_as(placed, insert).await {
             Ok(out) => out,
-            Err(e) => return Err(match refused_text(&e, &texts) {
-                Some(cell) => {
-                    let place = place_of(lake, &p.url, p.dialect, Some(cell), &by.scope).await;
-                    crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
-                }
-                None => refused_at(lake, &query, &p.url, p.dialect, &decimals, e, &by.scope).await,
-            }),
+            Err(e) => {
+                let dialect = match &p.shaped {
+                    Some(spec) if crate::codes::of(&e).starts_with("22") => shown_dialect(lake, spec, &by.scope).await, // (a value refused)
+                    _ => p.dialect,
+                };
+                return Err(match refused_text(&e, &texts) {
+                    Some(cell) => {
+                        let place = place_of(lake, &p.url, dialect, Some(cell), &by.scope).await;
+                        crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
+                    }
+                    None => refused_at(lake, &query, &p.url, dialect, &decimals, e, &by.scope).await,
+                });
+            }
         };
         if let Some(rows) = out["rows"].as_u64() {
             loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": rows}));
@@ -665,6 +671,7 @@ struct Piece {
     query: String,
     reader: Option<(String, BTreeMap<String, String>)>,
     dialect: Option<Dialect>, // (how the file's CSV reader splits it, when the cell scan can follow it)
+    shaped: Option<crate::ext_names::Spec>, // (a query's own CSV file, read as its shape shows: its dialect is `shown_dialect`'s, asked for only once a value is refused)
 }
 
 /// The source's files, as `(what to show, headerless CSV?, the files)`. A path's reader is its
@@ -723,21 +730,16 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
         };
         let query = crate::routines::expand(lake, &query, scope).await?;
         let version = o.e_tag.clone().unwrap_or_else(|| format!("{}-{}", o.size, o.last_modified.timestamp_millis()));
-        // (a query's own file is read as its shape shows: the dialect of its settled options, not those written)
-        let dialect = match (&query_of, from) {
-            (None, Source::Query(_)) if dialect.is_some() => piece_dialect(lake, &url, &spec, scope).await,
-            _ => dialect,
-        };
-        pieces.push(Piece { url, version, modified: o.last_modified.timestamp_millis().max(0) as u64, query, reader: query_of.clone(), dialect });
+        let shaped = (query_of.is_none() && dialect.is_some()).then(|| crate::ext_names::Spec { urls: vec![url.clone()], ..spec.clone() });
+        pieces.push(Piece { url, version, modified: o.last_modified.timestamp_millis().max(0) as u64, query, reader: query_of.clone(), dialect, shaped });
     }
     Ok((shown, positional, pieces))
 }
 
-/// The dialect of one file of `spec`'s format, read as its options settle from the file's shape (`ext::meta`'s): None when no options
-/// are settled, or they name no dialect.
-async fn piece_dialect(lake: &Lake, url: &str, spec: &crate::ext_names::Spec, scope: &crate::rights::Scope) -> Option<Dialect> {
-    let one = crate::ext_names::Spec { urls: vec![url.to_string()], ..spec.clone() };
-    let m = crate::ext::meta(lake, &crate::ext_names::name(&one), scope).await.ok()??;
+/// The dialect of `spec`'s one file, read as its options settle from the file's shape (`ext::meta`'s): None when no options are settled,
+/// or they name no dialect.
+async fn shown_dialect(lake: &Lake, spec: &crate::ext_names::Spec, scope: &crate::rights::Scope) -> Option<Dialect> {
+    let m = crate::ext::meta(lake, &crate::ext_names::name(spec), scope).await.ok()??;
     dialect_of(&m.ext?.options)
 }
 

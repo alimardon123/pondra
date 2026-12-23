@@ -25,7 +25,7 @@
 //! hold copies too, each node its own share, every node alike (`Reuse`).
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, Statistics};
 use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -67,17 +67,14 @@ impl crate::optimize::PhysicalLooks for Reuse {
         let mut scans = 0;
         crate::optimize::any_exec(plan, &mut |p| {
             scans += usize::from(p.children().is_empty());
-            scans > 1 || p.is::<OnceExec>()
+            scans > 1
         })
     }
 }
 
 impl PhysicalOptimizerRule for Reuse {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        // (a WITH query named more than once, held for its uses: `named_once`)
-        let held = crate::optimize::any_exec(&plan, &mut |p| p.is::<ReuseExec>());
-        let plan = once_held(plan)?;
-        if held {
+        if crate::optimize::any_exec(&plan, &mut |p| p.is::<ReuseExec>()) {
             return Ok(plan);
         }
         // A spread query's slice holds a copy that splits over the nodes, and each node holds its own share of it from the
@@ -133,7 +130,7 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
     // How many times each subplan appears, alike (`Ids`).
     let ids = Ids::new(&plan);
     let mut seen: HashMap<usize, usize> = HashMap::new();
-    plan.apply(|p| {
+    crate::optimize::execs_seen(&plan, &mut |p| {
         *seen.entry(ids.of(p).unwrap_or(usize::MAX)).or_default() += 1;
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -160,7 +157,7 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
     };
     // A copy held where it is used just once (its other uses were inside a wider one, or kept their own) runs as it did.
     let mut uses: HashMap<*const Held, usize> = HashMap::new();
-    plan.apply(|p| {
+    crate::optimize::execs_seen(&plan, &mut |p| {
         if let Some(r) = p.downcast_ref::<ReuseExec>() {
             *uses.entry(Arc::as_ptr(&r.held)).or_default() += 1;
         }
@@ -186,12 +183,12 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
 /// only to each other, as q57's `v1` to its lag and lead, or to whole tables, as q65's `sa` to `store`, lose nothing.
 fn apart(plan: &Arc<dyn ExecutionPlan>, ids: &Ids) -> HashSet<usize> {
     let mut apart = HashSet::new();
-    let _ = plan.apply(|j| {
+    let _ = crate::optimize::execs_seen(plan, &mut |j| {
         if j.name().contains("Join") {
             let mut sides: Vec<HashSet<usize>> = vec![];
             for side in j.children() {
                 let mut all = HashSet::new();
-                let _ = side.apply(|p| {
+                let _ = crate::optimize::execs_seen(side, &mut |p| {
                     all.extend(ids.of(p));
                     Ok(TreeNodeRecursion::Continue)
                 });
@@ -218,7 +215,7 @@ fn apart(plan: &Arc<dyn ExecutionPlan>, ids: &Ids) -> HashSet<usize> {
 fn used_more(p: &Arc<dyn ExecutionPlan>, n: usize, seen: &HashMap<usize, usize>, ids: &Ids, may: &dyn Fn(&Arc<dyn ExecutionPlan>, &Ids) -> bool) -> Result<bool> {
     let mut more = false;
     for part in p.children() {
-        part.apply(|d| {
+        crate::optimize::execs_seen(part, &mut |d| {
             more = ids.of(d).and_then(|k| seen.get(&k)).is_some_and(|&m| m > n) && worth(d)? && may(d, ids) && small_beside(p, d);
             Ok(if more { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
@@ -272,28 +269,62 @@ impl Ids {
     }
 }
 
-/// `plan` with each `OnceExec` of one id made a use of one held copy (`ReuseExec`, `Held::once`), each use keeping its own input,
-/// and the copy's uses counted. An id with one use left is its input alone.
-fn once_held(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    let mut uses: HashMap<u64, usize> = HashMap::new();
-    plan.apply(|p| {
-        if let Some(o) = p.downcast_ref::<OnceExec>() {
-            *uses.entry(o.id()).or_default() += 1;
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    if uses.is_empty() {
-        return Ok(plan);
+/// The name of the rule `Onces`.
+pub(crate) const ONCES: &str = "Onces";
+
+/// Makes the uses of each WITH query named more than once (`named_once::OnceExec`, one id) read one held copy: the last physical
+/// rule, so that nothing after it changes the rows a use holds for the others.
+#[derive(Debug)]
+pub struct Onces;
+
+impl crate::optimize::PhysicalLooks for Onces {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
+        crate::optimize::any_exec(plan, &mut |p| p.is::<OnceExec>())
     }
-    let mut held: HashMap<u64, Arc<Held>> = HashMap::new();
+}
+
+impl PhysicalOptimizerRule for Onces {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut uses = HashMap::new();
+        once_uses(&plan, &mut uses);
+        match uses.is_empty() {
+            true => Ok(plan),
+            false => once_held(plan, &uses, &mut HashMap::new()),
+        }
+    }
+
+    fn name(&self) -> &str {
+        ONCES
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+/// How many uses each id has in `plan`, those inside another `OnceExec` too.
+fn once_uses(plan: &Arc<dyn ExecutionPlan>, uses: &mut HashMap<u64, usize>) {
+    crate::optimize::any_exec(plan, &mut |p| {
+        if let Some(o) = p.downcast_ref::<OnceExec>() {
+            *uses.entry(o.id).or_default() += 1;
+            once_uses(&o.input, uses);
+        }
+        false
+    });
+}
+
+/// `plan` with each `OnceExec` made a use of its id's held copy (`ReuseExec`, `Held::once`), with an input of its own: all are
+/// planned alike, and a scalar subquery's answer is read where the use is. An id with one use left is its input alone.
+fn once_held(plan: Arc<dyn ExecutionPlan>, uses: &HashMap<u64, usize>, held: &mut HashMap<u64, Arc<Held>>) -> Result<Arc<dyn ExecutionPlan>> {
     crate::optimize::execs_up(plan, &mut |p| {
         let Some(o) = p.downcast_ref::<OnceExec>() else { return Ok(Transformed::no(p)) };
-        let n = uses[&o.id()];
+        let input = once_held(o.input.clone(), uses, held)?;
+        let n = uses[&o.id];
         if n < 2 {
-            return Ok(Transformed::yes(o.input().clone()));
+            return Ok(Transformed::yes(input));
         }
-        let once = held.entry(o.id()).or_insert_with(|| Arc::new(Held { once: true, uses: AtomicUsize::new(n), ..Held::default() })).clone();
-        Ok(Transformed::yes(Arc::new(ReuseExec { input: o.input().clone(), held: once }) as Arc<dyn ExecutionPlan>))
+        let held = held.entry(o.id).or_insert_with(|| Arc::new(Held { once: true, uses: AtomicUsize::new(n), ..Held::default() })).clone();
+        Ok(Transformed::yes(Arc::new(ReuseExec { input, held }) as Arc<dyn ExecutionPlan>))
     })
     .data()
 }
@@ -399,20 +430,25 @@ fn tables(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
 /// doesn't show? Postgres runs a view named twice twice, so two uses draw two values; held once, they'd draw one.
 pub(crate) fn answers_otherwise(p: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     use datafusion::logical_expr::Volatility;
-    p.exists(|n| {
+    let mut answers = false;
+    crate::optimize::execs_seen(p, &mut |n| {
         if n.is::<AsyncFuncExec>() {
-            return Ok(true);
+            answers = true;
+            return Ok(TreeNodeRecursion::Stop);
         }
         if n.downcast_ref::<AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|e| e.fun().signature().volatility == Volatility::Volatile)) {
-            return Ok(true);
+            answers = true;
+            return Ok(TreeNodeRecursion::Stop);
         }
         let mut found = false;
         n.apply_expressions(&mut |e| {
             found = datafusion::physical_expr_common::physical_expr::is_volatile(e);
             Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
-        Ok(found)
-    })
+        answers = found;
+        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    })?;
+    Ok(answers)
 }
 
 /// The rows `p` gives, as its statistics say.
@@ -451,9 +487,6 @@ fn keyed(p: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>
 /// `keys_below` finds a grouping (through the same operators), and `build` holds no other use of it; None otherwise.
 fn unheld(plan: &Arc<dyn ExecutionPlan>, build: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(r) = plan.downcast_ref::<ReuseExec>() {
-        if r.held.once {
-            return Ok(None); // (a `Once`'s uses keep their own rows: the rows are one copy's, whatever a join above filters)
-        }
         let own = crate::optimize::any_exec(build, &mut |n| n.downcast_ref::<ReuseExec>().is_some_and(|b| Arc::ptr_eq(&b.held, &r.held)));
         return Ok((!own && grouped(&r.input)).then(|| r.input.clone()));
     }

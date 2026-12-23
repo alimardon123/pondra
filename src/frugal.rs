@@ -124,7 +124,7 @@ fn rewritten(plan: &LogicalPlan, config: &dyn OptimizerConfig) -> Result<Option<
     let Some((keys, calls)) = whole(window) else { return Ok(None) };
     // The input is read twice (`build`), both reads at the one end the session fixed (`session_for`, invariant 265),
     // so under ingest they see the same commit.
-    if any_node(plan, differs_by_reading)? {
+    if any_node(plan, &mut differs_by_reading)? {
         return Ok(None);
     }
     let Ok(new) = build(window, &keys, calls, frugal, config) else { return Ok(None) }; // (a rewrite that can't be made leaves the query as it was: refused as before, never another error)
@@ -169,9 +169,9 @@ fn whole_call(w: &WindowFunction) -> Option<Expr> {
 }
 
 /// Whether some node of the plan meets `bad`: the plan's inputs and the subqueries in its expressions included.
-fn any_node(plan: &LogicalPlan, bad: impl Fn(&LogicalPlan) -> bool) -> Result<bool> {
+fn any_node(plan: &LogicalPlan, bad: &mut dyn FnMut(&LogicalPlan) -> bool) -> Result<bool> {
     let mut found = false;
-    plan.apply_with_subqueries(|n| {
+    crate::optimize::steps_seen(plan, &mut |n| {
         found |= bad(n);
         Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     })?;
@@ -182,12 +182,12 @@ fn any_node(plan: &LogicalPlan, bad: impl Fn(&LogicalPlan) -> bool) -> Result<bo
 /// projections and aliases, nothing that works rows out of others (a join, a GROUP BY, a window, a union) and so would
 /// cost as much again when read twice.
 fn read_alone(plan: &LogicalPlan) -> Result<bool> {
-    let other = |n: &LogicalPlan| match n {
+    let mut other = |n: &LogicalPlan| match n {
         LogicalPlan::TableScan(t) => !read_again_alike(t),
         LogicalPlan::Filter(_) | LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) => false,
         _ => true,
     };
-    Ok(!any_node(plan, other)?)
+    Ok(!any_node(plan, &mut other)?)
 }
 
 /// Whether a scan, read a second time, gives the same rows as cheaply: one of the lake's own tables, which a query reads
@@ -296,7 +296,7 @@ fn rewritten_medians(plan: &LogicalPlan, config: &dyn OptimizerConfig) -> Result
         return Ok(None);
     }
     // The keys and the input are read again for each median (`build_medians`), so they must give the same rows each time.
-    if any_node(plan, differs_by_reading)? {
+    if any_node(plan, &mut differs_by_reading)? {
         return Ok(None);
     }
     let Ok(new) = build_medians(agg, config) else { return Ok(None) }; // (a rewrite that can't be made leaves the query as it was)

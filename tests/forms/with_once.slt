@@ -83,3 +83,24 @@ WITH top AS (SELECT u, h FROM once_o ORDER BY h DESC LIMIT 5) SELECT h, (SELECT 
 6 30
 6 30
 6 30
+
+# a held WITH under a correlated subquery: its draws are the same at each read, so no outer row draws anew (Postgres and DuckDB: 100)
+query I
+WITH q AS (SELECT u, random() AS x FROM once_o) SELECT count(*) FROM once_o WHERE EXISTS (SELECT 1 FROM q WHERE q.u=once_o.u) AND NOT EXISTS (SELECT 1 FROM q WHERE q.u=once_o.u AND x > 2)
+----
+100
+
+query I
+WITH q AS (SELECT u, random() AS x FROM once_o) SELECT count(*) FROM once_o WHERE once_o.u IN (SELECT q.u FROM q WHERE q.u = once_o.u) AND once_o.u IN (SELECT q.u FROM q WHERE q.x < 2 AND q.u = once_o.u)
+----
+100
+
+query I
+WITH q AS (SELECT u, random() AS x FROM once_o) SELECT count(*) FROM once_o WHERE (SELECT max(x) FROM q WHERE q.u = once_o.u) < 2 AND (SELECT min(x) FROM q WHERE q.u = once_o.u) >= 0
+----
+100
+
+query I
+WITH q AS (SELECT u, random() AS x FROM once_o) SELECT count(*) FROM once_o, LATERAL (SELECT q.x FROM q WHERE q.u = once_o.u) AS a, LATERAL (SELECT q.x FROM q WHERE q.u = once_o.u AND q.x < 2) AS b
+----
+100

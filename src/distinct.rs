@@ -5,7 +5,7 @@
 //! `ANY_ORDER`, whose answer doesn't go by the order). A window call with DISTINCT that doesn't heed it is refused, as Postgres
 //! refuses every one.
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::array::{make_array, new_empty_array, Array, ArrayRef, AsArray, ListArray, UInt32Array};
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
@@ -15,36 +15,49 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::scalar::copy_array_data;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result, ScalarValue};
-use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams, Sort};
+use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams, ScalarFunction, Sort, WindowFunction};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
-use datafusion::logical_expr::{Accumulator, Aggregate, AggregateUDF, AggregateUDFImpl, Documentation, Expr, GroupsAccumulator, LogicalPlan, Signature, Volatility, WindowFunctionDefinition};
+use datafusion::logical_expr::{Accumulator, Aggregate, AggregateUDF, AggregateUDFImpl, Documentation, Expr, ExprSchemable, GroupsAccumulator, LogicalPlan, ScalarUDF, Signature, Volatility, WindowFunctionDefinition};
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::physical_expr::PhysicalSortExpr;
 
-use crate::optimize::{exprs_seen, plans_told, wants, Looks};
+use pondra_base::columnar;
+
+use crate::optimize::{expr_up, exprs_seen, named_exprs, plans_told, wants, Looks};
 use crate::quantiles::values_state;
 
 /// The aggregates that heed DISTINCT themselves, or answer the same with it, by name (sorted, for `binary_search`). `count` does with one
 /// argument only (`heeds`).
 const HEED: [&str; 33] = [
-    "any_value", "approx_distinct", "array_agg", "avg", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "collect_set", "count",
+    "any_value", "approx_distinct", "avg", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "collect_set", "count",
     "first_value", "grouping", "hll_accumulate", "hll_combine", "last_value", "max", "median", "min", "percentile_cont", "percentile_disc",
-    "quantile_cont", "reservoir_quantile", "spark_first", "spark_last", "spark_median", "spark_percentile_cont", "spark_percentile_disc",
-    "spark_sum", "string_agg", "sum", "var", "var_pop",
+    "quantile_cont", "quantile_disc", "reservoir_quantile", "spark_first", "spark_last", "spark_median", "spark_percentile_cont",
+    "spark_percentile_disc", "spark_sum", "string_agg", "sum", "var", "var_pop",
 ];
 
 /// The aggregates whose answer doesn't go by the order of their values: with one argument and no ORDER BY, DataFusion's
 /// single-DISTINCT rule takes them (sorted, for `binary_search`).
 const ANY_ORDER: [&str; 11] = ["approx_median", "entropy", "kurtosis", "kurtosis_pop", "mad", "product", "sem", "skewness", "stddev", "stddev_pop", "try_sum"];
 
+/// `pondra_one_spelling(x)`: `x` with each value in the one spelling its equals share (`order_keys::one_spelling`). A window call's
+/// DISTINCT is DataFusion's, which counts the values by their bytes, so its argument is given this first.
+static SPELLING: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+    Arc::new(columnar::function("pondra_one_spelling", Signature::any(1, Volatility::Immutable), |t| t[0].clone(), |columns, _| crate::order_keys::one_spelling(&columns[0])))
+});
+
+/// Whether a window call is a DISTINCT whose first argument is not given its spelling yet.
+fn spellable(w: &WindowFunction) -> bool {
+    w.params.distinct && matches!(w.params.args.first(), Some(e) if !matches!(e, Expr::ScalarFunction(f) if f.func.name() == SPELLING.name()))
+}
+
 /// Whether `name`, called with `args` arguments, heeds DISTINCT itself.
 fn heeds(name: &str, args: usize) -> bool { HEED.binary_search(&name).is_ok() && (name != "count" || args < 2) }
 
 /// Refuses a window call with DISTINCT whose aggregate doesn't heed it (Postgres's 0A000).
 pub(crate) fn no_window(name: &str, args: usize) -> Result<()> {
-    if heeds(name, args) {
+    if heeds(name, args) || name == "array_agg" {
         return Ok(());
     }
     Err(crate::codes::refused("0A000", "DISTINCT is not implemented for window functions"))
@@ -230,7 +243,9 @@ impl Rows {
         for column in &sort {
             sorted.push(take(column.values.as_ref(), &order, None)?);
         }
-        let starts: Vec<u32> = partition(&sorted)?.ranges().iter().map(|r| order.value(r.start)).collect();
+        // (a run of equal keys is kept at its first row, the one that came first: the sort does not keep the order of ties)
+        let order_values = order.values();
+        let starts: Vec<u32> = partition(&sorted)?.ranges().iter().map(|r| order_values[r.clone()].iter().copied().min().unwrap_or(0)).collect();
         let picks = UInt32Array::from(starts);
         let mut held: Vec<Vec<ArrayRef>> = Vec::with_capacity(joined.len());
         for column in &joined {
@@ -346,7 +361,7 @@ impl Looks for Distincts {
     fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
         match e {
             Expr::AggregateFunction(f) => wraps(f),
-            Expr::WindowFunction(_) => refuse_window(e).is_err(),
+            Expr::WindowFunction(w) => refuse_window(e).is_err() || spellable(w),
             _ => false,
         }
     }
@@ -359,7 +374,7 @@ impl Looks for Distincts {
             exprs_seen(&p, &mut |e| refuse_window(e).map(|()| TreeNodeRecursion::Continue))?;
             match p {
                 LogicalPlan::Aggregate(a) => wrap(a),
-                p => Ok(Transformed::no(p)),
+                p => spell(p),
             }
         })
     }
@@ -373,6 +388,22 @@ impl AnalyzerRule for Distincts {
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         Ok(self.analyze_told(plan, config)?.data)
     }
+}
+
+/// `p` with the first argument of each window DISTINCT given its spelling (`SPELLING`), where its type has equals of more than one.
+fn spell(p: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::Window(w) = &p else { return Ok(Transformed::no(p)) };
+    let schema = w.input.schema().clone();
+    named_exprs(p, &mut |e| {
+        expr_up(e, &mut |e| match e {
+            Expr::WindowFunction(mut w) if spellable(&w) && w.params.args[0].to_field(schema.as_ref()).is_ok_and(|(_, f)| crate::outer_rows::loose(&f)) => {
+                let first = w.params.args.remove(0);
+                w.params.args.insert(0, Expr::ScalarFunction(ScalarFunction::new_udf(SPELLING.clone(), vec![first])));
+                Ok(Transformed::yes(Expr::WindowFunction(w)))
+            }
+            e => Ok(Transformed::no(e)),
+        })
+    })
 }
 
 /// `a` with each DISTINCT call that `Apart` wraps wrapped, under the name it had (its ORDER BY may have changed the name).
@@ -613,6 +644,27 @@ mod tests {
         assert!(once.transformed);
         let twice = Distincts.analyze_told(once.data, &config)?;
         assert!(!twice.transformed);
+        Ok(())
+    }
+
+    /// `array_agg(DISTINCT x)` of `1 month`, `30 days` and `1 day` has two items, as in both databases: `1 month` and `30 days` are
+    /// one value, answered by the first seen (`1 month`), and the items go least to greatest (`1 day`, then `1 month`).
+    #[tokio::test]
+    async fn distinct_intervals_that_are_one_by_key_are_one_item() -> anyhow::Result<()> {
+        let rows = "FROM (VALUES (INTERVAL '1 month'), (INTERVAL '30 days'), (INTERVAL '1 day')) t(x)";
+        assert_eq!(cells(&ctx(), &format!("SELECT array_length(array_agg(DISTINCT x)) {rows}")).await?, vec!["2"]);
+        assert_eq!(cells(&ctx(), &format!("SELECT CASE WHEN array_agg(DISTINCT x)[2] = INTERVAL '1 month' THEN 1 ELSE 0 END {rows}")).await?, vec!["1"]);
+        Ok(())
+    }
+
+    /// `count(DISTINCT x) OVER ()` counts the one-spelled values as `count(DISTINCT x)` does: 2 (neither database takes DISTINCT
+    /// in a window, so this is the plain count's answer on every row).
+    #[tokio::test]
+    async fn a_window_distinct_count_counts_values_by_their_key() -> anyhow::Result<()> {
+        let rows = "FROM (VALUES (INTERVAL '1 month'), (INTERVAL '30 days'), (INTERVAL '1 day')) t(x)";
+        assert_eq!(cells(&ctx(), &format!("SELECT count(DISTINCT x) {rows}")).await?, vec!["2"]);
+        assert_eq!(cells(&ctx(), &format!("SELECT count(DISTINCT x) OVER () {rows}")).await?, vec!["2", "2", "2"]);
+        assert_eq!(cells(&ctx(), "SELECT array_length(array_agg(DISTINCT x) OVER ()) FROM (VALUES (1), (1), (2)) t(x)").await?, vec!["2", "2", "2"]);
         Ok(())
     }
 }

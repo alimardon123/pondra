@@ -105,6 +105,33 @@ WITH t AS (SELECT max(v) AS m FROM oa) SELECT (SELECT t.m) FROM t
 ----
 20
 
+# A body that totals is a subquery: it totals over the function's own row, not over the caller's rows
+statement ok
+CREATE FUNCTION peak(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT max(x) $$
+
+statement ok
+CREATE FUNCTION cnt(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) $$
+
+statement ok
+CREATE FUNCTION bumped(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT sum(x) + 1 $$
+
+query IIIII
+SELECT oa.k, oa.v, peak(oa.v), cnt(oa.v), bumped(oa.v) FROM oa ORDER BY 1, 2
+----
+1 10 10 1 11
+1 20 20 1 21
+2 5 5 1 6
+3 NULL NULL 1 NULL
+
+statement ok
+DROP FUNCTION peak
+
+statement ok
+DROP FUNCTION cnt
+
+statement ok
+DROP FUNCTION bumped
+
 statement ok
 DROP TABLE ob
 

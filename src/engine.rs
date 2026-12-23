@@ -86,13 +86,17 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
 /// or a node's tiers (`files()`, `secrets()`, Python, Flight, extensions). A statement that calls only these reads no
 /// lake's rows beyond its tables (`Reads`); a view calling one of them has no `calls` edge to keep (`ddl::calls_of`).
 /// Built once, as `defaults::BASE` is: the one list both read.
-pub(crate) fn own_functions() -> &'static std::collections::HashSet<String> {
-    static OWN: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
-        let state = session(SessionConfig::new(), Arc::new(RuntimeEnv::default())).state();
-        state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys()).map(|n| n.to_lowercase()).collect()
-    });
-    &OWN
-}
+pub(crate) fn own_functions() -> &'static std::collections::HashSet<String> { &OWN[0] }
+
+/// Whether `name` (in lower case) is an aggregate of `own_functions`.
+pub(crate) fn own_aggregate(name: &str) -> bool { OWN[1].contains(name) }
+
+/// `own_functions`, and those of them that are aggregates.
+static OWN: std::sync::LazyLock<[std::collections::HashSet<String>; 2]> = std::sync::LazyLock::new(|| {
+    let state = session(SessionConfig::new(), Arc::new(RuntimeEnv::default())).state();
+    let all = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys());
+    [all.map(|n| n.to_lowercase()).collect(), state.aggregate_functions().keys().map(|n| n.to_lowercase()).collect()]
+});
 
 /// The registry's plan errors (`planned_in`): each entry rewords a plan error in its own part's terms, or answers None for one it
 /// leaves alone. The first that rewords one wins; a build with none keeps DataFusion's error as it is.
@@ -579,14 +583,11 @@ struct Substrings;
 
 impl ExprPlanner for Substrings {
     // (Postgres reads `substring(x FROM p)` with a text p as a regular expression: its first group's match, else the whole
-    // match, NULL where none; DuckDB reads an integer text as a position)
+    // match, NULL where none, whatever p looks like: `substring('foo2bar' FROM '2')` is '2'. DuckDB reads a text p that is
+    // a whole number as a position, so this is not DuckDB's answer. `substr` is a function of its own and keeps its position)
     fn plan_substring(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
-        use datafusion::logical_expr::lit;
         if let [x, pattern] = args.as_slice() {
-            if let Some(p) = crate::pg_regex::text_of(pattern) {
-                if let Ok(n) = p.trim().parse::<i64>() {
-                    return Ok(PlannerResult::Planned(substr().call(vec![x.clone(), lit(n)])));
-                }
+            if crate::pg_regex::text_of(pattern).is_some() {
                 return Ok(PlannerResult::Planned(crate::pg_regex::substring().call(vec![x.clone(), pattern.clone()])));
             }
         }
@@ -921,7 +922,12 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         Err(refused) if crate::quoted_numbers::wanted(sql) => {
             let mut stmt = whole(read().0)??;
             match crate::quoted_numbers::written(&mut stmt) {
-                true => Box::pin(state.statement_to_plan(stmt)).await.map_err(|_| refused), // (the first refusal is the one given)
+                true => {
+                    // (a rewrite that gives two columns one name, `abs('2'), abs(2)` written `abs(2), abs(2)`, names them apart as
+                    // the alike case above does)
+                    crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()?;
+                    Box::pin(state.statement_to_plan(stmt)).await.map_err(|_| refused) // (the first refusal is the one given)
+                }
                 false => Err(refused),
             }
         }

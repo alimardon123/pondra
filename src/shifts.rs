@@ -13,7 +13,7 @@ use crate::leaves::is_text;
 use crate::optimize::any_in;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchema, Result};
+use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Case, NullTreatment, WindowFunction, WindowFunctionParams};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawWindowExpr};
 use datafusion::logical_expr::{lit, Expr, ExprSchemable, Volatility};
@@ -122,11 +122,36 @@ fn fitted_type(w: &WindowFunction, schema: &DFSchema) -> Option<DataType> {
     }
     let x = w.params.args[0].get_type(schema).ok()?;
     let d = w.params.args[2].get_type(schema).ok()?;
-    if d.is_null() || d.is_integer() || is_text(&d) || is_text(&x) {
+    if d.is_null() || is_text(&d) || is_text(&x) {
         return None;
     }
-    let to = crate::united::united(&[x.clone(), d])?;
+    if d.is_integer() {
+        // (a whole number that fits the column's type is DataFusion's to cast; one that doesn't takes the narrowest of
+        // INTEGER and BIGINT it fits, as Postgres's literal does, united with the column)
+        let Expr::Literal(v, _) = &w.params.args[2] else { return None };
+        if fits(v, &x) || !x.is_integer() {
+            return None;
+        }
+        let whole = if fits(v, &DataType::Int32) { DataType::Int32 } else { DataType::Int64 };
+        let to = crate::united::united(&[x.clone(), whole])?;
+        return (to != x).then_some(to);
+    }
+    let to = wide_decimal(&x, &d).or_else(|| crate::united::united(&[x.clone(), d]))?;
     (to != x).then_some(to)
+}
+
+/// Whether the constant `v` is held by a value of type `t`: its cast is not NULL where `v` is not.
+fn fits(v: &ScalarValue, t: &DataType) -> bool {
+    matches!(v.cast_to(t), Ok(c) if c.is_null() == v.is_null())
+}
+
+/// The DECIMAL that holds a column's DECIMAL and a default's DECIMAL where the digits before the point and the scale together
+/// are more than 38: 76 digits, past which DataFusion's union would cut the column's values. None where 38 digits do.
+fn wide_decimal(x: &DataType, d: &DataType) -> Option<DataType> {
+    let (DataType::Decimal128(px, sx), DataType::Decimal128(pd, sd)) = (x, d) else { return None };
+    let scale = (*sx).max(*sd);
+    let whole = (i16::from(*px) - i16::from(*sx)).max(i16::from(*pd) - i16::from(*sd));
+    (whole + i16::from(scale) > 38).then_some(DataType::Decimal256(76, scale))
 }
 
 /// A constant default cast to `to`. A literal is cast as a value, so the window reads a literal, which DataFusion's lead and

@@ -180,7 +180,7 @@ impl AggregateUDFImpl for ApproxTopK {
         };
         let ty = args.expr_fields[0].data_type().clone();
         let cap = k.saturating_mul(4).max(64);
-        Ok(Box::new(TopK::new(k, cap, ty, args.return_field.data_type().clone())))
+        Ok(Box::new(TopK::new(k, cap, args.expr_fields[0].clone(), ty, args.return_field.data_type().clone())))
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let ty = args.input_fields[0].data_type().clone();
@@ -202,7 +202,8 @@ struct Counter {
 /// `approx_top_k`'s accumulator: a space-saving table of at most `cap` values, `k`, `seen` (the non-NULL values so far: the row
 /// number each entry's `last` takes), `next_id` (the next entry's id), `order` (the same entries keyed by (count, last, id), so the
 /// smallest is the first key), x's type `ty`, and the answer's type `out` for an empty input. Each value is held once, shared by
-/// the table and `order` (12-09 audit L8).
+/// the table and `order` (12-09 audit L8). The table counts a value by its key (`sql_order::order_key` of `field`: `1 month` and
+/// `30 days` are one value), and `names` holds the first value seen of a key that is not its own value.
 #[derive(Debug)]
 struct TopK {
     k: usize,
@@ -211,21 +212,35 @@ struct TopK {
     next_id: u64,
     table: HashMap<Arc<ScalarValue>, Counter>,
     order: BTreeMap<(u64, u64, u64), Arc<ScalarValue>>,
+    names: HashMap<Arc<ScalarValue>, Arc<ScalarValue>>,
+    field: FieldRef,
     ty: DataType,
     out: DataType,
 }
 
+/// Where a new entry's value is: the row `i` of the array `values`, or the key itself when the key is the value.
+type Source<'a> = Option<(&'a ArrayRef, usize)>;
+
 impl TopK {
-    fn new(k: usize, cap: usize, ty: DataType, out: DataType) -> Self {
-        TopK { k, cap, seen: 0, next_id: 0, table: HashMap::new(), order: BTreeMap::new(), ty, out }
+    fn new(k: usize, cap: usize, field: FieldRef, ty: DataType, out: DataType) -> Self {
+        TopK { k, cap, seen: 0, next_id: 0, table: HashMap::new(), order: BTreeMap::new(), names: HashMap::new(), field, ty, out }
     }
 
-    /// Puts `v` in the table with these numbers, and in `order`.
-    fn insert(&mut self, v: ScalarValue, count: u64, error: u64, last: u64) {
+    /// The value an entry's key answers for: the first one seen of the key.
+    fn value_of<'a>(names: &'a HashMap<Arc<ScalarValue>, Arc<ScalarValue>>, key: &'a Arc<ScalarValue>) -> &'a ScalarValue {
+        names.get(key).map_or(&**key, |v| &**v)
+    }
+
+    /// Puts `key` in the table with these numbers, and in `order`; its value is `from`'s row when the key is not the value.
+    fn insert(&mut self, key: ScalarValue, from: Source<'_>, count: u64, error: u64, last: u64) -> Result<()> {
         self.next_id += 1;
-        let (c, v) = (Counter { count, error, last, id: self.next_id }, Arc::new(v));
-        self.order.insert((c.count, c.last, c.id), v.clone());
-        self.table.insert(v, c);
+        let (c, key) = (Counter { count, error, last, id: self.next_id }, Arc::new(key));
+        if let Some((values, i)) = from {
+            self.names.insert(key.clone(), Arc::new(ScalarValue::try_from_array(values, i)?));
+        }
+        self.order.insert((c.count, c.last, c.id), key.clone());
+        self.table.insert(key, c);
+        Ok(())
     }
 
     /// Adds `count` and `error` to `v`'s entry where the table has it, its last appearance now `last`: its numbers changed
@@ -240,18 +255,20 @@ impl TopK {
 
     /// Counts one more `v`: a value not in a full table takes the place of the smallest count (the oldest on a tie), and
     /// inherits that count as its error.
-    fn offer(&mut self, v: ScalarValue) {
+    fn offer(&mut self, key: ScalarValue, from: Source<'_>) -> Result<()> {
         self.seen += 1;
         let last = self.seen;
-        if self.add(&v, 1, 0, last) {
-            return;
+        if self.add(&key, 1, 0, last) {
+            return Ok(());
         }
         if self.table.len() < self.cap {
-            self.insert(v, 1, 0, last);
+            self.insert(key, from, 1, 0, last)?;
         } else if let Some(((count, _, _), evicted)) = self.order.pop_first() {
             self.table.remove(&*evicted);
-            self.insert(v, count + 1, count, last);
+            self.names.remove(&*evicted);
+            self.insert(key, from, count + 1, count, last)?;
         }
+        Ok(())
     }
 
     /// Keeps the `cap` entries with the largest counts (the earliest last appearance first on a tie), once the table is past cap.
@@ -267,14 +284,19 @@ impl TopK {
             self.order.insert((c.count, c.last, c.id), v.clone());
             self.table.insert(v, c);
         }
+        let table = &self.table;
+        self.names.retain(|k, _| table.contains_key(k));
     }
 }
 
 impl Accumulator for TopK {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let x = &crate::order_keys::zeroed(&values[0]); // (-0.0 and 0.0 are one value, as `=` has them)
+        // (a key that is the value takes no second array: the values are their keys then)
+        let x = &crate::sql_order::order_key(&self.field, &values[0])?;
+        let same = Arc::ptr_eq(x, &values[0]);
         for i in (0..x.len()).filter(|&i| x.is_valid(i)) {
-            self.offer(ScalarValue::try_from_array(x, i)?);
+            let from = if same { None } else { Some((&values[0], i)) };
+            self.offer(ScalarValue::try_from_array(x, i)?, from)?;
         }
         Ok(())
     }
@@ -283,12 +305,15 @@ impl Accumulator for TopK {
         for row in (0..values.len()).filter(|&r| values.is_valid(r)) {
             let (vs, cs, es) = (values.value(row), counts.value(row), errors.value(row));
             let (cs, es) = (cs.as_primitive::<UInt64Type>(), es.as_primitive::<UInt64Type>());
+            let keys = crate::sql_order::order_key(&self.field, &vs)?;
+            let same = Arc::ptr_eq(&keys, &vs);
             for i in 0..vs.len() {
                 self.seen += 1;
                 let (count, error, last) = (cs.value(i), es.value(i), self.seen);
-                let v = ScalarValue::try_from_array(&vs, i)?;
-                if !self.add(&v, count, error, last) {
-                    self.insert(v, count, error, last);
+                let key = ScalarValue::try_from_array(&keys, i)?;
+                if !self.add(&key, count, error, last) {
+                    let from = if same { None } else { Some((&vs, i)) };
+                    self.insert(key, from, count, error, last)?;
                 }
             }
             self.trim();
@@ -296,7 +321,7 @@ impl Accumulator for TopK {
         Ok(())
     }
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let mut entries: Vec<(&ScalarValue, Counter)> = self.table.iter().map(|(v, c)| (&**v, *c)).collect();
+        let mut entries: Vec<(&ScalarValue, Counter)> = self.table.iter().map(|(k, c)| (Self::value_of(&self.names, k), *c)).collect();
         entries.sort_by_key(|(_, c)| c.last);
         let values: Vec<ScalarValue> = entries.iter().map(|(v, _)| (*v).clone()).collect();
         let counts: Vec<ScalarValue> = entries.iter().map(|(_, c)| ScalarValue::UInt64(Some(c.count))).collect();
@@ -312,7 +337,7 @@ impl Accumulator for TopK {
             return ScalarValue::try_from(&self.out);
         }
         // The most frequent first; ties by the last appearance, the earliest first.
-        let mut ranked: Vec<(&ScalarValue, Counter)> = self.table.iter().map(|(v, c)| (&**v, *c)).collect();
+        let mut ranked: Vec<(&ScalarValue, Counter)> = self.table.iter().map(|(k, c)| (Self::value_of(&self.names, k), *c)).collect();
         ranked.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.1.last.cmp(&b.1.last)));
         let top: Vec<ScalarValue> = ranked.into_iter().take(self.k).map(|(v, _)| v.clone()).collect();
         Ok(ScalarValue::List(ScalarValue::new_list_nullable(&top, &self.ty)))
@@ -320,7 +345,8 @@ impl Accumulator for TopK {
     fn size(&self) -> usize {
         // The two maps' allocations, and each value once, in its shared allocation (its size and the Arc's two counts).
         let held: usize = self.table.keys().map(|v| v.size() + 2 * size_of::<usize>()).sum();
-        size_of::<Self>() + self.table.capacity() * size_of::<(Arc<ScalarValue>, Counter)>() + self.order.len() * size_of::<((u64, u64, u64), Arc<ScalarValue>)>() + held
+        let named: usize = self.names.values().map(|v| v.size() + 2 * size_of::<usize>()).sum();
+        size_of::<Self>() + self.table.capacity() * size_of::<(Arc<ScalarValue>, Counter)>() + self.order.len() * size_of::<((u64, u64, u64), Arc<ScalarValue>)>() + held + named
     }
 }
 
@@ -382,16 +408,19 @@ impl AggregateUDFImpl for HistogramExact {
     }
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let key = args.expr_fields[0].data_type().clone();
-        let column = crate::order_keys::zeroed(&cast(&literal_bins(&args, "histogram_exact")?, &key)?); // (a bin of -0.0 is 0.0's, as `=` has them)
+        let field = args.expr_fields[0].clone();
+        let column = cast(&literal_bins(&args, "histogram_exact")?, &key)?;
         if column.null_count() > 0 {
             return Err(refuse("22004", "histogram_exact's bin cannot be NULL"));
         }
         let bins: Vec<ScalarValue> = (0..column.len()).map(|i| ScalarValue::try_from_array(&column, i)).collect::<Result<_>>()?;
-        let index: HashMap<ScalarValue, usize> = bins.iter().cloned().zip(0..).collect();
+        // (bins are one by their keys: `1 month` and `30 days` are one bin, and -0.0 is 0.0)
+        let keys = crate::sql_order::order_key(&field, &column)?;
+        let index: HashMap<ScalarValue, usize> = (0..keys.len()).map(|i| ScalarValue::try_from_array(&keys, i).map(|k| (k, i))).collect::<Result<_>>()?;
         if index.len() != bins.len() {
             return Err(refuse("22023", "histogram_exact's bins must be distinct"));
         }
-        Ok(Box::new(Bins { counts: vec![0; bins.len() + 1], other: largest(&key)?, index, bins, key }))
+        Ok(Box::new(Bins { counts: vec![0; bins.len() + 1], other: largest(&key)?, index, bins, key, field }))
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         Ok(vec![Arc::new(Field::new(format!("{}[counts]", args.name), DataType::List(Arc::new(Field::new_list_field(DataType::UInt64, true))), true))])
@@ -402,6 +431,8 @@ impl AggregateUDFImpl for HistogramExact {
 #[derive(Debug)]
 struct Bins {
     key: DataType,
+    /// The bins' column, whose values are counted by their keys (`sql_order::order_key` of `field`).
+    field: FieldRef,
     bins: Vec<ScalarValue>,
     index: HashMap<ScalarValue, usize>,
     other: ScalarValue,
@@ -410,7 +441,7 @@ struct Bins {
 
 impl Accumulator for Bins {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let x = &crate::order_keys::zeroed(&values[0]);
+        let x = &crate::sql_order::order_key(&self.field, &values[0])?;
         for i in (0..x.len()).filter(|&i| x.is_valid(i)) {
             let slot = self.index.get(&ScalarValue::try_from_array(x, i)?).copied().unwrap_or(self.bins.len());
             self.counts[slot] += 1;
@@ -662,6 +693,11 @@ mod tests {
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::Int64Type;
 
+    /// The field of an Int64 column, which the top-k and bins tests give their accumulators.
+    fn int_field() -> FieldRef {
+        Arc::new(Field::new("x", DataType::Int64, true))
+    }
+
     /// The values of `sql`'s first column, one per row, as DataFusion gives them.
     async fn answers(sql: &str) -> Vec<ScalarValue> {
         let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
@@ -762,7 +798,7 @@ mod tests {
     #[test]
     fn approx_top_k_eviction_matches_the_old_scan() {
         let col: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6, 1, 5, 4, 7]));
-        let mut top = TopK::new(2, 4, DataType::Int64, DataType::Int64);
+        let mut top = TopK::new(2, 4, int_field(), DataType::Int64, DataType::Int64);
         top.update_batch(&[col]).unwrap();
         assert_eq!(top.table.len(), 4);
         assert_eq!(top.order.len(), 4);
@@ -805,7 +841,7 @@ mod tests {
         let mut quantile = Approx { sketch: Quantiles::new(), ps: vec![0.5], list: false, ty: DataType::Int64, out: DataType::Int64 };
         quantile.update_batch(std::slice::from_ref(&xs)).unwrap();
         assert!(quantile.size() < 64 * 1024, "approx_quantile is {} bytes", quantile.size());
-        let mut top = TopK::new(3, 64, DataType::Int64, DataType::Int64);
+        let mut top = TopK::new(3, 64, int_field(), DataType::Int64, DataType::Int64);
         top.update_batch(std::slice::from_ref(&xs)).unwrap();
         assert!(top.size() < 64 * 1024, "approx_top_k is {} bytes", top.size());
     }
@@ -814,7 +850,7 @@ mod tests {
     #[test]
     fn approx_top_k_merged_halves_answer_as_one_pass() {
         let col = |xs: &[i64]| -> ArrayRef { Arc::new(Int64Array::from(xs.to_vec())) };
-        let fresh = || TopK::new(3, 64, DataType::Int64, DataType::Int64);
+        let fresh = || TopK::new(3, 64, int_field(), DataType::Int64, DataType::Int64);
         let (mut a, mut b, mut all) = (fresh(), fresh(), fresh());
         a.update_batch(&[col(&[1, 2, 3, 1])]).unwrap();
         b.update_batch(&[col(&[1, 2, 1, 3, 2])]).unwrap();

@@ -174,3 +174,29 @@ query I
 SELECT count(t.*) FROM (VALUES (1, 'a')) t(x, y)
 ----
 1
+
+query I
+WITH x AS (SELECT count(a.*) AS n FROM a) SELECT * FROM x
+----
+3
+
+query I
+WITH x AS (SELECT a FROM a) SELECT count(*) FROM x
+----
+3
+
+query I
+SELECT count(x.*) FROM a, LATERAL (SELECT a.k + 1 AS q) x
+----
+3
+
+statement error 42703
+SELECT (SELECT count(b)) FROM b
+
+statement error 42703
+SELECT (SELECT count(b) FROM a LIMIT 1) FROM b
+
+query I
+WITH x AS (SELECT unnest(ARRAY[1,2,3]) AS u, random() AS id), y AS (SELECT * FROM x ORDER BY id LIMIT 3) SELECT count(DISTINCT id) FROM y
+----
+3

@@ -146,6 +146,18 @@ SELECT concat(1, true, false), concat_ws('-', 1, true), concat_ws('-', CAST(NULL
 ----
 1tf 1-t 1
 
+# a list among them is written as Postgres writes one, a boolean in it too; a NULL list is left out
+query TTTT
+SELECT concat_ws(',', ARRAY[1, 2], ARRAY['a', 'b c'], true), concat_ws('-', CAST(NULL AS INT[]), 'z', CAST(ARRAY[] AS INT[])), format('%s!', ARRAY[1.5, 2.5]), format('%s', ARRAY[true, NULL])
+----
+{1,2},{a,"b c"},t z-{} {1.5,2.5}! {t,NULL}
+
+# array_to_string writes a boolean as Postgres does
+query TTT
+SELECT array_to_string(ARRAY[true, false], ','), array_to_string(ARRAY[true, NULL], ',', 'x'), array_to_string(ARRAY[1, 2], ';')
+----
+t,f t,x 1;2
+
 # A cast to T[] keeps the depth of the list it casts, as Postgres's T[] takes any number of dimensions: each item is cast, the shape stays
 query T
 SELECT ARRAY[['a','bc'],['d','e']]::text[]

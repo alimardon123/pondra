@@ -1321,11 +1321,11 @@ pub(crate) fn named(fields: &[FieldRef]) -> Vec<(String, String)> { fields.iter(
 /// `spec` with what its files show (`file_shape::settled`: a CSV's delimiter, comment mark and header line, when not given):
 /// the one the rows are read with.
 pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec<FieldRef>>, hive_types: &[FieldRef], types: Option<&[(String, DataType)]>, places: &(dyn Fn(&str) -> Vec<Path> + Sync), none: impl Fn(&str) -> Option<anyhow::Error>) -> Result<(Vec<(String, String)>, Vec<DataFile>, Spec)> {
-    let found = listed(state, spec, places, &none).await?; // (declared: none yet is an empty table)
+    let mut found = listed(state, spec, places, &none).await?; // (declared: none yet is an empty table)
     if found.is_empty() {
         return Ok(([named(declared.as_deref().unwrap_or_default()), named(hive_types)].concat(), vec![], spec.clone()));
     }
-    let settled = crate::file_shape::settled(state, spec, &found).await?;
+    let settled = crate::file_shape::settled(state, spec, &mut found).await?;
     let spec = &settled;
     // (several CSV files with headers: each file's columns are where its own header puts them)
     let named_columns = declared.is_none() && found.len() > 1 && spec.format == "csv" && spec.options.get("header").is_none_or(|h| h != "false");

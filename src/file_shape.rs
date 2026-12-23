@@ -1,7 +1,8 @@
 //! What a file shows of how it is written, for the options a statement doesn't give: a CSV's delimiter, comment mark and header line, and
 //! whether a JSON file holds one object a line, a list of them or objects over several lines, all as DuckDB finds them. A file's first
 //! bytes are looked at once, and what they show is written into the spec's options: everything after that (`file_format`, the header names,
-//! a cluster's slices) reads explicit options, and nothing finds them again.
+//! a cluster's slices) reads explicit options, and nothing finds them again. The bytes themselves go on to what infers the file's columns
+//! (`Begun`), so a look costs a file no request of its own.
 
 use crate::ext_names::{compression, file_format, Found, Spec, CSV_OPTIONS};
 use anyhow::Result;
@@ -14,63 +15,118 @@ use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileM
 use datafusion::error::Result as DfResult;
 use datafusion::execution::SessionState;
 use datafusion::object_store::path::Path;
-use datafusion::object_store::ObjectStoreExt;
+use datafusion::object_store::{CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult};
 use futures::stream::BoxStream;
 use futures::{stream, StreamExt, TryStreamExt};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The delimiters DuckDB looks for, in the order a tie goes by.
 const DELIMS: [u8; 4] = [b',', b'|', b';', b'\t'];
-/// What is read of a CSV file to find its shape: 64 KB, or up to a MB while no line's end has its quotes even.
+/// What is read of a CSV file to find its shape: 64 KB and the lines its columns are inferred from, or a MB (also while no line's end has
+/// its quotes even).
 const SAMPLE: usize = 64 * 1024;
 const LIMIT: usize = 1024 * 1024;
-/// The records a trial reads at most.
+/// The records a trial reads at most, as many as a file's columns are inferred from.
 const RECORDS: usize = 1000;
 /// What is read of a JSON file to see its form (its first line, nearly always), and of how many files: those its columns are inferred from.
+/// The first one, whose lines may be all that are inferred from, is read as a CSV is.
 const HEAD: usize = 4096;
 const FILES: usize = 16;
 
 /// `spec` with what `found`'s files show, for the options it doesn't give: a CSV's delimiter, comment mark and header line from the first
 /// file with bytes, a JSON's form from each of the first ones (`json_lines::Rows` tells each file's form itself, so one that isn't an
-/// object a line is enough). Any other format's is `spec` as it is.
-pub async fn settled(state: &SessionState, spec: &Spec, found: &[Found]) -> Result<Spec> {
+/// object a line is enough). Any other format's is `spec` as it is. What was read of them is the start of their next read, through the
+/// store `found` has them in after this.
+pub async fn settled(state: &SessionState, spec: &Spec, found: &mut [Found]) -> Result<Spec> {
     let mut out = spec.clone();
-    let mut files = found.iter().filter(|f| f.object.size > 0);
-    match spec.format.as_str() {
+    let files: Vec<&Found> = found.iter().filter(|f| f.object.size > 0).collect();
+    let looks = match spec.format.as_str() {
         // (a statement that gives `newlines_in_values` says it, and needs no look; one that gives the delimiter and header still
         // looks, for a quoted value over lines)
-        "csv" if !spec.options.contains_key("newlines_in_values") => {
-            if let Some(file) = files.next() {
-                out.options.extend(shape(state, spec, file).await?);
-            }
-        }
-        "json" if spec.options.get("format").is_none_or(|f| f == "auto") => {
-            let each = files.take(FILES).map(|f| shape(state, spec, f)).collect::<Vec<_>>();
-            let each: Vec<Vec<(String, String)>> = stream::iter(each).buffered(FILES).try_collect().await?;
-            out.options.extend(each.into_iter().flatten().take(1));
-        }
-        _ => {}
+        "csv" if !spec.options.contains_key("newlines_in_values") => 1,
+        "json" if spec.options.get("format").is_none_or(|f| f == "auto") => FILES,
+        _ => return Ok(out),
+    };
+    let each = files.iter().take(looks).enumerate().map(|(k, f)| shape(state, spec, f, k == 0)).collect::<Vec<_>>();
+    let each: Vec<(Vec<(String, String)>, Option<Vec<Bytes>>)> = stream::iter(each).buffered(FILES).try_collect().await?;
+    let mut starts = HashMap::new();
+    for (f, (_, read)) in files.iter().zip(&each) {
+        starts.extend(read.clone().map(|read| (f.object.location.clone(), (f.object.clone(), read))));
+    }
+    let shown = each.into_iter().map(|(shown, _)| shown).find(|s| !s.is_empty());
+    out.options.extend(shown.into_iter().flatten());
+    if let Some(inner) = found.first().map(|f| f.store.clone()).filter(|_| !starts.is_empty()) {
+        let begun: Arc<dyn ObjectStore> = Arc::new(Begun { inner: inner.clone(), starts });
+        found.iter_mut().filter(|f| Arc::ptr_eq(&f.store, &inner)).for_each(|f| f.store = begun.clone());
     }
     Ok(out)
+}
+
+/// The store of files whose first bytes were read to see their shape: a read of such a file from its start gets those bytes, and the
+/// store is asked for the rest only once a reader goes past them.
+#[derive(Debug)]
+struct Begun {
+    inner: Arc<dyn ObjectStore>,
+    starts: HashMap<Path, (ObjectMeta, Vec<Bytes>)>,
+}
+
+impl std::fmt::Display for Begun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.inner) }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Begun {
+    async fn get_opts(&self, at: &Path, options: GetOptions) -> StoreResult<GetResult> {
+        let from_the_start = matches!(options, GetOptions { range: None, head: false, version: None, if_match: None, if_none_match: None, if_modified_since: None, if_unmodified_since: None, .. });
+        let Some((meta, start)) = self.starts.get(at).filter(|_| from_the_start).cloned() else { return self.inner.get_opts(at, options).await };
+        let (inner, at, size) = (self.inner.clone(), at.clone(), meta.size);
+        let from: u64 = start.iter().map(|b| b.len() as u64).sum();
+        let rest = stream::once(async move {
+            Ok::<_, datafusion::object_store::Error>(match from < size {
+                true => inner.get_opts(&at, GetOptions { range: Some((from..size).into()), ..options }).await?.into_stream(),
+                false => stream::empty().boxed(),
+            })
+        }).try_flatten();
+        let payload = GetResultPayload::Stream(stream::iter(start.into_iter().map(Ok)).chain(rest).boxed());
+        Ok(GetResult { payload, meta, range: 0..size, attributes: Default::default() })
+    }
+
+    async fn get_ranges(&self, at: &Path, ranges: &[Range<u64>]) -> StoreResult<Vec<Bytes>> { self.inner.get_ranges(at, ranges).await }
+
+    async fn put_opts(&self, at: &Path, payload: PutPayload, options: PutOptions) -> StoreResult<PutResult> { self.inner.put_opts(at, payload, options).await }
+
+    async fn put_multipart_opts(&self, at: &Path, options: PutMultipartOptions) -> StoreResult<Box<dyn MultipartUpload>> { self.inner.put_multipart_opts(at, options).await }
+
+    fn delete_stream(&self, locations: BoxStream<'static, StoreResult<Path>>) -> BoxStream<'static, StoreResult<Path>> { self.inner.delete_stream(locations) }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> { self.inner.list(prefix) }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> { self.inner.list_with_delimiter(prefix).await }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> { self.inner.copy_opts(from, to, options).await }
 }
 
 /// The delimiter a spec gives, under any of its names, in the order `file_format` takes them.
 fn delim_of(spec: &Spec) -> Option<&String> { ["delim", "sep", "delimiter"].iter().find_map(|k| spec.options.get(*k)) }
 
-/// The options one file shows, none of which `spec` gives, looked at once until the file changes.
-async fn shape(state: &SessionState, spec: &Spec, file: &Found) -> Result<Vec<(String, String)>> {
+/// The options one file shows, none of which `spec` gives, looked at once until the file changes: with them the stored bytes that were read
+/// to see them, None when they were known. `first`: the file its columns are inferred from first.
+async fn shape(state: &SessionState, spec: &Spec, file: &Found, first: bool) -> Result<(Vec<(String, String)>, Option<Vec<Bytes>>)> {
     let how: Vec<(String, String)> = CSV_OPTIONS.iter().chain(&["compression", "columns"]).filter_map(|o| Some((o.to_string(), spec.options.get(*o)?.clone()))).collect();
     let kept = state.runtime_env().cache_manager.get_file_metadata_cache();
     let key = Path::from(format!("{}#shape", file.object.location)); // (beside the file's `Header`, under a key of its own)
     let known = kept.get(&key).filter(|c| c.is_valid_for(&file.object) && c.meta.e_tag == file.object.e_tag);
     if let Some(s) = known.as_ref().and_then(|c| c.file_metadata.as_any().downcast_ref::<Shape>()).filter(|s| s.how == how && s.of == file.full()) {
-        return Ok(s.found.clone());
+        return Ok((s.found.clone(), None));
     }
+    let mut read = vec![];
     let found = if spec.format == "json" {
-        let (head, whole) = head(spec, file, |got| got.len() >= HEAD).await?;
+        let (head, whole) = head(spec, file, &mut read, |got, lines| got.len() >= HEAD && (!first || enough(got, lines))).await?;
         crate::json_lines::form(&head, whole).map(|f| ("format".to_string(), f.to_string())).into_iter().collect()
     } else {
-        let (bytes, quoted) = sample(state, spec, file).await?;
+        let (bytes, quoted) = sample(state, spec, file, &mut read).await?;
         let mut found = match &bytes {
             Some(bytes) if !(delim_of(spec).is_some() && spec.options.contains_key("header")) => csv_shape(state, spec, bytes).await,
             _ => vec![],
@@ -82,8 +138,11 @@ async fn shape(state: &SessionState, spec: &Spec, file: &Found) -> Result<Vec<(S
         found
     };
     kept.put(&key, CachedFileMetadataEntry::new(file.object.clone(), Arc::new(Shape { of: file.full(), how, found: found.clone() })));
-    Ok(found)
+    Ok((found, Some(read)))
 }
+
+/// Whether what is read of a file, with that many lines' ends in it, is what its columns are inferred from too.
+fn enough(got: &[u8], lines: usize) -> bool { got.len() >= LIMIT || (got.len() >= SAMPLE && lines > RECORDS) }
 
 /// What `settled` found for a file, kept in the session's cache of footers as `Header` is: the file's URL, the options it was given, and
 /// what it found.
@@ -99,31 +158,39 @@ impl FileMetadata for Shape {
     fn extra_info(&self) -> datafusion::common::HashMap<String, String> { Default::default() }
 }
 
-/// The first bytes of a file as its compression reads them, until `enough` says so of what is read, and whether they are the whole file.
-async fn head(spec: &Spec, file: &Found, mut enough: impl FnMut(&[u8]) -> bool) -> Result<(Vec<u8>, bool)> {
-    let read = file.store.get(&file.object.location).await?.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed();
-    let mut bytes = compression(spec)?.convert_stream(read)?;
-    let mut got = vec![];
+/// The first bytes of a file as its compression reads them, until `done` says so of what is read and its lines' ends, and whether they are
+/// the whole file. `read` gets the bytes as they are stored.
+async fn head(spec: &Spec, file: &Found, read: &mut Vec<Bytes>, mut done: impl FnMut(&[u8], usize) -> bool) -> Result<(Vec<u8>, bool)> {
+    let kept = Arc::new(Mutex::new(vec![]));
+    let keeps = kept.clone();
+    let stored = file.store.get(&file.object.location).await?.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e)));
+    let stored = stored.inspect_ok(move |chunk| keeps.lock().unwrap_or_else(PoisonError::into_inner).push(chunk.clone())).boxed();
+    let mut bytes = compression(spec)?.convert_stream(stored)?;
+    let (mut got, mut lines, mut whole) = (vec![], 0, true);
     while let Some(chunk) = bytes.try_next().await? {
+        lines += chunk.iter().filter(|b| **b == b'\n').count();
         got.extend_from_slice(&chunk);
-        if enough(&got) {
-            return Ok((got, false));
+        if done(&got, lines) {
+            whole = false;
+            break;
         }
     }
-    Ok((got, true))
+    drop(bytes);
+    read.append(&mut kept.lock().unwrap_or_else(PoisonError::into_inner));
+    Ok((got, whole))
 }
 
 /// A CSV's first records: its first bytes, cut back to the end of its last record (a line's end in a quoted value ends none), or the
 /// whole file. None when no record ends within a MB. Also whether a line's end fell inside a quoted value in what was read.
-async fn sample(state: &SessionState, spec: &Spec, file: &Found) -> Result<(Option<Bytes>, bool)> {
+async fn sample(state: &SessionState, spec: &Spec, file: &Found, read: &mut Vec<Bytes>) -> Result<(Option<Bytes>, bool)> {
     let mut records = Records::new(&syntax(state, spec)?, true);
     let (mut seen, mut end) = (0, None);
-    let (mut got, whole) = head(spec, file, |got| {
+    let (mut got, whole) = head(spec, file, read, |got, lines| {
         if let Some(k) = records.feed(&got[seen..]) {
             end = Some(seen + k);
         }
         seen = got.len();
-        got.len() >= LIMIT || (got.len() >= SAMPLE && end.is_some())
+        enough(got, lines) && (got.len() >= LIMIT || end.is_some())
     }).await?;
     let quoted = records.line_in_value();
     if !whole {
@@ -440,7 +507,7 @@ mod tests {
     use super::*;
     use crate::ext_names::{files_table, outside, read};
     use datafusion::arrow::util::display::array_value_to_string;
-    use datafusion::object_store::{chunked::ChunkedStore, memory::InMemory, ObjectStore, PutPayload};
+    use datafusion::object_store::{chunked::ChunkedStore, memory::InMemory, GetRange};
     use datafusion::physical_plan::displayable;
     use datafusion::prelude::{col, DataFrame, SessionConfig, SessionContext};
 
@@ -554,6 +621,73 @@ mod tests {
         assert_eq!(rows, ("column0 column1".into(), "Int64 Utf8".into(), "1,x 2,y".into()));
         let rows = read_as("json", &[("a.json", b"{\"a\": 1}\n".to_vec()), ("b.json", b"[{\"a\": 2}, {\"a\": 3}]".to_vec())], &[]).await;
         assert_eq!(rows, ("a".into(), "Int64".into(), "1 2 3".into()), "one list among them is enough");
+    }
+
+    /// A store that notes the first byte of each read asked of it.
+    #[derive(Debug)]
+    struct Noted(Arc<dyn ObjectStore>, Arc<Mutex<Vec<u64>>>);
+
+    impl std::fmt::Display for Noted {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.0) }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Noted {
+        async fn get_opts(&self, at: &Path, options: GetOptions) -> StoreResult<GetResult> {
+            let from = match &options.range {
+                Some(GetRange::Bounded(r)) => r.start,
+                _ => 0,
+            };
+            if !options.head {
+                self.1.lock().unwrap().push(from);
+            }
+            self.0.get_opts(at, options).await
+        }
+        async fn put_opts(&self, at: &Path, payload: PutPayload, options: PutOptions) -> StoreResult<PutResult> { self.0.put_opts(at, payload, options).await }
+        async fn put_multipart_opts(&self, at: &Path, options: PutMultipartOptions) -> StoreResult<Box<dyn MultipartUpload>> { self.0.put_multipart_opts(at, options).await }
+        fn delete_stream(&self, locations: BoxStream<'static, StoreResult<Path>>) -> BoxStream<'static, StoreResult<Path>> { self.0.delete_stream(locations) }
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> { self.0.list(prefix) }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> { self.0.list_with_delimiter(prefix).await }
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> { self.0.copy_opts(from, to, options).await }
+    }
+
+    /// Finding a file's shape and its columns asks the store for it once, whatever its format and compression; for the rest of it only
+    /// where its first MB doesn't hold the rows its columns are inferred from, and from where that ended.
+    #[tokio::test]
+    async fn a_file_s_shape_and_columns_are_one_read() {
+        let gz = |text: &str| {
+            use std::io::Write;
+            let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+            gz.write_all(text.as_bytes()).unwrap();
+            gz.finish().unwrap()
+        };
+        let csv = |rows: usize, pad: usize| (0..rows).fold("id,t\n".to_string(), |s, i| s + &format!("{i},{}\n", "x".repeat(pad)));
+        let json = |rows: usize, pad: usize| (0..rows).fold(String::new(), |s, i| s + &format!("{{\"id\": {i}, \"t\": \"{}\"}}\n", "x".repeat(pad)));
+        let list = "[{\"id\": 1, \"t\": \"a\"},\n {\"id\": 2, \"t\": \"b\"}]".to_string();
+        let cases: Vec<(&str, &str, Vec<u8>, usize)> = vec![
+            ("csv", "small.csv", csv(3, 5).into_bytes(), 1),
+            ("csv", "big.csv", csv(60_000, 90).into_bytes(), 1),
+            ("csv", "wide.csv", csv(1_200, 3_000).into_bytes(), 2),
+            ("csv", "packed.csv.gz", gz(&csv(60_000, 90)), 1),
+            ("json", "small.json", json(3, 5).into_bytes(), 1),
+            ("json", "big.json", json(60_000, 90).into_bytes(), 1),
+            ("json", "wide.json", json(1_200, 3_000).into_bytes(), 2),
+            ("json", "list.json", list.into_bytes(), 1),
+            ("json", "packed.json.gz", gz(&json(60_000, 90)), 1),
+        ];
+        for (format, name, bytes, reads) in cases {
+            let (asked, ctx) = (Arc::new(Mutex::new(vec![])), SessionContext::new());
+            let store: Arc<dyn ObjectStore> = Arc::new(ChunkedStore::new(Arc::new(InMemory::new()), 16 * 1024));
+            store.put(&Path::from(name), PutPayload::from(Bytes::from(bytes))).await.unwrap();
+            ctx.register_object_store(&url::Url::parse("mem://").unwrap(), Arc::new(Noted(store, asked.clone())));
+            let options = name.ends_with(".gz").then(|| ("compression".to_string(), "gzip".to_string())).into_iter().collect();
+            let spec = Spec { urls: vec![format!("mem:///{name}")], format: format.to_string(), options };
+            let (columns, ..) = files_table(&ctx.state(), &spec, None, &[], None, &outside, |_| None).await.unwrap();
+            assert_eq!(columns.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>(), ["id Int64", "t Utf8"], "{name}");
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!((asked.len(), asked[0]), (reads, 0), "{name}: {asked:?}");
+            assert!(reads == 1 || asked[1] >= LIMIT as u64, "{name}: {asked:?}");
+        }
     }
 
     /// A file whose first MB has no record's end shows nothing: it is read as it was, with a comma and a header.

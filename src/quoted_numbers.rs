@@ -35,7 +35,8 @@ const CALLS: &[(&[&str], &[(usize, Wants)])] = &[
     (&["chr", "ntile"], &[(1, Wants::Whole)]),
     (&["abs", "ceil", "ceiling", "floor", "sqrt"], &[(1, Wants::Number)]),
     (&["power", "pow"], &[(1, Wants::Number), (2, Wants::Number)]),
-    (&["mod", "gcd", "lcm"], &[(1, Wants::Whole), (2, Wants::Whole)]),
+    (&["mod"], &[(1, Wants::Number), (2, Wants::Number)]),
+    (&["gcd", "lcm"], &[(1, Wants::Whole), (2, Wants::Whole)]),
 ];
 
 /// The places of `name`'s call that take a quoted number, `None` for a call the table doesn't name.
@@ -381,6 +382,7 @@ mod tests {
         becomes("SELECT pow(2, '3')", "SELECT pow(2, 3)");
         becomes("SELECT mod(7, '3')", "SELECT mod(7, 3)");
         becomes("SELECT mod('7', 3)", "SELECT mod(7, 3)");
+        becomes("SELECT mod(7.5, '2.5')", "SELECT mod(7.5, 2.5)");
         becomes("SELECT gcd(12, '8')", "SELECT gcd(12, 8)");
         becomes("SELECT ntile('2') OVER (ORDER BY 1)", "SELECT ntile(2) OVER (ORDER BY 1)");
         becomes("SELECT substring('abcd', 2, '5')", "SELECT substring('abcd', 2, 5)");

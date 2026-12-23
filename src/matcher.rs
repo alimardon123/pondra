@@ -15,7 +15,7 @@ use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::execution::{FunctionRegistry, SessionState};
@@ -1612,7 +1612,7 @@ fn glue_expr(base: &SessionState, text: &str, frame: &DFSchema) -> Result<Arc<dy
     let expr = crate::zeros_in::alone(expr, frame)?; // (a float IN list's zero, a CASE's and NULLIF's, as the row path's ZerosIn)
     // An async function (a Python or external one, file_read) runs only as a plan step of its own, which a glue hasn't.
     let mut called = None;
-    expr.apply(|e| {
+    crate::optimize::expr_seen(&expr, &mut |e| {
         if let Expr::ScalarFunction(f) = e {
             if f.func.as_async().is_some() {
                 called = Some(f.func.name().to_string());
