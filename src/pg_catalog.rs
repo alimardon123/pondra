@@ -4158,7 +4158,7 @@ impl VisitorMut for Rewriter<'_> {
                 let ast::FunctionArguments::Subquery(q) = &f.args else { unreachable!() };
                 match q.body.as_ref() {
                     ast::SetExpr::Select(select) if reads_nothing(select) => expr("CAST(make_array() AS VARCHAR[])"),
-                    _ => crate::array_query::of_query(q, &crate::measure_views::is_aggregate).ok(),
+                    _ => crate::array_query::of_query(q, &crate::pg_functions::apart).ok(),
                 }
             }
             // (`current_role`, which sqlparser reads as a name, not a call: who signed in, as `current_user` is)

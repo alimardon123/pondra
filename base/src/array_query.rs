@@ -3,14 +3,14 @@
 //! `coalesce((…), make_array())` around one of two queries:
 //!
 //! - **Plain**: one SELECT with no GROUP BY, HAVING, QUALIFY, WINDOW, LIMIT, OFFSET, FETCH or `DISTINCT ON`, and no
-//!   aggregate, window call or `unnest`/`generate_series` in its item or its ORDER BY. The item becomes the aggregate in
+//!   aggregate, window call or call that makes rows (`unnest`) in its item or its ORDER BY. The item becomes the aggregate in
 //!   place, so a WHERE on the outer row still plans (a derived table of such a query can't: `grouping.rs` has the same form).
 //! - **Anything else**: a derived table, `SELECT array_agg(__v …) FROM (…) AS __q (__v, __k1, …)`. Its columns are named
 //!   there, not by an alias inside, so the item keeps its expression and its alias, and each ORDER BY key that isn't the
 //!   item is one more column of the query (`__k1`, …). The query keeps its own ORDER BY and LIMIT, so LIMIT takes the same rows.
 //!
-//! The aggregate of no rows is NULL, so it is coalesced to an empty list. The session's aggregates are passed in: base has
-//! no list of them.
+//! The aggregate of no rows is NULL, so it is coalesced to an empty list. Which functions are aggregates or make rows is
+//! passed in (`apart`): base has no list of them.
 
 use crate::codes::coded;
 use datafusion::sql::sqlparser::ast::{
@@ -21,7 +21,7 @@ use std::ops::ControlFlow;
 
 /// `stmt` rewritten in place: each `ARRAY(query)` in it is `of_query`'s list. True when one was; an error (a SQLSTATE) when a
 /// query is one Postgres refuses. A statement without the form is walked once and not changed.
-pub fn rewrite(stmt: &mut Statement, aggregate: &dyn Fn(&str) -> bool) -> anyhow::Result<bool> {
+pub fn rewrite(stmt: &mut Statement, apart: &dyn Fn(&str) -> bool) -> anyhow::Result<bool> {
     let mut changed = false;
     let broke = crate::walk::visit_expressions_mut(stmt, |e| {
         let Expr::Function(f) = e else { return ControlFlow::Continue(()) };
@@ -29,7 +29,7 @@ pub fn rewrite(stmt: &mut Statement, aggregate: &dyn Fn(&str) -> bool) -> anyhow
             return ControlFlow::Continue(());
         }
         let ast::FunctionArguments::Subquery(q) = &f.args else { return ControlFlow::Continue(()) };
-        match of_query(q, aggregate) {
+        match of_query(q, apart) {
             Ok(list) => {
                 *e = list;
                 changed = true;
@@ -45,7 +45,7 @@ pub fn rewrite(stmt: &mut Statement, aggregate: &dyn Fn(&str) -> bool) -> anyhow
 }
 
 /// `ARRAY(q)` as the whole replacement expression: `coalesce((…), make_array())` around the plain or the derived query.
-pub fn of_query(q: &ast::Query, aggregate: &dyn Fn(&str) -> bool) -> anyhow::Result<Expr> {
+pub fn of_query(q: &ast::Query, apart: &dyn Fn(&str) -> bool) -> anyhow::Result<Expr> {
     let width = match first_of(&q.body)? {
         First::Select(s) => s.projection.len(),
         First::Values(v) => v.rows.first().map_or(1, |r| r.content.len()),
@@ -54,7 +54,7 @@ pub fn of_query(q: &ast::Query, aggregate: &dyn Fn(&str) -> bool) -> anyhow::Res
         return Err(coded("42601", "subquery must return only one column"));
     }
     let list = match q.body.as_ref() {
-        SetExpr::Select(select) => match plain(q, select, aggregate)? {
+        SetExpr::Select(select) => match plain(q, select, apart)? {
             Some(list) => list,
             None => derived(q)?,
         },
@@ -147,13 +147,12 @@ fn check_set_key(key: &Expr, name: Option<&str>) -> anyhow::Result<()> {
     }
 }
 
-/// Whether `e` holds what a plain query can't: an aggregate, a window call, or a call that makes rows.
-fn needs_derived(e: &Expr, aggregate: &dyn Fn(&str) -> bool) -> bool {
+/// Whether `e` holds what a plain query can't: a window call, or a function that is `apart` (an aggregate, or one that makes rows).
+fn needs_derived(e: &Expr, apart: &dyn Fn(&str) -> bool) -> bool {
     let mut found = false;
     let _ = crate::walk::visit_expressions(e, |x| {
         if let Expr::Function(f) = x {
-            let name = last_name(&f.name);
-            if f.over.is_some() || aggregate(&name) || matches!(name.as_str(), "unnest" | "generate_series") {
+            if f.over.is_some() || apart(&last_name(&f.name)) {
                 found = true;
                 return ControlFlow::Break(());
             }
@@ -190,7 +189,7 @@ fn aggregate_of(args: Vec<Expr>, distinct: bool, order: Vec<OrderByExpr>) -> Exp
 }
 
 /// The plain form, or None when the query needs a derived table.
-fn plain(q: &ast::Query, select: &Select, aggregate: &dyn Fn(&str) -> bool) -> anyhow::Result<Option<ast::Query>> {
+fn plain(q: &ast::Query, select: &Select, apart: &dyn Fn(&str) -> bool) -> anyhow::Result<Option<ast::Query>> {
     let shape = matches!(select.distinct, None | Some(Distinct::All) | Some(Distinct::Distinct))
         && matches!(&select.group_by, GroupByExpr::Expressions(by, mods) if by.is_empty() && mods.is_empty())
         && select.having.is_none()
@@ -200,14 +199,14 @@ fn plain(q: &ast::Query, select: &Select, aggregate: &dyn Fn(&str) -> bool) -> a
         && q.limit_clause.is_none()
         && q.fetch.is_none();
     let Some(col) = select.projection.first().and_then(column) else { return Ok(None) };
-    if !shape || needs_derived(col.expr, aggregate) {
+    if !shape || needs_derived(col.expr, apart) {
         return Ok(None);
     }
     // (DISTINCT's aggregate takes its ORDER BY over the item alone, so every key must be the item)
     let distinct = matches!(select.distinct, Some(Distinct::Distinct));
     let mut order = Vec::new();
     for key in order_keys(q)? {
-        if needs_derived(&key.expr, aggregate) {
+        if needs_derived(&key.expr, apart) {
             return Ok(None);
         }
         let item = stands(&key.expr, &col)?;
@@ -286,7 +285,7 @@ mod tests {
     use super::*;
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 
-    fn agg(n: &str) -> bool { ["count", "sum", "max", "median"].contains(&n) }
+    fn agg(n: &str) -> bool { ["count", "sum", "max", "median", "unnest", "generate_series"].contains(&n) }
 
     /// `sql`'s one statement rewritten: its text, which must read back to the same tree.
     fn rewritten(sql: &str) -> String {

@@ -551,6 +551,9 @@ pub(crate) const FROM_CALLS: &[&str] = &["generate_series", "unnest", "generate_
 /// Whether a function of Postgres's set (one of `pg_json_sets`', or of the FROM calls `from_calls` writes) is named `n`.
 fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_CALLS.iter().any(|f| f.eq_ignore_ascii_case(n)) }
 
+/// Whether the function `n` (in lower case) has an answer that isn't a value for each row: an aggregate, or a set function.
+pub(crate) fn apart(n: &str) -> bool { crate::measure_views::is_aggregate(n) || postgres_set(n) }
+
 /// Rewrites the calls in a statement's FROM that DataFusion would plan under other names, or refuse, into the forms it plans,
 /// in place (before the passes that read bare names and `UNNEST`). Five steps, each for a call of one of Postgres's set
 /// functions, in a FROM item, the LATERAL form too:

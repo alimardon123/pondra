@@ -262,3 +262,9 @@ SELECT id, s FROM parts WHERE id > 10 ORDER BY 1, 2
 11 a
 11 b
 14 c
+
+# Any function that makes rows, in an array of a query
+query T
+SELECT array_to_string(ARRAY(SELECT generate_subscripts(ARRAY[5, 6, 7], 1)), ',')
+----
+1,2,3

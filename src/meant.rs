@@ -304,7 +304,7 @@ fn rewrite(s: &mut Statement) -> Result<bool> {
 
 fn written(s: &mut Statement) -> Result<bool> {
     let mut changed = crate::row_values::rewrite(s)?;
-    changed |= crate::array_query::rewrite(s, &crate::measure_views::is_aggregate)?;
+    changed |= crate::array_query::rewrite(s, &crate::pg_functions::apart)?;
     Ok(placed(s)? | changed)
 }
 
