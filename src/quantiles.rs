@@ -548,18 +548,13 @@ fn unpack<T: Real>(list: ListArray) -> (Vec<usize>, Vec<T::Native>) {
 /// `percentile_cont` of a DOUBLE or a REAL with one fraction (`exact`). The state is `inner`'s: a list of the values. Its
 /// values are kept in `held` while they are read, so a query that asks once copies nothing; a call that changes the values
 /// gives them back to `inner` first (`back`), a copy once a row for a window. A DISTINCT `inner` keeps its own values.
+#[derive(Debug)]
 struct Exact<T: Real> {
     inner: Box<dyn Accumulator>,
     fraction: f64,
     descending: bool,
     distinct: bool,
     held: Option<Vec<T::Native>>,
-}
-
-impl<T: Real> Debug for Exact<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Exact").field("inner", &self.inner).field("fraction", &self.fraction).field("descending", &self.descending).field("distinct", &self.distinct).finish()
-    }
 }
 
 impl<T: Real> Exact<T> {
