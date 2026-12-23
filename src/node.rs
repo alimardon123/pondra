@@ -6698,6 +6698,8 @@ mod tests {
             }
             steps(&["BEGIN", "ALTER TABLE left_out ADD COLUMN c INT NOT NULL DEFAULT 5", "COMMIT"]).await;
             assert_eq!(run("SELECT count(*), sum(c) FROM left_out").await, "2 10");
+            run("ALTER TABLE left_out ADD PRIMARY KEY (p)").await; // (made again too, with every row it had)
+            assert_eq!(run("SELECT count(*), sum(c) FROM left_out").await, "2 10");
             // (nothing ran at once before a refusal: the transaction's own table is not in the lake)
             steps(&["BEGIN", "CREATE TABLE mine (p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION DROP ROW)", "INSERT INTO mine VALUES (2)"]).await;
             let e = in_session(&app, "txn-1", "ALTER TABLE mine ADD COLUMN c INT DEFAULT 5").await.expect_err("its rows are the transaction's");
