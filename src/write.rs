@@ -1257,7 +1257,7 @@ fn spelled_columns(cols: &str) -> Result<String> {
     let [Statement::CreateTable(c)] = &stmts[..] else { return Ok(cols.to_string()) };
     let mut out = vec![];
     for col in &c.columns {
-        let written = col.data_type.to_string();
+        let written = crate::text::print(&col.data_type);
         let ty = sql_type(&col.data_type);
         let ty = if ty == written { crate::friendly::spelled(&ty)? } else { ty };
         let options: String = col.options.iter().map(|o| format!(" {o}")).collect(); // (COLLATE is one of the options)
